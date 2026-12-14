@@ -1,6 +1,6 @@
 """Regression tests from a run: the flows that passed become the project's own tests, on a local branch.
 
-`plan` lists what would be copied: the Playwright specs of passed web flows (with the helpers they import from `specs/`, those
+`plan` lists what would be copied (and, for an MCP server, what it generates: see below): the Playwright specs of passed web flows (with the helpers they import from `specs/`, those
 helpers import in turn, and the fixture and the policy file, so the layout is kept and `../deep-qa-fixture` still resolves) into `<test dir>/deep-qa/`, the
 Hurl flows whose newest report says `success: true` into `tests/hurl/deep-qa/`, and the Maestro flows of Android and iOS whose newest JUnit
 case passed into `.maestro/deep-qa/` (with the subflows they run). What is copied is what ran: the private copy of the flows that `maestro_cmd.py test`
@@ -11,7 +11,10 @@ agent passes only after the human agreed. It checks everything first, then creat
 git worktree under `.deep-qa/codify/<run>`, copies the files (never over a file the project already has, never a
 link, never a file with a secret value in it), commits, and logs `test.generated` once per test file. It never pushes, fetches,
 resets or checks out anything in the main worktree, and never touches `package.json`: the human adds the dev
-dependencies it prints. Exit codes: 0 ok, 1 git or the ledger failed after the checks (branch and worktree stay),
+dependencies it prints. MCP: for the server of a run that has an inventory, `plan` generates `tests/deep_qa/test_mcp_<name>.py` (a Python server: the SDK client in memory, `pytest-asyncio`) or
+`tests/deep-qa/mcp-<name>.test.ts` (a TypeScript one: `createMcpHandler` and a fetch-overriding `StreamableHTTPClientTransport`, vitest) with a `tools/list` hash snapshot, a plain and a wrong-typed call
+per tool and a negative test for each confirmed probe finding (`mcp_codify.py`); a server in another language is listed under `mcp.unsupported` with the reason and nothing is written for it. The file
+carries the spec revision of the run and its dev dependencies with their pinned versions, which `dev_dependencies` prints too. Exit codes: 0 ok, 1 git or the ledger failed after the checks (branch and worktree stay),
 2 usage, 3 needs `--yes`, 4 refused or nothing to codify, 5 unreadable state.
 """
 from __future__ import annotations
@@ -34,7 +37,8 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 _HERE = str(Path(__file__).resolve().parent)
 _WEBQA = str(Path(__file__).resolve().parents[2] / "web-qa" / "scripts")
 _MOBQA = str(Path(__file__).resolve().parents[2] / "mobile-qa" / "scripts")
-for _folder in (_HERE, _WEBQA, _MOBQA):
+_MCPQA = str(Path(__file__).resolve().parents[2] / "mcp-qa" / "scripts")
+for _folder in (_HERE, _WEBQA, _MOBQA, _MCPQA):
     if _folder not in sys.path:
         sys.path.insert(0, _folder)
 
@@ -43,6 +47,7 @@ import build_app  # noqa: E402
 import cmdkit  # noqa: E402
 import flows  # noqa: E402
 import maestro_cmd  # noqa: E402
+import mcp_codify  # noqa: E402
 import mobile_results  # noqa: E402
 import provision  # noqa: E402
 import pw_project  # noqa: E402
@@ -57,6 +62,9 @@ HURL_DIR = "tests/hurl/deep-qa"
 MAESTRO_DIR = ".maestro/deep-qa"
 MAESTRO_RUNS = "mobile/maestro"         # `maestro_cmd.py test` writes runs/<run>/mobile/maestro/<n>/report.xml
 MAESTRO_FLOWS = "mobile/flows"
+MCP_DIR = "mcp"                         # runs/<run>/mcp/ is where `mcp_cmd.py` and `mcp_probe.py` leave their files
+MCP_GENERATED = "mcp/codify"            # the generated MCP test files, written into the run folder at `plan` so that `write` reads and checks them like any other source
+MCP_DESTINATIONS = (mcp_codify.PY_DIR + "/", mcp_codify.TS_DIR + "/")      # where they land in the project: tests/deep_qa/test_mcp_<name>.py and tests/deep-qa/mcp-<name>.test.ts
 DEFAULT_TEST_DIR = "e2e"
 MAX_FILE_BYTES = 1048576
 MAX_CONFIG_BYTES = 256 * 1024
@@ -321,8 +329,30 @@ def _mobile_files(root: Path, run_dir: Path, run_id: str, document: dict, add) -
     return refused, skipped
 
 
+def _mcp_files(root: Path, run_dir: Path, run_id: str, add) -> Tuple[List[Dict[str, str]], List[str], Dict[str, str]]:
+    """`(unsupported, notes, dev dependencies)` of the MCP source: the test files `mcp_codify.build` generates from the run's inventory and its confirmed probe findings, written under
+    `runs/<run>/mcp/codify/` (never over a link) and added with the SHA-256 of what was written, so `write` checks that they did not change after the plan. A server in a language the generator has no
+    test client for is `unsupported` with its reason and writes nothing."""
+    built = mcp_codify.build(root, run_dir, run_id)
+    folder = run_dir / MCP_GENERATED
+    for dst, text in built.files:
+        if not any(dst.startswith(prefix) for prefix in MCP_DESTINATIONS) or not _clean_rel(dst):
+            raise Exit(4, "the MCP generator named a destination outside tests/deep_qa and tests/deep-qa: %s" % mask_text(repr(dst))[:100])
+        name = dst.rsplit("/", 1)[-1]
+        data = text.encode("utf-8")
+        if os.path.lexists(str(folder)) and (os.path.islink(str(folder)) or not os.path.isdir(str(folder))):
+            raise Exit(4, "%s is a link or not a folder" % MCP_GENERATED)
+        folder.mkdir(parents=True, exist_ok=True)
+        target = folder / name
+        if target.is_symlink():
+            raise Exit(4, "%s/%s is a link" % (MCP_GENERATED, name))
+        target.write_bytes(data)
+        add("%s/%s" % (MCP_GENERATED, name), dst, sha256=hashlib.sha256(data).hexdigest())
+    return built.unsupported, built.notes, built.dev_dependencies
+
+
 def plan(root: Path, run_id: str) -> dict:
-    """What `write` would do: `{branch, worktree, files: [{src, dst}], dev_dependencies, skipped, refused}`. `src` is
+    """What `write` would do: `{branch, worktree, files: [{src, dst}], dev_dependencies, skipped, refused, mcp: {unsupported, notes}}`. `src` is
     relative to the run folder, `dst` to the project root; a Maestro file's entry also holds the `sha256` of the bytes that were checked, a flow's its `surface`. `refused` lists the Maestro flows that passed
     and were not copied, each `{flow, reason}`. Raises Exit(2) for a run that does not exist."""
     root = Path(root)
@@ -374,6 +404,7 @@ def plan(root: Path, run_id: str) -> dict:
 
     refused, unreadable = _mobile_files(root, run_dir, run_id, document, add)
     skipped += unreadable
+    unsupported, mcp_notes, mcp_pins = _mcp_files(root, run_dir, run_id, add)
 
     pins: Dict[str, str] = {}
     if specs:
@@ -382,9 +413,10 @@ def plan(root: Path, run_id: str) -> dict:
             pins = {name: packages[name] for name in PINNED}
         except (provision.IntegrityError, KeyError, TypeError) as exc:
             raise Exit(5, "tools.lock.json has no pins for %s (%s)" % (", ".join(PINNED), type(exc).__name__))
+    pins.update(mcp_pins)
     branch = BRANCH_PREFIX + run_id
     return {"branch": branch, "worktree": str(root / STATE_FOLDER / run_id), "files": files,
-            "dev_dependencies": pins, "skipped": skipped, "refused": refused}
+            "dev_dependencies": pins, "skipped": skipped, "refused": refused, "mcp": {"unsupported": unsupported, "notes": mcp_notes}}
 
 
 # ---------------------------------------------------------------- the checks of `write`
@@ -476,6 +508,8 @@ def _log_generated(root: Path, run_id: str, branch: str, files: Sequence[Dict[st
             surface = "web"
         elif item["dst"].startswith(HURL_DIR + "/"):
             surface = "api"
+        elif item["dst"].startswith(MCP_DESTINATIONS):
+            surface = "mcp"
         else:
             continue
         code, _out, _err = RUNNER(guard_argv("--root", str(root), "ledger", "append", "--run", run_id, "--event",
@@ -497,7 +531,8 @@ def cmd_write(args: argparse.Namespace) -> int:
     files = result["files"]
     branch, worktree = result["branch"], Path(result["worktree"])
     if not files:
-        raise Exit(4, "no passed web flow with a spec, no passed Hurl flow and no passed Maestro flow: nothing to codify")
+        reasons = "; ".join("%s: %s" % (u["target"], u["reason"]) for u in result["mcp"]["unsupported"])
+        raise Exit(4, "no passed web flow with a spec, no passed Hurl flow, no passed Maestro flow and no MCP test: nothing to codify" + (" (%s)" % reasons if reasons else ""))
     if len(files) > MAX_FILES:
         raise Exit(4, "%d files is more than the %d codify copies at once" % (len(files), MAX_FILES))
     for item in files:                      # whatever flows.json or a report held, nothing leaves the run or the worktree

@@ -209,7 +209,7 @@ class Hardening(Fixtures):
             with self.assertRaises(ValueError, msg=repr(network)):
                 self.svc_argv(network=network)
         for network in ("none", "container:qa-%s-fwd" % RUN, "container:qa-%s-mcp" % RUN):
-            self.assertEqual(flag(self.svc_argv(network=network, name=target_run.name(RUN, "canary")), "--network"), network)
+            self.assertEqual(flag(self.svc_argv(network=network, name=target_run.name(RUN, "probe")), "--network"), network)
         socket = Mount(Path("/var/run/docker.sock"), "/" "opt/sock", "ro")
         for bad in (socket, Mount(Path("/" "run/docker.sock"), "/" "opt/sock", "ro"), Mount(Path("/proc"), "/" "opt/p", "ro"), Mount(Path("/"), "/" "opt/r", "ro"),
                     Mount(Path("/etc"), "/" "opt/node", "rw")):
@@ -362,9 +362,9 @@ class Command(Fixtures):
 
     def test_names_are_built_by_name_and_refuse_other_containers_roles(self):          # PF-10
         self.assertEqual(target_run.name(RUN, "mcp"), "qa-%s-mcp" % RUN)
-        self.assertEqual(target_run.name(RUN, "canary"), "qa-%s-canary" % RUN)
+        self.assertEqual(target_run.name(RUN, "probe"), "qa-%s-probe" % RUN)
         self.assertEqual(target_run.name(RUN, "cli-2"), "qa-%s-cli-2" % RUN)
-        for role in ("", "Mcp", "a b", "-x", "1x", "mcp-", "a" * 40, "fwd", "egress", "mobsf", "tgrelay", "pub", "pub-sandbox", "node-inspector", "mcp\n", None):
+        for role in ("", "Mcp", "a b", "-x", "1x", "mcp-", "a" * 40, "fwd", "egress", "mobsf", "tgrelay", "canary", "pub", "pub-sandbox", "node-inspector", "mcp\n", None):
             with self.assertRaises(ValueError, msg=repr(role)):
                 target_run.name(RUN, role)
         for run in ("", "x", "20261204-101500-ABCD", RUN + "\n", None):
@@ -573,6 +573,40 @@ class Bridge(Fixtures):
             provision.docker_argv("zap", ["x"], lock=self.lock, network=mcp, name=node_name)
         with self.assertRaises(ValueError):                                               # the name belongs to the Node tools: a plain scanner cannot take it
             provision.docker_argv("zap", ["x"], lock=self.lock, network="none", name=node_name)
+
+    def test_the_canary_listener_joins_the_target_or_forwarder_namespace_by_its_exact_name_only(self):      # Task 9: `qa-<run>-canary` in python-slim, for the same run
+        canary = provision.canary_name(RUN)
+        self.assertEqual(canary, "qa-%s-canary" % RUN)
+        for run in ("", "x", None, RUN + "\n", "20261204-101500-ABCD"):
+            with self.assertRaises(ValueError, msg=repr(run)):
+                provision.canary_name(run)
+        for network in ("container:qa-%s-mcp" % RUN, "container:qa-%s-fwd" % RUN, "none"):
+            argv = provision.docker_argv("python-slim", ["-B", "/canary/canary_listener.py"], lock=self.lock, network=network, name=canary, entrypoint="python3")
+            self.assertEqual(flag(argv, "--network"), network)
+            self.assertEqual(flag(argv, "--name"), canary)
+        for network in ("container:qa-%s-mcp" % RUN2, "container:qa-%s-fwd" % RUN2, "bridge", "host", "container:qa-%s-canary" % RUN, "qa-%s_qa_scan" % RUN,
+                        "qa-%s_publish" % RUN, "container:qa-%s-mcp\n" % RUN):
+            with self.assertRaises(ValueError, msg=network):
+                provision.docker_argv("python-slim", ["x"], lock=self.lock, network=network, name=canary)
+        for name in (None, "", "qa-%s-canary" % RUN2, "qa-%s-canary-2" % RUN, "qa-%s-fwd" % RUN, "qa-%s-mcp" % RUN, "qa-%s-pub" % RUN, "qa-%s-node-inspector" % RUN, "canary", "qa-%s-canary\n" % RUN):
+            with self.assertRaises(ValueError, msg=name):
+                provision.docker_argv("python-slim", ["x"], lock=self.lock, network="container:qa-%s-mcp" % RUN, name=name)       # any other python-slim container is refused the target's namespace
+            with self.assertRaises(ValueError, msg=name):
+                provision.docker_argv("python-slim", ["x"], lock=self.lock, network="container:qa-%s-fwd" % RUN, name=name)
+        mismatched = "container:qa-%s-mcp" % RUN2
+        with self.assertRaises(ValueError):
+            provision.docker_argv("python-slim", ["x"], lock=self.lock, network=mismatched, name=canary)                          # the run id of the name and of the namespace agree
+        # a scanner never takes the name or the namespace, and the canary's name is not a Node tool's
+        for tool in sorted((provision.SCAN_NET_TOOLS | {"squid", "mobsf", "trivy", "osv-scanner", "cats", "debian-slim"})):
+            for network in ("container:qa-%s-mcp" % RUN, "container:qa-%s-fwd" % RUN):
+                if network.endswith("-fwd") and tool in provision.SCAN_NET_TOOLS:
+                    continue                                                           # the existing rule: a scanner may join the forwarder's namespace, under no run name at all
+                with self.assertRaises(ValueError, msg=(tool, network)):
+                    provision._check_network(tool, network, canary)
+        with self.assertRaises(ValueError):
+            provision.node_argv("inspector", [], lock=self.lock, environ=self.tools_env, network="container:qa-%s-mcp" % RUN, name=canary)
+        with self.assertRaises(ValueError):                                                    # and the target runner does not hand the name out
+            target_run.name(RUN, "canary")
 
     def test_the_real_node_argv_is_read_by_the_guard_as_the_tool(self):                  # decision 1: tools laid out as /opt/<tool>/node_modules/...
         judge = self.judge()
@@ -1222,15 +1256,16 @@ class Cleanup(Fixtures):
             self.row("aaaaaaaaaaaa", "qa-%s-mcp" % RUN),
             self.row("bbbbbbbbbbbb", "qa-%s-cli-2" % RUN),
             self.row("cccccccccccc", "qa-%s-node-inspector" % RUN, tool="node-inspector"),
+            self.row("999999999999", "qa-%s-canary" % RUN, tool="canary"),                            # the probes' listener goes with the target
             self.row("dddddddddddd", "qa-%s-mcp" % RUN2, run=RUN2),                                   # another run's
             self.row("eeeeeeeeeeee", "qa-%s-zap" % RUN, tool="zap"),                                  # another tool of this run
             self.row("ffffffffffff", "web", extra=",com.docker.compose.project=qa-" + RUN),            # a Compose service
             {"ID": "111111111111", "Names": "unrelated", "Labels": "other=1", "State": "running"},
         ])
         removed = target_run.cleanup(self.root, RUN, runner=engine)
-        self.assertEqual(removed, 3)
+        self.assertEqual(removed, 4)
         rm = [c for c in engine.calls if c[:2] == ["docker", "rm"]]
-        self.assertEqual(sorted(c[-1] for c in rm), ["aaaaaaaaaaaa", "bbbbbbbbbbbb", "cccccccccccc"])
+        self.assertEqual(sorted(c[-1] for c in rm), ["999999999999", "aaaaaaaaaaaa", "bbbbbbbbbbbb", "cccccccccccc"])
         self.assertTrue(all(c == ["docker", "rm", "-f", c[-1]] for c in rm))
         for call in engine.calls:
             self.assertNotIn("prune", call)

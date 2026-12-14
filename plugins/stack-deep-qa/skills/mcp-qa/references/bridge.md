@@ -24,8 +24,8 @@ empty folders its mounts need, and for a `binary` target the run's own copy of t
 | `http` | starts nothing: the URL is the loopback port `env.json` publishes for the target's service, judged as a URL target (`scanrun.choose_route`) | `--network container:qa-<run>-fwd`, the run's forwarder |
 
 `BRIDGE_PORT` is a named constant of `mcp_cmd.py` (the default `mcp-proxy` bind is every interface, so `--host` is always passed). The container names are
-`qa-<run>-mcp` (the target), `qa-<run>-node-inspector` and `qa-<run>-node-conformance` (the Node tools): the runner lets a container join `container:qa-<run>-mcp` only under
-a `node-<tool>` name, never by image. `down` removes the run's target and Node tool containers by label and never prunes.
+`qa-<run>-mcp` (the target), `qa-<run>-node-inspector` and `qa-<run>-node-conformance` (the Node tools) and, while a probe runs, `qa-<run>-canary` (the SSRF listener of [probes.md](probes.md)): the runner lets a container join `container:qa-<run>-mcp` only under
+a `node-<tool>` name, or the `python-slim` canary under its one exact name, never by image. `down` removes the run's target and Node tool containers by label and never prunes.
 
 A glibc loader is needed: the pinned Node is a glibc build. `up` first runs the pinned Node's version in the target's image; if that fails (a musl image such as Alpine) it
 stops with exit 4 and says so. The way out is `transport: http` from a Compose service, not spawning the server from the Inspector.
@@ -48,6 +48,7 @@ bridge and no `--upstream`.
   stderr, counts, hidden, seconds}`. `argv` has the flags and no values of data flags (`--server-url`, `--tool-args-json`, `--uri`, `--cursor`, ...); `status` is
   `classify_exit` of the exit code; `counts` are the sizes of the lists and of `content`; `hidden` are the counts the sanitizer found in the server's text (C1 controls,
   OSC 52, hidden format characters): evidence that a server sends terminal-active text, never the characters. The call files are the verifier's evidence.
+- `target/`: the one folder the target may write (`/scratch` in its container); the probes' marker files live there and nothing else of it is trusted. `canary/`: the listener's own script, mounted read-only.
 - `quarantine/call-<n>.stdout` and `.stderr`: the raw bytes of the Inspector, mode 0600 in a folder of mode 0700. Never printed, never read by an importer.
 - `conformance/<n>/`: see [conformance.md](conformance.md).
 
@@ -73,7 +74,11 @@ first call. A first call that cannot be answered is never a finding. `inventory`
 A list file of such an inventory has `complete: false` and its `failures`; the ledger note is `failed`, the exit code 4, and `mcp_results.py` reports the file as a failed run. The excerpt of an
 unparsed answer and the stderr of every call are masked in every form a secret can hide in, like every string of a parsed answer.
 
-A server that answered once and then did not is `server-down`.
+A server that answered once and then did not is `server-down`. The probes of [probes.md](probes.md) add `candidates/mcp-probe.json`.
+
+`mcp_cmd.py call` exits 0 when a call file was written, which is not the same as the call having worked: read the `status` of `calls/<n>.json` (or of the JSON line `call` prints). `unreachable`, `stdio_down`, `auth` and `rate_limited`
+are what the server did, so they exit 0 (the probes need them as data) and `call` prints a hint for each on stderr; `tool_error` is an answer of the server and prints nothing. It exits 4, with the same call file, when there is
+no answer to read: `unparsed`, `output_too_large`, a wrong era (`era_mismatch`) or a misspelled Inspector flag (`misspelled_flag`). The probes of `mcp_probe.py` call in the same process and read the `status`, never the exit code.
 
 ## What the importer makes of the calls
 

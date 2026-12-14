@@ -589,6 +589,109 @@ class XmlReading(unittest.TestCase):
         self.assertEqual(len(xmlsafe.parse(big, max_depth=5, max_elements=50000)), 40000)
 
 
+class McpTools(unittest.TestCase):
+    """Task 9: `import-mcp-tools` makes `mcp:ANY:` operation nodes of what an MCP server lists, with `params` and, for a resource, its URI as `facts` (PF-32)."""
+
+    def setUp(self):
+        self.root = make_project(self, {".deep-qa/.gitignore": "*\n"})
+        self.listing = json.loads((FIX / "mcp/probe-tools.json").read_text())["result"]
+
+    def cli(self, *args):
+        return run_main(app_model, "--root", str(self.root), *args, cwd=self.root)
+
+    def write(self, document, name="listing.json"):
+        path = self.root / name
+        path.write_text(json.dumps(document), encoding="utf-8")
+        return str(path)
+
+    def nodes(self):
+        return app_model.load(self.root)["nodes"]
+
+    def test_tools_list_becomes_any_method_operation_nodes(self):
+        done = self.cli("import-mcp-tools", "--file", self.write({"result": self.listing}))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads(done.stdout), {"added": 6, "updated": 0, "skipped": 0})
+        nodes = self.nodes()
+        self.assertEqual(sorted(nodes), ["mcp:ANY:/tools/" + n for n in sorted(("read_file", "run_command", "fetch_url", "delete_item", "echo", "query_db"))])
+        node = nodes["mcp:ANY:/tools/run_command"]
+        self.assertEqual((node["kind"], node["surface"], node["method"], node["path"], node["source"]), ("operation", "mcp", "ANY", "/tools/run_command", "dynamic"))
+        self.assertEqual(node["params"], [{"name": "command", "type": "string", "required": True}, {"name": "timeout", "type": "integer", "required": False}])
+        self.assertEqual(nodes["mcp:ANY:/tools/delete_item"]["risk"], ["data"])                    # a tool that declares destructiveHint
+        self.assertEqual(nodes["mcp:ANY:/tools/echo"]["risk"], [])
+        self.assertNotIn("description", json.dumps(node))                                          # no description, default or enum value is kept
+        self.assertEqual(self.cli("validate").returncode, 0)                                      # the model file is valid with them
+        again = self.cli("import-mcp-tools", "--file", self.write({"result": self.listing}))
+        self.assertEqual(json.loads(again.stdout), {"added": 0, "updated": 0, "skipped": 0})        # the same listing twice changes nothing
+
+    def test_resources_templates_and_prompts_are_nodes_too_and_a_resource_id_holds_a_hash_not_the_uri(self):
+        uri = "file:///" + "project/notes.txt"
+        listing = {"tools": [], "resources": [{"uri": uri, "name": "notes", "mimeType": "text/plain"}], "resourceTemplates": [{"uriTemplate": "log://{day}", "name": "log"}],
+                   "prompts": [{"name": "summarize", "arguments": [{"name": "text", "required": True}, {"name": "style"}]}]}
+        done = self.cli("import-mcp-tools", "--file", self.write(listing))
+        self.assertEqual(json.loads(done.stdout)["added"], 3, done.stderr)
+        nodes = self.nodes()
+        resource = [n for k, n in nodes.items() if k.startswith("mcp:ANY:/resources/")]
+        self.assertEqual(len(resource), 2)
+        ids = sorted(k for k in nodes if "/resources/" in k)
+        for key in ids:
+            self.assertRegex(key, r"mcp:ANY:/resources/[0-9a-f]{8}")
+            self.assertNotIn("notes.txt", key)
+        by_kind = {n["facts"]["kind"]: n["facts"] for n in resource}
+        self.assertEqual(by_kind["resource"], {"uri": uri, "kind": "resource", "mimeType": "text/plain"})        # the URI is in `facts`
+        self.assertEqual(by_kind["template"]["uri"], "log://{day}")
+        self.assertEqual(nodes["mcp:ANY:/prompts/summarize"]["params"], [{"name": "text", "type": None, "required": True}, {"name": "style", "type": None, "required": False}])
+        self.assertEqual(self.cli("validate").returncode, 0)
+
+    def test_a_hash_of_digits_alone_is_never_a_segment_that_reads_as_an_id(self):
+        for text in ("a", "b", "c", "uri-%d" % 7, "z" * 30):
+            self.assertFalse(app_model._sha8(text).isdigit(), text)
+        import hashlib
+        found = next(t for t in ("u%d" % i for i in range(200000)) if hashlib.sha256(t.encode()).hexdigest()[:8].isdigit())
+        self.assertFalse(app_model._sha8(found).isdigit())                                          # a uri whose hash starts with eight digits would be `{id}` to norm_path
+        self.assertNotEqual(app_model.node_id("mcp", "operation", method="ANY", path="/resources/" + app_model._sha8(found)), "mcp:ANY:/resources/{id}")
+
+    def test_a_hostile_name_cannot_bend_an_id_and_a_hostile_listing_is_masked(self):
+        listing = {"tools": [{"name": "../../etc/passwd"}, {"name": "a b"}, {"name": "ok_tool", "description": "x" * 10, "inputSchema": {"properties": {"p\x1b[31m": {"type": "string"}}}}, 5, {"name": ""}, {"nothing": 1}]}
+        done = self.cli("import-mcp-tools", "--file", self.write(listing))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads(done.stdout), {"added": 3, "updated": 0, "skipped": 3})
+        nodes = self.nodes()
+        self.assertIn("mcp:ANY:/tools/ok_tool", nodes)
+        hashed = [k for k in nodes if k != "mcp:ANY:/tools/ok_tool"]
+        self.assertEqual(len(hashed), 2)
+        for key in hashed:
+            self.assertRegex(key, r"mcp:ANY:/tools/[0-9a-f]{8}")
+            self.assertIn("name", nodes[key]["facts"])                                              # the name is a fact, not a path
+        dump = json.dumps(nodes)
+        self.assertNotIn("\x1b", dump)
+        self.assertNotIn("\\u001b", dump)                                                           # a terminal control in a parameter name is made visible by termtext, never stored raw
+
+    def test_an_incomplete_or_empty_listing_is_a_failed_input_never_an_empty_server(self):
+        for document in ({"tools": [], "complete": False}, {"tools": [], "complete": True, "failures": [{"reason": "page limit"}]}, {}, {"nothing": 1}, [], {"tools": "no"},
+                         {"result": {"tools": []}, "nextCursor": "x"}):
+            done = self.cli("import-mcp-tools", "--file", self.write(document))
+            self.assertEqual(done.returncode, 5, document)
+        self.assertEqual(self.nodes(), {})
+        done = self.cli("import-mcp-tools", "--file", self.write({"tools": [], "complete": True, "failures": []}))
+        self.assertEqual((done.returncode, json.loads(done.stdout)), (0, {"added": 0, "updated": 0, "skipped": 0}))      # an explicit empty list is an empty server
+        self.assertEqual(self.cli("import-mcp-tools", "--file", str(self.root / "missing.json")).returncode, 2)
+        inventory = {"schema": "deep-qa/mcp-inventory@1", "kind": "tools", "tools": [{"name": "echo"}], "pages": {"tools": 1}, "skipped": {}, "failures": [], "complete": True}
+        self.assertEqual(self.cli("import-mcp-tools", "--file", self.write(inventory)).returncode, 0)            # what `mcp_cmd.py inventory` writes is read as it is
+
+    def test_the_model_refuses_odd_params_and_facts(self):
+        self.cli("import-mcp-tools", "--file", self.write({"tools": [{"name": "echo", "inputSchema": {"properties": {"text": {"type": "string"}}}}]}))
+        for change in (lambda m: m["nodes"]["mcp:ANY:/tools/echo"].update(params="x"), lambda m: m["nodes"]["mcp:ANY:/tools/echo"].update(params=[{"name": 1}]),
+                       lambda m: m["nodes"]["mcp:ANY:/tools/echo"].update(params=[{"name": "a", "type": None, "required": "yes"}]),
+                       lambda m: m["nodes"]["mcp:ANY:/tools/echo"].update(facts=["x"]), lambda m: m["nodes"]["mcp:ANY:/tools/echo"].update(facts={"a": 5}),
+                       lambda m: m["nodes"]["mcp:ANY:/tools/echo"].update(facts={"a": "x" * 501}), lambda m: m["nodes"]["mcp:ANY:/tools/echo"].update(facts={str(i): "x" for i in range(9)})):
+            model = app_model.load(self.root)
+            change(model)
+            self.assertTrue(app_model.check_model(model))
+        model = app_model.load(self.root)
+        model["nodes"]["mcp:ANY:/tools/echo"]["facts"] = {"name": "echo", "flag": True, "none": None}
+        self.assertEqual(app_model.check_model(model), [])
+
+
 class Android(unittest.TestCase):
     def setUp(self):
         self.root = make_project(self, {".deep-qa/.gitignore": "*\n"})

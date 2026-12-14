@@ -1625,6 +1625,7 @@ class SessionFolderIsNeverWalked(unittest.TestCase):
         ('deep-qa/scripts/app_model.py', 'for rule in sorted(RULES_DIR.glob("*.yml")):'): (1, "a source tree to import / the plugin's own rule folder"),
         ('mcp-qa/scripts/mcp_cmd.py', 'taken = [int(p.stem) for p in folder.iterdir() if re.fullmatch(r"\\d{1,9}\\.json", p.name)]'): (1, 'the call files `<run>/mcp/calls`'),
         ('mcp-qa/scripts/mcp_cmd.py', 'for entry in sorted(results.iterdir())[:2000]:'): (1, 'the result folders of one conformance run `<run>/mcp/conformance/<n>/results`'),
+        ('mcp-qa/scripts/mcp_codify.py', 'for folder, dirs, names in os.walk(str(root)):'): (1, "the project's own source tree (a Python or TypeScript file that builds the server object), never a run folder: `.deep-qa`, hidden and test folders are skipped"),
         ('mcp-qa/scripts/mcp_lint.py', 'names = sorted((p for p in base.iterdir() if re.fullmatch(r"\\d{1,9}\\.json", p.name)), key=lambda p: int(p.stem)) if base.is_dir() and not base.is_symlink() else []'): (1, 'the call files `<run>/mcp/calls`'),
         ('mcp-qa/scripts/mcp_results.py', 'return sorted(folder.iterdir())[:LIMITS["checks"]]'): (1, 'a folder of the mcp surface (`calls`, `conformance`, `results`), never the run'),
         ('mcp-qa/scripts/mcp_results.py', 'for other in sorted((run_dir / "candidates").glob("mcp-*.json")):'): (1, "the run's own `candidates/` folder"),

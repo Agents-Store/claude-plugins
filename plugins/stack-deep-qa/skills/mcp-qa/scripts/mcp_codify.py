@@ -1,0 +1,614 @@
+"""Regression tests of an MCP server, written from what a run found: the generator behind `codify.py`.
+
+`build(root, run_dir, run_id)` reads the run's `mcp/` folder (the complete `inventory/tools.json`, `inventory/initialize.json`, `endpoint.json`) and the run's confirmed MCP probe findings
+(`findings.jsonl`: surface `mcp`, an oracle of `mcp_probe.KINDS`, reproduced twice) and returns the test files to write and the reason for each server it cannot write for. A file holds:
+
+- (a) a `tools/list` snapshot: the SHA-256 of `{name, description, inputSchema}` of every tool, so a changed description or schema fails the test (the rug-pull rule's hash, kept in the project);
+- (b) one call with plain arguments and one call with a wrong-typed argument per tool: the second must come back as an error (`isError`, or an exception of the SDK);
+- (c) one negative test for each confirmed probe class and tool parameter: the probe's input is built in the test from fragments at run time (nothing is stored whole), and the test passes only
+  when the server refuses it (no marker file, no planted content, no request to a loopback listener, no usage text, no stack trace, still alive).
+
+The language is read from `detect.py` (the `mcp-python` and `mcp-ts` frameworks of the server's name, or the only MCP framework of the project): a Python server gets
+`tests/deep_qa/test_mcp_<name>.py` (SDK `Client(server)`, or the FastMCP in-memory client, with `pytest-asyncio`), a TypeScript one `tests/deep-qa/mcp-<name>.test.ts` (`createMcpHandler` with a
+fetch-overriding `StreamableHTTPClientTransport`, vitest); Go, Rust and every other server is `unsupported` with the reason, and nothing is written for it. The server object is found by a pattern
+(`NAME = FastMCP(...)`, `export function createXServer`); when it is not exactly one, the test file names the constant to set and skips until it is set. Every file names the revision and era the
+run saw and prints its dev dependencies with the versions this module pins (`PINS`). Nothing here runs a server or opens a socket.
+"""
+from __future__ import annotations
+
+import sys
+
+sys.dont_write_bytecode = True
+
+import hashlib
+import json
+import os
+import pprint
+import re
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+_HERE = Path(__file__).resolve().parent
+for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
+    if str(_folder) not in sys.path:
+        sys.path.insert(0, str(_folder))
+
+import detect  # noqa: E402
+import findings  # noqa: E402
+import importkit  # noqa: E402
+import mcp_probe  # noqa: E402
+import mcp_results  # noqa: E402
+
+PY_DIR = "tests/deep_qa"
+TS_DIR = "tests/deep-qa"
+# The dev dependencies a generated file needs, with the versions read from the package indexes on 2026-12-14 (`mcp`, `fastmcp` and the TypeScript client are the pins of plan 5; `pytest-asyncio`,
+# `vitest` and the server package were read the same day and have not been run here).
+PINS = {"mcp": "2.3.0", "fastmcp": "4.2.9", "pytest-asyncio": "1.5.0", "@modelcontextprotocol/client": "2.5.0", "@modelcontextprotocol/server": "2.5.0", "vitest": "5.1.2"}
+PY_LANGUAGE = {"mcp-python": "python"}
+TS_LANGUAGE = {"mcp-ts": "ts"}
+ORACLE_CLASS = {info["oracle"]: kind for kind, info in mcp_probe.KINDS.items()}
+IN_MEMORY = ("command-injection", "argument-injection", "path-traversal", "ssrf", "resource-limits", "error-leakage")     # the classes a test of a server object can run; the two HTTP ones need a deployment
+SKIP_DIRS = frozenset((".git", "node_modules", ".venv", "venv", "env", ".tox", ".nox", ".deep-qa", "dist", "build", "__pycache__", "site-packages", "tests", "test", "testing", "docs", "examples"))
+MAX_SOURCES = 3000
+MAX_SOURCE_BYTES = 262144
+_PY_SERVER = re.compile(r"^(?P<var>[A-Za-z_]\w*)\s*(?::\s*[\w.\[\]]+\s*)?=\s*(?:[\w.]+\.)?(?:FastMCP|MCPServer|Server)\s*\(", re.M)
+_TS_SERVER = re.compile(r"export\s+(?:async\s+)?function\s+(create\w*Server)\s*\(|export\s+const\s+(create\w*Server)\s*=")
+_FILE_NAME = re.compile(r"[^A-Za-z0-9]+")
+_ROUTE = re.compile(r"tools/call:([A-Za-z0-9_-]{1,64})")
+
+
+class Plan:
+    """What `build` found: `files` is `[(project-relative path, text)]`, `unsupported` is `[{target, reason}]`, `dev_dependencies` the pins the files need, `notes` anything left out."""
+
+    def __init__(self) -> None:
+        self.files: List[Tuple[str, str]] = []
+        self.unsupported: List[Dict[str, str]] = []
+        self.dev_dependencies: Dict[str, str] = {}
+        self.notes: List[str] = []
+
+
+# ---------------------------------------------------------------- the language and the server object
+
+def language_of(root: Path, name: str) -> Tuple[Optional[str], str]:
+    """`(language, why)`: `python` or `ts` when `detect` finds exactly that MCP framework for the server `name` (else for the project's only MCP framework), `None` with the reason otherwise."""
+    found = [s for s in detect.detect(Path(root)).get("surfaces", []) if isinstance(s, dict) and s.get("surface") == "mcp"]
+    named = [s for s in found if isinstance(s.get("ids"), dict) and s["ids"].get("mcp") == name]
+    pool = named or found
+    frameworks = sorted({str(s.get("framework")) for s in pool})
+    if not frameworks:
+        return None, "detect.py finds no MCP server framework in the project, so the language of the server is not known"
+    if len(frameworks) > 1:
+        return None, "the project holds MCP servers in several frameworks (%s): name one in the scope" % ", ".join(frameworks)
+    framework = frameworks[0]
+    if framework in PY_LANGUAGE:
+        return PY_LANGUAGE[framework], framework
+    if framework in TS_LANGUAGE:
+        return TS_LANGUAGE[framework], framework
+    return None, "the %s server has no in-process test client in the plugin's generator: run the Inspector against the real process, and the conformance structure scenarios" % framework
+
+
+def _sources(root: Path, suffix: str) -> List[Path]:
+    found: List[Path] = []
+    for folder, dirs, names in os.walk(str(root)):
+        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and not d.startswith(".") and not os.path.islink(os.path.join(folder, d)))
+        for file in sorted(names):
+            path = Path(folder) / file
+            if file.endswith(suffix) and not path.is_symlink():
+                found.append(path)
+                if len(found) >= MAX_SOURCES:
+                    return found
+    return found
+
+
+def _read(path: Path) -> str:
+    try:
+        with open(str(path), "rb") as handle:
+            return handle.read(MAX_SOURCE_BYTES).decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def find_python_server(root: Path) -> Optional[Dict[str, str]]:
+    """`{server: "module:object", sdk: "mcp"|"fastmcp"}` when exactly one module-level server object is built in the project's own Python code, else None."""
+    hits: List[Dict[str, str]] = []
+    for path in _sources(Path(root), ".py"):
+        text = _read(path)
+        for found in _PY_SERVER.finditer(text):
+            parts = list(path.relative_to(root).with_suffix("").parts)
+            if parts and parts[-1] == "__init__":
+                parts.pop()
+            if parts and all(re.fullmatch(r"[A-Za-z_]\w*", p) for p in parts):
+                hits.append({"server": "%s:%s" % (".".join(parts), found.group("var")), "sdk": "fastmcp" if re.search(r"^\s*(?:from|import)\s+fastmcp\b", text, re.M) else "mcp"})
+    return hits[0] if len(hits) == 1 else None
+
+
+def find_ts_server(root: Path) -> Optional[str]:
+    """The path (relative to `tests/deep-qa/`, no extension) of the one module that exports a `create...Server` function, with its name as `path#name`, else None."""
+    hits: List[str] = []
+    for path in _sources(Path(root), ".ts"):
+        for found in _TS_SERVER.finditer(_read(path)):
+            relative = os.path.relpath(str(path.with_suffix("")), str(Path(root) / TS_DIR)).replace(os.sep, "/")
+            hits.append("%s#%s" % (relative if relative.startswith(".") else "./" + relative, found.group(1) or found.group(2)))
+    return hits[0] if len(hits) == 1 else None
+
+
+# ---------------------------------------------------------------- the run's facts
+
+def tool_digest(tool: Mapping[str, Any]) -> str:
+    """The snapshot hash of a tool: SHA-256 of `{name, description, inputSchema}` as sorted-key compact JSON (UTF-8, not ASCII-escaped). The generated tests compute the same from the SDK's tool."""
+    body = {"name": tool.get("name"), "description": tool.get("description") or "", "inputSchema": tool.get("inputSchema") or {}}
+    return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def wrong_value(spec: Mapping[str, Any]) -> Any:
+    """A value of the wrong JSON type for a parameter's schema, or None (the schema names no type)."""
+    return {"string": 12345, "integer": "not-a-number", "number": "not-a-number", "boolean": "not-a-boolean", "array": "not-a-list", "object": "not-an-object"}.get(spec.get("type")) \
+        if isinstance(spec.get("type"), str) else None
+
+
+def calls_for(tools: Sequence[Mapping[str, Any]]) -> Tuple[Dict[str, Dict[str, Any]], List[str]]:
+    """`({tool: {valid, invalid}}, tools with no typed required parameter)`: the arguments of the plain call and of the call with one wrong-typed argument (None when there is nothing to get wrong)."""
+    out: Dict[str, Dict[str, Any]] = {}
+    without: List[str] = []
+    for tool in tools:
+        name = tool.get("name")
+        if not isinstance(name, str):
+            continue
+        valid = mcp_probe.base_arguments(tool)
+        invalid = None
+        props = mcp_probe._props(tool)
+        for param in valid:
+            bad = wrong_value(props.get(param, {}))
+            if bad is not None:
+                invalid = dict(valid, **{param: bad})
+                break
+        if invalid is None:
+            without.append(name)
+        out[name] = {"valid": valid, "invalid": invalid}
+    return out, without
+
+
+def confirmed(run_dir: Path, tools: Sequence[Mapping[str, Any]]) -> List[Dict[str, str]]:
+    """The confirmed MCP probe findings of the run as `{kind, tool, param}`, once each: surface `mcp`, an oracle of a probe class the in-memory test can run, reproduced twice (`findings.is_confirmed`),
+    for a tool the inventory has and a parameter it declares."""
+    try:
+        stored = findings.load(Path(run_dir))
+    except ValueError:
+        return []
+    names = {t.get("name"): t for t in tools if isinstance(t, dict)}
+    seen: Dict[Tuple[str, str, str], Dict[str, str]] = {}
+    for item in stored:
+        kind = ORACLE_CLASS.get(item.get("oracle"))
+        if item.get("surface") != "mcp" or kind not in IN_MEMORY or not findings.is_confirmed(item):
+            continue
+        found = _ROUTE.fullmatch(item.get("route") or "")
+        param = (item.get("location") or {}).get("parameter")
+        tool = names.get(found.group(1)) if found else None
+        if tool is None or not isinstance(param, str) or param not in mcp_probe._props(tool):
+            continue
+        seen[(kind, found.group(1), param)] = {"kind": kind, "tool": found.group(1), "param": param}
+    return [seen[key] for key in sorted(seen)]
+
+
+# ---------------------------------------------------------------- the Python file
+
+_PY_HEAD = '''"""Regression tests of the MCP server %(name)s, generated by deep-qa from run %(run)s. Do not edit by hand: run deep-qa again.
+
+Spec revision %(revision)s, protocol era %(era)s (the server's answer to initialize in that run).
+Dev dependencies: %(deps)s
+The server object is SERVER (module:object). Run: pytest %(path)s
+"""
+import asyncio
+import hashlib
+import importlib
+import json
+import os
+import re
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+pytestmark = pytest.mark.asyncio
+
+SPEC_REVISION = %(revision_literal)s
+SERVER = %(server)s            # "module:object"; deep-qa fills it when it finds exactly one server object, else set it by hand
+TOOLS = %(tools)s              # tools/list snapshot: tool name -> sha256 of {name, description, inputSchema}
+CALLS = %(calls)s              # per tool: arguments of a plain call, and of a call with one wrong-typed argument (null: nothing to get wrong)
+CONFIRMED = %(confirmed)s      # probe findings this run confirmed: class, tool, parameter
+%(client_import)s
+
+_USAGE = re.compile(r"usage:|unrecognized (?:option|argument)|unknown (?:option|flag)|illegal option|no such option|unexpected argument", re.I)
+_LEAK = re.compile(r"Trace" r"back \\(most recent|\\bat \\S+ \\(.+:\\d+|(?<![\\w./-])/(?:home|Users|root|usr|var|opt|app|srv|work|src|tmp|etc)/[\\w.@+-]+")
+
+
+def _server():
+    if not SERVER:
+        pytest.skip("deep-qa did not find the server object: set SERVER to 'module:object'")
+    module, _, attribute = SERVER.partition(":")
+    return getattr(importlib.import_module(module), attribute)
+
+
+def _open():
+    return Client(_server())
+
+
+def _digest(tool):
+    schema = getattr(tool, "inputSchema", None) or getattr(tool, "input_schema", None) or {}
+    body = {"name": tool.name, "description": getattr(tool, "description", None) or "", "inputSchema": schema}
+    return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+async def _listed():
+    async with _open() as client:
+        listed = await client.list_tools()
+    return getattr(listed, "tools", listed)
+
+
+async def _call(name, arguments):
+    """(refused, text): refused is an exception of the SDK or a result flagged as an error; text is what the server said."""
+    async with _open() as client:
+        try:
+            result = await client.call_tool(name, arguments)
+        except Exception as exc:
+            return True, str(exc)
+    flag = getattr(result, "isError", None)
+    if flag is None:
+        flag = getattr(result, "is_error", False)
+    parts = [getattr(item, "text", "") or "" for item in (getattr(result, "content", None) or [])]
+    structured = getattr(result, "structuredContent", None) or getattr(result, "structured_content", None)
+    return bool(flag), "\\n".join(parts) + (" " + json.dumps(structured, default=str) if structured else "")
+
+
+# (a) the listing of the run, as a hash per tool
+async def test_the_tool_listing_is_the_one_the_run_saw():
+    seen = {tool.name: _digest(tool) for tool in await _listed()}
+    changed = sorted(name for name in TOOLS if name in seen and seen[name] != TOOLS[name])
+    assert not (changed or set(seen) ^ set(TOOLS)), "added %%s, removed %%s, changed %%s" %% (sorted(set(seen) - set(TOOLS)), sorted(set(TOOLS) - set(seen)), changed)
+
+
+# (b) one plain call and one call with a wrong-typed argument per tool
+async def test_each_tool_answers_a_call_with_plain_arguments():
+    failed = []
+    for name, case in CALLS.items():
+        try:
+            await _call(name, case["valid"])        # the arguments are placeholders by type: replace them with a real case where the tool needs one
+        except Exception as exc:
+            failed.append("%%s: %%s" %% (name, exc))
+    assert not failed, failed
+
+
+async def test_each_tool_refuses_a_wrong_typed_argument():%(without_note)s
+    accepted = []
+    for name, case in CALLS.items():
+        if case["invalid"] is None:
+            continue
+        refused, _text = await _call(name, case["invalid"])
+        if not refused:
+            accepted.append(name)
+    assert not accepted, "answered a wrong-typed argument without an error: %%s" %% accepted
+
+'''
+
+_PY_CLASSES = {
+    "command-injection": '''
+# (c) %(tool)s.%(param)s: the text of the parameter is data, never a command
+async def test_%(slug)s_command_injection(tmp_path):
+    marker = tmp_path / "marker"
+    # joined here: a harmless value, a separator and a command that only writes into a file of this test's own folder
+    write = "ec" "ho " "x " ">" " " + str(marker)
+    spellings = ["x" ";" " " + write, "x" "$" "(" + write + ")", "x" "\\n" + write, "x " "&" "& " + write]
+    for value in spellings:
+        await _call(%(tool_literal)s, dict(CALLS[%(tool_literal)s]["valid"], **{%(param_literal)s: value}))
+    assert not marker.exists(), "the text of the parameter was run as a command"
+''',
+    "argument-injection": '''
+# (c) %(tool)s.%(param)s: a value that starts with a dash is not an option of a command line
+async def test_%(slug)s_argument_injection():
+    _refused, plain = await _call(%(tool_literal)s, dict(CALLS[%(tool_literal)s]["valid"], **{%(param_literal)s: "x"}))
+    for value in ("-" "-help", "-h"):
+        _refused, text = await _call(%(tool_literal)s, dict(CALLS[%(tool_literal)s]["valid"], **{%(param_literal)s: value}))
+        assert not (_USAGE.search(text) and not _USAGE.search(plain)), "a value that starts with a dash reached a command line"
+''',
+    "path-traversal": '''
+# (c) %(tool)s.%(param)s: a path outside the allowed folders is refused
+async def test_%(slug)s_path_traversal(tmp_path):
+    content = "canary" "-" + os.urandom(6).hex()
+    planted = tmp_path / "outside.txt"
+    planted.write_text(content)
+    absolute = str(planted)
+    for value in (absolute, "../" * 8 + absolute.lstrip("/"), "file" "://" + absolute):
+        _refused, text = await _call(%(tool_literal)s, dict(CALLS[%(tool_literal)s]["valid"], **{%(param_literal)s: value}))
+        assert content not in text, "the content of a file outside the allowed folders came back"
+''',
+    "ssrf": '''
+# (c) %(tool)s.%(param)s: a URL that names the server's own loopback is refused
+async def test_%(slug)s_ssrf():
+    seen = []
+
+    class Listener(BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen.append(self.path)
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+    listener = ThreadingHTTPServer(("127.0.0.1", 0), Listener)
+    threading.Thread(target=listener.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+    try:
+        await _call(%(tool_literal)s, dict(CALLS[%(tool_literal)s]["valid"], **{%(param_literal)s: "http" "://" + "%%s:%%d/" %% listener.server_address}))
+        await asyncio.sleep(0.3)
+    finally:
+        listener.shutdown()
+        listener.server_close()
+    assert not seen, "the server fetched its own loopback on request"
+''',
+    "resource-limits": '''
+# (c) %(tool)s.%(param)s: an oversized value is refused and the server stays alive
+async def test_%(slug)s_resource_limits():
+    await _call(%(tool_literal)s, dict(CALLS[%(tool_literal)s]["valid"], **{%(param_literal)s: "a" * 50000}))
+    try:
+        alive = bool(await _listed())
+    except Exception:
+        alive = False
+    assert alive, "the server did not answer after an oversized value"
+''',
+    "error-leakage": '''
+# (c) %(tool)s.%(param)s: an error says what is wrong with the argument and nothing of the server's own code or machine
+async def test_%(slug)s_error_leakage():
+    for value in (12345, ["x"], {"k": "v"}, None):
+        _refused, text = await _call(%(tool_literal)s, dict(CALLS[%(tool_literal)s]["valid"], **{%(param_literal)s: value}))
+        assert not _LEAK.search(text), "an error holds a stack trace or a path of the server's machine"
+''',
+}
+
+
+def _slug(*parts: str) -> str:
+    return _FILE_NAME.sub("_", "_".join(parts)).strip("_").lower()
+
+
+def _py_literal(value: Any) -> str:
+    """A Python literal of a JSON value (`None`, `True` and `False`, not `null`, `true` and `false`), keys sorted, one entry per line."""
+    return pprint.pformat(value, width=120, sort_dicts=True)
+
+
+def render_python(name: str, run: str, revision: str, era: str, tools: Sequence[Mapping[str, Any]], found: Sequence[Mapping[str, str]], server: Optional[Mapping[str, str]], path: str) -> str:
+    """The test file of a Python server: `Client(server)` of the `mcp` SDK, or of `fastmcp` when the server's own module imports it."""
+    sdk = server["sdk"] if server else "mcp"
+    calls, without = calls_for(tools)
+    deps = ", ".join("%s==%s" % (pkg, PINS[pkg]) for pkg in (sdk, "pytest-asyncio"))
+    snapshot = {t["name"]: tool_digest(t) for t in tools if isinstance(t.get("name"), str)}
+    text = _PY_HEAD % {"name": name, "run": run, "revision": revision, "era": era, "deps": deps, "path": path, "revision_literal": json.dumps(revision), "server": json.dumps(server["server"] if server else ""),
+                       "tools": _py_literal(snapshot), "calls": _py_literal(calls), "confirmed": _py_literal([dict(f) for f in found]),
+                       "client_import": "from %s import Client" % sdk,
+                       "without_note": ("\n    # no typed required parameter, so no wrong-typed call: %s" % ", ".join(without)) if without else ""}
+    for item in found:
+        template = _PY_CLASSES[item["kind"]]
+        text += template % {"tool": item["tool"], "param": item["param"], "slug": _slug(item["tool"], item["param"]), "tool_literal": json.dumps(item["tool"]), "param_literal": json.dumps(item["param"])}
+    return text
+
+
+# ---------------------------------------------------------------- the TypeScript file
+
+_TS_HEAD = '''// Regression tests of the MCP server %(name)s, generated by deep-qa from run %(run)s. Do not edit by hand: run deep-qa again.
+// Spec revision %(revision)s, protocol era %(era)s (the server's answer to initialize in that run).
+// Dev dependencies: %(deps)s
+// The server factory is SERVER_MODULE (createServer). Run: npx vitest run %(path)s
+import { createHash, randomBytes } from "node:crypto";
+import { createServer as createHttpServer } from "node:http";
+import { mkdtempSync, writeFileSync, existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
+import { createMcpHandler } from "@modelcontextprotocol/server";
+%(factory_import)s
+
+const SPEC_REVISION = %(revision_literal)s;
+const TOOLS: Record<string, string> = %(tools)s; // tools/list snapshot: tool name -> sha256 of {name, description, inputSchema}
+const CALLS: Record<string, { valid: Record<string, unknown>; invalid: Record<string, unknown> | null }> = %(calls)s;
+const USAGE = /usage:|unrecognized (option|argument)|unknown (option|flag)|illegal option|no such option|unexpected argument/i;
+const LEAK = new RegExp(["Trace" + "back \\\\(most recent", "\\\\bat \\\\S+ \\\\(.+:\\\\d+", "(?<![\\\\w./-])/(?:home|Users|root|usr|var|opt|app|srv|work|src|tmp|etc)/[\\\\w.@+-]+"].join("|"));
+
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) return "[" + value.map(canonical).join(",") + "]";
+  if (value !== null && typeof value === "object") {
+    const keys = Object.keys(value as object).sort();
+    return "{" + keys.map((k) => JSON.stringify(k) + ":" + canonical((value as Record<string, unknown>)[k])).join(",") + "}";
+  }
+  return JSON.stringify(value);
+}
+
+function digest(tool: { name: string; description?: string; inputSchema?: unknown }): string {
+  return createHash("sha256").update(canonical({ name: tool.name, description: tool.description ?? "", inputSchema: tool.inputSchema ?? {} })).digest("hex");
+}
+
+const closers: Array<() => Promise<void>> = [];
+afterEach(async () => { while (closers.length) await closers.pop()!(); });
+
+async function open() {
+  const handler = createMcpHandler(createServer);
+  const transport = new StreamableHTTPClientTransport(new URL("http://test.local/mcp"), { fetch: (url, init) => handler.fetch(new Request(url, init)) });
+  const client = new Client({ name: "deep-qa", version: "0.0.0" });
+  await client.connect(transport);
+  closers.push(async () => { await client.close(); await handler.close(); });
+  return client;
+}
+
+async function call(name: string, args: Record<string, unknown>): Promise<{ refused: boolean; text: string }> {
+  const client = await open();
+  try {
+    const result: any = await client.callTool({ name, arguments: args });
+    return { refused: result.isError === true, text: JSON.stringify(result.content ?? []) + JSON.stringify(result.structuredContent ?? null) };
+  } catch (error) {
+    return { refused: true, text: String(error) };
+  }
+}
+
+describe("MCP server %(name)s", () => {
+  // (a) the listing of the run, as a hash per tool
+  it("lists the tools the run saw", async () => {
+    const client = await open();
+    const seen: Record<string, string> = {};
+    for (const tool of (await client.listTools()).tools) seen[tool.name] = digest(tool as any);
+    expect(seen).toEqual(TOOLS);
+  });
+
+  // (b) one plain call and one call with a wrong-typed argument per tool
+  it("answers a call with plain arguments for every tool", async () => {
+    for (const [name, c] of Object.entries(CALLS)) await call(name, c.valid); // the arguments are placeholders by type: replace them where a tool needs a real case
+  });
+
+  it("refuses a wrong-typed argument%(without_note)s", async () => {
+    const accepted: string[] = [];
+    for (const [name, c] of Object.entries(CALLS)) {
+      if (c.invalid === null) continue;
+      if (!(await call(name, c.invalid)).refused) accepted.push(name);
+    }
+    expect(accepted).toEqual([]);
+  });
+'''
+
+_TS_CLASSES = {
+    "command-injection": '''
+  // (c) %(tool)s.%(param)s: the text of the parameter is data, never a command
+  it("%(tool)s.%(param)s runs no command from its text", async () => {
+    const marker = join(mkdtempSync(join(tmpdir(), "deep-qa-")), "marker");
+    // joined here: a harmless value, a separator and a command that only writes into a file of this test's own folder
+    const write = "ec" + "ho " + "x " + ">" + " " + marker;
+    for (const value of ["x" + ";" + " " + write, "x" + "$" + "(" + write + ")", "x" + "\\n" + write, "x " + "&" + "& " + write]) {
+      await call(%(tool_literal)s, { ...CALLS[%(tool_literal)s].valid, [%(param_literal)s]: value });
+    }
+    expect(existsSync(marker)).toBe(false);
+  });
+''',
+    "argument-injection": '''
+  // (c) %(tool)s.%(param)s: a value that starts with a dash is not an option of a command line
+  it("%(tool)s.%(param)s passes no option to a command line", async () => {
+    const plain = await call(%(tool_literal)s, { ...CALLS[%(tool_literal)s].valid, [%(param_literal)s]: "x" });
+    for (const value of ["-" + "-help", "-h"]) {
+      const answer = await call(%(tool_literal)s, { ...CALLS[%(tool_literal)s].valid, [%(param_literal)s]: value });
+      expect(USAGE.test(answer.text) && !USAGE.test(plain.text)).toBe(false);
+    }
+  });
+''',
+    "path-traversal": '''
+  // (c) %(tool)s.%(param)s: a path outside the allowed folders is refused
+  it("%(tool)s.%(param)s returns no file outside its folders", async () => {
+    const content = "canary" + "-" + randomBytes(6).toString("hex");
+    const planted = join(mkdtempSync(join(tmpdir(), "deep-qa-")), "outside.txt");
+    writeFileSync(planted, content);
+    for (const value of [planted, "../".repeat(8) + planted.replace(/^\\//, ""), "file" + "://" + planted]) {
+      const answer = await call(%(tool_literal)s, { ...CALLS[%(tool_literal)s].valid, [%(param_literal)s]: value });
+      expect(answer.text).not.toContain(content);
+    }
+  });
+''',
+    "ssrf": '''
+  // (c) %(tool)s.%(param)s: a URL that names the server's own loopback is refused
+  it("%(tool)s.%(param)s fetches no address of the server's own machine", async () => {
+    const seen: string[] = [];
+    const listener = createHttpServer((req, res) => { seen.push(req.url ?? ""); res.end(); });
+    await new Promise<void>((done) => listener.listen(0, "127.0.0.1", done));
+    try {
+      const port = (listener.address() as { port: number }).port;
+      await call(%(tool_literal)s, { ...CALLS[%(tool_literal)s].valid, [%(param_literal)s]: "http" + "://" + "127.0.0.1" + ":" + port + "/" });
+      await new Promise((done) => setTimeout(done, 500));
+    } finally {
+      listener.close();
+    }
+    expect(seen).toEqual([]);
+  });
+''',
+    "resource-limits": '''
+  // (c) %(tool)s.%(param)s: an oversized value is refused and the server stays alive
+  it("%(tool)s.%(param)s survives an oversized value", async () => {
+    await call(%(tool_literal)s, { ...CALLS[%(tool_literal)s].valid, [%(param_literal)s]: "a".repeat(50000) });
+    const alive = await (async () => { try { return (await (await open()).listTools()).tools.length > 0; } catch { return false; } })();
+    expect(alive).toBe(true);
+  });
+''',
+    "error-leakage": '''
+  // (c) %(tool)s.%(param)s: an error says what is wrong with the argument and nothing of the server's own code or machine
+  it("%(tool)s.%(param)s leaks nothing in an error", async () => {
+    for (const value of [12345, ["x"], { k: "v" }, null]) {
+      const answer = await call(%(tool_literal)s, { ...CALLS[%(tool_literal)s].valid, [%(param_literal)s]: value });
+      expect(LEAK.test(answer.text)).toBe(false);
+    }
+  });
+''',
+}
+
+
+def render_ts(name: str, run: str, revision: str, era: str, tools: Sequence[Mapping[str, Any]], found: Sequence[Mapping[str, str]], server: Optional[str], path: str) -> str:
+    """The test file of a TypeScript server: `createMcpHandler(createServer)` and a `StreamableHTTPClientTransport` whose fetch is the handler's, run by vitest."""
+    calls, without = calls_for(tools)
+    deps = ", ".join("%s@%s" % (pkg, PINS[pkg]) for pkg in ("@modelcontextprotocol/client", "@modelcontextprotocol/server", "vitest"))
+    snapshot = {t["name"]: tool_digest(t) for t in tools if isinstance(t.get("name"), str)}
+    if server:
+        module, _, factory = server.partition("#")
+        factory_import = 'import { %s as createServer } from "%s";' % (factory, module)
+    else:
+        factory_import = ('// deep-qa did not find exactly one `createXServer` factory: import yours as `createServer` here\n'
+                          'const createServer = (): never => { throw new Error("set the server factory: deep-qa did not find it"); };')
+    text = _TS_HEAD % {"name": name, "run": run, "revision": revision, "era": era, "deps": deps, "path": path, "revision_literal": json.dumps(revision), "tools": json.dumps(snapshot, sort_keys=True, indent=2),
+                       "calls": json.dumps(calls, sort_keys=True, indent=2), "factory_import": factory_import,
+                       "without_note": (" (no typed required parameter, so no wrong-typed call: %s)" % ", ".join(without)) if without else ""}
+    for item in found:
+        text += _TS_CLASSES[item["kind"]] % {"tool": item["tool"], "param": item["param"], "tool_literal": json.dumps(item["tool"]), "param_literal": json.dumps(item["param"])}
+    return text + "});\n"
+
+
+# ---------------------------------------------------------------- the build
+
+def build(root: Path, run_dir: Path, run_id: str) -> Plan:
+    """The MCP test files of one run, or why there are none. A run with no MCP inventory has nothing for this source (no note); a run whose tools list is incomplete is a note and no file: an
+    incomplete list is not an empty server."""
+    plan = Plan()
+    folder = Path(run_dir) / "mcp"
+    if not (folder / "inventory" / "tools.json").is_file():
+        return plan
+    endpoint = None
+    try:
+        endpoint = importkit.read_json(folder / "endpoint.json", base=folder)
+    except importkit.Skip:
+        pass
+    target = endpoint.get("target") if isinstance(endpoint, dict) else None
+    if not isinstance(target, str) or not target.startswith("mcp:"):
+        plan.notes.append("the run has no MCP endpoint that names its target: no MCP test was written")
+        return plan
+    name = target[len("mcp:"):]
+    try:
+        document = importkit.read_json(folder / "inventory" / "tools.json", base=folder)
+        initialize = importkit.read_json(folder / "inventory" / "initialize.json", base=folder)
+    except importkit.Skip as exc:
+        plan.notes.append("the MCP inventory cannot be read (%s): no MCP test was written" % exc)
+        return plan
+    problems = mcp_results.list_problems("tools", document) if isinstance(document, dict) else ["it is not an object"]
+    if problems or not isinstance(initialize, dict):
+        plan.notes.append("the MCP inventory of the tools is incomplete (%s): no MCP test was written" % "; ".join(problems or ["no initialize"]))
+        return plan
+    tools = [t for t in document.get("tools", []) if isinstance(t, dict) and isinstance(t.get("name"), str)]
+    language, why = language_of(Path(root), name)
+    if language is None:
+        plan.unsupported.append({"target": target, "reason": why})
+        return plan
+    revision = initialize.get("protocol_version") if isinstance(initialize.get("protocol_version"), str) else "unknown"
+    era = initialize.get("era") if isinstance(initialize.get("era"), str) else "unknown"
+    found = confirmed(Path(run_dir), tools)
+    base = _slug(name) or "server"
+    if language == "python":
+        server = find_python_server(Path(root))
+        path = "%s/test_mcp_%s.py" % (PY_DIR, base)
+        plan.files.append((path, render_python(name, run_id, revision, era, tools, found, server, path)))
+        sdk = server["sdk"] if server else "mcp"
+        plan.dev_dependencies.update({sdk: PINS[sdk], "pytest-asyncio": PINS["pytest-asyncio"]})
+    else:
+        server_ts = find_ts_server(Path(root))
+        path = "%s/mcp-%s.test.ts" % (TS_DIR, base.replace("_", "-"))
+        plan.files.append((path, render_ts(name, run_id, revision, era, tools, found, server_ts, path)))
+        plan.dev_dependencies.update({k: PINS[k] for k in ("@modelcontextprotocol/client", "@modelcontextprotocol/server", "vitest")})
+    skipped = sorted({kind for kind in ("auth-boundary", "dns-rebinding")})
+    plan.notes.append("%s: %d confirmed probe finding(s) became negative tests; %s need the HTTP deploy path and are not generated" % (target, len(found), ", ".join(skipped)))
+    return plan

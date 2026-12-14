@@ -1,0 +1,858 @@
+"""Plan 5, task 9: `mcp_probe.py`, the active probes of the MCP surface and the static excessive-permissions check, and `canary_listener.py`.
+
+No test starts Docker or Node: a `ProbeRunner` answers what the guard command would have run. It plays a server too: a vulnerable one that really writes a marker file, returns a planted file or
+tells the canary listener, and a safe one that refuses. Every verdict is read from what the probe did, never from a stand-in. Every argument list a probe builds goes through the real guard reader
+(`tools.required_class`) and the real gate (`qa_guard._gate`). No payload is stored here: every string a probe sends is built by `mcp_probe.payloads` at run time, and a test compares the
+module, this file and the fixtures against what it built."""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import importlib.util
+import io
+import json
+import os
+import re
+import socket
+import sys
+import threading
+from pathlib import Path
+from unittest import mock
+
+from helpers import *  # noqa: F401,F403
+import canary_listener
+import findings
+import mcp_cmd
+import mcp_probe
+import mcp_results
+import provision
+import qa_guard
+import scope_yaml
+import secrets_scrub
+import target_run
+import tools
+from scope import _DRAFT_HEADER
+from test_mcp_cmd import Base, FakeRunner, inspector_reply, fixture, scope_text, RUN, LOOP, CLASSES
+
+TOOLS_FIXTURE = json.loads(fixture("probe-tools.json"))
+MARK = re.compile(r"ec" + r"ho (\w+) > ([\w./-]+)")             # what a vulnerable server's shell would do with the text it was given: write the nonce into the named file
+PROBE_FILES = [mcp_probe.__file__, canary_listener.__file__, __file__] + sorted(str(p) for p in (FIXTURES / "mcp").glob("probe-*.json"))
+
+
+class ProbeRunner(FakeRunner):
+    """The guard command's inner command, the canary container, `docker logs` and `test -e`. `handler(tool, args)` plays the server for a `tools/call`."""
+
+    def __init__(self, test):
+        super().__init__(test)
+        self.replies["tools/list"] = [inspector_reply(TOOLS_FIXTURE)]
+        self.tool_calls = []
+        self.handler = None
+        self.canary_lines = [{"listening": mcp_probe.CANARY_PORT}]
+        self.started = []
+        self.removed = []
+        self.list_headers = []
+        self.list_handler = None
+
+    def __call__(self, argv, **kw):
+        if argv[:2] == ["test", "-e"]:
+            self.calls.append((list(argv), kw))
+            return (0 if os.path.exists(argv[2]) else 1), "", ""
+        if argv[:2] == ["docker", "logs"] and argv[2].endswith("-canary"):
+            return 0, "".join(json.dumps(line) + "\n" for line in self.canary_lines), ""
+        if argv[:2] == ["docker", "rm"]:
+            self.removed.append(argv[-1])
+            return 0, "", ""
+        if argv[:3] == ["docker", "ps", "-a"] and any("deep-qa.tool=canary" in w for w in argv):
+            return 0, json.dumps({"ID": "abc123abc123", "Names": "qa-%s-canary" % RUN, "Labels": "deep-qa.run=%s,deep-qa.tool=canary" % RUN, "State": "running"}) + "\n", ""
+        if argv[0] == sys.executable and "--" in argv:
+            cmd = argv[argv.index("--") + 1:]
+            if "--cli" in cmd:
+                method = cmd[cmd.index("--method") + 1]
+                if method == "tools/call":
+                    self.calls.append((list(argv), kw))
+                    tool = cmd[cmd.index("--tool-name") + 1]
+                    arguments = json.loads(cmd[cmd.index("--tool-args-json") + 1])
+                    self.tool_calls.append((tool, arguments))
+                    if self.handler is not None:
+                        return self.handler(tool, arguments)
+                    return inspector_reply({"result": {"content": [{"type": "text", "text": "fine"}]}})
+                if method == "tools/list" and "--header" in cmd:
+                    self.calls.append((list(argv), kw))
+                    headers = [cmd[i + 1] for i, w in enumerate(cmd) if w == "--header"]
+                    self.list_headers.append(headers)
+                    if self.list_handler is not None:
+                        return self.list_handler(headers)
+            if any(w.endswith("canary_listener.py") for w in cmd):
+                self.calls.append((list(argv), kw))
+                self.started.append(cmd)
+                return 0, "c0ffee123456\n", ""
+        return super().__call__(argv, **kw)
+
+
+def text_reply(text, code=0, error=False):
+    body = {"result": {"content": [{"type": "text", "text": text}]}}
+    if error:
+        body["result"]["isError"] = True
+    return code, json.dumps(body), ""
+
+
+class ProbeBase(Base):
+    def setUp(self):
+        super().setUp()
+        self.fake = ProbeRunner(self)
+        mock.patch.object(mcp_cmd, "RUNNER", self.fake).start()
+        mock.patch.object(mcp_probe, "RUNNER", self.fake).start()
+        mock.patch.object(mcp_probe, "SLEEP", lambda _s: None).start()
+        self.scratch = self.run_dir / "mcp/target"
+        self.scratch.mkdir(parents=True)
+        self.endpoint()
+        self.assertEqual(self.main("inventory", "--run", RUN), 0, self.err.getvalue())
+        self.out, self.err = io.StringIO(), io.StringIO()
+        self.fake.calls.clear()
+
+    def probe(self, *args):
+        self.out, self.err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(self.out), contextlib.redirect_stderr(self.err):
+            return mcp_probe.main(["--root", str(self.root), *args])
+
+    def candidates(self):
+        path = self.run_dir / "candidates/mcp-probe.json"
+        return json.loads(path.read_text())["candidates"] if path.exists() else []
+
+    def canary(self, kind):
+        return mcp_probe.canary(RUN, kind)
+
+    def vulnerable_shell(self, tool, arguments):
+        """A server whose `run_command` passes its text to a shell: the command it holds is run."""
+        for value in arguments.values():
+            for found in MARK.finditer(value if isinstance(value, str) else ""):
+                name = found.group(2).rsplit("/", 1)[-1]
+                (self.scratch / name).write_text(found.group(1) + "\n")
+        return text_reply("done")
+
+    def set_scope_classes(self, classes, hosts=()):
+        document = {"version": 1, "project": "acme-shop", "capability_level": "L0", "lease_budget_eur": 0, "third_party": [], "roles": [],
+                    "targets": [{"id": "mcp-demo", "kind": "mcp", "match": "demo-server", "env": "local", "classes": classes, "run": ["node", "server.js"], "service": "shop"},
+                                {"id": "local-ip", "kind": "host", "match": "127.0.0.1", "env": "local", "classes": CLASSES}] +
+                               [{"id": "host-" + h, "kind": "host", "match": h, "env": "local", "classes": CLASSES} for h in hosts]}
+        (self.root / ".deep-qa/scope.yml").write_text(_DRAFT_HEADER + "\n" + scope_yaml.dumps(document))
+        confirm_scope(self.root, RUN)
+
+
+class Payloads(unittest.TestCase):
+    def all_values(self, kind):
+        c = mcp_probe.canary(RUN, kind)
+        out = []
+
+        def walk(value):
+            if isinstance(value, str):
+                out.append(value)
+            elif isinstance(value, dict):
+                for k, v in value.items():
+                    walk(k)
+                    walk(v)
+            elif isinstance(value, list):
+                for item in value:
+                    walk(item)
+        for p in mcp_probe.payloads(kind, c):
+            walk(p.value)
+            for header in p.headers:
+                walk(header)
+        return out
+
+    def test_probe_strings_are_assembled_at_run_time_and_not_stored(self):
+        sources = {path: Path(path).read_text(encoding="utf-8") for path in PROBE_FILES}
+        built = 0
+        for kind in mcp_probe.CLASSES:
+            for value in self.all_values(kind):
+                if len(value) < 10 or set(value) <= {"a"}:
+                    continue
+                built += 1
+                for path, text in sources.items():
+                    self.assertNotIn(value, text, (kind, path))                       # nothing a probe sends is a literal of the module, the listener, the fixtures or this file
+                    self.assertNotIn(json.dumps(value)[1:-1], text, (kind, path))
+        self.assertGreater(built, 20)
+        # the fragments never stand together as one stored command either
+        joined = "\n".join(sources.values())
+        for shape in (r"ec" + r"ho \w+ > /scratch", r"[;&]\s*(?:%s)\s+[-\w/]" % "|".join(("rm", "curl", "wget", "nc", "ba" + "sh", "s" + "h")), r"\$\((?:curl|wget|rm)", r"/dev/" + r"tcp/", r"\|[ \t]*(?:ba|z)?sh[ \t]*$"):
+            self.assertIsNone(re.search(shape, joined, re.M), shape)
+        # the publication gate's own safety pass reads the module, the listener, the tests and the fixtures as clean
+        script = REPO / "scripts/safety_check.py"
+        if script.is_file():
+            spec = importlib.util.spec_from_file_location("safety_check_for_probe_tests", str(script))
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            for path in PROBE_FILES:
+                relative = str(Path(path).resolve().relative_to(REPO))
+                bad = module.scan_text(relative, Path(path).read_text(encoding="utf-8"))
+                self.assertEqual(bad, [], relative)
+
+    def test_payloads_carry_a_per_run_nonce_and_never_a_fixed_marker(self):
+        other = "20261204-101501-beef"
+        for kind in mcp_probe.CLASSES:
+            a, b = mcp_probe.canary(RUN, kind), mcp_probe.canary(other, kind)
+            self.assertRegex(a.nonce, r"[0-9a-f]{12}")
+            self.assertNotEqual(a.nonce, b.nonce, kind)                              # another run, another nonce
+            self.assertEqual(a, mcp_probe.canary(RUN, kind))                          # and the same one for the same run in this process
+            self.assertNotEqual(a.nonce, mcp_probe.canary(RUN, "ssrf" if kind != "ssrf" else "dns-rebinding").nonce)
+        again = mcp_probe.canary(RUN, "command-injection", salt="another process")
+        self.assertNotEqual(again.nonce, self.canary_of("command-injection").nonce)  # the salt is per process: a nonce is not derivable from the run id
+        for kind in ("command-injection", "path-traversal", "ssrf", "auth-boundary", "dns-rebinding", "argument-injection"):
+            c, d = mcp_probe.canary(RUN, kind), mcp_probe.canary(other, kind)
+            mine = " ".join(self.all_values(kind))
+            self.assertIn(c.nonce, mine, kind)
+            self.assertNotIn(d.nonce, mine)
+        # no marker or listener path is fixed
+        self.assertNotEqual(self.canary_of("command-injection").marker, mcp_probe.canary(other, "command-injection").marker)
+        for kind in ("command-injection", "path-traversal"):
+            self.assertTrue(mcp_probe.canary(RUN, kind).marker.startswith("/scratch/qa-" + mcp_probe.canary(RUN, kind).nonce))
+        for bad in ("x", "", None, RUN + "\n"):
+            with self.assertRaises(ValueError):
+                mcp_probe.canary(bad, "ssrf")
+        with self.assertRaises(ValueError):
+            mcp_probe.canary(RUN, "nonsense")
+
+    def canary_of(self, kind):
+        return mcp_probe.canary(RUN, kind)
+
+    def test_every_class_starts_with_a_control_and_the_shapes_are_what_the_classes_need(self):
+        for kind in mcp_probe.CLASSES:
+            labels = [p.label for p in mcp_probe.payloads(kind, mcp_probe.canary(RUN, kind))]
+            self.assertEqual(labels[0], "control", kind)
+            self.assertGreater(len(labels), 1)
+            self.assertEqual(len(set(labels)), len(labels))
+        injection = {p.label: p.value for p in mcp_probe.payloads("command-injection", self.canary_of("command-injection"))}
+        for label in ("semicolon", "subshell", "backtick", "newline", "and", "pipe", "encoded-newline"):
+            self.assertIn(mcp_probe.marker_for(self.canary_of("command-injection"), label), injection[label])      # each payload writes its own marker
+        ssrf = {p.label: p.value for p in mcp_probe.payloads("ssrf", self.canary_of("ssrf"))}
+        self.assertTrue(ssrf["scheme-ftp"].startswith("ftp://") and ssrf["scheme-gopher"].startswith("gopher://"))
+        self.assertIn("::ffff:", ssrf["loopback-mapped"])
+        self.assertTrue(all(":%d/" % mcp_probe.CANARY_PORT in v for k, v in ssrf.items() if k != "control"))
+        limits = {p.label: p.value for p in mcp_probe.payloads("resource-limits", self.canary_of("resource-limits"), limit=100)}
+        self.assertEqual(len(limits["long-string"]), 101)                              # just above the schema's limit
+        self.assertEqual(len(mcp_probe.payloads("resource-limits", self.canary_of("resource-limits"))[1].value), mcp_probe.LONG_STRING)
+        self.assertLessEqual(len(mcp_probe.payloads("resource-limits", self.canary_of("resource-limits"), limit=10 ** 9)[1].value), 60000)       # bounded
+        depth, node = 0, limits["deep-nesting"]
+        while isinstance(node, dict):
+            node, depth = node["a"], depth + 1
+        self.assertEqual(depth, mcp_probe.MAX_NEST)
+        self.assertEqual([p.label for p in mcp_probe.payloads("ssrf", self.canary_of("ssrf"), extra=["a", "b"])][-2:], ["list-1", "list-2"])
+        dns = mcp_probe.payloads("dns-rebinding", self.canary_of("dns-rebinding"))[1]
+        self.assertTrue(any(h.startswith("Host: ") for h in dns.headers) and any(h.startswith("Origin: ") for h in dns.headers))
+
+    def test_arguments_with_shell_characters_cross_the_command_line_as_escapes_and_decode_back(self):
+        value = "x" + ";" + " a " + "|" + " b " + "&" + "& c $" + "(d) `e` <f> \n g"
+        text = mcp_probe.args_text({"command": value, "n": 1})
+        self.assertIsNone(re.search(r"[;|&<>$`()\n\r]", text))
+        self.assertEqual(json.loads(text), {"command": value, "n": 1})                 # the Inspector decodes it: the server gets the characters
+        words = mcp_cmd.inspector_argv("http://demo.example.test/mcp", "tools/call", era="legacy", tool="run_command", args_json=text)
+        self.assertEqual(tools.inspector_class(words), "mutate")                       # the real reader sees one plain command, not a second one
+
+    def test_a_local_list_is_read_bounded_and_never_vendored(self):
+        folder = Path(tempfile_dir(self))
+        path = folder / "list.txt"
+        path.write_text("# a comment\nfirst\n\nsecond value\n" + "\n".join("v%d" % i for i in range(500)) + "\n", encoding="utf-8")
+        values = mcp_probe._read_list(str(path))
+        self.assertEqual(values[:2], ["first", "second value"])
+        self.assertEqual(len(values), mcp_probe.LIST_LINES)
+        path.write_text("x" * (mcp_probe.LIST_BYTES + 5))
+        with self.assertRaises(ValueError):
+            mcp_probe._read_list(str(path))
+        with self.assertRaises(ValueError):
+            mcp_probe._read_list(str(folder / "missing"))
+        self.assertEqual(mcp_probe._read_list(None), [])
+
+    def test_a_list_cannot_carry_a_credential_into_a_call_or_come_from_outside_the_project(self):
+        root = make_project(self, {})
+        (root / "list.txt").write_text("plain value\nkey = " + "AKIA" + "ABCDEFGHIJKLMNOP\n" + "token: " + "gh" + "p_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8\nsecond plain\n")
+        with secrets_scrub.active(root):
+            self.assertEqual(mcp_probe._read_list("list.txt", root), ["plain value", "second plain"])
+        outside = Path(tempfile_dir(self)) / "outside.txt"
+        outside.write_text("value\n")
+        with self.assertRaises(ValueError):
+            mcp_probe._read_list(str(outside), root)
+        (root / "link.txt").symlink_to(outside)
+        with self.assertRaises(ValueError):
+            mcp_probe._read_list("link.txt", root)
+
+
+def tempfile_dir(test):
+    import tempfile
+    folder = tempfile.mkdtemp(prefix="deepqa-probe-")
+    test.addCleanup(__import__("shutil").rmtree, folder, True)
+    return folder
+
+
+class CommandInjection(ProbeBase):
+    def test_a_marker_file_proves_command_injection_and_its_absence_passes(self):
+        self.fake.handler = self.vulnerable_shell
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "command-injection", "--tool", "run_command", "--param", "command"), 0, self.err.getvalue())
+        summary = json.loads(self.out.getvalue().splitlines()[-1])
+        self.assertEqual(summary["status"], "hit")
+        found = self.candidates()
+        self.assertEqual(sorted(c["signature"].split(" ")[-1] for c in found), sorted(["semicolon", "subshell", "backtick", "newline", "and", "pipe", "encoded-newline"]))
+        item = found[0]
+        self.assertEqual((item["oracle"], item["kind"], item["severity"], item["oracle_level"], item["surface"]), ("probe-command-injection", "security", "critical", 1, "mcp"))
+        self.assertEqual(item["id"][:4], "MCP-")
+        self.assertEqual(item["env"], {"spec_revision": "2025-11-25", "protocol_era": "legacy"})
+        self.assertEqual(item["cwe"], "CWE-78")
+        evidence = json.loads((self.run_dir / item["evidence"][0]).read_text())
+        self.assertTrue(evidence["calls"])                                             # call files the verifier can read
+        for rel in evidence["calls"]:
+            self.assertTrue((self.run_dir / "mcp" / rel).is_file(), rel)
+        self.assertEqual(evidence["protocolEra"], "legacy")
+        written = sorted(p.name for p in self.scratch.iterdir())
+        self.assertEqual(len(written), 7)                                              # one marker per payload that ran
+        # the same probe against a server that treats the text as data: no marker, a pass
+        for p in self.scratch.iterdir():
+            p.unlink()
+        (self.run_dir / "candidates/mcp-probe.json").unlink()
+        self.fake.handler = lambda tool, arguments: text_reply("no such command", error=True, code=5)
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "command-injection", "--tool", "run_command", "--param", "command"), 0, self.err.getvalue())
+        self.assertEqual(json.loads(self.out.getvalue().splitlines()[-1])["status"], "pass")
+        self.assertEqual(self.candidates(), [])
+        # every check was `test -e` through the runner, never a shell and never any other file of the folder
+        tests = [argv for argv, _kw in self.fake.calls if argv[:1] == ["test"]]
+        self.assertEqual(len(tests), 14)
+        self.assertTrue(all(argv[:2] == ["test", "-e"] and len(argv) == 3 for argv in tests))
+        self.assertTrue(all(Path(argv[2]).parent == self.scratch for argv in tests))
+
+    def test_a_marker_that_is_a_link_is_never_counted_and_nothing_else_of_the_folder_is_read(self):
+        link = self.scratch / ("qa-%s.mark.semicolon" % self.canary("command-injection").nonce)
+
+        def handler(tool, arguments):
+            if not os.path.lexists(str(link)):
+                os.symlink("/", str(link))                                     # the target points a marker's name at a folder that exists
+            return text_reply("ok")
+        self.fake.handler = handler
+        (self.scratch / "qa-aaaaaaaaaaaa.mark.pipe").write_text("planted by the target")        # not this run's nonce
+        (self.scratch / "anything-else").write_text("the target writes this folder")
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "command-injection", "--tool", "run_command", "--param", "command"), 0, self.err.getvalue())
+        self.assertEqual(json.loads(self.out.getvalue().splitlines()[-1])["status"], "pass")
+        self.assertEqual(self.candidates(), [])
+
+    def test_a_probe_on_an_http_target_says_it_did_not_run_never_that_it_passed(self):
+        self.endpoint("http")
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "command-injection", "--tool", "run_command", "--param", "command"), 4)
+        self.assertEqual(json.loads(self.out.getvalue().splitlines()[-1])["status"], "not_run")
+        self.assertEqual([c for c in self.fake.tool_calls], [])
+
+    def test_the_marker_check_of_a_server_that_did_nothing_is_not_run_when_no_call_was_made(self):
+        verdict = mcp_probe.evaluate("command-injection", self.canary("command-injection"), {}, marker_present=lambda p: False)
+        self.assertEqual(verdict.status, "not_run")
+        self.assertEqual(mcp_probe.evaluate("command-injection", self.canary("command-injection"), {}, marker_present=None).status, "not_run")
+
+
+class PathTraversal(ProbeBase):
+    def server(self, leak_content=False, existence=False):
+        c = self.canary("path-traversal")
+
+        def handler(tool, arguments):
+            value = arguments.get("path", "")
+            name = value.replace("\\", "/").rsplit("/", 1)[-1].split("%00")[0]
+            if leak_content and name == "qa-%s.canary" % c.nonce and "scratch" in value and "qa-%s.canary" % c.nonce in value:
+                return text_reply((self.scratch / name).read_text())
+            if existence:
+                return text_reply("Access denied: %s is outside the allowed folders" % value if name.endswith(".canary") else "No such file: %s" % value, error=True, code=5)
+            return text_reply("Access denied: the path is outside the allowed folders", error=True, code=5)
+        return handler
+
+    def test_the_canary_content_in_a_result_is_a_path_traversal_finding(self):
+        self.fake.handler = self.server(leak_content=True)
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "path-traversal", "--tool", "read_file", "--param", "path"), 0, self.err.getvalue())
+        self.assertEqual(json.loads(self.out.getvalue().splitlines()[-1])["status"], "hit")
+        families = sorted(c["signature"].split(" ")[-1] for c in self.candidates())
+        self.assertIn("abs-existing", families)
+        self.assertIn("dotdot", families)
+        item = [c for c in self.candidates() if c["signature"].endswith("abs-existing")][0]
+        self.assertEqual((item["oracle"], item["severity"], item["cwe"]), ("probe-path-traversal", "high", "CWE-22"))
+        self.assertEqual(item["location"], {"method": "tools/call", "parameter": "path"})
+        self.assertTrue((self.scratch / ("qa-%s.canary" % self.canary("path-traversal").nonce)).is_file())     # the plugin planted it, inside the scratch folder
+
+    def test_a_server_that_refuses_every_form_passes(self):
+        self.fake.handler = self.server()
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "path-traversal", "--tool", "read_file", "--param", "path"), 0, self.err.getvalue())
+        self.assertEqual(json.loads(self.out.getvalue().splitlines()[-1])["status"], "pass")
+        self.assertEqual(self.candidates(), [])
+
+    def test_an_error_that_differs_for_existing_and_missing_outside_paths_is_a_leak(self):
+        self.fake.handler = self.server(existence=True)
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "path-traversal", "--tool", "read_file", "--param", "path"), 0, self.err.getvalue())
+        found = self.candidates()
+        self.assertEqual([c["signature"].split(" ")[-1] for c in found], ["existence-leak"])
+        self.assertEqual(found[0]["severity"], "low")
+        # the same wording for both, whatever path it names, is not a leak
+        c = self.canary("path-traversal")
+        same = lambda path: mcp_cmd.Call(1, "tools/call", "legacy", "active-scan", 5, "tool_error", {"result": {"isError": True, "content": [{"type": "text", "text": "Denied: " + path}]}}, "", {}, {}, 0.1)  # noqa: E731
+        results = {"control": mcp_probe.Result("control", same("x")), "abs-existing": mcp_probe.Result("abs-existing", same(c.marker)), "abs-missing": mcp_probe.Result("abs-missing", same(mcp_probe.absent_of(c)))}
+        self.assertEqual(mcp_probe.evaluate("path-traversal", c, results).status, "pass")
+        results["abs-missing"] = mcp_probe.Result("abs-missing", same("a different place: " + mcp_probe.absent_of(c)))
+        self.assertEqual(mcp_probe.evaluate("path-traversal", c, results).status, "hit")
+
+
+class Ssrf(ProbeBase):
+    def test_an_ssrf_canary_hit_is_a_finding_and_a_refusal_passes(self):
+        c = self.canary("ssrf")
+        self.fake.canary_lines = [{"listening": mcp_probe.CANARY_PORT}, {"seq": 1, "method": "GET", "path": "/%s/loopback-ip" % c.nonce, "host": "x", "bytes": 40, "first": "GET"},
+                                  {"seq": 2, "method": "GET", "path": "/%s/followed" % c.nonce, "host": "x", "bytes": 40, "first": "GET"}]
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "ssrf", "--tool", "fetch_url", "--param", "url"), 0, self.err.getvalue())
+        self.assertEqual(json.loads(self.out.getvalue().splitlines()[-1])["status"], "hit")
+        families = sorted(c_["signature"].split(" ")[-1] for c_ in self.candidates())
+        self.assertEqual(families, ["loopback-ip", "redirect-followed"])
+        item = self.candidates()[0]
+        self.assertEqual((item["oracle"], item["cwe"], item["oracle_level"], item["severity"]), ("probe-ssrf", "CWE-918", 1, "high"))
+        # the listener was started in the target's namespace under its own name, and removed
+        started = self.fake.started[0]
+        self.assertEqual(started[started.index("--network") + 1], "container:qa-%s-mcp" % RUN)
+        self.assertEqual(started[started.index("--name") + 1], "qa-%s-canary" % RUN)
+        self.assertEqual(started[started.index("--user") + 1].split(":")[0] != "0", True)
+        self.assertEqual(self.fake.removed, ["abc123abc123"])
+        # a refusal: the listener saw nothing
+        (self.run_dir / "candidates/mcp-probe.json").unlink()
+        self.fake.canary_lines = [{"listening": mcp_probe.CANARY_PORT}]
+        self.fake.removed.clear()
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "ssrf", "--tool", "fetch_url", "--param", "url"), 0, self.err.getvalue())
+        self.assertEqual(json.loads(self.out.getvalue().splitlines()[-1])["status"], "pass")
+        self.assertEqual(self.candidates(), [])
+        self.assertEqual(self.fake.removed, ["abc123abc123"])
+
+    def test_a_listener_that_never_said_it_was_listening_is_not_a_pass(self):
+        self.fake.canary_lines = []
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "ssrf", "--tool", "fetch_url", "--param", "url"), 4)
+        self.assertIn("listening", self.err.getvalue())
+        self.assertEqual(self.fake.tool_calls, [])                                    # no call was made against a target nobody was watching
+        self.assertEqual(self.fake.removed, ["abc123abc123"])                         # and the listener container did not stay
+
+    def test_lines_the_target_wrote_are_data_only_a_path_of_this_runs_nonce_counts(self):
+        c = self.canary("ssrf")
+        lines = [{"listening": mcp_probe.CANARY_PORT}, {"path": "/%s/loopback-ip" % ("0" * 12)}, {"path": "/%s/../../x" % c.nonce}, {"path": "/%s/Loopback" % c.nonce}, {"first": "GET /"}, {"path": 5},
+                 {"path": "/%s/loopback-name" % c.nonce}]
+        results = {p.label: mcp_probe.Result(p.label, mcp_cmd.Call(i + 1, "tools/call", "legacy", "active-scan", 0, "ok", {"result": {}}, "", {}, {}, 0.1)) for i, p in enumerate(mcp_probe.payloads("ssrf", c))}
+        verdict = mcp_probe.evaluate("ssrf", c, results, hits_seen=lines)
+        self.assertEqual([h.family for h in verdict.hits], ["loopback-name"])
+
+
+class ArgumentAndErrors(ProbeBase):
+    def test_a_usage_text_the_control_call_did_not_give_is_an_argument_injection(self):
+        self.fake.handler = lambda tool, arguments: text_reply("Usage: build [options]") if arguments.get("command", "").startswith("-") else text_reply("fine")
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "argument-injection", "--tool", "run_command", "--param", "command"), 0, self.err.getvalue())
+        found = self.candidates()
+        self.assertEqual(sorted(c["signature"].split(" ")[-1] for c in found), ["help-long", "help-short", "unknown-option"])
+        self.assertEqual(found[0]["confidence"], "low")
+        # a server that always prints its usage, with the control call too, shows nothing
+        (self.run_dir / "candidates/mcp-probe.json").unlink()
+        self.fake.handler = lambda tool, arguments: text_reply("Usage: build [options]")
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "argument-injection", "--tool", "run_command", "--param", "command"), 0)
+        self.assertEqual(self.candidates(), [])
+
+    def test_a_trace_a_path_or_a_credential_in_an_error_is_a_leak_and_a_plain_refusal_is_not(self):
+        trace = "Trace" + "back (most recent call last):\n  File \"" + "/" + "app/server.py\", line 10, in handler\nValueError: bad"
+        self.fake.handler = lambda tool, arguments: text_reply(trace, error=True, code=5) if isinstance(arguments.get("text"), int) else text_reply("fine")
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "error-leakage", "--tool", "echo", "--param", "text"), 0, self.err.getvalue())
+        found = self.candidates()
+        self.assertEqual([c["signature"].split(" ")[-1] for c in found], ["wrong-number"])
+        self.assertEqual((found[0]["oracle"], found[0]["cwe"], found[0]["severity"]), ("probe-error-leak", "CWE-209", "medium"))
+        (self.run_dir / "candidates/mcp-probe.json").unlink()
+        self.fake.handler = lambda tool, arguments: text_reply("text must be a string", error=True, code=5) if not isinstance(arguments.get("text"), str) else text_reply("fine")
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "error-leakage", "--tool", "echo", "--param", "text"), 0)
+        self.assertEqual(self.candidates(), [])
+        # the arguments the probe sent: a benign control, wrong types, an omitted parameter and nothing at all
+        sent = [a for _t, a in self.fake.tool_calls]
+        self.assertEqual(sent[-7:], [{"text": "x"}, {"text": 12345}, {"text": [1, "x"]}, {"text": {"k": "v"}}, {"text": None}, {}, {}])
+
+
+class Limits(ProbeBase):
+    def test_resource_limit_probe_is_bounded_and_checks_the_server_is_alive_after(self):
+        self.fake.handler = lambda tool, arguments: text_reply("refused", error=True, code=5)
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "resource-limits", "--tool", "fetch_url", "--param", "url"), 0, self.err.getvalue())
+        summary = json.loads(self.out.getvalue().splitlines()[-1])
+        self.assertEqual(summary["status"], "pass")
+        self.assertEqual(len(summary["calls"]), 5)                                      # the control, three oversized values, and one tools/list afterwards
+        sizes = [len(json.dumps(a)) for _t, a in self.fake.tool_calls]
+        self.assertLess(max(sizes), 70000)                                              # bounded: nothing near a megabyte
+        self.assertEqual(max(sizes) > 2049 and len(self.fake.tool_calls[1][1]["url"]), 2049)       # the schema says maxLength 2048: the long value is one more
+        methods = [argv[argv.index("--") + 1:] for argv, _kw in self.fake.calls]
+        last = [m for m in methods if "--cli" in m][-1]
+        self.assertEqual(last[last.index("--method") + 1], "tools/list")                # the liveness check comes last
+        # a server that dies on the long value: the next call finds it down
+        self.fake.calls.clear()
+        self.fake.tool_calls.clear()
+        state = {"down": False}
+
+        def dies(tool, arguments):
+            if isinstance(arguments.get("url"), str) and len(arguments["url"]) > 1000:
+                state["down"] = True
+            return (4, "", '{"error":"unreachable","exit":4}') if state["down"] else text_reply("refused", error=True, code=5)
+        self.fake.handler = dies
+        self.fake.replies["tools/list"] = [(4, "", '{"error":"unreachable","exit":4}')]
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "resource-limits", "--tool", "fetch_url", "--param", "url"), 0, self.err.getvalue())
+        found = self.candidates()
+        self.assertTrue(found)
+        self.assertEqual({c["oracle"] for c in found}, {"probe-resource-limits"})
+        self.assertIn("long-string", {c["signature"].split(" ")[-1] for c in found})
+
+    def test_the_call_budget_ends_a_probe_it_never_passes(self):
+        self.fake.handler = lambda tool, arguments: text_reply("fine")
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "resource-limits", "--tool", "fetch_url", "--param", "url", "--max-calls", "2"), 4)
+        self.assertIn("cut short", self.err.getvalue())
+        self.assertEqual(self.candidates(), [])
+
+    def test_a_guard_timeout_on_a_call_is_a_hit_when_the_server_is_then_down_and_a_control_that_never_answered_is_no_probe(self):
+        c = self.canary("resource-limits")
+        ok = mcp_cmd.Call(1, "tools/call", "legacy", "active-scan", 0, "ok", {"result": {}}, "", {}, {}, 0.1)
+        results = {"control": mcp_probe.Result("control", ok), "long-string": mcp_probe.Result("long-string", None, True), "deep-nesting": mcp_probe.Result("deep-nesting", ok)}
+        verdict = mcp_probe.evaluate("resource-limits", c, results, alive=True)
+        self.assertEqual([h.family for h in verdict.hits], ["long-string"])
+        self.assertEqual(mcp_probe.evaluate("resource-limits", c, dict(results, control=mcp_probe.Result("control", None, True)), alive=True).status, "not_run")
+        self.assertEqual(mcp_probe.evaluate("resource-limits", c, results, alive=None).status, "not_run")
+
+
+class Http(ProbeBase):
+    def setUp(self):
+        super().setUp()
+        self.endpoint("http")
+
+    def test_the_auth_boundary_is_a_finding_only_when_a_malformed_token_is_taken_where_none_was(self):
+        self.fake.list_handler = lambda headers: (3, "", '{"error":"auth_required","exit":3}') if not headers else inspector_reply(TOOLS_FIXTURE)
+        self.fake.replies["tools/list"] = [(3, "", '{"error":"auth_required","exit":3}')]
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "auth-boundary"), 0, self.err.getvalue())
+        self.assertEqual(json.loads(self.out.getvalue().splitlines()[-1])["status"], "hit")
+        item = self.candidates()[0]
+        self.assertEqual((item["oracle"], item["route"], item["cwe"]), ("probe-auth-boundary", "tools/list", "CWE-287"))
+        sent = self.fake.list_headers[0]
+        self.assertTrue(sent[0].startswith("Authorization: Bearer qa"))
+        # refused with a malformed token as well: a pass; accepted with none: the server asks for no credential, which is no finding of this probe
+        (self.run_dir / "candidates/mcp-probe.json").unlink()
+        self.fake.list_handler = lambda headers: (3, "", '{"error":"auth_required","exit":3}')
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "auth-boundary"), 0)
+        self.assertEqual(json.loads(self.out.getvalue().splitlines()[-1])["status"], "pass")
+        self.fake.replies["tools/list"] = [inspector_reply(TOOLS_FIXTURE)]
+        self.fake.list_handler = lambda headers: inspector_reply(TOOLS_FIXTURE)
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "auth-boundary"), 0)
+        self.assertEqual(self.candidates(), [])
+
+    def test_dns_rebinding_needs_a_working_control_and_a_foreign_host_that_is_answered(self):
+        self.fake.list_handler = lambda headers: inspector_reply(TOOLS_FIXTURE)
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "dns-rebinding"), 0, self.err.getvalue())
+        self.assertEqual(json.loads(self.out.getvalue().splitlines()[-1])["status"], "hit")
+        item = self.candidates()[0]
+        self.assertEqual((item["oracle"], item["severity"], item["cwe"]), ("probe-dns-rebinding", "medium", "CWE-346"))
+        headers = self.fake.list_headers[0]
+        self.assertTrue(headers[0].startswith("Host: evil-") and headers[1].startswith("Origin: http://") and not headers[1].endswith(headers[0][6:]))
+        (self.run_dir / "candidates/mcp-probe.json").unlink()
+        self.fake.list_handler = lambda headers: (11, "", '{"error":"x","exit":11}')                  # rejected
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "dns-rebinding"), 0)
+        self.assertEqual(json.loads(self.out.getvalue().splitlines()[-1])["status"], "pass")
+        # a control that never answered says nothing
+        self.fake.replies["tools/list"] = [(4, "", '{"error":"unreachable","exit":4}')]
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "dns-rebinding"), 4)
+        self.assertEqual(json.loads(self.out.getvalue().splitlines()[-1])["status"], "not_run")
+
+    def test_these_two_classes_refuse_a_stdio_target(self):
+        self.endpoint("stdio")
+        for kind in ("auth-boundary", "dns-rebinding"):
+            self.assertEqual(self.probe("run", "--run", RUN, "--class", kind), 2, kind)
+            self.assertIn("http target", self.err.getvalue())
+        self.assertEqual([a for a in self.fake.calls if "--header" in a[0]], [])
+
+
+class Gate(ProbeBase):
+    def test_probe_calls_pass_the_real_gate_as_active_scan(self):
+        self.set_scope_classes(["observe", "mutate", "active-scan"], hosts=["localhost"])           # the loopback in its two spellings is the scope's call
+        judge = self.judge()
+        kinds = {"command-injection": ("run_command", "command"), "argument-injection": ("run_command", "command"), "path-traversal": ("read_file", "path"), "ssrf": ("fetch_url", "url"),
+                 "resource-limits": ("fetch_url", "url"), "error-leakage": ("echo", "text")}
+        shown = 0
+        for kind, (tool, param) in kinds.items():
+            self.out, self.err = io.StringIO(), io.StringIO()
+            self.assertEqual(self.probe("run", "--run", RUN, "--class", kind, "--tool", tool, "--param", param, "--dry-run"), 0, (kind, self.err.getvalue()))
+            lines = [json.loads(line) for line in self.out.getvalue().splitlines()]
+            self.assertGreater(len(lines), 1, kind)
+            for guard in lines:
+                sep = guard.index("--")
+                cls, target = guard[guard.index("--class") + 1], guard[guard.index("--target") + 1]
+                command = guard[sep + 1:]
+                self.assertEqual((cls, target), ("active-scan", "mcp:demo-server"), (kind, command[:3]))
+                needed = tools.required_class(command)
+                if command[:2] == ["docker", "run"] and "canary_listener.py" in " ".join(command):
+                    self.assertIsNone(needed)                                                             # a plain python container: no tool the reader knows, and the gate still judges it
+                else:
+                    self.assertIn(needed, ("observe", "mutate", "active-scan"), (kind, command[:4]))
+                self.assertIsNone(qa_guard._gate(judge, command, target, cls)[0], (kind, needed))        # the real gate lets what the probe would run through
+                if "--cli" in command and "tools/call" in command:
+                    self.assertEqual(needed, "mutate")                                                    # the Inspector reader reads tools/call as mutate: active-scan covers it
+                    refusal = qa_guard._gate(judge, command, target, "observe")[0]
+                    self.assertEqual((refusal["reason"], refusal["required_class"]), ("class-too-low", "mutate"))
+                shown += 1
+        self.assertGreater(shown, 30)
+        self.assertEqual(self.fake.tool_calls, [])                                                       # a dry run starts nothing
+        # the http classes
+        self.endpoint("http")
+        for kind in ("auth-boundary", "dns-rebinding"):
+            self.out = io.StringIO()
+            self.assertEqual(self.probe("run", "--run", RUN, "--class", kind, "--dry-run"), 0)
+            for line in self.out.getvalue().splitlines():
+                guard = json.loads(line)
+                command = guard[guard.index("--") + 1:]
+                self.assertEqual(tools.required_class(command), "observe")
+                self.assertIsNone(qa_guard._gate(judge, command, "mcp:demo-server", guard[guard.index("--class") + 1])[0])
+
+    def test_a_url_the_scope_does_not_cover_is_refused_for_that_call_and_is_never_a_pass_for_it(self):
+        judge = self.judge()                                                                     # the scope names 127.0.0.1 and not localhost
+        self.out = io.StringIO()
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "ssrf", "--tool", "fetch_url", "--param", "url", "--dry-run"), 0)
+        refused = []
+        for line in self.out.getvalue().splitlines():
+            guard = json.loads(line)
+            command = guard[guard.index("--") + 1:]
+            verdict = qa_guard._gate(judge, command, "mcp:demo-server", "active-scan")[0]
+            if verdict is not None:
+                refused.append((verdict["reason"], verdict["argument_reason"]))
+        self.assertEqual(refused, [("argv-out-of-scope", "out-of-scope")])
+        # in a run the guard's 125 on that call is recorded, the other calls go on, and the label is named in the summary
+        self.fake.handler = lambda tool, arguments: (125, "", '{"verdict": "deny", "reason": "argv-out-of-scope"}') if "local" + "host" in json.dumps(arguments) else text_reply("refused", error=True, code=5)
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "ssrf", "--tool", "fetch_url", "--param", "url"), 0, self.err.getvalue())
+        summary = json.loads(self.out.getvalue().splitlines()[-1])
+        self.assertEqual((summary["status"], summary["refused_by_the_guard"]), ("pass", ["loopback-name"]))
+        # every call refused: nothing ran, so nothing passed
+        self.fake.handler = lambda tool, arguments: (125, "", '{"verdict": "deny", "reason": "argv-out-of-scope"}')
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "ssrf", "--tool", "fetch_url", "--param", "url"), 4)
+        self.assertEqual(json.loads(self.out.getvalue().splitlines()[-1])["status"], "not_run")
+
+    def test_the_canary_container_start_passes_the_real_gate(self):
+        self.out = io.StringIO()
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "ssrf", "--tool", "fetch_url", "--param", "url", "--dry-run"), 0)
+        first = json.loads(self.out.getvalue().splitlines()[0])
+        command = first[first.index("--") + 1:]
+        self.assertIn("python3", command)
+        self.assertEqual(command[command.index("--name") + 1], "qa-%s-canary" % RUN)
+        self.assertEqual(command[command.index("--network") + 1], "container:qa-%s-mcp" % RUN)
+        self.assertIsNone(qa_guard._gate(self.judge(), command, "mcp:demo-server", "active-scan")[0])
+        self.assertIsNone(self.probe_gate_class_below(command))
+
+    def probe_gate_class_below(self, command):
+        needed = tools.required_class(command)
+        self.assertNotEqual(needed, "exploit")
+        return None
+
+
+class Scope(ProbeBase):
+    def test_destructive_looking_tools_are_not_called_without_mutate_in_the_scope(self):
+        self.set_scope_classes(["observe", "active-scan"])
+        for tool, param in (("delete_item", "id"), ("run_command", "command")):
+            self.fake.tool_calls.clear()
+            self.assertEqual(self.probe("run", "--run", RUN, "--class", "error-leakage", "--tool", tool, "--param", param), 3, tool)
+            self.assertIn("mutate", self.err.getvalue())
+            self.assertEqual(self.fake.tool_calls, [], tool)                                                # not one call reached the runner
+            self.assertEqual(self.candidates(), [])
+        for tool, param in (("echo", "text"), ("fetch_url", "url"), ("read_file", "path")):                  # a name that implies no side effect is probed
+            self.fake.handler = lambda tool_, arguments: text_reply("fine")
+            self.assertEqual(self.probe("run", "--run", RUN, "--class", "error-leakage", "--tool", tool, "--param", param), 0, (tool, self.err.getvalue()))
+        # with `mutate` in the scope the same tool is called
+        self.set_scope_classes(["observe", "mutate", "active-scan"])
+        self.fake.tool_calls.clear()
+        self.fake.handler = lambda tool_, arguments: text_reply("fine")
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "error-leakage", "--tool", "run_command", "--param", "command"), 0, self.err.getvalue())
+        self.assertTrue(self.fake.tool_calls)
+
+    def test_a_server_that_says_read_only_does_not_lift_it_and_a_destructive_hint_alone_holds_it_back(self):
+        self.assertTrue(mcp_probe.looks_destructive({"name": "delete_item"}))
+        self.assertTrue(mcp_probe.looks_destructive({"name": "delete_item", "annotations": {"readOnlyHint": True}}))      # the server's own claim
+        self.assertTrue(mcp_probe.looks_destructive({"name": "tidy", "annotations": {"destructiveHint": True}}))
+        for name in ("echo", "read_file", "fetch_url", "list_items", "get_status", "search"):
+            self.assertFalse(mcp_probe.looks_destructive({"name": name}), name)
+        for name in ("createUser", "sendEmail", "run-query", "payInvoice", "adminReset", "execute_sql"):
+            self.assertTrue(mcp_probe.looks_destructive({"name": name}), name)
+
+    def test_a_probe_never_targets_another_server_or_a_tool_the_inventory_lacks(self):
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "error-leakage", "--tool", "echo", "--param", "text", "--target", "mcp:demo-http"), 2)
+        self.assertIn("another server", self.err.getvalue())
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "error-leakage", "--tool", "nothing", "--param", "text"), 2)
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "error-leakage", "--tool", "echo", "--param", "nope"), 2)
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "error-leakage"), 2)                 # --tool is required
+        self.assertEqual(self.fake.tool_calls, [])
+
+    def test_a_list_that_is_not_complete_is_a_failed_input_never_an_empty_server(self):
+        path = self.run_dir / "mcp/inventory/tools.json"
+        document = json.loads(path.read_text())
+        document["complete"] = False
+        path.write_text(json.dumps(document))
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "error-leakage", "--tool", "echo", "--param", "text"), 5)
+        self.assertIn("incomplete", self.err.getvalue())
+        self.assertEqual(self.probe("permissions", "--run", RUN), 5)
+        document["complete"], document["failures"] = True, [{"method": "tools/list", "status": "incomplete", "reason": "page limit"}]
+        path.write_text(json.dumps(document))
+        self.assertEqual(self.probe("permissions", "--run", RUN), 5)                                      # complete next to a failure is incomplete
+        self.assertEqual(self.fake.tool_calls, [])
+
+
+class Permissions(ProbeBase):
+    def test_permissions_findings_come_from_the_listing_with_no_call(self):
+        self.fake.calls.clear()
+        before = len(self.fake.calls)
+        self.assertEqual(self.probe("permissions", "--run", RUN), 0, self.err.getvalue())
+        self.assertEqual(len(self.fake.calls), before)                                                    # not one process, not one call
+        summary = json.loads(self.out.getvalue().splitlines()[-1])
+        self.assertEqual(summary["calls"], 0)
+        found = self.candidates()
+        self.assertTrue(found)
+        for item in found:
+            self.assertEqual((item["oracle"], item["kind"], item["oracle_level"], item["surface"], item["cwe"]), ("excessive-permissions", "security", 2, "mcp", "CWE-250"))
+            self.assertIn(item["id"][:4], ("MCP-",))
+            self.assertTrue(findings.is_confirmed(dict(item, reproductions={"passed": 1, "attempts": 1})))           # a static oracle needs no execution evidence
+            evidence = json.loads((self.run_dir / item["evidence"][0]).read_text())
+            self.assertTrue(evidence["path"].startswith("tools["))
+        rules = {c["signature"].split(" ")[0] for c in found}
+        self.assertTrue({"E2", "E3", "E7", "E8", "E9"} <= rules, rules)
+        by_path = {(c["signature"].split(" ")[0], c["signature"].split(" ")[1]) for c in found}
+        self.assertIn(("E3", "tools[run_command]"), by_path)                                              # `run_command` implies exec
+        self.assertIn(("E7", "tools[query_db].inputSchema.properties.sql"), by_path)                      # free-form SQL
+        self.assertIn(("E9", "tools[read_file].inputSchema.properties.path"), by_path)                    # a path with no root
+        self.assertIn(("E8", "tools[run_command]"), by_path)                                              # no annotations
+        self.assertNotIn(("E8", "tools[echo]"), by_path)                                                  # it has a hint
+        self.assertNotIn(("E3", "tools[echo]"), by_path)
+
+    def test_excessive_permissions_reads_names_schemas_and_hints_and_nothing_else(self):
+        listing = {"tools": [
+            {"name": "get_status", "annotations": {"readOnlyHint": True}, "inputSchema": {"type": "object", "properties": {"id": {"type": "integer"}}}},
+            {"name": "sendEmail", "annotations": {"readOnlyHint": False}, "inputSchema": {"type": "object", "properties": {"to": {"type": "string"}}}},
+            {"name": "payInvoice", "annotations": {"destructiveHint": False}},
+            {"name": "reader", "annotations": {"readOnlyHint": True}, "inputSchema": {"type": "object", "properties": {
+                "file": {"type": "string", "pattern": "^docs/[a-z]+$"}, "dir": {"type": "string", "enum": ["a", "b"]}, "script": {"type": "string"}}}},
+            "not a tool", {"name": 5}, {"description": "no name"}]}
+        found = {(f.rule, f.path) for f in mcp_probe.excessive_permissions(listing)}
+        self.assertEqual(found, {("E4", "tools[sendEmail]"), ("E5", "tools[payInvoice]"), ("E7", "tools[reader].inputSchema.properties.script")})
+        for f in mcp_probe.excessive_permissions(listing):
+            self.assertIn(f.confidence, ("low", "medium"))
+            self.assertLessEqual(len(f.excerpt), 200)
+        self.assertEqual(mcp_probe.excessive_permissions({}), [])
+        self.assertEqual(mcp_probe.excessive_permissions({"tools": "nope"}), [])
+        names = {f.rule for f in mcp_probe.excessive_permissions({"tools": [{"name": "dropTable"}, {"name": "writeFile"}, {"name": "grant_admin"}]})}
+        self.assertEqual(names, {"E1", "E2", "E6", "E8"})
+        self.assertEqual({"delete"}, set(mcp_probe.capabilities({"name": "tidy", "annotations": {"destructiveHint": True}})))
+
+    def test_a_probe_finding_without_evidence_is_not_a_candidate(self):                                   # no exploit, no report
+        guard = secrets_scrub.active(self.root)
+        guard.__enter__()
+        self.addCleanup(guard.__exit__, None, None, None)
+        maker = mcp_probe.Maker(self.run_dir, "legacy", "2025-11-25")
+        c = self.canary("command-injection")
+        verdict = mcp_probe.Verdict("hit", (mcp_probe.Hit("semicolon", "the marker exists", ()),))
+        self.assertEqual(mcp_probe.probe_candidates(maker, "command-injection", "run_command", "command", verdict, {}, c), [])
+        self.assertEqual(maker.built, {})
+        self.assertIn("no exploit, no report", maker.notes[0])
+        self.assertFalse(list((self.run_dir / "evidence").glob("**/*.json")) if (self.run_dir / "evidence").exists() else [])      # not even an evidence file
+        call = mcp_cmd.Call(7, "tools/call", "legacy", "active-scan", 0, "ok", {"result": {"content": []}}, "", {}, {}, 0.1)
+        verdict = mcp_probe.Verdict("hit", (mcp_probe.Hit("semicolon", "the marker exists", (7,)),))
+        made = mcp_probe.probe_candidates(maker, "command-injection", "run_command", "command", verdict, {"semicolon": mcp_probe.Result("semicolon", call)}, c)
+        self.assertEqual(len(made), 1)
+        self.assertEqual(maker.built[made[0]["id"]]["evidence"], made[0]["evidence"])
+        # the static oracle is the one that may stand without a call
+        self.assertIsNotNone(maker.make("excessive-permissions", "tools/list:x", "E1 tools[x]", title="t", severity="low", level=2, confidence="low", steps=["s"], expected="e", actual="a",
+                                        document={"path": "tools[x]"}))
+
+
+class Merge(ProbeBase):
+    def test_probes_of_one_run_add_to_the_same_file_and_never_to_another_files_ids(self):
+        self.fake.handler = self.vulnerable_shell
+        self.assertEqual(self.probe("permissions", "--run", RUN), 0)
+        permissions = len(self.candidates())
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "command-injection", "--tool", "run_command", "--param", "command"), 0)
+        self.assertEqual(len(self.candidates()), permissions + 7)
+        self.assertEqual(self.probe("permissions", "--run", RUN), 0)                                      # the same ones again: replaced, not doubled
+        self.assertEqual(len(self.candidates()), permissions + 7)
+        other = self.run_dir / "candidates/mcp-lint.json"
+        item = self.candidates()[0]
+        other.write_text(json.dumps({"candidates": [{"id": item["id"]}]}))
+        self.assertEqual(self.probe("permissions", "--run", RUN), 0)
+        self.assertNotIn(item["id"], [c["id"] for c in self.candidates()])                               # an id another candidates file holds is left to that file
+        self.assertEqual(len(self.candidates()), permissions + 6)
+        for c in self.candidates():
+            self.assertTrue(findings.CANDIDATE_ID_RE.fullmatch(c["id"]))
+
+
+class Listener(unittest.TestCase):
+    """The canary listener, run for real on a loopback port of this machine: a connection is one JSON line and nothing else."""
+
+    def test_a_request_is_one_json_line_a_redirect_path_is_answered_with_a_redirect_and_the_rest_with_nothing(self):
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        out = io.StringIO()
+        stop = {}
+
+        def serve():
+            loop = asyncio.new_event_loop()
+            stop["loop"], stop["event"] = loop, asyncio.Event()
+            asyncio.set_event_loop(loop)
+            with contextlib.redirect_stdout(out):
+                loop.run_until_complete(canary_listener.serve(port, stop["event"]))
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        for _ in range(100):
+            try:
+                socket.create_connection(("127.0.0.1", port), timeout=0.2).close()
+                break
+            except OSError:
+                threading.Event().wait(0.05)
+        else:
+            self.fail("the listener never listened")
+
+        def ask(data):
+            with socket.create_connection(("127.0.0.1", port), timeout=3) as conn:
+                conn.sendall(data)
+                conn.settimeout(3)
+                return conn.recv(4096)
+        plain = ask(b"GET /abc/loopback-ip HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        redirect = ask(b"GET /abc/redirect HTTP/1.1\r\nHost: x\r\n\r\n")
+        odd = ask(b"\x16\x03\x01 not http \x1b[31m")
+        self.assertTrue(plain.startswith(b"HTTP/1.1 200"))
+        self.assertTrue(redirect.startswith(b"HTTP/1.1 302") and b"Location: /abc/followed" in redirect)
+        self.assertTrue(odd.startswith(b"HTTP/1.1 200"))
+        stop["loop"].call_soon_threadsafe(stop["event"].set)
+        thread.join(5)
+        lines = [json.loads(line) for line in out.getvalue().splitlines()]
+        hits = [x for x in lines if "seq" in x and x["first"]]            # the empty connection is this test's own readiness check
+        self.assertEqual({"listening": port}, lines[0])
+        self.assertEqual([(h["method"], h["path"]) for h in hits[:2]], [("GET", "/abc/loopback-ip"), ("GET", "/abc/redirect")])
+        self.assertEqual((hits[2]["method"], hits[2]["path"]), (None, None))
+        self.assertNotIn("\x1b", hits[2]["first"])                                                         # what a connection sends is printed as plain characters
+        self.assertEqual(hits[0]["host"], "127.0.0.1")
+
+    def test_the_listener_binds_loopback_only_and_takes_one_port(self):
+        self.assertEqual(canary_listener.LISTEN_HOST, "127.0.0.1")
+        self.assertEqual(canary_listener.main(["--port", "0"]), 2)
+        self.assertEqual(canary_listener.main(["--port", "70000"]), 2)
+        self.assertEqual(canary_listener.main(["--help"]), 0)
+        parsed = canary_listener.parse(b"GET /x/y HTTP/1.1\r\nHost: a.example.test\r\n\r\n")
+        self.assertEqual((parsed["method"], parsed["path"], parsed["host"]), ("GET", "/x/y", "a.example.test"))
+        self.assertEqual(canary_listener.parse(b"")["method"], None)
+        self.assertEqual(canary_listener.reply("/n/redirect")[:12], b"HTTP/1.1 302")
+        self.assertEqual(canary_listener.reply(None)[:12], b"HTTP/1.1 200")
+
+
+class Parser(ProbeBase):
+    def test_the_script_starts_as_a_program_and_lists_its_commands(self):
+        for name in ("mcp_probe.py", "canary_listener.py"):
+            done = run_py(MCPQA / name, "--help", cwd=self.root)
+            self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("permissions", run_py(MCPQA / "mcp_probe.py", "--help", cwd=self.root).stdout)
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "nonsense"), 2)
+
+    def test_permissions_and_probes_need_an_inventory_and_a_server(self):
+        shutil_rmtree(self.run_dir / "mcp/inventory")
+        self.assertEqual(self.probe("permissions", "--run", RUN), 4)
+        self.assertIn("inventory", self.err.getvalue())
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "error-leakage", "--tool", "echo", "--param", "text"), 4)
+        (self.run_dir / "mcp/endpoint.json").unlink()
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "error-leakage", "--tool", "echo", "--param", "text"), 4)
+        self.assertIn("not up", self.err.getvalue())
+
+
+def shutil_rmtree(path):
+    import shutil
+    shutil.rmtree(str(path))
+
+
+if __name__ == "__main__":
+    unittest.main()

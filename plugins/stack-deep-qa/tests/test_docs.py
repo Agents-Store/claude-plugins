@@ -29,6 +29,8 @@ import maestro_cmd
 import mobile_results
 import mcp_cmd
 import mcp_baseline
+import mcp_probe
+import canary_listener
 import mcp_lint
 import mcp_results
 import mobsec_cmd
@@ -93,6 +95,8 @@ PARSERS = {
     "mcp_results.py": mcp_results.build_parser,
     "mcp_lint.py": mcp_lint.build_parser,
     "mcp_baseline.py": mcp_baseline.build_parser,
+    "mcp_probe.py": mcp_probe.build_parser,
+    "canary_listener.py": canary_listener.build_parser,
 }
 RE_FENCE = re.compile(r"^[ \t]*```bash[ \t]*\n(.*?)^[ \t]*```[ \t]*$", re.S | re.M)
 RE_CONSOLE = re.compile(r"^[ \t]*```console[ \t]*\n(.*?)^[ \t]*```[ \t]*$", re.S | re.M)

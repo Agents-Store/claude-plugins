@@ -136,6 +136,7 @@ _SCAN_NET_RE = re.compile(r"qa-(%s)_qa_scan" % _RUN_PART, re.ASCII)
 _SHARED_NET_RE = re.compile(r"container:qa-(%s)-fwd" % _RUN_PART, re.ASCII)
 _MCP_NET_RE = re.compile(r"container:qa-(%s)-mcp" % _RUN_PART, re.ASCII)         # the namespace of the run's MCP target: a Node tool joins it, by its name
 _NODE_NAME_RE = re.compile(r"qa-(%s)-node-(%s)" % (_RUN_PART, "|".join(sorted(NODE_TOOLS))), re.ASCII)
+_CANARY_NAME_RE = re.compile(r"qa-(%s)-canary" % _RUN_PART, re.ASCII)         # the MCP probes' listener (plan 5, Task 9): `python-slim` under this name joins the target's or the forwarder's namespace
 _EGRESS_NET_RE = re.compile(r"qa-(%s)_egress_in" % _RUN_PART, re.ASCII)       # the internal side: scanners join it
 _EGRESS_OUT_RE = re.compile(r"qa-(%s)_egress_out" % _RUN_PART, re.ASCII)      # the outbound side: the proxy alone joins it
 _EGRESS_NAME_RE = re.compile(r"qa-(%s)-egress" % _RUN_PART, re.ASCII)
@@ -929,7 +930,9 @@ def _check_network(tool: str, network: str, name: Optional[str] = None) -> None:
     the run's internal `qa-<run>_mobsf` for MobSF (`mobsf`) alone, and then only under its own name `qa-<run>-mobsf`: the network has no route
     out, and the publisher of purpose `mobsf` is the one container that reaches into it. The eighth is the namespace of the run's MCP target
     (`container:qa-<run>-mcp`), for a Node tool (`debian-slim` under the name `qa-<run>-node-<tool>` of the same run) alone: the image does not
-    decide, because the CATS scanner runs in the same image and may never join it."""
+    decide, because the CATS scanner runs in the same image and may never join it. The ninth is the canary listener of the MCP probes: `python-slim`
+    under the exact name `qa-<run>-canary` of the same run joins `container:qa-<run>-mcp` (a stdio target) or `container:qa-<run>-fwd` (an http one); any other
+    `python-slim` container, whatever it is called, and every scanner is refused both."""
     if network == "none":
         return
     if network == "bridge" and tool in BRIDGE_OK:
@@ -943,6 +946,12 @@ def _check_network(tool: str, network: str, name: Optional[str] = None) -> None:
         shared = _SHARED_NET_RE.fullmatch(network)
         if shared and tool in SCAN_NET_TOOLS:
             return
+        listener = _CANARY_NAME_RE.fullmatch(name) if isinstance(name, str) and tool == FORWARDER_TOOL else None
+        if listener:                           # the canary listener of the MCP probes: the target's namespace (stdio) or the forwarder's (http) of its own run, by its exact name
+            for pattern in (_MCP_NET_RE, _SHARED_NET_RE):
+                same = pattern.fullmatch(network)
+                if same and same.group(1) == listener.group(1):
+                    return
         joined = _MCP_NET_RE.fullmatch(network)
         if joined and tool == NODE_IMAGE:       # keyed on the container's name, not on the image: a CATS scanner runs in the same image and may not join
             named = _NODE_NAME_RE.fullmatch(name) if isinstance(name, str) else None
@@ -1074,9 +1083,10 @@ def docker_argv(tool: str, args: Sequence[str], *, lock: dict, network: str = "n
     if name is not None and not (_FWD_NAME_RE.fullmatch(name) or publisher
                                  or (tool == EGRESS_TOOL and _EGRESS_NAME_RE.fullmatch(name))
                                  or (tool == MOBSF_TOOL and _MOBSF_NAME_RE.fullmatch(name))
-                                 or (tool == NODE_IMAGE and _NODE_NAME_RE.fullmatch(name))):
+                                 or (tool == NODE_IMAGE and _NODE_NAME_RE.fullmatch(name))
+                                 or (tool == FORWARDER_TOOL and _CANARY_NAME_RE.fullmatch(name))):
         raise ValueError("a container name is qa-<run id>-fwd, qa-<run id>-pub[-<purpose>], qa-<run id>-egress for the egress proxy, "
-                         "qa-<run id>-mobsf for MobSF or qa-<run id>-node-<tool> for a Node tool")
+                         "qa-<run id>-mobsf for MobSF, qa-<run id>-node-<tool> for a Node tool or qa-<run id>-canary for the MCP probes' listener")
     publish_args: List[str] = []
     if publish:
         if not publisher:
@@ -1198,6 +1208,13 @@ def disconnect_argv(network: str, container: str) -> List[str]:
 # ---------------------------------------------------------------- the Node tools of the MCP surface
 
 _NODE_SCRIPT_RE = re.compile(r"node_modules/(\.bin/[A-Za-z0-9][A-Za-z0-9._-]*|(@[a-z0-9~-][a-z0-9._~-]*/)?[a-z0-9~-][a-z0-9._~-]*/[A-Za-z0-9._/-]+)", re.ASCII)
+
+
+def canary_name(run_id: str) -> str:
+    """The container name of the MCP probes' canary listener: `qa-<run>-canary`; ValueError unless `run_id` is a generated run id."""
+    if not isinstance(run_id, str) or paths.RUN_ID_RE.fullmatch(run_id) is None:
+        raise ValueError("invalid run id")
+    return "qa-%s-canary" % run_id
 
 
 def node_name(run_id: str, tool: str) -> str:

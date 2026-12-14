@@ -24,6 +24,7 @@ import paths
 import provision
 import qa_guard
 import scope_yaml
+import secrets_scrub
 import target_run
 import termtext
 import tools
@@ -778,6 +779,75 @@ class Inventory(Base):
     def test_a_call_with_a_flag_the_builder_refuses_is_a_usage_error(self):
         self.assertEqual(self.main("call", "--run", RUN, "--method", "tools/call", "--tool-name", "x;id"), 2)
         self.assertEqual(self.fake.inner(), [])
+
+    def test_each_status_a_call_can_end_in_has_its_exit_code_and_a_hint(self):                   # Task 9 carry: exit 0 means a call file was written, its status must be read
+        self.endpoint()
+        data = {"unreachable": 4, "stdio_down": 14, "auth": 3, "rate_limited": 11}
+        for status, code in data.items():                                                          # what the server did: data for the probes, a hint for a person
+            self.fake.replies["tools/call"] = [(code, "", '{"error":"x","exit":%d}' % code)]
+            self.out, self.err = io.StringIO(), io.StringIO()
+            self.assertEqual(self.main("call", "--run", RUN, "--method", "tools/call", "--tool-name", "echo", "--args-json", '{"a":1}', "--era", "legacy"), 0, status)
+            self.assertEqual(self.last_json()["status"], status)
+            self.assertIn(status, self.err.getvalue())
+            self.assertIn("call file", self.err.getvalue())
+            self.assertEqual(self.calls()[-1]["status"], status)
+        self.fake.replies["tools/call"] = [(5, json.dumps({"result": {"isError": True, "content": []}}), '{"error":"tool_error","exit":5}')]
+        self.out, self.err = io.StringIO(), io.StringIO()
+        self.assertEqual(self.main("call", "--run", RUN, "--method", "tools/call", "--tool-name", "echo", "--args-json", '{"a":1}', "--era", "legacy"), 0)
+        self.assertEqual(self.err.getvalue(), "")                                                  # an answer of the server: nothing to warn about
+        self.fake.replies["tools/call"] = [(4, "", '{"error":"UnsupportedProtocolVersion","code":-32022}')]
+        self.out, self.err = io.StringIO(), io.StringIO()
+        self.assertEqual(self.main("call", "--run", RUN, "--method", "tools/call", "--tool-name", "echo", "--args-json", '{"a":1}', "--era", "legacy"), 4)
+        self.assertEqual(self.last_json()["status"], "era_mismatch")
+        self.assertIn("era", self.err.getvalue())
+        self.fake.replies["tools/call"] = [(0, json.dumps({"result": {"content": []}}), "warning: --tool-agr was passed to the server; did you mean --tool-arg?\n")]
+        self.out, self.err = io.StringIO(), io.StringIO()
+        self.assertEqual(self.main("call", "--run", RUN, "--method", "tools/call", "--tool-name", "echo", "--args-json", '{"a":1}', "--era", "legacy"), 4)
+        self.assertEqual(self.last_json()["status"], "misspelled_flag")
+        self.assertEqual(self.calls()[-1]["status"], "misspelled_flag")                            # the call file is written in every case
+
+    def test_a_reply_with_a_result_and_a_key_of_its_own_is_an_incomplete_list_never_an_empty_one(self):      # Task 9 carry: `{"result":{"tools":[]},"nextCursor":"x"}`
+        self.endpoint()
+        for reply in ({"result": {"tools": []}, "nextCursor": "x"}, {"result": {"tools": [{"name": "a"}]}, "other": 1}):
+            self.fake.replies["tools/list"] = [inspector_reply(reply)]
+            self.out = io.StringIO()
+            self.assertEqual(self.main("inventory", "--run", RUN), 4, reply)
+            failure = self.last_json()["failures"][0]
+            self.assertEqual((failure["method"], failure["status"]), ("tools/list", "incomplete"))
+            self.assertIn("no tools list in the reply", failure["reason"])
+            self.assertFalse(json.loads((self.run_dir / "mcp/inventory/tools.json").read_text())["complete"])
+        call = mcp_cmd.Call(1, "tools/list", "legacy", "observe", 0, "ok", {"result": {"tools": []}, "nextCursor": "x"}, "", {}, {}, 0.1)
+        self.assertEqual(call.payload(), {"result": {"tools": []}, "nextCursor": "x"})
+        call.result = {"result": {"tools": []}}
+        self.assertEqual(call.payload(), {"tools": []})
+
+    def test_headers_are_one_name_value_word_each_and_nothing_a_shell_would_read(self):
+        words = mcp_cmd.inspector_argv(DEMO_URL, "tools/list", era="legacy", headers=["Origin: http://evil.example.test", "Host: evil.example.test"])
+        self.assertEqual([words[i + 1] for i, w in enumerate(words) if w == "--header"], ["Origin: http://evil.example.test", "Host: evil.example.test"])
+        self.assertEqual(tools.inspector_class(words), "observe")                                 # the real reader knows the flag: a header does not raise the class
+        for bad in ("Origin http://x.example.test", "Origin: a b c", "Origin: a;b", "Origin: $(id)", "Orig in: x", ": x", "X: ", "X:y", "-X: y", "X: y\nZ: w", 5, None, "X: " + "a" * 400):
+            with self.assertRaises((ValueError, TypeError), msg=bad):
+                mcp_cmd.inspector_argv(DEMO_URL, "tools/list", era="legacy", headers=[bad])
+        self.assertIn("Authorization: Bearer abc", mcp_cmd.inspector_argv(DEMO_URL, "tools/list", era="legacy", headers=["Authorization: Bearer abc"]))      # a value of two words
+        with self.assertRaises(ValueError):
+            mcp_cmd.inspector_argv(DEMO_URL, "tools/list", era="legacy", headers=["A: b"] * 5)
+        self.assertEqual(mcp_cmd.redact_argv(words).count("<value>"), 3)                          # the value after --server-url and after each --header
+
+    def test_a_probe_may_declare_a_higher_class_than_the_reader_gives_never_a_lower_one(self):
+        self.endpoint()
+        ctx = mcp_cmd._prepare(mock.Mock(run=RUN, target=None, flow=None, dry_run=False), self.root, os.environ)
+        words = mcp_cmd.inspector_argv(LOOP, "tools/call", era="legacy", tool="echo", args_json='{"a":1}')
+        self.fake.replies["tools/call"] = [inspector_reply({"result": {"content": []}})]
+        with secrets_scrub.active(self.root):
+            call = mcp_cmd.run_inspector(ctx, words, era="legacy", method="tools/call", cls="active-scan")
+        self.assertEqual(call.cls, "active-scan")
+        guard = self.fake.inner()[-1]
+        self.assertEqual(guard[guard.index("--class") + 1], "active-scan")
+        self.assertEqual(self.calls()[-1]["class"], "active-scan")
+        before = len(self.fake.inner())
+        with self.assertRaises(ValueError):
+            mcp_cmd.run_inspector(ctx, words, era="legacy", method="tools/call", cls="observe")
+        self.assertEqual(len(self.fake.inner()), before)                                          # nothing was run
 
     def test_a_guard_refusal_stops_the_run_with_the_guards_code(self):
         self.fake.replies["initialize"] = [(125, "", '{"verdict": "deny", "reason": "class-too-low"}')]

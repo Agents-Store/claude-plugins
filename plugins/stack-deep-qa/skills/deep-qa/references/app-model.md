@@ -13,7 +13,7 @@ operation also holds `method`, a form its `form` name.
 | Field | Values |
 |---|---|
 | `kind` | `page`, `form`, `operation` |
-| `surface` | one of the plugin's surfaces: `web` for pages and forms, `api` for operations, `android` for the screens of an Android app |
+| `surface` | one of the plugin's surfaces: `web` for pages and forms, `api` for operations, `android` for the screens of an Android app, `mcp` for the tools, resources and prompts of an MCP server |
 | `source` | `static` (read from the source), `dynamic` (seen in traffic or while exploring), `both` |
 | `roles` | the roles seen using the node, sorted |
 | `risk` | any of `auth`, `payment`, `data`, `admin`, sorted |
@@ -21,7 +21,7 @@ operation also holds `method`, a form its `form` name.
 | `where` | the first place it was found (`file:line`), masked and cut to 300 characters, or null |
 
 An `android` page also holds what the Android importers state about it, and a later sighting replaces it (`exported`, `links`, `package` from a
-manifest; `elements` from a screen; `fields` on its form): see **Android** below. The model may also hold `android`, `{<package>:
+manifest; `elements` from a screen; `fields` on its form): see **Android** below. An `mcp` operation holds `params` and, for a resource or a name that is not a plain identifier, `facts`: see **MCP** below. The model may also hold `android`, `{<package>:
 {usesCleartextTraffic, debuggable}}`, the facts of an imported manifest (`true`, `false`, or null where it says nothing).
 
 An edge is `{from, to, kind}` with kind `links`, `submits`, `calls`, `reads`, `writes` or `requires-role`. `from`
@@ -35,6 +35,7 @@ other three.
 | page | `<surface>:<path>` | `web:/checkout` |
 | form | `<surface>:<path>#<form>` | `web:/checkout#payment` |
 | operation | `<surface>:<METHOD>:<path>` | `api:GET:/orders/{id}` |
+| MCP tool, prompt, resource | `mcp:ANY:/tools/<name>`, `mcp:ANY:/prompts/<name>`, `mcp:ANY:/resources/<sha8>` | `mcp:ANY:/tools/echo` |
 
 A path is normalised so that one route has one id: `:id`, `[id]` and `<id>` become `{id}`, a catch-all becomes
 `{name*}`, a segment made only of digits, or a UUID, becomes `{id}`, and the query, a matrix parameter and a trailing
@@ -60,6 +61,7 @@ Every importer reads at most 16 MiB of strict UTF-8 JSON, nested at most 64 leve
 | `import-astgrep FILE [--src DIR]` | `ast-grep --json=stream` output of this plugin's three rules | ast-grep, in the `debian-slim` image |
 | `import-android-manifest --file FILE [--package P]` | an `AndroidManifest.xml`: the activities and the facts, see **Android** | none, plain XML (no document type, at most 2 MiB) |
 | `import-hierarchy --file FILE --screen NAME` | a `uiautomator dump`, as the page (and form) of one screen | none, plain XML; `device.py dump --screen NAME` does it in one step |
+| `import-mcp-tools --file FILE` | the tools, resources, resource templates and prompts of `runs/<run>/mcp/inventory/*.json`, or of an Inspector list result: see **MCP** | none; JSON as above, masked on the parsed form |
 | `import-har FILE --run RUN` | a HAR 1.2 file; only entries whose URL a target of `scope.yml` covers; HTML documents are pages, other requests operations, static assets are skipped | none |
 | `add --node JSON` | one node, or `add --edge JSON` for one edge | none |
 
@@ -108,6 +110,25 @@ holds `auth` when one is a password field. The same screen seen again replaces t
 escaping the file uses; only values of six characters or more, the masker's own rule, so a shorter value is not masked).
 
 **React Navigation** (the rule above) gives the screen names of a React Native app.
+
+## MCP
+
+`import-mcp-tools --file FILE` makes one `operation` node of surface `mcp` and method `ANY` for every item an MCP server listed, source `dynamic`:
+
+- a tool: `mcp:ANY:/tools/<name>`; a prompt: `mcp:ANY:/prompts/<name>`. A name that is not a plain identifier (letters, digits, `_` and `-`, starting with a letter or `_`, at most 64) is
+  written as eight hex digits of its hash, and the name is the node's `facts.name`, so that a hostile name cannot bend an id (`../x` or a digit-only name would read as a path or as `{id}`).
+- a resource or a resource template: `mcp:ANY:/resources/<sha8>`, eight hex digits of the hash of the URI (or template). The URI itself is the node's `facts`: `{uri, kind: resource|template, mimeType?}`.
+  When the first eight digits of the hash are all digits (`norm_path` reads those as `{id}`), the first window of eight that holds a letter is used.
+- `params` is `[{name, type, required}]` from a tool's `inputSchema.properties` and `required`, or from a prompt's `arguments` (type null); no description, default or enum value is kept. A tool that
+  declares `destructiveHint` gets the risk `data`; the path keywords add the rest.
+
+The file is the server's: it is cleaned and masked on its parsed form (`importkit.mask_parsed`) before anything is read. The Inspector's `{result: {...}}` envelope is opened; any other shape is read as it
+stands. A file that says `complete: false`, records `failures`, or holds none of `tools`, `resources`, `resourceTemplates`, `prompts` is **exit 5**: an incomplete or empty reply is not an empty server.
+An item that is not an object or has no name or URI is skipped and counted. `mcp_probe.py` and the flows read these ids.
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/scripts/app_model.py" --root . import-mcp-tools --file ".deep-qa/runs/$RUN/mcp/inventory/tools.json"
+```
 
 ## Extracting from the source
 

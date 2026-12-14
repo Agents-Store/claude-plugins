@@ -24,7 +24,9 @@ target and the bridge `mutate`, the glibc probe and Inspector `initialize` and l
 (one JSON list per line) and starts nothing; it creates the empty folders the mounts need (and, for a `binary` target, the run's copy of the file).
 
 Exit codes: 0 ok, 2 usage, 3 / 4 / 124 / 125 / 126 / 127 the guard did not run the tool (4 also: a tool or image that is not installed, a target with no route, an unsupported image, a
-server that cannot be reached or an era that does not fit it), 5 bad state.
+server that cannot be reached or an era that does not fit it), 5 bad state. `call` exits 4 when it has no answer to read (`unparsed`, `output_too_large`, `era_mismatch`, `misspelled_flag`) and 0 otherwise:
+exit 0 means a call file was written, not that the call worked, so its `status` must be read (`unreachable`, `stdio_down`, `auth` and `rate_limited` are data about the server that the probes read, and
+`call` prints a hint for each on stderr).
 """
 from __future__ import annotations
 
@@ -50,6 +52,7 @@ from common import GUARD_CODES, guarded, image_present, loads_bounded, paths, wr
 import cmdkit  # noqa: E402
 from cmdkit import Stop, warn  # noqa: E402
 import importkit  # noqa: E402
+import mcp_results  # noqa: E402
 from masking import mask_text, plain_text  # noqa: E402
 import provision  # noqa: E402
 from provision import Mount  # noqa: E402
@@ -110,6 +113,8 @@ _PROMPT_ARG_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}=[^\s;|&<>$`()]{0,512}")
 _URI_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]{0,30}:[^\s;|&<>$`()\"'\\]{0,1000}")
 _CONTAINER_RE = re.compile(r"qa-(%s)-(mcp|fwd)" % paths.RUN_ID_RE.pattern.strip("^$"), re.ASCII)
 _BRIEF_RE = re.compile(r"\s+")
+_HEADER_RE = re.compile(r"[A-Za-z][A-Za-z0-9-]{0,63}: [A-Za-z0-9._~:/+=-]{1,300}(?: [A-Za-z0-9._~:/+=-]{1,300})?", re.ASCII)       # one `--header` word: `Name: value` (a value of one or two words: `Bearer abc`), none of `; | & < > $ ( )`
+MAX_HEADERS = 4
 _MISSPELLED = "was passed to the server; did you mean"
 
 
@@ -129,9 +134,10 @@ def _check_text(value: object, pattern: "re.Pattern[str]", what: str) -> str:
 
 
 def inspector_argv(url: str, method: str, *, era: str, tool: Optional[str] = None, args_json: Optional[str] = None, strict: bool = False,
-                   cursor: Optional[str] = None, uri: Optional[str] = None, prompt: Optional[str] = None, prompt_args: Sequence[str] = ()) -> List[str]:
+                   cursor: Optional[str] = None, uri: Optional[str] = None, prompt: Optional[str] = None, prompt_args: Sequence[str] = (),
+                   headers: Sequence[str] = ()) -> List[str]:
     """The words after the Inspector's program: `--cli --transport http --server-url URL --method M --protocol-era E --format json --connect-timeout 15000`, then the method's own flags
-    (`--tool-name`, `--tool-args-json`, `--uri`, `--prompt-name` and `--prompt-args`, `--cursor`, `--strict`). `--cli` is first: the launcher's default is the web interface, and the guard
+    (`--tool-name`, `--tool-args-json`, `--uri`, `--prompt-name` and `--prompt-args`, `--cursor`, `--header` once per entry of `headers`, `--strict`). `--cli` is first: the launcher's default is the web interface, and the guard
     reads the command as the CLI only then. ValueError for a method the plugin does not drive, an era that is not `auto`, `legacy` or `modern`, a URL that is not a plain http(s) URL and
     a value the command line cannot carry (the guard reads `; | & < > $` and a few more as a second command)."""
     if method not in INSPECTOR_METHODS:
@@ -159,6 +165,10 @@ def inspector_argv(url: str, method: str, *, era: str, tool: Optional[str] = Non
         words += ["--prompt-args"] + [_check_text(item, _PROMPT_ARG_RE, "a prompt argument") for item in prompt_args]
     if cursor is not None:
         words += ["--cursor", _check_text(cursor, _CURSOR_RE, "the cursor")]
+    if len(headers) > MAX_HEADERS:
+        raise ValueError("at most %d headers" % MAX_HEADERS)
+    for header in headers:
+        words += ["--header", _check_text(header, _HEADER_RE, "a header (`Name: value`)")]
     if strict:
         words.append("--strict")
     return words
@@ -445,10 +455,9 @@ class Call:
         return self.status == "ok"
 
     def payload(self) -> Any:
-        """The `result` of the Inspector's envelope (`{"result": ...}`), or the whole output when it has none."""
-        if isinstance(self.result, dict) and "result" in self.result:
-            return self.result["result"]
-        return self.result
+        """The `result` of the Inspector's envelope (`{"result": ...}`) when `result` stands alone in it (`mcp_results.unwrap`), or the whole output when it does not: a reply that holds `result`
+        next to a key of its own (`nextCursor`) is not the envelope, and a list method reports it as an incomplete failure instead of reading the inner list as the whole answer."""
+        return mcp_results.unwrap(self.result)
 
 
 def calls_dir(run_dir: Path) -> Path:
@@ -521,13 +530,17 @@ def _stderr_text(err: str) -> str:
     return _excerpt(err, tail=True)
 
 
-def run_inspector(ctx: Ctx, words: Sequence[str], *, era: str, method: str) -> Call:
+def run_inspector(ctx: Ctx, words: Sequence[str], *, era: str, method: str, cls: Optional[str] = None) -> Call:
     """One guarded Inspector call: the command is `provision.node_argv` of the pinned Inspector in the endpoint's network namespace, judged by the real reader (`tools.inspector_class`), run
     through `qa_guard.py run`, its raw bytes put in quarantine, its output parsed and sanitized on the PARSED form, and a call file written. Stop for a guard refusal and for a tool
-    that is not installed; everything else is in the returned `Call` (its `status` is `classify_exit`)."""
+    that is not installed; everything else is in the returned `Call` (its `status` is `classify_exit`). `cls` is the class the guard is asked for: by default the one the reader gives, and a
+    caller (a probe asks for `active-scan`) may pass a higher one, never a lower one (ValueError)."""
     assert ctx.endpoint is not None
     fixed, named = split_env(inspector_env(provision.NODE_HOME))
-    cls = tools.inspector_class(words)
+    read = tools.inspector_class(words)
+    cls = read if cls is None else cls
+    if tools.CLASS_RANK.get(cls, -1) < tools.CLASS_RANK[read]:           # a caller may declare a higher class than the reader needs (a probe is `active-scan`), never a lower one
+        raise ValueError("the command reads %s: it cannot be run as %s" % (read, cls))
     try:
         command = provision.node_argv(INSPECTOR, list(words), lock=ctx.lock, environ=ctx.environ, network=ctx.endpoint.netns,
                                       name=provision.node_name(ctx.run_id, INSPECTOR), env=fixed, env_names=sorted(named))
@@ -653,6 +666,9 @@ def _list_all(ctx: Ctx, method: str, era: str, deadline: float) -> Tuple[Dict[st
     return {key: items}, pages, failure("incomplete", "page limit: more than %d pages" % MAX_PAGES)
 
 
+CALL_STEP_FAILED = ("unparsed", "output_too_large", "era_mismatch", "misspelled_flag")     # `call` exits 4: the answer cannot be read, the era was wrong or the command was
+CALL_ANSWERS = ("ok", "tool_error")                         # an answer of the server, `isError` included: nothing to warn about. Every other status that `call` exits 0 for (`unreachable`, `stdio_down`,
+                                                            # `auth`, `rate_limited`, ...) is DATA about the server that a probe reads, and a human is told on stderr
 FATAL = ("unreachable", "stdio_down", "auth", "rate_limited", "misspelled_flag", "era_mismatch", "error", "unknown", "guard_refused")
 
 
@@ -782,9 +798,11 @@ def cmd_call(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
     call = run_inspector(ctx, words, era=era, method=args.method)
     sys.stdout.write(json.dumps({"tool": INSPECTOR, "call": call.n, "file": str(calls_dir(ctx.run_dir) / ("%d.json" % call.n)), "method": args.method, "class": call.cls,
                                  "exit": call.exit, "status": call.status, "counts": call.counts, "hidden": call.hidden}) + "\n")
-    if call.status in ("unparsed", "output_too_large"):         # an answer that cannot be read is a failed step, never an empty result (as in `inventory`)
+    if call.status in CALL_STEP_FAILED:                         # no answer to read: a failed step, never an empty result (as in `inventory`)
         warn("%s: %s" % (call.status, _hint(call.status, era, ctx)))
         return 4
+    if call.status not in CALL_ANSWERS:                         # exit 0 means a call file was written, not that the call worked: its status is what the server did
+        warn("%s: %s (exit 0 means the call file %d.json was written: read its status)" % (call.status, _hint(call.status, era, ctx), call.n))
     return 0
 
 

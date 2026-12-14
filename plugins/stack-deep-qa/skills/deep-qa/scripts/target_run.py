@@ -57,8 +57,9 @@ MAX_BINARY_BYTES = 512 * 1024 ** 2
 COPY_CHUNK = 1024 * 1024
 
 _ROLE_RE = re.compile(r"[a-z][a-z0-9-]{0,30}", re.ASCII)
-_RESERVED_ROLES = frozenset(("fwd", "egress", "mobsf", "tgrelay"))      # containers that other modules name and find by name
+_RESERVED_ROLES = frozenset(("fwd", "egress", "mobsf", "tgrelay", "canary"))      # containers that other modules name and find by name
 _RESERVED_ROLE_PREFIXES = ("pub", "node-")
+CANARY_TOOL = "canary"                  # the `deep-qa.tool` label value of the MCP probes' listener (`mcp_probe.py`), removed with the target
 _RUN_PART = paths.RUN_ID_RE.pattern.strip("^$")
 _NAME_RE = re.compile(r"qa-(%s)-([a-z][a-z0-9-]{0,30})" % _RUN_PART, re.ASCII)
 _FWD_NET_RE = re.compile(r"container:qa-(%s)-fwd" % _RUN_PART, re.ASCII)
@@ -503,9 +504,9 @@ def start(launch: Launch, args: Sequence[str] = (), *, root: Path, run_id: str, 
 
 
 def cleanup(root: Path, run_id: str, runner: Any = None) -> int:
-    """Remove this run's target containers and Node tool containers (each carries the run label and its own `deep-qa.tool` value), by label and one id at
-    a time; the number removed. Nothing is pruned: no other container, image, network or volume is touched."""
+    """Remove this run's target containers, Node tool containers and the probes' canary listener (each carries the run label and its own `deep-qa.tool` value), by label and
+    one id at a time; the number removed. Nothing is pruned: no other container, image, network or volume is touched."""
     removed = sandbox.remove_tool_containers(root, run_id, runner, TARGET_TOOL)
     for tool in sorted(provision.NODE_TOOLS):
         removed += sandbox.remove_tool_containers(root, run_id, runner, "node-" + tool)
-    return removed
+    return removed + sandbox.remove_tool_containers(root, run_id, runner, CANARY_TOOL)

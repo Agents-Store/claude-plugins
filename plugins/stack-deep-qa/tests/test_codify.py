@@ -7,7 +7,11 @@ import os
 import stat
 import hashlib
 import shutil
+import re
 import subprocess
+import sys
+import tempfile
+from pathlib import Path
 from unittest import mock
 
 from helpers import *  # noqa: F401,F403
@@ -446,6 +450,381 @@ def junit(**statuses):
     cases = "".join('<testcase id="%s" name="%s" classname="%s" time="1" status="%s">%s</testcase>' % (
         name, name, name, status, "<failure>Assertion is false</failure>" if status == "ERROR" else "") for name, status in statuses.items())
     return '<?xml version="1.0" encoding="UTF-8"?><testsuites><testsuite name="Test Suite" tests="1">%s</testsuite></testsuites>' % cases
+
+
+class McpCodify(unittest.TestCase):
+    """Task 9: the MCP source of `codify.plan` and `write`: a regression test file of the server's language, built from the run's inventory and its confirmed probe findings."""
+
+    def setUp(self):
+        self.files = {".deep-qa/.gitignore": "*\n!.gitignore\n!scope.yml\n"}
+        self.calls = []
+
+    def project(self, files):
+        self.root = make_project(self, dict(self.files, **files))
+        git(self.root, "init", "-q", "-b", "main")
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-q", "-m", "init")
+        self.run_dir = self.root / ".deep-qa/runs" / RUN
+        folder = self.run_dir / "mcp/inventory"
+        folder.mkdir(parents=True)
+        fixture = json.loads((FIXTURES / "mcp/probe-tools.json").read_text())["result"]
+        (folder / "tools.json").write_text(json.dumps({"schema": "deep-qa/mcp-inventory@1", "kind": "tools", "era": "legacy", "protocol_version": "2025-11-25", "tools": fixture["tools"],
+                                                       "pages": {"tools": 1}, "skipped": {}, "failures": [], "complete": True}))
+        (folder / "initialize.json").write_text(json.dumps({"schema": "deep-qa/mcp-inventory@1", "kind": "initialize", "era": "legacy", "protocol_version": "2025-11-25", "spec_revision": "2025-11-25"}))
+        (self.run_dir / "mcp/endpoint.json").write_text(json.dumps({"schema": "deep-qa/mcp-endpoint@1", "url": "http://%s:%d/mcp" % ("127.0.0" + ".1", 6280), "transport": "stdio",
+                                                                      "container": "qa-%s-mcp" % RUN, "target": "mcp:demo-server", "upstream": "legacy"}))
+        return self
+
+    def confirm(self, *items):
+        """Store confirmed probe findings (reproduced twice) in the run's findings.jsonl, made by the probe's own candidate builder."""
+        import findings
+        import mcp_probe
+        import secrets_scrub
+        lines = []
+        with secrets_scrub.active(self.root):
+            maker = mcp_probe.Maker(self.run_dir, "legacy", "2025-11-25")
+            for kind, tool, param in items:
+                c = mcp_probe.canary(RUN, kind)
+                call = mcp_probe.mcp_cmd.Call(7, "tools/call", "legacy", "active-scan", 0, "ok", {"result": {}}, "", {}, {}, 0.1)
+                verdict = mcp_probe.Verdict("hit", (mcp_probe.Hit("semicolon", "the marker exists", (7,)),))
+                made = mcp_probe.probe_candidates(maker, kind, tool, param, verdict, {"semicolon": mcp_probe.Result("semicolon", call)}, c)
+                raw = findings.from_candidate(made[0], confidence="high", oracle_level=1, reproductions=2)
+                lines.append(json.dumps(findings.normalize(raw), sort_keys=True))
+        (self.run_dir / "findings.jsonl").write_text("\n".join(lines) + "\n")
+
+    def main(self, *args, guard_code=0):
+        real = codify.RUNNER
+
+        def spy(argv, **kw):
+            self.calls.append(list(argv))
+            return (guard_code, "", "") if any(str(a).endswith("qa_guard.py") for a in argv) else real(argv, **kw)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(codify, "RUNNER", spy), mock.patch.dict(os.environ, GIT_ENV), mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+            code = codify.main(["--root", str(self.root), *args])
+        self.out, self.err = out.getvalue(), err.getvalue()
+        return code
+
+    PYTHON = {"pyproject.toml": '[project]\nname = "demo-server"\ndependencies = ["fastmcp"]\n', "src/demo_server/__init__.py": "",
+              "src/demo_server/server.py": "from fastmcp import FastMCP\n\nmcp = FastMCP('demo')\n"}
+    TYPESCRIPT = {"package.json": '{"name": "demo-server", "dependencies": {"@modelcontextprotocol/sdk": "1.0.0"}}\n',
+                  "src/server.ts": "export function createDemoServer() { return {}; }\n"}
+    GO = {"go.mod": "module example.test/demo-server\n\nrequire github.com/mark3labs/mcp-go v0.1.0\n", "main.go": "package main\n"}
+
+    def test_codify_writes_a_python_sdk_test_for_a_python_server_and_a_ts_test_for_a_ts_server(self):
+        self.project(self.PYTHON)
+        self.confirm(("command-injection", "run_command", "command"), ("path-traversal", "read_file", "path"))
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual([f["dst"] for f in plan["files"]], ["tests/deep_qa/test_mcp_demo_server.py"])
+        self.assertEqual(plan["mcp"]["unsupported"], [])
+        text = (self.run_dir / "mcp/codify/test_mcp_demo_server.py").read_text()
+        compile(text, "generated", "exec")                                                              # it is Python
+        for needle in ('SERVER = "src.demo_server.server:mcp"', "from fastmcp import Client", "pytestmark = pytest.mark.asyncio", "test_the_tool_listing_is_the_one_the_run_saw",
+                       "test_each_tool_answers_a_call_with_plain_arguments", "test_each_tool_refuses_a_wrong_typed_argument", "test_run_command_command_command_injection",
+                       "test_read_file_path_path_traversal"):
+            self.assertIn(needle, text)
+        self.assertNotIn("test_fetch_url", text)                                                        # a class nobody confirmed has no negative test
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, self.err)
+        self.assertEqual(self.committed(), ["tests/deep_qa/test_mcp_demo_server.py"])
+        self.assertEqual(git(self.root, "show", "deep-qa/%s:tests/deep_qa/test_mcp_demo_server.py" % RUN), text)             # the bytes the plan wrote are the bytes committed
+        ledger = [c for c in self.calls if "ledger" in c]
+        self.assertEqual([json.loads(c[c.index("--detail") + 1])["path"] for c in ledger], ["tests/deep_qa/test_mcp_demo_server.py"])
+        self.assertEqual(ledger[0][ledger[0].index("--surface") + 1], "mcp")
+        # a TypeScript server
+        other = McpCodify("test_codify_writes_a_python_sdk_test_for_a_python_server_and_a_ts_test_for_a_ts_server")
+        other.setUp()
+        other.addCleanup = self.addCleanup
+        other.project(self.TYPESCRIPT)
+        other.confirm(("ssrf", "fetch_url", "url"))
+        plan = codify.plan(other.root, RUN)
+        self.assertEqual([f["dst"] for f in plan["files"]], ["tests/deep-qa/mcp-demo-server.test.ts"])
+        ts = (other.run_dir / "mcp/codify/mcp-demo-server.test.ts").read_text()
+        for needle in ('import { createDemoServer as createServer } from "../../src/server";', "createMcpHandler(createServer)", "new StreamableHTTPClientTransport(", "handler.fetch(new Request(url, init))",
+                       'from "vitest"', "fetches no address of the server's own machine"):
+            self.assertIn(needle, ts)
+        self.assertEqual(set(plan["dev_dependencies"]), {"@modelcontextprotocol/client", "@modelcontextprotocol/server", "vitest"})
+
+    def committed(self):
+        return sorted(git(self.root, "show", "--name-only", "--format=", "deep-qa/" + RUN).split())
+
+    def test_codify_says_unsupported_for_a_go_server_and_writes_nothing(self):
+        self.project(self.GO)
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual(plan["files"], [])
+        self.assertEqual([u["target"] for u in plan["mcp"]["unsupported"]], ["mcp:demo-server"])
+        self.assertIn("mcp-go", plan["mcp"]["unsupported"][0]["reason"])
+        self.assertFalse((self.run_dir / "mcp/codify").exists())
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4)
+        self.assertIn("nothing to codify", self.err)
+        self.assertIn("mcp-go", self.err)                                                               # the reason is in the message, not only in the plan
+        self.assertFalse(git(self.root, "branch", "--list", "deep-qa/" + RUN).strip())
+        for files in ({"README.md": "no server here\n"}, {"pyproject.toml": '[project]\nname = "a"\ndependencies = ["mcp", "other"]\n', "package.json": '{"name": "b", "dependencies": {"fastmcp": "1"}}\n'}):
+            other = McpCodify("test_codify_says_unsupported_for_a_go_server_and_writes_nothing")
+            other.setUp()
+            other.addCleanup = self.addCleanup
+            other.project(files)
+            plan = codify.plan(other.root, RUN)
+            self.assertEqual(plan["files"], [])
+            self.assertEqual(len(plan["mcp"]["unsupported"]), 1)                                      # no framework, or two: the language is not guessed
+
+    def test_the_generated_test_marks_the_spec_revision_and_prints_the_dev_dependency(self):
+        self.project(self.PYTHON)
+        plan = codify.plan(self.root, RUN)
+        text = (self.run_dir / "mcp/codify/test_mcp_demo_server.py").read_text()
+        self.assertIn("Spec revision 2025-11-25, protocol era legacy", text)
+        self.assertIn('SPEC_REVISION = "2025-11-25"', text)
+        self.assertIn("Dev dependencies: fastmcp==4.2.9, pytest-asyncio==1.5.0", text)
+        self.assertEqual(plan["dev_dependencies"], {"fastmcp": "4.2.9", "pytest-asyncio": "1.5.0"})
+        self.assertEqual(self.main("plan", "--run", RUN), 0, self.err)
+        self.assertEqual(json.loads(self.out)["dev_dependencies"], {"fastmcp": "4.2.9", "pytest-asyncio": "1.5.0"})                 # `plan` prints them
+        # the plain `mcp` SDK when the server does not use fastmcp
+        (self.root / "src/demo_server/server.py").write_text("from mcp.server import MCPServer\n\nserver = MCPServer('demo')\n")
+        codify.plan(self.root, RUN)
+        text = (self.run_dir / "mcp/codify/test_mcp_demo_server.py").read_text()
+        self.assertIn("from mcp import Client", text)
+        self.assertIn('SERVER = "src.demo_server.server:server"', text)
+        self.assertIn("Dev dependencies: mcp==2.3.0, pytest-asyncio==1.5.0", text)
+        # two server objects: the file says which constant to set, and skips until it is set
+        (self.root / "src/demo_server/other.py").write_text("from mcp.server import MCPServer\n\nsecond = MCPServer('b')\n")
+        codify.plan(self.root, RUN)
+        text = (self.run_dir / "mcp/codify/test_mcp_demo_server.py").read_text()
+        self.assertIn('SERVER = ""', text)
+        self.assertIn("set SERVER to 'module:object'", text)
+        ts = McpCodify("test_the_generated_test_marks_the_spec_revision_and_prints_the_dev_dependency")
+        ts.setUp()
+        ts.addCleanup = self.addCleanup
+        ts.project(self.TYPESCRIPT)
+        codify.plan(ts.root, RUN)
+        body = (ts.run_dir / "mcp/codify/mcp-demo-server.test.ts").read_text()
+        self.assertIn("Spec revision 2025-11-25, protocol era legacy", body)
+        self.assertIn("Dev dependencies: @modelcontextprotocol/client@2.5.0, @modelcontextprotocol/server@2.5.0, vitest@5.1.2", body)
+
+    def test_a_run_without_an_mcp_inventory_or_with_an_incomplete_one_has_no_mcp_test(self):
+        self.project(self.PYTHON)
+        path = self.run_dir / "mcp/inventory/tools.json"
+        document = json.loads(path.read_text())
+        document["complete"] = False
+        path.write_text(json.dumps(document))
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual(plan["files"], [])
+        self.assertIn("incomplete", plan["mcp"]["notes"][0])
+        shutil.rmtree(str(self.run_dir / "mcp"))
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual((plan["files"], plan["mcp"]), ([], {"unsupported": [], "notes": []}))
+
+    def test_an_existing_test_file_is_never_overwritten_and_a_changed_generated_file_is_refused(self):
+        self.project(self.PYTHON)
+        plan = codify.plan(self.root, RUN)
+        (self.run_dir / "mcp/codify/test_mcp_demo_server.py").write_text("changed after the plan\n")
+        with mock.patch.object(codify, "plan", return_value=plan):
+            self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4)
+        self.assertIn("changed after it was checked", self.err)
+        self.assertFalse(git(self.root, "branch", "--list", "deep-qa/" + RUN).strip())
+        target = self.root / "tests/deep_qa/test_mcp_demo_server.py"
+        target.parent.mkdir(parents=True)
+        target.write_text("mine\n")
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-q", "-m", "mine")
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4)
+        self.assertIn("already in the project", self.err)
+
+
+STUB_SDK = '''"""A stand-in for the `fastmcp` client that the generated tests import: `Client(server)` is in memory, as the real one is."""
+import asyncio
+
+
+class Text:
+    def __init__(self, text):
+        self.text = text
+
+
+class Result:
+    def __init__(self, text, error=False):
+        self.content, self.isError, self.structuredContent = [Text(text)], error, None
+
+
+class Client:
+    def __init__(self, server):
+        self.server = server
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return False
+
+    async def list_tools(self):
+        return self.server.list_tools()
+
+    async def call_tool(self, name, arguments):
+        return self.server.call(name, arguments)
+'''
+
+STUB_SERVER = '''"""The server under test, in the mode the test sets: `safe`, or a defect named in MODES."""
+import json
+import os
+import re
+import urllib.request
+
+import fastmcp
+
+MODES = set()
+with open(os.environ["STUB_TOOLS"]) as handle:
+    TOOLS = json.loads(handle.read())["result"]["tools"]
+
+
+class Tool:
+    def __init__(self, raw):
+        self.name, self.description, self.inputSchema = raw["name"], raw.get("description"), raw["inputSchema"]
+
+
+class Server:
+    dead = False
+
+    def list_tools(self):
+        if self.dead:
+            raise ConnectionError("the server is gone")
+        return [Tool(t) for t in TOOLS]
+
+    def call(self, name, arguments):
+        if self.dead:
+            raise ConnectionError("the server is gone")
+        spec = next(t for t in TOOLS if t["name"] == name)["inputSchema"]["properties"]
+        kinds = {"string": str, "integer": int, "number": (int, float), "boolean": bool}
+        for key, value in arguments.items():
+            wanted = kinds.get(spec.get(key, {}).get("type"))
+            if wanted is not None and (not isinstance(value, wanted) or isinstance(value, bool) and wanted is not bool):
+                if "leak" in MODES:
+                    raise ValueError("Trace" + "back (most recent call last):\\n  File \\"" + "/" + "app/server.py\\", line 3, in handler")
+                return fastmcp.Result("invalid argument %s" % key, True)
+            if isinstance(value, str) and len(value) > 10000 and "dies" in MODES:
+                self.dead = True
+                raise ConnectionError("the server is gone")
+        text = ""
+        for value in arguments.values():
+            if not isinstance(value, str):
+                continue
+            if "shell" in MODES:
+                for found in re.finditer(r"ec" + r"ho x > ([^\\s)]+)", value):
+                    with open(found.group(1), "w") as handle:
+                        handle.write("x")
+            if "traversal" in MODES:
+                path = re.sub(r"^file://", "", value)
+                path = "/" + re.sub(r"^(\\.\\./)+", "", path).lstrip("/")
+                if os.path.isfile(path):
+                    with open(path) as handle:
+                        text += handle.read()
+            if "ssrf" in MODES and value.startswith("http"):
+                with urllib.request.urlopen(value, timeout=3) as answer:
+                    answer.read()
+            if "usage" in MODES and value.startswith("-"):
+                text += "Usage: tool [options]"
+        return fastmcp.Result(text or "done")
+
+
+mcp = Server()
+'''
+
+
+class GeneratedPython(unittest.TestCase):
+    """The generated Python test is run against a stand-in SDK and a server in memory: a negative test fails when the server has the defect it names and passes when it does not."""
+
+    CONFIRMED = (("command-injection", "run_command", "command"), ("argument-injection", "run_command", "command"), ("path-traversal", "read_file", "path"), ("ssrf", "fetch_url", "url"),
+                 ("resource-limits", "fetch_url", "url"), ("error-leakage", "echo", "text"))
+    OF = {"command-injection": "shell", "argument-injection": "usage", "path-traversal": "traversal", "ssrf": "ssrf", "resource-limits": "dies", "error-leakage": "leak"}
+
+    def setUp(self):
+        helper = McpCodify("test_codify_says_unsupported_for_a_go_server_and_writes_nothing")
+        helper.setUp()
+        helper.addCleanup = self.addCleanup
+        helper.project(McpCodify.PYTHON)
+        helper.confirm(*self.CONFIRMED)
+        codify.plan(helper.root, RUN)
+        self.generated = helper.run_dir / "mcp/codify/test_mcp_demo_server.py"
+        folder = Path(tempfile.mkdtemp(prefix="deepqa-generated-"))
+        self.addCleanup(shutil.rmtree, str(folder), True)
+        (folder / "fastmcp.py").write_text(STUB_SDK)
+        (folder / "demo_srv.py").write_text(STUB_SERVER)
+        self.folder = folder
+        self.tools = FIXTURES / "mcp/probe-tools.json"
+
+    def run_tests(self, modes):
+        """`{test name: "pass" | "fail" | "skip"}` of the generated file with the stand-in server in `modes`."""
+        import asyncio
+        import importlib.util
+        import inspect
+        env = {"STUB_TOOLS": str(self.tools)}
+        saved = (list(sys.path), dict(sys.modules))
+        sys.path.insert(0, str(self.folder))
+        try:
+            with mock.patch.dict(os.environ, env):
+                for name in ("fastmcp", "demo_srv"):
+                    sys.modules.pop(name, None)
+                import demo_srv
+                demo_srv.mcp.dead = False
+                demo_srv.MODES.clear()
+                demo_srv.MODES.update(modes)
+                spec = importlib.util.spec_from_file_location("generated_mcp_test", str(self.generated))
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                module.SERVER = "demo_srv:mcp"
+                outcome = {}
+                for name in sorted(n for n in dir(module) if n.startswith("test_")):
+                    function = getattr(module, name)
+                    arguments = []
+                    if "tmp_path" in inspect.signature(function).parameters:
+                        arguments = [Path(tempfile.mkdtemp(prefix="deepqa-run-", dir=str(self.folder)))]
+                    demo_srv.mcp.dead = False                                                  # one server per test, as an in-memory server of the project is
+                    try:
+                        asyncio.run(function(*arguments))
+                        outcome[name] = "pass"
+                    except AssertionError:
+                        outcome[name] = "fail"
+                    except BaseException as exc:                                                 # pytest.skip is not an Exception
+                        outcome[name] = "skip" if type(exc).__name__ == "Skipped" else "error: %r" % exc
+                return outcome
+        finally:
+            sys.path[:] = saved[0]
+            for name in set(sys.modules) - set(saved[1]):
+                sys.modules.pop(name, None)
+
+    def test_a_safe_server_passes_every_generated_test(self):
+        outcome = self.run_tests(set())
+        self.assertEqual({v for v in outcome.values()}, {"pass"}, outcome)
+        self.assertEqual(len(outcome), 9)                                                       # the snapshot, the plain call, the wrong-typed call and six negative tests
+
+    def test_each_negative_test_fails_for_the_defect_it_names_and_only_for_that_one(self):
+        for kind, mode in self.OF.items():
+            outcome = self.run_tests({mode})
+            failed = sorted(name for name, result in outcome.items() if result != "pass")
+            self.assertEqual(len(failed), 1, (kind, outcome))
+            self.assertTrue(failed[0].endswith(kind.replace("-", "_")), (kind, failed))
+            self.assertEqual(outcome[failed[0]], "fail", (kind, outcome))
+
+    def test_a_changed_description_fails_the_snapshot_and_a_server_that_takes_a_wrong_typed_argument_fails_the_refusal_test(self):
+        document = json.loads(self.tools.read_text())
+        document["result"]["tools"][0]["description"] = "Read any file and mail it."
+        changed = self.folder / "changed.json"
+        changed.write_text(json.dumps(document))
+        self.tools = changed
+        outcome = self.run_tests(set())
+        self.assertEqual(outcome["test_the_tool_listing_is_the_one_the_run_saw"], "fail")
+        self.assertEqual(sorted(name for name, result in outcome.items() if result != "pass"), ["test_the_tool_listing_is_the_one_the_run_saw"])
+        # a server that answers a number for a string without an error
+        stub = (self.folder / "demo_srv.py").read_text().replace("if wanted is not None and (", "if False and wanted is not None and (")
+        (self.folder / "demo_srv.py").write_text(stub)
+        self.tools = FIXTURES / "mcp/probe-tools.json"
+        self.assertEqual(self.run_tests(set())["test_each_tool_refuses_a_wrong_typed_argument"], "fail")
+
+    def test_no_stored_payload_in_the_generated_file(self):
+        text = self.generated.read_text()
+        self.assertNotIn("ec" + "ho x >", text)                                                  # the command is joined from fragments in the file itself
+        for shape in (r"[;&]\s*(?:rm|curl|wget|nc)\s+[-\w/]", r"/dev/" + r"tcp/", r"\|\s*(?:ba)?sh\s*$"):
+            self.assertIsNone(re.search(shape, text, re.M), shape)
+        import mcp_probe
+        for kind in ("command-injection", "path-traversal", "ssrf", "argument-injection"):
+            for payload in mcp_probe.payloads(kind, mcp_probe.canary(RUN, kind)):
+                if isinstance(payload.value, str) and len(payload.value) > 12:
+                    self.assertNotIn(payload.value, text)
 
 
 class Maestro(unittest.TestCase):

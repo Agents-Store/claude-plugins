@@ -1167,18 +1167,7 @@ def read_inventory(folder: Path) -> Tuple[Dict[str, Any], List[dict], int, Dict[
         document = read("%s.json" % kind)
         if document is None:
             continue
-        skipped = _dict(document.get("skipped"))
-        problems: List[str] = []
-        if document.get("complete") is not True:
-            problems.append("it is not marked complete")
-        for method, (_file, key) in mcp_results.ITEMS_OF_METHODS.items():
-            if _file != kind or method in skipped:
-                continue
-            value = document.get(key)
-            if not isinstance(value, list):
-                problems.append("it holds no %s list" % key)
-            elif any(not isinstance(item, dict) for item in value):
-                problems.append("an item of %s is not an object" % key)
+        problems = mcp_results.list_problems(kind, document)
         if problems:
             fail("inventory/%s.json" % kind, "the inventory of the %s is incomplete: %s" % (kind, "; ".join(problems)))
         for key, _k in pairs:
@@ -1212,8 +1201,7 @@ def read_calls(folder: Path) -> Tuple[List[dict], List[dict], int]:
 
 
 def _payload(call: Mapping[str, Any]) -> Any:
-    result = call.get("result")
-    return result["result"] if isinstance(result, dict) and "result" in result else result
+    return mcp_results.unwrap(call.get("result"))
 
 
 def _failure(source: str, exc: BaseException) -> dict:

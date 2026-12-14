@@ -295,6 +295,32 @@ class Incomplete(Base):
         self.list_file("prompts")
         self.assertEqual(len(self.run_candidates()["failed_runs"]), 1)
 
+    def test_a_complete_file_with_failures_is_a_failed_run_again(self):                       # Task 9 carry: `complete: true` next to non-empty `failures` contradicts itself
+        self.inventory()
+        failure = {"method": "tools/list", "status": "incomplete", "exit": 0, "call": 3, "reason": "page limit: more than 50 pages"}
+        self.list_file("tools", tools=[{"name": "echo"}], failures=[failure])
+        failed = self.run_candidates()["failed_runs"]
+        self.assertEqual([f["source"] for f in failed], ["inventory/tools.json"])
+        self.assertIn("marked complete but records 1 failure", failed[0]["why"])
+        self.assertIn("page limit", failed[0]["why"])
+        self.list_file("tools", tools=[{"name": "echo"}], failures=[])
+        self.assertEqual(self.run_candidates()["failed_runs"], [])
+        import mcp_lint                                                                        # the lint reads the same files and says the same
+        self.list_file("tools", tools=[{"name": "echo"}], failures=[failure])
+        _listing, lint_failed, _files, _era = mcp_lint.read_inventory(self.mcp)
+        self.assertTrue([f for f in lint_failed if f["source"] == "inventory/tools.json" and "marked complete but records" in f["why"]])
+
+    def test_a_reply_with_a_result_next_to_a_key_of_its_own_is_not_the_inspectors_envelope(self):      # Task 9 carry
+        envelope = {"tools": [{"name": "a"}]}
+        self.assertEqual(mcp_results.unwrap({"result": envelope}), envelope)
+        self.assertEqual(mcp_results.unwrap({"jsonrpc": "2.0", "id": 1, "result": envelope}), envelope)
+        self.assertEqual(mcp_results.unwrap({"result": envelope, "schemaFindings": []}), envelope)          # what the Inspector itself adds (TOOLS5 3.2)
+        self.assertEqual(mcp_results.unwrap({"result": envelope, "appInfo": {}}), envelope)
+        for odd in ({"result": {"tools": []}, "nextCursor": "x"}, {"result": envelope, "extra": 1}, {"result": envelope, "tools": []}):
+            self.assertIs(mcp_results.unwrap(odd), odd, odd)                                                 # kept whole: it has no list of its own
+        for plain in ([1], "x", None, {"tools": []}, {"nothing": 1}):
+            self.assertEqual(mcp_results.unwrap(plain), plain)
+
     def test_the_importer_and_the_wrapper_name_the_same_list_keys(self):
         import mcp_cmd
         self.assertEqual(mcp_results.ITEMS_OF_METHODS, mcp_cmd.ITEMS_OF)

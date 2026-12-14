@@ -13,6 +13,9 @@ as facts of the package under `android`. `import-hierarchy` reads a `uiautomator
 class and the boolean flags of its elements) and, when the screen has an editable field, the form `android:/<screen>#form`; the dump's `text` and
 `content-desc` are never kept, because they can hold what a user typed. Both XML files are read with `xmlsafe` (no document type, bounded).
 
+MCP: `import-mcp-tools` reads what `mcp_cmd.py inventory` left (or an Inspector list result): every tool, prompt and resource becomes the `operation` node `mcp:ANY:/tools/<name>`, `mcp:ANY:/prompts/<name>` or
+`mcp:ANY:/resources/<sha8>` (the URI is the node's `facts`), a tool or prompt with its `params`. A file that is marked incomplete, records failures or holds no list is exit 5, never an empty server.
+
 Exit codes: 0 ok, 2 usage, 4 unavailable (a tool that was asked for by name, or no valid scope for `import-har`),
 5 bad input file or invalid state.
 """
@@ -23,6 +26,7 @@ import sys
 sys.dont_write_bytecode = True
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -39,6 +43,7 @@ if _HERE not in sys.path:
 
 from common import MAX_JSON_BYTES, loads_bounded, paths, read_bounded_json, read_json, write_json_atomic  # noqa: E402
 import compose_read  # noqa: E402
+import importkit  # noqa: E402
 from locking import LockTimeout, locked  # noqa: E402
 from masking import mask_text  # noqa: E402
 import provision  # noqa: E402
@@ -69,7 +74,13 @@ MAX_XML_DEPTH = 64
 MAX_XML_ELEMENTS = MAX_ENTRIES
 MAX_ELEMENTS = 300                      # elements and fields of one screen that the model keeps
 MAX_LINKS = 50                          # deep links of one activity
-FACT_KEYS = ("exported", "links", "package", "elements", "fields")      # what an Android importer states about a node: the later sighting replaces it
+FACT_KEYS = ("exported", "links", "package", "elements", "fields", "params", "facts")      # what an importer states about a node (Android, MCP): the later sighting replaces it
+MAX_PARAMS = 64                         # parameters of one MCP tool or prompt that the model keeps
+MAX_FACTS = 8                           # keys of the `facts` of one node
+MCP_METHOD = "ANY"                      # an MCP tool, resource or prompt is called by name, not by an HTTP method
+MCP_LISTS = ("tools", "resources", "resourceTemplates", "prompts")
+_MCP_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_-]{0,63}", re.ASCII)
+_MCP_ENVELOPE = frozenset(("result", "jsonrpc", "id", "appInfo", "schemaFindings"))
 ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
 RULES_DIR = Path(__file__).resolve().parents[1] / "assets" / "ast-grep"
 PAYLOAD_METHODS = (("GET", ""), ("POST", ""), ("GET", "/{id}"), ("PATCH", "/{id}"), ("DELETE", "/{id}"))
@@ -232,6 +243,14 @@ def _fact_problem(node: Mapping[str, Any]) -> Optional[str]:
             isinstance(link, dict) and isinstance(link.get("scheme"), str) and (link.get("host") is None or isinstance(link.get("host"), str))
             for link in links)):
         return "links is a list of {scheme, host}"
+    params = node.get("params")
+    if params is not None and (not isinstance(params, list) or len(params) > MAX_PARAMS or not all(
+            isinstance(p, dict) and isinstance(p.get("name"), str) and (p.get("type") is None or isinstance(p.get("type"), str)) and isinstance(p.get("required"), bool) for p in params)):
+        return "params is a list of {name, type, required}"
+    facts = node.get("facts")
+    if facts is not None and (not isinstance(facts, dict) or len(facts) > MAX_FACTS or not all(
+            isinstance(k, str) and (v is None or isinstance(v, (str, bool)) and (not isinstance(v, str) or len(v) <= 500)) for k, v in facts.items())):
+        return "facts is an object of at most %d short texts, flags and nulls" % MAX_FACTS
     for key, flag in (("elements", "flags"), ("fields", "password")):
         found = node.get(key)
         if found is None:
@@ -958,6 +977,99 @@ def import_hierarchy(root: Path, text: str, screen: str) -> Dict[str, int]:
     return _apply(root, batch.nodes, batch.skipped)
 
 
+# ---------------------------------------------------------------- MCP
+
+def _sha8(text: str) -> str:
+    """Eight hex digits of the SHA-256 of `text`: the first eight of its digest, or, when those are all digits (`norm_path` reads a segment of digits as `{id}`, so every such resource would share one
+    id), the first window of eight that holds a letter."""
+    digest = hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+    return next(digest[i:i + 8] for i in range(len(digest) - 7) if not digest[i:i + 8].isdigit())
+
+
+def _mcp_name(name: str) -> str:
+    """The path segment of a tool or prompt: its name when that is a plain identifier, else eight hex digits of the name's hash (the name is then a fact), so that a hostile name cannot bend a node id."""
+    return name if _MCP_NAME_RE.fullmatch(name) else _sha8(name)
+
+
+def _mcp_list_doc(data: object) -> Dict[str, Any]:
+    """The listing object of an MCP file: the Inspector's `{result: {...}}` envelope is opened, an inventory file or a plain listing is taken as it is. Exit 5 when the file says it is not a complete
+    list (`complete: false`, or a non-empty `failures`) and when it holds none of the four lists: an incomplete or empty reply is not an empty server."""
+    doc = data
+    if isinstance(doc, dict) and isinstance(doc.get("result"), dict) and set(doc) <= _MCP_ENVELOPE:
+        doc = doc["result"]
+    if not isinstance(doc, dict):
+        raise Exit(5, "an MCP listing is an object with tools, resources, resourceTemplates or prompts")
+    if "complete" in doc and doc.get("complete") is not True:
+        raise Exit(5, "the listing is marked incomplete: run mcp_cmd.py inventory again (an incomplete list is not an empty server)")
+    if isinstance(doc.get("failures"), list) and doc["failures"]:
+        raise Exit(5, "the listing records %d failure(s): run mcp_cmd.py inventory again" % len(doc["failures"]))
+    if not any(isinstance(doc.get(key), list) for key in MCP_LISTS):
+        raise Exit(5, "the file holds no tools, resources, resourceTemplates or prompts list: a reply with no list is not an empty server")
+    return doc
+
+
+def _mcp_params(entries: object, *, schema: bool) -> List[dict]:
+    """`[{name, type, required}]` of a tool's `inputSchema.properties` (`schema`) or of a prompt's `arguments`; only names, JSON types and the required flag: no description, default or enum value."""
+    out: List[dict] = []
+    if schema:
+        props = entries.get("properties") if isinstance(entries, dict) else None
+        required = entries.get("required") if isinstance(entries, dict) and isinstance(entries.get("required"), list) else []
+        for name, spec in (props.items() if isinstance(props, dict) else []):
+            if isinstance(name, str):
+                kind = spec.get("type") if isinstance(spec, dict) and isinstance(spec.get("type"), str) else None
+                out.append({"name": _text(name) or "", "type": (kind or "")[:40] or None, "required": name in required})
+    else:
+        for item in entries if isinstance(entries, list) else []:
+            if isinstance(item, dict) and isinstance(item.get("name"), str):
+                out.append({"name": _text(item["name"]) or "", "type": None, "required": item.get("required") is True})
+    return out[:MAX_PARAMS]
+
+
+def mcp_nodes(data: object) -> Batch:
+    """The `operation` nodes of an MCP listing, all with the method `ANY`: `mcp:ANY:/tools/<name>`, `mcp:ANY:/prompts/<name>` and `mcp:ANY:/resources/<sha8>` (PF-32: the URI is read from the server and
+    can be anything, so the id holds eight hex digits of it and the URI itself is the node's `facts`, with `kind` `resource` or `template`). A tool or prompt carries `params` from its schema. An item
+    that is not an object or has no name or URI is skipped and counted. A tool that declares `destructiveHint` gets the risk `data`. The data is the server's: mask it with `importkit.mask_parsed` first."""
+    doc = _mcp_list_doc(data)
+    batch = Batch()
+    seen, where = _now(), "MCP listing"
+    for key in MCP_LISTS:
+        items = doc.get(key)
+        if items is None:
+            continue
+        if not isinstance(items, list):
+            raise Exit(5, "%s is not a list" % key)
+        if len(items) > MAX_ENTRIES:
+            raise Exit(5, "%s holds more than %d entries" % (key, MAX_ENTRIES))
+        for item in items:
+            if not isinstance(item, dict):
+                batch.skip()
+                continue
+            if key in ("tools", "prompts"):
+                name = item.get("name")
+                if not isinstance(name, str) or not name:
+                    batch.skip()
+                    continue
+                segment = _mcp_name(name)
+                extra: Dict[str, Any] = {"params": _mcp_params(item.get("inputSchema") if key == "tools" else item.get("arguments"), schema=key == "tools")}
+                if segment != name:
+                    extra["facts"] = {"name": _text(name) or ""}
+                annotations = item.get("annotations") if isinstance(item.get("annotations"), dict) else {}
+                path = "/%s/%s" % (key, segment)
+                risk = sorted(set(risk_of(None, path)) | ({"data"} if annotations.get("destructiveHint") is True else set()))
+                batch.add("operation", "mcp", path, method=MCP_METHOD, source="dynamic", seen=seen, where="%s/list" % key, risk=risk, extra=extra)
+            else:
+                uri = item.get("uri") if key == "resources" else item.get("uriTemplate")
+                if not isinstance(uri, str) or not uri:
+                    batch.skip()
+                    continue
+                facts: Dict[str, Any] = {"uri": _text(uri) or "", "kind": "resource" if key == "resources" else "template"}
+                if isinstance(item.get("mimeType"), str):
+                    facts["mimeType"] = _text(item["mimeType"]) or ""
+                batch.add("operation", "mcp", "/resources/" + _sha8(uri), method=MCP_METHOD, source="dynamic", seen=seen, where="%s/list" % ("resources/templates" if key == "resourceTemplates" else key),
+                          extra={"facts": facts})
+    return batch
+
+
 # ---------------------------------------------------------------- commands
 
 def _root(args: argparse.Namespace) -> Path:
@@ -1053,6 +1165,16 @@ def cmd_import_android_manifest(args: argparse.Namespace) -> int:
 def cmd_import_hierarchy(args: argparse.Namespace) -> int:
     root = _root(args)
     return _report(import_hierarchy(root, _read_xml_text(args.file), args.screen))
+
+
+def cmd_import_mcp_tools(args: argparse.Namespace) -> int:
+    root = _root(args)
+    data = _read_input(args.file)
+    try:
+        data = importkit.mask_parsed(data, root)            # what a server lists is the server's: cleaned of terminal controls and masked on the parsed form
+    except ValueError as exc:
+        raise Exit(5, str(exc))
+    return _report(_apply(root, *_found(mcp_nodes(data))))
 
 
 def cmd_import_har(args: argparse.Namespace) -> int:
@@ -1326,6 +1448,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--file", required=True)
     p.add_argument("--screen", required=True, help="the screen's name: it becomes the page android:/<screen>")
     p.set_defaults(func=cmd_import_hierarchy)
+
+    p = sub.add_parser("import-mcp-tools", help="import the tools, resources, templates and prompts of an MCP listing as `mcp:ANY:` operation nodes")
+    p.add_argument("--file", required=True, help="runs/<run>/mcp/inventory/tools.json (or resources.json, prompts.json), or an Inspector result of a list method")
+    p.set_defaults(func=cmd_import_mcp_tools)
 
     p = sub.add_parser("import-har", help="import the in-scope entries of a HAR file as dynamic sightings")
     p.add_argument("file")

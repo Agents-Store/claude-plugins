@@ -130,6 +130,41 @@ ITEMS_OF_METHODS = {"tools/list": ("tools", "tools"), "resources/list": ("resour
 LIFECYCLE_CHECK = re.compile(r"initiali[sz]e|discover|lifecycle|negotiat", re.I)
 
 
+def list_problems(kind: str, listed: Mapping[str, Any]) -> List[str]:
+    """Why a list file of the inventory (`tools`, `resources` or `prompts`) cannot be read as the server's complete list; an empty list when it can. It is complete only when it says
+    `complete: true`, records no failure (a file that says both is contradicting itself: the failure wins), holds the list of every method the server declares a capability for, and every item
+    is an object. Read by every importer of the inventory, so that none of them reports an empty server for a half-read one."""
+    skipped = _dict(listed.get("skipped"))
+    problems: List[str] = []
+    failures = _list(listed.get("failures"))
+    reasons = "; ".join(_clip(_dict(f).get("reason") or _dict(f).get("status"), 80) for f in failures[:3])
+    if listed.get("complete") is not True:
+        problems.append("it is not marked complete (%s)" % (reasons or "no reason given"))
+    elif failures:
+        problems.append("it is marked complete but records %d failure%s (%s)" % (len(failures), "" if len(failures) == 1 else "s", reasons or "no reason given"))
+    for method, (_file, key) in ITEMS_OF_METHODS.items():
+        if _file != kind or method in skipped:
+            continue
+        value = listed.get(key)
+        if not isinstance(value, list):
+            problems.append("it holds no %s list" % key)
+        elif any(not isinstance(item, dict) for item in value):
+            problems.append("an item of %s is not an object" % key)
+    return problems
+
+
+ENVELOPE_KEYS = frozenset(("result", "jsonrpc", "id", "appInfo", "schemaFindings"))      # what the Inspector's own envelope may carry next to `result` (TOOLS5 3.2: `{result, appInfo?, schemaFindings?}`)
+
+
+def unwrap(value: Any) -> Any:
+    """The `result` of the Inspector's envelope, when `result` stands alone with the keys of that envelope (`jsonrpc`, `id`, `appInfo`, `schemaFindings`); every other value as it is. An object
+    that holds `result` next to any other key is not that envelope: `{"result": {"tools": []}, "nextCursor": "x"}` is a reply that is not what was asked for, and reading its inner list as the whole
+    answer would call a half-read server empty. Kept whole, it has no list key, so a list method reports it as an incomplete failure."""
+    if isinstance(value, dict) and "result" in value and set(value) <= ENVELOPE_KEYS:
+        return value["result"]
+    return value
+
+
 def era_mismatch(failing: Sequence[Mapping[str, Any]]) -> bool:
     """Whether the failed checks of a run say the server does not speak the wire of its requirement set: EVERY failing check carries the unsupported-version error, or the check of the
     lifecycle itself (initialize or discover) does. One check whose message holds those words is a server's text, and it must not hide the other failures of the run."""
@@ -250,22 +285,9 @@ class _Collector:
     def list_file(self, kind: str, listed: Mapping[str, Any]) -> None:
         """A list file of the inventory is complete only when it says so, holds every list the server declares (as a list of objects) and records no failure. Anything else is a failed run:
         a file with no list in it is not an empty server."""
-        source = "inventory/%s.json" % kind
-        skipped = _dict(listed.get("skipped"))
-        problems: List[str] = []
-        if listed.get("complete") is not True:
-            reasons = "; ".join(_clip(_dict(f).get("reason") or _dict(f).get("status"), 80) for f in _list(listed.get("failures"))[:3])
-            problems.append("it is not marked complete (%s)" % (reasons or "no reason given"))
-        for method, (_file, key) in ITEMS_OF_METHODS.items():
-            if _file != kind or method in skipped:
-                continue
-            value = listed.get(key)
-            if not isinstance(value, list):
-                problems.append("it holds no %s list" % key)
-            elif any(not isinstance(item, dict) for item in value):
-                problems.append("an item of %s is not an object" % key)
+        problems = list_problems(kind, listed)
         if problems:
-            self.failed(source, "the inventory of the %s is incomplete: %s" % (kind, "; ".join(problems)), "run the inventory again: an inventory with no list is not an empty server")
+            self.failed("inventory/%s.json" % kind, "the inventory of the %s is incomplete: %s" % (kind, "; ".join(problems)), "run the inventory again: an inventory with no list is not an empty server")
 
     # ---- the calls
     def calls(self) -> None:
