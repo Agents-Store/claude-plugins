@@ -606,10 +606,18 @@ class McpTools(unittest.TestCase):
         path.write_text(json.dumps(document), encoding="utf-8")
         return str(path)
 
+    def frozen_clock(self):
+        """`seen` of a dynamic node is `app_model._now()`, which has second resolution: a re-import that straddles a second refreshes `seen`, and that is a legitimate update. A test that asserts a
+        re-import of identical content changes nothing holds the clock still."""
+        patch = mock.patch.object(app_model, "_now", lambda: "2026-12-14T10:00:00Z")
+        patch.start()
+        self.addCleanup(patch.stop)
+
     def nodes(self):
         return app_model.load(self.root)["nodes"]
 
     def test_tools_list_becomes_any_method_operation_nodes(self):
+        self.frozen_clock()
         done = self.cli("import-mcp-tools", "--file", self.write({"result": self.listing}))
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(json.loads(done.stdout), {"added": 6, "updated": 0, "skipped": 0})
@@ -722,6 +730,13 @@ class CliTree(unittest.TestCase):
         path.write_text(json.dumps(document), encoding="utf-8")
         return str(path)
 
+    def frozen_clock(self):
+        """`seen` of a dynamic node is `app_model._now()`, which has second resolution: a re-import that straddles a second refreshes `seen`, and that is a legitimate update. A test that asserts a
+        re-import of identical content changes nothing holds the clock still."""
+        patch = mock.patch.object(app_model, "_now", lambda: "2026-12-14T10:00:00Z")
+        patch.start()
+        self.addCleanup(patch.stop)
+
     def nodes(self):
         return app_model.load(self.root)["nodes"]
 
@@ -732,6 +747,7 @@ class CliTree(unittest.TestCase):
         return dict({"path": path, "how": how, "flags": [], "args": [], "hidden": False, "desc": "", "usage": "", "notes": []}, **kw)
 
     def test_commands_become_any_method_operation_nodes_with_flags_and_arguments_as_params(self):
+        self.frozen_clock()
         doc = self.tree([self.node([], flags=[{"names": ["-v", "--verbose"], "value": None, "desc": ""}], usage="shopctl [command]"),
                          self.node(["serve"], "probe", flags=[{"names": ["-p", "--port"], "value": "int"}, {"names": ["--tls-cert"], "value": "string"}],
                                    args=[{"name": "dir", "required": True}, {"name": "name", "required": False}], desc="Run the shop server", hidden=True),
