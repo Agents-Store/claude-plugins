@@ -33,11 +33,22 @@ fixture or a test. The standard-input seed is for `cli_cmd.py run --stdin FILE` 
   `unsupported` unless the image has Python 3.12 (the pinned wheels). The input of a Python crash is its argv as a list (an empty word, a NUL inside a word and an empty list all survive the replay); a Go input is the NUL-joined blob the harness splits.
 - **Not supported here**: Rust (`cargo fuzz`), JavaScript fuzzers, Atheris, and Hypothesis outside a container.
 
-## A crash is two reproductions of a minimized input
+## A crash is two identical reproductions; minimized when the tool's output shows it shrank the input
 
-The fuzz run's failing input is minimized by the fuzzer (Go: within `--minimize` seconds; Hypothesis shrinks), and `minimized` is **what the tool was seen to do**: the Go driver printed `fuzz: minimizing ...`, or the Hypothesis harness had to fail at least twice (the shrunk example is run again at the end; a seed that failed at once is never shrunk). Otherwise it is false and the crash is not a candidate. It is then run again **twice, each in a fresh container with a freshly staged copy**, and
-counts only when both crash with the same `crash_id(input_sha, signal_text, first_frame)`. The signal text is the first `panic:` line (or the exception type), numbers and ids written as `N`; the first frame
-is the first project file in the trace. The oracle is `fuzz-crash` (level 1, high). A crash that reproduced fewer than twice is listed in `other` and is not a candidate.
+A crash counts when the failing input, run again **twice, each in a fresh container with a freshly staged copy**, crashes both times with the same `crash_id(input_sha, signal_text, first_frame)`. The signal
+text is the first `panic:` line (or the exception type), numbers and ids written as `N`; the first frame is the first project file in the trace. The oracle is `fuzz-crash` (level 1, high). A crash that
+reproduced fewer than twice is listed in `other` and is not a candidate.
+
+`minimized` is a **label on the finding, never a gate**, and it is **what the tool was seen to do**: the Go driver printed `fuzz: minimizing ...` (within `--minimize` seconds), or the Hypothesis harness
+failed at least twice (the shrunk example is run again at the end; a seed that failed at once is never shrunk). Otherwise it is false, the evidence of the finding says "the input was not seen being
+minimized", and the finding is still a candidate: the seeds are the inputs most likely to crash a program, and a worker that dies (a fatal error, `os.Exit`) has nothing to shrink.
+
+A **seed that fails while Go checks the seed corpus** (`failure while testing seed corpus entry: FuzzRun/seed-NNN`, or `seed#N`, and no `Failing input written to` line) is a crash too: the harness wrote the
+seeds in order, so the name maps to the N-th seed; it is replayed like any crash and is `minimized: false`. A seed name that is not one of the harness's, or a failure with no readable `panic:` or worker line,
+is an incomplete result, never a build failure that hides it and never clean.
+
+A failure the Python harness saw is recorded in `crash.json` as it happens, so it reaches the replay whatever Hypothesis raises at the end (`Flaky`, a deadline or a health check): a recorded failure is a
+crash; a Hypothesis error with no recorded failure is `finished: false`, an incomplete run.
 
 ## Incomplete is not clean
 

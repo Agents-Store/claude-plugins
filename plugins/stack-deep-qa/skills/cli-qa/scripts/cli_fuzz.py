@@ -16,8 +16,8 @@ declared by this wrapper; the guard does not read `go test -fuzz` or a Python sc
 - **Python**: `python_harness_text(main_path)` is a Hypothesis test (`@given(st.lists(st.text()))` over the project's `main(argv)`); `SystemExit` and `argparse.ArgumentError` are the allowed answers to a bad
   command line, every other exception is a crash. The pinned `hypothesis` site is mounted read-only under the runner's tool folder (`PYTHONPATH`); `unsupported` when the image has no Python 3.12 (the pinned wheels).
 
-A crash needs **a minimized input and two identical reproductions** (`crash_id(input_sha, signal_text, first_frame)`; each reproduction runs the minimized input again in a fresh container with a freshly staged
-copy). A run that did not finish (a timeout, a build that failed, an output that cannot be read, no execution count), a container that is not confirmed gone and an output cut at the limit are an
+A crash needs **two identical reproductions** (`crash_id(input_sha, signal_text, first_frame)`; each reproduction runs the failing input again in a fresh container with a freshly staged
+copy); `minimized` is a label (the tool's output showed it shrank the input), never a gate. A seed that fails while Go checks the seed corpus is such a crash (`deepqa-seed-NNN` names the NNN-th seed written). A run that did not finish (a timeout, a build that failed, an output that cannot be read, no execution count), a container that is not confirmed gone and an output cut at the limit are an
 **incomplete** result, never a clean one. Everything the container printed or wrote is untrusted: the output goes through `termtext.clean`, the result document is masked on its parsed form
 (`importkit.mask_parsed`), the raw bytes go only to `quarantine/` (mode 0600) and the crashing input is kept as a hash, a hex prefix and cleaned words.
 The result is `runs/<run>/cli/fuzz/<n>.json` (`deep-qa/cli-fuzz@1`); `cli_results.py` turns a confirmed crash into the oracle `fuzz-crash` (level 1, high).
@@ -83,6 +83,7 @@ EXCERPT_CHARS = 600
 GO_HARNESS_FILE = "zz_deepqa_fuzz_test.go"
 GO_FUZZ_NAME = "FuzzRun"
 GO_CORPUS = "testdata/fuzz/" + GO_FUZZ_NAME
+GO_SEED_PREFIX = "deepqa-seed-"                 # the corpus files of the harness: `deepqa-seed-NNN` is the NNN-th seed (a project's own corpus never has this name)
 PY_HARNESS_FILE = "deepqa_fuzz_harness.py"
 PY_VERSION = "3.12"
 PY_SITE = provision.OPT_DIR + "/hypothesis/" + provision.SITE_DIR
@@ -99,6 +100,8 @@ _EXCLUSIVE_RE = re.compile(r"(?:mutually exclusive with|conflicts? with|cannot b
 _GO_FAILING_RE = re.compile(r"Failing input written to (testdata/fuzz/%s/([A-Za-z0-9._-]{1,80}))" % GO_FUZZ_NAME)
 _GO_EXECS_RE = re.compile(r"\bexecs:\s*(\d+)")
 _GO_MINIMIZING_RE = re.compile(r"^\s*fuzz: (?:elapsed: [^,\n]*, )?minimizing\b", re.M)
+_GO_SEED_RE = re.compile(r"failure while testing seed corpus entry: (\S+)")
+_GO_SEED_OURS_RE = re.compile(r"%s/(?:%s(\d{1,6})|seed#(\d{1,6}))" % (GO_FUZZ_NAME, re.escape(GO_SEED_PREFIX)))
 _GO_PANIC_RE = re.compile(r"^\s*(?:testing\.go:\d+:\s*)?(panic: .+)$", re.M)
 _GO_TERMINATED_RE = re.compile(r"^\s*(fuzzing process (?:hung or )?terminated unexpectedly:? .+)$", re.M)
 _GO_FRAME_RE = re.compile(r"(%s/[A-Za-z0-9_./-]+\.go):(\d+)" % re.escape(PROJECT_DIR))
@@ -329,6 +332,8 @@ class GoReport:
     signal: str = ""
     first_frame: str = "-"
     input_name: Optional[str] = None       # the file below testdata/fuzz/FuzzRun that holds the failing input
+    seed_name: Optional[str] = None        # the seed corpus entry that failed (`FuzzRun/deepqa-seed-003`): the failure of a seed, found while the driver gathered its baseline, with no failing-input file
+    seed_index: Optional[int] = None       # the index of that seed among the ones the harness wrote; None for a name that is not one of ours
     minimized: bool = False                # the driver said it minimized the failing input (`fuzz: minimizing ...`): never assumed
     build_failed: bool = False
     problem: str = ""
@@ -355,6 +360,23 @@ def parse_go_output(text: str, exit_code: Optional[int]) -> GoReport:
         report.signal = importkit.signature(found.group(1)) if found else "the fuzz target failed"
         start = found.end() if found else 0
         for frame in _GO_FRAME_RE.finditer(text, start):
+            rel = frame.group(1)[len(PROJECT_DIR) + 1:]
+            if rel.rsplit("/", 1)[-1] != GO_HARNESS_FILE and not rel.startswith("vendor/"):
+                report.first_frame = "%s:%s" % (rel, frame.group(2))
+                break
+        report.finished = True
+        return report
+    seed = _GO_SEED_RE.search(text)
+    if seed is not None:
+        report.seed_name = plain_text(seed.group(1), 80)
+        ours = _GO_SEED_OURS_RE.fullmatch(seed.group(1))
+        report.seed_index = int(ours.group(1) if ours.group(1) is not None else ours.group(2)) if ours else None
+        found = _GO_PANIC_RE.search(text) or _GO_TERMINATED_RE.search(text)
+        if found is None:
+            report.problem = "a seed corpus entry failed (%s) and the output has no panic or worker line that can be read" % report.seed_name
+            return report
+        report.signal = importkit.signature(found.group(1))
+        for frame in _GO_FRAME_RE.finditer(text, found.end()):
             rel = frame.group(1)[len(PROJECT_DIR) + 1:]
             if rel.rsplit("/", 1)[-1] != GO_HARNESS_FILE and not rel.startswith("vendor/"):
                 report.first_frame = "%s:%s" % (rel, frame.group(2))
@@ -469,12 +491,19 @@ def _fuzz(main):
                     test = example(seed)(test)
     except (OSError, ValueError):
         pass
-    crashed = False
+    ended = None
     try:
         test()
-    except BaseException:
-        crashed = True
-    _write("result.json", {"finished": True, "examples": COUNT["examples"], "crashed": crashed})
+    except BaseException as exc:
+        ended = type(exc).__name__
+    # A failure is recorded in crash.json when it happens, so it does not depend on how Hypothesis ends: `Flaky` (the early return of the budget made the final replay of a late shrink pass), a deadline
+    # error or a health check may be what is raised, and the budget may simply run out. A recorded failure is a crash; a Hypothesis error with no recorded failure is a run that did not finish.
+    if COUNT["failures"] > 0:
+        _write("result.json", {"finished": True, "examples": COUNT["examples"], "crashed": True, "ended": ended})
+    elif ended is not None:
+        _write("result.json", {"finished": False, "examples": COUNT["examples"], "crashed": False, "error": "hypothesis stopped with " + ended})
+    else:
+        _write("result.json", {"finished": True, "examples": COUNT["examples"], "crashed": False})
 
 
 def _replay(main):
@@ -685,9 +714,9 @@ class GoStage:
             return
         for number, blob in enumerate(self.blobs):
             try:
-                _write_project_file(ctx, base + GO_CORPUS + "/seed-%03d" % number, go_corpus_text(blob).encode("utf-8"))
-            except FileExistsError:
-                continue
+                _write_project_file(ctx, base + GO_CORPUS + "/" + GO_SEED_PREFIX + "%03d" % number, go_corpus_text(blob).encode("utf-8"))
+            except FileExistsError:                                  # the index is the name: a seed that was not written would make `deepqa-seed-NNN` name another one
+                raise cli_cmd.StageError("a corpus file of the harness is already there: %s%03d" % (GO_SEED_PREFIX, number)) from None
 
 
 def go_command(ctx: "cli_discover.Ctx", plan: Mapping[str, str], *, budget: int, minimize: int, replay: bool) -> List[str]:
@@ -737,7 +766,7 @@ def go_harvest(plan: Mapping[str, str]) -> Any:
         base = ctx.scratch / cli_cmd.PROJECT_COPY / (plan["dir"] if plan["dir"] else "") / GO_CORPUS
         found: Dict[str, bytes] = {}
         for name in (os.listdir(str(base)) if base.is_dir() and not base.is_symlink() else [])[:2000]:
-            if name.startswith("seed-") or name == "crash-0" or re.fullmatch(r"[A-Za-z0-9._-]{1,80}", name) is None:
+            if name.startswith(GO_SEED_PREFIX) or name == "crash-0" or re.fullmatch(r"[A-Za-z0-9._-]{1,80}", name) is None:
                 continue
             try:
                 found[name] = importkit.read_plain(base / name, 256 * 1024, base=ctx.run_dir)
@@ -775,7 +804,7 @@ def _output_text(outcome: "cli_cmd.Outcome") -> Tuple[str, Dict[str, int]]:
     return cleaned_out.text + "\n" + cleaned_err.text, cli_cmd.merge_counts(cleaned_out.counts, cleaned_err.counts)
 
 
-def judge_go(outcome: "cli_cmd.Outcome") -> Verdict:
+def judge_go(outcome: "cli_cmd.Outcome", seeds: Sequence[bytes] = ()) -> Verdict:
     """A Go call as a verdict. Only a call that finished and was cleaned up is read; the output goes through `termtext.clean` first."""
     verdict = Verdict()
     if outcome.status not in ("ok",):
@@ -792,6 +821,15 @@ def judge_go(outcome: "cli_cmd.Outcome") -> Verdict:
         return verdict
     verdict.finished = True
     harvested = outcome.harvested if isinstance(outcome.harvested, dict) else {}
+    if report.seed_name is not None:                                  # a seed failed in the baseline: its blob is the one the harness wrote under that name, and nobody shrank it
+        if report.seed_index is None or report.seed_index >= len(seeds):
+            verdict.finished, verdict.status = False, "incomplete"
+            verdict.why = "a seed corpus entry failed (%s) that is not one of the %d the harness wrote" % (report.seed_name, len(seeds))
+            return verdict
+        verdict.blob = bytes(seeds[report.seed_index])
+        verdict.argv = blob_words(verdict.blob)
+        verdict.minimized = False
+        return verdict
     if report.input_name is not None:
         content = (harvested.get("inputs") or {}).get(report.input_name)
         parsed = _GO_BYTES_RE.search((content or b"").decode("utf-8", "replace"))
@@ -889,7 +927,7 @@ def _fresh_call(ctx: "cli_discover.Ctx", plan: Plan, command: Sequence[str], sta
 
 
 def _judge(plan: Plan, outcome: "cli_cmd.Outcome") -> Verdict:
-    return judge_go(outcome) if plan.lang == "go" else judge_python(outcome)
+    return judge_go(outcome, plan.blobs) if plan.lang == "go" else judge_python(outcome)
 
 
 def reproduce(ctx: "cli_discover.Ctx", plan: Plan, blob: bytes, argv: Sequence[str], ident: str, attempts: int) -> Tuple[int, List[str]]:

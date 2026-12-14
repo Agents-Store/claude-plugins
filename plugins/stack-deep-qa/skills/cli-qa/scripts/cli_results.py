@@ -11,8 +11,8 @@
   echo of the input: it is listed in `other` with `echo: true`, never as a candidate).
 - A candidate needs **the same signature in two clean-state runs** of the same command (`cli_cmd.py` repeats a run that looks suspicious in a fresh container, `--repeat`, default 2): a signature seen once
   is listed in `other` as `seen_once`, and a signature that the repeat did not show is `not_reproduced`. Neither is a candidate. `reproductions` is `{passed, attempts}` of the group.
-- `fuzz/results/<n>/result.json` (`cli_fuzz.py run`, `schema: deep-qa/cli-fuzz@1`): `fuzz-crash` (a crash the fuzz driver found, **minimized and reproduced twice** with the same crash id; 1, high). A crash that was
-  not minimized or reproduced fewer than twice is listed in `other`; a fuzz run that did not finish (`incomplete`, `failed`, `refused`, `not_cleaned`, an unreadable file) is a failed run, never "no crash"; `unsupported`
+- `fuzz/results/<n>/result.json` (`cli_fuzz.py run`, `schema: deep-qa/cli-fuzz@1`): `fuzz-crash` (a crash the fuzz driver found and **reproduced twice** with the same crash id, in fresh containers; 1, high; the evidence says whether the
+  tool's output showed it shrank the input: `minimized` is a label, never a gate). A crash reproduced fewer than twice is listed in `other`; a fuzz run that did not finish (`incomplete`, `failed`, `refused`, `not_cleaned`, an unreadable file) is a failed run, never "no crash"; `unsupported`
   is a note.
 - `flags.json` (`cli_discover.py flags`): `flag-drift` (a flag declared in code and absent from the help, or shown by the help and not declared in code; static, 2, low).
 - `tui/session.json` and `tui/snapshots/*.json` (`tui_cmd.py`): `tui-crash` (the program under the terminal driver ended by a crash signal, or ended with a panic or a trace on its last
@@ -429,17 +429,19 @@ class _Collector:
                 continue
             repro = _dict(crash.get("reproductions"))
             passed, attempts = _int(repro.get("passed")) or 0, _int(repro.get("attempts")) or 0
-            if crash.get("minimized") is not True or passed < REPEATS_NEEDED:
-                self.note("a fuzz crash (%s) was found but is not confirmed: %s, reproduced %d of %d times; it needs a minimized input and two identical reproductions" % (
-                    _clip(crash.get("id"), 24), "minimized" if crash.get("minimized") is True else "not minimized", passed, attempts), oracle="fuzz-crash", not_reproduced=True)
+            minimized = crash.get("minimized") is True                       # a label on the finding, never a gate: the gate is two identical reproductions
+            if passed < REPEATS_NEEDED:
+                self.note("a fuzz crash (%s) was found but is not confirmed: reproduced %d of %d times; it needs two identical reproductions (%s)" % (
+                    _clip(crash.get("id"), 24), passed, attempts, "input minimized" if minimized else "input not minimized"), oracle="fuzz-crash", not_reproduced=True)
                 continue
             sig = "%s at %s" % (_clip(crash.get("signal"), 120), _clip(crash.get("first_frame"), 80))
             words = _words(_list(crash.get("argv")))
             self.add("fuzz-crash", "/", sig, title="the fuzzed command line makes the program crash: %s" % _clip(crash.get("signal"), 80),
-                     expected="a bad command line is answered with a usage error and an exit code, never a crash", actual="%s at %s" % (_clip(crash.get("signal"), 100), _clip(crash.get("first_frame"), 80)),
-                     steps=["run cli_fuzz.py run --lang %s with the run's seeds (deep mode)" % _clip(result.get("lang"), 10), "run the minimized input again in a fresh container: the same crash (%d of %d)" % (passed, attempts)],
+                     expected="a bad command line is answered with a usage error and an exit code, never a crash", actual="%s at %s%s" % (_clip(crash.get("signal"), 100), _clip(crash.get("first_frame"), 80), "" if minimized else " (the input was not seen being minimized)"),
+                     steps=["run cli_fuzz.py run --lang %s with the run's seeds (deep mode)" % _clip(result.get("lang"), 10),
+                            "run the %s again in a fresh container: the same crash (%d of %d)" % ("minimized input" if minimized else "input (not minimized: the tool's output did not show it shrank)", passed, attempts)],
                      source={"fuzz": entry.name, "lang": _clip(result.get("lang"), 10), "crash_id": _clip(crash.get("id"), 24), "input_sha256": _clip(crash.get("input_sha256"), 64), "input_bytes": _int(crash.get("input_bytes")),
-                             "argv": words, "executions": _int(result.get("executions"))},
+                             "minimized": minimized, "argv": words, "executions": _int(result.get("executions"))},
                      excerpt=_str(crash.get("excerpt")), passed=passed, attempts=attempts)
 
     # ---- flags that the code and the help disagree about
