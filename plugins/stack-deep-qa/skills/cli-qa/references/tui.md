@@ -40,3 +40,5 @@ judged against the scope. With tmux it is sent as hex bytes (`send-keys -H`), so
   ignored); the plugin never writes there, and the hook asks before any hand-made change to that folder (like `.deep-qa/mcp-baseline/`): a human copies the snapshot they accept. A snapshot with no baseline is not compared, and the result says so.
 
 A driver answer that cannot be read is an incomplete snapshot or step (`complete: false` in the session, exit 4), never an empty screen.
+
+`down` reads the raw capture only after `docker rm -f` of the container is confirmed. When it is not, the session stays `up` with `complete: false` and the reason, `down` exits 4, and a second `down` tries again and restores the session if it works. Text to type must be valid UTF-8 (an argument with a byte that is not is a usage error).

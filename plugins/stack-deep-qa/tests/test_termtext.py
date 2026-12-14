@@ -296,5 +296,33 @@ class Quarantine(unittest.TestCase):
             termtext.quarantine(root / "q", "big", b"x" * (termtext.RAW_LIMIT + 1))
 
 
+class QuarantineNumbered(unittest.TestCase):
+    def test_a_number_is_reserved_and_an_earlier_file_is_never_written_over(self):                   # fix round 2: a per-process counter restarted at 1 and overwrote `1.raw`
+        root = make_project(self, {"elsewhere.txt": "keep"})
+        folder = root / "q"
+        first = termtext.quarantine_next(folder, "%d.raw", b"first")
+        second = termtext.quarantine_next(folder, "%d.raw", b"second")                               # the same start, as the next process would make it
+        self.assertEqual((first[0], second[0]), (1, 2))
+        self.assertEqual((folder / "1.raw").read_bytes(), b"first")
+        self.assertEqual((folder / "2.raw").read_bytes(), b"second")
+        (folder / "3.raw").symlink_to(root / "elsewhere.txt")                                         # a link at a name counts as taken: it is skipped, never followed
+        third = termtext.quarantine_next(folder, "%d.raw", b"third", start=3)
+        self.assertEqual(third[0], 4)
+        self.assertEqual((root / "elsewhere.txt").read_text(), "keep")
+        for path in (folder / "1.raw", folder / "2.raw", folder / "4.raw"):
+            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(os.stat(folder).st_mode), 0o700)
+        self.assertEqual(sorted(p.name for p in folder.iterdir()), ["1.raw", "2.raw", "3.raw", "4.raw"])    # no temporary file is left
+        self.assertEqual(termtext.quarantine_next(folder, "call-%d.stdout", b"x", start=7)[0], 7)
+
+    def test_a_template_and_a_huge_capture_are_refused(self):
+        root = make_project(self, {})
+        for template in ("raw", "%d-%d", "100%", "%s-%d", ""):
+            with self.assertRaises(ValueError, msg=template):
+                termtext.quarantine_next(root / "q", template, b"x")
+        with self.assertRaises(ValueError):
+            termtext.quarantine_next(root / "q", "%d.raw", b"x" * (termtext.RAW_LIMIT + 1))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -428,4 +428,30 @@ def quarantine(folder: Path, name: str, data: bytes) -> Path:
     return target
 
 
-__all__ = ["COUNT_KEYS", "Cleaned", "clean", "visible", "quarantine", "is_hidden", "HIDDEN_RANGES", "codecs"]
+MAX_RESERVED = 1_000_000               # the most numbers `quarantine_next` tries
+
+
+def quarantine_next(folder: Path, template: str, data: bytes, start: int = 1) -> Tuple[int, Path]:
+    """`quarantine` under a NUMBER that this call reserved: `template` holds one `%d` (`"%d.raw"`), and the first number from `start` whose file does not exist yet is taken with
+    `O_CREAT|O_EXCL|O_NOFOLLOW` (a link or a file of an earlier process at a name counts as taken), so that two processes, and two runs of one command, never write over each other's raw file.
+    Returns `(number, path)`. A counter that restarts in every process is only the `start` hint. ValueError for a template without exactly one `%d`, and for a capture over `RAW_LIMIT`."""
+    if not isinstance(template, str) or template.count("%d") != 1 or template.replace("%d", "", 1).count("%") != 0:
+        raise ValueError("a template holds one %d")
+    raw = bytes(data)
+    if len(raw) > RAW_LIMIT:
+        raise ValueError("a raw capture of more than %d bytes is not kept" % RAW_LIMIT)
+    folder = Path(folder)
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    number = max(1, int(start))
+    for _try in range(MAX_RESERVED):
+        name = re.sub(r"[^A-Za-z0-9._-]", "_", template % number)[:100].lstrip(".") or "raw"
+        try:
+            os.close(os.open(str(folder / name), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600))
+        except FileExistsError:
+            number += 1
+            continue
+        return number, quarantine(folder, name, raw)                  # the reserved empty file is replaced by the full one, atomically
+    raise ValueError("no free number for a raw capture")
+
+
+__all__ = ["COUNT_KEYS", "Cleaned", "clean", "visible", "quarantine", "quarantine_next", "is_hidden", "HIDDEN_RANGES", "codecs"]

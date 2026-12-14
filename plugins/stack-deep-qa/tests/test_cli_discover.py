@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 import io
 import shutil
+import stat
 import json
 import os
 import re
@@ -671,6 +672,29 @@ class GateFake(Fake):
             if refusal is not None:
                 return 125, "", json.dumps(refusal) + "\n"
         return answer
+
+
+class QuarantineNames(Base):
+    def test_two_discoveries_keep_both_raw_files_because_the_number_is_reserved_not_counted(self):          # fix round 2: `ctx.calls` restarts at 1 in every process
+        answers = iter([(0, "first output\n", ""), (0, "second output\n", ""), (0, "third output\n", "")])
+        self.fake.default = None
+        original = self.fake.__call__
+
+        def reply(argv, **kw):
+            result = original(argv, **kw)
+            if "--" in argv and "qa_guard.py" in " ".join(argv[:3]):
+                return next(answers)
+            return result
+        with mock.patch.object(cli_discover, "RUNNER", reply):
+            for _process in range(3):                                                                    # three invocations: each has a fresh context, so a counter of its own at 1
+                ctx = self.ctx("cobra")
+                ctx.cli_dir.mkdir(parents=True, exist_ok=True)
+                self.assertEqual(cli_discover.call(ctx, ["--help"]).status, "ok")
+        folder = self.run_dir / "cli/quarantine"
+        self.assertEqual(sorted(p.name for p in folder.iterdir()), ["1.raw", "2.raw", "3.raw"])
+        for number, word in ((1, "first"), (2, "second"), (3, "third")):
+            self.assertIn(word + " output", (folder / ("%d.raw" % number)).read_text())
+            self.assertEqual(stat.S_IMODE((folder / ("%d.raw" % number)).stat().st_mode), 0o600)
 
 
 class Scratch(Base):

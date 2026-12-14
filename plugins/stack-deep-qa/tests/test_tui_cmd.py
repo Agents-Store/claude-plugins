@@ -338,6 +338,22 @@ class Steps(Base):
         self.assertEqual(self.main("step", "--run", RUN, "wait-exit", "x"), 2)
 
 
+class Surrogates(Base):
+    def test_text_with_a_lone_surrogate_is_a_usage_error_and_never_a_traceback(self):                                          # fix round 2
+        for bad in ("\udc80", "ab\udcff", "\ud800x"):                                                                       # what a byte that is not UTF-8 becomes in an argument
+            with self.assertRaises(ValueError):
+                tui_cmd.check_text(bad)
+            with self.assertRaises(ValueError):
+                tui_cmd.tmux_hex(bad)
+        self.assertEqual(tui_cmd.tmux_hex("caf\u00e9"), ["63", "61", "66", "c3", "a9"])
+        self.seam.exec = lambda words: (0, b"", b"")
+        self.up("tmux")
+        for action in ("type", "expect-text"):
+            self.assertEqual(self.main("step", "--run", RUN, action, "--", "ab\udcff"), 2, action)
+            self.assertIn("valid UTF-8", self.err.getvalue())
+        self.assertEqual(self.session()["steps"], 0)
+
+
 class Evidence(Base):
     def snapshot_with(self, clipboard):
         def exec_(words):
@@ -435,6 +451,16 @@ class Entrypoint(Base):
         mounted = self.inner("tmux", "-L", "deepqa", "run-shell", "id", volume=("-v", "/:/host"))
         self.assertEqual(tools.required_class(mounted), "mutate")
         self.assertEqual(qa_guard._gate(judge, mounted, "cli:shopctl", "observe")[0]["required_class"], "mutate")
+
+    def test_the_real_gate_reads_a_compose_entrypoint_and_an_entrypoint_behind_many_other_engine_commands(self):       # fix round 2
+        judge = self.judge()
+        hidden = ["docker", "run", "--entrypoint=tmux", self.IMAGE, "send-keys", "-t", "qa", "x"]
+        for argv in (["docker", "compose", "run", "--rm", "--entrypoint=tmux", "svc", "send-keys", "x"], ["docker-compose", "run", "--entrypoint=tmux", "svc", "run-shell", "id"],
+                     ["docker", "ps"] * 6 + hidden, ["docker", "--context", "c", "ps"] * 5 + hidden):
+            self.assertEqual(tools.required_class(argv), "mutate", argv)
+            refusal = qa_guard._gate(judge, argv, "cli:shopctl", "observe")[0]
+            self.assertEqual((refusal["reason"], refusal["required_class"]), ("class-too-low", "mutate"), argv)
+            self.assertIsNone(qa_guard._gate(judge, argv, "cli:shopctl", "mutate")[0], argv)
 
     def test_tape_behind_an_entrypoint_is_exploit_and_no_declared_class_of_the_plan_covers_it(self):
         judge = self.judge()
@@ -596,6 +622,18 @@ class Down(Base):
         self.assertTrue((self.run_dir / "cli/tui-scratch/raw.bin").exists())
         self.assertFalse((self.run_dir / "cli/quarantine/tui-raw.bin").exists())
         self.assertEqual(self.session()["counts"], {})
+        session = self.session()                                                                                            # fix round 2: the session does not look complete
+        self.assertEqual((session["complete"], session["state"]), (False, "up"))
+        self.assertIn("removal was not confirmed", session["why"])
+        done = self.candidates()
+        self.assertFalse(done["complete"])
+        self.assertTrue(done["failed_runs"])
+        self.seam.rm_code = 0                                                                                               # a second `down` that works reads the capture and restores what the session was
+        self.assertEqual(self.main("down", "--run", RUN), 0, self.err.getvalue())
+        session = self.session()
+        self.assertEqual((session["complete"], session["state"], session["counts"]), (True, "down", {"osc52_write": 1}))
+        self.assertNotIn("unconfirmed_down", session)
+        self.assertTrue(self.candidates()["complete"])
 
 
 class Registration(unittest.TestCase):

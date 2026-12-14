@@ -147,7 +147,10 @@ def tmux_words(action: str, *values: str) -> List[str]:
 def tmux_hex(text: str) -> List[str]:
     """The bytes of `text` (UTF-8) as the two-digit hex words of `send-keys -H` (tmux 3.0 or later): the way text is typed, so that tmux never reads a character of it as syntax. `;` as a bare word, or at
     the end of a word, is a command separator for tmux even after `--`, and `send-keys -l -- 'abc;'` sent `abc`."""
-    return ["%02x" % b for b in text.encode("utf-8")]
+    try:
+        return ["%02x" % b for b in text.encode("utf-8")]
+    except UnicodeEncodeError:
+        raise ValueError("text to type is valid UTF-8: the text holds a lone surrogate") from None
 
 
 def check_program(program: Sequence[str]) -> List[str]:
@@ -195,6 +198,8 @@ def check_text(value: str) -> str:
     """Text to type: 1 to 256 characters, none of them a control character (a key such as Enter is a `press`)."""
     if not isinstance(value, str) or not 1 <= len(value) <= MAX_TEXT or any(ord(c) < 32 or 127 <= ord(c) < 160 for c in value):
         raise ValueError("text to type is 1 to %d characters with no control character (use `press` for Enter and the like)" % MAX_TEXT)
+    if any(0xD800 <= ord(c) <= 0xDFFF for c in value):                    # the bytes of an argument that is not UTF-8 reach Python as lone surrogates: they have no UTF-8 form to type
+        raise ValueError("text to type is valid UTF-8: the argument holds a byte that is not (a lone surrogate)")
     return value
 
 
@@ -704,7 +709,18 @@ def cmd_down(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
             counts = {k: v for k, v in termtext.clean(raw, limit=RAW_LIMIT).counts.items() if v}
             _add(session["counts"], counts, peak=True)
     left = problem or cli_discover._clear_scratch(_scratch(ctx))
-    if session is not None:
+    if session is not None and problem is not None:                          # the removal was not confirmed: the raw capture was not read, so the session is not complete; it stays up, and a second `down` tries again
+        if not session.get("unconfirmed_down"):
+            session["unconfirmed_down"] = {"complete": session.get("complete", True), "why": session.get("why")}
+        session["complete"] = False
+        session["why"] = plain_text("the container removal was not confirmed (%s): its raw capture was not read" % problem, 200)
+        write_session(ctx, session)
+    elif session is not None:
+        before = session.pop("unconfirmed_down", None)
+        if isinstance(before, dict):                                         # a second `down` that succeeded read the capture the first one could not
+            session["complete"], session["why"] = before.get("complete", True), before.get("why")
+            if session["why"] is None:
+                session.pop("why", None)
         session["state"] = "down"
         write_session(ctx, session)
     sys.stdout.write(json.dumps({"tool": SCANNER, "removed": removed, "clean": left is None}) + "\n")

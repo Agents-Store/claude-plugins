@@ -1103,8 +1103,10 @@ def guard_command(ctx: Ctx, command: Sequence[str], cls: str = "observe") -> Lis
 
 
 def _quarantine(ctx: Ctx, n: int, out: str, err: str) -> None:
+    """The raw text of one call, in `quarantine/<number>.raw`. `n` is only where the search for a free number starts: it is a counter of this process, which restarts at 1 in the next one, so the
+    number is reserved (`termtext.quarantine_next`) and a file of an earlier discovery is never written over."""
     try:
-        termtext.quarantine(ctx.cli_dir / "quarantine", "%d.raw" % n, ("--- stdout\n%s\n--- stderr\n%s\n" % (out, err)).encode("utf-8", "replace")[:CALL_BYTES * 2])
+        termtext.quarantine_next(ctx.cli_dir / "quarantine", "%d.raw", ("--- stdout\n%s\n--- stderr\n%s\n" % (out, err)).encode("utf-8", "replace")[:CALL_BYTES * 2], start=n)
     except (OSError, ValueError):
         pass
 

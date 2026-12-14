@@ -1566,6 +1566,42 @@ class Plan5Classes(unittest.TestCase):
         self.assertEqual(required_class(glued("--cli", "--method", "tools/list", "--transport", "http", "--server-url", "http://h.example.test/m", program="inspector")), "observe")
         self.assertEqual(required_class(glued("--method", "tools/list", program="inspector")), "mutate")                                        # the launcher's default is the web interface
 
+    def test_every_engine_word_is_read_however_many_commands_come_before_it(self):                   # fix round 2: the first four engine words were read, the fifth was not
+        image = "img@sha256:" + "a" * 64
+        hidden = ["docker", "run", "--rm", "--entrypoint=tmux", image, "send-keys", "-t", "qa", "x"]
+        for engines in ("docker", "podman", "nerdctl"):
+            for before in (3, 4, 5, 6, 12, 200):
+                prefix = [engines, "ps"] * before
+                self.assertEqual(required_class(prefix + hidden), "mutate", (engines, before, "argv"))
+                string = "; ".join([engines + " ps"] * before + [" ".join(hidden)])
+                self.assertEqual(required_class(["bash", "-c", string]), "mutate", (engines, before, "string"))
+                self.assertEqual(required_class(["sh", "-c", " && ".join([engines + " ps"] * before + [" ".join(hidden)])]), "mutate", (engines, before, "and-list"))
+        for before in (4, 5, 9, 40):                                                                                                # global options and other verbs before it
+            prefix = ["docker", "-H", "tcp://h.example.test:2375", "ps", "-a"] * before + ["podman", "container", "ls"] * before
+            self.assertEqual(required_class(prefix + hidden), "mutate", before)
+            self.assertEqual(required_class(prefix + ["docker", "run", "--entrypoint=/" "opt/tui-test/tui-test", image, "tape", "x"]), "exploit", before)
+        self.assertEqual(required_class(["docker", "ps"] * 9 + ["docker", "run", "--entrypoint=tmux", image, "capture-pane", "-p"]), "observe")            # the exact read stays exact
+        # many commands that each carry an entrypoint: a mutating one after the budget of exact reads is still found
+        many = ["docker", "run", "--entrypoint=tmux", image, "capture-pane", "-p"] * 400 + hidden
+        self.assertEqual(required_class(many), "mutate")
+        many = ["docker", "run", "--entrypoint=tui-test", image, "get", "viewport"] * 400 + ["docker", "run", "--entrypoint=tui-test", image, "tape", "x"]
+        self.assertEqual(required_class(many), "exploit")
+
+    def test_compose_run_with_an_entrypoint_is_read_in_the_glued_and_the_spaced_form(self):          # fix round 2: `docker compose run --entrypoint=tmux svc send-keys x` read nothing
+        for engine in (["docker", "compose"], ["podman", "compose"], ["nerdctl", "compose"], ["docker-compose"], ["podman-compose"], ["docker", "compose", "-f", "a.yml", "-p", "demo", "--profile", "x"],
+                       ["docker-compose", "--env-file", "e", "-f", "a.yml"], ["docker", "--context", "c", "compose"]):
+            for rest, wanted in ((["send-keys", "-t", "qa", "x"], "mutate"), (["run-shell", "id"], "mutate"), (["capture-pane", "-p"], "observe"), (["-V"], "observe"), ([";"], "mutate")):
+                for form in (["--entrypoint=tmux"], ["--entrypoint", "tmux"]):
+                    got = required_class(engine + ["run", "--rm", "-e", "A=1", "-v", "/x:/y", *form, "svc", *rest])
+                    if form == ["--entrypoint", "tmux"] and wanted == "observe":
+                        self.assertIn(got, ("observe", "mutate"), (engine, rest, form))                                                # the spaced form is also read with the service as the command: never weaker
+                    else:
+                        self.assertEqual(got, wanted, (engine, rest, form))
+            self.assertEqual(required_class(engine + ["run", "--entrypoint=/" "opt/tui-test/tui-test", "svc", "tape", "x"]), "exploit", engine)
+            self.assertEqual(required_class(engine + ["run", "--entrypoint", "tui-test", "svc", "tape", "x"]), "exploit", engine)
+            self.assertEqual(required_class(engine + ["run", "svc", "tmux", "send-keys", "x"]), "mutate", engine)                      # no entrypoint option: the service's command is read as before
+        self.assertEqual(required_class(["bash", "-c", "docker compose run --entrypoint=tmux svc send-keys x"]), "mutate")
+
     def test_tmux_class_table_and_tui_test_tape_is_exploit(self):
         for words in (["capture-pane", "-p", "-t", "qa"], ["list-sessions"], ["ls"] if False else ["list-windows", "-t", "qa"], ["list-panes", "-a"], ["display-message", "-p", "#{pane_pid}"],
                       ["has-session", "-t", "qa"], ["show-options", "-g"], ["-V"], ["-L", "qa-sock", "capture-pane", "-p"], ["-S", "run/tmux.sock", "list-sessions"], ["-u", "-2", "has-session", "-t", "q"]):
@@ -1699,7 +1735,9 @@ class Plan5Classes(unittest.TestCase):
                 lambda: required_class(["tmux"] + words), lambda: required_class(["tui-test"] + words), lambda: required_class(["node", "x/node_modules/.bin/inspector"] + words),
                 lambda: required_class(["bash", "-c", "inspector " + " ".join(words)]),
                 lambda: required_class(["docker", "run", "--rm", "--entrypoint=tmux", "img"] + words), lambda: required_class(["docker", "run", "--entrypoint", "tui-test", "img"] + words),
-                lambda: required_class(["docker", "run", "--entrypoint=tmux", "img", ";"] * 64 + words))
+                lambda: required_class(["docker", "run", "--entrypoint=tmux", "img", ";"] * 64 + words), lambda: required_class(["docker", "ps"] * (len(words) // 2 + 6) + ["docker", "run", "--entrypoint=tmux", "img"] + words),
+                lambda: required_class(["docker", "-H", "docker"] * (len(words) // 3 + 3) + words), lambda: required_class(["docker", "compose", "run", "--entrypoint=tmux", "svc"] + words),
+                lambda: required_class(["docker", "run", "--entrypoint=tmux", "img", "x"] * (len(words) // 5 + 3) + words))
 
     def read_plan5(self, words):
         return tuple(read() for read in self.readers(words))
@@ -1731,8 +1769,9 @@ class SharedReads(unittest.TestCase):
                 "commands of a string": ["adb", "shell", "id;" * size], "pieces of a string": ["env", "-S", "a " * size], "backslashes": ["env", "-S", '"' + "\\" * size],
                 "distinct pieces": ["bash", "-c", ";".join("x%d y%d" % (n, n) for n in range(size // 2))],
                 "entrypoint of a container": ["docker", "run", "--entrypoint=tmux", "img"] + ["-p"] * size, "spaced entrypoint": ["docker", "run", "--entrypoint", "tui-test", "img"] + ["x"] * size,
-                "engines, each with an entrypoint": ["docker", "run", "--entrypoint=tmux", "img", ";"] * (size // 5)}
-    ARGV_ONLY = ("one word each", "wrappers", "distinct words", "entrypoint of a container", "spaced entrypoint")        # no string is cut into pieces: one basename a word, and a small constant
+                "engines, each with an entrypoint": ["docker", "run", "--entrypoint=tmux", "img", ";"] * (size // 5), "many engine words": ["docker", "ps"] * (size // 2) + ["docker", "run", "--entrypoint=tmux", "img"],
+                "engine words as values": ["docker", "-H", "docker"] * (size // 3), "compose entrypoint": ["docker", "compose", "run", "--entrypoint=tmux", "svc"] + ["-p"] * size}
+    ARGV_ONLY = ("one word each", "wrappers", "distinct words", "entrypoint of a container", "spaced entrypoint", "many engine words", "engine words as values", "compose entrypoint")        # no string is cut into pieces: one basename a word, and a small constant
 
     @staticmethod
     def tokens(argv):

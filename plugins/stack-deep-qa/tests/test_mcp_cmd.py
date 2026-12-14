@@ -776,6 +776,19 @@ class Inventory(Base):
         guard = self.fake.inner()[-1]
         self.assertEqual(guard[guard.index("--class") + 1], "mutate")
 
+    def test_two_invocations_keep_two_quarantine_files_per_call_named_by_the_reserved_call_number(self):      # fix round 2: checked, the number is the one `calls/<n>.json` reserved with O_EXCL
+        for text in ("first", "second"):
+            self.fake.replies["tools/list"] = [(0, json.dumps({"result": {"tools": [], "note": text}}), "stderr of the %s" % text)]
+            self.out = io.StringIO()
+            self.assertEqual(self.main("call", "--run", RUN, "--method", "tools/list", "--era", "legacy"), 0, self.err.getvalue())
+        folder = self.run_dir / "mcp/quarantine"
+        numbers = [c["n"] for c in self.calls()]
+        self.assertEqual(numbers, [1, 2])
+        for number, text in zip(numbers, ("first", "second")):
+            self.assertIn(text, (folder / ("call-%d.stdout" % number)).read_text())
+            self.assertIn(text, (folder / ("call-%d.stderr" % number)).read_text())
+        self.assertEqual(len(list(folder.iterdir())), 4)
+
     def test_a_call_with_a_flag_the_builder_refuses_is_a_usage_error(self):
         self.assertEqual(self.main("call", "--run", RUN, "--method", "tools/call", "--tool-name", "x;id"), 2)
         self.assertEqual(self.fake.inner(), [])

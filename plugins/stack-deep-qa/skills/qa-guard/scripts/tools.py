@@ -1797,33 +1797,88 @@ def _tool_classes(items: Sequence[str], name: str, read, skip: FrozenSet[int] = 
 
 
 _ENTRYPOINT_READERS = {"inspector": inspector_class, "mcp-inspector": inspector_class, "tmux": tmux_class, "tui-test": tui_test_class}
+_COMPOSE_GLOBAL_VALUE = frozenset((
+    "-f", "--file", "-p", "--project-name", "--profile", "--project-directory", "--env-file", "--ansi", "--progress", "--parallel", "-H", "--host", "--context", "--log-level", "--config"))
+_COMPOSE_RUN_VALUE = frozenset((
+    "--entrypoint", "-e", "--env", "-v", "--volume", "-u", "--user", "-w", "--workdir", "--name", "-p", "--publish", "-l", "--label", "--cap-add", "--cap-drop", "--pull", "--env-from-file"))
+_ENTRYPOINT_ENGINES = ("docker", "podman", "nerdctl", "docker-compose", "podman-compose")
+_ENTRYPOINT_WORK = 8                  # exact reads together cost at most this many lengths of the word list (plus a constant): a longer chain of commands is read by `_entrypoint_floor`
+
+
+def _container_command(words: Sequence[str], at: int, engine: str) -> Optional[Tuple[int, int, str]]:
+    """`(index of the verb, index of the image or service, the program of its last --entrypoint)` for the container command that starts at the engine word
+    `words[at]` and runs a program of the plan 5 readers: `docker|podman|nerdctl [container] run|create ... --entrypoint=PROGRAM IMAGE ARGS`, the spaced `--entrypoint PROGRAM`, and
+    `docker|podman|nerdctl compose [options] run [options] --entrypoint=PROGRAM SERVICE ARGS` or `docker-compose|podman-compose ... run`. None for any other command. Reads the options of this one
+    command only. `engine` is the basename of `words[at]`."""
+    j = at + 1
+    if engine in ("docker-compose", "podman-compose"):
+        j = _skip_options(words, j, _COMPOSE_GLOBAL_VALUE)                          # type: ignore[arg-type]
+        run_value = _COMPOSE_RUN_VALUE
+        verbs = ("run",)
+    else:
+        j = _skip_options(words, j, _DOCKER_GLOBAL_VALUE)                           # type: ignore[arg-type]
+        if j < len(words) and words[j] == "container":
+            j += 1
+        if j < len(words) and words[j] == "compose":
+            j = _skip_options(words, j + 1, _COMPOSE_GLOBAL_VALUE)                  # type: ignore[arg-type]
+            run_value = _COMPOSE_RUN_VALUE
+            verbs = ("run",)
+        else:
+            run_value = _DOCKER_VALUE
+            verbs = ("run", "create")
+    if j >= len(words) or words[j] not in verbs:
+        return None
+    after, options = _scan_options(words, j + 1, run_value)                         # type: ignore[arg-type]
+    program = None
+    for option, value, _first, _stop in options:
+        if option == "--entrypoint" and value:
+            program = value                                                         # the last one wins, as the engine takes it
+    if program is None or after >= len(words):
+        return None
+    return j, after, program
 
 
 def _entrypoint_classes(words: Sequence[str], index: _Index) -> List[str]:
-    """The classes of the plan 5 programs that a container is started with as its entrypoint: `docker|podman|nerdctl [container] run|create ... --entrypoint=PROGRAM IMAGE ARGS` and the spaced
-    `--entrypoint PROGRAM IMAGE ARGS`. The words after the image are the program's arguments, so they are read with the program's own reader (`tmux_class`, `tui_test_class`, `inspector_class`):
-    a bare `;`, `run-shell`, `send-keys` or `new-session` behind `--entrypoint=tmux` is `mutate`, and `tape` behind `--entrypoint=.../tui-test` is `exploit`. The spaced form is also read as an
-    occurrence of the program by `_tool_classes` (its words after it, the image included), so this reading never makes it weaker. A few engine words at most are read, each once. Linear."""
+    """The classes of the plan 5 programs that a container is started with as its entrypoint (`_container_command`). The words after the image are the program's arguments, so they are read with the
+    program's own reader (`tmux_class`, `tui_test_class`, `inspector_class`): a bare `;`, `run-shell`, `send-keys` or `new-session` behind `--entrypoint=tmux` is `mutate`, and `tape` behind
+    `--entrypoint=.../tui-test` is `exploit`. The spaced form is also read as an occurrence of the program by `_tool_classes` (its words after it, the image included), so this reading never makes it weaker.
+
+    Every engine word is looked at, however many commands come before it. Linear: one left-to-right pass in which a word that an engine command consumed (an option or its value) is never looked at
+    again, and exact reads of the arguments (each to the end of the list) share a budget of `_ENTRYPOINT_WORK` lengths of the list; a command past the budget is read by `_entrypoint_floor`,
+    which is never lower than `mutate`."""
     found: List[str] = []
     table = index.by_base()
-    engines = [at for name in ("docker", "podman", "nerdctl") for at in table.get(name, ())[:4]]
+    engines = sorted(at for name in _ENTRYPOINT_ENGINES for at in table.get(name, ()))
+    budget = _ENTRYPOINT_WORK * (len(words) + 64)
+    covered = 0
     for at in engines:
-        j = _skip_options(words, at + 1, _DOCKER_GLOBAL_VALUE)                           # type: ignore[arg-type]
-        if j < len(words) and words[j] == "container":
-            j += 1
-        if j >= len(words) or words[j] not in ("run", "create"):
+        if at < covered:
+            continue                                                                # an option or a value of a command that was read: not a command of its own
+        got = _container_command(words, at, index.bases[at])
+        if got is None:
+            covered = at + 1
             continue
-        after, options = _scan_options(words, j + 1, _DOCKER_VALUE)                      # type: ignore[arg-type]
-        program = None
-        for option, value, _first, _stop in options:
-            if option == "--entrypoint" and value:
-                program = value                                                         # the last one wins, as the engine takes it
-        if program is None or after >= len(words):
+        _verb, after, program = got
+        covered = after
+        name = _plan5_word(program) or ""
+        reader = _ENTRYPOINT_READERS.get(name)
+        if reader is None:
             continue
-        reader = _ENTRYPOINT_READERS.get(_plan5_word(program) or "")
-        if reader is not None:
+        cost = len(words) - after
+        if cost <= budget:
+            budget -= cost
             found.append(reader(words[after + 1:]))
+        else:
+            found.append(_entrypoint_floor(name, table, after))
     return found
+
+
+def _entrypoint_floor(name: str, table: Dict[str, List[int]], after: int) -> str:
+    """The class of a container command whose arguments are not read word by word (the budget of `_entrypoint_classes` is spent): `exploit` for tui-test when `tape` stands anywhere after the image, else
+    `mutate`. Never lower than what an exact read would say for anything but a plain read-only call."""
+    if name == "tui-test" and any(i > after for i in table.get("tape", ())):
+        return "exploit"
+    return "mutate"
 
 
 def required_class(argv: Sequence[str], context: Optional[MitmContext] = None) -> Optional[str]:
