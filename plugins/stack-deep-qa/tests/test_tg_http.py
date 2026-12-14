@@ -395,7 +395,8 @@ class Guard(Base):
         inner = self.seam.calls[-1]["inner"]
         tail = inner[inner.index("exec"):]                                                                    # exec --run R ... --url URL --spec FILE
         script = inner.index("-B") + 2
-        forms = {"glued": ["-mtg_http"], "cluster": ["-Imtg_http"], "spaced": ["-m", "tg_http"], "dotted": ["-m", "scripts.tg_http"], "glued dotted": ["-mskills.telegram-qa.scripts.tg_http"]}
+        forms = {"glued": ["-mtg_http"], "cluster": ["-Imtg_http"], "spaced": ["-m", "tg_http"], "dotted": ["-m", "scripts.tg_http"], "glued dotted": ["-mskills.telegram-qa.scripts.tg_http"],
+                 "upper case": ["-m", "Scripts.TG_http"]}
         for name, module in forms.items():
             command = [inner[0], "-B"] + module + tail
             self.assertEqual(tools.required_class(command), "active-scan", name)
@@ -405,6 +406,13 @@ class Guard(Base):
             plain = [inner[0], "-B"] + module + [w for w in tail if w != "exec"]
             self.assertIsNone(tools.required_class(plain), name)                                              # without `exec` the same module reads as no class
         del script
+        for name, head in {"env -S module": ["env", "-S", "python3 -m tg_http"], "env -S script": ["env", "-S", "python3 tg_http.py"], "env --split-string": ["env", "--split-string=python3 -m Scripts.TG_http"],
+                           "uv run glued": ["uv", "run", "-mtg_http"], "env -S uv": ["env", "-S", "uv run", "-mtg_http"]}.items():
+            command = head + tail
+            self.assertEqual(tools.required_class(command), "active-scan", name)
+            self.assertEqual(qa_guard._gate(self.judge, command, "bot:@demo_bot", "observe")[0]["reason"], "class-too-low", name)
+            self.assertIsNone(qa_guard._gate(self.judge, command, "bot:@demo_bot", "active-scan")[0], name)
+            self.assertIsNone(tools.required_class(head + [w for w in tail if w != "exec"]), name)
 
     def test_the_gate_refuses_a_target_that_is_not_the_bot_or_the_url_of_the_scope(self):
         self.assertEqual(self.run_case("initdata-forgery"), 0)

@@ -2996,11 +2996,22 @@ class TgHttpExec(unittest.TestCase):
             "sh -c \"python3 %s exec\"", "uv run %s exec --run R", "python3 -m tg_http exec --run R", "%s exec --run R", "cd /p && python3 %s exec", "timeout 5 python3 %s exec",
             "python3 -mtg_http exec --run R", "python3 -Imtg_http exec", "python3 -uBmtg_http exec", "python3 -I -m tg_http exec", "env A=1 python3 -mtg_http exec", "nohup python3 -Imtg_http exec",
             "python3 -m scripts.tg_http exec --run R", "python3 -m skills.telegram-qa.scripts.tg_http exec", "python3 -mscripts.tg_http exec", "uv run --module scripts.tg_http exec",
-            "uv run --module=scripts.tg_http exec", "python3 -Wignore -mtg_http exec", "bash -c 'python3 -mtg_http exec'", "bash -c 'python3 -m scripts.tg_http exec --run R'"]
+            "uv run --module=scripts.tg_http exec", "python3 -Wignore -mtg_http exec", "bash -c 'python3 -mtg_http exec'", "bash -c 'python3 -m scripts.tg_http exec --run R'",
+            # the peel reads `exec` as the shell builtin and loses the words: the glued `uv run -m...` forms with arguments after `exec`
+            "uv run -mtg_http exec --run R", "uv run -Imtg_http exec --run R", "uv run -qmtg_http exec --run R x", "uv run -mscripts.tg_http exec --run R", "uv run -mtg_http exec x",
+            "env -S 'uv run' -mtg_http exec --run R", "uv run --module=scripts.tg_http exec --run R", "nohup uv run -mtg_http exec --run R",
+            # `env -S STRING` is split by env itself; a module name is read in lower case
+            "env -S 'python3 -m tg_http' exec --run R", "env -S 'python3 tg_http.py' exec --run R", "env -S'python3 -m tg_http' exec", "env --split-string='python3 -m tg_http' exec", "env -S 'python3 tg_http.py exec'",
+            "python3 -m Scripts.TG_http exec --run R", "uv run -m Scripts.TG_http exec --run R", "uv run -mScripts.TG_http exec --run R",
+            # a word that looks like the guard's, outside the guard's own `--`
+            "python3 tg_http.py exec --note qa_guard.py run --", "echo qa_guard.py run -- ; python3 tg_http.py exec"]
     QUIET = ["python3 %s run --run R --case initdata-forgery", "python3 %s --root . judge --run R", "python3 %s --help", "python3 %s run --help", "python3 -m tg_http run --run R", "python3 %s", "python3 -m scripts.tg_http run --run R", "python3 -mtg_http judge", "python3 -mtg_http", "python3 -m other exec", "python3 -m scripts.other exec",
-             "python3 -m scripts.tg_http_extra exec", "bash -c 'python3 -mtg_http run'"]
+             "python3 -m scripts.tg_http_extra exec", "bash -c 'python3 -mtg_http run'",
+             "uv run -mtg_http run --run R", "uv run -qmtg_http judge", "env -S 'python3 -m tg_http' run --run R", "env -S 'python3 tg_http.py' judge", "python3 -m Scripts.TG_http run --run R"]
     GUARDED_MODULES = ["python3 /g/qa_guard.py run --target bot:@x --class active-scan --run R --surface telegram -- python3 -mtg_http exec --run R",
-                       "python3 /g/qa_guard.py run --target bot:@x --class active-scan --run R --surface telegram -- python3 -m scripts.tg_http exec --run R"]
+                       "python3 /g/qa_guard.py run --target bot:@x --class active-scan --run R --surface telegram -- python3 -m scripts.tg_http exec --run R",
+                       "python3 /g/qa_guard.py run --target bot:@x --class active-scan --run R --surface telegram -- uv run -mtg_http exec --run R",
+                       "python3 /g/qa_guard.py --root . run --target bot:@x --class active-scan --run R --surface telegram -- env -S 'python3 -m tg_http' exec --run R"]
     GUARDED = ["python3 /g/qa_guard.py run --target bot:@x --class active-scan --run R --surface telegram -- python3 %s exec --run R",
                "python3 /g/qa_guard.py --root . run --target bot:@x --class active-scan --run R --surface telegram --timeout 60 -- python3 -B %s --root . exec --run R"]
 
@@ -3035,7 +3046,8 @@ class TgHttpExec(unittest.TestCase):
         def shapes(size):
             return {"many exec commands": "python3 tg_http.py exec --run R; " * (size // 33), "many script words then exec": "python3 " + "tg_http.py x " * (size // 13) + "exec",
                     "many module flags then the module": "python3 " + "-mfoo.bar " * (size // 10) + "-m scripts.tg_http exec", "many clusters": "python3 " + "-Imx " * (size // 5) + "-Imtg_http exec",
-                    "many glued exec commands": "python3 -mtg_http exec; " * (size // 24),
+                    "many glued exec commands": "python3 -mtg_http exec; " * (size // 24), "many uv glued commands": "uv run -mtg_http exec --run R; " * (size // 31),
+                    "many env -S strings": "env -S 'python3 -m tg_http' exec; " * (size // 34), "segment of many words, then the module": "echo " + "x " * (size // 2 - 40) + "-mtg_http exec",
                     "many mentions in a string": "bash -c '" + "tg_http.py exec; " * (size // 17) + "'", "many mentions and no exec": "python3 " + "tg_http.py run " * (size // 15),
                     "an unreadable body": "cat <<EOF | sh\n" + "tg_http.py exec\n" * (size // 16) + "EOF"}
 

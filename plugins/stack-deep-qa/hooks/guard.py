@@ -1711,7 +1711,7 @@ def _module_places(words: Sequence[str]) -> List[int]:
                     break
                 if letter in "cWX":
                     break
-        if module is not None and module.rsplit(".", 1)[-1] in _SCAN_SCRIPT_NAMES:
+        if module is not None and module.rsplit(".", 1)[-1].lower() in _SCAN_SCRIPT_NAMES:
             found.append(where)
     return found
 
@@ -1746,7 +1746,24 @@ def _mentions_scan_script(text: str) -> bool:
     return False
 
 
+def _segment_runs_scan_script(words: Sequence[str]) -> bool:
+    """Whether the raw words of a segment start `tg_http.py exec` outside the guard: the script (by basename) or a module named `tg_http` stands somewhere and `exec` after the first such place, unless the
+    guard wraps it (`qa_guard.py ... run ... -- COMMAND`: the place stands after the `--` of a guard run). The peel can lose the words (`uv run -mtg_http exec --run R` reads `exec` as the shell builtin
+    and the program as `--run`'s value), so the segment is read as `tools._tg_http_classes` reads the argv. Linear."""
+    places = sorted(set(_module_places(words)).union(at for at, word in enumerate(words) if _base(word) in _SCAN_SCRIPT_NAMES))
+    if not places or "exec" not in words[places[0] + 1:]:
+        return False
+    first = places[0]
+    for at in range(first):
+        if _base(words[at]) == "qa_guard.py" and "run" in words[at + 1:first] and "--" in words[at + 1:first]:
+            return False
+    return True
+
+
 def _direct_attack(scan: _Scan) -> Optional[str]:
+    for words in scan.segments:
+        if _segment_runs_scan_script(words):
+            return _SCAN_SCRIPT_MESSAGE
     for peel in scan.peels:
         if _guard_run(peel):
             continue

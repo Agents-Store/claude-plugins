@@ -1408,9 +1408,43 @@ def _tg_http_modules(items: Sequence[str]) -> List[int]:
                     break
                 if letter in "cWX":
                     break
-        if module is not None and module.rsplit(".", 1)[-1] in TG_HTTP_NAMES:
+        if module is not None and module.rsplit(".", 1)[-1].lower() in TG_HTTP_NAMES:      # Python and the hook's peel read a module name in lower case
             found.append(where)
     return found
+
+
+def _env_split_words(items: Sequence[str], bases: Sequence[str]) -> Optional[List[str]]:
+    """`items` with every `env -S STRING` (`-S STRING`, `-SSTRING`, `--split-string STRING`, `--split-string=STRING`, after an `env` word) replaced by the words of its STRING (`_pieces`), as `env` itself
+    splits it: `env -S 'python3 -m tg_http' exec` is the command `python3 -m tg_http exec`, and the words of the string and the ones after it are one command. None when there is no such option
+    (the common case: nothing is copied). One pass over the words and each string once: linear."""
+    out: Optional[List[str]] = None
+    seen_env = False
+    skip = False
+    for at, word in enumerate(items):
+        if skip:
+            skip = False
+            continue
+        if not seen_env:
+            seen_env = bases[at] == "env"
+            if out is not None:
+                out.append(word)
+            continue
+        text: Optional[str] = None
+        if word in ("-S", "--split-string"):
+            if at + 1 < len(items):
+                text, skip = items[at + 1], True
+        elif word.startswith("--split-string="):
+            text = word[len("--split-string="):]
+        elif word.startswith("-S") and len(word) > 2:
+            text = word[2:]
+        if text is None:
+            if out is not None:
+                out.append(word)
+            continue
+        if out is None:
+            out = list(items[:at])
+        out.extend(_pieces(text))
+    return out
 
 
 def _tg_http_classes(items: Sequence[str], index: _Index, skip: FrozenSet[int] = frozenset()) -> List[str]:
@@ -1978,6 +2012,9 @@ def required_class(argv: Sequence[str], context: Optional[MitmContext] = None) -
         found.update(_tool_classes(words, name, reader, data, extra, table))
     found.update(_entrypoint_classes(words, table))                            # `docker run --entrypoint=tmux IMAGE run-shell ...`: the words after the image are the program's arguments
     found.update(_tg_http_classes(words, table, data))                          # the plugin's own `tg_http.py exec` (or `-m tg_http`, `-m scripts.tg_http`): active traffic, whoever started it
+    split = _env_split_words(words, table.bases)                                # `env -S 'python3 -m tg_http' exec`: the string and the words after it are one command
+    if split is not None:
+        found.update(_tg_http_classes(split, _Index(split)))
     for program in PAID_CLIS:                                                  # only `lease.py` rents a machine: `nsc create`, `nsc run`, `scw ... server create` are `mutate` at least
         found.update(cls for cls in _tool_classes(words, program, paid_cli_class, data, index=table) if cls is not None)
     ssh = "ssh" in names                                                        # the capture on a host is one `ssh` command: only there are the host's paths (`$HOME/...`) read
