@@ -1799,17 +1799,19 @@ def _tool_classes(items: Sequence[str], name: str, read, skip: FrozenSet[int] = 
 _ENTRYPOINT_READERS = {"inspector": inspector_class, "mcp-inspector": inspector_class, "tmux": tmux_class, "tui-test": tui_test_class}
 _COMPOSE_GLOBAL_VALUE = frozenset((
     "-f", "--file", "-p", "--project-name", "--profile", "--project-directory", "--env-file", "--ansi", "--progress", "--parallel", "-H", "--host", "--context", "--log-level", "--config"))
-_COMPOSE_RUN_VALUE = frozenset((
+# The value options of `compose run`, and, so that the options of `docker run` that compose does not have (`--network none`, `--tmpfs /tmp`: compose refuses them, but a reader that is wrong about where the
+# options end would read the value as the service) cannot hide the entrypoint, every value option of `docker run` too.
+_COMPOSE_RUN_VALUE = _DOCKER_VALUE | frozenset((
     "--entrypoint", "-e", "--env", "-v", "--volume", "-u", "--user", "-w", "--workdir", "--name", "-p", "--publish", "-l", "--label", "--cap-add", "--cap-drop", "--pull", "--env-from-file"))
 _ENTRYPOINT_ENGINES = ("docker", "podman", "nerdctl", "docker-compose", "podman-compose")
 _ENTRYPOINT_WORK = 8                  # exact reads together cost at most this many lengths of the word list (plus a constant): a longer chain of commands is read by `_entrypoint_floor`
 
 
-def _container_command(words: Sequence[str], at: int, engine: str) -> Optional[Tuple[int, int, str]]:
-    """`(index of the verb, index of the image or service, the program of its last --entrypoint)` for the container command that starts at the engine word
-    `words[at]` and runs a program of the plan 5 readers: `docker|podman|nerdctl [container] run|create ... --entrypoint=PROGRAM IMAGE ARGS`, the spaced `--entrypoint PROGRAM`, and
-    `docker|podman|nerdctl compose [options] run [options] --entrypoint=PROGRAM SERVICE ARGS` or `docker-compose|podman-compose ... run`. None for any other command. Reads the options of this one
-    command only. `engine` is the basename of `words[at]`."""
+def _container_command(words: Sequence[str], at: int, engine: str) -> Tuple[int, Optional[Tuple[int, int, str]]]:
+    """`(stop, found)` for the engine word `words[at]`. `stop` is the index of the first word that this command did not consume (its global options, the verb, its options and their values): the caller
+    goes on from there, so every word is walked by one command at most. `found` is `(index of the verb, index of the image or service, the program of its last --entrypoint)` when the command is a
+    container command that runs a program of the plan 5 readers: `docker|podman|nerdctl [container] run|create ... --entrypoint=PROGRAM IMAGE ARGS`, the spaced `--entrypoint PROGRAM`, and
+    `docker|podman|nerdctl compose [options] run [options] --entrypoint=PROGRAM SERVICE ARGS` or `docker-compose|podman-compose ... run`; None for any other command. `engine` is the basename of `words[at]`."""
     j = at + 1
     if engine in ("docker-compose", "podman-compose"):
         j = _skip_options(words, j, _COMPOSE_GLOBAL_VALUE)                          # type: ignore[arg-type]
@@ -1826,40 +1828,43 @@ def _container_command(words: Sequence[str], at: int, engine: str) -> Optional[T
         else:
             run_value = _DOCKER_VALUE
             verbs = ("run", "create")
+    j = min(j, len(words))
     if j >= len(words) or words[j] not in verbs:
-        return None
+        return max(j, at + 1), None
     after, options = _scan_options(words, j + 1, run_value)                         # type: ignore[arg-type]
+    after = min(after, len(words))
     program = None
     for option, value, _first, _stop in options:
         if option == "--entrypoint" and value:
             program = value                                                         # the last one wins, as the engine takes it
     if program is None or after >= len(words):
-        return None
-    return j, after, program
+        return max(after, at + 1), None
+    return after, (j, after, program)
 
 
 def _entrypoint_classes(words: Sequence[str], index: _Index) -> List[str]:
     """The classes of the plan 5 programs that a container is started with as its entrypoint (`_container_command`). The words after the image are the program's arguments, so they are read with the
-    program's own reader (`tmux_class`, `tui_test_class`, `inspector_class`): a bare `;`, `run-shell`, `send-keys` or `new-session` behind `--entrypoint=tmux` is `mutate`, and `tape` behind
-    `--entrypoint=.../tui-test` is `exploit`. The spaced form is also read as an occurrence of the program by `_tool_classes` (its words after it, the image included), so this reading never makes it weaker.
+    program's own reader (`tmux_class`, `tui_test_class`, `inspector_class`): a bare `;`, `run-shell`, `send-keys` or `new-session` behind `--entrypoint=tmux` is `mutate`, `--load*` behind
+    `--entrypoint=inspector` is `active-scan`, and `tape` behind `--entrypoint=.../tui-test` is `exploit`. The spaced form is also read as an occurrence of the program by `_tool_classes` (its words
+    after it, the image included), so this reading never makes it weaker.
 
-    Every engine word is looked at, however many commands come before it. Linear: one left-to-right pass in which a word that an engine command consumed (an option or its value) is never looked at
-    again, and exact reads of the arguments (each to the end of the list) share a budget of `_ENTRYPOINT_WORK` lengths of the list; a command past the budget is read by `_entrypoint_floor`,
-    which is never lower than `mutate`."""
+    Every engine word is looked at, however many commands come before it. Linear: ONE left-to-right pass. A command that was looked at (read, or found to be no container command) moves the pass to
+    the first word it did not consume, so a word that is an option or an option's value (`docker -H docker -H docker ...`) is never walked again; and the exact reads of the arguments (each to the end of
+    the list) share a budget of `_ENTRYPOINT_WORK` lengths of the list. A command past the budget is read by `_entrypoint_floor`, which is never lower than the exact read."""
     found: List[str] = []
     table = index.by_base()
     engines = sorted(at for name in _ENTRYPOINT_ENGINES for at in table.get(name, ()))
     budget = _ENTRYPOINT_WORK * (len(words) + 64)
     covered = 0
+    marks: Optional[Dict[str, int]] = None
     for at in engines:
         if at < covered:
-            continue                                                                # an option or a value of a command that was read: not a command of its own
-        got = _container_command(words, at, index.bases[at])
+            continue                                                                # an option or a value of a command that was looked at: not a command of its own
+        stop, got = _container_command(words, at, index.bases[at])
+        covered = stop
         if got is None:
-            covered = at + 1
             continue
         _verb, after, program = got
-        covered = after
         name = _plan5_word(program) or ""
         reader = _ENTRYPOINT_READERS.get(name)
         if reader is None:
@@ -1869,15 +1874,30 @@ def _entrypoint_classes(words: Sequence[str], index: _Index) -> List[str]:
             budget -= cost
             found.append(reader(words[after + 1:]))
         else:
-            found.append(_entrypoint_floor(name, table, after))
+            if marks is None:
+                marks = _entrypoint_marks(words, table)
+            found.append(_entrypoint_floor(name, marks, after))
     return found
 
 
-def _entrypoint_floor(name: str, table: Dict[str, List[int]], after: int) -> str:
-    """The class of a container command whose arguments are not read word by word (the budget of `_entrypoint_classes` is spent): `exploit` for tui-test when `tape` stands anywhere after the image, else
-    `mutate`. Never lower than what an exact read would say for anything but a plain read-only call."""
-    if name == "tui-test" and any(i > after for i in table.get("tape", ())):
+def _entrypoint_marks(words: Sequence[str], table: Dict[str, List[int]]) -> Dict[str, int]:
+    """The index of the last word that raises the class of a plan 5 program above `mutate`, found in one pass: `tape` (tui-test: `exploit`) and a word that starts with `--load` (the Inspector's
+    load options: `active-scan`). -1 when there is none."""
+    last_load = -1
+    for i, word in enumerate(words):
+        if word.startswith("--load"):
+            last_load = i
+    return {"tape": max(table.get("tape", (-1,))), "load": last_load}
+
+
+def _entrypoint_floor(name: str, marks: Dict[str, int], after: int) -> str:
+    """The class of a container command whose arguments are not read word by word (the budget of `_entrypoint_classes` is spent), never lower than the exact read: every class above `mutate` that a
+    reader can give has its mark. `exploit` for tui-test when `tape` stands anywhere after the image (the reader gives it for the command `tape`, and for the word anywhere behind a flag nobody listed);
+    `active-scan` for the Inspector when a `--load*` word stands anywhere after it; otherwise `mutate`. A plain read-only call is the one thing that reads `observe` exactly and `mutate` here."""
+    if name == "tui-test" and marks["tape"] > after:
         return "exploit"
+    if name in ("inspector", "mcp-inspector") and marks["load"] > after:
+        return "active-scan"
     return "mutate"
 
 

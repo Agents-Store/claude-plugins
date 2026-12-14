@@ -4,6 +4,7 @@ import os
 import shlex
 import tempfile
 import time
+import unittest.mock
 
 from helpers import *  # noqa: F401,F403  (puts the guard scripts on sys.path)
 import mcp_cmd
@@ -1587,6 +1588,33 @@ class Plan5Classes(unittest.TestCase):
         many = ["docker", "run", "--entrypoint=tui-test", image, "get", "viewport"] * 400 + ["docker", "run", "--entrypoint=tui-test", image, "tape", "x"]
         self.assertEqual(required_class(many), "exploit")
 
+    def test_the_floor_after_the_work_budget_is_never_lower_than_the_exact_read(self):                # fix round 3: a `--load*` word behind the Inspector read `mutate` there and `active-scan` exactly
+        import random
+        image = "img@sha256:" + "a" * 64
+        filler = ["docker", "run", "--entrypoint=tmux", image, "ls", ";"] * 40                         # more commands than the budget of exact reads
+        for program, rest, wanted in (("inspector", ["--cli", "--load-x"], "active-scan"), ("mcp-inspector", ["--cli", "--method", "tools/list", "--loadfoo", "x"], "active-scan"),
+                                      ("/" "opt/tui-test/tui-test", ["--session", "R", "tape", "run", "x"], "exploit"), ("tui-test", ["--bogus", "get", "tape"], "exploit"),
+                                      ("tmux", ["run-shell", "id"], "mutate"), ("tui-test", ["press", "Enter"], "mutate")):
+            argv = filler + ["docker", "run", "--entrypoint=" + program, image, *rest]
+            self.assertEqual(required_class(argv), wanted, (program, rest))
+            self.assertEqual(required_class(["docker", "run", "--entrypoint=" + program, image, *rest]), wanted, (program, rest, "exact"))
+        # a `--load*` word before the image is an option of the engine, not of the Inspector: it does not raise the class
+        self.assertEqual(required_class(filler + ["docker", "run", "--load-x", "--entrypoint=inspector", image, "--cli", "--method", "tools/list"]), "mutate")
+        # the property: for every tail the floor is at least the exact class
+        words = {"tmux": ["-V", "-L", "x", "capture-pane", "-p", "send-keys", "run-shell", ";", "x;", "new-session", "list-sessions", "-f", "/dev/null", "kill-server", "x"],
+                 "tui-test": ["--session", "R", "get", "viewport", "tape", "run", "press", "Enter", "--json", "--timeout", "5", "--bogus", "-V", "agent-context", "x"],
+                 "inspector": ["--cli", "--method", "tools/list", "tools/call", "--load", "--load-x", "--transport", "http", "--server-url", "u", "--tool-arg", "a=b", "--web", "--version", "x"],
+                 "mcp-inspector": ["--cli", "--method", "initialize", "--loadmore", "--header", "A: b", "-q", "--strict", "x"]}
+        rng = random.Random(7)
+        for program, vocabulary in words.items():
+            for _ in range(600):
+                rest = [rng.choice(vocabulary) for _ in range(rng.randint(0, 7))]
+                argv = ["docker", "run", "--entrypoint=" + program, image, *rest]
+                exact = required_class(argv)
+                with unittest.mock.patch.object(tools, "_ENTRYPOINT_WORK", 0):
+                    floor = required_class(argv)
+                self.assertGreaterEqual(tools.CLASS_RANK[floor], tools.CLASS_RANK[exact], (argv, exact, floor))
+
     def test_compose_run_with_an_entrypoint_is_read_in_the_glued_and_the_spaced_form(self):          # fix round 2: `docker compose run --entrypoint=tmux svc send-keys x` read nothing
         for engine in (["docker", "compose"], ["podman", "compose"], ["nerdctl", "compose"], ["docker-compose"], ["podman-compose"], ["docker", "compose", "-f", "a.yml", "-p", "demo", "--profile", "x"],
                        ["docker-compose", "--env-file", "e", "-f", "a.yml"], ["docker", "--context", "c", "compose"]):
@@ -1737,7 +1765,10 @@ class Plan5Classes(unittest.TestCase):
                 lambda: required_class(["docker", "run", "--rm", "--entrypoint=tmux", "img"] + words), lambda: required_class(["docker", "run", "--entrypoint", "tui-test", "img"] + words),
                 lambda: required_class(["docker", "run", "--entrypoint=tmux", "img", ";"] * 64 + words), lambda: required_class(["docker", "ps"] * (len(words) // 2 + 6) + ["docker", "run", "--entrypoint=tmux", "img"] + words),
                 lambda: required_class(["docker", "-H", "docker"] * (len(words) // 3 + 3) + words), lambda: required_class(["docker", "compose", "run", "--entrypoint=tmux", "svc"] + words),
-                lambda: required_class(["docker", "run", "--entrypoint=tmux", "img", "x"] * (len(words) // 5 + 3) + words))
+                lambda: required_class(["docker", "run", "--entrypoint=tmux", "img", "x"] * (len(words) // 5 + 3) + words),
+                lambda: required_class(["docker"] + ["-H", "docker"] * (len(words) // 2 + 3) + words), lambda: required_class(["docker-compose"] + ["-f", "docker-compose"] * (len(words) // 2 + 3) + words),
+                lambda: required_class(["bash", "-c", "docker" + " -H docker" * (len(words) // 2 + 3)]), lambda: required_class(["docker", "--context", "docker"] * (len(words) // 3 + 3) + words),
+                lambda: required_class(["bash", "-c", "docker-compose" + " -f docker-compose" * (len(words) // 2 + 3)]))
 
     def read_plan5(self, words):
         return tuple(read() for read in self.readers(words))
@@ -1770,8 +1801,10 @@ class SharedReads(unittest.TestCase):
                 "distinct pieces": ["bash", "-c", ";".join("x%d y%d" % (n, n) for n in range(size // 2))],
                 "entrypoint of a container": ["docker", "run", "--entrypoint=tmux", "img"] + ["-p"] * size, "spaced entrypoint": ["docker", "run", "--entrypoint", "tui-test", "img"] + ["x"] * size,
                 "engines, each with an entrypoint": ["docker", "run", "--entrypoint=tmux", "img", ";"] * (size // 5), "many engine words": ["docker", "ps"] * (size // 2) + ["docker", "run", "--entrypoint=tmux", "img"],
-                "engine words as values": ["docker", "-H", "docker"] * (size // 3), "compose entrypoint": ["docker", "compose", "run", "--entrypoint=tmux", "svc"] + ["-p"] * size}
-    ARGV_ONLY = ("one word each", "wrappers", "distinct words", "entrypoint of a container", "spaced entrypoint", "many engine words", "engine words as values", "compose entrypoint")        # no string is cut into pieces: one basename a word, and a small constant
+                "engine words as values": ["docker", "-H", "docker"] * (size // 3), "compose entrypoint": ["docker", "compose", "run", "--entrypoint=tmux", "svc"] + ["-p"] * size,
+                "engine word as every option value": ["docker"] + ["-H", "docker"] * (size // 2), "compose file named like the engine": ["docker-compose"] + ["-f", "docker-compose"] * (size // 2),
+                "engine words as option values in a string": ["bash", "-c", "docker" + " -H docker" * (size // 2)]}
+    ARGV_ONLY = ("one word each", "wrappers", "distinct words", "entrypoint of a container", "spaced entrypoint", "many engine words", "engine words as values", "compose entrypoint", "engine word as every option value", "compose file named like the engine")        # no string is cut into pieces: one basename a word, and a small constant
 
     @staticmethod
     def tokens(argv):
@@ -1794,6 +1827,30 @@ class SharedReads(unittest.TestCase):
             self.assertLessEqual(calls[0], 3 * self.tokens(argv), name)                                                   # was 6: every shape is at 2 or below since the readers share one index
             if name in self.ARGV_ONLY:
                 self.assertLessEqual(calls[0], 1.05 * len(argv) + 16, name)                                                        # and an argv of plain words costs one per word
+
+    def test_every_word_is_walked_by_one_option_scan_at_most_whatever_stands_in_an_option_value(self):          # fix round 3: an engine word as an option value restarted the walk (0.6 s at 16 KiB, 100 s at 256)
+        def work(argv):
+            total = [0]
+            real = tools._scan_options
+
+            def counted(words, i, value_opts):
+                got = real(words, i, value_opts)
+                total[0] += max(0, got[0] - i) + 1
+                return got
+            tools._scan_options = counted
+            try:
+                required_class(argv)
+            finally:
+                tools._scan_options = real
+            return total[0]
+        shapes = {"engine word as every option value": lambda n: ["docker"] + ["-H", "docker"] * n, "compose file named like the engine": lambda n: ["docker-compose"] + ["-f", "docker-compose"] * n,
+                  "in a string": lambda n: ["bash", "-c", "docker" + " -H docker" * n], "compose in a string": lambda n: ["bash", "-c", "docker-compose" + " -f docker-compose" * n],
+                  "podman context": lambda n: ["podman", "container"] + ["--context", "podman"] * n, "entrypoint commands": lambda n: ["docker", "run", "--entrypoint=tmux", "img", "x"] * n,
+                  "values after run": lambda n: ["docker", "run"] + ["-e", "docker"] * n + ["--entrypoint=tmux", "img", "x"], "compose run values": lambda n: ["docker", "compose", "run"] + ["-e", "docker"] * n + ["svc"]}
+        for name, make in shapes.items():
+            small, large = work(make(1000)), work(make(2000))
+            self.assertLessEqual(large, 2.2 * small + 16, (name, small, large))                                  # doubling the input doubles the work: it was four times
+            self.assertLessEqual(large, 4 * self.tokens(make(2000)) + 64, name)
 
     def test_the_shared_reads_are_the_plain_reads(self):
         words = ["env", "A=1", "node", "tools/node_modules/.bin/inspector", "--cli", "--method", "tools/list", ";", "adb", "-s", "x", "shell", "pm", "clear", "x", "emulator-headless", "-avd", "x",

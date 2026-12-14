@@ -462,6 +462,14 @@ class Entrypoint(Base):
             self.assertEqual((refusal["reason"], refusal["required_class"]), ("class-too-low", "mutate"), argv)
             self.assertIsNone(qa_guard._gate(judge, argv, "cli:shopctl", "mutate")[0], argv)
 
+    def test_an_inspector_load_option_behind_forty_other_commands_is_active_scan_through_the_real_gate(self):          # fix round 3: the floor read `mutate`
+        judge = self.judge()
+        argv = ["docker", "run", "--entrypoint=tmux", self.IMAGE, "ls", ";"] * 40 + ["docker", "run", "--entrypoint=inspector", self.IMAGE, "--cli", "--load-x"]
+        self.assertEqual(tools.required_class(argv), "active-scan")
+        refusal = qa_guard._gate(judge, argv, "cli:shopctl", "mutate")[0]
+        self.assertEqual((refusal["reason"], refusal["required_class"]), ("class-too-low", "active-scan"))
+        self.assertIsNone(qa_guard._gate(judge, argv, "cli:shopctl", "active-scan")[0])
+
     def test_tape_behind_an_entrypoint_is_exploit_and_no_declared_class_of_the_plan_covers_it(self):
         judge = self.judge()
         argv = self.inner(TUI, "--session", RUN, "tape", "run", "x.tape")
@@ -634,6 +642,74 @@ class Down(Base):
         self.assertEqual((session["complete"], session["state"], session["counts"]), (True, "down", {"osc52_write": 1}))
         self.assertNotIn("unconfirmed_down", session)
         self.assertTrue(self.candidates()["complete"])
+
+
+class DownKeepsTheWorstState(Base):
+    """Fix round 3: a later `down` undoes only what the unconfirmed one changed."""
+
+    def good(self, words):
+        return (0, b"x\n", b"")
+
+    def bad(self, words):
+        return (1, b"", b"no such session\n")
+
+    def setUp(self):
+        super().setUp()
+        self.seam.exec = self.good
+        self.up("tmux")
+        (self.run_dir / "cli/tui-scratch/raw.bin").write_bytes(b"menu\n")
+
+    def unconfirmed_down(self):
+        self.seam.rm_code = 1
+        self.assertEqual(self.main("down", "--run", RUN), 4)
+        self.seam.rm_code = 0
+
+    def test_a_step_that_failed_after_the_unconfirmed_down_stays_incomplete_after_the_confirmed_one(self):
+        self.unconfirmed_down()
+        self.seam.exec = self.bad
+        self.assertEqual(self.main("step", "--run", RUN, "press", "Enter"), 4)
+        failed = self.session()["why"]
+        self.assertIn("no such session", failed)
+        self.seam.exec = self.good
+        self.assertEqual(self.main("down", "--run", RUN), 0, self.err.getvalue())
+        session = self.session()
+        self.assertEqual((session["complete"], session["state"], session["why"]), (False, "down", failed))
+        self.assertFalse(self.candidates()["complete"])
+
+    def test_a_snapshot_that_failed_in_between_is_kept_too(self):
+        self.unconfirmed_down()
+        self.seam.exec = self.bad
+        self.assertEqual(self.main("snapshot", "--run", RUN, "--name", "x"), 4)
+        self.seam.exec = self.good
+        self.assertEqual(self.main("down", "--run", RUN), 0)
+        self.assertEqual(self.session()["complete"], False)
+        self.assertNotIn("removal was not confirmed", self.session()["why"])
+
+    def test_a_reason_the_session_had_before_the_unconfirmed_down_stays_after_it(self):
+        self.seam.exec = self.bad
+        self.assertEqual(self.main("step", "--run", RUN, "press", "Enter"), 4)
+        earlier = self.session()["why"]
+        self.seam.exec = self.good
+        self.unconfirmed_down()
+        self.assertEqual((self.session()["complete"], self.session()["why"]), (False, earlier))              # the failed step is the reason; the removal did not change it
+        self.unconfirmed_down()
+        self.assertEqual(self.session()["why"], earlier)
+        self.assertEqual(self.main("down", "--run", RUN), 0, self.err.getvalue())
+        self.assertEqual((self.session()["complete"], self.session()["why"], self.session()["state"]), (False, earlier, "down"))
+
+    def test_two_unconfirmed_downs_and_a_confirmed_one_restore_a_complete_session(self):
+        self.unconfirmed_down()
+        self.unconfirmed_down()
+        self.assertEqual(self.session()["complete"], False)
+        self.assertEqual(self.main("down", "--run", RUN), 0)
+        session = self.session()
+        self.assertEqual((session["complete"], session["state"], "why" in session, "unconfirmed_down" in session), (True, "down", False, False))
+
+    def test_a_step_that_succeeds_between_changes_nothing_about_the_reason(self):
+        self.unconfirmed_down()
+        self.assertEqual(self.main("step", "--run", RUN, "press", "Enter"), 0)
+        self.assertEqual(self.main("down", "--run", RUN), 0)
+        self.assertEqual(self.session()["complete"], True)
 
 
 class Registration(unittest.TestCase):

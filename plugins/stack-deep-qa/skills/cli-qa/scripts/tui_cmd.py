@@ -710,14 +710,21 @@ def cmd_down(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
             _add(session["counts"], counts, peak=True)
     left = problem or cli_discover._clear_scratch(_scratch(ctx))
     if session is not None and problem is not None:                          # the removal was not confirmed: the raw capture was not read, so the session is not complete; it stays up, and a second `down` tries again
-        if not session.get("unconfirmed_down"):
-            session["unconfirmed_down"] = {"complete": session.get("complete", True), "why": session.get("why")}
-        session["complete"] = False
-        session["why"] = plain_text("the container removal was not confirmed (%s): its raw capture was not read" % problem, 200)
+        ours = plain_text("the container removal was not confirmed (%s): its raw capture was not read" % problem, 200)
+        mine = session.get("unconfirmed_down")
+        mine = mine if isinstance(mine, dict) else None
+        if session.get("complete", True) is False and not (mine and mine.get("changed") and session.get("why") == mine.get("ours")):
+            session["unconfirmed_down"] = {"changed": False}                 # already incomplete for a reason of its own (a failed step, a snapshot): that reason stays, this down changed nothing
+        else:
+            before = mine["before"] if mine and mine.get("changed") else {"complete": session.get("complete", True), "why": session.get("why")}
+            session["unconfirmed_down"] = {"changed": True, "ours": ours, "before": before}
+            session["complete"] = False
+            session["why"] = ours
         write_session(ctx, session)
     elif session is not None:
-        before = session.pop("unconfirmed_down", None)
-        if isinstance(before, dict):                                         # a second `down` that succeeded read the capture the first one could not
+        mine = session.pop("unconfirmed_down", None)
+        if isinstance(mine, dict) and mine.get("changed") and session.get("why") == mine.get("ours"):     # a second `down` that succeeded read the capture the first could not: it undoes what the first one changed, and only that
+            before = mine.get("before") if isinstance(mine.get("before"), dict) else {}
             session["complete"], session["why"] = before.get("complete", True), before.get("why")
             if session["why"] is None:
                 session.pop("why", None)
