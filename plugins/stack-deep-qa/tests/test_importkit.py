@@ -207,6 +207,14 @@ class Masking(Base):
                 self.assertIn("***", shown["k"], (hidden, text))
                 self.assertFalse([c for c in shown["k"] if termtext.is_hidden(c) or ord(c) < 32 and c not in "\n\r\t" or 0x7f <= ord(c) <= 0x9f], (hidden, text))      # nothing that a terminal acts on
 
+    def test_mask_string_masks_a_loose_string_like_a_leaf_of_a_parsed_tree(self):                       # stderr and the excerpt of output that did not parse
+        for text in (SECRET, "P&amp;ss&quot;w-demo-7&lt;x&gt;", "P&ss\"w\u200b-demo-7<x>", "a " + SECRET + " b P&amp;ss&quot;w-demo-7&lt;x&gt;", "P&ss\"w\x1b[0m-demo-7<x>"):
+            shown = importkit.mask_string(text)
+            self.assert_no_secret_in_any_form(shown, text)
+            self.assertEqual(shown, importkit.mask_parsed(text), text)                                  # the same text as a tree leaf
+            self.assertEqual(importkit.mask_string(shown), shown, text)
+        self.assertEqual(importkit.mask_string("plain \x1b[31mred\x1b[0m"), importkit.mask_parsed("plain \x1b[31mred\x1b[0m"))
+
     def test_a_string_that_never_settles_is_dropped_not_shown(self):                                          # the bound: a secret that is still there after the last round does not leave
         with mock.patch.object(importkit, "MASK_ROUNDS", 0):
             text = "%s and P&amp;ss&quot;w-demo-7&lt;x&gt;" % SECRET

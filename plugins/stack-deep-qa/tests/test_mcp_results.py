@@ -92,7 +92,9 @@ class Classify(unittest.TestCase):
             self.assertEqual(mcp_results.classify_check(scenario, check("wire-schema-valid", "SUCCESS"), bridged=False), "pass", scenario)
         self.assertEqual(mcp_results.classify_check("tools-list", check("x", "WARNING"), bridged=False), "pass")      # a warning is not a failure
         self.assertEqual(mcp_results.classify_check("tools-list", check("x", "SKIPPED"), bridged=False), "not_applicable")
-        self.assertEqual(mcp_results.classify_check("tools-list", {"id": "x"}, bridged=False), "pass")               # no status at all is no failure
+        for odd in ({"id": "x"}, {"id": "x", "status": None}, {"id": "x", "status": True}, {"id": "x", "status": ""}, {"id": "x", "status": 7}, {"id": "x", "status": "BROKEN"}):
+            for scenario in ("tools-list", "tools-call-simple-text"):
+                self.assertEqual(mcp_results.classify_check(scenario, odd, bridged=False), "unknown", (scenario, odd))      # never a pass: a status nobody knows proves nothing
         self.assertEqual(mcp_results.classify_check("tools-list", check("x", "failure", "lower case"), bridged=False), "fail")
 
     def test_harness_error_check_is_a_failed_run(self):
@@ -132,7 +134,7 @@ class Conformance(Base):
         self.assertRegex(wire["id"], r"MCP-[0-9a-f]{8}$")
         self.assertEqual(wire["id"], "MCP-" + importkit.sha16("mcp", "tools-list", "wire-schema", wire["signature"])[:8])
         self.assertEqual(wire["route"], "tools-list")
-        self.assertEqual(result["scored"], {"pass": 2, "fail": 1, "not_applicable": 1, "skipped_bridge": 0, "harness_error": 0})
+        self.assertEqual(result["scored"], {"pass": 2, "fail": 1, "not_applicable": 1, "skipped_bridge": 0, "harness_error": 0, "unknown": 0})
         self.assertEqual(result["set_aside"], [{"scenario": "tools-call-simple-text", "why": "bound to the suite's reference server", "checks": 1}])
         evidence = json.loads((self.run_dir / wire["evidence"][0]).read_text())
         self.assertEqual((evidence["protocolEra"], evidence["specRevision"], evidence["oracle"], evidence["id"]), ("legacy", "2025-11-25", "wire-schema", wire["id"]))
@@ -167,16 +169,37 @@ class Conformance(Base):
         self.assertIn("a failed run, not a finding", " ".join(o["message"] for o in result["other"]))
 
     def test_an_era_mismatch_in_a_run_is_a_failed_run_with_a_hint_not_candidates(self):
-        self.conformance(1, "2026-07-28", {"tools-list": [check("tools-list", "FAILURE", "UnsupportedProtocolVersion -32022: supported 2025-11-25"),
-                                                          check("wire-schema-valid", "FAILURE", "no result")],
-                                             "resources-list": [check("resources-list", "FAILURE", "x")]})
+        every = "UnsupportedProtocolVersion -32022: supported 2025-11-25"
+        self.conformance(1, "2026-07-28", {"tools-list": [check("tools-list", "FAILURE", every), check("wire-schema-valid", "FAILURE", every)],
+                                             "resources-list": [check("resources-list", "FAILURE", every)]})
         result = self.run_candidates()
         self.assertEqual(result["candidates"], [])
         self.assertEqual(len(result["failed_runs"]), 1)
         self.assertIn("--requirements 2025-11-25", result["failed_runs"][0]["hint"])
-        self.conformance(2, "2025-11-25", {"tools-list": [check("tools-list", "FAILURE", "server/discover failed")]})
+        # the check of the lifecycle itself carries it: the other failures are its consequence
+        shutil.rmtree(self.mcp / "conformance")
+        self.conformance(1, "2025-11-25", {"server-initialize": [check("initialize", "FAILURE", "server/discover failed: -32022")], "tools-list": [check("tools-list", "FAILURE", "no tools")]})
         again = self.run_candidates()
-        self.assertEqual([f["hint"] for f in again["failed_runs"]][-1][-10:], "2026-07-28")
+        self.assertEqual(again["candidates"], [])
+        self.assertEqual(again["failed_runs"][-1]["hint"][-10:], "2026-07-28")
+
+    def test_one_check_that_quotes_the_era_error_cannot_bury_the_real_failures_of_the_run(self):         # server text is data: it may hold any words
+        hostile = "see -32022 and server/discover and unsupported protocol version"
+        self.conformance(1, "2025-11-25", {"tools-list": [check("tools-list", "FAILURE", hostile)], "resources-list": [check("resources-list", "FAILURE", "no uri")],
+                                             "tools-call-simple-text": [check("wire-schema-valid", "FAILURE", "bad message")]})
+        result = self.run_candidates()
+        self.assertEqual(result["failed_runs"], [])
+        self.assertEqual(sorted(c["oracle"] + ":" + c["route"] for c in result["candidates"]),
+                         ["protocol-violation:resources-list", "protocol-violation:tools-list", "wire-schema:tools-call-simple-text"])
+        self.assertTrue(mcp_results.era_mismatch([{"status": "FAILURE", "errorMessage": hostile}]))               # a run of only such checks IS a mismatch
+        self.assertFalse(mcp_results.era_mismatch([{"status": "FAILURE", "errorMessage": hostile}, {"status": "FAILURE", "errorMessage": "other"}]))
+        self.assertFalse(mcp_results.era_mismatch([]))
+
+    def test_a_check_with_a_status_nobody_knows_is_noted_and_never_scored_as_a_pass(self):
+        self.conformance(1, "2025-11-25", {"tools-list": [check("tools-list", None), check("x", "BROKEN"), check("y", True)]})
+        result = self.run_candidates()
+        self.assertEqual((result["scored"]["unknown"], result["scored"]["pass"], result["candidates"]), (3, 0, []))
+        self.assertIn("status this importer does not know", " ".join(o["message"] for o in result["other"]))
 
     def test_bridged_scenarios_are_set_aside_with_their_reason_and_a_direct_server_keeps_them_apart(self):
         scenarios = {"elicitation-sep1034-defaults": [check("wire-schema-valid", "FAILURE", "bad")], "tools-list": [check("tools-list", "SUCCESS")]}
@@ -215,6 +238,36 @@ class Conformance(Base):
         result = self.run_candidates()
         self.assertEqual([c["route"] for c in result["candidates"]], ["tools-list"])
         self.assertEqual(result["skipped"], 1)
+
+
+class Incomplete(Base):
+    """Output of a hostile server never reads as complete, clean or empty."""
+
+    def test_an_incomplete_inventory_is_a_failed_run_never_a_quiet_empty_list(self):
+        self.inventory()
+        self.write("inventory/tools.json", {"schema": "deep-qa/mcp-inventory@1", "kind": "tools", "tools": [], "complete": False,
+                                            "failures": [{"method": "tools/list", "status": "unparsed", "reason": "the call did not answer (unparsed)"}]})
+        result = self.run_candidates()
+        self.assertEqual(len(result["failed_runs"]), 1)
+        self.assertIn("incomplete", result["failed_runs"][0]["why"])
+        self.assertEqual(result["candidates"], [])
+
+    def test_an_oversize_inventory_file_is_reported_not_skipped_quietly(self):
+        self.inventory()
+        path = self.mcp / "inventory/tools.json"
+        with open(path, "wb") as handle:
+            handle.write(b"[" + b"1," * (importkit.JSON_BYTES // 2 + 10) + b"1]")
+        result = self.run_candidates()
+        self.assertEqual(result["skipped"], 1)
+        self.assertEqual([f["source"] for f in result["failed_runs"]], ["inventory/tools.json"])
+        self.assertIn("could not be read", result["failed_runs"][0]["why"])
+
+    def test_a_call_whose_answer_was_unreadable_is_a_failed_run(self):
+        for n, status in ((1, "unparsed"), (2, "output_too_large")):
+            self.call(n, "tools/list", status, 0, result={"unparsed": "x"})
+        result = self.run_candidates()
+        self.assertEqual(sorted(f["source"] for f in result["failed_runs"]), ["calls/1.json", "calls/2.json"])
+        self.assertEqual(result["candidates"], [])
 
 
 class Calls(Base):

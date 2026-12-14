@@ -3,7 +3,7 @@
 `up --run R --target mcp:NAME` brings the target of the confirmed scope up:
 
 - a `stdio` server is started in its own container (`qa-<run>-mcp`, the image of its Compose service or the project's binary, `--network none`, the runner of `target_run`) with the
-  pinned Node and `mcp-proxy` mounted read-only. `mcp-proxy --host <loopback> --port <BRIDGE_PORT> --server stream --upstreamProtocol <auto|legacy|modern> -- <the target's own run>`
+  pinned Node and `mcp-proxy` mounted read-only. `mcp-proxy --host <loopback> --port <BRIDGE_PORT> --server stream --upstreamProtocol <legacy|modern> -- <the target's own run>`
   serves it as Streamable HTTP on the loopback of THAT container's own network namespace, so the bridge is reachable from nowhere else. The Node tools (the Inspector, the
   conformance suite) run in their own containers that share that namespace (`--network container:qa-<run>-mcp`; `provision.node_argv`). An image with no glibc loader (musl, Alpine)
   cannot run the pinned Node: `up` says so and exits 4 (`unsupported`); the server is then reached through a transport `http` target, never by spawning it from the Inspector.
@@ -82,6 +82,7 @@ MAX_STDOUT_BYTES = importkit.JSON_BYTES
 MAX_LOG_BYTES = 262144
 MAX_ARGS_JSON = 65536
 EXCERPT_CHARS = 2000
+EXCERPT_WINDOW = 65536
 INVENTORY_SCHEMA = "deep-qa/mcp-inventory@1"
 CALL_SCHEMA = "deep-qa/mcp-call@1"
 ENDPOINT_SCHEMA = "deep-qa/mcp-endpoint@1"
@@ -89,7 +90,9 @@ INVOCATION_SCHEMA = "deep-qa/mcp-invocation@1"
 MODERN_REVISION = "2026-07-28"
 REQUIREMENTS = (MODERN_REVISION, "2025-11-25")
 ERA_CHOICES = ("auto", "legacy", "modern")
-UPSTREAM_CHOICES = ("auto", "legacy", "modern")
+UPSTREAM_CHOICES = ("legacy", "modern")      # never `auto`: it may spawn a stdio target twice (PF-34)
+INVENTORY_DEADLINE = 900.0               # seconds for every call of one inventory together: MAX_PAGES of slow pages cannot run for hours
+INCOMPLETE = ("unparsed", "output_too_large", "incomplete")      # an answer that cannot be read as complete: a failure of the inventory, never an empty list
 LIST_METHODS = ("tools/list", "resources/list", "resources/templates/list", "prompts/list")
 INSPECTOR_METHODS = ("initialize",) + LIST_METHODS + ("tools/call", "resources/read", "prompts/get")
 INVENTORY_FILES = {"initialize": "initialize.json", "tools": "tools.json", "resources": "resources.json", "prompts": "prompts.json"}
@@ -182,7 +185,17 @@ def split_env(env: Mapping[str, str]) -> Tuple[Dict[str, str], Dict[str, str]]:
     return fixed, named
 
 
-_ENVELOPE_ERA = re.compile(r"-32022|unsupported[ _-]?protocol[ _-]?version|server/discover", re.I)
+ERA_CODE = -32022                  # JSON-RPC UnsupportedProtocolVersion
+
+
+def structured_code(found: Mapping[str, Any]) -> Optional[int]:
+    """The integer JSON-RPC code of an error envelope: its own `code`, or the `code` of its `error` or `data` object. Text is never searched: a server writes the text."""
+    for holder in (found, found.get("error"), found.get("data")):
+        if isinstance(holder, dict):
+            code = holder.get("code")
+            if isinstance(code, int) and not isinstance(code, bool):
+                return code
+    return None
 
 
 def envelope(stderr: str) -> Optional[Dict[str, Any]]:
@@ -205,14 +218,14 @@ def classify_exit(code: int, stderr: str) -> str:
     """What an Inspector exit code means (TOOLS5 3.2): 0 `ok`, 1 `error` (usage or unexpected), 2 `no_app`, 3 `auth`, 4 `unreachable`, 5 `tool_error` (`isError` or a JSON-RPC error), 6 `strict`,
     7 to 10 `verdict`, 11 `rate_limited`, 12 `guard_refused` (the Inspector's OAuth destination guard), 13 `nothing_to_verify`, 14 `stdio_down`; anything else `unknown`. Two things read the stderr
     first: a misspelled Inspector flag is forwarded to the server, the Inspector warns and exits 0 (`misspelled_flag`, a failure of the step), and an error envelope that says the
-    protocol version is not supported (`-32022`, a failed `server/discover`) on a non-zero exit is `era_mismatch`: the wrong era was asked for (the hint is `--era`)."""
+    protocol version is not supported on a non-zero exit is `era_mismatch`: the wrong era was asked for. It is read from the STRUCTURED code only (`code == -32022` in the envelope, its
+    `error` or its `data`), never from words in a message: a server writes the words."""
     text = stderr or ""
     if _MISSPELLED in text:
         return "misspelled_flag"
     if code != 0:
         found = envelope(text)
-        shown = json.dumps(found) if found is not None else ""
-        if found is not None and (_ENVELOPE_ERA.search(shown) and code in (1, 4, 5)):
+        if found is not None and code in (1, 4, 5) and structured_code(found) == ERA_CODE:
             return "era_mismatch"
     return _EXIT_NAMES.get(code, "unknown") if isinstance(code, int) else "unknown"
 
@@ -229,9 +242,9 @@ def conformance_argv(url: str, requirements: str, scenario: Optional[str] = None
     return words
 
 
-def bridge_command(launch: "target_run.Launch", lock: dict, *, upstream: str = "auto") -> List[str]:
+def bridge_command(launch: "target_run.Launch", lock: dict, *, upstream: str = "legacy") -> List[str]:
     """The command the bridge container runs: the pinned node, `mcp-proxy` bound to the loopback of its own namespace on `BRIDGE_PORT` as Streamable HTTP, speaking `upstream` to the target
-    (`auto` probes `server/discover` first), then `--` and the target's own `run` words."""
+    (`legacy` or `modern`: `auto` may spawn the target twice and is never passed), then `--` and the target's own `run` words."""
     if upstream not in UPSTREAM_CHOICES:
         raise ValueError("--upstream is one of %s" % ", ".join(UPSTREAM_CHOICES))
     if not launch.run:
@@ -270,6 +283,7 @@ class Endpoint:
     transport: str
     container: str
     target: Optional[str] = None          # `mcp:NAME`, the scope target `up` was started for: the later commands default to it
+    upstream: Optional[str] = None        # the era the bridge speaks to a stdio server (`legacy` or `modern`)
 
     @property
     def netns(self) -> str:
@@ -299,14 +313,16 @@ def read_endpoint(run_dir: Path, run_id: str) -> Endpoint:
     except ValueError:
         raise Stop(5, "endpoint.json holds a URL the tools cannot be given")
     target = document.get("target")
-    return Endpoint(document["url"], document["transport"], document["container"], target if isinstance(target, str) and target.startswith("mcp:") else None)
+    upstream = document.get("upstream")
+    return Endpoint(document["url"], document["transport"], document["container"], target if isinstance(target, str) and target.startswith("mcp:") else None,
+                    upstream if upstream in UPSTREAM_CHOICES else None)
 
 
 def write_endpoint(run_dir: Path, endpoint: Endpoint) -> None:
     folder = Path(run_dir) / SURFACE
     folder.mkdir(parents=True, exist_ok=True)
     write_json_atomic(endpoint_path(run_dir), {"schema": ENDPOINT_SCHEMA, "url": endpoint.url, "transport": endpoint.transport, "container": endpoint.container,
-                                                   "target": endpoint.target})
+                                                   "target": endpoint.target, "upstream": endpoint.upstream})
 
 
 # ---------------------------------------------------------------- one prepared run
@@ -493,9 +509,16 @@ def _counts_of(method: str, payload: Any) -> Dict[str, int]:
     return counts
 
 
+def _excerpt(text: str, limit: int = EXCERPT_CHARS, *, tail: bool = False) -> str:
+    """A short text of what a server or the Inspector printed, cleaned and masked in every form a layer could have hidden a secret in (`importkit.mask_string`: the same fixed point
+    `mask_parsed` uses for every string), white space folded. Only the first (or last, with `tail`) `EXCERPT_WINDOW` characters are read; a secret at the edge of the window is not in the part shown."""
+    window = text[-EXCERPT_WINDOW:] if tail else text[:EXCERPT_WINDOW]
+    shown = _BRIEF_RE.sub(" ", importkit.mask_string(window)).strip()
+    return shown[-limit:] if tail else shown[:limit]
+
+
 def _stderr_text(err: str) -> str:
-    shown = termtext.clean(err[-8192:], tokens=True).text
-    return secrets_scrub.scrub(shown)[-EXCERPT_CHARS:]
+    return _excerpt(err, tail=True)
 
 
 def run_inspector(ctx: Ctx, words: Sequence[str], *, era: str, method: str) -> Call:
@@ -521,18 +544,27 @@ def run_inspector(ctx: Ctx, words: Sequence[str], *, era: str, method: str) -> C
     termtext.quarantine(quarantine, "call-%d.stderr" % n, err.encode("utf-8", "surrogatepass"))
     status = classify_exit(code, err)
     parsed: Any = None
-    if out.strip() and len(out) <= MAX_STDOUT_BYTES:
+    too_big = len(out) > MAX_STDOUT_BYTES
+    if out.strip() and not too_big:
         try:
             parsed = loads_bounded(out, importkit.JSON_DEPTH)
         except ValueError:
             parsed = None
-    hidden = hidden_counts(parsed, err) if parsed is not None else hidden_counts(None, out, err)
+    hidden = hidden_counts(parsed, err) if parsed is not None else hidden_counts(None, out[:EXCERPT_WINDOW], err[-EXCERPT_WINDOW:])
+    result: Any = None
     if parsed is not None:
-        result: Any = importkit.mask_parsed(parsed, ctx.root)
+        try:
+            result = importkit.mask_parsed(parsed, ctx.root)
+        except ValueError:                                  # more nodes than a tree may hold: the server's size, never a usage error of ours
+            result = {"too_large": True}
+            status = "output_too_large" if status == "ok" else status
     elif out.strip():
-        result = {"unparsed": importkit.clip(out, EXCERPT_CHARS)}                  # not JSON: a short cleaned and masked excerpt, never the bytes
-    else:
-        result = None
+        result = {"unparsed": _excerpt(out)}                # not JSON within the limits: a short cleaned and masked excerpt, never the bytes
+        if too_big:
+            result["too_large"] = True
+        status = "unparsed" if status == "ok" else status
+    elif status == "ok":
+        status = "unparsed"                                 # an answer of nothing is not an answer: it is never an empty list
     call = Call(n, method, era, cls, code, status, result, _stderr_text(err), {}, hidden, seconds, redact_argv(words))
     call.counts = _counts_of(method, call.payload())
     write_json_atomic(path, {"schema": CALL_SCHEMA, "n": n, "method": method, "era": era, "class": cls, "target": ctx.target, "transport": ctx.endpoint.transport,
@@ -574,39 +606,61 @@ def _write_inventory(ctx: Ctx, kind: str, document: Mapping[str, Any]) -> None:
     write_json_atomic(folder / INVENTORY_FILES[kind], {"schema": INVENTORY_SCHEMA, "kind": kind, **document})
 
 
-def _list_all(ctx: Ctx, method: str, era: str) -> Tuple[Dict[str, List[Any]], int, Optional[Call], bool]:
-    """Every page of one list method: `({key: items}, pages, the failing call or None, complete)`; `nextCursor` is followed up to `MAX_PAGES`."""
+def _list_all(ctx: Ctx, method: str, era: str, deadline: float) -> Tuple[Dict[str, List[Any]], int, Optional[Dict[str, Any]]]:
+    """Every page of one list method: `({key: items}, pages, failure or None)`. `nextCursor` is followed up to `MAX_PAGES` and until `deadline` (a `time.monotonic` value). A list that ends any
+    other way than by a page with no cursor is a failure, never a complete list: a failing call (its status), an answer that could not be read, a cursor that cannot be followed
+    (`unusable cursor`: not what `_CURSOR_RE` allows; `repeated cursor`), the page limit and the deadline."""
     assert ctx.endpoint is not None
     _file, key = ITEMS_OF[method]
     items: List[Any] = []
     cursor: Optional[str] = None
     seen: set = set()
     pages = 0
+
+    def failure(status: str, reason: str, call: Optional[Call] = None) -> Dict[str, Any]:
+        return {"method": method, "status": status, "exit": call.exit if call is not None else 0, "call": call.n if call is not None else None, "reason": reason}
     while pages < MAX_PAGES:
+        if time.monotonic() > deadline:
+            return {key: items}, pages, failure("incomplete", "inventory deadline: %d seconds for every call together" % INVENTORY_DEADLINE)
         call = run_inspector(ctx, inspector_argv(ctx.endpoint.url, method, era=era, cursor=cursor), era=era, method=method)
         if not call.ok:
-            return {key: items}, pages, call, False
+            return {key: items}, pages, failure(call.status, "the call did not answer (%s)" % call.status, call)
         pages += 1
         payload = call.payload()
         if isinstance(payload, dict) and isinstance(payload.get(key), list):
             items += payload[key]
         cursor = payload.get("nextCursor") if isinstance(payload, dict) else None
-        if not isinstance(cursor, str) or not cursor or cursor in seen or _CURSOR_RE.fullmatch(cursor) is None:
-            return {key: items}, pages, None, True
+        if cursor is None or cursor == "":
+            return {key: items}, pages, None
+        if not isinstance(cursor, str) or _CURSOR_RE.fullmatch(cursor) is None:
+            return {key: items}, pages, failure("incomplete", "unusable cursor: the server's nextCursor cannot be passed on the command line", call)
+        if cursor in seen:
+            return {key: items}, pages, failure("incomplete", "repeated cursor: the server's pages go round in a circle", call)
         seen.add(cursor)
-    return {key: items}, pages, None, False
+    return {key: items}, pages, failure("incomplete", "page limit: more than %d pages" % MAX_PAGES)
 
 
 FATAL = ("unreachable", "stdio_down", "auth", "rate_limited", "misspelled_flag", "era_mismatch", "error", "unknown", "guard_refused")
 
 
-def _hint(status: str, era: str) -> str:
-    return {"era_mismatch": "the server does not speak the era asked for (%s): run the inventory with --era auto, or --era %s" % (era, "legacy" if era == "modern" else "modern"),
-            "unreachable": "the server is not answering on the bridge: check `up`, and mcp_cmd.py down then up again",
-            "stdio_down": "the stdio server never came up or exited early: read the container's log",
-            "auth": "the server wants authentication, which the plugin does not pass yet",
-            "rate_limited": "the server answered 429: wait, then run again",
-            "misspelled_flag": "the Inspector was given a flag it does not know (the command is wrong, not the server)"}.get(status, "see the call file")
+def _other_upstream(ctx: Ctx) -> str:
+    return "legacy" if ctx.endpoint is not None and ctx.endpoint.upstream == "modern" else "modern"
+
+
+def _hint(status: str, era: str, ctx: Optional[Ctx] = None) -> str:
+    stdio = ctx is not None and ctx.endpoint is not None and ctx.endpoint.transport == "stdio"
+    step = ("; the bridge speaks %s to the server: run mcp_cmd.py down, then mcp_cmd.py up --upstream %s, then the inventory again (nothing restarts by itself)"
+            % (ctx.endpoint.upstream or "legacy", _other_upstream(ctx))) if stdio and ctx is not None and ctx.endpoint is not None else ""
+    hints = {"era_mismatch": "the server does not speak the era asked for (%s): run the inventory with --era auto, or --era %s%s" % (era, "legacy" if era == "modern" else "modern", step),
+             "unreachable": "the server is not answering on the bridge: check `up`, and mcp_cmd.py down then up again%s" % (" (a modern-only server needs up --upstream modern)" if step else ""),
+             "stdio_down": "the stdio server never came up or exited early: read the container's log",
+             "auth": "the server wants authentication, which the plugin does not pass yet",
+             "rate_limited": "the server answered 429: wait, then run again",
+             "misspelled_flag": "the Inspector was given a flag it does not know (the command is wrong, not the server)",
+             "unparsed": "the answer could not be read as JSON within the limits (size %d bytes, depth %d): the inventory is incomplete, not empty" % (MAX_STDOUT_BYTES, importkit.JSON_DEPTH),
+             "output_too_large": "the answer holds more than %d values: the inventory is incomplete, not empty" % importkit.MAX_TREE_NODES,
+             "incomplete": "the list stopped before its last page: the inventory is incomplete"}
+    return hints.get(status, "see the call file" + (step if status in ("error", "tool_error", "unknown") else ""))
 
 
 def cmd_inventory(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
@@ -640,35 +694,36 @@ def cmd_inventory(args: argparse.Namespace, root: Path, environ: Mapping[str, st
     pages: Dict[str, Dict[str, int]] = {kind: {} for kind in results}
     skipped: Dict[str, str] = {}
     failures: List[Dict[str, Any]] = []
+    deadline = started + INVENTORY_DEADLINE
     for method in LIST_METHODS:
         kind, key = ITEMS_OF[method]
         if isinstance(capabilities, dict) and CAPABILITY_OF[method] not in capabilities:
             skipped[method] = "the server does not declare the %s capability" % CAPABILITY_OF[method]
             results[kind].setdefault(key, [])
             continue
-        listed, count, bad, complete = _list_all(ctx, method, found)
-        summary["calls"] += count + (1 if bad is not None else 0)
+        listed, count, bad = _list_all(ctx, method, found, deadline)
+        summary["calls"] += count + (1 if bad is not None and bad.get("call") is not None and bad["status"] != "incomplete" else 0)
         results[kind].update(listed)
         pages[kind][key] = count
         if bad is not None:
-            failures.append({"method": method, "status": bad.status, "exit": bad.exit, "call": bad.n})
-            if bad.status in FATAL:
+            failures.append(bad)
+            if bad["status"] in FATAL:
                 break
-        elif not complete:
-            failures.append({"method": method, "status": "incomplete", "exit": 0, "call": None})
     for kind in ("tools", "resources", "prompts"):
-        _write_inventory(ctx, kind, {"era": found, "protocol_version": version, **results[kind], "pages": pages[kind],
-                                     "skipped": {m: why for m, why in skipped.items() if ITEMS_OF[m][0] == kind}, "failures": [f for f in failures if ITEMS_OF[f["method"]][0] == kind]})
+        mine = [f for f in failures if ITEMS_OF[f["method"]][0] == kind]
+        _write_inventory(ctx, kind, {"era": found, "protocol_version": version, **results[kind], "pages": pages[kind], "complete": not mine,
+                                     "skipped": {m: why for m, why in skipped.items() if ITEMS_OF[m][0] == kind}, "failures": mine})
     fatal = [f for f in failures if f["status"] in FATAL]
+    broken = [f for f in failures if f["status"] in FATAL + INCOMPLETE]
     seconds = round(time.monotonic() - started, 3)
-    note = {"scanner": INSPECTOR, "status": "failed" if fatal else "ran", "exit": fatal[0]["exit"] if fatal else 0, "results": summary["calls"], "seconds": seconds}
-    if fatal:
-        note["error"] = "%s on %s: %s" % (fatal[0]["status"], fatal[0]["method"], _hint(fatal[0]["status"], found))
+    note = {"scanner": INSPECTOR, "status": "failed" if broken else "ran", "exit": broken[0]["exit"] if broken else 0, "results": summary["calls"], "seconds": seconds}
+    if broken:
+        note["error"] = "%s on %s: %s" % (broken[0]["status"], broken[0]["method"], _hint(broken[0]["status"], found, ctx))
     cmdkit.ledger_note(root, ctx.run_id, note, surface=SURFACE)
     counts = {kind: sum(len(v) for v in results[kind].values() if isinstance(v, list)) for kind in results}
     sys.stdout.write(json.dumps({"tool": INSPECTOR, "out": str(inventory_dir(ctx.run_dir)), "era": found, "protocol_version": version, "calls": summary["calls"], "counts": counts,
                                  "skipped": skipped, "failures": failures, "status": note["status"]}) + "\n")
-    return 4 if fatal else 0
+    return 4 if broken else 0
 
 
 def _node_command(ctx: Ctx, words: Sequence[str]) -> List[str]:
@@ -680,7 +735,7 @@ def _node_command(ctx: Ctx, words: Sequence[str]) -> List[str]:
 
 def _inventory_failed(ctx: Ctx, call: Call, era: str, started: float, summary: Mapping[str, Any]) -> int:
     """The inventory could not start: a failed run with a hint, no candidate (a first call that cannot be answered is not a defect of the server)."""
-    hint = _hint(call.status, era)
+    hint = _hint(call.status, era, ctx)
     note = {"scanner": INSPECTOR, "status": "failed", "exit": call.exit, "results": 0, "seconds": round(time.monotonic() - started, 3),
             "error": "%s: %s" % (call.status, hint)}
     cmdkit.ledger_note(ctx.root, ctx.run_id, note, surface=SURFACE)
@@ -762,7 +817,7 @@ def cmd_up(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> 
         return 0
     mounts = _mounts_for(ctx, [PROXY])
     known = read_found_era(ctx.run_dir)
-    upstream = args.upstream or (known["era"] if known else "auto")
+    upstream = args.upstream or (known["era"] if known else "legacy")           # never `auto`: it may spawn a stdio target twice
     image: Optional[str] = None
     if launch.binary is None:
         image = "sha256:" + "0" * 64 if ctx.dry else _service_image(ctx)
@@ -792,7 +847,7 @@ def cmd_up(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> 
         raise Stop(4, "the bridge could not start: %s" % reason)
     container = target_run.name(ctx.run_id, TARGET_ROLE)
     _await_bridge(ctx, container)
-    write_endpoint(ctx.run_dir, Endpoint(bridge_url(), "stdio", container, ctx.target))
+    write_endpoint(ctx.run_dir, Endpoint(bridge_url(), "stdio", container, ctx.target, upstream))
     sys.stdout.write(json.dumps({"tool": "bridge", "url": bridge_url(), "transport": "stdio", "container": container, "started": True, "upstream": upstream}) + "\n")
     return 0
 
@@ -910,7 +965,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("up", help="start the target behind the bridge (stdio) or find its published URL (http)", allow_abbrev=False)
     common_args(p, target=True)
-    p.add_argument("--upstream", choices=UPSTREAM_CHOICES, help="the era the bridge speaks to the server (default: the era an inventory found, else auto)")
+    p.add_argument("--upstream", choices=UPSTREAM_CHOICES, help="the era the bridge speaks to the server (default: the era an inventory found, else legacy; never auto)")
     p.set_defaults(func=cmd_up)
     p = sub.add_parser("inventory", help="initialize, then list the tools, resources, templates and prompts", allow_abbrev=False)
     common_args(p)

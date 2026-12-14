@@ -220,6 +220,12 @@ def _mask_string(text: str, scope: Optional[Path]) -> str:
     return "***" if _mask_once(shown, scope) is not None else shown
 
 
+def mask_string(text: str, scope: Optional[Path] = None) -> str:
+    """One string that is NOT part of a parsed tree (a stderr, an excerpt of output that did not parse), cleaned and masked exactly as `mask_parsed` masks each of its strings: every view that
+    holds a secret value (entity-decoded, with hidden characters cut), to a bounded fixed point, then `termtext.clean` and the shape pass."""
+    return _mask_string(text if isinstance(text, str) else str(text), scope)
+
+
 def mask_parsed(value: Any, scope: Optional[Path] = None) -> Any:
     """A copy of a parsed JSON tree with every string (keys included) cleaned (`termtext.clean`) and masked. `scope` is the project root whose secret values apply
     (default: the project of the enclosing `secrets_scrub.active` block). A tree deeper than `MAX_TREE_DEPTH` or with more than `MAX_TREE_NODES` nodes is refused

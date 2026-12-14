@@ -20,7 +20,7 @@ empty folders its mounts need, and for a `binary` target the run's own copy of t
 
 | Transport in the scope | What `up` does | Where the Node tools run |
 |---|---|---|
-| `stdio` | starts `qa-<run>-mcp` from the image of the target's Compose service (or the project's binary in the plain Debian image), `--network none`, read-only root, no capability, the project read-only at `/project` and its own empty folder `runs/<run>/mcp/target/` at `/scratch`; runs the pinned Node with `mcp-proxy` mounted read-only: `--host <loopback> --port <BRIDGE_PORT> --server stream --upstreamProtocol <era> -- <the target's run>` | `--network container:qa-<run>-mcp`: the bridge listens on the loopback of that container's own network namespace, so nothing else can reach it |
+| `stdio` | starts `qa-<run>-mcp` from the image of the target's Compose service (or the project's binary in the plain Debian image), `--network none`, read-only root, no capability, the project read-only at `/project` and its own empty folder `runs/<run>/mcp/target/` at `/scratch`; runs the pinned Node with `mcp-proxy` mounted read-only: `--host <loopback> --port <BRIDGE_PORT> --server stream --upstreamProtocol <legacy|modern> -- <the target's run>` | `--network container:qa-<run>-mcp`: the bridge listens on the loopback of that container's own network namespace, so nothing else can reach it |
 | `http` | starts nothing: the URL is the loopback port `env.json` publishes for the target's service, judged as a URL target (`scanrun.choose_route`) | `--network container:qa-<run>-fwd`, the run's forwarder |
 
 `BRIDGE_PORT` is a named constant of `mcp_cmd.py` (the default `mcp-proxy` bind is every interface, so `--host` is always passed). The container names are
@@ -30,9 +30,11 @@ a `node-<tool>` name, never by image. `down` removes the run's target and Node t
 A glibc loader is needed: the pinned Node is a glibc build. `up` first runs the pinned Node's version in the target's image; if that fails (a musl image such as Alpine) it
 stops with exit 4 and says so. The way out is `transport: http` from a Compose service, not spawning the server from the Inspector.
 
-`up` asks `mcp-proxy` to speak `auto` to a stdio server the first time (it probes `server/discover` before it falls back). Once an inventory has found the era, the next
-`up` passes that era explicitly (`--upstream legacy|modern` forces one): `auto` can spawn a stdio target twice, and a server with side effects at start is not asked to do
-that again. Whether `auto` spawns it twice is UNVERIFIED (the live task, Task 19, records it).
+`up` never asks `mcp-proxy` to speak `auto` to a stdio server: the proxy's own era probe can spawn the target twice, and a server with side effects at start is not asked to do
+that. The bridge speaks `legacy` to the server unless `--upstream legacy|modern` says otherwise (or an earlier inventory found the era: `inventory/initialize.json`); the era is
+recorded in `endpoint.json` as `upstream`. A modern-only server is reached with `up --upstream modern`. When the inventory finds that the era does not fit, it ends as a failed run
+whose hint names the next step, `mcp_cmd.py down`, then `mcp_cmd.py up --upstream modern` (or `legacy`), then the inventory again. Nothing restarts by itself. An `http` target has no
+bridge and no `--upstream`.
 
 ## Files
 
@@ -60,7 +62,18 @@ leaves `<C1 9B>31m` in the file.
 to the server and exits 0 with a warning on stderr (`misspelled_flag`, a failed step), and an error envelope that names `-32022` or a failed `server/discover` is `era_mismatch`.
 
 `inventory` stops with a failed run (exit 4, a ledger note `failed`, a hint) for `unreachable`, `stdio_down`, `auth`, `rate_limited`, `era_mismatch` and `misspelled_flag` on the
-first call. A first call that cannot be answered is never a finding. A server that answered once and then did not is `server-down`.
+first call. A first call that cannot be answered is never a finding. `inventory` also fails, and never reports an empty list, when an answer cannot be trusted as complete:
+
+| `status` of the call | Meaning |
+|---|---|
+| `unparsed` | exit 0, but the output is empty, over the size limit, nested deeper than the limit or not JSON |
+| `output_too_large` | the JSON holds more values than the tree limit allows |
+| `incomplete` (in `failures`) | a list that ended any way but a last page: a `nextCursor` that cannot be passed on a command line (`unusable cursor`), a repeated cursor, the page limit (`MAX_PAGES`) or the deadline for one inventory (`INVENTORY_DEADLINE`, all calls together) |
+
+A list file of such an inventory has `complete: false` and its `failures`; the ledger note is `failed`, the exit code 4, and `mcp_results.py` reports the file as a failed run. The excerpt of an
+unparsed answer and the stderr of every call are masked in every form a secret can hide in, like every string of a parsed answer.
+
+A server that answered once and then did not is `server-down`.
 
 ## What the importer makes of the calls
 

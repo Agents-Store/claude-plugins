@@ -145,7 +145,7 @@ class Base(unittest.TestCase):
 
     def endpoint(self, transport="stdio"):
         container = "qa-%s-%s" % (RUN, "mcp" if transport == "stdio" else "fwd")
-        mcp_cmd.write_endpoint(self.run_dir, mcp_cmd.Endpoint(LOOP, transport, container, "mcp:demo-server"))
+        mcp_cmd.write_endpoint(self.run_dir, mcp_cmd.Endpoint(LOOP, transport, container, "mcp:demo-server", "legacy" if transport == "stdio" else None))
 
     def judge(self):
         return qa_guard.Judge(self.root, qa_guard.load_state(self.root), None, None)
@@ -213,7 +213,12 @@ class Builders(Base):
         self.assertIsNone(mcp_cmd.envelope('{"error":"x"}\nplain last line'))
         self.assertIsNone(mcp_cmd.envelope(""))
         self.assertEqual(mcp_cmd.classify_exit(4, '{"error":"UnsupportedProtocolVersion","code":-32022}'), "era_mismatch")
-        self.assertEqual(mcp_cmd.classify_exit(1, '{"error":"server/discover failed"}'), "era_mismatch")
+        self.assertEqual(mcp_cmd.classify_exit(1, '{"error":{"code":-32022,"message":"x"}}'), "era_mismatch")
+        self.assertEqual(mcp_cmd.classify_exit(5, '{"error":"x","data":{"code":-32022,"supported":["2025-11-25"]}}'), "era_mismatch")
+        for text in ('{"error":"UnsupportedProtocolVersion"}', '{"error":"server/discover failed"}', '{"error":"x -32022 y","code":-32000}', '{"code":"-32022"}', '{"code":true}',
+                     '{"error":"unsupported protocol version","message":"-32022"}', 'UnsupportedProtocolVersion -32022 {"error":"x"}'):
+            self.assertNotEqual(mcp_cmd.classify_exit(4, text), "era_mismatch", text)                       # words are a server's text; only the structured code counts
+        self.assertEqual(mcp_cmd.classify_exit(0, '{"code":-32022}'), "ok")                                   # an exit of 0 is never a mismatch
         self.assertEqual(mcp_cmd.classify_exit(3, '{"error":"auth_required"}'), "auth")
 
     def test_a_misspelled_inspector_flag_warning_fails_the_step(self):
@@ -308,7 +313,7 @@ class Bridge(Base):
         self.assertIn("--name=qa-%s-mcp" % RUN, bridge)
         after = bridge[bridge.index("--host"):]
         self.assertEqual(after[:6], ["--host", "127.0.0.1", "--port", str(mcp_cmd.BRIDGE_PORT), "--server", "stream"])
-        self.assertEqual(after[6:8], ["--upstreamProtocol", "auto"])
+        self.assertEqual(after[6:8], ["--upstreamProtocol", "legacy"])                                  # never `auto`: it may spawn the target twice
         self.assertEqual(after[8:], ["--", "node", "server.js"])                                          # the target's own run, after the separator
         self.assertEqual(sum(1 for w in bridge if w in ("--host", "-p", "--publish")), 1)                 # no published port
         self.assertNotIn("--net=host", bridge)
@@ -386,7 +391,7 @@ class Bridge(Base):
     def test_up_reads_the_era_an_inventory_found_instead_of_asking_the_proxy_to_probe_again(self):
         self.assertEqual(self.main("up", "--run", RUN, "--target", "mcp:demo-server", "--dry-run"), 0)
         first = [json.loads(line) for line in self.out.getvalue().splitlines()]
-        self.assertEqual(first[1][first[1].index("--upstreamProtocol") + 1], "auto")
+        self.assertEqual(first[1][first[1].index("--upstreamProtocol") + 1], "legacy")
         mcp_cmd.write_endpoint(self.run_dir, mcp_cmd.Endpoint(LOOP, "stdio", "qa-%s-mcp" % RUN))
         folder = self.run_dir / "mcp/inventory"
         folder.mkdir(parents=True)
@@ -398,6 +403,19 @@ class Bridge(Base):
         self.out = io.StringIO()
         self.assertEqual(self.main("up", "--run", RUN, "--target", "mcp:demo-server", "--dry-run", "--upstream", "legacy"), 0)
         self.assertEqual(json.loads(self.out.getvalue().splitlines()[1])[json.loads(self.out.getvalue().splitlines()[1]).index("--upstreamProtocol") + 1], "legacy")
+
+    def test_up_never_asks_the_proxy_to_probe_the_era_itself(self):                                  # PF-34: `auto` may spawn a stdio target twice
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            mcp_cmd.build_parser().parse_args(["up", "--run", RUN, "--target", "mcp:demo-server", "--upstream", "auto"])
+        with self.assertRaises(ValueError):
+            mcp_cmd.bridge_command(target_run.launch_of(qa_guard.need_scope(self.root), "mcp:demo-server", root=self.root), self.lock, upstream="auto")
+        for extra, want in (((), "legacy"), (("--upstream", "modern"), "modern"), (("--upstream", "legacy"), "legacy")):
+            self.fake.calls.clear()
+            self.assertEqual(self.main("up", "--run", RUN, "--target", "mcp:demo-server", *extra), 0, self.err.getvalue())
+            bridge = next(c for c in self.fake.commands() if any(w.endswith("/mcp-proxy") for w in c))
+            self.assertEqual(bridge[bridge.index("--upstreamProtocol") + 1], want)
+            self.assertNotIn("auto", bridge)
+            self.assertEqual(mcp_cmd.read_endpoint(self.run_dir, RUN).upstream, want)
 
     def test_an_http_target_is_reached_through_the_forwarder_and_nothing_is_started(self):
         with mock.patch.object(mcp_cmd.scanrun.sandbox, "published_ports", lambda root, run: frozenset({49153})):
@@ -490,11 +508,8 @@ class Inventory(Base):
         listed = [c for c in self.fake.commands() if "tools/list" in c]
         self.assertEqual(listed[1][listed[1].index("--cursor") + 1], "page2")
         self.assertEqual(tools.inspector_class(listed[1][listed[1].index("--cli"):]), "observe")        # a paginated list stays `observe`
-        # a server that returns the same cursor forever is read once more and stopped
-        self.fake.calls.clear()
-        self.fake.replies["tools/list"] = [inspector_reply({"result": {"tools": [{"name": "a"}], "nextCursor": "same"}})]
-        self.assertEqual(self.main("inventory", "--run", RUN), 0, self.err.getvalue())
-        self.assertLessEqual(sum(1 for c in self.fake.commands() if "tools/list" in c), 3)
+        self.assertEqual(self.last_json()["failures"], [])
+        self.assertTrue(json.loads((self.run_dir / "mcp/inventory/tools.json").read_text())["complete"])
 
     def test_era_mismatch_is_a_failed_run_with_a_hint_not_a_candidate(self):                           # Review Focus 4: a modern client against a legacy server
         self.fake.replies["initialize"] = [(4, "", 'connecting\n{"error":"UnsupportedProtocolVersion","code":-32022,"data":{"supported":["2025-11-25"],"requested":"2026-07-28"}}')]
@@ -557,14 +572,131 @@ class Inventory(Base):
             self.assertNotIn("\x9b", printed)
             self.assertNotIn(SECRET, printed)
 
-    def test_output_that_is_not_json_is_kept_as_a_cleaned_excerpt_only(self):
+    def test_output_that_is_not_json_is_kept_as_a_cleaned_excerpt_only_and_is_a_failure(self):
         self.fake.replies["tools/list"] = [(0, "plain \x1b[31mred\x1b[0m text " + SECRET, "")]
         with secrets_scrub_hide(SECRET):
-            self.assertEqual(self.main("inventory", "--run", RUN), 0, self.err.getvalue())
+            self.assertEqual(self.main("inventory", "--run", RUN), 4, self.err.getvalue())
         call = [c for c in self.calls() if c["method"] == "tools/list"][0]
         self.assertEqual(set(call["result"]), {"unparsed"})
+        self.assertEqual(call["status"], "unparsed")
         self.assertNotIn("\x1b", call["result"]["unparsed"])
         self.assertNotIn(SECRET, json.dumps(call))
+
+    def test_a_tools_list_with_more_values_than_a_tree_may_hold_is_a_recorded_failure_not_a_usage_error(self):
+        self.fake.replies["tools/list"] = [(0, json.dumps({"result": {"tools": [1] * (importkit_nodes() + 50)}}), "")]
+        code = self.main("inventory", "--run", RUN)
+        self.assertEqual(code, 4, self.err.getvalue())                                                    # never the usage code 2: the size is the server's
+        call = [c for c in self.calls() if c["method"] == "tools/list"][0]
+        self.assertEqual((call["status"], call["result"]), ("output_too_large", {"too_large": True}))
+        summary = self.last_json()
+        self.assertEqual([(f["method"], f["status"]) for f in summary["failures"]], [("tools/list", "output_too_large")])
+        self.assertEqual(summary["status"], "failed")
+        self.assertEqual(self.notes[-1][1]["status"], "failed")
+        self.assertIn("output_too_large", self.notes[-1][1]["error"])
+        listed = json.loads((self.run_dir / "mcp/inventory/tools.json").read_text())
+        self.assertFalse(listed["complete"])
+        self.assertEqual(listed["tools"], [])
+        self.assertTrue(all((self.run_dir / "mcp/calls" / ("%d.json" % c["n"])).stat().st_size > 0 for c in self.calls()))     # no empty call file
+
+    def test_an_answer_that_cannot_be_parsed_is_never_an_empty_server(self):
+        for reply in ((0, "x" * 5000, ""), (0, "[" * 40 + "]" * 40, ""), (0, "", ""), (0, "   \n", ""), (0, '{"result": {"tools": [', "")):
+            self.fake.replies["tools/list"] = [reply]
+            with mock.patch.object(mcp_cmd, "MAX_STDOUT_BYTES", 4000):
+                self.out = io.StringIO()
+                self.assertEqual(self.main("inventory", "--run", RUN), 4, reply[1][:20])
+            call = [c for c in self.calls() if c["method"] == "tools/list"][-1]
+            self.assertEqual(call["status"], "unparsed", reply[1][:20])
+            self.assertEqual(call["counts"], {})                                                         # not `{"tools": 0}`
+            summary = self.last_json()
+            self.assertEqual([f["status"] for f in summary["failures"]], ["unparsed"])
+            self.assertEqual(summary["counts"]["tools"], 0)
+            self.assertFalse(json.loads((self.run_dir / "mcp/inventory/tools.json").read_text())["complete"])
+            self.assertEqual(self.notes[-1][1]["status"], "failed")
+        big = self.calls()[-1]
+        self.assertTrue(big["result"] is None or len(json.dumps(big["result"])) < 3000)
+        with mock.patch.object(mcp_cmd, "MAX_STDOUT_BYTES", 4000):                                       # over the byte limit: the excerpt says so
+            self.fake.replies["tools/list"] = [(0, "y" * 5000, "")]
+            self.assertEqual(self.main("inventory", "--run", RUN), 4)
+        self.assertTrue([c for c in self.calls() if c["method"] == "tools/list"][-1]["result"]["too_large"])
+        result = mcp_results.candidates(self.run_dir / "mcp", run_dir=self.run_dir)
+        self.assertTrue(result["failed_runs"])                                                           # the importer reports it too
+
+    def test_a_cursor_that_cannot_be_followed_ends_the_list_as_a_failure_with_its_reason(self):
+        for cursor, reason in (("page 2|x", "unusable cursor"), ('{"a":1}', "unusable cursor"), ("%7B%22a%22", "unusable cursor"), ("x" * 600, "unusable cursor"), (12, "unusable cursor"),
+                               ("a;id", "unusable cursor")):
+            self.fake.replies["tools/list"] = [inspector_reply({"result": {"tools": [{"name": "a"}], "nextCursor": cursor}})]
+            self.out = io.StringIO()
+            self.assertEqual(self.main("inventory", "--run", RUN), 4, cursor)
+            failure = self.last_json()["failures"][0]
+            self.assertEqual((failure["method"], failure["status"]), ("tools/list", "incomplete"))
+            self.assertIn(reason, failure["reason"])
+            self.assertFalse(json.loads((self.run_dir / "mcp/inventory/tools.json").read_text())["complete"], cursor)
+            self.assertEqual([t["name"] for t in json.loads((self.run_dir / "mcp/inventory/tools.json").read_text())["tools"]], ["a"])      # what was read is kept, and marked incomplete
+        self.fake.replies["tools/list"] = [inspector_reply({"result": {"tools": [{"name": "a"}], "nextCursor": "same"}})]
+        self.out = io.StringIO()
+        self.assertEqual(self.main("inventory", "--run", RUN), 4)
+        self.assertIn("repeated cursor", self.last_json()["failures"][0]["reason"])
+        self.assertEqual(self.notes[-1][1]["status"], "failed")
+
+    def test_the_page_limit_and_the_deadline_end_an_inventory_as_failures(self):
+        counter = iter(range(10 ** 6))
+        self.fake.replies["tools/list"] = [inspector_reply({"result": {"tools": [], "nextCursor": "c%d" % next(counter)}}) for _ in range(5)]
+        with mock.patch.object(mcp_cmd, "MAX_PAGES", 3):
+            self.assertEqual(self.main("inventory", "--run", RUN), 4)
+        self.assertIn("page limit", self.last_json()["failures"][0]["reason"])
+        self.assertEqual(sum(1 for m in self.fake.inspector_methods() if m == "tools/list"), 3)
+        self.fake.calls.clear()
+        self.out = io.StringIO()
+        with mock.patch.object(mcp_cmd, "INVENTORY_DEADLINE", -1.0):
+            self.assertEqual(self.main("inventory", "--run", RUN), 4)
+        reasons = [f["reason"] for f in self.last_json()["failures"]]
+        self.assertTrue(reasons and all("deadline" in r for r in reasons))
+        self.assertEqual(self.fake.inspector_methods(), ["initialize"])                                  # nothing is asked after the deadline
+        self.assertGreater(mcp_cmd.INVENTORY_DEADLINE, mcp_cmd.INSPECTOR_TIMEOUT)
+
+    def test_stderr_and_the_unparsed_excerpt_are_masked_in_every_form_a_secret_can_hide_in(self):
+        forms = {"zero width": SECRET[:10] + "\u200b" + SECRET[10:], "entity hyphen": SECRET.replace("-", "&#45;"), "named": SECRET.replace("-", "&hyphen;"), "plain": SECRET,
+                 "double": SECRET.replace("-", "&amp;#45;"), "escape": SECRET[:6] + "\x1b[0m" + SECRET[6:], "c1": SECRET[:6] + "\x9b" + SECRET[6:]}
+        for name, form in forms.items():
+            shutil.rmtree(self.run_dir / "mcp/calls", ignore_errors=True)
+            self.fake.replies["initialize"] = [inspector_reply(json.loads(fixture("inspector-initialize.json")), 0, "warning: token " + form + " seen")]
+            self.fake.replies["tools/list"] = [(0, "not json " + form, "")]
+            with secrets_scrub_hide(SECRET):
+                self.out = io.StringIO()
+                self.main("inventory", "--run", RUN)
+            for path in sorted((self.run_dir / "mcp").rglob("*.json")):
+                self.assertFalse(secret_in_any_form(path.read_text(encoding="utf-8")), (name, path.name))
+            texts = " ".join(c["stderr"] + json.dumps(c["result"]) for c in self.calls())
+            self.assertIn("seen", texts, name)                                                           # the rest of the text is still there
+
+    def test_a_secret_split_in_stderr_does_not_reach_a_server_down_candidate(self):
+        split = SECRET[:10] + "\u200b" + SECRET[10:]
+        self.fake.replies["tools/list"] = [(14, "", "stdio server exited: " + split + "\n" + '{"error":"stdio_down","exit":14}')]
+        with secrets_scrub_hide(SECRET):
+            self.main("inventory", "--run", RUN)
+            result = mcp_results.candidates(self.run_dir / "mcp", run_dir=self.run_dir)
+            written = "".join(p.read_text(encoding="utf-8") for p in (self.run_dir / "evidence").rglob("*.json")) + json.dumps(result)
+        self.assertTrue([c for c in result["candidates"] if c["oracle"] == "server-down"])
+        self.assertFalse(secret_in_any_form(written))
+
+    def test_an_era_mismatch_on_a_stdio_bridge_names_up_upstream_as_the_next_step_and_restarts_nothing(self):
+        self.fake.replies["initialize"] = [(4, "", 'x\n{"error":"UnsupportedProtocolVersion","code":-32022}')]
+        self.assertEqual(self.main("inventory", "--run", RUN), 4)
+        summary = self.last_json()
+        self.assertEqual(summary["result"], "era_mismatch")
+        self.assertIn("mcp_cmd.py up --upstream modern", summary["hint"])
+        self.assertIn("mcp_cmd.py down", summary["hint"])
+        self.assertIn("nothing restarts by itself", summary["hint"])
+        self.assertEqual([c[0] for c, _kw in self.fake.calls if c[0] != sys.executable], [])               # no docker call at all: no hidden restart
+        self.assertEqual(self.fake.inspector_methods(), ["initialize"])
+        mcp_cmd.write_endpoint(self.run_dir, mcp_cmd.Endpoint(LOOP, "stdio", "qa-%s-mcp" % RUN, "mcp:demo-server", "modern"))        # the other way round
+        self.out = io.StringIO()
+        self.assertEqual(self.main("inventory", "--run", RUN), 4)
+        self.assertIn("mcp_cmd.py up --upstream legacy", self.last_json()["hint"])
+        mcp_cmd.write_endpoint(self.run_dir, mcp_cmd.Endpoint(LOOP, "http", "qa-%s-fwd" % RUN, "mcp:demo-server"))                   # an http target has no bridge to restart
+        self.out = io.StringIO()
+        self.assertEqual(self.main("inventory", "--run", RUN), 4)
+        self.assertNotIn("up --upstream", self.last_json()["hint"])
 
     def test_call_numbers_never_repeat_and_a_single_call_is_recorded(self):
         self.assertEqual(self.main("inventory", "--run", RUN), 0, self.err.getvalue())
@@ -726,6 +858,26 @@ class Hooked(Base):
             self.assertIn(command, done.stdout)
         done = run_py(MCPQA / "mcp_cmd.py", "up", "--run", RUN, cwd=self.root)
         self.assertEqual(done.returncode, 2)
+
+
+def importkit_nodes():
+    import importkit
+    return importkit.MAX_TREE_NODES
+
+
+def secret_in_any_form(text):
+    """Whether `text` shows the demo secret in the text, its entity decodings (named and numeric, as a browser and as an XML reader) or with hidden characters cut. Written here, apart from the code under test."""
+    import html
+    numeric = re.compile(r"&#(?:[xX]([0-9a-fA-F]+)|([0-9]+));?")
+    queue, seen = [text], []
+    for _ in range(4):
+        queue = [d for form in queue for d in (html.unescape(form), numeric.sub(lambda m: chr(int(m.group(1), 16) if m.group(1) else int(m.group(2))), form))]
+        seen += queue
+    for form in [text] + seen:
+        for shown in (form, termtext.visible(form), "".join(c for c in form if c == "\n" or not (termtext.is_hidden(c) or ord(c) < 32 or 0x7f <= ord(c) <= 0x9f))):
+            if SECRET in shown or "secret-value" in shown:
+                return True
+    return False
 
 
 @contextlib.contextmanager

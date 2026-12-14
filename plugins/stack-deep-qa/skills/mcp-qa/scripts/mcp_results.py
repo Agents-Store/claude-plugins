@@ -98,11 +98,11 @@ def scenario_of(name: str) -> str:
 
 
 def classify_check(scenario: str, check: Mapping[str, Any], *, bridged: bool) -> str:
-    """How one check of the conformance suite counts: `pass`, `fail`, `not_applicable`, `skipped_bridge` or `harness_error`.
+    """How one check of the conformance suite counts: `pass`, `fail`, `not_applicable`, `skipped_bridge`, `harness_error` or `unknown`.
 
     - `wire-schema-harness-error` that fails is the suite's own failure: `harness_error` (a failed run, never a finding against the server), in any scenario.
     - A scenario that needs `mcp-proxy` to carry a request from the server to the client (elicitation, sampling, roots) is `skipped_bridge` when the server is bridged, whatever it answered.
-    - A check that did not fail is `pass` (`SKIPPED` is `not_applicable`).
+    - A check that did not fail is `pass` when its status is `SUCCESS`, `INFO` or `WARNING` (`SKIPPED` is `not_applicable`); any other status (none, a bool, an empty or new word) is `unknown`, never `pass`.
     - A failed `wire-schema-valid` is `fail` in every scenario: an invalid message is the server's, whichever fixed tool the scenario names.
     - A failed check of a structure scenario (`STRUCTURE_SCENARIOS`) is `fail`.
     - Every other failure is `not_applicable`: the scenario is bound to the reference server's fixed tools, resources and prompts (`tools-call-simple-text`, `resources-read-text`, `prompts-get-simple`,
@@ -115,12 +115,28 @@ def classify_check(scenario: str, check: Mapping[str, Any], *, bridged: bool) ->
     if bridged and BRIDGE_SCENARIO.search(scenario):
         return "skipped_bridge"
     if status != FAILURE:
-        return "not_applicable" if status == "SKIPPED" else "pass"
+        if status == "SKIPPED":
+            return "not_applicable"
+        return "pass" if status in PASS_STATUSES else "unknown"       # a status this importer does not know (None, a bool, "") is never a pass
     if check_id == WIRE_CHECK:
         return "fail"
     if scenario in STRUCTURE_SCENARIOS:
         return "fail"
     return "not_applicable"
+
+
+LIFECYCLE_CHECK = re.compile(r"initiali[sz]e|discover|lifecycle|negotiat", re.I)
+
+
+def era_mismatch(failing: Sequence[Mapping[str, Any]]) -> bool:
+    """Whether the failed checks of a run say the server does not speak the wire of its requirement set: EVERY failing check carries the unsupported-version error, or the check of the
+    lifecycle itself (initialize or discover) does. One check whose message holds those words is a server's text, and it must not hide the other failures of the run."""
+    if not failing:
+        return False
+    carries = [bool(_ERA_MISMATCH.search(_str(c.get("errorMessage")))) for c in failing]
+    if all(carries):
+        return True
+    return any(carry and LIFECYCLE_CHECK.search(_str(c.get("id")) + " " + _str(c.get("name"))) for carry, c in zip(carries, failing))
 
 
 def _requirements_era(requirements: str) -> str:
@@ -137,7 +153,7 @@ class _Collector:
         self.other: List[dict] = []
         self.failed_runs: List[dict] = []
         self.set_aside: Dict[Tuple[str, str], int] = {}
-        self.scored = {"pass": 0, "fail": 0, "not_applicable": 0, "skipped_bridge": 0, "harness_error": 0}
+        self.scored = {"pass": 0, "fail": 0, "not_applicable": 0, "skipped_bridge": 0, "harness_error": 0, "unknown": 0}
         self.skipped = 0
         self.files = 0
         self.over = 0
@@ -151,14 +167,22 @@ class _Collector:
             return None
         try:
             document = importkit.mask_parsed(importkit.read_json(path, base=self.folder), secrets_scrub.root_of(self.run_dir))
-        except (_Skip, ValueError):
+        except (_Skip, ValueError) as exc:
             self.skipped += 1
+            self.failed(self._name(path), "the file could not be read (%s)" % _clip(exc, 80), "its content is missing from the result: the run is incomplete, not empty")
             return None
         if schema is not None and not (isinstance(document, dict) and document.get("schema") == schema):
             self.skipped += 1
+            self.failed(self._name(path), "the file is not a %s document" % schema.split("/")[-1], "its content is missing from the result")
             return None
         self.files += 1
         return document
+
+    def _name(self, path: Path) -> str:
+        try:
+            return Path(path).relative_to(self.folder).as_posix()
+        except ValueError:
+            return Path(path).name
 
     def note(self, message: str) -> None:
         if len(self.other) < MAX_OTHER:
@@ -217,7 +241,10 @@ class _Collector:
         if re.fullmatch(r"\d{4}-\d{2}-\d{2}", version):
             self.era["spec_revision"] = version
         for kind in ("tools", "resources", "prompts"):
-            self.read(self.folder / "inventory" / ("%s.json" % kind), INVENTORY_SCHEMA)
+            listed = self.read(self.folder / "inventory" / ("%s.json" % kind), INVENTORY_SCHEMA)
+            if isinstance(listed, dict) and (listed.get("complete") is False or _list(listed.get("failures"))):
+                reasons = "; ".join(_clip(_dict(f).get("reason") or _dict(f).get("status"), 80) for f in _list(listed.get("failures"))[:3])
+                self.failed("inventory/%s.json" % kind, "the inventory of the %s is incomplete (%s)" % (kind, reasons or "no reason given"), "run the inventory again")
 
     # ---- the calls
     def calls(self) -> None:
@@ -237,6 +264,9 @@ class _Collector:
             revision = self.era.get("spec_revision")
             if status == "ok":
                 answered = number
+                continue
+            if status in ("unparsed", "output_too_large"):
+                self.failed("calls/%d.json" % number, "the answer to %s could not be read (%s)" % (_str(call.get("method")), status), "the answer is missing: do not read it as an empty list")
                 continue
             if status in ("unreachable", "stdio_down") and answered is not None:
                 self.add("server-down", "server", "%s after an earlier call was answered" % status, title="the server stopped answering (%s)" % status,
@@ -272,7 +302,7 @@ class _Collector:
             results = run / "results"
             scenarios = sorted(_listing(results))[:LIMITS["scenario_dirs"]]
             checked = 0
-            mismatch = 0
+            failing: List[dict] = []
             gathered: List[Tuple[str, List[dict]]] = []
             for entry in scenarios:
                 checks = self.read(entry / "checks.json")
@@ -280,12 +310,12 @@ class _Collector:
                     continue
                 checks = [c for c in checks[:LIMITS["checks"]] if isinstance(c, dict)]
                 checked += len(checks)
-                mismatch += sum(1 for c in checks if _str(c.get("status")).upper() == FAILURE and _ERA_MISMATCH.search(_str(c.get("errorMessage"))))
+                failing += [c for c in checks if _str(c.get("status")).upper() == FAILURE]
                 gathered.append((scenario_of(entry.name), checks))
             if not gathered:
                 self.note("conformance run %s left no readable checks.json" % run.name)
                 continue
-            if mismatch:
+            if era_mismatch(failing):
                 other = "2025-11-25" if requirements == "2026-07-28" else "2026-07-28"
                 self.failed("conformance/%s" % run.name, "the server does not speak the wire of the requirement set %s" % (requirements or "of this run"),
                             "run it again with --requirements %s" % other)
@@ -298,6 +328,8 @@ class _Collector:
                 for check in checks:
                     outcome = classify_check(scenario, check, bridged=bridged)
                     self.scored[outcome] += 1
+                    if outcome == "unknown":
+                        self.note("a check of %s with a status this importer does not know was not scored: %s" % (scenario, _clip(check.get("status"), 40)))
                     if outcome in ("not_applicable", "skipped_bridge") and _str(check.get("status")).upper() == FAILURE:
                         reason = "bound to the suite's reference server" if outcome == "not_applicable" else "does not cross the bridge"
                         self.set_aside[(scenario, reason)] = self.set_aside.get((scenario, reason), 0) + 1

@@ -13,8 +13,10 @@ The Inspector's `--protocol-era` is `legacy` by default, so the plugin always se
 `prompts/list` never use `auto`. The era is stored in `inventory/initialize.json` and in each call file.
 
 A modern client against a legacy server fails, and that is not a defect of the server. `inventory --era modern` against such a server ends as a failed run: exit 4, a ledger note
-`failed` with `era_mismatch` and the hint to run `--era auto` or `--era legacy`; nothing is written as the server's inventory and no candidate is made. The same holds for a conformance
-run whose results say the protocol version is not supported: it is a failed run whose hint names the other requirement set.
+`failed` with `era_mismatch` and the hint to run `--era auto` or `--era legacy` (on a stdio bridge also the next step: `mcp_cmd.py down`, then `mcp_cmd.py up --upstream modern`, which
+restarts nothing by itself); an `era_mismatch` is read from the structured error code `-32022`, never from words in a message; nothing is written as the server's inventory and no candidate is made. The same holds for a conformance
+run whose results say the protocol version is not supported is a failed run whose hint names the other requirement set: every failing check of the run carries the error, or the check of the
+lifecycle itself (initialize or discover) does. One check that quotes those words does not hide the other failures of the run.
 
 A dual-era server answers `initialize` in one era only, so the inventory shows one. Conformance covers both wires with two runs, one `--requirements` value each; a candidate carries the
 revision of the run that produced it, so the same failing check under both wires is two candidates.
