@@ -20,6 +20,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -48,6 +49,7 @@ PYTHON = tuple(f for f in FRAMEWORKS if tg_gen.LANGUAGE[f] == "py")
 TYPESCRIPT = tuple(f for f in FRAMEWORKS if tg_gen.LANGUAGE[f] == "ts")
 TOKEN_SHAPED = re.compile(r"\d{6,10}:[A-Za-z0-9_-]{35}")
 ESC, BEL = chr(27), chr(7)
+TWO_BYTE = "\u00e9"
 
 
 def reference(name):
@@ -66,6 +68,62 @@ def every_file():
 def entropy(text):
     counts = {c: text.count(c) for c in set(text)}
     return -sum(n / len(text) * math.log2(n / len(text)) for n in counts.values())
+
+
+_NODE_PROBES = {}
+
+
+def spawn(argv, *, cwd, env, timeout):
+    """`subprocess.run` that cannot leave a child behind: the process starts its own session, and on a timeout the whole group is killed (`os.killpg`), not only the process that was started (node:test runs
+    each file in a child). Returns `(code, stdout, stderr)`; subprocess.TimeoutExpired after the kill."""
+    import signal
+    process = subprocess.Popen(argv, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+    try:
+        out, err = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
+        process.communicate()
+        raise
+    finally:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(process.pid, signal.SIGKILL)                  # whatever the child left in the group
+    return process.returncode, out, err
+
+
+def node_probe():
+    """`(path, version, reason)` of the `node` first on PATH, probed once per PATH and process: `reason` is None when it runs a one-line TypeScript file and a `node:test` file written in TypeScript (node 22.18
+    or later; 22.6 to 22.17 need a flag these tests do not pass), else why not, naming the version. `path` is None when there is no node."""
+    key = os.environ.get("PATH", "")
+    if key in _NODE_PROBES:
+        return _NODE_PROBES[key]
+    node = shutil.which("node")
+    if node is None:
+        found = (None, None, "there is no node on PATH")
+    else:
+        version, reason = "unknown", None
+        with tempfile.TemporaryDirectory() as folder:
+            env = {"PATH": key}
+            try:
+                code, out, _err = spawn([node, "--version"], cwd=folder, env=env, timeout=30)
+                version = out.strip() or "unknown"
+                (Path(folder) / "probe.ts").write_text("const probe: number = 1;\nconsole.log(probe);\n", encoding="utf-8")
+                code, out, _err = spawn([node, "probe.ts"], cwd=folder, env=env, timeout=30)
+                if code != 0 or out.strip() != "1":
+                    reason = "node %s does not run TypeScript files (node 22.18 or later does)" % version
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                reason = "node %s could not be probed (%s)" % (version, type(exc).__name__)
+        found = (node, version, reason)
+    _NODE_PROBES[key] = found
+    return found
+
+
+def require_node(test):
+    """The path of a `node` that runs TypeScript, or the test is skipped with the reason (the version is named)."""
+    node, _version, reason = node_probe()
+    if reason is not None:
+        test.skipTest(reason)
+    return node
 
 
 class References(unittest.TestCase):
@@ -193,7 +251,7 @@ class Seams(unittest.TestCase):
         self.assertNotIn("TG_TEST_BOT_TOKEN", " ".join(p.read_text() for p in (PLUGIN / "skills/telegram-qa/assets/telegram/templates").glob("*")))
 
     def test_callback_data_length_is_checked_in_bytes_not_characters(self):                                           # a 2-byte character case, limit 64
-        two_byte = "\u00e9"
+        two_byte = TWO_BYTE
         self.assertEqual(len(two_byte), 1)
         self.assertEqual(len(two_byte.encode("utf-8")), 2)
         cases = [(two_byte * 32, True), (two_byte * 33, False), ("a" * 64, True), ("a" * 65, False), ("", False), ("x" * 63 + two_byte, False)]       # 33 characters or fewer, up to 66 bytes
@@ -213,9 +271,11 @@ class Seams(unittest.TestCase):
             text = next(iter(tg_gen.generate(framework, "callback-data-length").values()))
             self.assertIn("new TextEncoder().encode(button.callback_data).length", text)
             self.assertNotRegex(text, r"callback_data\.length")
-        node = shutil.which("node")
-        if node is None:
-            return
+
+    def test_the_typescript_byte_check_runs_and_counts_bytes(self):
+        node = require_node(self)
+        two_byte = TWO_BYTE
+        cases = [(two_byte * 32, True), (two_byte * 33, False), ("a" * 64, True), ("a" * 65, False), ("", False), ("x" * 63 + two_byte, False)]
         for framework in TYPESCRIPT:
             text = next(iter(tg_gen.generate(framework, "callback-data-length").values()))
             body = text[text.index("function callbackDataViolations"):text.index('test("callback-data-bytes"')]
@@ -223,11 +283,9 @@ class Seams(unittest.TestCase):
                 body, ", ".join(json.dumps(data) for data, _fine in cases))
             with tempfile.TemporaryDirectory() as folder:
                 (Path(folder) / "check.ts").write_text(program, encoding="utf-8")
-                done = subprocess.run([node, "check.ts"], cwd=folder, capture_output=True, text=True, timeout=60)
-            if "ERR_UNKNOWN_FILE_EXTENSION" in done.stderr or "experimental-strip-types" in done.stderr:
-                self.skipTest("this node does not run TypeScript")
-            self.assertEqual(done.returncode, 0, done.stderr[-300:])
-            self.assertEqual(json.loads(done.stdout), [0 if fine else 1 for _data, fine in cases], framework)
+                code, out, err = spawn([node, "check.ts"], cwd=folder, env={"PATH": os.environ.get("PATH", "")}, timeout=60)
+            self.assertEqual(code, 0, err[-300:])
+            self.assertEqual(json.loads(out), [0 if fine else 1 for _data, fine in cases], framework)
 
     def test_stars_cases_assert_the_seven_behaviours(self):
         needles = {
@@ -994,38 +1052,42 @@ class DeliveryChecks(unittest.TestCase):
     VALUES = {"payload": "order:1", "amount": 50}
 
     def run_python(self, framework, bad, marker):
+        """The generated file's tests against a fake bot, in a thread of their own: the file makes an event loop and sets it, and a thread keeps that out of every other test of the process."""
+        import threading
         values = dict(self.VALUES, delivery_marker=marker)
         text = next(iter(tg_gen.generate(framework, "stars-successful-payment", values).values()))
-        namespace = {"__name__": "generated"}
-        import asyncio
-        with mock.patch.dict("sys.modules", fake_python(framework)):
-            exec(compile(text, "generated", "exec"), namespace)
-        namespace["LOOP"].close()
-        asyncio.set_event_loop(None)
-        namespace["feed"] = fake_bot_feed(namespace, bad)
-        found = {}
-        for test_id in self.TESTS:
-            try:
-                namespace[tg_gen.test_name(framework, test_id)]()
-                found[test_id] = None
-            except AssertionError as exc:
-                found[test_id] = str(exc)
-        return found
+        result = {}
+
+        def work():
+            namespace = {"__name__": "generated"}
+            with mock.patch.dict("sys.modules", fake_python(framework)):
+                exec(compile(text, "generated", "exec"), namespace)
+            namespace["LOOP"].close()
+            namespace["feed"] = fake_bot_feed(namespace, bad)
+            for test_id in self.TESTS:
+                try:
+                    namespace[tg_gen.test_name(framework, test_id)]()
+                    result[test_id] = None
+                except AssertionError as exc:
+                    result[test_id] = str(exc)
+        thread = threading.Thread(target=work)
+        thread.start()
+        thread.join(60)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(sorted(result), sorted(self.TESTS))
+        return result
 
     def run_node(self, framework, bad, marker):
-        node = shutil.which("node")
-        if node is None:
-            self.skipTest("no node")
+        node = require_node(self)
         values = dict(self.VALUES, delivery_marker=marker)
         (name, text), = tg_gen.generate(framework, "stars-successful-payment", values).items()
         with tempfile.TemporaryDirectory() as folder:
             folder = Path(folder)
             (folder / name).write_text(text, encoding="utf-8")
             (folder / "fake.mjs").write_text(FAKE_GRAMMY if framework == "grammy" else FAKE_TELEGRAF, encoding="utf-8")
-            done = subprocess.run([node, "--test", "--test-reporter=junit", "--test-reporter-destination=report.xml", name], cwd=folder, timeout=120, capture_output=True, text=True,
-                                  env={"PATH": os.environ.get("PATH", ""), "QA_BOT_MODULE": str(folder / "fake.mjs"), "QA_FAKE_MODE": "bad" if bad else "good"})
-            if not (folder / "report.xml").exists() or "ERR_UNKNOWN_FILE_EXTENSION" in done.stderr:
-                self.skipTest("this node does not run TypeScript")
+            code, _out, err = spawn([node, "--test", "--test-reporter=junit", "--test-reporter-destination=report.xml", name], cwd=folder, timeout=120,
+                                    env={"PATH": os.environ.get("PATH", ""), "QA_BOT_MODULE": str(folder / "fake.mjs"), "QA_FAKE_MODE": "bad" if bad else "good"})
+            self.assertTrue((folder / "report.xml").exists(), err[-300:])                                          # the probe said this node runs the file: a missing report is a failure
             xml = (folder / "report.xml").read_text(encoding="utf-8")
         found = {}
         for test_id in self.TESTS:
@@ -1159,6 +1221,96 @@ class SmallFixes(unittest.TestCase):
                        "can write `/scratch/out/junit.xml` itself", "so its own report is not trusted beyond the oracles", "node:test names none"):
             self.assertIn(needle, text)
         self.assertIn("(no delivery_marker: any send counts as a delivery)", reference("stars.md"))
+
+
+class NodeProbe(unittest.TestCase):
+    """The tests that start node run only where node runs TypeScript: a node that does not is a skip that names its version, never a failure."""
+
+    def stub(self, folder, body):
+        path = Path(folder) / "node"
+        path.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+        path.chmod(0o755)
+
+    def with_path(self, folder):
+        return mock.patch.dict(os.environ, {"PATH": "%s%s%s" % (folder, os.pathsep, os.environ.get("PATH", ""))})
+
+    OLD_NODE = """case "$1" in
+  --version) echo v18.20.8 ;;
+  --test) for last; do :; done; printf '<testsuites><testcase name="%s" classname="test"><failure message="SyntaxError"/></testcase></testsuites>' "$last" > report.xml; exit 1 ;;
+  *) echo "SyntaxError: Unexpected token ':'" >&2; exit 1 ;;
+esac
+"""
+
+    def test_a_node_that_cannot_run_typescript_is_skipped_with_its_version_and_not_failed(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.stub(folder, self.OLD_NODE)
+            with self.with_path(folder):
+                _NODE_PROBES.clear()
+                try:
+                    node, version, reason = node_probe()
+                    self.assertEqual((node, version), (str(Path(folder) / "node"), "v18.20.8"))
+                    self.assertIn("v18.20.8", reason)
+                    with self.assertRaises(unittest.SkipTest) as raised:
+                        require_node(self)
+                    self.assertIn("v18.20.8", str(raised.exception))
+                    # the three tests that start node skip too, with a stub that even writes a report with one failing test case named after the file
+                    checks = DeliveryChecks("test_a_repeat_with_a_fresh_key_is_a_double_delivery_with_a_marker_and_without_one")
+                    for framework in TYPESCRIPT:
+                        with self.assertRaises(unittest.SkipTest):
+                            checks.run_node(framework, True, None)
+                    with self.assertRaises(unittest.SkipTest):
+                        Seams("test_the_typescript_byte_check_runs_and_counts_bytes").test_the_typescript_byte_check_runs_and_counts_bytes()
+                finally:
+                    _NODE_PROBES.clear()
+
+    def test_a_node_that_runs_typescript_passes_the_probe_and_no_node_is_a_skip_too(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.stub(folder, 'case "$1" in\n  --version) echo v22.23.2 ;;\n  *) echo 1 ;;\nesac\n')
+            with self.with_path(folder):
+                _NODE_PROBES.clear()
+                try:
+                    node, version, reason = node_probe()
+                    self.assertEqual((version, reason), ("v22.23.2", None))
+                    self.assertEqual(require_node(self), node)
+                finally:
+                    _NODE_PROBES.clear()
+        with tempfile.TemporaryDirectory() as empty, mock.patch.dict(os.environ, {"PATH": empty}):
+            _NODE_PROBES.clear()
+            try:
+                self.assertEqual(node_probe()[0], None)
+                with self.assertRaises(unittest.SkipTest) as raised:
+                    require_node(self)
+                self.assertIn("no node", str(raised.exception))
+            finally:
+                _NODE_PROBES.clear()
+
+    def test_a_timeout_kills_the_whole_process_group_and_leaves_no_child(self):
+        with tempfile.TemporaryDirectory() as folder:
+            pidfile = Path(folder) / "child.pid"
+            with self.assertRaises(subprocess.TimeoutExpired):
+                spawn(["/bin/sh", "-c", "/bin/sleep 60 & echo $! > child.pid; wait"], cwd=folder, env={"PATH": "/usr/bin:/bin"}, timeout=1)
+            pid = int(pidfile.read_text())
+            for _ in range(50):                                                                                      # the kill is delivered at once; give the kernel a moment to reap
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.1)
+            else:
+                os.kill(pid, 9)                                                                                      # our own child, by pid, so the test never leaves it behind
+                self.fail("the child of the timed-out process survived")
+            code, out, _err = spawn(["/bin/sh", "-c", "echo done"], cwd=folder, env={"PATH": "/usr/bin:/bin"}, timeout=10)
+            self.assertEqual((code, out.strip()), (0, "done"))
+
+    def test_the_event_loop_state_of_the_process_is_the_same_after_the_fake_bot_runs(self):
+        import asyncio
+        import warnings
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            policy = asyncio.get_event_loop_policy()
+            before = getattr(policy._local, "_loop", None)
+            DeliveryChecks("test_a_repeat_with_a_fresh_key_is_a_double_delivery_with_a_marker_and_without_one").run_python("aiogram", True, None)
+            self.assertIs(getattr(policy._local, "_loop", None), before)
 
 
 class Registration(unittest.TestCase):
