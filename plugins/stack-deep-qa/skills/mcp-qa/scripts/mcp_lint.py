@@ -1221,7 +1221,7 @@ def scan_run(folder: Path, run_dir: Path, *, listing_file: Optional[Path] = None
             failed.append({"source": "--listing", "why": "the file could not be read (%s)" % exc, "hint": "pass a plain JSON file"})
             document = None
         if isinstance(document, dict):
-            document = document.get("result") if isinstance(document.get("result"), dict) else document
+            document = mcp_results.unwrap(document)             # the Inspector's envelope only: `{result, nextCursor}` is not one, and its inner list is not the whole answer
             files += 1
             listing = dict(listing)
             for kind in KINDS:

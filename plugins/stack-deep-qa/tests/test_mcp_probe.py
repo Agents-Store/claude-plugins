@@ -367,7 +367,12 @@ class PathTraversal(ProbeBase):
         item = [c for c in self.candidates() if c["signature"].endswith("abs-existing")][0]
         self.assertEqual((item["oracle"], item["severity"], item["cwe"]), ("probe-path-traversal", "high", "CWE-22"))
         self.assertEqual(item["location"], {"method": "tools/call", "parameter": "path"})
-        self.assertTrue((self.scratch / ("qa-%s.canary" % self.canary("path-traversal").nonce)).is_file())     # the plugin planted it, inside the scratch folder
+        planted = self.scratch / ("qa-%s.canary" % self.canary("path-traversal").nonce)
+        self.assertFalse(planted.exists())                                                                   # planted inside the scratch folder for the probe (the handler read it), taken away after
+        os.symlink("/", str(planted))                                                                        # a link of the target's making at that name is replaced, never written through
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "path-traversal", "--tool", "read_file", "--param", "path"), 0, self.err.getvalue())   # and a second run works
+        self.assertEqual(json.loads(self.out.getvalue().splitlines()[-1])["status"], "hit")
+        self.assertFalse(planted.is_symlink())
 
     def test_a_server_that_refuses_every_form_passes(self):
         self.fake.handler = self.server()
@@ -505,6 +510,127 @@ class Limits(ProbeBase):
         self.assertEqual([h.family for h in verdict.hits], ["long-string"])
         self.assertEqual(mcp_probe.evaluate("resource-limits", c, dict(results, control=mcp_probe.Result("control", None, True)), alive=True).status, "not_run")
         self.assertEqual(mcp_probe.evaluate("resource-limits", c, results, alive=None).status, "not_run")
+
+
+def answered_call(status, n=1):
+    return mcp_cmd.Call(n, "tools/call", "legacy", "active-scan", 0 if status == "ok" else 5, status, {"result": {"content": [{"type": "text", "text": "fine"}]}}, "", {}, {}, 0.1)
+
+
+class NoFalsePass(ProbeBase):
+    """Fix round 1: a probe whose calls were refused by the guard, timed out, found the server down or were refused for lack of a credential has not run: it is `not_run`, never a pass."""
+
+    STRING = {"command-injection": ("echo", "text"), "argument-injection": ("echo", "text"), "path-traversal": ("read_file", "path"), "ssrf": ("fetch_url", "url"), "error-leakage": ("echo", "text")}
+
+    def results(self, kind, control, probe):
+        """`{label: Result}` for a class: `control` and `probe` are a status word, "timeout" or "refused"."""
+        def one(label, how):
+            if how == "timeout":
+                return mcp_probe.Result(label, None, True)
+            if how == "refused":
+                return mcp_probe.Result(label, None, False, "the guard refused it")
+            return mcp_probe.Result(label, answered_call(how, 1 + len(label)))
+        return {p.label: one(p.label, control if p.label == "control" else probe) for p in mcp_probe.payloads(kind, self.canary(kind))}
+
+    def verdict(self, kind, results):
+        listening = [{"listening": mcp_probe.CANARY_PORT}]
+        with secrets_scrub.active(self.root):
+            return mcp_probe.evaluate(kind, self.canary(kind), results, marker_present=lambda p: False, hits_seen=listening)
+
+    def test_nothing_answered_is_not_run_in_every_string_class(self):
+        for kind in self.STRING:
+            for control, probe in (("refused", "refused"), ("ok", "refused"), ("ok", "timeout"), ("timeout", "timeout"), ("ok", "stdio_down"), ("ok", "unreachable"), ("ok", "auth"),
+                                   ("stdio_down", "stdio_down"), ("auth", "auth"), ("refused", "ok"), ("timeout", "ok"), ("unreachable", "ok")):
+                verdict = self.verdict(kind, self.results(kind, control, probe))
+                self.assertEqual(verdict.status, "not_run", (kind, control, probe, verdict))
+            self.assertEqual(self.verdict(kind, self.results(kind, "ok", "ok")).status, "pass", kind)                  # and it still passes when everything answered
+            self.assertEqual(self.verdict(kind, self.results(kind, "ok", "tool_error")).status, "pass", kind)           # an error given on purpose is an answer
+        # one call that timed out is enough, a call the guard refused is not (it is named in the summary)
+        for kind in self.STRING:
+            mixed = self.results(kind, "ok", "ok")
+            label = [k for k in mixed if k != "control"][0]
+            mixed[label] = mcp_probe.Result(label, None, True)
+            self.assertEqual(self.verdict(kind, mixed).status, "not_run", kind)
+            mixed[label] = mcp_probe.Result(label, None, False, "refused")
+            self.assertEqual(self.verdict(kind, mixed).status, "pass", kind)
+        # the reviewer's case, exactly
+        c = self.canary("command-injection")
+        results = {"control": mcp_probe.Result("control", None, False, "refused"), "semicolon": mcp_probe.Result("semicolon", None, False, "refused"), "pipe": mcp_probe.Result("pipe", None, True)}
+        self.assertEqual(mcp_probe.evaluate("command-injection", c, results, marker_present=lambda p: False).status, "not_run")
+        # a marker is evidence whatever else happened
+        results["pipe"] = mcp_probe.Result("pipe", None, True)
+        hit = mcp_probe.evaluate("command-injection", c, results, marker_present=lambda p: p.endswith(".pipe"))
+        self.assertEqual((hit.status, [h.family for h in hit.hits]), ("hit", ["pipe"]))
+
+    def test_a_difference_from_a_control_that_never_answered_is_no_hit(self):
+        leak = "Trace" + "back (most recent call last):\n  File \"" + "/" + "app/x.py\", line 1, in f"
+        said = {"argument-injection": "Usage: tool [options]", "error-leakage": leak, "path-traversal": ""}
+        for kind, text in said.items():
+            results = self.results(kind, "timeout", "ok")
+            label = [k for k in results if k != "control"][0]
+            results[label] = mcp_probe.Result(label, mcp_cmd.Call(9, "tools/call", "legacy", "active-scan", 0, "ok", {"result": {"content": [{"type": "text", "text": text + mcp_probe.content_of(self.canary(kind))}]}}, "", {}, {}, 0.1))
+            verdict = self.verdict(kind, results)
+            self.assertEqual((verdict.status, verdict.hits), ("not_run", ()), kind)              # the same answer next to an answered control is a hit
+            results["control"] = mcp_probe.Result("control", answered_call("ok", 2))
+            self.assertEqual(self.verdict(kind, results).status, "hit", kind)
+
+    def test_a_probe_run_in_which_no_call_is_answered_exits_4_with_no_candidate(self):
+        c = self.canary("ssrf")
+        self.fake.canary_lines = [{"listening": mcp_probe.CANARY_PORT}]
+        for kind, (tool, param) in self.STRING.items():
+            for handler in (lambda t, a: (125, "", '{"verdict": "deny", "reason": "argv-out-of-scope"}'), lambda t, a: (124, "", ""), lambda t, a: (14, "", '{"error":"stdio_down","exit":14}'),
+                            lambda t, a: (3, "", '{"error":"auth_required","exit":3}'), lambda t, a: (4, "", '{"error":"unreachable","exit":4}')):
+                self.fake.handler = handler
+                self.assertEqual(self.probe("run", "--run", RUN, "--class", kind, "--tool", tool, "--param", param), 4, kind)
+                self.assertEqual(json.loads(self.out.getvalue().splitlines()[-1])["status"], "not_run", kind)
+                self.assertEqual(self.candidates(), [], kind)
+        self.fake.handler = None
+
+    def test_ssrf_on_an_http_target_is_not_run_and_starts_nothing(self):
+        self.endpoint("http")
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "ssrf", "--tool", "fetch_url", "--param", "url"), 4)
+        summary = json.loads(self.out.getvalue().splitlines()[-1])
+        self.assertEqual(summary["status"], "not_run")
+        self.assertIn("forwarder", summary["reason"])
+        self.assertEqual((self.fake.started, self.fake.tool_calls), ([], []))                    # no listener, no call
+        self.assertEqual(self.fake.removed, [])
+
+    def test_a_canary_log_that_overflowed_is_not_seen_so_it_is_not_a_pass_and_a_real_hit_still_counts(self):
+        c = self.canary("ssrf")
+        self.fake.canary_lines = [{"listening": mcp_probe.CANARY_PORT}, {"seq": 1, "path": "/%s/junk" % ("0" * 12)}, {"over": 40}]
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "ssrf", "--tool", "fetch_url", "--param", "url"), 4, self.err.getvalue())
+        self.assertEqual(json.loads(self.out.getvalue().splitlines()[-1])["status"], "not_run")
+        self.assertEqual(self.candidates(), [])
+        self.fake.canary_lines.append({"seq": 2, "method": "GET", "path": "/%s/loopback-ip" % c.nonce})
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "ssrf", "--tool", "fetch_url", "--param", "url"), 0)
+        self.assertEqual([x["signature"].split(" ")[-1] for x in self.candidates()], ["loopback-ip"])
+        # a log longer than the probe reads is an overflow too, even when the listener never said so
+        (self.run_dir / "candidates/mcp-probe.json").unlink()
+        self.fake.canary_lines = [{"listening": mcp_probe.CANARY_PORT}] + [{"seq": i, "pad": "x" * 100} for i in range(3000)]
+        self.assertGreater(len("".join(json.dumps(x) + "\n" for x in self.fake.canary_lines)), mcp_probe.LOG_BYTES)
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "ssrf", "--tool", "fetch_url", "--param", "url"), 4)
+        self.assertEqual(json.loads(self.out.getvalue().splitlines()[-1])["status"], "not_run")
+
+    def test_resource_limits_stops_at_the_first_timeout_or_dead_server(self):
+        def slow(tool, arguments):
+            return (124, "", "") if isinstance(arguments.get("url"), str) and len(arguments["url"]) > 1000 else text_reply("refused", error=True, code=5)
+        self.fake.handler = slow
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "resource-limits", "--tool", "fetch_url", "--param", "url"), 0, self.err.getvalue())
+        summary = json.loads(self.out.getvalue().splitlines()[-1])
+        self.assertEqual(len(self.fake.tool_calls), 2)                                          # the control and the first oversized value: the deep and the long array were not sent
+        self.assertEqual((summary["timeouts"], len(summary["calls"])), (1, 2))                  # the control's file and the liveness call's
+        self.assertEqual({x["signature"].split(" ")[-1] for x in self.candidates()}, {"long-string"})
+        for x in self.candidates():
+            self.assertTrue(x["evidence"])
+        (self.run_dir / "candidates/mcp-probe.json").unlink()
+        self.fake.tool_calls.clear()
+        self.fake.handler = lambda tool, arguments: (4, "", '{"error":"unreachable","exit":4}') if isinstance(arguments.get("url"), str) and len(arguments["url"]) > 1000 else text_reply("fine")
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "resource-limits", "--tool", "fetch_url", "--param", "url"), 0)
+        self.assertEqual(len(self.fake.tool_calls), 2)
+        # a control that never answers stops the probe before any oversized value, and says nothing about the limits
+        self.fake.tool_calls.clear()
+        self.fake.handler = lambda tool, arguments: (124, "", "")
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "resource-limits", "--tool", "fetch_url", "--param", "url"), 4)
+        self.assertEqual(len(self.fake.tool_calls), 1)
 
 
 class Http(ProbeBase):

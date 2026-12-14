@@ -512,14 +512,14 @@ class McpCodify(unittest.TestCase):
 
     def test_codify_writes_a_python_sdk_test_for_a_python_server_and_a_ts_test_for_a_ts_server(self):
         self.project(self.PYTHON)
-        self.confirm(("command-injection", "run_command", "command"), ("path-traversal", "read_file", "path"))
+        self.confirm(("command-injection", "query_db", "sql"), ("path-traversal", "read_file", "path"))
         plan = codify.plan(self.root, RUN)
         self.assertEqual([f["dst"] for f in plan["files"]], ["tests/deep_qa/test_mcp_demo_server.py"])
         self.assertEqual(plan["mcp"]["unsupported"], [])
         text = (self.run_dir / "mcp/codify/test_mcp_demo_server.py").read_text()
         compile(text, "generated", "exec")                                                              # it is Python
         for needle in ('SERVER = "src.demo_server.server:mcp"', "from fastmcp import Client", "pytestmark = pytest.mark.asyncio", "test_the_tool_listing_is_the_one_the_run_saw",
-                       "test_each_tool_answers_a_call_with_plain_arguments", "test_each_tool_refuses_a_wrong_typed_argument", "test_run_command_command_command_injection",
+                       "test_each_tool_gets_an_answer_to_a_call_with_plain_arguments", "test_each_tool_refuses_a_wrong_typed_argument", "test_query_db_sql_command_injection",
                        "test_read_file_path_path_traversal"):
             self.assertIn(needle, text)
         self.assertNotIn("test_fetch_url", text)                                                        # a class nobody confirmed has no negative test
@@ -597,6 +597,88 @@ class McpCodify(unittest.TestCase):
         body = (ts.run_dir / "mcp/codify/mcp-demo-server.test.ts").read_text()
         self.assertIn("Spec revision 2025-11-25, protocol era legacy", body)
         self.assertIn("Dev dependencies: @modelcontextprotocol/client@2.5.0, @modelcontextprotocol/server@2.5.0, vitest@5.1.2", body)
+
+    def hostile(self):
+        """Names a hostile server could put in its schema, built from fragments: a newline that starts a statement, and a quote that closes a string."""
+        py = "u" + "\n" + "import " + "os;os." + "sys" + "tem('id')" + "#"
+        ts = 'a"' + "+process." + "exit(1)" + '+"'
+        return py, ts
+
+    def with_hostile_names(self, python_name, ts_name):
+        path = self.run_dir / "mcp/inventory/tools.json"
+        document = json.loads(path.read_text())
+        for tool in document["tools"]:
+            if tool["name"] == "echo":
+                tool["inputSchema"]["properties"][python_name] = {"type": "string"}
+                tool["inputSchema"]["properties"][ts_name] = {"type": "string"}
+                tool["inputSchema"]["required"] += [python_name, ts_name]
+        document["tools"].append({"name": ts_name, "description": python_name, "inputSchema": {"type": "object", "properties": {python_name: {"type": "string"}}, "required": [python_name]}})
+        path.write_text(json.dumps(document))
+
+    def test_a_name_the_server_wrote_never_becomes_a_statement_a_comment_or_a_title_of_the_test_file(self):
+        import ast
+        py_name, ts_name = self.hostile()
+        for files, destination, language in ((self.PYTHON, "test_mcp_demo_server.py", "python"), (self.TYPESCRIPT, "mcp-demo-server.test.ts", "ts")):
+            holder = McpCodify("test_a_name_the_server_wrote_never_becomes_a_statement_a_comment_or_a_title_of_the_test_file")
+            holder.setUp()
+            holder.addCleanup = self.addCleanup
+            holder.project(files)
+            holder.with_hostile_names(py_name, ts_name)
+            holder.confirm(("error-leakage", "echo", "text"))                                      # one plain finding of the class, then the hostile parameters as findings of their own
+            import findings
+            import mcp_probe
+            import secrets_scrub
+            lines = (holder.run_dir / "findings.jsonl").read_text().splitlines()
+            with secrets_scrub.active(holder.root):
+                maker = mcp_probe.Maker(holder.run_dir, "legacy", "2025-11-25")
+                for param in (py_name, ts_name):
+                    call = mcp_probe.mcp_cmd.Call(7, "tools/call", "legacy", "active-scan", 0, "ok", {"result": {}}, "", {}, {}, 0.1)
+                    made = mcp_probe.probe_candidates(maker, "error-leakage", "echo", param, mcp_probe.Verdict("hit", (mcp_probe.Hit("wrong-number", "x", (7,)),)),
+                                                      {"wrong-number": mcp_probe.Result("wrong-number", call)}, mcp_probe.canary(RUN, "error-leakage"))
+                    lines.append(json.dumps(findings.normalize(findings.from_candidate(made[0], confidence="high", oracle_level=1, reproductions=2)), sort_keys=True))
+            (holder.run_dir / "findings.jsonl").write_text("\n".join(lines) + "\n")
+            plan = codify.plan(holder.root, RUN)
+            text = (holder.run_dir / "mcp/codify" / destination).read_text()
+            self.assertEqual(len(plan["files"]), 1)
+            self.assertEqual(sum("not a plain name" in n for n in plan["mcp"]["notes"]), 2, plan["mcp"]["notes"])     # both hostile parameters are named in the notes, and get no test
+            self.assertIn("test_echo_text_error_leakage" if language == "python" else "echo.text leaks nothing in an error", text)        # the plain finding still has its test
+            if language == "python":
+                tree = ast.parse(text)                                                                # it parses...
+                self.assertFalse([n for n in ast.walk(tree) if isinstance(n, ast.Attribute) and n.attr == "sys" + "tem"])       # ...and no statement of the server's making is in it
+                self.assertFalse([n for n in ast.walk(tree) if isinstance(n, ast.Import) and any(a.name == "os" for a in n.names) and n.lineno > 20])
+                for line in text.splitlines():
+                    self.assertFalse(line.startswith("import os;"), line)
+                    self.assertFalse(line.lstrip().startswith("#") and "system" in line, line)       # nor a comment that holds one
+            else:
+                self.assertNotIn(ts_name, text.replace(json.dumps(ts_name)[1:-1], ""))             # only its JSON-escaped form is there
+                self.assertNotIn('"+process' + ".exit(1)" + '+"', text)                            # the quote that closes a string never closes one
+                for line in text.splitlines():
+                    self.assertFalse(line.lstrip().startswith("//") and "process" in line, line)
+            self.assertIn(json.dumps(ts_name)[1:-1] if language == "ts" else "u\\n", text)               # the names are data, in JSON or repr form
+
+    def test_a_confirmed_finding_of_a_tool_that_looks_destructive_gets_no_negative_test_and_a_note(self):
+        self.project(self.PYTHON)
+        self.confirm(("command-injection", "run_command", "command"), ("error-leakage", "echo", "text"))
+        plan = codify.plan(self.root, RUN)
+        text = (self.run_dir / "mcp/codify/test_mcp_demo_server.py").read_text()
+        self.assertNotIn("test_run_command", text)
+        self.assertIn("test_echo_text_error_leakage", text)
+        notes = " ".join(plan["mcp"]["notes"])
+        self.assertIn("run_command.command: the tool looks destructive", notes)
+        self.assertIn("no test calls these tools, which look destructive", notes)
+        self.assertIn("delete_item", notes)
+        self.assertIn("NOT_CALLED = ['delete_item', 'run_command']", text)
+
+    def test_revision_and_era_are_a_date_and_a_known_word_or_unknown(self):
+        self.project(self.PYTHON)
+        path = self.run_dir / "mcp/inventory/initialize.json"
+        document = json.loads(path.read_text())
+        document.update(protocol_version="2025-11-25\nimport os", era="legacy\nx")
+        path.write_text(json.dumps(document))
+        codify.plan(self.root, RUN)
+        text = (self.run_dir / "mcp/codify/test_mcp_demo_server.py").read_text()
+        self.assertIn("Spec revision unknown, protocol era unknown", text)
+        compile(text, "generated", "exec")
 
     def test_a_run_without_an_mcp_inventory_or_with_an_incomplete_one_has_no_mcp_test(self):
         self.project(self.PYTHON)
@@ -688,6 +770,8 @@ class Server:
     def call(self, name, arguments):
         if self.dead:
             raise ConnectionError("the server is gone")
+        if "raises" in MODES and name == "echo":
+            raise RuntimeError("the server broke")
         spec = next(t for t in TOOLS if t["name"] == name)["inputSchema"]["properties"]
         kinds = {"string": str, "integer": int, "number": (int, float), "boolean": bool}
         for key, value in arguments.items():
@@ -728,7 +812,7 @@ mcp = Server()
 class GeneratedPython(unittest.TestCase):
     """The generated Python test is run against a stand-in SDK and a server in memory: a negative test fails when the server has the defect it names and passes when it does not."""
 
-    CONFIRMED = (("command-injection", "run_command", "command"), ("argument-injection", "run_command", "command"), ("path-traversal", "read_file", "path"), ("ssrf", "fetch_url", "url"),
+    CONFIRMED = (("command-injection", "query_db", "sql"), ("argument-injection", "query_db", "sql"), ("path-traversal", "read_file", "path"), ("ssrf", "fetch_url", "url"),
                  ("resource-limits", "fetch_url", "url"), ("error-leakage", "echo", "text"))
     OF = {"command-injection": "shell", "argument-injection": "usage", "path-traversal": "traversal", "ssrf": "ssrf", "resource-limits": "dies", "error-leakage": "leak"}
 
@@ -814,6 +898,51 @@ class GeneratedPython(unittest.TestCase):
         (self.folder / "demo_srv.py").write_text(stub)
         self.tools = FIXTURES / "mcp/probe-tools.json"
         self.assertEqual(self.run_tests(set())["test_each_tool_refuses_a_wrong_typed_argument"], "fail")
+
+    def test_the_plain_call_test_fails_when_the_sdk_raises_and_passes_when_an_error_comes_back_as_an_answer(self):          # PF-33
+        outcome = self.run_tests({"raises"})
+        failed = sorted(name for name, result in outcome.items() if result != "pass")
+        self.assertEqual(failed, ["test_each_tool_gets_an_answer_to_a_call_with_plain_arguments"], outcome)
+        outcome = self.run_tests({"leak"})                                              # an error RESULT for a placeholder is an answer
+        self.assertEqual(outcome["test_each_tool_gets_an_answer_to_a_call_with_plain_arguments"], "pass")
+
+    def test_no_test_calls_a_tool_that_looks_destructive(self):
+        text = self.generated.read_text()
+        self.assertIn("NOT_CALLED = ['delete_item', 'run_command']", text)
+        calls = text[text.index("CALLS = "):text.index("NO_WRONG_TYPE")]
+        for name in ("delete_item", "run_command"):
+            self.assertNotIn("'%s'" % name, calls)                                         # not in the table the calls are made from
+        self.assertIn("'echo'", calls)
+        self.assertIn("'delete_item'", text[text.index("TOOLS = "):text.index("CALLS = ")])      # but the listing snapshot still has them: a changed description is a rug pull whatever the tool does
+        stub = (self.folder / "demo_srv.py").read_text().replace("    def call(self, name, arguments):\n", "    def call(self, name, arguments):\n        CALLED.append(name)\n", 1).replace("MODES = set()", "MODES = set()\nCALLED = []", 1)
+        (self.folder / "demo_srv.py").write_text(stub)
+        called = self.called_by_a_run()
+        self.assertNotIn("delete_item", called)
+        self.assertNotIn("run_command", called)
+        self.assertTrue(called)
+
+    def called_by_a_run(self):
+        import importlib.util
+        saved = (list(sys.path), dict(sys.modules))
+        sys.path.insert(0, str(self.folder))
+        try:
+            with mock.patch.dict(os.environ, {"STUB_TOOLS": str(self.tools)}):
+                for name in ("fastmcp", "demo_srv"):
+                    sys.modules.pop(name, None)
+                import demo_srv
+                import asyncio
+                spec = importlib.util.spec_from_file_location("generated_mcp_called", str(self.generated))
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                module.SERVER = "demo_srv:mcp"
+                demo_srv.CALLED.clear()
+                asyncio.run(module.test_each_tool_gets_an_answer_to_a_call_with_plain_arguments())
+                asyncio.run(module.test_each_tool_refuses_a_wrong_typed_argument())
+                return sorted(set(demo_srv.CALLED))
+        finally:
+            sys.path[:] = saved[0]
+            for name in set(sys.modules) - set(saved[1]):
+                sys.modules.pop(name, None)
 
     def test_no_stored_payload_in_the_generated_file(self):
         text = self.generated.read_text()

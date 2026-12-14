@@ -38,12 +38,15 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Seque
 from urllib.parse import urlsplit
 
 _HERE = str(Path(__file__).resolve().parent)
-if _HERE not in sys.path:
-    sys.path.insert(0, _HERE)
+_MCPQA = str(Path(__file__).resolve().parents[2] / "mcp-qa" / "scripts")
+for _folder in (_HERE, _MCPQA):
+    if _folder not in sys.path:
+        sys.path.insert(0, _folder)
 
 from common import MAX_JSON_BYTES, loads_bounded, paths, read_bounded_json, read_json, write_json_atomic  # noqa: E402
 import compose_read  # noqa: E402
 import importkit  # noqa: E402
+import mcp_results  # noqa: E402
 from locking import LockTimeout, locked  # noqa: E402
 from masking import mask_text  # noqa: E402
 import provision  # noqa: E402
@@ -80,7 +83,6 @@ MAX_FACTS = 8                           # keys of the `facts` of one node
 MCP_METHOD = "ANY"                      # an MCP tool, resource or prompt is called by name, not by an HTTP method
 MCP_LISTS = ("tools", "resources", "resourceTemplates", "prompts")
 _MCP_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_-]{0,63}", re.ASCII)
-_MCP_ENVELOPE = frozenset(("result", "jsonrpc", "id", "appInfo", "schemaFindings"))
 ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
 RULES_DIR = Path(__file__).resolve().parents[1] / "assets" / "ast-grep"
 PAYLOAD_METHODS = (("GET", ""), ("POST", ""), ("GET", "/{id}"), ("PATCH", "/{id}"), ("DELETE", "/{id}"))
@@ -994,9 +996,7 @@ def _mcp_name(name: str) -> str:
 def _mcp_list_doc(data: object) -> Dict[str, Any]:
     """The listing object of an MCP file: the Inspector's `{result: {...}}` envelope is opened, an inventory file or a plain listing is taken as it is. Exit 5 when the file says it is not a complete
     list (`complete: false`, or a non-empty `failures`) and when it holds none of the four lists: an incomplete or empty reply is not an empty server."""
-    doc = data
-    if isinstance(doc, dict) and isinstance(doc.get("result"), dict) and set(doc) <= _MCP_ENVELOPE:
-        doc = doc["result"]
+    doc = mcp_results.unwrap(data)                        # one definition of the Inspector's envelope, shared with the importers of the mcp surface
     if not isinstance(doc, dict):
         raise Exit(5, "an MCP listing is an object with tools, resources, resourceTemplates or prompts")
     if "complete" in doc and doc.get("complete") is not True:

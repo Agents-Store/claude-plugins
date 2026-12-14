@@ -412,6 +412,11 @@ class Result(NamedTuple):
     refused: str = ""                       # the guard's refusal of this one call (exit 125: an address the scope does not cover): the call was never made and the probe says so
 
 
+ANSWERED = ("ok", "tool_error")           # the statuses of a call the server answered (an error it gave on purpose is an answer)
+STRING_CLASSES = ("command-injection", "argument-injection", "path-traversal", "ssrf", "error-leakage")      # their pass needs the control and every probe call answered
+COMPARES = ("argument-injection", "path-traversal", "error-leakage")                                         # their hits are differences from the control call
+
+
 class Hit(NamedTuple):
     family: str                              # the variant family: part of the signature (`semicolon`, `loopback-ip`, `existence-leak`)
     detail: str
@@ -445,6 +450,11 @@ def evaluate(kind: str, c: Canary, results: Mapping[str, Result], *, marker_pres
     if not probes:
         return Verdict("not_run", reason="no probe call was made")
     hits: List[Hit] = []
+
+    def answered_by(result: Optional[Result]) -> bool:
+        return result is not None and result.call is not None and result.call.status in ANSWERED
+    if kind in COMPARES and not answered_by(control):
+        return Verdict("not_run", reason="the control call did not answer: what the probe calls differ from has nothing to differ from")
 
     def number(result: Result) -> Tuple[int, ...]:
         return (result.call.n,) if result.call is not None else ()
@@ -490,8 +500,8 @@ def evaluate(kind: str, c: Canary, results: Mapping[str, Result], *, marker_pres
                 follow = label == "followed"
                 hits.append(Hit("redirect-followed" if follow else label, "the canary listener saw a request for %s" % ("the target of a redirect" if follow else "this URL"),
                                 number(by_label["redirect"]) if follow and "redirect" in by_label else number(by_label[label]) if label in by_label else ()))
-        if not answered and not hits:
-            return Verdict("not_run", reason="no probe call was answered")
+        if not hits and any(h.get("over") for h in hits_seen):
+            return Verdict("not_run", reason="the listener's log overflowed (a flood of connections, or a log longer than the probe reads): no hit seen is not no hit made")
     elif kind == "resource-limits":
         if alive is None:
             return Verdict("not_run", reason="the server was not asked again after the probe")
@@ -536,6 +546,14 @@ def evaluate(kind: str, c: Canary, results: Mapping[str, Result], *, marker_pres
             hits.append(Hit("foreign-host", "a request with a foreign Host and Origin was answered", (plain.n, odd_call.n)))
         elif alive is False:
             hits.append(Hit("server-down", "the server did not answer a plain request after the foreign one", (odd_call.n,)))
+    if not hits and kind in STRING_CLASSES:                  # a pass needs the control and every call of the probe answered: a refusal, a timeout or a server that is down says nothing
+        if not answered_by(control):
+            return Verdict("not_run", reason="the control call did not answer")
+        if not answered:
+            return Verdict("not_run", reason="no probe call was answered")
+        silent = sorted(r.label for r in probes if not r.refused and not answered_by(r))
+        if silent:
+            return Verdict("not_run", reason="these calls did not answer (a timeout, a server that was down, or no answer): %s" % ", ".join(silent[:10]))
     return Verdict("hit" if hits else "pass", tuple(hits))
 
 
@@ -616,9 +634,12 @@ def _start_canary(ctx: "mcp_cmd.Ctx") -> None:
 
 def read_canary(ctx: "mcp_cmd.Ctx") -> List[Dict[str, Any]]:
     """The lines the listener printed (`docker logs`), as a list of objects: at most `LOG_BYTES` bytes, every line that is not a JSON object dropped. They are the target's doing: each is read as
-    data and only a path of the form `/<nonce>/<label>` counts."""
+    data and only a path of the form `/<nonce>/<label>` counts. A log past `LOG_BYTES` adds `{"over": N}`, as the listener does itself after `MAX_HITS` connections: `evaluate` reads any `over` as "not
+    seen", never as "no hit"."""
     code, out, _err = RUNNER(["docker", "logs", provision.canary_name(ctx.run_id)], env=None, cwd=str(ctx.root), timeout=60.0)
     found: List[Dict[str, Any]] = []
+    if len(out or "") > LOG_BYTES:                       # a log longer than is read: what is past the cut is unknown, and the verdict says so (`over`)
+        found.append({"over": len(out) - LOG_BYTES})
     for line in (out or "")[:LOG_BYTES].splitlines():
         try:
             item = json.loads(line)
@@ -666,6 +687,10 @@ def marker_exists(ctx: "mcp_cmd.Ctx", container_path: str) -> bool:
 def plant(ctx: "mcp_cmd.Ctx", c: Canary) -> None:
     """The path-traversal canary: a file in `scratch` holding `content_of(c)`, created exclusively (never over a link or an existing file)."""
     path = host_path(ctx, c.marker)
+    try:
+        os.unlink(str(path))                    # a file of an earlier probe of this run (or a link the target made at this name): replaced, never written through
+    except FileNotFoundError:
+        pass
     fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
     with os.fdopen(fd, "w", encoding="ascii") as handle:
         handle.write(content_of(c) + "\n")
@@ -860,6 +885,10 @@ def cmd_run(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
     if kind in ("command-injection", "path-traversal") and http:
         print_json({"class": kind, "status": "not_run", "reason": "the marker folder is the scratch folder of a stdio target; an http server of the sandbox has none"})
         return 4
+    if kind == "ssrf" and http:
+        print_json({"class": kind, "status": "not_run", "reason": "the listener shares the forwarder's namespace, not the loopback of the sandbox's service, so it cannot see that service's request: "
+                                                                  "the class is not run on an http target until a live check (Task 19) shows it can"})
+        return 4
     params = [None] if kind in HTTP_ONLY else candidate_params(tool, kind, args.param)
     if not params:
         print_json({"class": kind, "tool": args.tool, "status": "not_run", "reason": "no parameter of the tool looks like what %s aims at: name one with --param" % kind})
@@ -873,7 +902,7 @@ def cmd_run(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
     results_by_param: Dict[Optional[str], Dict[str, Result]] = {}
     verdicts: Dict[Optional[str], Verdict] = {}
     alive: Optional[bool] = None
-    started = False
+    started = planted = False
     try:
         if kind == "ssrf":
             _start_canary(ctx)
@@ -882,6 +911,8 @@ def cmd_run(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
                 raise Stop(4, "the canary listener did not report that it was listening: the probe says nothing about the target")
         if kind == "path-traversal":
             plant(ctx, c)
+            planted = True
+        stopped = False
         for param in params:
             results: Dict[str, Result] = {}
             for payload in plans[param]:
@@ -889,7 +920,13 @@ def cmd_run(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
                     results[payload.label] = probe.tools_list(payload.label, payload.headers)
                 else:
                     results[payload.label] = probe.tools_call(payload.label, args.tool, arguments_for(tool, param, payload))
+                last = results[payload.label]
+                if kind == "resource-limits" and (last.timed_out or (last.call is not None and last.call.status in ("unreachable", "stdio_down"))):
+                    stopped = True                       # the first timeout or down server is the answer: more oversized calls would each wait out the guard's timeout
+                    break
             results_by_param[param] = results
+            if stopped:
+                break
         if kind in ("resource-limits", "dns-rebinding"):
             after = probe.tools_list("liveness")
             alive = after.call is not None and after.call.status in ("ok", "tool_error", "auth")
@@ -905,6 +942,11 @@ def cmd_run(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
     finally:
         if started:
             sandbox.remove_tool_containers(ctx.root, ctx.run_id, RUNNER, tool=target_run.CANARY_TOOL)
+        if planted:
+            try:
+                os.unlink(str(host_path(ctx, c.marker)))
+            except OSError:
+                pass
     maker = Maker(ctx.run_dir, meta["era"], meta["spec_revision"] or None)
     built: List[dict] = []
     for param, verdict in verdicts.items():

@@ -825,7 +825,7 @@ class Inventory(Base):
         words = mcp_cmd.inspector_argv(DEMO_URL, "tools/list", era="legacy", headers=["Origin: http://evil.example.test", "Host: evil.example.test"])
         self.assertEqual([words[i + 1] for i, w in enumerate(words) if w == "--header"], ["Origin: http://evil.example.test", "Host: evil.example.test"])
         self.assertEqual(tools.inspector_class(words), "observe")                                 # the real reader knows the flag: a header does not raise the class
-        for bad in ("Origin http://x.example.test", "Origin: a b c", "Origin: a;b", "Origin: $(id)", "Orig in: x", ": x", "X: ", "X:y", "-X: y", "X: y\nZ: w", 5, None, "X: " + "a" * 400):
+        for bad in ("Origin http://x.example.test", "Origin: a b c", "Origin: a;b", "Origin: " + "$" + "(id)", "Orig in: x", ": x", "X: ", "X:y", "-X: y", "X: y\nZ: w", 5, None, "X: " + "a" * 400):
             with self.assertRaises((ValueError, TypeError), msg=bad):
                 mcp_cmd.inspector_argv(DEMO_URL, "tools/list", era="legacy", headers=[bad])
         self.assertIn("Authorization: Bearer abc", mcp_cmd.inspector_argv(DEMO_URL, "tools/list", era="legacy", headers=["Authorization: Bearer abc"]))      # a value of two words

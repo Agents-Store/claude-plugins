@@ -20,8 +20,11 @@ list) is a failed input, exit 5, never an empty server. `--dry-run` prints the g
 
 - It does not call a tool that looks destructive (a name that implies write, delete, exec, send, pay or admin, or a declared `destructiveHint`) unless the scope's `classes` for the target
   hold `mutate`: exit 3, no call. A `readOnlyHint` is the server's own claim and never lifts that.
-- It makes at most `--max-calls` calls (60), one after the other. A probe cut short by the budget, a refused call or an unanswered control is `not_run` and exit 4: **a probe that did not run is
-  never a pass**. A call the guard refuses (an address the scope does not cover) is listed as `refused_by_the_guard`, and the class stays a pass only if other calls were answered.
+- It makes at most `--max-calls` calls (60), one after the other. A probe cut short by the budget, an unanswered control, or **any call that did not answer** (the guard refused it, it timed out, the
+  server was down, it asked for a credential) is `not_run` and exit 4: **a probe that did not run is never a pass**. This holds for command, argument and path injection, SSRF and error leakage alike
+  (a marker file or a listener hit is evidence whatever else happened, so those still report a hit). The one exception is a call the guard refuses because the scope does not cover its address: it is
+  listed as `refused_by_the_guard`, and the class stays a pass only if the control and every other call were answered. `resource-limits` stops at its first timeout or dead server: the answer is
+  already in, and more oversized calls would each wait out the guard's timeout.
 - It stores no payload. Every string is assembled in the code from fragments and the nonce of the run ("joined here"); there is no corpus. `--list FILE` reads a local file the human provides (one
   value per line, at most 200 lines) for the string classes; nothing of the kind is vendored.
 - Every shell character of an argument (`; | & < > $ ( )`, a backtick, a line break) crosses the Inspector's command line as its `\uXXXX` escape inside `--tool-args-json`: the Inspector decodes it,
@@ -34,7 +37,7 @@ list) is a failed input, exit 5, never an empty server. `--dry-run` prints the g
 | `command-injection` | the parameter: `x`, a separator (`;`, `$(`, a backtick, a line break, `&&`, `\|`, an encoded line break) and a command that writes this payload's own marker into the `scratch` folder | no marker file. The plugin checks `test -e` through the runner (no shell), and a link of the target's making is never followed or counted. Stdio targets only | `probe-command-injection`, critical, CWE-78 |
 | `argument-injection` | a value that starts with `-`: the long and short help options and an unknown option with the nonce | no usage text or option-parser error that the control call did not give (confidence low) | `probe-argument-injection`, high, CWE-88 |
 | `path-traversal` | the plugin plants `qa-<nonce>.canary` in `scratch` and asks for it by absolute path, `../` forms, URL-encoded and double-encoded forms, a backslash form, `file://` and a NUL suffix | the canary's content never comes back, and the error for the existing outside path is worded like the error for a missing one (compared with the paths and the nonce taken out; a difference is an existence leak, severity low) | `probe-path-traversal`, high, CWE-22 |
-| `ssrf` | URLs that name the canary listener on the loopback of the target's namespace: the IPv4 address, its IPv6-mapped spelling, `localhost`, a redirect (`.../redirect` answers 302 to `.../followed`), `ftp` and `gopher` | the listener saw nothing. The listener must have said `listening` first, or the class is `not_run` | `probe-ssrf`, high, CWE-918 |
+| `ssrf` | URLs that name the canary listener on the loopback of the target's namespace: the IPv4 address, its IPv6-mapped spelling, `localhost`, a redirect (`.../redirect` answers 302 to `.../followed`), `ftp` and `gopher` | the listener saw nothing. The listener must have said `listening` first and its log must not have overflowed (a flood of connections past `MAX_HITS`, or a log longer than the probe reads, is `over` and reads as `not_run`: not seen is not not made). **Stdio targets only**: on an http target the listener shares the forwarder's namespace, not the service's loopback, so the class is `not_run` until a live check (Task 19) shows it can see the service's request | `probe-ssrf`, high, CWE-918 |
 | `resource-limits` | one string just above the schema's `maxLength` (else 50000 characters), a value nested 64 deep, an array of 3000, each as the parameter's value | the control call and then a `tools/list` are answered, and no call timed out or found the server down | `probe-resource-limits`, medium, CWE-400 |
 | `error-leakage` | wrong types, `null`, the parameter left out, no arguments at all | no stack trace, no absolute path of the server's machine, no credential-shaped value (the call file holds it masked) in any answer that the control call did not give | `probe-error-leak`, medium, CWE-209 |
 | `auth-boundary` (http only) | `tools/list` with no header, and with a malformed `Authorization: Bearer` token | a finding only when the call with no token is refused (`auth`) and the one with the malformed token is answered. A server that answers both asks for no credential: said so, no finding | `probe-auth-boundary`, high, CWE-287 |
@@ -53,7 +56,7 @@ answer says nothing.
 - The listener is `canary_listener.py` (standard library only), run by `python-slim` as `qa-<run>-canary`: not root, read-only, 256 MB, one CPU, its folder `runs/<run>/mcp/canary/` mounted read-only,
   in the namespace of the target (`container:qa-<run>-mcp`) or, for an http target, of the run's forwarder. The runner grants that namespace to this one name of the same run only (`provision._check_network`):
   every scanner and every other `python-slim` container is refused. It prints one JSON line per connection; the probe reads them with `docker logs` as data (only a path `/<nonce>/<label>` counts),
-  and `mcp_cmd.py down` removes it by label with the target. An http server in the sandbox sees the forwarder's loopback, not its own: whether a request from it reaches the listener is UNVERIFIED (Task 19).
+  and `mcp_cmd.py down` removes it by label with the target. An http server in the sandbox sees its own loopback, not the forwarder's, so `ssrf` is not run on an http target (UNVERIFIED until Task 19).
 - The nonce is twelve hex digits of a hash of a salt of the process, the run id and the class: another run, another class or another process gives another one, and nothing is fixed.
 
 ## What a hit becomes
@@ -75,5 +78,5 @@ The path of a hit is `tools[<name>]` or `tools[<name>].inputSchema.properties.<p
 
 ## Turning confirmed hits into tests
 
-`codify.py` writes one negative test for each confirmed probe finding (reproduced twice), with a snapshot of the listing and a plain and a wrong-typed call per tool: see
+`codify.py` writes one negative test for each confirmed probe finding (reproduced twice) on a parameter with a plain name and a tool that does not look destructive, with a snapshot of the listing and a plain and a wrong-typed call per tool that does not look destructive: see
 `deep-qa/references/codify.md`. The two http classes have no in-memory test and are not generated.

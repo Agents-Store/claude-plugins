@@ -38,6 +38,7 @@ import findings  # noqa: E402
 import importkit  # noqa: E402
 import mcp_probe  # noqa: E402
 import mcp_results  # noqa: E402
+from masking import plain_text  # noqa: E402
 
 PY_DIR = "tests/deep_qa"
 TS_DIR = "tests/deep-qa"
@@ -129,7 +130,9 @@ def find_ts_server(root: Path) -> Optional[str]:
         for found in _TS_SERVER.finditer(_read(path)):
             relative = os.path.relpath(str(path.with_suffix("")), str(Path(root) / TS_DIR)).replace(os.sep, "/")
             hits.append("%s#%s" % (relative if relative.startswith(".") else "./" + relative, found.group(1) or found.group(2)))
-    return hits[0] if len(hits) == 1 else None
+    if len(hits) == 1 and re.fullmatch(r"[A-Za-z0-9_./@-]{1,200}#[A-Za-z0-9_]{1,100}", hits[0]):         # it is written into an import: a path with a quote or a space is not used
+        return hits[0]
+    return None
 
 
 # ---------------------------------------------------------------- the run's facts
@@ -146,13 +149,19 @@ def wrong_value(spec: Mapping[str, Any]) -> Any:
         if isinstance(spec.get("type"), str) else None
 
 
-def calls_for(tools: Sequence[Mapping[str, Any]]) -> Tuple[Dict[str, Dict[str, Any]], List[str]]:
-    """`({tool: {valid, invalid}}, tools with no typed required parameter)`: the arguments of the plain call and of the call with one wrong-typed argument (None when there is nothing to get wrong)."""
+def calls_for(tools: Sequence[Mapping[str, Any]]) -> Tuple[Dict[str, Dict[str, Any]], List[str], List[str]]:
+    """`({tool: {valid, invalid}}, tools with no typed required parameter, tools left out)`: the arguments of the plain call and of the call with one wrong-typed argument (None when there is nothing to
+    get wrong). A tool that looks destructive (`mcp_probe.looks_destructive`: a name that implies write, delete, exec, send, pay or admin, or a declared `destructiveHint`) is left out: a generated test
+    runs in the project's own process with placeholder arguments, and the probes refuse to call such a tool unless the scope allows `mutate`."""
     out: Dict[str, Dict[str, Any]] = {}
     without: List[str] = []
+    left_out: List[str] = []
     for tool in tools:
         name = tool.get("name")
         if not isinstance(name, str):
+            continue
+        if mcp_probe.looks_destructive(tool):
+            left_out.append(name)
             continue
         valid = mcp_probe.base_arguments(tool)
         invalid = None
@@ -165,12 +174,16 @@ def calls_for(tools: Sequence[Mapping[str, Any]]) -> Tuple[Dict[str, Dict[str, A
         if invalid is None:
             without.append(name)
         out[name] = {"valid": valid, "invalid": invalid}
-    return out, without
+    return out, sorted(without), sorted(left_out)
 
 
-def confirmed(run_dir: Path, tools: Sequence[Mapping[str, Any]]) -> List[Dict[str, str]]:
+_SAFE_PARAM = re.compile(r"[A-Za-z0-9_.-]{1,64}")        # a parameter name that may name a test: the server writes the schema, so nothing else reaches a test's title, comment or name
+
+
+def confirmed(run_dir: Path, tools: Sequence[Mapping[str, Any]], notes: Optional[List[str]] = None) -> List[Dict[str, str]]:
     """The confirmed MCP probe findings of the run as `{kind, tool, param}`, once each: surface `mcp`, an oracle of a probe class the in-memory test can run, reproduced twice (`findings.is_confirmed`),
-    for a tool the inventory has and a parameter it declares."""
+    for a tool the inventory has and a parameter it declares. A parameter name of anything but `[A-Za-z0-9_.-]{1,64}` is the server's text and gets no test (it would be written into the test file);
+    a tool that looks destructive gets none either (a generated test would call it); each is a line of `notes`."""
     try:
         stored = findings.load(Path(run_dir))
     except ValueError:
@@ -185,6 +198,14 @@ def confirmed(run_dir: Path, tools: Sequence[Mapping[str, Any]]) -> List[Dict[st
         param = (item.get("location") or {}).get("parameter")
         tool = names.get(found.group(1)) if found else None
         if tool is None or not isinstance(param, str) or param not in mcp_probe._props(tool):
+            continue
+        if _SAFE_PARAM.fullmatch(param) is None:
+            if notes is not None:
+                notes.append("no negative test for a %s finding of %s: the parameter name is not a plain name (it would be written into the test file)" % (kind, found.group(1)))
+            continue
+        if mcp_probe.looks_destructive(tool):
+            if notes is not None:
+                notes.append("no negative test for a %s finding of %s.%s: the tool looks destructive and a generated test would call it; write that test by hand with a safe fixture" % (kind, found.group(1), param))
             continue
         seen[(kind, found.group(1), param)] = {"kind": kind, "tool": found.group(1), "param": param}
     return [seen[key] for key in sorted(seen)]
@@ -216,6 +237,8 @@ SERVER = %(server)s            # "module:object"; deep-qa fills it when it finds
 TOOLS = %(tools)s              # tools/list snapshot: tool name -> sha256 of {name, description, inputSchema}
 CALLS = %(calls)s              # per tool: arguments of a plain call, and of a call with one wrong-typed argument (null: nothing to get wrong)
 CONFIRMED = %(confirmed)s      # probe findings this run confirmed: class, tool, parameter
+NO_WRONG_TYPE = %(without)s    # tools with no typed required parameter: no wrong-typed call is made to them
+NOT_CALLED = %(left_out)s      # tools that look destructive: no test in this file calls them (write one by hand with a safe fixture)
 %(client_import)s
 
 _USAGE = re.compile(r"usage:|unrecognized (?:option|argument)|unknown (?:option|flag)|illegal option|no such option|unexpected argument", re.I)
@@ -268,17 +291,28 @@ async def test_the_tool_listing_is_the_one_the_run_saw():
 
 
 # (b) one plain call and one call with a wrong-typed argument per tool
-async def test_each_tool_answers_a_call_with_plain_arguments():
-    failed = []
+async def _plain(name, arguments):
+    """The answer of one call with no exception caught: an exception of the SDK is the test's failure."""
+    async with _open() as client:
+        return await client.call_tool(name, arguments)
+
+
+async def test_each_tool_gets_an_answer_to_a_call_with_plain_arguments():
+    # a smoke test: the arguments are placeholders by type, so an error result is an answer; the SDK raising, or no answer at all, is not.
+    # A tool that raises for a placeholder needs real arguments in CALLS.
+    failed, silent = [], []
     for name, case in CALLS.items():
         try:
-            await _call(name, case["valid"])        # the arguments are placeholders by type: replace them with a real case where the tool needs one
+            answer = await _plain(name, case["valid"])
         except Exception as exc:
-            failed.append("%%s: %%s" %% (name, exc))
-    assert not failed, failed
+            failed.append("%%s: %%s" %% (name, type(exc).__name__))
+            continue
+        if answer is None:
+            silent.append(name)
+    assert not (failed or silent), "no answer to a plain call: raised %%s, empty %%s" %% (failed, silent)
 
 
-async def test_each_tool_refuses_a_wrong_typed_argument():%(without_note)s
+async def test_each_tool_refuses_a_wrong_typed_argument():
     accepted = []
     for name, case in CALLS.items():
         if case["invalid"] is None:
@@ -376,13 +410,13 @@ def _py_literal(value: Any) -> str:
 def render_python(name: str, run: str, revision: str, era: str, tools: Sequence[Mapping[str, Any]], found: Sequence[Mapping[str, str]], server: Optional[Mapping[str, str]], path: str) -> str:
     """The test file of a Python server: `Client(server)` of the `mcp` SDK, or of `fastmcp` when the server's own module imports it."""
     sdk = server["sdk"] if server else "mcp"
-    calls, without = calls_for(tools)
+    calls, without, left_out = calls_for(tools)
     deps = ", ".join("%s==%s" % (pkg, PINS[pkg]) for pkg in (sdk, "pytest-asyncio"))
     snapshot = {t["name"]: tool_digest(t) for t in tools if isinstance(t.get("name"), str)}
     text = _PY_HEAD % {"name": name, "run": run, "revision": revision, "era": era, "deps": deps, "path": path, "revision_literal": json.dumps(revision), "server": json.dumps(server["server"] if server else ""),
                        "tools": _py_literal(snapshot), "calls": _py_literal(calls), "confirmed": _py_literal([dict(f) for f in found]),
                        "client_import": "from %s import Client" % sdk,
-                       "without_note": ("\n    # no typed required parameter, so no wrong-typed call: %s" % ", ".join(without)) if without else ""}
+                       "without": _py_literal(without), "left_out": _py_literal(left_out)}
     for item in found:
         template = _PY_CLASSES[item["kind"]]
         text += template % {"tool": item["tool"], "param": item["param"], "slug": _slug(item["tool"], item["param"]), "tool_literal": json.dumps(item["tool"]), "param_literal": json.dumps(item["param"])}
@@ -408,6 +442,8 @@ import { createMcpHandler } from "@modelcontextprotocol/server";
 const SPEC_REVISION = %(revision_literal)s;
 const TOOLS: Record<string, string> = %(tools)s; // tools/list snapshot: tool name -> sha256 of {name, description, inputSchema}
 const CALLS: Record<string, { valid: Record<string, unknown>; invalid: Record<string, unknown> | null }> = %(calls)s;
+const NO_WRONG_TYPE: string[] = %(without)s; // tools with no typed required parameter: no wrong-typed call is made to them
+const NOT_CALLED: string[] = %(left_out)s; // tools that look destructive: no test in this file calls them (write one by hand with a safe fixture)
 const USAGE = /usage:|unrecognized (option|argument)|unknown (option|flag)|illegal option|no such option|unexpected argument/i;
 const LEAK = new RegExp(["Trace" + "back \\\\(most recent", "\\\\bat \\\\S+ \\\\(.+:\\\\d+", "(?<![\\\\w./-])/(?:home|Users|root|usr|var|opt|app|srv|work|src|tmp|etc)/[\\\\w.@+-]+"].join("|"));
 
@@ -456,11 +492,22 @@ describe("MCP server %(name)s", () => {
   });
 
   // (b) one plain call and one call with a wrong-typed argument per tool
-  it("answers a call with plain arguments for every tool", async () => {
-    for (const [name, c] of Object.entries(CALLS)) await call(name, c.valid); // the arguments are placeholders by type: replace them where a tool needs a real case
+  it("gets an answer to a call with plain arguments for every tool", async () => {
+    // a smoke test: the arguments are placeholders by type, so an error result is an answer; the SDK throwing, or no answer at all, is not
+    const failed: string[] = [];
+    for (const [name, c] of Object.entries(CALLS)) {
+      try {
+        const client = await open();
+        const answer = await client.callTool({ name, arguments: c.valid });
+        if (answer === undefined || answer === null) failed.push(name + ": no answer");
+      } catch (error) {
+        failed.push(name + ": " + String(error));
+      }
+    }
+    expect(failed).toEqual([]);
   });
 
-  it("refuses a wrong-typed argument%(without_note)s", async () => {
+  it("refuses a wrong-typed argument", async () => {
     const accepted: string[] = [];
     for (const [name, c] of Object.entries(CALLS)) {
       if (c.invalid === null) continue;
@@ -543,7 +590,7 @@ _TS_CLASSES = {
 
 def render_ts(name: str, run: str, revision: str, era: str, tools: Sequence[Mapping[str, Any]], found: Sequence[Mapping[str, str]], server: Optional[str], path: str) -> str:
     """The test file of a TypeScript server: `createMcpHandler(createServer)` and a `StreamableHTTPClientTransport` whose fetch is the handler's, run by vitest."""
-    calls, without = calls_for(tools)
+    calls, without, left_out = calls_for(tools)
     deps = ", ".join("%s@%s" % (pkg, PINS[pkg]) for pkg in ("@modelcontextprotocol/client", "@modelcontextprotocol/server", "vitest"))
     snapshot = {t["name"]: tool_digest(t) for t in tools if isinstance(t.get("name"), str)}
     if server:
@@ -554,7 +601,7 @@ def render_ts(name: str, run: str, revision: str, era: str, tools: Sequence[Mapp
                           'const createServer = (): never => { throw new Error("set the server factory: deep-qa did not find it"); };')
     text = _TS_HEAD % {"name": name, "run": run, "revision": revision, "era": era, "deps": deps, "path": path, "revision_literal": json.dumps(revision), "tools": json.dumps(snapshot, sort_keys=True, indent=2),
                        "calls": json.dumps(calls, sort_keys=True, indent=2), "factory_import": factory_import,
-                       "without_note": (" (no typed required parameter, so no wrong-typed call: %s)" % ", ".join(without)) if without else ""}
+                       "without": json.dumps(without), "left_out": json.dumps(left_out)}
     for item in found:
         text += _TS_CLASSES[item["kind"]] % {"tool": item["tool"], "param": item["param"], "tool_literal": json.dumps(item["tool"]), "param_literal": json.dumps(item["param"])}
     return text + "});\n"
@@ -579,6 +626,9 @@ def build(root: Path, run_dir: Path, run_id: str) -> Plan:
         plan.notes.append("the run has no MCP endpoint that names its target: no MCP test was written")
         return plan
     name = target[len("mcp:"):]
+    if _SAFE_PARAM.fullmatch(name) is None:
+        plan.notes.append("the target's name is not a plain name: no MCP test was written")
+        return plan
     try:
         document = importkit.read_json(folder / "inventory" / "tools.json", base=folder)
         initialize = importkit.read_json(folder / "inventory" / "initialize.json", base=folder)
@@ -594,9 +644,13 @@ def build(root: Path, run_dir: Path, run_id: str) -> Plan:
     if language is None:
         plan.unsupported.append({"target": target, "reason": why})
         return plan
-    revision = initialize.get("protocol_version") if isinstance(initialize.get("protocol_version"), str) else "unknown"
-    era = initialize.get("era") if isinstance(initialize.get("era"), str) else "unknown"
-    found = confirmed(Path(run_dir), tools)
+    version = initialize.get("protocol_version")
+    revision = version if isinstance(version, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", version) else "unknown"          # both are written into the file: a date and a known word only
+    era = initialize.get("era") if initialize.get("era") in ("legacy", "modern") else "unknown"
+    found = confirmed(Path(run_dir), tools, plan.notes)
+    _calls, _without, left_out = calls_for(tools)
+    if left_out:
+        plan.notes.append("no test calls these tools, which look destructive (NOT_CALLED in the file): %s" % ", ".join(plain_text(n, 60) for n in left_out[:20]))
     base = _slug(name) or "server"
     if language == "python":
         server = find_python_server(Path(root))

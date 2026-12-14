@@ -777,6 +777,15 @@ class Scan(RunBase):
             self.assertEqual(self.lint("--listing", str(path)), 0)
         self.assertIn("--listing", [f["source"] for f in self.candidates()["failed_runs"]])
 
+    def test_a_listing_file_with_a_key_of_its_own_next_to_result_is_not_the_inspectors_envelope(self):      # Task 9 fix round 1: one definition of the envelope
+        self.inventory(clean_listing()["tools"], complete=False)
+        with tempfile_file(json.dumps({"result": {"tools": self.poisoned_tools()}, "nextCursor": "x"})) as path:
+            self.assertEqual(self.lint("--listing", str(path)), 0, self.err)
+        self.assertEqual(self.candidates()["candidates"], [])                                           # its inner list is not read as the whole answer
+        with tempfile_file(json.dumps({"result": {"tools": self.poisoned_tools()}, "schemaFindings": []})) as path:
+            self.assertEqual(self.lint("--listing", str(path)), 0, self.err)
+        self.assertTrue(self.candidates()["candidates"])                                                # what the Inspector adds itself is part of the envelope
+
     def test_hidden_characters_in_a_listing_file_are_p10_on_the_raw_form(self):
         self.inventory()
         poisoned = clean_listing()["tools"] + [tool("hid", "plain " + BIDI + " text " + tags("AB"))]

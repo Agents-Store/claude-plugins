@@ -39,10 +39,14 @@ never touched, and `package.json` is never edited.
   `tests/deep_qa/test_mcp_<name>.py`, for a **TypeScript** one `tests/deep-qa/mcp-<name>.test.ts`. The language is what `detect.py` finds for the server's name
   (`mcp-python`, `mcp-ts`; the only MCP framework of the project when no name matches). **Go, Rust and every other server** is `unsupported`: `plan` lists it under
   `mcp.unsupported` with the reason and writes nothing (run the Inspector against the real process and the conformance structure scenarios instead). The file holds
-  (a) a `tools/list` snapshot, the SHA-256 of `{name, description, inputSchema}` of every tool, (b) one call with plain arguments (placeholders by type: replace them where a tool needs a
-  real case) and one with a wrong-typed argument per tool, which must come back as an error (`isError`, or an exception of the SDK), and (c) one negative test per confirmed probe
+  (a) a `tools/list` snapshot, the SHA-256 of `{name, description, inputSchema}` of every tool, (b) a smoke call with plain arguments (placeholders by type: it fails when the SDK raises or
+  there is no answer; an error result is an answer, and a tool that raises for a placeholder needs real arguments in `CALLS`) and one with a wrong-typed argument per tool, which must come back as an
+  error (`isError`, or an exception of the SDK), and (c) one negative test per confirmed probe
   finding (command, argument and path injection, SSRF, resource limits, error leakage; `auth-boundary` and `dns-rebinding` need the HTTP deploy path and are not generated). A negative test
-  builds its input at run time from fragments and **fails until the server is fixed**. The server object is found by pattern (`NAME = FastMCP(...)`, `MCPServer(...)`;
+  builds its input at run time from fragments and **fails until the server is fixed**. **No generated test calls a tool that looks destructive** (`mcp_probe.looks_destructive`: a name that implies
+  write, delete, exec, send, pay or admin, or a `destructiveHint`): such a tool stays in the listing snapshot, is named in `NOT_CALLED` and in the plan's `mcp.notes`, and a confirmed finding on one
+  gets a note and no test. A parameter name of anything but letters, digits, `_`, `.` and `-` (at most 64) is the server's text and gets no test either: nothing the server wrote is put into a
+  comment, a title or a statement of the file, only into JSON-escaped or `repr` literals. The server object is found by pattern (`NAME = FastMCP(...)`, `MCPServer(...)`;
   `export function createXServer`); when it is not exactly one the file holds `SERVER = ""` or a stub factory and skips or throws until it is set. The Python client is `mcp`'s
   `Client(server)` or `fastmcp`'s (the one the server's own module imports), in memory, under `pytest-asyncio`; the TypeScript one is `createMcpHandler` with a
   `StreamableHTTPClientTransport` whose `fetch` is the handler's, under vitest. Each file names the spec revision and era of the run and its dev dependencies, which `plan` prints with

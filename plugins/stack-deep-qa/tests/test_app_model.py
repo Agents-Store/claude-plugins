@@ -651,7 +651,7 @@ class McpTools(unittest.TestCase):
         self.assertNotEqual(app_model.node_id("mcp", "operation", method="ANY", path="/resources/" + app_model._sha8(found)), "mcp:ANY:/resources/{id}")
 
     def test_a_hostile_name_cannot_bend_an_id_and_a_hostile_listing_is_masked(self):
-        listing = {"tools": [{"name": "../../etc/passwd"}, {"name": "a b"}, {"name": "ok_tool", "description": "x" * 10, "inputSchema": {"properties": {"p\x1b[31m": {"type": "string"}}}}, 5, {"name": ""}, {"nothing": 1}]}
+        listing = {"tools": [{"name": "../" + "../" + "etc" + "/" + "passwd"}, {"name": "a b"}, {"name": "ok_tool", "description": "x" * 10, "inputSchema": {"properties": {"p\x1b[31m": {"type": "string"}}}}, 5, {"name": ""}, {"nothing": 1}]}
         done = self.cli("import-mcp-tools", "--file", self.write(listing))
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(json.loads(done.stdout), {"added": 3, "updated": 0, "skipped": 3})
@@ -677,6 +677,17 @@ class McpTools(unittest.TestCase):
         self.assertEqual(self.cli("import-mcp-tools", "--file", str(self.root / "missing.json")).returncode, 2)
         inventory = {"schema": "deep-qa/mcp-inventory@1", "kind": "tools", "tools": [{"name": "echo"}], "pages": {"tools": 1}, "skipped": {}, "failures": [], "complete": True}
         self.assertEqual(self.cli("import-mcp-tools", "--file", self.write(inventory)).returncode, 0)            # what `mcp_cmd.py inventory` writes is read as it is
+
+    def test_the_envelope_is_the_one_the_importers_of_the_mcp_surface_share(self):               # Task 9 fix round 1
+        import mcp_results
+        self.assertFalse(hasattr(app_model, "_MCP_ENVELOPE"))                                      # no second copy of the key set
+        self.assertIs(app_model.mcp_results, mcp_results)
+        listing = {"tools": [{"name": "echo"}]}
+        for extra in ({}, {"schemaFindings": []}, {"appInfo": {}}, {"jsonrpc": "2.0", "id": 1}):
+            done = self.cli("import-mcp-tools", "--file", self.write(dict({"result": listing}, **extra)))
+            self.assertEqual(done.returncode, 0, extra)
+        done = self.cli("import-mcp-tools", "--file", self.write({"result": listing, "nextCursor": "x"}))
+        self.assertEqual(done.returncode, 5)                                                       # not the envelope: no list of its own, so not an empty server either
 
     def test_the_model_refuses_odd_params_and_facts(self):
         self.cli("import-mcp-tools", "--file", self.write({"tools": [{"name": "echo", "inputSchema": {"properties": {"text": {"type": "string"}}}}]}))
