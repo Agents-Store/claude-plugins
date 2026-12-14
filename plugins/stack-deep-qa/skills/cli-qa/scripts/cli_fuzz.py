@@ -69,6 +69,7 @@ LANGS = ("go", "python")
 MIN_BUDGET, MAX_BUDGET = 10, 3600
 DEFAULT_MINIMIZE = 10
 MAX_MINIMIZE = 120
+GO_TIMEOUT_MARGIN = 60                          # seconds on top of the budget and the minimization before `go test` itself gives up (under the guard's `BUILD_SLACK`)
 BUILD_SLACK = 300.0                             # seconds a build and the minimization may take on top of the budget before the guard stops the container
 REPLAY_TIMEOUT = 300.0
 OUT_LIMIT = 400 * 1024                          # bytes read of the driver's output; more is `too_large`: incomplete
@@ -97,6 +98,7 @@ _COBRA_ROOT_RE = re.compile(r"^var\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*&cobra\.Comm
 _EXCLUSIVE_RE = re.compile(r"(?:mutually exclusive with|conflicts? with|cannot be (?:used |combined )?with|incompatible with)\s+[`'\"]?(-{1,2}[A-Za-z0-9][A-Za-z0-9._-]*)", re.I)
 _GO_FAILING_RE = re.compile(r"Failing input written to (testdata/fuzz/%s/([A-Za-z0-9._-]{1,80}))" % GO_FUZZ_NAME)
 _GO_EXECS_RE = re.compile(r"\bexecs:\s*(\d+)")
+_GO_MINIMIZING_RE = re.compile(r"^\s*fuzz: (?:elapsed: [^,\n]*, )?minimizing\b", re.M)
 _GO_PANIC_RE = re.compile(r"^\s*(?:testing\.go:\d+:\s*)?(panic: .+)$", re.M)
 _GO_TERMINATED_RE = re.compile(r"^\s*(fuzzing process (?:hung or )?terminated unexpectedly:? .+)$", re.M)
 _GO_FRAME_RE = re.compile(r"(%s/[A-Za-z0-9_./-]+\.go):(\d+)" % re.escape(PROJECT_DIR))
@@ -290,6 +292,11 @@ def blob_words(blob: bytes) -> List[str]:
     return [] if not blob else [part.decode("utf-8", "replace") for part in blob.split(b"\x00")]
 
 
+def argv_json(words: Sequence[str]) -> bytes:
+    """The bytes that stand for a Python input: its argv as JSON (ASCII-escaped, so a NUL, an empty word and a lone surrogate all survive)."""
+    return json.dumps(list(words), ensure_ascii=True).encode("ascii")
+
+
 def words_blob(words: Sequence[str]) -> bytes:
     return b"\x00".join(w.encode("utf-8", "surrogatepass") for w in words)
 
@@ -322,6 +329,7 @@ class GoReport:
     signal: str = ""
     first_frame: str = "-"
     input_name: Optional[str] = None       # the file below testdata/fuzz/FuzzRun that holds the failing input
+    minimized: bool = False                # the driver said it minimized the failing input (`fuzz: minimizing ...`): never assumed
     build_failed: bool = False
     problem: str = ""
 
@@ -342,6 +350,7 @@ def parse_go_output(text: str, exit_code: Optional[int]) -> GoReport:
         return report
     if failing is not None:
         report.input_name = failing.group(2)
+        report.minimized = _GO_MINIMIZING_RE.search(text) is not None
         found = _GO_PANIC_RE.search(text) or _GO_TERMINATED_RE.search(text)
         report.signal = importkit.signature(found.group(1)) if found else "the fuzz target failed"
         start = found.end() if found else 0
@@ -391,7 +400,7 @@ MAIN_PATH = %(main)s
 BUDGET = float(os.environ.get("DEEPQA_FUZZ_SECONDS", "10"))
 REPLAY = os.environ.get("DEEPQA_FUZZ_REPLAY")
 START = time.monotonic()
-COUNT = {"examples": 0}
+COUNT = {"examples": 0, "failures": 0}
 
 
 def _write(name, document):
@@ -436,7 +445,7 @@ def _record(argv, exc):
         where = "%%s:%%d:%%s" %% (os.path.relpath(frame.filename, PROJECT), frame.lineno, frame.name)
     else:
         where = "%%s:%%d:%%s" %% (os.path.basename(frame.filename), frame.lineno, frame.name)
-    _write("crash.json", {"argv": list(argv), "type": type(exc).__name__, "message": str(exc)[:300], "frame": where})
+    _write("crash.json", {"argv": list(argv), "type": type(exc).__name__, "message": str(exc)[:300], "frame": where, "failures": COUNT["failures"]})
 
 
 def _fuzz(main):
@@ -448,6 +457,7 @@ def _fuzz(main):
         COUNT["examples"] += 1
         error = _call(main, argv)
         if error is not None:
+            COUNT["failures"] += 1
             _record(argv, error)
             raise error
 
@@ -512,10 +522,10 @@ def _clean_words(words: Sequence[str]) -> List[str]:
     return [termtext.clean(w, limit=200).text for w in list(words)[:16]]
 
 
-def crash_document(ctx: "cli_discover.Ctx", blob: bytes, signal: str, frame: str, *, excerpt: str, minimized: bool, passed: int, attempts: int, ident: str) -> Dict[str, Any]:
+def crash_document(ctx: "cli_discover.Ctx", blob: bytes, signal: str, frame: str, *, excerpt: str, minimized: bool, argv: Sequence[str], passed: int, attempts: int, ident: str) -> Dict[str, Any]:
     """The crash part of a result: the id, the signal, the first frame, a hash and a hex prefix of the input and its cleaned words, whether it was minimized, and how often it reproduced. Nothing here is raw."""
     return {"id": ident, "signal": plain_text(signal, 200), "first_frame": plain_text(frame, 200), "input_sha256": hashlib.sha256(blob).hexdigest(), "input_hex": blob[:CRASH_INPUT_HEX].hex(),
-            "input_bytes": len(blob), "argv": _clean_words(blob_words(blob)), "minimized": minimized, "reproductions": {"passed": passed, "attempts": attempts},
+            "input_bytes": len(blob), "argv": _clean_words(argv), "minimized": minimized, "reproductions": {"passed": passed, "attempts": attempts},
             "excerpt": termtext.clean(excerpt, limit=4 * EXCERPT_CHARS).text[-EXCERPT_CHARS:]}
 
 
@@ -619,34 +629,41 @@ def _runner() -> Any:
 
 
 def _setup_scratch(ctx: "cli_discover.Ctx", names: Sequence[str]) -> None:
+    """The folders of the build in the scratch folder: 0700, handed by descriptor to the container user when this process is root."""
+    owner = cli_cmd.scratch_owner()
     scratch = os.open(os.fspath(ctx.scratch), cli_cmd._DIR_OPEN)
     try:
         for name in names:
-            os.mkdir(name, 0o777, dir_fd=scratch)
+            os.mkdir(name, 0o700, dir_fd=scratch)
             sub = os.open(name, cli_cmd._DIR_OPEN, dir_fd=scratch)
             try:
-                os.fchmod(sub, 0o777)
+                os.fchmod(sub, 0o700)
+                cli_cmd.hand_fd(sub, owner)
             finally:
                 os.close(sub)
     finally:
         os.close(scratch)
 
 
-def _write_project_file(ctx: "cli_discover.Ctx", rel: str, data: bytes, mode: int = 0o666) -> None:
-    """A new file at `scratch/<rel>` (folders are made 0777 as needed, never over a link, never over an existing file)."""
+def _write_project_file(ctx: "cli_discover.Ctx", rel: str, data: bytes, mode: int = 0o600) -> None:
+    """A new file at `scratch/<rel>` (a folder that does not exist is made 0700 and handed to the container user, one that does is left as it is; never over a link, never over an existing file)."""
+    owner = cli_cmd.scratch_owner()
     parts = rel.split("/")
     fd = os.open(os.fspath(ctx.scratch), cli_cmd._DIR_OPEN)
     try:
         for part in parts[:-1]:
+            made = True
             try:
-                os.mkdir(part, 0o777, dir_fd=fd)
+                os.mkdir(part, 0o700, dir_fd=fd)
             except FileExistsError:
-                pass
+                made = False
             nxt = os.open(part, cli_cmd._DIR_OPEN, dir_fd=fd)
             os.close(fd)
             fd = nxt
-            os.fchmod(fd, 0o777)
-        cli_cmd._write_new(fd, parts[-1], data, mode)
+            if made:
+                os.fchmod(fd, 0o700)
+                cli_cmd.hand_fd(fd, owner)
+        cli_cmd._write_new(fd, parts[-1], data, mode, owner)
     finally:
         os.close(fd)
 
@@ -677,7 +694,8 @@ def go_command(ctx: "cli_discover.Ctx", plan: Mapping[str, str], *, budget: int,
     """The runner's `docker run` of the Go driver: `go test -mod=vendor` in the project copy, the caches in the scratch folder, no network. A replay runs the one stored input as a test (no `-fuzz`)."""
     package = "./" + plan["dir"] if plan["dir"] else "."
     words = ["go", "test", "-mod=vendor", "-count=1"]
-    words += ["-run=%s/crash-0" % GO_FUZZ_NAME] if replay else ["-run=^$", "-fuzz=%s" % GO_FUZZ_NAME, "-fuzztime=%ds" % budget, "-fuzzminimizetime=%ds" % minimize]
+    words += (["-run=%s/crash-0" % GO_FUZZ_NAME, "-timeout=%ds" % int(REPLAY_TIMEOUT - 60)] if replay else
+              ["-run=^$", "-fuzz=%s" % GO_FUZZ_NAME, "-fuzztime=%ds" % budget, "-fuzzminimizetime=%ds" % minimize, "-timeout=%ds" % (budget + minimize + GO_TIMEOUT_MARGIN)])      # `go test` stops a run at 10 minutes unless told otherwise: the budget must not be cut by that default
     words.append(package)
     env = {"GOFLAGS": "-mod=vendor", "GOCACHE": SCRATCH_DIR + "/gocache", "GOTMPDIR": SCRATCH_DIR + "/gotmp", "GOPATH": SCRATCH_DIR + "/gopath", "GOTOOLCHAIN": "local", "CGO_ENABLED": "0", "GOFUZZCACHE": SCRATCH_DIR + "/gocache/fuzz"}
     return cli_cmd.runner_command(ctx, words, env=env, workdir=PROJECT_DIR)
@@ -742,7 +760,9 @@ class Verdict:
     why: str = ""
     finished: bool = False
     executions: Optional[int] = None
-    blob: Optional[bytes] = None
+    blob: Optional[bytes] = None             # the input as bytes: the hash and the Go corpus; Go: the blob, Python: the argv as JSON (a list of words is not a NUL-joined blob: `[""]` and `["a\\x00b"]` do not survive that)
+    argv: Optional[List[str]] = None         # the words of the input, exactly: what a replay runs and what is shown
+    minimized: bool = False
     signal: str = ""
     frame: str = "-"
     excerpt: str = ""
@@ -779,6 +799,8 @@ def judge_go(outcome: "cli_cmd.Outcome") -> Verdict:
             verdict.blob = go_unquote(parsed.group(1)) if parsed else None
         except ValueError:
             verdict.blob = None
+        verdict.argv = blob_words(verdict.blob) if verdict.blob is not None else None
+        verdict.minimized = report.minimized
         if verdict.blob is None:
             verdict.finished, verdict.status, verdict.why = False, "incomplete", "the failing input file cannot be read"
     return verdict
@@ -803,7 +825,10 @@ def judge_python(outcome: "cli_cmd.Outcome") -> Verdict:
         if not isinstance(crash, dict) or not isinstance(crash.get("argv"), list) or not all(isinstance(w, str) for w in crash["argv"]):
             verdict.finished, verdict.status, verdict.why = False, "incomplete", "the harness said it crashed and left no readable crash.json"
             return verdict
-        verdict.blob = words_blob(crash["argv"])
+        verdict.argv = list(crash["argv"])
+        verdict.blob = argv_json(verdict.argv)
+        failures = crash.get("failures")
+        verdict.minimized = isinstance(failures, int) and not isinstance(failures, bool) and failures >= 2     # Hypothesis re-runs the shrunk example at the end: one failure is an explicit seed that was never shrunk
         verdict.signal = importkit.signature(str(crash.get("type") or "exception"))
         verdict.frame = plain_text(str(crash.get("frame") or "-"), 200)
         verdict.excerpt = "%s: %s" % (crash.get("type"), crash.get("message")) + "\n" + verdict.excerpt
@@ -848,7 +873,7 @@ def probe_image(ctx: "cli_discover.Ctx", lang: str) -> Optional[str]:
     outcome = cli_cmd.call_built(ctx, command, cls="observe", timeout=60.0, limit=4096)
     if outcome.status == "not_run":
         return None
-    if outcome.status == "failed":
+    if outcome.status == "failed" and outcome.code in (126, 127):                      # the program is not there; exit 123 is the engine or the image failing: not an answer
         return "unsupported: no %s in the image" % ("go" if lang == "go" else "python3")
     if outcome.status != "ok" or outcome.code != 0:
         return "the toolchain probe did not finish (%s: %s)" % (outcome.status, plain_text(outcome.why, 100))
@@ -867,7 +892,7 @@ def _judge(plan: Plan, outcome: "cli_cmd.Outcome") -> Verdict:
     return judge_go(outcome) if plan.lang == "go" else judge_python(outcome)
 
 
-def reproduce(ctx: "cli_discover.Ctx", plan: Plan, blob: bytes, ident: str, input_sha: str, attempts: int) -> Tuple[int, List[str]]:
+def reproduce(ctx: "cli_discover.Ctx", plan: Plan, blob: bytes, argv: Sequence[str], ident: str, attempts: int) -> Tuple[int, List[str]]:
     """Run the minimized input `attempts` times, each in a fresh container with a freshly staged copy: `(how many crashed with the same id, why not)`. A reproduction that did not finish counts as not reproduced."""
     passed, why = 0, []
     for _attempt in range(attempts):
@@ -877,7 +902,7 @@ def reproduce(ctx: "cli_discover.Ctx", plan: Plan, blob: bytes, ident: str, inpu
             harvest = go_harvest(plan.go or {})
         else:
             command = python_command(ctx, budget=0, replay=True)
-            stage = PythonStage(plan.main_path or "", [], replay=blob_words(blob))
+            stage = PythonStage(plan.main_path or "", [], replay=list(argv))
             harvest = python_harvest
         outcome = _fresh_call(ctx, plan, command, stage, harvest, REPLAY_TIMEOUT)
         if plan.lang == "go":                                       # a replay is a plain test: it fails on the crash, with the same output lines as the fuzz run
@@ -1012,9 +1037,9 @@ def cmd_run(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
             verdict, outcome, stats = fuzz_once(ctx, plan, budget=budget, minimize=args.minimize)
             if verdict.status == "ok" and verdict.finished and verdict.blob is not None:
                 ident = crash_id(hashlib.sha256(verdict.blob).hexdigest(), verdict.signal, verdict.frame)
-                passed, why = reproduce(ctx, plan, verdict.blob, ident, hashlib.sha256(verdict.blob).hexdigest(), 2)
+                passed, why = reproduce(ctx, plan, verdict.blob, verdict.argv or [], ident, 2)
                 notes += why
-                crash = crash_document(ctx, verdict.blob, verdict.signal, verdict.frame, excerpt=verdict.excerpt, minimized=True, passed=passed, attempts=2, ident=ident)
+                crash = crash_document(ctx, verdict.blob, verdict.signal, verdict.frame, excerpt=verdict.excerpt, minimized=verdict.minimized, argv=verdict.argv or [], passed=passed, attempts=2, ident=ident)
     finally:
         if not ctx.dry:
             left = cli_discover.settle(ctx)

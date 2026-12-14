@@ -15,11 +15,11 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/cli_cmd.py" --root . regress --run "$RUN" -
 
 ## What becomes a file
 
-- **A CLI run whose expectation held**: a `runs/<n>.json` of `cli_cmd.py` with `status: ok`, an `expect` equal to its exit, benign input, no timeout, no standard input, and the same exit in every record of that
-  command. The file `run`s the argv (`run --separate-stderr -- "${QA_PROGRAM[@]}" 'word' ...`), asserts the exit (`assert_success` or `assert_failure N`) and the output (`assert_output -- 'text'`
+- **A CLI run whose expectation held**: a `runs/<n>.json` of `cli_cmd.py` with `status: ok`, an `expect` equal to its exit, benign input, no timeout, no standard input, and the same exit and the same
+  output in every record of that command (a command that printed different things in different runs has no file, and a note says so). The file `run`s the argv (`run --separate-stderr -- "${QA_PROGRAM[@]}" 'word' ...`), asserts the exit (`assert_success` or `assert_failure N`) and the output (`assert_output -- 'text'`
   for a one-line output, `assert_output --partial -- 'first line'` for a longer one). The output is left out of the assertion, with a note, when it holds anything the sanitizer removed, a masked value, a
   secret value or a character that cannot be written (a tab, a carriage return).
-- **A terminal session whose steps all passed** (the tui-test driver, a complete session, no crash at the end): the file starts `tui-test --session S run PROGRAM &`, runs each step with the commands of
+- **A terminal session whose steps all passed** (the tui-test driver, a complete session, no crash at the end): the file starts `tui-test --session S run PROGRAM 3>&- &` (the job lets go of bats' descriptor 3, so a step that fails before `close` cannot hold the whole run to bats' timeout) and defines a `teardown` that kills and waits for it, runs each step with the commands of
   `TUI_COMMANDS` in `tui_cmd.py` (`run "$TUI_TEST" '--session' 'S' 'type' 'text' '--json'` and `assert_success`) and closes the session. A tmux session has no bats form (a note says so). No tape is ever written.
 - The program words come from the confirmed scope (`run` of the target). The file name is `cli-<12 hex>.bats` or `tui-<12 hex>.bats`.
 
@@ -41,10 +41,10 @@ A file prints the pinned bats trio (bats-core v1.14.0, bats-support v0.3.0, bats
 
 In the runner, as every call to the CLI: a read-only root, no capability, `--network none`, a non-root user, the project read-only, class `mutate`. The pinned trio is mounted read-only under the runner's tool folder (`<tools>/bats`,
 `<tools>/bats-support` and `<tools>/bats-assert`, the folder itself is `BATS_LIB_PATH`), the tui-test folder too when a file calls it (`TUI_TEST` names its binary). The scratch folder
-`runs/<run>/cli/scratch` is the only writable mount: it holds a **copy of the project** (the working folder of the tests, so they may write; a link is never followed and never copied, a socket or
-pipe is left out, `.git`, `.deep-qa`, `node_modules` and caches are left out, at most 5,000 files and 64 MiB), the files that run and the JUnit report (`--report-formatter junit --output /scratch/out`).
+`runs/<run>/cli/scratch` is the only writable mount: it holds a **copy of the project** (the working folder of the tests, so they may write; folders are 0700 and files 0600, 0700 where the source had an execute bit, so a private `.env` stays private and nothing is open to group or other; the scratch folder itself is narrowed to 0700 before the copy; a link is never followed and never copied, a socket or
+pipe is left out, `.git`, `.deep-qa`, `node_modules` and caches are left out, at most 5,000 files, 2,000 folders and 64 MiB), the files that run and the JUnit report (`--report-formatter junit --output /scratch/out`).
 
-The program under test runs in **its own image when that image has bash** (`test -x /bin/bash`, `observe`); otherwise the result is `unsupported: no bash in the image`. A `binary` target runs in the pinned
+The program under test runs in **its own image when that image has bash** (`test -x /bin/bash`, `observe`); otherwise the result is `unsupported: no bash in the image`. Only `test` missing (exit 126 or 127) or `test` finding no bash (exit 1) is that answer; an engine or image failure (123), a refusal by the guard and a timeout are an incomplete result. A `binary` target runs in the pinned
 `debian-slim`. The container is removed and confirmed gone before the report is read; the folder is emptied before and after; a container that is not confirmed gone makes the run `not_cleaned` and no
 file passes.
 
@@ -53,5 +53,5 @@ it ran at least one test and none failed or was skipped. `codify.py` copies a fi
 passed); a newest result that cannot be read stops the search; a failing file is listed in `plan["bats"]["not_passed"] ` and is not copied.
 
 UNVERIFIED until Task 19 runs them live, with the fallback in brackets: the JUnit names a file by `testsuite@name` or `testcase@classname` (both are read); `bats_load_library` at the top of a file finds the
-libraries through `BATS_LIB_PATH`; the project copy is writable by the container user (modes 0777 and 0666); the names `type` and `press` of tui-test and its foreground `run` (see `tui.md`: a TUI file that
+libraries through `BATS_LIB_PATH`; the project copy is readable and writable by the container user (the host process hands each copied folder and file to it by descriptor when it runs as root: `fchown` to `provision.unprivileged_user()`; a caller that is not root already is that user); the names `type` and `press` of tui-test and its foreground `run` (see `tui.md`: a TUI file that
 fails is not kept).

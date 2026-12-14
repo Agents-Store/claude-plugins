@@ -481,8 +481,11 @@ def bats_text(case: Mapping) -> str:
         steps = case.get("steps")
         if isinstance(steps, (str, bytes)) or not isinstance(steps, Sequence) or not 1 <= len(steps) <= tui_cmd.MAX_STEPS:
             raise ValueError("a terminal case has 1 to %d steps" % tui_cmd.MAX_STEPS)
-        lines += ['TUI_TEST="${TUI_TEST:-tui-test}"', "", '@test "%s" {' % "tui %s" % name,
-                  "  \"$TUI_TEST\" %s \"${QA_PROGRAM[@]}\" &" % " ".join(shell_word(w) for w in tui_cmd.tui_words("run", session=session)), "  QA_TUI_PID=$!"]
+        # The session runs in the background of the test. bats gives every test its own descriptor 3 and waits for it to close: a job that inherits it and outlives a failed step would hold the whole run until bats'
+        # timeout, and every file of that run would lose its pass. So the job closes 3 (`3>&-`), and `teardown` ends it whatever happened before `close`.
+        lines += ['TUI_TEST="${TUI_TEST:-tui-test}"', "", "teardown() {", '  if [ -n "${QA_TUI_PID:-}" ]; then', '    kill "$QA_TUI_PID" 2>/dev/null || true', '    wait "$QA_TUI_PID" 2>/dev/null || true', "  fi", "}", "",
+                  '@test "%s" {' % "tui %s" % name,
+                  "  \"$TUI_TEST\" %s \"${QA_PROGRAM[@]}\" 3>&- &" % " ".join(shell_word(w) for w in tui_cmd.tui_words("run", session=session)), "  QA_TUI_PID=$!"]
         for step in steps:
             if not isinstance(step, Mapping) or step.get("action") not in tui_cmd.STEPS:
                 raise ValueError("a step is one of %s" % ", ".join(tui_cmd.STEPS))
@@ -556,6 +559,9 @@ def _cli_cases(root: Path, run_dir: Path, run_id: str, notes: List[str], dropped
     for argv, records in sorted(groups.items()):
         finished = [r for r in records if r.get("status") in cli_results.FINISHED]
         last = finished[-1] if finished else None
+        if len({_dict(r).get("stdout") for r in finished}) > 1:                       # one command that printed different things in different runs: its output is not a fact, so no file
+            notes.append("`%s` printed different output in different runs: no regression file" % plain_text(" ".join(argv), 80))
+            continue
         confirmed = (last is not None and last.get("status") == "ok" and isinstance(last.get("expect"), int) and not isinstance(last.get("expect"), bool) and last.get("exit") == last.get("expect")
                      and last.get("input") == "benign" and last.get("timed_out") is not True and last.get("stdin_sha256") is None and not last.get("input_counts")
                      and all(r.get("exit") == last.get("exit") and r.get("status") == "ok" for r in finished))

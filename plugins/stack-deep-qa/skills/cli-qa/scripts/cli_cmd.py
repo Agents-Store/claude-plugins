@@ -196,6 +196,7 @@ def target_command(ctx: "cli_discover.Ctx", words: Sequence[str], *, interactive
     dry run nothing is made on disk."""
     if not ctx.dry:
         ctx.scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
+        tighten_folder(ctx.scratch)
     return target_run.argv(ctx.launch, list(words), root=ctx.root, run_id=ctx.run_id, lock=ctx.lock, name=target_run.name(ctx.run_id, ctx.role), network="none", scratch=ctx.scratch,
                            image=ctx.image, environ=ctx.environ, interactive=interactive, dry_run=ctx.dry)
 
@@ -207,6 +208,7 @@ def runner_command(ctx: "cli_discover.Ctx", command: Sequence[str], *, tool_moun
     the only writable mount), with the pinned tools mounted read-only at `/opt/<name>` (`provision.check_tool_mount`). ValueError or `target_run.Refused` for anything the runner refuses."""
     if not ctx.dry:
         ctx.scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
+        tighten_folder(ctx.scratch)
     return target_run.argv(ctx.launch, [], root=ctx.root, run_id=ctx.run_id, lock=ctx.lock, name=target_run.name(ctx.run_id, ctx.role), network="none", scratch=ctx.scratch, image=ctx.image,
                            environ=ctx.environ, interactive=interactive, command=list(command), tool_mounts=list(tool_mounts), env=dict(env or {}), workdir=workdir, dry_run=ctx.dry)
 
@@ -554,6 +556,7 @@ BATS_TAIL = 4000
 PROJECT_COPY = "project"                # scratch/project: the copy of the project the tests run in (the working folder)
 COPY_SKIP = frozenset((".git", ".hg", ".svn", ".deep-qa", "node_modules", ".venv", "venv", "__pycache__", ".tox", ".mypy_cache", ".pytest_cache"))
 MAX_COPY_FILES = 5000
+MAX_COPY_DIRS = 2000
 MAX_COPY_BYTES = 64 * 1024 * 1024
 MAX_COPY_FILE = 16 * 1024 * 1024
 MAX_COPY_DEPTH = 24
@@ -561,19 +564,48 @@ _DIR_OPEN = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _FILE_OPEN = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 
 
+def scratch_owner() -> Optional[Tuple[int, int]]:
+    """`(uid, gid)` that every folder and file put into the scratch folder is handed to, by descriptor: the container user (`provision.unprivileged_user()`) when this process is root (a container that never
+    runs as root could not read what root made, and the mode of a file is never opened for another user to make up for it); None for a caller that is not root, whose own files the container user already is
+    (Task 4: `provision.hand_over`)."""
+    if os.geteuid() != 0:
+        return None
+    uid, gid = (int(part) for part in provision.unprivileged_user().split(":"))
+    return uid, gid
+
+
+def hand_fd(fd: int, owner: Optional[Tuple[int, int]]) -> None:
+    if owner is not None:
+        os.fchown(fd, owner[0], owner[1])
+
+
+def tighten_folder(path: Path) -> None:
+    """The scratch folder itself, opened by name with O_NOFOLLOW and set to 0700 by descriptor: `mkdir(mode=0o700, exist_ok=True)` does not narrow a folder that was already there with a wider mode."""
+    try:
+        fd = os.open(os.fspath(path), _DIR_OPEN)
+    except OSError:
+        raise ValueError("the scratch folder cannot be opened as a plain folder (a link is refused)") from None
+    try:
+        if stat.S_IMODE(os.fstat(fd).st_mode) != 0o700:
+            os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
+
+
 @dataclass
 class CopyStats:
     files: int = 0
+    dirs: int = 0
     bytes: int = 0
     links: int = 0                      # links that were not copied and not followed
     special: int = 0                    # sockets, pipes, devices
     skipped: int = 0                    # folders and files left out by name (`COPY_SKIP`)
 
     def as_dict(self) -> Dict[str, int]:
-        return {"files": self.files, "bytes": self.bytes, "links_skipped": self.links, "special_skipped": self.special, "left_out": self.skipped}
+        return {"files": self.files, "bytes": self.bytes, "dirs": self.dirs, "links_skipped": self.links, "special_skipped": self.special, "left_out": self.skipped}
 
 
-def _copy_tree(source_fd: int, dest_fd: int, depth: int, stats: CopyStats) -> None:
+def _copy_tree(source_fd: int, dest_fd: int, depth: int, stats: CopyStats, owner: Optional[Tuple[int, int]]) -> None:
     if depth > MAX_COPY_DEPTH:
         raise StageError("the project is nested more than %d folders deep" % MAX_COPY_DEPTH)
     for name in sorted(os.listdir(source_fd)):
@@ -594,11 +626,15 @@ def _copy_tree(source_fd: int, dest_fd: int, depth: int, stats: CopyStats) -> No
                 stats.links += 1
                 continue
             try:
-                os.mkdir(name, 0o777, dir_fd=dest_fd)
+                stats.dirs += 1
+                if stats.dirs > MAX_COPY_DIRS:
+                    raise StageError("the project holds more than %d folders" % MAX_COPY_DIRS)
+                os.mkdir(name, 0o700, dir_fd=dest_fd)
                 made = os.open(name, _DIR_OPEN, dir_fd=dest_fd)
                 try:
-                    os.fchmod(made, 0o777)                              # the folder belongs to the host user, the program runs as another one: it must be able to write its working folder
-                    _copy_tree(sub, made, depth + 1, stats)
+                    os.fchmod(made, 0o700)                              # private to the container user: `hand_fd` gives it the folder when this process is root
+                    hand_fd(made, owner)
+                    _copy_tree(sub, made, depth + 1, stats, owner)
                 finally:
                     os.close(made)
             finally:
@@ -619,7 +655,8 @@ def _copy_tree(source_fd: int, dest_fd: int, depth: int, stats: CopyStats) -> No
                     raise StageError("the project holds more than %d files" % MAX_COPY_FILES)
                 out = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dest_fd)
                 try:
-                    os.fchmod(out, 0o777 if found.st_mode & 0o111 else 0o666)
+                    os.fchmod(out, 0o700 if found.st_mode & 0o111 else 0o600)         # the source's owner bit only: a 0600 `.env` stays 0600
+                    hand_fd(out, owner)
                     left = MAX_COPY_FILE + 1
                     while left > 0:
                         block = os.read(source, min(1 << 20, left))
@@ -643,19 +680,23 @@ def _copy_tree(source_fd: int, dest_fd: int, depth: int, stats: CopyStats) -> No
 def copy_project(root: Path, dest: Path) -> CopyStats:
     """A copy of the project folder at `dest` (a folder that does not exist yet, below a real scratch folder), for the tests to write in. Every folder and file is opened by name relative to a descriptor with
     `O_NOFOLLOW`: a link is never followed and never copied (counted in `links`), a socket, a pipe or a device is left out, and what is copied is what was opened (the inode is compared with the listing), so
-    nothing outside the project is read, however a link or a swap is arranged. `COPY_SKIP` names are left out at every depth (the state folder, `.git`, `node_modules`, caches). Folders are made 0777 and files
-    0666 or 0777 (a copy the container user can write: the host user owns it). StageError for a project of more than `MAX_COPY_FILES` files, `MAX_COPY_BYTES` bytes, one file over `MAX_COPY_FILE` bytes or a
+    nothing outside the project is read, however a link or a swap is arranged. `COPY_SKIP` names are left out at every depth (the state folder, `.git`, `node_modules`, caches). Folders are made 0700 and files
+    0600 (0700 where the source had an execute bit) and, when this process is root, handed by descriptor to the container user (`scratch_owner`); the scratch folder itself is narrowed to 0700 first. StageError for a project of more than `MAX_COPY_FILES` files, `MAX_COPY_BYTES` bytes, one file over `MAX_COPY_FILE` bytes or a
     folder nested deeper than `MAX_COPY_DEPTH`; the partial copy is left for the scratch clear."""
     stats = CopyStats()
+    owner = scratch_owner()
     source = os.open(os.fspath(root), _DIR_OPEN)
     try:
         parent = os.open(os.fspath(Path(dest).parent), _DIR_OPEN)
         try:
-            os.mkdir(Path(dest).name, 0o777, dir_fd=parent)
+            if stat.S_IMODE(os.fstat(parent).st_mode) != 0o700:
+                os.fchmod(parent, 0o700)
+            os.mkdir(Path(dest).name, 0o700, dir_fd=parent)
             target = os.open(Path(dest).name, _DIR_OPEN, dir_fd=parent)
             try:
-                os.fchmod(target, 0o777)
-                _copy_tree(source, target, 0, stats)
+                os.fchmod(target, 0o700)
+                hand_fd(target, owner)
+                _copy_tree(source, target, 0, stats, owner)
             finally:
                 os.close(target)
         finally:
@@ -821,15 +862,16 @@ def probe_bash(ctx: "cli_discover.Ctx") -> Optional[str]:
         return None
     if outcome.status == "ok" and outcome.code == 0:
         return None
-    if outcome.status == "failed" or (outcome.status == "ok" and outcome.code == 1):             # the engine could not start `test`, or `test` found no /bin/bash
+    if (outcome.status == "failed" and outcome.code in (126, 127)) or (outcome.status == "ok" and outcome.code == 1):       # `test` is not there (126, 127) or found no /bin/bash (1); exit 123 is the engine or the image failing: not an answer
         return "unsupported: no bash in the image"
     return "the bash probe did not finish (%s: %s)" % (outcome.status, plain_text(outcome.why, 100))
 
 
-def _write_new(directory_fd: int, name: str, data: bytes, mode: int) -> None:
+def _write_new(directory_fd: int, name: str, data: bytes, mode: int, owner: Optional[Tuple[int, int]] = None) -> None:
     out = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=directory_fd)
     try:
         os.fchmod(out, mode)
+        hand_fd(out, owner)
         view = memoryview(data)
         while view:
             view = view[os.write(out, view):]
@@ -842,16 +884,18 @@ def make_stage(files: Sequence[Tuple[str, bytes]], stats: Dict[str, int]) -> Any
     def stage(ctx: "cli_discover.Ctx") -> None:
         copied = copy_project(ctx.root, ctx.scratch / PROJECT_COPY)
         stats.update(copied.as_dict())
+        owner = scratch_owner()
         scratch = os.open(os.fspath(ctx.scratch), _DIR_OPEN)
         try:
             for folder in ("bats", "out"):
-                os.mkdir(folder, 0o777, dir_fd=scratch)
+                os.mkdir(folder, 0o700, dir_fd=scratch)
                 inner = os.open(folder, _DIR_OPEN, dir_fd=scratch)
                 try:
-                    os.fchmod(inner, 0o777)
+                    os.fchmod(inner, 0o700)
+                    hand_fd(inner, owner)
                     if folder == "bats":
                         for name, data in files:
-                            _write_new(inner, name, data, 0o666)
+                            _write_new(inner, name, data, 0o600, owner)
                 finally:
                     os.close(inner)
         finally:

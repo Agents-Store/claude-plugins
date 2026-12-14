@@ -1,7 +1,7 @@
 # Fuzzing the CLI (deep mode)
 
 Fuzzing sends a great many inputs, so `cli_fuzz.py run` **refuses unless the run's mode is `deep`** (exit 4, the mode is in the message; a run with no readable plan counts as not deep). It runs in the
-runner (`--network none`, a read-only root, a wall-clock timeout, the scratch folder as the only writable mount) inside `qa_guard.py run --class active-scan`. The class is declared by the wrapper; the guard
+runner (`--network none`, a read-only root, a wall-clock timeout, the scratch folder as the only writable mount; the project copy in it is private: folders 0700, files 0600, handed by descriptor to the container user when this process is root) inside `qa_guard.py run --class active-scan`. The class is declared by the wrapper; the guard
 does not read `go test -fuzz`, `cargo fuzz` or a Python script, so that declaration is its only control, the same trust gap the README states for an agent-declared command.
 
 ```bash
@@ -25,17 +25,17 @@ fixture or a test. The standard-input seed is for `cli_cmd.py run --stdin FILE` 
 
 - **Go** (`--lang go`): a generated `FuzzRun(f *testing.F)` in a copy of the project (never in the project) takes a blob, splits it at NUL into the words of a command line and runs the command object:
   `cobra:NAME` (the one `var NAME = &cobra.Command{` of the package, found by the harness) or `--entry func:NAME` (`func(args []string)`), `func-int:NAME`, `func-err:NAME`. The run is
-  `go test -mod=vendor -run=^$ -fuzz=FuzzRun -fuzztime=<budget>s -fuzzminimizetime=<minimize>s` with the caches in the scratch folder. The seeds are corpus files whose every byte is a `\xNN` escape.
+  `go test -mod=vendor -run=^$ -fuzz=FuzzRun -fuzztime=<budget>s -fuzzminimizetime=<minimize>s -timeout=<budget + minimize + 60>s` with the caches in the scratch folder (without `-timeout` Go stops at 10 minutes, whatever the budget). The seeds are corpus files whose every byte is a `\xNN` escape.
   `unsupported` when the module is not vendored (`vendor/modules.txt`: the container has no network, so `go mod vendor` and commit it), when the target is a `binary` (the pinned `debian-slim` has no Go) and
-  when the image has no `go`.
+  when the image has no `go` (the probe exits 126 or 127; an engine or image failure, 123, a guard refusal or a timeout is an incomplete result, never "no go").
 - **Python** (`--lang python --main FILE`): `python_harness_text(main_path)` is a Hypothesis test, `@given(st.lists(st.text()))`, over the project's `main(argv)`. `SystemExit` (what an argument parser
   does with a usage error or `--help`) and `argparse.ArgumentError` are allowed; every other exception is a crash. The pinned Hypothesis site is mounted read-only under the runner's tool folder and put on `PYTHONPATH`.
-  `unsupported` unless the image has Python 3.12 (the pinned wheels).
+  `unsupported` unless the image has Python 3.12 (the pinned wheels). The input of a Python crash is its argv as a list (an empty word, a NUL inside a word and an empty list all survive the replay); a Go input is the NUL-joined blob the harness splits.
 - **Not supported here**: Rust (`cargo fuzz`), JavaScript fuzzers, Atheris, and Hypothesis outside a container.
 
 ## A crash is two reproductions of a minimized input
 
-The fuzz run's failing input is minimized by the fuzzer (Go: within `--minimize` seconds; Hypothesis shrinks). It is then run again **twice, each in a fresh container with a freshly staged copy**, and
+The fuzz run's failing input is minimized by the fuzzer (Go: within `--minimize` seconds; Hypothesis shrinks), and `minimized` is **what the tool was seen to do**: the Go driver printed `fuzz: minimizing ...`, or the Hypothesis harness had to fail at least twice (the shrunk example is run again at the end; a seed that failed at once is never shrunk). Otherwise it is false and the crash is not a candidate. It is then run again **twice, each in a fresh container with a freshly staged copy**, and
 counts only when both crash with the same `crash_id(input_sha, signal_text, first_frame)`. The signal text is the first `panic:` line (or the exception type), numbers and ids written as `N`; the first frame
 is the first project file in the trace. The oracle is `fuzz-crash` (level 1, high). A crash that reproduced fewer than twice is listed in `other` and is not a candidate.
 

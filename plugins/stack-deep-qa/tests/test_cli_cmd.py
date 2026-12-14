@@ -540,6 +540,94 @@ class Regress(Base):
         stats = cli_cmd.copy_project(self.root, make_project(self, {}) / "copy")
         self.assertGreaterEqual(stats.links, 3)
 
+    def test_the_copy_and_the_staged_files_are_private_handed_to_the_container_user_by_descriptor_and_a_wide_scratch_is_narrowed(self):
+        (self.root / ".env").write_text("A=1\n")
+        os.chmod(self.root / ".env", 0o600)
+        (self.root / "run.sh").write_text("#!/bin/sh\n")
+        os.chmod(self.root / "run.sh", 0o755)
+        (self.root / "src/pkg").mkdir()
+        (self.root / "src/pkg/m.py").write_text("x\n")
+        os.chmod(self.root / "src/pkg/m.py", 0o664)
+        (self.run_dir / "cli/scratch").mkdir(parents=True, exist_ok=True)
+        os.chmod(self.run_dir / "cli/scratch", 0o777)                                                                       # already there, and too open: `mkdir(mode=)` would leave it
+        taken, handed = {}, []
+
+        def answer(words, n):
+            scratch = self.run_dir / "cli/scratch"
+            for path in [scratch] + sorted(scratch.rglob("*")):
+                info = os.lstat(path)
+                taken[str(path.relative_to(scratch))] = (info.st_ino, stat.S_IMODE(info.st_mode), stat.S_ISDIR(info.st_mode))
+            (scratch / "out").mkdir(exist_ok=True)
+            (scratch / "out/report.xml").write_text(self.report)
+            return 1, b"", b""
+        self.seam.answer = answer
+        with mock.patch.object(cli_cmd, "scratch_owner", lambda: tuple(int(x) for x in provision.unprivileged_user().split(":"))), \
+                mock.patch.object(os, "fchown", lambda fd, uid, gid: handed.append((os.fstat(fd).st_ino, uid, gid))):
+            self.assertEqual(self.main("regress", "--run", RUN, "--dir", "tests/bats/deep-qa"), 0, self.err.getvalue())
+        uid, gid = (int(x) for x in provision.unprivileged_user().split(":"))
+        owned = {ino for ino, u, g in handed if (u, g) == (uid, gid)}
+        self.assertEqual({(u, g) for _i, u, g in handed}, {(uid, gid)})
+        self.assertEqual(taken["."][1], 0o700)
+        self.assertGreater(len(taken), 8)
+        executable = {"project/run.sh", "project/dist/shopctl"}
+        for name, (ino, mode, is_dir) in taken.items():
+            self.assertIn(ino, owned, name)                                                                                 # every entry was handed over, by its descriptor
+            self.assertEqual(mode & 0o077, 0, name)                                                                         # and nothing is open to group or other
+            self.assertEqual(mode, 0o700 if is_dir or name in executable else 0o600, name)
+        self.assertEqual(taken["project/.env"][1], 0o600)                                                                   # a private file of the project stays private
+        self.assertEqual(taken["project/src/pkg/m.py"][1], 0o600)
+        self.assertEqual(taken["bats/cli-a.bats"][1], 0o600)
+        self.assertEqual(taken["out"][1], 0o700)
+        handed.clear()
+        with mock.patch.object(cli_cmd, "scratch_owner", lambda: None), mock.patch.object(os, "fchown", lambda fd, u, g: handed.append((os.fstat(fd).st_ino, u, g))):
+            self.assertEqual(self.main("regress", "--run", RUN, "--dir", "tests/bats/deep-qa"), 0, self.err.getvalue())
+        inside = {ino for name, (ino, _m, _d) in taken.items() if name != "."}                                               # the scratch folder itself is `hand_over`'s (Task 4)
+        self.assertEqual([h for h in handed if h[0] in inside], [])                                                          # the caller that is not root already is the container user: nothing in it is chowned
+        self.assertEqual(taken["project/.env"][1], 0o600)
+
+    def test_only_root_hands_files_over_and_to_the_unprivileged_user(self):
+        with mock.patch.object(os, "geteuid", lambda: 0):
+            self.assertEqual(cli_cmd.scratch_owner(), tuple(int(x) for x in provision.unprivileged_user().split(":")))
+            self.assertNotIn(0, cli_cmd.scratch_owner())
+        for euid in (1, 1000):
+            with mock.patch.object(os, "geteuid", lambda euid=euid: euid):
+                self.assertIsNone(cli_cmd.scratch_owner())
+        calls = []
+        with mock.patch.object(os, "fchown", lambda fd, u, g: calls.append((u, g))):
+            cli_cmd.hand_fd(0, None)
+            cli_cmd.hand_fd(0, (65534, 65534))
+        self.assertEqual(calls, [(65534, 65534)])
+
+    def test_the_copy_bounds_folders_as_well_as_files(self):
+        for i in range(6):
+            (self.root / ("d%d" % i)).mkdir()
+        with mock.patch.object(cli_cmd, "MAX_COPY_DIRS", 3):
+            self.answer_with()
+            self.assertEqual(self.main("regress", "--run", RUN, "--dir", "tests/bats/deep-qa"), 4)
+        self.assertEqual(self.seen, [])
+        self.assertIn("more than 3 folders", self.result()["why"])
+        wide = make_project(self, {})
+        os.chmod(wide, 0o777)
+        stats = cli_cmd.copy_project(self.root, wide / "copy")
+        self.assertEqual(stat.S_IMODE(os.stat(wide).st_mode), 0o700)                                                         # `copy_project` narrows the folder it copies into, whatever made it
+        self.assertEqual(stat.S_IMODE(os.stat(wide / "copy").st_mode), 0o700)
+        self.assertGreaterEqual(stats.dirs, 8)
+        self.assertEqual(stats.as_dict()["dirs"], stats.dirs)
+
+    def test_a_bash_probe_that_failed_for_another_reason_than_a_missing_test_is_incomplete(self):
+        (self.root / ".deep-qa/scope.yml").write_text(scope_text(binary=False))
+        confirm_scope(self.root, RUN)
+        self.seam.ps = "abcdef123456\n"
+        for number, (code, status, why) in enumerate(((127, "unsupported", "unsupported: no bash in the image"), (126, "unsupported", "unsupported: no bash in the image"), (1, "unsupported", "unsupported: no bash in the image"),
+                                                      (123, "failed", "the bash probe did not finish"), (125, "failed", "the bash probe did not finish"), (124, "failed", "the bash probe did not finish"),
+                                                      (2, "failed", "the bash probe did not finish")), 1):
+            self.seam.answer = lambda words, n, code=code: (code, b"", b'{"reason": "x"}\n' if code == 125 else b"")
+            self.seam.runs.clear()
+            self.main("regress", "--run", RUN, "--dir", "tests/bats/deep-qa")
+            result = self.result(number)
+            self.assertEqual((result["status"], result["why"].startswith(why)), (status, True), (code, result["why"]))
+            self.assertEqual(len(self.seam.runs), 1, code)                                                                    # only the probe ran
+
     def test_a_project_that_is_too_large_is_a_failed_stage_and_nothing_runs(self):
         with mock.patch.object(cli_cmd, "MAX_COPY_FILES", 2):
             self.answer_with()

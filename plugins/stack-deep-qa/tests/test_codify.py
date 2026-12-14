@@ -1587,7 +1587,20 @@ class BatsCodify(unittest.TestCase):
         for kind, values in (("expect_text", ["Welcome"]), ("type", ["q"]), ("press", ["Enter"]), ("wait_exit", []), ("expect_exit", ["0"]), ("close", [])):
             words = tui_cmd.tui_words(kind, *values, session=session, timeout_ms=30000 if kind in ("expect_text", "wait_exit", "expect_exit") else None)
             self.assertIn('run "$TUI_TEST" ' + " ".join("'%s'" % w for w in words), text, kind)
-        self.assertIn("run' \"${QA_PROGRAM[@]}\" &".replace("run'", "'run'"), text.replace("\"$TUI_TEST\" '--session'", "\"$TUI_TEST\" '--session'"))
+        self.assertRegex(text, r"(?m)^  \"\$TUI_TEST\" '--session' '[^']+' 'run' \"\$\{QA_PROGRAM\[@\]\}\" 3>&- &$")           # the background job lets go of bats' descriptor 3
+        self.assertRegex(text, r'(?s)\nteardown\(\) \{\n.*kill "\$QA_TUI_PID".*wait "\$QA_TUI_PID".*\n\}\n')                      # and a failed step cannot leave it running
+        # behaviour, with the generated lines themselves: the job holds no descriptor 3, and `teardown` ends it
+        with tempfile.TemporaryDirectory() as folder:
+            fake = Path(folder) / "fake-tui"
+            fake.write_text("#!/bin/sh\nexec sleep 30\n")
+            fake.chmod(0o755)
+            background = next(l for l in text.splitlines() if l.endswith("3>&- &"))
+            teardown = text[text.index("teardown() {"):text.index("}\n", text.index("teardown() {") + 40) + 2]
+            script = "exec 3>/dev/null\nTUI_TEST=%s\nQA_PROGRAM=(x)\n%s\nQA_TUI_PID=$!\nsleep 0.3\nif [ -e /proc/$QA_TUI_PID/fd/3 ]; then echo HOLDS3; fi\n%s\nteardown\nif kill -0 $QA_TUI_PID 2>/dev/null; then echo RUNNING; fi\necho DONE\n" % (fake, background.strip(), teardown)
+            done = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
+            self.assertEqual((done.stdout.split(), done.returncode), (["DONE"], 0), done.stderr)
+            held = script.replace(" 3>&- &", " &")                                                                                  # without the redirection the job does hold it: the check can fail
+            self.assertIn("HOLDS3", subprocess.run(["bash", "-c", held], capture_output=True, text=True, timeout=30).stdout)
         # the words come from TUI_COMMANDS: change the table and the file changes
         table = dict(tui_cmd.TUI_COMMANDS, type=("send",))
         with mock.patch.object(tui_cmd, "TUI_COMMANDS", table):
@@ -1693,6 +1706,17 @@ class BatsCodify(unittest.TestCase):
         tabbed = next(t for t in texts.values() if "'tabbed'" in t)
         self.assertNotIn("assert_output", tabbed)
         self.assertTrue(any("only the exit code is asserted" in n for n in plan["bats"]["notes"]))
+
+    def test_a_command_that_printed_different_output_in_different_runs_has_no_file_and_a_note(self):
+        self.records(run_record(1, ["date"], 0, 0, "monday\n"), run_record(2, ["date"], 0, 0, "tuesday\n"), run_record(3, ["status"], 0, 0, "ok\n"), run_record(4, ["status"], 0, 0, "ok\n"))
+        plan = codify.plan(self.root, RUN)
+        texts = [p.read_text() for p in self.staged().values()]
+        self.assertEqual(len(texts), 1)                                                                                             # `status` printed the same twice: a case; `date` did not: no case
+        self.assertIn("'status'", texts[0])
+        self.assertIn("assert_output -- 'ok'", texts[0])
+        self.assertTrue(any("`date` printed different output" in n for n in plan["bats"]["notes"]))
+        self.records(run_record(2, ["date"], 0, 0, "monday\n"))                                                                    # the same output in both runs: it is a case again
+        self.assertEqual(len(codify.plan(self.root, RUN)["bats"]["candidates"]), 2)
 
     def test_a_nothing_to_codify_run_names_the_staged_bats_files(self):
         self.records(run_record(1, ["status"], 0, 0, "ok\n"))

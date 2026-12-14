@@ -104,8 +104,9 @@ class FuzzBase(Base):
         return inner[index].split("=", 1)[1], tuple(inner[index + 2:])
 
 
-def go_failing_output(frame="cmd/run.go:42", panic="runtime error: index out of range [5] with length 3", name="a1b2c3d4e5f60718"):
+def go_failing_output(frame="cmd/run.go:42", panic="runtime error: index out of range [5] with length 3", name="a1b2c3d4e5f60718", minimizing=True):
     return ("fuzz: elapsed: 0s, gathering baseline coverage: 0/3 completed\nfuzz: elapsed: 3s, execs: 4821 (1607/sec), new interesting: 4 (total: 7)\n"
+            + ("fuzz: minimizing 23-byte failing input file\nfuzz: elapsed: 4s, minimizing\n" if minimizing else "") +
             "--- FAIL: FuzzRun (3.21s)\n    --- FAIL: FuzzRun (0.00s)\n        testing.go:1591: panic: %s\n"
             "            goroutine 24 [running]:\n            example.test/shopctl.deepQARun(...)\n            \t%s/zz_deepqa_fuzz_test.go:31 +0x1d\n"
             "            example.test/shopctl.run(...)\n            \t%s/%s +0x4f\n\n    Failing input written to testdata/fuzz/FuzzRun/%s\n    To re-run:\n    go test -run=FuzzRun/%s\nFAIL\n"
@@ -252,6 +253,10 @@ class GoRun(FuzzBase):
         self.assertIn("-fuzztime=45s", words)
         self.assertIn("-fuzzminimizetime=%ds" % cli_fuzz.DEFAULT_MINIMIZE, words)                                    # PF-27: the Go flag is -fuzzminimizetime
         self.assertNotIn("-fuzzminimize", words)
+        self.assertIn("-timeout=%ds" % (45 + cli_fuzz.DEFAULT_MINIMIZE + cli_fuzz.GO_TIMEOUT_MARGIN), words)         # an explicit `go test` timeout tied to the budget: the 10 minute default cannot cut a longer budget
+        self.assertLess(45 + cli_fuzz.DEFAULT_MINIMIZE + cli_fuzz.GO_TIMEOUT_MARGIN, int(argv[argv.index("--timeout") + 1]))      # and it ends before the guard stops the container
+        replay = [c for c in self.seam.calls if c.get("inner") and any(a.startswith("-run=FuzzRun/crash-0") for a in c["inner"])][0]
+        self.assertTrue(any(a.startswith("-timeout=") for a in replay["inner"]))
         for call in self.seam.calls:                                                                                 # every container of the run, the replays too
             if call.get("inner"):
                 self.assertEqual(call["inner"][call["inner"].index("--network") + 1], "none")
@@ -337,6 +342,82 @@ class GoRun(FuzzBase):
         self.assertIn(result["status"], ("not_cleaned", "unsupported", "incomplete"))
         self.assertIsNone(result["crash"])
         self.assertFalse(result["complete"])
+
+    def test_minimized_is_what_the_driver_said_and_never_assumed(self):
+        self.script(go_failing_output(minimizing=False), 1, [(go_failing_output(), 1), (go_failing_output(), 1)])
+        self.assertEqual(self.go(), 0, self.err.getvalue())
+        crash = self.results()[0]["crash"]
+        self.assertEqual((crash["minimized"], crash["reproductions"]), (False, {"passed": 2, "attempts": 2}))                    # reproduced twice, but nobody saw it minimized
+        done = cli_results.candidates(self.run_dir / "cli", run_dir=self.run_dir)
+        self.assertEqual(done["candidates"], [])
+        self.assertTrue(any("not minimized" in o["message"] for o in done["other"]))
+        self.assertTrue(cli_fuzz.parse_go_output(go_failing_output(), 1).minimized)
+        self.assertFalse(cli_fuzz.parse_go_output(go_failing_output(minimizing=False), 1).minimized)
+        shutil.rmtree(str(self.run_dir / "cli/fuzz"))
+        self.script(go_failing_output(), 1, [(go_failing_output(), 1), (go_failing_output(), 1)])
+        self.go()
+        self.assertTrue(self.results()[0]["crash"]["minimized"])
+
+    def test_a_probe_that_failed_for_another_reason_than_a_missing_program_is_incomplete_not_unsupported(self):
+        for code, status, hint in ((127, "unsupported", "no go in the image"), (126, "unsupported", "no go in the image"), (123, "incomplete", "did not finish"), (125, "incomplete", "did not finish"), (124, "incomplete", "did not finish")):
+            shutil.rmtree(str(self.run_dir / "cli/fuzz"), ignore_errors=True)
+            self.seam.answer = lambda words, n, code=code: (code, b"", b'{"reason": "x"}\n' if code == 125 else b"")
+            self.assertEqual(self.go(), 4, code)
+            result = self.results()[0]
+            self.assertEqual(result["status"], status, code)
+            self.assertIn(hint, result["why"], code)
+            self.assertEqual(self.seam.runs[-1], ("version",), code)                                                              # only the probe ran
+            self.seam.runs.clear()
+
+    def test_the_stage_hands_every_folder_and_file_to_the_container_user_and_keeps_them_private(self):
+        (self.root / ".env").write_text("A=1\n")
+        os.chmod(self.root / ".env", 0o600)
+        os.chmod(self.root / "main.go", 0o644)
+        (self.root / "run.sh").write_text("#!/bin/sh\n")
+        os.chmod(self.root / "run.sh", 0o755)
+        (self.root / "cmd").mkdir(exist_ok=True)
+        os.chmod(self.root / "cmd", 0o755)
+        (self.run_dir / "cli/scratch").mkdir(parents=True, exist_ok=True)
+        os.chmod(self.run_dir / "cli/scratch", 0o777)                                                  # a scratch folder that is already there and too open
+        (self.run_dir / "cli/tree.json").write_text(json.dumps(TREE))
+        self.assertEqual(self.fuzz("corpus", "--run", RUN), 0)
+        self.script(GO_PASS, 0, [])
+        handed = []
+        taken = {}
+        real_answer = self.seam.answer
+
+        def answer(words, n):
+            scratch = self.scratch()
+            if any(a.startswith("-fuzz=") for a in words):
+                for path in [scratch] + sorted(scratch.rglob("*")):
+                    info = os.lstat(path)
+                    taken[str(path.relative_to(scratch))] = (info.st_ino, stat.S_IMODE(info.st_mode), stat.S_ISDIR(info.st_mode))
+            return real_answer(words, n)
+        self.seam.answer = answer
+        with mock.patch.object(cli_cmd, "scratch_owner", lambda: tuple(int(x) for x in provision.unprivileged_user().split(":"))), \
+                mock.patch.object(os, "fchown", lambda fd, uid, gid: handed.append((os.fstat(fd).st_ino, uid, gid))):
+            self.assertEqual(self.go(), 0, self.err.getvalue())
+        uid, gid = (int(x) for x in provision.unprivileged_user().split(":"))
+        owned = {ino for ino, u, g in handed if (u, g) == (uid, gid)}
+        self.assertEqual(len(handed), len([h for h in handed if (h[1], h[2]) == (uid, gid)]))
+        self.assertEqual(taken["."][1], 0o700)                                                         # the scratch folder was narrowed, not only created with a mode
+        self.assertGreater(len(taken), 10)
+        for name, (ino, mode, is_dir) in taken.items():
+            self.assertIn(ino, owned, name)                                                            # every folder and file went to the container user, by descriptor
+            self.assertEqual(mode & 0o077, 0, name)                                                    # no bit for group or other anywhere
+            self.assertEqual(mode, 0o700 if is_dir or name in ("project/run.sh", "project/dist/shopctl") else 0o600, name)       # folders 0700; files 0600, 0700 where the source had an execute bit
+        self.assertEqual(taken["project/.env"][1], 0o600)                                              # a private file stays private
+        self.assertEqual(taken["project/run.sh"][1], 0o700)                                            # the execute bit of the owner only
+        self.assertEqual(taken["project/main.go"][1], 0o600)
+        self.assertEqual(taken["project/cmd"][1], 0o700)
+        self.assertEqual(taken["project/" + cli_fuzz.GO_HARNESS_FILE][1], 0o600)                       # what the plugin wrote itself is private too
+        handed.clear()
+        shutil.rmtree(str(self.run_dir / "cli/fuzz"))
+        self.script(GO_PASS, 0, [])
+        with mock.patch.object(cli_cmd, "scratch_owner", lambda: None), mock.patch.object(os, "fchown", lambda fd, u, g: handed.append((os.fstat(fd).st_ino, u, g))):
+            self.assertEqual(self.go(), 0, self.err.getvalue())
+        inside = {ino for name, (ino, _m, _d) in taken.items() if name != "."}
+        self.assertEqual([h for h in handed if h[0] in inside], [])                                    # a caller that is not root already is the container user: nothing in the scratch folder is chowned
 
     def test_dry_run_prints_the_guard_commands_and_changes_nothing(self):
         self.assertEqual(self.go("--dry-run"), 0, self.err.getvalue())
@@ -511,8 +592,14 @@ def given(strategy):
     import os, json
     def deco(fn):
         def wrapper():
-            for argv in json.loads(os.environ["STUB_INPUTS"]):
-                fn(argv)
+            error = None
+            for argv in json.loads(os.environ["STUB_INPUTS"]):      # like Hypothesis, a failing example does not end the calls: it is shrunk and run again
+                try:
+                    fn(argv)
+                except BaseException as exc:
+                    error = error or exc
+            if error is not None:
+                raise error
         return wrapper
     return deco
 '''
@@ -617,6 +704,81 @@ class PythonHarness(unittest.TestCase):
             case.runTest()
         finally:
             case.doCleanups()
+
+    def test_the_replay_runs_the_exact_argv_whatever_it_holds_and_the_result_shows_it(self):
+        """Hypothesis often shrinks to `[""]`, and `st.text()` yields a NUL: a NUL-joined blob turns `[""]` into `[]` and `["a\\x00b"]` into two words, so the replay would run another command line."""
+        cases = {"empty word": [""], "nul in a word": ["a\x00b", ""], "empty list": [], "two empties": ["", ""], "ordinary": ["--n", "x"]}
+        shas = {}
+
+        class Run(FuzzBase):
+            def runTest(inner):
+                for label, argv in cases.items():
+                    shutil.rmtree(str(inner.run_dir / "cli/fuzz"), ignore_errors=True)
+                    replays = []
+
+                    def answer(words, n, argv=argv):
+                        entry, args = inner.entry_and_words(inner.seam.calls[-1]["inner"])
+                        if (entry, args) == ("python3", ("--version",)):
+                            return 0, b"Python 3.12.4\n", b""
+                        scratch = inner.scratch()
+                        if (scratch / "replay.json").exists():
+                            replays.append(json.loads((scratch / "replay.json").read_text())["argv"])
+                        (scratch / "result.json").write_text(json.dumps({"finished": True, "examples": 9, "crashed": True}))
+                        (scratch / "crash.json").write_text(json.dumps({"argv": argv, "type": "ValueError", "message": "bad", "frame": "cmd/app.py:2:main", "failures": 3}))
+                        return 0, b"", b""
+                    inner.seam.answer = answer
+                    self.assertEqual(inner.fuzz("run", "--run", RUN, "--target", "cli:shopctl", "--lang", "python", "--main", "cmd/app.py", "--budget", "15"), 0, (label, inner.err.getvalue()))
+                    crash = inner.results()[0]["crash"]
+                    self.assertEqual(replays, [argv, argv], label)                                           # both reproductions ran exactly the argv the harness found
+                    self.assertEqual(crash["reproductions"], {"passed": 2, "attempts": 2}, label)
+                    self.assertTrue(crash["minimized"], label)
+                    self.assertEqual(len(crash["argv"]), len(argv), label)                                    # and the result shows that many words
+                    if label in ("empty word", "empty list", "two empties", "ordinary"):
+                        self.assertEqual(crash["argv"], argv, label)
+                    shas[label] = crash["input_sha256"]
+                    done = cli_results.candidates(inner.run_dir / "cli", run_dir=inner.run_dir)
+                    self.assertEqual([c["oracle"] for c in done["candidates"]], ["fuzz-crash"], label)
+        case = Run()
+        case.setUp()
+        try:
+            case.runTest()
+        finally:
+            case.doCleanups()
+        self.assertEqual(len(set(shas.values())), len(cases))                                               # `[]`, `[""]` and `["", ""]` are three inputs, not one
+        self.assertEqual(cli_fuzz.argv_json([""]), b'[""]')
+        self.assertEqual(json.loads(cli_fuzz.argv_json(["a\x00b", "\ud800"])), ["a\x00b", "\ud800"])
+
+    def test_a_python_crash_is_minimized_only_when_hypothesis_replayed_the_shrunk_example(self):
+        class Run(FuzzBase):
+            def runTest(inner):
+                for failures, wanted in ((1, False), (2, True), (7, True)):
+                    shutil.rmtree(str(inner.run_dir / "cli/fuzz"), ignore_errors=True)
+
+                    def answer(words, n, failures=failures):
+                        entry, args = inner.entry_and_words(inner.seam.calls[-1]["inner"])
+                        if (entry, args) == ("python3", ("--version",)):
+                            return 0, b"Python 3.12.4\n", b""
+                        scratch = inner.scratch()
+                        (scratch / "result.json").write_text(json.dumps({"finished": True, "examples": 9, "crashed": True}))
+                        (scratch / "crash.json").write_text(json.dumps({"argv": ["x"], "type": "ValueError", "message": "bad", "frame": "cmd/app.py:2:main", "failures": failures}))
+                        return 0, b"", b""
+                    inner.seam.answer = answer
+                    inner.fuzz("run", "--run", RUN, "--lang", "python", "--main", "cmd/app.py", "--budget", "15")
+                    self.assertEqual(inner.results()[0]["crash"]["minimized"], wanted, failures)
+                    done = cli_results.candidates(inner.run_dir / "cli", run_dir=inner.run_dir)
+                    self.assertEqual(len(done["candidates"]), 1 if wanted else 0, failures)
+        case = Run()
+        case.setUp()
+        try:
+            case.runTest()
+        finally:
+            case.doCleanups()
+
+    def test_the_harness_counts_its_failing_calls_in_crash_json(self):
+        done, result, crash = self.run_harness(self.MAIN, [["boom", "x"]])
+        self.assertEqual(crash["failures"], 1)                                                                      # a failure that was never run again: not a shrunk input
+        done, result, crash = self.run_harness(self.MAIN, [["boom", "xyz"], ["boom", "x"], ["boom", "x"]])
+        self.assertEqual((crash["failures"], crash["argv"]), (3, ["boom", "x"]))                                    # the last record is the one that stays
 
     def test_python_on_an_image_that_is_not_3_12_is_unsupported(self):
         class Run(FuzzBase):
