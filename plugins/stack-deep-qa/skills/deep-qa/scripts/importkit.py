@@ -28,6 +28,7 @@ import json
 import os
 import re
 import stat
+import unicodedata
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -143,28 +144,80 @@ def candidate(surface: str, prefix: str, screen: str, oracle: str, signature: st
 
 # ---------------------------------------------------------------- masking a parsed tree
 
-def _views(text: str):
-    """The forms of one string that a layer between the target and the importer could have hidden a secret in: the text as a reader sees it (every hidden
-    character removed, so a value split by a zero-width character re-forms), then that text with its markup entities decoded, up to three rounds (`P&amp;amp;ss`)."""
-    joined = termtext.visible(text)
-    yield joined
-    for _ in range(3):
-        decoded = html.unescape(joined)
-        if decoded == joined:
+_CHARREF = re.compile(r"&#(?:[xX]([0-9a-fA-F]{1,8})|([0-9]{1,10}))(;?)")
+MASK_ROUNDS = 8                 # a string is masked again while one of its views still holds a secret: at most this many times (each round removes at least one place)
+DECODE_ROUNDS = 3               # `P&amp;amp;ss`: entity decoding is tried this many times in a row
+
+
+def _numeric(found: "re.Match[str]") -> str:
+    """One numeric character reference as a markup or XML reader reads it: the character of that number, exactly. (`html.unescape` maps `&#x9b;` to U+203A, the way a browser
+    reads the Windows code page; an XML reader makes the control U+009B, which a terminal reads as a CSI: both readers exist, so this one is tried too.)"""
+    code = int(found.group(1), 16) if found.group(1) is not None else int(found.group(2))
+    if 0 < code <= 0x10FFFF and not 0xD800 <= code <= 0xDFFF:
+        return chr(code)
+    return found.group(0)
+
+
+def _unescape(text: str) -> str:
+    return html.unescape(_CHARREF.sub(_numeric, text))
+
+
+def _decodings(text: str):
+    """The text, then its markup-entity decodings, up to `DECODE_ROUNDS` rounds (`P&amp;amp;ss`). A decoding is NOT cut: it can hold a character that only the decoding made."""
+    yield text
+    shown = text
+    for _ in range(DECODE_ROUNDS):
+        decoded = _unescape(shown)
+        if decoded == shown:
             return
-        joined = decoded
-        yield joined
+        shown = decoded
+        yield shown
+
+
+def _struck(text: str) -> str:
+    """`text` with every control and format character removed one by one, with no escape sequence read: `termtext.visible` lets a C1 `CSI` take the next characters as its own
+    parameters (`P&ss"w<CSI>-demo-7` reads as `P&ss"wemo-7`), which a terminal does too, but a value that such a character was merely INSERTED into re-forms here."""
+    return "".join(c for c in text if c in "\n\r\t" or not (termtext.is_hidden(c) or unicodedata.category(c) in ("Cc", "Cf")))
+
+
+def _views(text: str):
+    """Every form of one string that a layer between the target and the importer could have hidden a secret in: each decoding of `_decodings`, and each of them as a reader sees
+    it (`termtext.visible`: every hidden character and escape sequence removed, so a value that a zero-width character or an escape sequence splits re-forms), and with each
+    control or format character struck out alone (`_struck`). A decoding is cut AFTER it is decoded, so a character that only the decoding made (`&#8203;`, `&#xe0041;`,
+    `&#x9b;`, `&#27;[31m`) is removed too."""
+    for decoding in _decodings(text):
+        yield decoding
+        for shown in (termtext.visible(decoding), _struck(decoding)):
+            if shown != decoding:
+                yield shown
+
+
+def _mask_once(text: str, scope: Optional[Path]) -> Optional[str]:
+    """The text with the secrets of the FIRST of its views that holds one masked (not yet cleaned: a hidden character of another place stays a character, so that a secret it
+    splits there is still found in the next round), or None when no view holds a secret. The first view is the text itself, so a text with no entity keeps what `clean` shows
+    at the end; a secret that only a cut or decoded view holds is masked in that view."""
+    for view in _views(text):
+        masked = secrets_scrub.scrub_values(view, scope)
+        if masked != view:
+            return masked
+    return None
 
 
 def _mask_string(text: str, scope: Optional[Path]) -> str:
-    """One string of a parsed tree, cleaned and masked. The cleaned text (visible tokens for what was removed) is masked as it stands; when a secret value hides in
-    one of its other forms (see `_views`), the masked form of THAT view is shown instead, cleaned again (the tokens of the first cleaning are lost, the secret is not shown)."""
-    cleaned = termtext.clean(text).text
-    for view in _views(text):
-        if secrets_scrub.scrub_values(view, scope) != view:
-            # the view was decoded AFTER it was cut, so it can hold a character that only the decoding made (`&#x202e;`, `&#27;`): it is cleaned again, then masked again
-            return secrets_scrub.scrub(termtext.clean(secrets_scrub.scrub(view, scope)).text, scope)
-    return secrets_scrub.scrub(cleaned, scope)
+    """One string of a parsed tree, cleaned and masked: every view that holds a secret is masked, one after the other, to a bounded fixed point (a secret that stands both plain and
+    entity-encoded in one string is masked in both places), and the result is cleaned (`termtext.clean`: what was hidden is shown as a token) and masked by shape. A string that
+    still holds a secret after `MASK_ROUNDS` rounds is dropped (`***`). The result is a fixed point of this function: a second pass changes nothing."""
+    current = text
+    for _ in range(MASK_ROUNDS):
+        masked = _mask_once(current, scope)
+        if masked is None:
+            break
+        current = masked
+    else:
+        if _mask_once(current, scope) is not None:
+            return "***"
+    shown = secrets_scrub.scrub(termtext.clean(current).text, scope)
+    return "***" if _mask_once(shown, scope) is not None else shown
 
 
 def mask_parsed(value: Any, scope: Optional[Path] = None) -> Any:

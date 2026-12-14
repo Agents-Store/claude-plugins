@@ -10,6 +10,7 @@ import html
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 
@@ -164,6 +165,53 @@ class Masking(Base):
                 self.assertFalse([c for c in text if termtext.is_hidden(c)], text)                       # no Cf, tag, bidi, zero-width or variation selector character
                 self.assertNotIn("Zq81", text)
             self.assertFalse([c for c in json.dumps(shown, ensure_ascii=False) if termtext.is_hidden(c)])
+
+    @staticmethod
+    def every_form(text):
+        """The forms a layer between the target and a reader could show: the text, each of its entity decodings (named, and numeric read both as a browser and as an XML reader), and
+        each of those as a reader sees it (escape sequences and hidden characters cut). Written out here, apart from the code under test."""
+        numeric = re.compile(r"&#(?:[xX]([0-9a-fA-F]+)|([0-9]+));?")
+
+        def exact(value):
+            return numeric.sub(lambda m: chr(int(m.group(1), 16) if m.group(1) else int(m.group(2))), value)
+        forms, queue = [], [text]
+        for _ in range(5):
+            queue = [decode(form) for form in queue for decode in (html.unescape, exact)]
+            forms += queue
+        for form in [text] + forms:
+            yield form
+            yield termtext.visible(form)
+
+    def assert_no_secret_in_any_form(self, text, message=""):
+        for form in self.every_form(text):
+            self.assertNotIn("demo-7", form, message)
+            self.assertNotIn(SECRET, form, message)
+
+    def test_a_secret_that_stands_plain_and_entity_encoded_in_one_string_is_masked_in_both_places(self):    # Task 2 review: the first matching view used to return alone
+        encoded = "P&amp;ss&quot;w-demo-7&lt;x&gt;"
+        for text in ("a %s b %s c" % (SECRET, encoded), "a %s b %s c" % (encoded, SECRET), "%s|%s|%s" % (SECRET, encoded, "P&amp;amp;ss&amp;quot;w-demo-7&amp;lt;x&amp;gt;"),
+                     "%s %s %s" % (encoded, "P&ss\"w\u200b-demo-7<x>", SECRET)):
+            shown = importkit.mask_parsed({"k": text, "list": [text]})
+            self.assert_no_secret_in_any_form(shown["k"], text)
+            self.assert_no_secret_in_any_form(shown["list"][0], text)
+            self.assertEqual(importkit.mask_parsed(shown), shown, text)                                     # a second pass changes nothing
+            self.assertEqual(shown["k"].count("***"), text.count("demo-7"), text)                              # every place is masked, none twice
+
+    def test_hidden_characters_that_only_the_decoding_makes_do_not_hide_an_encoded_secret(self):
+        for hidden in ("&#8203;", "&#xe0041;", "&#x9b;", "&#27;[31m", "&#x202e;", "&#xFEFF;", "&amp;#8203;", "&amp;#x9b;", "&#27;]0;title&#7;", "&#155;6n"):
+            for text in ("P&amp;ss&quot;w%s-demo-7&lt;x&gt;" % hidden, "P&ss\"w%s-demo-7<x>" % hidden, "x %s y P&amp;ss&quot;w-demo%s-7&lt;x&gt; z" % (SECRET, hidden)):
+                shown = importkit.mask_parsed({"k": text, "n": [text, {"deep": text}]})
+                self.assert_no_secret_in_any_form(json.dumps(shown, ensure_ascii=False), (hidden, text))
+                self.assert_no_secret_in_any_form(shown["k"], (hidden, text))
+                self.assertEqual(importkit.mask_parsed(shown), shown, (hidden, text))
+                self.assertIn("***", shown["k"], (hidden, text))
+                self.assertFalse([c for c in shown["k"] if termtext.is_hidden(c) or ord(c) < 32 and c not in "\n\r\t" or 0x7f <= ord(c) <= 0x9f], (hidden, text))      # nothing that a terminal acts on
+
+    def test_a_string_that_never_settles_is_dropped_not_shown(self):                                          # the bound: a secret that is still there after the last round does not leave
+        with mock.patch.object(importkit, "MASK_ROUNDS", 0):
+            text = "%s and P&amp;ss&quot;w-demo-7&lt;x&gt;" % SECRET
+            shown = importkit.mask_parsed({"k": text})["k"]
+            self.assertEqual(shown, "***")
 
     def test_mask_parsed_masks_keys_and_keeps_two_masked_keys_apart(self):
         tree = {SECRET: 1, "x" + SECRET: 2}
