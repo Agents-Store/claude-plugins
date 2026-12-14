@@ -101,7 +101,7 @@ _GO_FAILING_RE = re.compile(r"Failing input written to (testdata/fuzz/%s/([A-Za-
 _GO_EXECS_RE = re.compile(r"\bexecs:\s*(\d+)")
 _GO_MINIMIZING_RE = re.compile(r"^\s*fuzz: (?:elapsed: [^,\n]*, )?minimizing\b", re.M)
 _GO_SEED_RE = re.compile(r"failure while testing seed corpus entry: (\S+)")
-_GO_SEED_OURS_RE = re.compile(r"%s/(?:%s(\d{1,6})|seed#(\d{1,6}))" % (GO_FUZZ_NAME, re.escape(GO_SEED_PREFIX)))
+_GO_SEED_OURS_RE = re.compile(r"%s/%s([0-9]{1,6})" % (GO_FUZZ_NAME, re.escape(GO_SEED_PREFIX)), re.ASCII)      # ASCII digits only: `\d` would take an Arabic-Indic digit too
 _GO_PANIC_RE = re.compile(r"^\s*(?:testing\.go:\d+:\s*)?(panic: .+)$", re.M)
 _GO_TERMINATED_RE = re.compile(r"^\s*(fuzzing process (?:hung or )?terminated unexpectedly:? .+)$", re.M)
 _GO_FRAME_RE = re.compile(r"(%s/[A-Za-z0-9_./-]+\.go):(\d+)" % re.escape(PROJECT_DIR))
@@ -333,7 +333,7 @@ class GoReport:
     first_frame: str = "-"
     input_name: Optional[str] = None       # the file below testdata/fuzz/FuzzRun that holds the failing input
     seed_name: Optional[str] = None        # the seed corpus entry that failed (`FuzzRun/deepqa-seed-003`): the failure of a seed, found while the driver gathered its baseline, with no failing-input file
-    seed_index: Optional[int] = None       # the index of that seed among the ones the harness wrote; None for a name that is not one of ours
+    seed_index: Optional[int] = None       # the index of that seed among the ones the harness wrote; None for a name that is not exactly one of ours (`deepqa-seed-%03d`, ASCII digits)
     minimized: bool = False                # the driver said it minimized the failing input (`fuzz: minimizing ...`): never assumed
     build_failed: bool = False
     problem: str = ""
@@ -347,6 +347,10 @@ def parse_go_output(text: str, exit_code: Optional[int]) -> GoReport:
     execs = [int(m.group(1)) for m in _GO_EXECS_RE.finditer(text)]
     report.executions = execs[-1] if execs else None
     failing = _GO_FAILING_RE.search(text)
+    failing_names = sorted({m.group(2) for m in _GO_FAILING_RE.finditer(text)})
+    if exit_code != 0 and len(failing_names) > 1:                      # the output of the target is mixed into this text: a second name is a forgery or a second failure, and neither is picked silently
+        report.problem = "the output names more than one failing input (%s): not read" % ", ".join(plain_text(n, 40) for n in failing_names[:5])
+        return report
     if exit_code == 0:
         if re.search(r"^PASS$", text, re.M) and report.executions is not None:
             report.finished = True
@@ -366,11 +370,16 @@ def parse_go_output(text: str, exit_code: Optional[int]) -> GoReport:
                 break
         report.finished = True
         return report
-    seed = _GO_SEED_RE.search(text)
-    if seed is not None:
-        report.seed_name = plain_text(seed.group(1), 80)
-        ours = _GO_SEED_OURS_RE.fullmatch(seed.group(1))
-        report.seed_index = int(ours.group(1) if ours.group(1) is not None else ours.group(2)) if ours else None
+    seed_names = sorted({m.group(1) for m in _GO_SEED_RE.finditer(text)})
+    if len(seed_names) > 1:
+        report.problem = "the output names more than one failing seed corpus entry (%s): not read, the target's own output may be in it" % ", ".join(plain_text(n, 60) for n in seed_names[:5])
+        return report
+    if seed_names:
+        seed = seed_names[0]
+        report.seed_name = plain_text(seed, 80)
+        ours = _GO_SEED_OURS_RE.fullmatch(seed)
+        index = int(ours.group(1)) if ours else None
+        report.seed_index = index if index is not None and seed == "%s/%s%03d" % (GO_FUZZ_NAME, GO_SEED_PREFIX, index) else None          # exactly the name the stage wrote
         found = _GO_PANIC_RE.search(text) or _GO_TERMINATED_RE.search(text)
         if found is None:
             report.problem = "a seed corpus entry failed (%s) and the output has no panic or worker line that can be read" % report.seed_name
@@ -844,32 +853,44 @@ def judge_go(outcome: "cli_cmd.Outcome", seeds: Sequence[bytes] = ()) -> Verdict
     return verdict
 
 
+def _recorded_failure(verdict: Verdict, crash: object) -> bool:
+    """Fill the verdict from the harness's `crash.json`, the failure it recorded when it happened. False when there is none that can be read."""
+    if not isinstance(crash, dict) or not isinstance(crash.get("argv"), list) or not all(isinstance(w, str) for w in crash["argv"]):
+        return False
+    verdict.argv = list(crash["argv"])
+    verdict.blob = argv_json(verdict.argv)
+    failures = crash.get("failures")
+    verdict.minimized = isinstance(failures, int) and not isinstance(failures, bool) and failures >= 2     # Hypothesis re-runs the shrunk example at the end: one failure is an explicit seed that was never shrunk
+    verdict.signal = importkit.signature(str(crash.get("type") or "exception"))
+    verdict.frame = plain_text(str(crash.get("frame") or "-"), 200)
+    verdict.excerpt = "%s: %s" % (crash.get("type"), crash.get("message")) + "\n" + verdict.excerpt
+    return True
+
+
 def judge_python(outcome: "cli_cmd.Outcome") -> Verdict:
     verdict = Verdict()
-    if outcome.status != "ok":
-        verdict.status, verdict.why = ("incomplete" if outcome.status in ("timeout", "too_large") else outcome.status), outcome.why or outcome.status
+    if outcome.status not in ("ok", "timeout", "too_large"):
+        verdict.status, verdict.why = outcome.status, outcome.why or outcome.status
         return verdict
     text, verdict.counts = _output_text(outcome)
     harvested = outcome.harvested if isinstance(outcome.harvested, dict) else {}
     result, crash = harvested.get("result"), harvested.get("crash")
-    if not isinstance(result, dict) or result.get("finished") is not True:
-        verdict.status, verdict.why = "incomplete", "the harness left no finished result (%s)" % plain_text(str((result or {}).get("error") or "no result.json"), 120)
+    if outcome.status != "ok" or not isinstance(result, dict) or result.get("finished") is not True:
+        # The harness did not get to the end: a timeout, an OOM kill, `os._exit`. A failure it recorded before it stopped is still a crash and is replayed; the run stays incomplete.
+        verdict.status = "incomplete"
+        verdict.why = outcome.why if outcome.status != "ok" else "the harness left no finished result (%s)" % plain_text(str((result or {}).get("error") or "no result.json"), 120)
+        verdict.excerpt = text[-4 * EXCERPT_CHARS:]
+        if _recorded_failure(verdict, crash):
+            verdict.why += " (a failure was recorded before it stopped, and is replayed)"
         return verdict
     verdict.finished = True
     examples = result.get("examples")
     verdict.executions = examples if isinstance(examples, int) and not isinstance(examples, bool) else None
     verdict.excerpt = text[-4 * EXCERPT_CHARS:]
     if result.get("crashed") is True:
-        if not isinstance(crash, dict) or not isinstance(crash.get("argv"), list) or not all(isinstance(w, str) for w in crash["argv"]):
+        if not _recorded_failure(verdict, crash):
             verdict.finished, verdict.status, verdict.why = False, "incomplete", "the harness said it crashed and left no readable crash.json"
             return verdict
-        verdict.argv = list(crash["argv"])
-        verdict.blob = argv_json(verdict.argv)
-        failures = crash.get("failures")
-        verdict.minimized = isinstance(failures, int) and not isinstance(failures, bool) and failures >= 2     # Hypothesis re-runs the shrunk example at the end: one failure is an explicit seed that was never shrunk
-        verdict.signal = importkit.signature(str(crash.get("type") or "exception"))
-        verdict.frame = plain_text(str(crash.get("frame") or "-"), 200)
-        verdict.excerpt = "%s: %s" % (crash.get("type"), crash.get("message")) + "\n" + verdict.excerpt
     return verdict
 
 
@@ -931,7 +952,7 @@ def _judge(plan: Plan, outcome: "cli_cmd.Outcome") -> Verdict:
 
 
 def reproduce(ctx: "cli_discover.Ctx", plan: Plan, blob: bytes, argv: Sequence[str], ident: str, attempts: int) -> Tuple[int, List[str]]:
-    """Run the minimized input `attempts` times, each in a fresh container with a freshly staged copy: `(how many crashed with the same id, why not)`. A reproduction that did not finish counts as not reproduced."""
+    """Run the failing input `attempts` times, each in a fresh container with a freshly staged copy: `(how many crashed with the same id, why not)`. A reproduction that did not finish counts as not reproduced."""
     passed, why = 0, []
     for _attempt in range(attempts):
         if plan.lang == "go":
@@ -1073,11 +1094,14 @@ def cmd_run(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
             verdict = Verdict(status="unsupported" if unsupported and unsupported.startswith("unsupported:") else "incomplete", why=unsupported or "")
         if unsupported is None or ctx.dry:
             verdict, outcome, stats = fuzz_once(ctx, plan, budget=budget, minimize=args.minimize)
-            if verdict.status == "ok" and verdict.finished and verdict.blob is not None:
+            if verdict.blob is not None and verdict.status in ("ok", "incomplete"):          # an incomplete run that recorded a failure before it stopped is replayed too
                 ident = crash_id(hashlib.sha256(verdict.blob).hexdigest(), verdict.signal, verdict.frame)
                 passed, why = reproduce(ctx, plan, verdict.blob, verdict.argv or [], ident, 2)
                 notes += why
                 crash = crash_document(ctx, verdict.blob, verdict.signal, verdict.frame, excerpt=verdict.excerpt, minimized=verdict.minimized, argv=verdict.argv or [], passed=passed, attempts=2, ident=ident)
+                if passed < 2:                                                         # Go and Hypothesis stop at the first failure: a crash that does not reproduce means the budget was not spent
+                    verdict.status, verdict.finished = "incomplete", False
+                    verdict.why = ("%s; " % verdict.why if verdict.why else "") + "a crash reproduced %d of 2 times: the run stopped at it and the budget was not spent" % passed
     finally:
         if not ctx.dry:
             left = cli_discover.settle(ctx)

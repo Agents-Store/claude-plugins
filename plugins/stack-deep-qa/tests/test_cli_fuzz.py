@@ -190,11 +190,14 @@ class GoRun(FuzzBase):
         for replays, passed in (([(go_failing_output(), 1), (GO_PASS, 0)], 1), ([(go_failing_output(), 1), (go_failing_output(frame="cmd/other.go:7"), 1)], 1), ([(GO_PASS, 0), (GO_PASS, 0)], 0)):
             shutil.rmtree(str(self.run_dir / "cli/fuzz"))
             self.script(go_failing_output(), 1, replays)
-            self.assertEqual(self.go(), 0, self.err.getvalue())
-            self.assertEqual(self.results()[0]["crash"]["reproductions"], {"passed": passed, "attempts": 2})
+            self.assertEqual(self.go(), 4, self.err.getvalue())                                         # a crash that does not reproduce twice: the run stopped at it, so it is incomplete
+            result = self.results()[0]
+            self.assertEqual((result["status"], result["complete"]), ("incomplete", False))
+            self.assertIn("reproduced %d of 2 times" % passed, result["why"])
+            self.assertEqual(result["crash"]["reproductions"], {"passed": passed, "attempts": 2})
             done = cli_results.candidates(self.run_dir / "cli", run_dir=self.run_dir)
-            self.assertEqual(done["candidates"], [], replays)
-            self.assertTrue(any(o.get("not_reproduced") for o in done["other"]))
+            self.assertEqual((done["candidates"], done["complete"], len(done["failed_runs"])), ([], False, 1), replays)
+            self.assertTrue(any(o.get("not_reproduced") and "reproduced %d of 2" % passed in o["message"] for o in done["other"]))     # the note stays
 
     def test_the_importer_gates_on_reproductions_and_only_labels_minimized(self):                  # the importer reads the result file itself, whatever wrote it
         self.script(go_failing_output(), 1, [(go_failing_output(), 1), (go_failing_output(), 1)])
@@ -314,7 +317,7 @@ class GoRun(FuzzBase):
     def test_the_fuzz_output_goes_through_termtext_and_importkit(self):                              # PF-28
         hostile = ESC + "]52;c;" + "QUJD" + BEL                                                     # joined here: an OSC 52 clipboard write, made at run time
         out = go_failing_output().replace("index out of range", "index " + hostile + "out of range")
-        self.script(out, 1, [(go_failing_output(), 1), (go_failing_output(), 1)])
+        self.script(out, 1, [(out, 1), (out, 1)])
         self.assertEqual(self.go(), 0, self.err.getvalue())
         text = (self.run_dir / "cli/fuzz/results/1/result.json").read_text()
         for forbidden in (ESC, BEL, "QUJD" + BEL):
@@ -394,7 +397,7 @@ class GoRun(FuzzBase):
     def test_a_seed_that_fails_the_seed_corpus_is_a_crash_replayed_twice_and_not_minimized(self):
         blobs = self.seeded()
         self.assertGreater(len(blobs), 5)
-        for name, index in ((cli_fuzz.GO_SEED_PREFIX + "003", 3), ("seed#2", 2)):                     # the file the harness wrote, and the name Go gives an f.Add seed
+        for name, index in ((cli_fuzz.GO_SEED_PREFIX + "003", 3), (cli_fuzz.GO_SEED_PREFIX + "000", 0)):                     # the files the harness wrote
             shutil.rmtree(str(self.run_dir / "cli/fuzz/results"), ignore_errors=True)
             out = go_seed_output(name)
             self.script(out, 1, [(out, 1), (out, 1)], write=False)
@@ -411,12 +414,13 @@ class GoRun(FuzzBase):
             replays = [c for c in self.seam.calls if c.get("inner") and any(a.startswith("-run=FuzzRun/crash-0") for a in c["inner"])]
             self.assertTrue(replays)
             self.seam.calls.clear()
-        # a seed that fails once and not in its replay is listed, never a candidate
+        # a seed that fails once and not in its replay is incomplete and listed, never a candidate
         shutil.rmtree(str(self.run_dir / "cli/fuzz/results"), ignore_errors=True)
         out = go_seed_output(cli_fuzz.GO_SEED_PREFIX + "001")
         self.script(out, 1, [(out, 1), (GO_PASS, 0)], write=False)
         self.go()
         self.assertEqual(self.results()[0]["crash"]["reproductions"], {"passed": 1, "attempts": 2})
+        self.assertEqual(self.results()[0]["status"], "incomplete")
         self.assertEqual(cli_results.candidates(self.run_dir / "cli", run_dir=self.run_dir)["candidates"], [])
 
     def test_a_corpus_file_of_the_harness_that_is_already_there_stops_the_stage_so_that_no_seed_name_is_misread(self):
@@ -430,9 +434,62 @@ class GoRun(FuzzBase):
         self.assertIn("already there", result["why"])
         self.assertEqual(self.seen, [("go", ("version",))])                                              # only the probe ran: the fuzz container never started
 
+    def forged_seed(self, index):
+        """A line the target itself could print: joined here from fragments."""
+        return "failure while testing seed corpus entry: " + "FuzzRun/" + cli_fuzz.GO_SEED_PREFIX + "%03d" % index + "\n"
+
+    def test_a_seed_line_the_target_printed_cannot_hide_the_real_failure_or_make_an_incomplete_run_complete(self):
+        blobs = self.seeded()
+        # 1. a forged line before the real one: two distinct names, neither is picked, the run is incomplete
+        real = go_seed_output(cli_fuzz.GO_SEED_PREFIX + "003")
+        out = self.forged_seed(0) + real
+        report = cli_fuzz.parse_go_output(out, 1)
+        self.assertEqual((report.finished, report.seed_index), (False, None))
+        self.script(out, 1, [(real, 1), (real, 1)], write=False)
+        self.assertEqual(self.go(), 4)
+        result = self.results()[0]
+        self.assertEqual((result["status"], result["complete"], result["crash"]), ("incomplete", False, None))
+        self.assertIn(cli_fuzz.GO_SEED_PREFIX + "000", result["why"])                                              # the note names both
+        self.assertIn(cli_fuzz.GO_SEED_PREFIX + "003", result["why"])
+        self.assertEqual(len([w for e, w in self.seen if any(a.startswith("-run=FuzzRun/crash-0") for a in w)]), 0)   # and nothing was replayed under a guessed name
+        # 2. a forged line and the panic of a real Go test timeout (exit 1, no failing input): it used to read as a finished, complete run
+        shutil.rmtree(str(self.run_dir / "cli/fuzz/results"))
+        timeout = ("fuzz: elapsed: 3s, execs: 4821 (1607/sec), new interesting: 4 (total: 7)\n" + self.forged_seed(0) +
+                   "panic: test timed out after 10m0s\n\trunning tests:\n\t\tFuzzRun (10m0s)\n\ngoroutine 9 [running]:\n\t%s/cmd/run.go:42 +0x1d\nFAIL\texample.test/shopctl\t600.0s\n" % cli_fuzz.PROJECT_DIR)
+        self.assertTrue(cli_fuzz.parse_go_output(timeout, 1).finished)                                             # the parser reads what it is given...
+        self.script(timeout, 1, [(GO_PASS, 0), (GO_PASS, 0)], write=False)
+        self.assertEqual(self.go(), 4)                                                                             # ...and the run does not call it complete: seed 0 replays clean
+        result = self.results()[0]
+        self.assertEqual((result["status"], result["complete"]), ("incomplete", False))
+        self.assertEqual(result["crash"]["reproductions"], {"passed": 0, "attempts": 2})
+        self.assertIn("reproduced 0 of 2", result["why"])
+        done = cli_results.candidates(self.run_dir / "cli", run_dir=self.run_dir)
+        self.assertEqual((done["candidates"], done["complete"]), ([], False))
+        # 3. a failing-input line the target printed over a corpus file it wrote
+        shutil.rmtree(str(self.run_dir / "cli/fuzz/results"))
+        forged = "fuzz: elapsed: 3s, execs: 10 (3/sec)\n" + "Failing input written to " + "testdata/fuzz/FuzzRun/" + "forged-0001\n" + "panic: test timed out after 10m0s\nFAIL\n"
+        self.script(forged, 1, [(GO_PASS, 0), (GO_PASS, 0)], name="forged-0001")
+        self.assertEqual(self.go(), 4)
+        result = self.results()[0]
+        self.assertEqual((result["status"], result["complete"], result["crash"]["reproductions"]), ("incomplete", False, {"passed": 0, "attempts": 2}))
+        self.assertEqual(cli_results.candidates(self.run_dir / "cli", run_dir=self.run_dir)["candidates"], [])
+        # 4. two failing-input names: not read
+        both = forged + "Failing input written to " + "testdata/fuzz/FuzzRun/" + "a1b2c3d4e5f60718\n"
+        report = cli_fuzz.parse_go_output(both, 1)
+        self.assertEqual((report.finished, report.input_name), (False, None))
+        self.assertIn("more than one failing input", report.problem)
+        # 5. a real crash with a forged line next to it that names the same seed is still one crash
+        real_again = real + self.forged_seed(3)
+        self.assertEqual(cli_fuzz.parse_go_output(real_again, 1).seed_index, 3)
+        # 6. the same crash that reproduces is complete and a candidate: the rule does not punish a real crash
+        shutil.rmtree(str(self.run_dir / "cli/fuzz/results"))
+        self.script(real, 1, [(real, 1), (real, 1)], write=False)
+        self.assertEqual(self.go(), 0, self.err.getvalue())
+        self.assertEqual(len(cli_results.candidates(self.run_dir / "cli", run_dir=self.run_dir)["candidates"]), 1)
+
     def test_a_seed_failure_that_cannot_be_mapped_or_read_is_incomplete_never_a_build_failure_and_never_clean(self):
         blobs = self.seeded()
-        cases = {"index past the seeds": go_seed_output("seed#%d" % (len(blobs) + 5)), "file past the seeds": go_seed_output(cli_fuzz.GO_SEED_PREFIX + "%03d" % (len(blobs) + 1)),
+        cases = {"index past the seeds": go_seed_output(cli_fuzz.GO_SEED_PREFIX + "%03d" % (len(blobs) + 5)), "the f.Add spelling": go_seed_output("seed#1"), "not three digits": go_seed_output(cli_fuzz.GO_SEED_PREFIX + "1"), "file past the seeds": go_seed_output(cli_fuzz.GO_SEED_PREFIX + "%03d" % (len(blobs) + 1)),
                  "a name of the project's own": go_seed_output("their-corpus-file"), "a name that is not a seed": go_seed_output("seed-001"), "no panic line": go_seed_output(cli_fuzz.GO_SEED_PREFIX + "001", reading=False)}
         for label, out in cases.items():
             shutil.rmtree(str(self.run_dir / "cli/fuzz/results"), ignore_errors=True)
@@ -449,17 +506,96 @@ class GoRun(FuzzBase):
         report = cli_fuzz.parse_go_output(go_seed_output(cli_fuzz.GO_SEED_PREFIX + "007"), 1)
         self.assertEqual((report.finished, report.seed_index, report.seed_name, report.input_name, report.minimized), (True, 7, "FuzzRun/" + cli_fuzz.GO_SEED_PREFIX + "007", None, False))
         self.assertEqual((report.signal, report.first_frame), ("panic: runtime error: index out of range [N] with length N", "cmd/run.go:42"))
-        self.assertEqual(cli_fuzz.parse_go_output(go_seed_output("seed#4"), 1).seed_index, 4)
-        self.assertIsNone(cli_fuzz.parse_go_output(go_seed_output("odd"), 1).seed_index)
+        self.assertEqual(cli_fuzz.parse_go_output(go_seed_output(cli_fuzz.GO_SEED_PREFIX + "004"), 1).seed_index, 4)
+        self.assertEqual(cli_fuzz.parse_go_output(go_seed_output(cli_fuzz.GO_SEED_PREFIX + "1000"), 1).seed_index, 1000)                # more than three digits is what `%03d` writes for 1000
+        arabic = "".join(chr(c) for c in (0x663,))                                                                                     # joined here: an Arabic-Indic digit three, which `\d` takes for a digit
+        for odd in ("odd", "seed#4", "seed#03", "seed#3", cli_fuzz.GO_SEED_PREFIX + "7", cli_fuzz.GO_SEED_PREFIX + "0007", cli_fuzz.GO_SEED_PREFIX + "03", cli_fuzz.GO_SEED_PREFIX + arabic, cli_fuzz.GO_SEED_PREFIX + "003x",
+                    cli_fuzz.GO_SEED_PREFIX + "-3", "seed-003", cli_fuzz.GO_SEED_PREFIX.upper() + "003"):                             # only the exact name the stage wrote maps to a seed
+            report = cli_fuzz.parse_go_output(go_seed_output(odd), 1)
+            self.assertIsNone(report.seed_index, odd)
+            verdict = cli_fuzz.judge_go(cli_cmd.Outcome("ok", 1, go_seed_output(odd).encode(), b""), [b"a"] * 20)
+            self.assertEqual((verdict.status, verdict.finished, verdict.blob), ("incomplete", False, None), odd)
         build = "# example.test/shopctl\ncmd/run.go:3:1: syntax error\nFAIL\texample.test/shopctl [build failed]\n"
         report = cli_fuzz.parse_go_output(build, 1)
         self.assertEqual((report.finished, report.build_failed, report.seed_name), (False, True, None))
         both = go_seed_output(cli_fuzz.GO_SEED_PREFIX + "001") + "    Failing input written to testdata/fuzz/FuzzRun/a1b2c3d4e5f60718\n"
         self.assertEqual(cli_fuzz.parse_go_output(both, 1).input_name, "a1b2c3d4e5f60718")                   # a real failing input file wins
-        verdict = cli_fuzz.judge_go(cli_cmd.Outcome("ok", 1, go_seed_output("seed#1").encode(), b""), [b"a\x00b", b"c\x00d"])
+        verdict = cli_fuzz.judge_go(cli_cmd.Outcome("ok", 1, go_seed_output(cli_fuzz.GO_SEED_PREFIX + "001").encode(), b""), [b"a\x00b", b"c\x00d"])
         self.assertEqual((verdict.finished, verdict.blob, verdict.argv, verdict.minimized), (True, b"c\x00d", ["c", "d"], False))
-        verdict = cli_fuzz.judge_go(cli_cmd.Outcome("ok", 1, go_seed_output("seed#1").encode(), b""), [b"a"])
+        verdict = cli_fuzz.judge_go(cli_cmd.Outcome("ok", 1, go_seed_output(cli_fuzz.GO_SEED_PREFIX + "001").encode(), b""), [b"a"])
         self.assertEqual((verdict.finished, verdict.status), (False, "incomplete"))
+
+    def test_the_not_minimized_label_is_in_the_title_the_reports_show_and_the_id_does_not_depend_on_it(self):
+        import findings
+        titles, ids, keys = {}, {}, {}
+        for minimized in (True, False):
+            shutil.rmtree(str(self.run_dir / "cli/fuzz"), ignore_errors=True)
+            self.script(go_failing_output(minimizing=minimized), 1, [(go_failing_output(), 1), (go_failing_output(), 1)])
+            self.assertEqual(self.go(), 0, self.err.getvalue())
+            done = cli_results.candidates(self.run_dir / "cli", run_dir=self.run_dir)
+            (candidate,) = done["candidates"]
+            titles[minimized], ids[minimized] = candidate["title"], candidate["id"]
+            finding = findings.normalize(findings.from_candidate(candidate, confidence="high", oracle_level=1, reproductions=2))        # what the report tables read
+            self.assertEqual(finding["title"], candidate["title"])
+            keys[minimized] = finding["dedup_key"]
+        self.assertTrue(titles[False].endswith(" (not minimized)"), titles[False])
+        self.assertNotIn("not minimized", titles[True])
+        self.assertLessEqual(len(titles[False]), cli_results.TITLE_CHARS)
+        self.assertEqual(ids[True], ids[False])                                                                  # the same crash is the same finding, minimized or not
+        self.assertEqual(keys[True], keys[False])
+        shutil.rmtree(str(self.run_dir / "cli/fuzz"), ignore_errors=True)
+        self.script(go_failing_output(panic="x" * 400, minimizing=False), 1, [(go_failing_output(panic="x" * 400), 1), (go_failing_output(panic="x" * 400), 1)])
+        self.assertEqual(self.go(), 0, self.err.getvalue())
+        (candidate,) = cli_results.candidates(self.run_dir / "cli", run_dir=self.run_dir)["candidates"]
+        self.assertTrue(candidate["title"].endswith(" (not minimized)"), candidate["title"])                       # a long signal is cut, the label is not
+
+    def test_a_python_process_that_died_after_a_failure_was_recorded_is_replayed_and_stays_incomplete(self):
+        class Run(FuzzBase):
+            def runTest(inner):
+                crash = {"argv": ["boom", ""], "type": "ValueError", "message": "bad", "frame": "cmd/app.py:2:main", "failures": 1}
+                for label, code, replay_crashes, wanted in (("oom kill", 137, True, 1), ("os._exit", 3, True, 1), ("wall clock", 124, True, 1), ("not reproduced", 137, False, 0)):
+                    shutil.rmtree(str(inner.run_dir / "cli/fuzz"), ignore_errors=True)
+                    replays = []
+
+                    def answer(words, n, code=code, replay_crashes=replay_crashes):
+                        entry, args = inner.entry_and_words(inner.seam.calls[-1]["inner"])
+                        if (entry, args) == ("python3", ("--version",)):
+                            return 0, b"Python 3.12.4\n", b""
+                        scratch = inner.scratch()
+                        if (scratch / "replay.json").exists():
+                            replays.append(json.loads((scratch / "replay.json").read_text())["argv"])
+                            (scratch / "result.json").write_text(json.dumps({"finished": True, "replay": True, "examples": 1, "crashed": replay_crashes}))
+                            if replay_crashes:
+                                (scratch / "crash.json").write_text(json.dumps(crash))
+                            return 0, b"", b""
+                        (scratch / "crash.json").write_text(json.dumps(crash))                                   # recorded, then the process died: there is no result.json
+                        return code, b"", b""
+                    inner.seam.answer = answer
+                    self.assertEqual(inner.fuzz("run", "--run", RUN, "--lang", "python", "--main", "cmd/app.py", "--budget", "15"), 4, label)
+                    result = inner.results()[0]
+                    self.assertEqual((result["status"], result["complete"]), ("incomplete", False), label)
+                    self.assertEqual(replays, [["boom", ""]] * 2, label)                                        # the recorded failure was replayed twice, exactly
+                    self.assertEqual(result["crash"]["reproductions"], {"passed": 2 if replay_crashes else 0, "attempts": 2}, label)
+                    done = cli_results.candidates(inner.run_dir / "cli", run_dir=inner.run_dir)
+                    self.assertEqual(len(done["candidates"]), wanted, label)                                    # 2 of 2 is a candidate although the run is incomplete
+                    self.assertEqual((done["complete"], len(done["failed_runs"])), (False, 1), label)
+                    if wanted:
+                        self.assertFalse(json.loads((inner.run_dir / done["candidates"][0]["evidence"][0]).read_text())["source"]["minimized"])        # one recorded failure: never shrunk, and the label says so
+        case = Run()
+        case.setUp()
+        try:
+            case.runTest()
+        finally:
+            case.doCleanups()
+
+    def test_the_documentation_says_what_the_code_does(self):
+        text = (Path(cli_fuzz.__file__).resolve().parents[1] / "references" / "fuzz.md").read_text()
+        self.assertNotIn("FuzzRun/seed-NNN", text)
+        self.assertIn("deepqa-seed-NNN", text)
+        self.assertNotIn("seed#N", text)                                                                          # the harness writes no f.Add seeds
+        self.assertRegex(text, r"(?s)runs in the process of the target.*forge `result\.json`, `crash\.json` and the failure count")      # the limit of a Python target in the harness's own process, said plainly
+        self.assertNotIn("the minimized input", cli_fuzz.reproduce.__doc__)
+        self.assertIn("makes the run incomplete", text)
 
     def test_a_probe_that_failed_for_another_reason_than_a_missing_program_is_incomplete_not_unsupported(self):
         for code, status, hint in ((127, "unsupported", "no go in the image"), (126, "unsupported", "no go in the image"), (123, "incomplete", "did not finish"), (125, "incomplete", "did not finish"), (124, "incomplete", "did not finish")):

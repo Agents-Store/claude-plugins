@@ -37,18 +37,27 @@ fixture or a test. The standard-input seed is for `cli_cmd.py run --stdin FILE` 
 
 A crash counts when the failing input, run again **twice, each in a fresh container with a freshly staged copy**, crashes both times with the same `crash_id(input_sha, signal_text, first_frame)`. The signal
 text is the first `panic:` line (or the exception type), numbers and ids written as `N`; the first frame is the first project file in the trace. The oracle is `fuzz-crash` (level 1, high). A crash that
-reproduced fewer than twice is listed in `other` and is not a candidate.
+reproduced fewer than twice is listed in `other`, is not a candidate, and **makes the run incomplete**: Go and Hypothesis stop at the first failure, so a crash that does not reproduce means the budget
+was not spent (a forged line in the output of the target, a flaky crash, a real Go test timeout all end here, never as a complete run). The note "reproduced N of 2" stays.
 
 `minimized` is a **label on the finding, never a gate**, and it is **what the tool was seen to do**: the Go driver printed `fuzz: minimizing ...` (within `--minimize` seconds), or the Hypothesis harness
 failed at least twice (the shrunk example is run again at the end; a seed that failed at once is never shrunk). Otherwise it is false, the evidence of the finding says "the input was not seen being
 minimized", and the finding is still a candidate: the seeds are the inputs most likely to crash a program, and a worker that dies (a fatal error, `os.Exit`) has nothing to shrink.
 
-A **seed that fails while Go checks the seed corpus** (`failure while testing seed corpus entry: FuzzRun/seed-NNN`, or `seed#N`, and no `Failing input written to` line) is a crash too: the harness wrote the
-seeds in order, so the name maps to the N-th seed; it is replayed like any crash and is `minimized: false`. A seed name that is not one of the harness's, or a failure with no readable `panic:` or worker line,
-is an incomplete result, never a build failure that hides it and never clean.
+A **seed that fails while Go checks the seed corpus** (`failure while testing seed corpus entry: FuzzRun/deepqa-seed-NNN` and no `Failing input written to` line) is a crash too: the harness wrote the
+seeds in order as `deepqa-seed-%03d`, so the name maps to the NNN-th seed, and only that exact name, with ASCII digits, maps (`deepqa-seed-7`, `-0007`, `seed#3` and a non-ASCII digit do not; the harness
+writes no `f.Add` seeds). It is replayed like any crash and is `minimized: false`. **More than one distinct seed name, or more than one failing-input name, in the output is incomplete and the note names them**:
+the output of the target is mixed into what is read, so none is picked silently. A seed name that is not one of the harness's, or a failure with no readable `panic:` or worker line, is an incomplete result,
+never a build failure that hides it and never clean.
 
 A failure the Python harness saw is recorded in `crash.json` as it happens, so it reaches the replay whatever Hypothesis raises at the end (`Flaky`, a deadline or a health check): a recorded failure is a
-crash; a Hypothesis error with no recorded failure is `finished: false`, an incomplete run.
+crash; a Hypothesis error with no recorded failure is `finished: false`, an incomplete run. A `crash.json` with no `result.json` (an `os._exit`, an OOM kill, the wall clock after the failure) is replayed too: the
+run stays incomplete, and two identical reproductions still make the candidate.
+
+**The Python harness runs in the process of the target.** The target shares that process and the scratch folder with the harness, so a hostile target can forge `result.json`, `crash.json` and the failure count;
+the two replays in fresh containers, the exact-name seed rule and the incomplete-unless-reproduced rule limit what such a forgery can claim, and nothing here is a sandbox between the harness and the code it fuzzes.
+
+The title of a candidate for an input that was not seen being minimized ends with `(not minimized)`, so the report tables and SARIF show the label; the id does not depend on it.
 
 ## Incomplete is not clean
 

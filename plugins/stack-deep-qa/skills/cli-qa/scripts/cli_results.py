@@ -421,9 +421,8 @@ class _Collector:
             if status == "unsupported":
                 self.note("fuzz run %s was not made: %s" % (entry.name, _clip(result.get("why"), 160)), oracle="fuzz-crash", unsupported=True)
                 continue
-            if status != "ok" or result.get("complete") is not True:
+            if status != "ok" or result.get("complete") is not True:                  # an unfinished run is a failed run; a crash it recorded is still judged below (two reproductions make it a candidate)
                 self.failed(name, "the fuzz run did not finish (%s: %s)" % (status or "no status", _clip(result.get("why"), 120)), "run it again: a fuzz run that did not finish is not a clean run")
-                continue
             crash = _dict(result.get("crash"))
             if not crash:
                 continue
@@ -436,7 +435,9 @@ class _Collector:
                 continue
             sig = "%s at %s" % (_clip(crash.get("signal"), 120), _clip(crash.get("first_frame"), 80))
             words = _words(_list(crash.get("argv")))
-            self.add("fuzz-crash", "/", sig, title="the fuzzed command line makes the program crash: %s" % _clip(crash.get("signal"), 80),
+            head = "the fuzzed command line makes the program crash: "
+            label = "" if minimized else " (not minimized)"                           # the title is what the report tables and SARIF show: the label must be in it; the id is made of the signature alone
+            self.add("fuzz-crash", "/", sig, title="%s%s%s" % (head, _clip(crash.get("signal"), TITLE_CHARS - len(head) - len(label)), label),
                      expected="a bad command line is answered with a usage error and an exit code, never a crash", actual="%s at %s%s" % (_clip(crash.get("signal"), 100), _clip(crash.get("first_frame"), 80), "" if minimized else " (the input was not seen being minimized)"),
                      steps=["run cli_fuzz.py run --lang %s with the run's seeds (deep mode)" % _clip(result.get("lang"), 10),
                             "run the %s again in a fresh container: the same crash (%d of %d)" % ("minimized input" if minimized else "input (not minimized: the tool's output did not show it shrank)", passed, attempts)],
