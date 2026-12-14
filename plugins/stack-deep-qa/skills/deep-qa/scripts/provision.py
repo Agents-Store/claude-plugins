@@ -124,7 +124,7 @@ _DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}", re.ASCII)
 _SHA256_RE = re.compile(r"[0-9a-f]{64}", re.ASCII)
 _ENV_NAME_RE = re.compile(r"[A-Z_][A-Z0-9_]*", re.ASCII)
 _UNPRIVILEGED_USER_RE = re.compile(r"([1-9][0-9]{0,9}):([1-9][0-9]{0,9})", re.ASCII)
-_ENV_VALUE_RE = re.compile(r"[A-Za-z0-9._/:@%+,=-]{0,256}", re.ASCII)      # a fixed value: printable, no quote, space, `$`, backtick, `;`, `&`, `|`, `<`, `>`, `\\` or bracket
+_ENV_VALUE_RE = re.compile(r"[A-Za-z0-9._/:@%+,= -]{0,256}", re.ASCII)      # a fixed value: printable ASCII with plain spaces (a trailing one too), no tab, newline or other white space, no quote, `$`, backtick, `;`, `&`, `|`, `<`, `>`, `\\` or bracket
 _SECRET_NAME_PARTS = frozenset(("TOKEN", "SECRET", "PASSWORD", "PASSWD", "KEY", "APIKEY", "CREDENTIAL", "CREDENTIALS", "PRIVATE"))
 _CONTAINER_PATH_RE = re.compile(r"/[A-Za-z0-9._/-]*", re.ASCII)
 _LABEL_KEY_RE = re.compile(r"[a-z][a-z0-9._-]*", re.ASCII)
@@ -1020,7 +1020,7 @@ def _check_mount(mount: Mount) -> str:
 def _fixed_env_args(env: Optional[Mapping[str, str]], names: Sequence[str] = ()) -> List[str]:
     """`-e NAME=VALUE` for each non-secret fixed value of `env` (plan 5, PF-8): an upper-case name that is not `HOME` or `DO_NOT_TRACK` (the runner
     sets those), has no secret-like part (`TOKEN`, `SECRET`, `PASSWORD`, `KEY` and the like: a secret goes by name in `env_names`, never as a value in
-    an argument list) and is not also passed by name; a value of at most 256 plain characters (letters, digits and `._/:@%+,=-`). ValueError otherwise."""
+    an argument list) and is not also passed by name; a value of at most 256 plain characters (letters, digits, spaces and `._/:@%+,=-`; `docker -e NAME=VALUE` is one argument and meets no shell, so a space is safe, a tab or a newline is not). ValueError otherwise."""
     found: List[str] = []
     if env is None:
         return found
@@ -1034,7 +1034,7 @@ def _fixed_env_args(env: Optional[Mapping[str, str]], names: Sequence[str] = ())
         if key in names:
             raise ValueError("%s is passed both by name and with a value" % key)
         if not isinstance(value, str) or _ENV_VALUE_RE.fullmatch(value) is None:
-            raise ValueError("the value of %s is at most 256 letters, digits and ._/:@%%+,=-" % key)
+            raise ValueError("the value of %s is at most 256 letters, digits, spaces and ._/:@%%+,=-" % key)
         found += ["-e", "%s=%s" % (key, value)]
     return found
 

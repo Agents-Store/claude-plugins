@@ -340,6 +340,14 @@ class Command(Fixtures):
             with self.assertRaises(ValueError, msg=str(bad)):
                 self.svc_argv(scratch=bad)
 
+    def test_a_plain_space_is_a_fixed_value_and_any_other_white_space_is_not(self):
+        pairs = lambda argv: [argv[i + 1] for i, a in enumerate(argv) if a == "-e"]
+        for value in ("app config ", "app ", " a", "a b c", " "):
+            self.assertIn("COMP_LINE=" + value, pairs(self.svc_argv(env={"COMP_LINE": value})), value)      # one argument word of `docker run`: no shell sees it
+        for value in ("a\tb", "a\nb", "a\rb", "a\u00a0b", "a\x0bb", "a\x0cb", "a b;c", "a $b", "a" * 257):
+            with self.assertRaises(ValueError, msg=repr(value)):
+                self.svc_argv(env={"COMP_LINE": value})
+
     def test_fixed_environment_values_are_plain_and_secrets_go_by_name(self):          # PF-8
         argv = self.svc_argv(env={"LOG_LEVEL": "debug", "MCP_TIMEOUT": "30"}, env_names=["API_TOKEN"])
         pairs = [argv[i + 1] for i, a in enumerate(argv) if a == "-e"]
@@ -348,7 +356,7 @@ class Command(Fixtures):
         self.assertIn("API_TOKEN", pairs)                                                # by name only
         self.assertFalse([p for p in pairs if p.startswith("API_TOKEN=")])
         bad_envs = [{"lower": "x"}, {"1A": "x"}, {"A-B": "x"}, {"HOME": "/x"}, {"DO_NOT_TRACK": "0"}, {"API_TOKEN": "x"}, {"DB_PASSWORD": "x"}, {"SECRET": "x"},
-                    {"X": "a b"}, {"X": "a;b"}, {"X": "$(id)"}, {"X": "`id`"}, {"X": "a\nb"}, {"X": "a|b"}, {"X": "a&b"}, {"X": "'q'"}, {"X": '"q"'},
+                    {"X": "a\tb"}, {"X": "a\nb"}, {"X": "a\u00a0b"}, {"X": "a;b"}, {"X": "$(id)"}, {"X": "`id`"}, {"X": "a\nb"}, {"X": "a|b"}, {"X": "a&b"}, {"X": "'q'"}, {"X": '"q"'},
                     {"X": "a>b"}, {"X": "a\\b"}, {"X": "(a)"}, {"X": "a" * 300}, {"X": 5}, {"X": None}]
         for env in bad_envs:
             with self.assertRaises(ValueError, msg=env):
@@ -844,7 +852,7 @@ class FixRound1(ToolsFixtures):
             self.assertEqual(self.chowned, [(mine.stat().st_ino, 1000, 2000)])
             self.chowned.clear()
             with self.assertRaises(ValueError):                                          # nothing is changed when the command is refused
-                self.svc_argv(scratch=mine, env={"X": "a b"})
+                self.svc_argv(scratch=mine, env={"X": "a;b"})
             with self.assertRaises(ValueError):
                 self.svc_argv(scratch=self.root / ".deep-qa")
             self.assertEqual(self.chowned, [])
@@ -962,7 +970,7 @@ class FixRound1(ToolsFixtures):
         self.assertEqual(stat.S_IMODE(source.stat().st_mode), 0o755)                     # the executable bit is kept
         for folder in (source.parent, source.parent.parent):
             self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o700)
-        self.assertEqual([p.name for p in source.parent.iterdir()], ["shopctl"])         # no temporary file is left
+        self.assertEqual(sorted(p.name for p in source.parent.iterdir()), [".stamp-shopctl", "shopctl"])         # the stamp of the copy, and no temporary file
         os.chmod(str(source.parent.parent), 0o755)                                       # a folder of the run that is open to others is closed again
         self.bin_argv()
         self.assertEqual(stat.S_IMODE(source.parent.parent.stat().st_mode), 0o700)
@@ -1042,7 +1050,7 @@ class FixRound1(ToolsFixtures):
         # a refused command copies nothing
         shutil.rmtree(str(self.root / ".deep-qa/runs" / RUN / "targets"))
         with self.assertRaises(ValueError):
-            self.bin_argv(env={"X": "a b"})
+            self.bin_argv(env={"X": "a;b"})
         self.assertFalse((self.root / ".deep-qa/runs" / RUN / "targets").exists())
         # a folder of the copy that is a link is refused
         outside = make_project(self, {})
@@ -1348,6 +1356,113 @@ class DockerArgvSeams(unittest.TestCase):
             provision.docker_argv("debian-slim", ["x"], lock=lock, home="relative")
         with self.assertRaises(ValueError):
             provision.docker_argv("debian-slim", ["x"], lock=lock, home="/")
+
+
+class BinaryCopiedOnce(Fixtures):
+    """Fix round 1 of task 10: the run's copy of a binary is made once and kept while the source is the same; a dry run changes nothing on disk."""
+
+    def setUp(self):
+        super().setUp()
+        self.source = self.root / "dist/shopctl"
+        self.copies = []
+        real = target_run._stream_copy
+
+        def spy(source, out):
+            self.copies.append(1)
+            return real(source, out)
+
+        patch = mock.patch.object(target_run, "_stream_copy", spy)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def copy_path(self):
+        return target_run.binary_copy_path(self.root, RUN, self.binary)
+
+    def test_a_second_call_does_not_copy_again_and_a_changed_source_is_copied_again(self):
+        self.bin_argv()
+        self.assertEqual(len(self.copies), 1)
+        first = os.lstat(str(self.copy_path()))
+        for _ in range(3):
+            self.bin_argv()
+        self.assertEqual(len(self.copies), 1)                                            # one copy for four calls
+        self.assertEqual(os.lstat(str(self.copy_path())).st_ino, first.st_ino)
+        stamp = self.copy_path().parent / ".stamp-shopctl"
+        self.assertEqual(stat.S_IMODE(stamp.stat().st_mode), 0o600)
+        info = os.stat(str(self.source))
+        self.source.write_text("#!/bin/sh\n")                                           # the same bytes, a new mtime: the source was touched
+        os.utime(str(self.source), ns=(info.st_atime_ns, info.st_mtime_ns + 5_000_000_000))
+        os.chmod(str(self.source), 0o755)
+        self.bin_argv()
+        self.assertEqual(len(self.copies), 2)
+        os.utime(str(self.source), ns=(info.st_atime_ns, os.stat(str(self.source)).st_mtime_ns))
+        self.bin_argv()
+        self.assertEqual(len(self.copies), 2)
+        before = os.stat(str(self.source))
+        self.source.write_text("#!/bin/sh\n#")                                          # other bytes, the same size is not needed: size differs
+        os.utime(str(self.source), ns=(before.st_atime_ns, before.st_mtime_ns))
+        self.bin_argv()
+        self.assertEqual(len(self.copies), 3)
+        self.assertEqual(self.copy_path().read_text(), "#!/bin/sh\n#")
+
+    def test_other_bytes_with_the_same_size_and_mtime_are_seen_by_the_hash(self):
+        self.source.write_text("#!/bin/sh\naaaa\n")
+        self.bin_argv()
+        stamp_info = os.stat(str(self.source))
+        inode_before = stamp_info.st_ino
+        with open(str(self.source), "r+b") as handle:                                   # written in place: same inode, same size
+            handle.seek(10)
+            handle.write(b"bbbb")
+        os.utime(str(self.source), ns=(stamp_info.st_atime_ns, stamp_info.st_mtime_ns))
+        self.assertEqual((os.stat(str(self.source)).st_ino, os.stat(str(self.source)).st_size, os.stat(str(self.source)).st_mtime_ns), (inode_before, stamp_info.st_size, stamp_info.st_mtime_ns))
+        self.bin_argv()
+        self.assertEqual(len(self.copies), 2)
+        self.assertIn("bbbb", self.copy_path().read_text())
+        with mock.patch.object(target_run, "BIN_HASH_LIMIT", 2):                          # above the limit only the stat is judged: no hash, so the same stat is the same file
+            self.bin_argv()
+            before = len(self.copies)
+            self.bin_argv()
+            self.assertEqual(len(self.copies), before)
+
+    def test_a_replaced_copy_a_damaged_stamp_or_a_linked_stamp_is_copied_again(self):
+        self.bin_argv()
+        copy = self.copy_path()
+        stamp = copy.parent / ".stamp-shopctl"
+        os.unlink(str(copy))                                                              # what a run's folder never holds: the copy gone
+        self.bin_argv()
+        self.assertEqual(len(self.copies), 2)
+        replacement = copy.parent / "other"
+        replacement.write_text("#!/bin/sh\n")
+        os.replace(str(replacement), str(copy))                                           # another file in its place: the inode is not the stamped one
+        self.bin_argv()
+        self.assertEqual(len(self.copies), 3)
+        stamp.write_text("not json")
+        self.bin_argv()
+        self.assertEqual(len(self.copies), 4)
+        os.unlink(str(stamp))
+        os.symlink(str(self.root / "src/app.py"), str(stamp))                             # a link is never read as the stamp
+        self.bin_argv()
+        self.assertEqual(len(self.copies), 5)
+        self.assertFalse(stamp.is_symlink())
+
+    def test_a_dry_run_changes_nothing_on_disk_and_builds_the_same_command(self):
+        runs = self.root / ".deep-qa/runs" / RUN
+        scratch = runs / "cli" / "scratch"
+        dry = target_run.argv(self.binary, ["--help"], root=self.root, run_id=RUN, lock=self.lock, name=target_run.name(RUN, "cli"), scratch=scratch, dry_run=True)
+        self.assertFalse((runs / "targets").exists())
+        self.assertFalse(scratch.exists())
+        self.assertEqual((self.copies, self.chowned), ([], []))
+        with mock.patch.object(provision.os, "geteuid", lambda: 0):
+            target_run.argv(self.binary, ["--help"], root=self.root, run_id=RUN, lock=self.lock, name=target_run.name(RUN, "cli"), scratch=runs / "cli", dry_run=True)
+        self.assertEqual(self.chowned, [])                                                # no hand-over, even as root
+        scratch.mkdir()
+        real = target_run.argv(self.binary, ["--help"], root=self.root, run_id=RUN, lock=self.lock, name=target_run.name(RUN, "cli"), scratch=scratch)
+        self.assertEqual(dry, real)
+        for bad in (runs / "cli" / ".." / "x", runs / "mcp" / "a b", self.root / "elsewhere", runs / "nosuchsurface" / "x"):
+            with self.assertRaises(ValueError, msg=str(bad)):
+                target_run.argv(self.binary, root=self.root, run_id=RUN, lock=self.lock, name=target_run.name(RUN, "cli"), scratch=bad, dry_run=True)
+        os.symlink(str(self.root / "src"), str(runs / "cli" / "link"))
+        with self.assertRaises(ValueError):                                               # a link is not a folder that does not exist yet
+            target_run.argv(self.binary, root=self.root, run_id=RUN, lock=self.lock, name=target_run.name(RUN, "cli"), scratch=runs / "cli" / "link", dry_run=True)
 
 
 if __name__ == "__main__":

@@ -51,14 +51,37 @@ with a note. A command the help does not list is `hidden`.
 Cobra can disable `__complete` (`CompletionOptions.DisableDefaultCmd` removes `completion`, and an application may hide or replace the hidden command): the probe then gets ordinary output, the node says
 `probe cobra: the answer is not in the protocol's shape`, and the tree comes from `--help`.
 
-## Probes that cannot run, and what they say
+## What each probe needs, and what it cannot do
 
-- **argcomplete**: `COMP_LINE` is `<program> <path> <word>` and holds spaces. The runner's `env` mapping takes letters, digits and `._/:@%+,=-` only (`provision._ENV_VALUE_RE`), so the probe is not run:
-  the node says `the runner does not take this probe`, and the tree comes from `--help`. Widening that rule to a single plain space is a decision for the owner (the value is one argument word, never a
-  shell word). `_ARGCOMPLETE_IFS` is `%`, because the default vertical tab is not a value the runner passes.
+- **argcomplete**: the program is run with no argument and the question is in its environment: `_ARGCOMPLETE=1`, `COMP_LINE=<program> <path> <word>` (`app config ` for the commands below `config`: plain spaces, the last one trailing),
+  `COMP_POINT`, `_ARGCOMPLETE_STDOUT_FILENAME=/scratch/argcomplete.out` and `_ARGCOMPLETE_IFS=%`. The runner's `env` mapping takes letters, digits, plain spaces and `._/:@%+,=-` (`provision._ENV_VALUE_RE`; a tab, a
+  newline and any other white space are refused; the value is one argument of `docker run` and meets no shell), so the probe runs. The default IFS, a vertical tab, is not a value the runner passes: `%` is one
+  character that no command or flag name holds. argcomplete writes its answer to the file, in the scratch folder, the one writable mount; the host reads it only after the container was removed.
 - **clap**: `COMPLETE=bash <program>` prints a registration script when the application opted in (`clap_complete` dynamic completion) and its ordinary output when it did not (`probe clap: not_opted_in`).
   Only the registration is checked; clap's own completion call needs an IFS of a newline, which the runner's `env` does not pass.
 - **urfave/cli v3**: whether the bash form prints `name` or `name:description` is UNVERIFIED (Task 19 records it); both are read.
+
+## The scratch folder
+
+`runs/<run>/cli/scratch` is the only folder a probe may write (mounted at `/scratch`). It is empty before every call (what an earlier call left is never read). After a call the container is removed first
+(`docker rm -f` by name), and only when that worked the host reads the one file it expects and empties the folder: every entry is removed relative to a descriptor of the folder opened `O_NOFOLLOW`, never by a
+path, so a link that the target planted is unlinked and never followed, and nothing is left behind (no cap on entries; 20 seconds). A container that cannot be removed, or a folder that cannot be emptied, is a
+call that is `not_cleaned`: the node says so, the tree is incomplete, and the folder is not touched while a container may still write to it.
+
+## What the sandbox contains and what it does not prevent
+
+A CLI that is lax about `--help` and runs `delete` when it is given `delete --help` is **contained, not prevented**: the call has no network, the project is mounted read-only, the root is read-only, and `/scratch` is the
+only writable mount, so such a command can damage nothing the run cares about. It is not detected either.
+
+## Commands that are skipped, and why the tree says so
+
+- A command whose name is a scanner's (`nmap`, `nikto`, `sqlmap`, `adb`, `tmux`, ...) is refused by the guard's own reader at `observe` (`class-too-low`: that word names a tool that needs a higher class). That is one
+  word of one command, so the node gets the note and discovery goes on with the next command; such a command is **not read** and the tree is incomplete. Only a refusal of the engine, the start or the scope (a Docker
+  error, `out-of-scope`, `rate-limited`) counts toward the three in a row that stop the run.
+- A name that is not a plain word (letters, digits, `.`, `_`, `:` and `-`, at most 64 characters, so not `c++`, `foo@bar` or `caf\u00e9`) never becomes an argv word or a path part. It is counted in a note and **the tree is
+  incomplete**: commands may be missing from it.
+- Output is cleaned of escape sequences and hidden characters, but a name is never repaired: a line in which cleaning changed anything beyond a colour sequence (a bidi mark, a zero-width character, an OSC string) is
+  blanked and counted (`N line(s) carried hidden or control characters`), the command on it is not run in its cleaned form, and the tree is incomplete.
 
 ## Limits and what incomplete means
 

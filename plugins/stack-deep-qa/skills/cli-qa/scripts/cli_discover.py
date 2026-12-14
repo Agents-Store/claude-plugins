@@ -17,7 +17,7 @@ and a cap that was reached make the discovery **incomplete** (`complete: false`,
 
 Every process that runs target code is `qa_guard.py run --target cli:NAME --surface cli --class observe` around the runner's `docker run` (`target_run.argv`: read-only root, no capability,
 no network, the project read-only, a non-root user, a scratch folder under `runs/<run>/cli/` as the only writable mount). The environment variables of a probe go through the runner's `env`
-mapping, and a value it refuses (`provision._ENV_VALUE_RE`: no space) is a probe that is not run, with the reason in the node's notes.
+mapping, and a value it refuses (`provision._ENV_VALUE_RE`: letters, digits, plain spaces and `._/:@%+,=-`) is a probe that is not run, with the reason in the node's notes.
 
 `tree --run R --target cli:NAME [--framework F] [--depth N] [--no-probe] [--dry-run]`, `flags --run R --source DIR`, `show --run R`.
 Exit codes: 0 ok (the tree may be incomplete: read `complete` and the notes), 2 usage, 4 the root said nothing at all or the target cannot be started, 5 bad state or a damaged file.
@@ -96,7 +96,12 @@ _POSITIONAL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,39}", re.ASCII)
 DIRECTIVES = {"Error": 1, "NoSpace": 2, "NoFileComp": 4, "FilterFileExt": 8, "FilterDirs": 16, "KeepOrder": 32}
 DIRECTIVE_MAX = 63
 
-PROBE_FRAMEWORKS = {"cobra": "cobra-complete", "argcomplete": "argcomplete", "urfave-cli": "urfave-completion", "clap": "clap-registration"}
+PROBE_MODES = ("cobra-complete", "argcomplete", "urfave-completion", "clap-registration")                    # the modes that ask the program; `detect.CLI_DISCOVERY` says which framework has which
+PROBE_FRAMEWORKS = {framework: mode for framework, mode in detect.CLI_DISCOVERY.items() if mode in PROBE_MODES}
+
+
+PLAIN_WORDS = "letters, digits, `.`, `_`, `:` and `-`, at most 64 characters"
+TAINTED_NOTE = "carried hidden or control characters and were not read (a repaired name could be another command)"
 
 
 class ParseError(ValueError):
@@ -145,6 +150,7 @@ class Artifact:
     text: str                   # cleaned (`termtext.clean`), not masked: it is parsed and dropped, only the parsed tree is written
     truncated: bool = False
     shell: Optional[str] = None
+    tainted: int = 0            # lines that carried hidden or control characters and were blanked, not repaired
 
 
 @dataclass
@@ -155,10 +161,28 @@ class Drift:
 
 # ---------------------------------------------------------------- cleaning
 
+_TRUNCATED_RE = re.compile(r"<TRUNCATED \d+>$")
+
+
 def clean(data: Any, limit: int = CALL_BYTES) -> Tuple[str, Dict[str, int]]:
-    """`data` as safe text and what was removed from it (`termtext.clean`, nothing left in place of a removed item: a colour sequence does not break a name) — `(text, counts)`."""
-    cleaned = termtext.clean(data, limit=limit, tokens=False)
-    return cleaned.text, {k: v for k, v in cleaned.counts.items() if v}
+    """`data` as safe text and what was removed from it: `(text, counts)`. `termtext.clean` takes the escape sequences and hidden characters out, which can *repair* a name (`<RLO>evil` would read
+    as `evil`, and `evil --help` could be another command). So the text is cleaned twice, with and without visible tokens, and a line in which the two differ by more than a colour
+    sequence (`<ESC>`) is blanked, not repaired: `counts["tainted_lines"]` says how many lines were not read."""
+    shown = termtext.clean(data, limit=limit, tokens=False)
+    marked = termtext.clean(data, limit=limit, tokens=True)
+    counts = {k: v for k, v in shown.counts.items() if v}
+    plain = shown.text.split("\n")
+    other = _TRUNCATED_RE.sub("", marked.text).replace("<ESC>", "").split("\n")
+    if len(plain) != len(other):                                   # a sequence that ran over a line end: nothing of this text is trusted
+        tainted = [i for i, line in enumerate(plain) if line.strip()]
+        plain = ["" for _ in plain]
+    else:
+        tainted = [i for i, (a, b) in enumerate(zip(plain, other)) if a != b]
+        for i in tainted:
+            plain[i] = ""
+    if tainted:
+        counts["tainted_lines"] = len(tainted)
+    return "\n".join(plain), counts
 
 
 def _clip(text: str, limit: int = MAX_TEXT) -> str:
@@ -251,7 +275,7 @@ def probe_argv(framework: str, path: Sequence[str], *, last: str = "", prog: str
 
     - `cobra`: `__complete <path...> <last>`; the empty last word is an argument (`""`: the commands below `path`; `-`: its flags);
     - `argcomplete`: no words, `_ARGCOMPLETE=1 _ARGCOMPLETE_STDOUT_FILENAME=/scratch/argcomplete.out COMP_LINE='<prog> <path...> <last>' COMP_POINT=<len> _ARGCOMPLETE_IFS=%`.
-      `COMP_LINE` holds spaces, which the runner's `env` refuses (`env_problems`): the probe is then not run and says why;
+      `COMP_LINE` holds plain spaces (a trailing one for the empty word), which the runner's `env` takes; a value it would refuse (`env_problems`) is a probe that is not run, with the reason;
     - `urfave-cli` (v3): `<path...> [<last>] --generate-shell-completion`;
     - `clap`: no words and `COMPLETE=bash`, a registration check at the root only (`clap_opted_in`).
     ValueError for a framework that has no probe (`click`, `typer`, `argparse`, `commander` and `yargs` are read from `--help`), a path that is not plain words, and a `last` that is not a flag prefix."""
@@ -701,10 +725,10 @@ def static_artifacts(project: Path) -> List[Artifact]:
                 data = importkit.read_plain(Path(entry.path), MAX_ARTIFACT_BYTES, base=root, truncate=True)
             except importkit.Skip:
                 continue
-            text, _counts = clean(data, MAX_ARTIFACT_BYTES)
+            text, counts = clean(data, MAX_ARTIFACT_BYTES)
             if what[0] == "man" and _ROFF_HEAD_RE.search(text[:2000]) is None:
                 continue
-            found.append(Artifact(what[0], "/".join(rel + (entry.name,)), text, info.st_size > MAX_ARTIFACT_BYTES, what[1]))
+            found.append(Artifact(what[0], "/".join(rel + (entry.name,)), text, info.st_size > MAX_ARTIFACT_BYTES, what[1], counts.get("tainted_lines", 0)))
     return sorted(found, key=lambda a: a.path)
 
 
@@ -748,6 +772,8 @@ def artifact_nodes(artifacts: Sequence[Artifact], name: str) -> Tuple[Dict[Tuple
                 if block.lstrip().startswith("Usage:"):
                     merge((), parse_help(block))
                     break
+        if artifact.tainted:
+            notes.append("static: %s: %d line(s) %s" % (plain_text(artifact.path, 80), artifact.tainted, TAINTED_NOTE))
         if artifact.truncated:
             notes.append("static: %s is longer than %d bytes: its first part was read" % (plain_text(artifact.path, 80), MAX_ARTIFACT_BYTES))
     return nodes, notes
@@ -768,6 +794,23 @@ def _literal(text: object) -> Optional[str]:
     if found is None:
         return None
     return next(g for g in found.groups() if g is not None)
+
+
+def _positions(nodes: Sequence[Any]) -> List[Optional[str]]:
+    """The arguments of a call from its captured nodes (`$$$ARGS` holds the argument nodes and the commas between them): one entry per argument, its string literal, or None when the argument is
+    anything else (a variable, a call, a keyword argument). A name held in a variable is not found, and no later literal is taken for it."""
+    arguments: List[Optional[str]] = []
+    pending = False
+    for node in nodes:
+        text = node.get("text") if isinstance(node, dict) else None
+        if text == ",":
+            if not pending:
+                arguments.append(None)
+            pending = False
+            continue
+        arguments.append(_literal(text))
+        pending = True
+    return arguments
 
 
 def flag_hits(output: str, parser: str) -> List[Dict[str, Any]]:
@@ -792,22 +835,25 @@ def flag_hits(output: str, parser: str) -> List[Dict[str, Any]]:
             continue
         meta = item.get("metaVariables") if isinstance(item.get("metaVariables"), dict) else {}
         multi = meta.get("multi") if isinstance(meta.get("multi"), dict) else {}
-        arguments = multi.get("ARGS") if isinstance(multi.get("ARGS"), list) else []
-        literals = [_literal(a.get("text")) for a in arguments if isinstance(a, dict)]
-        strings = [s for s in literals if s is not None]
+        nodes = multi.get("ARGS") if isinstance(multi.get("ARGS"), list) else []
+        positions = _positions(nodes)
         names: List[str] = []
         if parser == "argparse":
-            names = [s for s in strings if FLAG_RE.fullmatch(s)]
+            names = [a for a in positions if a is not None and FLAG_RE.fullmatch(a)]
         elif parser == "commander":
-            first = strings[0] if strings else ""
-            names = [t for t in re.split(r"[,\s|]+", first) if FLAG_RE.fullmatch(t)]
+            first = positions[0] if positions else None
+            names = [t for t in re.split(r"[,\s|]+", first) if FLAG_RE.fullmatch(t)] if first else []
         else:
             single = meta.get("single") if isinstance(meta.get("single"), dict) else {}
             kind = single.get("KIND", {}).get("text") if isinstance(single.get("KIND"), dict) else None
-            if strings and _FLAG_NAME_RE.fullmatch(strings[0]):
-                names = ["--" + strings[0]] if len(strings[0]) > 1 else ["-" + strings[0]]
-                if isinstance(kind, str) and kind.endswith("P") and len(strings) > 1 and _COBRA_SHORTHAND_RE.fullmatch(strings[1]):
-                    names.append("-" + strings[1])
+            if isinstance(kind, str):
+                at = 1 if "Var" in kind else 0                      # `StringVar(&p, "name", ...)`, `Var(value, "name", ...)`: the pointer comes first
+                name = positions[at] if len(positions) > at else None
+                if name is not None and _FLAG_NAME_RE.fullmatch(name):
+                    names = ["--" + name] if len(name) > 1 else ["-" + name]
+                    short = positions[at + 1] if kind.endswith("P") and len(positions) > at + 1 else None
+                    if short is not None and _COBRA_SHORTHAND_RE.fullmatch(short):
+                        names.append("-" + short)
         if not names:
             continue
         rng = item.get("range") if isinstance(item.get("range"), dict) else {}
@@ -930,7 +976,8 @@ class Ctx:
 
 @dataclass
 class Reply:
-    """What one call said: `status` is `ok` (the target answered; read `out`), `refused` (the guard or the engine did not run it), `timeout`, `too_large` or `not_run`."""
+    """What one call said: `status` is `ok` (the target answered; read `out`), `refused` (the guard did not run it), `failed` (the engine could not), `timeout`, `too_large`, `not_cleaned`
+    (the container could not be removed or the scratch folder not emptied: nothing it said is trusted) or `not_run`. `reason` is the guard's own word for a refusal."""
     status: str
     code: int = 0
     out: str = ""
@@ -938,7 +985,11 @@ class Reply:
     why: str = ""
     seconds: float = 0.0
     counts: Dict[str, int] = field(default_factory=dict)
-    file: Optional[str] = None            # argcomplete's output file, read (cleaned) before the scratch folder is emptied
+    file: Optional[str] = None            # argcomplete's output file, read (cleaned) after the container was removed and before the scratch folder is emptied
+    reason: str = ""
+
+
+PER_COMMAND_REASONS = frozenset(("class-too-low", "argv-out-of-scope"))      # a refusal that one word of the command causes (`nmap`, a URL): that command is skipped, the run goes on
 
 
 def _count(ctx: Ctx, counts: Mapping[str, int]) -> None:
@@ -947,31 +998,81 @@ def _count(ctx: Ctx, counts: Mapping[str, int]) -> None:
             ctx.stats[key] = ctx.stats.get(key, 0) + int(value)
 
 
-def _clear_scratch(folder: Path) -> None:
-    """Empty the scratch folder after a call: what the target left there (files, folders, a link) is removed without following anything."""
-    try:
-        entries = list(os.scandir(folder))
-    except OSError:
-        return
-    for entry in entries[:200]:
-        try:
-            if entry.is_dir(follow_symlinks=False):
-                for inner in os.scandir(entry.path):
-                    if not inner.is_dir(follow_symlinks=False):
-                        os.unlink(inner.path)
-                os.rmdir(entry.path)
+def _track(ctx: Ctx, reply: Reply) -> None:
+    """The run's count of calls in a row that could not be run at all (`GIVE_UP_AFTER`): an answer clears it, a refusal that the engine, the start or the scope causes adds one, a refusal that one
+    word of the command causes (`PER_COMMAND_REASONS`), a timeout and a size cap change nothing: they are about that command, not the target."""
+    if reply.status == "ok":
+        ctx.refused_in_a_row = 0
+    elif reply.status in ("refused", "failed", "not_cleaned") and reply.reason not in PER_COMMAND_REASONS:
+        ctx.refused_in_a_row += 1
+
+
+CLEAR_SECONDS = 20.0
+MAX_CLEAR_DEPTH = 64
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+class ClearFailed(Exception):
+    pass
+
+
+def _empty_dir(fd: int, deadline: float, depth: int) -> None:
+    """Remove everything in the folder open as `fd`, by name relative to descriptors and never by a path: an entry that the target swapped for a link between the listing and the removal is
+    removed as the link it is (`O_NOFOLLOW`), and nothing it points to is opened. No cap on entries; the time is capped (`ClearFailed`)."""
+    if depth > MAX_CLEAR_DEPTH:
+        raise ClearFailed("folders nested more than %d deep" % MAX_CLEAR_DEPTH)
+    for _pass in range(4):
+        names = os.listdir(fd)
+        if not names:
+            return
+        for name in names:
+            if time.monotonic() > deadline:
+                raise ClearFailed("it took more than %d seconds" % CLEAR_SECONDS)
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if stat.S_ISDIR(info.st_mode):
+                try:
+                    sub = os.open(name, _DIR_FLAGS, dir_fd=fd)
+                except OSError:                                    # a link now, or gone: it is not a folder that this descriptor holds
+                    os.unlink(name, dir_fd=fd)
+                    continue
+                try:
+                    _empty_dir(sub, deadline, depth + 1)
+                finally:
+                    os.close(sub)
+                os.rmdir(name, dir_fd=fd)
             else:
-                os.unlink(entry.path)
-        except OSError:
-            continue
+                os.unlink(name, dir_fd=fd)
+    raise ClearFailed("entries kept appearing")
+
+
+def _clear_scratch(folder: Path) -> Optional[str]:
+    """Empty the scratch folder completely: None when it is empty afterwards, else why not. The folder is opened `O_NOFOLLOW|O_DIRECTORY`; every entry below is removed relative to a descriptor
+    (`_empty_dir`), so a link that the target planted is unlinked and never followed. A folder that does not exist has nothing to clear."""
+    try:
+        fd = os.open(os.fspath(folder), _DIR_FLAGS)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return "the scratch folder cannot be opened (%s)" % (exc.strerror or type(exc).__name__)
+    try:
+        _empty_dir(fd, time.monotonic() + CLEAR_SECONDS, 0)
+        return None if not os.listdir(fd) else "the scratch folder is not empty"
+    except ClearFailed as exc:
+        return "the scratch folder was not emptied: %s" % exc
+    except OSError as exc:
+        return "the scratch folder was not emptied (%s)" % (exc.strerror or type(exc).__name__)
+    finally:
+        os.close(fd)
 
 
 def call_command(ctx: Ctx, words: Sequence[str], env: Optional[Mapping[str, str]] = None) -> List[str]:
-    """The runner's `docker run` for the target with `words` after its own `run`: `--network none`, the scratch folder, `env` through the runner's mapping. ValueError for anything the runner refuses."""
+    """The runner's `docker run` for the target with `words` after its own `run`: `--network none`, the scratch folder, `env` through the runner's mapping. ValueError for anything the runner refuses.
+    On a dry run nothing is made: no scratch folder, no copy of a binary, no hand-over."""
     scratch = ctx.scratch
-    scratch.mkdir(parents=True, exist_ok=True)
+    if not ctx.dry:
+        scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
     return target_run.argv(ctx.launch, list(words), root=ctx.root, run_id=ctx.run_id, lock=ctx.lock, name=target_run.name(ctx.run_id, ROLE), network="none",
-                           scratch=scratch, env=dict(env or {}), image=ctx.image, environ=ctx.environ)
+                           scratch=scratch, env=dict(env or {}), image=ctx.image, environ=ctx.environ, dry_run=ctx.dry)
 
 
 def guard_command(ctx: Ctx, command: Sequence[str], cls: str = "observe") -> List[str]:
@@ -986,9 +1087,30 @@ def _quarantine(ctx: Ctx, n: int, out: str, err: str) -> None:
         pass
 
 
+def _stop_container(ctx: Ctx) -> Optional[str]:
+    """`docker rm -f` of the call's container (it carries a fixed name, and a call that timed out may have left it running): None when it is gone, else why not. An answer of 'no such container'
+    is gone. The scratch folder is not touched until this says None: a container that still runs could write to it while the host empties it."""
+    try:
+        code, _out, err = RUNNER(["docker", "rm", "-f", target_run.name(ctx.run_id, ROLE)], env=None, cwd=str(ctx.root), timeout=60.0)
+    except Exception as exc:                                                              # a seam that raises, no docker: the container is not known to be gone
+        return "the container could not be removed (%s)" % type(exc).__name__
+    if code == 0 or "no such container" in (err or "").lower():
+        return None
+    return "the container could not be removed (exit %s)" % code
+
+
+def settle(ctx: Ctx) -> Optional[str]:
+    """After a call, or at the end of the run: the container removed first, then the scratch folder emptied; None when both are done, else why not."""
+    problem = _stop_container(ctx)
+    if problem is not None:
+        return "%s: the scratch folder was not touched" % problem
+    return _clear_scratch(ctx.scratch)
+
+
 def call(ctx: Ctx, words: Sequence[str], env: Optional[Mapping[str, str]] = None, *, cls: str = "observe") -> Reply:
     """One call of the target with `words` and `env`: the guard command, run through `RUNNER` with a 10 second and 256 KiB bound. Never raises for what the target does; a command the runner refuses
-    is `not_run` with the reason, and output is cleaned before anyone reads it."""
+    is `not_run` with the reason, and output is cleaned before anyone reads it. The scratch folder is empty before the call (what an earlier call left there is never read) and after it, and the
+    container is removed before the host touches the folder; a step that fails makes the reply `not_cleaned`."""
     problems = env_problems(env or {})
     if problems:
         return Reply("not_run", why="the runner does not take this probe: %s" % "; ".join(problems))
@@ -1000,21 +1122,30 @@ def call(ctx: Ctx, words: Sequence[str], env: Optional[Mapping[str, str]] = None
     if ctx.dry:
         sys.stdout.write(json.dumps(guard) + "\n")
         return Reply("not_run", why="dry run")
+    left = _clear_scratch(ctx.scratch)
+    if left is not None:
+        reply = Reply("not_cleaned", why="before the call: %s" % left)
+        _track(ctx, reply)
+        return reply
     ctx.calls += 1
     n = ctx.calls
     began = time.monotonic()
-    written: Optional[str] = None
     try:
         code, out, err = RUNNER(guard, env=scanrun.guard_env(ctx.environ), cwd=str(ctx.root), timeout=CALL_SECONDS + GUARD_SLACK)
-        if env and "_ARGCOMPLETE_STDOUT_FILENAME" in env:
-            try:
-                data = importkit.read_plain(ctx.scratch / ARGCOMPLETE_OUT, CALL_BYTES, base=ctx.cli_dir, truncate=True)
-                written, counts_file = clean(data)
-                _count(ctx, counts_file)
-            except importkit.Skip:
-                written = None
-    finally:
-        _remove(ctx)
+    except BaseException:
+        settle(ctx)
+        raise
+    problem = _stop_container(ctx)
+    written: Optional[str] = None
+    counts_file: Dict[str, int] = {}
+    if problem is None and env and "_ARGCOMPLETE_STDOUT_FILENAME" in env and code != 124 and code not in GUARD_CODES:
+        try:
+            data = importkit.read_plain(ctx.scratch / ARGCOMPLETE_OUT, CALL_BYTES, base=ctx.cli_dir, truncate=True)
+            written, counts_file = clean(data)
+            _count(ctx, counts_file)
+        except importkit.Skip:
+            written = None
+    problem = problem or _clear_scratch(ctx.scratch)
     seconds = round(time.monotonic() - began, 3)
     out, err = out or "", err or ""
     _quarantine(ctx, n, out, err)
@@ -1023,36 +1154,37 @@ def call(ctx: Ctx, words: Sequence[str], env: Optional[Mapping[str, str]] = None
     clean_err, counts_err = clean(err)
     _count(ctx, counts_out)
     _count(ctx, counts_err)
-    reply = Reply("ok", code, clean_out, clean_err, seconds=seconds, counts=counts_out, file=written)
-    if code == 124:
+    counts = dict(counts_out)
+    if counts_file.get("tainted_lines"):
+        counts["tainted_lines"] = counts.get("tainted_lines", 0) + counts_file["tainted_lines"]
+    reply = Reply("ok", code, clean_out, clean_err, seconds=seconds, counts=counts, file=written)
+    if problem is not None:
+        reply.status, reply.why = "not_cleaned", problem
+    elif code == 124:
         reply.status, reply.why = "timeout", "no answer within %d seconds" % CALL_SECONDS
     elif code in GUARD_CODES:
-        reply.status, reply.why = "refused", _reason(clean_err, code)
+        reply.status = "refused"
+        reply.why, reply.reason = _reason(clean_err, code)
+    elif code == 123 and not clean_out.strip():                      # the guard's own number for a command that exited 124 to 127: with nothing printed, `docker run` could not start the container
+        reply.status, reply.why, reply.reason = "failed", "the engine could not run the container (exit 123)", "engine"
     elif over:
         reply.status, reply.why = "too_large", "more than %d bytes" % CALL_BYTES
+    _track(ctx, reply)
     return reply
 
 
-def _reason(err: str, code: int) -> str:
-    """Why the guard or the engine did not run the command: the guard's JSON `reason` when its last line has one, else the first line of the text."""
+def _reason(err: str, code: int) -> Tuple[str, str]:
+    """`(text, reason)`: why the guard or the engine did not run the command. `reason` is the guard's JSON `reason` when its last lines have one (`class-too-low`, `out-of-scope`, ...), else `engine`."""
     for line in reversed(err.strip().splitlines()):
         try:
             doc = json.loads(line)
         except ValueError:
             continue
         if isinstance(doc, dict) and isinstance(doc.get("reason"), str):
-            return "the guard refused it (%s)" % plain_text(doc["reason"], 60)
+            word = plain_text(doc["reason"], 60)
+            return "the guard refused it (%s)" % word, word
     first = next((l for l in err.splitlines() if l.strip()), "")
-    return "exit %d: %s" % (code, plain_text(first, 120)) if first else "exit %d" % code
-
-
-def _remove(ctx: Ctx) -> None:
-    """Make sure the call's container is gone (it carries a fixed name, so a hung one would block the next call): `docker rm -f` of that name, run on the seam; the scratch folder is emptied."""
-    _clear_scratch(ctx.scratch)
-    try:
-        RUNNER(["docker", "rm", "-f", target_run.name(ctx.run_id, ROLE)], env=None, cwd=str(ctx.root), timeout=60.0)
-    except Exception:                                                                    # a missing docker or a refusing seam: the label cleanup (`mcp_cmd.py down`) still finds it
-        pass
+    return ("exit %d: %s" % (code, plain_text(first, 120)) if first else "exit %d" % code), "engine"
 
 
 # ---------------------------------------------------------------- the tree
@@ -1152,10 +1284,8 @@ def _probe(ctx: Ctx, tree: Tree, rec: NodeRec, mode: Optional[str]) -> Tuple[Lis
         if reply.status != "ok":
             answered = False
             tree.incomplete("probe %s: %s" % (framework, reply.why or reply.status), rec)
-            if reply.status == "refused":
-                ctx.refused_in_a_row += 1
             break
-        ctx.refused_in_a_row = 0
+        _tainted(tree, rec, reply, "probe %s" % framework)
         try:
             items = _read_probe(ctx, framework, reply)
         except ParseError as exc:
@@ -1177,10 +1307,17 @@ def _probe(ctx: Ctx, tree: Tree, rec: NodeRec, mode: Optional[str]) -> Tuple[Lis
                 children.append((value, desc))
                 said += 1
     if skipped[0]:
-        rec.note("probe %s: %d item(s) were not plain words and were left out" % (framework, skipped[0]))
+        tree.incomplete("probe %s: %d item(s) were not plain words and were left out" % (framework, skipped[0]), rec)
     if answered and said:
         rec.see("probe")
     return children, answered
+
+
+def _tainted(tree: "Tree", rec: "NodeRec", reply: Reply, what: str) -> None:
+    """Lines of an answer that were blanked, not repaired (`clean`), make the node incomplete: a command that is only on such a line is not in the tree."""
+    count = reply.counts.get("tainted_lines", 0)
+    if count:
+        tree.incomplete("%s: %d line(s) of the answer %s" % (what, count, TAINTED_NOTE), rec)
 
 
 def _read_probe(ctx: Ctx, framework: str, reply: Reply) -> Optional[List[Tuple[str, str]]]:
@@ -1202,10 +1339,8 @@ def _help(ctx: Ctx, tree: Tree, rec: NodeRec) -> Optional[HelpNode]:
     reply = call(ctx, [*rec.path, "--help"])
     if reply.status != "ok":
         tree.incomplete("help: %s" % (reply.why or reply.status), rec)
-        if reply.status == "refused":
-            ctx.refused_in_a_row += 1
         return None
-    ctx.refused_in_a_row = 0
+    _tainted(tree, rec, reply, "help")
     for text in (reply.out, reply.err):                                    # a CLI may print its help on either stream
         parsed = parse_help(text)
         if not parsed.empty:
@@ -1233,7 +1368,11 @@ def explore(ctx: Ctx, *, depth: int = MAX_DEPTH, probe: bool = True, deadline: f
         tree.node((), "help")
         return tree
     static, static_notes = artifact_nodes(static_artifacts(ctx.root), ctx.launch.name)
-    tree.notes.extend(static_notes[:20])
+    for text in static_notes[:20]:
+        if TAINTED_NOTE in text:
+            tree.incomplete(text)
+        else:
+            tree.notes.append(text)
     root = tree.node((), "help")
     assert root is not None
     root.sources = []
@@ -1286,7 +1425,7 @@ def explore(ctx: Ctx, *, depth: int = MAX_DEPTH, probe: bool = True, deadline: f
                     if name not in children:
                         children[name] = ("probe", desc)
         if skipped[0]:
-            rec.note("%d name(s) the CLI printed are not plain words and were left out" % skipped[0])
+            tree.incomplete("%d name(s) the CLI printed are not plain words (%s) and were left out: commands may be missing from the tree" % (skipped[0], PLAIN_WORDS), rec)
         if children and len(path) >= depth:
             tree.incomplete("the depth limit (%d) was reached: %d command(s) below this one are not listed" % (depth, len(children)), rec)
             continue
@@ -1375,13 +1514,16 @@ def cmd_tree(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
         raise Stop(2, "--depth is 0 to %d" % MAX_DEPTH)
     if ctx.framework is not None and detect.CLI_DISCOVERY[ctx.framework] == "tui":
         warn("%s is a TUI framework: its commands are read from --help; its screens are driven by tui_cmd.py" % ctx.framework)
-    ctx.cli_dir.mkdir(parents=True, exist_ok=True)
+    if not ctx.dry:
+        ctx.cli_dir.mkdir(parents=True, exist_ok=True)
     began = time.monotonic()
     try:
         tree = explore(ctx, depth=depth, probe=not args.no_probe)
     finally:
         if not ctx.dry:
-            _remove(ctx)
+            left = settle(ctx)
+            if left is not None:
+                warn("the target's container or scratch folder may be left behind: %s (mcp_cmd.py down removes the run's containers by label)" % left)
     if ctx.dry:
         return 0
     seconds = time.monotonic() - began
@@ -1448,7 +1590,8 @@ def cmd_flags(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) 
         source.relative_to(Path(os.path.realpath(root)))
     except ValueError:
         raise Stop(2, "--source is a folder of the project under test")
-    ctx.cli_dir.mkdir(parents=True, exist_ok=True)
+    if not args.dry_run:
+        ctx.cli_dir.mkdir(parents=True, exist_ok=True)
     framework = ctx.framework
     parsers = [RULE_OF[framework]] if framework in RULE_OF else (sorted(set(RULE_OF.values())) if framework is None else [])
     unsupported: List[Dict[str, str]] = []

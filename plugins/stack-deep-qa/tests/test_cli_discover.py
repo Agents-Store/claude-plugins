@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import shutil
 import json
 import os
 import re
@@ -346,9 +347,21 @@ class Static(Base):
         self.assertTrue(found["completions/big.bash"].truncated)
         self.assertLessEqual(len(found["completions/big.bash"].text), cli_discover.MAX_ARTIFACT_BYTES)
         self.assertNotIn("\x1b", found["completions/ansi.fish"].text)
-        nodes, _notes = cli_discover.artifact_nodes([found["completions/ansi.fish"]], "shopctl")
-        self.assertEqual([c for c, _d in nodes[()].commands], ["serve"])
+        self.assertEqual(found["completions/ansi.fish"].tainted, 1)                           # the line is blanked, not repaired into the command `serve`
+        nodes, notes = cli_discover.artifact_nodes([found["completions/ansi.fish"]], "shopctl")
+        self.assertNotIn(("serve",), nodes)
+        self.assertEqual(nodes, {})
+        self.assertTrue([n for n in notes if cli_discover.TAINTED_NOTE in n], notes)
         self.assertFalse([p for p in found if "node_modules" in p])                          # dependency folders are skipped
+
+    def test_a_shipped_file_with_hidden_characters_makes_the_tree_incomplete(self):
+        (self.root / "completions").mkdir()
+        (self.root / "completions" / "x.fish").write_text("complete -c shopctl -n '__fish_use_subcommand' -a '\u202eserve'\n")
+        self.fake.reply(["--help"], out="Usage:\n  shopctl\n")
+        tree = cli_discover.explore(self.ctx(None), depth=1)
+        self.assertFalse(tree.complete)
+        self.assertTrue([n for n in tree.notes if "x.fish" in n and cli_discover.TAINTED_NOTE in n], tree.notes)
+        self.assertEqual([p for p in tree.nodes if p], [])
 
     def test_the_tree_starts_from_the_artifacts_and_marks_what_only_they_know(self):
         self.add_files()
@@ -565,7 +578,8 @@ class RealRunnerAndGuard(Base):
         judge = qa_guard.Judge(self.root, qa_guard.load_state(self.root), None, None)
         ctx = self.ctx("cobra")
         for words, env in (cli_discover.probe_argv("cobra", ["serve"]), cli_discover.probe_argv("cobra", [], last="-"), (["--help"], {}), (["serve", "--help"], {}),
-                           cli_discover.probe_argv("urfave-cli", ["serve"]), cli_discover.probe_argv("clap", [])):
+                           cli_discover.probe_argv("urfave-cli", ["serve"]), cli_discover.probe_argv("clap", []),
+                           cli_discover.probe_argv("argcomplete", ["serve"], last="-")):
             command = cli_discover.call_command(ctx, words, env)
             guard = cli_discover.guard_command(ctx, command)
             self.assertEqual(guard[guard.index("--class") + 1], "observe")
@@ -582,7 +596,7 @@ class RealRunnerAndGuard(Base):
         ctx = self.ctx("argcomplete")
         cases = [cli_discover.probe_argv(f, [], prog="shopctl") for f in ("cobra", "argcomplete", "urfave-cli", "clap")]
         cases += [cli_discover.probe_argv("argcomplete", ["serve"], last="-", prog="shopctl")]
-        cases += [({}, {"lower": "x"}), ({}, {"HOME": "/x"}), ({}, {"MY_TOKEN": "x"}), ({}, {"X": "a b"}), ({}, {"X": "a;b"}), ({}, {"X": "ok/v1:2"})]
+        cases += [({}, {"lower": "x"}), ({}, {"HOME": "/x"}), ({}, {"MY_TOKEN": "x"}), ({}, {"X": "a b"}), ({}, {"X": "a b "}), ({}, {"X": "a\tb"}), ({}, {"X": "a;b"}), ({}, {"X": "ok/v1:2"})]
         for words, env in cases:
             problems = cli_discover.env_problems(env)
             try:
@@ -591,17 +605,13 @@ class RealRunnerAndGuard(Base):
             except ValueError:
                 accepted = False
             self.assertEqual(accepted, not problems, (env, problems))
-        _words, argcomplete_env = cli_discover.probe_argv("argcomplete", [], prog="shopctl")
-        self.assertTrue(any("COMP_LINE" in p for p in cli_discover.env_problems(argcomplete_env)))      # the value with spaces is the one the runner does not pass
+        _words, argcomplete_env = cli_discover.probe_argv("argcomplete", ["serve"], prog="shopctl")
+        self.assertEqual(argcomplete_env["COMP_LINE"], "shopctl serve ")                           # plain spaces, one of them trailing, are a value the runner passes
+        self.assertEqual(cli_discover.env_problems(argcomplete_env), [])
         for name in ("_ARGCOMPLETE", "_ARGCOMPLETE_STDOUT_FILENAME", "COMP_POINT", "_ARGCOMPLETE_IFS", "COMPLETE"):
             self.assertEqual(cli_discover.env_problems({name: argcomplete_env.get(name, "bash")}), [], name)
-        self.fake.reply(["--help"], out=fixture("help-root.txt"))
-        tree = cli_discover.explore(self.ctx("argcomplete"), depth=0)                          # the argcomplete probe is not run, says why, and the help still answers
-        root = tree.nodes[()]
-        self.assertTrue([n for n in root.notes if "the runner does not take this probe" in n and "COMP_LINE" in n], root.notes)
-        self.assertFalse(tree.complete)
-        self.assertEqual(len(self.fake.target_calls()), 1)
-        self.assertEqual(self.fake.target_calls()[0]["words"][1:], ["--help"])
+        for value in ("a\tb", "a\nb", "a\u00a0b", "a;b", "a $(x)"):
+            self.assertTrue(cli_discover.env_problems({"COMP_LINE": value}), value)
 
     def test_a_scratch_folder_is_the_only_writable_mount_and_it_is_emptied(self):
         ctx = self.ctx("cobra")
@@ -634,16 +644,417 @@ class RealRunnerAndGuard(Base):
             plain = cli_discover.call(ctx, ["--help"])
             self.assertEqual(sorted(p.name for p in ctx.scratch.iterdir()), [])
             self.assertIsNone(plain.file)
-            # a runner that accepted the spaces of COMP_LINE (the owner may widen `provision._ENV_VALUE_RE`): the probe works, and its output file is read before the folder is emptied
-            with mock.patch.object(provision, "_ENV_VALUE_RE", re.compile(r"[A-Za-z0-9._/:@%+, =-]{0,256}")):
-                words, env = cli_discover.probe_argv("argcomplete", [], prog="shopctl")
-                reply = cli_discover.call(ctx, words, env)
+            # the argcomplete probe: the runner takes the spaces of COMP_LINE, the target's output file is read after the container is gone and before the folder is emptied
+            words, env = cli_discover.probe_argv("argcomplete", [], prog="shopctl")
+            reply = cli_discover.call(ctx, words, env)
         self.assertEqual(reply.status, "ok")
         self.assertEqual(reply.file, "serve%config%--verbose")
         self.assertEqual(cli_discover._read_probe(ctx, "argcomplete", reply), [("serve", ""), ("config", ""), ("--verbose", "")])
         self.assertEqual(list(ctx.scratch.iterdir()), [])
         with self.assertRaises(cli_discover.ParseError):
             cli_discover._read_probe(ctx, "argcomplete", cli_discover.Reply("ok"))                # no file is not an empty candidate list
+
+
+class GateFake(Fake):
+    """The runner seam with the real guard gate in front of it: a guard command that the real `qa_guard._gate` refuses answers 125 and the refusal, as the guard would."""
+
+    def __init__(self, judge):
+        super().__init__()
+        self.judge = judge
+
+    def __call__(self, argv, **kw):
+        answer = super().__call__(argv, **kw)
+        argv = [str(a) for a in argv]
+        if "--" in argv and "qa_guard.py" in " ".join(argv[:3]):
+            refusal = qa_guard._gate(self.judge, argv[argv.index("--") + 1:], "cli:shopctl", "observe")[0]
+            if refusal is not None:
+                return 125, "", json.dumps(refusal) + "\n"
+        return answer
+
+
+class Scratch(Base):
+    """Fix round 1: the scratch folder is emptied by the host only after the container is gone, completely, and without ever opening an entry by path."""
+
+    def setUp(self):
+        super().setUp()
+        self.ctx_ = self.ctx("cobra")
+        self.scratch = self.ctx_.scratch
+        self.scratch.mkdir(parents=True)
+        self.victim = self.root / "victim"
+        self.victim.mkdir()
+        (self.victim / "keep").write_text("the host's file")
+        (self.victim / "sub").mkdir()
+        (self.victim / "sub" / "deep").write_text("the host's file")
+
+    def victim_intact(self):
+        self.assertEqual(sorted(p.name for p in self.victim.iterdir()), ["keep", "sub"])
+        self.assertEqual((self.victim / "sub" / "deep").read_text(), "the host's file")
+
+    def plant_folder(self):
+        (self.scratch / "d").mkdir()
+        (self.scratch / "d" / "inner").write_text("x")
+
+    def test_a_folder_swapped_for_a_link_after_the_listing_is_unlinked_and_never_followed(self):
+        self.plant_folder()
+        real = os.listdir
+
+        def swapping(arg=None):
+            names = real(arg) if arg is not None else real()
+            if isinstance(arg, int) and "d" in names and not os.path.islink(str(self.scratch / "d")):
+                os.rename(str(self.scratch / "d"), str(self.scratch / "d.moved"))
+                os.symlink(str(self.victim), str(self.scratch / "d"))
+            return names
+
+        with mock.patch.object(os, "listdir", swapping):
+            self.assertIsNone(cli_discover._clear_scratch(self.scratch))
+        self.victim_intact()
+        self.assertEqual(list(self.scratch.iterdir()), [])
+
+    def test_a_folder_swapped_for_a_link_between_the_check_and_the_open_is_unlinked_too(self):
+        self.plant_folder()
+        real = os.stat
+
+        def swapping(path, *a, **kw):
+            found = real(path, *a, **kw)
+            if path == "d" and kw.get("dir_fd") is not None and not os.path.islink(str(self.scratch / "d")):
+                os.rename(str(self.scratch / "d"), str(self.scratch / "d.moved"))
+                os.symlink(str(self.victim), str(self.scratch / "d"))
+            return found
+
+        with mock.patch.object(os, "stat", swapping):
+            self.assertIsNone(cli_discover._clear_scratch(self.scratch))
+        self.victim_intact()
+        self.assertEqual(list(self.scratch.iterdir()), [])
+
+    def test_nested_folders_many_entries_and_links_are_all_removed(self):
+        deep = self.scratch
+        for level in range(12):
+            deep = deep / ("n%d" % level)
+            deep.mkdir()
+            (deep / "f").write_text("x")
+        for i in range(700):                                                                # more than the 200 entries the first version left behind
+            (self.scratch / ("e%03d" % i)).write_text("x")
+        (self.scratch / "wide").mkdir()
+        for i in range(300):
+            (self.scratch / "wide" / ("w%03d" % i)).write_text("x")
+        os.symlink(str(self.victim), str(self.scratch / "to-victim"))
+        os.symlink("nowhere", str(self.scratch / "dangling"))
+        self.assertIsNone(cli_discover._clear_scratch(self.scratch))
+        self.assertEqual(list(self.scratch.iterdir()), [])
+        self.victim_intact()
+        self.assertIsNone(cli_discover._clear_scratch(self.root / "no-such-folder"))          # nothing there, nothing to clear
+
+    def test_too_deep_too_slow_and_unremovable_are_failures_that_say_so(self):
+        deep = self.scratch
+        for level in range(cli_discover.MAX_CLEAR_DEPTH + 3):
+            deep = deep / "n"
+            deep.mkdir()
+        self.assertIn("nested", cli_discover._clear_scratch(self.scratch))
+        shutil.rmtree(str(self.scratch / "n"))
+        (self.scratch / "f").write_text("x")
+        with mock.patch.object(cli_discover, "CLEAR_SECONDS", -1.0):
+            self.assertIn("took more than", cli_discover._clear_scratch(self.scratch))
+        with mock.patch.object(os, "unlink", side_effect=PermissionError(1, "denied")):
+            self.assertIn("was not emptied", cli_discover._clear_scratch(self.scratch))
+        self.assertTrue((self.scratch / "f").exists())
+        link = self.root / "scratch-link"
+        os.symlink(str(self.scratch), str(link))
+        self.assertIn("cannot be opened", cli_discover._clear_scratch(link))                  # the folder itself is never a link that is followed
+
+    def runner(self, rm=(0, "", ""), on_target=None):
+        seen = {"rm_found": None, "order": []}
+
+        def run(argv, **kw):
+            argv = [str(a) for a in argv]
+            if argv[:3] == ["docker", "rm", "-f"]:
+                seen["order"].append("rm")
+                seen["rm_found"] = sorted(p.name for p in self.scratch.iterdir())
+                return rm
+            seen["order"].append("target")
+            if on_target is not None:
+                on_target()
+            return 0, "Usage:\n  shopctl\n", ""
+
+        return run, seen
+
+    def test_the_container_is_removed_before_the_host_touches_the_folder(self):
+        run, seen = self.runner(on_target=lambda: (self.scratch / "left").write_text("x"))
+        with mock.patch.object(cli_discover, "RUNNER", run):
+            reply = cli_discover.call(self.ctx_, ["--help"])
+        self.assertEqual(seen["order"], ["target", "rm"])
+        self.assertEqual(seen["rm_found"], ["left"])                                           # the folder still held what the target wrote when the container was removed
+        self.assertEqual((reply.status, list(self.scratch.iterdir())), ("ok", []))
+
+    def test_a_container_that_cannot_be_removed_leaves_the_folder_alone_and_the_call_not_cleaned(self):
+        run, seen = self.runner(rm=(1, "", "Error response from daemon: cannot kill"), on_target=lambda: (self.scratch / "left").write_text("x"))
+        with mock.patch.object(cli_discover, "RUNNER", run):
+            reply = cli_discover.call(self.ctx_, ["--help"])
+        self.assertEqual(reply.status, "not_cleaned")
+        self.assertIn("container could not be removed", reply.why)
+        self.assertEqual([p.name for p in self.scratch.iterdir()], ["left"])                    # a running container could still write: the host did not touch it
+        again, _seen = self.runner(rm=(1, "", "Error: No such container: qa-x"))
+        with mock.patch.object(cli_discover, "RUNNER", again):                                   # "no such container" is a container that is gone; the leftover is cleared before this call
+            reply = cli_discover.call(self.ctx_, ["--help"])
+        self.assertEqual(reply.status, "ok")
+        self.assertEqual(list(self.scratch.iterdir()), [])
+
+    def test_a_file_planted_for_an_earlier_call_is_not_read_by_the_next(self):
+        (self.scratch / "argcomplete.out").write_text("planted%candidate")
+        run, _seen = self.runner()
+        words, env = cli_discover.probe_argv("argcomplete", [], prog="shopctl")
+        with mock.patch.object(cli_discover, "RUNNER", run):
+            reply = cli_discover.call(self.ctx_, words, env)
+        self.assertEqual(reply.status, "ok")
+        self.assertIsNone(reply.file)                                                             # cleared before the call: only this call's own file can be read
+        self.assertEqual(list(self.scratch.iterdir()), [])
+        with self.assertRaises(cli_discover.ParseError):
+            cli_discover._read_probe(self.ctx_, "argcomplete", reply)
+
+    def test_a_clear_that_fails_makes_the_call_not_cleaned_and_the_discovery_incomplete(self):
+        calls = []
+
+        def run(argv, **kw):
+            argv = [str(a) for a in argv]
+            if argv[:2] == ["docker", "rm"]:
+                return 0, "", ""
+            calls.append(argv)
+            (self.scratch / "dir").mkdir(exist_ok=True)
+            return 0, fixture("help-root.txt"), ""
+
+        with mock.patch.object(cli_discover, "RUNNER", run), mock.patch.object(os, "rmdir", side_effect=PermissionError(1, "denied")):
+            tree = cli_discover.explore(self.ctx_, depth=1, probe=False)
+        self.assertFalse(tree.complete)
+        self.assertTrue([n for n in tree.nodes[()].notes if "was not emptied" in n], tree.nodes[()].notes)
+        self.assertEqual(len(calls), 1)                                                           # the next call did not start over a folder that was not empty
+
+
+class GiveUp(Base):
+    """Fix round 1: only a refusal of the engine, the start or the scope counts toward giving up; a command named like a scanner is skipped and the others are read."""
+
+    def judge(self):
+        return qa_guard.Judge(self.root, qa_guard.load_state(self.root), None, None)
+
+    def test_commands_named_like_scanners_are_skipped_one_by_one_and_the_rest_is_read(self):
+        fake = GateFake(self.judge())
+        names = ["adb", "nikto", "nmap", "sqlmap", "tmux", "zzy", "zzz"]
+        fake.reply(["--help"], out="Usage:\n  shopctl\n\nCommands:\n" + "".join("  %s  A command\n" % n for n in names))
+        fake.default = (0, "Usage:\n  shopctl leaf\n\nFlags:\n  -x   a flag\n", "")
+        with mock.patch.object(cli_discover, "RUNNER", fake):
+            tree = cli_discover.explore(self.ctx(None))
+        for scanner in ("adb", "nikto", "nmap", "sqlmap", "tmux"):
+            notes = tree.nodes[(scanner,)].notes
+            self.assertTrue([n for n in notes if "class-too-low" in n], (scanner, notes))
+        for read in ("zzy", "zzz"):
+            self.assertEqual(tree.nodes[(read,)].usage, "shopctl leaf")                          # still read after five refusals in a row
+            self.assertEqual(tree.nodes[(read,)].notes, [])
+        self.assertFalse([n for n in tree.notes if "could not be run" in n], tree.notes)
+        self.assertFalse(tree.complete)                                                          # a skipped command is a gap, said as one
+
+    def test_refusals_of_the_engine_or_the_scope_still_stop_the_run(self):
+        for refusal in ((125, "", json.dumps({"verdict": "deny", "reason": "out-of-scope"}) + "\n"), (125, "", "docker: Error response from daemon: no such image\n"), (123, "", "")):
+            fake = Fake()
+            fake.reply(["--help"], out="Usage:\n  shopctl\n\nCommands:\n" + "".join("  c%d  d\n" % i for i in range(8)))
+            fake.default = refusal
+            with mock.patch.object(cli_discover, "RUNNER", fake):
+                tree = cli_discover.explore(self.ctx(None))
+            self.assertTrue([n for n in tree.notes if "the rest was not tried" in n], (refusal, tree.notes))
+            self.assertLess(len(fake.target_calls()), 7, refusal)
+        self.assertEqual(cli_discover.PER_COMMAND_REASONS, {"class-too-low", "argv-out-of-scope"})
+
+
+class Names(Base):
+    """Fix round 1: a name that is dropped makes the tree incomplete; a name that `clean` would repair is dropped, not run in its repaired form."""
+
+    def test_names_that_are_not_plain_words_make_the_tree_incomplete_and_are_counted(self):
+        self.fake.reply(["--help"], out="Usage:\n  shopctl\n\nCommands:\n  serve  Run\n  c++  Compiler\n  foo@bar  Mail\n  caf\u00e9  Coffee\n")
+        self.fake.default = (0, "Usage:\n  leaf\n", "")
+        tree = cli_discover.explore(self.ctx(None))
+        self.assertEqual(sorted(p for p in tree.nodes if p), [("serve",)])
+        self.assertFalse(tree.complete)
+        notes = [n for n in tree.nodes[()].notes if "3 name(s)" in n]
+        self.assertTrue(notes and "commands may be missing" in notes[0], tree.nodes[()].notes)
+        self.fake.reply(["__complete", ""], out="serve\tRun\nc++\tx\n:4\n")
+        self.fake.reply(["__complete", "-"], out=":4\n")
+        probed = cli_discover.explore(self.ctx("cobra"))
+        self.assertFalse(probed.complete)
+        self.assertTrue([n for n in probed.nodes[()].notes if "not plain words" in n])
+
+    def test_a_name_on_a_line_with_hidden_characters_is_dropped_never_repaired(self):
+        rlo = chr(0x202e)
+        hostile = "Usage:\n  shopctl\n\nCommands:\n  serve  Run\n  %sevil  Looks like evil\n  zero\u200bwidth  Zero width\n  \x1b[31mcolour\x1b[0m  Colour only\n" % rlo
+        self.fake.reply(["--help"], out=hostile)
+        self.fake.default = (0, "Usage:\n  leaf\n", "")
+        tree = cli_discover.explore(self.ctx(None))
+        self.assertEqual(sorted(p[0] for p in tree.nodes if p), ["colour", "serve"])               # a colour sequence is nothing; the other two lines are not read
+        self.assertFalse(tree.complete)
+        self.assertTrue([n for n in tree.nodes[()].notes if cli_discover.TAINTED_NOTE in n and "2 line(s)" in n], tree.nodes[()].notes)
+        for call in self.fake.target_calls():
+            self.assertNotIn("evil", call["words"])
+            self.assertNotIn("zerowidth", call["words"])
+        text, counts = cli_discover.clean(("a\n%sb\nc\n" % rlo).encode("utf-8"))
+        self.assertEqual((text, counts["tainted_lines"]), ("a\n\nc\n", 1))
+        text, counts = cli_discover.clean("plain \x1b[1mbold\x1b[0m text\n")
+        self.assertEqual(text, "plain bold text\n")
+        self.assertNotIn("tainted_lines", counts)
+
+
+class Mutants(Base):
+    """Fix round 1: tests for four mutants that survived the first round."""
+
+    def test_the_state_folder_of_the_project_is_never_read_as_a_shipped_artefact(self):
+        leak = self.root / ".deep-qa/runs" / RUN / "mobile"
+        leak.mkdir(parents=True)
+        (leak / "leak.bash").write_text("# a file of a run\n_x() { last_command=\"x\"; commands+=(\"secret\"); }\n")
+        (self.root / ".deep-qa" / "runs" / RUN / "cli" / "page.1").write_text(".TH X 1\n.SH COMMANDS\n.TP\n.B hidden\n")
+        (self.root / "completions").mkdir()
+        (self.root / "completions" / "ok.bash").write_text(fixture("completion.bash"))
+        found = [a.path for a in cli_discover.static_artifacts(self.root)]
+        self.assertEqual(found, ["completions/ok.bash"])
+
+    def test_a_cobra_error_directive_reads_as_an_incomplete_probe(self):
+        f = self.fake
+        f.reply(["--help"], out=fixture("help-root.txt"))
+        f.reply(["__complete", ""], out="serve\tx\n:1\n")
+        f.reply(["__complete", "-"], out=":4\n")
+        f.default = (0, "Usage:\n  leaf\n", "")
+        tree = cli_discover.explore(self.ctx("cobra"), depth=1)
+        self.assertFalse(tree.complete)
+        self.assertTrue([n for n in tree.nodes[()].notes if "probe cobra" in n and "directive says Error" in n], tree.nodes[()].notes)
+        self.assertNotIn("probe", tree.nodes[()].sources)
+        self.assertEqual(tree.nodes[("serve",)].how, "help")                                       # the Error answer named nothing: `serve` is there because the help said so
+
+    def test_the_implicit_help_flag_is_ignored_on_either_side_and_only_there(self):
+        self.assertEqual(vars(cli_discover.flag_drift(["--help"], [])), {"in_code_only": [], "in_help_only": []})
+        self.assertEqual(vars(cli_discover.flag_drift([], ["--help"])), {"in_code_only": [], "in_help_only": []})
+        self.assertEqual(cli_discover.flag_drift(["--helpful", "-h"], []).in_code_only, ["--helpful", "-h"])
+
+    def test_the_root_man_page_is_the_only_source_of_its_commands_when_nothing_else_has_them(self):
+        page = cli_discover.Artifact("man", "man/shopctl.1", fixture("man-sample.1"))
+        nodes, _notes = cli_discover.artifact_nodes([page], "shopctl")
+        self.assertEqual([c for c, _d in nodes[()].commands], ["serve", "config"])
+        self.assertEqual({n for f in nodes[()].flags for n in f.names}, {"-v", "--verbose", "-p", "--port", "--config"})
+        other, _n = cli_discover.artifact_nodes([page], "othertool")
+        self.assertEqual(other, {})                                                                 # a page of another program is not this CLI's
+        (self.root / "man").mkdir()
+        (self.root / "man" / "shopctl.1").write_text(fixture("man-sample.1"))
+        self.fake.reply(["--help"], out="Usage:\n  shopctl\n")                                      # the help lists no command at all
+        self.fake.default = (0, "Usage:\n  leaf\n", "")
+        tree = cli_discover.explore(self.ctx(None), depth=1)
+        self.assertEqual(sorted(p for p in tree.nodes if p), [("config",), ("serve",)])
+        self.assertEqual({tree.nodes[("serve",)].how, tree.nodes[("config",)].how}, {"static"})
+        self.assertTrue(tree.nodes[("serve",)].hidden)                                              # the man page names it, the help does not
+
+
+class ArgcompleteRuns(Base):
+    def test_the_argcomplete_probe_runs_through_the_runner_seam_with_its_spaces(self):
+        scratch = self.run_dir / "cli" / "scratch"
+        answers = {"app ": "serve%config%--verbose%-v", "app serve ": "--port%--tls-cert", "app config ": ""}
+        seen = []
+
+        class ArgFake(Fake):
+            def __call__(inner, argv, **kw):
+                done = Fake.__call__(inner, argv, **kw)
+                call = inner.calls[-1]
+                if call["words"] is not None and "_ARGCOMPLETE" in call["env"]:
+                    seen.append(call)
+                    (scratch / "argcomplete.out").write_text(answers.get(call["env"]["COMP_LINE"], ""))
+                    return 0, "", ""
+                return done
+
+        fake = ArgFake()
+        fake.reply(["--help"], out="Usage:\n  shopctl [command]\n\nAvailable Commands:\n  serve  Run\n  config  Config\n")
+        fake.reply(["serve", "--help"], out="Usage:\n  shopctl serve\n")
+        fake.reply(["config", "--help"], out="Usage:\n  shopctl config\n")
+        with mock.patch.object(cli_discover, "RUNNER", fake):
+            tree = cli_discover.explore(self.ctx("argcomplete"), depth=1)
+        self.assertEqual([c["env"]["COMP_LINE"] for c in seen], ["app ", "app config ", "app serve "])      # plain spaces, one of them trailing, reached `docker run`
+        self.assertEqual(seen[0]["env"]["COMP_POINT"], "4")
+        self.assertEqual(seen[0]["env"]["_ARGCOMPLETE_STDOUT_FILENAME"], "/scratch/argcomplete.out")
+        self.assertEqual(seen[0]["env"]["_ARGCOMPLETE_IFS"], "%")
+        for call in seen:
+            self.assertEqual(call["words"][1:], [])                                                     # the program is run with no argument: everything is in the environment
+            self.assertEqual(call["docker"][call["docker"].index("--network") + 1], "none")
+            self.assertEqual(call["docker"][:2], ["docker", "run"])
+        root = tree.nodes[()]
+        self.assertIn("probe", root.sources)
+        self.assertEqual(root.how, "probe")
+        self.assertTrue(any("--verbose" in f.names for f in root.flags))
+        self.assertIn("--port", {n for f in tree.nodes[("serve",)].flags for n in f.names})
+        self.assertTrue(tree.complete, [(r.path, r.notes) for r in tree.nodes.values() if r.notes])
+        self.assertFalse([n for r in tree.nodes.values() for n in r.notes if "does not take this probe" in n])
+
+
+class DryRun(Base):
+    def test_a_dry_run_changes_nothing_on_disk_and_prints_what_a_real_run_starts_with(self):
+        chowned = []
+        with mock.patch.object(provision.os, "fchown", lambda fd, uid, gid: chowned.append(uid)), mock.patch.object(provision.os, "geteuid", lambda: 0):
+            self.assertEqual(self.main("tree", "--run", RUN, "--target", "cli:shopctl", "--framework", "cobra", "--dry-run"), 0, self.err.getvalue())
+        self.assertEqual(sorted(p.name for p in (self.run_dir / "cli").iterdir()), [])
+        self.assertFalse((self.run_dir / "targets").exists())
+        self.assertEqual((chowned, self.fake.calls, self.notes), ([], [], []))
+        lines = [json.loads(l) for l in self.out.getvalue().splitlines()]
+        self.assertEqual(len(lines), 3)
+        self.assertTrue(any(a.endswith("/cli/scratch:/scratch:rw") for a in lines[0]))
+        self.out.truncate(0)
+        self.out.seek(0)
+        self.cobra()
+        self.assertEqual(self.main("tree", "--run", RUN, "--target", "cli:shopctl", "--framework", "cobra"), 0, self.err.getvalue())
+        first = self.fake.calls[0]["argv"]
+        self.assertEqual(first, lines[0])                                                           # the first command of a real run is the first line a dry run printed
+        self.assertTrue((self.run_dir / "cli/scratch").is_dir())
+        self.assertTrue((self.run_dir / "targets/shopctl/shopctl").is_file())
+        folder = make_project(self, {})
+        binary = folder / "ast-grep"
+        binary.write_text("x")
+        shutil.rmtree(str(self.run_dir / "cli"))
+        with mock.patch.object(provision, "bin_path", lambda *a, **k: binary):
+            self.assertEqual(self.main("flags", "--run", RUN, "--source", str(self.root / "src"), "--dry-run"), 0, self.err.getvalue())
+        self.assertFalse((self.run_dir / "cli").exists())                                           # `flags --dry-run` made no folder either
+
+
+class PositionsOfFlagNames(Base):
+    def hit(self, kind, args, parser="cobra"):
+        nodes = []
+        for i, a in enumerate(args):
+            if i:
+                nodes.append({"text": ","})
+            nodes.append({"text": a})
+        record = {"file": "/src/x", "range": {"start": {"line": 0}}, "metaVariables": {"single": {"KIND": {"text": kind}}, "multi": {"ARGS": nodes}}}
+        return cli_discover.flag_hits(json.dumps(record), parser)
+
+    def test_a_cobra_name_is_read_from_its_argument_position_and_a_variable_is_not_found(self):
+        self.assertEqual([h["flag"] for h in self.hit("StringVar", ['&c', '"config"', '"x.yaml"', '"help"'])], ["--config"])
+        self.assertEqual(self.hit("StringVar", ['&c', 'flagName', '"config.yaml"', '"help"']), [])                    # the literal after the variable is a default, not the name
+        self.assertEqual(self.hit("String", ['name', '"x"', '"help"']), [])
+        self.assertEqual(self.hit("String", ['name', '""', '"help"']), [])
+        self.assertEqual([(h["flag"], h["aliases"]) for h in self.hit("BoolP", ['"verbose"', '"v"', 'false', '"loud"'])], [("--verbose", ["-v"])])
+        self.assertEqual([(h["flag"], h["aliases"]) for h in self.hit("IntVarP", ['&p', '"port"', '"p"', '8080', '"usage"'])], [("--port", ["-p"])])
+        self.assertEqual([h["flag"] for h in self.hit("Var", ['v', '"mode"', '"usage"'])], ["--mode"])
+        self.assertEqual([(h["flag"], h["aliases"]) for h in self.hit("VarP", ['v', '"mode"', '"m"', '"usage"'])], [("--mode", ["-m"])])
+        self.assertEqual([h["flag"] for h in self.hit("Func", ['"hook"', '"usage"', 'fn'])], ["--hook"])
+        self.assertEqual([(h["flag"], h["aliases"]) for h in self.hit("StringP", ['"name"', 'short', '"usage"'])], [("--name", [])])        # a shorthand held in a variable is not found, the name is
+        self.assertEqual([h["flag"] for h in self.hit("String", ['"x"', '"default"', '"usage"'])], ["-x"])             # a one-letter name is a short flag
+
+    def test_a_commander_name_is_the_first_argument_and_only_that(self):
+        self.assertEqual([(h["flag"], h["aliases"]) for h in self.hit("", ["'-p, --port <n>'", "'desc'"], "commander")], [("--port", ["-p"])])
+        self.assertEqual(self.hit("", ["spelled", "'--looks-like-a-flag'"], "commander"), [])
+        self.assertEqual([h["flag"] for h in self.hit("", ["'--only'"], "commander")], ["--only"])
+
+    def test_an_argparse_call_keeps_the_positional_literals_that_are_flags_and_no_keyword_value(self):
+        hits = self.hit("", ['"--port"', '"-p"', 'type=int', 'default="--not-a-flag"', 'help="--also-not"'], "argparse")
+        self.assertEqual([(h["flag"], h["aliases"]) for h in hits], [("--port", ["-p"])])
+        self.assertEqual(self.hit("", ['dest', '"--late"'], "argparse")[0]["flag"], "--late")
+        self.assertEqual(self.hit("", ['"dir"'], "argparse"), [])
+
+
+class ProbeFrameworksAreDerived(Base):
+    def test_the_framework_table_of_the_probes_is_read_from_detect_not_copied(self):
+        import inspect
+        self.assertEqual(cli_discover.PROBE_FRAMEWORKS, {f: m for f, m in detect.CLI_DISCOVERY.items() if m in cli_discover.PROBE_MODES})
+        self.assertEqual(set(cli_discover.PROBE_FRAMEWORKS), {"cobra", "argcomplete", "urfave-cli", "clap"})
+        self.assertEqual(set(cli_discover.PROBE_MODES), {m for m in detect.CLI_DISCOVERY.values() if m not in ("help-only", "tui")})
+        source = inspect.getsource(cli_discover)
+        self.assertNotRegex(source, r'"cobra": "cobra-complete"|"urfave-cli": "urfave-completion"|"clap": "clap-registration"')
 
 
 class Drift(Base):

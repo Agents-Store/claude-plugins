@@ -16,6 +16,8 @@ import sys
 
 sys.dont_write_bytecode = True
 
+import hashlib
+import json
 import os
 import re
 import stat
@@ -55,6 +57,9 @@ START_TIMEOUT = 120.0
 BIN_STORE = "targets"                 # runs/<run>/targets/<name>/: the run-owned copy of a binary target (0700), outside the project
 MAX_BINARY_BYTES = 512 * 1024 ** 2
 COPY_CHUNK = 1024 * 1024
+BIN_HASH_LIMIT = 32 * 1024 ** 2       # a source up to this size is hashed on every call, so a same-size, same-mtime change is still seen; a bigger one is judged by device, inode, size and mtime
+STAMP_PREFIX = ".stamp-"
+MAX_STAMP_BYTES = 4096
 
 _ROLE_RE = re.compile(r"[a-z][a-z0-9-]{0,30}", re.ASCII)
 _RESERVED_ROLES = frozenset(("fwd", "egress", "mobsf", "tgrelay", "canary"))      # containers that other modules name and find by name
@@ -258,11 +263,18 @@ def _check_entrypoint(value: object) -> str:
     return value
 
 
-def _scratch_mount(root: Path, run_id: str, scratch: Path) -> Tuple[Mount, "provision.CheckedFolder"]:
+def _scratch_mount(root: Path, run_id: str, scratch: Path, dry_run: bool = False) -> Tuple[Mount, Optional["provision.CheckedFolder"]]:
     """`runs/<run>/<surface>[/...]` of this project, read-write at `/scratch`: a real folder (no `..`, no link on the way) that exists, below the run's folder
     and one of its surfaces (`provision.run_folder`), so the target never sees the run's other files (`env.json`, the reports, the ledger). The folder comes back
-    with the identity it had when it was checked, for `provision.hand_over`."""
-    folder = provision.run_folder(root, run_id, scratch, allow_surface=True)
+    with the identity it had when it was checked, for `provision.hand_over`. With `dry_run` a folder that does not exist yet is accepted when its parent passes the same check and its name is a
+    plain word: nothing is made, nothing is handed over (the checked folder is None)."""
+    try:
+        folder = provision.run_folder(root, run_id, scratch, allow_surface=True)
+    except ValueError:
+        if not dry_run or os.path.lexists(os.fspath(scratch)) or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", Path(scratch).name) is None:
+            raise
+        parent = provision.run_folder(root, run_id, Path(scratch).parent, allow_surface=True)
+        return Mount(Path(parent) / Path(scratch).name, SCRATCH_DIR, "rw"), None
     return Mount(Path(folder), SCRATCH_DIR, "rw"), folder
 
 
@@ -321,11 +333,79 @@ def binary_copy_path(root: Path, run_id: str, launch: "Launch") -> Path:
     return paths.run_dir(Path(root), run_id) / BIN_STORE / launch.name / (launch.binary or "").rsplit("/", 1)[-1]
 
 
+def _read_stamp(path: Path) -> Optional[dict]:
+    """The stamp beside a copy (what the source and the copy looked like when it was made), or None for a missing, linked, large or damaged one."""
+    try:
+        fd = os.open(os.fspath(path), os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        data = os.read(fd, MAX_STAMP_BYTES + 1)
+    finally:
+        os.close(fd)
+    if len(data) > MAX_STAMP_BYTES:
+        return None
+    try:
+        found = json.loads(data.decode("utf-8"))
+    except ValueError:
+        return None
+    return found if isinstance(found, dict) else None
+
+
+def _source_state(fd: int, info: os.stat_result) -> dict:
+    """Device, inode, size, mtime of the open source and, up to `BIN_HASH_LIMIT`, the sha256 of its bytes (read from the start; the offset is put back)."""
+    state: dict = {"dev": info.st_dev, "ino": info.st_ino, "size": info.st_size, "mtime_ns": info.st_mtime_ns, "sha256": None}
+    if info.st_size <= BIN_HASH_LIMIT:
+        digest = hashlib.sha256()
+        os.lseek(fd, 0, os.SEEK_SET)
+        while True:
+            block = os.read(fd, COPY_CHUNK)
+            if not block:
+                break
+            digest.update(block)
+        os.lseek(fd, 0, os.SEEK_SET)
+        state["sha256"] = digest.hexdigest()
+    return state
+
+
+def _stream_copy(source: int, out: int) -> None:
+    """The bytes of `source` to `out`, at most `MAX_BINARY_BYTES` (ValueError for more)."""
+    copied = 0
+    while True:
+        block = os.read(source, COPY_CHUNK)
+        if not block:
+            return
+        copied += len(block)
+        if copied > MAX_BINARY_BYTES:
+            raise ValueError("the binary is larger than %d MiB" % (MAX_BINARY_BYTES >> 20))
+        view = memoryview(block)
+        while view:
+            view = view[os.write(out, view):]
+
+
+def _copy_state(dest: Path) -> Optional[dict]:
+    """What the run's copy looks like now (a regular file that is not a link), else None."""
+    try:
+        info = os.lstat(os.fspath(dest))
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    return {"ino": info.st_ino, "size": info.st_size, "mtime_ns": info.st_mtime_ns, "mode": stat.S_IMODE(info.st_mode)}
+
+
 def copy_binary(root: Path, run_id: str, launch: "Launch") -> Path:
-    """Copy the `binary` of a launch into the run's own 0700 folder (`binary_copy_path`) and return the copy, which is what a container mounts: the project path
-    is followed at mount time by Docker, the copy is not. The source is opened with O_NOFOLLOW (`_open_inside`), `fstat` says it is a regular file of at most
-    `MAX_BINARY_BYTES`, and its bytes are streamed to a private temporary file that replaces the copy atomically (a container that has the old copy mounted
-    keeps it). The copy is 0755 when the source has an executable bit, else 0644: the container user is not the caller, and the 0700 folder keeps others out."""
+    """The run's own copy of the `binary` of a launch (`binary_copy_path`, never inside the project): made once and kept while the source is the same.
+
+    The copy is what a container mounts: the project path is followed at mount time by Docker, the copy is not. The source is opened with O_NOFOLLOW (`_open_inside`), `fstat`
+    says it is a regular file of at most `MAX_BINARY_BYTES`, and its bytes are streamed to a private temporary file that replaces the copy atomically (a container that has the old copy
+    mounted keeps it). The copy is 0755 when the source has an executable bit, else 0644: the container user is not the caller, and the 0700 folder keeps others out.
+
+    A stamp beside the copy (`.stamp-<name>`, in the same 0700 folder) records the source's device, inode, size, mtime and (up to `BIN_HASH_LIMIT`) sha256, and what the copy looked like
+    (inode, size, mtime, mode). The copy is reused, with no read of the source's bytes beyond the hash, while every one of those still matches; a source that changed, a copy that was
+    replaced, a missing or damaged stamp: it is copied again."""
     dest = binary_copy_path(root, run_id, launch)
     run = paths.run_dir(Path(root), run_id)
     if not os.path.isdir(os.fspath(run)) or os.path.islink(os.fspath(run)):
@@ -338,20 +418,16 @@ def copy_binary(root: Path, run_id: str, launch: "Launch") -> Path:
         info = os.fstat(source)
         if info.st_size > MAX_BINARY_BYTES:
             raise ValueError("the binary is larger than %d MiB" % (MAX_BINARY_BYTES >> 20))
+        state = _source_state(source, info)
+        stamp_path = folder / (STAMP_PREFIX + dest.name)
+        stamp = _read_stamp(stamp_path)
+        have = _copy_state(dest)
+        if stamp is not None and have is not None and stamp.get("source") == state and stamp.get("copy") == have:
+            return dest
         tmp = folder / (".copy-" + os.urandom(6).hex())
         out = os.open(os.fspath(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         try:
-            copied = 0
-            while True:
-                block = os.read(source, COPY_CHUNK)
-                if not block:
-                    break
-                copied += len(block)
-                if copied > MAX_BINARY_BYTES:
-                    raise ValueError("the binary is larger than %d MiB" % (MAX_BINARY_BYTES >> 20))
-                view = memoryview(block)
-                while view:
-                    view = view[os.write(out, view):]
+            _stream_copy(source, out)
             os.fchmod(out, 0o755 if info.st_mode & 0o111 else 0o644)
         except BaseException:
             os.close(out)
@@ -359,6 +435,15 @@ def copy_binary(root: Path, run_id: str, launch: "Launch") -> Path:
             raise
         os.close(out)
         os.replace(os.fspath(tmp), os.fspath(dest))
+        made = _copy_state(dest)
+        if made is not None:
+            note = folder / (".stamp-tmp-" + os.urandom(6).hex())
+            handle = os.open(os.fspath(note), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            try:
+                os.write(handle, json.dumps({"source": state, "copy": made}).encode("utf-8"))
+            finally:
+                os.close(handle)
+            os.replace(os.fspath(note), os.fspath(stamp_path))
     finally:
         os.close(source)
     return dest
@@ -368,7 +453,8 @@ def argv(launch: Launch, args: Sequence[str] = (), *, root: Path, run_id: str, l
          interactive: bool = False, pty: bool = False, tool_mounts: Sequence[Mount] = (), env_names: Sequence[str] = (),
          workdir: Optional[str] = None, env: Optional[Mapping[str, str]] = None, command: Optional[Sequence[str]] = None,
          entrypoint: Optional[str] = None, scratch: Optional[Path] = None, image: Optional[str] = None, memory: Optional[str] = None,
-         cpus: Optional[str] = None, user: Optional[str] = None, detach: bool = False, environ: Optional[Mapping[str, str]] = None) -> List[str]:
+         cpus: Optional[str] = None, user: Optional[str] = None, detach: bool = False, environ: Optional[Mapping[str, str]] = None,
+         dry_run: bool = False) -> List[str]:
     """The hardened `docker run` command of a target; ValueError for anything the runner does not allow. Nothing is run.
 
     - the container: `--rm --read-only --cap-drop ALL --security-opt no-new-privileges --pids-limit 512`, `--cpus` (default 2, at most 4) and `--memory`
@@ -381,6 +467,7 @@ def argv(launch: Launch, args: Sequence[str] = (), *, root: Path, run_id: str, l
       read-only at `/qa/bin/<its name>` (first on PATH) and the working folder `/project`. `command` replaces `launch.run` (PF-9); `entrypoint` defaults to
       the first word of the command, so an image's own ENTRYPOINT never wraps it, and with an explicit one every word of the command is an argument.
       Every command is held to the rule of `run`: no command string handed to a shell or an interpreter. The words pass through unchanged, empty ones too.
+    - `dry_run` builds the same command and changes nothing on disk: no copy of a binary, no hand-over of the scratch folder, and a scratch folder that does not exist yet is accepted when its parent passes the check.
     - `scratch` is a folder under `runs/<run>/<surface>/`, read-write at `/scratch`; `tool_mounts` are read-only `/opt/<name>` folders (`provision.node_mounts`:
       the pinned node and an npm folder, which may execute; each is checked against the tools folder `environ` names, default `os.environ`); `env` is a mapping of non-secret fixed values and `env_names` the names of secrets, passed by name only."""
     if not isinstance(launch, Launch):
@@ -436,7 +523,7 @@ def argv(launch: Launch, args: Sequence[str] = (), *, root: Path, run_id: str, l
         if not isinstance(image, str) or _IMAGE_ID_RE.fullmatch(image) is None:
             raise ValueError("a service target needs the image id that service_image read (sha256:<64 hex>)")
         ref = image
-    scratch_mount, scratch_checked = _scratch_mount(root, run_id, Path(scratch)) if scratch is not None else (None, None)
+    scratch_mount, scratch_checked = _scratch_mount(root, run_id, Path(scratch), dry_run) if scratch is not None else (None, None)
     if scratch_mount is not None:
         mounts.append(scratch_mount)
     mounts += _tool_mounts(tool_mounts, lock, environ if environ is not None else os.environ)
@@ -474,9 +561,9 @@ def argv(launch: Launch, args: Sequence[str] = (), *, root: Path, run_id: str, l
         out.append("-t")
     command_line = out + ["--entrypoint=%s" % explicit, ref] + full
     # side effects, only once the whole command is accepted: the run's copy of the binary, and the scratch folder handed to the container user
-    if copying:
+    if copying and not dry_run:
         copy_binary(root, run_id, launch)
-    if scratch_mount is not None:
+    if scratch_mount is not None and not dry_run:
         provision.hand_over(scratch_checked, user_text)
     return command_line
 
