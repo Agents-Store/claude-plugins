@@ -28,6 +28,8 @@ import lease
 import maestro_cmd
 import mobile_results
 import mcp_cmd
+import mcp_baseline
+import mcp_lint
 import mcp_results
 import mobsec_cmd
 import monkey_cmd
@@ -89,6 +91,8 @@ PARSERS = {
     "traffic_cmd.py": traffic_cmd.build_parser,
     "mcp_cmd.py": mcp_cmd.build_parser,
     "mcp_results.py": mcp_results.build_parser,
+    "mcp_lint.py": mcp_lint.build_parser,
+    "mcp_baseline.py": mcp_baseline.build_parser,
 }
 RE_FENCE = re.compile(r"^[ \t]*```bash[ \t]*\n(.*?)^[ \t]*```[ \t]*$", re.S | re.M)
 RE_CONSOLE = re.compile(r"^[ \t]*```console[ \t]*\n(.*?)^[ \t]*```[ \t]*$", re.S | re.M)

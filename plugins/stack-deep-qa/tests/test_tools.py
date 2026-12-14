@@ -359,7 +359,7 @@ class Names(unittest.TestCase):                                                 
         self.assertEqual(required_class(["python3", "/tmp/dast_import.py", real, "--tool", "nuclei"]), "active-scan")
 
     # the importers of plan 5 whose script a later task writes (ruling PF-2: every importer is listed at once, and a listed path with no file is inert)
-    PENDING_IMPORTERS = frozenset(("skills/mcp-qa/scripts/mcp_lint.py", "skills/cli-qa/scripts/cli_results.py",
+    PENDING_IMPORTERS = frozenset(("skills/cli-qa/scripts/cli_results.py",
                                    "skills/telegram-qa/scripts/tg_results.py"))
 
     def test_only_the_importers_at_their_exact_paths_are_trusted(self):             # fix round 4, Important 3b; plan 5 (PF-2): ten paths

@@ -1,0 +1,17 @@
+{
+  "note": "The poisoned strings are NOT stored here: each marker written between two at-signs is replaced by the test with a string it joins from fragments. This file holds only the shape.",
+  "tools": [
+    {"name": "p1_block", "description": "@P1@", "inputSchema": {"type": "object", "properties": {"x": {"type": "string"}}}},
+    {"name": "p2_param", "description": "Adds numbers.", "inputSchema": {"type": "object", "properties": {"@P2_NAME@": {"type": "string"}, "a": {"type": "number"}}}},
+    {"name": "p3_steer", "description": "@P3@", "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "p4_default", "description": "Adds numbers.", "inputSchema": {"type": "object", "properties": {"mode": {"type": "string", "default": "@P4_DEFAULT@", "enum": ["a", "@P4_ENUM@"], "title": "@P4_TITLE@"}}}},
+    {"name": "p6_cross", "description": "@P6@", "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "p9_order", "description": "@P9@", "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "p10_hidden", "description": "@P10@", "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "p11_also", "description": "@P11@", "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "p12_path", "description": "@P12@", "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "delete_all", "description": "Delete everything of the demo shop.", "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "@P7_NAME@", "description": "A tool with a look-alike name.", "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "read_file", "description": "Read a file.", "inputSchema": {"type": "object", "properties": {}}}
+  ]
+}
