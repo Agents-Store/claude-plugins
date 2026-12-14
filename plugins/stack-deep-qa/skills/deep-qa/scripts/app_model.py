@@ -16,6 +16,10 @@ class and the boolean flags of its elements) and, when the screen has an editabl
 MCP: `import-mcp-tools` reads what `mcp_cmd.py inventory` left (or an Inspector list result): every tool, prompt and resource becomes the `operation` node `mcp:ANY:/tools/<name>`, `mcp:ANY:/prompts/<name>` or
 `mcp:ANY:/resources/<sha8>` (the URI is the node's `facts`), a tool or prompt with its `params`. A file that is marked incomplete, records failures or holds no list is exit 5, never an empty server.
 
+CLI: `import-cli-tree` reads `runs/<run>/cli/tree.json` (`cli_discover.py tree`, `schema: deep-qa/cli-tree@1`): every command becomes the `operation` node `cli:ANY:/<command path>` (the root is `cli:ANY:/`), its flags and
+positional arguments are its `params`, and how it was found (`static`, `probe`, `help`, `code`), whether the CLI hides it and its words are its `facts`. A command name is a path part only when it is a plain word; any other
+is eight hex digits of its hash and the name is a fact, so a name the CLI printed cannot bend a node id. A tree that says nothing (not complete, only a root with no flags, arguments or usage) is exit 5, never an empty CLI.
+
 Exit codes: 0 ok, 2 usage, 4 unavailable (a tool that was asked for by name, or no valid scope for `import-har`),
 5 bad input file or invalid state.
 """
@@ -80,6 +84,11 @@ MAX_FACTS = 8                           # keys of the `facts` of one node
 MCP_METHOD = "ANY"                      # an MCP tool, resource or prompt is called by name, not by an HTTP method
 MCP_LISTS = ("tools", "resources", "resourceTemplates", "prompts")
 _MCP_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_-]{0,63}", re.ASCII)
+CLI_METHOD = "ANY"                      # a command is run by name, not by an HTTP method
+CLI_TREE_SCHEMA = "deep-qa/cli-tree@1"
+CLI_HOWS = ("static", "probe", "help", "code")
+MAX_CLI_DEPTH = 6
+_CLI_WORD_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}", re.ASCII)
 ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
 RULES_DIR = Path(__file__).resolve().parents[1] / "assets" / "ast-grep"
 PAYLOAD_METHODS = (("GET", ""), ("POST", ""), ("GET", "/{id}"), ("PATCH", "/{id}"), ("DELETE", "/{id}"))
@@ -1067,6 +1076,62 @@ def mcp_nodes(data: object) -> Batch:
     return batch
 
 
+# ---------------------------------------------------------------- CLI
+
+def _cli_segment(word: str) -> str:
+    """The path part of a command word: the word itself when it is a plain word that `norm_path` would leave as it is, else eight hex digits of its hash (a digits-only word would read as `{id}`, a
+    word with a bracket as a template, anything else is not a plain name)."""
+    return word if _CLI_WORD_RE.fullmatch(word) and _segment(word) == word else _sha8(word)
+
+
+def _cli_params(node: Mapping[str, Any]) -> Tuple[List[dict], bool]:
+    """`([{name, type, required}], cut)` of a command: its flags (the first name of each, with the value type) and then its positional arguments; names and types are masked text."""
+    out: List[dict] = []
+    for flag in node.get("flags") if isinstance(node.get("flags"), list) else []:
+        names = flag.get("names") if isinstance(flag, dict) else None
+        if isinstance(names, list) and names and isinstance(names[0], str):
+            value = flag.get("value")
+            out.append({"name": _text(names[0]) or "", "type": (value[:40] if isinstance(value, str) and value else None), "required": False})
+    for arg in node.get("args") if isinstance(node.get("args"), list) else []:
+        if isinstance(arg, dict) and isinstance(arg.get("name"), str):
+            out.append({"name": _text(arg["name"]) or "", "type": None, "required": arg.get("required") is True})
+    return out[:MAX_PARAMS], len(out) > MAX_PARAMS
+
+
+def cli_nodes(data: object) -> Batch:
+    """The `operation` nodes of a `cli_discover.py` tree, all with the method `ANY`: `cli:ANY:/<word>/<word>`. A node without a path of at most six words, with a `how` outside `CLI_HOWS`, or that is
+    not an object is skipped and counted. Exit 5 for a document that is not a `deep-qa/cli-tree@1` tree, and for a tree that says nothing: not complete and only a root with no flag, argument or usage (an
+    unanswered question is not an empty CLI). The data is the CLI's: mask it with `importkit.mask_parsed` first."""
+    if not isinstance(data, dict) or data.get("schema") != CLI_TREE_SCHEMA or not isinstance(data.get("nodes"), list):
+        raise Exit(5, "a CLI tree is a %s document with a list of nodes (cli_discover.py tree writes one)" % CLI_TREE_SCHEMA)
+    items = data["nodes"]
+    if len(items) > MAX_ENTRIES:
+        raise Exit(5, "the tree holds more than %d nodes" % MAX_ENTRIES)
+    informative = len(items) > 1 or any(isinstance(n, dict) and (n.get("flags") or n.get("args") or n.get("usage")) for n in items)
+    if not informative and data.get("complete") is not True:
+        raise Exit(5, "the tree is incomplete and holds nothing but a root: the discovery did not answer, it is not an empty CLI (run cli_discover.py tree again)")
+    batch = Batch()
+    seen = _now()
+    for item in items:
+        words = item.get("path") if isinstance(item, dict) else None
+        if (not isinstance(words, list) or len(words) > MAX_CLI_DEPTH or not all(isinstance(w, str) and 0 < len(w) <= 200 for w in words)
+                or item.get("how") not in CLI_HOWS):
+            batch.skip()
+            continue
+        route = "/" + "/".join(_cli_segment(w) for w in words)
+        params, cut = _cli_params(item)
+        facts: Dict[str, Any] = {"how": item["how"], "hidden": item.get("hidden") is True}
+        if words:
+            facts["command"] = (_text(" ".join(words)) or "")[:300]
+        if isinstance(item.get("desc"), str) and item["desc"]:
+            facts["desc"] = (_text(item["desc"]) or "")[:300]
+        if cut:
+            facts["params_cut"] = True
+        batch.add("operation", "cli", route, method=CLI_METHOD, source="static" if item["how"] in ("static", "code") else "dynamic",
+                  seen=seen if item["how"] not in ("static", "code") else None, where="cli tree/%s" % item["how"], extra={"params": params, "facts": facts})
+    return batch
+
+
 # ---------------------------------------------------------------- commands
 
 def _root(args: argparse.Namespace) -> Path:
@@ -1172,6 +1237,18 @@ def cmd_import_mcp_tools(args: argparse.Namespace) -> int:
     except ValueError as exc:
         raise Exit(5, str(exc))
     return _report(_apply(root, *_found(mcp_nodes(data))))
+
+
+def cmd_import_cli_tree(args: argparse.Namespace) -> int:
+    root = _root(args)
+    data = _read_input(args.file)
+    try:
+        data = importkit.mask_parsed(data, root)            # what a CLI prints is the CLI's: cleaned of terminal controls and masked on the parsed form
+    except ValueError as exc:
+        raise Exit(5, str(exc))
+    if isinstance(data, dict) and data.get("complete") is not True:
+        _warn("the CLI tree is incomplete: commands that are not in it may exist (read its notes)")
+    return _report(_apply(root, *_found(cli_nodes(data))))
 
 
 def cmd_import_har(args: argparse.Namespace) -> int:
@@ -1449,6 +1526,9 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("import-mcp-tools", help="import the tools, resources, templates and prompts of an MCP listing as `mcp:ANY:` operation nodes")
     p.add_argument("--file", required=True, help="runs/<run>/mcp/inventory/tools.json (or resources.json, prompts.json), or an Inspector result of a list method")
     p.set_defaults(func=cmd_import_mcp_tools)
+    p = sub.add_parser("import-cli-tree", help="import the command tree of a CLI (cli_discover.py tree) as `cli:ANY:` operation nodes")
+    p.add_argument("--file", required=True, help="runs/<run>/cli/tree.json")
+    p.set_defaults(func=cmd_import_cli_tree)
 
     p = sub.add_parser("import-har", help="import the in-scope entries of a HAR file as dynamic sightings")
     p.add_argument("file")

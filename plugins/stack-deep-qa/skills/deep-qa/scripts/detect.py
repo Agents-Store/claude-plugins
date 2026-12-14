@@ -20,7 +20,7 @@ import stat
 import subprocess
 from collections import deque
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 _HERE = str(Path(__file__).resolve().parent)
 if _HERE not in sys.path:
@@ -97,6 +97,19 @@ CLI_DISCOVERY: Dict[str, str] = {
     "python-scripts": "help-only", "node-bin": "help-only",
     "ink": "tui", "bubbletea": "tui", "ratatui": "tui", "textual": "tui",
 }
+# "The strongest mode wins" when a project names several frameworks: the order, strongest first. A mode is stronger the more of the command tree the CLI itself will say
+# without being read from a help text: Cobra answers for every command and flag, urfave v3 for commands and flags of the path, argcomplete for the words of one position, a
+# clap hook only registers a script, help is a text to parse, and a TUI is driven (it adds no command tree). `cli_discover.py` and its test read this tuple.
+CLI_DISCOVERY_ORDER: Tuple[str, ...] = ("cobra-complete", "urfave-completion", "argcomplete", "clap-registration", "help-only", "tui")
+
+
+def strongest_cli_framework(frameworks: Iterable[str]) -> Optional[str]:
+    """The framework among `frameworks` whose discovery mode is first in `CLI_DISCOVERY_ORDER`; the name that sorts first among equals, so the answer never depends on the order
+    of the input. None when no name is a known CLI framework (an unknown name is ignored, never guessed)."""
+    known = sorted({f for f in frameworks if isinstance(f, str) and f in CLI_DISCOVERY})
+    if not known:
+        return None
+    return min(known, key=lambda f: (CLI_DISCOVERY_ORDER.index(CLI_DISCOVERY[f]), f))
 COMPOSER_SIGNALS: Dict[str, List[Tuple[str, str]]] = {"laravel/framework": [("web", "laravel")]}
 GEM_SIGNALS: Dict[str, List[Tuple[str, str]]] = {"rails": [("web", "rails")]}
 

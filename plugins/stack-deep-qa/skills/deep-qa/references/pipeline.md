@@ -43,7 +43,7 @@ a `__main__.py`, `cli.py` or `main.py` at a package or project root; files under
 `setup.py`, `conftest.py`, `noxfile.py` and `manage.py`, never count); the TUI frameworks are `ink`, `bubbletea`, `ratatui` and `textual`. `detect.CLI_DISCOVERY` maps each framework to how the
 CLI is explored: Cobra, argcomplete, urfave v3 and clap are asked for their own completions (`cobra-complete`, `argcomplete`,
 `urfave-completion`, `clap-registration`), click, typer, argparse, commander and yargs are read from `--help` only (`help-only`), a TUI is
-driven (`tui`). When one project names several, the strongest mode wins; the framework name is what the CLI discovery is told.
+driven (`tui`). When one project names several, the strongest mode wins, in the order of `detect.CLI_DISCOVERY_ORDER` (`cobra-complete`, `urfave-completion`, `argcomplete`, `clap-registration`, `help-only`, `tui`; equal modes: the name that sorts first, `detect.strongest_cli_framework`); the framework name is what the CLI discovery is told (`cli_discover.py tree --framework NAME`).
 
 ## 2. Scope
 

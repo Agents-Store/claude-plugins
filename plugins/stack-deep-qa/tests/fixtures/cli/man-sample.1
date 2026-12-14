@@ -1,0 +1,28 @@
+.\" Demo manual page for shopctl (the commands and flags are made up)
+.TH SHOPCTL 1 "2026-12-01" "shopctl 1.0" "User Commands"
+.SH NAME
+shopctl \- manage the demo shop
+.SH SYNOPSIS
+.B shopctl
+[\fIOPTIONS\fR] \fICOMMAND\fR [\fIARGS\fR]
+.SH COMMANDS
+.TP
+.B serve
+Run the shop server.
+.TP
+\fBconfig\fR
+Read and write the configuration.
+.SH OPTIONS
+.TP
+\fB\-v\fR, \fB\-\-verbose\fR
+Print more.
+.TP
+\fB\-p\fR, \fB\-\-port\fR=\fIPORT\fR
+Port to listen on.
+.TP
+.B \-\-config\fR \fIFILE\fR
+Configuration file.
+.SH SEE ALSO
+.BR shopctl\-serve (1),
+.BR shopctl\-config (1),
+.BR other\-tool (1)

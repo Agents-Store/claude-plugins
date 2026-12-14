@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import re
 import subprocess
 import uuid
 from unittest import mock
@@ -705,6 +706,116 @@ class McpTools(unittest.TestCase):
         model = app_model.load(self.root)
         model["nodes"]["mcp:ANY:/tools/echo"]["facts"] = {"name": "echo", "flag": True, "none": None}
         self.assertEqual(app_model.check_model(model), [])
+
+
+class CliTree(unittest.TestCase):
+    """Task 10: `import-cli-tree` makes `cli:ANY:` operation nodes of what `cli_discover.py tree` found; a name the CLI printed is a path part only when it is a plain word."""
+
+    def setUp(self):
+        self.root = make_project(self, {".deep-qa/.gitignore": "*\n"})
+
+    def cli(self, *args):
+        return run_main(app_model, "--root", str(self.root), *args, cwd=self.root)
+
+    def write(self, document, name="tree.json"):
+        path = self.root / name
+        path.write_text(json.dumps(document), encoding="utf-8")
+        return str(path)
+
+    def nodes(self):
+        return app_model.load(self.root)["nodes"]
+
+    def tree(self, nodes, complete=True):
+        return {"schema": "deep-qa/cli-tree@1", "target": "cli:shopctl", "complete": complete, "nodes": nodes}
+
+    def node(self, path, how="help", **kw):
+        return dict({"path": path, "how": how, "flags": [], "args": [], "hidden": False, "desc": "", "usage": "", "notes": []}, **kw)
+
+    def test_commands_become_any_method_operation_nodes_with_flags_and_arguments_as_params(self):
+        doc = self.tree([self.node([], flags=[{"names": ["-v", "--verbose"], "value": None, "desc": ""}], usage="shopctl [command]"),
+                         self.node(["serve"], "probe", flags=[{"names": ["-p", "--port"], "value": "int"}, {"names": ["--tls-cert"], "value": "string"}],
+                                   args=[{"name": "dir", "required": True}, {"name": "name", "required": False}], desc="Run the shop server", hidden=True),
+                         self.node(["config", "get"], "static"), self.node(["login"], "help")])
+        done = self.cli("import-cli-tree", "--file", self.write(doc))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads(done.stdout), {"added": 4, "updated": 0, "skipped": 0})
+        nodes = self.nodes()
+        self.assertEqual(sorted(nodes), ["cli:ANY:/", "cli:ANY:/config/get", "cli:ANY:/login", "cli:ANY:/serve"])
+        serve = nodes["cli:ANY:/serve"]
+        self.assertEqual((serve["kind"], serve["surface"], serve["method"], serve["path"], serve["source"]), ("operation", "cli", "ANY", "/serve", "dynamic"))
+        self.assertEqual(serve["params"], [{"name": "-p", "type": "int", "required": False}, {"name": "--tls-cert", "type": "string", "required": False},
+                                           {"name": "dir", "type": None, "required": True}, {"name": "name", "type": None, "required": False}])
+        self.assertEqual(serve["facts"], {"how": "probe", "hidden": True, "command": "serve", "desc": "Run the shop server"})
+        self.assertEqual(nodes["cli:ANY:/config/get"]["source"], "static")                       # a man page or a completion script is the project's own text
+        self.assertEqual(nodes["cli:ANY:/config/get"]["facts"]["command"], "config get")
+        self.assertEqual(nodes["cli:ANY:/login"]["risk"], ["auth"])                              # the path words carry the risk like any route
+        self.assertEqual(nodes["cli:ANY:/"]["facts"], {"how": "help", "hidden": False})
+        self.assertEqual(self.cli("validate").returncode, 0)
+        again = self.cli("import-cli-tree", "--file", self.write(doc))
+        self.assertEqual(json.loads(again.stdout), {"added": 0, "updated": 0, "skipped": 0})
+
+    def test_a_name_the_cli_printed_never_bends_a_node_id(self):
+        hostile = ["a/b", "..", "{id}", ":x", "[x]", "<x>", "12", "0123", "*", "x" * 90, "a b", "e\x1b]0;t\x07", "caf\u00e9", "-d", "-".join(("abcdef12", "1234", "1234", "1234", "abcdef123456")), "a;b", "%2e%2e", "x\ny"]
+        doc = self.tree([self.node([], usage="x")] + [self.node(["serve", word]) for word in hostile])
+        done = self.cli("import-cli-tree", "--file", self.write(doc))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        nodes = self.nodes()
+        self.assertEqual(len(nodes), 1 + len(hostile))                                           # none collapsed into another, none skipped
+        for nid, node in nodes.items():
+            if nid == "cli:ANY:/":
+                continue
+            self.assertRegex(nid, r"cli:ANY:/serve/[A-Za-z0-9._:-]{1,64}")                        # one more segment, a plain word
+            self.assertEqual(node["path"].count("/"), 2, nid)
+            self.assertNotIn(node["path"].rsplit("/", 1)[1], ("..", "{id}", "{x}"))
+        hashed = [n for n in nodes.values() if re.fullmatch(r"/serve/[0-9a-f]{8}", n["path"])]
+        self.assertEqual(len(hashed), len(hostile))                                              # not one of them is a plain word: every one is eight hex digits
+        self.assertIn("cli:ANY:/serve/" + app_model._sha8("a/b"), nodes)
+        self.assertEqual(nodes["cli:ANY:/serve/" + app_model._sha8("a/b")]["facts"]["command"], "serve a/b")      # the name is a fact, not a path
+        self.assertIn("cli:ANY:/serve/" + app_model._sha8("12"), nodes)                          # a digits-only word would read as `{id}`
+        self.assertNotIn("cli:ANY:/serve/{id}", nodes)
+        self.assertEqual(self.cli("validate").returncode, 0)
+        plain = self.node(["ok-name_1.2:x"])
+        self.cli("import-cli-tree", "--file", self.write(self.tree([self.node([], usage="x"), plain]), "p.json"))
+        self.assertIn("cli:ANY:/ok-name_1.2:x", self.nodes())
+
+    def test_a_tree_that_says_nothing_is_exit_5_never_an_empty_cli(self):
+        empty = self.tree([self.node([])], complete=False)
+        done = self.cli("import-cli-tree", "--file", self.write(empty))
+        self.assertEqual(done.returncode, 5)
+        self.assertIn("not an empty CLI", done.stderr)
+        self.assertEqual(self.nodes(), {})
+        for bad in ({"schema": "other", "nodes": []}, {"schema": "deep-qa/cli-tree@1", "nodes": {}}, [], "x", {"schema": "deep-qa/cli-tree@1"}):
+            self.assertEqual(self.cli("import-cli-tree", "--file", self.write(bad)).returncode, 5, bad)
+        with_usage = self.tree([self.node([], usage="shopctl [flags]")], complete=False)               # an incomplete tree that did say something imports, and says it is incomplete
+        done = self.cli("import-cli-tree", "--file", self.write(with_usage, "u.json"))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("incomplete", done.stderr)
+        complete_root = self.tree([self.node([])], complete=True)
+        self.assertEqual(self.cli("import-cli-tree", "--file", self.write(complete_root, "c.json")).returncode, 0)
+
+    def test_entries_that_cannot_be_nodes_are_skipped_and_counted(self):
+        doc = self.tree([self.node([], usage="x"), self.node(["a"], "guess"), self.node(["a"] * 7), "text", {"path": "serve", "how": "help"}, self.node([3]), self.node([""]), self.node(["b"])])
+        done = self.cli("import-cli-tree", "--file", self.write(doc))
+        self.assertEqual(json.loads(done.stdout), {"added": 2, "updated": 0, "skipped": 6})
+        flags = [{"names": ["--f%d" % i], "value": None} for i in range(app_model.MAX_PARAMS + 5)]
+        self.cli("import-cli-tree", "--file", self.write(self.tree([self.node([], usage="x", flags=flags)]), "f.json"))
+        node = self.nodes()["cli:ANY:/"]
+        self.assertEqual(len(node["params"]), app_model.MAX_PARAMS)
+        self.assertTrue(node["facts"]["params_cut"])
+
+    def test_the_cli_text_is_masked_and_cleaned_before_it_reaches_the_model(self):
+        secret = "pass" + "word=" + "hunter2" + "hunter2"
+        doc = self.tree([self.node([], usage="x", desc="the \x1b]52;c;QUJD\x07tool %s" % secret), self.node(["serve"], desc="Run %s" % secret)])
+        self.assertEqual(self.cli("import-cli-tree", "--file", self.write(doc)).returncode, 0)
+        text = json.dumps(self.nodes())
+        self.assertNotIn("hunter2hunter2", text)
+        self.assertNotIn("\x1b", text)
+        self.assertNotIn("QUJD", text)
+
+    def test_the_real_script_imports_a_tree(self):
+        done = run_py(APP, "--root", str(self.root), "import-cli-tree", "--file", self.write(self.tree([self.node([], usage="x")])), cwd=self.root)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads(done.stdout)["added"], 1)
 
 
 class Android(unittest.TestCase):

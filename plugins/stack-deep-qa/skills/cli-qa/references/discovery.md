@@ -1,0 +1,80 @@
+# CLI command discovery
+
+`cli_discover.py` finds every command and flag of the CLI under test and writes `runs/<run>/cli/tree.json` (`schema: deep-qa/cli-tree@1`). `app_model.py import-cli-tree` turns it into the nodes
+`cli:ANY:/<command path>`. Every process that runs target code goes through the target runner (`target_run.argv`: read-only root, no capability, `--network none`, the project read-only, a
+non-root user) inside `qa_guard.py run --target cli:NAME --surface cli --class observe`.
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/scripts/cli_discover.py" --root . tree --run "$RUN" --target cli:shopctl --framework cobra
+python3 "${CLAUDE_SKILL_DIR}/scripts/cli_discover.py" --root . flags --run "$RUN" --source ./cmd --framework cobra
+python3 "${CLAUDE_SKILL_DIR}/scripts/cli_discover.py" --root . show --run "$RUN"
+python3 "${CLAUDE_SKILL_DIR}/scripts/app_model.py" --root . import-cli-tree --file ".deep-qa/runs/$RUN/cli/tree.json"
+```
+
+`--framework` is the name `detect.py` gave the CLI (the explorer passes it). `--dry-run` prints the guard commands of the root and runs nothing; `--no-probe` skips the completion probes.
+
+## Order
+
+1. **Shipped artefacts**, read as text and never run: completion scripts (`*.bash`, `*.fish`, files under `completions/`), man pages (`*.1` to `*.8` that start like roff) and the `Usage:` blocks of
+   `README.md` and `docs/*cli*`, `*usage*`, `*commands*`, `*reference*`. No link is followed. A zsh or PowerShell script is listed as not read.
+2. **The framework's completion protocol**, for the frameworks that have one (table below).
+3. **`<path> --help`**, recursively. `-h` is never used, alone or otherwise: it is `--host` in many CLIs.
+4. **The parser's source** (`flags`): ast-grep reads the declared flags; `flag_drift` compares them with the flags the help shows.
+
+For each command the probe runs first, then `--help`. The children of a command are what the artefacts, the probe and the help list together. A probed name counts as a command when the help lists it,
+or when no help could be read. When the help was read and has no command section, the probed names are the command's arguments (a value list such as `kubectl get`'s resource names) and are dropped
+with a note. A command the help does not list is `hidden`.
+
+## Framework table
+
+`detect.CLI_DISCOVERY` is the table; this one is kept equal to it by a test. When one project names several frameworks, `detect.strongest_cli_framework` picks the one whose mode comes first in
+`detect.CLI_DISCOVERY_ORDER`: `cobra-complete`, `urfave-completion`, `argcomplete`, `clap-registration`, `help-only`, `tui`.
+
+| Framework | Mode | What is asked |
+|---|---|---|
+| cobra | cobra-complete | `__complete <path> ""` for the commands and `__complete <path> -` for the flags; the last line is `:<directive>` |
+| argcomplete | argcomplete | `_ARGCOMPLETE=1 COMP_LINE=... _ARGCOMPLETE_STDOUT_FILENAME=/scratch/argcomplete.out` |
+| urfave-cli | urfave-completion | `<path> --generate-shell-completion` (v3), with `-` before it for the flags |
+| clap | clap-registration | `COMPLETE=bash <program>` once, as a check that the application opted in |
+| click | help-only | `--help` |
+| typer | help-only | `--help` |
+| argparse | help-only | `--help` |
+| commander | help-only | `--help` |
+| yargs | help-only | `--help` |
+| python-scripts | help-only | `--help` |
+| node-bin | help-only | `--help` |
+| ink | tui | `--help` for the commands; the screens are driven by `tui_cmd.py` |
+| bubbletea | tui | `--help` for the commands; the screens are driven by `tui_cmd.py` |
+| ratatui | tui | `--help` for the commands; the screens are driven by `tui_cmd.py` |
+| textual | tui | `--help` for the commands; the screens are driven by `tui_cmd.py` |
+
+Cobra can disable `__complete` (`CompletionOptions.DisableDefaultCmd` removes `completion`, and an application may hide or replace the hidden command): the probe then gets ordinary output, the node says
+`probe cobra: the answer is not in the protocol's shape`, and the tree comes from `--help`.
+
+## Probes that cannot run, and what they say
+
+- **argcomplete**: `COMP_LINE` is `<program> <path> <word>` and holds spaces. The runner's `env` mapping takes letters, digits and `._/:@%+,=-` only (`provision._ENV_VALUE_RE`), so the probe is not run:
+  the node says `the runner does not take this probe`, and the tree comes from `--help`. Widening that rule to a single plain space is a decision for the owner (the value is one argument word, never a
+  shell word). `_ARGCOMPLETE_IFS` is `%`, because the default vertical tab is not a value the runner passes.
+- **clap**: `COMPLETE=bash <program>` prints a registration script when the application opted in (`clap_complete` dynamic completion) and its ordinary output when it did not (`probe clap: not_opted_in`).
+  Only the registration is checked; clap's own completion call needs an IFS of a newline, which the runner's `env` does not pass.
+- **urfave/cli v3**: whether the bash form prints `name` or `name:description` is UNVERIFIED (Task 19 records it); both are read.
+
+## Limits and what incomplete means
+
+Per call 10 seconds and 256 KiB (the process group is stopped and the output cut); depth 6; 300 nodes; 1500 seconds for the whole tree; three guard or engine refusals in a row stop the run. A cap, a
+timeout, an answer that is not in the protocol's shape and a text that is not a help text each set `complete: false` and put a note on the node. **An unanswered question is never an empty CLI:** when no
+source said anything, the exit is 4 and `tree.json` says so.
+
+Everything the CLI prints is cleaned with `termtext.clean` before it is parsed, the parsed tree is masked on its parsed form (`importkit.mask_parsed`), and a name that is not a plain word
+(`[A-Za-z0-9][A-Za-z0-9._:-]{0,63}`) is counted in a note and never becomes an argv word or a path part. The app model checks the names again and hashes any that are not plain
+(`cli:ANY:/<sha8>`, the name kept as a fact).
+
+## Flags declared in code
+
+`assets/ast-grep-cli/{argparse,cobra,commander}-flags.yml` run in the pinned `ast-grep` mounted read-only into `debian-slim` (no network, the source read-only). A hit is labelled `confidence: medium`:
+the rules cannot say which sub-command owns a flag, and a flag spelled by a variable is not found. Python `argparse` (also behind argcomplete), Cobra `Flags()`, `PersistentFlags()` and `LocalFlags()` calls and
+Commander `.option`, `.requiredOption` and `new Option` are read; TypeScript Commander sources need a copy of the rule with `language: typescript`. Every other parser (click, typer, urfave, clap, yargs,
+TUI frameworks) is `unsupported` in `flags.json`, which says so. The rules were written to the documented ast-grep output shape and checked on hand-written output fixtures; their match against real
+sources is UNVERIFIED until the live run (Task 19) records it. `drift.in_code_only` are flags the code declares and the help does not show; `drift.in_help_only` the reverse (`--help` itself is
+ignored: the parser adds it).

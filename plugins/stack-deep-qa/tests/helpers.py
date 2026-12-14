@@ -23,12 +23,13 @@ APIQA = PLUGIN / "skills/api-qa/scripts"
 SECQA = PLUGIN / "skills/security-qa/scripts"
 MOBQA = PLUGIN / "skills/mobile-qa/scripts"
 MCPQA = PLUGIN / "skills/mcp-qa/scripts"
+CLIQA = PLUGIN / "skills/cli-qa/scripts"
 HOOKS = PLUGIN / "hooks"
 REPO = PLUGIN.parents[1]
 FIXTURES = PLUGIN / "tests/fixtures"
 AGENTS = PLUGIN / "agents"
 
-for _p in (GUARD, DEEPQA, WEBQA, APIQA, SECQA, MOBQA, MCPQA, HOOKS):
+for _p in (GUARD, DEEPQA, WEBQA, APIQA, SECQA, MOBQA, MCPQA, CLIQA, HOOKS):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 

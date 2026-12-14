@@ -130,6 +130,18 @@ An item that is not an object or has no name or URI is skipped and counted. `mcp
 python3 "${CLAUDE_SKILL_DIR}/scripts/app_model.py" --root . import-mcp-tools --file ".deep-qa/runs/$RUN/mcp/inventory/tools.json"
 ```
 
+## CLI trees
+
+`import-cli-tree --file FILE` reads `runs/<run id>/cli/tree.json` (`cli_discover.py tree`, `references/discovery.md` of `cli-qa`): every command becomes the `operation` node `cli:ANY:/<command path>` (the root is `cli:ANY:/`),
+its flags and positional arguments are its `params`, and `how` it was found (`static`, `probe`, `help`, `code`), whether the CLI hides it, its path words and its description are its `facts`. The file is the CLI's: it is
+cleaned and masked on its parsed form first. A command name is a path part only when it is a plain word (`[A-Za-z0-9][A-Za-z0-9._:-]{0,63}` that the route normaliser leaves as it is); any other name, and a name made of
+digits, is eight hex digits of its hash and the name is the fact `command`. A tree that is not complete and holds only a root with no flags, arguments or usage is **exit 5**: an unanswered question is not an empty CLI. An
+incomplete tree that did say something imports, with a warning on stderr.
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/scripts/app_model.py" --root . import-cli-tree --file ".deep-qa/runs/$RUN/cli/tree.json"
+```
+
 ## Extracting from the source
 
 `extract` runs the three static steps on one source folder, in order, and writes a summary to
