@@ -621,6 +621,68 @@ class Inventory(Base):
         result = mcp_results.candidates(self.run_dir / "mcp", run_dir=self.run_dir)
         self.assertTrue(result["failed_runs"])                                                           # the importer reports it too
 
+    LIST_KEYS = {"tools/list": "tools", "resources/list": "resources", "resources/templates/list": "resourceTemplates", "prompts/list": "prompts"}
+    NOT_A_LIST = ({"result": {}}, {"foo": 1}, {"result": None}, {"result": []}, [1, 2], {"result": "text"}, 7, {"result": {"other": []}})
+
+    def test_a_reply_that_parses_but_holds_no_list_is_an_incomplete_failure_never_an_empty_list(self):
+        for method, key in self.LIST_KEYS.items():
+            kind = {"tools/list": "tools", "resources/list": "resources", "resources/templates/list": "resources", "prompts/list": "prompts"}[method]
+            replies = list(self.NOT_A_LIST) + [{"result": {key: "nope"}}, {"result": {key: {"a": 1}}}, {"result": {key: None}}, {"result": {key: [1]}}, {"result": {key: [{"name": "a"}, "b"]}}]
+            for reply in replies:
+                shutil.rmtree(self.run_dir / "mcp/calls", ignore_errors=True)
+                self.fake.replies[method] = [(0, json.dumps(reply), "")]
+                self.out = io.StringIO()
+                self.assertEqual(self.main("inventory", "--run", RUN), 4, (method, reply))
+                failures = [f for f in self.last_json()["failures"] if f["method"] == method]
+                self.assertEqual([f["status"] for f in failures], ["incomplete"], (method, reply))
+                self.assertRegex(failures[0]["reason"], r"no %s list in the reply|is not a list|is not an object" % key, (method, reply))
+                listed = json.loads((self.run_dir / "mcp/inventory" / (kind + ".json")).read_text())
+                self.assertFalse(listed["complete"], (method, reply))
+                self.assertEqual(self.notes[-1][1]["status"], "failed", (method, reply))
+            self.fake.replies[method] = [inspector_reply({"result": {key: []}})]                              # an explicit empty list is a complete, empty list
+            self.out = io.StringIO()
+            self.assertEqual(self.main("inventory", "--run", RUN), 0, method)
+            self.assertEqual(self.last_json()["failures"], [])
+            listed = json.loads((self.run_dir / "mcp/inventory" / (kind + ".json")).read_text())
+            self.assertEqual((listed["complete"], listed[key]), (True, []))
+            self.fake.replies[method] = [inspector_reply({"result": {self.LIST_KEYS[method]: []}})]
+
+    def test_a_list_kind_the_run_never_reached_is_incomplete_not_complete_and_empty(self):
+        self.fake.replies["tools/list"] = [(14, "", '{"error":"stdio_down","exit":14}')]
+        self.assertEqual(self.main("inventory", "--run", RUN), 4)
+        self.assertEqual(self.fake.inspector_methods(), ["initialize", "tools/list"])
+        for kind, method in (("resources", "resources/list"), ("resources", "resources/templates/list"), ("prompts", "prompts/list")):
+            listed = json.loads((self.run_dir / "mcp/inventory" / (kind + ".json")).read_text())
+            self.assertFalse(listed["complete"], kind)
+            reasons = [f["reason"] for f in listed["failures"] if f["method"] == method]
+            self.assertEqual(len(reasons), 1, (kind, method))
+            self.assertIn("not reached", reasons[0])
+            self.assertIn("stdio_down on tools/list", reasons[0])
+        self.assertFalse(json.loads((self.run_dir / "mcp/inventory/tools.json").read_text())["complete"])
+        self.assertEqual(self.notes[-1][1]["status"], "failed")
+        self.assertIn("stdio_down", self.notes[-1][1]["error"])                                           # the first failure is the cause, not a consequence
+        result = mcp_results.candidates(self.run_dir / "mcp", run_dir=self.run_dir)
+        self.assertGreaterEqual(len(result["failed_runs"]), 3)
+        # what the server does not declare is not "not reached"
+        shutil.rmtree(self.run_dir / "mcp/inventory")
+        shutil.rmtree(self.run_dir / "mcp/calls")
+        self.fake.replies["initialize"] = [inspector_reply({"result": {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}}}})]
+        self.assertEqual(self.main("inventory", "--run", RUN), 4)
+        resources = json.loads((self.run_dir / "mcp/inventory/resources.json").read_text())
+        self.assertTrue(resources["complete"])
+        self.assertEqual((resources["resources"], resources["resourceTemplates"]), ([], []))
+
+    def test_a_call_whose_answer_cannot_be_read_exits_4_like_the_inventory(self):
+        for reply, status in (((0, "not json", ""), "unparsed"), ((0, "", ""), "unparsed"), ((0, json.dumps({"result": {"tools": [1] * (importkit_nodes() + 50)}}), ""), "output_too_large")):
+            self.fake.replies["tools/list"] = [reply]
+            self.out, self.err = io.StringIO(), io.StringIO()
+            self.assertEqual(self.main("call", "--run", RUN, "--method", "tools/list", "--era", "legacy"), 4, status)
+            self.assertEqual(self.last_json()["status"], status)
+            self.assertIn(status, self.err.getvalue())
+        self.fake.replies["tools/list"] = [inspector_reply({"result": {"tools": []}})]
+        self.out = io.StringIO()
+        self.assertEqual(self.main("call", "--run", RUN, "--method", "tools/list", "--era", "legacy"), 0)        # a readable answer is still 0
+
     def test_a_cursor_that_cannot_be_followed_ends_the_list_as_a_failure_with_its_reason(self):
         for cursor, reason in (("page 2|x", "unusable cursor"), ('{"a":1}', "unusable cursor"), ("%7B%22a%22", "unusable cursor"), ("x" * 600, "unusable cursor"), (12, "unusable cursor"),
                                ("a;id", "unusable cursor")):

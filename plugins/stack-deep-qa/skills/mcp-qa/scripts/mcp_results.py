@@ -125,6 +125,8 @@ def classify_check(scenario: str, check: Mapping[str, Any], *, bridged: bool) ->
     return "not_applicable"
 
 
+ITEMS_OF_METHODS = {"tools/list": ("tools", "tools"), "resources/list": ("resources", "resources"), "resources/templates/list": ("resources", "resourceTemplates"),
+                    "prompts/list": ("prompts", "prompts")}       # method -> (inventory file, the key of its items): as `mcp_cmd.ITEMS_OF`
 LIFECYCLE_CHECK = re.compile(r"initiali[sz]e|discover|lifecycle|negotiat", re.I)
 
 
@@ -242,9 +244,28 @@ class _Collector:
             self.era["spec_revision"] = version
         for kind in ("tools", "resources", "prompts"):
             listed = self.read(self.folder / "inventory" / ("%s.json" % kind), INVENTORY_SCHEMA)
-            if isinstance(listed, dict) and (listed.get("complete") is False or _list(listed.get("failures"))):
-                reasons = "; ".join(_clip(_dict(f).get("reason") or _dict(f).get("status"), 80) for f in _list(listed.get("failures"))[:3])
-                self.failed("inventory/%s.json" % kind, "the inventory of the %s is incomplete (%s)" % (kind, reasons or "no reason given"), "run the inventory again")
+            if isinstance(listed, dict):
+                self.list_file(kind, listed)
+
+    def list_file(self, kind: str, listed: Mapping[str, Any]) -> None:
+        """A list file of the inventory is complete only when it says so, holds every list the server declares (as a list of objects) and records no failure. Anything else is a failed run:
+        a file with no list in it is not an empty server."""
+        source = "inventory/%s.json" % kind
+        skipped = _dict(listed.get("skipped"))
+        problems: List[str] = []
+        if listed.get("complete") is not True:
+            reasons = "; ".join(_clip(_dict(f).get("reason") or _dict(f).get("status"), 80) for f in _list(listed.get("failures"))[:3])
+            problems.append("it is not marked complete (%s)" % (reasons or "no reason given"))
+        for method, (_file, key) in ITEMS_OF_METHODS.items():
+            if _file != kind or method in skipped:
+                continue
+            value = listed.get(key)
+            if not isinstance(value, list):
+                problems.append("it holds no %s list" % key)
+            elif any(not isinstance(item, dict) for item in value):
+                problems.append("an item of %s is not an object" % key)
+        if problems:
+            self.failed(source, "the inventory of the %s is incomplete: %s" % (kind, "; ".join(problems)), "run the inventory again: an inventory with no list is not an empty server")
 
     # ---- the calls
     def calls(self) -> None:

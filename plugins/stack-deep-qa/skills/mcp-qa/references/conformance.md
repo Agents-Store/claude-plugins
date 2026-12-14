@@ -20,10 +20,11 @@ the results, `invocation.json` says the requirement set, the era, the scenario a
 
 | Result | Meaning |
 |---|---|
-| `pass` | the check did not fail |
+| `pass` | the check's status is `SUCCESS`, `INFO` or `WARNING` |
 | `fail` | a failed `wire-schema-valid` in any scenario, or a failed check of a structure scenario: `tools-list`, `resources-list`, `prompts-list`, `caching`, `dns-rebinding-protection` |
-| `not_applicable` | a failure in a scenario bound to the suite's own reference server |
+| `not_applicable` | a failure in a scenario bound to the suite's own reference server, or a `SKIPPED` check |
 | `skipped_bridge` | elicitation, sampling and roots scenarios of a bridged server: `mcp-proxy` does not carry a request from the server to the client |
+| `unknown` | a status the importer does not know (none, a boolean, an empty or a new word): never a pass, noted and not scored |
 | `harness_error` | `wire-schema-harness-error` failed: the suite's own message was invalid, a failed run, never a finding against the server |
 
 Why `not_applicable`: most scenarios call tools, resources and prompts by fixed names that only the suite's reference server has (`test_simple_text`, `test_image_content`, ...).

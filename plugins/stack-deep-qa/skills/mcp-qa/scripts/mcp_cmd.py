@@ -606,6 +606,17 @@ def _write_inventory(ctx: Ctx, kind: str, document: Mapping[str, Any]) -> None:
     write_json_atomic(folder / INVENTORY_FILES[kind], {"schema": INVENTORY_SCHEMA, "kind": kind, **document})
 
 
+def _list_problem(payload: Any, key: str) -> Optional[str]:
+    """Why a reply to a list method is not a list, else None: no object, no `key`, a `key` that is not a list, an item that is not an object. An explicit empty list is a list."""
+    if not isinstance(payload, dict) or key not in payload:
+        return "no %s list in the reply" % key
+    if not isinstance(payload[key], list):
+        return "the reply's %s is not a list" % key
+    if any(not isinstance(item, dict) for item in payload[key]):
+        return "an item of %s is not an object" % key
+    return None
+
+
 def _list_all(ctx: Ctx, method: str, era: str, deadline: float) -> Tuple[Dict[str, List[Any]], int, Optional[Dict[str, Any]]]:
     """Every page of one list method: `({key: items}, pages, failure or None)`. `nextCursor` is followed up to `MAX_PAGES` and until `deadline` (a `time.monotonic` value). A list that ends any
     other way than by a page with no cursor is a failure, never a complete list: a failing call (its status), an answer that could not be read, a cursor that cannot be followed
@@ -627,9 +638,11 @@ def _list_all(ctx: Ctx, method: str, era: str, deadline: float) -> Tuple[Dict[st
             return {key: items}, pages, failure(call.status, "the call did not answer (%s)" % call.status, call)
         pages += 1
         payload = call.payload()
-        if isinstance(payload, dict) and isinstance(payload.get(key), list):
-            items += payload[key]
-        cursor = payload.get("nextCursor") if isinstance(payload, dict) else None
+        problem = _list_problem(payload, key)
+        if problem is not None:                              # a reply that parses but holds no list is not an empty list
+            return {key: items}, pages, failure("incomplete", problem, call)
+        items += payload[key]
+        cursor = payload.get("nextCursor")
         if cursor is None or cursor == "":
             return {key: items}, pages, None
         if not isinstance(cursor, str) or _CURSOR_RE.fullmatch(cursor) is None:
@@ -695,11 +708,14 @@ def cmd_inventory(args: argparse.Namespace, root: Path, environ: Mapping[str, st
     skipped: Dict[str, str] = {}
     failures: List[Dict[str, Any]] = []
     deadline = started + INVENTORY_DEADLINE
-    for method in LIST_METHODS:
-        kind, key = ITEMS_OF[method]
+    stopped: Optional[str] = None
+    for method in LIST_METHODS:                              # what the server does not declare is settled first: a later stop never leaves it looking unread
         if isinstance(capabilities, dict) and CAPABILITY_OF[method] not in capabilities:
             skipped[method] = "the server does not declare the %s capability" % CAPABILITY_OF[method]
-            results[kind].setdefault(key, [])
+            results[ITEMS_OF[method][0]].setdefault(ITEMS_OF[method][1], [])
+    for method in LIST_METHODS:
+        kind, key = ITEMS_OF[method]
+        if method in skipped:
             continue
         listed, count, bad = _list_all(ctx, method, found, deadline)
         summary["calls"] += count + (1 if bad is not None and bad.get("call") is not None and bad["status"] != "incomplete" else 0)
@@ -708,7 +724,12 @@ def cmd_inventory(args: argparse.Namespace, root: Path, environ: Mapping[str, st
         if bad is not None:
             failures.append(bad)
             if bad["status"] in FATAL:
+                stopped = "%s on %s" % (bad["status"], method)
                 break
+    if stopped is not None:                                  # what the run never reached is incomplete, not complete and empty
+        for later in LIST_METHODS[LIST_METHODS.index(method) + 1:]:
+            if later not in skipped:
+                failures.append({"method": later, "status": "incomplete", "exit": 0, "call": None, "reason": "not reached: the inventory stopped at %s" % stopped})
     for kind in ("tools", "resources", "prompts"):
         mine = [f for f in failures if ITEMS_OF[f["method"]][0] == kind]
         _write_inventory(ctx, kind, {"era": found, "protocol_version": version, **results[kind], "pages": pages[kind], "complete": not mine,
@@ -761,6 +782,9 @@ def cmd_call(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
     call = run_inspector(ctx, words, era=era, method=args.method)
     sys.stdout.write(json.dumps({"tool": INSPECTOR, "call": call.n, "file": str(calls_dir(ctx.run_dir) / ("%d.json" % call.n)), "method": args.method, "class": call.cls,
                                  "exit": call.exit, "status": call.status, "counts": call.counts, "hidden": call.hidden}) + "\n")
+    if call.status in ("unparsed", "output_too_large"):         # an answer that cannot be read is a failed step, never an empty result (as in `inventory`)
+        warn("%s: %s" % (call.status, _hint(call.status, era, ctx)))
+        return 4
     return 0
 
 

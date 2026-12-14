@@ -262,6 +262,43 @@ class Incomplete(Base):
         self.assertEqual([f["source"] for f in result["failed_runs"]], ["inventory/tools.json"])
         self.assertIn("could not be read", result["failed_runs"][0]["why"])
 
+    def list_file(self, kind, **fields):
+        document = {"schema": "deep-qa/mcp-inventory@1", "kind": kind, "era": "legacy", "protocol_version": "2025-11-25", "pages": {}, "skipped": {}, "failures": [], "complete": True}
+        document.update(fields)
+        self.write("inventory/%s.json" % kind, document)
+
+    def test_a_list_file_with_no_list_in_it_is_a_failed_run_not_an_empty_server(self):
+        self.inventory()
+        for fields in ({}, {"tools": "nope"}, {"tools": {"a": 1}}, {"tools": None}, {"tools": [1]}, {"tools": [], "complete": False}, {"tools": []} | {"complete": "yes"}):
+            self.list_file("tools", **fields)
+            result = self.run_candidates()
+            self.assertEqual([f["source"] for f in result["failed_runs"]], ["inventory/tools.json"], fields)
+        document = json.loads((self.mcp / "inventory/tools.json").read_text())
+        del document["complete"]
+        self.write("inventory/tools.json", document)                                                     # a file that does not say it is complete is not complete
+        self.assertEqual(len(self.run_candidates()["failed_runs"]), 1)
+        self.list_file("tools", tools=[])                                                                 # an explicit empty list is complete
+        self.assertEqual(self.run_candidates()["failed_runs"], [])
+        self.list_file("tools", tools=[{"name": "echo"}])
+        self.assertEqual(self.run_candidates()["failed_runs"], [])
+
+    def test_the_two_lists_of_the_resources_file_and_a_skipped_method_are_read_by_key(self):
+        self.inventory()
+        self.list_file("resources", resources=[])
+        failed = self.run_candidates()["failed_runs"]
+        self.assertEqual(len(failed), 1)
+        self.assertIn("resourceTemplates", failed[0]["why"])
+        self.list_file("resources", resources=[], resourceTemplates=[])
+        self.assertEqual(self.run_candidates()["failed_runs"], [])
+        self.list_file("prompts", skipped={"prompts/list": "the server does not declare the prompts capability"})     # not declared: no list is needed
+        self.assertEqual(self.run_candidates()["failed_runs"], [])
+        self.list_file("prompts")
+        self.assertEqual(len(self.run_candidates()["failed_runs"]), 1)
+
+    def test_the_importer_and_the_wrapper_name_the_same_list_keys(self):
+        import mcp_cmd
+        self.assertEqual(mcp_results.ITEMS_OF_METHODS, mcp_cmd.ITEMS_OF)
+
     def test_a_call_whose_answer_was_unreadable_is_a_failed_run(self):
         for n, status in ((1, "unparsed"), (2, "output_too_large")):
             self.call(n, "tools/list", status, 0, result={"unparsed": "x"})
@@ -376,6 +413,22 @@ class Reading(Base):
 
 def fixture_stderr():
     return (FIXTURES_MCP / "inspector-exit5.stderr").read_text(encoding="utf-8")
+
+
+class Documented(unittest.TestCase):
+    def test_the_conformance_page_names_every_outcome_and_every_status_the_code_knows(self):
+        text = (PLUGIN / "skills/mcp-qa/references/conformance.md").read_text(encoding="utf-8")
+        table = text.split("| Result | Meaning |")[1].split("\n\n")[0]
+        rows = {line.split("|")[1].strip(" `") for line in table.splitlines() if line.startswith("| `")}
+        self.assertEqual(rows, {"pass", "fail", "not_applicable", "skipped_bridge", "unknown", "harness_error"})
+        seen = {mcp_results.classify_check(scenario, {"id": "x", "status": status}, bridged=False) for scenario in ("tools-list", "caching", "tools-call-simple-text")
+                for status in ("SUCCESS", "INFO", "WARNING", "SKIPPED", "FAILURE", None)}
+        self.assertEqual(seen - {"harness_error", "skipped_bridge"}, rows - {"harness_error", "skipped_bridge"})
+        for status in mcp_results.PASS_STATUSES:
+            self.assertIn("`%s`" % status, table.split("| `fail`")[0])
+        eras = (PLUGIN / "skills/mcp-qa/references/eras.md").read_text(encoding="utf-8")
+        self.assertNotIn("run whose results say the protocol version is not supported is a failed run", eras)
+        self.assertIn("When its results say the protocol version is not supported, it is a failed run", eras)
 
 
 class CommandLine(Base):

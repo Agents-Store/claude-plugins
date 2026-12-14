@@ -68,7 +68,7 @@ first call. A first call that cannot be answered is never a finding. `inventory`
 |---|---|
 | `unparsed` | exit 0, but the output is empty, over the size limit, nested deeper than the limit or not JSON |
 | `output_too_large` | the JSON holds more values than the tree limit allows |
-| `incomplete` (in `failures`) | a list that ended any way but a last page: a `nextCursor` that cannot be passed on a command line (`unusable cursor`), a repeated cursor, the page limit (`MAX_PAGES`) or the deadline for one inventory (`INVENTORY_DEADLINE`, all calls together) |
+| `incomplete` (in `failures`) | a list that ended any way but a last page, or a reply that parses but holds no list (`no tools list in the reply`: no `tools`, `resources`, `resourceTemplates` or `prompts` key, a value that is not a list, an item that is not an object; an explicit empty list is a complete empty list), a kind the run never reached after a fatal stop (`not reached`), a `nextCursor` and the like: a `nextCursor` that cannot be passed on a command line (`unusable cursor`), a repeated cursor, the page limit (`MAX_PAGES`) or the deadline for one inventory (`INVENTORY_DEADLINE`, all calls together) |
 
 A list file of such an inventory has `complete: false` and its `failures`; the ledger note is `failed`, the exit code 4, and `mcp_results.py` reports the file as a failed run. The excerpt of an
 unparsed answer and the stderr of every call are masked in every form a secret can hide in, like every string of a parsed answer.
