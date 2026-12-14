@@ -134,21 +134,47 @@ _LABEL_KEY_RE = re.compile(r"[a-z][a-z0-9._-]*", re.ASCII)
 _LABEL_VALUE_RE = re.compile(r"[A-Za-z0-9._-]+", re.ASCII)
 _NPM_NAME_RE = re.compile(r"(@[a-z0-9~-][a-z0-9._~-]*/)?[a-z0-9~-][a-z0-9._~-]*", re.ASCII)
 _RUN_PART = paths.RUN_ID_RE.pattern.strip("^$")
+# Every network the plugin creates for a run is `qa-<run>_<suffix>`, and this one table names the suffixes: the code that creates a network reads its suffix here, the name
+# regexes below are built from it, and the sandbox refuses a project network whose Compose key or `name:` is one of them (a key `tg_out` would derive exactly the relay's network
+# name and Compose would adopt the plain bridge). A network the plugin starts to create is added here, and nowhere else, to be refused to a project.
+NETWORK_SUFFIXES = {"scan": "qa_scan", "publish": "publish", "egress_in": "egress_in", "egress_out": "egress_out", "mobsf": "mobsf", "probe": "probe", "tg_in": "tg_in", "tg_out": "tg_out"}
+
+
+def owned_network_suffix(name: object) -> Optional[str]:
+    """The suffix of `NETWORK_SUFFIXES` that a network key or `name:` is (the suffix itself, or a name that ends in `_<suffix>`, in either case), else None: a name that a project may not give a network."""
+    if not isinstance(name, str):
+        return None
+    lowered = name.lower()
+    for suffix in NETWORK_SUFFIXES.values():
+        if lowered == suffix or lowered.endswith("_" + suffix):
+            return suffix
+    return None
+
+
+def owned_network_name(run_id: str, key: str) -> str:
+    """`qa-<run>_<suffix>` of a network in `NETWORK_SUFFIXES` (`key` is the table's key); ValueError for a run id that is not generated or a key that is not in the table."""
+    if not isinstance(run_id, str) or paths.RUN_ID_RE.fullmatch(run_id) is None:
+        raise ValueError("invalid run id")
+    if key not in NETWORK_SUFFIXES:
+        raise ValueError("%r is not a network of the plugin's own" % (key,))
+    return "qa-%s_%s" % (run_id, NETWORK_SUFFIXES[key])
+
+
 _FWD_NAME_RE = re.compile(r"qa-(%s)-fwd" % _RUN_PART, re.ASCII)
-_SCAN_NET_RE = re.compile(r"qa-(%s)_qa_scan" % _RUN_PART, re.ASCII)
+_SCAN_NET_RE = re.compile(r"qa-(%s)_%s" % (_RUN_PART, NETWORK_SUFFIXES["scan"]), re.ASCII)
 _SHARED_NET_RE = re.compile(r"container:qa-(%s)-fwd" % _RUN_PART, re.ASCII)
 _MCP_NET_RE = re.compile(r"container:qa-(%s)-mcp" % _RUN_PART, re.ASCII)         # the namespace of the run's MCP target: a Node tool joins it, by its name
 _NODE_NAME_RE = re.compile(r"qa-(%s)-node-(%s)" % (_RUN_PART, "|".join(sorted(NODE_TOOLS))), re.ASCII)
 _CANARY_NAME_RE = re.compile(r"qa-(%s)-canary" % _RUN_PART, re.ASCII)         # the MCP probes' listener (plan 5, Task 9): `python-slim` under this name joins the target's or the forwarder's namespace
-_EGRESS_NET_RE = re.compile(r"qa-(%s)_egress_in" % _RUN_PART, re.ASCII)       # the internal side: scanners join it
-_EGRESS_OUT_RE = re.compile(r"qa-(%s)_egress_out" % _RUN_PART, re.ASCII)      # the outbound side: the proxy alone joins it
+_EGRESS_NET_RE = re.compile(r"qa-(%s)_%s" % (_RUN_PART, NETWORK_SUFFIXES["egress_in"]), re.ASCII)       # the internal side: scanners join it
+_EGRESS_OUT_RE = re.compile(r"qa-(%s)_%s" % (_RUN_PART, NETWORK_SUFFIXES["egress_out"]), re.ASCII)      # the outbound side: the proxy alone joins it
 _EGRESS_NAME_RE = re.compile(r"qa-(%s)-egress" % _RUN_PART, re.ASCII)
-_PUBLISH_NET_RE = re.compile(r"qa-(%s)_publish" % _RUN_PART, re.ASCII)      # the one plain bridge of a run: only a publisher joins it
+_PUBLISH_NET_RE = re.compile(r"qa-(%s)_%s" % (_RUN_PART, NETWORK_SUFFIXES["publish"]), re.ASCII)      # the one plain bridge of a run: only a publisher joins it
 _PUB_NAME_RE = re.compile(r"qa-(%s)-pub(-[a-z][a-z0-9]{0,19})?" % _RUN_PART, re.ASCII)     # `-pub`, or `-pub-<purpose>`
-_MOBSF_NET_RE = re.compile(r"qa-(%s)_mobsf" % _RUN_PART, re.ASCII)          # the internal network of MobSF: no route out
+_MOBSF_NET_RE = re.compile(r"qa-(%s)_%s" % (_RUN_PART, NETWORK_SUFFIXES["mobsf"]), re.ASCII)          # the internal network of MobSF: no route out
 _MOBSF_NAME_RE = re.compile(r"qa-(%s)-mobsf" % _RUN_PART, re.ASCII)
-_TG_IN_RE = re.compile(r"qa-(%s)_tg_in" % _RUN_PART, re.ASCII)              # plan 5, Task 13: the Telegram relay's internal side: the relay and the test user's container (`qa-<run>-tguser`) join it
-_TG_OUT_RE = re.compile(r"qa-(%s)_tg_out" % _RUN_PART, re.ASCII)            # its outbound side: the relay alone joins it
+_TG_IN_RE = re.compile(r"qa-(%s)_%s" % (_RUN_PART, NETWORK_SUFFIXES["tg_in"]), re.ASCII)              # plan 5, Task 13: the Telegram relay's internal side: the relay and the test user's container (`qa-<run>-tguser`) join it
+_TG_OUT_RE = re.compile(r"qa-(%s)_%s" % (_RUN_PART, NETWORK_SUFFIXES["tg_out"]), re.ASCII)            # its outbound side: the relay alone joins it
 _TGRELAY_NAME_RE = re.compile(r"qa-(%s)-tgrelay" % _RUN_PART, re.ASCII)
 _TGUSER_NAME_RE = re.compile(r"qa-(%s)-tguser" % _RUN_PART, re.ASCII)
 RELAY_ALIAS = "tgrelay"                 # the name the relay answers to on every network it joins (the bot's API root is `http://tgrelay:<port>`)
@@ -1270,7 +1296,7 @@ def tg_network_name(run_id: str, side: str) -> str:
         raise ValueError("invalid run id")
     if side not in ("in", "out"):
         raise ValueError("a Telegram network is tg_in or tg_out")
-    return "qa-%s_tg_%s" % (run_id, side)
+    return owned_network_name(run_id, "tg_" + side)
 
 
 def node_name(run_id: str, tool: str) -> str:

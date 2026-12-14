@@ -244,7 +244,7 @@ def container_name(run_id: str) -> str:
 
 def network_name(run_id: str) -> str:
     """`qa-<run>_mobsf`: the internal network MobSF is on."""
-    return "qa-%s_mobsf" % _run_id(run_id)
+    return provision.owned_network_name(_run_id(run_id), "mobsf")
 
 
 def labels(run_id: str, tool: str) -> Dict[str, str]:

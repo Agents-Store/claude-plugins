@@ -58,8 +58,8 @@ MIN_COMPOSE = (2, 24, 4)
 ENV_SCHEMA = "deep-qa/env@1"
 LOOPBACK = "127.0.0.1"
 FORWARDER_TOOL = provision.FORWARDER_TOOL
-SCAN_NETWORK = "qa_scan"
-PUBLISH_NETWORK = "publish"          # `qa-<run>_publish`: the publisher's plain bridge (`publish.py`); a project may not define a network of that name
+SCAN_NETWORK = provision.NETWORK_SUFFIXES["scan"]
+PUBLISH_NETWORK = provision.NETWORK_SUFFIXES["publish"]          # `qa-<run>_publish`: the publisher's plain bridge (`publish.py`); a project may not define a network of that name
 LABEL = provision.RUN_LABEL
 COMPOSE_DEFAULTS = ("compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml")
 MAX_CONFIG_BYTES = 8 * 1024 * 1024
@@ -217,7 +217,7 @@ def _preflight(root: Path) -> None:
 
 
 def _probe_name(run_id: str) -> str:
-    return project_name(run_id) + "_probe"
+    return provision.owned_network_name(run_id, "probe")
 
 
 ISOLATION_REFUSAL = "this Docker engine cannot isolate the gateway of an internal network: %s"
@@ -828,16 +828,10 @@ def _build_problems(build: Any, root: Path, services: Mapping[str, Any], secrets
     return why
 
 
-def _is_scan_network_name(name: str) -> bool:
-    """Whether a network key or `name:` is the sandbox's scan network: `qa_scan` itself or a name that ends in `_qa_scan` (`<project>_qa_scan`)."""
-    lowered = name.lower()
-    return lowered == SCAN_NETWORK or lowered.endswith("_" + SCAN_NETWORK)
-
-
-def _is_publish_network_name(name: str) -> bool:
-    """Whether a network key or `name:` is the run's publish network: `publish` itself or a name that ends in `_publish`."""
-    lowered = name.lower()
-    return lowered == PUBLISH_NETWORK or lowered.endswith("_" + PUBLISH_NETWORK)
+def _owned_network(name: str) -> Optional[str]:
+    """The suffix of `provision.NETWORK_SUFFIXES` that a network key or `name:` is (`qa_scan`, `publish`, `egress_in`, `egress_out`, `mobsf`, `probe`, `tg_in`, `tg_out`: the suffix itself or a name
+    that ends in `_<suffix>`, in either case), else None. Compose derives `<project>_<key>` from a key, so a key `tg_out` is the relay's `qa-<run>_tg_out`: only the plugin may define these."""
+    return provision.owned_network_suffix(name)
 
 
 def _refusals(config: Mapping[str, Any], root: Path) -> List[str]:
@@ -909,18 +903,16 @@ def _refusals(config: Mapping[str, Any], root: Path) -> List[str]:
             if parts[0] == "container" or target not in services:
                 why.append("takes volumes from %s, which is not a service of this project" % plain_text(entry, 60))
         joined = service.get("networks")
-        if any(_is_scan_network_name(str(member)) for member in (joined if isinstance(joined, (dict, list)) else [])):
-            why.append("joins the network %s, which only the sandbox may define" % SCAN_NETWORK)
-        if any(_is_publish_network_name(str(member)) for member in (joined if isinstance(joined, (dict, list)) else [])):
-            why.append("joins the network %s, which only the sandbox may define" % PUBLISH_NETWORK)
+        for member in (joined if isinstance(joined, (dict, list)) else []):
+            if _owned_network(str(member)) is not None:
+                why.append("joins the network %s, which only the sandbox may define" % _owned_network(str(member)))
         problems.extend("service %s %s" % (name, reason) for reason in why)
     for name, network in (config.get("networks") or {}).items():
         network = network if isinstance(network, dict) else {}
         called = str(network.get("name") or name).lower()
-        if _is_scan_network_name(name) or _is_scan_network_name(called):
-            problems.append("network %s is named like the sandbox's own scan network (%s), which only the sandbox may define" % (name, SCAN_NETWORK))
-        elif _is_publish_network_name(name) or _is_publish_network_name(called):
-            problems.append("network %s is named like the sandbox's own publish network (%s), which only the sandbox may define" % (name, PUBLISH_NETWORK))
+        owned = _owned_network(name) or _owned_network(called)
+        if owned is not None:
+            problems.append("network %s is named like the sandbox's own %s network, which only the sandbox may define" % (plain_text(name, 60), owned))
         elif _set(network.get("external")):
             problems.append("network %s is external" % name)
         elif name.lower() in _HOST_NETWORKS or called in _HOST_NETWORKS:
@@ -1315,6 +1307,9 @@ def _explicit_network_problems(root: Path, run_id: str, config: Mapping[str, Any
         network = network if isinstance(network, dict) else {}
         called = str(network.get("name") or "")
         derived = {"%s_%s" % (project, key), "%s_%s" % (config.get("name"), key)}         # `config` was read without the run's project name: its own `name` derives the network names
+        if _owned_network(called) is not None or _owned_network(str(key)) is not None:      # whatever its labels say: the relay's, the egress proxy's and the other routes of the run are never the project's own
+            problems.append("the network %s that the project names is one of the sandbox's own (%s): the sandbox does not adopt it" % (plain_text(called or key, 80), _owned_network(called) or _owned_network(str(key))))
+            continue
         if not called or called in derived or _set(network.get("external")):
             continue                                                  # a derived name (or an external one, refused elsewhere)
         if called.startswith("-"):
@@ -1594,6 +1589,15 @@ def cmd_status(args: argparse.Namespace) -> int:
                      "state": "leftover" if _plan_ended(root, run_id) else
                      ("running" if str(row.get("State") or "").lower() == "running" else "dead"),
                      "status": plain_text(str(row.get("Status") or ""), 80), "kind": "publisher"})
+    for row in containers if ps_code == 0 else []:                    # the Telegram relay (`tg_relay.py`): the one container of a run with a route out besides the publisher, so it is always listed
+        found = provision._TGRELAY_NAME_RE.fullmatch(str(row.get("Names") or ""))
+        if found is None or ("%s=%s" % (LABEL, found.group(1))) not in str(row.get("Labels") or "").split(","):
+            continue
+        run_id = found.group(1)
+        rows.append({"project": plain_text(str(row.get("Names") or ""), 60), "run": run_id,
+                     "state": "leftover" if _plan_ended(root, run_id) else
+                     ("running" if str(row.get("State") or "").lower() == "running" else "dead"),
+                     "status": plain_text(str(row.get("Status") or ""), 80), "kind": "relay"})
     for row in run_networks(root) if ps_code == 0 else []:          # the egress networks (and a probe left by a killed `up`)
         run_id = row["_run"]
         rows.append({"project": plain_text(str(row["Name"]), 60), "run": run_id,

@@ -498,6 +498,53 @@ class HttpSide(QuietMixin, unittest.TestCase):
             self.assertEqual(status_of(served.raw(("POST /bot%s/test/x HTTP/1.1\r\nContent-Length: 9\r\n\r\n123456789" % token).encode())), 413)
         self.assertEqual(len(upstream.calls), 1)
 
+    def test_a_chunked_body_has_an_idle_deadline_per_line_and_a_total_one(self):               # plan 5, task 13 fix round 1
+        token = fake_token()
+        head = ("POST /bot%s/test/sendDocument HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n" % token).encode()
+
+        def slow(served, gap, chunks):
+            sock = socket.create_connection(("127.0.0.1", served.ports["http"]), timeout=5)
+            self.addCleanup(sock.close)
+            try:
+                sock.sendall(head)
+                for _ in range(chunks):
+                    time.sleep(gap)
+                    sock.sendall(b"1\r\nx\r\n")
+                time.sleep(gap)
+                sock.sendall(b"0\r\n\r\n")
+            except (BrokenPipeError, ConnectionResetError):                 # the relay has ended it already
+                pass
+            data = b""
+            while True:
+                part = sock.recv(4096)
+                if not part:
+                    return data
+                data += part
+
+        with mock.patch.object(relay_server, "BODY_IDLE", 0.5), mock.patch.object(relay_server, "BODY_TOTAL", 30.0):
+            upstream = FakeUpstream()
+            served = Served(self, upstream=upstream)
+            answer = slow(served, 0.3, 4)                                       # 1.5 s in all, never 0.5 s without a byte: the old deadline (0.5 s from the start) refused it
+            self.assertEqual(status_of(answer), 200)
+            self.assertEqual(upstream.calls[0][3], b"xxxx")
+            stalled = socket.create_connection(("127.0.0.1", served.ports["http"]), timeout=5)
+            self.addCleanup(stalled.close)
+            stalled.sendall(head + b"1\r\nx\r\n")
+            self.assertEqual(status_of(stalled.recv(300)), 408)                  # no byte for the idle time: ended
+        with mock.patch.object(relay_server, "BODY_IDLE", 5.0), mock.patch.object(relay_server, "BODY_TOTAL", 0.6):
+            upstream = FakeUpstream()
+            served = Served(self, upstream=upstream)
+            self.assertEqual(status_of(slow(served, 0.2, 6)), 408)               # a byte now and then, but the total is over
+            self.assertEqual(upstream.calls, [])
+
+    def test_the_status_and_the_error_body_of_a_refusal_agree(self):
+        served = Served(self, upstream=FakeUpstream())
+        token = fake_token()
+        for method, target, status in (("PUT", "/bot%s/test/getMe" % token, 405), ("DELETE", "/bot%s/test/getMe" % token, 405), ("GET", "/bot%s/getMe" % token, 404), ("POST", "/file/bot%s/test/x" % token, 404)):
+            answer = served.request(method, target)
+            self.assertEqual(status_of(answer), status, (method, target))
+            self.assertEqual(json.loads(body_of(answer))["error_code"], status, (method, target))
+
     def test_the_memory_budget_refuses_what_it_cannot_hold(self):
         upstream = FakeUpstream()
         with mock.patch.object(relay_server, "MAX_INFLIGHT", 10):
@@ -969,7 +1016,7 @@ class Wrapper(unittest.TestCase):
         log = self.run_dir / "telegram/relay.refused.jsonl"
         self.assertTrue(log.is_file() and stat_mode(log) == 0o600)
         self.assertFalse((self.run_dir / "telegram/recorded.jsonl").exists(), "the forward mode has no record log")
-        self.assertEqual(self.notes, [{"telegram_relay": "up", "mode": "forward"}])
+        self.assertEqual(self.notes, [{"telegram_relay": "up", "mode": "forward", "service": "bot", "env_name": "TG_API_ROOT"}])
         run_calls = [c for c in self.docker.calls if c[:2] == ["docker", "run"]]
         self.assertEqual(len(run_calls), 1)
         # the project comes up afterwards and the relay joins it
@@ -985,6 +1032,31 @@ class Wrapper(unittest.TestCase):
         status = json.loads(self.run_cmd("status", "--run", RUN)[1])
         self.assertEqual((status["up"], status["container"], status["attached"], status["networks"]), (True, "running", [project], [TG_IN, TG_OUT]))
         self.assertEqual(status["logs"]["relay.refused.jsonl"]["state"], "empty")
+
+    def test_a_forward_relay_is_not_left_running_without_its_ledger_note_and_a_record_relay_is(self):      # plan 5, task 13 fix round 1
+        def refuse(*_args, **_kwargs):
+            raise tg_relay.LedgerNoteError(5, "the guard refused the ledger note (exit 1)")
+
+        with mock.patch.object(tg_relay, "ledger_note", refuse):
+            code, _out, err = self.up("--service", "bot")
+            self.assertEqual(code, 5)
+            self.assertIn("ledger note", err)
+            self.assertEqual((self.docker.containers, {n for n in self.docker.networks if "_tg_" in n}), ({}, set()), "the relay that started is removed again, and its networks")
+            self.assertFalse((self.run_dir / "telegram/relay.json").exists())
+            self.assertFalse((self.run_dir / "telegram/relay.override.yml").exists())
+            self.assertTrue(any(c[:2] == ["docker", "run"] for c in self.docker.calls), "it had started: the note is written after the start, and the removal is by label")
+            code, _out, err = self.up("--mode", "record")
+            self.assertEqual(code, 0)
+            self.assertIn("ledger note could not be written", err)
+            self.assertIn(RELAY, self.docker.containers)
+
+    def test_the_ledger_note_names_the_service_and_the_variable(self):
+        self.assertEqual(self.up("--service", "web.app", "--env-name", "BOT_API_BASE")[0], 0)
+        self.assertEqual(self.notes, [{"telegram_relay": "up", "mode": "forward", "service": "web.app", "env_name": "BOT_API_BASE"}])
+        self.run_cmd("down", "--run", RUN)
+        self.notes.clear()
+        self.assertEqual(self.up()[0], 0)
+        self.assertEqual(self.notes, [{"telegram_relay": "up", "mode": "forward", "service": None, "env_name": None}], "no override: no variable")
 
     def test_up_in_record_mode_has_no_outbound_network_and_logs_to_the_record_file(self):
         code, _out, err = self.up("--mode", "record")

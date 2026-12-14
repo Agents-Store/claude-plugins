@@ -787,6 +787,38 @@ class Sandbox(unittest.TestCase):
         self.assertTrue(any("qa_scan" in problem for problem in problems), problems)
         self.assertEqual(self.refusals(networks={"default": {}, "back": {}, "scan": {}, "qa_scanner": {}}), [])
 
+    OWNED = ("qa_scan", "publish", "egress_in", "egress_out", "mobsf", "probe", "tg_in", "tg_out")
+
+    def test_a_project_network_cannot_name_or_derive_any_network_the_plugin_creates(self):         # plan 5, task 13 fix round 1: a key `tg_out` derives `qa-<run>_tg_out`
+        self.assertEqual(set(provision.NETWORK_SUFFIXES.values()), set(self.OWNED), "the one table of the plugin's own networks: a new network is added there")
+        for suffix in self.OWNED:
+            for networks in ({suffix: {}}, {suffix.upper(): {}}, {"k": {"name": suffix}}, {"k": {"name": "qa-%s_%s" % (RUN, suffix)}}, {"k": {"name": "QA-%s_%s" % (RUN, suffix.upper())}},
+                             {"k": {"name": "myproject_%s" % suffix}}):
+                problems = self.refusals(networks=networks)
+                self.assertTrue(any("sandbox" in problem and "define" in problem for problem in problems), (networks, problems))
+            for joined in (["default", suffix], {suffix: None}, ["x_" + suffix]):
+                problems = self.refusals({"networks": joined})
+                self.assertTrue(any("define" in problem for problem in problems), (joined, problems))
+        self.assertEqual(self.refusals(networks={"default": {}, "tg": {}, "egress": {}, "scan": {}, "mobsfscan": {}, "out": {}, "in": {}}), [])
+        for suffix in self.OWNED:                                                                  # the creating code reads the same table
+            self.assertTrue(provision.owned_network_name(RUN, {"qa_scan": "scan"}.get(suffix, suffix)).endswith("_" + suffix))
+        import egress, publish
+        self.assertEqual((egress.network_in(RUN), egress.network_out(RUN), egress.probe_network(RUN), publish.network_name(RUN), sandbox._scan_network(RUN), sandbox._probe_name(RUN)),
+                         tuple("qa-%s_%s" % (RUN, name) for name in ("egress_in", "egress_out", "probe", "publish", "qa_scan", "probe")))
+        self.assertEqual((provision.tg_network_name(RUN, "in"), provision.tg_network_name(RUN, "out")), ("qa-%s_tg_in" % RUN, "qa-%s_tg_out" % RUN))
+
+    def test_an_explicit_network_of_the_plugin_is_never_adopted_whatever_its_labels_say(self):
+        def inspect(root, argv, timeout=120.0):
+            name = argv[-1]
+            return 0, json.dumps([{"Name": name, "Labels": {"deep-qa.run": RUN, "com.docker.compose.project": "qa-" + RUN}, "Internal": True}]), ""
+        for suffix in self.OWNED:
+            for network in ({"k": {"name": "qa-%s_%s" % (RUN, suffix)}}, {suffix: {}}, {"k": {"name": suffix}}):
+                with mock.patch.object(sandbox, "_run", inspect):
+                    problems = sandbox._explicit_network_problems(self.root, RUN, {"name": "shop", "networks": network})
+                self.assertTrue(any("one of the sandbox's own" in problem for problem in problems), (network, problems))
+        with mock.patch.object(sandbox, "_run", inspect):                                           # an ordinary network of this run is still its own
+            self.assertEqual(sandbox._explicit_network_problems(self.root, RUN, {"name": "shop", "networks": {"k": {"name": "shop-net"}}}), [])
+
     def test_up_refuses_a_project_that_defines_the_scan_network_before_anything_starts(self):
         cfg = json.loads(CONFIG_OK)
         cfg["networks"] = {"qa_scan": {"ipam": {"config": [{"subnet": "198.51.100.0/24", "gateway": "198.51.100.1"}]}}}
@@ -1579,6 +1611,19 @@ class Sandbox(unittest.TestCase):
         self.assertEqual([r["project"] for r in rows if r.get("kind") != "tool"], ["qa-" + RUN])
         _, text, _ = self.run_cmd(self.with_ps(self.ps_rows())(ls=ls), "status")
         self.assertIn("pensive_ride", text)
+
+    def test_status_lists_the_relay_that_a_scanner_cleanup_does_not_take(self):                # plan 5, task 13 fix round 1
+        relay = {"ID": "cccccccccccc", "Names": "qa-%s-tgrelay" % RUN, "State": "running", "Status": "Up 3 minutes", "Labels": "deep-qa.run=%s,deep-qa.tool=tg-relay" % RUN}
+        foreign = {"ID": "dddddddddddd", "Names": "qa-%s-tgrelay" % RUN2, "State": "running", "Status": "Up", "Labels": "deep-qa.run=" + RUN}      # a name of another run under this run's label
+        ls = json.dumps([{"Name": "qa-" + RUN, "Status": "running(2)"}])
+        self.up(FakeDocker())
+        rows_text = "\n".join([self.ps_rows(), json.dumps(relay), json.dumps(foreign)])
+        _, out, _ = self.run_cmd(self.with_ps(rows_text)(ls=ls), "status", "--json")
+        rows = json.loads(out)
+        self.assertEqual([(r["project"], r["run"], r["state"]) for r in rows if r.get("kind") == "relay"], [("qa-%s-tgrelay" % RUN, RUN, "running")])
+        self.assertNotIn("qa-%s-tgrelay" % RUN, [r["project"] for r in rows if r.get("kind") == "tool"], "the relay is not a scanner container")
+        _, text, _ = self.run_cmd(self.with_ps(rows_text)(ls=ls), "status")
+        self.assertIn("qa-%s-tgrelay" % RUN, text)
 
     def test_down_removes_the_tool_containers_of_this_run_and_no_other(self):       # final review I4
         fake = self.with_ps(self.ps_rows())()

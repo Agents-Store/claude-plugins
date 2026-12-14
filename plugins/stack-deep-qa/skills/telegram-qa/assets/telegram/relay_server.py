@@ -460,7 +460,9 @@ async def _read_chunked(reader: asyncio.StreamReader, budget: Budget) -> Tuple[b
     started = time.monotonic()
     try:
         while True:
-            line = await _line(reader, 16, started + BODY_IDLE)
+            if time.monotonic() - started > BODY_TOTAL:
+                raise Refused(408, "the body was too slow")
+            line = await _line(reader, 16, time.monotonic() + BODY_IDLE)       # an idle time per line, `BODY_TOTAL` is the total
             if _CHUNK_SIZE_RE.fullmatch(line) is None:
                 raise Refused(400, "a malformed chunk size (extensions are not accepted)")
             size = int(line, 16)
@@ -472,12 +474,12 @@ async def _read_chunked(reader: asyncio.StreamReader, budget: Budget) -> Tuple[b
                 raise Refused(503, "the relay is busy")
             held += size
             parts.append(await _read_exactly(reader, size))
-            if await _line(reader, 0, started + BODY_IDLE) != b"":
+            if await _line(reader, 0, time.monotonic() + BODY_IDLE) != b"":
                 raise Refused(400, "a chunk is not followed by CRLF")
             if time.monotonic() - started > BODY_TOTAL:
                 raise Refused(408, "the body was too slow")
         for _ in range(MAX_CHUNK_TRAILERS + 1):             # trailers are read and dropped
-            if await _line(reader, MAX_HEADER_LINE, started + BODY_IDLE) == b"":
+            if await _line(reader, MAX_HEADER_LINE, time.monotonic() + BODY_IDLE) == b"":
                 return b"".join(parts), held
         raise Refused(431, "too many trailers")
     except BaseException:
@@ -583,7 +585,8 @@ class Relay:
         shown = mask_path(request.target)
         if decision.kind == "refuse":
             log("refused %s %s: %s" % (request.method, shown, decision.why))
-            return _response(404 if request.method in METHODS else 405, _error_body(404, decision.why))
+            status = 404 if request.method in METHODS else 405
+            return _response(status, _error_body(status, decision.why))
         if decision.kind == "record":
             return await self.record(request)
         headers = [(k, v) for k, v in request.headers if k in FORWARDED_REQUEST_HEADERS and v]

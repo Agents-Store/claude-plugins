@@ -83,7 +83,7 @@ def _run_id(run_id: object) -> str:
 
 def network_name(run_id: str) -> str:
     """`qa-<run>_publish`, the run's plain bridge. ValueError unless `run_id` is a generated run id."""
-    return "qa-%s_publish" % _run_id(run_id)
+    return provision.owned_network_name(_run_id(run_id), "publish")
 
 
 def container_name(run_id: str, purpose: str) -> str:

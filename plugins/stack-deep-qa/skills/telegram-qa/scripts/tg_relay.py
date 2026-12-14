@@ -42,7 +42,7 @@ for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
     if str(_folder) not in sys.path:
         sys.path.insert(0, str(_folder))
 
-from common import image_present, loads_bounded, note as ledger_note, paths  # noqa: E402
+from common import LedgerNoteError, image_present, loads_bounded, note as ledger_note, paths  # noqa: E402
 import cmdkit  # noqa: E402
 from cmdkit import Stop, warn  # noqa: E402
 from masking import plain_text  # noqa: E402
@@ -532,6 +532,12 @@ def cmd_up(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> 
             code, _out, err = ctx.ask(provision.connect_argv(provision.tg_network_name(args.run, "out"), ctx.name, alias=ALIAS))
             if code != 0:
                 raise Stop(4, "cannot join the relay to %s: %s" % (provision.tg_network_name(args.run, "out"), _brief(err)))
+        try:
+            ledger_note(root, args.run, {"telegram_relay": "up", "mode": mode, "service": args.service, "env_name": env_name if override is not None else None}, surface=None)
+        except LedgerNoteError as exc:
+            if mode == "forward":              # the only infrastructure container that reaches the internet is never up without its note: removed below
+                raise Stop(5, "the relay is not left running without a ledger note: %s" % plain_text(exc.message, 200))
+            warn("the ledger note could not be written")
         state = {"schema": STATE_SCHEMA, "run": args.run, "mode": mode, "container": ctx.name, "http_port": HTTP_PORT, "socks_port": SOCKS_PORT, "alias": ALIAS,
                  "api_root": api_root(), "env_name": env_name if override is not None else None, "service": args.service,
                  "networks": [provision.tg_network_name(args.run, side) for side in sides], "logs": list(sources), "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
@@ -543,10 +549,6 @@ def cmd_up(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> 
             _remove_container(ctx)
         _remove_networks(ctx)
         raise
-    try:
-        ledger_note(root, args.run, {"telegram_relay": "up", "mode": mode}, surface=None)
-    except Exception:
-        warn("the ledger note could not be written")
     sys.stdout.write("relay up: %s mode, api root %s%s\n" % (mode, api_root(), "; override %s/%s" % (SURFACE, OVERRIDE_NAME) if override is not None else ""))
     return 0
 

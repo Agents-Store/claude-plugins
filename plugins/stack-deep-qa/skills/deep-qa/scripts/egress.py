@@ -120,15 +120,15 @@ def proxy_name(run_id: str) -> str:
 
 
 def network_in(run_id: str) -> str:
-    return "qa-%s_egress_in" % _run_id(run_id)
+    return provision.owned_network_name(_run_id(run_id), "egress_in")
 
 
 def network_out(run_id: str) -> str:
-    return "qa-%s_egress_out" % _run_id(run_id)
+    return provision.owned_network_name(_run_id(run_id), "egress_out")
 
 
 def probe_network(run_id: str) -> str:
-    return "qa-%s_probe" % _run_id(run_id)
+    return provision.owned_network_name(_run_id(run_id), "probe")
 
 
 # ---------------------------------------------------------------- the configuration
