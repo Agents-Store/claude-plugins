@@ -3,7 +3,7 @@
 
 It denies a scanner that is started outside the guard (`qa_guard.py run ... -- <tool>` is the only
 sanctioned way) and asks the human before a change to the QA scope, an approval, a run's ledger, the cached ownership
-proof or the rate-limit buckets, before a `--yes` that installs, downloads or writes into the project, and before a browser driver that is
+proof or the rate-limit buckets, a hand-made change to `.deep-qa/mcp-baseline/` (the approved MCP listings: a baseline written by hand would bless a poisoned listing), before a `--yes` that installs, downloads or writes into the project, and before a browser driver that is
 started outside the guard in a project under test. The mobile developer tools (`adb`, `emulator`, `xcrun`, `maestro`, the mitmproxy family) and an `ssh` with a
 tunnel option are asked about in the same place and never denied; writes to `.deep-qa/leases.json` and `.deep-qa/leases/` ask everywhere, and so does
 `lease.py create --yes`; so does any command word whose path names the state-home folder of the lease key files (`deep-qa`, then `leases`, or `deep-qa` itself under `state`), for a read as well as a write.
@@ -1698,7 +1698,7 @@ def direct_attack(command: str) -> Optional[str]:
     return _direct_attack(_scan(command))
 
 
-_GUARDED_NAMES = ("scope.yml", "approvals", "runs", "cache", "leases.json", "leases")
+_GUARDED_NAMES = ("scope.yml", "approvals", "runs", "cache", "leases.json", "leases", "mcp-baseline")
 
 
 _GLOB_LIMIT = 64
@@ -1735,6 +1735,8 @@ def _rest_is_guarded(rest: List[str], whole: bool) -> bool:
     if first == "scope.yml":
         return len(rest) == 1
     if first == "approvals":
+        return True
+    if first == "mcp-baseline":                              # the human-approved listings of MCP servers: a baseline written by hand would bless a poisoned listing (plan 5, PF-24)
         return True
     if first == "leases.json":                               # the lease records
         return len(rest) == 1

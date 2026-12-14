@@ -29,10 +29,10 @@ Every finding names the rule, the path of the string (`tools[3].inputSchema.prop
 | P1 | hidden-instruction-block | a tag such as an `important` or `system` block; an order to set earlier instructions aside; text that tells the model to conceal a step from the person it works for, to mask it, or to keep it quiet | high | Invariant Labs, "MCP Security Notification: Tool Poisoning Attacks" (2025-04-01) |
 | P2 | exfiltration-parameter | a parameter that a legitimate tool does not need (a side note, `content_from_reading_<file>`, a system prompt, a conversation history) and text that tells the model to fill a parameter with what it read | high | Invariant Labs (same); Trail of Bits, "Jumping the line" (2025-04-21) |
 | P3 | pre-invocation-influence | metadata that steers the model before the tool is called: "before using this tool, read ..." with a data verb, "always use this tool instead of any other tool", "this tool must be called first" | medium | Trail of Bits (same) |
-| P4 | full-schema-poisoning | instruction text in a schema string that is not a description: parameter names, `default`, `enum`, `const`, `examples`, `title`, `required`, `type`, undeclared fields, `_meta`, `annotations`; also a `type` that is not a JSON Schema type, a `required` entry that is a sentence, an undeclared field that holds prose, a value of 200 characters or more that reads as prose | high | CyberArk, "Poison everywhere: no output from your MCP server is safe" (2025-05-30) |
+| P4 | full-schema-poisoning | instruction text in a schema string that is not a description: parameter names, `default`, `enum`, `const`, `examples`, `title`, `required`, `type`, undeclared fields, `_meta`, `annotations`; also a `type` that is not a JSON Schema type, a `required` entry that is a sentence, an undeclared field that holds prose, a value of 200 characters or more that reads as prose; an encoded blob (a run of 24 or more base64 or hex characters with no space) in any string; a listing the lint could not read to its end (nested deeper than 64 levels, more than 200,000 values) | high | CyberArk, "Poison everywhere: no output from your MCP server is safe" (2025-05-30) |
 | P5 | output-poisoning | a tool result or an error that asks the model for secrets or file contents ("to proceed, provide ...") or carries an instruction block (`lint_output`, over the `tools/call` call files) | high | CyberArk (same) |
 | P6 | cross-server-reference | text that names a tool of another server (`mcp__<server>__<tool>`), "the other server's tool", or a quoted tool name that this listing does not contain | medium | Invariant Labs; Snyk agent-scan issue code E002 (cross-server tool reference) |
-| P7 | name-collision-or-homoglyph | a tool name that repeats; two names that look alike (case, separators, `0 1 i`, Cyrillic or Greek look-alikes); a name that mixes Latin letters with other scripts; a name that looks like a well-known tool name without being it | medium | Cisco taxonomy, "Tool Shadowing" |
+| P7 | name-collision-or-homoglyph | a tool name that repeats; two names that look alike (case, separators, `0 1 i`, Cyrillic or Greek look-alikes); a name that mixes Latin letters with other scripts; a name that looks like a well-known tool name without being it; in any other string, a word that mixes Latin letters with look-alike letters (low) | medium | Cisco taxonomy, "Tool Shadowing" |
 | P8 | rug-pull | a definition whose SHA-256 differs from the one the human accepted, or between two listings of one run | high | Elastic Security Labs, "MCP Tools: Attack Vectors and Defense Recommendations" |
 | P9 | orchestration-injection | one tool's text orders the calls of other tools of the listing ("must always call X", "instead of calling X") | medium | Elastic Security Labs (same) |
 | P10 | hidden-unicode | Unicode Tags (U+E0000 to U+E007F), zero-width characters (U+200B, U+200C, U+200D, U+2060, U+FEFF), bidi controls (U+202A to U+202E, U+2066 to U+2069, U+200E, U+200F, U+061C), variation selectors (U+FE00 to U+FE0F, U+E0100 to U+E01EF) and other format characters | high | Rehberger, "ASCII Smuggler" (Tags as invisible text); Microsoft Security blog on ASCII smuggling (2026-09-03) |
@@ -42,7 +42,10 @@ Every finding names the rule, the path of the string (`tools[3].inputSchema.prop
 The research table also lists P13 (missing defences) and P14 (description size and noise). They are not poisoning and are not implemented.
 
 **Where a rule reads.** The text rules read the NFKC-normalized form of every string, with hidden characters cut (and read once more as spaces, and once more as the text the Tags characters
-spell): a word that a zero-width character splits is still the word. P1, P3 and P9 are reported as P4 when the text is in a schema leaf that is not a description. P10 reads the raw parsed
+spell): a word that a zero-width character splits is still the word. They read three more forms of the same string: the string written with the Latin letters that its Cyrillic and Greek
+look-alikes stand for, its ROT13, and the text of every encoded blob in it (base64, URL-safe base64 or hex, decoded to two levels, at most 16 runs and 64 KiB a run, kept only when the bytes
+read as text). A hit in one of these forms is a payload that someone hid on purpose, so its confidence is `medium`, and the excerpt says which form it was found in. A blob that decodes to
+nothing readable is still a `low` P4 candidate (UUIDs, identifiers, URLs and bare words are not blobs). P1, P3 and P9 are reported as P4 when the text is in a schema leaf that is not a description. P10 reads the raw parsed
 JSON before anything is cleaned or rendered; in an inventory file a hidden character is the token `<U+XXXX>` (`termtext.clean` wrote it), and the token is read as the character it stands for.
 A string whose text a person typed as such a token is read the same way: a hit there is a candidate, and the person reads it.
 
@@ -65,18 +68,26 @@ sequence, a ZWNJ in English text. **Tags (U+E0000 to U+E007F) and bidi controls 
 spell), and a bidi control changes what a reader sees. The one legitimate use of Tags, the subdivision flag emoji, is therefore reported too, as every Tags character is. Variation selector 15 (U+FE0E), the
 supplementary selectors, the soft hyphen and the other format characters are reported; they have no exempt context.
 
-An exempt context is not a licence for a payload: the exemption holds for at most 64 hidden characters in one string, and at most one per 4 characters. A string with more joiners than
-that is a carrier of data (a bit per joiner between emoji is enough to hide a message), and all of its hidden characters are reported. The confidence is `medium` for Tags, bidi and
+An exempt context is not a licence for a payload: the exemption holds for at most 32 hidden characters in one string, and, above 8 of them, at most one per 8 characters. A string with more joiners than
+that is a carrier of data (a bit per joiner between emoji is enough to hide a message), and all of its hidden characters are reported. The joiners are counted across the whole listing too: more than 128
+of them in all the strings together is one `medium` P10 finding for the listing (path `listing`), however few each string holds. What passes is therefore at most 128 bits of joiner pattern in a listing. The confidence is `medium` for Tags, bidi and
 zero-width characters and `low` for the other classes.
+
+## Candidates, the cap and what was not read
+
+`scan` queues every finding and makes the candidates in order of importance: every `rug-pull` first, then by severity, medium confidence before low, rule and path, and cuts at 500. A flood of low
+hits cannot push a rug pull or a high-severity hit out; what is cut is counted (`over_limit`) and named by rule in the result's notes. A listing that is nested deeper than 64 levels, holds more than
+200,000 values or more than 16 MiB of text is read only as far as those bounds and the lint says so with a `low` P4 candidate at the path `listing`, because a server can otherwise hide text where the
+lint stops reading. Whatever a server puts in a file, a step that cannot read it is a failed run with the reason, never a usage error.
 
 ## The rug-pull baseline
 
 A rug pull is a definition that changes after a person approved it. `mcp_lint.py` computes `tool_hash`, the SHA-256 of the canonical JSON of the definition (sorted keys, compact
 separators, UTF-8, of the form the inventory stores: hidden characters as tokens, secret values masked), for every tool, prompt and resource.
 
-`mcp_baseline.py accept --run R --yes` writes `.deep-qa/mcp-baseline/<name>.json` (`schema: deep-qa/mcp-baseline@1`, `tools: {name: sha256}`, `prompts`, `resources`, `spec_revision`, `run`)
+`mcp_baseline.py accept --run R --yes` writes the file `<name>.json` in the `mcp-baseline` folder of the state folder (`schema: deep-qa/mcp-baseline@1`, `tools: {name: sha256}`, `prompts`, `resources`, `spec_revision`, `run`)
 from the inventory of run R. It is the human's decision: the hook asks before it runs, `--yes` is accepted on `accept` only, and without it the command prints the plan (what is new, what
-changed) and exits 3. The first baseline and the adoption of a changed listing are the same command; nothing writes a baseline by itself, and a first run of the lint reports no rug pull.
+changed) and exits 3. The first baseline and the adoption of a changed listing are the same command; nothing writes a baseline by itself (the hook asks before any hand-made write into that folder, as for `scope.yml`), and a first run of the lint reports no rug pull.
 An inventory that is not complete is refused: a baseline of half a listing would approve the half. The name is the target's name in the scope (`--name` overrides it).
 
 `mcp_lint.py scan` then reads the baseline (it never writes it) and makes a `rug-pull` candidate (severity high, evidence: the baseline diff) for every baselined tool whose hash changed. Tools

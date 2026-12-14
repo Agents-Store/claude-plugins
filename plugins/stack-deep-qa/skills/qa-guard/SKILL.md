@@ -141,8 +141,8 @@ whole argument or follow an `=`. It does not read host names that stand alone, n
 lists inside files, or a URL a tool builds from separate arguments. Do not hide a target in those. In Claude Code a
 `PreToolUse` hook of this plugin reads the command text of each shell call, including the command
 strings inside `bash -c`, `ssh` and containers. It denies a scanner started outside the guard. It asks
-the human before any change to `scope.yml`, an approval, a run's ledger or the cached ownership proof
-(`.deep-qa/cache/ownership.json`), and before any command that holds the words `approve grant` or `scope confirm`, wrapped
+the human before any change to `scope.yml`, an approval, a run's ledger, the cached ownership proof
+(`.deep-qa/cache/ownership.json`) or the approved baseline of an MCP server's listing (the `mcp-baseline` folder of the state folder), and before any command that holds the words `approve grant` or `scope confirm`, wrapped
 in `run` or not. `run` itself refuses a wrapped command that runs this guard, grants an approval or confirms the scope. It lets the guard's own commands through, asks when it cannot read a command that names a scanner, and
 fails open when its own input is unreadable. It sees command text only, so a command assembled at run
 time slips past it, and so does a scanner behind a launcher outside its table. The table covers `env`, `sudo`, `nohup`, `timeout`, `xargs`, `setsid`,

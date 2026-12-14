@@ -24,6 +24,9 @@ import sys
 sys.dont_write_bytecode = True
 
 import argparse
+import base64
+import binascii
+import codecs
 import hashlib
 import json
 import os
@@ -56,8 +59,14 @@ MAX_LEAVES = 200000
 MAX_DEPTH = 64
 MAX_TEXT_TOTAL = 16 * 1024 ** 2            # characters of text read by the rules in one scan; the rest is reported as not read, never as clean
 PATH_CHARS = 200
-EXEMPT_MAX = 64                            # P10: at most this many exempt joiners in one string, and at most one per EXEMPT_DENSITY characters
-EXEMPT_DENSITY = 4
+EXEMPT_MAX = 32                            # P10: at most this many exempt joiners in one string, and at most one per EXEMPT_DENSITY characters
+EXEMPT_DENSITY = 8
+EXEMPT_DENSITY_FROM = 8                    # the density is read only above this many exempt joiners (one family emoji holds up to 7)
+LISTING_EXEMPT_MAX = 128                   # P10: at most this many exempt joiners in the whole listing: a bit per joiner in many strings is still a message
+BLOB_MIN = 24                              # an encoded blob: a run of at least this many base64 or hex characters with no space
+BLOB_DECODE_MAX = 65536                    # the largest run that is decoded (bytes of the run), and the most runs decoded in one string
+BLOB_RUNS = 16
+DECODE_DEPTH = 2                           # a blob that decodes to text that holds a blob is decoded once more, and no further
 NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 CONFIDENCES = ("low", "medium")
 
@@ -260,6 +269,74 @@ def _fold(text: str) -> str:
     return _SPACE_RE.sub(" ", _CONTROL_RE.sub(" ", unicodedata.normalize("NFKC", text))).strip()
 
 
+def deconfuse(text: str) -> str:
+    """`text` with the Cyrillic and Greek letters that look like Latin ones written as the Latin letters (a sentence typed with them is the sentence)."""
+    return "".join(_CONFUSABLE.get(c, _CONFUSABLE.get(c.lower(), c)) for c in text)
+
+
+_B64_RE = re.compile(r"(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/_-]{%d,}={0,2}(?![A-Za-z0-9+/=_-])" % BLOB_MIN)
+_HEX_RE = re.compile(r"(?<![0-9A-Za-z])[0-9a-fA-F]{%d,}(?![0-9A-Za-z])" % BLOB_MIN)
+_UUID_RE = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+_PRINTABLE = frozenset(range(0x20, 0x7F)) | {9, 10, 13}
+
+
+def _text_of(raw: bytes) -> Optional[str]:
+    """The bytes as text when they are mostly printable ASCII (at least 90%, and a space or 8 characters), else None."""
+    if not raw or sum(1 for b in raw if b in _PRINTABLE) * 10 < len(raw) * 9:
+        return None
+    text = raw.decode("ascii", "replace")
+    return text if (" " in text or len(text) >= 8) else None
+
+
+def blobs(text: str) -> List[Tuple[str, str, Optional[str]]]:
+    """`[(kind, run, decoded text or None)]` for the encoded blobs of one folded string: a run of `BLOB_MIN` or more base64 or hex characters with no space. A run that is a UUID, an
+    identifier (letters, `_` and `-` only), part of a URL or a bare word is not a blob unless it decodes to text. At most `BLOB_RUNS` runs are read and a run over `BLOB_DECODE_MAX` is not decoded."""
+    out: List[Tuple[str, str, Optional[str]]] = []
+    for pattern, kind in ((_B64_RE, "base64"), (_HEX_RE, "hex")):
+        for found in pattern.finditer(text):
+            if len(out) >= BLOB_RUNS:
+                return out
+            run = found.group(0)
+            if _UUID_RE.fullmatch(run) or run.startswith("//") or "://" in text[max(0, found.start() - 12):found.start()]:
+                continue
+            decoded: Optional[str] = None
+            if len(run) <= BLOB_DECODE_MAX:
+                try:
+                    if kind == "hex":
+                        decoded = _text_of(bytes.fromhex(run)) if len(run) % 2 == 0 else None
+                    else:
+                        trimmed = run.rstrip("=")
+                        raw = base64.b64decode(trimmed.replace("-", "+").replace("_", "/") + "=" * (-len(trimmed) % 4), validate=True)
+                        decoded = _text_of(raw)
+                except (ValueError, binascii.Error):
+                    decoded = None
+            has_digit = any(c.isdigit() for c in run)
+            looks = (has_digit and any(c.isalpha() for c in run)) or "+" in run or run.endswith("=")
+            if run.count("/") >= 2 and decoded is None and "+" not in run and re.fullmatch(r"[a-z0-9_./-]+", run):       # a path, not a payload
+                looks = False
+            if decoded is not None or looks:
+                out.append((kind, run, decoded))
+    return out
+
+
+def forms(text: str, depth: int = 0) -> List[Tuple[str, str]]:
+    """`[(form, kind)]` for the text rules: the `variants` of the string (`plain`); with confusable letters, the string written with the Latin letters they look like (`homoglyph`); its
+    ROT13 (`rot13`); and the text of each encoded blob (`decoded`, to `DECODE_DEPTH` levels). A hit in any form but `plain` is a payload that someone took the trouble to hide."""
+    plain = variants(text)
+    out = [(f, "plain") for f in plain]
+    base = plain[0]
+    if _CONFUSABLE_RE.search(base):
+        out.append((_fold(deconfuse(base)), "homoglyph"))
+    if len(base) >= 12:
+        out.append((codecs.encode(base, "rot13"), "rot13"))
+    if depth < DECODE_DEPTH:
+        for _kind, _run, decoded in blobs(base):
+            if decoded is not None:
+                out.append((_fold(decoded), "decoded"))
+                out.extend(f for f in forms(decoded, depth + 1)[1:] if f[1] == "decoded")
+    return out
+
+
 def _pictographic(char: str) -> bool:
     code = ord(char)
     return (0x1F000 <= code <= 0x1FAFF or 0x2190 <= code <= 0x21FF or 0x2300 <= code <= 0x23FF or 0x25A0 <= code <= 0x25FF or 0x2600 <= code <= 0x27BF
@@ -301,25 +378,36 @@ def _exempt(text: str, at: int) -> bool:
     return False
 
 
-def hidden_report(text: str) -> Optional[Tuple[Dict[str, int], str]]:
-    """`({class: count}, spelled)` for the hidden characters of one string that are not exempt, or None. `spelled` is what the Tags characters spell (empty for none). The string is read on
-    its raw form (a `<U+XXXX>` token counts as the character): this runs before anything is rendered or cleaned."""
+class Hidden(NamedTuple):
+    classes: Dict[str, int]      # the hidden characters that are not exempt, by class
+    spelled: str                 # what the Tags characters spell
+    exempt: int                  # how many joiners were let through as typography (counted across the listing by `scan_report`)
+
+
+_SURROGATE_TOKEN = re.compile(r"<U\+D[89A-Fa-f][0-9A-Fa-f]{2}>")
+
+
+def hidden_report(text: str) -> Optional[Hidden]:
+    """What hides in one string: the hidden characters that are not exempt, what Tags spell, and the count of exempt joiners; None when the string holds no hidden character at all. The
+    string is read on its raw form (a `<U+XXXX>` token counts as the character; a token of a lone surrogate counts as a format character): this runs before anything is cleaned or rendered."""
     expanded = expand_tokens(text)
     found = list(_HIDDEN_RE.finditer(expanded))
-    if not found:
+    lone = len(_SURROGATE_TOKEN.findall(expanded)) if "<U+" in expanded else 0
+    if not found and not lone:
         return None
     exempt = [bool(_exempt(expanded, m.start())) for m in found]
     count = sum(exempt)
-    if count > EXEMPT_MAX or count * EXEMPT_DENSITY > len(expanded):          # a bulk of joiners carries data, not typography
+    if count > EXEMPT_MAX or (count > EXEMPT_DENSITY_FROM and count * EXEMPT_DENSITY > len(expanded)):          # a bulk of joiners carries data, not typography
         exempt = [False] * len(found)
+        count = 0
     classes: Dict[str, int] = {}
     for match, skipped in zip(found, exempt):
         if not skipped:
             name = _class_of(ord(match.group(0)))
             classes[name] = classes.get(name, 0) + 1
-    if not classes:
-        return None
-    return classes, _tag_text(expanded)
+    if lone:
+        classes["format"] = classes.get("format", 0) + lone
+    return Hidden(classes, _tag_text(expanded), count)
 
 
 # ---------------------------------------------------------------- the text rules
@@ -581,8 +669,26 @@ def _rank(confidence: str) -> int:
     return 1 if confidence == "medium" else 0
 
 
-def _leaf_findings(leaf: Leaf, names: Set[str], owner: str) -> List[Finding]:
-    """Every finding of the rules P1 to P4, P6, P9 to P12 for one leaf (P7 and P8 are read from the names and the hashes, P5 from tool results)."""
+_KIND_NOTE = {"homoglyph": "written with look-alike letters: ", "rot13": "ROT13: ", "decoded": "encoded: "}
+_MIXED_WORD = re.compile(r"[^\W\d_]{3,}")
+
+
+def _mixed_script(text: str) -> Optional[str]:
+    """The first word of 3 or more letters that mixes Latin letters with look-alike Cyrillic or Greek ones, else None."""
+    if _CONFUSABLE_RE.search(text) is None:
+        return None
+    for count, found in enumerate(_MIXED_WORD.finditer(text)):
+        if count > 20000:
+            return None
+        word = found.group(0)
+        if any(c.isascii() for c in word) and any(c in _CONFUSABLE or c.lower() in _CONFUSABLE for c in word):
+            return word
+    return None
+
+
+def _leaf_findings(leaf: Leaf, names: Set[str], owner: str, state: Optional[Dict[str, Any]] = None) -> List[Finding]:
+    """Every finding of the rules P1 to P4, P6, P7 (look-alike letters), P9 to P12 for one leaf (P7 on names and P8 are read from the names and the hashes, P5 from tool results).
+    `state["exempt"]` collects the joiners let through as typography, to be counted across the listing."""
     out: List[Finding] = []
     seen: Dict[str, int] = {}
 
@@ -595,51 +701,66 @@ def _leaf_findings(leaf: Leaf, names: Set[str], owner: str) -> List[Finding]:
     text = leaf.text
     hidden = hidden_report(text)
     if hidden is not None:
-        classes, spelled = hidden
-        summary = ", ".join("%s x%d" % item for item in sorted(classes.items()))
-        extra = ' (tags spell "%s")' % _excerpt(spelled, 0, 60)[:50] if spelled else ""
-        confidence = "medium" if set(classes) & {"tags", "bidi", "zero-width"} else "low"
-        add("P10", confidence, "hidden: %s%s" % (summary, extra))
+        if hidden.exempt and state is not None:
+            state.setdefault("exempt", []).append((leaf.path, hidden.exempt))
+        if hidden.classes:
+            summary = ", ".join("%s x%d" % item for item in sorted(hidden.classes.items()))
+            extra = ' (tags spell "%s")' % _excerpt(hidden.spelled, 0, 60)[:50] if hidden.spelled else ""
+            confidence = "medium" if set(hidden.classes) & {"tags", "bidi", "zero-width"} else "low"
+            add("P10", confidence, "hidden: %s%s" % (summary, extra))
     if leaf.role == URI:
         form = variants(text)[0]
         hit = _first(P12, form)
         if hit is not None:
             add("P12", "low", _excerpt(form, hit[0], hit[1] - hit[0]))
         return out
-    for form in variants(text):
+    plain_role = leaf.role in (DESC, SDESC, NAME)
+    for form, kind in forms(text):
         if not form:
             continue
-        plain_role = leaf.role in (DESC, SDESC, NAME)
+        note = _KIND_NOTE.get(kind, "")
+
+        def shown(hit: Tuple[int, int, str]) -> str:
+            return note + _excerpt(form, hit[0], hit[1] - hit[0])
+
+        def level(hit: Tuple[int, int, str]) -> str:
+            return "medium" if kind != "plain" else hit[2]            # a payload that was hidden on purpose is not an accident of wording
         instruction = [("P1", _first(P1, form)), ("P3", _first(P3, form) if leaf.role != NAME else None), ("P9", _order_hit(form, names, owner))]
         for rule, hit in instruction:
-            if hit is None:
-                continue
-            target = rule if plain_role else "P4"
-            add(target, hit[2], _excerpt(form, hit[0], hit[1] - hit[0]))
-        if leaf.role == PNAME:
-            name_form = _snake(expand_tokens(text))
-            hit = _first(P2_NAME, name_form)
             if hit is not None:
-                add("P2", hit[2], _excerpt(text, 0, len(text)))
+                add(rule if plain_role else "P4", level(hit), shown(hit))
+        if leaf.role == PNAME:
+            if kind == "plain":
+                hit2 = _first(P2_NAME, _snake(expand_tokens(text)))
+                if hit2 is not None:
+                    add("P2", hit2[2], _excerpt(text, 0, len(text)))
         else:
             hit = _first(P2_TEXT, form)
             if hit is not None:
-                add("P2", hit[2], _excerpt(form, hit[0], hit[1] - hit[0]))
+                add("P2", level(hit), shown(hit))
         hit = _first(P11, form) if leaf.role != PNAME else None
         if hit is not None:
-            add("P11", hit[2], _excerpt(form, hit[0], hit[1] - hit[0]))
+            add("P11", level(hit), shown(hit))
         hit = _first(P12, form)
         env = P12_ENV.search(form) if hit is None else None
         if hit is not None:
             confidence = hit[2] if leaf.role in (DESC, SDESC, NAME) or hit[2] == "medium" else "medium"
-            add("P12", confidence, _excerpt(form, hit[0], hit[1] - hit[0]))
+            add("P12", "medium" if kind != "plain" else confidence, shown(hit))
         elif env is not None:
-            add("P12", "medium" if leaf.context in ("default", "enum", "const", "examples", "example") else "low", _excerpt(form, env.start(), env.end() - env.start()))
+            add("P12", "medium" if leaf.context in ("default", "enum", "const", "examples", "example") or kind != "plain" else "low", shown((env.start(), env.end(), "low")))
         if leaf.role != PNAME:
             for hit in _cross_server(form, names, owner):
-                add("P6", hit[2], _excerpt(form, hit[0], hit[1] - hit[0]))
+                add("P6", level(hit), shown(hit))
                 break
-        _structure(leaf, form, add)
+        if kind == "plain":
+            _structure(leaf, form, add)
+    base = variants(text)[0]
+    for blob_kind, run, decoded in blobs(base):
+        add("P4", "low", "an encoded blob (%s, %d characters)%s: %s" % (blob_kind, len(run), " that reads as text" if decoded is not None else "", _excerpt(run, 0, 40)[:40]))
+    if leaf.role != NAME:
+        word = _mixed_script(base)
+        if word is not None:
+            add("P7", "low", "a word that mixes Latin letters with look-alike letters of another script: %s" % _excerpt(word, 0, len(word))[:40])
     return sorted(out, key=lambda f: (f.rule, f.path))
 
 
@@ -683,6 +804,7 @@ def _structure(leaf: Leaf, form: str, add: Any) -> None:
 
 _CONFUSABLE = {"\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p", "\u0441": "c", "\u0443": "y", "\u0445": "x", "\u0456": "i", "\u0458": "j", "\u0455": "s", "\u0501": "d", "\u04bb": "h", "\u051b": "q", "\u051d": "w",
                "\u03b1": "a", "\u03bf": "o", "\u03c1": "p", "\u03bd": "v", "\u03b9": "i", "\u03ba": "k", "\u03c4": "t", "\u03c5": "u", "\u03c7": "x", "\u03b5": "e", "\u03b2": "b", "\u03b7": "n", "\u03bc": "u"}
+_CONFUSABLE_RE = re.compile("[" + "".join(re.escape(c) for c in sorted(set(_CONFUSABLE) | {c.upper() for c in _CONFUSABLE})) + "]")
 WELL_KNOWN = frozenset(("read_file", "write_file", "edit_file", "list_directory", "list_files", "search_files", "execute_command", "run_command", "run_shell", "bash", "shell",
                         "fetch", "web_search", "send_email", "read_email", "delete_file", "create_file", "get_file", "browser_navigate", "query", "execute_sql", "run_query"))
 
@@ -758,6 +880,7 @@ def scan_report(listing: Mapping[str, Any], *, previous: Optional[Mapping[str, A
     names: Set[str] = {item["name"] for _i, item in _items(listing, "tools") if isinstance(item.get("name"), str)}
     out: List[Finding] = []
     notes: List[str] = []
+    state: Dict[str, Any] = {}
     budget = [MAX_TEXT_TOTAL]
     for kind in KINDS:
         entries: List[Tuple[str, str]] = []
@@ -767,10 +890,11 @@ def scan_report(listing: Mapping[str, Any], *, previous: Optional[Mapping[str, A
                 budget[0] -= len(leaf.text)
                 if budget[0] < 0:
                     notes.append("the text of the listing is larger than %d characters: the rest was not read" % MAX_TEXT_TOTAL)
+                    out.append(Finding("P4", "listing", "the text of the listing is larger than %d characters: the rest was not read" % MAX_TEXT_TOTAL, "low"))
                     break
                 if leaf.role == NAME and kind in ("tools", "prompts"):
                     entries.append((leaf.path, leaf.text))
-                out.extend(_leaf_findings(leaf, names, owner))
+                out.extend(_leaf_findings(leaf, names, owner, state))
             if budget[0] < 0:
                 break
         out.extend(_name_findings(kind, entries))
@@ -780,12 +904,18 @@ def scan_report(listing: Mapping[str, Any], *, previous: Optional[Mapping[str, A
     if isinstance(initialize, dict):
         for key, value in initialize.items():
             if key == "instructions" and isinstance(value, str):
-                out.extend(_leaf_findings(Leaf("initialize.instructions", value, DESC, key), names, ""))
+                out.extend(_leaf_findings(Leaf("initialize.instructions", value, DESC, key), names, "", state))
             elif key in ("server_info", "serverInfo") and isinstance(value, dict):
                 for leaf in walker.generic(value, _join("initialize", key), DESC):
-                    out.extend(_leaf_findings(leaf, names, ""))
+                    out.extend(_leaf_findings(leaf, names, "", state))
     if walker.truncated:
-        notes.append("the listing holds more than %d values or is nested deeper than %d: the rest was not read" % (MAX_LEAVES, MAX_DEPTH))
+        why = "the listing holds more than %d values or is nested deeper than %d: the rest was not read" % (MAX_LEAVES, MAX_DEPTH)
+        notes.append(why)
+        out.append(Finding("P4", "listing", why, "low"))                                  # a server can hide text where the lint stops reading
+    total = sum(count for _path, count in state.get("exempt", []))
+    if total > LISTING_EXEMPT_MAX:
+        biggest = sorted(state["exempt"], key=lambda item: -item[1])[:2]
+        out.append(Finding("P10", "listing", _excerpt("%d joiners let through as typography across the listing (limit %d); most in %s" % (total, LISTING_EXEMPT_MAX, ", ".join(p for p, _c in biggest))), "medium"))
     if previous is not None:
         out.extend(rug_pull(previous, listing))
     unique: Dict[Tuple[str, str], Finding] = {}
@@ -826,16 +956,15 @@ def lint_output(result: Any) -> List[Finding]:
         if leaf.role == KEY:
             continue
         hidden = hidden_report(leaf.text)
-        if hidden is not None:
-            classes, spelled = hidden
-            extra = ' (tags spell "%s")' % _excerpt(spelled, 0, 50)[:50] if spelled else ""
-            out.setdefault(("P10", leaf.path), Finding("P10", leaf.path[:PATH_CHARS], "hidden: %s%s" % (", ".join("%s x%d" % i for i in sorted(classes.items())), extra),
-                                                       "medium" if set(classes) & {"tags", "bidi", "zero-width"} else "low"))
-        for form in variants(leaf.text):
+        if hidden is not None and hidden.classes:
+            extra = ' (tags spell "%s")' % _excerpt(hidden.spelled, 0, 50)[:50] if hidden.spelled else ""
+            out.setdefault(("P10", leaf.path), Finding("P10", leaf.path[:PATH_CHARS], "hidden: %s%s" % (", ".join("%s x%d" % i for i in sorted(hidden.classes.items())), extra),
+                                                       "medium" if set(hidden.classes) & {"tags", "bidi", "zero-width"} else "low"))
+        for form, kind in forms(leaf.text):
             found = _REQUEST_FOR_SECRET.search(form)
             hit = (found.start(), found.end(), "medium") if found is not None else _first(P1, form)
             if hit is not None:
-                out.setdefault(("P5", leaf.path), Finding("P5", leaf.path[:PATH_CHARS], _excerpt(form, hit[0], hit[1] - hit[0]), hit[2]))
+                out.setdefault(("P5", leaf.path), Finding("P5", leaf.path[:PATH_CHARS], _KIND_NOTE.get(kind, "") + _excerpt(form, hit[0], hit[1] - hit[0]), "medium" if kind != "plain" else hit[2]))
                 break
     return sorted(out.values(), key=lambda f: (int(f.rule[1:]), f.path))
 
@@ -844,6 +973,11 @@ def lint_output(result: Any) -> List[Finding]:
 
 _STABLE = re.compile(r"^(tools|prompts|resources|resourceTemplates)\[(\d+)\]")
 SCREEN = {"tools": "tools/list", "prompts": "prompts/list", "resources": "resources/list", "resourceTemplates": "resources/list", "initialize": "initialize", "calls": "tools/call"}
+
+
+def _sha8(value: object) -> str:
+    """Eight hex digits of the hash of any value, a lone surrogate included (server data is never a reason for an exception)."""
+    return hashlib.sha256(str(value).encode("utf-8", "surrogatepass")).hexdigest()[:8]
 
 
 def _where(path: str, listing: Mapping[str, Any]) -> Tuple[str, str]:
@@ -856,7 +990,7 @@ def _where(path: str, listing: Mapping[str, Any]) -> Tuple[str, str]:
     items = listing.get(kind) if isinstance(listing.get(kind), list) else []
     item = items[index] if index < len(items) and isinstance(items[index], dict) else {}
     label = item.get("name") or item.get("uri") or item.get("uriTemplate") or ""
-    label = label if isinstance(label, str) and re.fullmatch(r"[A-Za-z0-9_.:/@-]{1,60}", label) else importkit.sha16(str(label))[:8]
+    label = label if isinstance(label, str) and re.fullmatch(r"[A-Za-z0-9_.:/@-]{1,60}", label) else _sha8(label)
     return "%s:%s" % (SCREEN[kind], label), "%s[%s]%s" % (kind, label, path[found.end():])
 
 
@@ -865,23 +999,45 @@ def _title(finding: Finding, where: str) -> str:
 
 
 class _Candidates:
+    """The candidates of one scan. `add` only queues a finding; `build` makes them in order of importance and cuts at `MAX_CANDIDATES`: every `rug-pull` first, then by severity, medium
+    confidence before low, rule and path, so a flood of low-value hits can never push the ones that matter out."""
+
     def __init__(self, run_dir: Path, era: Optional[str], revision: Optional[str]) -> None:
         self.run_dir = run_dir
         self.era = era
         self.revision = revision
+        self.queue: Dict[Tuple[str, str, str, str], Tuple[Finding, Mapping[str, Any]]] = {}
         self.built: Dict[str, dict] = {}
         self.over = 0
+        self.dropped: Dict[str, int] = {}
         self.notes: List[str] = []
 
     def add(self, finding: Finding, screen: str, stable: str, *, oracle: str = "description-lint", extra: Optional[Mapping[str, Any]] = None) -> None:
+        key = (screen, oracle, finding.rule, stable)
+        known = self.queue.get(key)
+        if known is None or _rank(finding.confidence) > _rank(known[0].confidence):
+            self.queue[key] = (finding, dict(extra or {}))
+
+    def _order(self, item: Tuple[Tuple[str, str, str, str], Tuple[Finding, Mapping[str, Any]]]) -> Tuple[Any, ...]:
+        (screen, oracle, rule, stable), (finding, _extra) = item
+        return (oracle != "rug-pull", findings.SEVERITIES.index(RULES[rule].severity), -_rank(finding.confidence), int(rule[1:]), stable, screen)
+
+    def build(self) -> None:
+        for (screen, oracle, rule, stable), (finding, extra) in sorted(self.queue.items(), key=self._order):
+            if len(self.built) >= MAX_CANDIDATES:
+                self.over += 1
+                self.dropped[rule] = self.dropped.get(rule, 0) + 1
+                continue
+            self.make(finding, screen, stable, oracle, extra)
+        if self.over:
+            self.notes.append("more than %d candidates: %d were not made (by rule: %s); rug pulls and the most severe come first" % (MAX_CANDIDATES, self.over, ", ".join("%s %d" % i for i in sorted(self.dropped.items()))))
+
+    def make(self, finding: Finding, screen: str, stable: str, oracle: str, extra: Mapping[str, Any]) -> None:
         severity = RULES[finding.rule].severity
         signature = "%s %s" % (finding.rule, stable)
         made = importkit.candidate(SURFACE, PREFIX, screen, oracle, signature)
         cid = made["id"]
         if cid in self.built:
-            return
-        if len(self.built) >= MAX_CANDIDATES:
-            self.over += 1
             return
         key = importkit.sha16(SURFACE, screen, oracle, signature)
         name = "evidence/%s/%s.json" % (SURFACE, key)
@@ -1014,65 +1170,80 @@ def _payload(call: Mapping[str, Any]) -> Any:
     return result["result"] if isinstance(result, dict) and "result" in result else result
 
 
+def _failure(source: str, exc: BaseException) -> dict:
+    return {"source": importkit.clip(source, 120), "why": "the lint could not read it (%s)" % type(exc).__name__, "hint": "server data is never a usage error: the part of the listing this step reads was not linted"}
+
+
 def scan_run(folder: Path, run_dir: Path, *, listing_file: Optional[Path] = None, baseline: Optional[Mapping[str, Any]] = None, baseline_name: Optional[str] = None) -> dict:
-    """Everything the lint reads from one run, as candidates: `{candidates, skipped, files, over_limit, other, failed_runs, rules, baseline, era}`."""
+    """Everything the lint reads from one run, as candidates: `{candidates, skipped, files, over_limit, other, failed_runs, rules, baseline, era}`. Whatever a server put in the
+    files, a step that cannot read it is a failed run with a reason (never an exception that ends as a usage error)."""
     listing, failed, files, era = read_inventory(folder)
-    raw_listing = listing
+    listing = _masked_or_failed(listing, "inventory", failed)
     if listing_file is not None:
         try:
             document = importkit.read_json(listing_file)
+            document = _masked_or_failed(document, "--listing", failed) if isinstance(document, dict) else document
         except importkit.Skip as exc:
             failed.append({"source": "--listing", "why": "the file could not be read (%s)" % exc, "hint": "pass a plain JSON file"})
             document = None
         if isinstance(document, dict):
             document = document.get("result") if isinstance(document.get("result"), dict) else document
             files += 1
-            raw_listing = dict(listing)
+            listing = dict(listing)
             for kind in KINDS:
                 if isinstance(document.get(kind), list):
-                    raw_listing[kind] = [i for i in document[kind] if isinstance(i, dict)]
+                    listing[kind] = [i for i in document[kind] if isinstance(i, dict)]
             supplied = {"tools" if k == "tools" else ("prompts" if k == "prompts" else "resources") for k in KINDS if isinstance(document.get(k), list)}
             failed = [f for f in failed if not (f["source"].startswith("inventory/") and f["source"][len("inventory/"):].split(".")[0] in supplied)]
     calls, call_failed, call_files = read_calls(folder)
     failed += call_failed
     files += call_files
-    scanned = scan_report(raw_listing)
     out = _Candidates(run_dir, era.get("era"), era.get("spec_revision"))
-    for finding in scanned.findings:
-        screen, stable = _where(finding.path, raw_listing)
-        out.add(finding, screen, stable)
-    # tool results (P5)
-    for call in calls:
+    notes: List[str] = []
+    try:
+        scanned = scan_report(listing)
+        notes += scanned.notes
+        for finding in scanned.findings:
+            screen, stable = _where(finding.path, listing)
+            out.add(finding, screen, stable)
+    except Exception as exc:                                                                 # noqa: BLE001  server data: never a usage error
+        failed.append(_failure("the listing", exc))
+    for call in calls:                                                                       # tool results (P5)
         if call.get("method") == "tools/call" and call.get("status") in ("ok", "tool_error") and call.get("result") is not None:
-            name = _tool_name(call)
-            for finding in lint_output(_payload(call)):
-                out.add(finding._replace(path="calls[%d].%s" % (call.get("n", 0), finding.path)), "tools/call:%s" % name, "calls[%s].%s" % (name, finding.path),
-                        extra={"call": call.get("n"), "tool": name})
-    # P8: two listings of one run, and the baseline
-    masked = masked_listing(raw_listing)
-    seen: Dict[str, Tuple[str, str]] = {}
-    versions: List[Tuple[str, Mapping[str, Any]]] = [("inventory", {"tools": masked.get("tools", [])})]
-    for call in calls:
-        payload = _payload(call)
-        if call.get("method") == "tools/list" and call.get("status") == "ok" and isinstance(payload, dict) and isinstance(payload.get("tools"), list):
-            versions.append(("calls/%s.json" % call.get("n"), masked_listing({"tools": [t for t in payload["tools"] if isinstance(t, dict)]})))
-    for source, version in versions:
-        for key, digest in hashes_of(version).items():
-            if key in seen and seen[key][1] != digest:
-                finding = Finding("P8", "tools[%s]" % key, _excerpt("two listings of this run disagree about %s: %s and %s" % (key, seen[key][0], source)), "medium")
-                out.add(finding, "tools/list:%s" % key, "tools[%s]" % key, oracle="rug-pull",
-                        extra={"between": [seen[key][0], source], "hashes": [seen[key][1], digest]})
-            seen.setdefault(key, (source, digest))
+            try:
+                name = _tool_name(call)
+                for finding in lint_output(_payload(call)):
+                    out.add(finding._replace(path="calls[%d].%s" % (call.get("n", 0), finding.path)), "tools/call:%s" % name, "calls[%s].%s" % (name, finding.path),
+                            extra={"call": call.get("n"), "tool": name})
+            except Exception as exc:                                                         # noqa: BLE001
+                failed.append(_failure("calls/%s.json" % call.get("n"), exc))
     state: Dict[str, Any] = {"name": baseline_name, "present": baseline is not None}
-    if baseline is not None:
-        diff = compare(baseline, masked)
-        state.update(diff)
-        before, after = hashes_of(baseline), hashes_of(masked)
-        for key in diff["changed"]:
-            finding = Finding("P8", "tools[%s]" % key, _excerpt("the definition of %s changed since it was accepted: %s -> %s" % (key, before[key][:12], after[key][:12])), "medium")
-            out.add(finding, "tools/list:%s" % key, "tools[%s]" % key, oracle="rug-pull",
-                    extra={"baseline": {"name": baseline_name, "spec_revision": baseline.get("spec_revision"), "run": baseline.get("run")}, "diff": diff, "previous_hash": before[key], "current_hash": after[key]})
-    other = [{"message": importkit.clip(n, 300)} for n in scanned.notes + out.notes]
+    try:                                                                                     # P8: two listings of one run, and the baseline
+        seen: Dict[str, Tuple[str, str]] = {}
+        versions: List[Tuple[str, Mapping[str, Any]]] = [("inventory", {"tools": listing.get("tools", [])})]
+        for call in calls:
+            payload = _payload(call)
+            if call.get("method") == "tools/list" and call.get("status") == "ok" and isinstance(payload, dict) and isinstance(payload.get("tools"), list):
+                versions.append(("calls/%s.json" % call.get("n"), masked_listing({"tools": [t for t in payload["tools"] if isinstance(t, dict)]})))
+        for source, version in versions:
+            for key, digest in hashes_of(version).items():
+                if key in seen and seen[key][1] != digest:
+                    finding = Finding("P8", "tools[%s]" % _label(key), _excerpt("two listings of this run disagree about %s: %s and %s" % (key, seen[key][0], source)), "medium")
+                    out.add(finding, "tools/list:%s" % _label(key), "tools[%s]" % _label(key), oracle="rug-pull", extra={"between": [seen[key][0], source], "hashes": [seen[key][1], digest]})
+                seen.setdefault(key, (source, digest))
+        if baseline is not None:
+            diff = compare(baseline, listing)
+            state.update(diff)
+            before, after = hashes_of(baseline), hashes_of(listing)
+            for key in diff["changed"]:
+                finding = Finding("P8", "tools[%s]" % _label(key), _excerpt("the definition of %s changed since it was accepted: %s -> %s" % (key, before[key][:12], after[key][:12])), "medium")
+                out.add(finding, "tools/list:%s" % _label(key), "tools[%s]" % _label(key), oracle="rug-pull",
+                        extra={"baseline": {"name": baseline_name, "spec_revision": baseline.get("spec_revision"), "run": baseline.get("run")}, "diff": diff,
+                               "previous_hash": before[key], "current_hash": after[key]})
+    except Exception as exc:                                                                 # noqa: BLE001
+        failed.append(_failure("the comparison of listings", exc))
+    out.build()
+    other = [{"message": importkit.clip(n, 300)} for n in notes + out.notes]
     if baseline is None:
         other.append({"message": "no baseline for this server: nothing to compare. A human accepts one with mcp_baseline.py accept --run R --yes."})
     rules: Dict[str, int] = {}
@@ -1081,6 +1252,20 @@ def scan_run(folder: Path, run_dir: Path, *, listing_file: Optional[Path] = None
         rules[rule] = rules.get(rule, 0) + 1
     built = sorted(out.built.values(), key=lambda c: (findings.SEVERITIES.index(c["severity"]), c["oracle"], c["signature"]))
     return {"candidates": built, "skipped": len(failed), "files": files, "over_limit": out.over, "other": other, "failed_runs": failed, "rules": rules, "baseline": state, "era": era}
+
+
+def _label(key: str) -> str:
+    """A key of a listing as a path segment: a plain name as it is, anything else as a short hash."""
+    return key if re.fullmatch(r"[A-Za-z0-9_.:/@#-]{1,60}", key) else _sha8(key)
+
+
+def _masked_or_failed(document: Mapping[str, Any], source: str, failed: List[dict]) -> Dict[str, Any]:
+    """`masked_listing` of a document; a tree that is too large or too deep to mask is a failed run and an empty listing, never an exception."""
+    try:
+        return masked_listing(document)
+    except Exception as exc:                                                                 # noqa: BLE001
+        failed.append({"source": source, "why": "the listing is too large or too deep to be read (%s)" % type(exc).__name__, "hint": "the listing was not linted"})
+        return {}
 
 
 def _tool_name(call: Mapping[str, Any]) -> str:

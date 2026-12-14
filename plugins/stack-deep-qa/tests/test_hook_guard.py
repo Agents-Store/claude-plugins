@@ -2907,5 +2907,48 @@ def decision_in(command: str, cwd):
     return permission(decide_bash(command, cwd=cwd))
 
 
+class McpBaselineIsGuardedState(unittest.TestCase):
+    """Plan 5, task 8, fix round 1: `.deep-qa/mcp-baseline/` holds the listings a human approved. A baseline written by hand would bless a poisoned listing and keep the rug-pull rule silent,
+    so a hand-made change asks like `scope.yml` (PF-24); reading it, and the scripts that read it, stay silent."""
+    FOLDER = ".deep-qa/mcp-baseline"
+
+    def test_the_guarded_names_and_the_path_reader_know_the_folder(self):
+        self.assertIn("mcp-baseline", guard._GUARDED_NAMES)
+        for path in (".deep-qa/mcp-baseline", ".deep-qa/mcp-baseline/", ".deep-qa/mcp-baseline/demo.json", "/tmp/p/.deep-qa/mcp-baseline/demo.json", ".deep-qa/MCP-Baseline/Demo.json",
+                     ".deep-qa/./mcp-baseline/x.json", "a/../.deep-qa/mcp-baseline/x.json"):
+            self.assertTrue(guard.path_is_guarded(path), path)
+        for path in (".deep-qa/mcp-baselines/x.json", ".deep-qa/mcp-baseline-notes.md", "src/mcp-baseline/x.json", ".deep-qa/mcp/x.json"):
+            self.assertFalse(guard.path_is_guarded(path), path)
+        self.assertIn("mcp-baseline", (HOOKS / "guard.py").read_text(encoding="utf-8").split("def _rest_is_guarded")[1].split("def path_is_guarded")[0])
+        # the lists that the hook keeps about guarded state are one list: the guard's own scripts keep none of their own for this folder
+        import paths
+        self.assertEqual(paths.STATE_DIR, ".deep-qa")
+
+    def test_the_file_tools_ask_for_a_write_into_the_folder(self):
+        for tool_name in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
+            for path in (self.FOLDER + "/demo.json", "/tmp/p/" + self.FOLDER + "/demo.json", self.FOLDER + "/../mcp-baseline/demo.json"):
+                self.assertEqual(write_decision(tool_name, file_path=path, content="{}", old_string="a", new_string="b", notebook_path=path), "ask", (tool_name, path))
+        self.assertEqual(write_decision("Write", file_path=".deep-qa/scope.yml", content="x"), "ask")             # the reference: the same call on scope.yml
+        self.assertIsNone(write_decision("Write", file_path=".deep-qa/mcp/notes.json", content="x"))
+        self.assertIsNone(write_decision("Write", file_path="notes/mcp-baseline.md", content="x"))
+        self.assertIsNone(write_decision("Read", file_path=self.FOLDER + "/demo.json"))
+
+    def test_a_shell_write_into_the_folder_asks(self):
+        for command in ("echo '{}' > " + self.FOLDER + "/x.json", "echo '{}' >> " + self.FOLDER + "/x.json", "cp x.json " + self.FOLDER + "/x.json", "mv x.json " + self.FOLDER + "/demo.json",
+                        "tee " + self.FOLDER + "/x.json < x.json", "rm " + self.FOLDER + "/x.json", "rm -r " + self.FOLDER, "touch " + self.FOLDER + "/x.json",
+                        "sed -i s/a/b/ " + self.FOLDER + "/x.json", "install -m 644 x.json " + self.FOLDER + "/x.json", "git checkout -- " + self.FOLDER + "/x.json",
+                        "python3 -c \"open('" + self.FOLDER + "/x.json', 'w').write('{}')\"", "python3 -c 'import pathlib; pathlib.Path(\"" + self.FOLDER + "/x.json\").write_text(\"{}\")'",
+                        "echo x > .deep-qa/m*/x.json", "echo x > .deep-qa/mcp-b*/x.json", "echo x > /tmp/p/" + self.FOLDER + "/x.json", "printf x>" + self.FOLDER + "/x.json",
+                        "bash -c 'echo {} > " + self.FOLDER + "/x.json'"):
+            self.assertEqual(decision(command), "ask", command)
+
+    def test_reading_the_folder_and_the_scripts_that_read_it_stay_silent(self):
+        for command in ("cat " + self.FOLDER + "/x.json", "ls " + self.FOLDER, "head -n 3 " + self.FOLDER + "/x.json", "grep tools " + self.FOLDER + "/x.json", "git status",
+                        "git diff -- " + self.FOLDER, "python3 mcp_baseline.py diff --run 20261204-101500-abcd", "python3 mcp_baseline.py show --name demo-server",
+                        "python3 mcp_lint.py scan --run 20261204-101500-abcd", "echo x > notes/mcp-baseline.md", "echo x > .deep-qa/mcp/notes.json"):
+            self.assertIsNone(decision(command), command)
+        self.assertEqual(decision("python3 mcp_baseline.py accept --run 20261204-101500-abcd --yes"), "ask")         # the human's own command keeps asking
+
+
 if __name__ == "__main__":
     unittest.main()
