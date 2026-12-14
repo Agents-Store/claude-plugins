@@ -1493,6 +1493,19 @@ class AndroidSdkInstall(unittest.TestCase):
         self.assertEqual(os.stat(root / "platforms/android-35/adb").st_mode & 0o777, 0o644)  # no exec_dirs there, and only bin/ is default
         self.assertEqual([p.name for p in (root).iterdir() if p.name.startswith(".download")], [])     # the working folder is gone
 
+    def test_a_cleanup_that_fails_after_a_complete_install_is_a_warning_and_exit_0(self):
+        with mock.patch.object(provision, "_remove_below", side_effect=PermissionError(13, "Permission denied")):
+            self.assertEqual(self.run_install("android-sdk", "--yes"), 0)
+        self.assertIn("cleanup of .download-android-sdk could not be done", sys.stderr.getvalue())
+        self.assertTrue(provision._file_state("android-sdk", self.lock["tools"]["android-sdk"], self.lock, self.env)[0])      # the install itself is complete
+
+    def test_a_checksum_mismatch_still_exits_5_when_the_cleanup_of_the_failed_run_fails_too(self):
+        self.lock["tools"]["android-sdk"]["packages"]["platform-tools"]["sha256"] = "0" * 64
+        with mock.patch.object(provision, "_remove_below", side_effect=PermissionError(13, "Permission denied")):
+            self.assertEqual(self.run_install("android-sdk", "--yes"), 5)
+        self.assertIn("does not match the pin", sys.stderr.getvalue())
+        self.assertIn("cleanup of", sys.stderr.getvalue())
+
     def test_only_the_emulator_gets_a_package_xml_for_avdmanager(self):                           # the live run: `"emulator" package must be installed!`, then `contains no system images`
         import xml.etree.ElementTree as ET
         recorded = (FIXTURES / "android/live/avdmanager-no-package-xml.txt").read_text()
@@ -2374,6 +2387,11 @@ class GitKind(unittest.TestCase):
         self.assertFalse(provision.install_dir("bats", LOCK, self.env).exists())                            # nothing of a wrong tree stays
         self.assertEqual(self.install(self.git_runner(head=self.entry["commit"][:39] + "0")), 5)
 
+    def test_a_resolve_mismatch_stays_exit_5_when_the_cleanup_fails(self):
+        with mock.patch.object(provision.shutil, "rmtree", side_effect=PermissionError(13, "Permission denied")):
+            self.assertEqual(self.install(self.git_runner(head="0" * 40)), 5)
+        self.assertIn("resolved to", sys.stderr.getvalue())
+
     def test_a_failed_fetch_is_exit_4_and_leaves_nothing(self):
         self.assertEqual(self.install(self.git_runner(fail="fetch")), 4)
         self.assertEqual([p for p in self.tools_dir.rglob("*") if p.name != "bats"], [])
@@ -2847,6 +2865,62 @@ class RemovalNeverFollowsALink(unittest.TestCase):
         with mock.patch("sys.stderr", err), mock.patch.object(provision.shutil, "rmtree", side_effect=PermissionError(13, "Permission denied")):
             self.assertEqual(provision.install("bats", LOCK, self.env, lambda *a, **k: (0, "", ""), True), 4)
         self.assertIn("could not remove", err.getvalue())
+
+    def good_npm(self, version=None):
+        def run(argv, *, env=None, cwd=None, timeout=600.0):
+            fake_npm_ci(cwd, LOCK["tools"][Path(cwd).parent.name])
+            return 0, "", ""
+        return run
+
+    def broken_cleanup(self):
+        return mock.patch.object(provision.shutil, "rmtree", side_effect=PermissionError(13, "Permission denied"))
+
+    def test_a_failure_of_the_open_up_pass_and_then_of_its_removal_is_exit_4_never_a_traceback(self):
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err), mock.patch.object(provision, "open_up", side_effect=OSError(1, "Operation not permitted")), self.broken_cleanup():
+            self.assertEqual(provision.install("inspector", LOCK, self.env, self.good_npm(), True), 4)
+        text = err.getvalue()
+        self.assertIn("could not be made readable", text)
+        self.assertIn("could not remove", text)
+        self.assertNotIn("Traceback", text)
+
+    def test_a_link_swapped_in_at_the_version_during_the_open_up_removal_is_exit_5(self):
+        version = LOCK["tools"]["inspector"]["version"]
+        before = self.target(version)
+
+        def swap(stage):
+            if stage == "opened":
+                shutil.rmtree(str(self.tools_dir / "inspector" / version))
+                os.symlink(str(self.elsewhere / version), str(self.tools_dir / "inspector" / version))
+        with mock.patch.object(provision, "open_up", side_effect=OSError(1, "Operation not permitted")), mock.patch.object(provision, "_REMOVE_HOOK", swap):
+            self.assertEqual(provision.install("inspector", LOCK, self.env, self.good_npm(), True), 5)
+        self.assertEqual(tree_of(self.elsewhere), before)
+        self.assertIn("integrity:", sys.stderr.getvalue())
+
+    def test_a_release_checksum_mismatch_is_exit_5_with_its_message_even_when_the_cleanup_fails(self):
+        def wrong(url, dest, limit):
+            Path(dest).write_bytes(b"not the pinned archive")
+        with mock.patch.object(provision, "DOWNLOAD", wrong), mock.patch.object(provision, "platform_key", lambda: "linux-x86_64"), self.broken_cleanup():
+            self.assertEqual(provision.install("node", LOCK, self.env, self.failing_npm([]), True), 5)
+        text = sys.stderr.getvalue()
+        self.assertIn("does not match the pin", text)
+        self.assertIn("the failed install could not be removed", text)
+
+    def test_a_keyboard_interrupt_stays_one_when_the_cleanup_fails(self):
+        def interrupted(url, dest, limit):
+            raise KeyboardInterrupt()
+        with mock.patch.object(provision, "DOWNLOAD", interrupted), mock.patch.object(provision, "platform_key", lambda: "linux-x86_64"), self.broken_cleanup():
+            with self.assertRaises(KeyboardInterrupt):
+                provision.install("node", LOCK, self.env, self.failing_npm([]), True)
+        self.assertIn("the failed install could not be removed", sys.stderr.getvalue())
+
+    def test_a_version_mismatch_of_npm_stays_exit_5_when_the_cleanup_fails(self):
+        def wrong_version(argv, *, env=None, cwd=None, timeout=600.0):
+            fake_npm_ci(cwd, {"packages": {"@modelcontextprotocol/inspector": "9.9.9"}})
+            return 0, "", ""
+        with self.broken_cleanup():
+            self.assertEqual(provision.install("inspector", LOCK, self.env, wrong_version, True), 5)
+        self.assertIn("resolved to 9.9.9", sys.stderr.getvalue())
 
     def test_a_python_without_dir_fd_in_rmtree_removes_through_descriptors_too(self):
         stale = provision.install_dir("bats", LOCK, self.env)

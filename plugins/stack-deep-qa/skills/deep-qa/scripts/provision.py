@@ -1799,6 +1799,23 @@ def _discard(directory: Path) -> None:
     _remove_below(directory.parent.parent, [directory.parent.name, directory.name], prune=True)
 
 
+def _remove_quietly(base: object, parts: Sequence[str]) -> None:
+    """`_remove_below` (a link at the end is unlinked itself) for a cleanup whose failure must not change the outcome: a message instead of an exception."""
+    try:
+        _remove_below(base, parts, link_ok=True)
+    except Exception as exc:
+        _warn("cleanup of %s could not be done: %s" % (parts[-1] if parts else "", exc))
+
+
+def _discard_failed(directory: Path) -> None:
+    """`_discard` for a failure path: the error that is already on its way (an integrity error, a failed download, a KeyboardInterrupt) is what the caller must see, so
+    a removal that fails here is a warning and nothing else; the exception the caller raises or returns afterwards is unchanged."""
+    try:
+        _discard(directory)
+    except Exception as exc:                                    # NotInstalled, IntegrityError, OSError: a message, never a replacement of the original
+        _warn("the failed install could not be removed: %s" % exc)
+
+
 def _wipe(name: str, version: str, environ: Mapping[str, str]) -> None:
     """Remove a stale or half install, `<tools folder>/<name>/<version>`, so that a reinstall is never merged into it (`_remove_below`, which never follows a link)."""
     if not (isinstance(name, str) and _NAME_RE.fullmatch(name) and isinstance(version, str) and _VERSION_RE.fullmatch(version)):
@@ -1916,7 +1933,7 @@ def _install_npm(name: str, entry: dict, lock: dict, environ: Mapping[str, str],
                              timeout=1800.0)
     if code != 0:
         _warn("npm ci failed: %s" % err.strip()[-300:])
-        _discard(directory)
+        _discard_failed(directory)
         return 4
     for package, wanted in entry["packages"].items():
         if not _NPM_NAME_RE.fullmatch(package):
@@ -1926,7 +1943,7 @@ def _install_npm(name: str, entry: dict, lock: dict, environ: Mapping[str, str],
         except (ValueError, AttributeError):
             found = None
         if found != wanted:
-            _discard(directory)
+            _discard_failed(directory)
             raise IntegrityError("%s resolved to %s, pinned %s" % (package, found, wanted))
     _write_marker(directory, name, entry, lockfile_sha256=_sha256_file(directory / "package-lock.json"))
     return 0
@@ -1945,10 +1962,10 @@ def _install_browser(name: str, entry: dict, lock: dict, environ: Mapping[str, s
                              env=_install_env(environ, PLAYWRIGHT_BROWSERS_PATH=str(directory)), timeout=1800.0)
     if code != 0:
         _warn("playwright install failed: %s" % err.strip()[-300:])
-        _discard(directory)
+        _discard_failed(directory)
         return 4
     if not any(directory.glob("%s*" % entry["browser"])):
-        _discard(directory)
+        _discard_failed(directory)
         raise IntegrityError("playwright installed no %s build" % entry["browser"])
     _write_marker(directory, name, entry, requires=required)
     return 0
@@ -2012,13 +2029,13 @@ def _install_pypi(name: str, entry: dict, lock: dict, environ: Mapping[str, str]
         code, _out, err = runner(argv, env=env, cwd=str(directory), timeout=1800.0)
         if code != 0:
             _warn("%s failed: %s" % (" ".join(Path(argv[0]).name.split() + argv[1:3]), err.strip()[-300:]))
-            _discard(directory)
+            _discard_failed(directory)
             return 4
     code, out, _err = runner([str(venv / "bin" / "python"), "-I", "-c",
                               "import importlib.metadata as m; print(m.version(%r))" % entry["package"]],
                              env=env, timeout=60.0)
     if code != 0 or out.strip() != entry["version"]:
-        _discard(directory)
+        _discard_failed(directory)
         raise IntegrityError("%s resolved to %s, pinned %s" % (entry["package"], out.strip()[:40], entry["version"]))
     _write_marker(directory, name, entry, requirements_sha256=_sha256_file(requirements))
     return 0
@@ -2135,19 +2152,19 @@ def _install_site(name: str, entry: dict, lock: dict, environ: Mapping[str, str]
     code, _out, err = runner(argv, env=env, cwd=str(directory), timeout=1800.0)
     if code != 0:
         _warn("pip install failed: %s" % err.strip()[-300:])
-        _discard(directory)
+        _discard_failed(directory)
         return 4
     work = directory / ".download"
     try:
         work.mkdir()
         unpacked = _unpack_sdists(entry, site, work)
     except BaseException:
-        _discard(directory)
+        _discard_failed(directory)
         raise
     shutil.rmtree(str(work), ignore_errors=True)
     shutil.rmtree(str(site / "bin"), ignore_errors=True)            # pip writes console scripts with this machine's interpreter in them; nothing runs them
     if not (site / _dist_info(entry)).is_dir() or not (site / _module(entry)).is_dir():
-        _discard(directory)
+        _discard_failed(directory)
         raise IntegrityError("%s resolved to something other than %s %s" % (entry["package"], entry["package"], entry["version"]))
     _write_marker(directory, name, entry, requirements_sha256=_sha256_file(requirements), **{"unpacked_" + k: v for k, v in unpacked.items()})
     return 0
@@ -2172,19 +2189,19 @@ def _install_git(name: str, entry: dict, lock: dict, environ: Mapping[str, str],
         code, _out, err = runner(argv, env=env, cwd=str(directory), timeout=900.0)
         if code != 0:
             _warn("git %s failed: %s" % (label, err.strip()[-300:]))
-            _discard(directory)
+            _discard_failed(directory)
             return 4
     code, out, _err = runner(base + where + ["rev-parse", "HEAD"], env=env, cwd=str(directory), timeout=60.0)
     if code != 0 or out.strip() != entry["commit"]:
-        _discard(directory)
+        _discard_failed(directory)
         raise IntegrityError("%s resolved to %s, pinned %s" % (name, out.strip()[:40], entry["commit"]))
     shutil.rmtree(str(directory / ".git"), ignore_errors=True)
     for current, folders, files in os.walk(str(directory)):
         if any(os.path.islink(os.path.join(current, entry_name)) for entry_name in folders + files):
-            _discard(directory)
+            _discard_failed(directory)
             raise IntegrityError("%s: the tree holds a link" % name)
     if not git_root(name, lock, environ).is_dir():
-        _discard(directory)
+        _discard_failed(directory)
         raise IntegrityError("%s: the folder %s is not in the repository" % (name, entry.get("subdir", "")))
     _write_marker(directory, name, entry, commit=entry["commit"], repo=entry["repo"])
     return 0
@@ -2229,7 +2246,7 @@ def _install_release(name: str, entry: dict, lock: dict, environ: Mapping[str, s
             raise
         except (OSError, ValueError, urllib.error.URLError) as exc:
             _warn("download failed: %s" % type(exc).__name__)
-            _discard(directory)
+            _discard_failed(directory)
             return 4
         found = _sha256_file(temp)
         if found != asset["sha256"]:
@@ -2257,7 +2274,7 @@ def _install_release(name: str, entry: dict, lock: dict, environ: Mapping[str, s
             os.chmod(str(binary), 0o755)
         _write_marker(directory, name, entry, sha256=asset["sha256"])
     except BaseException:
-        _discard(directory)
+        _discard_failed(directory)
         raise
     return 0
 
@@ -2416,7 +2433,7 @@ def _install_android_sdk(name: str, entry: dict, lock: dict, environ: Mapping[st
     except BaseException:
         _cleanup_android(directory, work, placed, root)
         raise
-    _remove_below(root, [work.name], link_ok=True)
+    _remove_quietly(root, [work.name])                          # the install is complete: a leftover working folder is a warning, never a failure
     return 0
 
 
@@ -2433,9 +2450,9 @@ def _remove_empty_upwards(path: Path, stop: Path) -> None:
 def _cleanup_android(directory: Path, work: Path, placed: Sequence[Path], root: Path) -> None:
     """Undo one failed run: the working folder and the package folders this run put in place, then the folders that are left
     empty. The SDK folder may hold other entries' packages (the fallback image) and an earlier install: nothing else is removed."""
-    _remove_below(root, [work.name], link_ok=True)
+    _remove_quietly(root, [work.name])
     for folder in placed:
-        _remove_below(root, folder.relative_to(root).parts, link_ok=True)
+        _remove_quietly(root, folder.relative_to(root).parts)
         _remove_empty_upwards(folder.parent, root)
     for leftover in (root, directory):
         try:
@@ -2488,6 +2505,13 @@ def install(name: str, lock: dict, environ: Mapping[str, str], runner: Runner, y
             code = _install_android_sdk(name, entry, lock, environ, packages)
         else:
             code = _install_release(name, entry, lock, environ)
+        if code == 0 and source in OPEN_SOURCES:
+            try:
+                open_up(install_dir(name, lock, environ))
+            except OSError as exc:
+                _warn("%s: the install could not be made readable for a container user (%s)" % (name, exc.strerror))
+                _discard(install_dir(name, lock, environ))       # a removal error is exit 4 and a link in the path exit 5, through the clauses below
+                return 4
     except NotInstalled as exc:
         _warn(str(exc) + ("; release-binary tools (Opengrep, CATS) install on Linux hosts only"
                           if "no release build is pinned" in str(exc) else ""))
@@ -2495,13 +2519,6 @@ def install(name: str, lock: dict, environ: Mapping[str, str], runner: Runner, y
     except IntegrityError as exc:
         _warn("integrity: %s" % exc)
         return 5
-    if code == 0 and source in OPEN_SOURCES:
-        try:
-            open_up(install_dir(name, lock, environ))
-        except OSError as exc:
-            _warn("%s: the install could not be made readable for a container user (%s)" % (name, exc.strerror))
-            _discard(install_dir(name, lock, environ))
-            return 4
     if code == 0:
         _say("installed %s %s" % (name, entry["version"]))
     return code
