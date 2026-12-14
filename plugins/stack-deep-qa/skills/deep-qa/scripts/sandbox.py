@@ -1097,6 +1097,51 @@ _TOOL_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,40}", re.ASCII)
 TOOL_LABEL = provision.TOOL_LABEL        # `deep-qa.tool`: the tool that started a labelled container (a wrapper stops its own by it)
 
 
+def _remove_relay(root: Path, run_id: str) -> None:
+    """Remove this run's Telegram relay (`tg_relay.py`), stopped cleanly first so that it closes its logs, and only after its label says it is this run's."""
+    name = provision.tgrelay_name(run_id)
+    code, out, _err = _run(root, ["docker", "inspect", name], 60.0)
+    if code != 0:
+        return
+    try:
+        labels = json.loads(out)[0]["Config"]["Labels"] or {}
+    except (ValueError, LookupError, TypeError):
+        _warn("cannot read the labels of %s; it is left in place" % name)
+        return
+    if not isinstance(labels, dict) or labels.get(LABEL) != run_id:
+        _warn("%s does not carry this run's label; it is left in place" % name)
+        return
+    _run(root, ["docker", "stop", "--time", "5", name], 40.0)
+    code, _out, err = _run(root, ["docker", "rm", "-f", name], 60.0)
+    if code != 0:
+        _warn("cannot remove %s: %s" % (name, _brief(err)))
+
+
+def _detach_relay(root: Path, run_id: str) -> None:
+    """Take the run's Telegram relay off the networks `compose down` removes (the way `publish.detach` does for the publisher): a network with the relay on it cannot go. The relay keeps its own
+    `tg_in` and `tg_out`; `tg_relay.py attach` joins it to the new networks after the reset."""
+    name = provision.tgrelay_name(run_id)
+    code, out, _err = _run(root, ["docker", "inspect", name], 60.0)
+    if code != 0:
+        return
+    try:
+        described = json.loads(out)[0]
+        labels = described["Config"]["Labels"] or {}
+    except (ValueError, LookupError, TypeError):
+        raise Exit(4, "cannot read the labels of %s" % name)
+    if not isinstance(labels, dict) or labels.get(LABEL) != run_id:
+        return
+    settings = described.get("NetworkSettings") if isinstance(described.get("NetworkSettings"), dict) else {}
+    joined = settings.get("Networks") if isinstance(settings.get("Networks"), dict) else {}
+    own = {provision.tg_network_name(run_id, "in"), provision.tg_network_name(run_id, "out")}
+    for network in joined:
+        if network in own:
+            continue
+        code, _out, err = _run(root, provision.disconnect_argv(str(network), name), 60.0)
+        if code != 0:
+            raise Exit(4, "cannot take %s off the network %s: %s" % (name, plain_text(str(network), 80), _brief(err)))
+
+
 def _tool_filter(tool: Optional[str]) -> List[str]:
     if tool is None:
         return []
@@ -1125,7 +1170,8 @@ def tool_containers(root: Path, run_id: Optional[str] = None, runner: Any = None
         if tool is not None and (TOOL_LABEL + "=" + tool) not in labels:
             continue
         name = str(row.get("Names") or "")
-        if any(item.startswith(_COMPOSE_LABEL) for item in labels) or name.endswith("-fwd") or provision._PUB_NAME_RE.fullmatch(name):
+        if (any(item.startswith(_COMPOSE_LABEL) for item in labels) or name.endswith("-fwd") or provision._PUB_NAME_RE.fullmatch(name)
+                or provision._TGRELAY_NAME_RE.fullmatch(name)):           # the Telegram relay is `tg_relay.py`'s: a scanner's clean-up never takes it
             continue
         rows.append(dict(row, _run=marked[0]))
     return rows
@@ -1384,6 +1430,7 @@ def cmd_reset(args: argparse.Namespace) -> int:
         publish.detach(root, args.run, publish.SANDBOX, runner=RUNNER)     # the publisher stays (so do its host ports) but leaves the networks `down` removes
     except publish.PublishError as exc:
         raise Exit(4, "cannot free the networks of the publisher: %s" % exc)
+    _detach_relay(root, args.run)               # the Telegram relay too, when there is one (`tg_relay.py attach` joins it again)
     code, err = _compose_down(root, args.run)
     if code != 0:
         raise Exit(4, "docker compose down failed (exit %d): %s" % (code, _brief(err)))
@@ -1408,6 +1455,7 @@ def cmd_down(args: argparse.Namespace) -> int:
     remove_tool_containers(root, args.run)
     _remove_forwarder(root, args.run)
     _remove_publishers(root, args.run)
+    _remove_relay(root, args.run)
     egress.stop(root, args.run, runner=RUNNER)
     code, err = _compose_down(root, args.run)
     remove_run_volumes(root, args.run)           # every volume with the run label: the covers of the state folder, if `down -v` left one

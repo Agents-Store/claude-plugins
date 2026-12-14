@@ -31,6 +31,7 @@ import mcp_cmd
 import mcp_baseline
 import mcp_probe
 import canary_listener
+import tg_relay
 import cli_cmd
 import cli_discover
 import cli_fuzz
@@ -107,6 +108,7 @@ PARSERS = {
     "cli_fuzz.py": cli_fuzz.build_parser,
     "cli_results.py": cli_results.build_parser,
     "tui_cmd.py": tui_cmd.build_parser,
+    "tg_relay.py": tg_relay.build_parser,
 }
 RE_FENCE = re.compile(r"^[ \t]*```bash[ \t]*\n(.*?)^[ \t]*```[ \t]*$", re.S | re.M)
 RE_CONSOLE = re.compile(r"^[ \t]*```console[ \t]*\n(.*?)^[ \t]*```[ \t]*$", re.S | re.M)
@@ -142,7 +144,7 @@ class Frontmatter(unittest.TestCase):
         self.assertEqual(len(self.FILES), 7)
         self.assertEqual({p.parent.name for p in self.FILES}, {"deep-qa", "qa-guard", "examples", "web-qa", "api-qa", "security-qa", "mobile-qa"})
         self.assertEqual({p.name for p in PLUGIN.glob("skills/*") if p.is_dir()},
-                         {"deep-qa", "qa-guard", "examples", "web-qa", "api-qa", "security-qa", "mobile-qa", "mcp-qa", "cli-qa"})        # mcp-qa and cli-qa have scripts and references: their SKILL.md is Task 21's
+                         {"deep-qa", "qa-guard", "examples", "web-qa", "api-qa", "security-qa", "mobile-qa", "mcp-qa", "cli-qa", "telegram-qa"})        # mcp-qa, cli-qa and telegram-qa have scripts and references: their SKILL.md is Task 21's
 
     def test_plain_values_carry_nothing_a_strict_yaml_parser_trips_over(self):
         self.assertEqual(len(self.FILES), 7)

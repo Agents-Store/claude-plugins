@@ -3037,3 +3037,32 @@ class NpmInstallsOfPlan5(unittest.TestCase):
 
 
 
+
+
+class TelegramRelayAdmission(unittest.TestCase):
+    """Plan 5, Task 13 (PF-15): the relay `qa-<run>-tgrelay` and the test user's `qa-<run>-tguser` are the only containers that join `qa-<run>_tg_in`, the relay alone joins `qa-<run>_tg_out`, and the
+    relay is the only container besides a publisher that `connect_argv` takes (with the alias `tgrelay`). The full set of hostile names is in `test_tg_relay.py`."""
+
+    def setUp(self):
+        self.lock = provision.load_lock()
+
+    def test_the_relay_is_admitted_to_both_sides_and_the_test_user_to_the_inner_one(self):
+        tg_in, tg_out = "qa-%s_tg_in" % RUN, "qa-%s_tg_out" % RUN
+        relay, user = "qa-%s-tgrelay" % RUN, "qa-%s-tguser" % RUN
+        self.assertIsNone(provision._check_network("python-slim", tg_in, relay))
+        self.assertIsNone(provision._check_network("python-slim", tg_out, relay))
+        self.assertIsNone(provision._check_network("python-slim", tg_in, user))
+        for tool, network, name in (("python-slim", tg_out, user), ("zap", tg_out, relay), ("debian-slim", tg_in, relay), ("python-slim", tg_in, "qa-%s-fwd" % RUN),
+                                    ("python-slim", tg_out, "qa-20261204-101500-ffff-tgrelay"), ("python-slim", tg_out, None), ("python-slim", tg_in, "")):
+            with self.assertRaises(ValueError, msg=(tool, network, name)):
+                provision._check_network(tool, network, name)
+
+    def test_the_relay_command_has_the_alias_on_the_inner_network_and_connect_adds_it_on_the_others(self):
+        relay = "qa-%s-tgrelay" % RUN
+        argv = provision.docker_argv("python-slim", ["-B", "x.py"], lock=self.lock, network="qa-%s_tg_in" % RUN, name=relay, aliases=("tgrelay",), detach=True,
+                                     labels={"deep-qa.run": RUN}, user=provision.FALLBACK_USER)
+        self.assertIn("--network-alias=tgrelay", argv)
+        self.assertEqual(argv[argv.index("--network") + 1], "qa-%s_tg_in" % RUN)
+        self.assertEqual(provision.connect_argv("qa-%s_tg_out" % RUN, relay, alias="tgrelay"), ["docker", "network", "connect", "--alias=tgrelay", "qa-%s_tg_out" % RUN, relay])
+        with self.assertRaises(ValueError):                                                          # a publisher never joins the relay's networks
+            provision.connect_argv("qa-%s_tg_out" % RUN, "qa-%s-pub" % RUN)

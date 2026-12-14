@@ -147,6 +147,12 @@ _PUBLISH_NET_RE = re.compile(r"qa-(%s)_publish" % _RUN_PART, re.ASCII)      # th
 _PUB_NAME_RE = re.compile(r"qa-(%s)-pub(-[a-z][a-z0-9]{0,19})?" % _RUN_PART, re.ASCII)     # `-pub`, or `-pub-<purpose>`
 _MOBSF_NET_RE = re.compile(r"qa-(%s)_mobsf" % _RUN_PART, re.ASCII)          # the internal network of MobSF: no route out
 _MOBSF_NAME_RE = re.compile(r"qa-(%s)-mobsf" % _RUN_PART, re.ASCII)
+_TG_IN_RE = re.compile(r"qa-(%s)_tg_in" % _RUN_PART, re.ASCII)              # plan 5, Task 13: the Telegram relay's internal side: the relay and the test user's container (`qa-<run>-tguser`) join it
+_TG_OUT_RE = re.compile(r"qa-(%s)_tg_out" % _RUN_PART, re.ASCII)            # its outbound side: the relay alone joins it
+_TGRELAY_NAME_RE = re.compile(r"qa-(%s)-tgrelay" % _RUN_PART, re.ASCII)
+_TGUSER_NAME_RE = re.compile(r"qa-(%s)-tguser" % _RUN_PART, re.ASCII)
+RELAY_ALIAS = "tgrelay"                 # the name the relay answers to on every network it joins (the bot's API root is `http://tgrelay:<port>`)
+RELAY_TOOL = "tg-relay"                 # the `deep-qa.tool` label value of the relay container (`sandbox.tool_containers` leaves it to `tg_relay.py`)
 _RUN_NET_RE = re.compile(r"qa-(%s)_[A-Za-z0-9_][A-Za-z0-9._-]{0,127}" % _RUN_PART, re.ASCII)  # any network that belongs to a run
 MAX_PUBLISH = 64
 EGRESS_TOOL = "squid"
@@ -935,7 +941,10 @@ def _check_network(tool: str, network: str, name: Optional[str] = None) -> None:
     (`container:qa-<run>-mcp`), for a Node tool (`debian-slim` under the name `qa-<run>-node-<tool>` of the same run) alone: the image does not
     decide, because the CATS scanner runs in the same image and may never join it. The ninth is the canary listener of the MCP probes: `python-slim`
     under the exact name `qa-<run>-canary` of the same run joins `container:qa-<run>-mcp` (a stdio target) or `container:qa-<run>-fwd` (an http one); any other
-    `python-slim` container, whatever it is called, and every scanner is refused both."""
+    `python-slim` container, whatever it is called, and every scanner is refused both. The tenth and eleventh are the Telegram relay's (plan 5, Task 13): the run's outbound
+    `qa-<run>_tg_out` for `python-slim` under the exact name `qa-<run>-tgrelay` of the same run alone (the one container of the run that reaches Telegram), and the run's internal
+    `qa-<run>_tg_in` for that relay and for the test user's container, `python-slim` under the exact name `qa-<run>-tguser` of the same run, alone; a name of another run, in
+    another case, with a suffix (`-tgrelay2`, `-tgrelay-x`), empty or missing, a scanner and the bot's own service are all refused both."""
     if network == "none":
         return
     if network == "bridge" and tool in BRIDGE_OK:
@@ -949,6 +958,14 @@ def _check_network(tool: str, network: str, name: Optional[str] = None) -> None:
         shared = _SHARED_NET_RE.fullmatch(network)
         if shared and tool in SCAN_NET_TOOLS:
             return
+        if tool == FORWARDER_TOOL and isinstance(name, str):
+            for pattern, allowed in ((_TG_OUT_RE, (_TGRELAY_NAME_RE,)), (_TG_IN_RE, (_TGRELAY_NAME_RE, _TGUSER_NAME_RE))):
+                side = pattern.fullmatch(network)
+                if side:                  # the exact network of this run, for the exact container of this run: nothing else is admitted to either side
+                    for name_re in allowed:
+                        named = name_re.fullmatch(name)
+                        if named and named.group(1) == side.group(1):
+                            return
         listener = _CANARY_NAME_RE.fullmatch(name) if isinstance(name, str) and tool == FORWARDER_TOOL else None
         if listener:                           # the canary listener of the MCP probes: the target's namespace (stdio) or the forwarder's (http) of its own run, by its exact name
             for pattern in (_MCP_NET_RE, _SHARED_NET_RE):
@@ -1049,7 +1066,7 @@ def docker_argv(tool: str, args: Sequence[str], *, lock: dict, network: str = "n
                 user: Optional[str] = None, tmpfs: Sequence[str] = (), exec_tmpfs: Sequence[str] = (),
                 env_file: Optional[Path] = None, publish: Sequence[Publish] = (), profile: Optional[str] = None,
                 tmpfs_limits: Optional[Mapping[str, str]] = None, env: Optional[Mapping[str, str]] = None,
-                home: Optional[str] = None) -> List[str]:
+                home: Optional[str] = None, aliases: Sequence[str] = ()) -> List[str]:
     """The `docker run` command for a pinned image: no network of its own, read-only root, no capabilities,
     capped CPU and memory (swap included), nothing the caller did not name. `tool` is the lock entry; `name` is
     the container name and must be the run's forwarder (`qa-<run>-fwd`), for `squid` the run's proxy
@@ -1076,20 +1093,29 @@ def docker_argv(tool: str, args: Sequence[str], *, lock: dict, network: str = "n
     profile's. `mobsf` runs the container `qa-<run>-mobsf` on `qa-<run>_mobsf` and no other.
     `tmpfs_limits` maps a memory folder of the tool (one of its `tmpfs` entries, the call's `tmpfs` or its `home`; never `/tmp`) to a size such as `2g`
     in place of the usual 512 MB, owned by the user and private to it (`mode=0700`): a tool that writes a large tree (jadx) fills a folder with a cap
-    instead of the host's disk. A memory folder counts against the container's memory, so the sizes together must fit under it (ValueError otherwise)."""
+    instead of the host's disk. A memory folder counts against the container's memory, so the sizes together must fit under it (ValueError otherwise).
+    `aliases` (plan 5, Task 13) are extra names the container answers to on its first network (`--network-alias=`): only the Telegram relay (`python-slim` under
+    `qa-<run>-tgrelay`) takes any, and only `RELAY_ALIAS`."""
     ref = image_ref(tool, lock)
     entry = _entry(profile if profile is not None else tool, lock)
     _check_network(tool, network, name)
     publisher = isinstance(name, str) and _PUB_NAME_RE.fullmatch(name) is not None
     if publisher and not (tool == FORWARDER_TOOL and isinstance(network, str) and _PUBLISH_NET_RE.fullmatch(network)):
         raise ValueError("a publisher runs the forwarder's image on the run's own publish network")
+    alias_args: List[str] = []
+    for alias in aliases:
+        if alias != RELAY_ALIAS or tool != FORWARDER_TOOL or not isinstance(name, str) or _TGRELAY_NAME_RE.fullmatch(name) is None:
+            raise ValueError("only the Telegram relay, under its own name, takes the network alias %s" % RELAY_ALIAS)
+        alias_args.append("--network-alias=%s" % alias)
     if name is not None and not (_FWD_NAME_RE.fullmatch(name) or publisher
                                  or (tool == EGRESS_TOOL and _EGRESS_NAME_RE.fullmatch(name))
                                  or (tool == MOBSF_TOOL and _MOBSF_NAME_RE.fullmatch(name))
                                  or (tool == NODE_IMAGE and _NODE_NAME_RE.fullmatch(name))
-                                 or (tool == FORWARDER_TOOL and _CANARY_NAME_RE.fullmatch(name))):
+                                 or (tool == FORWARDER_TOOL and _CANARY_NAME_RE.fullmatch(name))
+                                 or (tool == FORWARDER_TOOL and _TGRELAY_NAME_RE.fullmatch(name))):
         raise ValueError("a container name is qa-<run id>-fwd, qa-<run id>-pub[-<purpose>], qa-<run id>-egress for the egress proxy, "
-                         "qa-<run id>-mobsf for MobSF, qa-<run id>-node-<tool> for a Node tool or qa-<run id>-canary for the MCP probes' listener")
+                         "qa-<run id>-mobsf for MobSF, qa-<run id>-node-<tool> for a Node tool, qa-<run id>-canary for the MCP probes' listener "
+                         "or qa-<run id>-tgrelay for the Telegram relay")
     publish_args: List[str] = []
     if publish:
         if not publisher:
@@ -1153,7 +1179,8 @@ def docker_argv(tool: str, args: Sequence[str], *, lock: dict, network: str = "n
     if name is not None:
         argv += ["--name", name]
     argv += publish_args
-    argv += ["--network", network, "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+    argv += ["--network", network] + alias_args
+    argv += ["--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
              "--pids-limit", "512", "--cpus", cpus_text, "--memory", memory_text, "--memory-swap", memory_text]
     for folder in folders:
         options = (TMPFS_OPTIONS if folder == "/tmp" else _tmpfs_options(user_text, size=sized[folder]) if folder in sized
@@ -1172,7 +1199,8 @@ _CUSTOM_NET_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", re.ASCII)
 
 
 def _check_connect(network: object, container: object) -> None:
-    """A publisher may join or leave a network of the run it belongs to. A network named `qa-<run>_<name>` must carry the publisher's own run
+    """A publisher (and, plan 5 Task 13, the run's Telegram relay `qa-<run>-tgrelay`) may join or leave a network of the run it belongs to. The relay may also join its own `qa-<run>_tg_in` and
+    `qa-<run>_tg_out`, which a publisher never does (the outbound side is the relay's alone), and no network of the run's scan, egress, publish or MobSF routes. A network named `qa-<run>_<name>` must carry the publisher's own run
     id and may never be the egress proxy's outbound network; a project network with an explicit `name:` (any other plain Docker name) is
     accepted too, because Compose still creates it for the run's project and the sandbox joins a publisher only to the networks it has
     inspected and found internal. `bridge`, `host`, `none` and any other `qa-` name are refused."""
@@ -1180,11 +1208,20 @@ def _check_connect(network: object, container: object) -> None:
     if named is not None and isinstance(network, str) and _CUSTOM_NET_RE.fullmatch(network) is not None:
         run_net = _RUN_NET_RE.fullmatch(network)
         if run_net is not None:
-            if run_net.group(1) == named.group(1) and not _EGRESS_OUT_RE.fullmatch(network):
+            if (run_net.group(1) == named.group(1) and not _EGRESS_OUT_RE.fullmatch(network)
+                    and not _TG_OUT_RE.fullmatch(network) and not _TG_IN_RE.fullmatch(network)):
                 return
         elif network not in ("bridge", "host", "none") and not network.startswith("qa-"):
             return
-    raise ValueError("only a publisher of the run joins or leaves a network of the run's own project: %r %r" % (network, container))
+    relay = _TGRELAY_NAME_RE.fullmatch(container) if isinstance(container, str) else None
+    if relay is not None and isinstance(network, str) and _CUSTOM_NET_RE.fullmatch(network) is not None:       # plan 5, Task 13: the Telegram relay of the run
+        run_net = _RUN_NET_RE.fullmatch(network)
+        if run_net is not None:
+            if run_net.group(1) == relay.group(1) and not any(p.fullmatch(network) for p in (_EGRESS_NET_RE, _EGRESS_OUT_RE, _PUBLISH_NET_RE, _MOBSF_NET_RE, _SCAN_NET_RE)):
+                return                       # its own `tg_in` and `tg_out`, or a project network of the run named `qa-<run>_...`
+        elif network not in ("bridge", "host", "none") and not network.startswith("qa-"):
+            return
+    raise ValueError("only a publisher or the Telegram relay of the run joins or leaves a network of the run's own project: %r %r" % (network, container))
 
 
 _ALIAS_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}", re.ASCII)
@@ -1218,6 +1255,22 @@ def canary_name(run_id: str) -> str:
     if not isinstance(run_id, str) or paths.RUN_ID_RE.fullmatch(run_id) is None:
         raise ValueError("invalid run id")
     return "qa-%s-canary" % run_id
+
+
+def tgrelay_name(run_id: str) -> str:
+    """The container name of the Telegram relay: `qa-<run>-tgrelay`; ValueError unless `run_id` is a generated run id."""
+    if not isinstance(run_id, str) or paths.RUN_ID_RE.fullmatch(run_id) is None:
+        raise ValueError("invalid run id")
+    return "qa-%s-tgrelay" % run_id
+
+
+def tg_network_name(run_id: str, side: str) -> str:
+    """`qa-<run>_tg_in` (the internal side) or `qa-<run>_tg_out` (the outbound side) of the run's Telegram relay; ValueError for another side or a bad run id."""
+    if not isinstance(run_id, str) or paths.RUN_ID_RE.fullmatch(run_id) is None:
+        raise ValueError("invalid run id")
+    if side not in ("in", "out"):
+        raise ValueError("a Telegram network is tg_in or tg_out")
+    return "qa-%s_tg_%s" % (run_id, side)
 
 
 def node_name(run_id: str, tool: str) -> str:

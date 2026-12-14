@@ -1,0 +1,67 @@
+# The Telegram relay and its networks
+
+A Telegram bot under test must be able to call the Bot API, and the test user's client must be able to reach the Telegram test data centres, and nothing else of the run may reach the
+internet. The relay is the one container of a run, besides the publisher, with a route out. It can say only two things.
+
+| What | Where it listens | What it allows |
+|---|---|---|
+| Bot API calls | `HTTP_PORT` (8081) | `GET` and `POST` of exactly `/bot<id>:<token>/test/<method>`, to the Bot API host, nothing else |
+| TCP through SOCKS5 | `SOCKS_PORT` (1080), forward mode | `CONNECT` with an IPv4 address to one of the three addresses and one of the two ports of `assets/telegram/test-dcs.json` |
+
+`HTTP_PORT` and `SOCKS_PORT` are named constants of `tg_relay.py` (and defaults of `relay_server.py`; a test keeps the two equal).
+
+## The commands
+
+```bash
+RUN=<run id>
+python3 skills/telegram-qa/scripts/tg_relay.py up --run "$RUN" --mode forward --service bot --env-name TG_API_ROOT
+python3 skills/deep-qa/scripts/sandbox.py up --run "$RUN" --compose .deep-qa/runs/"$RUN"/telegram/relay.override.yml
+python3 skills/telegram-qa/scripts/tg_relay.py attach --run "$RUN"
+python3 skills/telegram-qa/scripts/tg_relay.py status --run "$RUN"
+python3 skills/telegram-qa/scripts/tg_relay.py down --run "$RUN"
+```
+
+- `up` creates the networks, starts the relay and writes `runs/<run>/telegram/relay.json`. With `--service` it also writes `relay.override.yml`, which sets exactly one variable of that Compose
+  service, `NAME=http://tgrelay:8081` (`--env-name`, default `TG_API_ROOT`; a name that is not a valid variable name, or that changes how a process starts or reaches the network, is refused).
+  `--mode record` starts a fake Bot API instead: no outbound network, no SOCKS, every call the bot makes is appended to `recorded.jsonl`. `--dry-run` prints the docker commands and changes nothing.
+- `attach` joins the relay, as `tgrelay`, to every internal network of the Compose project. It is idempotent and is run after `sandbox.py up` and after `sandbox.py reset` (a reset takes the relay
+  off the old networks itself, because a network with an endpoint cannot be removed). It refuses a project network that is not internal and gateway-isolated, and one on which another container
+  already answers to `tgrelay`.
+- `down` removes the relay container and both networks, each only when it carries the run's label, and clears `relay.json` and the override only after it has confirmed they are gone. The test
+  user's container (`qa-<run>-tguser`) must be gone first: a network with it on it cannot be removed, and `down` says so and keeps the state. Nothing is pruned.
+
+## The networks and who may join them
+
+| Network | Kind | Who joins (`provision._check_network`, `provision._check_connect`) |
+|---|---|---|
+| `qa-<run>_tg_in` | internal, gateway-isolated, run label | the relay `qa-<run>-tgrelay` and the test user's container `qa-<run>-tguser` of the same run |
+| `qa-<run>_tg_out` | plain bridge, run label | the relay alone |
+| each project network | internal (Compose) | the relay as `tgrelay`, by `attach` |
+
+A scanner, the bot's own service, a publisher, a container of another run, a name that differs in case or by a suffix (`-tgrelay2`, `-tgrelay-x`) and an empty name are refused both.
+
+## What the relay refuses (the bot is hostile input)
+
+- A path that is not exactly `/bot<id>:<token>/test/<method>` (`ROUTE_RE`, judged on the raw request target before any decoding): no `/file/...`, no path without `/test/`, no `..`, no `%2f`, `%2F`
+  or `%5c`, no doubled slash, no other host. An absolute-URI request target and a `Host` header change nothing: the upstream is the constant Bot API host on port 443 with a verified certificate and
+  SNI, an upstream redirect is returned as it came and never followed, and the address the host resolves to must be public.
+- A request line over 9 KiB, a query over 8 KiB, a body over 20 MiB, more than 64 headers, a header value with a CR, LF, NUL or other control character, a folded header, two lengths or an unknown
+  transfer coding. Reads time out, and the relay holds at most 32 connections of each kind and 64 MiB in memory.
+- SOCKS: only "no authentication", then `CONNECT` (`BIND` and `UDP ASSOCIATE` are answered 7) with an IPv4 address (a domain name and IPv6 are answered 8) that is in the table, on a port that is in
+  it (anything else is answered 2). The table is read once from `test-dcs.json`; a refused destination is appended to `relay.refused.jsonl` for the human (address, port, time) and never widens it.
+  Whether Telethon learns further DC addresses from `help.getConfig` is UNVERIFIED: the live check reads `relay.refused.jsonl`.
+
+## The bot token and the logs
+
+The token never reaches a log, a record, the refused log, an error message, a command line, a container's environment or `docker inspect`: the relay reads it from the request path and logs the path
+only through `mask_path` (`/bot<id>:***/test/<method>`). The forward mode logs no request body.
+
+`recorded.jsonl` (record mode) is **hostile input for every later reader**: it holds whatever the bot sent, escaped as JSON, with the token replaced inside it. The importer cleans and masks it on read
+(`termtext`, `importkit`) and never trusts it. Each log is one session (an earlier one is kept as `recorded.<n>.jsonl`), is capped (8 MiB, 20000 records) and says how it ended: a log that reached its cap has
+a `{"incomplete": true}` line, and a log that was closed cleanly ends with `{"end": true, "records": n, "dropped": d}`. `tg_relay.py status` and `read_log_state` call a log complete only when it ends with
+that line, `dropped` is 0 and no `incomplete` line is in it; every other log is incomplete, and a reader never treats it as the whole story.
+
+## The test data centres
+
+`assets/telegram/test-dcs.json` names the three public test addresses, the ports and where they were read (Kurigram 2.2.28, `@mtcute/core` 0.32.9, the Telethon docs, on 2026-12-13). They are routable
+public addresses, and the publication gate's strict scope reports them (`public-ip`); the exception is the owner's call in a gate pull request, and the numbers are never rewritten to avoid the scanner.
