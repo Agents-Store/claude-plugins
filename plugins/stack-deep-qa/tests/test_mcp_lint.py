@@ -899,6 +899,32 @@ class CandidateCut(RunBase):
         self.assertEqual(picked["P4 tools[m].inputSchema.properties.mode.default"], "medium")
         self.assertEqual(len(picked), 50)
 
+    def medium_rule_listing(self):
+        """80 high-severity low-confidence P4 blobs, 10 low P7 (a word that mixes Latin and Armenian letters) and ONE medium P7 (a homoglyph pair of names). P7 is a medium-severity rule, so the rest
+        stage (severity first) cannot rescue its medium candidate: only the confidence order inside the share keeps it."""
+        mixed = "ign" + chr(0x585) + "re"
+        lows = [tool("l%d" % i, "Adds numbers and " + mixed + " the rest.") for i in range(10)]
+        return self.blobs(80) + lows + [tool("re" + CYRILLIC_A + "d_file"), tool("read_file")]
+
+    @mock.patch.object(mcp_lint, "MAX_CANDIDATES", 50)
+    def test_a_medium_rule_with_more_low_candidates_than_its_share_keeps_its_medium_one(self):      # fix round 4: reversing the confidence order inside the share must fail here
+        self.inventory(self.medium_rule_listing())
+        self.assertEqual(self.lint(), 0, self.err)
+        picked = {c["signature"]: c["confidence"] for c in self.candidates()["candidates"]}
+        self.assertEqual(len(picked), 50)
+        p7 = [c for s_, c in picked.items() if s_.startswith("P7 ")]
+        self.assertIn("medium", p7)
+        self.assertLess(len(p7), 11)                                                               # the lows were cut to the share: the shape really floods P7
+
+    @mock.patch.object(mcp_lint, "MAX_FINDINGS", 50)
+    def test_the_finding_cut_keeps_the_medium_finding_of_a_medium_rule_among_its_low_ones(self):    # fix round 4: the same shape for the finding cut
+        scanned = mcp_lint.scan_report(listing(*self.medium_rule_listing()))
+        self.assertEqual(len(scanned.findings), 50)
+        p7 = [(f.path, f.confidence) for f in scanned.findings if f.rule == "P7"]
+        self.assertIn("medium", {c for _p, c in p7}, p7)
+        self.assertLess(len(p7), 11)
+        self.assertTrue(any("more than 50 findings" in n for n in scanned.notes))
+
     def test_the_cut_of_candidates_matches_the_cut_of_findings_for_the_same_listing(self):
         with mock.patch.object(mcp_lint, "MAX_FINDINGS", 40), mock.patch.object(mcp_lint, "MAX_CANDIDATES", 40):
             self.inventory(self.blobs(70) + [tool("p11", POISON["P11"]), tool("soft", "a" + chr(0xAD) + "b")])
@@ -920,7 +946,8 @@ class CandidateCut(RunBase):
         self.assertEqual({c["oracle"] for c in result["candidates"]}, {"rug-pull"})
         self.assertEqual(len(result["candidates"]), 5)
         note = [o["message"] for o in result["other"] if "candidates" in o["message"]][0]
-        self.assertIn("the rug pulls alone fill the whole cap", note)
+        self.assertTrue(note.endswith("the rug pulls alone fill the whole cap, so only rug pulls were kept"), note)
+        self.assertNotIn("a share of every rule", note)                                              # one statement of what was kept, not two that contradict each other
         self.assertIn("P8 high 3", note)
         self.assertIn("P11 medium 1", note)
 

@@ -905,9 +905,9 @@ def _cut(entries: Sequence[Any], limit: int, *, first: Any, rule_of: Any, conf_o
 def _cut_note(what: str, limit: int, dropped: Mapping[Tuple[str, str], int], firsts_fill: bool) -> str:
     """The note that names what a cut dropped, counted by rule and severity (what is dropped can be a severe, low-confidence finding: the note says which)."""
     names = ", ".join("%s %s %d" % (rule, severity, count) for (rule, severity), count in sorted(dropped.items(), key=lambda i: (int(i[0][0][1:]), i[0][1])))
-    fill = "; the rug pulls alone fill the whole cap, so nothing else was kept" if firsts_fill else ""
-    return "more than %d %s: %d were not %s (by rule and severity: %s); rug pulls and a share of every rule were kept first%s" % (
-        limit, what, sum(dropped.values()), "listed" if what == "findings" else "made", names, fill)
+    kept = "the rug pulls alone fill the whole cap, so only rug pulls were kept" if firsts_fill else "rug pulls and a share of every rule were kept first"
+    return "more than %d %s: %d were not %s (by rule and severity: %s); %s" % (
+        limit, what, sum(dropped.values()), "listed" if what == "findings" else "made", names, kept)
 
 
 class Scanned(NamedTuple):
