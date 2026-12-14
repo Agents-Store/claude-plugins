@@ -612,6 +612,7 @@ class RealRunnerAndGuard(Base):
             self.assertEqual(cli_discover.env_problems({name: argcomplete_env.get(name, "bash")}), [], name)
         for value in ("a\tb", "a\nb", "a\u00a0b", "a;b", "a $(x)"):
             self.assertTrue(cli_discover.env_problems({"COMP_LINE": value}), value)
+        self.assertIn("plain spaces", cli_discover.env_problems({"COMP_LINE": "a\tb"})[0])                  # the message says what the runner takes now
 
     def test_a_scratch_folder_is_the_only_writable_mount_and_it_is_emptied(self):
         ctx = self.ctx("cobra")
@@ -798,6 +799,50 @@ class Scratch(Base):
         self.assertEqual(reply.status, "ok")
         self.assertEqual(list(self.scratch.iterdir()), [])
 
+    def test_a_container_that_was_never_confirmed_gone_blocks_the_next_call_until_it_is(self):
+        started = []
+        rm = [(1, "", "Error response from daemon: cannot kill"), (1, "", "Error response from daemon: still cannot kill"), (0, "", "")]
+        removals = []
+
+        def run(argv, **kw):
+            argv = [str(a) for a in argv]
+            if argv[:3] == ["docker", "rm", "-f"]:
+                removals.append(argv[3])
+                return rm[min(len(removals) - 1, len(rm) - 1)]
+            started.append(argv)
+            (self.scratch / "left").write_text("x")
+            return 0, "Usage:\n  shopctl\n", ""
+
+        with mock.patch.object(cli_discover, "RUNNER", run):
+            first = cli_discover.call(self.ctx_, ["--help"])                                      # rm 1 fails: the container may run
+            self.assertEqual((first.status, len(started), self.ctx_.container_unconfirmed), ("not_cleaned", 1, True))
+            second = cli_discover.call(self.ctx_, ["--help"])                                     # rm 2 fails again: nothing is cleared, no new container is started
+            self.assertEqual(second.status, "not_cleaned")
+            self.assertIn("still not confirmed gone", second.why)
+            self.assertEqual(len(started), 1)
+            self.assertEqual([p.name for p in self.scratch.iterdir()], ["left"])
+            third = cli_discover.call(self.ctx_, ["--help"])                                      # rm 3 works: the folder is cleared and the call runs
+            self.assertEqual((third.status, len(started), self.ctx_.container_unconfirmed), ("ok", 2, False))
+        self.assertEqual(list(self.scratch.iterdir()), [])
+        self.assertEqual(len(removals), 4)                                                        # one per unconfirmed pre-call check, one after each started call
+        self.assertEqual(set(removals), {"qa-%s-cli" % RUN})
+
+    def test_an_unconfirmed_container_makes_the_discovery_incomplete_and_stops_it_after_three(self):
+        calls = []
+
+        def run(argv, **kw):
+            argv = [str(a) for a in argv]
+            if argv[:3] == ["docker", "rm", "-f"]:
+                return 1, "", "Error response from daemon: stuck"
+            calls.append(argv)
+            return 0, fixture("help-root.txt"), ""
+
+        with mock.patch.object(cli_discover, "RUNNER", run):
+            tree = cli_discover.explore(self.ctx_, probe=False)
+        self.assertEqual(len(calls), 1)                                                           # the first call ran; no other container was started over it
+        self.assertFalse(tree.complete)
+        self.assertTrue([n for n in tree.nodes[()].notes if "container could not be removed" in n], tree.nodes[()].notes)
+
     def test_a_file_planted_for_an_earlier_call_is_not_read_by_the_next(self):
         (self.scratch / "argcomplete.out").write_text("planted%candidate")
         run, _seen = self.runner()
@@ -896,6 +941,32 @@ class Names(Base):
         text, counts = cli_discover.clean("plain \x1b[1mbold\x1b[0m text\n")
         self.assertEqual(text, "plain bold text\n")
         self.assertNotIn("tainted_lines", counts)
+
+
+class StderrHelp(Base):
+    """Fix round 2: a help that a CLI prints on stderr is judged by what was removed from stderr."""
+
+    def help_text(self):
+        return "Usage:\n  shopctl\n\nCommands:\n  serve  Run\n  %sevil  Looks like evil\n" % chr(0x202e)
+
+    def test_a_tainted_name_in_a_help_on_stderr_makes_the_tree_incomplete_like_one_on_stdout(self):
+        for stream in ("out", "err"):
+            fake = Fake()
+            fake.default = (0, "Usage:\n  leaf\n", "")
+            fake.reply(["--help"], **{stream: self.help_text()}, code=2 if stream == "err" else 0)
+            with mock.patch.object(cli_discover, "RUNNER", fake):
+                tree = cli_discover.explore(self.ctx(None), depth=1)
+            self.assertEqual(sorted(p for p in tree.nodes if p), [("serve",)], stream)
+            self.assertFalse(tree.complete, stream)
+            self.assertTrue([n for n in tree.nodes[()].notes if cli_discover.TAINTED_NOTE in n and "1 line(s)" in n], (stream, tree.nodes[()].notes))
+
+    def test_noise_on_the_stream_that_was_not_read_does_not_make_a_clean_help_incomplete(self):
+        fake = Fake()
+        fake.default = (0, "Usage:\n  leaf\n", "")
+        fake.reply(["--help"], out="Usage:\n  shopctl\n\nCommands:\n  serve  Run\n", err="warning: %s odd\n" % chr(0x202e))
+        with mock.patch.object(cli_discover, "RUNNER", fake):
+            tree = cli_discover.explore(self.ctx(None), depth=1)
+        self.assertTrue(tree.complete, tree.nodes[()].notes)
 
 
 class Mutants(Base):
@@ -1010,6 +1081,48 @@ class DryRun(Base):
         with mock.patch.object(provision, "bin_path", lambda *a, **k: binary):
             self.assertEqual(self.main("flags", "--run", RUN, "--source", str(self.root / "src"), "--dry-run"), 0, self.err.getvalue())
         self.assertFalse((self.run_dir / "cli").exists())                                           # `flags --dry-run` made no folder either
+
+
+class DryRunFreshRun(Base):
+    """Fix round 2: `state.py new-run` makes no `cli/` folder; a dry run before the first CLI command still prints what it would run, or says why not."""
+
+    def setUp(self):
+        super().setUp()
+        shutil.rmtree(str(self.run_dir / "cli"))
+
+    def test_a_dry_run_on_a_fresh_run_prints_the_commands_and_makes_nothing(self):
+        self.assertEqual(self.main("tree", "--run", RUN, "--target", "cli:shopctl", "--framework", "cobra", "--dry-run"), 0, self.err.getvalue())
+        lines = [json.loads(l) for l in self.out.getvalue().splitlines()]
+        self.assertEqual(len(lines), 3)
+        self.assertEqual(self.err.getvalue(), "")
+        self.assertTrue(any(a.endswith("/cli/scratch:/scratch:rw") for a in lines[0]))
+        self.assertFalse((self.run_dir / "cli").exists())
+        self.assertFalse((self.run_dir / "targets").exists())
+        self.assertEqual(self.fake.calls, [])
+        self.assertEqual(self.main("tree", "--run", RUN, "--target", "cli:shopctl", "--dry-run"), 0)            # without a framework: the help only
+
+    def test_a_dry_run_that_cannot_build_a_command_says_so_on_stderr_and_exits_non_zero(self):
+        with mock.patch.object(target_run, "argv", side_effect=ValueError("nothing runs this")):
+            self.assertEqual(self.main("tree", "--run", RUN, "--target", "cli:shopctl", "--framework", "cobra", "--dry-run"), 4)
+        self.assertEqual(self.out.getvalue(), "")
+        self.assertIn("the runner refused the command: nothing runs this", self.err.getvalue())
+
+    def test_the_planned_scratch_folder_is_judged_by_its_path(self):
+        ctx = self.ctx("cobra", dry=True)
+        self.assertTrue(cli_discover.call_command(ctx, ["--help"]))
+        runs = self.run_dir
+        launch = ctx.launch
+        for bad in (runs / "nosuchsurface" / "scratch", runs / "cli" / ".." / "x", runs / "cli" / "a b", self.root / "elsewhere" / "scratch", runs / "cli" / "-x"):
+            with self.assertRaises(ValueError, msg=str(bad)):
+                target_run.argv(launch, root=self.root, run_id=RUN, lock=self.lock, name=target_run.name(RUN, "cli"), scratch=bad, dry_run=True)
+        (runs / "cli").mkdir()
+        os.symlink(str(self.root / "src"), str(runs / "cli" / "link"))
+        with self.assertRaises(ValueError):
+            target_run.argv(launch, root=self.root, run_id=RUN, lock=self.lock, name=target_run.name(RUN, "cli"), scratch=runs / "cli" / "link" / "deep", dry_run=True)
+        shutil.rmtree(str(runs / "cli"))
+        os.symlink(str(self.root / "src"), str(runs / "cli"))                                          # the surface folder itself is a link
+        with self.assertRaises(ValueError):
+            target_run.argv(launch, root=self.root, run_id=RUN, lock=self.lock, name=target_run.name(RUN, "cli"), scratch=runs / "cli" / "scratch", dry_run=True)
 
 
 class PositionsOfFlagNames(Base):

@@ -263,18 +263,38 @@ def _check_entrypoint(value: object) -> str:
     return value
 
 
+def _planned_folder(root: Path, run_id: str, scratch: Path) -> Path:
+    """A folder that does not exist yet, judged by its path alone (a dry run makes nothing): below `runs/<run>/<surface>/`, every part a plain word and no `..`, and the part of the path that
+    does exist a real folder with no link on the way. ValueError otherwise."""
+    base = os.path.abspath(str(paths.run_dir(root, run_id)))
+    raw = os.fspath(scratch)
+    if ".." in raw.split(os.sep):
+        raise ValueError("a run folder has no `..` in it")
+    given = os.path.abspath(raw)
+    relative = os.path.relpath(given, base).split(os.sep)
+    if relative[0] == os.pardir or relative[0] not in paths.SURFACES or not all(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", part) for part in relative):
+        raise ValueError("a run folder is runs/<run>/<surface>/... of this run (a surface: %s) with plain names" % ", ".join(paths.SURFACES))
+    if os.path.realpath(base) != base:
+        raise ValueError("a run folder is a real folder: no link on the way")
+    here = base
+    for part in relative:
+        here = os.path.join(here, part)
+        if os.path.lexists(here) and (os.path.islink(here) or os.path.realpath(here) != here or not os.path.isdir(here)):
+            raise ValueError("a run folder is a real folder: no link on the way")
+    return Path(given)
+
+
 def _scratch_mount(root: Path, run_id: str, scratch: Path, dry_run: bool = False) -> Tuple[Mount, Optional["provision.CheckedFolder"]]:
     """`runs/<run>/<surface>[/...]` of this project, read-write at `/scratch`: a real folder (no `..`, no link on the way) that exists, below the run's folder
     and one of its surfaces (`provision.run_folder`), so the target never sees the run's other files (`env.json`, the reports, the ledger). The folder comes back
-    with the identity it had when it was checked, for `provision.hand_over`. With `dry_run` a folder that does not exist yet is accepted when its parent passes the same check and its name is a
-    plain word: nothing is made, nothing is handed over (the checked folder is None)."""
+    with the identity it had when it was checked, for `provision.hand_over`. With `dry_run` a folder that does not exist yet, and a surface folder that does not exist yet either (a fresh run has
+    none before its first command), is accepted by its path (`_planned_folder`): nothing is made, nothing is handed over (the checked folder is None)."""
     try:
         folder = provision.run_folder(root, run_id, scratch, allow_surface=True)
     except ValueError:
-        if not dry_run or os.path.lexists(os.fspath(scratch)) or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", Path(scratch).name) is None:
+        if not dry_run or os.path.isdir(os.fspath(scratch)):
             raise
-        parent = provision.run_folder(root, run_id, Path(scratch).parent, allow_surface=True)
-        return Mount(Path(parent) / Path(scratch).name, SCRATCH_DIR, "rw"), None
+        return Mount(_planned_folder(root, run_id, Path(scratch)), SCRATCH_DIR, "rw"), None
     return Mount(Path(folder), SCRATCH_DIR, "rw"), folder
 
 

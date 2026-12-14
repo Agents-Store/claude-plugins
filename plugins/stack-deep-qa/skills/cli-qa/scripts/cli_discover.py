@@ -309,7 +309,7 @@ def env_problems(env: Mapping[str, str]) -> List[str]:
         elif provision._SECRET_NAME_PARTS & set(key.split("_")):
             problems.append("%s looks like a secret" % key)
         elif not isinstance(value, str) or provision._ENV_VALUE_RE.fullmatch(value) is None:
-            problems.append("the value of %s has a character the runner does not pass (letters, digits and `._/:@%%+,=-` only)" % key)
+            problems.append("the value of %s has a character the runner does not pass (letters, digits, plain spaces and `._/:@%%+,=-` only)" % key)
     return problems
 
 
@@ -958,6 +958,8 @@ class Ctx:
     dry: bool = False
     calls: int = 0
     refused_in_a_row: int = 0
+    container_unconfirmed: bool = False       # the last `docker rm -f` failed: the container may still run, so nothing is cleared or started until it is removed
+    refusals: List[str] = field(default_factory=list)      # why a command was not built (the runner refused it): on a dry run these are printed and the exit is not 0
     stats: Dict[str, int] = field(default_factory=dict)
 
     @property
@@ -987,6 +989,7 @@ class Reply:
     counts: Dict[str, int] = field(default_factory=dict)
     file: Optional[str] = None            # argcomplete's output file, read (cleaned) after the container was removed and before the scratch folder is emptied
     reason: str = ""
+    err_counts: Dict[str, int] = field(default_factory=dict)      # what `clean` removed from stderr: a help that is read from stderr is judged by these, not by `counts`
 
 
 PER_COMMAND_REASONS = frozenset(("class-too-low", "argv-out-of-scope"))      # a refusal that one word of the command causes (`nmap`, a URL): that command is skipped, the run goes on
@@ -1090,11 +1093,13 @@ def _quarantine(ctx: Ctx, n: int, out: str, err: str) -> None:
 def _stop_container(ctx: Ctx) -> Optional[str]:
     """`docker rm -f` of the call's container (it carries a fixed name, and a call that timed out may have left it running): None when it is gone, else why not. An answer of 'no such container'
     is gone. The scratch folder is not touched until this says None: a container that still runs could write to it while the host empties it."""
+    ctx.container_unconfirmed = True
     try:
         code, _out, err = RUNNER(["docker", "rm", "-f", target_run.name(ctx.run_id, ROLE)], env=None, cwd=str(ctx.root), timeout=60.0)
     except Exception as exc:                                                              # a seam that raises, no docker: the container is not known to be gone
         return "the container could not be removed (%s)" % type(exc).__name__
     if code == 0 or "no such container" in (err or "").lower():
+        ctx.container_unconfirmed = False
         return None
     return "the container could not be removed (exit %s)" % code
 
@@ -1113,16 +1118,23 @@ def call(ctx: Ctx, words: Sequence[str], env: Optional[Mapping[str, str]] = None
     container is removed before the host touches the folder; a step that fails makes the reply `not_cleaned`."""
     problems = env_problems(env or {})
     if problems:
-        return Reply("not_run", why="the runner does not take this probe: %s" % "; ".join(problems))
+        ctx.refusals.append("the runner does not take this probe: %s" % "; ".join(problems))
+        return Reply("not_run", why=ctx.refusals[-1])
     try:
         command = call_command(ctx, words, env)
     except (ValueError, target_run.Refused) as exc:
-        return Reply("not_run", why="the runner refused the command: %s" % plain_text(str(exc), 160))
+        ctx.refusals.append("the runner refused the command: %s" % plain_text(str(exc), 160))
+        return Reply("not_run", why=ctx.refusals[-1])
     guard = guard_command(ctx, command, cls)
     if ctx.dry:
         sys.stdout.write(json.dumps(guard) + "\n")
         return Reply("not_run", why="dry run")
-    left = _clear_scratch(ctx.scratch)
+    if ctx.container_unconfirmed:                                   # an earlier removal failed: that container may still run and write, and the next one would take its name
+        left = _stop_container(ctx)
+        left = None if left is None else "the container of an earlier call is still not confirmed gone (%s): nothing was cleared or started" % left
+    else:
+        left = None
+    left = left or _clear_scratch(ctx.scratch)
     if left is not None:
         reply = Reply("not_cleaned", why="before the call: %s" % left)
         _track(ctx, reply)
@@ -1157,7 +1169,7 @@ def call(ctx: Ctx, words: Sequence[str], env: Optional[Mapping[str, str]] = None
     counts = dict(counts_out)
     if counts_file.get("tainted_lines"):
         counts["tainted_lines"] = counts.get("tainted_lines", 0) + counts_file["tainted_lines"]
-    reply = Reply("ok", code, clean_out, clean_err, seconds=seconds, counts=counts, file=written)
+    reply = Reply("ok", code, clean_out, clean_err, seconds=seconds, counts=counts, file=written, err_counts=dict(counts_err))
     if problem is not None:
         reply.status, reply.why = "not_cleaned", problem
     elif code == 124:
@@ -1285,7 +1297,7 @@ def _probe(ctx: Ctx, tree: Tree, rec: NodeRec, mode: Optional[str]) -> Tuple[Lis
             answered = False
             tree.incomplete("probe %s: %s" % (framework, reply.why or reply.status), rec)
             break
-        _tainted(tree, rec, reply, "probe %s" % framework)
+        _tainted(tree, rec, reply.counts, "probe %s" % framework)
         try:
             items = _read_probe(ctx, framework, reply)
         except ParseError as exc:
@@ -1313,9 +1325,10 @@ def _probe(ctx: Ctx, tree: Tree, rec: NodeRec, mode: Optional[str]) -> Tuple[Lis
     return children, answered
 
 
-def _tainted(tree: "Tree", rec: "NodeRec", reply: Reply, what: str) -> None:
-    """Lines of an answer that were blanked, not repaired (`clean`), make the node incomplete: a command that is only on such a line is not in the tree."""
-    count = reply.counts.get("tainted_lines", 0)
+def _tainted(tree: "Tree", rec: "NodeRec", counts: Mapping[str, int], what: str) -> None:
+    """Lines of an answer that were blanked, not repaired (`clean`), make the node incomplete: a command that is only on such a line is not in the tree. `counts` are those of the stream
+    the answer was read from."""
+    count = counts.get("tainted_lines", 0)
     if count:
         tree.incomplete("%s: %d line(s) of the answer %s" % (what, count, TAINTED_NOTE), rec)
 
@@ -1340,11 +1353,13 @@ def _help(ctx: Ctx, tree: Tree, rec: NodeRec) -> Optional[HelpNode]:
     if reply.status != "ok":
         tree.incomplete("help: %s" % (reply.why or reply.status), rec)
         return None
-    _tainted(tree, rec, reply, "help")
-    for text in (reply.out, reply.err):                                    # a CLI may print its help on either stream
+    for text, counts in ((reply.out, reply.counts), (reply.err, reply.err_counts)):          # a CLI may print its help on either stream: the one it was read from is the one judged
         parsed = parse_help(text)
         if not parsed.empty:
+            _tainted(tree, rec, counts, "help")
             return parsed
+    _tainted(tree, rec, reply.counts, "help")
+    _tainted(tree, rec, reply.err_counts, "help (stderr)")
     tree.incomplete("help: the answer is not a help text (exit %d)" % reply.code, rec)
     return None
 
@@ -1525,7 +1540,9 @@ def cmd_tree(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
             if left is not None:
                 warn("the target's container or scratch folder may be left behind: %s (mcp_cmd.py down removes the run's containers by label)" % left)
     if ctx.dry:
-        return 0
+        for text in ctx.refusals:
+            warn(text)
+        return 4 if ctx.refusals else 0
     seconds = time.monotonic() - began
     document = tree_document(ctx, tree, seconds)
     write_json_atomic(ctx.cli_dir / "tree.json", document)
