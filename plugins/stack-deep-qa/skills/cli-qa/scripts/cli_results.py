@@ -11,6 +11,9 @@
   echo of the input: it is listed in `other` with `echo: true`, never as a candidate).
 - A candidate needs **the same signature in two clean-state runs** of the same command (`cli_cmd.py` repeats a run that looks suspicious in a fresh container, `--repeat`, default 2): a signature seen once
   is listed in `other` as `seen_once`, and a signature that the repeat did not show is `not_reproduced`. Neither is a candidate. `reproductions` is `{passed, attempts}` of the group.
+- `fuzz/results/<n>/result.json` (`cli_fuzz.py run`, `schema: deep-qa/cli-fuzz@1`): `fuzz-crash` (a crash the fuzz driver found, **minimized and reproduced twice** with the same crash id; 1, high). A crash that was
+  not minimized or reproduced fewer than twice is listed in `other`; a fuzz run that did not finish (`incomplete`, `failed`, `refused`, `not_cleaned`, an unreadable file) is a failed run, never "no crash"; `unsupported`
+  is a note.
 - `flags.json` (`cli_discover.py flags`): `flag-drift` (a flag declared in code and absent from the help, or shown by the help and not declared in code; static, 2, low).
 - `tui/session.json` and `tui/snapshots/*.json` (`tui_cmd.py`): `tui-crash` (the program under the terminal driver ended by a crash signal, or ended with a panic or a trace on its last
   screen; 1, high), `hostile-output` from the session's counts (the raw bytes of a tmux capture, or the clipboard and title state of tui-test) and `tui-snapshot-diff` (a snapshot that differs from
@@ -59,8 +62,9 @@ MAX_CANDIDATES = 500
 MAX_OTHER = 100
 TITLE_CHARS = 120
 EXCERPT_CHARS = 600
-LEVEL = {"crash": 1, "hang": 1, "happy-path-nonzero": 1, "stack-trace": 1, "hostile-output": 1, "flag-drift": 2, "tui-crash": 1, "tui-snapshot-diff": 2}
-SEVERITY = {"crash": "high", "hang": "medium", "happy-path-nonzero": "medium", "stack-trace": "low", "hostile-output": "medium", "flag-drift": "low", "tui-crash": "high",
+FUZZ_SCHEMA = "deep-qa/cli-fuzz@1"
+LEVEL = {"fuzz-crash": 1, "crash": 1, "hang": 1, "happy-path-nonzero": 1, "stack-trace": 1, "hostile-output": 1, "flag-drift": 2, "tui-crash": 1, "tui-snapshot-diff": 2}
+SEVERITY = {"fuzz-crash": "high", "crash": "high", "hang": "medium", "happy-path-nonzero": "medium", "stack-trace": "low", "hostile-output": "medium", "flag-drift": "low", "tui-crash": "high",
             "tui-snapshot-diff": "low"}
 REPEATS_NEEDED = 2                            # the same signature in this many clean-state runs of one command
 
@@ -405,6 +409,39 @@ class _Collector:
                              "counts": _dict(run.get("counts")), "argv": _words(argv)},
                      excerpt=suspect["excerpt"], passed=passed, attempts=attempts)
 
+    # ---- the fuzz runs
+    def fuzz(self) -> None:
+        folder = self.folder / "fuzz" / "results"
+        for entry in sorted((p for p in _listing(folder) if re.fullmatch(r"\d{1,9}", p.name)), key=lambda p: int(p.name))[:LIMITS["runs"]]:
+            name = "fuzz/results/%s/result.json" % entry.name
+            result = self.read(entry / "result.json", FUZZ_SCHEMA)
+            if not isinstance(result, dict):
+                continue
+            status = _str(result.get("status"))
+            if status == "unsupported":
+                self.note("fuzz run %s was not made: %s" % (entry.name, _clip(result.get("why"), 160)), oracle="fuzz-crash", unsupported=True)
+                continue
+            if status != "ok" or result.get("complete") is not True:
+                self.failed(name, "the fuzz run did not finish (%s: %s)" % (status or "no status", _clip(result.get("why"), 120)), "run it again: a fuzz run that did not finish is not a clean run")
+                continue
+            crash = _dict(result.get("crash"))
+            if not crash:
+                continue
+            repro = _dict(crash.get("reproductions"))
+            passed, attempts = _int(repro.get("passed")) or 0, _int(repro.get("attempts")) or 0
+            if crash.get("minimized") is not True or passed < REPEATS_NEEDED:
+                self.note("a fuzz crash (%s) was found but is not confirmed: %s, reproduced %d of %d times; it needs a minimized input and two identical reproductions" % (
+                    _clip(crash.get("id"), 24), "minimized" if crash.get("minimized") is True else "not minimized", passed, attempts), oracle="fuzz-crash", not_reproduced=True)
+                continue
+            sig = "%s at %s" % (_clip(crash.get("signal"), 120), _clip(crash.get("first_frame"), 80))
+            words = _words(_list(crash.get("argv")))
+            self.add("fuzz-crash", "/", sig, title="the fuzzed command line makes the program crash: %s" % _clip(crash.get("signal"), 80),
+                     expected="a bad command line is answered with a usage error and an exit code, never a crash", actual="%s at %s" % (_clip(crash.get("signal"), 100), _clip(crash.get("first_frame"), 80)),
+                     steps=["run cli_fuzz.py run --lang %s with the run's seeds (deep mode)" % _clip(result.get("lang"), 10), "run the minimized input again in a fresh container: the same crash (%d of %d)" % (passed, attempts)],
+                     source={"fuzz": entry.name, "lang": _clip(result.get("lang"), 10), "crash_id": _clip(crash.get("id"), 24), "input_sha256": _clip(crash.get("input_sha256"), 64), "input_bytes": _int(crash.get("input_bytes")),
+                             "argv": words, "executions": _int(result.get("executions"))},
+                     excerpt=_str(crash.get("excerpt")), passed=passed, attempts=attempts)
+
     # ---- flags that the code and the help disagree about
     def flags(self) -> None:
         document = self.read(self.folder / "flags.json", FLAGS_SCHEMA)
@@ -534,6 +571,7 @@ def candidates(folder: Path, *, run_dir: Path) -> dict:
         collector = _Collector(run_dir, folder)
         collector.read_tree()
         collector.runs()
+        collector.fuzz()
         collector.flags()
         session = collector.read(folder / "tui" / "session.json", SESSION_SCHEMA)          # the target name of the baselines comes from the session
         collector.session(session)

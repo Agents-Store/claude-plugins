@@ -70,8 +70,9 @@ TOOL_LABEL = "deep-qa" + ".tool"     # joined here for the same reason; `sandbox
 # The Node tools of the MCP surface (plan 5): each is an npm folder from the lock that runs under the pinned `node` inside a `debian-slim` container
 # named `qa-<run>-node-<tool>`. They are the only containers that may share the namespace of a run's MCP target (`container:qa-<run>-mcp`).
 NODE_TOOLS = frozenset({"inspector", "conformance", "mcp-proxy"})
-# A release binary that is mounted read-only into a target's own container (plan 5, Task 11): the TUI driver runs next to the program it drives, so the PTY and the program share the sandbox.
-TARGET_MOUNT_TOOLS = frozenset({"tui-test"})
+# A pinned install that is mounted read-only into a target's own container (plan 5, Tasks 11 and 12): the TUI driver runs next to the program it drives, so the PTY and the program share the sandbox; the
+# bats trio runs the written regression files next to the CLI they call; the Hypothesis site is put on the PYTHONPATH of the image that holds the project's own Python.
+TARGET_MOUNT_TOOLS = frozenset({"tui-test", "bats", "bats-support", "bats-assert", "hypothesis"})
 NODE_IMAGE = "debian-slim"            # the plain image a Node tool runs in; Node itself and the npm folder are mounted read-only
 NODE_RUNTIME = "node"                 # the lock entry of the pinned Node
 NODE_HOME = "/qa/home"                # the private memory folder that is a Node tool's HOME and working folder
@@ -1311,7 +1312,7 @@ def check_tool_mount(mount: Mount, lock: dict, environ: Mapping[str, str]) -> No
     name = mount.dst.rsplit("/", 1)[-1] if isinstance(mount.dst, str) else ""
     if (not isinstance(mount, Mount) or mount.mode != "ro" or mount.dst != OPT_DIR + "/" + name
             or (name != NODE_RUNTIME and name not in NODE_TOOLS and name not in TARGET_MOUNT_TOOLS)):
-        raise ValueError("a tool mount is a read-only mount of the pinned node, of a Node tool or of the TUI driver at /opt/<name>")
+        raise ValueError("a tool mount is a read-only mount of the pinned node, of a Node tool or of a pinned target-side tool (the TUI driver, the bats trio, Hypothesis) at /opt/<name>")
     entry = _entry(name, lock)
     install = os.path.join(os.path.realpath(os.fspath(tools_dir(environ))), name, entry["version"])
     expected = install

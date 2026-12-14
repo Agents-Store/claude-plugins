@@ -1,0 +1,54 @@
+# Fuzzing the CLI (deep mode)
+
+Fuzzing sends a great many inputs, so `cli_fuzz.py run` **refuses unless the run's mode is `deep`** (exit 4, the mode is in the message; a run with no readable plan counts as not deep). It runs in the
+runner (`--network none`, a read-only root, a wall-clock timeout, the scratch folder as the only writable mount) inside `qa_guard.py run --class active-scan`. The class is declared by the wrapper; the guard
+does not read `go test -fuzz`, `cargo fuzz` or a Python script, so that declaration is its only control, the same trust gap the README states for an agent-declared command.
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/scripts/cli_discover.py" --root . tree --run "$RUN" --target cli:shopctl
+python3 "${CLAUDE_SKILL_DIR}/scripts/cli_fuzz.py" --root . corpus --run "$RUN"
+python3 "${CLAUDE_SKILL_DIR}/scripts/cli_fuzz.py" --root . run --run "$RUN" --target cli:shopctl --lang go --budget 120
+python3 "${CLAUDE_SKILL_DIR}/scripts/cli_fuzz.py" --root . run --run "$RUN" --target cli:shopctl --lang go --budget 300 --package cmd/shopctl --entry cobra:rootCmd --minimize 20
+python3 "${CLAUDE_SKILL_DIR}/scripts/cli_fuzz.py" --root . run --run "$RUN" --target cli:shopctl --lang python --main src/shop/cli.py --budget 120
+python3 "${CLAUDE_SKILL_DIR}/scripts/cli_fuzz.py" --root . run --run "$RUN" --lang go --budget 60 --dry-run
+python3 "${CLAUDE_SKILL_DIR}/scripts/cli_results.py" --root . candidates --run "$RUN" --dir ".deep-qa/runs/$RUN/cli"
+```
+
+## Seeds
+
+`corpus` reads `runs/<run>/cli/tree.json` and writes `runs/<run>/cli/fuzz/seeds.json` (under `.deep-qa/`, never in the plugin tree; at most 300 seeds and 256 KiB): the bare command (`missing-required`
+when the command has a required argument), each flag alone with a typed placeholder, the boundary values of every flag that takes a value (empty, `0`, `-1`, 2^31, 2^63, a string of 1,000 characters, a path
+with `..`), flags whose help says they exclude each other, and one standard-input blob. Every seed is built **at run time from fragments and the run's nonce**: no corpus of attack strings is kept in a file, a
+fixture or a test. The standard-input seed is for `cli_cmd.py run --stdin FILE` (the Go and Python harnesses fuzz the command line).
+
+## The harnesses
+
+- **Go** (`--lang go`): a generated `FuzzRun(f *testing.F)` in a copy of the project (never in the project) takes a blob, splits it at NUL into the words of a command line and runs the command object:
+  `cobra:NAME` (the one `var NAME = &cobra.Command{` of the package, found by the harness) or `--entry func:NAME` (`func(args []string)`), `func-int:NAME`, `func-err:NAME`. The run is
+  `go test -mod=vendor -run=^$ -fuzz=FuzzRun -fuzztime=<budget>s -fuzzminimizetime=<minimize>s` with the caches in the scratch folder. The seeds are corpus files whose every byte is a `\xNN` escape.
+  `unsupported` when the module is not vendored (`vendor/modules.txt`: the container has no network, so `go mod vendor` and commit it), when the target is a `binary` (the pinned `debian-slim` has no Go) and
+  when the image has no `go`.
+- **Python** (`--lang python --main FILE`): `python_harness_text(main_path)` is a Hypothesis test, `@given(st.lists(st.text()))`, over the project's `main(argv)`. `SystemExit` (what an argument parser
+  does with a usage error or `--help`) and `argparse.ArgumentError` are allowed; every other exception is a crash. The pinned Hypothesis site is mounted read-only under the runner's tool folder and put on `PYTHONPATH`.
+  `unsupported` unless the image has Python 3.12 (the pinned wheels).
+- **Not supported here**: Rust (`cargo fuzz`), JavaScript fuzzers, Atheris, and Hypothesis outside a container.
+
+## A crash is two reproductions of a minimized input
+
+The fuzz run's failing input is minimized by the fuzzer (Go: within `--minimize` seconds; Hypothesis shrinks). It is then run again **twice, each in a fresh container with a freshly staged copy**, and
+counts only when both crash with the same `crash_id(input_sha, signal_text, first_frame)`. The signal text is the first `panic:` line (or the exception type), numbers and ids written as `N`; the first frame
+is the first project file in the trace. The oracle is `fuzz-crash` (level 1, high). A crash that reproduced fewer than twice is listed in `other` and is not a candidate.
+
+## Incomplete is not clean
+
+A fuzz run that did not finish (a timeout, a build that failed, no execution count, an output that cannot be read, a container that was not confirmed gone, an output over 400 KiB) is
+`incomplete` or `not_cleaned`, exit 4, and a failed run in the importer; it is never "no crash". `unsupported` is a note, not a pass.
+
+## What the result keeps
+
+`runs/<run>/cli/fuzz/results/<n>/result.json` (`deep-qa/cli-fuzz@1`): status, budget, executions, and for a crash its id, signal, first frame, the SHA-256, the first 1 KiB as hex and the cleaned words of the
+input, whether it was minimized and how often it reproduced. The output of the container is untrusted: it goes through `termtext.clean`, the document is masked on its parsed form, and the raw bytes
+go only to `quarantine/fuzz-<n>.raw` (mode 0600).
+
+UNVERIFIED until Task 19 (fallback in brackets): the Go driver's output lines (`Failing input written to`, `execs:`); `go test` in a read-only image with `GOTMPDIR` in the scratch folder; Hypothesis'
+final replay writes the minimal `crash.json` (a flaky replay is a note and not a candidate).

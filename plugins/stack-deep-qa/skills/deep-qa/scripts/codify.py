@@ -14,7 +14,12 @@ resets or checks out anything in the main worktree, and never touches `package.j
 dependencies it prints. MCP: for the server of a run that has an inventory, `plan` generates `tests/deep_qa/test_mcp_<name>.py` (a Python server: the SDK client in memory, `pytest-asyncio`) or
 `tests/deep-qa/mcp-<name>.test.ts` (a TypeScript one: `createMcpHandler` and a fetch-overriding `StreamableHTTPClientTransport`, vitest) with a `tools/list` hash snapshot, a plain and a wrong-typed call
 per tool and a negative test for each confirmed probe finding (`mcp_codify.py`); a server in another language is listed under `mcp.unsupported` with the reason and nothing is written for it. The file
-carries the spec revision of the run and its dev dependencies with their pinned versions, which `dev_dependencies` prints too. Exit codes: 0 ok, 1 git or the ledger failed after the checks (branch and worktree stay),
+carries the spec revision of the run and its dev dependencies with their pinned versions, which `dev_dependencies` prints too. CLI: for a run of the CLI whose expectation held (a `cli/runs/<n>.json` whose `expect` equals its
+exit, benign input, the same exit in every record of the command) and for a terminal session whose steps all passed (the tui-test driver), `plan` generates `tests/bats/deep-qa/<name>.bats` (`bats_text`: a `@test` that
+`run`s the argv and asserts the exit and the output, or the tui-test commands of the session) into `runs/<run>/cli/bats/candidates/`; **every value is written as one single-quoted shell word or the case is dropped with a note**
+(`shell_word`: no NUL, newline, other control, format or line-separator character), names are letters, digits and `._-`. A file goes into `files` only after `cli_cmd.py regress` ran it in the runner and the newest
+result that names it says it passed, with the SHA-256 that was generated (`_passed_bats`, as `_passed_hurl` does for Hurl); `plan["bats"]` lists what is staged, passed, not passed and dropped. The files print the pinned
+bats trio (nothing is vendored into the project); `BATS_LIB_PATH` names where the libraries are. Exit codes: 0 ok, 1 git or the ledger failed after the checks (branch and worktree stay),
 2 usage, 3 needs `--yes`, 4 refused or nothing to codify, 5 unreadable state.
 """
 from __future__ import annotations
@@ -31,19 +36,22 @@ import posixpath
 import re
 import shlex
 import stat
+import unicodedata
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 _HERE = str(Path(__file__).resolve().parent)
 _WEBQA = str(Path(__file__).resolve().parents[2] / "web-qa" / "scripts")
 _MOBQA = str(Path(__file__).resolve().parents[2] / "mobile-qa" / "scripts")
 _MCPQA = str(Path(__file__).resolve().parents[2] / "mcp-qa" / "scripts")
-for _folder in (_HERE, _WEBQA, _MOBQA, _MCPQA):
+_CLIQA = str(Path(__file__).resolve().parents[2] / "cli-qa" / "scripts")
+for _folder in (_HERE, _WEBQA, _MOBQA, _MCPQA, _CLIQA):
     if _folder not in sys.path:
         sys.path.insert(0, _folder)
 
 import app_model  # noqa: E402
 import build_app  # noqa: E402
+import cli_results  # noqa: E402
 import cmdkit  # noqa: E402
 import flows  # noqa: E402
 import maestro_cmd  # noqa: E402
@@ -51,15 +59,18 @@ import mcp_codify  # noqa: E402
 import mobile_results  # noqa: E402
 import provision  # noqa: E402
 import pw_project  # noqa: E402
+import target_run  # noqa: E402
+import tui_cmd  # noqa: E402
 from app_model import Exit  # noqa: E402
 from common import guard_argv, paths, read_bounded_json  # noqa: E402
-from masking import mask_text, mask_text_keep_refs  # noqa: E402
+from masking import mask_text, mask_text_keep_refs, plain_text  # noqa: E402
 import secret_file  # noqa: E402
 import secrets_scrub  # noqa: E402
 
 BRANCH_PREFIX = "deep-qa/"
 HURL_DIR = "tests/hurl/deep-qa"
 MAESTRO_DIR = ".maestro/deep-qa"
+BATS_DIR = "tests/bats/deep-qa"         # the bats regression files of CLI runs and terminal sessions (written by `bats_text`, run by `cli_cmd.py regress`)
 MAESTRO_RUNS = "mobile/maestro"         # `maestro_cmd.py test` writes runs/<run>/mobile/maestro/<n>/report.xml
 MAESTRO_FLOWS = "mobile/flows"
 MCP_DIR = "mcp"                         # runs/<run>/mcp/ is where `mcp_cmd.py` and `mcp_probe.py` leave their files
@@ -351,8 +362,364 @@ def _mcp_files(root: Path, run_dir: Path, run_id: str, add) -> Tuple[List[Dict[s
     return built.unsupported, built.notes, built.dev_dependencies
 
 
+# ---------------------------------------------------------------- bats regression files from CLI runs and terminal sessions
+
+BATS_SCHEMA = "deep-qa/bats@1"
+BATS_RESULTS = "cli/bats"                # `cli_cmd.py regress` writes cli/bats/<n>/result.json
+BATS_STAGED = "cli/bats/candidates"      # what `plan` generates, written into the run folder (as the MCP files are) so that `write` reads and checks it like any other source
+BATS_TOOL_NAMES = ("bats", "bats-support", "bats-assert")
+BATS_LABELS = {"bats": "bats-core", "bats-support": "bats-support", "bats-assert": "bats-assert"}
+MAX_BATS_CASES = 100
+MAX_CASE_RECORDS = 2000
+MAX_BATS_VALUE = 2000                    # characters of one value in a generated file
+MAX_BATS_OUTPUT = 400                    # characters of an expected output line
+_SAFE_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", re.ASCII)       # a file name, a session name: letters, digits and ._-
+_TITLE_WORD_RE = re.compile(r"[A-Za-z0-9._:-]{1,40}", re.ASCII)               # a word that may stand in the title of a test
+_UNWRITABLE = frozenset(("Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"))           # control, format, surrogate, private, unassigned, line and paragraph separators
+_TUI_KINDS = {"expect-text": "expect_text", "wait-exit": "wait_exit", "expect-exit": "expect_exit"}
+_TUI_TIMED = frozenset(("expect_text", "wait_exit", "expect_exit"))
+_SHA40_RE = re.compile(r"[0-9a-f]{40}", re.ASCII)
+_VERSION_WORD_RE = re.compile(r"[0-9A-Za-z][0-9A-Za-z._-]{0,30}", re.ASCII)
+
+
+def shell_word(value: object) -> str:
+    """`value` as ONE shell word: single-quoted, a quote written as `'\\''`. ValueError for what cannot be written safely: not a string, longer than `MAX_BATS_VALUE`, or holding a NUL, a newline or carriage
+    return, any other control character, a format character (zero width, bidi), a line or paragraph separator (U+2028, U+2029), a surrogate, a private-use or an unassigned code point. Inside single quotes `$`,
+    a backtick, `;`, `|`, `&&`, a double quote and a backslash are plain text; the line characters are refused because bats reads its file line by line (a value with a newline could start a line of its
+    own, even one that reads `@test`), and a NUL ends a shell word silently."""
+    if not isinstance(value, str):
+        raise ValueError("a value is text")
+    if len(value) > MAX_BATS_VALUE:
+        raise ValueError("a value of more than %d characters is not written" % MAX_BATS_VALUE)
+    for char in value:
+        if unicodedata.category(char) in _UNWRITABLE:
+            raise ValueError("a value with a control, line, format or unassigned character (U+%04X) is not written" % ord(char))
+    return "'" + value.replace("'", "'\\''") + "'"
+
+
+def _words(value: object, label: str, low: int, high: int) -> List[str]:
+    if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
+        raise ValueError("%s is a list of words" % label)
+    items = list(value)
+    if not low <= len(items) <= high:
+        raise ValueError("%s is %d to %d words" % (label, low, high))
+    return [shell_word(item) for item in items]
+
+
+def bats_pins() -> List[Tuple[str, str, str, str]]:
+    """`[(tool, label, version, commit)]` of the bats trio, read from `tools.lock.json`: the versions and the commits the generated files print."""
+    try:
+        tools = provision.load_lock()["tools"]
+        found = []
+        for name in BATS_TOOL_NAMES:
+            entry = tools[name]
+            version, commit = str(entry["version"]), str(entry["commit"])
+            if _VERSION_WORD_RE.fullmatch(version) is None or _SHA40_RE.fullmatch(commit) is None:
+                raise ValueError("the pin of %s is not a version and a 40-digit commit" % name)
+            found.append((name, BATS_LABELS[name], version, commit))
+        return found
+    except (provision.IntegrityError, KeyError, TypeError) as exc:
+        raise ValueError("tools.lock.json has no pins for the bats trio (%s)" % type(exc).__name__) from None
+
+
+def _title(words: Sequence[object], fallback: str) -> str:
+    """The title of a test: the plain words of the command when every one is plain, else the file's own safe name. A title is never a value that came from the program."""
+    if words and all(isinstance(w, str) and _TITLE_WORD_RE.fullmatch(w) for w in words) and len(" ".join(words)) <= 60:
+        return " ".join(words)
+    return fallback
+
+
+def bats_header(run_id: str) -> List[str]:
+    if not isinstance(run_id, str) or paths.RUN_ID_RE.fullmatch(run_id) is None:
+        raise ValueError("a case names the run it came from")
+    lines = ["#!/usr/bin/env bats", "# %s: written by stack-deep-qa from run %s. A regression test of the command line; it ran and passed before it was written." % (BATS_SCHEMA, run_id),
+             "# Dev dependencies, pinned to a commit (nothing is vendored into this project; install them yourself):"]
+    for _name, label, version, commit in bats_pins():
+        lines.append("#   %s v%s at %s" % (label, version, commit))
+    lines += ["# Point BATS_LIB_PATH at the folder that holds the bats-support and bats-assert folders, then run: bats tests/bats/deep-qa", "",
+              "bats_require_minimum_version 1.5.0", "bats_load_library bats-support", "bats_load_library bats-assert", ""]
+    return lines
+
+
+def bats_text(case: Mapping) -> str:
+    """The text of one `.bats` file for one case. `case` is `{kind: "cli", name, run, program, argv, expect, stdout?, stdout_mode?}` (a confirmed run of the CLI: `run` of the argv, `assert_success` or
+    `assert_failure N`, and `assert_output` when an output was kept) or `{kind: "tui", name, run, program, steps: [{action, value}]}` (a terminal session whose steps all passed: the tui-test commands of
+    `tui_cmd.TUI_COMMANDS`). Every value (a program word, an argv word, an expected output, the text a step typed) is written as ONE single-quoted shell word (`shell_word`), never raw; the names are
+    letters, digits and `._-`; the title of a test is plain words or the name. ValueError for a case that holds a value that cannot be written safely: nothing is written for it (the caller drops the case
+    and leaves a note). The text is the same for the same case: no clock, no nonce."""
+    if not isinstance(case, Mapping):
+        raise ValueError("a case is a mapping")
+    kind, name = case.get("kind"), case.get("name")
+    if kind not in ("cli", "tui"):
+        raise ValueError("a case is a CLI run or a terminal session")
+    if not isinstance(name, str) or _SAFE_NAME_RE.fullmatch(name) is None:
+        raise ValueError("the name of a case is letters, digits and ._-")
+    program = _words(case.get("program"), "the program", 1, 32)
+    raw_program = list(case["program"])
+    if raw_program[0] == "" or str(raw_program[0]).startswith("-"):
+        raise ValueError("the first word of the program is not an option")
+    lines = bats_header(case.get("run"))
+    lines.append("QA_PROGRAM=(%s)" % " ".join(program))
+    if kind == "cli":
+        argv = _words(case.get("argv", []), "argv", 0, 64)
+        expect = case.get("expect")
+        if not isinstance(expect, int) or isinstance(expect, bool) or not 0 <= expect <= 122:
+            raise ValueError("the expected exit is 0 to 122")
+        lines += ["", '@test "%s" {' % _title(["cli"] + list(case["argv"]), "cli %s" % name),
+                  "  run --separate-stderr -- \"${QA_PROGRAM[@]}\"%s" % "".join(" " + w for w in argv),
+                  "  assert_success" if expect == 0 else "  assert_failure %d" % expect]
+        if case.get("stdout") is not None:
+            mode = case.get("stdout_mode")
+            if mode not in ("exact", "partial"):
+                raise ValueError("an expected output is exact or partial")
+            lines.append("  assert_output%s -- %s" % (" --partial" if mode == "partial" else "", shell_word(case["stdout"])))
+        lines.append("}")
+    else:
+        session = case.get("session")
+        if not isinstance(session, str) or _SAFE_NAME_RE.fullmatch(session) is None:
+            raise ValueError("the session name of a case is letters, digits and ._-")
+        steps = case.get("steps")
+        if isinstance(steps, (str, bytes)) or not isinstance(steps, Sequence) or not 1 <= len(steps) <= tui_cmd.MAX_STEPS:
+            raise ValueError("a terminal case has 1 to %d steps" % tui_cmd.MAX_STEPS)
+        lines += ['TUI_TEST="${TUI_TEST:-tui-test}"', "", '@test "%s" {' % "tui %s" % name,
+                  "  \"$TUI_TEST\" %s \"${QA_PROGRAM[@]}\" &" % " ".join(shell_word(w) for w in tui_cmd.tui_words("run", session=session)), "  QA_TUI_PID=$!"]
+        for step in steps:
+            if not isinstance(step, Mapping) or step.get("action") not in tui_cmd.STEPS:
+                raise ValueError("a step is one of %s" % ", ".join(tui_cmd.STEPS))
+            action, value = step["action"], step.get("value")
+            kind_word = _TUI_KINDS.get(action, action)
+            if action in ("wait-exit",):
+                values: List[str] = []
+            elif isinstance(value, str):
+                values = [value]
+            else:
+                raise ValueError("a %s step has a value" % action)
+            words = tui_cmd.tui_words(kind_word, *values, session=session, timeout_ms=30000 if kind_word in _TUI_TIMED else None)
+            lines += ["  run \"$TUI_TEST\" %s" % " ".join(shell_word(w) for w in words), "  assert_success"]
+        lines += ["  run \"$TUI_TEST\" %s" % " ".join(shell_word(w) for w in tui_cmd.tui_words("close", session=session)), "  assert_success", '  wait "$QA_TUI_PID" || true', "}"]
+    return "\n".join(lines) + "\n"
+
+
+def _expected_output(root: Path, text: object) -> Optional[Tuple[str, str]]:
+    """`(mode, text)` for the `assert_output` of a run: the whole output when it is one short line, else the first line of it (`partial`); None when the output holds anything that was masked, changed by the
+    sanitizer or looks like a secret, or has no line to assert. Only what a shell word can carry is returned (the caller still writes it through `shell_word`)."""
+    if not isinstance(text, str):
+        return None
+    body = text.replace("\r\n", "\n").rstrip("\n")
+    if not body.strip() or "***" in body or mask_text_keep_refs(body) != body or secrets_scrub.holds_value(body, root):
+        return None
+    lines = body.split("\n")
+    if len(lines) == 1 and len(body) <= MAX_BATS_OUTPUT:
+        return "exact", body
+    first = next((line.strip() for line in lines if line.strip()), "")
+    return ("partial", first) if first and len(first) <= MAX_BATS_OUTPUT else None
+
+
+def _read_run_json(run_dir: Path, rel: str) -> object:
+    """The JSON of a plain file of the run folder (no link on the way); None when it is missing, a link, too large or not JSON."""
+    path = _regular(run_dir, rel)
+    if path is None:
+        return None
+    try:
+        return read_bounded_json(path, MAX_REPORT_BYTES, MAX_REPORT_DEPTH)
+    except (ValueError, OSError, RecursionError):
+        return None
+
+
+def _program_of(root: Path, target: object, cache: Dict[str, Optional[List[str]]], notes: List[str]) -> Optional[List[str]]:
+    """The words that start the program of the CLI target in the confirmed scope (`launch.run`): the first word of every `run` of the generated file. None, with a note, when the scope or the target is not usable."""
+    key = target if isinstance(target, str) else ""
+    if key not in cache:
+        try:
+            launch = target_run.launch_of(cmdkit.need_scope(root), key, root=root)
+            cache[key] = list(launch.run) if launch.transport is None and launch.run else None
+            if cache[key] is None:
+                notes.append("%s has no program to run: no regression file" % plain_text(key, 60))
+        except (cmdkit.Stop, target_run.Refused, ValueError) as exc:
+            cache[key] = None
+            notes.append("the program of %s is not known (%s): no regression file" % (plain_text(key, 60), plain_text(str(getattr(exc, "message", exc)), 100)))
+    return cache[key]
+
+
+def _cli_cases(root: Path, run_dir: Path, run_id: str, notes: List[str], dropped: List[Dict[str, str]]) -> List[Dict[str, Any]]:
+    """One case for each command whose runs all held what the run expected: `status: ok`, an `expect` that equals the exit, benign input, no timeout, no standard input, and the same exit in every record of
+    the command (a command that once exited otherwise is not confirmed). The newest record gives the output."""
+    folder = run_dir / "cli" / "runs"
+    names = sorted((n for n in (_listing(folder) or []) if re.fullmatch(r"[0-9]{1,9}\.json", n)), key=lambda n: int(n.split(".")[0]))[:MAX_CASE_RECORDS]
+    groups: Dict[Tuple[str, ...], List[Dict[str, Any]]] = {}
+    for name in names:
+        document = _read_run_json(run_dir, "cli/runs/" + name)
+        if isinstance(document, dict) and document.get("schema") == cli_results.RUN_SCHEMA and isinstance(document.get("argv"), list) and all(isinstance(w, str) for w in document["argv"]):
+            groups.setdefault(tuple(document["argv"]), []).append(document)
+    cases: List[Dict[str, Any]] = []
+    cache: Dict[str, Optional[List[str]]] = {}
+    for argv, records in sorted(groups.items()):
+        finished = [r for r in records if r.get("status") in cli_results.FINISHED]
+        last = finished[-1] if finished else None
+        confirmed = (last is not None and last.get("status") == "ok" and isinstance(last.get("expect"), int) and not isinstance(last.get("expect"), bool) and last.get("exit") == last.get("expect")
+                     and last.get("input") == "benign" and last.get("timed_out") is not True and last.get("stdin_sha256") is None and not last.get("input_counts")
+                     and all(r.get("exit") == last.get("exit") and r.get("status") == "ok" for r in finished))
+        if not confirmed:
+            continue
+        program = _program_of(root, last.get("target"), cache, notes)
+        if program is None:
+            continue
+        name = "cli-" + hashlib.sha256("\x00".join(argv).encode("utf-8", "surrogatepass")).hexdigest()[:12]
+        case: Dict[str, Any] = {"kind": "cli", "name": name, "run": run_id, "program": program, "argv": list(argv), "expect": last["exit"], "source": "runs/%s.json" % last.get("n")}
+        expected = _expected_output(root, last.get("stdout")) if not last.get("counts") and not any(_dict(last.get("truncated")).values()) else None
+        if expected is not None:
+            case["stdout_mode"], case["stdout"] = expected
+        cases.append(case)
+    return cases
+
+
+def _dict(value: object) -> Dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _tui_cases(root: Path, run_dir: Path, run_id: str, notes: List[str], dropped: List[Dict[str, str]]) -> List[Dict[str, Any]]:
+    """The terminal session of the run as one case, when it is one that passed: the tui-test driver, a complete session (no failed step, no snapshot or removal that went wrong), at least one step, every step
+    file there with `status: ok`, and no crash signal at the end. A tmux session has no bats form (the tui-test commands are what the file calls) and is left out with a note."""
+    session = _read_run_json(run_dir, "cli/tui/session.json")
+    if not isinstance(session, dict) or session.get("schema") != cli_results.SESSION_SCHEMA:
+        return []
+    if session.get("driver") != "tui-test":
+        notes.append("the terminal session ran under %s: only a tui-test session becomes a bats file" % plain_text(str(session.get("driver")), 20))
+        return []
+    count = session.get("steps")
+    if session.get("complete") is not True or not isinstance(count, int) or isinstance(count, bool) or not 1 <= count <= tui_cmd.MAX_STEPS:
+        notes.append("the terminal session is incomplete or has no steps: no regression file")
+        return []
+    ended = _dict(session.get("exit"))
+    if isinstance(ended.get("code"), int) and cli_results.crash_signal(ended["code"]) is not None:
+        notes.append("the terminal program was killed by a signal: no regression file")
+        return []
+    steps: List[Dict[str, Any]] = []
+    for n in range(1, count + 1):
+        step = _read_run_json(run_dir, "cli/tui/steps/%d.json" % n)
+        if not (isinstance(step, dict) and step.get("schema") == tui_cmd.STEP_SCHEMA and step.get("status") == "ok" and step.get("action") in tui_cmd.STEPS):
+            notes.append("step %d of the terminal session is missing or did not pass: no regression file" % n)
+            return []
+        steps.append({"action": step["action"], "value": step.get("value")})
+    program = session.get("program")
+    if not isinstance(program, list) or not program or not all(isinstance(w, str) for w in program):
+        return []
+    digest = hashlib.sha256(json.dumps([program, steps], sort_keys=True).encode("utf-8", "surrogatepass")).hexdigest()
+    return [{"kind": "tui", "name": "tui-" + digest[:12], "session": "qa-" + digest[12:20], "run": run_id, "program": list(program), "steps": steps, "source": "cli/tui/session.json"}]
+
+
+def _bats_text_checked(root: Path, case: Dict[str, Any], notes: List[str], dropped: List[Dict[str, str]]) -> Optional[str]:
+    """The text of the case, or None when it cannot be written. A value that `shell_word` refuses drops the CASE (an argv word, a program word, a typed text); an expected OUTPUT that it refuses, or that the
+    masker or the project's secret values would change, only drops the assertion (the exit code is still asserted) and says so. A file that would still hold anything the masker or a secret value
+    changes is dropped too, so that `write` never meets it."""
+    plain = {k: v for k, v in case.items() if k not in ("stdout", "stdout_mode")}
+    last = ""
+    for trial in ([case, plain] if case.get("stdout") is not None else [plain]):
+        try:
+            text = bats_text(trial)
+        except ValueError as exc:
+            last = plain_text(str(exc), 160)
+            continue
+        if mask_text_keep_refs(text) != text or secrets_scrub.holds_value(text, root):
+            last = "the file would hold a value that looks like a secret"
+            continue
+        if trial is plain and case.get("stdout") is not None:
+            notes.append("%s: the output is not written (it holds a character or a value that cannot be), so only the exit code is asserted" % case["name"])
+        return text
+    dropped.append({"case": case.get("name", "?"), "reason": last})
+    return None
+
+
+def _stage_candidates(run_dir: Path, texts: Sequence[Tuple[str, str]]) -> None:
+    """Write the generated files to `runs/<run>/cli/bats/candidates/`, and remove the `*.bats` files of an earlier plan that this one did not make. Never through a link."""
+    folder = run_dir / BATS_STAGED
+    for part in ("cli", "cli/bats", BATS_STAGED):
+        here = run_dir / part
+        if os.path.islink(str(here)) or (os.path.lexists(str(here)) and not os.path.isdir(str(here))):
+            raise Exit(4, "%s is a link or not a folder" % part)
+    folder.mkdir(parents=True, exist_ok=True)
+    keep = {name for name, _text in texts}
+    for name in _listing(folder) or []:
+        if name.endswith(".bats") and name not in keep and _regular(run_dir, "%s/%s" % (BATS_STAGED, name)) is not None:
+            os.unlink(str(folder / name))
+    for name, text in texts:
+        target = folder / name
+        if target.is_symlink():
+            raise Exit(4, "%s/%s is a link" % (BATS_STAGED, name))
+        target.write_bytes(text.encode("utf-8"))
+
+
+def _passed_bats(run_dir: Path, wanted: Mapping[str, str]) -> Tuple[Dict[str, Optional[str]], int]:
+    """`({file name: None when it passed, else why not}, unusable)` for the names in `wanted` (name -> the SHA-256 of what `plan` generated). The newest result (the highest `cli/bats/<n>/result.json`) that names a
+    file decides for it, and counts only when that run finished (`status: ok`), the file's own `passed` is true and the SHA-256 it ran is the one generated now (an edited file is not the file that passed).
+    A newest result that cannot be read stops the search: it might have named the file, so an older pass must not decide for it (the rule of `_passed_hurl`)."""
+    skipped = 0
+    folders = _listing(run_dir / BATS_RESULTS) or []
+    numbered = sorted((n for n in folders if re.fullmatch(r"[0-9]{1,9}", n)), key=int, reverse=True)
+    decided: Dict[str, Optional[str]] = {}
+    for count, number in enumerate(numbered):
+        document = _read_run_json(run_dir, "%s/%s/result.json" % (BATS_RESULTS, number)) if count < MAX_REPORTS else None
+        if not isinstance(document, dict) or document.get("schema") != "deep-qa/cli-bats@1" or not isinstance(document.get("files"), dict):
+            skipped += 1
+            break
+        for name, row in document["files"].items():
+            if name not in wanted or name in decided or not isinstance(row, dict):
+                continue
+            if document.get("status") != "ok":
+                decided[name] = "the run did not finish (%s)" % plain_text(str(document.get("status")), 20)
+            elif row.get("sha256") != wanted[name]:
+                decided[name] = "edited since its run: the file that ran is not the file generated now"
+            elif row.get("passed") is True:
+                decided[name] = None
+            else:
+                decided[name] = "it did not pass (%s failed, %s skipped of %s tests)" % (row.get("failed"), row.get("skipped"), row.get("tests"))
+    return decided, skipped
+
+
+def _bats_files(root: Path, run_dir: Path, run_id: str, add) -> Tuple[Dict[str, Any], Dict[str, str]]:
+    """`(the plan's `bats` section, dev dependencies)`: the cases of the run's CLI runs and terminal session, their generated files staged in the run folder, and those that a `cli_cmd.py regress` run passed added
+    to the files `write` copies (`tests/bats/deep-qa/<name>.bats`). Nothing here starts a process."""
+    section: Dict[str, Any] = {"candidates": [], "passed": [], "not_passed": [], "dropped": [], "notes": [], "staged": BATS_STAGED}
+    if _listing(run_dir / "cli") is None:
+        return section, {}
+    notes: List[str] = section["notes"]
+    dropped: List[Dict[str, str]] = section["dropped"]
+    cases = _cli_cases(root, run_dir, run_id, notes, dropped) + _tui_cases(root, run_dir, run_id, notes, dropped)
+    if len(cases) > MAX_BATS_CASES:
+        notes.append("%d cases: the first %d are written" % (len(cases), MAX_BATS_CASES))
+        cases = cases[:MAX_BATS_CASES]
+    texts: List[Tuple[str, str]] = []
+    kinds: Dict[str, str] = {}
+    for case in cases:
+        text = _bats_text_checked(root, case, notes, dropped)
+        if text is not None:
+            texts.append((case["name"] + ".bats", text))
+            kinds[case["name"] + ".bats"] = case["kind"]
+    if texts or os.path.lexists(str(run_dir / BATS_STAGED)):
+        _stage_candidates(run_dir, texts)
+    wanted = {name: hashlib.sha256(text.encode("utf-8")).hexdigest() for name, text in texts}
+    section["candidates"] = [{"name": name, "kind": kinds[name], "sha256": wanted[name]} for name, _text in texts]
+    decided, skipped = _passed_bats(run_dir, wanted)
+    if skipped:
+        notes.append("the newest regression result could not be read: no older result decides for a file")
+    pins: Dict[str, str] = {}
+    for name, _text in texts:
+        reason = decided.get(name, "no `cli_cmd.py regress` run has run it yet")
+        if reason is not None:
+            section["not_passed"].append({"name": name, "reason": reason})
+            continue
+        section["passed"].append(name)
+        add("%s/%s" % (BATS_STAGED, name), "%s/%s" % (BATS_DIR, name), sha256=wanted[name])
+    if section["passed"]:
+        for tool, label, version, commit in bats_pins():
+            pins[label] = "v%s at %s" % (version, commit)
+        if any(kinds[n] == "tui" for n in section["passed"]):
+            pins["tui-test"] = str(provision.load_lock()["tools"]["tui-test"]["version"])
+    return section, pins
+
+
 def plan(root: Path, run_id: str) -> dict:
-    """What `write` would do: `{branch, worktree, files: [{src, dst}], dev_dependencies, skipped, refused, mcp: {unsupported, notes}}`. `src` is
+    """What `write` would do: `{branch, worktree, files: [{src, dst}], dev_dependencies, skipped, refused, mcp: {unsupported, notes}, bats: {candidates, passed, not_passed, dropped, notes}}`. `src` is
     relative to the run folder, `dst` to the project root; a Maestro file's entry also holds the `sha256` of the bytes that were checked, a flow's its `surface`. `refused` lists the Maestro flows that passed
     and were not copied, each `{flow, reason}`. Raises Exit(2) for a run that does not exist."""
     root = Path(root)
@@ -405,6 +772,7 @@ def plan(root: Path, run_id: str) -> dict:
     refused, unreadable = _mobile_files(root, run_dir, run_id, document, add)
     skipped += unreadable
     unsupported, mcp_notes, mcp_pins = _mcp_files(root, run_dir, run_id, add)
+    bats, bats_pins_found = _bats_files(root, run_dir, run_id, add)
 
     pins: Dict[str, str] = {}
     if specs:
@@ -414,9 +782,10 @@ def plan(root: Path, run_id: str) -> dict:
         except (provision.IntegrityError, KeyError, TypeError) as exc:
             raise Exit(5, "tools.lock.json has no pins for %s (%s)" % (", ".join(PINNED), type(exc).__name__))
     pins.update(mcp_pins)
+    pins.update(bats_pins_found)
     branch = BRANCH_PREFIX + run_id
     return {"branch": branch, "worktree": str(root / STATE_FOLDER / run_id), "files": files,
-            "dev_dependencies": pins, "skipped": skipped, "refused": refused, "mcp": {"unsupported": unsupported, "notes": mcp_notes}}
+            "dev_dependencies": pins, "skipped": skipped, "refused": refused, "mcp": {"unsupported": unsupported, "notes": mcp_notes}, "bats": bats}
 
 
 # ---------------------------------------------------------------- the checks of `write`
@@ -510,6 +879,8 @@ def _log_generated(root: Path, run_id: str, branch: str, files: Sequence[Dict[st
             surface = "api"
         elif item["dst"].startswith(MCP_DESTINATIONS):
             surface = "mcp"
+        elif item["dst"].startswith(BATS_DIR + "/"):
+            surface = "cli"
         else:
             continue
         code, _out, _err = RUNNER(guard_argv("--root", str(root), "ledger", "append", "--run", run_id, "--event",
@@ -532,7 +903,10 @@ def cmd_write(args: argparse.Namespace) -> int:
     branch, worktree = result["branch"], Path(result["worktree"])
     if not files:
         reasons = "; ".join("%s: %s" % (u["target"], u["reason"]) for u in result["mcp"]["unsupported"])
-        raise Exit(4, "no passed web flow with a spec, no passed Hurl flow, no passed Maestro flow and no MCP test: nothing to codify" + (" (%s)" % reasons if reasons else ""))
+        waiting = [c["name"] for c in result["bats"]["candidates"]]
+        raise Exit(4, "no passed web flow with a spec, no passed Hurl flow, no passed Maestro flow, no MCP test and no passed bats file: nothing to codify"
+                   + (" (%s)" % reasons if reasons else "")
+                   + (" (%d bats file(s) are staged and wait for `cli_cmd.py regress`: only a file that passed counts)" % len(waiting) if waiting else ""))
     if len(files) > MAX_FILES:
         raise Exit(4, "%d files is more than the %d codify copies at once" % (len(files), MAX_FILES))
     for item in files:                      # whatever flows.json or a report held, nothing leaves the run or the worktree

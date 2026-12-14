@@ -33,6 +33,7 @@ import mcp_probe
 import canary_listener
 import cli_cmd
 import cli_discover
+import cli_fuzz
 import cli_results
 import tui_cmd
 import mcp_lint
@@ -103,6 +104,7 @@ PARSERS = {
     "canary_listener.py": canary_listener.build_parser,
     "cli_discover.py": cli_discover.build_parser,
     "cli_cmd.py": cli_cmd.build_parser,
+    "cli_fuzz.py": cli_fuzz.build_parser,
     "cli_results.py": cli_results.build_parser,
     "tui_cmd.py": tui_cmd.build_parser,
 }

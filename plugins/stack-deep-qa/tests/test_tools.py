@@ -1725,6 +1725,31 @@ class Plan5Classes(unittest.TestCase):
         self.assertIn("mcp-proxy", {tools._base(w) for w in shlex.split(line_re.match(planted).group(1))} & distinctive)
         self.assertGreaterEqual(found, 4)                                                       # the scan bites: the documented wrapper lines of the plugin are found
 
+    def test_the_documented_regress_and_fuzz_wrapper_lines_are_read_by_the_scan_and_the_planted_spelling_with_the_table_name_is_not_clean(self):     # plan 5, task 12
+        """The scan above bites on the bats and fuzz wrappers: their documented lines are found, none carries a table name as an argument, and the one spelling that would (`cli_cmd.py bats`) is caught by the
+        same test, which is why the documentation writes `regress` (the parser accepts both)."""
+        import re
+        line_re = re.compile(r'^\s*(?:\$ )?python3(?: -B)? "?[^ "]*/(?:cli_cmd|cli_fuzz)\.py"?(.*)$')
+        files = [path for pattern in ("skills/*/SKILL.md", "skills/*/references/**/*.md", "agents/*.md", "README.md") for path in PLUGIN.glob(pattern)]
+        regress = fuzz = 0
+        for path in sorted(set(files)):
+            for line in path.read_text(encoding="utf-8").splitlines():
+                match = line_re.match(line)
+                if not match:
+                    continue
+                words = shlex.split(match.group(1))
+                regress += "regress" in words
+                fuzz += "cli_fuzz.py" in line
+                self.assertFalse({tools._base(w).split("@")[0] for w in words} & {"bats", "inspector", "conformance", "tmux", "tui-test", "mcp-proxy"}, (str(path), line))
+        self.assertGreaterEqual(regress, 3)
+        self.assertGreaterEqual(fuzz, 5)
+        planted = 'python3 "${CLAUDE_SKILL_DIR}/scripts/cli_cmd.py" --root . bats --run "$RUN"'
+        self.assertIsNotNone(line_re.match(planted))
+        self.assertIn("bats", {tools._base(w) for w in shlex.split(line_re.match(planted).group(1))})
+        self.assertEqual(required_class(["python3", "cli_cmd.py", "--root", ".", "bats", "--run", "R"]), "mutate")        # the word alone raises the class of the wrapper line
+        self.assertIsNone(required_class(["python3", "cli_cmd.py", "--root", ".", "regress", "--run", "R"]))
+        self.assertIsNone(required_class(["python3", "cli_fuzz.py", "--root", ".", "run", "--run", "R", "--lang", "go", "--budget", "60"]))
+
     def test_the_importer_names_of_plan_5_are_read_only_scripts_only_at_their_exact_paths(self):    # PF-2: `mcp_baseline.py` and the wrappers are not importers
         for name in ("mobile_results", "mcp_results", "mcp_lint", "cli_results", "tg_results"):
             self.assertIn(name + ".py", tools.READ_ONLY_SCRIPTS)

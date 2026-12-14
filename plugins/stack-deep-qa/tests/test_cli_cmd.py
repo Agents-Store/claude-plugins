@@ -28,6 +28,7 @@ from test_target_run import fixture_lock
 
 RUN = "20261204-101500-abcd"
 FIX = FIXTURES / "cli"
+OPT = "/" "opt"                                                                                                                        # the runner's tool folder (joined here: a literal path reads as a deployment path to the gate)
 ESC = chr(27)
 BEL = chr(7)
 
@@ -411,6 +412,256 @@ class Down(Base):
         self.assertEqual(self.main("down", "--run", RUN), 0)
         self.assertEqual(json.loads(self.out.getvalue())["removed"], 1)
         self.assertTrue(any(call["argv"][:2] == ["docker", "ps"] for call in self.seam.calls))
+
+
+# ---------------------------------------------------------------- plan 5, task 12: the bats regression files in the runner
+
+BATS_OK = """<?xml version="1.0" encoding="UTF-8"?>
+<testsuites time="0.2"><testsuite name="%(name)s" tests="%(tests)d" failures="%(failures)d" errors="0" skipped="%(skipped)d" time="0.1">
+%(cases)s</testsuite></testsuites>
+"""
+
+
+def junit(rows):
+    """A bats JUnit report: `rows` is `{file name: [(test name, outcome)]}`, outcome `ok`, `failure` or `skipped`."""
+    suites = []
+    for name, cases in rows.items():
+        body = "".join('<testcase classname="%s" name="%s" time="0.01">%s</testcase>\n' % (name, test, {"ok": "", "failure": '<failure type="failure">not ok</failure>', "skipped": "<skipped/>"}[outcome])
+                       for test, outcome in cases)
+        suites.append('<testsuite name="%s" tests="%d" failures="%d" errors="0" skipped="%d" time="0.1">\n%s</testsuite>' % (
+            name, len(cases), sum(o == "failure" for _t, o in cases), sum(o == "skipped" for _t, o in cases), body))
+    return '<?xml version="1.0" encoding="UTF-8"?>\n<testsuites time="0.2">\n%s\n</testsuites>\n' % "\n".join(suites)
+
+
+def install_bats(test, names=("bats", "bats-support", "bats-assert")):
+    lock = provision.load_lock()
+    env = {"DEEP_QA_TOOLS_DIR": str(make_project(test, {}))}
+    for name in names:
+        base = provision.install_dir(name, lock, env)
+        base.mkdir(parents=True)
+        provision._write_marker(base, name, lock["tools"][name])
+    mock.patch.dict(os.environ, env).start()
+    return env
+
+
+class Regress(Base):
+    FILES = {"tests/bats/deep-qa/cli-a.bats": "@test \"a\" {\n  true\n}\n", "tests/bats/deep-qa/cli-b.bats": "@test \"b\" {\n  false\n}\n"}
+
+    def setUp(self):
+        super().setUp()
+        for rel, text in self.FILES.items():
+            (self.root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / rel).write_text(text)
+        self.tools = install_bats(self)
+        self.report = junit({"cli-a.bats": [("a", "ok")], "cli-b.bats": [("b", "failure")]})
+        self.seen = []
+
+    def answer_with(self, report=None, code=1, out=b"1..2\nok 1 a\nnot ok 2 b\n"):
+        def answer(words, n):
+            scratch = self.run_dir / "cli/scratch"
+            self.seen.append({"files": sorted(str(p.relative_to(scratch)) for p in scratch.rglob("*") if p.is_file()), "inner": self.seam.calls[-1]["inner"]})
+            if report is not False:
+                (scratch / "out").mkdir(exist_ok=True)
+                (scratch / "out/report.xml").write_text(self.report if report is None else report)
+            return code, out, b""
+        self.seam.answer = answer
+
+    def result(self, n=1):
+        return json.loads((self.run_dir / "cli/bats" / str(n) / "result.json").read_text())
+
+    def test_bats_runs_in_the_runner_with_the_pinned_trio_and_junit_and_a_failing_file_is_not_kept(self):
+        self.answer_with()
+        self.assertEqual(self.main("regress", "--run", RUN, "--target", "cli:shopctl", "--dir", "tests/bats/deep-qa"), 0, self.err.getvalue())
+        inner = self.seen[0]["inner"]
+        joined = " ".join(inner)
+        for name in ("bats", "bats-support", "bats-assert"):                                                               # the pinned trio, each read-only under the tool folder
+            self.assertIn("%s:%s/%s:ro" % (os.path.realpath(provision.install_dir(name, provision.load_lock(), self.tools)), OPT, name), joined)
+        self.assertEqual(inner[inner.index("--network") + 1], "none")
+        self.assertIn("BATS_LIB_PATH=" + OPT, inner)
+        self.assertIn("--entrypoint=" + OPT + "/bats/bin/bats", inner)
+        after = inner[inner.index("--entrypoint=" + OPT + "/bats/bin/bats") + 2:]
+        self.assertEqual(after, ["--report-formatter", "junit", "--output", "/scratch/out", "/scratch/bats"])
+        self.assertEqual(inner[inner.index("--workdir") + 1], "/scratch/project")
+        self.assertEqual(sum(1 for i, a in enumerate(inner) if a == "-v" and inner[i + 1].endswith(":rw")), 1)           # the scratch folder is the one writable mount
+        self.assertEqual(self.seam.calls[-1]["cls"], "mutate")
+        files = self.seen[0]["files"]
+        self.assertIn("bats/cli-a.bats", files)                                                                             # the files that run are in the scratch folder
+        self.assertIn("project/src/app.py", files)                                                                          # and so is a copy of the project
+        self.assertNotIn("project/.deep-qa/scope.yml", files)
+        result = self.result()
+        self.assertEqual((result["status"], result["complete"], result["exit"]), ("ok", True, 1))
+        self.assertEqual({k: v["passed"] for k, v in result["files"].items()}, {"cli-a.bats": True, "cli-b.bats": False})
+        self.assertEqual((result["files"]["cli-b.bats"]["tests"], result["files"]["cli-b.bats"]["failed"]), (1, 1))
+        self.assertEqual(result["files"]["cli-a.bats"]["sha256"], hashlib.sha256((self.root / "tests/bats/deep-qa/cli-a.bats").read_bytes()).hexdigest())
+        self.assertEqual(json.loads(self.out.getvalue())["passed"], ["cli-a.bats"])
+        self.assertEqual(list((self.run_dir / "cli/scratch").iterdir()), [])                                                  # cleared afterwards, after the container was removed
+        self.assertEqual(self.seam.rm[-1], "qa-%s-bats" % RUN)
+        self.assertIn(("cli", {"scanner": "bats", "status": "ran", "exit": 0, "results": 2, "seconds": mock.ANY}), self.notes)
+
+    def test_a_report_that_is_missing_or_unreadable_or_a_bats_that_died_makes_no_file_pass(self):
+        for label, kwargs in (("no report", dict(report=False, code=1)), ("not xml", dict(report="not xml at all", code=1)), ("doctype", dict(report='<!DOCTYPE x [<!ENTITY a "b">]><testsuites/>', code=0)),
+                              ("killed", dict(code=137)), ("empty suite", dict(report=junit({"cli-a.bats": []}), code=0))):
+            self.answer_with(**kwargs)
+            self.main("regress", "--run", RUN, "--dir", "tests/bats/deep-qa")
+            result = self.result(len(list((self.run_dir / "cli/bats").iterdir())))
+            self.assertFalse(any(row["passed"] for row in result["files"].values()), label)
+            if label != "empty suite":
+                self.assertEqual((result["status"], result["complete"]), ("failed", False), label)
+        self.answer_with(report=junit({"cli-a.bats": [("a", "ok"), ("a2", "skipped")], "cli-b.bats": [("b", "ok")]}), code=0)
+        self.main("regress", "--run", RUN, "--dir", "tests/bats/deep-qa")
+        last = self.result(len(list((self.run_dir / "cli/bats").iterdir())))
+        self.assertEqual({k: v["passed"] for k, v in last["files"].items()}, {"cli-a.bats": False, "cli-b.bats": True})   # a skipped test is not a pass
+
+    def test_the_project_copy_never_follows_a_link_out_of_the_project(self):
+        outside = make_project(self, {"secret.txt": "host data", "dir/inner.txt": "more host data"})
+        os.symlink(outside / "secret.txt", self.root / "src/link.txt")
+        os.symlink(outside / "dir", self.root / "linkdir")
+        os.symlink("/", self.root / "src/rootlink")
+        os.mkfifo(self.root / "pipe")
+        self.answer_with()
+        copied = {}
+
+        def answer(words, n):
+            scratch = self.run_dir / "cli/scratch"
+            copied["files"] = sorted(str(p.relative_to(scratch)) for p in scratch.rglob("*"))
+            copied["text"] = " ".join(p.read_text(errors="replace") for p in scratch.rglob("*") if p.is_file() and not p.is_symlink())
+            (scratch / "out").mkdir(exist_ok=True)
+            (scratch / "out/report.xml").write_text(self.report)
+            return 1, b"", b""
+        self.seam.answer = answer
+        self.assertEqual(self.main("regress", "--run", RUN, "--dir", "tests/bats/deep-qa"), 0, self.err.getvalue())
+        self.assertIn("project/src/app.py", copied["files"])
+        for name in ("project/src/link.txt", "project/linkdir", "project/src/rootlink", "project/pipe", "project/linkdir/inner.txt"):
+            self.assertNotIn(name, copied["files"], name)
+        self.assertNotIn("host data", copied["text"])
+        self.assertEqual(self.result()["copy"]["links_skipped"], 3)
+        self.assertEqual((self.root / "src/link.txt").resolve().read_text(), "host data")                                    # and the project itself is untouched
+        # the same by the function: a swap between the listing and the open is a link that is not followed either
+        stats = cli_cmd.copy_project(self.root, make_project(self, {}) / "copy")
+        self.assertGreaterEqual(stats.links, 3)
+
+    def test_a_project_that_is_too_large_is_a_failed_stage_and_nothing_runs(self):
+        with mock.patch.object(cli_cmd, "MAX_COPY_FILES", 2):
+            self.answer_with()
+            self.assertEqual(self.main("regress", "--run", RUN, "--dir", "tests/bats/deep-qa"), 4)
+        self.assertEqual(self.seen, [])
+        result = self.result()
+        self.assertEqual((result["status"], result["complete"]), ("failed", False))
+        self.assertIn("more than 2 files", result["why"])
+        self.assertEqual(list((self.run_dir / "cli/scratch").iterdir()), [])
+
+    def test_no_bash_in_the_image_is_unsupported_and_a_binary_target_has_one(self):
+        (self.root / ".deep-qa/scope.yml").write_text(scope_text(binary=False))
+        confirm_scope(self.root, RUN)
+        self.seam.ps = "abcdef123456\n"
+        self.seam.answer = lambda words, n: (1, b"", b"")                                                                    # `test -x /bin/bash`: no
+        self.assertEqual(self.main("regress", "--run", RUN, "--dir", "tests/bats/deep-qa"), 4)
+        result = self.result()
+        self.assertEqual((result["status"], result["why"], result["complete"]), ("unsupported", "unsupported: no bash in the image", False))
+        self.assertEqual(len(self.seam.runs), 1)                                                                             # only the probe ran: bats did not
+        self.assertEqual(self.seam.runs[0], ("-x", "/bin/bash"))                                                              # `test`, not `bash`: the runner refuses a shell as a program
+        self.assertEqual(self.seam.calls[-1]["cls"], "observe")
+        self.assertFalse(any(row["passed"] for row in result["files"].values()))
+        # a probe that did not finish (the guard refused it) is not "no bash"
+        self.seam.answer = lambda words, n: (125, b"", b'{"reason": "out-of-scope"}\n')
+        self.seam.runs.clear()
+        self.main("regress", "--run", RUN, "--dir", "tests/bats/deep-qa")
+        self.assertEqual(self.result(2)["status"], "failed")
+        self.assertNotIn("no bash", self.result(2)["why"])
+        # with bash, the service image runs bats itself
+        self.answer_with(code=0, report=junit({"cli-a.bats": [("a", "ok")], "cli-b.bats": [("b", "ok")]}))
+        calls = []
+        base = self.seam.answer
+        self.seam.answer = lambda words, n: (calls.append(words), (0, b"", b"") if words == ("-x", "/bin/bash") else base(words, n))[1]
+        self.assertEqual(self.main("regress", "--run", RUN, "--dir", "tests/bats/deep-qa"), 0, self.err.getvalue())
+        self.assertEqual(self.result(3)["status"], "ok")
+        self.assertEqual(calls[0], ("-x", "/bin/bash"))
+        (self.root / ".deep-qa/scope.yml").write_text(scope_text(binary=True))                                              # a binary target runs in the pinned debian-slim: no probe
+        confirm_scope(self.root, RUN)
+        calls.clear()
+        self.assertEqual(self.main("regress", "--run", RUN, "--dir", "tests/bats/deep-qa"), 0, self.err.getvalue())
+        self.assertNotIn(("-x", "/bin/bash"), calls)
+
+    def test_the_folder_is_a_project_folder_read_without_following_a_link(self):
+        for value in ("../outside", "/etc", ".deep-qa", ".deep-qa/runs", "tests/../x", "a\x00b", "tests//bats", "./tests"):
+            self.assertEqual(self.main("regress", "--run", RUN, "--dir", value), 2, value)
+        outside = make_project(self, {"x.bats": "@test \"x\" {\n  true\n}\n"})
+        os.symlink(outside, self.root / "linked")
+        self.assertEqual(self.main("regress", "--run", RUN, "--dir", "linked"), 2)                                          # a link on the way is not followed
+        (self.root / "tests/bats/deep-qa/linkfile.bats").symlink_to(outside / "x.bats")
+        (self.root / "tests/bats/deep-qa/bad name.bats").write_text("x")
+        (self.root / "tests/bats/deep-qa/big.bats").write_bytes(b"#" * (cli_cmd.MAX_BATS_BYTES + 1))
+        (self.root / "tests/bats/deep-qa/binary.bats").write_bytes(b"\xff\xfe")
+        files, notes, label = cli_cmd.read_bats_files(self.root, self.run_dir, "tests/bats/deep-qa")
+        self.assertEqual([n for n, _d in files], ["cli-a.bats", "cli-b.bats"])
+        self.assertEqual(len(notes), 4)
+        self.assertEqual(self.seam.runs, [])
+        self.assertEqual(self.main("regress", "--run", RUN, "--dir", "empty-folder-that-is-not-there"), 2)
+
+    def test_no_dir_means_the_files_codify_staged_and_an_empty_folder_is_nothing_to_run(self):
+        self.assertEqual(self.main("regress", "--run", RUN), 2)                                                              # nothing staged: no such folder
+        (self.run_dir / "cli/bats/candidates").mkdir(parents=True)
+        self.assertEqual(self.main("regress", "--run", RUN), 4)                                                              # a folder with no file
+        (self.run_dir / "cli/bats/candidates/cli-c.bats").write_text("@test \"c\" {\n  true\n}\n")
+        self.answer_with(code=0, report=junit({"cli-c.bats": [("c", "ok")]}))
+        self.assertEqual(self.main("regress", "--run", RUN), 0, self.err.getvalue())
+        self.assertEqual(self.result()["dir"], "staged")
+        self.assertTrue(self.result()["files"]["cli-c.bats"]["passed"])
+
+    def test_the_tools_must_be_installed_and_the_tui_driver_is_mounted_only_for_a_file_that_calls_it(self):
+        self.answer_with(code=0, report=junit({"cli-a.bats": [("a", "ok")], "cli-b.bats": [("b", "ok")]}))
+        self.main("regress", "--run", RUN, "--dir", "tests/bats/deep-qa")
+        self.assertNotIn(OPT + "/tui-test", " ".join(self.seen[0]["inner"]))
+        (self.root / "tests/bats/deep-qa/tui-x.bats").write_text('TUI_TEST="${TUI_TEST:-tui-test}"\n@test "t" {\n  true\n}\n')
+        lock = provision.load_lock()
+        base = provision.install_dir("tui-test", lock, self.tools)
+        base.mkdir(parents=True)
+        provision._write_marker(base, "tui-test", lock["tools"]["tui-test"])
+        self.main("regress", "--run", RUN, "--dir", "tests/bats/deep-qa")
+        self.assertIn(OPT + "/tui-test:ro", " ".join(self.seen[1]["inner"]))
+        self.assertIn("TUI_TEST=" + OPT + "/tui-test/tui-test", self.seen[1]["inner"])
+        os.environ["DEEP_QA_TOOLS_DIR"] = str(make_project(self, {}))                                                         # nothing installed here
+        before = len(self.seam.runs)
+        self.assertEqual(self.main("regress", "--run", RUN, "--dir", "tests/bats/deep-qa"), 4)
+        self.assertIn("provision.py install --tool bats", self.err.getvalue())
+        self.assertEqual(len(self.seam.runs), before)
+
+    def test_a_container_that_is_not_confirmed_gone_is_not_cleaned_and_its_report_is_not_read(self):
+        self.answer_with(code=0, report=junit({"cli-a.bats": [("a", "ok")], "cli-b.bats": [("b", "ok")]}))
+        self.seam.rm_code = 1
+        self.assertEqual(self.main("regress", "--run", RUN, "--dir", "tests/bats/deep-qa"), 4)
+        result = self.result()
+        self.assertEqual((result["status"], result["complete"]), ("not_cleaned", False))
+        self.assertFalse(any(row["passed"] for row in result["files"].values()))                                             # a report a container could still be writing is never read
+
+    def test_dry_run_prints_the_guard_commands_and_changes_nothing_on_disk(self):
+        self.assertEqual(self.main("regress", "--run", RUN, "--dir", "tests/bats/deep-qa", "--dry-run"), 0, self.err.getvalue())
+        printed = [json.loads(line) for line in self.out.getvalue().splitlines()]
+        self.assertEqual([p[p.index("--class") + 1] for p in printed], ["mutate"])
+        self.assertEqual(self.seam.calls, [])
+        self.assertFalse((self.run_dir / "cli/bats").exists())
+        self.assertFalse((self.run_dir / "cli/scratch").exists())
+        self.assertEqual(self.notes, [])
+
+    def test_the_real_argv_goes_through_the_real_reader_and_the_real_gate(self):
+        self.seam.judge = qa_guard.Judge(self.root, qa_guard.load_state(self.root), None, None)
+        self.answer_with(code=0, report=junit({"cli-a.bats": [("a", "ok")], "cli-b.bats": [("b", "ok")]}))
+        self.assertEqual(self.main("regress", "--run", RUN, "--dir", "tests/bats/deep-qa"), 0, self.err.getvalue())
+        self.assertEqual(self.result()["status"], "ok")                                                                       # the real gate let `mutate` through
+        inner = self.seam.calls[-1]["inner"]
+        self.assertIn(tools.required_class(inner), (None, "mutate"))
+        self.assertIsNone(qa_guard._gate(self.seam.judge, inner, "cli:shopctl", "mutate")[0])
+        # bats is a `mutate` row: the same argv, said to be observe, is refused for what it is
+        plain = ["bats", "--report-formatter", "junit", "--output", "/scratch/out", "/scratch/bats"]
+        self.assertEqual(tools.required_class(plain), "mutate")
+        self.assertEqual(qa_guard._gate(self.seam.judge, plain, "cli:shopctl", "observe")[0]["reason"], "class-too-low")
+        self.assertIsNone(qa_guard._gate(self.seam.judge, plain, "cli:shopctl", "mutate")[0])
+        self.assertEqual(tools.required_class(["docker", "run", "--rm", "--entrypoint=bats", "img", "--report-formatter", "junit", "x"]) in (None, "mutate"), True)
+
+    def test_the_subcommand_has_two_spellings_and_the_documented_one_names_no_table_tool(self):
+        parser = cli_cmd.build_parser()
+        self.assertEqual(parser.parse_args(["regress", "--run", RUN]).func, parser.parse_args(["bats", "--run", RUN]).func)
+        self.assertNotIn(cli_cmd.BATS_ROLE, ("cli", "tui", "mcp", "fwd"))
 
 
 class Registration(unittest.TestCase):

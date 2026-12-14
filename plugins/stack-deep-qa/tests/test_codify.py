@@ -1338,3 +1338,388 @@ class Maestro(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ---------------------------------------------------------------- plan 5, task 12: bats regression files from CLI runs and terminal sessions
+
+import unicodedata  # noqa: E402
+import provision  # noqa: E402
+import cli_results  # noqa: E402
+import tui_cmd  # noqa: E402
+from test_cli_discover import scope_text  # noqa: E402
+
+BATS_RUN = "20261204-101500-abcd"
+
+
+def run_record(n, argv, exit_code=0, expect=0, stdout="", **extra):
+    base = {"schema": cli_results.RUN_SCHEMA, "n": n, "target": "cli:shopctl", "argv": list(argv), "kind": "example", "input": "benign", "class": "mutate", "group": "g%d" % n, "attempt": 1,
+            "status": "ok", "why": "", "exit": exit_code, "signal": None, "timed_out": False, "timeout": 20, "seconds": 0.1, "expect": expect, "stdout": stdout, "stderr": "", "counts": {},
+            "input_counts": {}, "raw_sha256": {"stdout": "0" * 64, "stderr": "0" * 64}, "truncated": {"stdout": False, "stderr": False}, "stdin_sha256": None}
+    base.update(extra)
+    return base
+
+
+def bats_lock_pins():
+    tools = provision.load_lock()["tools"]
+    return {name: (tools[name]["version"], tools[name]["commit"]) for name in ("bats", "bats-support", "bats-assert")}
+
+
+def preprocessed(text):
+    """What `bats` does to a file before bash reads it, as far as the syntax goes: `@test "name" {` is the head of a function. Only a line that STARTS with `@test` is one, as in bats-preprocess."""
+    return "".join(re.sub(r'^\s*@test\s+".*"\s*\{\s*$', "bats_test() {", line) if re.match(r"\s*@test\b", line) else line for line in text.splitlines(True))
+
+
+def parses_with_bash_n(test, text):
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "x.sh"
+        path.write_text(preprocessed(text))
+        done = subprocess.run(["bash", "-n", str(path)], capture_output=True, text=True)                       # `-n`: parse, never run
+        test.assertEqual(done.returncode, 0, done.stderr)
+
+
+class BatsCodify(unittest.TestCase):
+    def setUp(self):
+        self.root = make_project(self, {".deep-qa/.gitignore": "*\n!.gitignore\n!scope.yml\n", ".deep-qa/scope.yml": scope_text(binary=True), "dist/shopctl": "#!/bin/sh\n", "README.md": "x\n"})
+        git(self.root, "init", "-q", "-b", "main")
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-q", "-m", "init")
+        self.run_dir = self.root / ".deep-qa/runs" / RUN
+        (self.run_dir / "cli/runs").mkdir(parents=True)
+        confirm_scope(self.root, RUN)
+        self.calls = []
+        self.out = self.err = ""
+        self.token = None
+
+    def records(self, *records):
+        for record in records:
+            (self.run_dir / "cli/runs" / ("%d.json" % record["n"])).write_text(json.dumps(record))
+
+    def result(self, number, files):
+        """A `cli_cmd.py regress` result: `files` is `{name: (sha256, passed)}`."""
+        folder = self.run_dir / "cli/bats" / str(number)
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "result.json").write_text(json.dumps({"schema": "deep-qa/cli-bats@1", "n": number, "status": "ok", "complete": True, "files": {
+            name: {"sha256": sha, "tests": 1, "failed": 0 if ok else 1, "skipped": 0, "passed": ok} for name, (sha, ok) in files.items()}}))
+
+    def staged(self):
+        return {p.name: p for p in sorted((self.run_dir / "cli/bats/candidates").glob("*.bats"))} if (self.run_dir / "cli/bats/candidates").is_dir() else {}
+
+    def sha(self, name):
+        return hashlib.sha256(self.staged()[name].read_bytes()).hexdigest()
+
+    def main(self, *args):
+        real = codify.RUNNER
+
+        def spy(argv, **kw):
+            self.calls.append(list(argv))
+            return (0, "", "") if any(str(a).endswith("qa_guard.py") for a in argv) else real(argv, **kw)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(codify, "RUNNER", spy), mock.patch.dict(os.environ, GIT_ENV), mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+            code = codify.main(["--root", str(self.root), *args])
+        self.out, self.err = out.getvalue(), err.getvalue()
+        return code
+
+    def test_codify_writes_a_bats_file_only_for_a_run_whose_expectation_held(self):
+        self.records(run_record(1, ["config", "get", "name"], 0, 0, "shop-1\n"), run_record(2, ["status"], 2, 0, "", status="ok"),          # exits 2, expected 0: it failed
+                     run_record(3, ["serve"], 0, None), run_record(4, ["--version"], 0, 0, "shopctl 1.2.0\n", input="unknown"),             # no expectation, and an input that is not known to be benign
+                     run_record(5, ["hang"], 124, 0, status="timeout", timed_out=True), run_record(6, ["help"], 0, 0, status="refused"),
+                     run_record(7, ["flaky"], 0, 0), run_record(8, ["flaky"], 1, 0), run_record(9, ["fails"], 3, 3, "", stderr="no\n"))
+        plan = codify.plan(self.root, RUN)
+        names = {c["name"] for c in plan["bats"]["candidates"]}
+        self.assertEqual(len(names), 2, names)                                                                                      # `config get name` and `fails`: the two whose expectation held every time
+        self.assertEqual(plan["files"], [])                                                                                         # and none is a file yet: nothing has run them
+        self.assertEqual(plan["bats"]["passed"], [])
+        self.assertTrue(all(n["reason"].startswith("no `cli_cmd.py regress` run") for n in plan["bats"]["not_passed"]))
+        first = next(name for name in names if "config" in self.staged()[name].read_text())
+        text = self.staged()[first].read_text()
+        self.assertIn("run --separate-stderr -- \"${QA_PROGRAM[@]}\" 'config' 'get' 'name'", text)
+        self.assertIn("assert_success", text)
+        self.assertIn("assert_output -- 'shop-1'", text)
+        failing = next(name for name in names if name != first)
+        self.assertIn("assert_failure 3", self.staged()[failing].read_text())
+        self.assertNotIn("assert_output", self.staged()[failing].read_text())                                                       # no output was printed: none is asserted
+        for name in names:
+            parses_with_bash_n(self, self.staged()[name].read_text())
+        # a run that passed makes the file part of the plan, with the dev dependencies; one that failed does not
+        self.result(1, {first: (self.sha(first), True), failing: (self.sha(failing), False)})
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual([f["dst"] for f in plan["files"]], ["tests/bats/deep-qa/" + first])
+        self.assertEqual([f["src"] for f in plan["files"]], ["cli/bats/candidates/" + first])
+        self.assertEqual(plan["bats"]["passed"], [first])
+        self.assertIn("did not pass", plan["bats"]["not_passed"][0]["reason"])
+        self.assertEqual(set(plan["dev_dependencies"]), {"bats-core", "bats-support", "bats-assert"})
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, self.err)
+        self.assertEqual(self.committed(), ["tests/bats/deep-qa/" + first])
+        self.assertEqual(git(self.root, "show", "deep-qa/%s:tests/bats/deep-qa/%s" % (RUN, first)), text)                           # the bytes that ran are the bytes committed
+        ledger = [json.loads(c[c.index("--detail") + 1]) for c in self.calls if "ledger" in c]
+        self.assertEqual([d["path"] for d in ledger], ["tests/bats/deep-qa/" + first])
+        self.assertEqual([c[c.index("--surface") + 1] for c in self.calls if "ledger" in c], ["cli"])
+
+    def committed(self):
+        return sorted(git(self.root, "show", "--name-only", "--format=", "deep-qa/" + RUN).split())
+
+    def test_a_file_edited_after_its_run_or_a_newest_result_that_cannot_be_read_is_not_copied(self):
+        self.records(run_record(1, ["status"], 0, 0, "ok\n"))
+        codify.plan(self.root, RUN)
+        name = next(iter(self.staged()))
+        self.result(1, {name: (self.sha(name), True)})
+        self.assertEqual(len(codify.plan(self.root, RUN)["files"]), 1)
+        self.result(2, {name: ("0" * 64, True)})                                                                                    # the newest result ran another file
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual(plan["files"], [])
+        self.assertIn("edited since its run", plan["bats"]["not_passed"][0]["reason"])
+        self.result(3, {name: (self.sha(name), True)})                                                                              # the newest again passes it
+        self.assertEqual(len(codify.plan(self.root, RUN)["files"]), 1)
+        (self.run_dir / "cli/bats/4").mkdir()
+        (self.run_dir / "cli/bats/4/result.json").write_text("{broken")                                                              # the newest cannot be read: an older pass does not decide
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual(plan["files"], [])
+        self.assertTrue(any("could not be read" in n for n in plan["bats"]["notes"]))
+        (self.run_dir / "cli/bats/4/result.json").write_text(json.dumps({"schema": "deep-qa/cli-bats@1", "status": "failed", "files": {name: {"sha256": self.sha(name), "passed": True}}}))
+        self.assertEqual(codify.plan(self.root, RUN)["files"], [])                                                                  # a run that did not finish passes nothing, whatever its rows say
+        linked = self.run_dir / "cli/bats/5"
+        linked.mkdir()
+        (linked / "result.json").symlink_to(self.root / "README.md")                                                                 # a linked result is not read
+        self.assertEqual(codify.plan(self.root, RUN)["files"], [])
+
+    def test_the_bats_file_masks_values_and_prints_the_pinned_dependencies(self):
+        pins = bats_lock_pins()
+        secret = "ab12cd34" + "ef56gh78ij90kl"                                                                                    # joined here: a value after a secret-sounding name
+        self.records(run_record(1, ["whoami"], 0, 0, "token=%s\n" % secret), run_record(2, ["login", "--password=%s" % secret], 0, 0, "ok\n"), run_record(3, ["version"], 0, 0, "1.2.3\n"))
+        plan = codify.plan(self.root, RUN)
+        texts = {n: p.read_text() for n, p in self.staged().items()}
+        self.assertEqual(len(texts), 2, [d for d in plan["bats"]["dropped"]])                                                       # the run with the secret in its ARGV is dropped
+        self.assertTrue(any("looks like a secret" in d["reason"] for d in plan["bats"]["dropped"]))
+        whoami = next(t for t in texts.values() if "'whoami'" in t)
+        self.assertNotIn("assert_output", whoami)                                                                                    # the secret in the OUTPUT only drops the assertion: the exit code is still asserted
+        self.assertIn("assert_success", whoami)
+        self.assertIn("assert_output -- '1.2.3'", next(t for t in texts.values() if "'version'" in t))
+        for text in texts.values():
+            self.assertNotIn(secret, text)
+            self.assertNotIn("***", text)
+            for tool, (version, commit) in pins.items():
+                self.assertIn("v%s at %s" % (version, commit), text)                                                                 # the pinned dependencies, printed
+            for prefix in ("eb7f42f8", "24a72e14", "f1e9280e"):                                                                      # the commits the brief names
+                self.assertIn(prefix, text)
+            self.assertIn("bats_load_library bats-support", text)
+            self.assertIn("bats_load_library bats-assert", text)
+            self.assertIn("BATS_LIB_PATH", text)
+            self.assertNotIn("source ", text)                                                                                        # nothing is vendored or sourced from a path of the project
+        self.assertEqual(set(bats_lock_pins()), {"bats", "bats-support", "bats-assert"})
+        # the values come from the lock, not from this module: another pin gives another text
+        lock = provision.load_lock()
+        lock["tools"]["bats"]["commit"] = "1" * 40
+        with mock.patch.object(provision, "load_lock", lambda *a, **k: lock):
+            self.assertIn("1" * 40, codify.bats_text({"kind": "cli", "name": "cli-x", "run": RUN, "program": ["p"], "argv": [], "expect": 0}))
+        lock["tools"]["bats"]["commit"] = "zz"
+        with mock.patch.object(provision, "load_lock", lambda *a, **k: lock):
+            with self.assertRaises(ValueError):
+                codify.bats_text({"kind": "cli", "name": "cli-x", "run": RUN, "program": ["p"], "argv": [], "expect": 0})
+        self.result(1, {n: (self.sha(n), True) for n in texts})
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, self.err)                                                    # the whole write check (`_read_sources`) accepts the files
+
+    def test_codify_destination_is_dot_bats_deep_qa_and_no_link_or_dotdot_is_followed(self):
+        self.records(run_record(1, ["status"], 0, 0, "ok\n"))
+        codify.plan(self.root, RUN)
+        name = next(iter(self.staged()))
+        self.result(1, {name: (self.sha(name), True)})
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual([f["dst"] for f in plan["files"]], ["tests/bats/deep-qa/%s" % name])
+        self.assertEqual(codify.BATS_DIR, "tests/bats/deep-qa")
+        for hostile in ("../x.bats", "a/../b.bats", "a/b.bats", ".bats", "x y.bats", "x\n.bats", "x;y.bats", "x\x00.bats"):
+            with self.assertRaises(ValueError, msg=hostile):
+                codify.bats_text({"kind": "cli", "name": hostile, "run": RUN, "program": ["p"], "argv": [], "expect": 0})
+        # a result row for a name that is not a plain file name is never matched, so nothing it names is copied
+        self.result(2, {"../../x.bats": ("0" * 64, True), name: (self.sha(name), True)})
+        self.assertEqual([f["dst"] for f in codify.plan(self.root, RUN)["files"]], ["tests/bats/deep-qa/%s" % name])
+        # a candidate folder that is a link is refused, and nothing is written through it
+        elsewhere = make_project(self, {})
+        shutil.rmtree(str(self.run_dir / "cli/bats/candidates"))
+        (self.run_dir / "cli/bats/candidates").symlink_to(elsewhere)
+        with self.assertRaises(Exception):
+            codify.plan(self.root, RUN)
+        self.assertEqual(list(elsewhere.iterdir()), [])
+        (self.run_dir / "cli/bats/candidates").unlink()
+        # a staged file that is a link is not read at write time
+        codify.plan(self.root, RUN)
+        target = self.run_dir / "cli/bats/candidates" / name
+        real = target.read_bytes()
+        target.unlink()
+        (self.root / "outside.bats").write_bytes(real)
+        target.symlink_to(self.root / "outside.bats")
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4)                                                              # `plan` re-stages the file; a link in its place is refused, not followed
+        self.assertFalse(self.branch_exists())
+        # a project that already has the destination, or a tracked link in its way, is refused
+        target.unlink()
+        codify.plan(self.root, RUN)
+        (self.root / "tests/bats").mkdir(parents=True)
+        os.symlink(self.root / "elsewhere", self.root / "tests/bats/deep-qa")
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-q", "-m", "a link")
+        self.assertIn(self.main("write", "--run", RUN, "--yes"), (1, 4))
+        self.assertFalse((self.root / "elsewhere").exists())
+
+    def branch_exists(self):
+        return bool(git(self.root, "branch", "--list", "deep-qa/" + RUN).strip())
+
+    def session(self, driver="tui-test", steps=None, complete=True, exit_code=None):
+        steps = steps if steps is not None else [("expect-text", "Welcome"), ("type", "q"), ("press", "Enter"), ("wait-exit", None), ("expect-exit", "0")]
+        folder = self.run_dir / "cli/tui"
+        (folder / "steps").mkdir(parents=True, exist_ok=True)
+        (folder / "session.json").write_text(json.dumps({"schema": cli_results.SESSION_SCHEMA, "target": "cli:shopctl", "driver": driver, "state": "down", "program": ["shopctl", "ui"], "steps": len(steps),
+                                                         "complete": complete, "counts": {}, "input_counts": {}, "exit": exit_code}))
+        for n, (action, value) in enumerate(steps, 1):
+            status = "ok"
+            if isinstance(value, tuple):
+                action, value, status = action, value[0], value[1]
+            (folder / "steps" / ("%d.json" % n)).write_text(json.dumps({"schema": tui_cmd.STEP_SCHEMA, "n": n, "action": action, "value": value, "status": status, "why": "", "exit": 0, "counts": {}}))
+
+    def test_a_tui_case_becomes_bats_calling_the_tui_test_cli(self):
+        self.session()
+        plan = codify.plan(self.root, RUN)
+        (name,) = [c["name"] for c in plan["bats"]["candidates"] if c["kind"] == "tui"]
+        text = self.staged()[name].read_text()
+        parses_with_bash_n(self, text)
+        self.assertIn("QA_PROGRAM=('shopctl' 'ui')", text)
+        self.assertIn('TUI_TEST="${TUI_TEST:-tui-test}"', text)
+        # every step is the command the driver's own table spells, one word at a time
+        session = re.search(r"'--session' '([^']+)'", text).group(1)
+        for kind, values in (("expect_text", ["Welcome"]), ("type", ["q"]), ("press", ["Enter"]), ("wait_exit", []), ("expect_exit", ["0"]), ("close", [])):
+            words = tui_cmd.tui_words(kind, *values, session=session, timeout_ms=30000 if kind in ("expect_text", "wait_exit", "expect_exit") else None)
+            self.assertIn('run "$TUI_TEST" ' + " ".join("'%s'" % w for w in words), text, kind)
+        self.assertIn("run' \"${QA_PROGRAM[@]}\" &".replace("run'", "'run'"), text.replace("\"$TUI_TEST\" '--session'", "\"$TUI_TEST\" '--session'"))
+        # the words come from TUI_COMMANDS: change the table and the file changes
+        table = dict(tui_cmd.TUI_COMMANDS, type=("send",))
+        with mock.patch.object(tui_cmd, "TUI_COMMANDS", table):
+            changed = codify.bats_text({"kind": "tui", "name": name, "session": session, "run": RUN, "program": ["shopctl", "ui"], "steps": [{"action": "type", "value": "q"}]})
+        self.assertIn("'send' 'q'", changed)
+        self.assertNotIn("'type' 'q'", changed)
+        self.assertNotIn("tape", text)                                                                                              # a tape runs shell commands: never written
+        # a session that did not pass, a tmux session, a crash and a missing step file have no bats file
+        for label, kwargs in (("tmux", dict(driver="tmux")), ("incomplete", dict(complete=False)), ("crash", dict(exit_code={"code": 139, "signal": 11, "expected": False, "tail": ""})),
+                              ("failed step", dict(steps=[("type", ("q", "failed"))]))):
+            shutil.rmtree(str(self.run_dir / "cli/tui"))
+            self.session(**kwargs)
+            plan = codify.plan(self.root, RUN)
+            self.assertEqual([c for c in plan["bats"]["candidates"] if c["kind"] == "tui"], [], label)
+            self.assertTrue(plan["bats"]["notes"], label)
+        shutil.rmtree(str(self.run_dir / "cli/tui"))
+        self.session()
+        (self.run_dir / "cli/tui/steps/3.json").unlink()
+        self.assertEqual([c for c in codify.plan(self.root, RUN)["bats"]["candidates"] if c["kind"] == "tui"], [])
+
+    def hostile_values(self):
+        """Hostile values built from fragments at run time (nothing is stored whole): a command substitution, a backtick, a separator, a pipe, `&&`, a newline then a command, a quote, a double quote,
+        a backslash, a parameter expansion, a leading dash."""
+        sub = "$" + "(" + "id" + ")"                                                                                                # joined here
+        tick = "`" + "id" + "`"
+        return {"substitution": "a" + sub + "b", "backtick": "x" + tick, "semicolon": "a;b", "pipe": "a|b", "and": "a&&b", "quote": "it's", "double": 'say "hi"', "backslash": "a\\b\\",
+                "expansion": "${" + "HOME}", "dash": "--x=" + sub, "percent": "%s%n", "bang": "!!", "glob": "*?[", "hash": "# not a comment", "tilde": "~root", "at": "@test \"x\" {",
+                "closing": "}", "end": "'; " + "id" + " #", "unicode": "café ☃"}
+
+    def bad_values(self):
+        return {"nul": "a\x00b", "newline": "a\nb", "cr": "a\rb", "crlf": "a\r\nb", "tab": "a\tb", "vt": "a\x0bb", "ff": "a\x0cb", "esc": "a\x1b[31mb", "del": "a\x7fb", "line sep": "a\u2028b",
+                "para sep": "a\u2029b", "nel": "a\x85b", "zero width": "a\u200bb", "bidi": "a\u202eb", "tag": "a\U000e0041b", "bom": "\ufeffa", "surrogate": "a\ud800b", "private": "ab", "long": "x" * 2001}
+
+    def test_hostile_values_are_written_as_single_quoted_words_that_read_back_exactly_and_never_run(self):
+        hostile = self.hostile_values()
+        words = list(hostile.values())
+        for case in ({"kind": "cli", "name": "cli-x", "run": RUN, "program": ["shopctl"] + words[:2], "argv": words, "expect": 3, "stdout": "out " + words[0], "stdout_mode": "exact"},
+                     {"kind": "cli", "name": "cli-y", "run": RUN, "program": ["shopctl"], "argv": words, "expect": 0, "stdout": words[1], "stdout_mode": "partial"},
+                     {"kind": "tui", "name": "tui-x", "session": "qa-1", "run": RUN, "program": ["shopctl"] + words, "steps": [{"action": "type", "value": w} for w in words] + [{"action": "expect-text", "value": words[2]}]}):
+            text = codify.bats_text(case)
+            parses_with_bash_n(self, text)                                                                                          # `bash -n` only: a hostile file is parsed, never run
+            tests = [l for l in text.splitlines() if re.match(r"\s*@test\b", l)]
+            self.assertEqual(len(tests), 1, tests)                                                                                  # no value starts a line of its own that bats would read as a test
+            self.assertEqual(len([l for l in text.splitlines() if l.startswith("QA_PROGRAM=")]), 1)
+            commands = [l for l in text.splitlines() if l.lstrip().startswith(("run ", "assert_output", "QA_PROGRAM"))]
+            import shlex
+            if case["kind"] == "cli":
+                line = next(l for l in commands if l.lstrip().startswith("run "))
+                parts = shlex.split(line.strip().replace('"${QA_PROGRAM[@]}"', "QAPROGRAM"))
+                self.assertEqual(parts[:4], ["run", "--separate-stderr", "--", "QAPROGRAM"])
+                self.assertEqual(parts[4:], case["argv"])                                                                           # every argv word reads back EXACTLY: it is one word of data
+                out = next(l for l in commands if l.lstrip().startswith("assert_output"))
+                self.assertEqual(shlex.split(out.strip())[-1], case["stdout"])
+            program = shlex.split(next(l for l in commands if l.startswith("QA_PROGRAM=")).split("=", 1)[1].strip("()"))
+            self.assertEqual(program, case["program"])
+            if case["kind"] == "tui":
+                typed = [shlex.split(l.strip())[-2] for l in text.splitlines() if "'type'" in l]
+                self.assertEqual(typed, words)
+            # the title of a test is plain words or the name, never a value of the program
+            title = next(l for l in text.splitlines() if l.startswith("@test"))
+            self.assertRegex(title, r'^@test "[A-Za-z0-9._: -]+" \{$')
+
+    def test_a_value_that_cannot_be_written_safely_drops_the_case_and_leaves_a_note(self):
+        for label, value in self.bad_values().items():
+            for field in ("argv", "program", "step"):
+                case = {"kind": "cli", "name": "cli-x", "run": RUN, "program": ["shopctl"], "argv": ["ok"], "expect": 0}
+                if field == "argv":
+                    case["argv"] = ["ok", value]
+                elif field == "program":
+                    case["program"] = ["shopctl", value]
+                else:
+                    case = {"kind": "tui", "name": "tui-x", "session": "qa-1", "run": RUN, "program": ["shopctl"], "steps": [{"action": "type", "value": value}]}
+                with self.assertRaises(ValueError, msg=(label, field)):
+                    codify.bats_text(case)
+            with self.assertRaises(ValueError, msg=label):                                                                          # the expected output too, when it is asked for
+                codify.bats_text({"kind": "cli", "name": "cli-x", "run": RUN, "program": ["shopctl"], "argv": [], "expect": 0, "stdout": value, "stdout_mode": "exact"})
+            with self.assertRaises(ValueError, msg=label):
+                codify.shell_word(value)
+        for first in ("-x", "", "--help"):
+            with self.assertRaises(ValueError):
+                codify.bats_text({"kind": "cli", "name": "cli-x", "run": RUN, "program": [first], "argv": [], "expect": 0})
+        for bad_run in ("x", "20261204-101500-ABCD", RUN + "\n# x", "../x"):
+            with self.assertRaises(ValueError, msg=bad_run):
+                codify.bats_text({"kind": "cli", "name": "cli-x", "run": bad_run, "program": ["p"], "argv": [], "expect": 0})
+        for case in ({"kind": "cli", "name": "cli-x", "run": RUN, "program": ["p"], "argv": [], "expect": 123}, {"kind": "cli", "name": "cli-x", "run": RUN, "program": ["p"], "argv": [], "expect": True},
+                     {"kind": "cli", "name": "cli-x", "run": RUN, "program": ["p"], "argv": [], "expect": 0, "stdout": "x", "stdout_mode": "regex"}, {"kind": "tui", "name": "t", "session": "s", "run": RUN, "program": ["p"], "steps": []},
+                     {"kind": "tui", "name": "t", "session": "s;x", "run": RUN, "program": ["p"], "steps": [{"action": "wait-exit"}]}, {"kind": "tui", "name": "t", "session": "s", "run": RUN, "program": ["p"],
+                                                                                                                              "steps": [{"action": "tape", "value": "x"}]}, {"kind": "x"}, "text"):
+            with self.assertRaises(ValueError, msg=case):
+                codify.bats_text(case)
+        # through `plan`: an argv word the file cannot hold drops that case with a reason, and the others stay
+        self.records(run_record(1, ["status"], 0, 0, "ok\n"), run_record(2, ["echo", "a\tb"], 0, 0, "x\n"), run_record(3, ["echo", "a\u2028b"], 0, 0, "x\n"))
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual(len(plan["bats"]["candidates"]), 1)
+        self.assertEqual(len(plan["bats"]["dropped"]), 2)
+        self.assertTrue(all("character" in d["reason"] for d in plan["bats"]["dropped"]))
+        # an output with a newline cannot be one word: the assertion is dropped (or only its first line is asserted), the case stays
+        self.records(run_record(4, ["list"], 0, 0, "first line\nsecond\n"), run_record(5, ["tabbed"], 0, 0, "a\tb\n"))
+        plan = codify.plan(self.root, RUN)
+        texts = {p.name: p.read_text() for p in self.staged().values()}
+        listing = next(t for t in texts.values() if "'list'" in t)
+        self.assertIn("assert_output --partial -- 'first line'", listing)
+        tabbed = next(t for t in texts.values() if "'tabbed'" in t)
+        self.assertNotIn("assert_output", tabbed)
+        self.assertTrue(any("only the exit code is asserted" in n for n in plan["bats"]["notes"]))
+
+    def test_a_nothing_to_codify_run_names_the_staged_bats_files(self):
+        self.records(run_record(1, ["status"], 0, 0, "ok\n"))
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4)
+        self.assertIn("bats", self.err)
+        self.assertIn("cli_cmd.py regress", self.err)
+        self.assertFalse(self.branch_exists())
+
+    def test_a_run_with_no_cli_folder_has_an_empty_bats_section_and_a_scope_is_not_needed(self):
+        shutil.rmtree(str(self.run_dir / "cli"))
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual(plan["bats"], {"candidates": [], "passed": [], "not_passed": [], "dropped": [], "notes": [], "staged": "cli/bats/candidates"})
+        self.assertFalse((self.run_dir / "cli").exists())                                                                           # planning makes nothing for a run that has no CLI part
+        (self.run_dir / "cli/runs").mkdir(parents=True)
+        (self.root / ".deep-qa/scope.yml").unlink()
+        self.records(run_record(1, ["status"], 0, 0, "ok\n"))
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual(plan["bats"]["candidates"], [])
+        self.assertTrue(any("is not known" in n for n in plan["bats"]["notes"]))                                                   # no scope: the program is unknown, so nothing is written, and it says so
+
+    def test_the_staged_candidates_follow_the_plan_and_an_old_file_is_removed(self):
+        self.records(run_record(1, ["status"], 0, 0, "ok\n"), run_record(2, ["version"], 0, 0, "1\n"))
+        codify.plan(self.root, RUN)
+        self.assertEqual(len(self.staged()), 2)
+        (self.run_dir / "cli/runs/2.json").unlink()
+        codify.plan(self.root, RUN)
+        self.assertEqual(len(self.staged()), 1)
+        again = {n: p.read_bytes() for n, p in self.staged().items()}
+        codify.plan(self.root, RUN)
+        self.assertEqual({n: p.read_bytes() for n, p in self.staged().items()}, again)                                              # the same plan gives the same bytes: a result keeps matching its file

@@ -1622,6 +1622,10 @@ class SessionFolderIsNeverWalked(unittest.TestCase):
     WALKERS = {
         ('api-qa/scripts/api_results.py', 'with os.scandir(str(folder)) as entries:'): (1, 'one tool folder `api/<tool>/<n>`'),
         ('cli-qa/scripts/cli_cmd.py', 'taken = [int(p.stem) for p in folder.iterdir() if re.fullmatch(r"\\d{1,9}\\.json", p.name)]'): (1, 'the run files `<run>/cli/runs`'),
+        ('cli-qa/scripts/cli_cmd.py', 'for name in sorted(os.listdir(source_fd)):'): (1, 'the project folder, open by descriptor with no link followed (the copy a regression run works in), never the run'),
+        ('cli-qa/scripts/cli_cmd.py', 'for name in sorted(os.listdir(fd)):'): (1, 'the folder of `.bats` files: a folder of the project or `<run>/cli/bats/candidates`, opened part by part with O_NOFOLLOW'),
+        ('cli-qa/scripts/cli_fuzz.py', 'return sorted(os.listdir(fd))'): (1, 'a package folder of the project, opened part by part with O_NOFOLLOW'),
+        ('cli-qa/scripts/cli_fuzz.py', 'for name in (os.listdir(str(base)) if base.is_dir() and not base.is_symlink() else [])[:2000]:'): (1, "the Go corpus folder inside the scratch copy, after the container is gone"),
         ('cli-qa/scripts/cli_results.py', 'return sorted(folder.iterdir())[:LIMITS["runs"] + 1]'): (1, 'a folder of the cli surface (`runs`, `tui/snapshots`), never the run'),
         ('cli-qa/scripts/cli_results.py', 'for other in sorted((run_dir / "candidates").glob("cli-*.json")):'): (1, "the run's own `candidates/` folder"),
         ('cli-qa/scripts/tui_cmd.py', 'taken = [int(p.stem) for p in folder.iterdir() if re.fullmatch(pattern, p.name)]'): (1, 'the step files `<run>/cli/tui/steps`'),

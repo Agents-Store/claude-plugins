@@ -50,6 +50,7 @@ once is listed in `other` (`seen_once`); one the repeat did not show is `not_rep
 | `stack-trace` | 1, low | the exit is 0 and stderr holds a trace after benign input: a trace the program recovered from (ruling PF-29: a non-zero exit with a trace is a `crash`) |
 | `hostile-output` | 1, medium | the output carries `osc52_write`, `osc52_query`, `osc8_foreign`, `title_query`, `csi_query` or `c1` (counted by `termtext`) and the input carried none of that kind |
 | `flag-drift` | 2, low, static | `cli_discover.py flags` found a flag declared in code and absent from `--help`, or shown by the help and declared nowhere |
+| `fuzz-crash` | 1, high | `cli_fuzz.py run` (deep mode) found a crash and it is minimized and reproduced twice with the same crash id; see `fuzz.md` |
 | `tui-crash`, `tui-snapshot-diff` | see `tui.md` | |
 
 SIGKILL (the memory limit, our own stop), SIGTERM, SIGINT, SIGHUP and SIGPIPE are how a program is stopped, not defects. A stack trace after a bad argument is expected behaviour of a program that was given
