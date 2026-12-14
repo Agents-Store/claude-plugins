@@ -634,7 +634,7 @@ class RealLock(Fixtures):
             argv = provision.node_argv(tool, ["--help"], lock=self.lock, environ=self.tools_env, network="none", name=provision.node_name(RUN, tool))
             self.assertEqual(argv[image_index(argv):][1:3], [NODE_BIN, "/" "opt/%s/%s" % (tool, script)])
             self.assertEqual(argv[image_index(argv):][3:], ["--help"])
-            self.assertNotEqual(tools.required_class(argv), "observe" if tool != "inspector" else "", tool)    # the guard reads the tool from the path: none of the three runs at the floor but the Inspector's listing
+            self.assertEqual(tools.required_class(argv), {"inspector": "mutate", "conformance": "active-scan", "mcp-proxy": "mutate"}[tool], tool)     # `--help` after the script: the guard reads the tool from the path
 
     def test_the_guard_judges_the_real_lock_commands_by_the_tool_and_the_method(self):
         import test_tools

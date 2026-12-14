@@ -7,6 +7,7 @@ import io
 import json
 import os
 import re
+import shutil
 import stat
 import sys
 import tarfile
@@ -2431,6 +2432,40 @@ class GitKind(unittest.TestCase):
         modes_are_open(self, provision.install_dir("bats", LOCK, self.env))
         self.assertEqual(stat.S_IMODE(os.stat(str(provision.install_dir("bats", LOCK, self.env) / "bin/bats")).st_mode) & 0o005, 0o005)
 
+    def test_a_reinstall_wipes_a_plain_stale_install_and_never_follows_a_link_in_the_path(self):
+        stale = provision.install_dir("bats", LOCK, self.env)
+        stale.mkdir(parents=True)
+        (stale / "old-file").write_text("stale")
+        self.assertEqual(self.install(self.git_runner()), 0)
+        self.assertFalse((stale / "old-file").exists())                                           # a plain stale install is replaced, not merged into
+        shutil.rmtree(str(self.tools_dir / "bats"))
+        elsewhere = make_project(self, {"keep.txt": "mine"})                                        # a link at <name>: the folder it points to has `<version>` inside
+        (elsewhere / self.entry["version"]).mkdir()
+        (elsewhere / self.entry["version"] / "precious").write_text("do not delete")
+        os.symlink(str(elsewhere), str(self.tools_dir / "bats"))
+        self.calls.clear()
+        self.assertEqual(self.install(self.git_runner()), 5)
+        self.assertEqual((elsewhere / self.entry["version"] / "precious").read_text(), "do not delete")
+        self.assertEqual(self.calls, [])                                                            # nothing ran
+        os.unlink(str(self.tools_dir / "bats"))                                                     # a link at <version>
+        (self.tools_dir / "bats").mkdir()
+        os.symlink(str(elsewhere / self.entry["version"]), str(self.tools_dir / "bats" / self.entry["version"]))
+        self.assertEqual(self.install(self.git_runner()), 5)
+        self.assertTrue((elsewhere / self.entry["version"] / "precious").is_file())
+        self.assertIn("not removed", sys.stderr.getvalue())
+
+    def test_a_linked_tools_folder_stays_legal(self):
+        real = make_project(self, {})
+        linked = make_project(self, {}) / "via"
+        os.symlink(str(real), str(linked))
+        env = {"DEEP_QA_TOOLS_DIR": str(linked)}
+        stale = real / "bats" / self.entry["version"]
+        stale.mkdir(parents=True)
+        (stale / "old-file").write_text("stale")
+        self.assertEqual(self.install(self.git_runner(), env), 0)
+        self.assertFalse((stale / "old-file").exists())
+        self.assertTrue((stale / "bin/bats").is_file())
+
     def test_the_marker_is_what_check_tool_mount_reads(self):
         self.assertEqual(self.install(self.git_runner()), 0)
         marker = marker_at_real_path("bats", LOCK, self.env)
@@ -2631,6 +2666,40 @@ class SiteLayout(unittest.TestCase):
         with mock.patch("sys.stdout", out), mock.patch.object(provision, "load_lock", lambda: self.lock):
             self.assertEqual(provision.main(["which", "--tool", "telethon"], environ=self.env), 0)
         self.assertEqual(out.getvalue().strip(), str(provision.site_dir("telethon", self.lock, self.env)))
+
+    def test_a_bumped_unpack_pin_makes_the_install_stale(self):
+        self.assertEqual(self.install(), 0)
+        entry = self.lock["tools"]["telethon"]
+        self.assertEqual(provision._file_state("telethon", entry, self.lock, self.env), (True, "installed"))
+        bumped = copy.deepcopy(self.lock)
+        bumped["tools"]["telethon"]["unpack"]["pyaes"]["sha256"] = "0" * 64
+        ok, detail = provision._file_state("telethon", bumped["tools"]["telethon"], bumped, self.env)
+        self.assertEqual((ok, detail), (False, "pyaes was unpacked from another archive than the pin"))
+        install = provision.install_dir("telethon", self.lock, self.env)
+        (install / "site/pyaes/__init__.py").unlink()                                              # the copy itself gone
+        self.assertEqual(provision._file_state("telethon", entry, self.lock, self.env), (False, "files missing"))
+
+    def test_a_missing_pip_leaves_the_old_install_in_place(self):
+        self.assertEqual(self.install(), 0)
+        install = provision.install_dir("telethon", self.lock, self.env)
+        (install / "marker-of-the-old-install").write_text("old")
+        self.lock["tools"]["telethon"]["unpack"]["pyaes"]["sha256"] = "1" * 64                        # the pin moved: the install is stale and a reinstall is due
+        self.assertEqual(self.install(runner=self.pip_runner(pip=1)), 4)
+        self.assertEqual((install / "marker-of-the-old-install").read_text(), "old")
+        self.assertTrue((install / "site/telethon").is_dir())
+
+    def test_a_site_reinstall_refuses_a_link_in_the_path_and_removes_nothing_it_points_to(self):
+        elsewhere = make_project(self, {})
+        (elsewhere / "1.46.0").mkdir()
+        (elsewhere / "1.46.0" / "precious").write_text("do not delete")
+        os.symlink(str(elsewhere), str(self.tools_dir / "telethon"))
+        self.assertEqual(self.install(), 5)
+        self.assertEqual((elsewhere / "1.46.0" / "precious").read_text(), "do not delete")
+        os.unlink(str(self.tools_dir / "telethon"))
+        (self.tools_dir / "telethon").mkdir()
+        os.symlink(str(elsewhere / "1.46.0"), str(self.tools_dir / "telethon" / "1.46.0"))
+        self.assertEqual(self.install(), 5)
+        self.assertTrue((elsewhere / "1.46.0" / "precious").is_file())
 
     def test_a_changed_requirements_file_makes_the_install_stale(self):
         self.assertEqual(self.install(), 0)

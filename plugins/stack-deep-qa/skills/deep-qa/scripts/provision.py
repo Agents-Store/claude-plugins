@@ -586,6 +586,11 @@ def _site_state(name: str, entry: dict, directory: Path, marker: dict) -> Tuple[
         return False, "installed from another requirements file than the pin"
     if not (site / _module(entry)).is_dir() or not (site / _dist_info(entry)).is_dir():
         return False, "files missing"
+    for module, spec in entry.get("unpack", {}).items():                # a pure-Python source archive that was copied: the pin is its sha256
+        if marker.get("unpacked_" + module) != spec["sha256"]:
+            return False, "%s was unpacked from another archive than the pin" % module
+        if not (site / module / "__init__.py").is_file():
+            return False, "files missing"
     return True, "installed"
 
 
@@ -1719,6 +1724,26 @@ def _discard(directory: Path) -> None:
         pass
 
 
+def _wipe(name: str, version: str, environ: Mapping[str, str]) -> None:
+    """Remove a stale or half install, `<tools folder>/<name>/<version>`, so that a reinstall is never merged into it. The tools folder is taken at its real path (a
+    linked cache folder stays legal); below it `<name>` and `<name>/<version>` are examined with `lstat` and either one that is a link, or exists and is not a folder, is
+    IntegrityError (exit 5) with nothing removed: `rmtree` would otherwise follow a link in the middle of the path and delete what it points to. A missing path is
+    nothing to wipe."""
+    parts = [name, version]
+    if not (isinstance(name, str) and _NAME_RE.fullmatch(name) and isinstance(version, str) and _VERSION_RE.fullmatch(version)):
+        raise IntegrityError("a bad install name or version")
+    current = os.path.realpath(os.fspath(tools_dir(environ)))
+    for part in parts:
+        current = os.path.join(current, part)
+        try:
+            info = os.lstat(current)
+        except FileNotFoundError:
+            return
+        if not stat.S_ISDIR(info.st_mode):
+            raise IntegrityError("%s is a link or not a folder: it is not removed (the install folder is a real folder at <tools>/<name>/<version>)" % current)
+    shutil.rmtree(current)
+
+
 def _sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with open(path, "rb") as f:
@@ -2005,13 +2030,12 @@ def _install_site(name: str, entry: dict, lock: dict, environ: Mapping[str, str]
         raise IntegrityError("%s: the requirements file does not pin %s %s" % (name, entry["package"], entry["version"]))
     argv = _site_argv(entry, site, requirements)
     env = _install_env(environ)
-    shutil.rmtree(str(directory), ignore_errors=True)                  # a stale or half install is replaced, never merged into
-    directory.mkdir(parents=True, exist_ok=True)
     code, _out, _err = runner([sys.executable, "-I", "-m", "pip", "--version"], env=env, timeout=60.0)
-    if code != 0:
+    if code != 0:                                                      # before anything is removed: a reinstall that cannot proceed leaves the old install alone
         _warn("%s: this Python (%s) has no pip: install pip for it (python3-pip) or run provision.py with a Python that has it" % (name, running_python()))
-        _discard(directory)
         return 4
+    _wipe(name, entry["version"], environ)
+    directory.mkdir(parents=True, exist_ok=True)
     site.mkdir()
     code, _out, err = runner(argv, env=env, cwd=str(directory), timeout=1800.0)
     if code != 0:
@@ -2040,7 +2064,7 @@ def _install_git(name: str, entry: dict, lock: dict, environ: Mapping[str, str],
     no prompt, https only, objects checked (`transfer.fsckObjects`). Nothing of the tree runs. The `.git` folder is removed afterwards, so the install is
     plain files; the commit is in the marker."""
     directory = install_dir(name, lock, environ)
-    shutil.rmtree(str(directory), ignore_errors=True)                  # a stale or half install is replaced, never merged into
+    _wipe(name, entry["version"], environ)
     directory.mkdir(parents=True, exist_ok=True)
     env = _install_env(environ, **GIT_ENV)
     base = ["git", "-c", "core.hooksPath=" + os.devnull, "-c", "core.symlinks=false", "-c", "core.fsmonitor=false", "-c", "protocol.allow=never",
