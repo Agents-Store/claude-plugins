@@ -278,7 +278,7 @@ def cmd_provision(args: argparse.Namespace, root: Path, environ: Mapping[str, st
     began = time.monotonic()
     created = state["session_dir"] is None
     try:
-        session_dir = tg_user.check_session_dir(state["session_dir"]) if state["session_dir"] else secret_file.make_private_dir(tg_user.SESSION_DIR_PREFIX)
+        session_dir = tg_user.check_session_dir(state["session_dir"], args.run) if state["session_dir"] else secret_file.make_private_dir(tg_user.session_prefix(args.run))
     except ValueError as exc:
         raise Stop(4, plain_text(str(exc), 200))
     if created:
@@ -350,7 +350,7 @@ def cmd_bot(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
         raise Stop(2, "this run already has a test bot (%s)" % state["bot"].get("source"))
     began = time.monotonic()
     try:
-        session_dir = tg_user.check_session_dir(state["session_dir"])
+        session_dir = tg_user.check_session_dir(state["session_dir"], args.run)
     except ValueError as exc:
         raise Stop(4, plain_text(str(exc), 200))
     caller = Caller(root, args.run, "a", session_dir, environ, [BOTFATHER])
@@ -412,7 +412,7 @@ def _down(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> i
             raise Stop(4, "accounts.json names a session folder that tg_accounts.py did not make: nothing is removed")
         if os.path.lexists(session):                                       # a folder that is gone has nothing to remove
             try:
-                folder = tg_user.check_session_dir(session)                  # a recursive removal only ever takes a folder this plugin made
+                folder = tg_user.check_session_dir(session, args.run)                  # a recursive removal only ever takes a folder this plugin made
             except ValueError as exc:
                 raise Stop(4, "%s: nothing is removed" % plain_text(str(exc), 160))
             if not secret_file.remove_private_dir(folder):

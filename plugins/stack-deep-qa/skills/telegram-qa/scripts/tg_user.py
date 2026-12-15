@@ -9,7 +9,7 @@ or that already stands in `runs/<run>/telegram/user/io/args.json` (mode 0600, a 
 operation and the role. The operations are the contract in `references/tg-user-contract.md`; their results are JSON, and an error is `{error: flood_wait | unsupported | timeout | not_in_scope |
 forbidden_tool, wait_seconds?}`.
 
-`exec` is what the guard starts; it is no command to start by hand (it stops 4 unless `op` holds the run's driver lock, and the hook denies it). One operation of a run runs at a time (`run_lock`, `user/driver.lock`). It re-checks the scope, the confirmation and the approvals through `qa_guard.Judge` (read-only) and refuses to send without them (a hand
+`exec` is what the guard starts; it is no command to start by hand (it stops 4 unless SOME process holds the run's driver lock, which `op` does; a `flock` held by hand would satisfy that check, so the lock check is no guard: the hook that denies a hand start and the `qa_guard.Judge` check that `exec` makes are the real ones). One operation of a run runs at a time (`run_lock`, `user/driver.lock`). It re-checks the scope, the confirmation and the approvals through `qa_guard.Judge` (read-only) and refuses to send without them (a hand
 start is also denied by the hook and read as `mutate` by the gate: `tools.TG_EXEC_CLASS`), then runs the driver (`assets/telegram/tg_driver.py`) in `qa-<run>-tguser`: the pinned `python-slim` image, a
 non-root user, a read-only root, no capability, the `telethon` site and the driver mounted read-only, the session read-only, the network `qa-<run>_tg_in` and nothing else (SOCKS5 through `tgrelay`). The two
 credentials of the test application, `TG_TEST_API_ID` and `TG_TEST_API_HASH`, reach it by name. The container is removed (a confirmed `docker rm`) before the result is read.
@@ -44,7 +44,7 @@ for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts", _HERE.parent / 
     if str(_folder) not in sys.path:
         sys.path.insert(0, str(_folder))
 
-from common import GUARD_CODES, GUARD_SLACK, guarded, loads_bounded, write_json_atomic  # noqa: E402
+from common import GUARD_CODES, GUARD_SLACK, guarded, loads_bounded, paths, write_json_atomic  # noqa: E402
 import cmdkit  # noqa: E402
 from cmdkit import Stop, warn  # noqa: E402
 import importkit  # noqa: E402
@@ -349,11 +349,22 @@ def remove_args_file(root: Path, run_id: str) -> None:
 SESSION_DIR_PREFIX = "deep-qa-tg-"
 
 
-def check_session_dir(value: str) -> Path:
+def session_prefix(run_id: str) -> str:
+    """The name a run's private session folder starts with: `deep-qa-tg-<run id>-` (`secret_file.make_private_dir` adds the random part). The folder is bound to its run by its name, so a state file cannot
+    point one run at another run's sessions. ValueError for a string that is not a generated run id."""
+    if not isinstance(run_id, str) or paths.RUN_ID_RE.fullmatch(run_id) is None:
+        raise ValueError("invalid run id")
+    return "%s%s-" % (SESSION_DIR_PREFIX, run_id)
+
+
+def check_session_dir(value: object, run_id: str) -> Path:
     """The private session folder `accounts.json` names, checked before it is mounted into a container: an absolute path of a real folder (no link) outside any `.deep-qa` folder, named as
-    `secret_file.make_private_dir("deep-qa-tg-")` names it, owned by the caller and closed to everyone else (mode 0700). A state file that points anywhere else is not trusted: ValueError."""
+    `secret_file.make_private_dir(session_prefix(run))` names it (so it belongs to THIS run: another run's folder is refused), owned by the caller and closed to everyone else (mode 0700).
+    A state file that points anywhere else, or holds anything but a string, is not trusted: ValueError."""
+    if not isinstance(value, str) or not value:
+        raise ValueError("accounts.json names a session folder that tg_accounts.py did not make")
     path = Path(value)
-    if not path.is_absolute() or not path.name.startswith(SESSION_DIR_PREFIX) or ".deep-qa" in path.parts or os.path.normpath(value) != value:
+    if not path.is_absolute() or not path.name.startswith(session_prefix(run_id)) or ".deep-qa" in path.parts or os.path.normpath(value) != value:
         raise ValueError("accounts.json names a session folder that tg_accounts.py did not make")
     try:
         info = os.lstat(str(path))
@@ -588,8 +599,10 @@ def refuse_environment(targets: Sequence[Any]) -> None:
         if telegram_environment(target.env) != "test":
             raise Stop(4, "the bot target %s is env %s: production is blocked by the public core (the public driver reaches the Telegram test environment only); "
                           "a private driver that declares production in describe.environments is bound through CONNECTORS.md" % (plain_text(target.match, 40), plain_text(target.env, 20)))
+    if not targets:
+        raise Stop(4, "no bot target of that name is in the confirmed scope")
     chosen = select_driver("test")
-    if not targets or chosen is None or chosen.get("driver") != own_describe()["driver"]:
+    if chosen is None or chosen.get("driver") != own_describe()["driver"]:
         raise Stop(4, "no driver of the chain holds the test environment for this bot")
 
 
@@ -625,7 +638,7 @@ def cmd_exec(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
     if args.role not in accounts["roles"]:
         raise Stop(4, "role %s has no session in this run: run tg_accounts.py provision --role %s" % (args.role, args.role))
     try:
-        session_dir = check_session_dir(accounts["session_dir"])
+        session_dir = check_session_dir(accounts["session_dir"], args.run)
     except ValueError as exc:
         raise Stop(4, plain_text(str(exc), 200))
     document, code = run_driver(root, args.run, args.op, args.role, params, chats=[bot], session_dir=session_dir, environ=environ, timeout=max(30.0, float(args.timeout) - 15.0))

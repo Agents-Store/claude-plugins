@@ -136,7 +136,7 @@ def strip_evidence(fd: int, name: str) -> int:
     plain file). The file is opened with `O_NOFOLLOW` and rewritten through a temporary file in the same folder and a rename, by descriptor."""
     try:
         handle = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=fd)
-    except OSError:
+    except FileNotFoundError:
         return 0
     try:
         info = os.fstat(handle)
@@ -226,6 +226,16 @@ def purge_transcripts(run_dir: Path, keep: Set[str]) -> int:
             try:
                 for name in _names(evidence, "evidence/telegram", failures):
                     if "evidence/telegram/" + name in keep or not name.endswith(".json"):
+                        continue
+                    try:
+                        kind = os.lstat(name, dir_fd=evidence).st_mode
+                    except FileNotFoundError:
+                        continue
+                    except OSError:
+                        failures.append("evidence/telegram/" + name)
+                        continue
+                    if not stat.S_ISREG(kind):                              # a link (or anything else) stands where evidence should: named, never followed, never skipped in silence
+                        failures.append("evidence/telegram/%s (%s)" % (name, "a link" if stat.S_ISLNK(kind) else "not a plain file"))
                         continue
                     try:
                         count += strip_evidence(evidence, name)

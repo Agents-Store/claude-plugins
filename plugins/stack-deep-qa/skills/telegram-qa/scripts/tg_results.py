@@ -113,13 +113,11 @@ def _clip(text: object, limit: int = importkit.TEXT_CHARS) -> str:
 
 
 def _listing(folder: Path) -> List[Path]:
-    """The entries of a real folder (a link or a missing folder is empty), at most `LIMITS["folder"] + 1` so that a folder over the cap is seen."""
-    try:
-        if folder.is_symlink() or not folder.is_dir():
-            return []
-        return sorted(folder.iterdir())[:LIMITS["folder"] + 1]
-    except OSError:
+    """The entries of a real folder (a link or a missing folder is empty), at most `LIMITS["folder"] + 1` so that a folder over the cap is seen. OSError when the folder cannot be listed: the caller says so,
+    because an unreadable folder is not an empty one."""
+    if folder.is_symlink() or not folder.is_dir():
         return []
+    return sorted(folder.iterdir())[:LIMITS["folder"] + 1]
 
 
 # ---------------------------------------------------------------- reading a transcript
@@ -151,6 +149,17 @@ def trace_label(text: str) -> Optional[str]:
         if pattern.search(text):
             return label
     return None
+
+
+def _ctx_usable(ctx: Mapping[str, Any]) -> bool:
+    """Whether the bookkeeping of a step can be indexed: `case`, `step`, `start_param_kind` and `owner` are text (or absent), `repeat_of` a whole number and `clean_state` a bool. The records are indexed by these
+    values, so a hand-edited line that holds a list or a dict there would crash the reader: it is an unreadable line, counted and reported, never a crash."""
+    for key in ("case", "step", "start_param_kind", "owner"):
+        if ctx.get(key) is not None and not isinstance(ctx.get(key), str):
+            return False
+    if "repeat_of" in ctx and (isinstance(ctx["repeat_of"], bool) or not isinstance(ctx["repeat_of"], int)):
+        return False
+    return ctx.get("clean_state") is None or isinstance(ctx.get("clean_state"), bool)
 
 
 class Case:
@@ -292,7 +301,12 @@ class _Collector:
             self.skipped += 1
             self.failed("%s/" % name, "%s is a link or not a folder" % name, "its results are not read: the surface is incomplete, not clean")
             return []
-        entries = _listing(folder)
+        try:
+            entries = _listing(folder)
+        except OSError:
+            self.skipped += 1
+            self.failed("%s/" % name, "%s cannot be listed" % name, "its results are not read: the surface is incomplete, not clean")
+            return []
         if len(entries) > LIMITS["folder"]:
             self.over += len(entries) - LIMITS["folder"]
             entries = entries[:LIMITS["folder"]]
@@ -337,7 +351,13 @@ class _Collector:
                     or not isinstance(record.get("op"), str) or not isinstance(record.get("result"), dict)):
                 bad += 1
                 continue
+            if record.get("ctx") is not None and not isinstance(record.get("ctx"), dict):
+                bad += 1
+                continue
             record["ctx"] = _dict(record.get("ctx"))
+            if not _ctx_usable(record["ctx"]):
+                bad += 1
+                continue
             out.append(record)
         if bad:
             self.skipped += bad
@@ -721,7 +741,7 @@ def seams_problems(document: Mapping[str, Any]) -> List[str]:
         for test in _dict(_dict(row).get("tests")).values():
             tests += 1
             outcome = _dict(test).get("outcome")
-            if outcome in tally:
+            if isinstance(outcome, str) and outcome in tally:
                 tally[outcome] += 1
             else:
                 bad += 1

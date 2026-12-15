@@ -856,15 +856,15 @@ class Operations(Base):
     def test_a_session_folder_that_tg_accounts_did_not_make_is_never_mounted(self):
         state = self.state()
         good = state["session_dir"]
-        loose = Path(tempfile.mkdtemp(prefix="deep-qa-tg-loose-"))
+        loose = Path(tempfile.mkdtemp(prefix=tg_user.session_prefix(RUN) + "loose-"))
         self.addCleanup(lambda: shutil.rmtree(str(loose), ignore_errors=True))
         os.chmod(str(loose), 0o755)
         link = Path(tempfile.mkdtemp(prefix="x-")) / "deep-qa-tg-link"
         os.symlink(good, str(link))
         for bad in ("/", "relative", str(self.root), str(loose), str(link), good + "/../" + Path(good).name, "/nonexistent/deep-qa-tg-x", str(self.run_dir / ".deep-qa" / "deep-qa-tg-y")):
             with self.assertRaises(ValueError, msg=bad):
-                tg_user.check_session_dir(bad)
-        self.assertEqual(str(tg_user.check_session_dir(good)), good)
+                tg_user.check_session_dir(bad, RUN)
+        self.assertEqual(str(tg_user.check_session_dir(good, RUN)), good)
         state["session_dir"] = str(loose)
         (self.run_dir / "telegram/user/accounts.json").write_text(json.dumps(state))
         self.docker.calls.clear()
@@ -1031,6 +1031,44 @@ class Operations(Base):
             self.assertEqual(self.op("a", "send_text", {"chat": BOT, "text": "hi"}), 4)
         self.assertEqual(self.docker.driver_runs(), [])
         self.assertIn("not the plugin's own", self.err)
+
+    def test_a_plugin_made_folder_of_another_run_is_never_taken_and_never_removed(self):             # fix round 2
+        other = "20261214-130000-ffff"
+        foreign = Path(secret_file.make_private_dir(tg_user.session_prefix(other)))                  # a folder this plugin made, for another run
+        self.addCleanup(lambda: shutil.rmtree(str(foreign), ignore_errors=True))
+        (foreign / "a.session").write_text("another run's session")
+        self.assertTrue(tg_user.session_prefix(RUN) in self.state()["session_dir"])
+        with self.assertRaises(ValueError):
+            tg_user.check_session_dir(str(foreign), RUN)
+        self.assertEqual(tg_user.check_session_dir(str(foreign), other), foreign)
+        state = self.state()
+        good = state["session_dir"]
+        state["session_dir"] = str(foreign)
+        (self.run_dir / "telegram/user/accounts.json").write_text(json.dumps(state))
+        self.assertEqual(self.call(tg_accounts, "down", "--run", RUN), 4)
+        self.assertTrue((foreign / "a.session").is_file())                                           # nothing was removed
+        self.docker.calls.clear()
+        self.assertEqual(self.op("a", "send_text", {"chat": BOT, "text": "hi"}), 4)                  # and it is not mounted either
+        self.assertEqual(self.docker.driver_runs(), [])
+        for bad in ("deep-qa-tg-%s" % RUN, "deep-qa-tg-"):                                          # a name that is only the family's, or only the run's without the dash
+            with self.assertRaises(ValueError):
+                tg_user.check_session_dir(str(Path(good).parent / bad), RUN)
+        with self.assertRaises(ValueError):
+            tg_user.session_prefix("not a run")
+        for forged in (None, 5, ["a"], {"a": 1}, ""):
+            with self.assertRaises(ValueError, msg=repr(forged)):
+                tg_user.check_session_dir(forged, RUN)
+
+    def test_no_target_of_the_name_is_said_as_such_and_the_header_says_what_the_lock_check_is(self):    # fix round 2
+        with self.assertRaises(cmdkit.Stop) as caught:
+            tg_user.refuse_environment([])
+        self.assertIn("no bot target of that name is in the confirmed scope", caught.exception.message)
+        self.assertNotIn("driver", caught.exception.message)
+        head = (PLUGIN / "skills/telegram-qa/scripts/tg_user.py").read_text().split('"""')[1]
+        self.assertIn("SOME process holds the run's driver lock", head)
+        self.assertIn("would satisfy that check", head)
+        self.assertIn("qa_guard.Judge", head)
+        self.assertNotIn("stops 4 unless `op` holds", head)
 
     def test_a_dry_run_prints_the_guard_command_and_writes_and_sends_nothing(self):
         self.docker.calls.clear()
@@ -1242,8 +1280,14 @@ class Purge(Base):
         (self.run_dir / "evidence/telegram").mkdir(parents=True)
         os.symlink(str(outside / "evidence/telegram/drop.json"), str(self.run_dir / "evidence/telegram/drop.json"))
         os.unlink(str(user / "ops/1"))
-        tg_purge.purge_transcripts(self.run_dir, set())
-        self.assertEqual(json.loads((outside / "evidence/telegram/drop.json").read_text()), doc)
+        with self.assertRaises(tg_purge.PurgeError) as caught:                                       # fix round 2: a linked evidence file is named, not skipped in silence
+            tg_purge.purge_transcripts(self.run_dir, set())
+        self.assertIn("evidence/telegram/drop.json (a link)", str(caught.exception))
+        self.assertEqual(json.loads((outside / "evidence/telegram/drop.json").read_text()), doc)       # and the file outside is untouched
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(tg_purge.main(["--root", str(self.root), "purge", "--run", RUN]), 5)
+        self.assertIn("drop.json (a link)", err.getvalue())
 
     def test_a_folder_that_cannot_be_listed_or_is_too_big_is_a_failure_and_a_missing_one_is_not(self):
         self.seed()

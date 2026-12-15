@@ -258,6 +258,33 @@ class Transcript(Base):
         self.assertFalse(result["complete"])
         self.assertIn("larger than 2000 bytes", json.dumps(result["failed_runs"]))
 
+    def test_a_hand_edited_step_with_a_list_or_a_dict_in_its_bookkeeping_is_an_unreadable_line_and_never_a_crash(self):    # fix round 2
+        good = self.fixture_transcript()
+        for key, value in (("case", ["x"]), ("case", {"a": 1}), ("step", ["probe"]), ("start_param_kind", ["len65"]), ("start_param_kind", {"a": 1}), ("owner", ["a"]), ("repeat_of", [7]),
+                           ("repeat_of", "7"), ("repeat_of", True), ("clean_state", "yes"), ("case", 5)):
+            records = copy.deepcopy(good)
+            records[7]["ctx"][key] = value                                                           # the clean-state repeat of the silent step
+            records.append(record(77, "a", "open_dialog", {key: value}, {}, {"message_id": 1}))
+            self.transcript(records)
+            result = self.run_candidates()
+            self.assertFalse(result["complete"], (key, value))
+            self.assertIn("could not be read", json.dumps(result["failed_runs"]), (key, value))
+            self.assertGreaterEqual(result["skipped"], 1)
+        records = copy.deepcopy(good)
+        records[0]["ctx"] = ["not", "a", "dict"]                                                     # a bookkeeping that is no object at all
+        self.transcript(records)
+        self.assertFalse(self.run_candidates()["complete"])
+        self.transcript(good)
+        self.assertTrue(self.run_candidates()["complete"])
+
+    def test_an_unreadable_surface_folder_is_a_failed_read_and_not_an_empty_one(self):                # fix round 2
+        (self.tg / "http").mkdir()
+        with mock.patch.object(Path, "iterdir", side_effect=PermissionError("no")):
+            result = self.run_candidates()
+        self.assertFalse(result["complete"])
+        self.assertIn("http cannot be listed", json.dumps(result["failed_runs"]))
+        self.assertTrue(self.run_candidates()["complete"])                                          # the same folder, readable and empty
+
     def test_a_link_is_not_followed(self):
         outside = self.root / "outside.jsonl"
         outside.write_text((FIX / "transcript.jsonl").read_text())
@@ -461,6 +488,15 @@ class Seams(Base):
             self.assertFalse(result["complete"], name)
             link.unlink()
         self.assertTrue(self.run_candidates()["complete"])
+
+    def test_a_seams_outcome_that_is_a_list_or_a_dict_is_a_failed_read_and_never_a_crash(self):       # fix round 2
+        for outcome in (["pass"], {"a": 1}, 1, None, True, 1.5):
+            doc = seams_doc({"handler-answers": test_row("pass", "tg-seam-failure", "")})
+            doc["files"]["test_tg_aio_x.py"]["tests"]["handler-answers"]["outcome"] = outcome
+            self.write("seams/1/result.json", doc)
+            result = self.run_candidates()
+            self.assertFalse(result["complete"], outcome)
+            self.assertIn("none of pass, fail, skip, error or missing", json.dumps(result["failed_runs"]), outcome)
 
     def test_a_file_that_is_not_a_seams_document_is_a_failed_read(self):
         self.write("seams/1/result.json", {"schema": "something-else"})
