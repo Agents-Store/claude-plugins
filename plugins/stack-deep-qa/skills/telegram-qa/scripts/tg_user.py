@@ -9,7 +9,7 @@ or that already stands in `runs/<run>/telegram/user/io/args.json` (mode 0600, a 
 operation and the role. The operations are the contract in `references/tg-user-contract.md`; their results are JSON, and an error is `{error: flood_wait | unsupported | timeout | not_in_scope |
 forbidden_tool, wait_seconds?}`.
 
-`exec` is what the guard starts; it is no command to start by hand. It re-checks the scope, the confirmation and the approvals through `qa_guard.Judge` (read-only) and refuses to send without them (a hand
+`exec` is what the guard starts; it is no command to start by hand (it stops 4 unless `op` holds the run's driver lock, and the hook denies it). One operation of a run runs at a time (`run_lock`, `user/driver.lock`). It re-checks the scope, the confirmation and the approvals through `qa_guard.Judge` (read-only) and refuses to send without them (a hand
 start is also denied by the hook and read as `mutate` by the gate: `tools.TG_EXEC_CLASS`), then runs the driver (`assets/telegram/tg_driver.py`) in `qa-<run>-tguser`: the pinned `python-slim` image, a
 non-root user, a read-only root, no capability, the `telethon` site and the driver mounted read-only, the session read-only, the network `qa-<run>_tg_in` and nothing else (SOCKS5 through `tgrelay`). The two
 credentials of the test application, `TG_TEST_API_ID` and `TG_TEST_API_HASH`, reach it by name. The container is removed (a confirmed `docker rm`) before the result is read.
@@ -28,6 +28,8 @@ import sys
 sys.dont_write_bytecode = True
 
 import argparse
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -35,7 +37,7 @@ import re
 import stat
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 _HERE = Path(__file__).resolve().parent
 for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts", _HERE.parent / "assets" / "telegram"):
@@ -58,6 +60,10 @@ import tg_relay  # noqa: E402
 RUNNER: Any = None                    # patchable: runner(argv, *, env, cwd, timeout) -> (code, out, err); None is `provision.RUNNER`
 CLOCK = time.time
 SLEEP = time.sleep                    # patchable: the wait that keeps one message a second to a chat
+LOCK_SLEEP = time.sleep               # patchable: the wait between two tries of the run's driver lock
+MONOTONIC = time.monotonic
+LOCK_WAIT = 120.0                     # seconds a second operation of the run waits for the first before it refuses
+LOCK_NAME = "driver.lock"
 
 SURFACE = "telegram"
 SCANNER = "telethon"                  # the scanner note name (PF-34)
@@ -176,14 +182,24 @@ def own_describe() -> Dict[str, Any]:
     return tg_driver.describe()
 
 
+def drivers_for(bound: Sequence[Mapping[str, Any]] = ()) -> List[Mapping[str, Any]]:
+    """The chain of `~~tg-user` in the order it is asked (PF-18): the plugin's own `describe()` first, then every driver the user bound, in the order bound."""
+    return [own_describe(), *bound]
+
+
 def pick_driver(environment: str, drivers: Sequence[Mapping[str, Any]]) -> Optional[Mapping[str, Any]]:
-    """The first driver whose `describe.environments` holds `environment`; the plugin's own driver (`own_describe()`) is asked first by whoever builds `drivers`. None when no driver holds it. A driver
-    that declares no list holds nothing."""
+    """The first driver whose `describe.environments` holds `environment`. None when no driver holds it. A driver that declares no list holds nothing. Build `drivers` with `drivers_for`, so that the
+    plugin's own driver is asked first."""
     for driver in drivers:
         envs = driver.get("environments") if isinstance(driver, Mapping) else None
         if isinstance(envs, list) and environment in envs:
             return driver
     return None
+
+
+def select_driver(environment: str, bound: Sequence[Mapping[str, Any]] = ()) -> Optional[Mapping[str, Any]]:
+    """`pick_driver` over `drivers_for(bound)`: the one place `op` and `exec` choose a driver."""
+    return pick_driver(environment, drivers_for(bound))
 
 
 # ---------------------------------------------------------------- the arguments file
@@ -398,13 +414,21 @@ def hand_over(path: Path, user: Optional[str] = None) -> None:
     CHOWN(str(path), uid, gid, follow_symlinks=False)
 
 
+def _no_such_object(code: int, err: str) -> bool:
+    """Whether a failed `docker inspect` says the object is not there. Only Docker's own "No such object" does: a daemon that cannot be reached, a timeout or any other error is NOT "gone" (it is a blocked
+    state, and nothing is cleared on the strength of it)."""
+    return code != 0 and "no such object" in (err or "").lower()
+
+
 def container_gone(root: Path, run_id: str, environ: Mapping[str, str]) -> bool:
-    """Remove `qa-<run>-tguser` if it is there, by name and only when it carries this run's label, and say whether a new inspect confirms it is gone."""
+    """Remove `qa-<run>-tguser` if it is there, by name and only when it carries this run's label, and say whether a new inspect confirms it is gone (Docker answered "No such object")."""
     name = provision.tguser_name(run_id)
     env = provision._env(environ)
-    code, out, _err = _runner()(["docker", "inspect", name], env=env, cwd=str(root), timeout=60.0)
-    if code != 0:
+    code, out, err = _runner()(["docker", "inspect", name], env=env, cwd=str(root), timeout=60.0)
+    if _no_such_object(code, err):
         return True
+    if code != 0:
+        return False
     try:
         labels = json.loads(out)[0]["Config"]["Labels"] or {}
     except (ValueError, LookupError, TypeError):
@@ -412,8 +436,49 @@ def container_gone(root: Path, run_id: str, environ: Mapping[str, str]) -> bool:
     if not isinstance(labels, dict) or labels.get(provision.RUN_LABEL) != run_id:
         return False                                                      # a container of that name that is not this run's is never touched
     _runner()(["docker", "rm", "-f", name], env=env, cwd=str(root), timeout=60.0)
-    code, _out, _err = _runner()(["docker", "inspect", name], env=env, cwd=str(root), timeout=60.0)
-    return code != 0
+    code, _out, err = _runner()(["docker", "inspect", name], env=env, cwd=str(root), timeout=60.0)
+    return _no_such_object(code, err)
+
+
+@contextlib.contextmanager
+def run_lock(root: Path, run_id: str, wait: Optional[float] = None) -> Iterator[None]:
+    """The run's driver lock (`flock` on `user/driver.lock`, mode 0600, no link followed): the io files, the pace file and the container name are one per run, so two operations of a run never overlap. A
+    second caller waits up to `wait` seconds (`LOCK_WAIT`) and then stops 4 naming the reason; the lock goes with the descriptor when the block, or the process, ends."""
+    folder = tg_relay._open_folder(root, run_id, SURFACE, USER_FOLDER)
+    try:
+        fd = os.open(LOCK_NAME, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=folder)
+    finally:
+        os.close(folder)
+    try:
+        deadline = MONOTONIC() + (LOCK_WAIT if wait is None else wait)
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if MONOTONIC() >= deadline:
+                    raise Stop(4, "another operation of this run is still using the test user's driver (it holds user/%s): wait for it, or stop it, and try again" % LOCK_NAME)
+                LOCK_SLEEP(0.1)
+        yield
+    finally:
+        os.close(fd)                                                      # closing the descriptor releases the lock
+
+
+def lock_is_held(root: Path, run_id: str) -> bool:
+    """Whether some other descriptor holds the run's driver lock (a try that gets it lets go at once)."""
+    folder = tg_relay._open_folder(root, run_id, SURFACE, USER_FOLDER)
+    try:
+        fd = os.open(LOCK_NAME, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=folder)
+    finally:
+        os.close(folder)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        return False
+    finally:
+        os.close(fd)
 
 
 # ---------------------------------------------------------------- the result: hostile, so bounded, cleaned, masked and typed
@@ -509,17 +574,23 @@ def append_transcript(root: Path, run_id: str, record: Mapping[str, Any]) -> boo
 
 # ---------------------------------------------------------------- exec: what the guard starts
 
-def _bot_of(scope: Any, value: Optional[str]) -> Tuple[str, Any]:
+def _bot_of(scope: Any, value: Optional[str]) -> Tuple[str, List[Any]]:
+    """`(@name, every bot target of the scope with that name)`: the scope may list one name twice (another `env`), and every one of them counts."""
     bot = tg_cmd.pick_bot(scope, value)
-    target = [t for t in getattr(scope, "targets", ()) if t.kind == "bot" and t.match == bot][0]
-    return bot, target
+    targets = [t for t in getattr(scope, "targets", ()) if t.kind == "bot" and t.match.lower() == bot.lower()]
+    return bot, targets
 
 
-def refuse_environment(target: Any) -> None:
-    """Exit 4 for a bot target outside the Telegram test environment: production is blocked by the public core."""
-    if telegram_environment(target.env) != "test":
-        raise Stop(4, "the bot target %s is env %s: production is blocked by the public core (the public driver reaches the Telegram test environment only); "
-                      "a private driver that declares production in describe.environments is bound through CONNECTORS.md" % (plain_text(target.match, 40), plain_text(target.env, 20)))
+def refuse_environment(targets: Sequence[Any]) -> None:
+    """Exit 4 for a bot whose scope entry is outside the Telegram test environment: production is blocked by the public core. EVERY target of that name must be `local` (a second entry with another `env` makes
+    the name production too), and the driver the chain selects for the test environment must be the plugin's own: a bound driver is not run by the public `op`."""
+    for target in targets:
+        if telegram_environment(target.env) != "test":
+            raise Stop(4, "the bot target %s is env %s: production is blocked by the public core (the public driver reaches the Telegram test environment only); "
+                          "a private driver that declares production in describe.environments is bound through CONNECTORS.md" % (plain_text(target.match, 40), plain_text(target.env, 20)))
+    chosen = select_driver("test")
+    if not targets or chosen is None or chosen.get("driver") != own_describe()["driver"]:
+        raise Stop(4, "no driver of the chain holds the test environment for this bot")
 
 
 def _judge(root: Path, run_id: str, flow: Optional[str], bot: str) -> None:
@@ -535,8 +606,8 @@ def _judge(root: Path, run_id: str, flow: Optional[str], bot: str) -> None:
 def cmd_exec(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     run_dir = cmdkit.need_run(root, args.run)
     scope = cmdkit.need_scope(root)
-    bot, target = _bot_of(scope, args.target)
-    refuse_environment(target)
+    bot, targets = _bot_of(scope, args.target)
+    refuse_environment(targets)
     _judge(root, args.run, cmdkit.flow_arg(args.flow), bot)
     try:
         params, ctx = check_args(args.op, read_args_file(root, args.run), args.run)
@@ -545,6 +616,8 @@ def cmd_exec(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
     for key in ("chat", "bot"):
         if key in params and params[key].lstrip("@").lower() != bot.lstrip("@").lower():
             raise Stop(4, "%s is not the bot of the confirmed scope: the driver talks to that one chat" % key)
+    if not lock_is_held(root, args.run):
+        raise Stop(4, "exec runs only under `tg_user.py op` (the run's driver lock is not held by it): it is no command to start by hand")
     try:
         accounts = read_accounts(root, args.run)
     except ValueError as exc:
@@ -610,6 +683,8 @@ def run_driver(root: Path, run_id: str, op: str, role: str, params: Mapping[str,
     except (OSError, ValueError) as exc:
         raise Stop(5, "cannot prepare the driver's folders: %s" % plain_text(str(exc), 200))
     session_file = Path(session_dir) / (role + SESSION_SUFFIX)
+    # The file is checked here and mounted by `docker run` a moment later: a window in which a process of the same user could swap it for a link. The folder is private (0700, this user's, checked by
+    # `check_session_dir`), so only a process that already is this user could, and it can read the session without a swap; Docker also resolves the source when it mounts. The window is accepted, not closed.
     try:
         if not stat.S_ISREG(os.lstat(str(session_file)).st_mode):
             raise OSError
@@ -657,6 +732,9 @@ def stage_driver(root: Path, run_id: str) -> Path:
     assets = _HERE.parent / "assets" / "telegram"
     for name in ("tg_driver.py", "test-dcs.json"):
         tg_relay.write_in_run(root, run_id, (SURFACE, USER_FOLDER, DRIVER_FOLDER), name, (assets / name).read_bytes(), 0o444)
+    for name in ("tg_driver.py", "test-dcs.json"):                         # what is mounted is the plugin's own bytes: the DC table names where the client may connect
+        if tg_relay.read_in_run(root, run_id, (SURFACE, USER_FOLDER, DRIVER_FOLDER), name, 1024 * 1024) != (assets / name).read_bytes():
+            raise ValueError("the staged %s is not the plugin's own" % name)
     return Path(os.path.abspath(str(root / ".deep-qa" / "runs" / run_id / SURFACE / USER_FOLDER / DRIVER_FOLDER)))
 
 
@@ -676,8 +754,13 @@ def _timeout_for(op: str, raw: Mapping[str, Any]) -> float:
 def cmd_op(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     cmdkit.need_run(root, args.run)
     scope = cmdkit.need_scope(root)
-    bot, target = _bot_of(scope, args.target)
-    refuse_environment(target)
+    bot, targets = _bot_of(scope, args.target)
+    refuse_environment(targets)
+    with contextlib.nullcontext() if args.dry_run else run_lock(root, args.run):       # one operation of a run at a time: the args file, the answer, the pace file and the container name are the run's
+        return _op(args, root, environ, bot)
+
+
+def _op(args: argparse.Namespace, root: Path, environ: Mapping[str, str], bot: str) -> int:
     if args.json is not None:
         if args.json != "-":
             raise Stop(2, "--json takes - (standard input): the arguments never stand on a command line")

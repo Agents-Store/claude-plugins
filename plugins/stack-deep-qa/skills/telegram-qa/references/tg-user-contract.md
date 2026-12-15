@@ -7,7 +7,7 @@ flow runs through whichever driver the `~~tg-user` chain of `CONNECTORS.md` sele
 
 - A driver answers `describe` with `{driver, environments, capabilities, pacing}`. `environments` is `["test"]` or `["production"]` (or both).
 - The target's environment comes from the scope: a bot target with `env: local` lives on the Telegram **test** environment, any other `env` is **production**.
-- The first driver of the chain whose `describe.environments` holds the target's environment is used. The plugin's own driver (`tg_user.py describe`) is asked first.
+- The first driver of the chain whose `describe.environments` holds the target's environment is used. The chain is built by `tg_user.drivers_for` (the plugin's own driver, `tg_user.py describe`, first, then the drivers the user bound, in order) and read by `tg_user.select_driver`; `op` and `exec` use it.
 - The plugin's own driver declares `["test"]` only and refuses a production bot target itself, exit 4: production is blocked by the public core. That refusal stays when another driver is bound
   (defence in depth).
 
@@ -63,6 +63,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/tg_purge.py" --root . purge --run "$RUN"
 python3 "${CLAUDE_SKILL_DIR}/scripts/tg_accounts.py" --root . down --run "$RUN"
 ```
 
+- One operation of a run runs at a time: `op` takes a lock on `runs/<run>/telegram/user/driver.lock` for the whole operation (args file, container, answer, pace file), a second `op`, `tg_accounts.py` step or `down` of the same run waits up to two minutes and then refuses saying why.
 - The arguments of an operation are a JSON object on standard input (`--json -`) or in `runs/<run>/telegram/user/io/args.json` (mode 0600, written by the caller); they never stand on a command line, and the
   plugin removes the file when the operation is over. Argv carries only the operation and the role.
 - Every `op` is class `mutate` for the one bot of the confirmed scope, through the guard. The plugin's own container (`qa-<run>-tguser`) has no route but `qa-<run>_tg_in` and the relay's SOCKS5 port.

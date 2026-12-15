@@ -3170,6 +3170,16 @@ class TgUserExec(TgHttpExec):
         self.assertEqual(tools.required_class(["bash", "-c", "python3 tg_user.py exec; python3 tg_http.py exec"]), "active-scan")        # the strictest class of the command wins
         self.assertEqual(tools.required_class(["python3", "tg_user.py", "exec", ";", "python3", "tg_http.py", "run"]), "mutate")
         self.assertIsNone(tools.required_class(["python3", "tg_user.py", "op", "--role", "a"]))
+        # fix round 1: a word of the other script between the first and its `exec` does not steal the `exec` (each family cuts its own windows)
+        for argv in (["python3", "-W", "tg_user.py", "/p/tg_http.py", "--root", "tg_user.py", "exec", "--run", "R"], ["python3", "tg_user.py", "op", ";", "python3", "tg_http.py", "--root", "tg_user.py", "exec"],
+                     ["python3", "tg_user.py", "tg_http.py", "tg_user.py", "tg_http.py", "exec"], ["python3", "-mtg_user", "-mtg_http", "-mtg_user", "exec"],
+                     ["bash", "-c", "python3 tg_user.py x tg_http.py y tg_user.py exec"], ["env", "-S", "python3 tg_user.py", "tg_http.py", "tg_user.py", "exec"]):
+            self.assertEqual(tools.required_class(argv), "active-scan", argv)
+            command = " ".join(shlex.quote(a) for a in argv)
+            guarded = "python3 /g/qa_guard.py run --target bot:@x --class mutate --run R --surface telegram -- " + command
+            self.assertEqual(tools.required_class(shlex.split(guarded)), "active-scan", guarded)           # a guard run at `mutate` is refused by the gate: the class it needs is higher
+        self.assertEqual(tools.required_class(["python3", "tg_http.py", "tg_user.py", "tg_http.py", "exec"]), "active-scan")
+        self.assertEqual(tools.required_class(["python3", "tg_user.py", "tg_http.py", "run", "tg_user.py", "exec"]), "active-scan")        # the tg_user place reads to the end too, and so does the first tg_http place: the stricter class wins
         self.assertEqual(tools.tg_exec_class("tg_user.py", ["--root", ".", "exec"]), "mutate")
         self.assertIsNone(tools.tg_exec_class("tg_user.py", ["op"]))
         self.assertEqual(tools.tg_exec_class("tg_http.py", ["exec"]), "active-scan")
@@ -3192,7 +3202,8 @@ class TgUserExec(TgHttpExec):
     def test_the_scan_stays_one_pass_for_the_second_script(self):
         def shapes(size):
             return {"many exec commands": "python3 tg_user.py exec --run R; " * (size // 33), "many script words then exec": "python3 " + "tg_user.py x " * (size // 13) + "exec",
-                    "many mentions in a string": "bash -c '" + "tg_user.py exec; " * (size // 17) + "'"}
+                    "many mentions in a string": "bash -c '" + "tg_user.py exec; " * (size // 17) + "'", "alternating script words then exec": "python3 " + "tg_user.py tg_http.py " * (size // 22) + "exec",
+                    "alternating modules": "python3 " + "-mtg_user -mtg_http " * (size // 20) + "exec", "user words, one http, exec": "python3 " + "tg_user.py x " * (size // 13) + "tg_http.py exec"}
 
         def run(command):
             out = decide_bash(command)

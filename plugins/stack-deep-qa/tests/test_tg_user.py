@@ -450,8 +450,9 @@ class FakeDocker:
 
 
 class Base(unittest.TestCase):
-    def scope_text(self, bot_classes=CLASSES, env="local"):
+    def scope_text(self, bot_classes=CLASSES, env="local", also=()):
         targets = [{"id": "bot-0", "kind": "bot", "match": BOT, "env": env, "classes": bot_classes}]
+        targets += [{"id": "bot-%d" % (i + 1), "kind": "bot", "match": BOT, "env": e, "classes": bot_classes} for i, e in enumerate(also)]
         return _DRAFT_HEADER + "\n" + scope_yaml.dumps({"version": 1, "project": "acme-shop", "capability_level": "L0", "lease_budget_eur": 0, "third_party": [], "roles": [], "targets": targets})
 
     def setUp(self):
@@ -885,6 +886,152 @@ class Operations(Base):
             self.assertEqual(self.op("a", "send_text", {"chat": BOT, "text": "hi"}), 0, self.err)
         self.assertEqual(self.chowns, [])
 
+    def test_a_second_entry_of_the_same_bot_in_another_env_makes_the_name_production(self):     # fix round 1
+        (self.root / ".deep-qa/scope.yml").write_text(self.scope_text(also=("staging",)))
+        confirm_scope(self.root, RUN)
+        self.docker.calls.clear()
+        self.assertEqual(self.op("a", "send_text", {"chat": BOT, "text": "hi"}), 4)
+        self.assertIn("production is blocked by the public core", self.err)
+        self.assertEqual(self.docker.guard_calls, [])
+        (self.root / ".deep-qa/scope.yml").write_text(self.scope_text(also=("local",)))
+        confirm_scope(self.root, RUN)
+        self.judge = qa_guard.Judge(self.root, qa_guard.load_state(self.root), RUN, None)
+        self.assertEqual(self.op("a", "send_text", {"chat": BOT, "text": "hi"}), 0, self.err)
+
+    def test_op_and_exec_choose_the_driver_through_the_chain_that_puts_the_plugins_own_first(self):     # PF-18, fix round 1
+        own = tg_user.own_describe()
+        private = {"driver": "other", "environments": ["test", "production"]}
+        self.assertEqual(tg_user.drivers_for([private]), [own, private])
+        self.assertEqual(tg_user.drivers_for(), [own])
+        self.assertEqual(tg_user.select_driver("test", [private])["driver"], "telethon")           # the plugin's own is asked first although the other holds it too
+        self.assertEqual(tg_user.select_driver("production", [private])["driver"], "other")
+        self.assertIsNone(tg_user.select_driver("production"))
+        with mock.patch.object(tg_user, "own_describe", lambda: {"driver": "telethon", "environments": ["production"]}):          # the chain, not a constant, decides
+            self.assertEqual(self.op("a", "send_text", {"chat": BOT, "text": "hi"}), 4)
+        self.assertIn("no driver of the chain holds the test environment", self.err)
+        self.assertEqual(self.docker.driver_runs()[-1:] and 0, 0)
+
+    def test_a_second_operation_of_the_run_waits_a_bounded_time_and_refuses_with_a_reason(self):    # fix round 1
+        self.docker.calls.clear()
+        with mock.patch.object(tg_user, "LOCK_WAIT", 0.3), mock.patch.object(tg_user, "LOCK_SLEEP", lambda s: __import__("time").sleep(0.05)):
+            with tg_user.run_lock(self.root, RUN):                                                  # an operation of this run is running
+                before = (self.run_dir / "telegram/user/io").exists()
+                self.assertEqual(self.op("b", "send_text", {"chat": BOT, "text": "other"}), 4)
+                self.assertIn("still using the test user's driver", self.err)
+                self.assertEqual(self.docker.guard_calls, [])
+                self.assertEqual(self.docker.driver_runs(), [])                                        # the second call touched neither the container nor the io files
+                self.assertFalse((self.run_dir / "telegram/user/io/args.json").exists())
+                self.assertEqual(self.call(tg_accounts, "down", "--run", RUN), 4)                       # `down` waits for it too
+                self.assertTrue(self.state()["roles"])
+            del before
+        self.assertEqual(self.op("b", "send_text", {"chat": BOT, "text": "other"}), 0, self.err)    # the lock is released with the block
+
+    def test_the_lock_is_one_per_run_and_two_threads_never_overlap_in_the_driver(self):
+        import threading
+        inside, worst, errors = [0], [0], []
+        real = self.docker.run_driver
+
+        def slow(argv):
+            inside[0] += 1
+            worst[0] = max(worst[0], inside[0])
+            __import__("time").sleep(0.05)
+            inside[0] -= 1
+            return real(argv)
+        self.docker.run_driver = slow
+
+        def one(role):
+            try:
+                with tg_user.run_lock(self.root, RUN):
+                    tg_user.run_driver(self.root, RUN, "send_text", role, {"chat": BOT, "text": "x"}, chats=[BOT], session_dir=Path(self.state()["session_dir"]), environ=os.environ, timeout=60.0)
+            except BaseException as exc:                                                             # noqa: BLE001
+                errors.append(exc)
+        threads = [threading.Thread(target=one, args=(r,)) for r in ("a", "b", "a")]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(20)
+        self.assertEqual(errors, [])
+        self.assertEqual(worst[0], 1)
+
+    def test_exec_does_not_run_unless_op_holds_the_runs_lock(self):
+        (self.run_dir / "telegram/user/io").mkdir(parents=True, exist_ok=True)
+        tg_user.write_args_file(self.root, RUN, json.dumps({"chat": BOT, "text": "hi"}).encode())
+        self.docker.calls.clear()
+        self.assertEqual(self.call(tg_user, "exec", "--run", RUN, "--target", "bot:" + BOT, "--role", "a", "--op", "send_text"), 4)
+        self.assertIn("exec runs only under `tg_user.py op`", self.err)
+        self.assertEqual(self.docker.driver_runs(), [])
+
+    def test_a_daemon_error_is_not_gone_and_only_no_such_object_is(self):                           # fix round 1
+        def daemon(argv, env=None, cwd=None, timeout=None):
+            return 1, "", "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?"
+        with mock.patch.object(tg_user, "RUNNER", daemon):
+            self.assertFalse(tg_user.container_gone(self.root, RUN, os.environ))
+            self.assertEqual(self.call(tg_accounts, "down", "--run", RUN), 4)                       # a blocked state: nothing is cleared
+            self.assertIn("not confirmed gone", self.err)
+        self.assertTrue((Path(self.state()["session_dir"]) / "a.session").is_file())
+        self.assertTrue(secrets_scrub.tg_registry_path(self.root).is_file())
+        def missing(argv, env=None, cwd=None, timeout=None):
+            return 1, "", "Error: No such object: qa-x-tguser"
+        with mock.patch.object(tg_user, "RUNNER", missing):
+            self.assertTrue(tg_user.container_gone(self.root, RUN, os.environ))
+        def after_rm(argv, env=None, cwd=None, timeout=None):                                       # the container is found, `rm` runs, and the new inspect answers with a daemon error
+            after_rm.n += 1
+            if after_rm.n == 1:
+                return 0, json.dumps([{"Config": {"Labels": {provision.RUN_LABEL: RUN}}}]), ""
+            return (0, "", "") if argv[1] == "rm" else (1, "", "context deadline exceeded")
+        after_rm.n = 0
+        with mock.patch.object(tg_user, "RUNNER", after_rm):
+            self.assertFalse(tg_user.container_gone(self.root, RUN, os.environ))
+
+    def test_down_removes_only_a_folder_this_plugin_made_and_never_one_that_accounts_json_names(self):      # fix round 1
+        good = Path(self.state()["session_dir"])
+        victim = Path(tempfile.mkdtemp(prefix="victim-"))
+        (victim / "keep.txt").write_text("keep")
+        self.addCleanup(lambda: shutil.rmtree(str(victim), ignore_errors=True))
+        loose = Path(tempfile.mkdtemp(prefix="deep-qa-tg-loose-"))
+        os.chmod(str(loose), 0o755)
+        (loose / "keep.txt").write_text("keep")
+        self.addCleanup(lambda: shutil.rmtree(str(loose), ignore_errors=True))
+        link = Path(tempfile.mkdtemp(prefix="x-")) / "deep-qa-tg-link"
+        os.symlink(str(victim), str(link))
+        for forged in (str(victim), str(loose), str(link), "/", "relative", 5, ["a"], {"a": 1}, True):
+            state = self.state()
+            state["session_dir"] = forged
+            (self.run_dir / "telegram/user/accounts.json").write_text(json.dumps(state))
+            self.assertEqual(self.call(tg_accounts, "down", "--run", RUN), 4, forged)
+            self.assertTrue((victim / "keep.txt").is_file() and (loose / "keep.txt").is_file(), forged)
+            self.assertTrue(good.is_dir())                                                           # nothing was removed
+            self.assertTrue((self.run_dir / "telegram/user/accounts.json").is_file())
+        state = self.state()
+        state["session_dir"] = str(good.parent / "deep-qa-tg-gone-already")                          # a folder that is gone is skipped
+        (self.run_dir / "telegram/user/accounts.json").write_text(json.dumps(state))
+        self.assertEqual(self.call(tg_accounts, "down", "--run", RUN), 0, self.err)
+        shutil.rmtree(str(good), ignore_errors=True)
+
+    def test_a_non_ascii_supplied_token_is_refused_before_anything_is_written(self):                 # fix round 1
+        self.docker.handler = lambda op, role, args, mounts: (self.driver(op, role, args, mounts) if op == "signup" else ({"message_id": 1} if op == "send_text" else {"messages": [], "timed_out": True}))
+        folder = Path(self.state()["session_dir"])
+        for bad in ("424242:" + "\u00e9" * 35, "424242:short", "not a token", "424242:" + "a" * 35 + "\n"):
+            with mock.patch.dict(os.environ, {"TG_TEST_BOT_TOKEN": bad}):
+                self.assertEqual(self.call(tg_accounts, "bot", "--run", RUN), 4, bad)
+            self.assertFalse((folder / "bot.token").exists())
+            self.assertIsNone(self.state()["bot"])
+        (folder / "bot.token").write_text("earlier")
+        with mock.patch.dict(os.environ, {"TG_TEST_BOT_TOKEN": "424242:" + "\u00e9" * 35}):
+            self.assertEqual(self.call(tg_accounts, "bot", "--run", RUN), 4)
+        self.assertEqual((folder / "bot.token").read_text(), "earlier")                                  # never truncated by a value that does not encode
+
+    def test_a_staged_dc_table_that_is_not_the_plugins_own_stops_the_operation(self):                  # fix round 1
+        real = tg_relay.write_in_run
+
+        def corrupting(root, run, parts, name, data, mode=0o644):
+            return real(root, run, parts, name, b"{}" if name == "test-dcs.json" else data, mode)
+        with mock.patch.object(tg_relay, "write_in_run", corrupting):
+            self.docker.calls.clear()
+            self.assertEqual(self.op("a", "send_text", {"chat": BOT, "text": "hi"}), 4)
+        self.assertEqual(self.docker.driver_runs(), [])
+        self.assertIn("not the plugin's own", self.err)
+
     def test_a_dry_run_prints_the_guard_command_and_writes_and_sends_nothing(self):
         self.docker.calls.clear()
         self.assertEqual(self.op("a", "send_text", {"chat": BOT, "text": TEXT_VALUE}, "--dry-run"), 0, self.err)
@@ -984,13 +1131,13 @@ class Operations(Base):
 class Purge(Base):
     def seed(self, with_confirmed=True):
         user = self.run_dir / "telegram/user"
-        (user / "ops/1").mkdir(parents=True)
-        (user / "io").mkdir(parents=True)
+        (user / "ops/1").mkdir(parents=True, exist_ok=True)
+        (user / "io").mkdir(parents=True, exist_ok=True)
         (user / "transcript.jsonl").write_text((FIXTURES / "telegram/transcript.jsonl").read_text())
         (user / "ops/1/result.json").write_text(json.dumps({"result": {"messages": [{"text": "hello from the bot"}]}}))
         (user / "io/args.json").write_text("{}")
         evidence = self.run_dir / "evidence/telegram"
-        evidence.mkdir(parents=True)
+        evidence.mkdir(parents=True, exist_ok=True)
         for name in ("keep.json", "drop.json", "seam.json"):
             doc = {"schema": "deep-qa/tg-evidence@1", "id": "TG-1", "oracle": "handler-exception", "route": "chat:x", "signature": "s", "excerpt": "secret words",
                    "source": {"kind": "transcript" if name != "seam.json" else "seams"}, "transcript": [{"replies": ["secret words"]}]}
@@ -1043,6 +1190,95 @@ class Purge(Base):
             self.assertEqual(tg_purge.main(["--root", str(self.root), "purge", "--run", RUN]), 0)
         self.assertFalse((self.run_dir / "telegram/user/transcript.jsonl").exists())
         self.assertIn("secret words", (self.run_dir / "evidence/telegram/keep.json").read_text())
+
+    def outside(self):
+        """A folder outside the run that holds the files a link on the way would lead a purge to."""
+        folder = self.root / "outside"
+        (folder / "ops/1").mkdir(parents=True)
+        (folder / "io").mkdir()
+        (folder / "transcript.jsonl").write_text("outside text")
+        (folder / "ops/1/result.json").write_text("outside result")
+        return folder
+
+    def test_a_link_on_the_way_is_refused_and_nothing_outside_the_run_is_touched(self):          # fix round 1: three escapes
+        user = self.run_dir / "telegram/user"
+        # 1. `telegram/user` itself is a link
+        self.seed()
+        outside = self.outside()
+        shutil.rmtree(str(user))
+        os.symlink(str(outside), str(user))
+        with self.assertRaises(tg_purge.PurgeError) as caught:
+            tg_purge.purge_transcripts(self.run_dir, set())
+        self.assertIn("telegram/user", str(caught.exception))
+        self.assertEqual((outside / "transcript.jsonl").read_text(), "outside text")
+        self.assertEqual((outside / "ops/1/result.json").read_text(), "outside result")
+        self.assertTrue(os.path.islink(str(user)))
+        # the evidence of the same run was still purged: the rest is done, the failures are named
+        self.assertTrue(json.loads((self.run_dir / "evidence/telegram/drop.json").read_text())["purged"])
+        # 2. `ops/1` is a link
+        os.unlink(str(user))
+        self.seed()
+        os.unlink(str(user / "ops/1/result.json"))
+        os.rmdir(str(user / "ops/1"))
+        os.symlink(str(outside / "ops/1"), str(user / "ops/1"))
+        with self.assertRaises(tg_purge.PurgeError) as caught:
+            tg_purge.purge_transcripts(self.run_dir, set())
+        self.assertIn("ops/1", str(caught.exception))
+        self.assertEqual((outside / "ops/1/result.json").read_text(), "outside result")
+        self.assertFalse((user / "transcript.jsonl").exists())                                       # the rest of the run was purged
+        # 3. `evidence` is a link
+        shutil.rmtree(str(self.run_dir / "evidence"))
+        (outside / "evidence").mkdir()
+        os.symlink(str(outside / "evidence"), str(self.run_dir / "evidence"))
+        doc = {"schema": "deep-qa/tg-evidence@1", "oracle": "x", "source": {"kind": "transcript"}, "transcript": [1], "excerpt": "secret words"}
+        (outside / "evidence/telegram").mkdir()
+        (outside / "evidence/telegram/drop.json").write_text(json.dumps(doc))
+        with self.assertRaises(tg_purge.PurgeError) as caught:
+            tg_purge.purge_transcripts(self.run_dir, set())
+        self.assertIn("evidence", str(caught.exception))
+        self.assertEqual(json.loads((outside / "evidence/telegram/drop.json").read_text()), doc)
+        # and a link as the evidence FILE is not read through either
+        os.unlink(str(self.run_dir / "evidence"))
+        (self.run_dir / "evidence/telegram").mkdir(parents=True)
+        os.symlink(str(outside / "evidence/telegram/drop.json"), str(self.run_dir / "evidence/telegram/drop.json"))
+        os.unlink(str(user / "ops/1"))
+        tg_purge.purge_transcripts(self.run_dir, set())
+        self.assertEqual(json.loads((outside / "evidence/telegram/drop.json").read_text()), doc)
+
+    def test_a_folder_that_cannot_be_listed_or_is_too_big_is_a_failure_and_a_missing_one_is_not(self):
+        self.seed()
+        with mock.patch.object(os, "scandir", side_effect=PermissionError("no")):
+            with self.assertRaises(tg_purge.PurgeError) as caught:
+                tg_purge.purge_transcripts(self.run_dir, set())
+        self.assertIn("cannot be listed", str(caught.exception))
+        self.assertIn("evidence/telegram", str(caught.exception))
+        self.seed()
+        with mock.patch.object(tg_purge, "MAX_FILES", 2):
+            (self.run_dir / "evidence/telegram/extra.json").write_text("{}")
+            with self.assertRaises(tg_purge.PurgeError) as caught:
+                tg_purge.purge_transcripts(self.run_dir, set())
+        self.assertIn("more than 2 entries", str(caught.exception))
+        err = io.StringIO()
+        with mock.patch.object(os, "scandir", side_effect=PermissionError("no")), contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(tg_purge.main(["--root", str(self.root), "purge", "--run", RUN]), 5)
+        self.assertIn("cannot be listed", err.getvalue())
+        empty = self.root / ".deep-qa/runs/20261214-130000-ffff"
+        empty.mkdir(parents=True)
+        self.assertEqual(tg_purge.purge_transcripts(empty, set()), 0)                                # nothing there: nothing to purge
+
+    def test_keep_adds_to_the_confirmed_evidence_and_never_replaces_it(self):
+        self.seed()
+        findings.add(self.run_dir, {"title": "t", "surface": "telegram", "kind": "bug", "severity": "medium", "confidence": "high", "oracle": "handler-exception", "route": "chat:x", "signature": "s",
+                                    "oracle_level": 1, "reproductions": {"passed": 2, "attempts": 2}, "evidence": ["evidence/telegram/keep.json"]})
+        (self.run_dir / "evidence/telegram/also.json").write_text((self.run_dir / "evidence/telegram/drop.json").read_text())
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(tg_purge.main(["--root", str(self.root), "purge", "--run", RUN, "--keep", "evidence/telegram/also.json", "--dry-run"]), 0)
+        self.assertEqual(json.loads(out.getvalue())["keep"], ["evidence/telegram/also.json", "evidence/telegram/keep.json"])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(tg_purge.main(["--root", str(self.root), "purge", "--run", RUN, "--keep", "evidence/telegram/also.json"]), 0)
+        self.assertIn("secret words", (self.run_dir / "evidence/telegram/keep.json").read_text())      # confirmed: kept although `--keep` named another
+        self.assertIn("secret words", (self.run_dir / "evidence/telegram/also.json").read_text())
+        self.assertNotIn("secret words", (self.run_dir / "evidence/telegram/drop.json").read_text())
 
     def test_a_keep_name_must_be_an_evidence_file_of_this_layer(self):
         self.seed()

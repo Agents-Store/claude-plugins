@@ -9,6 +9,7 @@ import copy
 import io
 import json
 import os
+import time
 from unittest import mock
 
 from helpers import *  # noqa: F401,F403
@@ -117,6 +118,19 @@ class Transcript(Base):
         self.assertFalse(result["complete"])
         self.transcript(records)                                                              # the same probe WITH its control is a finding
         self.assertIn("callback-idor", self.oracles(self.run_candidates()))
+
+    def test_a_control_of_another_account_does_not_count_for_the_one_that_probes(self):              # fix round 1
+        records = self.fixture_transcript()
+        records[1]["role"] = "a"                                                                       # the control was pressed by account A, the probe by account B
+        self.transcript(records)
+        result = self.run_candidates()
+        self.assertNotIn("callback-idor", self.oracles(result))
+        self.assertFalse(result["complete"])
+        self.assertIn("no control that succeeded for account b", json.dumps(result["failed_runs"]))
+        records = self.fixture_transcript()
+        records[1]["ctx"]["owner"] = "a"                                                               # a control that names the other account's object is no control on its own
+        self.transcript(records)
+        self.assertNotIn("callback-idor", self.oracles(self.run_candidates()))
 
     def test_idor_is_not_a_finding_when_the_reply_does_not_hold_the_owners_marker(self):
         records = self.fixture_transcript()
@@ -253,6 +267,58 @@ class Transcript(Base):
         self.assertFalse(result["complete"])
 
 
+def mega_transcript(groups):
+    """`groups` groups of steps that all belong to ONE case (the worst shape for a reader that looks for a step's partner by scanning): a silent probe with its clean-state repeat, a control and a forged
+    callback with a recheck, and a spent start token. Each group is 11 records."""
+    out, n = [], 0
+    for g in range(groups):
+        def add(role, op, ctx, result=None, sent=None):
+            nonlocal n
+            n += 1
+            out.append(record(n, role, op, dict(ctx, case="mega"), sent or {}, result or {}))
+            return n
+        add("a", "send_text", {"step": "probe"}, {"message_id": g})
+        wait = add("a", "wait_reply", {"step": "probe"}, {"messages": [], "timed_out": True})
+        add("a", "wait_reply", {"step": "probe", "repeat_of": wait, "clean_state": True}, {"messages": [], "timed_out": True})
+        add("b", "press_button", {"step": "control"}, {"new_messages": [message(g, "own %d" % g)]})
+        add("b", "press_button", {"step": "probe", "owner": "a", "marker": "MARK-%d" % g}, {"new_messages": [message(g, "other MARK-%d" % g)]})
+        add("a", "read_last", {"step": "recheck", "before_sha": importkit.sha16("before %d" % g)}, {"messages": [message(g, "after %d" % g)]})
+        add("a", "open_dialog", {"step": "control", "start_param_kind": "spent-token", "marker": "Gift"}, {"message_id": g})
+        add("a", "wait_reply", {"step": "control"}, {"messages": [message(g, "Gift unlocked")], "timed_out": False})
+        add("a", "open_dialog", {"step": "probe", "start_param_kind": "spent-token", "marker": "Gift"}, {"message_id": g})
+        add("a", "wait_reply", {"step": "probe"}, {"messages": [message(g, "Gift unlocked")], "timed_out": False})
+        add("a", "send_text", {"step": "probe", "canary": {"kind": "text", "id": "curly", "expect": "eval", "evaluated": "49QAx"}}, {"message_id": g})
+    return out
+
+
+class Linear(Base):
+    """A reader that looks for a step's partner by scanning the case is quadratic: 20,000 lines of one case took minutes. The case is indexed once, so the time is linear in the lines."""
+
+    def timed(self, groups, masked=False):
+        self.transcript(mega_transcript(groups))
+        began = time.process_time()
+        if masked:
+            result = self.run_candidates()
+        else:                                                                                           # the masking is linear by itself and costs milliseconds a line: leave it out, so that the case analysis is what is timed
+            with mock.patch.object(tg_results.importkit, "mask_parsed", lambda value, scope=None: value):
+                result = self.run_candidates()
+        return time.process_time() - began, result
+
+    def test_a_transcript_of_one_case_is_read_in_time_linear_in_its_lines(self):
+        self.timed(60)                                                                                # warm the lazy parts
+        one, first = min((self.timed(250) for _ in range(2)), key=lambda pair: pair[0])               # the best of two: a noisy first run is not the reader's time
+        two, second = min((self.timed(500) for _ in range(2)), key=lambda pair: pair[0])
+        self.assertGreater(len(first["candidates"]), 0)
+        self.assertEqual(self.oracles(first), self.oracles(second))                                  # the same findings at both sizes
+        self.assertLessEqual(two, 2.6 * max(one, 0.1), "%.3fs at 2750 lines, %.3fs at 5500" % (one, two))
+
+    @slow_only
+    def test_the_full_size_transcript_is_read_inside_four_minutes_masking_included(self):          # DEEP_QA_SLOW=1: the 20,000-line cap
+        took, result = self.timed(tg_results.LIMITS["transcript_lines"] // 11, masked=True)
+        self.assertLess(took, 240.0)
+        self.assertTrue(result["candidates"])
+
+
 class Masking(Base):
     def test_candidates_and_evidence_are_masked_on_the_parsed_form_and_hold_no_planted_value(self):
         env = mock.patch.dict(os.environ, {"TG_TEST_API_HASH": HASH_VALUE})
@@ -291,10 +357,11 @@ class Masking(Base):
             self.assertEqual(tg_results.main(["--root", str(self.root), "candidates", "--run", RUN, "--dir", str(self.root)]), 2)     # only the run's own folder
 
 
-def seams_doc(tests, complete=True, delivery_marker=None, klass="bot", status="ok", why=""):
+def seams_doc(tests, complete=True, delivery_marker=None, klass="bot", status="ok", why="", summary=None):
+    tally = {key: sum(1 for t in tests.values() if t.get("outcome") == key) for key in ("pass", "fail", "skip", "error", "missing")}
     return {"schema": "deep-qa/tg-seams@1", "target": "bot:@demo_bot", "framework": "aiogram", "n": 1, "status": status, "why": why, "complete": complete,
             "files": {"test_tg_aio_x.py": {"case": "stars-successful-payment", "class": klass, "sha256": "0" * 64, "passed": False, "tests": tests}},
-            "summary": {}, "values": {"delivery_marker": delivery_marker}, "notes": []}
+            "summary": tally if summary is None else summary, "values": {"delivery_marker": delivery_marker}, "notes": []}
 
 
 def test_row(outcome, oracle, message="assert 2 == 1", contract=False):
@@ -316,9 +383,11 @@ class Seams(Base):
 
     def test_with_a_delivery_marker_the_delivery_check_is_exact(self):
         self.write("seams/1/result.json", seams_doc({"stars-idempotent-charge": test_row("fail", "stars-idempotent-charge")}, delivery_marker="Gift sent"))
-        item = self.run_candidates()["candidates"][0]
+        result = self.run_candidates()
+        item = result["candidates"][0]
         self.assertEqual(item["confidence"], "medium")
         self.assertNotIn("heuristic", item["title"])
+        self.assertTrue(result["complete"])                                                         # a consistent document of a run that finished
 
     def test_a_seam_failure_is_a_bug_with_the_oracle_the_wrapper_named(self):
         doc = seams_doc({"handler-answers": test_row("fail", "tg-seam-failure", "the handler threw")})
@@ -348,6 +417,50 @@ class Seams(Base):
         self.assertIn("the seam run is incomplete", text)
         self.assertIn("is skip", text)
         self.assertIn("is missing", text)
+
+    def test_a_forged_or_inconsistent_seams_file_is_never_read_as_complete(self):                    # fix round 1
+        self.write("seams/1/result.json", {"schema": "deep-qa/tg-seams@1", "status": "timeout", "complete": True, "files": {}, "summary": {}, "values": {}})
+        result = self.run_candidates()
+        self.assertFalse(result["complete"])
+        self.assertIn("status is timeout", json.dumps(result["failed_runs"]))
+        self.assertIn("holds no test", json.dumps(result["failed_runs"]))
+        ok = seams_doc({"handler-answers": test_row("pass", "tg-seam-failure", "")})
+        self.write("seams/1/result.json", ok)
+        self.assertTrue(self.run_candidates()["complete"])                                         # the same document, consistent, is complete
+        unknown = seams_doc({"handler-answers": test_row("passed", "tg-seam-failure", "")}, summary={"pass": 1, "fail": 0, "skip": 0, "error": 0, "missing": 0})
+        self.write("seams/1/result.json", unknown)
+        result = self.run_candidates()
+        self.assertFalse(result["complete"])                                                        # an outcome nobody defined is no pass
+        self.assertIn("none of pass, fail, skip, error or missing", json.dumps(result["failed_runs"]))
+        nooutcome = seams_doc({"handler-answers": {"oracle": "tg-seam-failure", "message": ""}}, summary={"pass": 1, "fail": 0, "skip": 0, "error": 0, "missing": 0})
+        self.write("seams/1/result.json", nooutcome)
+        self.assertFalse(self.run_candidates()["complete"])
+        lying = seams_doc({"handler-answers": test_row("fail", "tg-seam-failure", "boom")}, summary={"pass": 1, "fail": 0, "skip": 0, "error": 0, "missing": 0})
+        self.write("seams/1/result.json", lying)
+        result = self.run_candidates()
+        self.assertFalse(result["complete"])
+        self.assertIn("summary is not the tally", json.dumps(result["failed_runs"]))
+        self.assertEqual(self.oracles(result), ["tg-seam-failure"])                                 # the failure it does name is still reported
+
+    def test_a_surface_folder_that_is_a_link_or_a_file_is_a_failed_read_and_an_absent_one_is_not(self):      # fix round 1
+        self.assertTrue(self.run_candidates()["complete"])                                          # nothing there: nothing to read
+        outside = self.root / "elsewhere"
+        outside.mkdir()
+        (outside / "1").mkdir()
+        (outside / "1/result.json").write_text(json.dumps(http_doc([HTTP_FINDING])))
+        for name in ("http", "seams", "rules", "miniapp"):
+            link = self.tg / name
+            os.symlink(str(outside), str(link))
+            result = self.run_candidates()
+            self.assertFalse(result["complete"], name)
+            self.assertEqual(result["candidates"], [], name)                                         # a link is never followed
+            self.assertIn("%s is a link or not a folder" % name, json.dumps(result["failed_runs"]))
+            os.unlink(str(link))
+            link.write_text("not a folder")
+            result = self.run_candidates()
+            self.assertFalse(result["complete"], name)
+            link.unlink()
+        self.assertTrue(self.run_candidates()["complete"])
 
     def test_a_file_that_is_not_a_seams_document_is_a_failed_read(self):
         self.write("seams/1/result.json", {"schema": "something-else"})

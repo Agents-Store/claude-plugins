@@ -65,6 +65,7 @@ MAX_NUMBERS = 4                       # new numbers tried for one account when a
 BOT_NAME = "QA test bot"
 BOTFATHER = "BotFather"
 TOKEN_RE = re.compile(r"(?<![0-9])[0-9]{6,12}:[A-Za-z0-9_-]{30,}")
+TOKEN_FULL_RE = re.compile(r"[0-9]{6,12}:[A-Za-z0-9_-]{30,}", re.ASCII)
 USERNAME_RE = re.compile(r"[a-z][a-z0-9_]{2,28}bot", re.ASCII)
 SESSION_SUFFIX = ".session"
 TOKEN_FILE = "bot.token"
@@ -224,9 +225,10 @@ def _need_private_file(path: Path) -> None:
 
 def write_private(path: Path, text: str) -> None:
     """A private file (mode 0600, created, never followed) holding `text`."""
+    data = text.encode("ascii")                                        # before the file is opened: a value that does not encode never truncates one
     fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-    with os.fdopen(fd, "w", encoding="ascii") as handle:
-        handle.write(text)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(data)
     os.chmod(str(path), 0o600)
 
 
@@ -248,8 +250,9 @@ class Caller:
         self.root, self.run_id, self.role, self.session_dir, self.environ, self.chats, self.session_mode = root, run_id, role, session_dir, environ, list(chats), session_mode
 
     def __call__(self, op: str, args: Dict[str, Any]) -> Any:
-        document, _code = tg_user.run_driver(self.root, self.run_id, op, self.role, args, chats=self.chats, session_dir=self.session_dir, environ=self.environ,
-                                             timeout=ASK_SECONDS + (args.get("timeout_s", 0) if isinstance(args.get("timeout_s"), int) else 0), session_mode=self.session_mode)
+        with tg_user.run_lock(self.root, self.run_id):                    # one operation of a run at a time, whoever starts it
+            document, _code = tg_user.run_driver(self.root, self.run_id, op, self.role, args, chats=self.chats, session_dir=self.session_dir, environ=self.environ,
+                                                 timeout=ASK_SECONDS + (args.get("timeout_s", 0) if isinstance(args.get("timeout_s"), int) else 0), session_mode=self.session_mode)
         return document
 
 
@@ -363,6 +366,9 @@ def cmd_bot(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
         token, why = None, "the driver could not run (%s)" % plain_text(exc.message, 80)
     if token is None:
         supplied = environ.get("TG_TEST_BOT_TOKEN")
+        if supplied and TOKEN_FULL_RE.fullmatch(supplied) is None:
+            _note(root, args.run, "bot", False, time.monotonic() - began, "bad token")
+            raise Stop(4, "TG_TEST_BOT_TOKEN is not a bot token (digits, a colon and 30 or more of A-Za-z0-9_-): nothing is written")
         if not supplied:
             _note(root, args.run, "bot", False, time.monotonic() - began, "no token")
             raise Stop(4, "the BotFather dialogue failed (%s) and TG_TEST_BOT_TOKEN is not set: ask the owner once for a test bot token made on the test environment" % plain_text(why, 100))
@@ -392,15 +398,25 @@ def cmd_status(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
 
 def cmd_down(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     cmdkit.need_run(root, args.run)
+    with tg_user.run_lock(root, args.run):                                  # not while an operation of the run is using the container, the io files or the session
+        return _down(args, root, environ)
+
+
+def _down(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     state = read_state(root, args.run)
     if not tg_user.container_gone(root, args.run, environ):          # the container first: a session folder is never removed under a running driver
         raise Stop(4, "the driver's container %s is not confirmed gone: nothing is cleared (remove it, then run down again)" % provision.tguser_name(args.run))
-    problems: List[str] = []
-    if state is not None and state.get("session_dir"):
-        if not secret_file.remove_private_dir(Path(state["session_dir"])):
-            problems.append("the private session folder")
-    if problems:
-        raise Stop(4, "cannot remove %s: the state is kept" % " and ".join(problems))
+    session = state.get("session_dir") if state is not None else None
+    if session is not None:
+        if not isinstance(session, str) or not os.path.isabs(session):
+            raise Stop(4, "accounts.json names a session folder that tg_accounts.py did not make: nothing is removed")
+        if os.path.lexists(session):                                       # a folder that is gone has nothing to remove
+            try:
+                folder = tg_user.check_session_dir(session)                  # a recursive removal only ever takes a folder this plugin made
+            except ValueError as exc:
+                raise Stop(4, "%s: nothing is removed" % plain_text(str(exc), 160))
+            if not secret_file.remove_private_dir(folder):
+                raise Stop(4, "cannot remove the private session folder: the state is kept")
     unregister(root, args.run)
     try:
         for parts, name in (((SURFACE, tg_user.USER_FOLDER), tg_user.ACCOUNTS_NAME), ((SURFACE, tg_user.USER_FOLDER, tg_user.IO_FOLDER), tg_user.ARGS_NAME),

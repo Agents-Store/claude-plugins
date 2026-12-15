@@ -1640,7 +1640,7 @@ class SessionFolderIsNeverWalked(unittest.TestCase):
         ('mcp-qa/scripts/mcp_lint.py', 'names = sorted((p for p in base.iterdir() if re.fullmatch(r"\\d{1,9}\\.json", p.name)), key=lambda p: int(p.stem)) if base.is_dir() and not base.is_symlink() else []'): (1, 'the call files `<run>/mcp/calls`'),
         ('mcp-qa/scripts/mcp_results.py', 'return sorted(folder.iterdir())[:LIMITS["checks"]]'): (1, 'a folder of the mcp surface (`calls`, `conformance`, `results`), never the run'),
         ('mcp-qa/scripts/mcp_results.py', 'for other in sorted((run_dir / "candidates").glob("mcp-*.json")):'): (1, "the run's own `candidates/` folder"),
-        ('telegram-qa/scripts/tg_purge.py', 'return sorted(folder.iterdir())[:MAX_FILES]'): (1, 'a folder of the Telegram surface (`telegram/user/ops`, `telegram/user/io/files`, `evidence/telegram`), never the run or the traffic folder'),
+        ('telegram-qa/scripts/tg_purge.py', 'with os.scandir(fd) as entries:'): (1, 'an open descriptor of a folder of the Telegram surface (`telegram/user/ops`, `telegram/user/io/files`, `evidence/telegram`), opened part by part with O_NOFOLLOW from the run folder; never the run or the traffic folder'),
         ('telegram-qa/scripts/tg_results.py', 'return sorted(folder.iterdir())[:LIMITS["folder"] + 1]'): (1, 'a folder of the telegram surface (`seams`, `http`, `rules`, `miniapp`), never the run'),
         ('telegram-qa/scripts/tg_results.py', 'for other in sorted((run_dir / "candidates").glob("telegram-*.json")):'): (1, "the run's own `candidates/` folder"),
         ('deep-qa/scripts/cmdkit.py', 'taken = [int(p.name) for p in base.iterdir() if p.name.isdigit()] if base.is_dir() else []'): (1, 'the numbered folders of one tool below `<run>/<surface>/<tool>`'),

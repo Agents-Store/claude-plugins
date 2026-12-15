@@ -9,7 +9,7 @@ replies under Telegram's content-licensing terms on that one condition: `referen
 - the message text of every `evidence/telegram/*.json` whose evidence came from a transcript (`source.kind` is `transcript`), unless that file is the evidence of a CONFIRMED finding: its `transcript` and
   `excerpt` are taken out and `purged: true` is set (the file stays, so a finding that points at it still has its evidence file).
 
-`--keep` names evidence files (`evidence/telegram/<name>.json`) that stay whole; with none, the evidence of the run's confirmed findings (`findings.is_confirmed`, read from `findings.jsonl`) stays. The recorded
+The evidence of the run's confirmed findings (`findings.is_confirmed`, read from `findings.jsonl`) stays whole, and `--keep` names further evidence files (`evidence/telegram/<name>.json`) that stay: it adds to that set and never replaces it. Every folder is opened by descriptor from the run folder with `O_NOFOLLOW`: a link on the way is refused and named (exit 5), and a folder that cannot be listed is a failure, never an empty one. The recorded
 Bot API calls of the relay (`recorded.jsonl`), the seam, HTTP, rule and Mini App results hold the project's own text, not Telegram's: they are not touched. This is no importer: it deletes and rewrites files
 (an importer never does). A removal that fails makes exit 5 and names the file, and the run is not reported purged. Exit codes: 0 purged, 2 usage, 5 a removal failed or the state is bad.
 """
@@ -47,48 +47,75 @@ MAX_FILES = 20000
 
 
 class PurgeError(Exception):
-    """A removal or a rewrite failed: `.failures` names the files (never their content)."""
+    """A removal, a rewrite or a listing failed: `.failures` names the files and folders (never their content)."""
 
     def __init__(self, failures: Sequence[str]) -> None:
         super().__init__("; ".join(failures))
         self.failures = list(failures)
 
 
-def _listing(folder: Path) -> List[Path]:
-    """The entries of a real folder (a link or a missing one is empty), at most `MAX_FILES`."""
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def _open_run(run_dir: Path) -> int:
+    """A descriptor of the run folder itself, opened with `O_NOFOLLOW` at every component of its absolute path (`provision._open_dir_nofollow`, as `tg_relay` opens it)."""
+    import provision
+    return provision._open_dir_nofollow(os.path.abspath(str(run_dir)))
+
+
+def _open_chain(run_fd: int, parts: Sequence[str], failures: List[str], base: str = "") -> Optional[int]:
+    """The folder `parts` below the run folder, opened part by part from `run_fd` with `O_NOFOLLOW`. None when a part is not there (nothing to purge) and when a part is a link or not a folder (the
+    folder is named in `failures`, and nothing below it is touched: a link is never followed to a file outside the run). The caller closes the descriptor."""
+    fd = os.dup(run_fd)
+    walked = []
+    for part in parts:
+        walked.append(part)
+        try:
+            nxt = os.open(part, _DIR_FLAGS, dir_fd=fd)
+        except FileNotFoundError:
+            os.close(fd)
+            return None
+        except OSError:
+            os.close(fd)
+            failures.append(base + "/".join(walked) + " (a link or not a folder)")
+            return None
+        os.close(fd)
+        fd = nxt
+    return fd
+
+
+def _names(fd: int, rel: str, failures: List[str]) -> List[str]:
+    """The names in an open folder, sorted. An unreadable folder, or one with more than `MAX_FILES` entries, is a failure that names it (never an empty list that would read as purged)."""
     try:
-        if folder.is_symlink() or not folder.is_dir():
-            return []
-        return sorted(folder.iterdir())[:MAX_FILES]
+        with os.scandir(fd) as entries:
+            names = [entry.name for entry in entries]
     except OSError:
+        failures.append(rel + " (cannot be listed)")
         return []
+    if len(names) > MAX_FILES:
+        failures.append("%s (more than %d entries)" % (rel, MAX_FILES))
+        return []
+    return sorted(names)
 
 
-def _remove(path: Path, failures: List[str], run_dir: Path) -> int:
-    """Unlink one regular file that is no link; 1 when it was removed, 0 when it was not there. A link is removed as a link (never followed); anything else is a failure."""
+def _remove(fd: int, name: str, rel: str, failures: List[str]) -> int:
+    """Unlink `name` in the folder `fd` when it is a regular file or a link (a link is removed as a link, never followed); 1 when it was removed, 0 when it was not there, a failure otherwise."""
     try:
-        info = os.lstat(str(path))
+        info = os.lstat(name, dir_fd=fd)
     except FileNotFoundError:
         return 0
     except OSError:
-        failures.append(_rel(path, run_dir))
+        failures.append(rel)
         return 0
     if not (stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)):
-        failures.append(_rel(path, run_dir))
+        failures.append(rel)
         return 0
     try:
-        os.unlink(str(path))
+        os.unlink(name, dir_fd=fd)
     except OSError:
-        failures.append(_rel(path, run_dir))
+        failures.append(rel)
         return 0
     return 1
-
-
-def _rel(path: Path, run_dir: Path) -> str:
-    try:
-        return path.relative_to(run_dir).as_posix()
-    except ValueError:
-        return path.name
 
 
 def confirmed_evidence(run_dir: Path) -> Set[str]:
@@ -104,14 +131,23 @@ def confirmed_evidence(run_dir: Path) -> Set[str]:
     return kept
 
 
-def strip_evidence(path: Path, run_dir: Path) -> int:
-    """Take the message text out of one evidence file that came from a transcript: 1 when it was rewritten, 0 when it holds none (another source, already purged, not JSON)."""
+def strip_evidence(fd: int, name: str) -> int:
+    """Take the message text out of one evidence file (`name` in the open folder `fd`) that came from a transcript: 1 when it was rewritten, 0 when it holds none (another source, already purged, not JSON, no
+    plain file). The file is opened with `O_NOFOLLOW` and rewritten through a temporary file in the same folder and a rename, by descriptor."""
     try:
-        info = os.lstat(str(path))
+        handle = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=fd)
+    except OSError:
+        return 0
+    try:
+        info = os.fstat(handle)
         if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_EVIDENCE_BYTES:
             return 0
-        document = loads_bounded(path.read_bytes().decode("utf-8"), 32)
-    except (OSError, ValueError, UnicodeDecodeError, RecursionError):
+        data = os.read(handle, MAX_EVIDENCE_BYTES + 1)
+    finally:
+        os.close(handle)
+    try:
+        document = loads_bounded(data.decode("utf-8"), 32)
+    except (ValueError, UnicodeDecodeError, RecursionError):
         return 0
     if not isinstance(document, dict) or document.get("schema") != EVIDENCE_SCHEMA:
         return 0
@@ -121,31 +157,84 @@ def strip_evidence(path: Path, run_dir: Path) -> int:
     for key in TEXT_KEYS:
         document.pop(key, None)
     document["purged"] = True
-    write_json_atomic(path, document)
+    temporary = ".%s.%d.tmp" % (name, os.getpid())
+    out = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=fd)
+    try:
+        try:
+            view = memoryview((json.dumps(document, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+            while view:
+                view = view[os.write(out, view):]
+            os.fsync(out)
+        finally:
+            os.close(out)
+        os.replace(temporary, name, src_dir_fd=fd, dst_dir_fd=fd)
+    except BaseException:
+        try:
+            os.unlink(temporary, dir_fd=fd)
+        except OSError:
+            pass
+        raise
     return 1
 
 
 def purge_transcripts(run_dir: Path, keep: Set[str]) -> int:
-    """Remove the message text of a run (see the module text) except the evidence files named in `keep`; the number of files removed or rewritten. PurgeError when a removal or rewrite fails: the
-    rest is still done, so the failures are all named at once."""
+    """Remove the message text of a run (see the module text) except the evidence files named in `keep`; the number of files removed or rewritten. Every folder is opened by descriptor from the run folder
+    with `O_NOFOLLOW`: a link anywhere on the way is refused (named, nothing below it touched), and every file is unlinked or rewritten relative to its folder's descriptor. A folder that is not there is
+    nothing to purge; one that cannot be listed, or that holds more than `MAX_FILES` entries, is a failure. PurgeError when anything failed: the rest is still done, so the failures are all named at once."""
     run_dir = Path(run_dir)
-    user = run_dir / SURFACE / "user"
     failures: List[str] = []
-    count = _remove(user / "transcript.jsonl", failures, run_dir)
-    for folder in _listing(user / "ops"):
-        count += _remove(folder / "result.json", failures, run_dir)
-    for name in ("args.json", "result.json"):
-        count += _remove(user / "io" / name, failures, run_dir)
-    for path in _listing(user / "io" / "files"):
-        count += _remove(path, failures, run_dir)
-    for path in _listing(run_dir / "evidence" / SURFACE):
-        name = "evidence/telegram/" + path.name
-        if name in keep or not path.name.endswith(".json"):
-            continue
-        try:
-            count += strip_evidence(path, run_dir)
-        except OSError:
-            failures.append(name)
+    count = 0
+    try:
+        run_fd = _open_run(run_dir)
+    except (OSError, ValueError):
+        raise PurgeError(["the run folder cannot be opened"])
+    try:
+        user = _open_chain(run_fd, (SURFACE, "user"), failures)
+        if user is not None:
+            try:
+                count += _remove(user, "transcript.jsonl", "telegram/user/transcript.jsonl", failures)
+                ops = _open_chain(user, ("ops",), failures, "telegram/user/")
+                if ops is not None:
+                    try:
+                        for entry in _names(ops, "telegram/user/ops", failures):
+                            folder = _open_chain(ops, (entry,), failures, "telegram/user/ops/")
+                            if folder is not None:
+                                try:
+                                    count += _remove(folder, "result.json", "telegram/user/ops/%s/result.json" % entry, failures)
+                                finally:
+                                    os.close(folder)
+                    finally:
+                        os.close(ops)
+                io = _open_chain(user, ("io",), failures, "telegram/user/")
+                if io is not None:
+                    try:
+                        for name in ("args.json", "result.json"):
+                            count += _remove(io, name, "telegram/user/io/" + name, failures)
+                        files = _open_chain(io, ("files",), failures, "telegram/user/io/")
+                        if files is not None:
+                            try:
+                                for name in _names(files, "telegram/user/io/files", failures):
+                                    count += _remove(files, name, "telegram/user/io/files/" + name, failures)
+                            finally:
+                                os.close(files)
+                    finally:
+                        os.close(io)
+            finally:
+                os.close(user)
+        evidence = _open_chain(run_fd, ("evidence", SURFACE), failures)
+        if evidence is not None:
+            try:
+                for name in _names(evidence, "evidence/telegram", failures):
+                    if "evidence/telegram/" + name in keep or not name.endswith(".json"):
+                        continue
+                    try:
+                        count += strip_evidence(evidence, name)
+                    except OSError:
+                        failures.append("evidence/telegram/" + name)
+            finally:
+                os.close(evidence)
+    finally:
+        os.close(run_fd)
     if failures:
         raise PurgeError(failures)
     return count
@@ -157,7 +246,7 @@ def cmd_purge(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) 
         if EVIDENCE_NAME_RE.fullmatch(name) is None:
             raise Stop(2, "--keep names an evidence file of this layer: evidence/telegram/<name>.json")
     try:
-        keep = set(args.keep) if args.keep else confirmed_evidence(run_dir)
+        keep = confirmed_evidence(run_dir) | set(args.keep or [])                    # `--keep` adds to the confirmed evidence, never replaces it
     except PurgeError as exc:
         raise Stop(5, plain_text(str(exc), 200))
     if args.dry_run:
@@ -177,7 +266,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
     p = sub.add_parser("purge", help="remove the transcript, the operation results and the message text of unconfirmed evidence", allow_abbrev=False)
     p.add_argument("--run", required=True)
-    p.add_argument("--keep", action="append", metavar="EVIDENCE", help="an evidence file that stays whole (default: the evidence of the run's confirmed findings)")
+    p.add_argument("--keep", action="append", metavar="EVIDENCE", help="a further evidence file that stays whole (added to the evidence of the run's confirmed findings)")
     p.add_argument("--dry-run", action="store_true", help="say which evidence stays and change nothing")
     p.set_defaults(func=cmd_purge)
     return parser

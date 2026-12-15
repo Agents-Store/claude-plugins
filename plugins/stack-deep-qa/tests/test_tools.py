@@ -1855,6 +1855,15 @@ class Plan5Classes(unittest.TestCase):
         self.assertIsNone(required_class(["python3", "tg_accounts.py", "--root", ".", "provision", "--run", "R", "--role", "a"]))
         self.assertIsNone(required_class(["python3", "tg_purge.py", "--root", ".", "purge", "--run", "R"]))
 
+    def test_a_word_of_the_other_script_never_steals_an_exec_from_its_family(self):       # plan 5, task 17 fix round 1
+        """`tg_http.py exec` is `active-scan` at the base of this task whatever stands between the script and its `exec`: the places of each script family cut their own windows."""
+        for argv in (["python3", "-W", "tg_user.py", "/p/tg_http.py", "--root", "tg_user.py", "exec", "--run", "R"], ["python3", "tg_user.py", "op", ";", "python3", "tg_http.py", "--root", "tg_user.py", "exec"],
+                     ["python3", "tg_http.py", "tg_user.py", "tg_http.py", "tg_user.py", "exec"], ["python3", "-mtg_http", "-mtg_user", "exec"], ["python3", "-m", "scripts.tg_http", "-m", "scripts.tg_user", "exec"],
+                     ["bash", "-c", "python3 tg_user.py x; python3 tg_http.py y tg_user.py exec"], ["uv", "run", "-mtg_http", "tg_user.py", "exec"]):
+            self.assertEqual(required_class(argv), "active-scan", argv)
+        for argv in (["python3", "tg_user.py", "tg_user.py", "exec"], ["python3", "-mtg_user", "exec"], ["python3", "tg_user.py", "op", ";", "python3", "tg_user.py", "--root", "x", "exec"]):
+            self.assertEqual(required_class(argv), "mutate", argv)
+
     def test_the_importer_names_of_plan_5_are_read_only_scripts_only_at_their_exact_paths(self):    # PF-2: `mcp_baseline.py` and the wrappers are not importers
         for name in ("mobile_results", "mcp_results", "mcp_lint", "cli_results", "tg_results"):
             self.assertIn(name + ".py", tools.READ_ONLY_SCRIPTS)

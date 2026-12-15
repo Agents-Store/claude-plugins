@@ -1478,8 +1478,10 @@ def _module_name(word: str) -> str:
 
 
 def _tg_http_classes(items: Sequence[str], index: _Index, skip: FrozenSet[int] = frozenset()) -> List[str]:
-    """The classes `tg_exec_class` gives for every place `tg_http.py` or `tg_user.py` stands among `items`: the script by its basename (the table the shared index holds), the module by `_tg_http_modules`. The
-    first place reads to the end, each later one up to the next place (as `_tool_classes` reads), so the words are read twice at most. Linear."""
+    """The classes `tg_exec_class` gives for every place `tg_http.py` or `tg_user.py` stands among `items`: the script by its basename (the table the shared index holds), the module by `_tg_http_modules`.
+    The places of ONE script family (`TG_HTTP_NAMES`, `TG_USER_NAMES`) are read as `_tool_classes` reads them: the first place reads to the end, each later one up to the next place of the SAME family. A place of
+    the other family never cuts a window, so a `tg_user.py` word between a `tg_http.py` and its `exec` cannot steal the `exec` and lower the class (`tg_http.py --root tg_user.py exec` is `active-scan`).
+    The words are read twice at most per family. Linear."""
     table = index.by_base()
     named: Dict[int, str] = {}
     for name in TG_EXEC_NAMES:
@@ -1487,8 +1489,14 @@ def _tg_http_classes(items: Sequence[str], index: _Index, skip: FrozenSet[int] =
             named[i] = name
     for i in _tg_http_modules(items):
         named.setdefault(i, _module_name(items[i]))
-    at = sorted(set(named) - skip)
-    return [cls for cls in (tg_exec_class(named[i], items[i + 1:(len(items) if n == 0 or n + 1 >= len(at) else at[n + 1])]) for n, i in enumerate(at)) if cls is not None]
+    found: List[str] = []
+    for family in (TG_HTTP_NAMES, TG_USER_NAMES):
+        at = sorted(i for i, name in named.items() if name in family and i not in skip)
+        for n, i in enumerate(at):
+            cls = tg_exec_class(named[i], items[i + 1:(len(items) if n == 0 or n + 1 >= len(at) else at[n + 1])])
+            if cls is not None:
+                found.append(cls)
+    return found
 
 
 def tg_exec_class(name: str, words: Sequence[str]) -> Optional[str]:

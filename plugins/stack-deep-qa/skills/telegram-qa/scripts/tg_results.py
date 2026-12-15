@@ -31,6 +31,7 @@ import sys
 sys.dont_write_bytecode = True
 
 import argparse
+import bisect
 import json
 import os
 import re
@@ -153,35 +154,50 @@ def trace_label(text: str) -> Optional[str]:
 
 
 class Case:
-    """The steps of one `ctx.case`, in order, with the reply of a step found by the rule of the module text."""
+    """The steps of one `ctx.case`, in order, with the reply of a step found by the rule of the module text. The steps are indexed once (the waits of a role and step by number, the clean-state repeats by
+    the step they repeat), so a case of any size is judged in time linear in its steps."""
 
     def __init__(self, name: str, records: Sequence[Dict[str, Any]]) -> None:
         self.name = name
         self.records = list(records)
+        self._steps: Dict[Tuple[str, Tuple[str, ...]], List[Dict[str, Any]]] = {}
+        self._waits: Dict[Tuple[Any, Any], Tuple[List[int], List[Dict[str, Any]]]] = {}
+        self.repeats_of: Dict[int, List[Dict[str, Any]]] = {}
+        for r in self.records:
+            ctx = _dict(r.get("ctx"))
+            if r.get("op") in WAIT_OPS:
+                if "repeat_of" not in ctx:
+                    numbers, rows = self._waits.setdefault((r.get("role"), ctx.get("step")), ([], []))
+                    numbers.append(r["n"])
+                    rows.append(r)
+                elif ctx.get("clean_state") is True and isinstance(ctx.get("repeat_of"), int):
+                    self.repeats_of.setdefault(ctx["repeat_of"], []).append(r)
 
     def steps(self, step: str, ops: Sequence[str] = SEND_OPS) -> List[Dict[str, Any]]:
-        return [r for r in self.records if _dict(r.get("ctx")).get("step") == step and r.get("op") in ops]
+        key = (step, tuple(ops))
+        found = self._steps.get(key)
+        if found is None:
+            found = self._steps[key] = [r for r in self.records if _dict(r.get("ctx")).get("step") == step and r.get("op") in ops]
+        return found
+
+    def waited(self, record: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+        """The first wait or read of the same role and step after `record` (not a repeat)."""
+        numbers, rows = self._waits.get((record.get("role"), _dict(record.get("ctx")).get("step")), ([], []))
+        at = bisect.bisect_right(numbers, record["n"])
+        return rows[at] if at < len(rows) else None
 
     def reply_of(self, record: Mapping[str, Any]) -> List[str]:
         """The record's own texts and those of the first later wait or read of the same role, case and step."""
         texts = list(reply_texts(record))
-        ctx = _dict(record.get("ctx"))
-        for later in self.records:
-            if later["n"] <= record["n"] or later.get("op") not in WAIT_OPS or later.get("role") != record.get("role"):
-                continue
-            other = _dict(later.get("ctx"))
-            if other.get("step") == ctx.get("step") and other.get("case") == ctx.get("case") and "repeat_of" not in other:
-                texts += reply_texts(later)
-                break
+        later = self.waited(record)
+        if later is not None:
+            texts += reply_texts(later)
         return texts
 
-    def waited(self, record: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
-        ctx = _dict(record.get("ctx"))
-        for later in self.records:
-            if later["n"] > record["n"] and later.get("op") in WAIT_OPS and later.get("role") == record.get("role") and _dict(later.get("ctx")).get("step") == ctx.get("step") \
-                    and "repeat_of" not in _dict(later.get("ctx")):
-                return later
-        return None
+    def repeats(self, record: Mapping[str, Any]) -> List[Dict[str, Any]]:
+        """The clean-state repeats of `record` and of the wait that answers it."""
+        wait = self.waited(record)
+        return self.repeats_of.get(record["n"], []) + (self.repeats_of.get(wait["n"], []) if wait is not None else [])
 
 
 # ---------------------------------------------------------------- the reader
@@ -265,6 +281,23 @@ class _Collector:
         item["id"] = cid
         self.built[cid] = item
         return cid
+
+    def entries(self, name: str) -> List[Path]:
+        """The entries of the surface folder `name` (`seams`, `http`, `rules`, `miniapp`). A folder that is not there is empty; a link, or something that is not a folder, stands where a result folder should
+        and is a failed read (`failed_runs`), never an empty one: a link may lead anywhere, and an empty list would read as a clean surface."""
+        folder = self.folder / name
+        if not os.path.lexists(str(folder)):
+            return []
+        if folder.is_symlink() or not folder.is_dir():
+            self.skipped += 1
+            self.failed("%s/" % name, "%s is a link or not a folder" % name, "its results are not read: the surface is incomplete, not clean")
+            return []
+        entries = _listing(folder)
+        if len(entries) > LIMITS["folder"]:
+            self.over += len(entries) - LIMITS["folder"]
+            entries = entries[:LIMITS["folder"]]
+            self.failed("%s/" % name, "%s holds more than %d results" % (name, LIMITS["folder"]), "only the first were read")
+        return entries
 
     # ---- the transcript
     def records(self) -> List[Dict[str, Any]]:
@@ -360,21 +393,29 @@ class _Collector:
                 break
 
     def no_replies(self, records: Sequence[Dict[str, Any]]) -> None:
+        repeats_of: Dict[int, List[Dict[str, Any]]] = {}
+        for r in records:
+            rctx = _dict(r["ctx"])
+            if isinstance(rctx.get("repeat_of"), int) and rctx.get("clean_state") is True:
+                repeats_of.setdefault(rctx["repeat_of"], []).append(r)
+        last_send: Dict[Tuple[Any, Any], Dict[str, Any]] = {}            # the newest earlier send of a role in a case, kept as the records go by (they are in order of `n`)
         for record in records:
             ctx = record["ctx"]
+            if record.get("op") in SEND_OPS:
+                last_send[(record.get("role"), ctx.get("case"))] = record
+                continue
             if record.get("op") not in WAIT_OPS or not _timed_out(record) or "repeat_of" in ctx or ctx.get("canary") is not None:
                 continue
             if reply_texts(record):
                 continue
-            repeats = [r for r in records if _dict(r["ctx"]).get("repeat_of") == record["n"] and _dict(r["ctx"]).get("clean_state") is True]
+            repeats = repeats_of.get(record["n"], [])
             if not repeats:
                 self.note("a step of case %s got no reply, and no clean-state repeat was run: not a candidate (repeat it from a clean state, ctx.repeat_of and ctx.clean_state)" % (_clip(ctx.get("case") or "-", 40)))
                 continue
             if not all(_timed_out(r) and not reply_texts(r) for r in repeats):
                 self.note("a step of case %s got no reply once and a reply on its clean-state repeat: flaky, not a candidate" % _clip(ctx.get("case") or "-", 40))
                 continue
-            sender = next((r for r in reversed(records) if r["n"] < record["n"] and r.get("role") == record.get("role") and r.get("op") in SEND_OPS and
-                           _dict(r["ctx"]).get("case") == ctx.get("case")), None)
+            sender = last_send.get((record.get("role"), ctx.get("case")))
             op = _str(sender.get("op")) if sender else "send"
             chain = ([sender] if sender else []) + [record] + repeats
             self.transcript_candidate("no-reply", "chat:%s" % op, "no reply after %s, and none after a clean-state repeat (%s)" % (op, _clip(ctx.get("case") or "-", 30)), chain,
@@ -386,28 +427,42 @@ class _Collector:
         probes = [r for r in case.steps("probe", ("press_button",)) if _dict(r["ctx"]).get("owner") in ("a", "b") and _dict(r["ctx"]).get("owner") != r.get("role")]
         if not probes:
             return
-        controls = [r for r in case.steps("control", ("press_button",)) if not _failed(r) and case.reply_of(r)]
-        if not controls:
-            self.failed("user/transcript.jsonl", "callback case %s has no control that succeeded (the second account on its own object)" % _clip(case.name or "-", 40),
-                        "without a control that works, a refusal or a silence proves nothing: no finding and not clean")
-            return
+        # a control counts for the account that pressed it, on its own object: a control of account A says nothing about account B (nor does one that names another owner)
+        controls: Dict[Any, List[Dict[str, Any]]] = {}
+        for c in case.steps("control", ("press_button",)):
+            if not _failed(c) and case.reply_of(c) and _dict(c["ctx"]).get("owner") in (None, c.get("role")):
+                controls.setdefault(c.get("role"), []).append(c)
+        control_text = {role: " ".join(t for c in rows for t in case.reply_of(c)) for role, rows in controls.items()}
+        rechecks = case.steps("recheck", WAIT_OPS)
+        changed_after: List[bool] = []                                       # for each recheck, whether it or any later one shows the object changed (a suffix OR, so a probe is judged in O(log n))
+        flags = []
+        for later in rechecks:
+            before = _str(_dict(later["ctx"]).get("before_sha"))
+            bot_messages = [m for m in _list(_dict(later.get("result")).get("messages")) if isinstance(m, dict) and m.get("from_bot") is not False and isinstance(m.get("sha"), str)]
+            flags.append(bool(before and bot_messages and bot_messages[0]["sha"] != before and bot_messages[-1]["sha"] != before))
+        running = False
+        for flag in reversed(flags):
+            running = running or flag
+            changed_after.append(running)
+        changed_after.reverse()
+        numbers = [r["n"] for r in rechecks]
         for probe in probes:
             ctx = probe["ctx"]
+            mine = controls.get(probe.get("role"))
+            if not mine:
+                self.failed("user/transcript.jsonl", "callback case %s has no control that succeeded for account %s (that account on its own object)" % (_clip(case.name or "-", 40), _clip(probe.get("role"), 4)),
+                            "without a control that works for the account that probes, a refusal or a silence proves nothing: no finding and not clean")
+                continue
             marker = _str(ctx.get("marker"))
             replies = case.reply_of(probe)
-            control_text = " ".join(t for c in controls for t in case.reply_of(c))
-            revealed = bool(marker) and any(marker in t for t in replies) and marker not in control_text
-            changed = False
-            for later in case.steps("recheck", WAIT_OPS):
-                before = _str(_dict(later["ctx"]).get("before_sha"))
-                bot_messages = [m for m in _list(_dict(later.get("result")).get("messages")) if isinstance(m, dict) and m.get("from_bot") is not False and isinstance(m.get("sha"), str)]
-                if later["n"] > probe["n"] and before and bot_messages and bot_messages[0]["sha"] != before and bot_messages[-1]["sha"] != before:
-                    changed = True
+            revealed = bool(marker) and any(marker in t for t in replies) and marker not in control_text[probe.get("role")]
+            at = bisect.bisect_right(numbers, probe["n"])
+            changed = at < len(changed_after) and changed_after[at]
             if not (revealed or changed):
                 continue
             how = "reveals the other account's object" if revealed else "changes the other account's object"
             sig = "forged callback %s (%s)" % (how, _clip(case.name or "-", 30))
-            self.transcript_candidate("callback-idor", "callback:%s" % _clip(case.name or "-", 30), sig, controls[:1] + [probe] + [r for r in case.steps("recheck", WAIT_OPS)][:1],
+            self.transcript_candidate("callback-idor", "callback:%s" % _clip(case.name or "-", 30), sig, mine[:1] + [probe] + rechecks[:1],
                                       title="a forged callback_data from account %s %s" % (probe.get("role"), how), expected="a button press on an object that belongs to another user is refused",
                                       actual="the bot answered the forged callback and it %s (control: the same account on its own object works)" % how,
                                       steps=["account %s creates an object and its button data is read" % ctx.get("owner"), "account %s presses its own object (the control works)" % probe.get("role"),
@@ -419,6 +474,8 @@ class _Collector:
         if not probes:
             return
         controls = [r for r in case.steps("control") if not _failed(r)]
+        control_text = " ".join(t for c in controls for t in case.reply_of(c))
+        control_answered = bool(controls) and bool(case.reply_of(controls[0]))
         for probe in probes:
             canary = _dict(probe["ctx"].get("canary"))
             expect = _str(canary.get("expect"))
@@ -427,40 +484,41 @@ class _Collector:
                 self.failed("user/transcript.jsonl", "canary %s of case %s has no control" % (cid, _clip(case.name or "-", 30)), "a canary is judged only against a plain control of the same case: not a finding and not clean")
                 continue
             replies = case.reply_of(probe)
-            control_text = " ".join(t for c in controls for t in case.reply_of(c))
             evaluated = _str(canary.get("evaluated"))
             what: Optional[str] = None
             severity = "medium"
             if expect == "eval" and evaluated and any(evaluated in t for t in replies) and evaluated not in control_text:
                 what, severity = "evaluated the canary", "high"
-            elif expect == "error" and any(ERROR_TEXT.search(t) for t in replies) and not ERROR_TEXT.search(control_text) and case.reply_of(controls[0]):
+            elif expect == "error" and any(ERROR_TEXT.search(t) for t in replies) and not ERROR_TEXT.search(control_text) and control_answered:
                 what = "answered with a database or template error that the control did not get"
             elif expect == "silent":
                 wait = case.waited(probe)
-                again = [r for r in self._repeats(case, probe)]
-                if wait is not None and _timed_out(wait) and not replies and case.reply_of(controls[0]) and again and all(_timed_out(r) and not reply_texts(r) for r in again):
+                again = case.repeats(probe)
+                if wait is not None and _timed_out(wait) and not replies and control_answered and again and all(_timed_out(r) and not reply_texts(r) for r in again):
                     what = "went silent on the markup canary after answering the control (twice)"
-                elif wait is not None and _timed_out(wait) and not replies and case.reply_of(controls[0]):
+                elif wait is not None and _timed_out(wait) and not replies and control_answered:
                     self.note("canary %s of case %s got no reply and was not repeated from a clean state: not a candidate" % (cid, _clip(case.name or "-", 30)))
             if what is None:
                 continue
             sig = "canary %s %s in %s" % (cid, expect, _clip(canary.get("kind") or "text", 20))
-            self.transcript_candidate("injection-canary", "canary:%s" % _clip(canary.get("kind") or "text", 20), sig, controls[:1] + [probe] + self._repeats(case, probe)[:1],
+            self.transcript_candidate("injection-canary", "canary:%s" % _clip(canary.get("kind") or "text", 20), sig, controls[:1] + [probe] + case.repeats(probe)[:1],
                                       title="the bot %s (%s)" % (what, cid), severity=severity, expected="the bot treats the canary as plain text, like the control",
                                       actual="the bot %s; the control of the same case did not" % what, steps=["send a plain control, then the canary %s through the same field" % cid, "compare the replies"],
                                       excerpt=" | ".join(replies[:2]) or "no reply")
 
-    def _repeats(self, case: Case, probe: Mapping[str, Any]) -> List[Dict[str, Any]]:
-        wait = case.waited(probe)
-        marks = {probe["n"]} | ({wait["n"]} if wait is not None else set())
-        return [r for r in case.records if _dict(r["ctx"]).get("repeat_of") in marks and _dict(r["ctx"]).get("clean_state") is True and r.get("op") in WAIT_OPS]
-
     # ---- /start parameters
     def start_params(self, case: Case) -> None:
+        earlier: Dict[Any, List[Dict[str, Any]]] = {}                       # the steps of each start-parameter kind that went before, in order
+        spent_texts: List[str] = []                                          # what the replies to the first, controlling use of a spent token said
         for record in case.records:
             ctx = record["ctx"]
             kind = ctx.get("start_param_kind")
-            if record.get("op") != "open_dialog" or kind is None or ctx.get("step") == "control":
+            if record.get("op") != "open_dialog" or kind is None:
+                continue
+            earlier.setdefault(kind, []).append(record)
+            if ctx.get("step") == "control":
+                if kind == "spent-token":
+                    spent_texts += case.reply_of(record)
                 continue
             replies = case.reply_of(record)
             marker = _str(ctx.get("marker"))
@@ -468,8 +526,7 @@ class _Collector:
             if kind == "foreign-id" and marker and any(marker in t for t in replies):
                 found = ("the reply to another user's id holds that user's data", "high")
             elif kind == "spent-token" and marker:
-                first = [r for r in case.records if r["n"] < record["n"] and r.get("op") == "open_dialog" and _dict(r["ctx"]).get("start_param_kind") == "spent-token" and _dict(r["ctx"]).get("step") == "control"]
-                if first and any(marker in t for r in first for t in case.reply_of(r)) and any(marker in t for t in replies):
+                if any(marker in t for t in spent_texts) and any(marker in t for t in replies):
                     found = ("a spent one-time token is accepted a second time", "medium")
             if found is None:
                 for text in replies:
@@ -481,23 +538,23 @@ class _Collector:
                 continue
             what, severity = found
             self.transcript_candidate("start-param-abuse", "start:%s" % _clip(kind, 20), "start parameter %s: %s" % (_clip(kind, 20), what.split(" (")[0][:60]),
-                                      [r for r in case.records if r["n"] <= record["n"] and _dict(r["ctx"]).get("start_param_kind") == kind][-3:] or [record],
+                                      earlier[kind][-3:] or [record],
                                       title="/start with a %s value: %s" % (_clip(kind, 20), what), severity=severity, expected="a /start value is checked against its owner and spent once, and never crashes the handler",
                                       actual=what, steps=["as the account send /start with the %s value as plain text" % _clip(kind, 20), "read the reply"], excerpt=" | ".join(replies[:2]))
 
     # ---- seams
     def seams(self) -> None:
-        base = self.folder / "seams"
-        for folder in _listing(base)[:LIMITS["folder"]]:
+        for folder in self.entries("seams"):
             if not re.fullmatch(r"\d{1,9}", folder.name):
                 continue
             document = self.read(folder / "result.json", SCHEMAS["seams"])
             if not isinstance(document, dict):
                 continue
             self.sources["seams"] = self.sources.get("seams", 0) + 1
-            if document.get("complete") is not True:
-                self.failed("seams/%s/result.json" % folder.name, "the seam run is incomplete (%s: %s)" % (_clip(document.get("status") or "unknown", 20), _clip(document.get("why") or "no reason given", 100)),
-                            "run tg_cmd.py seams again: an incomplete run is never a pass")
+            problems = seams_problems(document)
+            if document.get("complete") is not True or problems:
+                self.failed("seams/%s/result.json" % folder.name, "the seam run is incomplete (%s: %s)" % (_clip(document.get("status") or "unknown", 20), _clip("; ".join(problems) or document.get("why") or "no reason given", 160)),
+                            "run tg_cmd.py seams again: an incomplete run, and a result that does not say what it holds, is never a pass")
             values = _dict(document.get("values"))
             heuristic_run = values.get("delivery_marker") is None
             for name, row in sorted(_dict(document.get("files")).items()):
@@ -530,7 +587,7 @@ class _Collector:
 
     # ---- HTTP cases
     def http(self) -> None:
-        for folder in _listing(self.folder / "http")[:LIMITS["folder"]]:
+        for folder in self.entries("http"):
             if not re.fullmatch(r"\d{1,9}", folder.name):
                 continue
             document = self.read(folder / "result.json", SCHEMAS["http"])
@@ -555,7 +612,7 @@ class _Collector:
 
     # ---- static rules
     def rules(self) -> None:
-        for folder in _listing(self.folder / "rules")[:LIMITS["folder"]]:
+        for folder in self.entries("rules"):
             if not re.fullmatch(r"\d{1,9}", folder.name):
                 continue
             document = self.read(folder / "result.json", SCHEMAS["rules"])
@@ -580,7 +637,7 @@ class _Collector:
 
     # ---- Mini Apps
     def miniapp(self) -> None:
-        for path in [p for p in _listing(self.folder / "miniapp") if p.name.endswith(".json")][:LIMITS["folder"]]:
+        for path in [p for p in self.entries("miniapp") if p.name.endswith(".json")]:
             document = self.read(path, SCHEMAS["miniapp"])
             if not isinstance(document, dict):
                 continue
@@ -644,6 +701,38 @@ class _Collector:
                      expected="every callback_data is 1 to 64 bytes: Telegram refuses the whole message otherwise (BUTTON_DATA_INVALID)", actual="the longest callback_data of %s is %d bytes" % (method, size),
                      steps=["run the bot with the relay in record mode", "drive the flow that shows the button", "read the recorded call"],
                      source={"kind": "relay", "method": method, "bytes": size, "log": state.get("state")}, evidence={"calls": [{"method": method, "bytes": size}]}, excerpt=excerpt)
+
+
+OUTCOMES = ("pass", "fail", "skip", "error", "missing")
+
+
+def seams_problems(document: Mapping[str, Any]) -> List[str]:
+    """Why a `deep-qa/tg-seams@1` document cannot be believed as a complete run, even when it says `complete: true`: its `status` is not `ok`, it holds no file or no test, a test's outcome is not one of
+    `OUTCOMES` (an unknown or missing outcome is never a pass), or its `summary` is not the tally of the outcomes it holds (`tg_cmd.py` writes both from one pass; a file that was edited or forged does
+    not match itself). An empty list is a document that is consistent."""
+    problems: List[str] = []
+    if document.get("status") != "ok":
+        problems.append("its status is %s, not ok" % _clip(document.get("status") or "missing", 20))
+    files = _dict(document.get("files"))
+    tally = {key: 0 for key in OUTCOMES}
+    tests = 0
+    bad = 0
+    for row in files.values():
+        for test in _dict(_dict(row).get("tests")).values():
+            tests += 1
+            outcome = _dict(test).get("outcome")
+            if outcome in tally:
+                tally[outcome] += 1
+            else:
+                bad += 1
+    if not files or tests == 0:
+        problems.append("it holds no test")
+    if bad:
+        problems.append("%d test%s with an outcome that is none of pass, fail, skip, error or missing" % (bad, "" if bad == 1 else "s"))
+    summary = _dict(document.get("summary"))
+    if {key: summary.get(key) for key in OUTCOMES} != tally:
+        problems.append("its summary is not the tally of its tests")
+    return problems
 
 
 def callback_sizes(body: str) -> List[int]:
