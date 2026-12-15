@@ -24,6 +24,7 @@ Parse from `"$ARGUMENTS"`.
 2. **Route**:
    - `workspace` → `member(action=list_workspace, per_page=100)` (follow `next_cursor`). Render: name | email | role | joined | last active.
    - `project` → resolve `project_id` → `member(action=list_project, project_id)`. Add a column showing the workspace role for context.
+   - With a workspace guest's token Plane leaves out other people's `email` (project members since Plane 1.5.1): show `—` in that column and do not drop the row.
 3. **Apply filters** — server-side where possible: `member(action=list_workspace, role_slug=<slug>, is_active=true, first_name=…, last_name=…, email=…, display_name=…)`; the name filters match case-insensitively and combine with AND. `member(action=list_project)` has no filters: filter client-side.
 4. **Highlight current user** (from `member(action=me)`).
 5. **Footer** — total count, count by role.

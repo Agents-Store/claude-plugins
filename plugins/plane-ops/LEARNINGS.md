@@ -11,6 +11,13 @@ Accumulated fixes and discoveries for the `plane-ops` plugin. Append entries chr
 **Severity:** Critical / Major / Minor
 ```
 
+## 2026-12-15 — refresh: Plane 1.5.2 hides guest-visible emails and trims inline styles
+
+**Problem:** Plane 1.5.2 removes other users' `email` from external API `expand` results for workspace guests and keeps only five CSS properties in inline `style` attributes of rich text. The plugin matched assignees by email and rendered an email column without saying the field can be missing (true for project members since 1.5.1), and did not say that page styling is removed on save.
+**Fix:** `/assign`, `/members` and the work-items skill say the email can be absent for a guest token; the pages-publishing skill lists the style properties that survive.
+**Source:** GitHub release makeplane/plane v1.5.2 (2026-12-15) and the v1.5.1...v1.5.2 diff; plane-mcp-server is still 0.3.7.
+**Severity:** Minor
+
 ## 2026-11-28 — refresh: plane-mcp-server 0.3.7 and Plane 1.5.1
 
 **Problem:** The plugin was aligned with plane-mcp-server 0.3.3 and Plane 1.4.2. In 0.3.7 `member` gained `remove_from_project` (destructive), `view` and `dashboard` appeared with their own delete actions, so the guard stayed silent for them and its matcher never started for `member`, `view` or `dashboard`. `initiative(action=list)` became paged (`cursor`, `per_page`, `next_cursor`), while the text said it returns every initiative. The 0.3.7 PQL reference no longer states a limit of 5 conditions, while the text gave it as a fact for every server. Plane 1.5.x made intake `duplicate_to` (same project) and points estimates (numeric only) stricter and fixed the time a snoozed intake item returns.
