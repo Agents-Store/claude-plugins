@@ -2,6 +2,17 @@
 
 Fixes, corrections and discoveries made while using this plugin. Newest first.
 
+## 2026-12-15 — tests: a case label ran its own sample command and deleted a system folder of a server
+
+**Problem:** the sample commands stand in the bash source of `tests/guard-bash.test.sh`. A new case, not published yet,
+had its label in double quotes with a command substitution in it. Bash ran that substitution while reading the line, as
+root, on a live server, before the hook was called. The header of `common.sh` said no command of a test is executed.
+**Fix:** `common.sh` and `mutants.sh` refuse to start as root or outside a container; `tests/in-container.sh` runs a
+suite in a throwaway one (ordinary user, no network, no host folder), and CI uses it too.
+**Root cause:** destructive text kept where a shell parses it, in a suite trusted to be harmless without isolation.
+**When adding a case:** single quotes for the label and the command.
+**Severity:** Critical
+
 ## 2026-12-01 — hooks: the Bash and MCP guards blocked every call on macOS /bin/bash 3.2
 
 **Problem:** On a Mac without a newer bash on PATH, Claude Code runs a hook as `bash <hook>` with bash 3.2. There

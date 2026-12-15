@@ -1,30 +1,31 @@
 # agent-guard-ops: three PreToolUse guards (Bash, MCP tools, file tools). Their decisions are code, so each suite runs
 # as a unit test; the hook fixtures next to this file check the wiring in hooks.json (matcher, command, JSON answer)
 # with no option set, the way a fresh install behaves.
+# The suites hold real destructive commands as text, so they run only in a throwaway container (tests/in-container.sh).
 [[unit]]
 name = "agent-guard-ops Bash guard"
-run = "bash tests/guard-bash.test.sh"
+run = "bash tests/in-container.sh guard-bash.test.sh"
 cwd = "plugins/agent-guard-ops"
-needs = ["bash", "python3", "git"]
+needs = ["bash", "tar", "docker"]
 timeout = 900
 
 [[unit]]
 name = "agent-guard-ops MCP guard"
-run = "bash tests/guard-mcp.test.sh"
+run = "bash tests/in-container.sh guard-mcp.test.sh"
 cwd = "plugins/agent-guard-ops"
-needs = ["bash", "python3"]
+needs = ["bash", "tar", "docker"]
 timeout = 300
 
 [[unit]]
 name = "agent-guard-ops file guard"
-run = "bash tests/guard-files.test.sh"
+run = "bash tests/in-container.sh guard-files.test.sh"
 cwd = "plugins/agent-guard-ops"
-needs = ["bash", "python3"]
+needs = ["bash", "tar", "docker"]
 timeout = 300
 
 [[unit]]
 name = "agent-guard-ops hooks under bash 3.2 (macOS /bin/bash)"
-run = "bash tests/old-bash.test.sh"
+run = "bash tests/in-container.sh old-bash.test.sh"
 cwd = "plugins/agent-guard-ops"
-needs = ["bash", "python3"]
+needs = ["bash", "tar", "docker"]
 timeout = 120
