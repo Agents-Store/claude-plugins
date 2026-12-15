@@ -27,7 +27,7 @@ Parse from `"$ARGUMENTS"`.
 2. **Resolve project** → `project_id`. **Resolve work item** → `workitem_id` (`workitem(action=retrieve_by_identifier, workitem_identifier="PROJ-42")`; the result carries the current `assignees`).
 3. **Resolve users**:
    - `me` → `member(action=me)` → user_id
-   - else → `member(action=list_project, project_id)` and match by `display_name`, `email`, or `username` (case-insensitive). If no project member matches, fall back to `member(action=list_workspace, display_name=...)` (name and email filters match case-insensitively). If still ambiguous, ask the user to choose.
+   - else → `member(action=list_project, project_id)` and match by `display_name`, `email`, or `username` (case-insensitive). If no project member matches, fall back to `member(action=list_workspace, display_name=...)` (name and email filters match case-insensitively). If still ambiguous, ask the user to choose. With a workspace guest's token Plane leaves out other people's `email` (project members since Plane 1.5.1): a missing email is not a missing member, so ask for the display name.
 4. **Choose the call**:
    - default (append) → `workitem(action=manage_assignee, project_id, workitem_id, add_user_id=<id or several>)`: the list is merged, nothing is replaced
    - `--unassign <user>` → `workitem(action=manage_assignee, project_id, workitem_id, remove_user_id=<id>)`
