@@ -35,6 +35,7 @@ def run_hook_process(event: dict, timeout: float = 12.0, rerun_over: float = RER
     fails at load 20 for a hook that has not changed (3.03 s against 3.0 s). A run of `rerun_over` seconds or more is run again, twice at most, and the least time, with its decision,
     is returned: a hook that is really too slow is slow every time and still fails; a blip does not. A run that is under `rerun_over` costs what it did."""
     best = None
+    decisions = []
     for _attempt in range(3):
         start = time.monotonic()
         try:
@@ -49,10 +50,12 @@ def run_hook_process(event: dict, timeout: float = 12.0, rerun_over: float = RER
         else:
             body = out["hookSpecificOutput"]
             got = (body["permissionDecision"], body["permissionDecisionReason"], seconds)
+        decisions.append(((got[0], got[1]), seconds))
         if best is None or seconds < best[2]:
             best = got
         if seconds < rerun_over:
             break
+    same_decisions(decisions, 0.9 * guard.DEADLINE_SECONDS, "the hook's decision")          # fix round 1: the reruns say the same thing, whatever they took (a run at the hook's own deadline is not compared)
     return best
 
 
@@ -104,6 +107,23 @@ class RunHookProcessReruns(unittest.TestCase):                                 #
         got, runs = self.run_with([3.03, 1.4])
         self.assertAlmostEqual(got[2], 1.4)
         self.assertEqual(runs, 2)
+
+    def run_with_outputs(self, outputs):
+        import unittest.mock
+        clock = []
+        for _decision, took in outputs:
+            clock += [100.0, 100.0 + took]
+        done = [subprocess.CompletedProcess([], 0, json.dumps({"hookSpecificOutput": {"permissionDecision": decision, "permissionDecisionReason": "r"}}), "") for decision, _took in outputs]
+        with unittest.mock.patch.object(subprocess, "run", side_effect=done), unittest.mock.patch.object(time, "monotonic", side_effect=clock):
+            return run_hook_process({"tool_name": "Bash"})
+
+    def test_a_decision_that_changes_between_the_reruns_fails(self):                # fix round 1
+        self.assertEqual(self.run_with_outputs([("deny", 3.0), ("deny", 1.0)])[0], "deny")
+        with self.assertRaises(AssertionError):
+            self.run_with_outputs([("deny", 3.0), ("ask", 1.0)])
+
+    def test_a_run_at_the_hooks_deadline_is_not_compared(self):
+        self.assertEqual(self.run_with_outputs([("ask", 5.2), ("deny", 1.0)])[0], "deny")
 
     def test_a_hook_that_is_slow_every_time_is_still_slow(self):                  # three runs, the least of them is over the bound
         got, runs = self.run_with([3.4, 3.2, 3.9])
@@ -506,6 +526,16 @@ class NestedFind(unittest.TestCase):                                           #
                 if tail:
                     self.assertIn(out["hookSpecificOutput"]["permissionDecision"], ("deny", "ask"), tail)
             assert_linear(self, lambda size: self.shapes(tail, size), run, small=NESTED_SMALL, bound=self.SLOW_SECONDS, floor=NESTED_FLOOR)
+
+    @staticmethod
+    def cheap_shapes(size):
+        """Finds whose linear cost is small, so that a quadratic term of 5 s at 256 KiB is a large share of the time at 64 and 128 KiB (0.31 s and 1.25 s against 0.01 to 0.09 s): the other shapes cost 23 us a byte
+        and hide it (fix round 1). One long word of a `-ok`, one long word of an `-exec`, one command string of an `-exec sh -c`, and a find chain that is three finds deep."""
+        return {"-ok, one long word": "find . -ok " + "a" * (size - 11), "-exec, one long word": "find . -exec " + "a" * (size - 13),
+                "-exec sh -c, one string": "find . -exec sh -c '" + "a" * (size - 22) + "'", "three finds deep": "find . -exec find . -exec find . -exec echo " + "a" * (size - 50)}
+
+    def test_a_find_that_is_cheap_to_read_is_decided_in_linear_time_at_64_and_128_kib(self):        # fix round 1: the default run's proof that sees a quadratic term of 5 s at 256 KiB (the two sizes cost 0.1 s in all)
+        assert_linear(self, self.cheap_shapes, lambda command: guard.decide(hook_event(command)), small=1 << 16, bound=self.SLOW_SECONDS, floor=LINEAR_FLOOR)
 
     def test_the_nested_find_shapes_get_a_decision_from_the_real_hook_in_time_at_a_small_size(self):   # the default run: one process per shape
         for tail in ("", SCANNER_TAIL):

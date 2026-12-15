@@ -1210,16 +1210,19 @@ def run_hook(command: str, cwd=None, folder=None, timeout: float = 30.0, rerun_o
         event["cwd"] = str(cwd)
     script = (folder or PLUGIN) / "hooks/guard.py"
     best = None
+    decisions = []
     for _attempt in range(3):
         start = time.monotonic()
         done = subprocess.run([sys.executable, "-B", str(script)], input=json.dumps(event), text=True, capture_output=True, timeout=timeout)
         elapsed = time.monotonic() - start
         out = json.loads(done.stdout) if done.stdout.strip() else None
         got = ((out["hookSpecificOutput"]["permissionDecision"] if out else None), elapsed, out)
+        decisions.append((out, elapsed))
         if best is None or elapsed < best[1]:
             best = got
         if elapsed < rerun_over:
             break
+    same_decisions(decisions, 0.9 * guard.DEADLINE_SECONDS, "the hook's decision")        # fix round 1: the reruns say the same thing, whatever they took (a run at the hook's own deadline is not compared)
     return best
 
 
@@ -2153,7 +2156,7 @@ class MobileTools(unittest.TestCase):                                           
     def test_nsc_ssh_decides_inside_the_hook_deadline_at_the_size_limit(self):                      # fix round 3: 36,000 pairs is about 252 KB; DEEP_QA_SLOW=1
         command = "nsc ssh " + "--zz v " * 36000 + "abc123def456 nuclei -u http://x.example.test"
         self.assertLess(len(command), guard.MAX_COMMAND_CHARS)
-        out, took = least_of(lambda: decide_bash(command), 2.5)
+        out, took = least_of(lambda: decide_bash(command), 2.5, same_below=0.9 * guard.DEADLINE_SECONDS)
         self.assertLess(took, 2.5)
         self.assertEqual(permission(out), "deny")
         import tracemalloc
@@ -2688,7 +2691,7 @@ class TextRunners(unittest.TestCase):                                           
     def test_the_new_hook_decisions_stay_inside_the_hook_clock_at_256_kib(self):          # DEEP_QA_SLOW=1: the size the hook reads at most
         self.test_the_new_hook_decisions_are_linear_at_256_kib()
         for name, command in self.__class__.shapes(REAL_LIMIT - 4096).items():
-            out, took = least_of(lambda: decide_bash(command, cwd=self.__class__.project), 5.5)
+            out, took = least_of(lambda: decide_bash(command, cwd=self.__class__.project), 5.5, same_below=0.9 * guard.DEADLINE_SECONDS)
             self.assertLess(took, 5.5, name)
             self.assertTrue(out is None or permission(out) in ("ask", "deny"), name)
 
@@ -2756,14 +2759,14 @@ class PaidReaderTime(unittest.TestCase):                                        
     @slow_only
     def test_the_new_decisions_stay_inside_the_hook_clock_at_256_kib(self):          # DEEP_QA_SLOW=1: the size the hook reads at most
         for name, command in self.shapes(REAL_LIMIT - 4096).items():
-            out, took = least_of(lambda: decide_bash(command), 5.5)
+            out, took = least_of(lambda: decide_bash(command), 5.5, same_below=0.9 * guard.DEADLINE_SECONDS)
             self.assertLess(took, 5.5, name)
             self.assertTrue(out is None or permission(out) in ("ask", "deny"), name)
 
 
 class MobileHookTime(unittest.TestCase):                                          # the new parsing is linear and well inside the hook's clock
     def timed(self, command, cwd=None, limit=5.0):
-        out, elapsed = least_of(lambda: decide_bash(command, cwd=cwd), limit)                # S5d: the least of up to three runs: one run over the limit is the other jobs on the machine
+        out, elapsed = least_of(lambda: decide_bash(command, cwd=cwd), limit, same_below=0.9 * guard.DEADLINE_SECONDS)                # S5d: the least of up to three runs: one run over the limit is the other jobs on the machine
         self.assertLess(elapsed, limit, command[:60])
         return out, elapsed
 
@@ -3124,7 +3127,7 @@ class TgHttpExec(unittest.TestCase):
     def test_the_two_largest_shapes_stay_inside_the_hook_clock_at_256_kib(self):                    # DEEP_QA_SLOW=1
         for command in ("python3 tg_http.py exec --run R; " * ((REAL_LIMIT - 4096) // 33), "python3 " + "tg_http.py x " * ((REAL_LIMIT - 4096) // 13) + "exec",
                         *(build(REAL_LIMIT - 4096) for build in self.GUARD_WORDS.values())):
-            out, took = least_of(lambda: decide_bash(command), guard.DEADLINE_SECONDS)
+            out, took = least_of(lambda: decide_bash(command), guard.DEADLINE_SECONDS, same_below=0.9 * guard.DEADLINE_SECONDS)
             self.assertLess(took, guard.DEADLINE_SECONDS)
             self.assertIn(permission(out), ("ask", "deny"))
 

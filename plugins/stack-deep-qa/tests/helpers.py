@@ -197,16 +197,18 @@ def best_quick_time(run, clock=time.process_time, tries: int = REPEATS, quick: f
     return min(best, best_time(run, clock, max(tries - 1, 1)))
 
 
-SETTLED = 0.88                  # S5d: a pair of timings whose ratio is already under this share of the allowed ratio (2.3 of 2.6) is the answer: the repetitions only exist to rescue a blip
+SETTLED = 0.88                  # S5d: a pair of timings whose ratio is under this share of the allowed ratio (2.3 of 2.6), twice, is the answer: the repetitions only exist to rescue a blip
 
 
-def best_paired_times(run_small, run_large, clock=time.process_time, tries: int = REPEATS, quick: float = QUICK_S, settled=None):
+def best_paired_times(run_small, run_large, clock=time.process_time, tries: int = REPEATS, settled=None):
     """`(least of the small timings, least of the large timings)`, taken alternately: small, large, small, large. At a load that changes from one second to the next (S5c: ratios of 2.7 to 4.6
     for a linear reader with five repetitions each, taken one size after the other) the two sizes must see the same weather, and the least of each over the same stretch of time does.
-    The collector is off while they run: when it collects is chance, and the larger input is the one it hits. A first small timing of `quick` seconds or more is not repeated.
-    S5d: `settled` is `(ratio, floor)`; a turn that leaves the larger least at or under `ratio * max(smaller least, floor)` ends the repetitions. A linear reader's ratio is 2.0 and a quadratic one's
-    4.0, the allowed ratio between them is 2.6, and `settled` is 2.3: a quadratic reader needs a blip of 1.7 times on its smaller timing to look settled, and a case that does not settle (a blip on the
-    larger timing, a reader that is really slow) is repeated as before. The repetitions cost three times the first turn for every case of a short reader, which is most of them."""
+    The collector is off while they run: when it collects is chance, and the larger input is the one it hits.
+    S5d: `settled` is `(ratio, floor)`; from the second turn on, a turn that leaves the larger least at or under `ratio * max(smaller least, floor)` ends the repetitions. Never on one pair (fix round 1):
+    one pair is one weather, and a quadratic reader with a linear part (a true ratio of about 3) passed one pair in 5 runs in 100 for a blip of 1.3 times on the smaller timing; the least of two turns on
+    both sizes is 0 in 60. A linear reader's ratio is 2.0 and a quadratic one's 4.0, the allowed ratio between them is 2.6, and `settled` is 2.3. A case that does not settle (a blip that is
+    still in the least of two, a reader that is really slow) is repeated up to `tries` turns, as before. No timing is ended because it is long: a long first timing used to end the case after
+    one pair, which let a cold first call (a lazy compile, an import) hide a quadratic reader in 93 runs of 100; `assert_linear` warms the reader before it times anything."""
     reenable = gc.isenabled()
     gc.disable()
     try:
@@ -214,9 +216,7 @@ def best_paired_times(run_small, run_large, clock=time.process_time, tries: int 
         for turn in range(tries):
             small.append(best_time(run_small, clock, 1))
             large.append(best_time(run_large, clock, 1))
-            if turn == 0 and small[0] >= quick:
-                break
-            if settled is not None and min(large) <= settled[0] * max(min(small), settled[1]):
+            if settled is not None and turn >= 1 and min(large) <= settled[0] * max(min(small), settled[1]):
                 break
         return min(small), min(large)
     finally:
@@ -224,19 +224,33 @@ def best_paired_times(run_small, run_large, clock=time.process_time, tries: int 
             gc.enable()
 
 
-def least_of(run, bound: float, clock=time.monotonic, tries: int = REPEATS):
+def same_decisions(answers, limit: Optional[float], what="a decision") -> None:
+    """`answers` is `[(decision, seconds), ...]`, one per run of the same input: the decision of a reader does not depend on how long it took (fix round 1: the least of the reruns is the time that counts,
+    so the reruns must say the same thing, or a flaky decision hides behind the quickest run). A run of `limit` seconds or more is not compared: the hook's own deadline turns a slow run into an
+    `ask`, and that is not a decision of the reader. `limit=None` compares them all."""
+    kept = [(decision, took) for decision, took in answers if limit is None or took < limit]
+    for decision, took in kept[1:]:
+        if decision != kept[0][0]:
+            raise AssertionError("%s changed between runs of the same input: %r in %.2f s, then %r in %.2f s" % (what, kept[0][0], kept[0][1], decision, took))
+
+
+def least_of(run, bound: float, clock=time.monotonic, tries: int = REPEATS, same_below: Optional[float] = None):
     """`(what run() returned in its quickest timing, that timing)`: `run()` is run again, up to `tries` runs in all, while its time is `bound` seconds or more, and the least counts. For an in-process
     decision whose answer a test also reads: the machine is shared and a decision takes 2 s or 4 s according to what the other jobs do (S5d), so one run over a wall-clock bound is a blip, and a
-    reader that is really too slow is slow in every run."""
+    reader that is really too slow is slow in every run. With `same_below` (seconds), the answers of the runs that took less than that must be equal (`same_decisions`)."""
     best = None
+    answers = []
     for _ in range(tries):
         start = clock()
         got = run()
         took = clock() - start
+        answers.append((got, took))
         if best is None or took < best[1]:
             best = (got, took)
         if took < bound:
             break
+    if same_below is not None:
+        same_decisions(answers, same_below)
     return best
 
 
@@ -277,6 +291,10 @@ ABSOLUTE_SLACK = 10.0          # the default run's absolute bound is this many t
 ABSOLUTE_CAP_S = 20.0
 
 
+WARM_DIVISOR = 32                # the tiny input that warms a reader: 512 bytes for the default 16 KiB, never under 256
+WARM_MINIMUM = 256
+
+
 def assert_linear(test: unittest.TestCase, cases, run, small: int, bound: float, ratio: float = 2.6, floor: float = 0.04,
                   clock=time.process_time) -> None:
     """The default run's proof of linear time: `cases(size)` is `{name: payload}`, `run(payload)` does the work. Each case is timed at
@@ -284,10 +302,20 @@ def assert_linear(test: unittest.TestCase, cases, run, small: int, bound: float,
     4 for a quadratic one; a smaller time than `floor` counts as `floor`, so a timer's noise cannot fail a case that is fast)."""
     first, second = cases(small), cases(2 * small)
     test.assertEqual(list(first), list(second))
+    try:
+        warm = cases(max(small // WARM_DIVISOR, WARM_MINIMUM))
+    except Exception:
+        warm = {}
+    for name in first:                                                         # fix round 1: the first call of a reader pays for what is lazy in it (a regex compile, an import); that is not its time at a size
+        if name in warm:
+            try:
+                run(warm[name])
+            except Exception:                                                  # a tiny input a test cannot read (an assertion on its size) is no reason to stop: the timed runs say it again
+                pass
     bound = bound if SLOW else max(bound * ABSOLUTE_SLACK, ABSOLUTE_CAP_S)           # the default run proves the shape (the ratio) and keeps only a generous cap: an absolute bound flakes on a loaded machine (final fix wave B7)
     for name in first:
         for tries in (REPEATS, 5):                                             # a short case is the best of three, alternating the sizes (S5c); a case that still looks slow is timed again, best of five, a long one too
-            one, two = best_paired_times(lambda: run(first[name]), lambda: run(second[name]), clock, tries, QUICK_S if tries == REPEATS else float("inf"), (ratio * SETTLED, floor))
+            one, two = best_paired_times(lambda: run(first[name]), lambda: run(second[name]), clock, tries, (ratio * SETTLED, floor))
             if two <= ratio * max(one, floor) or tries == 5:
                 break
         test.assertLess(one, bound, (name, small))

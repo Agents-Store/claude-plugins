@@ -35,6 +35,16 @@ class Note(unittest.TestCase):
         found = {e["detail"]["scanner"]: e["surface"] for e in self.notes()}
         self.assertEqual(found, {"zap": "security", "role-matrix": "api"})
 
+    def test_a_note_through_a_real_guard_child_lands_in_the_ledger(self):                                  # fix round 1: the suite writes a note in process (helpers); this is the one test that starts the guard as the script does
+        with mock.patch.object(common, "subprocess", subprocess):
+            common.note(self.root, self.run_id, {"scanner": "zap", "status": "ran"}, surface="security")
+        (entry,) = self.notes()
+        self.assertEqual((entry["detail"], entry["surface"]), ({"scanner": "zap", "status": "ran"}, "security"))
+        child = subprocess.run(common.guard_argv("--root", str(self.root), "ledger", "append", "--run", self.run_id, "--event", "note", "--surface", "api", "--detail", '{"scanner": "child"}'),
+                               capture_output=True, text=True, timeout=60)
+        self.assertEqual(child.returncode, 0, child.stderr)
+        self.assertEqual([e["detail"]["scanner"] for e in self.notes()], ["zap", "child"])
+
     def test_a_note_of_the_infrastructure_names_no_surface_and_is_counted_by_none(self):                 # final fix wave C12
         common.note(self.root, self.run_id, {"sandbox": "up", "project": "qa-x", "services": 1}, surface=None)
         (entry,) = self.notes()

@@ -135,13 +135,13 @@ class Blips(unittest.TestCase):
                 clock.now += 0.01
             return run
 
-        helpers.best_paired_times(at("small"), at("large"), clock, 3, quick=1.0)
+        helpers.best_paired_times(at("small"), at("large"), clock, 3)
         self.assertEqual(order, ["small", "large"] * 3)
         self.assertEqual(states, [False] * 6)
         self.assertTrue(gc.isenabled())
         order.clear()
-        helpers.best_paired_times(at("small"), at("large"), clock, 3, quick=0.001)         # a first timing of a long case is not repeated
-        self.assertEqual(order, ["small", "large"])
+        helpers.best_paired_times(at("small"), at("large"), clock, 3, settled=(2.3, 0.0))      # fix round 1: a long timing is no reason to stop after one pair; the settled ratio is checked from the second turn
+        self.assertEqual(order, ["small", "large"] * 2)
 
 
 class Settled(unittest.TestCase):
@@ -159,12 +159,12 @@ class Settled(unittest.TestCase):
 
         with mock.patch.object(helpers, "SLOW", False):
             assert_linear(self, lambda size: {"case": size}, run, small, 1.0, floor=floor, clock=clock)
-        return taken
+        return [size for size in taken if size >= small]                                  # the warm-up reads a tiny input first: it is not a timing
 
-    def test_a_linear_reader_is_timed_once_at_each_size(self):
-        self.assertEqual(self.run_with([0.011], [0.022]), [1 << 13, 1 << 14])
+    def test_a_linear_reader_is_timed_twice_at_each_size_and_warmed_once(self):                    # never settled on one pair
+        self.assertEqual(self.run_with([0.011], [0.022]), [1 << 13, 1 << 14] * 2)
 
-    def test_a_reader_whose_first_pair_is_not_settled_is_repeated_as_before(self):               # 2.64 is over 2.3: the second pair settles it
+    def test_a_reader_whose_first_pair_is_not_settled_is_repeated_as_before(self):               # 2.64 is over 2.3: the second pair is 2.0, and the least of two is 0.011 and 0.022
         self.assertEqual(self.run_with([0.011], [0.029, 0.022]), [1 << 13, 1 << 14] * 2)
 
     def test_a_quadratic_reader_is_not_settled_and_fails(self):                                 # 4.0 against 2.3, on every repetition
@@ -185,10 +185,10 @@ class Settled(unittest.TestCase):
                 clock.now += cost
             return run
 
-        helpers.best_paired_times(at("small", 0.010), at("large", 0.0228), clock, 3, quick=1.0, settled=(2.6 * helpers.SETTLED, 0.0))      # 2.28: settled
-        self.assertEqual(taken, ["small", "large"])
+        helpers.best_paired_times(at("small", 0.010), at("large", 0.0228), clock, 3, settled=(2.6 * helpers.SETTLED, 0.0))      # 2.28: settled, on the second pair
+        self.assertEqual(taken, ["small", "large"] * 2)
         taken.clear()
-        helpers.best_paired_times(at("small", 0.010), at("large", 0.0235), clock, 3, quick=1.0, settled=(2.6 * helpers.SETTLED, 0.0))      # 2.35: repeated
+        helpers.best_paired_times(at("small", 0.010), at("large", 0.0235), clock, 3, settled=(2.6 * helpers.SETTLED, 0.0))      # 2.35: repeated
         self.assertEqual(taken, ["small", "large"] * 3)
 
     def test_the_floor_counts_for_a_smaller_timing(self):                                       # 0.002 s at the small size counts as the floor 0.005: 0.011 is 2.2 times that
@@ -201,8 +201,63 @@ class Settled(unittest.TestCase):
                 clock.now += cost
             return run
 
-        helpers.best_paired_times(at("small", 0.002), at("large", 0.011), clock, 3, quick=1.0, settled=(2.3, 0.005))
-        self.assertEqual(taken, ["small", "large"])
+        helpers.best_paired_times(at("small", 0.002), at("large", 0.011), clock, 3, settled=(2.3, 0.005))
+        self.assertEqual(taken, ["small", "large"] * 2)
+
+
+class OnePairProofs(unittest.TestCase):
+    """Fix round 1: a quadratic reader must not pass `assert_linear` on one cold or noisy pair. The subjects are costs on a fake clock; each test says what the old rule did with it."""
+
+    def run_subject(self, cost, small=1 << 14, floor=0.02):
+        clock = FakeClock()
+        calls = []
+
+        def run(size):
+            calls.append(size)
+            clock.now += cost(size, len(calls))
+
+        with mock.patch.object(helpers, "SLOW", False):
+            assert_linear(self, lambda size: {"case": size}, run, small, 1.0, floor=floor, clock=clock)
+        return calls
+
+    def test_a_cold_start_quadratic_reader_fails(self):                  # the first call of the process pays 0.05 s (a compile); the old rule took 0.07 s and 0.08 s as the answer: 1.1
+        def cost(size, call):
+            return (0.05 if call == 1 else 0.0) + 0.02 * (size / (1 << 14)) ** 2
+        with self.assertRaises(AssertionError):
+            self.run_subject(cost)
+
+    def test_the_cold_start_of_a_linear_reader_is_not_its_time(self):      # the same 0.05 s on a linear reader: the warm-up takes it and the ratio is 2.0
+        def cost(size, call):
+            return (0.05 if call == 1 else 0.0) + 0.03 * (size / (1 << 14))
+        self.run_subject(cost)
+
+    def test_a_borderline_reader_with_a_linear_part_fails_on_a_noisy_first_pair(self):    # 0.02 s linear and 0.02 s quadratic at 16 KiB: 0.04 s and 0.12 s, a true ratio of 3.0; the first small timing is 1.35 times
+        seen = {"small": 0}
+
+        def cost(size, call):
+            x = size / (1 << 14)
+            took = 0.02 * x + 0.02 * x * x
+            if size == 1 << 14 and seen["small"] == 0 and call > 1:
+                seen["small"] = 1
+                took *= 1.35                                           # one pair at 0.054 s and 0.12 s is 2.2: the old rule settled on it
+            return took
+        with self.assertRaises(AssertionError):
+            self.run_subject(cost)
+
+    def test_a_linear_reader_passes_with_a_noisy_first_pair(self):
+        seen = {"small": 0}
+
+        def cost(size, call):
+            took = 0.03 * size / (1 << 14)
+            if size == 1 << 14 and seen["small"] == 0 and call > 1:
+                seen["small"] = 1
+                took *= 1.35
+            return took
+        self.run_subject(cost)
+
+    def test_a_linear_reader_is_timed_twice_at_each_size(self):
+        calls = self.run_subject(lambda size, call: 0.03 * size / (1 << 14))
+        self.assertEqual([c for c in calls if c >= 1 << 14], [1 << 14, 1 << 15] * 2)
 
 
 class CpuUnder(unittest.TestCase):
@@ -261,6 +316,34 @@ class LeastOf(unittest.TestCase):
         got, took, runs = self.run_costs([6.5, 6.0, 7.0])
         self.assertEqual((got, took, runs), ("answer 2", 6.0, 3))
         self.assertGreaterEqual(took, 5.0)
+
+
+class SameDecisions(unittest.TestCase):
+    """Fix round 1: the reruns of `least_of` (and of the hook runners) say the same thing; the quickest run's answer is not a way to hide a decision that changes."""
+
+    def run_answers(self, answers_and_costs, same_below=4.5, bound=2.0):
+        clock = FakeClock()
+        queue = list(answers_and_costs)
+
+        def run():
+            answer, cost = queue.pop(0) if len(queue) > 1 else queue[0]
+            clock.now += cost
+            return answer
+
+        return helpers.least_of(run, bound, clock=clock, same_below=same_below)
+
+    def test_equal_answers_across_the_reruns_pass(self):
+        self.assertEqual(self.run_answers([("ask", 3.0), ("ask", 1.0)]), ("ask", 1.0))
+
+    def test_an_answer_that_changes_between_reruns_fails(self):                            # the slow run said ask, the quick one said nothing: neither is a decision of the reader
+        with self.assertRaises(AssertionError):
+            self.run_answers([("ask", 3.0), (None, 1.0)])
+
+    def test_a_run_at_the_hooks_own_deadline_is_not_compared(self):
+        self.assertEqual(self.run_answers([("ask", 5.2), (None, 1.0)]), (None, 1.0))
+
+    def test_without_a_limit_nothing_is_compared(self):
+        self.assertEqual(self.run_answers([("ask", 3.0), (None, 1.0)], same_below=None), (None, 1.0))
 
 
 class RunMain(unittest.TestCase):

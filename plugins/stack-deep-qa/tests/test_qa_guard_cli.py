@@ -72,6 +72,8 @@ class GuardCase(unittest.TestCase):
         """S5d: the guard's token bucket (2 requests a second, a burst of 5) made the fifth run of a test wait half a second for a token, for real: 4 s of sleeping in the one test that makes 14 runs.
         The bucket is the real one with a clock that jumps by the time it is asked to sleep, so its arithmetic (when a token is due, what it waited, when it gives up) is the same; the subject of
         these tests is what the guard does with the command it runs. `test_bucket` and the real-process tests (`guard_process`) keep the real clock."""
+        # The virtual clock starts at real time and only moves ahead (a test waits at most about 4 s of it, 2 requests a second after a burst of 5): it can run up to about 4 s ahead of real time, so a test must
+        # not mix it with a real `guard_process` call, whose bucket (the same files) reads the real clock.
         real_take = qa_guard.bucket.take
         now = [time.time()]
 
