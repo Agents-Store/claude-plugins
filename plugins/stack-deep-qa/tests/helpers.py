@@ -130,6 +130,9 @@ def guard_in_process(args) -> "subprocess.CompletedProcess[str]":
     return subprocess.CompletedProcess(["qa_guard.py", *args], code, out.getvalue(), err.getvalue())
 
 
+_REAL_RUN = subprocess.run
+
+
 class LedgerAppendInProcess:
     """A stand-in for the `subprocess` module of a script that writes its ledger entries through the guard (`lease.py`): `run` of a `ledger append` through
     `common.guard_argv` goes to `guard_in_process`; every other attribute and every other command is the real `subprocess`."""
@@ -139,8 +142,11 @@ class LedgerAppendInProcess:
 
     @staticmethod
     def run(argv, *args, **kwargs):
+        if subprocess.run is not _REAL_RUN:                    # S5d: a test that patches `subprocess.run` (a guard that refuses, one that times out) is asking about the process: it gets its stand-in
+            return subprocess.run(argv, *args, **kwargs)
         words = [str(w) for w in argv] if isinstance(argv, (list, tuple)) else []
         if len(words) > 6 and words[1] == "-B" and Path(words[2]) == GUARD / "qa_guard.py" and words[3] == "--root" and words[5:7] == ["ledger", "append"]:
+            sys.audit("subprocess.Popen", words[0], words, None, None)       # S5d: what the child would have raised: the importer trap (below) sees a listed script that writes a ledger entry
             return guard_in_process(words[3:])
         return subprocess.run(argv, *args, **kwargs)
 
@@ -191,10 +197,16 @@ def best_quick_time(run, clock=time.process_time, tries: int = REPEATS, quick: f
     return min(best, best_time(run, clock, max(tries - 1, 1)))
 
 
-def best_paired_times(run_small, run_large, clock=time.process_time, tries: int = REPEATS, quick: float = QUICK_S):
+SETTLED = 0.88                  # S5d: a pair of timings whose ratio is already under this share of the allowed ratio (2.3 of 2.6) is the answer: the repetitions only exist to rescue a blip
+
+
+def best_paired_times(run_small, run_large, clock=time.process_time, tries: int = REPEATS, quick: float = QUICK_S, settled=None):
     """`(least of the small timings, least of the large timings)`, taken alternately: small, large, small, large. At a load that changes from one second to the next (S5c: ratios of 2.7 to 4.6
     for a linear reader with five repetitions each, taken one size after the other) the two sizes must see the same weather, and the least of each over the same stretch of time does.
-    The collector is off while they run: when it collects is chance, and the larger input is the one it hits. A first small timing of `quick` seconds or more is not repeated."""
+    The collector is off while they run: when it collects is chance, and the larger input is the one it hits. A first small timing of `quick` seconds or more is not repeated.
+    S5d: `settled` is `(ratio, floor)`; a turn that leaves the larger least at or under `ratio * max(smaller least, floor)` ends the repetitions. A linear reader's ratio is 2.0 and a quadratic one's
+    4.0, the allowed ratio between them is 2.6, and `settled` is 2.3: a quadratic reader needs a blip of 1.7 times on its smaller timing to look settled, and a case that does not settle (a blip on the
+    larger timing, a reader that is really slow) is repeated as before. The repetitions cost three times the first turn for every case of a short reader, which is most of them."""
     reenable = gc.isenabled()
     gc.disable()
     try:
@@ -204,10 +216,42 @@ def best_paired_times(run_small, run_large, clock=time.process_time, tries: int 
             large.append(best_time(run_large, clock, 1))
             if turn == 0 and small[0] >= quick:
                 break
+            if settled is not None and min(large) <= settled[0] * max(min(small), settled[1]):
+                break
         return min(small), min(large)
     finally:
         if reenable:
             gc.enable()
+
+
+def least_of(run, bound: float, clock=time.monotonic, tries: int = REPEATS):
+    """`(what run() returned in its quickest timing, that timing)`: `run()` is run again, up to `tries` runs in all, while its time is `bound` seconds or more, and the least counts. For an in-process
+    decision whose answer a test also reads: the machine is shared and a decision takes 2 s or 4 s according to what the other jobs do (S5d), so one run over a wall-clock bound is a blip, and a
+    reader that is really too slow is slow in every run."""
+    best = None
+    for _ in range(tries):
+        start = clock()
+        got = run()
+        took = clock() - start
+        if best is None or took < best[1]:
+            best = (got, took)
+        if took < bound:
+            break
+    return best
+
+
+def assert_cpu_under(test: unittest.TestCase, bound: float, run, msg=None, tries: int = REPEATS, clock=time.process_time) -> float:
+    """S5d: `run()` takes less than `bound` seconds of CPU time, the least of up to `tries` runs (it stops at the first that is under). The machine is shared: the same reader takes 4 s or 6 s
+    of CPU time for the same input according to what the other jobs do (S5d: 5.86 s against a bound of 5.0 s at load 20, with the code unchanged). A reader that is too slow is slow in every
+    run and still fails; a quadratic one takes sixteen times as long on the full-size input, so no run of it is near the bound. Returns the least time."""
+    least = None
+    for _ in range(tries):
+        took = best_time(run, clock, 1)
+        least = took if least is None else min(least, took)
+        if least < bound:
+            break
+    test.assertLess(least, bound, msg)
+    return least
 
 
 def numbered(items) -> dict:
@@ -243,7 +287,7 @@ def assert_linear(test: unittest.TestCase, cases, run, small: int, bound: float,
     bound = bound if SLOW else max(bound * ABSOLUTE_SLACK, ABSOLUTE_CAP_S)           # the default run proves the shape (the ratio) and keeps only a generous cap: an absolute bound flakes on a loaded machine (final fix wave B7)
     for name in first:
         for tries in (REPEATS, 5):                                             # a short case is the best of three, alternating the sizes (S5c); a case that still looks slow is timed again, best of five, a long one too
-            one, two = best_paired_times(lambda: run(first[name]), lambda: run(second[name]), clock, tries, QUICK_S if tries == REPEATS else float("inf"))
+            one, two = best_paired_times(lambda: run(first[name]), lambda: run(second[name]), clock, tries, QUICK_S if tries == REPEATS else float("inf"), (ratio * SETTLED, floor))
             if two <= ratio * max(one, floor) or tries == 5:
                 break
         test.assertLess(one, bound, (name, small))
@@ -322,6 +366,66 @@ def module_scrub_scope():
 import state as _state  # noqa: E402
 
 _state.subprocess = LedgerAppendInProcess()
+# S5d: the same for the other writers that put an entry in the ledger through the guard (`findings.add`, the scrub's note, `common.note`): 0.1 s a call in a child, and test_report alone made
+# a hundred of them. The real guard as a child stays under test where the process is the subject: `findings add` through `run_py` (test_findings.Cli), the lease bookkeeping and the guard's own command line
+# (test_lease, test_qa_guard_cli.guard_process), and any test that patches `subprocess.run` gets its stand-in (see `LedgerAppendInProcess.run`).
+import common as _common  # noqa: E402
+import findings as _findings  # noqa: E402
+import secrets_scrub as _secrets_scrub  # noqa: E402
+
+for _module in (_common, _findings, _secrets_scrub):
+    _module.subprocess = LedgerAppendInProcess()
+
+
+# ---------------------------------------------------------------- the importer trap, in this process (S5d)
+# `test_tools.Names` asks that no listed importer starts a process or opens a socket when its suite runs. It used to run the nine suites a second time in a child (21 s, a twentieth of the whole
+# run). The same audit hook now watches every test of this process; the test reads what it recorded once the suites have run here, and starts the child as before when they have not (one
+# suite alone, or the test alone). The events are the child's, and a ledger entry written in this process raises the `subprocess.Popen` event of the child it replaces.
+TRAP_EVENTS = frozenset(("subprocess.Popen", "os.system", "os.exec", "os.posix_spawn", "os.spawn", "os.fork", "os.forkpty", "os.popen", "socket.connect", "socket.getaddrinfo",
+                         "socket.gethostbyname", "socket.gethostbyaddr", "socket.bind", "socket.sendto", "socket.sendmsg", "ssl.wrap_socket", "ctypes.dlopen"))
+trap_violations: list = []
+trap_listed: set = set()                 # the real paths of the importer scripts that exist; the test reads it
+_trap_listed_files: dict = {}
+tests_ran: Dict[str, int] = {}           # tests that have finished, by module: what the test above reads to know that a suite has run here
+
+
+def _trap_hook(event, args):
+    if event not in TRAP_EVENTS or not trap_listed:
+        return
+    frame = sys._getframe(1)
+    while frame is not None:
+        name = frame.f_code.co_filename
+        listed = _trap_listed_files.get(name)
+        if listed is None:
+            listed = _trap_listed_files[name] = os.path.realpath(name) in trap_listed
+        if listed:
+            trap_violations.append([event, os.path.basename(name), frame.f_lineno])
+            return
+        frame = frame.f_back
+
+
+def arm_trap(importer_paths) -> None:
+    """Watch the importer scripts of `importer_paths` (paths under the plugin root) that exist. Arming again adds nothing to the hook, which is installed once and cannot be removed."""
+    trap_listed.clear()
+    trap_listed.update(os.path.realpath(str(PLUGIN / path)) for path in importer_paths if (PLUGIN / path).is_file())
+    _trap_listed_files.clear()
+
+
+if not getattr(sys, "_deep_qa_trap_installed", False):
+    sys._deep_qa_trap_installed = True
+    sys.addaudithook(_trap_hook)
+    _held_run = unittest.TestCase.run
+
+    def _counting_run(self, result=None):
+        done = _held_run(self, result)
+        module = type(self).__module__
+        tests_ran[module] = tests_ran.get(module, 0) + 1
+        return done
+    unittest.TestCase.run = _counting_run
+
+import tools as _tools_for_trap  # noqa: E402
+
+arm_trap(_tools_for_trap.IMPORTER_PATHS)
 
 
 def plan5_artefacts() -> dict:

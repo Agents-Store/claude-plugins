@@ -144,6 +144,125 @@ class Blips(unittest.TestCase):
         self.assertEqual(order, ["small", "large"])
 
 
+class Settled(unittest.TestCase):
+    """S5d: a pair of timings whose ratio is already settled (2.3 of the allowed 2.6) is the answer; the repetitions exist to rescue a blip, and a linear reader has none to rescue."""
+
+    def run_with(self, costs_small, costs_large, floor=0.005, small=1 << 13):
+        clock = FakeClock()
+        calls = {small: list(costs_small), 2 * small: list(costs_large)}
+        taken = []
+
+        def run(size):
+            taken.append(size)
+            queue = calls[size]
+            clock.now += queue.pop(0) if len(queue) > 1 else queue[0]
+
+        with mock.patch.object(helpers, "SLOW", False):
+            assert_linear(self, lambda size: {"case": size}, run, small, 1.0, floor=floor, clock=clock)
+        return taken
+
+    def test_a_linear_reader_is_timed_once_at_each_size(self):
+        self.assertEqual(self.run_with([0.011], [0.022]), [1 << 13, 1 << 14])
+
+    def test_a_reader_whose_first_pair_is_not_settled_is_repeated_as_before(self):               # 2.64 is over 2.3: the second pair settles it
+        self.assertEqual(self.run_with([0.011], [0.029, 0.022]), [1 << 13, 1 << 14] * 2)
+
+    def test_a_quadratic_reader_is_not_settled_and_fails(self):                                 # 4.0 against 2.3, on every repetition
+        with self.assertRaises(AssertionError):
+            self.run_with([0.011], [0.044])
+
+    def test_a_quadratic_reader_with_one_inflated_small_timing_is_still_repeated_and_fails(self):   # 0.018 against 0.044 is 2.4: not settled; the next small timing is 0.011
+        with self.assertRaises(AssertionError):
+            self.run_with([0.018, 0.011], [0.044])
+
+    def test_the_settled_ratio_is_a_share_of_the_allowed_one(self):
+        taken = []
+        clock = FakeClock()
+
+        def at(name, cost):
+            def run():
+                taken.append(name)
+                clock.now += cost
+            return run
+
+        helpers.best_paired_times(at("small", 0.010), at("large", 0.0228), clock, 3, quick=1.0, settled=(2.6 * helpers.SETTLED, 0.0))      # 2.28: settled
+        self.assertEqual(taken, ["small", "large"])
+        taken.clear()
+        helpers.best_paired_times(at("small", 0.010), at("large", 0.0235), clock, 3, quick=1.0, settled=(2.6 * helpers.SETTLED, 0.0))      # 2.35: repeated
+        self.assertEqual(taken, ["small", "large"] * 3)
+
+    def test_the_floor_counts_for_a_smaller_timing(self):                                       # 0.002 s at the small size counts as the floor 0.005: 0.011 is 2.2 times that
+        clock = FakeClock()
+        taken = []
+
+        def at(name, cost):
+            def run():
+                taken.append(name)
+                clock.now += cost
+            return run
+
+        helpers.best_paired_times(at("small", 0.002), at("large", 0.011), clock, 3, quick=1.0, settled=(2.3, 0.005))
+        self.assertEqual(taken, ["small", "large"])
+
+
+class CpuUnder(unittest.TestCase):
+    """S5d: an absolute bound on CPU time is the least of up to three runs."""
+
+    def run_costs(self, costs, bound=5.0):
+        clock = FakeClock()
+        queue = list(costs)
+        taken = []
+
+        def run():
+            taken.append(1)
+            clock.now += queue.pop(0) if len(queue) > 1 else queue[0]
+
+        helpers.assert_cpu_under(self, bound, run, clock=clock)
+        return len(taken)
+
+    def test_a_run_under_the_bound_is_taken_once(self):
+        self.assertEqual(self.run_costs([4.0]), 1)
+
+    def test_a_blip_over_the_bound_is_rescued_by_a_repeat(self):                               # 5.86 s once at load 20, 4.2 s otherwise
+        self.assertEqual(self.run_costs([5.86, 4.2]), 2)
+
+    def test_a_reader_that_is_over_the_bound_every_time_fails_after_three_runs(self):
+        with self.assertRaises(AssertionError):
+            self.run_costs([5.86])
+
+    def test_a_quadratic_reader_at_a_million_characters_fails(self):                           # sixteen times the budget of the hook's limit
+        with self.assertRaises(AssertionError):
+            self.run_costs([80.0])
+
+
+class LeastOf(unittest.TestCase):
+    """S5d: an in-process decision whose answer a test reads too is run again while it is over its wall-clock bound; the answer of the quickest run comes back with its time."""
+
+    def run_costs(self, costs, bound=5.0):
+        clock = FakeClock()
+        queue = list(costs)
+        taken = []
+
+        def run():
+            taken.append(1)
+            clock.now += queue.pop(0) if len(queue) > 1 else queue[0]
+            return "answer %d" % len(taken)
+
+        got, took = helpers.least_of(run, bound, clock=clock)
+        return got, took, len(taken)
+
+    def test_a_run_under_the_bound_is_taken_once(self):
+        self.assertEqual(self.run_costs([1.0]), ("answer 1", 1.0, 1))
+
+    def test_a_blip_is_rescued_and_the_answer_is_the_quickest_runs(self):
+        self.assertEqual(self.run_costs([6.5, 2.0]), ("answer 2", 2.0, 2))
+
+    def test_a_reader_over_the_bound_every_time_is_still_over_after_three_runs(self):
+        got, took, runs = self.run_costs([6.5, 6.0, 7.0])
+        self.assertEqual((got, took, runs), ("answer 2", 6.0, 3))
+        self.assertGreaterEqual(took, 5.0)
+
+
 class RunMain(unittest.TestCase):
     """S5: `run_main` is the script's own `main` with the streams, the exit code, the working directory and the environment of the real script."""
 

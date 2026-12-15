@@ -60,12 +60,28 @@ class GuardCase(unittest.TestCase):
     confirmed = True            # the human confirmed the scope for RUN; a test of the confirmation sets False
 
     def setUp(self):
+        self._virtual_waits()
         files = {".deep-qa/scope.yml": self.scope_text} if self.scope_text is not None else {}
         self.root = make_project(self, files)
         (self.root / ".deep-qa/runs" / RUN).mkdir(parents=True)
         self.ledger_path = self.root / ".deep-qa/runs" / RUN / "ledger.jsonl"
         if self.confirmed and qa_guard.load_state(self.root).status == "ok":
             confirm_scope(self.root, RUN)
+
+    def _virtual_waits(self):
+        """S5d: the guard's token bucket (2 requests a second, a burst of 5) made the fifth run of a test wait half a second for a token, for real: 4 s of sleeping in the one test that makes 14 runs.
+        The bucket is the real one with a clock that jumps by the time it is asked to sleep, so its arithmetic (when a token is due, what it waited, when it gives up) is the same; the subject of
+        these tests is what the guard does with the command it runs. `test_bucket` and the real-process tests (`guard_process`) keep the real clock."""
+        real_take = qa_guard.bucket.take
+        now = [time.time()]
+
+        def take(*args, **kwargs):
+            def sleep(seconds):
+                now[0] += seconds
+            return real_take(*args, clock=lambda: now[0], sleep=sleep, **kwargs)
+        patcher = mock.patch.object(qa_guard.bucket, "take", take)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def guard(self, *args, env=None):                                              # S5: the guard's own `main` in this process (the same code, the same exit codes and streams)
         return run_main(qa_guard, "--root", str(self.root), *args, cwd=self.root, env=env)

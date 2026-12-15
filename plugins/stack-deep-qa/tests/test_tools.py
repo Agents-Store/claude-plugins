@@ -6,10 +6,16 @@ import tempfile
 import time
 import unittest.mock
 
+import helpers
 from helpers import *  # noqa: F401,F403  (puts the guard scripts on sys.path)
 import mcp_cmd
 import tools
 from tools import CLASS_RANK, SHELLS, TOOL_MIN_CLASS, class_covers, required_class, tool_of
+
+# S5d: the hook reads 256 KiB at most and has 5 s of CPU for it. The full run reads a million characters (four times the limit): linear time scales the budget to 20 s, and the proof is the ratio of
+# 512 KiB to 1 MiB (2.0 for a linear reader, 4.0 for a quadratic one). The old bound was 5 s at a million characters: the readers take 4 to 8 s there, at the mercy of the other jobs on the machine,
+# and it said nothing a ratio does not say better. A quadratic reader that takes 5 s at 256 KiB takes 80 s at a million characters, and fails both.
+FULL_SIZE_BOUND_S = 20.0
 
 # the decided rows of the brief, plus the scanners R81 added after the final review
 BRIEF_TABLE = {
@@ -187,10 +193,7 @@ class Tools(unittest.TestCase):
     @slow_only
     def test_a_hostile_argv_is_read_in_linear_time(self):                      # DEEP_QA_SLOW=1: one million characters
         import time
-        for argv in self.hostile_argvs(1 << 20).values():
-            start = time.process_time()
-            self.read_argv(argv)
-            self.assertLess(time.process_time() - start, 5.0)
+        assert_linear(self, self.hostile_argvs, self.read_argv, small=1 << 19, bound=FULL_SIZE_BOUND_S)           # S5d: 512 KiB against one million characters, the ratio and the hook's budget scaled to the size
 
     def test_a_command_string_it_cannot_read_is_reported_as_a_shell(self):
         def nuclei_after(count):
@@ -596,11 +599,18 @@ print(json.dumps({"ran": ran, "failed": failed, "violations": violations}))
         for path in sorted(set(tools.IMPORTER_PATHS) - set(written)):
             self.assertIn(path, self.PENDING_IMPORTERS, path)                                          # only the plan 5 scripts a later task writes may be missing
         listed = [str(PLUGIN / path) for path in written]
-        # the suites of the importers run in a child process under an audit hook that records every spawn, exec, fork and socket event whose call stack passes through a listed script
-        done = subprocess.run([sys.executable, "-B", "-c", self.TRAP, json.dumps(listed), json.dumps([self.IMPORTER_TESTS[path] for path in written])],
-                              cwd=str(Path(__file__).resolve().parent), capture_output=True, text=True, timeout=300, env=dict(os.environ, DEEP_QA_SLOW=""))
-        self.assertEqual(done.returncode, 0, done.stderr[-2000:])
-        report = json.loads(done.stdout.strip().splitlines()[-1])
+        suites = [self.IMPORTER_TESTS[path] for path in written]
+        # S5d: the trap is an audit hook that helpers installs in every process, and it has watched the suites of the importers when they ran in this one (a whole run, which is how the
+        # default run goes: their modules sort before this one); the verdict is read from it. When they have not all run here, the suites run in a child process under the same hook, as before.
+        counts = {name: unittest.defaultTestLoader.loadTestsFromName(name).countTestCases() for name in suites}
+        if all(helpers.tests_ran.get(name, 0) >= count for name, count in counts.items()):
+            self.assertEqual(sorted(helpers.trap_listed), sorted(os.path.realpath(path) for path in listed))
+            report = {"ran": sum(counts.values()), "failed": [], "violations": list(helpers.trap_violations)}
+        else:
+            done = subprocess.run([sys.executable, "-B", "-c", self.TRAP, json.dumps(listed), json.dumps(suites)],
+                                  cwd=str(Path(__file__).resolve().parent), capture_output=True, text=True, timeout=300, env=dict(os.environ, DEEP_QA_SLOW=""))
+            self.assertEqual(done.returncode, 0, done.stderr[-2000:])
+            report = json.loads(done.stdout.strip().splitlines()[-1])
         self.assertEqual(report["failed"], [])
         self.assertGreater(report["ran"], 200)                                                  # the importers really ran on their fixtures
         self.assertEqual(report["violations"], [])
@@ -620,6 +630,24 @@ print(json.dumps({"ran": ran, "failed": failed, "violations": violations}))
             self.assertEqual(done.returncode, 0, done.stderr[-2000:])
             report = json.loads(done.stdout.strip().splitlines()[-1])
             self.assertEqual([v[:2] for v in report["violations"]], [["subprocess.Popen", "spawner.py"]])
+
+    def test_the_hook_in_this_process_sees_a_listed_script_that_spawns_and_one_that_writes_a_ledger_entry(self):      # S5d: the verdict above is read from this hook, so it must be able to fail
+        import subprocess
+        with tempfile.TemporaryDirectory() as folder:
+            script = os.path.realpath(os.path.join(folder, "spawner.py"))
+            namespace = {}
+            exec(compile("import subprocess, sys\ndef go():\n    return subprocess.run(['true'])\ndef note(runner, argv):\n    return runner.run(argv)\n", script, "exec"), namespace)
+            held = list(helpers.trap_violations)
+            self.addCleanup(lambda: (helpers.trap_listed.discard(script), helpers.trap_violations.__setitem__(slice(None), held), helpers._trap_listed_files.clear()))
+            namespace["go"]()                                                                   # not listed yet: nothing is recorded
+            self.assertEqual(helpers.trap_violations, held)
+            helpers.trap_listed.add(script)
+            helpers._trap_listed_files.clear()
+            namespace["go"]()
+            self.assertEqual([v[:2] for v in helpers.trap_violations[len(held):]], [["subprocess.Popen", "spawner.py"]])
+            ledger_entry = [sys.executable, "-B", str(GUARD / "qa_guard.py"), "--root", folder, "ledger", "append", "--run", "20261204-101500-abcd", "--event", "note"]
+            namespace["note"](helpers.LedgerAppendInProcess(), ledger_entry)                    # a ledger entry written in this process is the process it replaces
+            self.assertEqual([v[:2] for v in helpers.trap_violations[len(held):]], [["subprocess.Popen", "spawner.py"]] * 2)
 
     def test_a_mount_path_is_not_a_tool(self):                                      # plan 3: `/zap/wrk` is ZAP's working folder
         base = ["docker", "run", "--rm", "--network", "container:qa-R-fwd"]
@@ -742,10 +770,7 @@ print(json.dumps({"ran": ran, "failed": failed, "violations": violations}))
 
     @slow_only
     def test_a_hostile_find_is_read_in_linear_time(self):                      # DEEP_QA_SLOW=1: one million characters
-        for argv in self.hostile_finds(1 << 20).values():
-            start = time.process_time()
-            self.read_argv(argv)
-            self.assertLess(time.process_time() - start, 5.0)
+        assert_linear(self, self.hostile_finds, self.read_argv, small=1 << 19, bound=FULL_SIZE_BOUND_S)
 
 
 if __name__ == "__main__":
@@ -1363,17 +1388,9 @@ class AdbClasses(unittest.TestCase):                                            
 
     @slow_only
     def test_adb_class_is_linear(self):                                         # DEEP_QA_SLOW=1: one million characters
-        for words in self.hostile_adb_words(1 << 20).values():
-            start = time.process_time()
-            tools.adb_class(words)
-            self.assertLess(time.process_time() - start, 5.0, words[:2])
-            start = time.process_time()
-            required_class(["adb"] + words)
-            self.assertLess(time.process_time() - start, 5.0, words[:2])
-            import cmdline
-            start = time.process_time()
-            cmdline.argv_targets(["adb"] + words)
-            self.assertLess(time.process_time() - start, 5.0, words[:2])
+        import cmdline
+        for reader in (tools.adb_class, lambda words: required_class(["adb"] + words), lambda words: cmdline.argv_targets(["adb"] + words)):          # each reader on its own, as before
+            assert_linear(self, self.hostile_adb_words, reader, small=1 << 19, bound=FULL_SIZE_BOUND_S)
 
 
 # --- plan 5, task 6: the Inspector, conformance, mcp-proxy, tui-test, tmux and bats -------------------------------------------------------------------------
@@ -1867,9 +1884,7 @@ class Plan5Classes(unittest.TestCase):
     def test_the_new_readers_read_256_kib_inside_the_bound(self):             # DEEP_QA_SLOW=1: the size the hook reads at most
         for words in self.hostile_plan5((1 << 18) - 4096).values():
             for read in self.readers(words):                                                    # each reader on its own: the hook's clock is 5 s per decision
-                start = time.process_time()
-                read()
-                self.assertLess(time.process_time() - start, 5.0, words[:2])
+                assert_cpu_under(self, 5.0, read, words[:2])
 
 
 # --- plan 5, task S5b: the readers share what they ask of every word ----------------------------------------------------------------------------------------------

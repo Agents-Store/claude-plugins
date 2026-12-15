@@ -2714,8 +2714,9 @@ class DeadlineAlone(Base):
             signal.alarm(0)
             signal.signal(signal.SIGALRM, previous)
 
-    def real_child(self, timeout=2.0):
-        """The bookkeeping child as a real process (it touches only the project and the offline guard), with a short time limit."""
+    def real_child(self, timeout=1.0):
+        """The bookkeeping child as a real process (it touches only the project and the offline guard), with a short time limit. S5d: one second, not two (a vector that hangs it costs the whole limit, and
+        three of the five do): every test below asks that the machine is deleted whatever the child does, which a shorter limit leaves to the deletion alone."""
         patcher = mock.patch.object(lease, "BOOKKEEP", lease._run_bookkeeping)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -2837,7 +2838,7 @@ class DeadlineAlone(Base):
                 self.finished(code, err)
 
     def test_a_bookkeeping_child_that_hangs_on_the_project_is_stopped_by_its_time_limit(self):
-        self.real_child(timeout=2.0)
+        self.real_child(timeout=1.0)
         self.armed()
         args, environ = self.unit_args(), self.unit_environ()
         self.vector_leases_fifo()
@@ -3051,7 +3052,7 @@ class FinishedMarkers(Base):
             return inner(method, url, headers, body, timeout)
         with mock.patch.object(lease, "OPENER", opener):
             with self.assertRaises(Hung):
-                with self.watchdog(4):
+                with self.watchdog(2):
                     self.lease("delete", "--lease", "lease-1a2b3c4d")                                 # the person's own command hangs on the pipe, after the lock
         self.assertFalse(self.lock_is_held())
         self.assertFalse(self.env_file().exists())                                                   # the state home's side was finished
