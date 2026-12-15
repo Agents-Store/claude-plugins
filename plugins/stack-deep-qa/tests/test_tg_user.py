@@ -469,6 +469,8 @@ class Base(unittest.TestCase):
         mock.patch.object(cmdkit, "ledger_note", lambda root, run, detail, surface: self.notes.append((surface, dict(detail)))).start()
         mock.patch.object(provision, "site_dir", lambda name, lock, environ: self.site).start()
         mock.patch.object(tg_user, "SLEEP", lambda s: self.sleeps.append(s)).start()
+        self.chowns = []
+        mock.patch.object(tg_user, "CHOWN", lambda path, uid, gid, follow_symlinks=True: self.chowns.append((path, uid, gid, follow_symlinks))).start()
         mock.patch.object(tg_accounts, "SLEEP", lambda s: self.sleeps.append(s)).start()
         mock.patch.object(tg_accounts, "RNG", random.Random(7)).start()
         self.judge = qa_guard.Judge(self.root, qa_guard.load_state(self.root), RUN, None)
@@ -868,6 +870,20 @@ class Operations(Base):
         self.assertEqual(self.op("a", "send_text", {"chat": BOT, "text": "hi"}), 4)
         self.assertIn("not a private folder", self.err)
         self.assertEqual(self.docker.driver_runs(), [])
+
+    def test_a_root_caller_hands_the_driver_its_files_to_the_container_user_and_another_caller_hands_nothing(self):
+        self.chowns.clear()
+        with mock.patch.object(tg_user, "EUID", lambda: 0):
+            self.assertEqual(self.op("a", "send_text", {"chat": BOT, "text": "hi"}), 0, self.err)
+        user = provision.unprivileged_user()
+        uid, gid = (int(part) for part in user.split(":"))
+        handed = {Path(path).name for path, u, g, follow in self.chowns if (u, g) == (uid, gid) and follow is False}
+        self.assertEqual(handed, {"a.session", "io", "args.json", "result.json"})                  # the session, the folder the container writes in, what it reads and what it writes
+        self.assertNotEqual((uid, gid), (0, 0))                                                     # never to root
+        self.chowns.clear()
+        with mock.patch.object(tg_user, "EUID", lambda: 1234):
+            self.assertEqual(self.op("a", "send_text", {"chat": BOT, "text": "hi"}), 0, self.err)
+        self.assertEqual(self.chowns, [])
 
     def test_a_dry_run_prints_the_guard_command_and_writes_and_sends_nothing(self):
         self.docker.calls.clear()

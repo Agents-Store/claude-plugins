@@ -385,6 +385,19 @@ def _runner() -> Any:
     return RUNNER if RUNNER is not None else provision.RUNNER
 
 
+CHOWN = os.chown                      # patchable: hands a file to the container's user when the caller is root
+EUID = os.geteuid                     # patchable: who the caller is
+
+
+def hand_over(path: Path, user: Optional[str] = None) -> None:
+    """When the caller is root the container runs as `provision.FALLBACK_USER` (never root), which could not read the args file, write its answer or open the session; the file or folder is handed to that
+    user (`chown`, a link is never followed). A caller that is not root runs the container as itself and nothing changes hands."""
+    if EUID() != 0:
+        return
+    uid, gid = (int(part) for part in (user if user is not None else provision.unprivileged_user()).split(":"))
+    CHOWN(str(path), uid, gid, follow_symlinks=False)
+
+
 def container_gone(root: Path, run_id: str, environ: Mapping[str, str]) -> bool:
     """Remove `qa-<run>-tguser` if it is there, by name and only when it carries this run's label, and say whether a new inspect confirms it is gone."""
     name = provision.tguser_name(run_id)
@@ -542,7 +555,7 @@ def cmd_exec(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
         session_dir = check_session_dir(accounts["session_dir"])
     except ValueError as exc:
         raise Stop(4, plain_text(str(exc), 200))
-    document, code = run_driver(root, args.run, args.op, args.role, params, chats=[bot], session_dir=session_dir, environ=environ, timeout=float(args.timeout))
+    document, code = run_driver(root, args.run, args.op, args.role, params, chats=[bot], session_dir=session_dir, environ=environ, timeout=max(30.0, float(args.timeout) - 15.0))
     result = shape_result(importkit.mask_parsed(document, root))
     keep = importkit.mask_parsed({"schema": RESULT_SCHEMA, "n": 0, "run": args.run, "role": args.role, "op": args.op, "bot": bot, "result": result, "t": _now()}, root)
     n, folder = cmdkit.out_dir(run_dir / SURFACE / USER_FOLDER / OPS_FOLDER, True)
@@ -600,8 +613,10 @@ def run_driver(root: Path, run_id: str, op: str, role: str, params: Mapping[str,
     try:
         if not stat.S_ISREG(os.lstat(str(session_file)).st_mode):
             raise OSError
+        for handed in (session_file, base / IO_FOLDER, base / IO_FOLDER / ARGS_NAME, base / IO_FOLDER / RESULT_NAME):
+            hand_over(handed)
     except OSError:
-        raise Stop(4, "role %s has no session file: run tg_accounts.py provision --role %s" % (role, role))
+        raise Stop(4, "role %s has no session file, or the folders of the driver cannot be handed to its user: run tg_accounts.py provision --role %s" % (role, role))
     try:
         command = driver_argv(run_id, op, role, lock, io_dir=base / IO_FOLDER, driver_dir=driver_dir, session_file=session_file, site=site, chats=chats, session_mode=session_mode)
     except ValueError as exc:
