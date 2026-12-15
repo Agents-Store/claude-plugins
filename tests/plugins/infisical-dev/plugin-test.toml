@@ -12,18 +12,19 @@ commands = ["login", "run", "export", "init", "scan", "agent", "vault", "token",
             "secrets-manager dynamic-secrets lease renew", "secrets-manager dynamic-secrets lease delete",
             "bootstrap", "pam access", "pam accounts get"]
 
-# Infisical CLI: the plugin was verified against CLI 0.45.19 (--help of the release binary and the docs, text as of 2026-12-06).
+# Infisical CLI: the plugin was verified against CLI 0.46.00 (--help of the 0.45.22 binary and the source diff to 0.46.00,
+# 2026-12-15). The --help snapshot above stays at 0.45.19: no command or flag the plugin names changed since.
 # There is no vendored content, so skip_paths is not needed. The plugin has no MCP server; cli-flags checks the CLI.
 [upstream]
-reviewed = 2026-12-06
+reviewed = 2026-12-15
 [[upstream.source]]
 kind = "github-release"
 id = "Infisical/cli"
-pinned = "0.45.19"
+pinned = "0.46.00"
 [[upstream.source]]
 kind = "npm"
 id = "@infisical/cli"
-pinned = "0.45.19"
+pinned = "0.45.22"
 [[upstream.source]]
 kind = "docs"
 url = "https://infisical.com/docs/cli/overview"

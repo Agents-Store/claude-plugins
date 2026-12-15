@@ -10,6 +10,13 @@ Accumulated fixes and discoveries for the Infisical CLI plugin. Newest first.
 **Severity:** Critical / Major / Minor
 -->
 
+## 2026-12-15 — refresh: CLI 0.46.00, `login status` with an unreadable keyring
+
+**Problem:** the plugin was aligned with CLI 0.45.19. It did not say that `infisical login status` behaves differently from 0.46.00 when the system keyring cannot be read while a token session exists: older releases exit with the keyring error, newer ones report the session and warn.
+**Fix:** the behaviour is in `cli-reference` and as a `troubleshoot` row; the stated CLI version is updated.
+**Source:** https://github.com/Infisical/cli/releases/tag/v0.46.00 and https://github.com/Infisical/cli/pull/556, source diff v0.45.22...v0.46.00, `--help` of the 0.45.22 release binary (0.46.00 had no Linux binary yet; read 2026-12-15).
+**Severity:** Minor
+
 ## 2026-12-06 — refresh: CLI 0.45 `secrets-manager` commands, `.infisical.yaml`, removed PAM command
 
 **Problem:** the plugin was aligned with CLI 0.43.138. It taught the top-level `run` / `secrets` / `export` forms that are now hidden legacy commands, said `init` writes `.infisical.json`, listed `pam agentic access` (removed) and `agent-vault proxy --enrollment-token` (no longer used). Two examples were broken: `lease create --ttl=3600` asks for 3600 milliseconds, and `export --format=json | jq 'keys'` prints array indices.
