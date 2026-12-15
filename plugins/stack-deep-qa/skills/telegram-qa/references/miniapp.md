@@ -38,7 +38,7 @@ fixed interpreter of the library, from a set of seven operations (`click`, `fill
 
 ## The stub and the launch environment
 
-The route `**/telegram-web-app.js*` is registered on the page, so it answers before the context's policy route and **no request reaches telegram.org**; `telegram.org` is not added to `third_party`
+The route is registered on the page, so it answers before the context's policy route and **no request reaches telegram.org**. It matches by a predicate over the parsed URL, not a glob: the scheme is `https`, the host `telegram.org`, no port and the pathname exactly `/js/telegram-web-app.js` (the tag's query, `?65` or `?v=a/b`, does not matter). A glob would miss a query that holds a `/` and would also answer `.map` files, other hosts and an app's own `/static/telegram-web-app.js`; a copy that an app serves itself is the app's code and is not replaced (use `--sdk` for such an app); `telegram.org` is not added to `third_party`
 (only an app that must load the real script from there would need it, and then it is not a hermetic run). The init script sets `window.__tgLaunch` (`mode`, `initData`, `version`, `platform`,
 `themeParams`, `launchParams`) before any script of the page.
 
@@ -83,7 +83,7 @@ builtin. (The `createRequire` route that the preflight carried is closed for tha
 
 `launch-env.js` calls `mockTelegramEnv` **once**: it wraps `postMessage` on every call, hence `resetPostMessage: true`. Its `onEvent` records the method and never calls `next`, so nothing is posted to a
 parent window. A page that runs the file twice still calls the SDK once. `--sdk` needs the `tma-node` install (`provision.py install --tool tma-node --yes`, the owner's yes); without it `write-project` exits
-4 and names the tool, and the script installs nothing. An app built with the SDK needs no `telegram-web-app.js` tag; an app that has both gets both.
+4 and names the tool, and the script installs nothing. What is injected into the page must be the pinned file, so before it copies anything the command checks that the install marker names the pinned version, reads the file below the install folder with no link on the way, and compares its size and sha256 with the `files` pin of the `tma-node` entry of `tools.lock.json` (90,481 bytes of `dist/index.iife.js`, taken from the tarball whose integrity the lockfile holds); a file that differs is exit 5 and nothing is written. An app built with the SDK needs no `telegram-web-app.js` tag; an app that has both gets both.
 
 ## What a run checks
 
@@ -122,7 +122,7 @@ Everything in it comes from the page, so it is typed and bounded, every string i
 | `init_data_requests` | at most 50 `{method, same_origin, path, where, name, prefix}` where the request carried initData in a header, a JSON or form field or a body |
 | `in_url` | the same shape for initData found in a `path` or a `query` |
 | `auth_call` | the first same-origin request that carried initData in a header, JSON or form field: `{method, path, in, name, prefix}`, or null |
-| `findings` | at most 20 `{oracle: "initdata-in-url", confidence, title, expected, actual, where, name, method, path, same_origin}` |
+| `findings` | at most 20 candidates of `initdata-in-url`, written as the other importers write one (`importkit.candidate`): `id` (`TG-` and 8 hex digits), `surface`, `route` (`METHOD path`), `oracle`, `signature`, `title`, `kind` `security`, `severity` `medium`, `oracle_level` 1, `confidence` `low` (the verifier raises it), `expected`, `actual`, `steps`, and `where`, `name`, `method`, `path`, `same_origin`. No `evidence`: `tg_results.py` (Task 17) copies the result below `evidence/telegram/`, adds that path as `evidence`, and calls `findings.normalize` (which refuses a dynamic security finding without evidence) |
 | `manual` | `[{oracle: "miniapp-foreign-origin-links", title, origins: [{origin, via, count, telegram_own}]}]`, at most 50 origins |
 | `notes` | plain sentences: the launch error, a test that did not pass |
 
@@ -131,7 +131,6 @@ The scanner note is `tg-miniapp` (`status` `ran` or `failed`, `results` the numb
 ## Not verified here
 
 UNVERIFIED until the live task (it needs a browser and the app): that the SDK's own boot (`init()`, `miniApp.mount()`) completes against this launch environment, which answers no Mini Apps method (it
-records them and replies to none; an SDK call that waits for a reply, such as `web_app_request_theme`, would wait); that a page's own `telegram-web-app.js` tag is served by the route in Chromium (the route
-glob matches the tag's URL, checked against Playwright's glob rules, but no browser ran); the `request.allHeaders()` view of an `Authorization` header; and a real client opening the Mini App from a local
+records them and replies to none; an SDK call that waits for a reply, such as `web_app_request_theme`, would wait); that a page's own `telegram-web-app.js` tag is served by the route in Chromium (the route predicate accepts the tag's URL, checked by running it on parsed URLs, but no browser ran; Playwright passes a `URL` to a predicate); the `request.allHeaders()` view of an `Authorization` header; and a real client opening the Mini App from a local
 HTTP URL on the Telegram test environment, with initData whose `signature` validates against the test key (a manual check, not automated here). The fallback for an SDK app whose boot waits for replies is the stub path
 (`telegram-web-app.js` only), which is complete without them.

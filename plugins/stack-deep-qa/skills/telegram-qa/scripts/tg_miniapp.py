@@ -33,6 +33,7 @@ sys.dont_write_bytecode = True
 
 import argparse
 import functools
+import hashlib
 import json
 import os
 import re
@@ -229,7 +230,7 @@ def _json_payload(value: Any, depth: int = 0, budget: Optional[List[int]] = None
     if isinstance(value, list):
         return len(value) <= 20 and all(_json_payload(v, depth + 1, budget) for v in value)
     if isinstance(value, dict):
-        return len(value) <= 20 and all(isinstance(k, str) and 1 <= len(k) <= 64 and _writable(k) and _json_payload(v, depth + 1, budget) for k, v in value.items())
+        return len(value) <= 20 and all(isinstance(k, str) and 1 <= len(k) <= 64 and k != "__proto__" and _writable(k) and _json_payload(v, depth + 1, budget) for k, v in value.items())
     return False
 
 
@@ -414,17 +415,27 @@ def _read_steps(root: Path, value: Optional[str]) -> Optional[object]:
 
 
 def _read_sdk(environ: Mapping[str, str]) -> bytes:
-    """The pinned SDK's browser build from the `tma-node` install; Stop 4 without it. Nothing is installed here: installing a tool needs the owner's yes."""
+    """The pinned SDK's browser build from the `tma-node` install; Stop 4 without it. Nothing is installed here: installing a tool needs the owner's yes. What is injected into the page under test must be
+    the file the lock pins, so: the install marker names the pinned version, the path has no link on the way (read below the install folder with `O_NOFOLLOW`), and the sha256 equals the pin and a longer file is not read of
+    `tools.lock.json` (`files` of the `tma-node` entry). A file that differs is refused (Stop 5) and nothing is written."""
     try:
-        directory = provision.install_dir("tma-node", provision.load_lock(), environ)
-    except (provision.IntegrityError, ValueError, KeyError) as exc:
+        lock = provision.load_lock()
+        entry = lock["tools"]["tma-node"]
+        directory = provision.install_dir("tma-node", lock, environ)
+        pin = entry["files"][SDK_FILE]
+        wanted_sha, wanted_size = pin["sha256"], pin["bytes"]
+    except (provision.IntegrityError, ValueError, KeyError, TypeError) as exc:
         raise Stop(5, "tools.lock.json: %s" % plain_text(str(exc), 120))
+    marker = provision._read_marker(directory)
+    if marker is None or marker.get("name") != "tma-node" or marker.get("version") != entry["version"]:
+        raise Stop(4, "tma-node (@tma.js/sdk %s) is not installed (no install marker for the pinned version): ask the owner to run provision.py install --tool tma-node --yes, or leave --sdk out and use the stub"
+                   % PINS["@tma.js/sdk"])
     try:
-        data = importkit.read_plain(directory / SDK_FILE, MAX_SDK_BYTES)
-    except importkit.Skip:
-        raise Stop(4, "tma-node (@tma.js/sdk %s) is not installed: ask the owner to run provision.py install --tool tma-node --yes, or leave --sdk out and use the stub" % PINS["@tma.js/sdk"])
-    if b"mockTelegramEnv" not in data or b"tmajs" not in data:
-        raise Stop(5, "the installed %s is not the browser build of @tma.js/sdk: reinstall tma-node" % SDK_FILE)
+        data = importkit.read_plain(directory / SDK_FILE, min(MAX_SDK_BYTES, wanted_size), base=directory)         # a file longer than the pin is not read at all
+    except importkit.Skip as exc:
+        raise Stop(4, "the SDK browser build of tma-node cannot be read as a plain file below its install folder (%s): reinstall tma-node" % plain_text(str(exc), 80))
+    if hashlib.sha256(data).hexdigest() != wanted_sha:
+        raise Stop(5, "%s differs from the pin of tools.lock.json (size %d, sha256 %s...): nothing is injected; reinstall tma-node" % (SDK_FILE, len(data), hashlib.sha256(data).hexdigest()[:12]))
     return data
 
 
@@ -526,6 +537,21 @@ def _links(raw: object) -> List[Dict[str, Any]]:
     return out
 
 
+def _candidate(hit: Mapping[str, Any]) -> Dict[str, Any]:
+    """The candidate of one `initdata-in-url` hit, in the shape the plugin's importers write (`importkit.candidate`: the id is `TG-` and 8 hex digits of surface, route, oracle and signature; `confidence` is
+    `low`, the verifier's to raise). It carries no `evidence`: `tg_results.py` copies this result below `evidence/telegram/` and adds that path before `findings.normalize`, as the other importers do."""
+    place = "path" if hit["where"] == "path" else "query string"
+    route = "%s %s" % (hit["method"], hit["path"])
+    signature = importkit.signature("initData in the %s %s" % (place, hit["name"]))
+    made = importkit.candidate(SURFACE, "TG-", route, ORACLE_IN_URL, signature)
+    made.update({"title": "initData is sent in the %s of a request" % place, "kind": "security", "severity": "medium", "oracle_level": 1, "confidence": "low",
+                 "expected": "initData goes in a header or the body, never in a URL (proxies and servers log URLs)",
+                 "actual": "%s carries it in the %s%s" % (route, hit["where"], " `%s`" % hit["name"] if hit["name"] else ""),
+                 "steps": ["launch the Mini App with the plugin's stub and fake initData", "watch the requests the page makes"],
+                 "where": hit["where"], "name": hit["name"], "method": hit["method"], "path": hit["path"], "same_origin": hit["same_origin"]})
+    return made
+
+
 def shape(document: object, flow: str, attempt: int, test_status: str) -> Dict[str, Any]:
     """The result of one run from the spec's attachment (`deep-qa/tg-miniapp-run@1`), typed and bounded: unknown keys are dropped, every text is clipped and cleaned, lists are cut. ValueError when the
     attachment is not that document."""
@@ -544,9 +570,7 @@ def shape(document: object, flow: str, attempt: int, test_status: str) -> Dict[s
         if key in seen or len(findings) >= LIMITS["findings"]:
             continue
         seen.add(key)
-        findings.append({"oracle": ORACLE_IN_URL, "confidence": "high", "title": "initData is sent in the %s of a request" % ("path" if hit["where"] == "path" else "query string"),
-                         "expected": "initData goes in a header or the body, never in a URL (proxies and servers log URLs)", "actual": "%s %s carries it in the %s%s" % (hit["method"], hit["path"], hit["where"], " `%s`" % hit["name"] if hit["name"] else ""),
-                         "where": hit["where"], "name": hit["name"], "method": hit["method"], "path": hit["path"], "same_origin": hit["same_origin"]})
+        findings.append(_candidate(hit))
     manual = [{"oracle": ORACLE_FOREIGN, "title": "the app links to other origins: Bot API 10.2 origin hardening is not reproduced by a stub, so read them by hand",
                "origins": links}] if links else []
     auth = next((h for h in sent if h["same_origin"] and h["where"] in ("header", "json", "form")), None)

@@ -1022,7 +1022,13 @@
         "@tma.js/init-data-node": "2.0.8"
       },
       "bins": {},
-      "note": "Libraries, not tools: `mockTelegramEnv` (from @tma.js/bridge, a dependency of @tma.js/sdk) for a Mini App test and `sign` and `isValid` of @tma.js/init-data-node for initData with a fake bot token. Neither package has a bin. They are required by the Playwright script of the Mini App layer under the pinned node."
+      "files": {
+        "node_modules/@tma.js/sdk/dist/index.iife.js": {
+          "sha256": "1fc2b19a163cb90f8469eb857d8a1a2d7c4fb19265370622dab1034bc07a1f8e",
+          "bytes": 90481
+        }
+      },
+      "note": "Libraries, not tools: `mockTelegramEnv` (from @tma.js/bridge, a dependency of @tma.js/sdk) for a Mini App test and `sign` and `isValid` of @tma.js/init-data-node for initData with a fake bot token. Neither package has a bin. They are required by the Playwright script of the Mini App layer under the pinned node. `files` pins the one file that `tg_miniapp.py write-project --sdk` injects into the page under test (the browser build of the SDK, from the @tma.js/sdk 3.3.0 tarball whose integrity is in the lockfile): it is read below the install folder and refused when its size or sha256 differ."
     },
     "tui-test": {
       "version": "0.1.1",

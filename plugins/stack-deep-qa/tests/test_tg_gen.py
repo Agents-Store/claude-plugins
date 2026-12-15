@@ -26,6 +26,7 @@ from pathlib import Path
 from unittest import mock
 
 from helpers import *  # noqa: F401,F403
+from helpers import _NODE_PROBES, node_probe, require_node, spawn  # noqa: F401  (the node probe lives in helpers: other test files use it)
 import cli_cmd
 import cli_discover
 import cmdkit
@@ -68,62 +69,6 @@ def every_file():
 def entropy(text):
     counts = {c: text.count(c) for c in set(text)}
     return -sum(n / len(text) * math.log2(n / len(text)) for n in counts.values())
-
-
-_NODE_PROBES = {}
-
-
-def spawn(argv, *, cwd, env, timeout):
-    """`subprocess.run` that cannot leave a child behind: the process starts its own session, and on a timeout the whole group is killed (`os.killpg`), not only the process that was started (node:test runs
-    each file in a child). Returns `(code, stdout, stderr)`; subprocess.TimeoutExpired after the kill."""
-    import signal
-    process = subprocess.Popen(argv, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
-    try:
-        out, err = process.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(process.pid, signal.SIGKILL)
-        process.communicate()
-        raise
-    finally:
-        with contextlib.suppress(ProcessLookupError, PermissionError):
-            os.killpg(process.pid, signal.SIGKILL)                  # whatever the child left in the group
-    return process.returncode, out, err
-
-
-def node_probe():
-    """`(path, version, reason)` of the `node` first on PATH, probed once per PATH and process: `reason` is None when `node probe.ts` runs a one-line TypeScript file and prints its value (node 22.18
-    or later; 22.6 to 22.17 need a flag these tests do not pass), else why not, naming the version. It does not run a `node:test` file: the tests that do assert that the report exists. `path` is None when there is no node."""
-    key = os.environ.get("PATH", "")
-    if key in _NODE_PROBES:
-        return _NODE_PROBES[key]
-    node = shutil.which("node")
-    if node is None:
-        found = (None, None, "there is no node on PATH")
-    else:
-        version, reason = "unknown", None
-        with tempfile.TemporaryDirectory() as folder:
-            env = {"PATH": key}
-            try:
-                code, out, _err = spawn([node, "--version"], cwd=folder, env=env, timeout=30)
-                version = out.strip() or "unknown"
-                (Path(folder) / "probe.ts").write_text("const probe: number = 1;\nconsole.log(probe);\n", encoding="utf-8")
-                code, out, _err = spawn([node, "probe.ts"], cwd=folder, env=env, timeout=30)
-                if code != 0 or out.strip() != "1":
-                    reason = "node %s does not run TypeScript files (node 22.18 or later does)" % version
-            except (OSError, subprocess.TimeoutExpired) as exc:
-                reason = "node %s could not be probed (%s)" % (version, type(exc).__name__)
-        found = (node, version, reason)
-    _NODE_PROBES[key] = found
-    return found
-
-
-def require_node(test):
-    """The path of a `node` that runs TypeScript, or the test is skipped with the reason (the version is named)."""
-    node, _version, reason = node_probe()
-    if reason is not None:
-        test.skipTest(reason)
-    return node
 
 
 class References(unittest.TestCase):

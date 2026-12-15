@@ -6,7 +6,8 @@
 
 export const RUN_SCHEMA = 'deep-qa/tg-miniapp-run@1';
 export const ATTACHMENT = 'deep-qa-miniapp';
-export const SCRIPT_GLOB = '**/telegram-web-app.js*';
+export const SCRIPT_HOST = 'telegram.org';
+export const SCRIPT_PATH = '/js/telegram-web-app.js';
 const MAX_CALLS = 500;
 const MAX_HITS = 50;
 const MAX_LINKS = 300;
@@ -15,6 +16,13 @@ const MAX_TEXT = 200;
 const MAX_PENDING = 2000;
 const MAX_ATTACHMENT = 900000;
 const TELEGRAM_HOSTS = ['t.me', 'telegram.me', 'telegram.org', 'core.telegram.org', 'web.telegram.org'];
+
+// The one URL the route answers: the client script a Mini App page loads, `https://telegram.org/js/telegram-web-app.js` with or without a query (`?65`, `?v=a/b`). It is judged on the parsed host and pathname, never on a
+// glob over the whole address: a glob misses a query that holds a `/` and matches `.map` files, other hosts that end in the name and an app's own copy under `/static/`. A copy that an app serves itself is not
+// replaced (it is the app's code): use the SDK launch environment for such an app.
+export function isTelegramScript(url: URL): boolean {
+  return url.protocol === 'https:' && url.hostname === SCRIPT_HOST && url.port === '' && url.pathname === SCRIPT_PATH;
+}
 
 function clip(value: unknown, limit = MAX_TEXT): string {
   const text = typeof value === 'string' ? value : String(value ?? '');
@@ -180,7 +188,7 @@ export function foreignOrigins(appUrl: string, items: any[]): any[] {
 // Answers the Telegram client script with the stub, so no request reaches telegram.org; sets the launch data and, for an SDK app, the pinned SDK and the launch environment, before any script of the page runs; and
 // starts watching the requests for initData. `assets` is `{stub, env, sdk}` (text).
 export async function begin(page: any, cfg: any, assets: any): Promise<any> {
-  await page.route(SCRIPT_GLOB, (route: any) => route.fulfill({ status: 200, contentType: 'application/javascript; charset=utf-8', body: assets.stub }));
+  await page.route((url: URL) => isTelegramScript(url), (route: any) => route.fulfill({ status: 200, contentType: 'application/javascript; charset=utf-8', body: assets.stub }));
   await page.addInitScript((launch: any) => {
     (window as any).__tgLaunch = launch;
   }, cfg.launch);

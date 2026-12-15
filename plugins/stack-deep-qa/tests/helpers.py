@@ -5,6 +5,8 @@ import contextlib
 import gc
 import io
 import os
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -483,3 +485,62 @@ def fake_npm_ci(cwd, entry: dict) -> None:
             link = modules / ".bin" / bin_name
             if not link.is_symlink():
                 os.symlink(os.path.relpath(str(file), str(modules / ".bin")), str(link))
+
+
+# ---------------------------------------------------------------- a node that runs TypeScript, or a skip that names its version
+
+_NODE_PROBES = {}
+
+
+def spawn(argv, *, cwd, env, timeout):
+    """`subprocess.run` that cannot leave a child behind: the process starts its own session, and on a timeout the whole group is killed (`os.killpg`), not only the process that was started (node:test runs
+    each file in a child). Returns `(code, stdout, stderr)`; subprocess.TimeoutExpired after the kill."""
+    process = subprocess.Popen(argv, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+    try:
+        out, err = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
+        process.communicate()
+        raise
+    finally:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(process.pid, signal.SIGKILL)                  # whatever the child left in the group
+    return process.returncode, out, err
+
+
+def node_probe(flags=()):
+    """`(path, version, reason)` of the `node` first on PATH, probed once per PATH, flags and process: `reason` is None when `node <flags> probe.ts` runs a one-line TypeScript file and prints its value (node 22.18
+    or later with no flag; 22.6 to 22.17 with `--experimental-strip-types`), else why not, naming the version. The flags are the ones the caller's tests pass, so the decision to skip is the decision the test
+    would have met. It does not run a `node:test` file: the tests that do assert that the report exists. `path` is None when there is no node."""
+    flags = tuple(flags)
+    key = (os.environ.get("PATH", ""), flags)
+    if key in _NODE_PROBES:
+        return _NODE_PROBES[key]
+    node = shutil.which("node")
+    if node is None:
+        found = (None, None, "there is no node on PATH")
+    else:
+        version, reason = "unknown", None
+        with tempfile.TemporaryDirectory() as folder:
+            env = {"PATH": key[0]}
+            try:
+                code, out, _err = spawn([node, "--version"], cwd=folder, env=env, timeout=30)
+                version = out.strip() or "unknown"
+                (Path(folder) / "probe.ts").write_text("const probe: number = 1;\nconsole.log(probe);\n", encoding="utf-8")
+                code, out, _err = spawn([node, *flags, "probe.ts"], cwd=folder, env=env, timeout=30)
+                if code != 0 or out.strip() != "1":
+                    reason = "node %s does not run TypeScript files%s (node 22.18 or later does, 22.6 and later with --experimental-strip-types)" % (version, " with %s" % " ".join(flags) if flags else "")
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                reason = "node %s could not be probed (%s)" % (version, type(exc).__name__)
+        found = (node, version, reason)
+    _NODE_PROBES[key] = found
+    return found
+
+
+def require_node(test, flags=()):
+    """The path of a `node` that runs TypeScript, or the test is skipped with the reason (the version is named)."""
+    node, _version, reason = node_probe(flags)
+    if reason is not None:
+        test.skipTest(reason)
+    return node

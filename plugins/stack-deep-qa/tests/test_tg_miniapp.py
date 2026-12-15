@@ -3,7 +3,8 @@
 No test starts a browser, Docker, Telegram or a network connection. The browser-side files run in Node (a `vm` context with a fake window for the stub and the launch environment, a fake Playwright `page` for the
 library), and the generated project is read as text and by the scan that `pw_project.py test` runs before it starts anything. The one check that needs the pinned SDK package (`tma-node`, `@tma.js/sdk` 3.3.0) runs
 with `DEEP_QA_SLOW=1` and, without the package, FAILS naming it (PF-33): it is never a skip that asserts nothing. Everything else about `mockTelegramEnv` (how many times it is called, with what) is asserted with a fake.
-Node 22.6 or newer is needed (it strips the types of the library's `.ts` file); without it these tests fail naming that.
+A test that needs Node runs the library's `.ts` file with Node's type stripping (`NODE_FLAGS`, node 22.6 or newer); with an older node or none it is SKIPPED with the version named, as in `test_tg_gen.py`
+(the probe is `helpers.node_probe`, called with the same flags).
 """
 from __future__ import annotations
 
@@ -34,7 +35,6 @@ RUN = "20261215-100000-abcd"
 APP = "https://shop.example.test/"
 ASSETS = PLUGIN / "skills/telegram-qa/assets/telegram/miniapp"
 REFERENCES = PLUGIN / "skills/telegram-qa/references"
-NODE = shutil.which("node")
 TOKEN_SHAPED = re.compile(r"\d{6,10}:[A-Za-z0-9_-]{35}")
 ESC = chr(27)
 FRAGMENTS = ("`${1+1}`", "'\"", "*/", "</script>", "\\", "{{TITLE}}", "{{CONFIG}}", "${x}", "\\u0041", "%s", "<!--")
@@ -54,18 +54,16 @@ const fail = (error) => { process.stderr.write(String((error && error.stack) || 
 """
 
 
-def node_version():
-    out = subprocess.run([NODE, "--version"], capture_output=True, text=True, timeout=30).stdout.strip()
-    return tuple(int(p) for p in out.lstrip("v").split(".")[:2])
+NODE_FLAGS = ("--experimental-strip-types", "--disable-warning=ExperimentalWarning")        # what the tests pass: node 22.6 to 22.17 need the first, newer ones accept it
 
 
 def node_json(code, payload):
-    """Run `code` (after the prelude) in Node with `payload` as JSON on stdin and `process.argv[1..]` unused; the answer is the JSON the code prints."""
-    if NODE is None:
-        raise AssertionError("node is not on PATH: the Mini App browser files are tested by running them in Node 22.6 or newer")
-    if node_version() < (22, 6):
-        raise AssertionError("Node 22.6 or newer is needed (it strips the types of tg-miniapp-lib.ts); found %s" % ".".join(map(str, node_version())))
-    done = subprocess.run([NODE, "--experimental-strip-types", "--disable-warning=ExperimentalWarning", "-e", NODE_PRELUDE + code], input=json.dumps(payload), capture_output=True, text=True, timeout=60,
+    """Run `code` (after the prelude) in Node with `payload` as JSON on stdin; the answer is the JSON the code prints. A test that needs a node that cannot run the library's TypeScript is SKIPPED with the
+    version named (the probe passes the same flags this call does), as in `test_tg_gen.py`."""
+    node, _version, reason = node_probe(NODE_FLAGS)
+    if reason is not None:
+        raise unittest.SkipTest(reason)
+    done = subprocess.run([node, *NODE_FLAGS, "-e", NODE_PRELUDE + code], input=json.dumps(payload), capture_output=True, text=True, timeout=60,
                           env={"PATH": os.environ.get("PATH", ""), "HOME": os.environ.get("HOME", "/nonexistent")})
     if done.returncode != 0:
         raise AssertionError("node failed: %s" % done.stderr[-800:])
@@ -102,13 +100,7 @@ LIB_RUN = r"""
 """
 
 
-def run_lib(body):
-    return node_json(LIB_RUN, {"lib": str(ASSETS / "tg-miniapp-lib.ts"), "body": "return (async () => { %s })();" % body})
-
-
 def run_lib_with(body, **extra):
-    if NODE is None:
-        raise AssertionError("node is not on PATH: the Mini App browser files are tested by running them in Node 22.6 or newer")
     payload = {"lib": str(ASSETS / "tg-miniapp-lib.ts"), "body": "return (async () => { %s })();" % body}
     payload.update(extra)
     return node_json(LIB_RUN, payload)
@@ -227,32 +219,34 @@ class Modes(unittest.TestCase):
 
 class Stub(unittest.TestCase):
     def test_the_stub_replaces_the_telegram_script_without_a_network_request(self):
-        # (1) the route the library registers answers `telegram-web-app.js*` with the stub, and every other route action stays unused
+        # (1) the route the library registers answers the Telegram client script with the stub, and every other route action stays unused
         fake_page = r"""
           const log = { routes: [], init: [], on: [] };
-          const page = { route: async (pattern, handler) => { log.routes.push({ pattern, handler }); }, addInitScript: async (a, b) => { log.init.push([typeof a, a && a.content ? a.content : null, b === undefined ? null : b]); },
+          const page = { route: async (matcher, handler) => { log.routes.push({ matcher, handler }); }, addInitScript: async (a, b) => { log.init.push([typeof a, a && a.content ? a.content : null, b === undefined ? null : b]); },
                          on: (name) => { log.on.push(name); } };
           const cfg = { url: 'https://shop.example.test/', sdk: false, launch: { initData: input.init, platform: 'tdesktop', version: '9.0' } };
           await lib.begin(page, cfg, { stub: 'STUB-BODY', env: 'ENV-BODY', sdk: 'SDK-BODY' });
           const calls = [];
           const route = { fulfill: async (o) => calls.push(['fulfill', o]), continue: async () => calls.push(['continue']), abort: async () => calls.push(['abort']), fetch: async () => calls.push(['fetch']) };
           await log.routes[0].handler(route);
-          say({ glob: lib.SCRIPT_GLOB, patterns: log.routes.map((r) => r.pattern), calls, init: log.init.map((i) => [i[0], i[1]]), on: log.on });
+          const matches = input.urls.map((u) => [u, log.routes[0].matcher(new URL(u))]);
+          say({ kinds: log.routes.map((r) => typeof r.matcher), calls, matches, init: log.init.map((i) => [i[0], i[1]]), on: log.on });
         """
-        out = run_lib_with(fake_page, init="user=1&hash=" + "a" * 64)
-        self.assertEqual(out["patterns"], ["**/telegram-web-app.js*"])
+        positives = ("https://telegram.org/js/telegram-web-app.js?65", "https://telegram.org/js/telegram-web-app.js", "https://telegram.org/js/telegram-web-app.js?v=a/b", "https://TELEGRAM.ORG/js/telegram-web-app.js?x=%2F..%2F",
+                     "https://telegram.org:443/js/telegram-web-app.js?65#frag")
+        negatives = ("https://telegram.org/js/telegram-web-app.js.map", "https://telegram.org/js/telegram-web-app.js/x", "https://telegram.org/js/other.js", "https://telegram.org/js/telegram-web-app.css",
+                     "https://telegram.org/x/js/telegram-web-app.js", "https://telegram.org/js/telegram-web-app.js%2F..", "https://shop.example.test/static/telegram-web-app.js", "https://shop.example.test/js/telegram-web-app.js",
+                     "https://telegram.org.shop.example.test/js/telegram-web-app.js", "https://telegram-org.example.test/js/telegram-web-app.js", "http://telegram.org/js/telegram-web-app.js",
+                     "https://telegram.org:8443/js/telegram-web-app.js", "https://web.telegram.org/js/telegram-web-app.js", "https://shop.example.test/?u=https://telegram.org/js/telegram-web-app.js")
+        out = run_lib_with(fake_page, init="user=1&hash=" + "a" * 64, urls=list(positives + negatives))
+        self.assertEqual(out["kinds"], ["function"])                                                         # one route, matched by a predicate over the parsed URL, not by a glob
         self.assertEqual([c[0] for c in out["calls"]], ["fulfill"])                                          # fulfilled, never continued, aborted or fetched
         self.assertEqual((out["calls"][0][1]["body"], out["calls"][0][1]["status"]), ("STUB-BODY", 200))
         self.assertIn("javascript", out["calls"][0][1]["contentType"])
         self.assertEqual(out["init"], [["function", None]])                                                  # no SDK: only the launch data is injected
         self.assertEqual(out["on"], ["request"])
-        # (2) the glob matches the tag the page uses, with and without the cache-busting query, and a path on any host
-        regex = glob_regex(out["glob"])
-        for url in ("https://telegram.org/js/telegram-web-app.js?65", "https://telegram.org/js/telegram-web-app.js", "https://shop.example.test/static/telegram-web-app.js?v=2"):
-            self.assertRegex(url, regex)
-        for url in ("https://telegram.org/js/other.js", "https://telegram.org/js/telegram-web-app.css"):
-            self.assertNotRegex(url, regex)
-        # (3) the stub opens no connection: nothing it exports touches the network, and the file names no network API
+        self.assertEqual({u: m for u, m in out["matches"]}, {**{u: True for u in positives}, **{u: False for u in negatives}})
+        # (2) the stub opens no connection: nothing it exports touches the network, and the file names no network API
         text = "\n".join(re.sub(r"//.*$", "", line) for name in ("stub-webapp.js", "launch-env.js") for line in (ASSETS / name).read_text(encoding="utf-8").split("\n"))        # code, not comments
         for needle in ("fetch(", "XMLHttpRequest", "WebSocket", "sendBeacon", "postMessage", "EventSource", "new Image", "importScripts", "http://", "https://", "telegram.org"):
             self.assertNotIn(needle, text.replace("telegram-web-app.js", ""), needle)
@@ -263,10 +257,12 @@ class Stub(unittest.TestCase):
           visit(W, ''); visit(Telegram.WebView, 'WebView.'); __tgFire('mainButtonClicked'); seen.length;""")
         self.assertEqual(run["touched"], [])
         self.assertGreater(len(run["calls"]), 20)                                                            # a lot was called, nothing reached the network
-        # (4) a stub built into the page stays one: the second load does not replace the first
+        # (3) a stub built into the page stays one: the second load does not replace the first
         twice = run_stub("Telegram.WebApp.MainButton.show(); 1", files=("stub-webapp.js", "stub-webapp.js"))
         self.assertEqual([c["m"] for c in twice["calls"]], ["MainButton.show"])
-        # (5) the policy of the run does not name telegram.org: the route answers, the resolver rule would map the host nowhere
+
+    def test_the_policy_of_the_run_does_not_name_telegram_org(self):
+        # the route answers, so telegram.org is not a third party of the run: the resolver rule would map the host nowhere
         root = make_project(self, {".deep-qa/scope.yml": scope_text()})
         self.assertNotIn("telegram.org", json.dumps(origins.build(public_view(qa_guard.load_state(root).scope))))
 
@@ -379,6 +375,10 @@ class Stub(unittest.TestCase):
             self.fail("tools.lock.json has no usable tma-node entry: %s" % exc)
         if not bundle.is_file():
             self.fail("tma-node (@tma.js/sdk 3.3.0) is not installed, so the real browser build cannot be checked: ask the owner for `provision.py install --tool tma-node --yes` (looked for %s)" % tg_miniapp.SDK_FILE)
+        import hashlib
+        pin = provision.load_lock()["tools"]["tma-node"]["files"][tg_miniapp.SDK_FILE]
+        self.assertEqual((len(bundle.read_bytes()), hashlib.sha256(bundle.read_bytes()).hexdigest()), (pin["bytes"], pin["sha256"]), "the installed browser build is not the pinned file")
+        self.assertEqual(tg_miniapp._read_sdk(os.environ), bundle.read_bytes())                                   # the command's own reader accepts the real install
         built = tg_miniapp.build("direct-link", APP, start_param="s1", sdk=bundle.read_bytes())
         out = node_json(r"""
           const store = {}; const posted = [];
@@ -394,19 +394,6 @@ class Stub(unittest.TestCase):
         self.assertEqual(out["initData"], built.config["launch"]["initData"])
         self.assertEqual(out["posted"], 0)
         self.assertTrue(initdata.verify(out["initData"], tg_miniapp.FAKE_TOKEN).ok)
-
-
-def glob_regex(glob):
-    """Playwright's URL glob as a regular expression: `**` any characters, `*` any but `/`."""
-    out, i = "", 0
-    while i < len(glob):
-        if glob.startswith("**", i):
-            out, i = out + ".*", i + 2
-        elif glob[i] == "*":
-            out, i = out + "[^/]*", i + 1
-        else:
-            out, i = out + re.escape(glob[i]), i + 1
-    return "^" + out + "$"
 
 
 class Library(unittest.TestCase):
@@ -436,15 +423,40 @@ class Library(unittest.TestCase):
         self.assertEqual(found["json"], [("json", "session.initData", "")])
         self.assertEqual(found["form"], [("form", "init_data", "")])
         self.assertEqual(found["none"], [])
-        # the end of the pipeline: the spec's attachment, read by `collect`, holds a finding for a URL and none for a header
+
+    def test_an_initdata_in_url_hit_becomes_a_low_confidence_candidate_that_the_findings_store_accepts(self):          # no Node: the importer side of the oracle
+        import findings
+        import importkit
+        import secrets_scrub
         in_url = {"method": "GET", "same_origin": True, "path": "/api/me", "where": "query", "name": "initData", "prefix": ""}
         in_header = {"method": "POST", "same_origin": True, "path": "/api/me", "where": "header", "name": "authorization", "prefix": "tma "}
-        shaped = shaped_in(self, run_document(init_data_requests=[in_url, in_header]))
-        self.assertEqual([f["oracle"] for f in shaped["findings"]], ["initdata-in-url"])
-        self.assertEqual((shaped["status"], shaped["auth_call"]), ("findings", {"method": "POST", "path": "/api/me", "in": "header", "name": "authorization", "prefix": "tma "}))
-        clean = shaped_in(self, run_document(init_data_requests=[in_header]))
-        self.assertEqual((clean["findings"], clean["status"]), ([], "clean"))
-        self.assertEqual(clean["auth_call"]["in"], "header")                                                  # the call tg_http.py's spec describes: where the app takes initData
+        root = make_project(self, {})
+        with secrets_scrub.active(root):
+            shaped = tg_miniapp.shape(run_document(init_data_requests=[in_url, in_header]), "f1", 1, "passed")
+            candidate = shaped["findings"][0]
+            self.assertEqual([f["oracle"] for f in shaped["findings"]], ["initdata-in-url"])
+            # a candidate, as the other importers write one: an id of `TG-` and 8 hex digits of surface, route, oracle and signature; low confidence, the verifier's to raise
+            self.assertRegex(candidate["id"], r"TG-[0-9a-f]{8}")
+            self.assertEqual(candidate["id"], importkit.candidate("telegram", "TG-", candidate["route"], candidate["oracle"], candidate["signature"])["id"])
+            self.assertEqual((candidate["surface"], candidate["route"], candidate["confidence"], candidate["oracle_level"], candidate["kind"]), ("telegram", "GET /api/me", "low", 1, "security"))
+            self.assertNotIn("high", json.dumps(candidate))
+            self.assertNotIn("evidence", candidate)                                                              # tg_results adds the path of its copy below evidence/telegram/
+            # the way Task 17 imports it: the evidence path of its own copy, then `findings.normalize`: accepted, and refused without that path
+            raw = {key: candidate[key] for key in ("title", "surface", "kind", "severity", "oracle", "route", "signature", "oracle_level", "steps", "expected", "actual", "confidence")}
+            raw.update(evidence=["evidence/telegram/f1-1.json"], reproductions={"passed": 1, "attempts": 1})
+            stored = findings.normalize(raw)
+            self.assertEqual((stored["oracle"], stored["status"] if "status" in stored else "new"), ("initdata-in-url", "new"))
+            with self.assertRaises(findings.FindingError):
+                findings.normalize({k: v for k, v in raw.items() if k != "evidence"})
+            # the same hit twice is one candidate; a hit in a header is none
+            twice = tg_miniapp.shape(run_document(init_data_requests=[in_url, in_url, in_header]), "f1", 1, "passed")
+            self.assertEqual([f["id"] for f in twice["findings"]], [candidate["id"]])
+            self.assertEqual((shaped["status"], shaped["auth_call"]), ("findings", {"method": "POST", "path": "/api/me", "in": "header", "name": "authorization", "prefix": "tma "}))
+            clean = tg_miniapp.shape(run_document(init_data_requests=[in_header]), "f1", 1, "passed")
+            self.assertEqual((clean["findings"], clean["status"]), ([], "clean"))
+            self.assertEqual(clean["auth_call"]["in"], "header")                                                  # the call tg_http.py's spec describes: where the app takes initData
+            other = tg_miniapp.shape(run_document(init_data_requests=[dict(in_url, path="/api/other")]), "f1", 1, "passed")
+            self.assertNotEqual(other["findings"][0]["id"], candidate["id"])                                      # another route is another candidate
 
     def test_the_library_records_what_travels_and_keeps_no_value(self):
         body = r"""
@@ -653,18 +665,34 @@ class Project(Case):
         dropped = self.write("direct-link", "--dry-run", "--start-param", "a\nb")
         self.assertEqual(dropped.returncode, 4)
 
+    def fake_install(self, content="this.tmajs=this.tmajs||{};this.tmajs.sdk={mockTelegramEnv:function(){}};", marker=True):
+        """A tma-node install folder with `content` as the browser build, and the lock that pins exactly that content."""
+        import hashlib
+        real = provision.load_lock()
+        entry = real["tools"]["tma-node"]
+        tools_dir = make_project(self, {})
+        directory = tools_dir / "tma-node" / entry["version"]
+        bundle = directory / tg_miniapp.SDK_FILE
+        bundle.parent.mkdir(parents=True)
+        bundle.write_text(content)
+        if marker:
+            provision._write_marker(directory, "tma-node", entry)
+        data = content.encode("utf-8")
+        lock = json.loads(json.dumps(real))
+        lock["tools"]["tma-node"]["files"] = {tg_miniapp.SDK_FILE: {"sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}}
+        patch = mock.patch.object(provision, "load_lock", lambda *a, **k: lock)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return {"DEEP_QA_TOOLS_DIR": str(tools_dir)}, bundle, directory
+
     def test_sdk_needs_the_tma_node_install_and_copies_only_the_pinned_build(self):
         tools_dir = make_project(self, {})
-        env = {"DEEP_QA_TOOLS_DIR": str(tools_dir)}
-        r = self.write("direct-link", "--sdk", env=env)
+        r = self.write("direct-link", "--sdk", env={"DEEP_QA_TOOLS_DIR": str(tools_dir)})
         self.assertEqual(r.returncode, 4, r.stderr)
         self.assertIn("tma-node", r.stderr)
         self.assertIn("not installed", r.stderr)
         self.assertFalse((self.run_dir / "web").exists())                                                        # nothing was written
-        version = provision.load_lock()["tools"]["tma-node"]["version"]
-        bundle = tools_dir / "tma-node" / version / tg_miniapp.SDK_FILE
-        bundle.parent.mkdir(parents=True)
-        bundle.write_text("this.tmajs=this.tmajs||{};this.tmajs.sdk={mockTelegramEnv:function(){}};")
+        env, bundle, directory = self.fake_install()
         done = self.write("direct-link", "--sdk", env=env)
         self.assertEqual(done.returncode, 0, done.stderr)
         project = self.project()
@@ -672,13 +700,73 @@ class Project(Case):
         self.assertTrue(json.loads(done.stdout)["sdk"])
         self.assertTrue(config_of((project / "specs/tg-miniapp-direct-link.spec.ts").read_text())[0]["sdk"])
         pw_project.check_spec(project, "specs/tg-miniapp-direct-link.spec.ts")
-        # a file that is not the browser build of the SDK is refused
-        bundle.write_text("console.log('hello')")
-        self.assertEqual(self.write("direct-link", "--sdk", env=env).returncode, 5)
         # the script installs nothing: it has no code path that starts an install
         source = (PLUGIN / "skills/telegram-qa/scripts/tg_miniapp.py").read_text(encoding="utf-8")
         for needle in ("subprocess", "os.system", "npm ", "pip ", "docker", "RUNNER"):
             self.assertNotIn(needle, source.replace("npm.", ""), needle)
+
+    def test_the_sdk_build_is_injected_only_when_it_is_the_pinned_file_of_a_marked_install(self):
+        def refused(env, code, why):
+            shutil.rmtree(self.run_dir / "web", ignore_errors=True)
+            r = self.write("direct-link", "--sdk", env=env)
+            self.assertEqual(r.returncode, code, (why, r.stderr))
+            self.assertFalse((self.run_dir / "web").exists(), why)                                              # nothing was written, so nothing can be injected
+            return r.stderr
+        # a file that differs from the pin: other content of the same size, other size, empty
+        env, bundle, directory = self.fake_install()
+        original = bundle.read_text()
+        bundle.write_text(original.replace("mockTelegramEnv", "mockTelegramEnW"))
+        self.assertIn("differs from the pin", refused(env, 5, "same size, other bytes"))
+        bundle.write_text(original + " ")
+        self.assertIn("plain file", refused(env, 4, "longer than the pin: not read"))
+        bundle.write_text(original[:-1])
+        self.assertIn("differs from the pin", refused(env, 5, "shorter"))
+        bundle.write_text("")
+        refused(env, 5, "empty")
+        bundle.write_text(original)
+        self.assertEqual(self.write("direct-link", "--sdk", env=env).returncode, 0)                              # the pinned bytes again: accepted
+        # no install marker, or one for another version or another tool
+        marker = directory / provision.MARKER
+        saved = marker.read_text()
+        marker.unlink()
+        self.assertIn("no install marker", refused(env, 4, "no marker"))
+        for change in ({"version": "0.0.1"}, {"name": "other-tool"}):
+            marker.write_text(json.dumps(dict(json.loads(saved), **change)))
+            refused(env, 4, str(change))
+        marker.write_text("{not json")
+        refused(env, 4, "a marker that is not JSON")
+        marker.write_text(saved)
+        # a link on a folder of the path (`dist`, `node_modules`) or in the place of the file is never followed, even to a file with the right bytes
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        (elsewhere / "index.iife.js").write_text(original)
+        dist = bundle.parent
+        moved = dist.with_name("dist-real")
+        dist.rename(moved)
+        dist.symlink_to(elsewhere)
+        refused(env, 4, "a linked dist folder")
+        dist.unlink()
+        moved.rename(dist)
+        bundle.unlink()
+        bundle.symlink_to(elsewhere / "index.iife.js")
+        refused(env, 4, "a linked file")
+        bundle.unlink()
+        bundle.write_text(original)
+        modules = directory / "node_modules"
+        modules.rename(directory / "node_modules-real")
+        modules.symlink_to(directory / "node_modules-real")
+        refused(env, 4, "a linked node_modules folder")
+        modules.unlink()
+        (directory / "node_modules-real").rename(modules)
+        self.assertEqual(self.write("direct-link", "--sdk", env=env).returncode, 0)
+
+    def test_the_committed_lock_pins_the_sdk_browser_build(self):
+        entry = provision.load_lock()["tools"]["tma-node"]
+        self.assertEqual(list(entry["files"]), [tg_miniapp.SDK_FILE])
+        pin = entry["files"][tg_miniapp.SDK_FILE]
+        self.assertRegex(pin["sha256"], r"[0-9a-f]{64}")
+        self.assertEqual(pin["bytes"], 90481)                                                                     # dist/index.iife.js of @tma.js/sdk 3.3.0, from the tarball whose integrity the lockfile holds
+        self.assertEqual(entry["upstream"]["pinned"], "3.3.0")
 
     def test_the_guard_reads_write_project_and_collect_as_no_class(self):
         for argv in (["python3", "skills/telegram-qa/scripts/tg_miniapp.py", "--root", ".", "write-project", "--run", "R", "--url", APP, "--mode", "direct-link", "--out", "web/project"],
@@ -774,6 +862,8 @@ class Hostile(Case):
             {"schema": tg_miniapp.STEPS_SCHEMA, "steps": [{"op": "expect-call", "name": "x", "min": 0}]}, {"schema": tg_miniapp.STEPS_SCHEMA, "steps": [{"op": "expect-call", "name": "x", "min": True}]},
             {"schema": tg_miniapp.STEPS_SCHEMA, "steps": [{"op": "press", "key": "Enter; x"}]}, {"schema": tg_miniapp.STEPS_SCHEMA, "steps": [{"op": "fire", "event": "themeChanged", "payload": object}]},
             {"schema": tg_miniapp.STEPS_SCHEMA, "steps": [{"op": "fire", "event": "themeChanged", "payload": {"a": {"b": {"c": {"d": {"e": {"f": 1}}}}}}}]},
+            {"schema": tg_miniapp.STEPS_SCHEMA, "steps": [{"op": "fire", "event": "themeChanged", "payload": json.loads('{"__proto__": {"polluted": 1}}')}]},
+            {"schema": tg_miniapp.STEPS_SCHEMA, "steps": [{"op": "fire", "event": "themeChanged", "payload": {"a": [{"b": json.loads('{"__proto__": 1}')}]}}]},
             {"schema": tg_miniapp.STEPS_SCHEMA, "steps": [{"op": "click", "selector": "x" * 301}]}, {"schema": tg_miniapp.STEPS_SCHEMA, "steps": [{"op": "click", "selector": "#a"}] * 51}]
         for document in bad_documents:
             steps, problems = tg_miniapp.check_steps(document)
@@ -823,7 +913,8 @@ class Collect(Case):
         doc = self.result()
         self.assertEqual((doc["schema"], doc["flow"], doc["attempt"], doc["mode"], doc["complete"], doc["test_status"]), ("deep-qa/tg-miniapp@1", "f1", 1, "direct-link", True, "passed"))
         self.assertEqual(doc["findings"][0]["oracle"], "initdata-in-url")
-        self.assertEqual((doc["findings"][0]["where"], doc["findings"][0]["name"], doc["findings"][0]["confidence"]), ("query", "initData", "high"))
+        self.assertEqual((doc["findings"][0]["where"], doc["findings"][0]["name"], doc["findings"][0]["confidence"]), ("query", "initData", "low"))
+        self.assertRegex(doc["findings"][0]["id"], r"TG-[0-9a-f]{8}")
         self.assertEqual(doc["manual"][0]["oracle"], "miniapp-foreign-origin-links")
         self.assertEqual(doc["auth_call"], {"method": "POST", "path": "/api/session", "in": "header", "name": "authorization", "prefix": "tma "})
         self.assertEqual(doc["call_counts"], {"MainButton.show": 1, "sendData": 1})
