@@ -3055,6 +3055,9 @@ class TgHttpExec(unittest.TestCase):
     GUARDED = ["python3 /g/qa_guard.py run --target bot:@x --class active-scan --run R --surface telegram -- python3 %s exec --run R",
                "python3 /g/qa_guard.py --root . run --target bot:@x --class active-scan --run R --surface telegram --timeout 60 -- python3 -B %s --root . exec --run R"]
 
+    CLASS = "active-scan"                                       # what the gate reads for the script's `exec`; `TgUserExec` reads `mutate`
+    NAMES = frozenset(tools.TG_HTTP_NAMES)
+
     def test_a_hand_start_of_exec_is_denied_like_a_scanner_in_every_form(self):
         for form in self.EXEC:
             command = form % self.SCRIPT if "%s" in form else form
@@ -3071,7 +3074,7 @@ class TgHttpExec(unittest.TestCase):
             command = form.replace("{G}", self.GUARD).replace("{S}", self.SCRIPT)
             self.assertIsNone(decision(command), command)
             self.assertIsNone(guard.direct_attack(command), command)
-            self.assertEqual(tools.required_class(shlex.split(command)), "active-scan", command)                # the gate judges it at the class the guard run carries
+            self.assertEqual(tools.required_class(shlex.split(command)), self.CLASS, command)                   # the gate judges it at the class the guard run carries
 
     def test_the_excuse_is_the_guard_run_itself_and_not_a_word_that_says_so_before_the_script(self):
         for command in ("bash -c 'python3 \"${@:3}\"' qa_guard.py run -- tg_http.py exec", "sh -c 'exec \"$@\"' qa_guard.py run -- python3 tg_http.py exec",
@@ -3080,10 +3083,11 @@ class TgHttpExec(unittest.TestCase):
             self.assertEqual(decision(command), "deny", command)
 
     def test_the_hook_and_the_gate_read_the_same_cases_the_same_way(self):                          # the four places: the reader, the hook, the name tables and these cases
-        self.assertEqual(guard._SCAN_SCRIPT_NAMES, frozenset(tools.TG_HTTP_NAMES))
+        self.assertEqual(guard._SCAN_SCRIPT_NAMES, frozenset(tools.TG_EXEC_NAMES))                    # the hook holds the names of both scripts, as the gate's table does
+        self.assertTrue(self.NAMES <= guard._SCAN_SCRIPT_NAMES)
         for form in self.EXEC:
             command = form % self.SCRIPT if "%s" in form else form
-            self.assertEqual(tools.required_class(shlex.split(command)), "active-scan", command)
+            self.assertEqual(tools.required_class(shlex.split(command)), self.CLASS, command)
         for form in self.QUIET:
             command = form % self.SCRIPT if "%s" in form else form
             self.assertIsNone(tools.required_class(shlex.split(command)), command)
@@ -3130,6 +3134,70 @@ class TgHttpExec(unittest.TestCase):
             out, took = least_of(lambda: decide_bash(command), guard.DEADLINE_SECONDS, same_below=0.9 * guard.DEADLINE_SECONDS)
             self.assertLess(took, guard.DEADLINE_SECONDS)
             self.assertIn(permission(out), ("ask", "deny"))
+
+
+def _swap_script(form):
+    """A `tg_http` case as the same words for `tg_user` (the class of the guard run it names follows)."""
+    return form.replace("tg_http", "tg_user").replace("TG_http", "TG_user").replace("active-scan", "mutate").replace("initdata-forgery", "x")
+
+
+class TgUserExec(TgHttpExec):
+    """Plan 5, task 17: `tg_user.py exec` sends a message as the test user, so the gate reads it `mutate` and the hook denies a hand start, in every launcher form that `tg_http.py exec` is read in (the lists
+    are the same words with the other script's name). `op` and `describe` stay silent, and a guarded run (`qa_guard.py run --class mutate -- python3 tg_user.py exec`) is the guard's own business."""
+
+    SCRIPT = "/p/skills/telegram-qa/scripts/tg_user.py"
+    CLASS = "mutate"
+    NAMES = frozenset(tools.TG_USER_NAMES)
+
+    EXEC = [_swap_script(f) for f in TgHttpExec.EXEC]
+    QUIET = [_swap_script(f) for f in TgHttpExec.QUIET] + ["python3 %s op --run R --role a --op send_text", "python3 %s describe", "python3 -m tg_user op --run R", "python3 -mtg_user describe",
+                                                         "uv run -mtg_user op --run R", "env -S 'python3 tg_user.py' op --run R"]
+    GUARD = TgHttpExec.GUARD.replace("active-scan", "mutate")
+    GUARDED_MODULES = [_swap_script(f) for f in TgHttpExec.GUARDED_MODULES]
+    GUARDED_WRAPPED = [_swap_script(f) for f in TgHttpExec.GUARDED_WRAPPED]
+    GUARDED = [_swap_script(f) for f in TgHttpExec.GUARDED]
+    GUARD_WORDS = {name: (lambda size, build=build: build(size).replace("tg_http", "tg_user")) for name, build in TgHttpExec.GUARD_WORDS.items()}
+    # the shapes that the parent proves linear are the same words; the parent's run already covers the shared code, and these two are the ones that name the second script
+    test_the_scan_is_one_pass_over_a_command_of_the_size_the_hook_reads = None
+    test_many_qa_guard_words_before_the_script_stay_linear = None
+    test_the_excuse_is_the_guard_run_itself_and_not_a_word_that_says_so_before_the_script = None
+    test_a_text_that_names_the_script_and_exec_asks_and_a_text_that_names_only_one_does_not = None
+
+    def test_the_two_scripts_are_told_apart_by_their_classes(self):
+        self.assertEqual(tools.required_class(["python3", "tg_user.py", "exec"]), "mutate")
+        self.assertEqual(tools.required_class(["python3", "tg_http.py", "exec"]), "active-scan")
+        self.assertEqual(tools.required_class(["python3", "-m", "scripts.tg_user", "exec"]), "mutate")
+        self.assertEqual(tools.required_class(["bash", "-c", "python3 tg_user.py exec; python3 tg_http.py exec"]), "active-scan")        # the strictest class of the command wins
+        self.assertEqual(tools.required_class(["python3", "tg_user.py", "exec", ";", "python3", "tg_http.py", "run"]), "mutate")
+        self.assertIsNone(tools.required_class(["python3", "tg_user.py", "op", "--role", "a"]))
+        self.assertEqual(tools.tg_exec_class("tg_user.py", ["--root", ".", "exec"]), "mutate")
+        self.assertIsNone(tools.tg_exec_class("tg_user.py", ["op"]))
+        self.assertEqual(tools.tg_exec_class("tg_http.py", ["exec"]), "active-scan")
+        self.assertIsNone(tools.tg_exec_class("other.py", ["exec"]))
+
+    def test_a_text_that_names_the_script_and_exec_asks_and_a_text_that_names_only_one_does_not(self):
+        for command in ("echo 'python3 tg_user.py exec' | sh", "printf 'python3 tg_user.py exec --run R\\n' | bash", "cat <<EOF | sh\npython3 tg_user.py exec --run R\nEOF", "echo 'python3 -mtg_user exec' | sh"):
+            self.assertIn(decision(command), ("ask", "deny"), command)
+        for command in ("echo tg_user.py", "python3 tg_user.py op --run R", "echo see tg_user.py op and describe"):
+            self.assertIsNone(decision(command), command)
+
+    @slow_only
+    def test_the_two_largest_shapes_stay_inside_the_hook_clock_at_256_kib(self):                    # DEEP_QA_SLOW=1: the second script's shapes at the hook's real limit
+        for command in ("python3 tg_user.py exec --run R; " * ((REAL_LIMIT - 4096) // 33), "python3 " + "tg_user.py x " * ((REAL_LIMIT - 4096) // 13) + "exec",
+                        "python3 " + "tg_user.py tg_http.py " * ((REAL_LIMIT - 4096) // 22) + "exec", *(build(REAL_LIMIT - 4096) for build in self.GUARD_WORDS.values())):
+            out, took = least_of(lambda: decide_bash(command), guard.DEADLINE_SECONDS, same_below=0.9 * guard.DEADLINE_SECONDS)
+            self.assertLess(took, guard.DEADLINE_SECONDS)
+            self.assertIn(permission(out), ("ask", "deny"))
+
+    def test_the_scan_stays_one_pass_for_the_second_script(self):
+        def shapes(size):
+            return {"many exec commands": "python3 tg_user.py exec --run R; " * (size // 33), "many script words then exec": "python3 " + "tg_user.py x " * (size // 13) + "exec",
+                    "many mentions in a string": "bash -c '" + "tg_user.py exec; " * (size // 17) + "'"}
+
+        def run(command):
+            out = decide_bash(command)
+            self.assertTrue(out is None or permission(out) in ("ask", "deny"), command[:40])
+        assert_linear(self, shapes, run, small=LINEAR_SMALL, bound=4.0, floor=LINEAR_FLOOR)
 
 
 if __name__ == "__main__":

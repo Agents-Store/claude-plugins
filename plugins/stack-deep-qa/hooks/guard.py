@@ -1681,9 +1681,10 @@ def _guard_run(peel: _Peel) -> bool:
     return sub is not None and sub[:1] == ["run"]
 
 
-# The plugin's own script whose `exec` sends active traffic (`tools.tg_http_class`, the same names and the same word): a hand start is denied as a scanner is. Its `run` and `judge` are not.
-_SCAN_SCRIPT_NAMES: FrozenSet[str] = frozenset(("tg_http.py", "tg_http"))
-_SCAN_SCRIPT_MESSAGE = "tg_http.py exec"
+# The plugin's own scripts whose `exec` sends traffic (`tools.TG_EXEC_CLASS`, the same names and the same word): `tg_http.py exec` sends active traffic, `tg_user.py exec` sends a message as the
+# test user. A hand start is denied as a scanner is. Their `run`, `judge` and `op` are not.
+_SCAN_SCRIPT_NAMES: FrozenSet[str] = frozenset(("tg_http.py", "tg_http", "tg_user.py", "tg_user"))
+_SCAN_SCRIPT_MESSAGE = "tg_http.py exec or tg_user.py exec"
 
 
 def _module_places(words: Sequence[str]) -> List[int]:

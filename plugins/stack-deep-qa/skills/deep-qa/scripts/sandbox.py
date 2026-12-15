@@ -1163,7 +1163,7 @@ def tool_containers(root: Path, run_id: Optional[str] = None, runner: Any = None
             continue
         name = str(row.get("Names") or "")
         if (any(item.startswith(_COMPOSE_LABEL) for item in labels) or name.endswith("-fwd") or provision._PUB_NAME_RE.fullmatch(name)
-                or provision._TGRELAY_NAME_RE.fullmatch(name)):           # the Telegram relay is `tg_relay.py`'s: a scanner's clean-up never takes it
+                or provision._TGRELAY_NAME_RE.fullmatch(name) or provision._TGUSER_NAME_RE.fullmatch(name)):           # the Telegram relay is `tg_relay.py`'s and the test user's driver `tg_accounts.py`'s: a scanner's clean-up never takes either
             continue
         rows.append(dict(row, _run=marked[0]))
     return rows

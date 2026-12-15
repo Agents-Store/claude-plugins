@@ -26,14 +26,42 @@ def _inside_state(folder: Path) -> bool:
     return any(STATE_NAME in candidate.parts for candidate in candidates)
 
 
-@contextlib.contextmanager
-def private_dir() -> Iterator[Path]:
-    """A new folder, mode 0700, outside any `.deep-qa` folder; deleted with everything in it when the block ends."""
-    folder = Path(tempfile.mkdtemp(prefix="deep-qa-"))
+def make_private_dir(prefix: str = "deep-qa-") -> Path:
+    """A new folder, mode 0700, outside any `.deep-qa` folder, that stays until `remove_private_dir` removes it: for a credential that outlives one command (a Telegram session
+    that `tg_accounts.py` makes and `tg_user.py` reads, removed at `tg_accounts.py down`). `private_dir` is the same folder with a scope."""
+    if _SUFFIX_RE.fullmatch(prefix) is None:
+        raise ValueError("a prefix holds letters, digits, '.', '_' and '-' only")
+    folder = Path(tempfile.mkdtemp(prefix=prefix))
     try:
         os.chmod(str(folder), 0o700)
         if _inside_state(folder):
             raise ValueError("the temporary folder is inside a .deep-qa folder: set TMPDIR elsewhere")
+    except BaseException:
+        shutil.rmtree(str(folder), ignore_errors=True)
+        raise
+    return folder
+
+
+def remove_private_dir(folder: Path) -> bool:
+    """Remove a folder `make_private_dir` made, with everything in it, and say whether it is gone. A link is removed as a link, never followed; a missing folder is gone."""
+    folder = Path(folder)
+    try:
+        if os.path.islink(str(folder)):
+            os.unlink(str(folder))
+        else:
+            shutil.rmtree(str(folder))
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return False
+    return not os.path.lexists(str(folder))
+
+
+@contextlib.contextmanager
+def private_dir() -> Iterator[Path]:
+    """A new folder, mode 0700, outside any `.deep-qa` folder; deleted with everything in it when the block ends."""
+    folder = make_private_dir()
+    try:
         yield folder
     finally:
         shutil.rmtree(str(folder), ignore_errors=True)

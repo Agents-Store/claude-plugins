@@ -1826,6 +1826,35 @@ class Plan5Classes(unittest.TestCase):
         self.assertIsNotNone(line_re.match(planted))
         self.assertEqual(required_class(["python3", "tg_http.py", "--root", ".", "run", "--run", "R", "--case", "initdata-forgery", "--tool", "nuclei"]), "active-scan")
 
+    def test_the_documented_telegram_user_wrapper_lines_are_found_and_read_as_no_class_by_themselves(self):     # plan 5, task 17
+        """The scan bites on `tg_user.py`, `tg_accounts.py`, `tg_purge.py` and the importer `tg_results.py`: their documented lines are found, none carries a table name or the word `exec`, each reads as no
+        class (the guard command that `op` builds is what carries `mutate`), and the planted spellings (a table name as an argument, `exec` by hand) are found and read as a class."""
+        import re
+        line_re = re.compile(r'^\s*(?:\$ )?python3(?: -B)? "?[^ "]*/(tg_user|tg_accounts|tg_purge|tg_results)\.py"?(.*)$')
+        files = [path for pattern in ("skills/*/SKILL.md", "skills/*/references/**/*.md", "agents/*.md", "README.md") for path in PLUGIN.glob(pattern)]
+        found = {"tg_user": 0, "tg_accounts": 0, "tg_purge": 0, "tg_results": 0}
+        for path in sorted(set(files)):
+            for line in path.read_text(encoding="utf-8").splitlines():
+                match = line_re.match(line)
+                if not match:
+                    continue
+                found[match.group(1)] += 1
+                words = shlex.split(match.group(2))
+                self.assertFalse({tools._base(w).split("@")[0] for w in words} & {"mcp-proxy", "tui-test", "inspector", "conformance", "tmux", "bats", "nuclei", "ast-grep"}, (str(path), line))
+                self.assertNotIn("exec", words, (str(path), line))
+                self.assertIsNone(required_class(["python3", str(PLUGIN / "skills/telegram-qa/scripts" / (match.group(1) + ".py"))] + words), (str(path), line))
+        self.assertGreaterEqual(found["tg_user"], 3)
+        self.assertGreaterEqual(found["tg_accounts"], 3)
+        self.assertGreaterEqual(found["tg_purge"], 1)
+        self.assertGreaterEqual(found["tg_results"], 1)
+        planted = 'python3 "${CLAUDE_SKILL_DIR}/scripts/tg_user.py" --root . op --run "$RUN" --role a --op send_text --tool nuclei'
+        self.assertIsNotNone(line_re.match(planted))
+        self.assertEqual(required_class(["python3", "tg_user.py", "--root", ".", "op", "--run", "R", "--role", "a", "--op", "send_text", "--tool", "nuclei"]), "active-scan")
+        self.assertEqual(required_class(["python3", "tg_user.py", "--root", ".", "exec", "--run", "R"]), "mutate")                  # a hand start of the child is read for what it does
+        self.assertIsNone(required_class(["python3", "tg_user.py", "--root", ".", "op", "--run", "R", "--role", "a", "--op", "send_text"]))
+        self.assertIsNone(required_class(["python3", "tg_accounts.py", "--root", ".", "provision", "--run", "R", "--role", "a"]))
+        self.assertIsNone(required_class(["python3", "tg_purge.py", "--root", ".", "purge", "--run", "R"]))
+
     def test_the_importer_names_of_plan_5_are_read_only_scripts_only_at_their_exact_paths(self):    # PF-2: `mcp_baseline.py` and the wrappers are not importers
         for name in ("mobile_results", "mcp_results", "mcp_lint", "cli_results", "tg_results"):
             self.assertIn(name + ".py", tools.READ_ONLY_SCRIPTS)
@@ -1905,8 +1934,11 @@ class SharedReads(unittest.TestCase):
                 "engine words as option values in a string": ["bash", "-c", "docker" + " -H docker" * (size // 2)],
                 "tg_http script words": ["python3"] + ["tg_http.py", "x"] * (size // 2) + ["exec"], "tg_http script words in a string": ["bash", "-c", "tg_http.py x " * (size // 2) + "exec"],
                 "tg_http module flags": ["python3"] + ["-mfoo.bar"] * size + ["-m", "scripts.tg_http", "exec"], "tg_http env -S strings": ["env"] + ["-S", "python3 -m x"] * (size // 4) + ["-S", "python3 -m tg_http", "exec"], "tg_http env -iS clusters": ["env"] + ["-iS", "python3 -m x"] * (size // 4) + ["-iS", "python3 -m tg_http", "exec"],
-                "tg_http env --split strings": ["env"] + ["--split", "python3 -m x"] * (size // 4) + ["--split", "python3 -m tg_http", "exec"], "tg_http module clusters in a string": ["bash", "-c", "python3 " + "-Imx " * (size // 2) + "-Imtg_http exec"]}
-    ARGV_ONLY = ("one word each", "wrappers", "distinct words", "entrypoint of a container", "spaced entrypoint", "many engine words", "engine words as values", "compose entrypoint", "engine word as every option value", "compose file named like the engine", "tg_http script words", "tg_http module flags")        # no string is cut into pieces: one basename a word, and a small constant
+                "tg_http env --split strings": ["env"] + ["--split", "python3 -m x"] * (size // 4) + ["--split", "python3 -m tg_http", "exec"], "tg_http module clusters in a string": ["bash", "-c", "python3 " + "-Imx " * (size // 2) + "-Imtg_http exec"],
+                "tg_user script words": ["python3"] + ["tg_user.py", "x"] * (size // 2) + ["exec"], "tg_user script words in a string": ["bash", "-c", "tg_user.py x " * (size // 2) + "exec"],
+                "tg_user module flags": ["python3"] + ["-mfoo.bar"] * size + ["-m", "scripts.tg_user", "exec"], "tg_user glued modules": ["python3"] + ["-mtg_user"] * size + ["exec"],
+                "mixed tg_user and tg_http words": ["python3"] + ["tg_user.py", "tg_http.py"] * (size // 2) + ["exec"], "tg_user env -S strings": ["env"] + ["-S", "python3 -m x"] * (size // 4) + ["-S", "python3 -m tg_user", "exec"]}
+    ARGV_ONLY = ("one word each", "wrappers", "distinct words", "entrypoint of a container", "spaced entrypoint", "many engine words", "engine words as values", "compose entrypoint", "engine word as every option value", "compose file named like the engine", "tg_http script words", "tg_http module flags", "tg_user script words", "tg_user module flags", "tg_user glued modules", "mixed tg_user and tg_http words")        # no string is cut into pieces: one basename a word, and a small constant
 
     @staticmethod
     def tokens(argv):

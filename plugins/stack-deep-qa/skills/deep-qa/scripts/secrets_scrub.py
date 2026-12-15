@@ -7,7 +7,9 @@ scope's roles and of a target's `ownership.token`, each in its URL-encoded, base
 `masking.MIN_SECRET_LEN` is ignored.
 
 - `values_of(scope, environ)` is the guard's `secret_values`; `values_for(root)` reads `<root>/.deep-qa/scope.yml` and the
-  process environment (cached until either changes).
+  process environment (cached until either changes). Plan 5 (Task 17, CARRY5 C8) adds the Telegram test secrets that no role names: the environment's `TG_TEST_API_HASH` and
+  `TG_TEST_BOT_TOKEN`, and what `tg_accounts.py` registers in `<root>/.deep-qa/cache/tg-secrets.json` (`tg_values`): the session files' content, the bot token file's content
+  and the test phone numbers of the live runs. The registry holds paths and numbers, never a session; it is cleared at `tg_accounts.py down`.
 - `scrub(text, root)` is `mask_text` plus `mask_values`; `scrub_values` is the value pass alone (for text whose shape matters, such as
   a Markdown report); `scrub_json` is the value pass over every string of a JSON document.
 - Which project's values apply is never guessed. A call with an explicit `root` uses that project (a project with no scope or no
@@ -35,6 +37,7 @@ sys.dont_write_bytecode = True
 
 import contextlib
 import hashlib
+import json
 import os
 import re
 import stat
@@ -84,7 +87,106 @@ def _unset_names(scope: Any, environ: Mapping[str, str]) -> List[str]:
     return sorted({name for text in texts if isinstance(text, str) for name in _VAR_RE.findall(text) if not environ.get(name)})
 
 
+TG_ENV_SECRETS = ("TG_TEST_API_HASH", "TG_TEST_BOT_TOKEN")      # plan 5, Task 17: the test account's `api_hash` and the test bot's token, by the names they reach a process by
+TG_REGISTRY_NAME = "tg-secrets.json"                            # in `.deep-qa/cache/`: what `tg_accounts.py` made (paths of private files, test phone numbers), per run
+TG_REGISTRY_SCHEMA = "deep-qa/tg-secrets@1"
+TG_REGISTRY_BYTES = 256 * 1024
+TG_FILE_BYTES = 16 * 1024                                       # a session string or a token file is read this far
+_tg_cache: Dict[str, Tuple[Tuple[Any, ...], FrozenSet[str]]] = {}
+_tg_registry_cache: Dict[str, Tuple[Optional[Tuple[int, int]], Tuple[str, ...], Tuple[str, ...]]] = {}
+
+
+def tg_registry_path(root: Path) -> Path:
+    return paths.cache_dir(Path(root)) / TG_REGISTRY_NAME
+
+
+def _read_small(path: str, limit: int) -> Optional[bytes]:
+    """The first `limit` bytes of a regular file that is not a link, None when it cannot be read: a registry entry that names a file that is gone hides nothing."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        return os.read(fd, limit)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def _tg_registry(root: Path) -> Tuple[Optional[Tuple[int, int]], Tuple[str, ...], Tuple[str, ...]]:
+    """`(signature, phones, files)` of the registry: the signature is `(st_mtime_ns, st_size)` or None when there is no usable registry. Parsed again only when the signature changes."""
+    registry = tg_registry_path(root)
+    try:
+        info = os.stat(str(registry))
+    except OSError:
+        return None, (), ()
+    if not stat.S_ISREG(info.st_mode) or info.st_size > TG_REGISTRY_BYTES:
+        return None, (), ()
+    sig = (info.st_mtime_ns, info.st_size)
+    key = os.path.abspath(str(root))
+    hit = _tg_registry_cache.get(key)
+    if hit is not None and hit[0] == sig:
+        return hit
+    raw = _read_small(str(registry), TG_REGISTRY_BYTES)
+    try:
+        document = json.loads(raw.decode("utf-8")) if raw is not None else None
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        document = None
+    runs = document.get("runs") if isinstance(document, dict) and document.get("schema") == TG_REGISTRY_SCHEMA else None
+    phones: List[str] = []
+    files: List[str] = []
+    for entry in (runs.values() if isinstance(runs, dict) else ()):
+        if isinstance(entry, dict):
+            phones += [p for p in entry.get("phones", ()) if isinstance(p, str)] if isinstance(entry.get("phones"), list) else []
+            files += [f for f in entry.get("files", ()) if isinstance(f, str) and os.path.isabs(f)] if isinstance(entry.get("files"), list) else []
+    result = (sig, tuple(phones), tuple(files))
+    _tg_registry_cache[key] = result
+    return result
+
+
+def tg_values(root: Path, environ: Optional[Mapping[str, str]] = None) -> FrozenSet[str]:
+    """The Telegram test secrets of the project, each with its forms (`masking.value_forms`): `TG_TEST_API_HASH` and `TG_TEST_BOT_TOKEN` of `environ` (default: the process environment), the content
+    of every private file the registry names (a session string, the token BotFather gave) and every test phone number it lists. A registry that is missing, too large or unreadable adds nothing;
+    a value shorter than `MIN_SECRET_LEN` has no forms. Read again when the registry or one of its files changes (`st_mtime_ns` and size)."""
+    environ = os.environ if environ is None else environ
+    env_texts = tuple(environ[name] for name in TG_ENV_SECRETS if isinstance(environ.get(name), str) and environ[name])
+    reg_sig, phones, files = _tg_registry(root)
+    if not env_texts and reg_sig is None:
+        return frozenset()
+    stats: List[Tuple[str, int, int]] = []
+    for name in files:
+        try:
+            info = os.stat(name)
+            stats.append((name, info.st_mtime_ns, info.st_size))
+        except OSError:
+            stats.append((name, 0, 0))
+    key = os.path.abspath(str(root))
+    sig = (env_texts, reg_sig, tuple(stats))
+    hit = _tg_cache.get(key)
+    if hit is not None and hit[0] == sig:
+        return hit[1]
+    texts: List[str] = list(env_texts) + list(phones)
+    for name in files:
+        data = _read_small(name, TG_FILE_BYTES)
+        if data:
+            texts.append(data.decode("utf-8", "replace").strip())
+    found: set = set()
+    for text in texts:
+        found |= masking.value_forms(text)
+    value = frozenset(found)
+    _tg_cache[key] = (sig, value)
+    return value
+
+
 def values_for(root: Path, environ: Optional[Mapping[str, str]] = None) -> FrozenSet[str]:
+    """The secret values of the project at `root`: its scope's (`scope_values`) and its Telegram test secrets (`tg_values`)."""
+    return scope_values(root, environ) | tg_values(root, environ)
+
+
+def scope_values(root: Path, environ: Optional[Mapping[str, str]] = None) -> FrozenSet[str]:
     """The secret values of the scope of the project at `root`, read from `.deep-qa/scope.yml` and `environ` (default: the
     process environment). Empty when there is no scope, it cannot be read, or no role holds a value. The result is cached per
     project; it is read again when the scope text or the value of a variable it names changes.
@@ -132,6 +234,8 @@ class NoProject(ValueError):
 
 def clear_cache() -> None:
     _cache.clear()
+    _tg_cache.clear()
+    _tg_registry_cache.clear()
     _warned.clear()
 
 

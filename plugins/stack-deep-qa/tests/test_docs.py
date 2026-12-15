@@ -37,6 +37,10 @@ import tg_cmd
 import tg_http
 import tg_miniapp
 import tg_rules
+import tg_user
+import tg_accounts
+import tg_results
+import tg_purge
 import cli_cmd
 import cli_discover
 import cli_fuzz
@@ -119,6 +123,10 @@ PARSERS = {
     "tg_http.py": tg_http.build_parser,
     "tg_rules.py": tg_rules.build_parser,
     "tg_miniapp.py": tg_miniapp.build_parser,
+    "tg_user.py": tg_user.build_parser,
+    "tg_accounts.py": tg_accounts.build_parser,
+    "tg_results.py": tg_results.build_parser,
+    "tg_purge.py": tg_purge.build_parser,
 }
 RE_FENCE = re.compile(r"^[ \t]*```bash[ \t]*\n(.*?)^[ \t]*```[ \t]*$", re.S | re.M)
 RE_CONSOLE = re.compile(r"^[ \t]*```console[ \t]*\n(.*?)^[ \t]*```[ \t]*$", re.S | re.M)

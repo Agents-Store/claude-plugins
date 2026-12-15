@@ -1380,6 +1380,12 @@ def _script_tool(words: Sequence[str], bases: Optional[Sequence[str]] = None, re
 # `exec` is what the guard starts, and it sends active traffic, so a hand start of it, as a program, as `bash -c "..."` or as `python -m tg_http`, reads `active-scan`: the real gate then refuses it at a lower
 # class, and the hook (`hooks/guard.py`, `_scan_script_exec`) denies it as it denies a scanner. The word `exec` anywhere after the script counts (a project path named `exec` raises the class, never lowers it).
 TG_HTTP_NAMES: Tuple[str, ...] = ("tg_http.py", "tg_http")        # the script, and the module of `python -m tg_http`
+# `tg_user.py` (plan 5, task 17) is the same shape: its `op` starts the guard itself and reads as no class; its `exec` is what the guard starts, and it SENDS a message as the test user (Telethon, in a container),
+# so a hand start of it reads `mutate` (the class of every Telegram send) and the hook denies it. One table holds both scripts and the class of each: the readers below are keyed by it, so the four places
+# (the gate's reader, the hook, the name tables and the tests' cases) stay equal.
+TG_USER_NAMES: Tuple[str, ...] = ("tg_user.py", "tg_user")
+TG_EXEC_CLASS: Dict[str, str] = {**{name: "active-scan" for name in TG_HTTP_NAMES}, **{name: "mutate" for name in TG_USER_NAMES}}
+TG_EXEC_NAMES: Tuple[str, ...] = tuple(TG_EXEC_CLASS)
 
 
 def _tg_http_modules(items: Sequence[str]) -> List[int]:
@@ -1409,7 +1415,7 @@ def _tg_http_modules(items: Sequence[str]) -> List[int]:
                     break
                 if letter in "cWX":
                     break
-        if module is not None and module.rsplit(".", 1)[-1].lower() in TG_HTTP_NAMES:      # Python and the hook's peel read a module name in lower case
+        if module is not None and module.rsplit(".", 1)[-1].lower() in TG_EXEC_CLASS:      # Python and the hook's peel read a module name in lower case
             found.append(where)
     return found
 
@@ -1461,17 +1467,39 @@ def _env_split_words(items: Sequence[str], bases: Sequence[str]) -> Optional[Lis
     return out
 
 
+def _module_name(word: str) -> str:
+    """The name of the module that the word of a `_tg_http_modules` place holds: its last dotted segment in lower case. The word is the module itself (`scripts.tg_user`, `--module=scripts.tg_user` after its
+    prefix) or a glued flag (`-mtg_user`, `-Imtg_user`, `-uBmtg_user`: the module follows the first `m` of the cluster). It calls nothing per word, so an argv of many such places stays linear."""
+    if word.startswith("--module="):
+        word = word[len("--module="):]
+    elif word[:1] == "-" and word[1:2] != "-" and "m" in word:
+        word = word[word.find("m") + 1:]
+    return word.rsplit(".", 1)[-1].lower()
+
+
 def _tg_http_classes(items: Sequence[str], index: _Index, skip: FrozenSet[int] = frozenset()) -> List[str]:
-    """The classes `tg_http_class` gives for every place `tg_http.py` stands among `items`: the script by its basename, the module by `_tg_http_modules`. The first place reads to the end, each later one up
-    to the next place (as `_tool_classes` reads), so the words are read twice at most. Linear."""
+    """The classes `tg_exec_class` gives for every place `tg_http.py` or `tg_user.py` stands among `items`: the script by its basename (the table the shared index holds), the module by `_tg_http_modules`. The
+    first place reads to the end, each later one up to the next place (as `_tool_classes` reads), so the words are read twice at most. Linear."""
     table = index.by_base()
-    at = sorted(set(i for name in TG_HTTP_NAMES for i in table.get(name, ())).union(_tg_http_modules(items)) - skip)
-    return [cls for cls in (tg_http_class(items[i + 1:(len(items) if n == 0 or n + 1 >= len(at) else at[n + 1])]) for n, i in enumerate(at)) if cls is not None]
+    named: Dict[int, str] = {}
+    for name in TG_EXEC_NAMES:
+        for i in table.get(name, ()):
+            named[i] = name
+    for i in _tg_http_modules(items):
+        named.setdefault(i, _module_name(items[i]))
+    at = sorted(set(named) - skip)
+    return [cls for cls in (tg_exec_class(named[i], items[i + 1:(len(items) if n == 0 or n + 1 >= len(at) else at[n + 1])]) for n, i in enumerate(at)) if cls is not None]
+
+
+def tg_exec_class(name: str, words: Sequence[str]) -> Optional[str]:
+    """The class of the script `name` (a `TG_EXEC_CLASS` key) when the word `exec` stands among the words after it (`active-scan` for `tg_http.py`, `mutate` for `tg_user.py`); None for `run`, `judge`, `op`,
+    `--help` and no word at all. Linear."""
+    return TG_EXEC_CLASS.get(name) if any(word == "exec" for word in words) else None
 
 
 def tg_http_class(words: Sequence[str]) -> Optional[str]:
     """`active-scan` when the word `exec` stands among the words after `tg_http.py`; None for `run`, `judge`, `--help` and no word at all. Linear."""
-    return "active-scan" if any(word == "exec" for word in words) else None
+    return tg_exec_class("tg_http.py", words)
 
 
 def _plan5_word(word: str, base: Optional[str] = None) -> Optional[str]:

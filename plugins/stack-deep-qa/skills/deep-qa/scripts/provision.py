@@ -1138,10 +1138,11 @@ def docker_argv(tool: str, args: Sequence[str], *, lock: dict, network: str = "n
                                  or (tool == MOBSF_TOOL and _MOBSF_NAME_RE.fullmatch(name))
                                  or (tool == NODE_IMAGE and _NODE_NAME_RE.fullmatch(name))
                                  or (tool == FORWARDER_TOOL and _CANARY_NAME_RE.fullmatch(name))
-                                 or (tool == FORWARDER_TOOL and _TGRELAY_NAME_RE.fullmatch(name))):
+                                 or (tool == FORWARDER_TOOL and _TGRELAY_NAME_RE.fullmatch(name))
+                                 or (tool == FORWARDER_TOOL and _TGUSER_NAME_RE.fullmatch(name))):
         raise ValueError("a container name is qa-<run id>-fwd, qa-<run id>-pub[-<purpose>], qa-<run id>-egress for the egress proxy, "
-                         "qa-<run id>-mobsf for MobSF, qa-<run id>-node-<tool> for a Node tool, qa-<run id>-canary for the MCP probes' listener "
-                         "or qa-<run id>-tgrelay for the Telegram relay")
+                         "qa-<run id>-mobsf for MobSF, qa-<run id>-node-<tool> for a Node tool, qa-<run id>-canary for the MCP probes' listener, "
+                         "qa-<run id>-tgrelay for the Telegram relay or qa-<run id>-tguser for the Telegram test user's driver")
     publish_args: List[str] = []
     if publish:
         if not publisher:
@@ -1288,6 +1289,13 @@ def tgrelay_name(run_id: str) -> str:
     if not isinstance(run_id, str) or paths.RUN_ID_RE.fullmatch(run_id) is None:
         raise ValueError("invalid run id")
     return "qa-%s-tgrelay" % run_id
+
+
+def tguser_name(run_id: str) -> str:
+    """The container name of the Telegram test user's driver (plan 5, Task 17): `qa-<run>-tguser`; ValueError unless `run_id` is a generated run id."""
+    if not isinstance(run_id, str) or paths.RUN_ID_RE.fullmatch(run_id) is None:
+        raise ValueError("invalid run id")
+    return "qa-%s-tguser" % run_id
 
 
 def tg_network_name(run_id: str, side: str) -> str:

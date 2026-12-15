@@ -774,8 +774,13 @@ class Admission(unittest.TestCase):
             provision._check_network("python-slim", "qa-%s_tg_in" % OTHER_RUN, USER)
         with self.assertRaises(ValueError):
             provision._check_network("debian-slim", TG_IN, USER)
-        with self.assertRaises(ValueError):                                                          # the container name is Task 17's: docker_argv still refuses it here
-            provision.docker_argv("python-slim", ["x"], lock=self.lock, network=TG_IN, name=USER)
+        good = provision.docker_argv("python-slim", ["x"], lock=self.lock, network=TG_IN, name=USER)          # task 17: docker_argv admits the name, on its own network and run only
+        self.assertEqual(good[good.index("--name") + 1], USER)
+        for network, name in ((TG_OUT, USER), ("none", USER + "2"), (TG_IN, "qa-%s-tguser" % OTHER_RUN), ("qa-%s_tg_in" % OTHER_RUN, USER)):
+            with self.assertRaises(ValueError, msg=(network, name)):
+                provision.docker_argv("python-slim", ["x"], lock=self.lock, network=network, name=name)
+        with self.assertRaises(ValueError):
+            provision.docker_argv("debian-slim", ["x"], lock=self.lock, network=TG_IN, name=USER)
 
     def test_only_the_relay_joins_the_telegram_networks_and_the_project_ones_with_the_alias(self):
         self.assertEqual(provision.connect_argv(TG_OUT, RELAY, alias="tgrelay"), ["docker", "network", "connect", "--alias=tgrelay", TG_OUT, RELAY])

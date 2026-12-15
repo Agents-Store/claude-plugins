@@ -1625,6 +1625,18 @@ class Sandbox(unittest.TestCase):
         _, text, _ = self.run_cmd(self.with_ps(rows_text)(ls=ls), "status")
         self.assertIn("qa-%s-tgrelay" % RUN, text)
 
+    def test_a_scanner_cleanup_does_not_take_the_test_users_driver(self):                       # plan 5, task 17
+        driver = {"ID": "eeeeeeeeeeee", "Names": "qa-%s-tguser" % RUN, "State": "running", "Status": "Up", "Labels": "deep-qa.run=%s,deep-qa.tool=tg-user" % RUN}
+        lookalike = {"ID": "ffffffffffff", "Names": "qa-%s-tguser-x" % RUN, "State": "running", "Status": "Up", "Labels": "deep-qa.run=%s,deep-qa.tool=zap" % RUN}
+        fake = self.with_ps("\n".join([self.ps_rows(), json.dumps(driver), json.dumps(lookalike)]))()
+        self.up(fake)
+        fake.calls.clear()
+        rows = sandbox.tool_containers(self.root, RUN, fake)
+        self.assertNotIn("eeeeeeeeeeee", [r["ID"] for r in rows])                                  # `tg_accounts.py down` removes it, after it is confirmed gone
+        self.assertIn("ffffffffffff", [r["ID"] for r in rows])                                     # only the exact name is the driver's
+        self.assertEqual(sandbox.remove_tool_containers(self.root, RUN, fake) >= 1, True)
+        self.assertNotIn(["docker", "rm", "-f", "eeeeeeeeeeee"], fake.calls)
+
     def test_down_removes_the_tool_containers_of_this_run_and_no_other(self):       # final review I4
         fake = self.with_ps(self.ps_rows())()
         self.up(fake)

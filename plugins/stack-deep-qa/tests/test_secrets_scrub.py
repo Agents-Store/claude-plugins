@@ -8,6 +8,7 @@ import contextlib
 import io
 import json
 import os
+import tempfile
 import urllib.parse
 from unittest import mock
 
@@ -708,6 +709,92 @@ class EvidenceCap(unittest.TestCase):
         out = self.candidates(["clean.png", "leak.png"])
         self.assertEqual(self.copied(), ["clean.png"])
         self.assertEqual(out["skipped"], 1)
+
+
+class TelegramTestSecrets(unittest.TestCase):
+    """Plan 5, task 17 (CARRY5 C8): `values_for` also holds the Telegram test secrets that no role names: the `api_hash` and the bot token from the environment, and, from the registry that
+    `tg_accounts.py` keeps, the content of the session and token files and the test phone numbers. Every value is built here, at run time."""
+
+    HASH = "hash" + "value" + "-" + "qrstu" + "123"
+    TOKEN_VALUE = "424242" + ":" + "demo" * 9
+    SESSION = "sess" + "ion" + "-" + "string" + "-" + "abcdefghijklmnop"
+    PHONE = "99966" + "2" + "4711"
+
+    def setUp(self):
+        self.root = make_project(self, {})
+        self.addCleanup(secrets_scrub.clear_cache)
+        secrets_scrub.clear_cache()
+        self.registry = secrets_scrub.tg_registry_path(self.root)
+        self.registry.parent.mkdir(parents=True)
+        self.private = Path(tempfile.mkdtemp(prefix="deep-qa-tg-test-"))
+        self.addCleanup(lambda: __import__("shutil").rmtree(str(self.private), ignore_errors=True))
+        self.session = self.private / "a.session"
+        self.session.write_text(self.SESSION)
+
+    def write_registry(self, phones=(), files=()):
+        self.registry.write_text(json.dumps({"schema": "deep-qa/tg-secrets@1", "runs": {RUN: {"phones": list(phones), "files": [str(f) for f in files]}}}))
+
+    def test_the_environment_values_and_their_forms_are_hidden_without_any_scope(self):
+        env = {"TG_TEST_API_HASH": self.HASH, "TG_TEST_BOT_TOKEN": self.TOKEN_VALUE, "TG_TEST_API_ID": "1234567"}
+        values = secrets_scrub.values_for(self.root, env)
+        self.assertIn(self.HASH, values)
+        self.assertIn(self.TOKEN_VALUE, values)
+        self.assertIn(urllib.parse.quote(self.TOKEN_VALUE, safe=""), values)                        # the forms a target could echo
+        self.assertNotIn("1234567", values)                                                          # the numeric id is no secret of this list
+        with secrets_scrub.active(self.root, env):
+            self.assertEqual(secrets_scrub.scrub("hash %s and token %s" % (self.HASH, self.TOKEN_VALUE)), "hash *** and token ***")
+        self.assertEqual(secrets_scrub.values_for(self.root, {}), frozenset())                       # nothing set, nothing registered, no scope: nothing
+
+    def test_the_registered_session_token_file_and_phone_numbers_are_hidden_and_follow_the_files(self):
+        token_file = self.private / "bot.token"
+        token_file.write_text(self.TOKEN_VALUE)
+        self.write_registry(phones=[self.PHONE], files=[self.session, token_file])
+        values = secrets_scrub.values_for(self.root, {})
+        for value in (self.SESSION, self.TOKEN_VALUE, self.PHONE):
+            self.assertIn(value, values)
+        with secrets_scrub.active(self.root, {}):
+            text = secrets_scrub.scrub("a %s b %s c %s d" % (self.SESSION, self.PHONE, base64.b64encode(self.SESSION.encode()).decode()))
+        self.assertEqual(text, "a *** b *** c *** d")
+        self.session.write_text("another" + "-" + "session" + "-" + "value")                          # the file changed: the cache is read again
+        values = secrets_scrub.values_for(self.root, {})
+        self.assertNotIn(self.SESSION, values)
+        self.assertIn("another-session-value", values)
+        self.session.unlink()                                                                         # a file that is gone hides nothing and breaks nothing
+        self.assertNotIn("another-session-value", secrets_scrub.values_for(self.root, {}))
+        self.write_registry(phones=[self.PHONE])
+        self.assertIn(self.PHONE, secrets_scrub.values_for(self.root, {}))
+
+    def test_a_bad_registry_adds_nothing_and_a_link_is_not_followed(self):
+        for text in ("{not json", json.dumps({"schema": "other", "runs": {RUN: {"phones": [self.PHONE]}}}), json.dumps(["x"]), json.dumps({"schema": "deep-qa/tg-secrets@1", "runs": {RUN: "x"}}),
+                     json.dumps({"schema": "deep-qa/tg-secrets@1", "runs": {RUN: {"phones": [1, None], "files": ["relative.txt", 5]}}})):
+            self.registry.write_text(text)
+            self.assertEqual(secrets_scrub.values_for(self.root, {}), frozenset(), text[:30])
+        outside = self.private / "outside.txt"
+        outside.write_text(self.SESSION)
+        link = self.private / "link.session"
+        os.symlink(str(outside), str(link))
+        self.write_registry(files=[link])
+        self.assertNotIn(self.SESSION, secrets_scrub.values_for(self.root, {}))                      # O_NOFOLLOW: a file that is a link is not read
+        self.registry.write_text("x" * (secrets_scrub.TG_REGISTRY_BYTES + 1))
+        self.assertEqual(secrets_scrub.values_for(self.root, {}), frozenset())
+
+    def test_the_scope_values_and_the_telegram_values_are_both_there(self):
+        (self.root / ".deep-qa").mkdir(exist_ok=True)
+        (self.root / ".deep-qa/scope.yml").write_text(SCOPE)
+        self.write_registry(phones=[self.PHONE])
+        values = secrets_scrub.values_for(self.root, dict(ENV, TG_TEST_API_HASH=self.HASH))
+        for value in (DEMO_PASS, DEMO_TOKEN, DEMO_OWNER, self.HASH, self.PHONE):
+            self.assertIn(value, values)
+        self.assertEqual(secrets_scrub.scope_values(self.root, ENV) | secrets_scrub.tg_values(self.root, {"TG_TEST_API_HASH": self.HASH}), values)
+
+    def test_a_value_that_is_a_secret_name_is_hidden_in_a_finding_too(self):
+        env = {"TG_TEST_API_HASH": self.HASH}
+        with mock.patch.dict(os.environ, env):
+            secrets_scrub.clear_cache()
+            with secrets_scrub.active(self.root):
+                item = findings.normalize({"title": "t %s" % self.HASH, "surface": "telegram", "kind": "bug", "severity": "low", "confidence": "low", "oracle": "handler-exception", "route": "chat:x",
+                                           "signature": "s %s" % self.HASH, "oracle_level": 1, "reproductions": {"passed": 1, "attempts": 1}})
+        self.assertNotIn(self.HASH, json.dumps(item))
 
 
 if __name__ == "__main__":

@@ -690,3 +690,23 @@ leases and `remote-kvm` wait for plan 6 now say plan 4 and keep plan 6 for the r
 **Fix:** `provision.NETWORK_SUFFIXES` is the one table of the networks the plugin creates (`owned_network_name` builds the names; the scan, publish, egress, MobSF, probe and relay code and the name regexes read it). `_refusals` refuses a project network, or a service that joins one, whose key or `name:` is any entry (either case, `<suffix>` or `..._<suffix>`), and `_explicit_network_problems` never accepts one as the project's own, whatever its labels say. Also: the chunked-body deadline of the relay is an idle time per line with `BODY_TOTAL` as the total, a refusal's body says the status it has (404 or 405), `sandbox.py status` lists the relay (`kind: relay`), and a forward-mode relay whose ledger note cannot be written is removed (the note also names the service and the variable).
 **Root cause:** Two lists of the same fact (the names the plugin creates, the names a project is refused) drift apart; one table that both read cannot.
 **Severity:** Major
+
+## 2026-12-15 — plan 5 task 17: the Telethon driver, test accounts, the `~~tg-user` contract and the evidence policy
+
+**Problem:** A black-box check of a Telegram bot needs a user account that sends messages, presses buttons (also with forged callback data) and reads replies, and every one of those is a send to the bot, text of a
+hostile peer, and, on Telegram's side, content that may not be kept or fed to a model without limit.
+**Fix:**
+- `assets/telegram/tg_driver.py` is the whole of Telethon's reach: it runs in `qa-<run>-tguser` (`python-slim`, a read-only root, no capability, the `telethon` site and the driver mounted read-only, the session read-only,
+  the network `qa-<run>_tg_in` and SOCKS5 through `tgrelay`, one chat only (`QA_TG_CHATS`)). Its logic runs over a seam (`Driver(client, tl, allowed)`), so the tests need no Telegram: a flood wait of up to 60 s is slept once,
+  a longer one is returned, a forged callback goes through the raw `GetBotCallbackAnswerRequest`.
+- `tg_user.py op` is class `mutate` for the one bot, through `qa_guard.py run`; the arguments travel in a mode-0600 file or on standard input and never on argv (PF-17). `exec` (what the guard starts) re-checks the scope, the
+  confirmation and the approvals through `qa_guard.Judge`; a hand start of it is denied by the hook and read as `mutate` by the gate (`tools.TG_EXEC_CLASS` holds both `tg_http.py` and `tg_user.py` with the class of each, so
+  the four places stay equal). The public driver refuses a bot target whose `env` is not `local` (exit 4).
+- `tg_accounts.py` signs the accounts up (`99966XYYYY`, the digit code five times, six on a retry, a new number on a flood wait), keeps the session in a private folder (`secret_file.make_private_dir`) removed at `down`, makes the
+  bot through BotFather or takes `TG_TEST_BOT_TOKEN`, and registers every secret by path or number in `.deep-qa/cache/tg-secrets.json`, which `secrets_scrub.tg_values` reads (with `TG_TEST_API_HASH` and `TG_TEST_BOT_TOKEN`).
+- `tg_results.py` (the importer) judges the transcript by step bookkeeping (`ctx`) and takes the seam, HTTP, rule and Mini App results and the relay's record log; an unreadable, capped or incomplete input is incomplete, never
+  clean, and a real finding in an incomplete case is reported with its incompleteness. `tg_purge.py` removes the message text after the report, except the evidence of confirmed findings.
+**Root cause:** Telegram text is data of a third party and of a hostile bot at once: the only safe handling is to keep it for the length of the run, judge it by differentials against a control, and purge it. A guard that reads a
+script name must read every script that sends, from one table.
+**Severity:** Major
+- UNVERIFIED until the live task: the DC port (443 or 80), the five or six digit code, `sign_up` with an operator's own `api_id`, Telethon through the relay's SOCKS5 with `rdns` off, the wording of the test BotFather.
