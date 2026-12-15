@@ -137,6 +137,27 @@ class Flows(unittest.TestCase):
         self.assertEqual(json.loads(self.cli("show", "--run", RUN, "--flow", "nospec").stdout)["spec"], "mobile/flows/nospec.yaml")
         self.assertEqual(self.cli("set", "--run", RUN, "--flow", "web-flow", "--status", "passed", "--spec", "specs/other.spec.ts").returncode, 0)
 
+    def test_a_telegram_flow_spec_path_validates_and_a_web_spec_path_does_not(self):          # plan 5, task 16
+        app_model.save(self.root, {"schema": app_model.SCHEMA, "edges": [], "nodes": dict(app_model.load(self.root)["nodes"], **{
+            "web:/shop": {"kind": "page", "surface": "web", "path": "/shop", "source": "dynamic", "roles": [], "risk": [], "seen": None, "where": None}})})
+
+        def telegram(fid, spec):
+            return dict(flow(1, [], node="web:/shop"), id=fid, surface="telegram", role="alice", spec=spec)
+        ok = self.add(telegram("miniapp", "telegram/flows/miniapp.yaml"))
+        self.assertEqual((ok.returncode, json.loads(ok.stdout)), (0, {"id": "miniapp"}), ok.stderr)
+        self.assertEqual(json.loads(self.cli("show", "--run", RUN, "--flow", "miniapp").stdout)["spec"], "telegram/flows/miniapp.yaml")
+        for n, spec in enumerate(("specs/miniapp.spec.ts", "web/project/specs/miniapp.spec.ts", "mobile/flows/miniapp.yaml", "telegram/flows/../x.yaml", "telegram/flows/Mini.yaml",
+                                  "telegram/flows/a/b.yaml", "telegram/flows/x.yml", "telegram/other/x.yaml", "telegram/flows/.yaml", "telegram/flows/a..b.yaml",
+                                  "/telegram/flows/x.yaml", "telegram\\flows\\x.yaml", "telegram/flows/x.yaml/", "telegram/flows/")):
+            self.assertEqual(self.add(telegram("bad%d" % n, spec)).returncode, 2, spec)
+        self.assertEqual(self.add(telegram("nospec", None)).returncode, 0)
+        # a web flow may not use a telegram path, and `set --spec` judges by the flow's own surface
+        self.assertEqual(self.add(dict(flow(2, []), id="web-flow", spec="telegram/flows/x.yaml")).returncode, 0)             # a web flow's spec is "a relative path as before"
+        self.assertEqual(self.cli("set", "--run", RUN, "--flow", "nospec", "--status", "passed", "--spec", "specs/x.spec.ts").returncode, 2)
+        self.assertEqual(self.cli("set", "--run", RUN, "--flow", "nospec", "--status", "passed", "--spec", "mobile/flows/x.yaml").returncode, 2)
+        self.assertEqual(json.loads(self.cli("show", "--run", RUN, "--flow", "nospec").stdout)["status"], "planned")
+        self.assertEqual(self.cli("set", "--run", RUN, "--flow", "nospec", "--status", "passed", "--spec", "telegram/flows/nospec.yaml").returncode, 0)
+
     def test_a_damaged_flows_file_is_exit_five_not_a_traceback(self):
         good = dict(flow(1, []), status="planned")
         damaged = [{k: v for k, v in good.items() if k != "class"}, {k: v for k, v in good.items() if k != "title"},

@@ -3,7 +3,7 @@
 A flow is `{id, surface, role, risk, class, title, steps: [{node, action, data}], status, result, spec}`. Every
 step names a node of the app model, and `data` carries no credential value: a `${VAR}` reference is the way to
 name one. The `spec` of an `android` or `ios` flow is its Maestro file, `mobile/flows/<name>.yaml` in the run folder
-(the name is the one a report calls the flow by); the `spec` of any other flow is a relative path as before.
+(the name is the one a report calls the flow by); the `spec` of a `telegram` flow is its flow file, `telegram/flows/<name>.yaml` in the run folder; the `spec` of any other flow is a relative path as before.
 Flows are listed by their highest risk first. Writes hold a lock and replace the file atomically.
 Exit codes: 0 ok, 2 usage or a flow that is refused, 5 unreadable or invalid state.
 """
@@ -42,6 +42,7 @@ FLOW_KEYS = frozenset(("id", "surface", "role", "risk", "class", "title", "steps
 _ROLE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")
 MOBILE_SURFACES = ("android", "ios")
 MOBILE_SPEC_RE = re.compile(r"mobile/flows/([a-z0-9][a-z0-9._-]{0,62})\.yaml")
+TELEGRAM_SPEC_RE = re.compile(r"telegram/flows/([a-z0-9][a-z0-9._-]{0,62})\.yaml")
 
 
 def flows_file(run_dir: Path) -> Path:
@@ -89,7 +90,7 @@ def _text(value: object, label: str, limit: int = MAX_TEXT, required: bool = Tru
 
 
 def _spec_path(value: object, surface: Optional[str] = None) -> Optional[str]:
-    """The spec of a flow, or None for none. A mobile flow's is `mobile/flows/<name>.yaml`, the name a flow id may be; any other is a relative path."""
+    """The spec of a flow, or None for none. A mobile flow's is `mobile/flows/<name>.yaml`, a telegram flow's `telegram/flows/<name>.yaml`, the name a flow id may be; any other is a relative path."""
     if value is None:
         return None
     if (not isinstance(value, str) or not value or len(value) > MAX_TEXT or value.startswith("/") or "\\" in value
@@ -100,6 +101,10 @@ def _spec_path(value: object, surface: Optional[str] = None) -> Optional[str]:
         found = MOBILE_SPEC_RE.fullmatch(value)
         if found is None or ".." in found.group(1):
             raise Exit(2, "the spec of a %s flow is mobile/flows/<name>.yaml, the name in lower-case letters, digits, '.', '_' and '-'" % surface)
+    if surface == "telegram":
+        found = TELEGRAM_SPEC_RE.fullmatch(value)
+        if found is None or ".." in found.group(1):
+            raise Exit(2, "the spec of a telegram flow is telegram/flows/<name>.yaml, the name in lower-case letters, digits, '.', '_' and '-'")
     return value
 
 
@@ -270,7 +275,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--status", required=True)
     p.add_argument("--result")
     p.add_argument("--spec", help="a path relative to runs/<run>/web/project/, e.g. specs/<flow>.spec.ts; for an android or ios flow "
-                   "mobile/flows/<name>.yaml in the run folder")
+                   "mobile/flows/<name>.yaml and for a telegram flow telegram/flows/<name>.yaml in the run folder")
     p.set_defaults(func=cmd_set)
 
     p = sub.add_parser("show", help="print one flow")

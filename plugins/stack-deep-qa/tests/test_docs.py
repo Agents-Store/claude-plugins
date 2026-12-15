@@ -35,6 +35,7 @@ import tg_relay
 import tg_gen
 import tg_cmd
 import tg_http
+import tg_miniapp
 import tg_rules
 import cli_cmd
 import cli_discover
@@ -117,6 +118,7 @@ PARSERS = {
     "tg_cmd.py": tg_cmd.build_parser,
     "tg_http.py": tg_http.build_parser,
     "tg_rules.py": tg_rules.build_parser,
+    "tg_miniapp.py": tg_miniapp.build_parser,
 }
 RE_FENCE = re.compile(r"^[ \t]*```bash[ \t]*\n(.*?)^[ \t]*```[ \t]*$", re.S | re.M)
 RE_CONSOLE = re.compile(r"^[ \t]*```console[ \t]*\n(.*?)^[ \t]*```[ \t]*$", re.S | re.M)
