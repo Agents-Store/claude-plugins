@@ -65,13 +65,14 @@ This is a tripwire for the agent's own commands, not a sandbox. Not modelled: wh
 
 ## Tests
 
-`tests/` holds three shell suites, one per hook, that feed each hook a PreToolUse payload on stdin and read only its JSON answer. No command of a test runs, nothing is written outside a temporary directory, there is no network. `GUARD_HOOK=<copy of a hook>` points a suite at a mutant copy of the hook.
+`tests/` holds three shell suites, one per hook, that feed each hook a PreToolUse payload on stdin and read only its JSON answer. The sample commands in them are real destructive commands, so a suite runs only in a throwaway container, as an ordinary user, without network and without any folder of the host; started anywhere else, or as root, it refuses. `tests/in-container.sh` does that (it needs Docker).
 
 ```bash
-bash tests/guard-bash.test.sh
-bash tests/guard-mcp.test.sh
-bash tests/guard-files.test.sh
-bash tests/old-bash.test.sh   # every hook under bash 3.2, the /bin/bash of macOS (skips where /bin/bash is newer)
+bash tests/in-container.sh guard-bash.test.sh
+bash tests/in-container.sh guard-mcp.test.sh
+bash tests/in-container.sh guard-files.test.sh
+bash tests/in-container.sh old-bash.test.sh   # every hook under bash 3.2 (skips where /bin/bash is newer)
+bash tests/in-container.sh mutants.sh         # switches each check off in a copy of the hook: its suite must fail
 ```
 
 ## Installation

@@ -2,8 +2,15 @@
 # Shared helpers of the agent-guard-ops suites. Sourced, never run.
 #
 # Everything a suite touches lives in one mktemp -d ($T): a fake HOME, a fake workspace with decoy git repositories,
-# a `docker` shim on PATH. The hooks are fed a PreToolUse JSON on stdin and only their JSON answer is read; no command
-# of a test is ever executed, nothing is written outside $T, no network.
+# a `docker` shim on PATH. The hooks are fed a PreToolUse JSON on stdin and only their JSON answer is read. The sample
+# commands are meant to stay text, but a suite is a bash script: a command substitution inside double quotes, even in
+# the LABEL of a case, runs while bash reads the line (LEARNINGS 2026-12-15).
+#
+# So a suite runs only in a throwaway container and as an ordinary user: bash tests/in-container.sh <suite>
+if [ "$(id -u)" -eq 0 ] || [ ! -e /.dockerenv ]; then
+  echo 'REFUSED: this suite holds real destructive commands as text. Run it with: bash tests/in-container.sh <suite>' >&2
+  exit 97
+fi
 #
 # The plugin's host values come in through CLAUDE_PLUGIN_OPTION_<KEY>, the way Claude Code exports them to a hook.
 # CFG=on exports the example values below, CFG=off removes every option (a plugin installed without any setting).

@@ -2,8 +2,13 @@
 # Mutant check of the guards (the rule: a new check is proven by switching it off in a COPY of the hook and watching its
 # suite go red). Each line of MUTANTS is: <suite> <hook> <name> <python or sed expression applied to the copy>.
 # The copy lives in a mktemp -d; the real hooks are never touched. Exit 0 when EVERY mutant was caught (its suite
-# failed), 1 when one survived. Run: bash tests/mutants.sh   (several minutes: JOBS=4 mutants at a time)
+# failed), 1 when one survived. Run: bash tests/in-container.sh mutants.sh   (several minutes: JOBS=4 mutants at a time)
 set -uo pipefail
+# the stop of common.sh, repeated: without it every suite would refuse to start and every mutant would look "caught"
+if [ "$(id -u)" -eq 0 ] || [ ! -e /.dockerenv ]; then
+  echo 'REFUSED: run the mutants with: bash tests/in-container.sh mutants.sh' >&2
+  exit 97
+fi
 PLUGIN="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 D="$(mktemp -d)"; trap 'rm -rf "$D"' EXIT
 
