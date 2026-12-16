@@ -1199,6 +1199,15 @@ class SurfaceSkillDocs(unittest.TestCase):                                  # pl
                 for name in forbidden:
                     self.assertNotIn(name, content, (str(path.relative_to(root)), name))
         self.assertGreater(scanned, 500)
+        import json
+        market = next(p for p in json.loads((REPO / ".claude-plugin/marketplace.json").read_text(encoding="utf-8"))["plugins"] if p["name"] == "stack-deep-qa")
+        outside = {".env.example": (REPO / ".env.example").read_text(encoding="utf-8"),                      # the repository's own files that name this plugin, read from the checkout only
+                   "marketplace.json (the plugin's entry)": json.dumps(market)}
+        self.assertIn("stack-deep-qa", outside[".env.example"])
+        self.assertEqual(market["name"], "stack-deep-qa")
+        for label, content in outside.items():
+            for name in forbidden:
+                self.assertNotIn(name, content.lower(), (label, name))
         suffixes = {path.suffix for path in PLUGIN.rglob("*") if path.is_file() and "__pycache__" not in path.parts}
         self.assertTrue({".yaml", ".sh", ".go", ".mjs", ".jsonl"} & suffixes, suffixes)                      # the files a suffix whitelist used to skip are in the scan
         for skill in SURFACE_SKILLS:

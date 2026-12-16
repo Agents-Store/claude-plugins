@@ -475,7 +475,7 @@ TOKEN_SHAPE = r"\b\d{6,12}:[A-Za-z0-9_-]{30,}"                 # a bot token's s
 
 def private_names():
     """The names no public file may carry (the private add-on, its adapter and the client it wraps), joined here so that this file holds none of them."""
-    return ["deep-qa-" + "private", "tg-user-" + "adapter", "tg-" + "client", "tg_" + "client"]
+    return ["deep-qa-" + "private", "tg-user-" + "adapter", "tg-" + "client", "tg_" + "client", "deep_qa_" + "tg_phone"]
 
 
 def fake_npm_ci(cwd, entry: dict) -> None:

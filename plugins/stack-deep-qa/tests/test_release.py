@@ -490,13 +490,30 @@ class PlanFiveRelease(unittest.TestCase):                                       
     def test_the_readme_and_learnings_name_no_driver_the_reader_cannot_get(self):
         for name, text in (("README.md", README), ("LEARNINGS.md", LEARNINGS)):
             low = text.lower()
-            for word in ("add-on", "adapter"):
+            for word in ("add-on", "adapter", "another repository", "production-driver", "production driver"):
                 self.assertNotIn(word, low, (name, word))
         row = [r for r in self.pf31_rows() if r[0].startswith("TG 11")]
         self.assertEqual(len(row), 1)                                                                   # one row per TG section 11 item stays
         self.assertIn("out of scope for the public plugin", row[0][2])
         self.assertEqual([r for r in self.pf31_rows() if r[0].startswith("carry 530")], [])             # that row lives in the other repository
         self.assertNotIn("nothing in this version names", README.lower())
+
+    def test_the_l1_timeout_is_1200_s_and_m19_names_both_measurements_with_their_loads(self):
+        unit = TOML.split("[[unit]]")[1].split("[upstream]")[0]
+        self.assertRegex(unit, r"(?m)^timeout = 1200$")
+        line = [l for l in self.lines_of("## 2026-12-16 — plan 5: the process rulings") if l.endswith("(M19).")][0]
+        for needle in ("1200 s", "741 s for the default suite at a load of 28.4 before and 18.7 after", "735 s for the strict L1 run at a load of 23 to 28", "376 s at a load of 4.6 at `5fe978d0`",
+                       "the 480 s goal of the default suite is a quiet-machine figure"):
+            self.assertIn(needle, line, needle)
+        self.assertNotIn("the controller", (README + LEARNINGS).lower().replace("the controller's", ""))              # no to-do for the controller in a public text
+        self.assertNotIn("stays at 900 s", LEARNINGS)
+
+    def test_the_unproven_live_checks_are_named_in_the_what_works_bullets(self):
+        works = README.split("What works now:")[1].split("**Where it ran live.**")[0]
+        flat = " ".join(works.split())
+        self.assertIn("an http target has not yet run live: it needs the plugin's publisher to open a port", flat)
+        self.assertIn("this layer has not yet run live, see the pending list below", flat)
+        self.assertIn("a React Native app without Expo is unproven", FLAT_README)
 
     def test_the_plan_table_moves_the_llm_surfaces_to_plan_6(self):
         rows = {r.split("|")[1].strip(): r.split("|")[2].strip() for r in README.split("What arrives with which plan:")[1].split("\n\n")[1].splitlines()
@@ -549,8 +566,11 @@ class PlanFiveRelease(unittest.TestCase):                                       
             else:
                 self.assertIn('id = "%s"' % up["id"], TOML, name)
                 self.assertIn('pinned = "%s"' % up["pinned"], TOML, name)
-        for needle in ("modelcontextprotocol/inspector", "punkpeye/mcp-proxy"):                         # the repositories behind the npm sources
-            self.assertIn(needle.split("/")[1], TOML + README + LEARNINGS, needle)
+        lock = provision.load_lock()["tools"]
+        for tool, package in (("inspector", "@modelcontextprotocol/inspector"), ("mcp-proxy", "mcp-proxy")):   # the npm packages of modelcontextprotocol/inspector and punkpeye/mcp-proxy
+            block = '[[upstream.source]]\nkind = "npm"\nid = "%s"\npinned = "%s"' % (package, lock[tool]["version"])
+            self.assertEqual(TOML.count(block), 1, tool)                                                      # the toml's own source fields, not a word somewhere
+            self.assertEqual(lock[tool]["upstream"], {"kind": "npm", "id": package, "pinned": lock[tool]["version"]}, tool)
 
     def test_the_upstream_sources_were_reviewed_on_the_release_day(self):
         self.assertIn("reviewed = 2026-12-16", TOML)
@@ -561,9 +581,9 @@ class PlanFiveRelease(unittest.TestCase):                                       
 
     PLAN5_PROCESS_PINS = [
         "pre-flight scan", "importer shapes only", "`assert_linear` warms the subject", "names the model that made it", "opens no port", "recorded as pending and never retried",
-        "were not supplied on 2026-12-16", "knows no driver beyond the `~~tg-user` contract", "moved to plan 6", "Atheris is not provisioned", "host's own Node is never used",
+        "were not supplied on 2026-12-16", "knows no driver beyond the `~~tg-user` contract of `CONNECTORS.md` (M8)", "moved to plan 6", "Atheris is not provisioned", "host's own Node is never used",
         "with `mcp-proxy --host 127.0.0.1`", "Cisco `mcp-scanner`", "Go fuzzing needs a vendored copy", "none is `exploit`", "can only pass is replaced", "may be read by an LLM agent",
-        "reads Cobra, pflag and mousetrap", "more than 720 s"]
+        "reads Cobra, pflag and mousetrap", "80% of the old 900 s"]
     PLAN5_TASK_PINS = [
         "`hidden_format`", "never run as uid 0", "run-owned 0700 folder", "`provision._ENV_VALUE_RE`", "may not start with `-` or `.`", "`up --upstream modern`",
         "never reads as complete or clean", "500 high-severity", "`auth-boundary` is `not_run`", "`mcp_baseline.py accept", "`minimized` is a label", "`stack-trace` fires only",
@@ -595,7 +615,7 @@ class PlanFiveRelease(unittest.TestCase):                                       
         for text in (FLAT_README, building, " ".join(LEARNINGS.split())):
             for stale in ("has not yet been installed and launched", "Not yet proven live", "and has not run", "its live class is written and has not run"):
                 self.assertNotIn(stale, text, stale)
-        for text, needle in ((FLAT_README, "the Expo or React Native Android build ran live and passed on a leased machine"),
+        for text, needle in ((FLAT_README, "the Expo build ran live and passed on a leased machine"),
                              (building, "**Proven live, for one case:**"),
                              (building, "`15967a64`"),
                              (" ".join(LEARNINGS.split()), "ran and passed at `15967a64` on one short lease")):
@@ -617,6 +637,7 @@ class PlanFiveRelease(unittest.TestCase):                                       
                        "**The bridge hides what a server asks of its client.**", "elicitation, sampling and roots",
                        "**Probes and fuzz runs execute the target's code inside the runner.**", "A Python CLI fuzzed in-process shares the harness's process and scratch, so it can forge its own result",
                        "**The relay is the one container with a route out, and it says little.**", "`/bot<token>/test/<method>`", "three pinned test-DC addresses",
+                       "the only container of the Telegram surface with a route out; the publisher and a staging session's egress proxy have one too",
                        "a bot under test can open a SOCKS connection to those three addresses through it",
                        "**Telegram text is purged after the report.**", "`tg_purge.py`", "a screenshot of a chat or a chat export is the same case",
                        "**Telethon's upstream is archived on GitHub.**", "Codeberg", "**`tmux` is the image's own.**", "**The class of a fuzz run is declared by the agent.**",
@@ -629,7 +650,8 @@ class PlanFiveRelease(unittest.TestCase):                                       
         for name in ("TG_TEST_API_ID", "TG_TEST_API_HASH", "TG_TEST_BOT_TOKEN"):
             self.assertRegex(section, r"(?m)^#.*\b%s\b" % name)
             self.assertNotRegex(env, r"(?m)^%s=\S" % name)                                              # a name and a placeholder, never a value
-        self.assertNotIn("DEEP_QA_TG_PHONE", env + README + LEARNINGS)                                  # the phone variable belongs to the other repository
+        phone = "DEEP_QA_" + "TG_PHONE"                                                                  # joined here: the variable belongs to the other repository
+        self.assertNotIn(phone, env + README + LEARNINGS)
 
     def test_the_converted_agents_paragraph_names_the_three_new_skills(self):
         paragraph = FLAT_README.split("## Where each part runs")[1].split("| Part |")[0]
