@@ -141,12 +141,49 @@ class Conformance(Base):
         self.assertIn("inputSchema", evidence["excerpt"])
 
     def test_a_structure_scenario_failure_is_a_protocol_violation(self):
-        self.conformance(1, "2026-07-28", {"caching": [check("caching", "FAILURE", "tools/list carries no ttlMs")], "dns-rebinding-protection": [check("dns", "FAILURE", "Host header not checked")]})
+        self.conformance(1, "2026-07-28", {"caching": [check("caching", "FAILURE", "tools/list carries no ttlMs")], "dns-rebinding-protection": [check("dns", "FAILURE", "Host header not checked")]}, bridged=False)       # an http server: the Host check is its own
         result = self.run_candidates()
         self.assertEqual(sorted((c["oracle"], c["severity"], c["route"]) for c in result["candidates"]),
                          [("protocol-violation", "medium", "caching"), ("protocol-violation", "medium", "dns-rebinding-protection")])
         for candidate in result["candidates"]:
             self.assertEqual(candidate["env"], {"spec_revision": "2026-07-28", "protocol_era": "modern"})        # no inventory: the requirement set names both
+
+    def test_the_recorded_dns_rebinding_failure_of_a_bridged_stdio_server_is_the_bridges_and_never_a_candidate(self):
+        recorded = json.loads((FIXTURES / "mcp/live/conformance-checks-dns-rebinding.json").read_text())             # a clean FastMCP stdio server behind mcp-proxy 6.11.8, 0.2.0-alpha.12 (task 19)
+        failed = [c for c in recorded if c["status"] == "FAILURE"]
+        self.assertEqual([c["id"] for c in failed], ["localhost-host-rebinding-rejected"])
+        self.assertEqual(mcp_results.classify_check("dns-rebinding-protection", failed[0], bridged=True), "skipped_bridge")
+        self.assertEqual(mcp_results.classify_check("dns-rebinding-protection", failed[0], bridged=False), "fail")      # an http server that answers any Host is the server's own defect
+        self.conformance(1, "2026-07-28", {"dns-rebinding-protection": recorded})
+        result = self.run_candidates()
+        self.assertEqual(result["candidates"], [])
+        self.assertEqual(result["scored"]["skipped_bridge"], len(recorded))
+        self.assertIn({"scenario": "dns-rebinding-protection", "why": "the HTTP layer is the bridge's", "checks": 1}, result["set_aside"])
+        self.conformance(2, "2026-07-28", {"dns-rebinding-protection": recorded}, bridged=False)
+        self.assertEqual([c["route"] for c in self.run_candidates()["candidates"]], ["dns-rebinding-protection"])
+
+    def test_the_recorded_invalid_listing_of_a_bridged_server_is_a_protocol_violation_of_the_structure_scenario(self):
+        recorded = json.loads((FIXTURES / "mcp/live/conformance-checks-tools-list-wire-defect.json").read_text())      # a hand-written stdio server that lists `inputSchema.type: array`, through mcp-proxy (task 19)
+        self.assertEqual([(c["id"], c["status"]) for c in recorded], [("tools-list", "FAILURE"), ("wire-schema-valid", "SUCCESS")])
+        self.assertEqual([mcp_results.classify_check("tools-list", c, bridged=True) for c in recorded], ["fail", "pass"])
+        self.conformance(1, "2025-11-25", {"tools-list": recorded})
+        found = self.run_candidates()["candidates"]
+        self.assertEqual([(c["oracle"], c["route"]) for c in found], [("protocol-violation", "tools-list")])
+        self.assertIn("inputSchema", found[0]["actual"])
+
+    def test_the_lifecycle_pattern_matches_the_real_check_ids_of_both_wires_and_only_those(self):             # the ids of the suite 0.2.0-alpha.12 against a clean FastMCP server (task 19)
+        recorded = json.loads((FIXTURES / "mcp/live/conformance-check-ids.json").read_text())
+        lifecycle = {"2025-11-25": ["server-initialize", "server-session-initialized-accepted"],
+                     "2026-07-28": ["sep-2575-discover-capabilities-match-handlers"]}
+        for revision, names in lifecycle.items():
+            real = {i for ids in recorded[revision].values() for i in ids}
+            for name in names:
+                self.assertIn(name, real, (revision, name))
+                self.assertIsNotNone(mcp_results.LIFECYCLE_CHECK.search(name), name)
+        for revision, scenarios in recorded.items():
+            for scenario in ("tools-list", "resources-list", "prompts-list", "caching"):
+                for check in scenarios.get(scenario, []):
+                    self.assertIsNone(mcp_results.LIFECYCLE_CHECK.search(check), (revision, scenario, check))       # a structure check is no lifecycle check
 
     def test_the_two_requirement_sets_of_a_dual_era_server_give_one_candidate_each(self):
         failing = {"tools-list": [check("tools-list", "FAILURE", "no description")]}

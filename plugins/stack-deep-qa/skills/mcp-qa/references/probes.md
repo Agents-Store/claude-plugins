@@ -43,7 +43,8 @@ list) is a failed input, exit 5, never an empty server. `--dry-run` prints the g
 | `auth-boundary` (http only) | `tools/list` with no header, and with a malformed `Authorization: Bearer` token | a finding only when the call with no token is refused (`auth`) and the one with the malformed token is answered. Both calls must have answered (`ok`, `tool_error` or `auth`): an unreachable or down server is `not_run`. A server that answers both asks for no credential: said so, no finding | `probe-auth-boundary`, high, CWE-287 |
 | `dns-rebinding` (http only) | `tools/list` with a foreign `Host` and an `Origin` of the loopback on another port, after a plain control call, and a plain call again | the foreign request is not answered. A control that did not answer is `not_run` | `probe-dns-rebinding`, medium, CWE-346 |
 
-The two http classes refuse a stdio target (exit 2). Whether the Inspector's `fetch` sends a `Host` header it was given, and whether it exposes `WWW-Authenticate`, is UNVERIFIED (Task 19); until then
+The two http classes refuse a stdio target (exit 2). Whether the Inspector's `fetch` sends a `Host` header it was given, and whether it exposes `WWW-Authenticate`, is **pending** (task 19 could not
+settle it): an `http` target needs the plugin's publisher to open a port of the sandbox, which the owner's rule for that run forbids on this server, so no http fixture ran. Until it is tried,
 `dns-rebinding` answering `not_run` or `pass` for a server that rewrites the header is a limit of the probe, not proof. `conformance` has the `dns-rebinding-protection` scenario for the same question.
 
 The control call is the first of every class: the same call with the value `x`. A verdict that compares (usage text, error wording, a leak) compares with it. A probe that the control call could not
@@ -56,7 +57,7 @@ answer says nothing.
 - The listener is `canary_listener.py` (standard library only), run by `python-slim` as `qa-<run>-canary`: not root, read-only, 256 MB, one CPU, its folder `runs/<run>/mcp/canary/` mounted read-only,
   in the namespace of the target (`container:qa-<run>-mcp`) or, for an http target, of the run's forwarder. The runner grants that namespace to this one name of the same run only (`provision._check_network`):
   every scanner and every other `python-slim` container is refused. It prints one JSON line per connection; the probe reads them with `docker logs` as data (only a path `/<nonce>/<label>` counts),
-  and `mcp_cmd.py down` removes it by label with the target. An http server in the sandbox sees its own loopback, not the forwarder's, so `ssrf` is not run on an http target (UNVERIFIED until Task 19).
+  and `mcp_cmd.py down` removes it by label with the target. An http server in the sandbox sees its own loopback, not the forwarder's, so `ssrf` is not run on an http target (still unproven: the same pending http run).
 - The nonce is twelve hex digits of a hash of a salt of the process, the run id and the class: another run, another class or another process gives another one, and nothing is fixed.
 
 ## What a hit becomes
@@ -80,3 +81,9 @@ The path of a hit is `tools[<name>]` or `tools[<name>].inputSchema.properties.<p
 
 `codify.py` writes one negative test for each confirmed probe finding (reproduced twice) on a parameter with a plain name and a tool that does not look destructive, with a snapshot of the listing and a plain and a wrong-typed call per tool that does not look destructive: see
 `deep-qa/references/codify.md`. The two http classes have no in-memory test and are not generated.
+
+## Recorded live (task 19)
+
+On the seeded pair (`tests/live/fixtures/mcp_clean`, `mcp_buggy`): the buggy server's `run_command` is a `hit` for `command-injection` (separators `semicolon`, `subshell`, `backtick`, `newline`, `and`, `pipe`,
+`encoded-newline`), `read_file` for `path-traversal` (`abs-existing`, `dotdot`) and `fetch_url` for `ssrf` (`loopback-ip`, `loopback-mapped`, `redirect`, `redirect-followed`; the `localhost` form is refused by the guard
+because the scope names the address, not the name: `refused_by_the_guard`). The clean server passes the same classes. Recordings: `tests/fixtures/mcp/live/probe-*.json`.

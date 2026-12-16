@@ -15,7 +15,7 @@
 again (on a stdio server `auto` spawns the target a second time): `tools/list`, `resources/list`, `resources/templates/list` and `prompts/list`, each with `--format json`, following
 `nextCursor`. `call` is one Inspector call (`tools/call` is `mutate`, a list or read method `observe`: the class is read from the real guard reader, `tools.inspector_class`). Every call
 writes `runs/<run>/mcp/calls/<n>.json` (argv without values, exit, the sanitized result and counts); the raw bytes go only to `runs/<run>/mcp/quarantine/` (mode 0600). The inventory is
-`runs/<run>/mcp/inventory/{initialize,tools,resources,prompts}.json`. `conformance --requirements 2026-07-28|2025-11-25 [--scenario S]` runs the official suite against the endpoint
+`runs/<run>/mcp/inventory/{initialize,tools,resources,prompts}.json`. `conformance --requirements 2026-07-28|2025-11-25` runs the official suite against the endpoint
 (active-scan; one requirement set per run, the wire is chosen by it) and leaves `checks.json` files under `runs/<run>/mcp/conformance/<n>/`. `down` removes the run's target and Node
 tool containers by label. `mcp_results.py` turns all of it into `MCP-` candidates.
 
@@ -92,6 +92,7 @@ ENDPOINT_SCHEMA = "deep-qa/mcp-endpoint@1"
 INVOCATION_SCHEMA = "deep-qa/mcp-invocation@1"
 MODERN_REVISION = "2026-07-28"
 REQUIREMENTS = (MODERN_REVISION, "2025-11-25")
+RESULTS_DIR = "/out/results"         # the suite writes `checks.json` only when it is given `--output-dir` (`server --help`, 0.2.0-alpha.12; `--output json` does not exist), and `/out` is the numbered folder it runs in
 ERA_CHOICES = ("auto", "legacy", "modern")
 UPSTREAM_CHOICES = ("legacy", "modern")      # never `auto`: it may spawn a stdio target twice (PF-34)
 INVENTORY_DEADLINE = 900.0               # seconds for every call of one inventory together: MAX_PAGES of slow pages cannot run for hours
@@ -107,7 +108,6 @@ VALUE_FLAGS = frozenset(("--server-url", "--tool-args-json", "--tool-arg", "--pr
 
 _DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}", re.ASCII)
 _TOOL_NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:/@-]{0,127}", re.ASCII)
-_SCENARIO_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,99}", re.ASCII)
 _CURSOR_RE = re.compile(r"[A-Za-z0-9_=.:+/-]{1,512}", re.ASCII)
 _PROMPT_ARG_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}=[^\s;|&<>$`()]{0,512}")
 _URI_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]{0,30}:[^\s;|&<>$`()\"'\\]{0,1000}")
@@ -241,15 +241,15 @@ def classify_exit(code: int, stderr: str) -> str:
 
 
 def conformance_argv(url: str, requirements: str, scenario: Optional[str] = None) -> List[str]:
-    """The words after the conformance program: `server --url URL --requirements REV [--scenario S]`. The wire follows the requirement set (a dated revision up to 2025-11-25 is the
-    stateful lifecycle, 2026-07-28 the stateless one), so one run says nothing about the other. ValueError for a revision that is not one of `REQUIREMENTS`."""
+    """The words after the conformance program: `server --url URL --requirements REV --output-dir /out/results`. The wire follows the requirement set (a dated revision up to 2025-11-25 is the
+    stateful lifecycle, 2026-07-28 the stateless one), so one run says nothing about the other. The suite writes `checks.json` only when it is given `--output-dir`. ValueError for a revision that is
+    not one of `REQUIREMENTS`, and for a `scenario`: the suite refuses `--requirements` together with `--scenario` ("a requirement set already fixes which scenarios run", recorded live, task 19)."""
     if requirements not in REQUIREMENTS:
         raise ValueError("--requirements is one of %s" % ", ".join(REQUIREMENTS))
-    cmdkit.split_url(url, "the server URL")
-    words = ["server", "--url", url, "--requirements", requirements]
     if scenario is not None:
-        words += ["--scenario", _check_text(scenario, _SCENARIO_RE, "the scenario")]
-    return words
+        raise ValueError("--scenario cannot be combined with --requirements: the suite refuses it (a requirement set already fixes which scenarios run). Run the whole set; every scenario leaves its own result folder")
+    cmdkit.split_url(url, "the server URL")
+    return ["server", "--url", url, "--requirements", requirements, "--output-dir", RESULTS_DIR]
 
 
 def bridge_command(launch: "target_run.Launch", lock: dict, *, upstream: str = "legacy") -> List[str]:
@@ -953,7 +953,10 @@ def cmd_conformance(args: argparse.Namespace, root: Path, environ: Mapping[str, 
     assert ctx.endpoint is not None
     run_dir = ctx.run_dir
     requirements = args.requirements
-    words = conformance_argv(ctx.endpoint.url, requirements, args.scenario)
+    try:
+        words = conformance_argv(ctx.endpoint.url, requirements, args.scenario)
+    except ValueError as exc:
+        raise Stop(2, str(exc))
     base = ctx.surface_dir / "conformance"
     base.mkdir(parents=True, exist_ok=True)
     number, folder = cmdkit.out_dir(base, create=not ctx.dry)
@@ -1030,7 +1033,7 @@ def build_parser() -> argparse.ArgumentParser:
     common_args(p)
     p.add_argument("--target", metavar="mcp:NAME", help="the mcp target (default: the only one of the scope)")
     p.add_argument("--requirements", required=True, choices=REQUIREMENTS, help="the requirement set, which also fixes the wire")
-    p.add_argument("--scenario", help="one scenario")
+    p.add_argument("--scenario", help="refused: the suite does not take one scenario together with a requirement set (kept so that the refusal has a name)")
     p.set_defaults(func=cmd_conformance)
     p = sub.add_parser("down", help="remove the run's target and Node tool containers", allow_abbrev=False)
     p.add_argument("--run", required=True)

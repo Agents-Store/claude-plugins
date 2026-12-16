@@ -57,6 +57,9 @@ LEVEL = {"wire-schema": 1, "protocol-violation": 1, "tool-error-trace": 1, "serv
 STRUCTURE_SCENARIOS = ("tools-list", "resources-list", "prompts-list", "caching", "dns-rebinding-protection")
 # Scenarios that do not cross `mcp-proxy`: the server asks the client (elicitation, sampling, roots).
 BRIDGE_SCENARIO = re.compile(r"(?:^|-)(?:elicitation|sampling|roots)(?:-|$)")
+# Scenarios about the HTTP layer of the server (its `Host` and `Origin` checks). A stdio server has no HTTP layer: through `mcp-proxy` the layer that answers is the proxy's, which accepts any `Host`
+# (recorded live, task 19: `dns-rebinding-protection` fails on a clean FastMCP stdio server bridged by mcp-proxy 6.11.8), so a bridged run says nothing about the server here.
+HTTP_LAYER_SCENARIOS = ("dns-rebinding-protection",)
 WIRE_CHECK, HARNESS_CHECK = "wire-schema-valid", "wire-schema-harness-error"
 FAILURE = "FAILURE"
 PASS_STATUSES = ("SUCCESS", "INFO", "WARNING")
@@ -101,7 +104,8 @@ def classify_check(scenario: str, check: Mapping[str, Any], *, bridged: bool) ->
     """How one check of the conformance suite counts: `pass`, `fail`, `not_applicable`, `skipped_bridge`, `harness_error` or `unknown`.
 
     - `wire-schema-harness-error` that fails is the suite's own failure: `harness_error` (a failed run, never a finding against the server), in any scenario.
-    - A scenario that needs `mcp-proxy` to carry a request from the server to the client (elicitation, sampling, roots) is `skipped_bridge` when the server is bridged, whatever it answered.
+    - A scenario that needs `mcp-proxy` to carry a request from the server to the client (elicitation, sampling, roots), or that tests the server's HTTP layer (`HTTP_LAYER_SCENARIOS`: the layer of a
+      bridged stdio server is the proxy's), is `skipped_bridge` when the server is bridged, whatever it answered.
     - A check that did not fail is `pass` when its status is `SUCCESS`, `INFO` or `WARNING` (`SKIPPED` is `not_applicable`); any other status (none, a bool, an empty or new word) is `unknown`, never `pass`.
     - A failed `wire-schema-valid` is `fail` in every scenario: an invalid message is the server's, whichever fixed tool the scenario names.
     - A failed check of a structure scenario (`STRUCTURE_SCENARIOS`) is `fail`.
@@ -112,7 +116,7 @@ def classify_check(scenario: str, check: Mapping[str, Any], *, bridged: bool) ->
     scenario = _str(scenario)
     if check_id == HARNESS_CHECK and status == FAILURE:
         return "harness_error"
-    if bridged and BRIDGE_SCENARIO.search(scenario):
+    if bridged and (BRIDGE_SCENARIO.search(scenario) or scenario in HTTP_LAYER_SCENARIOS):
         return "skipped_bridge"
     if status != FAILURE:
         if status == "SKIPPED":
@@ -366,7 +370,8 @@ class _Collector:
                     if outcome == "unknown":
                         self.note("a check of %s with a status this importer does not know was not scored: %s" % (scenario, _clip(check.get("status"), 40)))
                     if outcome in ("not_applicable", "skipped_bridge") and _str(check.get("status")).upper() == FAILURE:
-                        reason = "bound to the suite's reference server" if outcome == "not_applicable" else "does not cross the bridge"
+                        reason = ("bound to the suite's reference server" if outcome == "not_applicable" else
+                                  "the HTTP layer is the bridge's" if scenario in HTTP_LAYER_SCENARIOS else "does not cross the bridge")
                         self.set_aside[(scenario, reason)] = self.set_aside.get((scenario, reason), 0) + 1
                     if outcome != "fail":
                         continue

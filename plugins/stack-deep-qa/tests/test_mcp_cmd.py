@@ -234,12 +234,46 @@ class Builders(Base):
         self.assertEqual(self.last_json()["result"], "misspelled_flag")
         self.assertEqual(self.notes[-1][1]["status"], "failed")
 
-    def test_conformance_argv_names_the_requirement_set(self):
-        self.assertEqual(mcp_cmd.conformance_argv(LOOP, "2026-07-28"), ["server", "--url", LOOP, "--requirements", "2026-07-28"])
-        self.assertEqual(mcp_cmd.conformance_argv(LOOP, "2025-11-25", "tools-list")[-2:], ["--scenario", "tools-list"])
+    def test_the_recorded_initialize_answers_of_a_server_that_speaks_both_eras_read_as_each_era(self):          # FastMCP 4.2.9 behind mcp-proxy 6.11.8, Inspector 2.19.0 (task 19)
+        for name, version, era in (("inspector-initialize-auto.json", "2026-07-28", "modern"), ("inspector-initialize-legacy.json", "2025-11-25", "legacy")):
+            answer = json.loads((FIXTURES / "mcp/live" / name).read_text())
+            self.assertEqual(set(answer), {"result"})                                           # the Inspector wraps the answer in `result`, as the hand-made fixture of Task 7 does
+            self.assertEqual(answer["result"]["protocolVersion"], version, name)
+            self.assertEqual(mcp_cmd.era_of(answer["result"]["protocolVersion"]), era)
+            self.assertEqual(answer["result"]["serverInfo"], {"name": "acme-clean", "version": "4.2.9"})
+            self.assertTrue({"tools", "resources", "prompts"} <= set(answer["result"]["capabilities"]))
+        listing = json.loads((FIXTURES / "mcp/live/inspector-tools-list.json").read_text())
+        self.assertEqual(sorted(t["name"] for t in listing["result"]["tools"]), ["echo", "lookup_order", "total"])
+        self.assertTrue(all(t["inputSchema"]["type"] == "object" for t in listing["result"]["tools"]))
+        counter = (FIXTURES / "mcp/live/starts-counter.txt").read_text().splitlines()
+        self.assertEqual(len(counter), 2)                                                       # one start per bridge (`up`, then `up --upstream modern` after `down`), after more than a dozen Inspector calls of every era
+        self.assertTrue(all(line.startswith("start pid=") for line in counter))
+
+    def test_conformance_argv_names_the_requirement_set_and_the_results_folder(self):
+        words = mcp_cmd.conformance_argv(LOOP, "2026-07-28")
+        self.assertEqual(words, ["server", "--url", LOOP, "--requirements", "2026-07-28", "--output-dir", mcp_cmd.RESULTS_DIR])
         for bad in (("latest", None), ("2025-11-25", "a b"), ("2025-11-25", "../x"), ("2025-11-25", "UP")):
             with self.assertRaises(ValueError, msg=bad):
                 mcp_cmd.conformance_argv(LOOP, *bad)
+
+    def test_every_flag_of_the_conformance_command_is_one_the_real_suite_lists(self):          # the help of `conformance server` at 0.2.0-alpha.12, recorded live (task 19)
+        help_text = (FIXTURES / "mcp/live/conformance-server-help.txt").read_text()
+        flags = [w for w in mcp_cmd.conformance_argv(LOOP, "2026-07-28") if w.startswith("--")]
+        for flag in flags:
+            self.assertRegex(help_text, r"(?m)^\s+(?:-\w, )?%s\b" % re.escape(flag), flag)
+        self.assertNotRegex(help_text, r"--output\s+<")                                    # `--output json` does not exist: only `--output-dir`
+        self.assertRegex(help_text, r"-o, --output-dir <path>\s+Save results to this directory")
+
+    def test_a_scenario_is_refused_because_the_real_suite_refuses_it_with_a_requirement_set(self):
+        recorded = (FIXTURES / "mcp/live/conformance-requirements-with-scenario.txt").read_text()
+        self.assertIn("--requirements cannot be combined with --scenario", recorded)
+        with self.assertRaises(ValueError) as caught:
+            mcp_cmd.conformance_argv(LOOP, "2026-07-28", "tools-list")
+        self.assertIn("cannot be combined", str(caught.exception))
+        self.endpoint()
+        self.assertEqual(self.main("conformance", "--run", RUN, "--requirements", "2026-07-28", "--scenario", "tools-list"), 2)
+        self.assertEqual(self.fake.commands(), [])                                                # nothing was started
+        self.assertIn("cannot be combined", self.err.getvalue())
 
     def test_a_data_value_is_never_recorded_in_a_call_file_argv(self):
         words = mcp_cmd.inspector_argv(DEMO_URL, "tools/call", era="legacy", tool="echo", args_json='{"text":"%s"}' % SECRET, cursor="abc")
@@ -907,10 +941,10 @@ class Conformance(Base):
         self.endpoint()
 
     def test_the_suite_runs_in_its_own_container_with_a_writable_results_folder(self):
-        self.assertEqual(self.main("conformance", "--run", RUN, "--requirements", "2026-07-28", "--scenario", "tools-list"), 0, self.err.getvalue())
+        self.assertEqual(self.main("conformance", "--run", RUN, "--requirements", "2026-07-28"), 0, self.err.getvalue())
         command = self.fake.commands()[0]
         words = command[command.index("server"):]
-        self.assertEqual(words, ["server", "--url", LOOP, "--requirements", "2026-07-28", "--scenario", "tools-list"])
+        self.assertEqual(words, ["server", "--url", LOOP, "--requirements", "2026-07-28", "--output-dir", "/out/results"])
         self.assertEqual(command[command.index("--name") + 1], "qa-%s-node-conformance" % RUN)
         mounts = [command[i + 1] for i, w in enumerate(command) if w == "-v"]
         writable = [m for m in mounts if m.endswith(":/out:rw")]
@@ -921,7 +955,7 @@ class Conformance(Base):
         self.assertEqual(guard[guard.index("--class") + 1], "active-scan")
         self.assertTrue((self.run_dir / "mcp/conformance/1/results").is_dir())
         invocation = json.loads((self.run_dir / "mcp/conformance/1/invocation.json").read_text())
-        self.assertEqual((invocation["requirements"], invocation["era"], invocation["bridged"], invocation["scenario"]), ("2026-07-28", "modern", True, "tools-list"))
+        self.assertEqual((invocation["requirements"], invocation["era"], invocation["bridged"], invocation["scenario"]), ("2026-07-28", "modern", True, None))
         self.assertEqual(self.notes[-1][1]["scanner"], "conformance")
         self.assertEqual(self.notes[-1][1]["status"], "ran")
         self.assertEqual(self.notes[-1][1]["results"], 2)                                                 # the checks of checks.json, not the exit code

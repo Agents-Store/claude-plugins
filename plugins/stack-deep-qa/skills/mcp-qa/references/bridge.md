@@ -36,6 +36,10 @@ recorded in `endpoint.json` as `upstream`. A modern-only server is reached with 
 whose hint names the next step, `mcp_cmd.py down`, then `mcp_cmd.py up --upstream modern` (or `legacy`), then the inventory again. Nothing restarts by itself. An `http` target has no
 bridge and no `--upstream`.
 
+**The scope needs a loopback host target.** The commands of the bridge and of the Inspector name the loopback address of the target's own namespace, and the guard judges it like any host: a scope with only the
+`mcp` target refuses them with `argv-out-of-scope` (recorded live). The scope of a live run holds `- id: local-ip`, `kind: host`, `match` the loopback address, `env: local`, the classes of the target
+(`tests/live/mcp_cli_live.py`, `LOOPBACK_TARGET`).
+
 ## Files
 
 `runs/<run>/mcp/` holds:
@@ -88,3 +92,11 @@ no answer to read: `unparsed`, `output_too_large`, a wrong era (`era_mismatch`) 
 | `tool-error-trace` | a `tools/call` that failed with exit 5 whose text holds a stack trace or an absolute path of the server's own machine | 1 | medium |
 
 Every candidate carries `env.spec_revision` and `env.protocol_era` and an evidence file `evidence/mcp/<sig16>.json` with `protocolEra`.
+
+## Recorded live (task 19)
+
+- The Inspector 2.19.0 installed with `npm ci --ignore-scripts` works: its `postinstall` never ran, and a `tools/list` call with the plugin's environment (`inspector_env`, `HOME` a real folder instead of the tmpfs) left nothing
+  in that folder: no `.mcp-inspector`, no secrets file with the `memory` store (`tests/fixtures/mcp/live/inspector-home-listing.txt`). So `npm_scripts` stays false in the lock.
+- The clean FastMCP 4.2.9 server behind the bridge: 5 Inspector calls for a full inventory (about 3 seconds), conformance 2026-07-28 about 7 seconds (178 checks, 50 scenarios) and 2025-11-25 about 1 second (33 scenarios).
+- A tool of the buggy server whose name or parameter reads as free-form input (`run_command`, `execute_sql(sql)`) is an `excessive-permissions` candidate (E3, E7); `read_file(path)` is E9; a tool with no annotations is E8. The
+  clean server's tools carry `readOnlyHint` and plain names, and the permissions check finds nothing on it.

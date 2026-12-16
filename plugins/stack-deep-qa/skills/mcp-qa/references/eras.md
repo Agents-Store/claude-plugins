@@ -26,3 +26,21 @@ revision of the run that produced it, so the same failing check under both wires
 
 Candidate fields: `env.spec_revision` (the dated revision: the version the server answered, or the requirement set of the conformance run) and `env.protocol_era` (`legacy` or `modern`);
 the evidence file has `protocolEra` and `specRevision`.
+
+## What the live run recorded (task 19)
+
+FastMCP 4.2.9 (`tests/live/fixtures/mcp_clean`, stdio, behind `mcp-proxy` 6.11.8) serves both eras from one process, as its documentation says:
+
+| Inspector `--protocol-era` | `protocolVersion` of the answer | recorded |
+|---|---|---|
+| `auto` | `2026-07-28` (modern) | `tests/fixtures/mcp/live/inspector-initialize-auto.json` |
+| `legacy` | `2025-11-25` | `tests/fixtures/mcp/live/inspector-initialize-legacy.json` |
+| `modern` | `2026-07-28` | |
+
+The bridge's own `--upstreamProtocol` made no difference to a FastMCP server (`legacy` and `modern` both answered every era); a server that speaks one era only is the case the flag exists for, and no fixture
+here is one. Whether the Python proxy (a different program from `mcp-proxy`) serves a modern server was not tested and stays unproven.
+
+**Starts of a stdio target.** `mcp-proxy` starts the stdio server once, when the bridge starts, and not again for any Inspector call: the counter file of the fixture (`/scratch/starts.txt`, one line per process
+start) held one line after `up`, after an `auto` initialize, after `legacy` and `modern` inventories and after two conformance runs, and one more line after the next `up`
+(`tests/fixtures/mcp/live/starts-counter.txt`). Started by hand with `--upstreamProtocol auto` the bridge also started the server once, and answered `auto`, so the "spawns the target twice" risk of the
+research notes belongs to the Inspector's own stdio transport, which this plugin never uses (the Inspector always talks HTTP to the bridge). The plugin still never passes `auto` upstream.
