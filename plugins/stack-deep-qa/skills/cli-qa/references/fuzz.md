@@ -17,7 +17,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/cli_results.py" --root . candidates --run "
 ## Seeds
 
 `corpus` reads `runs/<run>/cli/tree.json` and writes `runs/<run>/cli/fuzz/seeds.json` (under `.deep-qa/`, never in the plugin tree; at most 300 seeds and 256 KiB): the bare command (`missing-required`
-when the command has a required argument), each flag alone with a typed placeholder, the boundary values of every flag that takes a value (empty, `0`, `-1`, 2^31, 2^63, a string of 1,000 characters, a path
+when the command has a required argument), each flag alone with a typed placeholder, the boundary values of every flag that takes a value and of every positional argument of a command, the others getting a plain word (empty, `0`, `-1`, 2^31, 2^63, a string of 1,000 characters, a path
 with `..`), flags whose help says they exclude each other, and one standard-input blob. Every seed is built **at run time from fragments and the run's nonce**: no corpus of attack strings is kept in a file, a
 fixture or a test. The standard-input seed is for `cli_cmd.py run --stdin FILE` (the Go and Python harnesses fuzz the command line).
 
@@ -70,5 +70,17 @@ A fuzz run that did not finish (a timeout, a build that failed, no execution cou
 input, whether it was minimized and how often it reproduced. The output of the container is untrusted: it goes through `termtext.clean`, the document is masked on its parsed form, and the raw bytes
 go only to `quarantine/fuzz-<n>.raw` (mode 0600).
 
-UNVERIFIED until Task 19 (fallback in brackets): the Go driver's output lines (`Failing input written to`, `execs:`); `go test` in a read-only image with `GOTMPDIR` in the scratch folder; Hypothesis'
-final replay writes the minimal `crash.json` (a flaky replay is a note and not a candidate).
+## Recorded live (task 19)
+
+Go 1.27.4 on the vendored Cobra fixture (`tests/fixtures/cli/live/go-fuzz-output.txt`, `go-replay-recovered-panic.txt`): the driver's lines are `fuzz: elapsed: Ns, gathering baseline coverage: 0/29 completed`,
+`fuzz: elapsed: Ns, execs: N (N/sec), new interesting: N (total: N)`, then `--- FAIL: FuzzRun`, a `testing.go:N: panic: ...` line inside it, the stack and `Failing input written to testdata/fuzz/FuzzRun/<hash>`. `go test` ran in a
+read-only root with the caches in the scratch folder, no network and the vendored modules (`-mod=vendor`). Without a boundary seed for the positional argument the crash `greet ""` was found by the fuzzer itself in one run
+of four (4,000 to 90,000 executions, 4 to 8 seconds, `Failing input written to testdata/fuzz/FuzzRun/<hash>`); with the seed (`greet ""` is a boundary seed of that fixture) the same run showed two shapes: Go failed the seed while gathering the baseline,
+`failure while testing seed corpus entry: FuzzRun/deepqa-seed-036`, the name the harness wrote (three ASCII digits), `gathering baseline coverage: 37/64 completed` (`go-fuzz-output-seed-failure.txt`), or the baseline
+completed and the crash came out of the first second of fuzzing with `Failing input written to testdata/fuzz/FuzzRun/<hash>` (`go-fuzz-output-failing-input.txt`). Both are read. Either way the crash was confirmed 2 of 2 and the candidate is `fuzz-crash`. **A replay of the stored input goes through `testing.tRunner`, and Go 1.27.4 then writes
+`panic: ... [recovered, repanicked]`**: the two reproductions were compared with the original by signature and "crashed differently", so no crash was ever confirmed until `go_signal` cut that suffix. No
+`minimizing` line appeared (a seed failure is never shrunk), so `minimized` stayed false.
+The Python harness (Hypothesis 6.173.2 on `main(argv)`) found the crash of a program with no other defect (`greet ""`, from the boundary seed of its positional argument), and a program that hangs inside `main` leaves the run `incomplete`, never clean: the
+budget is checked between examples, not inside one, and the wall-clock limit of the call ended it (`no exit within 320 seconds`).
+Still pending: the scratch disk use of a one-hour Go fuzz cache, Go's `-timeout` for budgets over 600 seconds, and Hypothesis' behaviour on a
+failing explicit example or a `Flaky` ending.

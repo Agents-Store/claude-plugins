@@ -74,6 +74,7 @@ BUILD_SLACK = 300.0                             # seconds a build and the minimi
 REPLAY_TIMEOUT = 300.0
 OUT_LIMIT = 400 * 1024                          # bytes read of the driver's output; more is `too_large`: incomplete
 MAX_SEEDS = 300
+MAX_POSITIONALS = 3                  # positional arguments of one command that get boundary seeds
 MAX_SEED_BYTES = 256 * 1024                     # the whole stored corpus
 LONG_LENGTH = 1000                              # `cli_cmd.MAX_WORD` is 1024: a seed can still be run by `cli_cmd.py run`
 MAX_FLAGS_PER_NODE = 40
@@ -103,6 +104,7 @@ _GO_MINIMIZING_RE = re.compile(r"^\s*fuzz: (?:elapsed: [^,\n]*, )?minimizing\b",
 _GO_SEED_RE = re.compile(r"failure while testing seed corpus entry: (\S+)")
 _GO_SEED_OURS_RE = re.compile(r"%s/%s([0-9]{1,6})" % (GO_FUZZ_NAME, re.escape(GO_SEED_PREFIX)), re.ASCII)      # ASCII digits only: `\d` would take an Arabic-Indic digit too
 _GO_PANIC_RE = re.compile(r"^\s*(?:testing\.go:\d+:\s*)?(panic: .+)$", re.M)
+_GO_RECOVERED_RE = re.compile(r"\s*\[recovered[^\]\n]*\]\s*$")
 _GO_TERMINATED_RE = re.compile(r"^\s*(fuzzing process (?:hung or )?terminated unexpectedly:? .+)$", re.M)
 _GO_FRAME_RE = re.compile(r"(%s/[A-Za-z0-9_./-]+\.go):(\d+)" % re.escape(PROJECT_DIR))
 _GO_BYTES_RE = re.compile(r'^\[\]byte\(("(?:[^"\\\n]|\\.)*")\)\s*$', re.M)
@@ -171,7 +173,7 @@ def seeds(tree: Mapping[str, Any], *, nonce: str = "0") -> List[Seed]:
     """The seeds of a command tree (`cli_discover.py tree`'s `tree.json`): in the order of their priority, at most `MAX_SEEDS` of them and `MAX_SEED_BYTES` bytes in all.
 
     For each command (a node whose path is plain words): the bare command (`missing-required` when the command has a required argument); each flag alone with a typed placeholder (a
-    flag with no value alone); two flags that the help says exclude each other, both given; then the boundary values of every flag that takes a value. One `stdin` seed on the root command. Flag names are
+    flag with no value alone); two flags that the help says exclude each other, both given; then the boundary values of every flag that takes a value and of every positional argument (the others of that command get a plain word). One `stdin` seed on the root command. Flag names are
     checked against `cli_discover.FLAG_RE` again (a name that is not plain is never an argv word); a seed that would not be a valid run (more than 64 words, a word over 1024 characters) is left out."""
     nodes = [n for n in (tree.get("nodes") if isinstance(tree, Mapping) else []) or [] if isinstance(n, Mapping)]
     plain: List[Tuple[List[str], Mapping[str, Any]]] = []
@@ -211,6 +213,10 @@ def seeds(tree: Mapping[str, Any], *, nonce: str = "0") -> List[Seed]:
             if kind and kind != "bool":
                 for _label, value in boundary_values(nonce):
                     groups["boundary"].append(_seed("boundary", path + [name, value]))
+        arguments = [a for a in node.get("args") or [] if isinstance(a, Mapping) and isinstance(a.get("name"), str)][:MAX_POSITIONALS] if path else []
+        for index in range(len(arguments)):                                     # the boundary values of every positional argument too (`greet ""`): the live Go fuzz found its crash only by luck without them
+            for _label, value in boundary_values(nonce):
+                groups["boundary"].append(_seed("boundary", path + [value if at == index else "qa-" + nonce for at in range(len(arguments))]))
         if not path:
             groups["stdin"].append(_seed("stdin", path, stdin_blob(nonce)))
     found: List[Seed] = []
@@ -339,6 +345,12 @@ class GoReport:
     problem: str = ""
 
 
+def go_signal(line: str) -> str:
+    """The signature of a `panic:` (or worker) line without the ` [recovered]` or ` [recovered, repanicked]` that Go appends when a panic passes through `testing`: the fuzz run and the replay of the
+    same input say the same panic with and without it (recorded live, task 19: with it the replay "crashed differently" and no crash reproduced)."""
+    return importkit.signature(_GO_RECOVERED_RE.sub("", line))
+
+
 def parse_go_output(text: str, exit_code: Optional[int]) -> GoReport:
     """What `go test -fuzz` said, read from its CLEANED output. A fuzz run is finished when it ended with `PASS` and an execution count (exit 0), or with a failing input (exit 1: `Failing input written to
     testdata/fuzz/FuzzRun/<name>`); an exit 1 that wrote none is a build failure or an error of the driver, never a clean run. The signal is the first `panic:` line, else the worker's `terminated
@@ -361,7 +373,7 @@ def parse_go_output(text: str, exit_code: Optional[int]) -> GoReport:
         report.input_name = failing.group(2)
         report.minimized = _GO_MINIMIZING_RE.search(text) is not None
         found = _GO_PANIC_RE.search(text) or _GO_TERMINATED_RE.search(text)
-        report.signal = importkit.signature(found.group(1)) if found else "the fuzz target failed"
+        report.signal = go_signal(found.group(1)) if found else "the fuzz target failed"
         start = found.end() if found else 0
         for frame in _GO_FRAME_RE.finditer(text, start):
             rel = frame.group(1)[len(PROJECT_DIR) + 1:]
@@ -384,7 +396,7 @@ def parse_go_output(text: str, exit_code: Optional[int]) -> GoReport:
         if found is None:
             report.problem = "a seed corpus entry failed (%s) and the output has no panic or worker line that can be read" % report.seed_name
             return report
-        report.signal = importkit.signature(found.group(1))
+        report.signal = go_signal(found.group(1))
         for frame in _GO_FRAME_RE.finditer(text, found.end()):
             rel = frame.group(1)[len(PROJECT_DIR) + 1:]
             if rel.rsplit("/", 1)[-1] != GO_HARNESS_FILE and not rel.startswith("vendor/"):
@@ -994,7 +1006,7 @@ def judge_go_replay(outcome: "cli_cmd.Outcome") -> Verdict:
         verdict.why = "the replay passed"
         return verdict
     found = _GO_PANIC_RE.search(text) or _GO_TERMINATED_RE.search(text)
-    verdict.signal = importkit.signature(found.group(1)) if found else "the fuzz target failed"
+    verdict.signal = go_signal(found.group(1)) if found else "the fuzz target failed"
     for frame in _GO_FRAME_RE.finditer(text, found.end() if found else 0):
         rel = frame.group(1)[len(PROJECT_DIR) + 1:]
         if rel.rsplit("/", 1)[-1] != GO_HARNESS_FILE and not rel.startswith("vendor/"):

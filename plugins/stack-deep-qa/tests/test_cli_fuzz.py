@@ -669,7 +669,57 @@ class GoRun(FuzzBase):
         self.assertEqual(self.notes, [])
 
 
+class LiveRecordings(unittest.TestCase):
+    """What Go 1.27.4 printed for the live Cobra fixture (task 19, `tests/fixtures/cli/live/`)."""
+
+    def test_the_real_output_of_a_failing_seed_names_the_seed_and_the_panic(self):
+        text = (FIXTURES / "cli/live/go-fuzz-output-seed-failure.txt").read_text()                # Go 1.27.4: `greet ""` is a boundary seed and Go failed it while it gathered the baseline coverage
+        self.assertIn("failure while testing seed corpus entry: FuzzRun/deepqa-seed-", text)
+        report = cli_fuzz.parse_go_output(text, 1)
+        self.assertEqual((report.finished, report.problem, report.input_name), (True, "", None))
+        self.assertRegex(report.seed_name, r"^FuzzRun/deepqa-seed-\d{3}$")                         # the name the harness wrote, three ASCII digits
+        self.assertEqual(report.seed_index, int(report.seed_name[-3:]))
+        self.assertEqual(report.signal, "panic: runtime error: slice bounds out of range [:N] with length N")
+        self.assertEqual(report.first_frame, "main.go:27")
+
+    def test_the_real_output_of_a_crash_found_while_fuzzing_names_the_failing_input(self):
+        text = (FIXTURES / "cli/live/go-fuzz-output-failing-input.txt").read_text()              # the same crash, found by the fuzzer in the first seconds
+        report = cli_fuzz.parse_go_output(text, 1)
+        self.assertEqual((report.finished, report.problem, report.seed_name), (True, "", None))
+        self.assertRegex(report.input_name, r"^[0-9a-f]{16}$")
+        self.assertEqual(report.signal, "panic: runtime error: slice bounds out of range [:N] with length N")
+        self.assertEqual(report.first_frame, "main.go:27")
+        self.assertGreater(report.executions, 1000)
+
+    def test_the_real_fuzz_progress_lines_give_the_execution_count(self):
+        text = "fuzz: elapsed: 3s, execs: 50019 (16669/sec), new interesting: 94 (total: 123)\nfuzz: elapsed: 8s, execs: 86389 (5882/sec), new interesting: 110 (total: 139)\n--- FAIL: FuzzRun (8.12s)\n    Failing input written to testdata/fuzz/FuzzRun/1d4ada0a6f90e5c0\n"   # the lines of an earlier recorded run (Go 1.27.4)
+        report = cli_fuzz.parse_go_output(text, 1)
+        self.assertEqual((report.finished, report.executions, report.input_name), (True, 86389, "1d4ada0a6f90e5c0"))
+
+    def test_a_replay_that_goes_through_testing_says_recovered_and_is_the_same_crash(self):
+        replay = (FIXTURES / "cli/live/go-replay-recovered-panic.txt").read_text()
+        line = cli_fuzz._GO_PANIC_RE.search(replay).group(1)
+        self.assertIn("[recovered, repanicked]", line)                                          # Go 1.27.4 appends it when the panic passes through `testing.tRunner`
+        fuzzed = cli_fuzz._GO_PANIC_RE.search((FIXTURES / "cli/live/go-fuzz-output-seed-failure.txt").read_text()).group(1)
+        self.assertNotIn("recovered", fuzzed)
+        self.assertEqual(cli_fuzz.go_signal(line), cli_fuzz.go_signal(fuzzed))                   # without this the replay "crashed differently" and no crash was ever confirmed
+        self.assertEqual(cli_fuzz.go_signal("panic: boom [recovered]"), "panic: boom")
+        self.assertEqual(cli_fuzz.go_signal("panic: [recovered] in the middle"), "panic: [recovered] in the middle")        # only the suffix is cut
+
+
 class Seeds(unittest.TestCase):
+    def test_a_positional_argument_gets_the_boundary_values_the_empty_one_included(self):          # `greet ""` of the live Go fixture was found only by luck of the fuzzer without it (task 19)
+        tree = {"nodes": [{"path": [], "flags": [], "args": [{"name": "COMMAND", "required": True}]},
+                          {"path": ["greet"], "flags": [], "args": [{"name": "NAME", "required": True}]},
+                          {"path": ["config", "set"], "flags": [], "args": [{"name": "KEY", "required": True}, {"name": "VALUE", "required": True}]}]}
+        found = {s.argv for s in cli_fuzz.seeds(tree, nonce="n0nc3") if s.kind == "boundary"}
+        self.assertIn(("greet", ""), found)
+        self.assertIn(("greet", "-1"), found)
+        self.assertIn(("config", "set", "", "qa-n0nc3"), found)                                      # one positional at a time, the others plain
+        self.assertIn(("config", "set", "qa-n0nc3", ""), found)
+        self.assertFalse(any(argv[:1] == () or argv[:1] == ("COMMAND",) for argv in found))           # the root's COMMAND is the words of the tree, not an argument to fuzz
+        self.assertEqual(len([a for a in found if a[:1] == ("greet",)]), 7)
+
     def test_seeds_cover_the_boundary_classes_and_respect_the_size_cap(self):
         found = cli_fuzz.seeds(TREE, nonce="n0nc3")
         kinds = {s.kind for s in found}
