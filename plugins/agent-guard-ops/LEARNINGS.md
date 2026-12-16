@@ -46,13 +46,20 @@ Heredocs are found two ways, line by line as in 1.0.5 and by a scan that follows
 backticks, comments, `${…}` and arithmetic, and the command asks if either reading asks. A body that `bash`, `sh`, `ssh`
 or `docker exec … sh` reads is checked as commands. The text of a comment, and the inside of a doubtful test, are read
 as commands in their place, one subshell deeper, so the folder and the remote server around them count; a substitution
-after a `cd` is read in that folder. The end of `$( … )` knows `${…}`, case patterns and line continuations. 134 new
-cases (92 asks), 2 changed, 54 mutants. Measured on 6000 commands from the last sessions here: the same 91 asks as
+after a `cd` is read in that folder. The end of `$( … )` knows `${…}`, case patterns and line continuations. 143 new
+cases (97 asks), 2 changed, 59 mutants. Measured on 6000 commands from the last sessions here: the same 91 asks as
 1.0.5, not one more. Still open, as before: a brace list (`rm -rf {/etc,/tmp/x}`) and a variable set earlier in the same
 command (`X=/etc; rm -rf "$X"`) are not expanded.
 
+**The security review of the commit** found the last three. Whether a shell reads a heredoc body was decided from the
+text in front of `<<` on its own line only, so `<<EOF bash`, a `bash \` on the line before and `bash -c "$(cat)" <<EOF`
+passed, as they did in 1.0.5; a `-c` anywhere on the line counted as "the shell reads no stdin"; and a broad `except
+Exception` in a docker or git lookup could swallow the time limit. Now the pipeline the heredoc feeds decides, before
+and after `<<` and across continued lines, `-c` or not, while a command beside it after `&&` or `;` does not (`bash x.sh
+&& cat > notes <<EOF` writes a file); and the time limit is a BaseException.
+
 **Found by:** the security-guidance review of the 1.0.5 merge (the first two); a probe of other quoting forms the
-same afternoon (ANSI-C); the code review of the fix (the rest); its re-review (the last round).
+same afternoon (ANSI-C); the code review of the fix (the rest); its re-review (the last round); the security review of the commit.
 
 ## 2026-12-16 — hooks: a command inside a group, a subshell or a function body passed unread
 

@@ -1062,4 +1062,30 @@ check 'a heredoc marker inside a continued ANSI-C string, then a quote over line
 echo '\''
 '\''; @RMRF@ @ETC@
 EOF' ask
+check 'a heredoc in front of the shell that reads it' '<<'\''EOF'\'' bash
+@RMRF@ @ETC@
+EOF' ask
+check 'a shell whose -c script reads the heredoc'  'bash -c "$(cat)" <<'\''EOF'\''
+@RMRF@ @ETC@
+EOF' ask
+check 'a shell on the line before its heredoc'     'bash \
+<<'\''EOF'\''
+@RMRF@ @ETC@
+EOF' ask
+check 'a heredoc that becomes the script of bash -c' 'bash -c "$(cat <<'\''EOF'\''
+@RMRF@ @ETC@
+EOF
+)"' ask
+check 'a shell after a command reads its heredoc'  'true && bash <<'\''EOF'\''
+@RMRF@ @ETC@
+EOF' ask
+check 'a script run beside a heredoc into a file'  'bash scripts/brief.sh 3 && cat > notes.md <<'\''EOF'\''
+Before the next step:
+pnpm payload migrate:fresh
+EOF' allow
+check 'an escaped blank and a hash make one word'  'echo a\ #@RMRF@ @ETC@' allow
+check 'a case inside a substitution, a hash in the same word' 'echo $(case x in a) echo hi;; esac)#@RMRF@ @ETC@' allow
+check 'a heredoc into a file, then a script'       'cat <<'\''EOF'\'' && bash x.sh
+@RMRF@ @ETC@ is text
+EOF' allow
 finish guard-bash.test.sh

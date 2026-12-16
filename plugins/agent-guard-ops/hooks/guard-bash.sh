@@ -12,7 +12,8 @@
 # and `xargs` run. A redirection in front of the command word (`} >file`, `2>/dev/null rm …`) is checked as well.
 # `$'…'` strings are decoded first (`$'\x72m'` is `rm`); `$"…"` is a double-quoted string. The substitutions inside
 # backticks (unescaped the way bash does), `eval`, `sh -c` and a heredoc body with an unquoted delimiter are read too;
-# a heredoc body that a shell reads (`bash <<EOF`, `ssh host <<EOF`, `docker exec -i c sh <<EOF`) is read as commands.
+# a heredoc body is read as commands when a shell or ssh stands anywhere in the pipeline it feeds (`bash <<EOF`,
+# `<<EOF bash`, `cat <<EOF | sh`, `ssh host <<EOF`, `docker exec -i c sh <<EOF`, `bash -c "$(cat)" <<EOF`).
 # Heredocs are found two ways, line by line and the way bash reads quotes, and a command asks if either reading asks.
 # The text of a comment, and the inside of a test that holds a `]]` word, are read as commands in their place: a
 # comment or a test end the splitter places where bash does not would hide one. A command that takes more than
@@ -268,8 +269,10 @@ class _Confused(Exception):
     """The text does not fit the splitter's model of `case`, `[[ … ]]` and comments."""
 
 
-class _TooSlow(Exception):
-    """The command took longer to read than TIME_LIMIT seconds."""
+class _TooSlow(BaseException):
+    """The command took longer to read than TIME_LIMIT seconds. A BaseException, so that no `except Exception` on the
+    way (a docker or git lookup that falls back to "unknown") swallows it and lets the analysis run past the hook's
+    own limit."""
 
 
 # The hook has 15 s (hooks.json); a hook that runs out of time decides nothing, and the command runs unchecked. So the
@@ -3110,28 +3113,57 @@ def _substitutions(text):
 HEREDOC_RE = re.compile(r"(?<!<)<<(?!<)-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
 
 
-SHELLS = ("bash", "sh", "zsh", "dash", "ksh")
+# A shell or ssh named as a word anywhere on a heredoc's command line: `bash`, `/bin/sh`, `ssh`, behind `sudo`, `env`, a
+# pipe or `-c`.
+SHELL_WORD_RE = re.compile(r"(?:^|[\s;&|(<>\"'`])(?:[\w.~/-]*/)?(?:bash|sh|zsh|dash|ksh|ssh)(?=$|[\s;&|)<>\"'`])")
 
 
-def _body_texts(before, quoted, body):
-    """What a heredoc body adds to the texts that are checked. All of it when a shell reads it: `bash <<EOF`, `ssh host
-    <<EOF` (a shell on the other end), `docker exec -i c sh <<EOF`. Otherwise the substitutions of a body whose
-    delimiter is not quoted, which bash runs (`cat <<EOF` with `$(…)` in it); nothing of a quoted body, which a
-    program reads as data (Python, SQL, a file's content). `before` is the text of the line in front of `<<`."""
-    # The command in front of `<<`: `(bash <<EOF`, `f() { bash <<EOF`, `a) bash <<EOF`; and a group that the heredoc
-    # feeds, `{ bash; } <<EOF`, `(cd x && bash) <<EOF`, read whole as one pipe stage.
+def _line_start(text, at):
+    """Where the command line holding text[at] starts: the lines it continues with a backslash count as its own."""
+    k = text.rfind("\n", 0, at)
+    while k > 0 and text[k - 1] == "\\":
+        k = text.rfind("\n", 0, k)
+    return k + 1
+
+
+def _pipeline_of(context, at):
+    """The texts of the pipeline that the heredoc at context[at] feeds: its own command (a whole `{ …; }` or `( … )`
+    group when the heredoc follows one), the stages piped into it, and the stages it pipes into (`cat <<EOF | bash`).
+    A command beside it, after `&&`, `||` or `;`, reads nothing of the body. The whole context when the splitter cannot
+    read it."""
     try:
-        pieces = split_segments_depth(before, aside=False)
+        pieces = split_segments_depth(context[:at], aside=False)
         segs = [(op, text) for op, text, _depth, _group in pieces]
-        texts = [segs[-1][1]] if segs else []
-        if segs and (not texts[0] or texts[0].split()[:1] == ["}"]):
-            texts += stage_before(segs, [group for _op, _text, _depth, group in pieces], len(segs) - 1)[0]
-        commands = [strip_wrappers(shlex.split(text, posix=True)) for text in texts if text]
-    except (ValueError, Unsafe):
-        commands = []
+        groups = [group for _op, _text, _depth, group in pieces]
+        texts, first = [], len(segs) - 1
+        if segs:
+            texts.append(segs[first][1])
+            if not segs[first][1] or segs[first][1].split()[:1] == ["}"] or segs[first][0] == ")":
+                more, first = stage_before(segs, groups, first)
+                texts += more
+            while first > 0 and segs[first][0] == "|":
+                more, first = stage_before(segs, groups, first)
+                texts += more
+        after = split_segments_depth(context[at:], aside=False)
+        for k, (op, text, _depth, _group) in enumerate(after):
+            if k and op != "|":
+                break
+            texts.append(text)
+        return texts
+    except (ValueError, Unsafe, _Confused):
+        return [context]
+
+
+def _body_texts(context, at, quoted, body):
+    """What a heredoc body adds to the texts that are checked. All of it when a shell may read it: a shell or ssh is
+    named as a word in the pipeline the heredoc feeds (_pipeline_of), in front of `<<` or after it, behind a pipe or a
+    redirection, `-c` included (`bash -c "$(cat)"` reads it, and so does `bash -c "$(cat <<EOF … )"`). `context` is the
+    heredoc's command line (the lines it continues, and what follows `<<` up to the body), `at` where `<<` stands in
+    it. A false alarm costs less there than a hidden command. Otherwise the substitutions of a body whose delimiter is
+    not quoted, which bash runs (`cat <<EOF` with `$(…)` in it), and nothing of a quoted body, which a program reads
+    as data (Python, SQL, a file's content)."""
     text = "\n".join(body)
-    if any(words and (program_name(words[0]) == "ssh" or "-c" not in words[1:] and any(
-            program_name(w) in SHELLS for w in words)) for words in commands):
+    if any(SHELL_WORD_RE.search(piece) for piece in _pipeline_of(context, at)):
         return [text]
     return [] if quoted else substitutions(text)
 
@@ -3141,6 +3173,9 @@ def _heredocs_by_line(command):
     next line. Wrong for a `<<` inside quotes or a comment, which opens nothing: the other reading covers that."""
     lines = command.split("\n")
     out, texts, i = [], [], 0
+    starts = [0]
+    for line in lines:
+        starts.append(starts[-1] + len(line) + 1)
     while i < len(lines):
         line = lines[i]
         out.append(line)
@@ -3154,7 +3189,8 @@ def _heredocs_by_line(command):
         while j < len(lines) and (lines[j].lstrip("\t") if strip_tabs else lines[j]) != delim:
             body.append(lines[j])
             j += 1
-        texts += _body_texts(line[:m.start()], m.group(1), body)
+        ls = _line_start(command, starts[i])
+        texts += _body_texts(command[ls:starts[i] + len(line)], starts[i] + m.start() - ls, m.group(1), body)
         i = j + 1
     return "\n".join(out), texts
 
@@ -3299,7 +3335,8 @@ def _heredocs_by_scan(command):
         k = 0
         while k < len(lines) and (lines[k].lstrip("\t") if strip_tabs else lines[k]) != m.group(2):
             k += 1
-        texts += _body_texts(command[command.rfind("\n", 0, m.start()) + 1:m.start()], m.group(1), lines[:k])
+        ls = _line_start(command, m.start())
+        texts += _body_texts(command[ls:q], m.start() - ls, m.group(1), lines[:k])
         command = command[:q + 1] + "\n".join(lines[k + 1:])
     return command, texts
 

@@ -140,7 +140,7 @@ mutant $B guard-bash.sh "groups: { and } are reserved words"           '"until",
 mutant $B guard-bash.sh "groups: function NAME is skipped"             'elif t[0] == "function":' 'elif False:'
 mutant $B guard-bash.sh "groups: coproc runs its command"              'elif t[0] == "coproc":' 'elif False:'
 mutant $B guard-bash.sh "groups: exec runs its command"                'elif prog == "exec":' 'elif False:'
-mutant $B guard-bash.sh "groups: a cd in a subshell ends with it"      '                        CWD = inner' '                        pass'
+mutant $B guard-bash.sh "groups: a cd in a subshell ends with it"      '                    CWD = inner' '                    pass'
 mutant $B guard-bash.sh "groups: a subshell is read both ways"         'for subshells_end in ((True, False) if any(piece[2] for piece in pieces) else (True,)):' 'for subshells_end in (True,):'
 mutant $B guard-bash.sh "groups: a ( … ) group is one pipe stage"      'if j > 0 and (closes or (groups[j] > groups[idx] and groups[j - 1] > groups[idx])):' 'if False:'
 mutant $B guard-bash.sh "groups: a } closes a pipe stage"              'closes = segments[j][0] == ")" or segments[j][1].split()[:1] == ["}"]' 'closes = segments[j][0] == ")"'
@@ -160,13 +160,18 @@ mutant $B guard-bash.sh "groups: two semicolons start the next pattern" 'if stat
 mutant $B guard-bash.sh "groups: a test is kept whole"                 '            elif word == "[[" and model:' '            elif False:'
 mutant $B guard-bash.sh "groups: a comment runs nothing"               'if model and ch == "#" and start and not backtick and not (kinds and not kinds[-1]):' 'if False:'
 mutant $B guard-bash.sh "groups: a command starts inside a substitution" '            cmd_from = len(current)  # a command starts inside $( … )' '            pass'
-mutant $B guard-bash.sh "groups: a heredoc shell is found inside a group" '            pieces = split_segments_depth(before)' '            pieces = [(None, re.split(r"[|;&]", before)[-1], 0, 0)]'
-mutant $B guard-bash.sh "groups: a heredoc feeds a whole group"        'texts += stage_before(segs, [group for _op, _text, _depth, group in pieces], len(segs) - 1)[0]' 'texts += []'
+mutant $B guard-bash.sh "groups: a heredoc shell is found inside a group" '        pieces = split_segments_depth(context[:at], aside=False)' '        pieces = [(None, re.split(r"[|;&]", context[:at])[-1], 0, 0)]'
+mutant $B guard-bash.sh "groups: a heredoc feeds a whole group"        '                more, first = stage_before(segs, groups, first)
+                texts += more
+            while' '                more = []
+                texts += more
+            while'
 mutant $B guard-bash.sh "groups: a case follows only its level"        'state = cases[-1][0] if cases and cases[-1][1] == level else None' 'state = cases[-1][0] if cases else None'
 mutant $B guard-bash.sh "groups: an escaped blank starts no word"      '                current.append(command[i + 1])
                 start = False' '                current.append(command[i + 1])
                 start = command[i + 1] in WORD_ENDS'
-mutant $B guard-bash.sh "groups: a hash after a backtick is no comment" 'and start and not backtick and' 'and start and'
+# "groups: a hash after a backtick is no comment" went in 1.0.6: the text of a comment is read as commands in its place,
+# so taking a `#` inside backticks for a comment no longer changes any decision (an equivalent mutant).
 mutant $B guard-bash.sh "groups: a case left open is read again"       '    if model and cases:
         raise _Confused' '    if False:
         raise _Confused'
@@ -244,9 +249,15 @@ mutant $B guard-bash.sh "heredocs: a quoted body adds nothing" '    return [] if
 mutant $B guard-bash.sh "heredocs: a body a shell reads is checked" '        return [text]
     return [] if quoted' '        return []
     return [] if quoted'
-mutant $B guard-bash.sh "heredocs: ssh reads its body" '(program_name(words[0]) == "ssh" or "-c"' '(False or "-c"'
-mutant $B guard-bash.sh "heredocs: a shell anywhere in the command reads the body" '"-c" not in words[1:] and any(
-            program_name(w) in SHELLS for w in words))' '"-c" not in words[1:] and program_name(words[0]) in SHELLS)'
+mutant $B guard-bash.sh "heredocs: ssh reads its body" '(?:bash|sh|zsh|dash|ksh|ssh)' '(?:bash|sh|zsh|dash|ksh)'
+mutant $B guard-bash.sh "heredocs: a shell in the heredoc's pipeline reads the body" '    if any(SHELL_WORD_RE.search(piece) for piece in _pipeline_of(context, at)):' '    if False:'
+mutant $B guard-bash.sh "heredocs: the lines a heredoc continues count" '    while k > 0 and text[k - 1] == "\\":' '    while False:'
+mutant $B guard-bash.sh "heredocs: what follows << counts" '        after = split_segments_depth(context[at:], aside=False)' '        after = []'
+mutant $B guard-bash.sh "heredocs: a command after the heredoc's pipeline reads nothing" '            if k and op != "|":
+                break' '            if False:
+                break'
+mutant $B guard-bash.sh "heredocs: a command before the heredoc's pipeline reads nothing" '            while first > 0 and segs[first][0] == "|":' '            while first > 0:'
+mutant $B guard-bash.sh "heredocs: a group in front of the heredoc is read whole" '            if not segs[first][1] or segs[first][1].split()[:1] == ["}"] or segs[first][0] == ")":' '            if False:'
 mutant $B guard-bash.sh "heredocs: substitutions in a shell's body are read" '[sub for body in body_texts for sub in substitutions(body)]' '[]'
 mutant $B guard-bash.sh "heredocs: a comment hides a marker" '        elif ch == "#" and (i == 0 or command[i - 1] in WORD_ENDS):
             stack.append("comment")' '        elif False:
