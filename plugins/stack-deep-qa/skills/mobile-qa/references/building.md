@@ -48,9 +48,9 @@ removed from it before any step, and the folder is removed afterwards, on a fail
 screen that an iOS Debug build showed on the Mac. The release variant embeds the bundle. It is signed with the project's debug keystore, because the default templates of both frameworks give `release` the debug
 signing configuration (`signingConfig signingConfigs.debug`). **The limit:** a project whose `release` build type names a keystore of its own leaves `app-release-unsigned.apk`; the build stops with exit 4 and
 says so, and the APK is then built by the user (signed, release or debug) and passed in with `--apk`. Flutter's debug build is self-contained and a native project has no Metro, so both stay debug.
-**Not yet proven live:** the unit tests pin the Gradle task, the output folder and the unsigned refusal, but no built Expo or React Native APK has been installed and launched on an emulator yet. The live class
-`tests/live/test_live_expo_release.py` does it on one short lease (build on the lease, install, launch, one Maestro flow that asserts the first screen and that no red error screen is up); it was written in the
-final fix wave of plan 4 and has not run (the pinned local tools it needs were not installed in that session: the installer was refused).
+**Proven live, for one case:** the live class `tests/live/test_live_expo_release.py` ran on one short lease at `15967a64` and passed all three tests: the Expo blank template (one SDK) was built with `assembleRelease` on the lease in 513 s,
+the signed APK was installed and launched, and one Maestro flow that asserts the first screen passed on the first try, with no "No script URL provided" in logcat. Only that SDK and that template were tried:
+a React Native project without Expo, Capacitor and other JavaScript frameworks are unproven (Flutter's debug build is self-contained and a native project has no Metro).
 
 Every Gradle run gets `--no-daemon` and `-Pandroid.builder.sdkDownload=false` (Flutter's through `GRADLE_OPTS` and
 `ORG_GRADLE_PROJECT_android.builder.sdkDownload=false`), so Gradle cannot fetch SDK packages. `sdkmanager` and `android` are never run; the

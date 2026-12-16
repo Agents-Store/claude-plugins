@@ -707,7 +707,7 @@ class MobileDocs(unittest.TestCase):                                     # plan 
         self.assertNotIn("cloud device backends", readme_rows[4])
         self.has(flat(self.DEEP / "references/environment.md"), "`remote Docker engine: needs plan 6`")
         self.has(flat(PLUGIN / "README.md"), "the remote Docker host and the separate scan server are plan 6")
-        self.has(flat(PLUGIN / "README.md"), "rented machines for the mobile devices came with plan 4, in this version")
+        self.has(flat(PLUGIN / "README.md"), "rented machines for the mobile devices came with plan 4, in 0.4.0")
         self.has(flat(self.DEEP / "references/environment.md"), "A rented machine (`lease.py`, plan 4) is not a remote engine")
 
     def test_run_steps_are_not_renumbered(self):
