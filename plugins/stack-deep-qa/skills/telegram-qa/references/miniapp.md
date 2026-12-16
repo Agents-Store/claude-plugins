@@ -38,7 +38,7 @@ fixed interpreter of the library, from a set of seven operations (`click`, `fill
 
 ## The stub and the launch environment
 
-The route is registered on the page, so it answers before the context's policy route and **no request reaches telegram.org**. It matches by a predicate over the parsed URL, not a glob: the scheme is `https`, the host `telegram.org`, no port and the pathname exactly `/js/telegram-web-app.js` (the tag's query, `?65` or `?v=a/b`, does not matter). A glob would miss a query that holds a `/` and would also answer `.map` files, other hosts and an app's own `/static/telegram-web-app.js`; a copy that an app serves itself is the app's code and is not replaced (use `--sdk` for such an app); `telegram.org` is not added to `third_party`
+The route is registered on the page, so it answers before the context's policy route and **no request reaches telegram.org**. It matches by a predicate over the parsed URL, not a glob: the scheme is `https`, the host `telegram.org`, no port and the pathname exactly `/js/telegram-web-app.js` (the tag's query, `?65` or `?v=a/b`, does not matter). A glob would miss a query that holds a `/` and would also answer `.map` files, other hosts and an app's own `/static/telegram-web-app.js`; a copy that an app serves itself is the app's code and is not replaced: **a vendored classic script runs for real**, `initData` reaches it through the launch parameters, and its method calls are not recorded (use `--sdk` for an app built with the SDK); `telegram.org` is not added to `third_party`
 (only an app that must load the real script from there would need it, and then it is not a hermetic run). The init script sets `window.__tgLaunch` (`mode`, `initData`, `version`, `platform`,
 `themeParams`, `launchParams`) before any script of the page.
 
@@ -90,7 +90,7 @@ parent window. A page that runs the file twice still calls the SDK once. `--sdk`
 | Check | How | Where it lands |
 |---|---|---|
 | initData goes to the server in a header or the body | every request is searched for the initData string and its `hash`; the place is the header name or the JSON or form field | `auth_call`: the call `tg_http.py` takes as its spec's `request` (`init_data.in`, `name`, `prefix`) for the forgery cases |
-| initData in a URL | the same search finds it in a path or a query value | oracle `initdata-in-url` (high) in `findings` |
+| initData in a URL | the same search finds it in a path or a query value | oracle `initdata-in-url` in `findings`: a candidate of low confidence and medium severity, which the verifier raises or drops |
 | recorded method calls | `window.__tgCalls`, and `expect-call` steps assert on them | `calls`, `call_counts`; a failed `expect-call` is an assertion candidate of `pw_results.py` |
 | links to other origins | every `a[href]`, `iframe[src]` and `form[action]` of the page after the steps, and every `openLink` and `openTelegramLink` call | the manual item `miniapp-foreign-origin-links` in `manual`, never a candidate |
 

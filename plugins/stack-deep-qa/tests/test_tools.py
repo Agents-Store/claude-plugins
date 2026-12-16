@@ -1720,9 +1720,17 @@ class Plan5Classes(unittest.TestCase):
         import re
         distinctive = {"mcp-proxy", "tui-test", "mcp-inspector", "mcpdo", "conformance", "inspector", "tmux", "bats"}
         wrappers = ("mcp_cmd", "mcp_probe", "cli_discover", "cli_cmd", "tui_cmd", "cli_fuzz", "tg_relay", "tg_gen", "tg_cmd", "tg_http", "tg_rules", "tg_miniapp", "tg_user", "tg_accounts", "mcp_baseline", "tg_purge")
-        line_re = re.compile(r'^\s*(?:\$ )?python3(?: -B)? "?[^ "]*/(?:%s)\.py"?(.*)$' % "|".join(wrappers))
+        line_re = re.compile(r'^\s*(?:\$ )?python3(?: -B)? "?[^ "]*/(%s)\.py"?(.*)$' % "|".join(wrappers))
         files = [path for pattern in ("skills/*/SKILL.md", "skills/*/references/**/*.md", "agents/*.md", "README.md") for path in PLUGIN.glob(pattern)]
-        found = 0
+        found = conformance = 0
+
+        def subcommand(words):
+            """The index of the subcommand word: the first word that is not the global `--root VALUE` (the wrappers' own parsers take no other option before it)."""
+            i = 0
+            while i < len(words) and words[i] == "--root":
+                i += 2
+            return i if i < len(words) else None
+
         for path in sorted(set(files)):
             for line in path.read_text(encoding="utf-8").splitlines():
                 match = line_re.match(line)
@@ -1730,17 +1738,32 @@ class Plan5Classes(unittest.TestCase):
                     continue
                 found += 1
                 try:
-                    words = shlex.split(match.group(1))
+                    words = shlex.split(match.group(2))
                 except ValueError:
                     continue
-                for word in words:
-                    self.assertNotIn(tools._base(word).split("@")[0], distinctive, (str(path), line))
+                at = subcommand(words)
+                for index, word in enumerate(words):
+                    base = tools._base(word).split("@")[0]
+                    if index == at and match.group(1) == "mcp_cmd" and word == "conformance":
+                        # ledger 190: the one distinctive word that is a SUBCOMMAND of a wrapper (the suite's own name), and the guard reads it as the scanner it is: active-scan, which is the class
+                        # `mcp_cmd.py conformance` declares. It is exempt only here: first positional word of `mcp_cmd.py`, never as the value of an option.
+                        self.assertEqual(required_class(["python3", "mcp_cmd.py"] + words), "active-scan", (str(path), line))
+                        conformance += 1
+                        continue
+                    self.assertNotIn(base, distinctive, (str(path), line))
         # the scan can fail: a planted line is found, and the class it would get is read from the real reader
         planted = 'python3 "${CLAUDE_SKILL_DIR}/scripts/mcp_cmd.py" up --run "$RUN" --tool mcp-proxy'
         self.assertIsNotNone(line_re.match(planted))
         self.assertEqual(required_class(["python3", "mcp_cmd.py", "up", "--tool", "mcp-proxy"]), "mutate")
-        self.assertIn("mcp-proxy", {tools._base(w) for w in shlex.split(line_re.match(planted).group(1))} & distinctive)
+        self.assertIn("mcp-proxy", {tools._base(w) for w in shlex.split(line_re.match(planted).group(2))} & distinctive)
+        # the exemption is the subcommand position of `mcp_cmd.py` and nothing else: the same word as an option value, or a subcommand of another wrapper, is not exempt
+        for words, wrapper in ((["up", "--run", "R", "--target", "conformance"], "mcp_cmd"), (["conformance"], "mcp_probe"), (["up", "conformance"], "mcp_cmd"), (["--tool", "conformance", "conformance"], "mcp_cmd")):
+            at = subcommand(words)
+            exempt = [i for i, w in enumerate(words) if i == at and wrapper == "mcp_cmd" and w == "conformance"]
+            self.assertEqual(exempt, [], (wrapper, words))
+        self.assertEqual([i for i, w in enumerate(["--root", ".", "conformance"]) if i == subcommand(["--root", ".", "conformance"]) and w == "conformance"], [2])
         self.assertGreaterEqual(found, 4)                                                       # the scan bites: the documented wrapper lines of the plugin are found
+        self.assertGreaterEqual(conformance, 4)                                                 # and the exempt subcommand is found where it is documented (skill, scenario, reference)
 
     def test_the_documented_regress_and_fuzz_wrapper_lines_are_read_by_the_scan_and_the_planted_spelling_with_the_table_name_is_not_clean(self):     # plan 5, task 12
         """The scan above bites on the bats and fuzz wrappers: their documented lines are found, none carries a table name as an argument, and the one spelling that would (`cli_cmd.py bats`) is caught by the

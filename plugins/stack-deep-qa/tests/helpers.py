@@ -464,6 +464,20 @@ def plan5_artefacts() -> dict:
     return json.loads((FIXTURES / "pins/plan5-artefacts.json").read_text(encoding="utf-8"))
 
 
+SURFACE_SKILLS = ("mcp-qa", "cli-qa", "telegram-qa")          # the three skills of plan 5 (task 21)
+PLAN5_SCRIPTS = {                                              # which skill folder owns each documented script (canary_listener.py runs inside a container and has no documented command)
+    "mcp-qa": ("mcp_cmd.py", "mcp_results.py", "mcp_lint.py", "mcp_probe.py", "mcp_baseline.py"),
+    "cli-qa": ("cli_discover.py", "cli_cmd.py", "cli_results.py", "tui_cmd.py", "cli_fuzz.py"),
+    "telegram-qa": ("tg_relay.py", "tg_gen.py", "tg_cmd.py", "tg_http.py", "tg_rules.py", "tg_miniapp.py", "tg_user.py", "tg_accounts.py", "tg_results.py", "tg_purge.py"),
+}
+TOKEN_SHAPE = r"\b\d{6,12}:[A-Za-z0-9_-]{30,}"                 # a bot token's shape: the fakes of this plugin (`111111:fake-...`) are shorter and carry a dash word
+
+
+def private_names():
+    """The names no public file may carry (the private add-on, its adapter and the client it wraps), joined here so that this file holds none of them."""
+    return ["deep-qa-" + "private", "tg-user-" + "adapter", "tg-" + "client"]
+
+
 def fake_npm_ci(cwd, entry: dict) -> None:
     """What `npm ci` leaves in `cwd` for a lock entry with the real `bin` maps of the downloaded packages: `node_modules/<package>/package.json` at the pinned
     version, the file each bin names, and `node_modules/.bin/<bin>` as the relative link npm makes. Only the packages the artefact record knows get bins."""

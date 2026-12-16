@@ -123,6 +123,13 @@ python3 "${CLAUDE_SKILL_DIR}/../mobile-qa/scripts/mobsec_cmd.py" --root "$ROOT" 
 python3 "${CLAUDE_SKILL_DIR}/scripts/static_import.py" --root "$ROOT" candidates --run "$RUN"
 ```
 
+## MCP servers, command lines and Telegram bots
+
+The security checks of these three surfaces are not scanners of this skill. An MCP server's probes (command, argument and path injection, SSRF, resource limits, error leakage), its description lint and its conformance
+run are in [mcp-qa](../mcp-qa/SKILL.md); a command line's crashes, escape sequences and fuzz runs are in [cli-qa](../cli-qa/SKILL.md); a Telegram bot's `initData`, webhook and code-rule checks are in
+[telegram-qa](../telegram-qa/SKILL.md). Their candidates are `MCP-`, `CLI-` and `TG-`, not `SEC-` or `DAST-`. When the target of this skill is also an MCP server's HTTP endpoint or a bot's backend, run ZAP and Nuclei
+here as for any URL, and run the surface skill beside it: the generic scanners do not speak the protocol.
+
 ## Dynamic security
 
 Run it after the static half, only when a target is running and the scope lists it. The doctor's `security-dynamic` capability

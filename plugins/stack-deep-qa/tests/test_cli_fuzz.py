@@ -806,8 +806,10 @@ class Seeds(unittest.TestCase):
 
     def test_the_corpus_is_stored_under_the_state_folder_and_nothing_is_stored_whole_in_the_plugin(self):
         folder = Path(cli_fuzz.__file__).resolve().parents[1]
-        stored = [p for p in folder.rglob("*") if p.is_file() and p.suffix in (".json", ".txt", ".corpus", ".seed")]
+        stored = [p for p in folder.rglob("*") if p.is_file() and p.suffix in (".json", ".txt", ".corpus", ".seed") and p.relative_to(folder).parts[0] != "evals"]
         self.assertEqual(stored, [])                                                                     # no corpus file next to the script
+        evals = sorted(str(p.relative_to(folder)) for p in (folder / "evals").rglob("*") if p.is_file())   # the skill's own eval prompts (task 21) are the only data files, and they are no corpus
+        self.assertEqual(evals, ["evals/evals.json", "evals/triggers.json"])
         source = Path(cli_fuzz.__file__).read_text()
         self.assertIn("joined here", source)
 

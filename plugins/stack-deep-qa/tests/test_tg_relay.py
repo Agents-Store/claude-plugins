@@ -1252,7 +1252,10 @@ class Documents(unittest.TestCase):
         self.assertGreaterEqual(len(lines), 4)
         for line in lines:
             self.assertTrue(test_docs.parses(line), line)
-        self.assertEqual({test_docs.parse_arguments(line)[1][0] for line in lines}, {"up", "attach", "status", "down"})
+        def subcommand(line):                                        # the first word that is not the global `--root VALUE`
+            words = test_docs.parse_arguments(line)[1]
+            return words[2] if words[:1] == ["--root"] else words[0]
+        self.assertEqual({subcommand(line) for line in lines}, {"up", "attach", "status", "down"})
         text = (TELEGRAM / "references/telegram-network.md").read_text(encoding="utf-8")
         for needle in ("HTTP_PORT", "SOCKS_PORT", "recorded.jsonl", "relay.refused.jsonl", "hostile input", "tgrelay", "qa-<run>_tg_in", "qa-<run>_tg_out", "UNVERIFIED"):
             self.assertIn(needle, text)

@@ -1,6 +1,7 @@
 // deep-qa stub of https://telegram.org/js/telegram-web-app.js: `window.Telegram.WebApp` for a Mini App under test.
 //
-// The Playwright route of a generated Mini App spec answers every request for `telegram-web-app.js*` with this file, so no request reaches telegram.org.
+// The Playwright route of a generated Mini App spec answers a request for the official script (https, host telegram.org, path `/js/telegram-web-app.js`, any query) with this file, so no request reaches telegram.org.
+// A copy that the app serves itself is the app's own code: it runs for real, and its calls are not recorded.
 // It reads the launch data that the spec's init script put in `window.__tgLaunch` (`mode`, `initData`, `version`, `platform`, `themeParams`) and records every
 // method call in `window.__tgCalls`: `{n, m, a, x?}` (a sequence number, `Object.Method`, at most four arguments and an optional note). The record is bounded
 // (500 calls, 200 characters a text, depth 3, 20 keys or items) and is hostile input to whoever reads it: the page chooses every byte of it.

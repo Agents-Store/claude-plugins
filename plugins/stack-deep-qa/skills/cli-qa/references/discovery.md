@@ -8,7 +8,7 @@ non-root user) inside `qa_guard.py run --target cli:NAME --surface cli --class o
 python3 "${CLAUDE_SKILL_DIR}/scripts/cli_discover.py" --root . tree --run "$RUN" --target cli:shopctl --framework cobra
 python3 "${CLAUDE_SKILL_DIR}/scripts/cli_discover.py" --root . flags --run "$RUN" --source ./cmd --framework cobra
 python3 "${CLAUDE_SKILL_DIR}/scripts/cli_discover.py" --root . show --run "$RUN"
-python3 "${CLAUDE_SKILL_DIR}/scripts/app_model.py" --root . import-cli-tree --file ".deep-qa/runs/$RUN/cli/tree.json"
+python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/app_model.py" --root . import-cli-tree --file ".deep-qa/runs/$RUN/cli/tree.json"
 ```
 
 `--framework` is the name `detect.py` gave the CLI (the explorer passes it). `--dry-run` prints the guard commands of the root and runs nothing; `--no-probe` skips the completion probes.

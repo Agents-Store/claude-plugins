@@ -130,6 +130,10 @@ the guard's table, and the readers raise a row's floor from the words after the 
 - `tmux` is `observe` for the commands that print (`capture-pane`, `list-sessions`, `display-message`) and `mutate` for `send-keys`, `new-session` and `pipe-pane`; `tui-test` is `observe` for
   `get`, `agent-context` and `--version`, `mutate` for what drives a program, and `exploit` for `tape`, which no wrapper uses.
 
+- A Telegram bot is reached by three plugin scripts, and the guard reads two of them by their last word: `tg_http.py exec` is `active-scan` and `tg_user.py exec` is `mutate`, in every spelling (`-m tg_http`,
+  `bash -c`, `ssh`, `env -S`), so a hand start is refused at a lower class; `run` of each is the wrapper that builds the guarded command. Every send to a bot target is `mutate`, and a bot target whose `env` is not `local`
+  is production, which the public driver refuses on its own account. The relay and the test accounts are the run's infrastructure and are logged, not wrapped.
+
 How the program starts is part of the scope target, not of the guard's judgement: an `mcp` or `cli` target may carry `run` (an argument list, never a shell line) and `service` or `binary`
 ([scope-format](references/scope-format.md#starting-an-mcp-server-or-a-cli)).
 
