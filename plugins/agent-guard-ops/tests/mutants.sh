@@ -302,10 +302,13 @@ mutant $B guard-bash.sh "heredocs: a whole word of a shell name counts" '       
 # The bound in _brace_words on a range's length (a long number or letter range is too many words) only keeps the
 # guard from building millions of words; without it the same range still ends as too many words, later and
 # slower, so a mutant of it cannot fail a case.
-mutant $B guard-bash.sh "heredocs: a program in a parameter may be a shell" '    return bool(program) and (program[0].startswith(("$", "`")) or program[0] in ("eval", "source", "."))' '    return bool(program) and (program[0].startswith("`") or program[0] in ("eval", "source", "."))'
-mutant $B guard-bash.sh "heredocs: a backquoted program may be a shell" '    return bool(program) and (program[0].startswith(("$", "`")) or program[0] in ("eval", "source", "."))' '    return bool(program) and (program[0].startswith("$") or program[0] in ("eval", "source", "."))'
-mutant $B guard-bash.sh "heredocs: eval, source and a dot run what they get" '    return bool(program) and (program[0].startswith(("$", "`")) or program[0] in ("eval", "source", "."))' '    return bool(program) and program[0].startswith(("$", "`"))'
+mutant $B guard-bash.sh "heredocs: a program in a parameter may be a shell" '    return bool(program) and ("$" in program[0] or "`" in program[0] or program[0] in ("eval", "source", "."))' '    return bool(program) and ("`" in program[0] or program[0] in ("eval", "source", "."))'
+mutant $B guard-bash.sh "heredocs: a backquoted program may be a shell" '    return bool(program) and ("$" in program[0] or "`" in program[0] or program[0] in ("eval", "source", "."))' '    return bool(program) and ("$" in program[0] or program[0] in ("eval", "source", "."))'
+mutant $B guard-bash.sh "heredocs: eval, source and a dot run what they get" '    return bool(program) and ("$" in program[0] or "`" in program[0] or program[0] in ("eval", "source", "."))' '    return bool(program) and ("$" in program[0] or "`" in program[0])'
 mutant $B guard-bash.sh "heredocs: a stepped range is a sequence" '            if len(by) > 1 or (by and not re.fullmatch(r"-?\d+", by[0])):' '            if by:'
+mutant $B guard-bash.sh "heredocs: a parameter in a word is read as a glob" '    globbed = [w for w in re.split(r"[\s;&|()<>`]+", EXPANSION_RE.sub("*", WORD_REDIRECT_RE.sub(" ", plain)))' '    globbed = [w for w in re.split(r"[\s;&|()<>`]+", "")'
+mutant $B guard-bash.sh "heredocs: a bare parameter argument is no shell" '               if "*" in w and re.search(r"[A-Za-z]", w.rsplit("/", 1)[-1])]' '               if "*" in w]'
+mutant $B guard-bash.sh "heredocs: a parameter anywhere in the program word" '    return bool(program) and ("$" in program[0] or "`" in program[0] or program[0] in ("eval", "source", "."))' '    return bool(program) and (program[0].startswith(("$", "`")) or program[0] in ("eval", "source", "."))'
 wait
 for v in $(seq 1 "$n"); do cat "$D/$v.verdict"; done
 # grep reads the files itself: `! cat … | grep -q` exited 0 when grep stopped early and cat died of SIGPIPE (pipefail)

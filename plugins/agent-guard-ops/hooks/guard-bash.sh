@@ -17,7 +17,8 @@
 # the pipe goes on after the body (all the text after it goes to the splitter, which joins a line after `|`, `&&`
 # or `||` as bash does) and when the name is quoted, a glob, a brace list or `$'…'` (`b'a'sh`, `/bin/b*sh`,
 # `{bash,-s}`); a program word that is a parameter or a substitution (`$S <<EOF`, a backquote) may be a shell, so
-# it counts, and so do `eval`, `source` and `.`, which run what they are given.
+# it counts, and so do `eval`, `source` and `.`, which run what they are given; a parameter inside a word is read
+# as a glob (`ba${X}sh`).
 # Heredocs are found two ways, line by line and the way bash reads quotes, and a command asks if either reading asks.
 # The text of a comment, and the inside of a test that holds a `]]` word, are read as commands in their place: a
 # comment or a test end the splitter places where bash does not would hide one. A command that takes more than
@@ -3132,6 +3133,7 @@ SHELL_NAMES = ("bash", "sh", "zsh", "dash", "ksh", "ssh")
 
 BRACE_RE = re.compile(r"\{([^{}]*)\}")
 WORD_REDIRECT_RE = re.compile(r"\d*(?:<<-?|<<<|&>>?|>>|[<>]&?)\s*\S*")
+EXPANSION_RE = re.compile(r"\$\{[^}]*\}|\$\([^)]*\)?|\$\w+|\$[@*#?$!-]|`[^`]*`?|\$")
 
 
 def _ansi_plain(text):
@@ -3188,11 +3190,15 @@ def _names_shell(text):
     backslashes taken out (`b'a'sh`, `ba\\sh`, `"bash"`), a brace list expanded (`{bash,-s}`), and a glob that
     matches a shell's name counts (`/bin/b*sh`). A program word that is a parameter or a substitution (`$S`, `"$SH"`,
     `$(…)`, a backquote) may be a shell too, since what it holds is not known here, and so may `eval`, `source` and
-    `.`, which run what they are given (`source /dev/stdin <<EOF`)."""
+    `.`, which run what they are given (`source /dev/stdin <<EOF`). A word with a parameter or a substitution in it
+    is read with a glob in its place (`ba${X}sh` is `ba*sh`), outside redirections; an argument that is only a
+    parameter (`python3 - "$f"`) is no shell, as it may be anything."""
     plain = re.sub(r"[\"'\\]", "", _ansi_plain(text.replace("\\\n", "")))
     if SHELL_WORD_RE.search(plain):
         return True
-    for word in re.split(r"[\s;&|()<>`]+", plain):
+    globbed = [w for w in re.split(r"[\s;&|()<>`]+", EXPANSION_RE.sub("*", WORD_REDIRECT_RE.sub(" ", plain)))
+               if "*" in w and re.search(r"[A-Za-z]", w.rsplit("/", 1)[-1])]
+    for word in re.split(r"[\s;&|()<>`]+", plain) + globbed:
         words = _brace_words(word)
         if words is None:
             return True  # too many words to tell; one of them may be a shell
@@ -3202,7 +3208,7 @@ def _names_shell(text):
                                        and any(fnmatch.fnmatchcase(name, base) for name in SHELL_NAMES)):
                 return True
     program = strip_wrappers(WORD_REDIRECT_RE.sub(" ", plain).split())[:1]
-    return bool(program) and (program[0].startswith(("$", "`")) or program[0] in ("eval", "source", "."))
+    return bool(program) and ("$" in program[0] or "`" in program[0] or program[0] in ("eval", "source", "."))
 
 
 def _line_start(text, at):

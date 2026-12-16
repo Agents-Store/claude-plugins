@@ -10,16 +10,20 @@ before the `ssh host` it feeds. And a shell name was read only after quote remov
 makes it `bash -s`), `$'\x62ash'` inside an unclosed `$( … )` and `S=bash; $S <<EOF` were no shell. 1.0.5 and 1.0.6 let
 all of them through. The probe that followed the fix found three more of the same kind: a stepped range
 (`ba{s..s..1}h`), a backquoted program (`` `cat f` <<EOF ``), and `source /dev/stdin`, `.` and `eval "$(cat)"`, which
-run the body.
+run the body. The review of that commit found one more: a parameter inside a name (`ba${X}sh`, `/bin/$S`, `bash$E`).
 **Fix:** all the text after a body goes to the splitter, which already ends a pipeline where bash does (it joins a line
 after `|`, `&&` or `||`, over comments and blank lines); the hand-made line matching is gone. A name is read after
 `$'…'` is decoded and a brace list expanded (the innermost list first, a stepped range with every term of its range;
-more than 256 words, or a range longer than that, counts as a shell without building it). A program word that is a
-parameter, a substitution or a backquote may be a shell, since what it holds is not known, and so may `eval`, `source`
-and `.`. Measured on 6000 commands from the last sessions: one more ask, a script for a remote host written through `$S`
-(ssh in a variable) whose body writes `/etc/…`; with `ssh` written out, 1.0.6 asks the same. 24 new cases (17 asks), 11
-new mutants.
-**Found by:** the security-guidance review of the 1.0.6 commit, and the probe after its fix.
+more than 256 words, or a range longer than that, counts as a shell without building it). A word with a parameter or a
+substitution in it is read with a glob in its place, outside redirections; an argument that is only a parameter is not,
+since `python3 - "$f" <<'PY'` is common and the parameter may be anything. A program word with a parameter, a
+substitution or a backquote in it may be a shell, since what it holds is not known, and so may `eval`, `source` and `.`.
+Measured on 6000 commands from the last sessions: one more ask, a script for a remote host written through `$S` (ssh in
+a variable) whose body writes `/etc/…`; with `ssh` written out, 1.0.6 asks the same. 33 new cases (23 asks), 14 new
+mutants.
+**Found by:** the security-guidance reviews of the 1.0.6 and 1.0.7 commits, and the probe after the first fix. The
+owner's ruling (2026-12-16): further findings of these reviews go to the tracker, not into another round of this
+version.
 
 ## 2026-12-16 — hooks: ANSI-C quotes hid names and paths; 1.0.5 hid text after `$( … )#` and after `)]]`
 

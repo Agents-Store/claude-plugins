@@ -1273,4 +1273,31 @@ EOF' allow
 check 'eval as an argument, no shell'                 'echo eval source <<'\''EOF'\''
 @RMRF@ @ETC@ is text
 EOF' allow
+check 'a shell name with a parameter inside'          'ba${X}sh <<'\''EOF'\''
+@RMRF@ @ETC@
+EOF' ask
+check 'a shell named by a path and a parameter'       '/bin/$S <<'\''EOF'\''
+@RMRF@ @ETC@
+EOF' ask
+check 'a shell name with a substitution inside'       'b$(echo a)sh <<'\''EOF'\''
+@RMRF@ @ETC@
+EOF' ask
+check 'a shell name with a parameter after it'        'bash$E <<'\''EOF'\''
+@RMRF@ @ETC@
+EOF' ask
+check 'a shell name with a parameter behind sudo'     'sudo /usr/bin/$S <<'\''EOF'\''
+@RMRF@ @ETC@
+EOF' ask
+check 'a script with a parameter argument, no shell'  '/usr/bin/python3 -I - "$f" <<'\''PY'\''
+print("@RMRF@ @ETC@ is text")
+PY' allow
+check 'a parameter inside a file name, no shell'      'cat "part$N.txt" - <<'\''EOF'\''
+@RMRF@ @ETC@ is text
+EOF' allow
+check 'tee to a path with a parameter, no shell'      'tee "/tmp/$OUT" <<'\''EOF'\''
+@RMRF@ @ETC@ is text
+EOF' allow
+check 'a container shell name with a parameter inside' 'docker exec -i web ba${X}sh <<'\''EOF'\''
+@RMRF@ @ETC@
+EOF' ask
 finish guard-bash.test.sh
