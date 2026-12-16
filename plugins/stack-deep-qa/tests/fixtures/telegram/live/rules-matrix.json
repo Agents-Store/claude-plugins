@@ -1,0 +1,87 @@
+{
+  "false_positives_on_clean_bots": 0,
+  "clean_bots": 4,
+  "seeded_flaws_missed": 0,
+  "fixtures": {
+    "aiogram_clean": {
+      "rules": [],
+      "findings": 0,
+      "files": []
+    },
+    "aiogram_buggy": {
+      "rules": [
+        "R1",
+        "R2",
+        "R3",
+        "R4",
+        "R5",
+        "R6"
+      ],
+      "findings": 6,
+      "files": [
+        "bot.py",
+        "checks.py",
+        "server.py"
+      ]
+    },
+    "grammy_clean": {
+      "rules": [],
+      "findings": 0,
+      "files": []
+    },
+    "grammy_buggy": {
+      "rules": [
+        "R1",
+        "R2",
+        "R3",
+        "R4",
+        "R5",
+        "R6"
+      ],
+      "findings": 6,
+      "files": [
+        "bot.ts"
+      ]
+    },
+    "telegraf_clean": {
+      "rules": [],
+      "findings": 0,
+      "files": []
+    },
+    "telegraf_buggy": {
+      "rules": [
+        "R1",
+        "R4",
+        "R5",
+        "R6"
+      ],
+      "findings": 5,
+      "files": [
+        "bot.js"
+      ]
+    },
+    "ptb_clean": {
+      "rules": [],
+      "findings": 0,
+      "files": []
+    },
+    "ptb_buggy": {
+      "rules": [
+        "R1",
+        "R4",
+        "R5",
+        "R6"
+      ],
+      "findings": 4,
+      "files": [
+        "bot.py"
+      ]
+    },
+    "token": {
+      "rules": [
+        "R7"
+      ],
+      "findings": 1
+    }
+  }
+}

@@ -1,0 +1,4 @@
+{
+  "explicit_base_and_file": "http://docs.example.test:8081/botTOKEN/test/getMe",
+  "from_base": "http://docs.example.test:8081/botTOKEN/getMe"
+}

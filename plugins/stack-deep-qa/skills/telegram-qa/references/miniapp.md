@@ -128,9 +128,15 @@ Everything in it comes from the page, so it is typed and bounded, every string i
 
 The scanner note is `tg-miniapp` (`status` `ran` or `failed`, `results` the number of findings). The oracle names are registered in `findings.DYNAMIC_ORACLES`.
 
-## Not verified here
+## Not verified here (state of 2026-12-16)
 
-UNVERIFIED until the live task (it needs a browser and the app): that the SDK's own boot (`init()`, `miniApp.mount()`) completes against this launch environment, which answers no Mini Apps method (it
-records them and replies to none; an SDK call that waits for a reply, such as `web_app_request_theme`, would wait); that a page's own `telegram-web-app.js` tag is served by the route in Chromium (the route predicate accepts the tag's URL, checked by running it on parsed URLs, but no browser ran; Playwright passes a `URL` to a predicate); the `request.allHeaders()` view of an `Authorization` header; and a real client opening the Mini App from a local
-HTTP URL on the Telegram test environment, with initData whose `signature` validates against the test key (a manual check, not automated here). The fallback for an SDK app whose boot waits for replies is the stub path
-(`telegram-web-app.js` only), which is complete without them.
+The live check (task 20) wrote the three Playwright projects against a plain fixture page (`tests/live/fixtures/tg_miniapp/site/index.html`, which loads `https://telegram.org/js/telegram-web-app.js` and sends initData in a header,
+never in a URL) with the pinned `tma-node` install: all three modes wrote their spec and the two injected assets, `keyboard-button` with an empty initData string, the other two with a masked one, and the pinned SDK's browser build
+matched the lock's size and sha256 (`miniapp-write-project.json`). The pinned `@tma.js/init-data-node` 2.0.8 gave the committed vector's hash, accepted it, and the empty `signature=` field IS part of the data-check-string (the hash
+without that line is another one; `tma-init-data-node-vector.json`).
+
+**Still pending, with the reason:** no browser ran. Playwright's Chromium is not among the approved installs of this run, and the page would need a port the owner's rule forbids opening, so these stay UNVERIFIED: that the SDK's own
+boot (`init()`, `miniApp.mount()`) completes against this launch environment, which answers no Mini Apps method (it records them and replies to none; an SDK call that waits for a reply, such as `web_app_request_theme`, would wait);
+that a page's own `telegram-web-app.js` tag is served by the route in Chromium (the route predicate accepts the tag's URL, checked by running it on parsed URLs, but no browser ran; Playwright passes a `URL` to a predicate); the
+`request.allHeaders()` view of an `Authorization` header; and a real client opening the Mini App from a local HTTP URL on the Telegram test environment, with initData whose `signature` validates against the test key (a manual check,
+not automated here). The fallback for an SDK app whose boot waits for replies is the stub path (`telegram-web-app.js` only), which is complete without them.

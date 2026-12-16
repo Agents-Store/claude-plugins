@@ -22,13 +22,19 @@ Every Telegram test step of the public core runs against Telegram's TEST environ
 
 The application's own `api_id` and `api_hash` (`TG_TEST_API_ID`, `TG_TEST_API_HASH`, from the Telegram developer tools of the operator) reach the container by name only.
 
-## UNVERIFIED (settled by the live check, with the fallback used until then)
+## What the live check of 2026-12-16 settled, and what stays pending (task 20)
 
-- Whether the login on the test data centre works on port 443 or only on port 80 (Telethon's own documentation says to try 80): the driver uses the first port of the pinned table. Fallback: the operator
-  reorders the ports of the data file.
-- Whether the code has five or six digits today: the plugin tries five, then six.
-- Whether `sign_up` works for a fresh test number with an operator's own `api_id`, and the FloodWait values for sends and BotFather on the test environment.
-- Whether Telethon connects through the relay's SOCKS5 port with `rdns` off (the relay accepts an IPv4 address only). Fallback: a plain TCP forward on the relay, which changes the relay's rule and needs the
-  owner's agreement.
-- Whether the test BotFather answers the scripted dialogue with the wording the parser expects: the parser looks for the token shape only, and falls back to the supplied token.
-- The wipe period of the test environment.
+The offline class ran on this machine (the relay in record mode, a seeded pair of aiogram bots, no outbound traffic). The test-DC class did not run: the owner has not supplied `TG_TEST_API_ID` and
+`TG_TEST_API_HASH`, so every item below that needs the test environment is **pending**, never passed. Evidence is in `tests/fixtures/telegram/live/` and `tests/live/test_live_telegram.py`.
+
+| Item | State | Answer, or why pending |
+|---|---|---|
+| Login on port 443 or only 80 | pending | needs the test DC and the owner's `api_id` |
+| Five or six digits in the code | pending | the plugin still tries five, then six |
+| `sign_up` of a fresh number with the operator's `api_id`; FloodWait values for sends and BotFather | pending | same |
+| Python 3.12 | settled for the import | Telethon 1.46.0 imports under the pinned `python-slim` 3.12 and holds every name the driver uses (`telethon-1.46.0-api-names.json`): `TelegramClient` with `proxy`, `flood_sleep_threshold`, `timeout`; `errors.FloodWaitError`, `PhoneNumberUnoccupiedError`, `PhoneCodeInvalidError`, `PhoneCodeEmptyError`; `functions.messages.GetBotCallbackAnswerRequest(peer, msg_id, game, data, password)`; `Message.click(text=, data=)`; `session.set_dc(dc_id, server_address, port)`; `sign_up(code, first_name, last_name, phone, phone_code_hash)`; python-socks 3.2.2. Python 3.13 and 3.14 not tried |
+| Telethon over the relay's SOCKS5 with `rdns` off | pending | needs the relay in forward mode, which is outbound traffic (test-DC class only). `Connection` of Telethon names `rdns`; the plain TCP forward stays the named fallback and still needs the owner's agreement |
+| Whether Telethon learns further DC addresses from `help.getConfig` | read in source, pending live | `telegrambaseclient` calls `GetConfigRequest` and reads `dc_options`, so a DC switch may name an address that is not in `test-dcs.json`; the relay would refuse it and write `relay.refused.jsonl`. The live run has to read that file |
+| The test BotFather's wording | pending | the parser still looks for the token shape only and falls back to `TG_TEST_BOT_TOKEN` |
+| Docker's single-file session mount on a read-only root | settled | a file mounted alone into a `--read-only` container can be written in place and the host sees it; nothing else can be created beside it (`single-file-session-mount.json`). The driver writes the session in place, never by rename |
+| The wipe period of the test environment | pending | |

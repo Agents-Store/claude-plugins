@@ -63,6 +63,61 @@ class BaseImages(unittest.TestCase):
             self.assertIn("apt-get install -y --no-install-recommends tmux", text)
 
 
+class TelegramFixtures(unittest.TestCase):
+    """The Telegram fixtures and the module that runs them, read as files: nothing may open a port on this machine (the owner's rule for plan 5, task 20)."""
+
+    BOTS = ("tg_bot_clean", "tg_bot_buggy")
+    LIVE = Path(__file__).resolve().parent
+
+    def test_the_bots_build_on_the_pinned_python_slim_with_hash_locked_wheels_and_the_two_requirement_files_are_equal(self):
+        pinned = provision.load_lock()["tools"]["python-slim"]["digest"]
+        texts = []
+        for name in self.BOTS:
+            self.assertIn("FROM python:3.12-slim@%s" % pinned, (FIXTURES / name / "Dockerfile").read_text(), name)
+            required = (FIXTURES / name / "requirements.txt").read_text()
+            texts.append(required)
+            entries = [e for e in re.split(r"\n(?=\S)", required.strip()) if e]
+            self.assertGreater(len(entries), 15)
+            for entry in entries:
+                self.assertRegex(entry, r"^[A-Za-z0-9_.-]+==[0-9][^ ]* \\\n    --hash=sha256:[0-9a-f]{64}$", name)
+            self.assertIn("aiogram==3.34.0", required)
+        self.assertEqual(texts[0], texts[1])
+
+    def test_no_telegram_compose_file_publishes_a_port_or_joins_the_host(self):
+        for name in self.BOTS + ("tg_miniapp",):
+            text = (FIXTURES / name / "compose.yml").read_text()
+            code = "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("#"))
+            for forbidden in ("ports:", "network_mode", "privileged", "pid: host", "cap_add", "expose:"):
+                self.assertNotIn(forbidden, code, (name, forbidden))
+
+    def test_the_live_telegram_module_opens_no_port_and_never_uses_the_publisher(self):
+        import ast
+        for name in ("test_live_telegram.py", "tg_live.py"):
+            tree = ast.parse((self.LIVE / name).read_text())
+            docstrings = {id(node.body[0].value) for node in ast.walk(tree) if isinstance(node, (ast.Module, ast.FunctionDef, ast.ClassDef)) and node.body and isinstance(node.body[0], ast.Expr)
+                          and isinstance(node.body[0].value, ast.Constant) and isinstance(node.body[0].value.value, str)}
+            words = [n.value for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str) and id(n) not in docstrings]
+            imports = {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names} | {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
+            self.assertNotIn("publish", imports, name)                                                  # the plugin's publisher is not used
+            for forbidden in ("--publish", "0.0.0.0", "network_mode", "--mode forward"):
+                self.assertNotIn(forbidden, words, (name, forbidden))
+            for sequence in (n for n in ast.walk(tree) if isinstance(n, (ast.List, ast.Tuple))):
+                values = [e.value for e in sequence.elts if isinstance(e, ast.Constant)]
+                self.assertFalse("run" in values and "-p" in values, name)                              # `docker run -p` publishes; `docker compose -p` only names a project
+                for index, value in enumerate(values[:-1]):
+                    self.assertFalse(value == "--network" and values[index + 1] == "host", name)
+                    self.assertFalse(value == "--mode" and values[index + 1] == "forward", name)           # the offline class runs the relay in record mode only
+            self.assertFalse({"socketserver", "http.server"} & imports, name)                           # and starts no listener of its own
+
+    def test_the_bot_pair_differs_only_where_a_flaw_is_seeded(self):
+        clean = (FIXTURES / "tg_bot_clean" / "app" / "server.py").read_text()
+        buggy = (FIXTURES / "tg_bot_buggy" / "app" / "server.py").read_text()
+        self.assertIn('secret_token=os.environ["WEBHOOK_SECRET"]', clean)
+        self.assertNotIn("secret_token", "\n".join(l for l in buggy.splitlines() if not l.lstrip().startswith(('"""', "#"))).replace("secret token", ""))
+        self.assertIn("hmac.compare_digest", (FIXTURES / "tg_bot_clean" / "app" / "checks.py").read_text())
+        self.assertNotIn("auth_date", (FIXTURES / "tg_bot_buggy" / "app" / "checks.py").read_text().split('"""', 2)[2])
+
+
 class Skips(unittest.TestCase):
     def test_a_fixture_image_that_cannot_be_built_skips_the_class_with_the_reason(self):
         with mock.patch.object(harness, "docker", lambda *args, **kw: (1, "", "pull access denied")):

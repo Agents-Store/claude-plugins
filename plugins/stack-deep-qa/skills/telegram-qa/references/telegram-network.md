@@ -49,7 +49,7 @@ A scanner, the bot's own service, a publisher, a container of another run, a nam
   transfer coding. Reads time out, and the relay holds at most 32 connections of each kind and 64 MiB in memory.
 - SOCKS: only "no authentication", then `CONNECT` (`BIND` and `UDP ASSOCIATE` are answered 7) with an IPv4 address (a domain name and IPv6 are answered 8) that is in the table, on a port that is in
   it (anything else is answered 2). The table is read once from `test-dcs.json`; a refused destination is appended to `relay.refused.jsonl` for the human (address, port, time) and never widens it.
-  Whether Telethon learns further DC addresses from `help.getConfig` is UNVERIFIED: the live check reads `relay.refused.jsonl`.
+  Whether Telethon learns further DC addresses from `help.getConfig`: its base client calls `GetConfigRequest` and reads `dc_options`, so it may (read in the source, 2026-12-16); the live test-DC run has to read `relay.refused.jsonl` to know. Pending.
 
 ## The bot token and the logs
 
@@ -65,3 +65,11 @@ that line, `dropped` is 0 and no `incomplete` line is in it; every other log is 
 
 `assets/telegram/test-dcs.json` names the three public test addresses, the ports and where they were read (Kurigram 2.2.28, `@mtcute/core` 0.32.9, the Telethon docs, on 2026-12-13). They are routable
 public addresses, and the publication gate's strict scope reports them (`public-ip`); the exception is the owner's call in a gate pull request, and the numbers are never rewritten to avoid the scanner.
+
+## What the live check of 2026-12-16 settled (task 20, record mode only)
+
+- `docker network connect --alias tgrelay` on every project network works: a bot in the Compose project resolved `tgrelay` and reached the relay (`attach` printed `"alias": "tgrelay"`), the bot's own `getMe` arrived as `/bot<id>:***/test/getMe`, and the token never appeared in the log.
+- The record log is a single file mounted alone into a `--read-only` container: the host read it while the relay was running (appended records visible at once), and `tg_relay.py down` (a `docker stop`) closed it with the `{"end": true, "records": n, "dropped": 0}` line (`relay-record-clean.jsonl`, `relay-record-buggy.jsonl`). `read_log_state` called both logs complete.
+- Compose does not adopt a network of a derived name that it did not make: with `qa-demo_tg_out` present and a project that names `tg_out`, `compose up` stopped with `network ... was found but has incorrect label set to ""`; the sandbox refuses such a project before that (`compose-existing-network.txt`).
+- The fake `getMe` of the record mode was not a valid answer for aiogram 3.34.0 (nine required flags missing, `ClientDecodeError`): fixed, see `frameworks.md`.
+- Not tried, and pending: the forward mode, SOCKS5 with Telethon, `relay.refused.jsonl` (all outbound, test-DC class only).

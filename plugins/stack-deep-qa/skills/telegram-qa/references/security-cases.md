@@ -28,7 +28,7 @@ request with no initData at all: it must not succeed, or the spec's `success` ru
 
 | Case | What is sent | Control | Oracle |
 |---|---|---|---|
-| `initdata-forgery` | seven variants of a valid string: `user` edited with the old hash, `hash` dropped, signed with another token, `signature` swapped, two `user` fields (edited first and last) | the valid fresh string | `initdata-forgery-accepted` (high) for each variant that is a success |
+| `initdata-forgery` | seven variants of a valid string: `user` edited with the old hash, `hash` dropped, signed with another token, `signature` swapped, two `user` fields (edited first and last) | the valid fresh string | `initdata-forgery-accepted` (high) for each variant that is a success. **The two repeated-`user` strings are judged by the answer:** a parser that reads one of two repeated fields accepts exactly one of the two (the one whose signed field it reads) and then serves the string's own user, which is no forgery (the live run of 2026-12-16 showed a correct last-wins bot do exactly that). Such an acceptance is a note; it is a finding only when the answer names the edited user's id, so have the endpoint echo the user id to test the mismatch |
 | `initdata-forgery` (control) | the same fields reordered (hash first, fields reversed): Telegram promises no order, so a server MUST accept it | | a rejection is a note ("the server does not sort the fields"), never a finding |
 | `initdata-replay` | `auth_date` 24 h plus a margin (25 h) and 30 days old, validly signed; and the identical fresh string sent again | the valid fresh string | `auth-date-unchecked`: high when 30 days is accepted (no check at all), medium when only 25 h is (a window longer than a day). The identical string inside the window is reported as the window length, never as a bypass |
 | `user-substitution` | the test user's own initData with a request that names another user's id (`{user_id}` in the path, query, JSON or form of the spec's request) | the same initData with the user's own id | `user-id-substitution` (high when the success rule holds the id, else medium) |
@@ -97,7 +97,17 @@ output of `@tma.js/init-data-node` 2.0.8 (the pin of the `tma-node` tool) for a 
 the same hash. The same run showed that the library accepts a valid string and the reordered one, rejects the six forged variants, and rejects the two stale ones with its default 24-hour window and
 accepts them with `expiresIn: 0` (the `auth-date-unchecked` case).
 
-## Not settled here
+## What the live check settled (2026-12-16, task 20) and what is still open
 
-The cases were run against local stand-ins and the pinned library, not against a real framework app or the Telegram test environment. A real app's answer to a malformed header (a 400 or a 500 rather than
-a 401) is read as "rejected"; a server error is recorded in `status` for the human. Whether a bot answers a synthetic update with a recorded call depends on its handlers (`webhook.text` is the update's text).
+The cases ran against a seeded pair of aiogram 3.34.0 bots (`tests/live/fixtures/tg_bot_clean`, `tg_bot_buggy`) behind the relay in record mode, started by the plugin's own `tg_http.py run` in a labelled container on the run's internal network (the bot's
+port is published nowhere, and the plugin's publisher is not used on this machine). Results are in `tests/fixtures/telegram/live/http-*.json`:
+
+- the clean bot (secret token on the webhook, hash compared in constant time, `auth_date` held to a day): every case `clean` and complete;
+- the buggy bot (no secret token; aiogram's `safe_parse_webapp_init_data`, which checks the hash only): `webhook-no-secret` and `auth-date-unchecked` (high: a 30-day-old string is accepted) and nothing else; its forgery case is clean, because its hash check is right.
+
+The live run also proved one case wrong, now fixed: a correct last-wins parser accepted `duplicate-keys-first` and was reported as a high-confidence forgery (see the table). The webhook case read the relay's closed record log
+(`pending_log`, then `tg_relay.py down`, then `tg_http.py judge`) and found the side effects of the three probes of the buggy bot and of one for the clean bot.
+
+**Still open:** a real framework app other than aiogram, the Telegram test environment (the same cases need the owner's test application), and a real app's answer to a malformed header (a 400 or a 500 rather than a 401 is read as
+"rejected"; a server error is recorded in `status` for the human). Whether a bot answers a synthetic update with a recorded call depends on its handlers (`webhook.text` is the update's text). `user-substitution` was not run live: the
+fixture has no route that names a user id.

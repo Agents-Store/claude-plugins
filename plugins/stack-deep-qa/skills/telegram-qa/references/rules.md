@@ -40,3 +40,21 @@ run is dropped and counted. A rule that did not run, an output that cannot be re
 `tests/fixtures/astgrep/telegram/{bad,good}/<rule file>--<framework>.<ext>` hold one tiny file per rule and framework (grammY, Telegraf, aiogram, python-telegram-bot, and plain Node and Python for R2 and
 R3). A rule must match its bad files and none of its good ones; `hits/` holds ast-grep's recorded output for the bad files (taken from the real binary, 0.51.3). The bad fixture of R7 is written by the test
 from fragments into a temporary folder and is never committed.
+
+## Measured on small bots of all four frameworks (2026-12-16, task 20)
+
+`tests/live/fixtures/tg_bot_clean`, `tg_bot_buggy` (aiogram, a real Compose project) and `tests/live/fixtures/tg_static/{grammy,telegraf,ptb}_{clean,buggy}` (a few dozen lines each, written the way a project would write
+them), scanned by `tg_rules.py scan` in `debian-slim` with the pinned ast-grep (`rules-matrix.json`):
+
+| Fixture | Rules that fired |
+|---|---|
+| the four clean bots | none: **0 false positives** from the eight rule files on four clean bots (callback owner checked, HTML escaped, constant-time compare with an age limit, secret token set) |
+| aiogram buggy | R1, R2, R3, R4, R5, R6 |
+| grammY buggy | R1, R2, R3 (the `expiresIn: 0` form), R4, R5, R6 |
+| Telegraf buggy | R1 (twice: `launch({webhook})` and `webhookCallback`), R4, R5, R6 |
+| python-telegram-bot buggy | R1, R4, R5, R6 |
+| a token-shaped literal written at run time | R7; the literal is nowhere in the result |
+
+Every seeded flaw was found (0 missed), at the confidence the table above gives. These are the fixtures' own counts, not a rate over real projects: a clean fixture of a few dozen lines cannot show the false positives that a large
+code base would (a value escaped earlier, a check in a helper). The Semgrep alternatives were not run (not in the plan's installs), and `gh attestation verify` of the ast-grep release needs a call to GitHub from this machine,
+which this run does not make: pending.

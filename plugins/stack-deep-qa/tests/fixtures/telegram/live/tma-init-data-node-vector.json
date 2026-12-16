@@ -1,0 +1,13 @@
+{
+  "library": "@tma.js/init-data-node 2.0.8 (the tma-node pin)",
+  "hash_equals_committed_vector": true,
+  "is_valid": true,
+  "fields_parsed": [
+    "auth_date",
+    "hash",
+    "query_id",
+    "signature",
+    "user"
+  ],
+  "empty_signature_field_is_in_the_data_check_string": true
+}

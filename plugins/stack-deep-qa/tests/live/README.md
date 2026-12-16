@@ -126,6 +126,31 @@ docker rmi dq-live-mcp-clean:fastmcp-4.2.9 dq-live-mcp-buggy:fastmcp-4.2.9 dq-li
 
 With `DEEP_QA_LIVE_RECORD=1` the outputs that answer an UNVERIFIED item are written to `tests/fixtures/{mcp,cli,tui}/live/` through `record.py`. What stays pending, and why, is in `LEARNINGS.md` (the table of TOOLS5 section 16 items).
 
+## The Telegram fixtures (plan 5, task 20)
+
+`test_live_telegram.py` has two classes. **The offline class** runs under `DEEP_QA_LIVE=1` alone: the plugin's relay in `record` mode (a fake Bot API, no outbound traffic), two aiogram 3.34.0 bots as Compose services, layer 1
+(the generated seam tests, in the bot's own image with `--network none`), layer 2 (the plugin's own `tg_http.py run`), the static rules on all four frameworks' fixtures, the Mini App projects, and a few facts about the pinned libraries
+(`@tma.js/init-data-node`, Telethon) and Docker (a network alias, a single-file mount, Compose and an existing network). **The test-DC class** (`TestDc`) needs `DEEP_QA_LIVE_TELEGRAM=1`, `TG_TEST_API_ID` and `TG_TEST_API_HASH`
+(the owner's own application) and runs the relay in forward mode against Telegram's test environment; without them each of its tests skips with the reason and the date, and `LEARNINGS.md` records the item as pending.
+
+| Fixture | What it is | Seeded in the buggy one |
+|---|---|---|
+| `fixtures/tg_bot_clean`, `tg_bot_buggy` | an aiogram 3.34.0 bot (wheels installed by hash) with a webhook route, an initData endpoint and an order button, on port 8080 inside the project's internal network. It reads its Bot API root from `TG_API_ROOT`, which the relay's override sets | a webhook built with no secret token; aiogram's `safe_parse_webapp_init_data` (the hash only, no age); a hand-written check that compares with `!=` and never reads `auth_date`; a user field in an HTML reply; a button whose data is built from two values (78 bytes); a callback served by id for anyone |
+| `fixtures/tg_static/{grammy,telegraf,ptb}_{clean,buggy}` | a few dozen lines each, only read by the rules (`tg_rules.py scan`), never built or started | the same kinds of flaw in each framework's own idiom (`tg_static/README.md` lists them) |
+| `fixtures/tg_miniapp` | a plain page that loads `telegram-web-app.js` and sends initData in a header | nothing: the three launch modes are written against it, a browser run is pending |
+
+**Nothing here opens a port on this machine.** No `-p`, no host network, no listener of the harness, no publisher (`publish.py`): the Compose files have no `ports`, and whatever has to talk to a bot (the harness's probes, the plugin's own
+`tg_http.py`) runs in a labelled container on the run's internal network (`tg_live.Session.plugin_in_container`: the plugin read-only, the project read-write, the token and the webhook phrase by name). `test_fixtures_static.py` holds
+the module to that. The bot's token and webhook secret are random demo values made at run time, written to a mode-0600 file of the temporary project, and the test greps the run folder for both after each session.
+
+```bash
+DEEP_QA_LIVE=1 DEEP_QA_LIVE_RECORD=1 python3 -B -m unittest discover -s tests/live -p 'test_live_telegram.py' -v     # from the plugin folder; about 90 s, the images are built on the first run
+docker rmi dq-live-tg-bot-clean:aiogram-3.34.0 dq-live-tg-bot-buggy:aiogram-3.34.0                                       # when you are done: by tag, never a prune
+```
+
+Tools: `python-slim`, `debian-slim`, `ast-grep`, `tma-node` and `telethon` (`provision.py install --tool NAME --yes`, with the human's yes). A browser run of a Mini App needs `web-node` and `playwright-chromium` and a port, and is pending.
+What stays pending, and why, is in `LEARNINGS.md` (the table of TG section 11 items).
+
 ## The demo target and its consent
 
 `targets.json` pins OWASP Juice Shop (MIT) and Mailpit (MIT), each by digest with its tag, licence and source. They are not in

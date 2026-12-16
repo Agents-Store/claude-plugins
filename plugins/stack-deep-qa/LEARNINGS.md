@@ -752,3 +752,64 @@ TOOLS5 section 16 and the carries of Tasks 6 to 12, one row each (`settled` = an
 | Go fuzz output lines, seed names, replay, Hypothesis | settled for Go and the Python crash; pending the rest | the Go output lines, the `deepqa-seed-NNN` failure and the `[recovered, repanicked]` replay are recorded; Go `-timeout` over 600 s, the disk use of a one-hour build and Hypothesis on a failing explicit example or `Flaky` stay pending; a program that hangs inside `main` leaves the Python run incomplete |
 
 PF-34 says the Go Cobra fixture builds "offline" from vendored modules. That holds for every RUN (the program, the plugin's fuzz run and the binary-mode build use `--network none` and the vendored copy) and not for the image BUILD: the modules cannot be committed (vendored Cobra and pflag fail the strict scrub), so `docker build` runs `go mod vendor`, which reads Cobra, pflag and mousetrap from the Go module proxy once, checked against `go.sum` and the checksum database (`GOFLAGS=-mod=mod`, the default sum database kept; a tampered `go.sum` line of Cobra fails the build, tried by hand). The owner approved the golang image for this one Go check; the build's network use is the same kind as the pip and apt reads of the other fixture images.
+
+## 2026-12-16 — plan 5 task 20: Telegram, live on this server (the offline class ran, the test-DC class is pending)
+
+**Problem:** Tasks 13 to 17 wrote the relay, the seam generator, the HTTP cases, the rules, the Mini App projects and the Telethon driver from documentation and a few unit stand-ins. This run (`tests/live/test_live_telegram.py`,
+`DEEP_QA_LIVE=1`; fixtures `tests/live/fixtures/tg_bot_clean`, `tg_bot_buggy` (aiogram 3.34.0), `tg_static/*`, `tg_miniapp`; recordings under `tests/fixtures/telegram/live/`) started the relay in record mode, two real bots as Compose
+services behind it, the seam tests in the bot's own image, the plugin's own `tg_http.py run` against the bots, the rules on eight bots of four frameworks and the pinned libraries. The owner's rules for the run: no port is opened on this
+machine (no `-p`, no host network, no listener, no publisher), the only installs are `tma-node` and `telethon`, the relay's forward mode and anything outbound belong to the test-DC class. **The test-DC class did not run:
+`TG_TEST_API_ID` and `TG_TEST_API_HASH` were not supplied (2026-12-16), so every item that needs the test environment is pending, never passed.** The live run found two things wrong:
+**Fix:**
+- The fake `getMe` of the relay's record mode (and `BOT_INFO` of the generated aiogram test) lacked nine of the fifteen fields that aiogram 3.34.0 requires of the answer (it validates `getMe` as `BotFullInfo`): the bot's own
+  `get_me` raised `ClientDecodeError` and was retried for a minute. Both carry every flag now. Tests: `test_tg_live_recordings.GetMe` (the recorded list of required fields; it fails on the old code).
+- `tg_http.py`'s `initdata-forgery` reported a high-confidence forgery on a correct bot: a parser that reads the last of two repeated `user` fields accepts `duplicate-keys-first` (the signed field comes last) and serves the string's own
+  user. A repeated-field acceptance is now a note, and a finding only when the answer names the edited user's id (`names` in the variant). Tests: `test_tg_http_live.ForgeryAgainstALastWinsParser` (the recorded answers of the
+  real bot replayed through the case, plus the same answers with the edited id), and the changed expectation of `test_tg_http` (a last-wins stand-in: `duplicate-keys-last` is the finding).
+**Root cause:** Both were written from the documentation of the thing under test: Telegram's `getMe` has been growing flags for a year, and a duplicate-key variant is only a forgery when the app reads the other field.
+**Severity:** Major (the first made every aiogram bot behind the relay retry `getMe` for a minute; the second reported a correct server as vulnerable)
+
+What the run settled without a Telegram account (all with the owner's no-port rule kept): the relay's alias `tgrelay`, the single-file record log appended in a `--read-only` container and closed by a clean `docker stop`; the project's own
+aiogram fixture reads `TG_API_ROOT`; the clean bot is `clean` on every HTTP case and the buggy bot gives exactly `webhook-no-secret` and `auth-date-unchecked`; the seam tests run in the bot's own image (the clean bot passes four, the buggy bot's
+78-byte button fails `callback-data-bytes`); R1 to R7 give no false positive on four clean bots and miss no seeded flaw on four buggy ones; `@tma.js/init-data-node` 2.0.8 gives the committed hash and the empty `signature=` field is part of the
+data-check-string; Telethon 1.46.0 holds every name the driver uses; Compose refuses a network of a derived name that it did not make.
+
+Layer 2 ran from a labelled container on the run's internal network, because the bot's port is published nowhere: the plugin's real scripts, guard and scope, a different host. Layer 3 did not run in a browser (Playwright's Chromium is not an
+approved install and the page would need a port); the three Mini App projects were written and checked.
+
+TG section 11 and the carries to task 20, one row each (`settled` = answered and recorded; `pending` = not tried, with the reason; PF-31, read by task 23):
+
+| Item | State | Answer, or why pending |
+|---|---|---|
+| TG 1 Telethon login on DC 2, port 443 or 80, code length, sign-up with the operator's `api_id`, Python 3.12/3.13/3.14 | pending; 3.12 import settled | no credentials; Telethon 1.46.0 imports under the pinned 3.12 image with every name the driver uses (`telethon-1.46.0-api-names.json`); 3.13 and 3.14 not tried |
+| TG 2 mtcute | not run | out of the plan (mtcute is out) |
+| TG 3 the test BotFather dialogue (prompts, username rules, bots per account, flood) | pending | needs the test DC and the owner's credentials |
+| TG 4 FloodWait numbers on test | pending | same |
+| TG 5 `getUpdates` on `/test/` for the update types of a flow; `setWebhook` and the secret header on test | pending; framework side settled | no credentials. On aiogram 3.34.0 the secret header is enforced when configured and ignored when not (recorded 401/200 answers) |
+| TG 6 a forged `GetBotCallbackAnswerRequest(data=...)` accepted for arbitrary data; the `BotCallbackAnswer` fields | pending; names settled | no credentials. The request names `peer`, `msg_id`, `game`, `data`, `password` and `Message.click(text=, data=)` exists |
+| TG 7 a Stars balance on test, `sendInvoice` XTR, `refundStarPayment` | pending | an opt-in probe, not run; the Stars seams need no balance and were not run live (the fixture has no invoice) |
+| TG 8 a real test client opening a local Mini App | pending | manual, not automated |
+| TG 9 the `@tma.js/sdk` boot path, the stub served for the real script tag, `request.allHeaders()` | pending | needs a browser and a port; the three projects are written, the SDK build's size and sha256 match the lock (`miniapp-write-project.json`) |
+| TG 10 R1 to R7 on all four frameworks with measured false positives | settled | 0 false positives on four clean bots, 0 missed seeded flaws on four buggy ones (`rules-matrix.json`, `rules.md`); the Semgrep alternatives and `gh attestation verify` of the ast-grep release are pending (an outbound call; not in the installs) |
+| TG 11 the private add-on's MCP client details | pending | the private add-on's own check: it needs the owner's QA phone and a scoped production bot |
+| TG 12 the English Terms of Service and the benchmarking clause | not run | the owner's reading, not a run |
+| TG 13 `node-telegram-bot-api`, `grammy-emulate` | not run | not in the plan's installs |
+| carry 373 `--network-alias`, `connect --alias`, single-file appended mounts, a clean stop closing the logs | settled | `relay-record-*.jsonl`, `single-file-session-mount.json` |
+| carry 373 Telethon learning further DC addresses from `help.getConfig` | pending | its base client reads `dc_options` from `GetConfigRequest`; `relay.refused.jsonl` of a forward run has to say |
+| carry 383 Compose and an existing network of a derived name | settled | it errors (`incorrect label`), `compose-existing-network.txt` |
+| carry 397 the variable the aiogram fixture reads for its API root | settled | `TG_API_ROOT`; `from_base` is the production shape (`aiogram-api-server-urls.json`) |
+| carry 397 PTB's private `_request` swap beyond 22.8, `block=False` handlers, webhook-secret probes beyond the pinned versions | pending | python-telegram-bot is not an approved install; no fixture |
+| carry 397 the bot's image holding pytest and its dependencies | settled | the seams ran in the bot's image |
+| carry 397 the test-DC Stars balance and refund | pending | see TG 7 |
+| carry 434 the committed initData vector against `@tma.js/init-data-node` 2.0.8; an empty `signature=` field | settled | same hash; the field is in the data-check-string (`tma-init-data-node-vector.json`) |
+| carry 484 the stub for the real script tag in Chromium; `request.allHeaders()`; the SDK boot; a test-DC client | pending | see TG 8 and 9 |
+| carry 504 DC port 443 or 80; 5 or 6 digits; `sign_up`; Telethon over SOCKS5 with `rdns` off; the BotFather wording | pending | no credentials; the forward mode is outbound |
+| carry 504 Docker's single-file session mount on a read-only root | settled | in-place writes work, nothing else can be made beside the file (`single-file-session-mount.json`) |
+| carry 504 the Telethon 1.46.0 API names | settled | `telethon-1.46.0-api-names.json` |
+| carry 530 the private adapter's live check (`push_button` text or data, `get_messages` buttons and the edit flag, `wait_seconds` on every 429) | pending | needs the owner's QA phone and a scoped production bot, the owner's call; it belongs to the private repo |
+| TOOLS5 7 and 8 (Cisco `mcp-scanner`, Snyk `agent-scan`) | not run | neither tool is in the plan's installs |
+| TOOLS5 10 Atheris, cargo-fuzz, jazzer.js, Go argument types | pending | Task 19 settled Go and Hypothesis only |
+| TOOLS5 11 Go, Java, C#, Kotlin, Rust and Swift MCP SDK support for 2026-07-28 | not run | a reading task, not a live one |
+| TOOLS5 13 and 14 OWASP MCP identifiers, terminal escapes beyond xterm | not run | reading tasks |
+| TOOLS5 15 package versions of tmux, bats and Node in the base image | settled | tmux 3.5a in Debian trixie (Task 19); bats and Node are pinned downloads |
+| TOOLS5 1 to 6, 9, 12 | see the table of task 19 | settled or pending there |

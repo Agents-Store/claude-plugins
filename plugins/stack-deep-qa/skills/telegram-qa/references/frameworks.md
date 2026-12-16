@@ -33,7 +33,7 @@ A generated file carries these and no other spelling. A production API root (a p
 production shape of whatever root it is given (ruling PF-16). The generated aiogram file spells `base=` and `file=` out. The root of a generated file is `http://api.example.test`, which never resolves: the
 session answers every call in process.
 
-The project reads its own API root and token from its own variables. Settle which variable that is for the project's own aiogram fixture in the live task (Task 20); until then the plugin sets none.
+The project reads its own API root and token from its own variables. In the live fixture (`tests/live/fixtures/tg_bot_clean`, `tg_bot_buggy`) it is `TG_API_ROOT`: the relay's override file (`tg_relay.py up --service bot --env-name TG_API_ROOT`) sets exactly that one variable, the bot builds `TelegramAPIServer(base=root + "/bot{token}/test/{method}", file=...)` from it, and its first call reached the relay as `/bot<id>:***/test/getMe` (settled 2026-12-16, PF-16). The plugin sets no variable of its own; a project names its variable with `--env-name`.
 
 ## What the seam is, and what the project must export
 
@@ -102,11 +102,13 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/tg_cmd.py" --root . down --run "$RUN"
 - `codify.py plan` copies the files that passed into the project's own test folder (`tests/deep_qa/` for Python, `tests/deep-qa/` for TypeScript) and prints the dev dependency (pytest, or Node 22.18 or later).
   Nothing is vendored. To run a copied file the project sets `QA_BOT_MODULE` itself.
 
-## UNVERIFIED, for the live check (Task 20)
+## What the live check of 2026-12-16 settled (task 20), and what stays pending
 
-- python-telegram-bot's public `Updater.start_webhook(secret_token=...)` and `Application.run_webhook(secret_token=...)` are what a project calls; the `webhook-secret-enforced` case sets the attribute of the tornado handler
-  and calls its private `_validate_post` (22.8), so a rename in a later version makes it a contract error, not a finding. The public path is not exercised.
-- Which variable the project's own aiogram fixture reads for its API root (PF-16); the live check settles it on that fixture.
-- The `_request` swap of python-telegram-bot beyond 22.8, and `initialize()` with a bot whose `getMe` the recorder answers.
-- Whether the `webhook-secret-enforced` check through grammY's `std/http` adapter, Telegraf's callback with a stand-in request and python-telegram-bot's tornado handler still hold on the next minor versions.
-- The behaviour of a bot built with `block=False` handlers (python-telegram-bot) beyond the short wait the harness gives them.
+| Item | State | Answer, or why pending |
+|---|---|---|
+| The variable the project's aiogram fixture reads for its API root (PF-16) | settled | `TG_API_ROOT`, see above. `TelegramAPIServer.from_base(root)` builds `{root}/bot{token}/{method}` with no `/test/`, as the table says (`aiogram-api-server-urls.json`) |
+| The bot's own image holds pytest and its dependencies | settled | the seam tests ran in the bot's image (`seams-aiogram-clean.json`: four tests passed; `seams-aiogram-buggy.json`: `callback-data-bytes` failed for a 78-byte button). The image was built by hash from the wheels that were pinned |
+| aiogram 3.34.0 and the answer of `getMe` | **defect found and fixed** | `getMe` returns `BotFullInfo`, which requires nine flags more than the relay's fake bot and the generated aiogram test had; the bot's own `get_me` raised `ClientDecodeError` and was retried for a minute. Both now carry every required flag (`aiogram-getme-required.json`) |
+| Webhook secret on aiogram 3.34.0 | settled for the pinned version | a webhook built with `secret_token` answered 401 to a request with no header and to a wrong one and 200 to the right one; built without, it answered 200 to all three (`http-clean-webhook-secret.json`, `http-buggy-webhook-secret.json`) |
+| Webhook-secret probes beyond the pinned versions; python-telegram-bot's `_request` swap beyond 22.8; `block=False` handlers; PTB `Updater.start_webhook` | pending | python-telegram-bot is not among the approved installs of this run and has no live fixture (LGPL, never shipped); the other frameworks have only the static fixtures of the rules |
+| grammY, Telegraf seams run live | pending | Node bots need packages outside the approved installs; their static rules are measured (`rules.md`) |
