@@ -466,9 +466,9 @@ def request_parts(spec: Mapping[str, Any], init_data: Optional[str], user_id: st
     return path, query, headers, body, "%s %s" % (r["method"], r["path"])
 
 
-def probe(ctx: Ctx, label: str, init_data: Optional[str], *, user_id: Optional[str] = None, expect: Optional[str] = None, why: str = "") -> Dict[str, Any]:
+def probe(ctx: Ctx, label: str, init_data: Optional[str], *, user_id: Optional[str] = None, expect: Optional[str] = None, why: str = "", look_for: Sequence[str] = ()) -> Dict[str, Any]:
     """Send the spec's request once, with `init_data` (None: none) and the user id it names, and keep what came back: `verdict` is `accepted` (the success rule holds), `rejected` (an answer that is not a success)
-    or `no_answer` (nothing came back)."""
+    or `no_answer` (nothing came back). `look_for` are whole numbers (user ids): `names` lists the ones the answer holds."""
     spec = ctx.spec
     uid = user_id if user_id is not None else str(spec["user"]["id"])
     if init_data is not None:
@@ -492,6 +492,8 @@ def probe(ctx: Ctx, label: str, init_data: Optional[str], *, user_id: Optional[s
     success = judge_success(spec["request"]["success"], reply.status, text, uid)
     record.update(seen)
     record.update(status=reply.status, success=success, verdict="accepted" if success else "rejected", seconds=round(time.monotonic() - began, 3))
+    if look_for:
+        record["names"] = [x for x in look_for if re.search(r"(?<![0-9])%s(?![0-9])" % re.escape(x), text)]
     return record
 
 
@@ -539,6 +541,24 @@ def _finding(case: str, doc: Dict[str, Any], confidence: str, title: str, expect
             "variants": list(variants), "control": "control", "evidence": {"control_status": (doc["control"] or {}).get("status")}}
 
 
+REPEATED_USER_VARIANTS = ("duplicate-keys-first", "duplicate-keys-last")        # the two strings that hold the signed `user` and an edited one
+
+
+def _edited_ids(init_data: str, own_id: Any) -> List[str]:
+    """The ids of the `user` fields of a string that are not the test user's: what an answer would name if the app had read the edited field."""
+    ids: List[str] = []
+    for key, value in initdata.parse(init_data):
+        if key != "user":
+            continue
+        try:
+            found = json.loads(value).get("id")
+        except (ValueError, AttributeError):
+            continue
+        if isinstance(found, int) and not isinstance(found, bool) and found != own_id and str(found) not in ids:
+            ids.append(str(found))
+    return ids
+
+
 def case_forgery(ctx: Ctx) -> Dict[str, Any]:
     doc = _doc("initdata-forgery", ctx)
     now = int(CLOCK())
@@ -547,14 +567,20 @@ def case_forgery(ctx: Ctx) -> Dict[str, Any]:
     if not _controls(ctx, doc, valid):
         return doc
     for variant in initdata.forge_variants(valid, ctx.token or ""):
-        result = probe(ctx, variant.name, variant.init_data, expect=variant.expect, why=variant.why)
+        repeated = variant.name in REPEATED_USER_VARIANTS
+        result = probe(ctx, variant.name, variant.init_data, expect=variant.expect, why=variant.why, look_for=_edited_ids(variant.init_data, ctx.spec["user"]["id"]) if repeated else ())
         doc["variants"].append(result)
         if variant.expect == "accept":
             if result["verdict"] == "rejected":
                 doc["notes"].append("the reordered control was rejected: the server does not sort the fields, which real Telegram clients (no promised order) may trip over")
+        elif result["verdict"] == "accepted" and repeated and not result["names"]:
+            # a server that reads one of two repeated `user` fields accepts exactly one of the two strings (the one whose signed field it reads) and then serves the string's own user: that is no forgery
+            # (the live run of task 20 showed a correct last-wins parser accept `duplicate-keys-first`); only an answer that names the EDITED user shows that the app read the other field
+            doc["notes"].append("%s was accepted, but the answer does not name the edited user, so the app served the string's own user: no finding. A parser that reads one of two repeated fields accepts exactly one "
+                                "of the two strings; to test the mismatch, have the endpoint echo the user id" % variant.name)
         elif result["verdict"] == "accepted":
-            doc["findings"].append(_finding("initdata-forgery", doc, "high", "initData variant %s is accepted" % variant.name, "a forged initData is rejected (4xx)",
-                                            "HTTP %s, a success by the spec's rule" % result["status"], [variant.name]))
+            doc["findings"].append(_finding("initdata-forgery", doc, "high", "initData variant %s is accepted%s" % (variant.name, " and the answer names the edited user" if repeated else ""),
+                                            "a forged initData is rejected (4xx)", "HTTP %s, a success by the spec's rule" % result["status"], [variant.name]))
     return _finish(doc)
 
 

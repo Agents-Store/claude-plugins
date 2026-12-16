@@ -730,7 +730,9 @@ class Forgery(Base):
         self.assertEqual((doc["status"], doc["complete"]), ("findings", True))
         self.assertEqual(doc["control"]["verdict"], "accepted")
         names = {f["variants"][0] for f in doc["findings"]}
-        self.assertEqual(names, {"user-edited-old-hash", "hash-dropped", "other-token", "signature-swapped", "duplicate-keys-first", "duplicate-keys-last"})
+        # the app reads the LAST of two repeated `user` fields: `duplicate-keys-last` makes it serve the edited user (a finding), `duplicate-keys-first` makes it serve the string's own (a note, task 20)
+        self.assertEqual(names, {"user-edited-old-hash", "hash-dropped", "other-token", "signature-swapped", "duplicate-keys-last"})
+        self.assertEqual([n.split(" ")[0] for n in doc["notes"]], ["duplicate-keys-first"])
         for finding in doc["findings"]:
             self.assertEqual((finding["oracle"], finding["control"], finding["confidence"]), ("initdata-forgery-accepted", "control", "high"))
             self.assertEqual(finding["evidence"]["control_status"], 200)
