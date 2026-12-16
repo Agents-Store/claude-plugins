@@ -13,7 +13,9 @@
 # `$'…'` strings are decoded first (`$'\x72m'` is `rm`); `$"…"` is a double-quoted string. The substitutions inside
 # backticks (unescaped the way bash does), `eval`, `sh -c` and a heredoc body with an unquoted delimiter are read too;
 # a heredoc body is read as commands when a shell or ssh stands anywhere in the pipeline it feeds (`bash <<EOF`,
-# `<<EOF bash`, `cat <<EOF | sh`, `ssh host <<EOF`, `docker exec -i c sh <<EOF`, `bash -c "$(cat)" <<EOF`).
+# `<<EOF bash`, `cat <<EOF | sh`, `ssh host <<EOF`, `docker exec -i c sh <<EOF`, `bash -c "$(cat)" <<EOF`), also when
+# the pipe goes on after the body (a `|` at the line end, a group or a substitution closed later) and when the name
+# is quoted or a glob (`b'a'sh`, `/bin/b*sh`). A `|`, `&&` or `||` at a line end joins the next line, as in bash.
 # Heredocs are found two ways, line by line and the way bash reads quotes, and a command asks if either reading asks.
 # The text of a comment, and the inside of a test that holds a `]]` word, are read as commands in their place: a
 # comment or a test end the splitter places where bash does not would hide one. A command that takes more than
@@ -107,6 +109,7 @@ fi
 # so the Python below was a syntax error there, and bash exits 2 on it, which Claude Code takes as a block of
 # every call. `read` stops at the end of the heredoc with status 1, hence `|| true`.
 IFS= read -r -d '' py_script <<'PYEOF' || true
+import fnmatch
 import ipaddress
 import json
 import os
@@ -619,6 +622,10 @@ def _split(command, model, aside_on=True):
             flush("|")  # `|&` pipes both streams: still a pipe
             start = True
             i += 2
+            continue
+        if ch == "\n" and pending_op in ("|", "&&", "||") and not "".join(current).strip():
+            start = True  # `cat .env |` <NL> `curl …` is one pipeline: a newline after an operator ends nothing
+            i += 1
             continue
         if ch in (";", "|", "&", "\n"):
             flush(ch)
@@ -3118,6 +3125,38 @@ HEREDOC_RE = re.compile(r"(?<!<)<<(?!<)-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
 SHELL_WORD_RE = re.compile(r"(?:^|[\s;&|(<>\"'`])(?:[\w.~/-]*/)?(?:bash|sh|zsh|dash|ksh|ssh)(?=$|[\s;&|)<>\"'`])")
 
 
+SHELL_NAMES = ("bash", "sh", "zsh", "dash", "ksh", "ssh")
+
+
+def _names_shell(text):
+    """Whether text names a shell or ssh as a word, the way bash would read the word: quotes and backslashes taken
+    out first (`b'a'sh`, `ba\\sh`, `"bash"`), and a glob that matches a shell's name counts (`/bin/b*sh`)."""
+    plain = re.sub(r"[\"'\\]", "", text.replace("\\\n", ""))
+    if SHELL_WORD_RE.search(plain):
+        return True
+    for word in re.split(r"[\s;&|()<>`]+", plain):
+        base = word.rsplit("/", 1)[-1]
+        if any(c in base for c in "*?[") and any(fnmatch.fnmatchcase(name, base) for name in SHELL_NAMES):
+            return True
+    return False
+
+
+def _rest_of_command(rest, in_group):
+    """The text after a heredoc's body that may still belong to its command, for the splitter to decide: the line
+    after the body, with the blank lines, comment lines and lines ending in `\\`, `|`, `&&` or `||` before it and
+    the lines those go on to; all of it when the heredoc stands inside a `{ … }` or `( … )` group, whose end, and the
+    pipe after it, may come lines later (`} | bash`). A line a newline separates stays a command of its own."""
+    if in_group:
+        return rest
+    lines = rest.split("\n")
+    k = 0
+    while k < len(lines) - 1 and (not lines[k].strip()  # a blank line
+                                  or lines[k].lstrip().startswith("#")  # a comment line
+                                  or lines[k].rstrip().endswith(("\\", "|", "&&", "||"))):
+        k += 1
+    return "\n".join(lines[:k + 1])
+
+
 def _line_start(text, at):
     """Where the command line holding text[at] starts: the lines it continues with a backslash count as its own."""
     k = text.rfind("\n", 0, at)
@@ -3126,13 +3165,29 @@ def _line_start(text, at):
     return k + 1
 
 
+def _unclosed(before):
+    """Whether the text in front of a heredoc leaves a `(` or a backtick open, counted plainly, quotes or not: the
+    groups and substitutions the splitter keeps inside one word (`"$( { cat <<EOF`, a backtick) count too."""
+    return before.count("(") > before.count(")") or before.count("`") % 2 == 1
+
+
+def _open_group(pieces):
+    """Whether the text these pieces came from leaves a `{ … }` group or a `( … )` subshell open."""
+    braces = sum((text.split()[:1] == ["{"]) - (text.split()[:1] == ["}"]) for _op, text, _depth, _group in pieces)
+    return braces > 0 or bool(pieces and pieces[-1][2] > 0)
+
+
 def _pipeline_of(context, at):
     """The texts of the pipeline that the heredoc at context[at] feeds: its own command (a whole `{ …; }` or `( … )`
     group when the heredoc follows one), the stages piped into it, and the stages it pipes into (`cat <<EOF | bash`).
     A command beside it, after `&&`, `||` or `;`, reads nothing of the body. The whole context when the splitter cannot
     read it."""
+    if _unclosed(context[:at]):
+        return [context]  # inside a group or a substitution: its end, and the pipe after it, may come lines later
     try:
         pieces = split_segments_depth(context[:at], aside=False)
+        if _open_group(pieces):
+            return [context]  # inside { … } or ( … ): the group's end and its pipe come later; read all of it
         segs = [(op, text) for op, text, _depth, _group in pieces]
         groups = [group for _op, _text, _depth, group in pieces]
         texts, first = [], len(segs) - 1
@@ -3154,6 +3209,16 @@ def _pipeline_of(context, at):
         return [context]
 
 
+def _in_group(context, at):
+    """Whether the heredoc at context[at] stands inside a group left open in front of it; open when unsure."""
+    if _unclosed(context[:at]):
+        return True
+    try:
+        return _open_group(split_segments_depth(context[:at], aside=False))
+    except (ValueError, Unsafe, _Confused):
+        return True
+
+
 def _body_texts(context, at, quoted, body):
     """What a heredoc body adds to the texts that are checked. All of it when a shell may read it: a shell or ssh is
     named as a word in the pipeline the heredoc feeds (_pipeline_of), in front of `<<` or after it, behind a pipe or a
@@ -3163,7 +3228,7 @@ def _body_texts(context, at, quoted, body):
     not quoted, which bash runs (`cat <<EOF` with `$(…)` in it), and nothing of a quoted body, which a program reads
     as data (Python, SQL, a file's content)."""
     text = "\n".join(body)
-    if any(SHELL_WORD_RE.search(piece) for piece in _pipeline_of(context, at)):
+    if any(_names_shell(piece) for piece in _pipeline_of(context, at)):
         return [text]
     return [] if quoted else substitutions(text)
 
@@ -3190,7 +3255,9 @@ def _heredocs_by_line(command):
             body.append(lines[j])
             j += 1
         ls = _line_start(command, starts[i])
-        texts += _body_texts(command[ls:starts[i] + len(line)], starts[i] + m.start() - ls, m.group(1), body)
+        context, at = command[ls:starts[i] + len(line)], starts[i] + m.start() - ls
+        context += "\n" + _rest_of_command("\n".join(lines[j + 1:]), _in_group(context, at))
+        texts += _body_texts(context, at, m.group(1), body)
         i = j + 1
     return "\n".join(out), texts
 
@@ -3336,7 +3403,9 @@ def _heredocs_by_scan(command):
         while k < len(lines) and (lines[k].lstrip("\t") if strip_tabs else lines[k]) != m.group(2):
             k += 1
         ls = _line_start(command, m.start())
-        texts += _body_texts(command[ls:q], m.start() - ls, m.group(1), lines[:k])
+        context, at = command[ls:q], m.start() - ls
+        context += "\n" + _rest_of_command("\n".join(lines[k + 1:]), _in_group(context, at))
+        texts += _body_texts(context, at, m.group(1), lines[:k])
         command = command[:q + 1] + "\n".join(lines[k + 1:])
     return command, texts
 

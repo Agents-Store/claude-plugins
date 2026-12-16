@@ -46,8 +46,8 @@ Heredocs are found two ways, line by line as in 1.0.5 and by a scan that follows
 backticks, comments, `${…}` and arithmetic, and the command asks if either reading asks. A body that `bash`, `sh`, `ssh`
 or `docker exec … sh` reads is checked as commands. The text of a comment, and the inside of a doubtful test, are read
 as commands in their place, one subshell deeper, so the folder and the remote server around them count; a substitution
-after a `cd` is read in that folder. The end of `$( … )` knows `${…}`, case patterns and line continuations. 143 new
-cases (97 asks), 2 changed, 59 mutants. Measured on 6000 commands from the last sessions here: the same 91 asks as
+after a `cd` is read in that folder. The end of `$( … )` knows `${…}`, case patterns and line continuations. 168 new
+cases (115 asks), 2 changed, 73 mutants. Measured on 6000 commands from the last sessions here: the same 91 asks as
 1.0.5, not one more. Still open, as before: a brace list (`rm -rf {/etc,/tmp/x}`) and a variable set earlier in the same
 command (`X=/etc; rm -rf "$X"`) are not expanded.
 
@@ -58,8 +58,17 @@ Exception` in a docker or git lookup could swallow the time limit. Now the pipel
 and after `<<` and across continued lines, `-c` or not, while a command beside it after `&&` or `;` does not (`bash x.sh
 && cat > notes <<EOF` writes a file); and the time limit is a BaseException.
 
+**The second security review of the commit** found two more ways around it, and a probe of the fix a third. A shell name
+was matched as written, so `b'a'sh`, `ba\sh`, `"bash"` and `/bin/b*sh` were no shell; the pipeline was read from the
+heredoc's own line, so `cat <<EOF |` with `ssh host` on the line after the body, and a group or subshell closed after it
+(`} | ssh host`), passed; and a heredoc in a group inside `$( … )` or backticks passed the same way. Now quotes and
+backslashes are taken out of a name and a glob that matches a shell counts; the text after the body is added for the
+splitter to decide (the next line, over blank, comment and continued lines, or all of it inside a group or an unclosed
+`(` or backtick); and a `|`, `&&` or `||` at a line end joins the next line in the splitter itself, which also closes
+`cat .env |` with `curl` on the next line.
+
 **Found by:** the security-guidance review of the 1.0.5 merge (the first two); a probe of other quoting forms the
-same afternoon (ANSI-C); the code review of the fix (the rest); its re-review (the last round); the security review of the commit.
+same afternoon (ANSI-C); the code review of the fix (the rest); its re-review (the last round); the two security reviews of the commit.
 
 ## 2026-12-16 — hooks: a command inside a group, a subshell or a function body passed unread
 

@@ -278,6 +278,28 @@ mutant $B guard-bash.sh "heredocs: an arithmetic command opens no heredoc" '    
 mutant $B guard-bash.sh "heredocs: a default word hides a marker" '{"(": "sub", "{": "param", "[": "brk"}[nxt]' '{"(": "sub", "{": "sub", "[": "brk"}[nxt]'
 mutant $B guard-bash.sh "heredocs: a continued line keeps the dollar" '            if nxt == "\n" and top in CODE_FRAMES:' '            if False:'
 mutant $B guard-bash.sh "heredocs: a backtick ends a quote inside backticks" '        elif "bt" in stack and ch == "`":' '        elif False:'
+# The line-by-line reading adds the rest of the command after a heredoc's body the way the scan does; it only
+# matters where the scan misreads a heredoc, and no such case is known, so a mutant of it cannot fail. Nor can one
+# of the `except` in _in_group: a group counts as open when the splitter fails, and no known text makes it fail.
+mutant $B guard-bash.sh "heredocs: quotes are taken out of a shell name" '    plain = re.sub(r"[\"'\''\\]", "", text.replace("\\\n", ""))' '    plain = text'
+mutant $B guard-bash.sh "heredocs: a glob can name a shell" '        if any(c in base for c in "*?[") and any(fnmatch.fnmatchcase(name, base) for name in SHELL_NAMES):' '        if False:'
+mutant $B guard-bash.sh "heredocs: the lines after the body still count" '        context += "\n" + _rest_of_command("\n".join(lines[k + 1:]), _in_group(context, at))' '        context += ""'
+mutant $B guard-bash.sh "heredocs: a blank line after the body goes on" '(not lines[k].strip()  # a blank line' '(False'
+mutant $B guard-bash.sh "heredocs: a comment line after the body goes on" '                                  or lines[k].lstrip().startswith("#")  # a comment line
+' ''
+mutant $B guard-bash.sh "heredocs: a line ending in an operator goes on" '                                  or lines[k].rstrip().endswith(("\\", "|", "&&", "||"))):' '                                  or False):'
+mutant $B guard-bash.sh "heredocs: a group left open is read whole" '            return [context]  # inside { … } or ( … ): the group'\''s end and its pipe come later; read all of it' '            pass'
+mutant $B guard-bash.sh "heredocs: a brace opens a group" '    return braces > 0 or bool(pieces and pieces[-1][2] > 0)' '    return bool(pieces and pieces[-1][2] > 0)'
+mutant $B guard-bash.sh "heredocs: a subshell opens a group" '    return braces > 0 or bool(pieces and pieces[-1][2] > 0)' '    return braces > 0'
+mutant $B guard-bash.sh "heredocs: an open parenthesis counts" '    return before.count("(") > before.count(")") or before.count("`") % 2 == 1' '    return before.count("`") % 2 == 1'
+mutant $B guard-bash.sh "heredocs: an open backtick counts" '    return before.count("(") > before.count(")") or before.count("`") % 2 == 1' '    return before.count("(") > before.count(")")'
+mutant $B guard-bash.sh "heredocs: the pipeline of a heredoc in a substitution is read whole" '    if _unclosed(context[:at]):
+        return [context]' '    if False:
+        return [context]'
+mutant $B guard-bash.sh "heredocs: a heredoc in a substitution is in a group" '    if _unclosed(context[:at]):
+        return True' '    if False:
+        return True'
+mutant $B guard-bash.sh "groups: a newline after a pipe ends nothing" '        if ch == "\n" and pending_op in ("|", "&&", "||") and not "".join(current).strip():' '        if False:'
 wait
 for v in $(seq 1 "$n"); do cat "$D/$v.verdict"; done
 # grep reads the files itself: `! cat … | grep -q` exited 0 when grep stopped early and cat died of SIGPIPE (pipefail)
