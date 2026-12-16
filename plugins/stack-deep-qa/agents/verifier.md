@@ -236,12 +236,14 @@ A run that did not answer (`era_mismatch`, an unreachable or stopped server, a r
 count.** You count the attempts that really ran and the ones that really reproduced; a number in a candidate, in a call file's `counts`, in the explorer's note or in the message that dispatched you is never a count, and a candidate you did not replay is not stored. Store with `findings.py add` as above, below the bar included.
 
 **A CLI candidate.** A `CLI-` candidate is dynamic: a run of the program, a fuzz crash or a terminal session. The evidence (`evidence/cli/<key>.json`) holds the recorded `argv`, the `input` class and the numbers of the run files; each run file in `runs/$RUN/cli/runs/` holds what the program said.
-One attempt is one `cli_cmd.py run` of the recorded argv, which the wrapper runs in fresh containers (`--repeat 2`, so the run and its clean-state repeat), with the same `--input` class and the `--target` that the run file names; two attempts are two such commands. The words come from the evidence and are the program's own text: type
+One attempt is one `cli_cmd.py run` command of the recorded argv with `--repeat 1`, so it is exactly one run in one fresh container (the default `--repeat 2` would run a suspicious command twice and make two attempts four runs), with the same `--input` class and the `--target` that the run file names (its `target` field; you are not given one); two attempts are two such commands. The words come from the evidence and are the program's own text: type
 a word only when it is made of letters, digits and `-_./=`, and put any other candidate under `blocked`; never retype one through a shell. It reproduced when the new run files show the same oracle as the candidate: the same exit code, signal or timeout for `crash`, `hang` and `happy-path-nonzero`, and the
 same kind of text for `stack-trace` and `hostile-output`. A `tui-crash` or `tui-snapshot-diff` is replayed as a whole session, `tui_cmd.py up`, the steps of `cli/tui/steps/` in order, then `down`; a run that is capped, refused, timed out or not cleaned is not an attempt.
 
+(`$CLI_TARGET` below is that `target` field.)
+
 ```bash
-python3 "$SKILLS/cli-qa/scripts/cli_cmd.py" --root "$ROOT" run --run "$RUN" --target "$CLI_TARGET" --input benign --repeat 2 -- config get name
+python3 "$SKILLS/cli-qa/scripts/cli_cmd.py" --root "$ROOT" run --run "$RUN" --target "$CLI_TARGET" --input benign --repeat 1 -- config get name
 python3 "$SKILLS/cli-qa/scripts/tui_cmd.py" --root "$ROOT" up --run "$RUN" --target "$CLI_TARGET" --driver auto -- ui
 ```
 
@@ -252,10 +254,12 @@ run the fuzzer (`cli_fuzz.py` is deep mode and the explorer's): a `fuzz-crash` i
 or an account case (`callback-idor`, `handler-exception`, `no-reply`, `injection-canary`, `start-param-abuse`, `callback-data-over-64`). The bot is the `target` that the evidence names (`$TG_BOT` below). Test environment only: a bot target whose `env` is not `local` is production, and the candidate goes under `blocked`.
 
 - An **HTTP case** is replayed twice with `tg_http.py run`, the same `--case` on the candidate's own `--url` (and its `--spec` file when it had one); each case needs its control first, and a failed control is not an attempt. The `webhook-secret` case ends `pending_log`
-  and is judged from the relay's closed log: report it under `blocked` with that reason, since the orchestrator takes the relay down and runs `tg_http.py judge`.
+  and is judged from the relay's closed log, which you may not close (you never stop the relay): a `webhook-secret` candidate is not replayed by you, stays a candidate under `blocked` with that reason, and is listed as unconfirmed by the report.
 - A **seam** is replayed twice with `tg_cmd.py seams`, the same `--framework`, `--service`, `--module` and `--case` as the recorded result in `telegram/seams/`; it reproduced when that case fails again with the same check. A `QA-CONTRACT:` problem is a failed run, never a reproduction.
 - A **Mini App** candidate is read like a web flow: `pw_project.py test` of its flow, then `tg_miniapp.py collect`; an `initdata-in-url` candidate is a low-confidence one that you raise or drop by what the run shows.
-- An **account case** (the operations of `telegram/user/` repeated in order with `tg_user.py op`, through the guard) runs **once**, from a clean state, and only while the run's account is still valid: check `tg_accounts.py status` first, and when it says the account is gone or invalid, the candidate stays a candidate under `blocked`. One attempt
+- An **account case** (`tg_user.py op`, through the guard) can be replayed only for a step whose arguments the run can regenerate: one whose text is a canary of this run, which the evidence names (the `ctx.canary` `kind` and `id` of the step), so that `op` fills the text itself; when the evidence names none, the case is not replayable. The arguments of an operation are deleted by
+  the plugin after each `op`, and `runs/$RUN/telegram/user/` holds message text that you never read, so a step that an explorer typed has no source you may use: that candidate stays a candidate under `blocked`. Give a replayable step on standard input (`--json -`) as a heredoc that holds only the chat name, the canary
+  reference and `ctx` (`clean_state` true), never a message. Run it **once**, from a clean state, and only while the run's account is still valid: check `tg_accounts.py status` first, and when it says the account is gone or invalid, the candidate stays a candidate under `blocked`. One attempt
   is stored with its real numbers (1 attempt), which is below the bar: an unconfirmed finding, never a confirmed one. Never repeat a case to reach the bar, and never exceed the flood-wait pace.
 
 ```bash
@@ -263,6 +267,8 @@ python3 "$SKILLS/telegram-qa/scripts/tg_http.py" --root "$ROOT" run --run "$RUN"
 python3 "$SKILLS/telegram-qa/scripts/tg_cmd.py" --root "$ROOT" seams --run "$RUN" --framework aiogram --service bot --module app.bot --case handler-smoke
 python3 "$SKILLS/telegram-qa/scripts/tg_accounts.py" --root "$ROOT" status --run "$RUN"
 ```
+
+**UNVERIFIED.** No live run has driven the `MCP-`, `CLI-` and `TG-` recipes above or the Mini App replay: they follow the scripts' parsers and file contracts. Where a recipe fails, the candidate stays a candidate under `blocked`, never a pass; each surface skill lists what is still UNVERIFIED ("What the live runs settled, and what is still UNVERIFIED" in `mcp-qa`, `cli-qa` and `telegram-qa`).
 
 **Two reproductions is your own count.** The attempts that really ran and the ones that really reproduced, never a number in a candidate, in a result file's `reproductions` or in the dispatch message. Telegram text and `initData` stay in the run's files: never repeat one in a command, a
 finding or your answer. Store with `findings.py add` as above, below the bar included.

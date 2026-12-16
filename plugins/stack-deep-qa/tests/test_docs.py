@@ -771,15 +771,19 @@ class MobileDocs(unittest.TestCase):                                     # plan 
                        "`era_mismatch`", "`ERA`", "`mcp_baseline.py accept`", "`--yes` after their yes", "mcp-qa", "`description-lint`", "go to the triager", "mcp_cmd.py\" up --run", "mcp_cmd.py\" down --run"):
             self.has(a, needle)
         b = flat_run.split("7b. **Command line and terminal programs.**")[1].split("7c. **Telegram bot.**")[0]
-        for needle in ("`cli` task", "target runner", "starts nothing", "`--framework`", "`detect.strongest_cli_framework`", "`codify.py plan`", "`cli_cmd.py regress`", "only a file that passed counts", "`flag-drift`", "cli-qa"):
+        for needle in ("`cli` task", "target runner", "starts nothing", "`cli_discover.py tree`, then `flags`", "makes the static `flag-drift` candidates", "`--framework`", "`detect.strongest_cli_framework`", "`codify.py plan`", "`cli_cmd.py regress`", "only a file that passed counts", "`flag-drift`", "cli-qa"):
             self.has(b, needle)
         c = flat_run.split("7c. **Telegram bot.**")[1].split("8. **Dynamic security.**")[0]
         for needle in ("`telegram` task", "`bot:@<name>`", "the Telegram test environment only", "relay", "`pending_log`", "`tg_http.py judge`", "`TG_TEST_API_ID` and `TG_TEST_API_HASH`", "skipped task",
-                       "never a pass", "`tg_purge.py purge`", "`tg_accounts.py down`", "After the report (step 11)", "`tg-rule-*`", "telegram-qa"):
+                       "never a pass", "the explorer reports it in `blocked`", "A `webhook-secret` candidate is not replayed by the verifier", "stays a candidate", "`tg_purge.py purge`", "`tg_accounts.py down`", "After the report (step 11)", "`tg-rule-*`", "telegram-qa"):
             self.has(c, needle)
         step5 = flat_run.split("5. **Sandbox.**")[1].split("6. **Model and exploration.**")[0]                  # the bot-relay line and the stdio-bridge line
         for needle in ("`tg_relay.py up --mode record`", "`tg_relay.py attach`", "the one container with a route out", "`mcp_cmd.py up` starts the server behind the stdio bridge"):
             self.has(step5, needle)
+        flags_lines = [line for where, _n, line in documented_commands() if where == "agents/explorer.md" and "cli_discover.py" in line and " flags " in line]
+        self.assertEqual(len(flags_lines), 1)
+        self.assertTrue(parses(flags_lines[0]), flags_lines[0])                               # fix round 1: the line the explorer gets is accepted by the real parser
+        self.assertFalse(parses(flags_lines[0].replace(" flags ", " flags --no-such-option ")))
         agents = flat_run.split("**In Claude Code**")[1].split("**Elsewhere**")[0]
         for needle in ("`MCP_TARGET`", "`ERA`", "`CLI_TARGET`", "`CLI_FRAMEWORK`", "`TG_BOT`", "`ROLE_A` and `ROLE_B`", "one each for the dynamic `MCP-`, `CLI-` and `TG-` ids", "`tg_rules.py scan`", "static `MCP-`, `CLI-` and `TG-` candidates"):
             self.has(agents, needle)

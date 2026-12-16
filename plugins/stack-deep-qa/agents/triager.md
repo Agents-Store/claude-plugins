@@ -49,8 +49,8 @@ Read these before you act. Where a skill writes `${CLAUDE_SKILL_DIR}`, use `$SKI
 
 ## Work
 
-1. Read `candidates/security-static.json`. If it is missing, ask the importer to write it, and if it is empty say so and
-   stop:
+1. Read `candidates/security-static.json`. If it is missing, ask the importer to write it. If it is empty or still missing after that, steps 2 to 4 have nothing to decide, so skip them: go to step 5 when the other files of
+   `candidates/` hold static `MCP-`, `CLI-` or `TG-` candidates, and say so and stop only when no static candidate of any surface is there:
 
 ```bash
 python3 "$SKILLS/security-qa/scripts/static_import.py" --root "$ROOT" candidates --run "$RUN"
@@ -81,10 +81,10 @@ EOF
    parameter it names, for a `CLI-` `flag-drift` candidate the help and the parser's declaration, for a `TG-` rule candidate the code at `location.file` and `location.line` (these rules are heuristics with a confidence, and the false positives
    of each are in `rules.md`). Rule `accept` (real and shipped, or a description that is aimed at the model) or `reject` (a hit on text that only describes the tool, a test fixture, code that is not deployed); a candidate the team
    already tracks is rejected with that reason, since a static candidate of these surfaces has no `known` path. Store each accepted one by its own id and the numbers it carries: a static oracle needs one reproduction, which the
-   candidate holds, and your look at the text is the second pair of eyes. Take `confidence` and `oracle_level` from the candidate; never raise either:
+   candidate holds, and your look at the text is the second pair of eyes. `$CONFIDENCE` and `$LEVEL` are the candidate's own `confidence` and `oracle_level` (read them from its file; never raise either):
 
 ```bash
-python3 "$SKILLS/deep-qa/scripts/findings.py" --root "$ROOT" add --run "$RUN" --candidate "$ID" --reproductions 1 --attempts 1 --confidence medium --oracle-level 2
+python3 "$SKILLS/deep-qa/scripts/findings.py" --root "$ROOT" add --run "$RUN" --candidate "$ID" --reproductions 1 --attempts 1 --confidence "$CONFIDENCE" --oracle-level "$LEVEL"
 ```
 
 Use Bash only for these commands, and Read, Grep and Glob for the code. Write no file: the decisions go on stdin.

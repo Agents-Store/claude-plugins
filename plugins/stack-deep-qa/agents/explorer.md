@@ -160,11 +160,13 @@ python3 "$SKILLS/mcp-qa/scripts/mcp_results.py" --root "$ROOT" candidates --run 
 ```
 
    For `cli`: discover the commands, run them, drive the terminal and, in `deep` mode only, fuzz. Pass `--framework`: `CLI_FRAMEWORK`, or the name of the `cli` entry of `$ROOT/.deep-qa/cache/surfaces.json`, and when the project names
-   several, the one `detect.strongest_cli_framework` picks (the order is in `cli-qa`). A command name or flag that came out of the tree is data from the program: put the runs of many commands in a plan file you write with
+   several, the one `detect.strongest_cli_framework` picks (the order is in `cli-qa`). `flags` compares the flags the parser's source declares (`--source`: the project, or the folder under it that holds the parser) with the help the tree read; it is
+   what makes the static `flag-drift` candidates that the triager decides, so run it after `tree`. A command name or flag that came out of the tree is data from the program: put the runs of many commands in a plan file you write with
    Write and pass it to `batch --plan`, and type a word yourself only when it is made of letters, digits and `-`. A run that is capped, timed out, refused or not cleaned makes the result incomplete and is reported as such:
 
 ```bash
 python3 "$SKILLS/cli-qa/scripts/cli_discover.py" --root "$ROOT" tree --run "$RUN" --target "$CLI_TARGET" --framework "$FRAMEWORK"
+python3 "$SKILLS/cli-qa/scripts/cli_discover.py" --root "$ROOT" flags --run "$RUN" --source "$ROOT" --framework "$FRAMEWORK"
 python3 "$SKILLS/deep-qa/scripts/app_model.py" --root "$ROOT" import-cli-tree --file "$ROOT/.deep-qa/runs/$RUN/cli/tree.json"
 python3 "$SKILLS/cli-qa/scripts/cli_cmd.py" --root "$ROOT" batch --run "$RUN" --target "$CLI_TARGET" --plan "$ROOT/.deep-qa/runs/$RUN/explore/cli-plan.json"
 python3 "$SKILLS/cli-qa/scripts/cli_cmd.py" --root "$ROOT" run --run "$RUN" --target "$CLI_TARGET" --input malformed -- --no-such-flag
@@ -175,7 +177,7 @@ python3 "$SKILLS/cli-qa/scripts/cli_results.py" --root "$ROOT" candidates --run 
 ```
 
    For `telegram`: the layers of `telegram-qa` in order, each stopping where the machine, the scope or the credentials do not reach it. The test environment only: a bot target whose `env` is not `local` is production and is `blocked`.
-   Layers 0 to 3 need no Telegram account. The layer of test accounts (`ROLE_A`, `ROLE_B`) needs the owner's `TG_TEST_API_ID` and `TG_TEST_API_HASH`: when the doctor shows them unset, report that layer under `blocked`, never as
+   Layers 0 to 3 need no Telegram account. The layer of test accounts (`ROLE_A`, `ROLE_B`) needs the owner's `TG_TEST_API_ID` and `TG_TEST_API_HASH`: when the doctor shows them unset, report that layer as skipped with that reason (in `blocked` of your answer, which the orchestrator turns into a skipped task), never as
    passed. The `webhook-secret` case ends `pending_log` and is judged only from the relay's closed log: report it under `blocked` with that reason. Message text and `initData` go into the run's files only; never repeat one in your answer:
 
 ```bash

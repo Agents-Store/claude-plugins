@@ -203,7 +203,7 @@ python3 "${CLAUDE_SKILL_DIR}/../mcp-qa/scripts/mcp_cmd.py" up --run "$RUN" --tar
 python3 "${CLAUDE_SKILL_DIR}/../mcp-qa/scripts/mcp_cmd.py" down --run "$RUN"
 ```
 
-7b. **Command line and terminal programs.** Only when the plan has a `cli` task. The program runs only in the target runner, so the orchestrator starts nothing: the `cli` explorer finds the commands, runs them with benign and
+7b. **Command line and terminal programs.** Only when the plan has a `cli` task. The program runs only in the target runner, so the orchestrator starts nothing: the `cli` explorer finds the commands (`cli_discover.py tree`, then `flags`, which compares the parser's declared flags with the help and makes the static `flag-drift` candidates), runs them with benign and
    malformed input, drives a full-screen program in its own terminal session, and in `deep` mode fuzzes, and leaves `CLI-` candidates ([cli-qa](../cli-qa/SKILL.md)). It passes `--framework` to the discovery: the name `detect.py` gave
    the `cli` surface, or, when the project names several, the one `detect.strongest_cli_framework` picks. The regression files come from `codify.py plan` (step 10) and run with `cli_cmd.py regress`; only a file that passed counts.
    The static `flag-drift` candidates go to the triager.
@@ -212,7 +212,7 @@ python3 "${CLAUDE_SKILL_DIR}/../mcp-qa/scripts/mcp_cmd.py" down --run "$RUN"
    `webhook-secret` case judges the relay's closed log and ends `pending_log`: the agent reports it as `blocked` with that reason, and the orchestrator runs `tg_relay.py down`, then `tg_http.py judge`, then brings the relay up again for the next
    attempt. The `telegram` explorer runs the layers of [telegram-qa](../telegram-qa/SKILL.md) in order: the code rules, the handlers offline, the `initData`
    and webhook cases over HTTP, the Mini App in a browser and, last, the test accounts, and leaves `TG-` candidates. The last layer needs the owner's `TG_TEST_API_ID` and `TG_TEST_API_HASH`: without them it is a skipped
-   task with that reason, never a pass, and the doctor's `telegram` row says the same. After the report (step 11) run `tg_purge.py purge` and `tg_accounts.py down`; Telegram message text stays in the run folder until then. The static `tg-rule-*`
+   task with that reason (the explorer reports it in `blocked`), never a pass, and the doctor's `telegram` row says the same. A `webhook-secret` candidate is not replayed by the verifier, which may not stop the relay: it stays a candidate and the report lists it unconfirmed. After the report (step 11) run `tg_purge.py purge` and `tg_accounts.py down`; Telegram message text stays in the run folder until then. The static `tg-rule-*`
    candidates go to the triager.
 
 8. **Dynamic security.** After the surfaces and before verification, when a target is running: the run's sandbox, or a staging

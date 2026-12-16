@@ -177,18 +177,23 @@ class Agents(unittest.TestCase):
                 self.assertIn(" add ", line)
                 self.assertIn("--candidate", line)
                 self.assertIn("--reproductions 1 --attempts 1", line)
+                self.assertIn('--confidence "$CONFIDENCE" --oracle-level "$LEVEL"', line)         # the candidate's own values, never fixed ones
+                self.assertNotRegex(line, r"--confidence (high|medium|low)\b")
 
 
-    def test_agent_descriptions_fit_the_converter_limit(self):             # ledger 450: at most 1024 characters, still two examples
+    def test_agent_descriptions_fit_the_converter_limit_with_two_examples(self):             # ledger 450 and plan 5 task 22: at most 1024 characters, two complete examples, the new surfaces named
         for name in TOOLS:
             meta, _body = frontmatter(AGENTS / (name + ".md"))
             description = meta["description"]
             self.assertLessEqual(len(description), 1024, "%s: %d characters" % (name, len(description)))
-            self.assertGreaterEqual(description.count("<example>"), 2, name)
+            self.assertEqual(description.count("<example>"), 2, name)
             self.assertEqual(description.count("<example>"), description.count("</example>"), name)
-            for example in re.findall(r"<example>(.*?)</example>", description, re.S):
-                self.assertIn("user:", example, name)
-                self.assertIn("assistant:", example, name)
+            examples = re.findall(r"<example>(.*?)</example>", description, re.S)
+            self.assertEqual(len(examples), 2, name)
+            for example in examples:
+                for field in ("Context:", "user:", "assistant:", "<commentary>"):
+                    self.assertIn(field, example, (name, field))
+        self.assertGreater(len(frontmatter(AGENTS / "triager.md")[0]["description"]), 900)                # the limit is close, so this check is a real one
 
     def test_the_explorer_runs_the_dynamic_scanners_and_leaves_candidates_only(self):
         text = " ".join(body_of("explorer").split())
@@ -237,6 +242,17 @@ class Agents(unittest.TestCase):
             self.assertNotIn("`%s" % dynamic, text, dynamic)                      # none of the dynamic ones is the triager's
         for surface in ("mcp", "cli", "telegram"):                              # the three surface skills say the same thing about their static candidates
             self.assertIn("decided by the triager", " ".join((PLUGIN / ("skills/%s-qa/SKILL.md" % surface)).read_text(encoding="utf-8").split()), surface)
+
+    def test_the_triager_does_not_stop_on_an_empty_security_static_file_when_other_static_candidates_exist(self):        # fix round 1
+        text = " ".join(body_of("triager").split())
+        step1 = text.split("1. Read `candidates/security-static.json`.")[1].split("2. For each candidate")[0]
+        self.assertIn("steps 2 to 4 have nothing to decide, so skip them: go to step 5 when the other files of `candidates/` hold static `MCP-`, `CLI-` or `TG-` candidates", step1)
+        self.assertIn("say so and stop only when no static candidate of any surface is there", step1)
+        self.assertNotIn("if it is empty say so and stop", step1)                              # the old unconditional stop
+        stop = re.search(r"([^.:]*\bstop\b[^.:]*)", step1)
+        self.assertIsNotNone(stop)
+        self.assertRegex(stop.group(1), r"only when no static candidate of any surface")      # every stop clause of step 1 is conditional on there being nothing anywhere
+        self.assertLess(text.index("5. The static candidates of the MCP, CLI and Telegram surfaces"), text.index("## Rules"))
 
     def test_the_triager_keeps_its_scope_and_leaves_dynamic_candidates_to_the_verifier(self):
         text = " ".join(body_of("triager").split())
@@ -321,6 +337,13 @@ class Agents(unittest.TestCase):
         for line in re.findall(r"^python3 .*$", body_of("explorer"), re.M):
             if "mcp_cmd.py" in line:
                 self.assertNotRegex(line, r" (up|down) --run", line)               # `mcp_cmd.py up` and `down` are the orchestrator's; the terminal session of `tui_cmd.py up` is the explorer's own
+        flags = [ln for ln in re.findall(r"^python3 .*$", body_of("explorer"), re.M) if "cli_discover.py" in ln and " flags " in ln]
+        self.assertEqual(len(flags), 1)                                                         # fix round 1: nobody else makes `flag-drift`
+        self.assertIn("--source", flags[0])
+        self.assertIn('--framework "$FRAMEWORK"', flags[0])
+        self.assertIn("run it after `tree`", text)
+        self.assertIn("report that layer as skipped with that reason", text)                   # one word for a missing test-DC credential, here and in deep-qa
+        self.assertNotIn("report that layer under `blocked`", text)
         self.assertNotIn("findings.py", text)
         self.assertNotIn("--yes", " ".join(re.findall(r"^python3 .*$", body_of("explorer"), re.M)))
         meta, _body = frontmatter(AGENTS / "explorer.md")
@@ -330,8 +353,8 @@ class Agents(unittest.TestCase):
     def test_the_verifier_has_three_new_reproduce_families_and_repeats_the_replay_count_trust_boundary(self):   # like the mobile one
         text = " ".join(body_of("verifier").split())
         for needle in ("**An MCP candidate.**", "**A CLI candidate.**", "**A Telegram candidate.**", "`MCP-`", "`CLI-`", "`TG-`",
-                       "run the same probe again", "`mcp_cmd.py call`", "`mcp_cmd.py conformance`", "A call file keeps no argument values", "`--repeat 2`", "fresh containers",
-                       "`cli_cmd.py run`", "never retype one through a shell", "`tg_http.py run`", "`tg_cmd.py seams`", "`tg_accounts.py status`", "runs **once**",
+                       "run the same probe again", "`mcp_cmd.py call`", "`mcp_cmd.py conformance`", "A call file keeps no argument values", "`--repeat 1`",
+                       "`cli_cmd.py run`", "never retype one through a shell", "with `--repeat 1`", "exactly one run in one fresh container", "make two attempts four runs", "its `target` field", "`tg_http.py run`", "`tg_cmd.py seams`", "`tg_accounts.py status`", "Run it **once**", "a canary of this run", "`ctx.canary`", "deleted by the plugin after each `op`", "that candidate stays a candidate under `blocked`", "never a message", "that you never read", "**UNVERIFIED.**", "No live run has driven", "stays a candidate under `blocked` with that reason",
                        "which is below the bar", "pending_log", "Test environment only", "`blocked`", "never exceed the flood-wait pace"):
             self.assertIn(needle, text, needle)
         self.assertEqual(text.count("**Two reproductions is your own count.**"), 4)          # mobile and the three new families each repeat it
@@ -358,20 +381,6 @@ class Agents(unittest.TestCase):
             skill = " ".join((PLUGIN / "skills" / name / "SKILL.md").read_text(encoding="utf-8").split())
             self.assertIn("verifier", skill, name)
             self.assertIn("never a number in a candidate or in the dispatch", skill, name)
-
-    def test_agent_descriptions_fit_the_converter_limit_with_two_examples(self):                       # plan 5, task 22: the three new surfaces made the descriptions longer
-        for name in TOOLS:
-            meta, _body = frontmatter(AGENTS / (name + ".md"))
-            description = meta["description"]
-            self.assertLessEqual(len(description), 1024, "%s: %d characters" % (name, len(description)))
-            self.assertEqual(description.count("<example>"), 2, name)
-            self.assertEqual(description.count("</example>"), 2, name)
-            for example in re.findall(r"<example>(.*?)</example>", description, re.S):
-                for field in ("Context:", "user:", "assistant:", "<commentary>"):
-                    self.assertIn(field, example, (name, field))
-        self.assertGreater(len(frontmatter(AGENTS / "triager.md")[0]["description"]), 900)                # the limit is close, so the check is a real one
-        too_long = {"description": "x" * 1025}
-        self.assertGreater(len(too_long["description"]), 1024)
 
 
 if __name__ == "__main__":
