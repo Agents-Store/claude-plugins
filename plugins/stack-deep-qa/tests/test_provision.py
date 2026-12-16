@@ -717,6 +717,18 @@ class Hardening(unittest.TestCase):
         with self.assertRaises(ValueError):
             provision._check_mount(provision.Mount(link, "/x", "ro"))
 
+    def test_a_source_whose_links_cannot_be_followed_is_refused_not_a_crash(self):
+        # a folder on the way that this user may not read (`/proc/1/root` for anyone but root) leaves the real path unknown: refused with ValueError
+        folder = make_project(self, {})
+        with mock.patch.object(os.path, "realpath", side_effect=PermissionError(13, "Permission denied")):
+            with self.assertRaises(ValueError) as caught:
+                provision._check_mount(provision.Mount(folder, "/x", "ro"))
+        self.assertIn("cannot be resolved", str(caught.exception))
+        with mock.patch.object(os.path, "realpath", side_effect=PermissionError(13, "Permission denied")):
+            with self.assertRaises(ValueError) as caught:
+                provision._check_mount(provision.Mount(Path("/proc/1/root"), "/x", "ro"))      # the plain path is judged first: a system folder, named as one
+        self.assertIn("system folder", str(caught.exception))
+
     def test_do_not_track_cannot_be_overridden(self):                           # LEDGER:132
         for name in ("DO_NOT_TRACK", "HOME"):
             with self.assertRaises(ValueError, msg=name):

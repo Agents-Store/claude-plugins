@@ -1042,6 +1042,14 @@ def _check_env_file(path: object) -> str:
     return text
 
 
+def _resolved(src: str) -> str:
+    """The path with every link followed. A link on the way that this user may not read (`/proc/1/root` for anyone but root) leaves the real folder unknown: ValueError, the path is not mounted."""
+    try:
+        return os.path.realpath(src)
+    except OSError as exc:
+        raise ValueError("the mount source cannot be resolved (%s): it is not mounted" % exc.strerror) from None
+
+
 def _check_mount(mount: Mount) -> str:
     src = str(mount.src)
     if mount.mode not in ("ro", "rw"):
@@ -1051,7 +1059,8 @@ def _check_mount(mount: Mount) -> str:
     if not src or ":" in src or "," in src or "\n" in src:
         raise ValueError("a mount source may not contain ':' or ','")
     # a path with `..` in it names another folder: judge the normalised path, and the one the links lead to
-    for candidate in (os.path.normpath(src), os.path.realpath(src)):
+    for resolve in (os.path.normpath, _resolved):
+        candidate = resolve(src)
         if candidate == "/" or os.path.basename(candidate) == "docker.sock":
             raise ValueError("the root folder and the Docker socket are never mounted")
         for system in _SYSTEM_PATHS:
