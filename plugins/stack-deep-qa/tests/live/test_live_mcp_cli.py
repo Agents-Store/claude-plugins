@@ -324,8 +324,8 @@ class CliLive(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         harness.require_live(cls)
-        for tool in ("python-slim", "debian-slim", "ast-grep"):
-            harness.need_tool(tool)
+        for tool in ("python-slim", "debian-slim", "ast-grep", "golang"):
+            harness.need_tool(tool)                                  # `golang` is the pinned base of the Go fixture: without it the class skips (provision.py install --tool golang)
         cls.images = {name: L.build_image(name, tag) for name, tag in (("cli_clean", "argcomplete-3.9.1"), ("cli_buggy", "argcomplete-3.9.1"), ("cli_go", "cobra-1.10.2"))}
 
     def open(self, fixture: str, *, mode: str = "standard", extra: str = "", binary: bool = False) -> L.CliSurface:

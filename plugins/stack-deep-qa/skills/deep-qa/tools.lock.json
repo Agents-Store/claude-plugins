@@ -322,7 +322,7 @@
       "image": "golang",
       "tag": "1.27.4-bookworm",
       "digest": "sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34",
-      "note": "The base of the live Go Cobra fixture (tests/live/fixtures/cli_go): its modules are vendored, so the pinned image builds it with no network. Not used by any wrapper: a project's own Go image runs its own fuzz run."
+      "note": "The base of the live Go Cobra fixture (tests/live/fixtures/cli_go): the image build runs `go mod vendor` once, which reads three modules (Cobra, pflag, mousetrap) from the Go module proxy and checks them against go.sum and the checksum database; the program, the plugin's fuzz run and the binary-mode build then use the vendored copy with no network. Not used by any wrapper: a project's own Go image runs its own fuzz run."
     },
     "squid": {
       "version": "7.2-26.04",

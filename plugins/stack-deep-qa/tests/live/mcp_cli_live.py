@@ -3,7 +3,7 @@
 Every image here is built from the plugin's pinned `python-slim` (or, for the Go fixture, a pinned `golang`) and tagged `dq-live-<fixture>:<tag>`; the
 build uses the network of the Docker engine once (to read the hash-locked wheels), nothing else does. A session is one temporary project with a confirmed scope that
 names one `mcp` or `cli` target, one run, and the fixture's Compose service (which only holds the image: the target runner starts the program itself).
-Nothing publishes a port: a target here is a stdio server or a command line, and the Compose file has no `ports`.
+The Go fixture's image build also reads three modules from the Go module proxy (checked against `go.sum` and the checksum database); everything that runs is offline. Nothing publishes a port: a target here is a stdio server or a command line, and the Compose file has no `ports`.
 """
 from __future__ import annotations
 
@@ -64,7 +64,7 @@ def build_image(fixture: str, tag: str, *, timeout: float = 1800.0) -> str:
         return found
     code, out, err = harness.docker("build", "--label", "%s=live-build" % LIVE_LABEL, "-t", wanted, "-q", str(FIXTURES / fixture), timeout=timeout)
     if code != 0:
-        raise AssertionError("cannot build %s: %s" % (wanted, (err or out).strip()[-600:]))
+        raise unittest.SkipTest("cannot build %s (the build reads packages from the network once): %s" % (wanted, (err or out).strip()[-300:]))      # not a failure of the plugin: the live test cannot start
     return out.strip()
 
 

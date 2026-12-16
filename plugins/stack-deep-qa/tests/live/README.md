@@ -111,7 +111,7 @@ No host, address or login of the machine is ever written: the recordings go thro
 |---|---|---|
 | `fixtures/mcp_clean`, `mcp_buggy` | a FastMCP 4.2.9 stdio server (wheels installed by hash) | a command injection, a path traversal, an SSRF fetch, a poisoned description assembled at start-up, a rug pull after two listings, `execute_sql`; `server_wire.py` lists an invalid input schema |
 | `fixtures/cli_clean`, `cli_buggy` | a Python argparse command line with argcomplete 3.9.1 | a crash on an empty argument, a hang, a trace on stderr with exit 0, a flag in code that the help hides, an OSC 52 write on benign input |
-| `fixtures/cli_go` | a Go 1.27.4 Cobra 1.10.2 program, modules vendored (build needs no network), base image `golang` pinned in `tools.lock.json` | `greet ""` panics (fuzz, `crash`, `binary:` mode) |
+| `fixtures/cli_go` | a Go 1.27.4 Cobra 1.10.2 program, base image `golang` pinned in `tools.lock.json`. **The image build reads three modules (Cobra, pflag, mousetrap) from the Go module proxy**, checked against `go.sum` and the checksum database; the program and the plugin's fuzz run then use the vendored copy with `--network none` | `greet ""` panics (fuzz, `crash`, `binary:` mode) |
 | `fixtures/tui_clean`, `tui_buggy` | a Python curses menu, tmux 3.5a from the image | an OSC 52 write at start, a crash on the key `x`; `probe_queries.py` asks the terminal four questions |
 
 Nothing publishes a port: a stdio server, a command line and a terminal program need none, and the Compose file of each fixture only holds the image (`sleep`), because the target runner starts the program itself in its own
