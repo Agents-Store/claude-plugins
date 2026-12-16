@@ -2,6 +2,74 @@
 
 Fixes, corrections and discoveries made while using this plugin. Newest first.
 
+## 2026-12-16 — hooks: ANSI-C quotes hid names and paths; 1.0.5 hid text after `$( … )#` and after `)]]`
+
+**What happened.** The splitter of 1.0.5 learned comments and `[[ … ]]`, and an automated review of its merge found two
+places where it dropped text that bash runs. After the `)` of `$( … )`, `<( … )` or `$(( … ))` it thought a new word
+began, so in `echo $(true)#; rm …` it read the `#` as a comment; bash reads `$(true)#` as one word and runs the rest. A
+test ended only at a `]]` after a blank, while bash also ends it at a `]]` after an operator: in `[[ ( -n x )]]; rm …;
+echo ]]` the guard read everything up to the last `]]` as the test. 1.0.4 asked before both. The probe that followed
+found an older hole, there since the first version: nothing in the guard knew ANSI-C quoting. `$'\x72m' -rf /etc`,
+`rm -rf $'\057etc'` and `rm -rf $'/etc'` passed, and so did a command after `echo $'\''`, where the guard took the
+escaped quote for the closing one and read the rest as quoted text. `$"…"` (a string the locale may translate) left
+its `$` on the word.
+
+**The first fix and its review.** The word went on after the `)` of a substitution, a test ended at the first `]]` after
+a blank or an operator, and the splitter decoded `$'…'`. The code review of that fix found it unsafe in two ways.
+`$$'…'` is the parameter `$$` and a plain quote, but the splitter opened an ANSI-C string there, so `echo $$'\' ; rm …
+#'` passed. And the early end of a test is not always bash's end: a `]]` inside a regex group, an extglob group `@( … )`
+or `$( … )` is text to bash, so `[[ x =~ (]] #) ]]; rm …` gave the guard a test, then a "comment" that hid the command.
+The same review found older ways around the splitter: `\x{72}`, a line continuation between `$` and the quote, `\$'…'`
+inside backticks, a substitution that `eval` or `sh -c` runs, a quoted `)` inside `"$( … )"`, a quote or an escaped
+backtick inside backticks, `<<EOF` inside quotes or a comment, and a substitution in an unquoted heredoc body.
+
+**Fix.** A comment no longer hides anything: the text the splitter drops as a comment is read as a command too, and so
+is the inside of a test that holds another `]]` word (bash may have ended the test there). A test without one ends where
+bash ends it and is not read, so `=~ (zsh|bash)` is no pipe into bash. `$` opens `$'…'` only when it is not the second
+half of `$$`, also across a line continuation. `$'…'` decodes `\x{…}` as well, and inside backticks it ends at the
+backtick. Inside backticks a quote ends at the first unescaped backtick, the text is unescaped the way bash does (`\$`,
+`` \` ``, `\\`) and nested backticks are read. The end of `$( … )` is found a second time with quotes and comments
+respected. `eval` and `sh -c` read the substitutions in their text, with and without the backslash before `$`. A `<<`
+inside quotes or a comment opens no heredoc, and the substitutions in a body with an unquoted delimiter are read.
+
+**The review of the fix.** It found three more ways through. The second reading of `$( … )` doubled the work at every
+`$(')'`, so thirty of them kept the guard busy past its 15 seconds, and a hook that runs out of time decides nothing. A
+heredoc inside `"$( … )"` was no longer taken out (1.0.5 took it out), so a `)` line in its body ended the substitution
+early and hid the lines after it; the same mistake asked about Claude Code's own commit-message form, `git commit -m
+"$(cat <<'EOF' … )"`. And the comment text read again was read from the starting folder, without the `cd` before it or
+the `ssh` around it. It also found a `$( … )` end that missed `${…}` and case patterns, delimiters with more word after
+them (`<<E-OF`, `<<EOF'X'`), `<<` inside `$(( … ))` or `${…}`, and `ssh host <<EOF` and `docker exec -i c sh <<EOF`
+bodies taken for data.
+
+**Fix, last round.** Substitutions are remembered per text, and a command that takes more than 10 seconds to read asks.
+Heredocs are found two ways, line by line as in 1.0.5 and by a scan that follows quotes, `$( … )` inside double quotes,
+backticks, comments, `${…}` and arithmetic, and the command asks if either reading asks. A body that `bash`, `sh`, `ssh`
+or `docker exec … sh` reads is checked as commands. The text of a comment, and the inside of a doubtful test, are read
+as commands in their place, one subshell deeper, so the folder and the remote server around them count; a substitution
+after a `cd` is read in that folder. The end of `$( … )` knows `${…}`, case patterns and line continuations. 168 new
+cases (115 asks), 2 changed, 73 mutants. Measured on 6000 commands from the last sessions here: the same 91 asks as
+1.0.5, not one more. Still open, as before: a brace list (`rm -rf {/etc,/tmp/x}`) and a variable set earlier in the same
+command (`X=/etc; rm -rf "$X"`) are not expanded.
+
+**The security review of the commit** found the last three. Whether a shell reads a heredoc body was decided from the
+text in front of `<<` on its own line only, so `<<EOF bash`, a `bash \` on the line before and `bash -c "$(cat)" <<EOF`
+passed, as they did in 1.0.5; a `-c` anywhere on the line counted as "the shell reads no stdin"; and a broad `except
+Exception` in a docker or git lookup could swallow the time limit. Now the pipeline the heredoc feeds decides, before
+and after `<<` and across continued lines, `-c` or not, while a command beside it after `&&` or `;` does not (`bash x.sh
+&& cat > notes <<EOF` writes a file); and the time limit is a BaseException.
+
+**The second security review of the commit** found two more ways around it, and a probe of the fix a third. A shell name
+was matched as written, so `b'a'sh`, `ba\sh`, `"bash"` and `/bin/b*sh` were no shell; the pipeline was read from the
+heredoc's own line, so `cat <<EOF |` with `ssh host` on the line after the body, and a group or subshell closed after it
+(`} | ssh host`), passed; and a heredoc in a group inside `$( … )` or backticks passed the same way. Now quotes and
+backslashes are taken out of a name and a glob that matches a shell counts; the text after the body is added for the
+splitter to decide (the next line, over blank, comment and continued lines, or all of it inside a group or an unclosed
+`(` or backtick); and a `|`, `&&` or `||` at a line end joins the next line in the splitter itself, which also closes
+`cat .env |` with `curl` on the next line.
+
+**Found by:** the security-guidance review of the 1.0.5 merge (the first two); a probe of other quoting forms the
+same afternoon (ANSI-C); the code review of the fix (the rest); its re-review (the last round); the two security reviews of the commit.
+
 ## 2026-12-16 — hooks: a command inside a group, a subshell or a function body passed unread
 
 **Problem:** the deletion of a system folder wrapped in `{ …; }`, `( … )`, a function body `f() { …; }`, a case arm,

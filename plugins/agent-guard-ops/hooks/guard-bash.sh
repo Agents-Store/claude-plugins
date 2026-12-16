@@ -10,6 +10,16 @@
 # set earlier in the same command line. Read like plain commands: the inside of `{ … }`, `( … )`, a function body, a
 # case arm (its pattern runs nothing), `$( … )` and backticks, and what `exec`, `coproc`, `time`, `nohup`, `sudo`, `env`
 # and `xargs` run. A redirection in front of the command word (`} >file`, `2>/dev/null rm …`) is checked as well.
+# `$'…'` strings are decoded first (`$'\x72m'` is `rm`); `$"…"` is a double-quoted string. The substitutions inside
+# backticks (unescaped the way bash does), `eval`, `sh -c` and a heredoc body with an unquoted delimiter are read too;
+# a heredoc body is read as commands when a shell or ssh stands anywhere in the pipeline it feeds (`bash <<EOF`,
+# `<<EOF bash`, `cat <<EOF | sh`, `ssh host <<EOF`, `docker exec -i c sh <<EOF`, `bash -c "$(cat)" <<EOF`), also when
+# the pipe goes on after the body (a `|` at the line end, a group or a substitution closed later) and when the name
+# is quoted or a glob (`b'a'sh`, `/bin/b*sh`). A `|`, `&&` or `||` at a line end joins the next line, as in bash.
+# Heredocs are found two ways, line by line and the way bash reads quotes, and a command asks if either reading asks.
+# The text of a comment, and the inside of a test that holds a `]]` word, are read as commands in their place: a
+# comment or a test end the splitter places where bash does not would hide one. A command that takes more than
+# TIME_LIMIT seconds to read asks.
 #
 # WHAT THIS IS. A best-effort TRIPWIRE for the agent's own commands, not a sandbox: it makes the agent stop and ask
 # before the common destructive ones (force pushes, `rm -rf`, volume deletes, `pkill`). Claude Code's permission rules
@@ -99,11 +109,13 @@ fi
 # so the Python below was a syntax error there, and bash exits 2 on it, which Claude Code takes as a block of
 # every call. `read` stops at the end of the heredoc with status 1, hence `|| true`.
 IFS= read -r -d '' py_script <<'PYEOF' || true
+import fnmatch
 import ipaddress
 import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
 
@@ -260,6 +272,77 @@ class _Confused(Exception):
     """The text does not fit the splitter's model of `case`, `[[ … ]]` and comments."""
 
 
+class _TooSlow(BaseException):
+    """The command took longer to read than TIME_LIMIT seconds. A BaseException, so that no `except Exception` on the
+    way (a docker or git lookup that falls back to "unknown") swallows it and lets the analysis run past the hook's
+    own limit."""
+
+
+# The hook has 15 s (hooks.json); a hook that runs out of time decides nothing, and the command runs unchecked. So the
+# analysis stops itself well before that and asks.
+TIME_LIMIT = 10
+
+
+def _too_slow(_signum, _frame):
+    raise _TooSlow()
+
+
+# The one-letter escapes of an ANSI-C string ($'…'), as bash decodes them.
+ANSI_C_SIMPLE = {"a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "n": "\n", "r": "\r", "t": "\t",
+                 "v": "\v", "\\": "\\", "'": "'", '"': '"', "?": "?"}
+
+
+def ansi_c_end(command, i, in_backtick=False):
+    """The index of the quote that closes the $'…' string whose body starts at i, or len(command) when none does:
+    inside it a backslash escapes the next character, the quote included (`$'it\\'s'`). Inside backticks bash ends
+    the substitution at the first backtick that no backslash escapes, quoted or not: there the string ends too."""
+    n = len(command)
+    while i < n and command[i] != "'" and not (in_backtick and command[i] == "`"):
+        i += 2 if command[i] == "\\" else 1
+    return min(i, n)
+
+
+def ansi_c_decode(body):
+    """What bash makes of the body of $'…': its escapes decoded (`\\x72m` is `rm`, `\\057etc` is `/etc`, `\\cA` a
+    control character), an unknown escape kept as it stands, the text cut at a NUL as bash cuts it."""
+    out, i, n = [], 0, len(body)
+    while i < n:
+        ch = body[i]
+        if ch != "\\" or i + 1 >= n:
+            out.append(ch)
+            i += 1
+            continue
+        c = body[i + 1]
+        if c in ANSI_C_SIMPLE:
+            out.append(ANSI_C_SIMPLE[c])
+            i += 2
+        elif c in "01234567":
+            digits = re.match(r"[0-7]{1,3}", body[i + 1:]).group()
+            out.append(chr(int(digits, 8) & 0xFF))
+            i += 1 + len(digits)
+        elif c == "x" and body[i + 2:i + 3] == "{":
+            # bash 5: \\x{HH…}, any number of hex digits, the value cut to one byte (`\\x{172}` is `r`)
+            m = re.match(r"\{([0-9A-Fa-f]*)\}?", body[i + 2:])
+            out.append(chr(int(m.group(1) or "0", 16) & 0xFF))
+            i += 2 + len(m.group())
+        elif c in "xuU":
+            m = re.match(r"[0-9A-Fa-f]{1,%d}" % {"x": 2, "u": 4, "U": 8}[c], body[i + 2:])
+            if not m:
+                out.append("\\" + c)
+                i += 2
+                continue
+            code = int(m.group(), 16)
+            out.append(chr(code) if code <= 0x10FFFF else "?")
+            i += 2 + len(m.group())
+        elif c == "c" and i + 2 < n:
+            out.append(chr(ord(body[i + 2]) & 0x1F))
+            i += 3
+        else:
+            out.append("\\" + c)
+            i += 2
+    return "".join(out).split("\0", 1)[0]
+
+
 def _word_at(command, i):
     """The plain word that starts at i (the caller knows a word starts there), or "" when the word goes on with a
     quote, an escape or an expansion: such a word is no reserved word."""
@@ -281,26 +364,41 @@ def _command_position(current, cmd_from):
 
 
 def _test_end(command, i):
-    """The index just past the `]]` that closes the `[[` at i (quotes respected), or None when there is none."""
-    j, n, quote = i + 2, len(command), None
+    """The index just past the `]]` that closes the `[[` at i (quotes respected, $'…' too), or None when there is none.
+    A `]]` ends the test after a blank or after an operator (`[[ ( -n x )]]` ends at that `]]` for bash too); the
+    first such `]]` is taken. bash may end the test later (a `]]` inside a regex group or `@( … )` is text to it):
+    the guard then reads part of the test as commands, and what its comment rule drops there is read as commands too
+    (_split). Where the guard might end later than bash (a quote it misreads, a backtick it does not follow), the
+    inside of the test holds a `]]` word (_inner_end), and _split reads that inside as commands in place. A test
+    without one ends where bash ends it and is not read (`=~ (zsh|bash)` is no pipe into bash)."""
+    j, n, quote, bare = i + 2, len(command), None, False
     while j < n:
         ch = command[j]
+        was_bare, bare = bare, False
         if quote:
-            if ch == quote:
+            if ch == quote[-1]:
                 quote = None
-            elif quote == '"' and ch == "\\":
+            elif quote != "'" and ch == "\\":
                 j += 1
         elif ch in "'\"":
-            quote = ch
+            quote = "$'" if ch == "'" and was_bare else ch
         elif ch == "\\":
+            bare = was_bare and command[j + 1:j + 2] == "\n"  # a line continuation keeps a bare $ bare
             j += 1
-        elif command.startswith("]]", j) and command[j - 1] in " \t\n" and _word_at(command, j) == "]]":
+        elif command.startswith("]]", j) and command[j - 1] in WORD_ENDS and _word_at(command, j) == "]]":
             return j + 2
+        elif ch == "$":
+            bare = not was_bare  # `$$` is one parameter: the quote after it is a plain one
         j += 1
     return None
 
 
-def split_segments_depth(command):
+def _inner_end(inner):
+    """Whether the inside of a test holds a `]]` word: a place where bash may have ended the test instead."""
+    return any(inner.startswith("]]", k) and inner[k - 1] in WORD_ENDS for k in range(1, len(inner)))
+
+
+def split_segments_depth(command, aside=True):
     """Split on unquoted &&, ||, ;, |, & and newlines, tracking quote state by
     hand so an operator character INSIDE a quoted string (a commit message, a
     SQL string passed to psql -c) never causes a false split: a `git commit -m "<a destructive command>"` is one
@@ -322,19 +420,23 @@ def split_segments_depth(command):
     are kept: the one between two sibling subshells, `(cd x); (rm …)`, carries the depth in between, so main() ends
     the first before the second starts. Callers skip pieces whose text is empty.
 
-    A model of `case`, `[[ … ]]` and comments keeps three things out of the commands: a case pattern (`a|b)` is no
-    pipe and no subshell, and it runs nothing), a test (kept whole) and a `#` comment (dropped). What the model drops
-    is hidden from every check, so it is strict: a case is followed only at the nesting level where it opened, a
-    comment starts only where bash starts one, and any text that does not fit (a case left open, a `)` where the case
-    expects `in`, a pattern holding an operator, a `[[` without `]]`) is read again without the model. A command is then checked rather than hidden, at the cost of a possible false alarm."""
+    A model of `case`, `[[ … ]]` and comments keeps three things out of the commands: a case pattern (`a|b)` is no pipe
+    and no subshell, and it runs nothing), a test (kept whole) and a `#` comment (dropped from the command, and read as
+    commands in its place by aside()). A case pattern the model drops is hidden from every check, so it is strict: a
+    case is followed only at the nesting level where it opened, a comment starts only where bash starts one, and any
+    text that does not fit (a case left open, a `)` where the case expects `in`, a pattern holding an operator, a `[[`
+    without `]]`) is read again without the model. A command is then checked rather than hidden, at the cost of a
+    possible false alarm."""
     try:
-        return _split(command, True)
+        return _split(command, True, aside)
     except _Confused:
-        return _split(command, False)
+        return _split(command, False, aside)
 
 
-def _split(command, model):
-    """split_segments_depth, with (model=True) or without (model=False) the model of case, [[ … ]] and comments."""
+def _split(command, model, aside_on=True):
+    """split_segments_depth, with (model=True) or without (model=False) the model of case, [[ … ]] and comments.
+    aside_on=False leaves out the pieces read from what the model set aside (for split_heredocs, which wants the
+    command in front of `<<`)."""
     segments = []
     current = []
     pending_op = None
@@ -347,13 +449,27 @@ def _split(command, model):
     cmd_from = 0  # where the command being read starts in `current`
     outer_from = []  # cmd_from of the command around each open $( <( >( or backtick
     start = True  # a word starts at i: the shell's own rule, which an escaped blank does not meet
+    bare = False  # the character before i is a `$` that is no part of `$$` (a line continuation in between is fine)
+    quote_bt = False  # the open quote opened inside backticks
+    side = []  # pieces read from what the model set aside, waiting for the end of the command they stand in
     i = 0
     n = len(command)
     quote = None
 
+    def aside(text):
+        # The text of a comment, or the inside of a doubtful test, is read as commands too: if bash does run it (the
+        # guard took for a comment what bash does not), it runs here. Its pieces stand one subshell deeper, so a cd
+        # in them never moves the commands after them.
+        if aside_on:
+            for k, (op, s, d, g) in enumerate(split_segments_depth(text)):
+                side.append((None if k == 0 else op, s, depth + 1 + d, group + g))
+
     def flush(op_next):
         nonlocal current, pending_op, pattern_at, cmd_from, outer_from
         segments.append((pending_op, "".join(current), depth, group))
+        if side:
+            segments.extend(side)
+            del side[:]
         current = []
         pending_op = op_next
         pattern_at = 0
@@ -362,6 +478,14 @@ def _split(command, model):
 
     while i < n:
         ch = command[i]
+        was_bare, bare = bare, False
+        if quote and quote_bt and ch == "\\" and command[i + 1:i + 2] not in ("", "\n"):
+            current.append(ch)  # inside backticks a backslash pairs with the next character, in quotes or not:
+            current.append(command[i + 1])  # `\`` goes on, while after `\\` a backtick ends the substitution
+            i += 2
+            continue
+        if quote and quote_bt and ch == "`":
+            quote = None  # bash ends a backtick substitution at the first unescaped backtick, quotes or not
         if quote:
             # Backslash-newline inside double quotes is a line continuation:
             # the shell drops BOTH characters (`"--upl\<NL>oad-pack"` is
@@ -377,7 +501,18 @@ def _split(command, model):
                 i += 1
             i += 1
             continue
+        if ch in ("'", '"') and was_bare and current and current[-1] == "$":
+            if ch == "'":
+                # $'…' (ANSI-C quoting): bash decodes its escapes, `$'\\x72m'` is `rm` and `$'\\057etc'` is `/etc`. The
+                # checks read the decoded word, put back in plain single quotes.
+                end = ansi_c_end(command, i + 1, bool(backtick))
+                current[-1] = "'" + ansi_c_decode(command[i + 1:end]).replace("'", "'\\''") + "'"
+                start = False
+                i = end + 1 if command[end:end + 1] == "'" else end
+                continue
+            current.pop()  # $"…" is a double-quoted string the locale may translate: the $ is not part of the word
         if ch in ("'", '"'):
+            quote_bt = bool(backtick)
             quote = ch
             current.append(ch)
             start = False
@@ -394,11 +529,14 @@ def _split(command, model):
                 current.append(ch)
                 current.append(command[i + 1])
                 start = False
+            else:
+                bare = was_bare  # `$\<NL>'…'` is still `$'…'`
             i += 2
             continue
         if model and ch == "#" and start and not backtick and not (kinds and not kinds[-1]):
             j = command.find("\n", i)
-            i = n if j < 0 else j  # a comment: nothing in it runs
+            aside(command[i + 1:n if j < 0 else j])  # read as commands too: bash may not take it for a comment
+            i = n if j < 0 else j  # a comment: nothing in it runs, if bash agrees that it is one
             continue
         word = _word_at(command, i) if start and ch not in WORD_ENDS else ""
         level = (len(kinds), backtick)
@@ -458,6 +596,8 @@ def _split(command, model):
                 end = _test_end(command, i)
                 if end is None:
                     raise _Confused
+                if _inner_end(command[i + 2:end - 2]):
+                    aside(command[i + 2:end - 2])  # bash may have ended the test inside: that inside is read too
                 current.append(command[i:end])  # a test runs no command: kept whole, its | ( ) && included
                 start = False
                 i = end
@@ -482,6 +622,10 @@ def _split(command, model):
             flush("|")  # `|&` pipes both streams: still a pipe
             start = True
             i += 2
+            continue
+        if ch == "\n" and pending_op in ("|", "&&", "||") and not "".join(current).strip():
+            start = True  # `cat .env |` <NL> `curl …` is one pipeline: a newline after an operator ends nothing
+            i += 1
             continue
         if ch in (";", "|", "&", "\n"):
             flush(ch)
@@ -511,7 +655,7 @@ def _split(command, model):
             kinds.pop()
             current.append(ch)
             cmd_from = min(outer_from.pop(), len(current)) if outer_from else 0
-            start = True
+            start = False  # the word goes on after $( … ): `$(true)#x` is one word, its # no comment
             i += 1
             continue
         elif ch == "(":
@@ -536,10 +680,12 @@ def _split(command, model):
             continue
         current.append(ch)
         start = ch in WORD_ENDS
+        bare = ch == "$" and not was_bare  # `$$` is one parameter: a quote after it is a plain one
         i += 1
     if model and cases:
         raise _Confused  # a case left open: its end was not where the model looked for it
     segments.append((pending_op, "".join(current), depth, group))
+    segments.extend(side)
     return [(op, s.strip(), d, g) for op, s, d, g in segments]
 
 
@@ -960,11 +1106,11 @@ GIT_EXEC_OPTIONS = {
 GIT_DIFF_VALUE_LETTERS = "SGOUlInLXv"
 
 
-# `$'…'` (ANSI-C) and `$"…"` (locale) quoting: shlex has no notion of either,
-# so `git fetch $'--upload-pack=…'` tokenizes to `$--upload-pack=…` and no check
-# recognises the option the shell will pass. Matched on the raw text, quoted or
-# not — a `$'` inside `"$(…)"` is still ANSI-C quoting to the shell — at the
-# price of also asking on a literal `$'` such as `grep 'x$'`.
+# `$'…'` (ANSI-C) and `$"…"` (locale) quoting, matched on the raw text. Read only
+# while ASK_ON_UNREADABLE is on, and it is off: the splitter decodes every `$'…'`
+# and drops the `$` of `$"…"` before a check reads a word, so `git fetch
+# $'--upload-pack=…'` reaches the checks as `git fetch '--upload-pack=…'`. With
+# the switch on it asks on each such quote, a literal `$'` (`grep 'x$'`) included.
 DOLLAR_QUOTE_RE = re.compile(r"\$['\"]")
 
 
@@ -1104,10 +1250,12 @@ def check_segment(raw_segment, depth=0):
     )):
         return "{} stores or loads text that runs later, so what runs cannot be checked: {!r}".format(prog0, raw_segment)
     if prog0 == "eval" and depth < 3 and len(tokens) > 1:
-        for _op, inner in split_segments(" ".join(tokens[1:])):
-            reason = check_segment(inner, depth + 1)
-            if reason:
-                return "eval runs — " + reason
+        body = " ".join(tokens[1:])
+        for text in nested_texts(body):  # `eval "\\$(…)"` runs the substitution too
+            for _op, inner in split_segments(text):
+                reason = check_segment(inner, depth + 1)
+                if reason:
+                    return "eval runs — " + reason
     if ASK_ON_UNREADABLE and prog0 in ("eval", "exec", "source", ".", "coproc", "function"):
         return "{} runs text or another program as a command, so what runs cannot be checked: {!r}".format(
             prog0, raw_segment
@@ -1271,10 +1419,11 @@ def check_segment(raw_segment, depth=0):
             if ASK_ON_UNREADABLE and tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:] and (i + 1 >= len(tokens) or "{}" in tokens[i + 1]):
                 return "{} -c without a readable command string: {!r}".format(prog0, raw_segment)
             if tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:] and i + 1 < len(tokens):
-                for _op, inner in split_segments(tokens[i + 1]):
-                    reason = check_segment(inner, depth + 1)
-                    if reason:
-                        return reason
+                for text in nested_texts(tokens[i + 1]):  # its substitutions run too
+                    for _op, inner in split_segments(text):
+                        reason = check_segment(inner, depth + 1)
+                        if reason:
+                            return reason
                 break
 
     # -- pkill / killall: kill by NAME or pattern, on a host shared with other projects --
@@ -2846,9 +2995,86 @@ def check_infra(tokens, raw, depth):
 
 
 # -- substitutions ---------------------------------------------------------------------------------------------------
+def nested_texts(body):
+    """What a shell runs from `body`, the text of `eval` or `sh -c`: the text and its substitutions, read also with
+    the backslash before `$`, a backtick or a backslash removed. In double quotes bash removes it (`"\\$(…)"` is
+    `$(…)` to eval), while the tokenizer here keeps it; in single quotes it stays, so that reading only adds."""
+    texts = [body] + substitutions(body)
+    plain = re.sub(r"\\([$`\\])", r"\1", body)
+    if plain != body:
+        texts += [plain] + substitutions(plain)
+    return texts
+
+
+def _paren_end(text, i):
+    """The index just past the `)` that closes the `$(` whose inside starts at i, the way bash finds it: quotes,
+    $'…', escapes, backticks, `${…}` and case patterns respected, nested parentheses counted; len(text) when none
+    closes it."""
+    depth, quote, bare, n, braces, cases = 1, None, False, len(text), 0, []
+    while i < n:
+        ch = text[i]
+        was_bare, bare = bare, False
+        if quote:
+            if ch == quote[-1]:
+                quote = None
+            elif quote != "'" and ch == "\\":
+                i += 1
+        elif ch == "\\":
+            bare = was_bare and text[i + 1:i + 2] == "\n"  # `$\<NL>'…'` is still `$'…'`
+            i += 1
+        elif ch == "{" and (was_bare or braces):
+            braces += 1  # ${…}: a ) or a # in it is text
+        elif braces and ch == "}":
+            braces -= 1
+        elif braces and ch == "$":
+            bare = not was_bare
+        elif braces and ch not in "'\"`":
+            pass
+        elif ch.isalpha() and text[i - 1] in WORD_ENDS and _word_at(text, i) in ("case", "esac"):
+            if _word_at(text, i) == "case":
+                cases.append(depth)
+            elif cases:
+                cases.pop()
+            i += 4
+            continue
+        elif ch in "'\"":
+            quote = "$'" if ch == "'" and was_bare else ch
+        elif ch == "`":
+            j = i + 1
+            while j < n and text[j] != "`":
+                j += 2 if text[j] == "\\" else 1
+            i = j
+        elif ch == "#" and text[i - 1] in WORD_ENDS:
+            j = text.find("\n", i)  # what may be a comment: a `)` in it closes nothing
+            i = n if j < 0 else j
+            continue
+        elif ch == "(":
+            depth += 1
+        elif ch == ")" and cases and cases[-1] == depth:
+            pass  # the end of a case pattern
+        elif ch == ")":
+            depth -= 1
+            if not depth:
+                return i + 1
+        elif ch == "$":
+            bare = not was_bare
+        i += 1
+    return n
+
+
+_SUBSTITUTIONS = {}
+
+
 def substitutions(text):
     """The commands inside $(…), <(…), >(…) and backticks — they run too, so they are checked like any command.
-    Nested ones are found one level at a time (each inner text is scanned again)."""
+    Nested ones are found one level at a time (each inner text is scanned again). Remembered per text: a text where
+    the two ends of `$(` differ again and again (`$(')'` many times) would otherwise be read 2^k times."""
+    if text not in _SUBSTITUTIONS:
+        _SUBSTITUTIONS[text] = list(dict.fromkeys(_substitutions(text)))
+    return _SUBSTITUTIONS[text]
+
+
+def _substitutions(text):
     out, i, n = [], 0, len(text)
     while i < n:
         if text[i] == "\\":
@@ -2862,16 +3088,28 @@ def substitutions(text):
                 elif text[j] == ")":
                     depth -= 1
                 j += 1
-            inner = text[i + 2:j - 1]
+            inner = text[i + 2:j - 1] if not depth else text[i + 2:j]  # never closed: all of the rest
             out.append(inner)
             out.extend(substitutions(inner))
+            # The count above does not know quotes: in `"$(echo ')'; rm …)"` it ends at the quoted `)`. The end that
+            # does know them is read too, when it differs.
+            end = _paren_end(text, i + 2)
+            if end != j:
+                inner = text[i + 2:end - 1 if end <= n and text[end - 1:end] == ")" else end]
+                out.append(inner)
+                out.extend(substitutions(inner))
             i = j
             continue
         if text[i] == "`":
-            j = text.find("`", i + 1)
-            if j < 0:
+            j = i + 1
+            while j < n and text[j] != "`":
+                j += 2 if text[j] == "\\" else 1  # bash ends it at the first backtick no backslash escapes
+            if j >= n:
                 break
-            out.append(text[i + 1:j])
+            # inside backticks a backslash before $, a backtick or a backslash is removed before the text runs
+            inner = re.sub(r"\\([$`\\])", r"\1", text[i + 1:j])
+            out.append(inner)
+            out.extend(substitutions(inner))
             i = j + 1
             continue
         i += 1
@@ -2882,11 +3120,127 @@ def substitutions(text):
 HEREDOC_RE = re.compile(r"(?<!<)<<(?!<)-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
 
 
-def split_heredocs(command):
-    """The command without heredoc bodies, plus the bodies that a SHELL reads (`bash <<EOF`): a Python or SQL body
-    is data for its program, not commands, so it is not read as shell."""
+# A shell or ssh named as a word anywhere on a heredoc's command line: `bash`, `/bin/sh`, `ssh`, behind `sudo`, `env`, a
+# pipe or `-c`.
+SHELL_WORD_RE = re.compile(r"(?:^|[\s;&|(<>\"'`])(?:[\w.~/-]*/)?(?:bash|sh|zsh|dash|ksh|ssh)(?=$|[\s;&|)<>\"'`])")
+
+
+SHELL_NAMES = ("bash", "sh", "zsh", "dash", "ksh", "ssh")
+
+
+def _names_shell(text):
+    """Whether text names a shell or ssh as a word, the way bash would read the word: quotes and backslashes taken
+    out first (`b'a'sh`, `ba\\sh`, `"bash"`), and a glob that matches a shell's name counts (`/bin/b*sh`)."""
+    plain = re.sub(r"[\"'\\]", "", text.replace("\\\n", ""))
+    if SHELL_WORD_RE.search(plain):
+        return True
+    for word in re.split(r"[\s;&|()<>`]+", plain):
+        base = word.rsplit("/", 1)[-1]
+        if any(c in base for c in "*?[") and any(fnmatch.fnmatchcase(name, base) for name in SHELL_NAMES):
+            return True
+    return False
+
+
+def _rest_of_command(rest, in_group):
+    """The text after a heredoc's body that may still belong to its command, for the splitter to decide: the line
+    after the body, with the blank lines, comment lines and lines ending in `\\`, `|`, `&&` or `||` before it and
+    the lines those go on to; all of it when the heredoc stands inside a `{ … }` or `( … )` group, whose end, and the
+    pipe after it, may come lines later (`} | bash`). A line a newline separates stays a command of its own."""
+    if in_group:
+        return rest
+    lines = rest.split("\n")
+    k = 0
+    while k < len(lines) - 1 and (not lines[k].strip()  # a blank line
+                                  or lines[k].lstrip().startswith("#")  # a comment line
+                                  or lines[k].rstrip().endswith(("\\", "|", "&&", "||"))):
+        k += 1
+    return "\n".join(lines[:k + 1])
+
+
+def _line_start(text, at):
+    """Where the command line holding text[at] starts: the lines it continues with a backslash count as its own."""
+    k = text.rfind("\n", 0, at)
+    while k > 0 and text[k - 1] == "\\":
+        k = text.rfind("\n", 0, k)
+    return k + 1
+
+
+def _unclosed(before):
+    """Whether the text in front of a heredoc leaves a `(` or a backtick open, counted plainly, quotes or not: the
+    groups and substitutions the splitter keeps inside one word (`"$( { cat <<EOF`, a backtick) count too."""
+    return before.count("(") > before.count(")") or before.count("`") % 2 == 1
+
+
+def _open_group(pieces):
+    """Whether the text these pieces came from leaves a `{ … }` group or a `( … )` subshell open."""
+    braces = sum((text.split()[:1] == ["{"]) - (text.split()[:1] == ["}"]) for _op, text, _depth, _group in pieces)
+    return braces > 0 or bool(pieces and pieces[-1][2] > 0)
+
+
+def _pipeline_of(context, at):
+    """The texts of the pipeline that the heredoc at context[at] feeds: its own command (a whole `{ …; }` or `( … )`
+    group when the heredoc follows one), the stages piped into it, and the stages it pipes into (`cat <<EOF | bash`).
+    A command beside it, after `&&`, `||` or `;`, reads nothing of the body. The whole context when the splitter cannot
+    read it."""
+    if _unclosed(context[:at]):
+        return [context]  # inside a group or a substitution: its end, and the pipe after it, may come lines later
+    try:
+        pieces = split_segments_depth(context[:at], aside=False)
+        if _open_group(pieces):
+            return [context]  # inside { … } or ( … ): the group's end and its pipe come later; read all of it
+        segs = [(op, text) for op, text, _depth, _group in pieces]
+        groups = [group for _op, _text, _depth, group in pieces]
+        texts, first = [], len(segs) - 1
+        if segs:
+            texts.append(segs[first][1])
+            if not segs[first][1] or segs[first][1].split()[:1] == ["}"] or segs[first][0] == ")":
+                more, first = stage_before(segs, groups, first)
+                texts += more
+            while first > 0 and segs[first][0] == "|":
+                more, first = stage_before(segs, groups, first)
+                texts += more
+        after = split_segments_depth(context[at:], aside=False)
+        for k, (op, text, _depth, _group) in enumerate(after):
+            if k and op != "|":
+                break
+            texts.append(text)
+        return texts
+    except (ValueError, Unsafe, _Confused):
+        return [context]
+
+
+def _in_group(context, at):
+    """Whether the heredoc at context[at] stands inside a group left open in front of it; open when unsure."""
+    if _unclosed(context[:at]):
+        return True
+    try:
+        return _open_group(split_segments_depth(context[:at], aside=False))
+    except (ValueError, Unsafe, _Confused):
+        return True
+
+
+def _body_texts(context, at, quoted, body):
+    """What a heredoc body adds to the texts that are checked. All of it when a shell may read it: a shell or ssh is
+    named as a word in the pipeline the heredoc feeds (_pipeline_of), in front of `<<` or after it, behind a pipe or a
+    redirection, `-c` included (`bash -c "$(cat)"` reads it, and so does `bash -c "$(cat <<EOF … )"`). `context` is the
+    heredoc's command line (the lines it continues, and what follows `<<` up to the body), `at` where `<<` stands in
+    it. A false alarm costs less there than a hidden command. Otherwise the substitutions of a body whose delimiter is
+    not quoted, which bash runs (`cat <<EOF` with `$(…)` in it), and nothing of a quoted body, which a program reads
+    as data (Python, SQL, a file's content)."""
+    text = "\n".join(body)
+    if any(_names_shell(piece) for piece in _pipeline_of(context, at)):
+        return [text]
+    return [] if quoted else substitutions(text)
+
+
+def _heredocs_by_line(command):
+    """Heredocs found line by line, as 1.0.5 found them: every `<<WORD` on a line, quoted or not, opens a body on the
+    next line. Wrong for a `<<` inside quotes or a comment, which opens nothing: the other reading covers that."""
     lines = command.split("\n")
-    out, shell_bodies, i = [], [], 0
+    out, texts, i = [], [], 0
+    starts = [0]
+    for line in lines:
+        starts.append(starts[-1] + len(line) + 1)
     while i < len(lines):
         line = lines[i]
         out.append(line)
@@ -2900,26 +3254,177 @@ def split_heredocs(command):
         while j < len(lines) and (lines[j].lstrip("\t") if strip_tabs else lines[j]) != delim:
             body.append(lines[j])
             j += 1
-        before = line[:m.start()]
-        # The command in front of `<<`: `(bash <<EOF`, `f() { bash <<EOF`, `a) bash <<EOF`; and a group that the
-        # heredoc feeds, `{ bash; } <<EOF`, `(cd x && bash) <<EOF`, read whole as one pipe stage.
-        try:
-            pieces = split_segments_depth(before)
-            segs = [(op, text) for op, text, _depth, _group in pieces]
-            texts = [segs[-1][1]] if segs else []
-            if segs and (not texts[0] or texts[0].split()[:1] == ["}"]):
-                texts += stage_before(segs, [group for _op, _text, _depth, group in pieces], len(segs) - 1)[0]
-            commands = [strip_wrappers(shlex.split(text, posix=True)) for text in texts if text]
-        except (ValueError, Unsafe):
-            commands = []
-        if any(words and program_name(words[0]) in ("bash", "sh", "zsh", "dash", "ksh") and not any(
-                w == "-c" for w in words[1:]) for words in commands):
-            shell_bodies.append("\n".join(body))
+        ls = _line_start(command, starts[i])
+        context, at = command[ls:starts[i] + len(line)], starts[i] + m.start() - ls
+        context += "\n" + _rest_of_command("\n".join(lines[j + 1:]), _in_group(context, at))
+        texts += _body_texts(context, at, m.group(1), body)
         i = j + 1
-    return "\n".join(out), shell_bodies
+    return "\n".join(out), texts
+
+
+CODE_FRAMES = ("code", "sub", "bt")
+
+
+def _code_map(command):
+    """How bash reads each character, for finding heredocs: plain[i] is 1 where i stands in code (not in a quote, an
+    escape, a comment, `${…}` or arithmetic), level[i] is how deep the quotes and substitutions around i nest, and
+    ends lists the newlines that end a command line, each with its level. Inside `"…"` a `$( … )` or a backtick is
+    code again; inside backticks bash ends the substitution at the first unescaped backtick, quoted or not."""
+    n = len(command)
+    plain, level, ends = bytearray(n + 1), [0] * (n + 1), []
+    stack, counts = ["code"], [0]
+    bare, i = False, 0
+    while i < n:
+        ch = command[i]
+        nxt = command[i + 1:i + 2]
+        top = stack[-1]
+        level[i] = len(stack)
+        was_bare, bare = bare, False
+        if top == "comment":
+            if ch == "\n":
+                stack.pop()
+                counts.pop()
+                continue  # the newline ends the comment and belongs to the frame around it
+        elif "bt" in stack and ch == "\\":
+            i += 2
+            continue
+        elif "bt" in stack and ch == "`":
+            while stack[-1] != "bt":
+                stack.pop()
+                counts.pop()
+            stack.pop()
+            counts.pop()
+        elif top == "sq":
+            if ch == "'":
+                stack.pop()
+                counts.pop()
+        elif top == "ansi":
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == "'":
+                stack.pop()
+                counts.pop()
+        elif ch == "\\":
+            if nxt == "\n" and top in CODE_FRAMES:
+                bare = was_bare  # a line continuation: no line ends here, and `$\<NL>'…'` is still `$'…'`
+            i += 2
+            continue
+        elif ch == "$" and nxt in ("(", "{", "[") and top != "dq" or ch == "$" and nxt in ("(", "{") and top == "dq":
+            if command[i + 1:i + 3] == "((":
+                stack.append("arith")
+                counts.append(2)
+                i += 3
+                continue
+            stack.append({"(": "sub", "{": "param", "[": "brk"}[nxt])
+            counts.append(1)
+            i += 2
+            continue
+        elif ch == "`":
+            stack.append("bt")
+            counts.append(0)
+        elif top == "dq":
+            if ch == '"':
+                stack.pop()
+                counts.pop()
+        elif top in ("param", "brk"):
+            o, c = ("{", "}") if top == "param" else ("[", "]")
+            if ch in "'\"" and top == "param":
+                stack.append("sq" if ch == "'" else "dq")
+                counts.append(0)
+            elif ch == o:
+                counts[-1] += 1
+            elif ch == c:
+                counts[-1] -= 1
+                if not counts[-1]:
+                    stack.pop()
+                    counts.pop()
+        elif top == "arith":
+            if ch == "(":
+                counts[-1] += 1
+            elif ch == ")":
+                counts[-1] -= 1
+                if not counts[-1]:
+                    stack.pop()
+                    counts.pop()
+        elif ch == "'":
+            stack.append("ansi" if was_bare else "sq")
+            counts.append(0)
+        elif ch == '"':
+            stack.append("dq")
+            counts.append(0)
+        elif ch == "#" and (i == 0 or command[i - 1] in WORD_ENDS):
+            stack.append("comment")
+            counts.append(0)
+        elif ch == "(" and nxt == "(" and (i == 0 or command[i - 1] in WORD_ENDS):
+            stack.append("arith")  # `(( … ))`, an arithmetic command
+            counts.append(2)
+            i += 2
+            continue
+        elif ch == "(":
+            stack.append("sub")
+            counts.append(0)
+        elif ch == ")":
+            if top == "sub":
+                stack.pop()
+                counts.pop()
+        elif ch == "\n":
+            ends.append((i, len(stack)))
+        else:
+            plain[i] = 1
+            bare = ch == "$" and not was_bare
+        i += 1
+    return plain, level, ends
+
+
+def _heredocs_by_scan(command):
+    """Heredocs found the way bash finds them: a `<<WORD` that stands in code (not in quotes, a comment, `${…}` or
+    arithmetic; in code again inside `"$( … )"`), whose delimiter ends with the word, opens a body after the end of
+    its command line (a continued line or a quote left open moves that end on). One heredoc at a time: its body is
+    taken out, and the rest is read again."""
+    texts = []
+    for _ in range(200):
+        plain, level, ends = _code_map(command)
+        found = None
+        for m in HEREDOC_RE.finditer(command):
+            at = m.start()
+            if not (plain[at] and plain[at + 1]) or command[m.end():m.end() + 1] not in WORD_ENDS:
+                continue
+            q = next((e for e, lv in ends if e >= m.end() and lv == level[at]), None)
+            if q is not None:
+                found = (m, q)
+                break
+        if not found:
+            break
+        m, q = found
+        strip_tabs = command[m.start():m.start() + 3] == "<<-"
+        lines = command[q + 1:].split("\n")
+        k = 0
+        while k < len(lines) and (lines[k].lstrip("\t") if strip_tabs else lines[k]) != m.group(2):
+            k += 1
+        ls = _line_start(command, m.start())
+        context, at = command[ls:q], m.start() - ls
+        context += "\n" + _rest_of_command("\n".join(lines[k + 1:]), _in_group(context, at))
+        texts += _body_texts(context, at, m.group(1), lines[:k])
+        command = command[:q + 1] + "\n".join(lines[k + 1:])
+    return command, texts
+
+
+def split_heredocs(command):
+    """The command without heredoc bodies, with the texts the bodies add (_body_texts), read two ways: line by line
+    (_heredocs_by_line) and the way bash reads quotes (_heredocs_by_scan). Where they differ, one of them is wrong,
+    and a body that is left in the text, or one taken out, can hide a command; main() checks both and asks if either
+    reading asks."""
+    out = []
+    for reading in (_heredocs_by_scan(command), _heredocs_by_line(command)):
+        if reading not in out:
+            out.append(reading)
+    return out
 
 
 def main():
+    signal.signal(signal.SIGALRM, _too_slow)
+    signal.alarm(TIME_LIMIT)
     raw = sys.stdin.read()
     if not raw.strip():
         allow()
@@ -2941,49 +3446,80 @@ def main():
 
     # Heredoc bodies are data for their program (Python, SQL, a file's content), not shell commands — except the
     # body a shell itself reads (`bash <<EOF`), which is checked like any command.
-    command, shell_bodies = split_heredocs(command)
+    readings = split_heredocs(command)
 
-    why = expansion_reason(command) if ASK_ON_UNREADABLE else None
+    why = expansion_reason(readings[0][0]) if ASK_ON_UNREADABLE else None
     if why:
-        ask("{} runs a command this guard cannot read: {!r}".format(why, command))
+        ask("{} runs a command this guard cannot read: {!r}".format(why, readings[0][0]))
         return
 
     start_cwd = CWD
-    for text in [command] + shell_bodies + substitutions(command):
-        pieces = split_segments_depth(text)
-        # A `cd` inside ( … ) ends with the subshell. Where a subshell ends cannot always be told for sure (an odd
-        # parenthesis the splitter does not model), and an unknown folder lets a command pass. So with a subshell in
-        # the text the guard reads the command both ways, the cd ended and the cd kept, and asks if either reading asks.
-        for subshells_end in ((True, False) if any(piece[2] for piece in pieces) else (True,)):
-            CWD = start_cwd
-            outer = []  # the directory outside each open subshell
-            for op, seg, depth, _group in pieces:
-                while len(outer) > depth:
-                    inner = outer.pop()
-                    if subshells_end:
-                        CWD = inner
-                while len(outer) < depth:
-                    outer.append(CWD)
-                if not seg:
-                    continue
-                reason = check_piped_interpreter(op, seg) or check_segment(seg)
-                if reason:
-                    ask(reason)
-                    return
-                follow_cd(seg)
-        real = [piece for piece in pieces if piece[1]]
-        segments = [(op, seg) for op, seg, _depth, _group in real]
-        groups = [group for _op, _seg, _depth, group in real]
-        reason = check_sql_piped_into_psql(segments, groups) or check_exfil_pipeline(segments, groups)
+    texts = []
+    for text, body_texts in readings:
+        texts += [text] + body_texts + substitutions(text) + [sub for body in body_texts for sub in substitutions(body)]
+    for text in dict.fromkeys(texts):
+        reason = check_text(text, start_cwd)
         if reason:
             ask(reason)
             return
-
     allow()
+
+
+def check_substitutions_here(seg):
+    """Why a substitution in seg asks when it runs in the folder seg runs in, or None: in `cd x && echo "$(rm …)"` the
+    rm runs in x. main() reads every substitution from the folder the command starts in; this reads them where they
+    stand, once a cd has moved that folder."""
+    global CWD
+    here = CWD
+    try:
+        for sub in substitutions(seg):
+            CWD = here  # a substitution runs in a subshell: its cd ends with it
+            for op, text, _depth, _group in split_segments_depth(sub):
+                if text:
+                    reason = check_piped_interpreter(op, text) or check_segment(text)
+                    if reason:
+                        return reason
+                    follow_cd(text)
+    finally:
+        CWD = here
+    return None
+
+
+def check_text(text, start_cwd):
+    """Why one text (the command, a shell's heredoc body, a substitution, or what the splitter set aside) asks, or
+    None."""
+    global CWD
+    pieces = split_segments_depth(text)
+    # A `cd` inside ( … ) ends with the subshell. Where a subshell ends cannot always be told for sure (an odd
+    # parenthesis the splitter does not model), and an unknown folder lets a command pass. So with a subshell in
+    # the text the guard reads the command both ways, the cd ended and the cd kept, and asks if either reading asks.
+    for subshells_end in ((True, False) if any(piece[2] for piece in pieces) else (True,)):
+        CWD = start_cwd
+        outer = []  # the directory outside each open subshell
+        for op, seg, depth, _group in pieces:
+            while len(outer) > depth:
+                inner = outer.pop()
+                if subshells_end:
+                    CWD = inner
+            while len(outer) < depth:
+                outer.append(CWD)
+            if not seg:
+                continue
+            reason = check_piped_interpreter(op, seg) or check_segment(seg) or (
+                CWD != start_cwd and check_substitutions_here(seg))
+            if reason:
+                return reason
+            follow_cd(seg)
+    real = [piece for piece in pieces if piece[1]]
+    segments = [(op, seg) for op, seg, _depth, _group in real]
+    groups = [group for _op, _seg, _depth, group in real]
+    return check_sql_piped_into_psql(segments, groups) or check_exfil_pipeline(segments, groups)
 
 
 try:
     main()
+except _TooSlow:
+    ask("guard-bash.sh: the command took more than {} s to read; approve manually.".format(TIME_LIMIT))
 except Exception as exc:  # last-resort fail-safe: never a silent allow
     ask("guard-bash.sh: internal error ({}); approve manually.".format(exc))
 sys.exit(0)
