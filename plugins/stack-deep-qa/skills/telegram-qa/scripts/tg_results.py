@@ -227,7 +227,12 @@ class _Collector:
     def read(self, path: Path, schema: Optional[str] = None) -> Any:
         """A bounded JSON file below the surface folder, masked on its PARSED form. None when there is no such file, or when it cannot be read or does not carry `schema` (counted as skipped and
         reported as a failed run: a file that is not read is not a clean result)."""
-        if not os.path.lexists(str(path)):
+        try:
+            if not importkit.present(path):
+                return None
+        except _Skip as exc:
+            self.skipped += 1
+            self.failed(self._name(path), "the file could not be checked (%s)" % _clip(exc, 80), "its content is missing from the result: the run is incomplete, not clean")
             return None
         try:
             document = importkit.mask_parsed(importkit.read_json(path, base=self.folder), secrets_scrub.root_of(self.run_dir))
@@ -295,7 +300,12 @@ class _Collector:
         """The entries of the surface folder `name` (`seams`, `http`, `rules`, `miniapp`). A folder that is not there is empty; a link, or something that is not a folder, stands where a result folder should
         and is a failed read (`failed_runs`), never an empty one: a link may lead anywhere, and an empty list would read as a clean surface."""
         folder = self.folder / name
-        if not os.path.lexists(str(folder)):
+        try:
+            if not importkit.present(folder):
+                return []
+        except _Skip as exc:
+            self.skipped += 1
+            self.failed("%s/" % name, "%s cannot be checked (%s)" % (name, _clip(exc, 60)), "its results are not read: the surface is incomplete, not clean")
             return []
         if folder.is_symlink() or not folder.is_dir():
             self.skipped += 1
@@ -316,7 +326,12 @@ class _Collector:
     # ---- the transcript
     def records(self) -> List[Dict[str, Any]]:
         path = self.folder / "user" / "transcript.jsonl"
-        if not os.path.lexists(str(path)):
+        try:
+            if not importkit.present(path):
+                return []
+        except _Skip as exc:
+            self.skipped += 1
+            self.failed("user/transcript.jsonl", "the transcript could not be checked (%s)" % _clip(exc, 60), "the steps are missing from the result: incomplete, not clean")
             return []
         try:
             size = os.lstat(str(path)).st_size
@@ -684,7 +699,12 @@ class _Collector:
     # ---- the relay's record of the bot's own calls
     def recorded(self) -> None:
         path = self.folder / tg_relay.RECORDED_NAME
-        if not os.path.lexists(str(path)):
+        try:
+            if not importkit.present(path):
+                return
+        except _Skip as exc:
+            self.skipped += 1
+            self.failed(tg_relay.RECORDED_NAME, "the relay's record log could not be checked (%s)" % _clip(exc, 60), "what the bot sent is missing from the result: incomplete, not clean")
             return
         state = tg_relay.read_log_state(path)
         self.sources["recorded"] = state.get("records", 0) if isinstance(state.get("records"), int) else 0

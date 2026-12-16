@@ -4,6 +4,9 @@
 that read their Bot API root from `TG_API_ROOT`, layer 1 (the framework seams, in the bot's own runner with no network), layer 2 (the HTTP cases, started in a labelled container on the run's internal network because
 nothing here publishes a port) and the static rules R1 to R7 on all four frameworks' fixtures. Nothing opens a port on this machine: no `-p`, no host network, no listener, no publisher (`publish.py`).
 
+**The forward relay's own refusals** (`ForwardRelay`, offline: no byte leaves the machine) run with the offline class: the relay in forward mode on its two networks, a probe container on the bot's network, one on the
+driver's, and `docker exec` in the relay. It shows that the relay refuses a foreign bot token (and every token before a bot is bound), and that the SOCKS port is open on the driver's network and not on the bot's.
+
 **The test-DC class** runs only with `DEEP_QA_LIVE=1`, `DEEP_QA_LIVE_TELEGRAM=1`, `TG_TEST_API_ID` and `TG_TEST_API_HASH` (the owner's own application, from my.telegram.org): test accounts on Telegram's test
 environment, the relay in forward mode. Without them each of its tests skips with the reason and the date, and `LEARNINGS.md` records the check as pending, never as passed.
 
@@ -102,7 +105,7 @@ class Offline(unittest.TestCase):
         # layer 2: the plugin's own HTTP cases, started in a container on the run's network
         spec = {"schema": "deep-qa/tg-http-cases@1", "token_env": "TG_TEST_BOT_TOKEN", "user": {"id": 1001, "first_name": "Alice", "username": "alice_demo"},
                 "request": {"method": "POST", "path": "/api/me", "init_data": {"in": "header", "name": "Authorization", "prefix": "tma "}, "success": {"status": [200], "contains": "\"ok\": true"}},
-                "webhook": {"path": T.HOOK_PATH, "secret_env": "TG_HOOK_PHRASE", "settle_seconds": 2, "effect_methods": ["sendMessage"], "text": "/start"}}
+                "webhook": {"path": T.HOOK_PATH, "secret_env": "TG_TEST_HOOK_PHRASE", "settle_seconds": 2, "effect_methods": ["sendMessage"], "text": "/start"}}
         (p.telegram() / "http-cases.json").write_text(json.dumps(spec), encoding="utf-8")
         # a path that is not `/bot<id>:<token>/test/<method>` goes nowhere: the bot's container asks the relay for it (the production shape of getMe, a file path) and the log stays as it was
         before = len(s.records())
@@ -474,6 +477,112 @@ print(json.dumps(out))
             self.assertEqual(left, [], "the purge left %s in %s" % (value[:6], left))
         self.assertTrue((evidence / "abc123.json").is_file())                                                    # the evidence file stays, without its text
         self.assertTrue(read(evidence / "abc123.json").get("purged"))
+
+
+class ForwardRelay(unittest.TestCase):
+    """Final fix wave B1, on this machine and offline: the relay in forward mode refuses a token that is not the run's test bot's, and its SOCKS port is open to the driver's network alone.
+
+    Nothing here forwards a request: a foreign token is refused before the relay connects anywhere, the run's own token is never sent, and SOCKS is asked for a destination that is not pinned (answered 2 by the
+    relay, no connection made). The bot's network is made the way Compose makes it (internal, gateway-isolated, the run's and the project's labels) and a probe container stands for a hostile bot on it."""
+
+    @classmethod
+    def setUpClass(cls):
+        harness.require_live(cls)
+        harness.need_tool("python-slim")
+
+    def probe(self, network: str, code: str, env: dict) -> tuple:
+        """One short container of the pinned python image on `network` (read-only, no capability, no root, limits, the run's label); the values in `env` reach it by name only."""
+        argv = ["docker", "run", "--rm", "--network", network, "--label", "%s=%s" % (provision.RUN_LABEL, self.run_id), "--user", "65534:65534", "--read-only", "--cap-drop", "ALL",
+                "--security-opt", "no-new-privileges", "--pids-limit", "64", "--memory", "256m", "--cpus", "1", "--entrypoint", "python3"]
+        for name in env:
+            argv += ["-e", name]
+        argv += [T.PROBE_IMAGE, "-c", code]
+        done = subprocess.run(argv, capture_output=True, text=True, env=dict(os.environ, **env), timeout=120)
+        return done.returncode, done.stdout, done.stderr
+
+    def test_a_foreign_token_is_refused_and_socks_is_closed_on_the_bots_network(self):
+        p = T.TgProject(self, "tg_bot_clean")
+        self.run_id = run = p.run_id
+        own, foreign, same_id = T.new_token(), T.new_token(), None
+        same_id = own.partition(":")[0] + ":" + foreign.partition(":")[2]
+        p.live.env.pop("TG_TEST_BOT_TOKEN", None)
+        bot_net = "qa-%s_default" % run
+        done = subprocess.run(["docker", "network", "create", "--internal", "-o", "com.docker.network.bridge.gateway_mode_ipv4=isolated", "-o", "com.docker.network.bridge.gateway_mode_ipv6=isolated",
+                               "--label", "%s=%s" % (provision.RUN_LABEL, run), "--label", "com.docker.compose.project=qa-" + run, bot_net], capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr[-300:])
+        relay = lambda *args: p.script(TGQA / "tg_relay.py", *args, "--run", run, timeout=300.0)
+        up = relay("up", "--mode", "forward")
+        self.assertEqual(up.returncode, 0, up.stderr[-600:])
+        self.addCleanup(lambda: relay("down"))
+        attach = relay("attach")
+        self.assertEqual(attach.returncode, 0, attach.stderr[-600:])
+        self.assertEqual(json.loads(relay("status").stdout)["bot_allowed"], False)
+        # what a hostile bot on the bot's network sees: the Bot API port answers, a foreign token is refused, SOCKS is closed
+        bot_view = ("import json, os, socket, urllib.request, urllib.error\n"
+                    "def post(token):\n"
+                    "    request = urllib.request.Request('http://tgrelay:8081/bot%s/test/getMe' % token, data=b'x=1', method='POST')\n"
+                    "    try:\n        return urllib.request.urlopen(request, timeout=10).status\n    except urllib.error.HTTPError as error:\n        return error.code\n"
+                    "out = {'foreign': post(os.environ['FOREIGN']), 'own': post(os.environ['OWN']), 'same_id': post(os.environ['SAME_ID'])}\n"
+                    "try:\n    socket.create_connection(('tgrelay', 1080), timeout=5).close()\n    out['socks'] = 'open'\nexcept OSError as error:\n    out['socks'] = type(error).__name__\n"
+                    "print(json.dumps(out))\n")
+        env = {"FOREIGN": foreign, "OWN": own, "SAME_ID": same_id}
+        status, out, err = self.probe(bot_net, bot_view, env)
+        self.assertEqual(status, 0, err[-400:])
+        before = json.loads(out.strip().splitlines()[-1])
+        self.assertEqual(before["foreign"], 403)
+        self.assertEqual(before["own"], 403)                                              # no bot is bound yet: every Bot API path is refused
+        self.assertEqual(before["same_id"], 403)
+        self.assertNotEqual(before["socks"], "open")                                      # nothing listens on the SOCKS port of the bot's network (refused, or no route)
+        # the run's bot is bound the way `allow-bot` does it, and the file holds no token
+        bound = p.live.script(TGQA / "tg_relay.py", "allow-bot", "--run", run, timeout=120.0)
+        self.assertEqual(bound.returncode, 4, bound.stderr[-300:])     # no TG_TEST_BOT_TOKEN in the environment: asked for by name
+        p.live.env["TG_TEST_BOT_TOKEN"] = own
+        bound = p.live.script(TGQA / "tg_relay.py", "allow-bot", "--run", run, timeout=120.0)
+        self.assertEqual(bound.returncode, 0, bound.stderr[-300:])
+        document = (p.telegram() / "relay-bind" / "allowed-bot.json").read_text(encoding="utf-8")
+        self.assertNotIn(own.partition(":")[2], document)
+        self.assertEqual(stat_mode(p.telegram() / "relay-bind" / "allowed-bot.json"), 0o600)
+        self.assertEqual(json.loads(relay("status").stdout)["bot_allowed"], True)
+        foreign_view = bot_view.replace("'own': post(os.environ['OWN']), ", "")             # the run's own token would be forwarded to the Bot API: it is not sent here
+        status, out, err = self.probe(bot_net, foreign_view, env)
+        self.assertEqual(status, 0, err[-400:])
+        after = json.loads(out.strip().splitlines()[-1])
+        self.assertEqual((after["foreign"], after["same_id"]), (403, 403))                # the relay read the new file (the reason below changed) and still refuses every other token
+        self.assertNotEqual(after["socks"], "open")
+        # the driver's side: SOCKS answers on `tg_in`, a destination that is not pinned is answered 2 by the relay (no connection is made), and the relay's own loopback has no SOCKS listener
+        driver_view = ("import json, socket\n"
+                       "sock = socket.create_connection(('tgrelay', 1080), timeout=10)\n"
+                       "sock.sendall(b'\\x05\\x01\\x00')\nmethod = sock.recv(2)\n"
+                       "sock.sendall(b'\\x05\\x01\\x00\\x01' + bytes((192, 0, 2, 1)) + (80).to_bytes(2, 'big'))\nreply = sock.recv(10)\n"
+                       "print(json.dumps({'method': list(method), 'connect_reply': reply[1]}))\n")
+        status, out, err = self.probe("qa-%s_tg_in" % run, driver_view, {})
+        self.assertEqual(status, 0, err[-400:])
+        self.assertEqual(json.loads(out.strip().splitlines()[-1]), {"method": [5, 0], "connect_reply": 2})
+        inside = ("import json, socket\nout = {}\n"
+                  "for name, port in (('socks', 1080), ('http', 8081)):\n"
+                  "    try:\n        socket.create_connection(('127.0.0.1', port), timeout=3).close()\n        out[name] = 'open'\n    except OSError as error:\n        out[name] = type(error).__name__\n"
+                  "print(json.dumps(out))\n")
+        status, out, err = T.exec_python("qa-%s-tgrelay" % run, inside)
+        self.assertEqual(status, 0, err[-300:])
+        self.assertEqual(json.loads(out.strip().splitlines()[-1]), {"socks": "ConnectionRefusedError", "http": "open"})          # SOCKS is bound to the tg_in address alone; the Bot API port is on every interface
+        done = relay("down")
+        self.assertEqual(done.returncode, 0, done.stderr[-400:])
+        log = (p.telegram() / "relay.refused.jsonl").read_text(encoding="utf-8")
+        rows = [json.loads(line) for line in log.splitlines()]
+        reasons = {row["why"] for row in rows if row.get("kind") == "bot-token"}
+        self.assertEqual(reasons, {"no-bot-allowed", "not-the-runs-bot"})
+        for secret in (own.partition(":")[2], foreign.partition(":")[2]):
+            self.assertNotIn(secret, log)                                                 # masked: the id of a refused bot, never its secret
+        self.assertTrue(any(row.get("addr") == "192.0.2.1" and row.get("reply") == 2 for row in rows))      # the unpinned destination is on the log for the human
+        self.assertEqual(rows[-1].get("end"), True)
+        self.assertNotIn(own.partition(":")[2], json.dumps(p.live.labelled()))
+        rec("relay-forward-refusals.json", dumps({"before_bind": before, "after_bind_foreign": {k: after[k] for k in ("foreign", "same_id")}, "reasons": sorted(reasons),
+                                                    "socks_from_the_bot_network": "not open", "socks_from_tg_in": "answered", "socks_on_relay_loopback": "refused"}))
+
+
+def stat_mode(path) -> int:
+    return os.stat(str(path)).st_mode & 0o777
+
 
 
 # ---------------------------------------------------------------- after the offline class (a class name that sorts right after `Offline`)

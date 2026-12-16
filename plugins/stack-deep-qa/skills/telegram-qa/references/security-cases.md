@@ -57,7 +57,7 @@ Read bounded and typed (schema `deep-qa/tg-http-cases@1`, at most 64 KiB, unknow
     "success": {"status": [200], "contains": "\"ok\": true", "not_contains": "error"}
   },
   "substitution": {"in": "path", "name": "user_id"},
-  "webhook": {"path": "/telegram/webhook", "secret_env": "TG_HOOK_PHRASE", "settle_seconds": 2, "effect_methods": ["sendMessage"], "text": "/start"}
+  "webhook": {"path": "/telegram/webhook", "secret_env": "TG_TEST_HOOK_PHRASE", "settle_seconds": 2, "effect_methods": ["sendMessage"], "text": "/start"}
 }
 ```
 
@@ -66,6 +66,7 @@ Read bounded and typed (schema `deep-qa/tg-http-cases@1`, at most 64 KiB, unknow
 - `{user_id}` is replaced by the test user's id (the control) or the other user's id (the substitution probe) in the path, query values, JSON strings, form values and `success.contains`.
 - `success` is judged on the status list (default 200 to 204), the text that must appear and the text that must not. Make it strict enough that a request with no initData fails it.
 - `token_env` names the environment variable that holds the bot token which signs initData (default `TG_TEST_BOT_TOKEN`); `webhook.secret_env` names the one that holds the secret the app was configured with.
+  A name must start with `TG_TEST_` or `QA_`, or be one the scope lists as `${NAME}`: any other name (an ambient `GITHUB_TOKEN` or `AWS_SECRET_ACCESS_KEY`) is refused with exit 2, because the value is sent to the scope's URL.
   Both are read in the child process only, by name: **a token is never an argument, a log line, a note or a result**. With no webhook secret configured, leave `secret_env` out: the control then sends a value
   of the run's own, which an app that ignores the header accepts.
 

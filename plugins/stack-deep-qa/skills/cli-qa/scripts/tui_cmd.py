@@ -339,8 +339,11 @@ def session_path(run_dir: Path) -> Path:
 def read_session(run_dir: Path) -> Optional[Dict[str, Any]]:
     """The run's `session.json`; None when there is none; Stop 5 for a damaged one."""
     path = session_path(run_dir)
-    if not os.path.lexists(str(path)):
-        return None
+    try:
+        if not importkit.present(path):
+            return None
+    except importkit.Skip as exc:
+        raise Stop(5, "session.json cannot be checked: %s" % plain_text(str(exc), 80))
     try:
         document = importkit.read_json(path, base=Path(run_dir))
     except importkit.Skip as exc:
@@ -649,8 +652,11 @@ def cmd_step(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
 def read_raw(ctx: "cli_discover.Ctx") -> Tuple[Optional[bytes], bool]:
     """`(bytes, truncated)` of the tmux raw capture in the scratch folder (`pipe-pane`): a plain regular file, no link on the way (`importkit.read_plain`), the first megabyte. None when there is none."""
     path = _scratch(ctx) / RAW_FILE
-    if not os.path.lexists(str(path)):
-        return None, False
+    try:
+        if not importkit.present(path):
+            return None, False
+    except importkit.Skip:
+        return None, False                 # the caller names a capture that is not read as a problem of the session: never a clean count of zero
     try:
         data = importkit.read_plain(path, RAW_LIMIT, base=ctx.cli_dir, truncate=True)
     except importkit.Skip:

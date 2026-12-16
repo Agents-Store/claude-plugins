@@ -196,7 +196,12 @@ class _Collector:
     def read(self, path: Path, schema: Optional[str] = None) -> Any:
         """A bounded JSON file below the surface folder, masked on its PARSED form. None when there is no such file (nothing to count), or when it cannot be read or does not
         carry `schema` (counted as skipped: a file that is not read is not a result)."""
-        if not os.path.lexists(str(path)):
+        try:
+            if not importkit.present(path):
+                return None
+        except _Skip as exc:
+            self.skipped += 1
+            self.failed(self._name(path), "the file could not be checked (%s)" % _clip(exc, 80), "its content is missing from the result: the run is incomplete, not empty")
             return None
         try:
             document = importkit.mask_parsed(importkit.read_json(path, base=self.folder), secrets_scrub.root_of(self.run_dir))

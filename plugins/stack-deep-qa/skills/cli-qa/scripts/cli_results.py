@@ -270,7 +270,12 @@ class _Collector:
     def read(self, path: Path, schema: Optional[str] = None) -> Any:
         """A bounded JSON file below the surface folder, masked on its PARSED form. None when there is no such file, or when it cannot be read or does not carry `schema` (counted as skipped and
         listed as a failed run: a file that is not read is not a result, and its absence from the findings is not a pass)."""
-        if not os.path.lexists(str(path)):
+        try:
+            if not importkit.present(path):
+                return None
+        except _Skip as exc:
+            self.skipped += 1
+            self.failed(self._name(path), "the file could not be checked (%s)" % _clip(exc, 80), "its content is missing from the result: the run is incomplete, not clean")
             return None
         try:
             document = importkit.mask_parsed(importkit.read_json(path, base=self.folder), secrets_scrub.root_of(self.run_dir))
@@ -536,7 +541,11 @@ class _Collector:
     def _baseline(self, target: str, name: str) -> Optional[dict]:
         root = secrets_scrub.root_of(self.run_dir)
         path = Path(root) / BASELINE_DIR / target / (name + ".json")
-        if not os.path.lexists(str(path)):
+        try:
+            if not importkit.present(path):
+                return None
+        except _Skip as exc:
+            self.failed("%s/%s/%s.json" % (BASELINE_DIR, target, name), "the baseline could not be checked (%s)" % _clip(exc, 80), "the snapshot was not compared")
             return None
         try:
             document = importkit.mask_parsed(importkit.read_json(path, base=Path(root) / ".deep-qa"), root)

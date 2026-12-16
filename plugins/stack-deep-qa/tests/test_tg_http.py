@@ -11,6 +11,7 @@ import contextlib
 import http.server
 import io
 import json
+import types
 import os
 import re
 import shutil
@@ -44,7 +45,7 @@ INIT_IN_HEADER = {"in": "header", "name": "Authorization", "prefix": "tma "}
 def spec_doc(**extra):
     doc = {"schema": tg_http.SPEC_SCHEMA,
            "request": {"method": "POST", "path": "/api/me", "init_data": INIT_IN_HEADER, "success": SUCCESS},
-           "webhook": {"path": "/hook", "secret_env": "TG_HOOK_PHRASE", "settle_seconds": 0, "effect_methods": ["sendMessage"]},
+           "webhook": {"path": "/hook", "secret_env": "TG_TEST_HOOK_PHRASE", "settle_seconds": 0, "effect_methods": ["sendMessage"]},
            "substitution": {"in": "path", "name": "user_id"}}
     doc.update(extra)
     return doc
@@ -216,7 +217,7 @@ class Base(unittest.TestCase):
         Path(s.log_path).write_text("")
         self.notes, self.sleeps = [], []
         self.addCleanup(mock.patch.stopall)
-        env = mock.patch.dict(os.environ, {"TG_TEST_BOT_TOKEN": TOKEN, "TG_HOOK_PHRASE": HOOK_SECRET})
+        env = mock.patch.dict(os.environ, {"TG_TEST_BOT_TOKEN": TOKEN, "TG_TEST_HOOK_PHRASE": HOOK_SECRET})
         env.start()
         mock.patch.object(cmdkit, "ledger_note", lambda root, run, detail, surface: self.notes.append((surface, dict(detail)))).start()
         mock.patch.object(tg_http, "SLEEP", lambda seconds: self.sleeps.append(seconds)).start()
@@ -346,6 +347,48 @@ class Spec(Base):
         path.write_text("{" + '"schema": "' + "x" * (importkit.JSON_BYTES + 5) + '"}')
         with self.assertRaises(tg_http.SpecError):
             tg_http.read_spec(path, self.run_dir)
+
+    def test_a_secret_variable_name_starts_with_tg_test_or_qa_or_is_one_the_scope_lists(self):               # final fix wave B2
+        for name in ("GITHUB_TOKEN", "AWS_SECRET_ACCESS_KEY", "OPENAI_API_KEY", "HOME_SECRET", "TG_HOOK_PHRASE", "tg_test_lower", "TG_TEST", "QA", "XQA_PHRASE", "TG_TESTING"):
+            for where in ("webhook", "token"):
+                doc = spec_doc()
+                if where == "webhook":
+                    doc["webhook"]["secret_env"] = name
+                else:
+                    doc["token_env"] = name
+                with self.assertRaises(tg_http.SpecError, msg=(where, name)) as caught:
+                    self.read(doc)
+                self.assertIn(name, str(caught.exception))
+                self.assertIn("TG_TEST_", str(caught.exception))
+        for name in ("TG_TEST_HOOK_PHRASE", "TG_TEST_BOT_TOKEN", "QA_PHRASE", "QA_X", "TG_TEST_A"):
+            doc = spec_doc()
+            doc["webhook"]["secret_env"] = name
+            doc["token_env"] = name
+            self.read(doc)
+        doc = spec_doc()
+        doc["webhook"]["secret_env"] = "CRM_WEBHOOK_PHRASE"                                                   # a name the scope lists as ${NAME} is the human's own choice, read when the scope was confirmed
+        with self.assertRaises(tg_http.SpecError):
+            self.read(doc)
+        self.write_spec(doc)
+        listed = tg_http.scope_variable_names(qa_guard.load_state(self.root).scope)
+        self.assertNotIn("CRM_WEBHOOK_PHRASE", listed)
+        scope = types.SimpleNamespace(roles=({"name": "admin", "secret": "${CRM_WEBHOOK_PHRASE}"}, {"name": "x", "n": 5}), targets=(types.SimpleNamespace(match="${QA_BOT}"),))
+        self.assertEqual(tg_http.scope_variable_names(scope), frozenset({"CRM_WEBHOOK_PHRASE", "QA_BOT"}))
+        spec = tg_http.read_spec(self.run_dir / "telegram" / tg_http.SPEC_NAME, self.run_dir, tg_http.scope_variable_names(scope))
+        self.assertEqual(spec["webhook"]["secret_env"], "CRM_WEBHOOK_PHRASE")
+
+    def test_the_command_refuses_a_foreign_variable_name_with_exit_2_before_anything_is_sent(self):          # final fix wave B2
+        doc = spec_doc()
+        doc["webhook"]["secret_env"] = "GITHUB_TOKEN"
+        self.write_spec(doc)
+        with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "ambient-value-not-for-the-app"}):
+            for case in ("initdata-forgery", "webhook-secret"):
+                self.assertEqual(self.run_case(case), 2, case)
+                self.assertIn("GITHUB_TOKEN", self.err.getvalue())
+                self.assertIn("TG_TEST_", self.err.getvalue())
+            self.assertEqual(self.run_case("webhook-secret", "--dry-run"), 2)
+        self.assertEqual(self.server.requests, [])
+        self.assertNotIn("ambient-value-not-for-the-app", self.left_behind())
 
     def test_a_spec_over_its_own_limit_is_refused_and_one_at_the_limit_is_read(self):                       # MAX_SPEC_BYTES was a constant nobody passed on: a 70 KB spec was read
         path = self.run_dir / "telegram" / tg_http.SPEC_NAME

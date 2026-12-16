@@ -508,6 +508,15 @@ class PlanFiveRelease(unittest.TestCase):                                       
         self.assertNotIn("the controller", (README + LEARNINGS).lower().replace("the controller's", ""))              # no to-do for the controller in a public text
         self.assertNotIn("stays at 900 s", LEARNINGS)
 
+    def test_the_old_900_s_timeout_line_is_marked_superseded_by_the_1200_s_one(self):                   # final fix wave B9: LEARNINGS marks a superseded line, it does not leave it standing
+        old = [l for l in LEARNINGS.splitlines() if l.startswith("- The `[[unit]]` timeout in `plugin-test.toml` is 900 s")]
+        self.assertEqual(len(old), 1)
+        self.assertIn("**Superseded:**", old[0])
+        self.assertIn("1200 s", old[0])
+        for line in LEARNINGS.splitlines():                                                               # any other line that gives the timeout as 900 s says it is superseded too
+            if re.search(r"timeout[^.\n]{0,60}\bis 900 s", line):
+                self.assertIn("uperseded", line)
+
     def test_the_unproven_live_checks_are_named_in_the_what_works_bullets(self):
         works = README.split("What works now:")[1].split("**Where it ran live.**")[0]
         flat = " ".join(works.split())
@@ -638,7 +647,9 @@ class PlanFiveRelease(unittest.TestCase):                                       
                        "**Probes and fuzz runs execute the target's code inside the runner.**", "A Python CLI fuzzed in-process shares the harness's process and scratch, so it can forge its own result",
                        "**The relay is the one container with a route out, and it says little.**", "`/bot<token>/test/<method>`", "three pinned test-DC addresses",
                        "the only container of the Telegram surface with a route out; the publisher and a staging session's egress proxy have one too",
-                       "a bot under test can open a SOCKS connection to those three addresses through it",
+                       "only for the token of the run's own test bot", "every other token is refused with a 403", "until a bot is set it refuses all",
+                       "SOCKS listens on the relay's own address on the driver's network alone", "has no SOCKS listener to use",
+                       "the bot that holds the run's own token can call any test-environment Bot API method as itself",
                        "**Telegram text is purged after the report.**", "`tg_purge.py`", "a screenshot of a chat or a chat export is the same case",
                        "**Telethon's upstream is archived on GitHub.**", "Codeberg", "**`tmux` is the image's own.**", "**The class of a fuzz run is declared by the agent.**",
                        "**MCP tools the plugin does not wrap.**", "through `mcp_cmd.py`"):

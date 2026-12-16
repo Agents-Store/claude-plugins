@@ -160,6 +160,23 @@ def yaml_or_subset(path):
     return yaml.safe_load(block)
 
 
+
+def private_name_hits_in_names(root, needles):
+    """`(relative path, needle)` for every file or folder below `root` whose NAME (any part of its relative path, lower-cased) holds one of `needles`: the scan of a file's content reads
+    no names, and a file called after one of them is as much a mention as a line."""
+    hits = []
+    for path in sorted(root.rglob("*")):
+        relative = path.relative_to(root)
+        if "__pycache__" in relative.parts:
+            continue
+        shown = relative.as_posix()
+        for needle in needles:
+            if needle in shown.lower():
+                hits.append((shown, needle))
+                break
+    return hits
+
+
 class Frontmatter(unittest.TestCase):
     """Ten of the eleven targets copy SKILL.md as written and read it with strict YAML parsers."""
 
@@ -1188,6 +1205,7 @@ class SurfaceSkillDocs(unittest.TestCase):                                  # pl
         roots = [PLUGIN, REPO / "tests/plugins/stack-deep-qa"]
         for root in roots:
             self.assertTrue(root.is_dir(), root)
+            self.assertEqual(private_name_hits_in_names(root, forbidden), [], root.name)                       # final fix wave B8: a file or a folder NAMED after it is as much a mention as a line
             for path in sorted(root.rglob("*")):
                 if not path.is_file() or "__pycache__" in path.parts:
                     continue
@@ -1214,6 +1232,14 @@ class SurfaceSkillDocs(unittest.TestCase):                                  # pl
             text = " ".join(path.read_text(encoding="utf-8").lower() for path in (PLUGIN / "skills" / skill).rglob("*") if path.is_file() and path.suffix in (".md", ".json"))
             self.assertTrue(text, skill)
             self.assertNotIn("private add-on", text, skill)
+        with tempfile.TemporaryDirectory() as tmp:                                                            # the name scan can fail: a planted file and a planted folder are both named
+            tree = Path(tmp)
+            (tree / ("notes-for-" + forbidden[0])).mkdir()
+            (tree / "docs").mkdir()
+            (tree / "docs" / ("the_" + forbidden[3].upper() + ".md")).write_text("clean text\n")
+            (tree / "docs" / "fine.md").write_text("clean text\n")
+            (tree / "__pycache__").mkdir()
+            self.assertEqual(sorted(hit[0] for hit in private_name_hits_in_names(tree, forbidden)), ["docs/the_" + forbidden[3].upper() + ".md", "notes-for-" + forbidden[0]])
         for planted in ("a planted line names tg-" + "client here", "import tg_" + "client", "the deep-qa-" + "private plugin"):
             self.assertTrue([n for n in forbidden if n in planted], planted)                                  # the needles are the ones the scan looks for
 

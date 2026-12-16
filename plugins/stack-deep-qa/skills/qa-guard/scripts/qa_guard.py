@@ -295,6 +295,22 @@ def _role_variables(role: Dict[str, Any]) -> List[str]:
     return names
 
 
+def _launch_lines(target: Target, t: Any) -> List[str]:
+    """The keys of a target that decide WHAT RUNS or WHERE IT TALKS, one indented line each under the target: `run` (the argv that starts an mcp or cli target, shown as a
+    JSON list so that its words and their borders are visible), `transport`, `service` and `binary` (where the program is), `port` and `path` of an http mcp target, and the
+    `platform` and `backends` of an app. A scope the human confirms is a scope the human has read: a key that starts a process must not be one they never saw."""
+    shown: List[Tuple[str, str]] = []
+    if target.run:
+        shown.append(("run", json.dumps([t(word) for word in target.run])))
+    for key in ("transport", "service", "binary", "port", "path", "platform"):
+        value = getattr(target, key, None)
+        if value is not None:
+            shown.append((key, t(value)))
+    if target.backends:
+        shown.append(("backends", ", ".join(t(origin) for origin in target.backends)))
+    return ["      %s: %s" % (key, value) for key, value in shown]
+
+
 def scope_text(scope: Scope) -> str:
     """The scope as plain text for the human to read before confirming it; names only, no values.
 
@@ -310,6 +326,7 @@ def scope_text(scope: Scope) -> str:
             t(target.id), t(target.kind), t(target.match), t(target.env), t(",".join(target.classes)),
             target.rate.rps, target.rate.burst, t(target.ownership.method) if target.ownership else "none",
             "yes" if is_local_match(target.kind, target.match) else "no"))
+        lines += _launch_lines(target, t)
     lines += ["", "Third parties (observe only):"]
     lines += ["  %s" % t(origin) for origin in scope.third_party] or ["  none"]
     lines += ["", "Roles (name: variables read):"]

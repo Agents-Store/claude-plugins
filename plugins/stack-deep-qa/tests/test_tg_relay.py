@@ -14,6 +14,7 @@ import re
 import socket
 import ssl
 import struct
+import tempfile
 import threading
 import time
 import unittest
@@ -62,10 +63,28 @@ class FakeUpstream:
         return self.answer
 
 
-class Served:
-    """A relay on the loopback, on ports the system chose, running in a thread that the test joins."""
+def write_bot_file(folder, token=None, **over):
+    """The file that tells the relay which test bot is the run's (the format of `relay_server.BotBinding`): the id and the SHA-256 of `token`, mode 0600."""
+    import hashlib
+    token = fake_token() if token is None else token
+    document = {"schema": relay_server.BOT_SCHEMA, "bot_id": token.partition(":")[0], "token_sha256": hashlib.sha256(token.encode()).hexdigest()}
+    document.update(over)
+    path = Path(folder) / "allowed-bot.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    os.chmod(str(path), 0o600)
+    return path
 
-    def __init__(self, test: unittest.TestCase, mode: str = "forward", **kwargs):
+
+class Served:
+    """A relay on the loopback, on ports the system chose, running in a thread that the test joins. In forward mode it is bound to `fake_token()` as the run's test bot unless the test says
+    `bound=None` (nothing bound) or names another token."""
+
+    def __init__(self, test: unittest.TestCase, mode: str = "forward", bound="default", **kwargs):
+        if mode == "forward" and bound is not None and "bot_file" not in kwargs:
+            tmp = tempfile.TemporaryDirectory()
+            test.addCleanup(tmp.cleanup)
+            self.bot_file = write_bot_file(tmp.name, None if bound == "default" else bound)
+            kwargs["bot_file"] = str(self.bot_file)
         self.relay = relay_server.Relay(mode, listen="127.0.0.1", http_port=0, socks_port=0, **kwargs)
         self.ports = {}
         self.stop = threading.Event()
@@ -191,6 +210,168 @@ class Routing(QuietMixin, unittest.TestCase):
         self.assertEqual((tg_relay.HTTP_PORT, tg_relay.SOCKS_PORT), (relay_server.HTTP_PORT, relay_server.SOCKS_PORT))
         self.assertEqual(tg_relay.api_root(), "http://tgrelay:%d" % tg_relay.HTTP_PORT)
         self.assertEqual(provision.RELAY_ALIAS, "tgrelay")
+
+
+# ---------------------------------------------------------------- the run's one test bot (final fix wave B1)
+
+class BotBinding(QuietMixin, unittest.TestCase):
+    def served(self, **kwargs):
+        refused = relay_server.JsonlLog(str(self.folder / "refused.jsonl"), relay_server.MAX_REFUSED_BYTES, relay_server.MAX_REFUSED_LINES)
+        self.upstream = FakeUpstream()
+        return Served(self, upstream=self.upstream, refused_log=refused, **kwargs)
+
+    def setUp(self):
+        super().setUp()
+        self.folder = make_project(self, {"x": ""})
+        self.folder = self.folder / "bind"
+        self.folder.mkdir()
+
+    def lines(self):
+        return [json.loads(line) for line in (self.folder / "refused.jsonl").read_text(encoding="utf-8").splitlines()]
+
+    def test_the_relay_forwards_the_runs_token_and_refuses_every_other_one_before_anything_leaves(self):
+        own = fake_token()
+        other_secret = fake_token("z")
+        same_id_other_secret = own.partition(":")[0] + ":" + other_secret.partition(":")[2]
+        other_id_same_secret = "222222:" + own.partition(":")[2]
+        served = self.served(bound=own)
+        self.assertEqual(status_of(served.request("POST", "/bot%s/test/getMe" % own)), 200)
+        self.assertEqual(len(self.upstream.calls), 1)
+        for label, token in (("another token", other_secret), ("the same id, another secret", same_id_other_secret), ("another id, the same secret", other_id_same_secret),
+                             ("a longer token", own + "x"), ("a shorter token", own[:-1])):
+            answer = served.request("POST", "/bot%s/test/sendMessage?chat_id=1&text=hi" % token, body=b"text=hi")
+            self.assertEqual(status_of(answer), 403, label)
+            self.assertIn(b"the run's test bot only", body_of(answer), label)
+            self.assertNotIn(token.partition(":")[2].encode(), answer, label)                          # the answer does not echo what was sent
+        self.assertEqual(len(self.upstream.calls), 1, "a refused token never reaches the upstream")
+        for label in ("GET",):
+            self.assertEqual(status_of(served.request(label, "/bot%s/test/getMe" % other_secret)), 403)
+        served.relay.refused_log.close()
+        text = (self.folder / "refused.jsonl").read_text(encoding="utf-8")
+        for token in (other_secret, same_id_other_secret, other_id_same_secret):
+            self.assertNotIn(token.partition(":")[2], text, "the log holds the id of a refused bot, never its secret")
+        rows = [r for r in self.lines() if r.get("kind") == "bot-token"]
+        self.assertEqual({(r["why"], r["method"], r["reply"]) for r in rows}, {("not-the-runs-bot", "sendMessage", 403), ("not-the-runs-bot", "getMe", 403)})
+        self.assertEqual(len(rows), len({(r["bot_id"], r["method"]) for r in rows}), "one line per distinct bot id and method")
+        self.assertIn("111111", {r["bot_id"] for r in rows})
+        self.assertIn("222222", {r["bot_id"] for r in rows})
+        self.assertNotIn(own.partition(":")[2], self.stderr.getvalue())
+
+    def test_until_a_bot_is_set_every_bot_api_path_is_refused_and_a_bot_set_later_is_picked_up(self):
+        served = self.served(bot_file=str(self.folder / "allowed-bot.json"), bound=None)
+        own = fake_token()
+        answer = served.request("POST", "/bot%s/test/getMe" % own)
+        self.assertEqual(status_of(answer), 403)
+        self.assertEqual(self.upstream.calls, [])
+        write_bot_file(self.folder, own)                                                               # `allow-bot` writes it after the relay is up
+        self.assertEqual(status_of(served.request("POST", "/bot%s/test/getMe" % own)), 200)
+        self.assertEqual(len(self.upstream.calls), 1)
+        (self.folder / "allowed-bot.json").unlink()                                                    # and the bot is gone again when the file is
+        self.assertEqual(status_of(served.request("POST", "/bot%s/test/getMe" % own)), 403)
+        served.relay.refused_log.close()
+        self.assertIn("no-bot-allowed", {r.get("why") for r in self.lines()})
+
+    def test_a_bot_file_that_is_not_exactly_the_documented_one_binds_nothing(self):
+        import hashlib
+        own = fake_token()
+        digest = hashlib.sha256(own.encode()).hexdigest()
+        path = self.folder / "allowed-bot.json"
+        binding = relay_server.BotBinding(str(path))
+        self.assertIsNone(binding.current())                                                           # no file
+        good = {"schema": relay_server.BOT_SCHEMA, "bot_id": "111111", "token_sha256": digest}
+        path.write_text(json.dumps(good))
+        self.assertEqual(binding.current(), ("111111", digest))
+        self.assertEqual((binding.verdict(own), binding.verdict(fake_token("z")), binding.verdict(None), binding.verdict("nocolon")), ("ok", "not-the-runs-bot", "not-the-runs-bot", "not-the-runs-bot"))
+        bad = {"another schema": dict(good, schema="deep-qa/other@1"), "no id": {k: v for k, v in good.items() if k != "bot_id"}, "a non-numeric id": dict(good, bot_id="12a"),
+               "a 13 digit id": dict(good, bot_id="1" * 13), "an id that is a number": dict(good, bot_id=111111), "an upper-case digest": dict(good, token_sha256=digest.upper()),
+               "a short digest": dict(good, token_sha256=digest[:63]), "no digest": {k: v for k, v in good.items() if k != "token_sha256"}, "a list": [good], "a string": "x"}
+        for label, document in bad.items():
+            path.write_text(json.dumps(document))
+            self.assertIsNone(binding.current(), label)
+            self.assertEqual(binding.verdict(own), "no-bot-allowed", label)
+        for label, text in (("not JSON", "{nope"), ("empty", ""), ("over 4 KiB", json.dumps(dict(good, pad="x" * 5000)))):
+            path.write_text(text)
+            self.assertIsNone(binding.current(), label)
+        path.unlink()
+        path.mkdir()
+        self.assertIsNone(binding.current())                                                           # a folder in its place
+        path.rmdir()
+        elsewhere = self.folder / "elsewhere.json"
+        elsewhere.write_text(json.dumps(good))
+        path.symlink_to(elsewhere)
+        self.assertIsNone(binding.current())                                                           # a link is never followed
+        self.assertIsNone(relay_server.BotBinding(None).current())
+        self.assertEqual(relay_server.BotBinding(None).verdict(own), "no-bot-allowed")
+
+    def test_the_record_mode_binds_nothing_because_it_forwards_nothing(self):
+        record = relay_server.JsonlLog(None, relay_server.MAX_RECORD_BYTES, relay_server.MAX_RECORD_LINES)
+        served = Served(self, "record", record_log=record, record_sleep_max=0.05)
+        self.assertEqual(status_of(served.request("POST", "/bot%s/test/getMe" % fake_token())), 200)
+
+    def test_the_variable_the_relay_reads_the_file_name_from_is_the_wrappers(self):
+        self.assertEqual(relay_server.BOT_FILE_VAR, tg_relay.BOT_FILE_VAR)
+        self.assertEqual(relay_server.BOT_SCHEMA, tg_relay.BOT_SCHEMA)
+        self.assertEqual(tg_relay.bot_document(fake_token())["token_sha256"], __import__("hashlib").sha256(fake_token().encode()).hexdigest())
+        source = (TGASSETS / "relay_server.py").read_text(encoding="utf-8")
+        self.assertNotIn("--bot-file", source)                                                         # the bot is never an argument: a command line is visible to every process
+
+    def test_main_reads_the_bot_file_from_the_environment_and_only_there(self):
+        seen = {}
+
+        def fake_serve(relay, **_kwargs):
+            seen["file"] = relay.binding.path
+            seen["socks"] = relay.socks_listen
+
+        with mock.patch.object(relay_server, "serve", fake_serve), mock.patch.dict(os.environ, {relay_server.BOT_FILE_VAR: "/bind/allowed-bot.json"}):
+            self.assertEqual(relay_server.main(["--mode", "forward", "--pins", str(TGASSETS / "test-dcs.json"), "--socks-listen", "127.0.0.9", "--http-port", "18081", "--socks-port", "11080"]), 0)
+        self.assertEqual(seen, {"file": "/bind/allowed-bot.json", "socks": "127.0.0.9"})
+        with mock.patch.object(relay_server, "serve", fake_serve), mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(relay_server.BOT_FILE_VAR, None)
+            self.assertEqual(relay_server.main(["--mode", "forward", "--pins", str(TGASSETS / "test-dcs.json"), "--socks-listen", "127.0.0.9", "--http-port", "18081", "--socks-port", "11080"]), 0)
+        self.assertIsNone(seen["file"])                                                                # nothing bound: every Bot API path is refused
+
+
+class SocksAddress(QuietMixin, unittest.TestCase):
+    def test_socks_listens_on_its_own_address_and_the_http_address_has_no_socks(self):
+        served = Served(self, pins=pinned(), upstream=FakeUpstream(), socks_listen="127.0.0.2")                                  # two addresses of the loopback stand for the driver's network and the bot's
+        port = served.ports["socks"]
+        with socket.create_connection(("127.0.0.2", port), timeout=5) as sock:
+            sock.sendall(b"\x05\x01\x00")
+            self.assertEqual(sock.recv(2), b"\x05\x00")                                                 # the SOCKS side answers on its own address
+        with self.assertRaises(ConnectionRefusedError):
+            socket.create_connection(("127.0.0.1", port), timeout=5)                                   # and the address the Bot API listens on has nothing there
+        self.assertEqual(status_of(served.request("POST", "/bot%s/test/getMe" % fake_token())), 200)    # the Bot API port is still there for the bot
+
+    def test_the_default_is_the_loopback_and_never_every_interface(self):
+        self.assertEqual(relay_server.Relay("forward", pins=pinned()).socks_listen, "127.0.0.1")        # a relay built with the default `0.0.0.0` for HTTP still keeps SOCKS off it
+        self.assertEqual(relay_server.Relay("forward", pins=pinned(), listen="127.0.0.1").socks_listen, "127.0.0.1")
+        self.assertEqual(relay_server.Relay("forward", pins=pinned(), socks_listen="192.0.2.7").socks_listen, "192.0.2.7")
+        multicast, padded = ".".join(("224", "0", "0", "1")), ".".join(("01", "2", "3", "4"))                    # joined here: no routable address stands in the file as one literal
+        for bad in ("0.0.0.0", "", "localhost", "::1", multicast, "127.1", padded, "192.0.2.7 ", None):
+            if bad is None:
+                continue
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                relay_server.check_socks_listen(bad)
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                relay_server.Relay("forward", pins=pinned(), socks_listen=bad)
+
+    def test_auto_is_the_address_the_container_host_name_resolves_to_and_nothing_else(self):
+        resolve = lambda found: (lambda name: found)
+        self.assertEqual(relay_server.own_address(lambda: "abc123", resolve("192.0.2.9")), "192.0.2.9")
+        seen = []
+        relay_server.own_address(lambda: "abc123", lambda name: seen.append(name) or "192.0.2.9")
+        self.assertEqual(seen, ["abc123"])
+        for label, found in (("loopback", "127.0.0.1"), ("unspecified", "0.0.0.0"), ("a public address", "8.8.8.8"), ("not an address", "not-an-ip"), ("IPv6", "::1")):
+            with self.assertRaises(ValueError, msg=label):
+                relay_server.own_address(lambda: "abc123", resolve(found))
+        with mock.patch.object(relay_server, "own_address", side_effect=OSError("no host name")):
+            self.assertEqual(relay_server.main(["--mode", "forward", "--pins", str(TGASSETS / "test-dcs.json"), "--http-port", "18081", "--socks-port", "11080"]), 2)      # no address: the relay does not start
+        self.assertEqual(relay_server.main(["--mode", "forward", "--pins", str(TGASSETS / "test-dcs.json"), "--socks-listen", "0.0.0.0", "--http-port", "18081", "--socks-port", "11080"]), 2)
+
+    def test_the_wrapper_asks_for_auto_and_the_relay_is_told_where_its_bot_file_is(self):
+        args = tg_relay.server_args("forward")
+        self.assertEqual(args[args.index("--socks-listen") + 1], "auto")
+        self.assertNotIn("--bot-file", args)
 
 
 # ---------------------------------------------------------------- SOCKS decisions
@@ -717,6 +898,12 @@ class Admission(unittest.TestCase):
         self.assertEqual([argv[i + 1] for i, w in enumerate(argv) if w == "-e"], ["DO_NOT_TRACK=1"])
         self.assertTrue(argv[argv.index("--user") + 1] != "0:0")
         self.assertEqual(argv[argv.index(self.lock["python-slim"]["image"] if False else provision.image_ref("python-slim", self.lock)) + 1:][:2], ["-B", "/relay/relay_server.py"])
+        # the forward relay is told where its bot file is: one folder, read-only, and the variable that names the file; never the token
+        bound = tg_relay.relay_argv(RUN, "forward", self.lock, folder / "x", sources, provision.FALLBACK_USER, folder / "t")
+        self.assertEqual([bound[i + 1] for i, word in enumerate(bound) if word == "-v"], ["%s:/relay:ro" % (folder / "x"), "%s:/log/relay.refused.jsonl:rw" % (folder / "t/recorded.jsonl"), "%s:/bind:ro" % (folder / "t")])
+        self.assertEqual([bound[i + 1] for i, word in enumerate(bound) if word == "-e"], ["DO_NOT_TRACK=1", "TG_RELAY_BOT_FILE=/bind/allowed-bot.json"])
+        self.assertNotIn("--bot-file", bound)
+        self.assertEqual(bound[bound.index("--socks-listen") + 1], "auto")
         # a record-mode relay has the same shape with its own log
         record = tg_relay.relay_argv(RUN, "record", self.lock, folder / "x", {"recorded.jsonl": folder / "t/recorded.jsonl"}, provision.FALLBACK_USER)
         self.assertIn("--record-log", record)
@@ -1114,6 +1301,104 @@ class Wrapper(unittest.TestCase):
         self.assertEqual(self.up()[0], 4)
         self.assertEqual({n for n in self.docker.networks if "_tg_" in n}, set())
 
+    # ---- the run's one test bot (final fix wave B1)
+
+    def bind_file(self):
+        return self.run_dir / "telegram/relay-bind/allowed-bot.json"
+
+    def test_up_prepares_the_bind_folder_mounts_it_read_only_and_binds_nothing_without_a_token(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("TG_TEST_BOT_TOKEN", None)
+            code, _out, err = self.up("--service", "bot")
+        self.assertEqual(code, 0, err)
+        self.assertTrue((self.run_dir / "telegram/relay-bind").is_dir())
+        self.assertFalse(self.bind_file().exists(), "no token yet: the relay refuses every Bot API path")
+        run = next(c for c in self.docker.calls if c[:2] == ["docker", "run"])
+        self.assertIn("%s:/bind:ro" % (self.run_dir / "telegram/relay-bind"), run)
+        self.assertIn("TG_RELAY_BOT_FILE=/bind/allowed-bot.json", run)
+        self.assertEqual(json.loads(self.run_cmd("status", "--run", RUN)[1])["bot_allowed"], False)
+
+    def test_up_binds_a_token_the_owner_already_supplied_and_record_mode_binds_nothing(self):
+        token = fake_token()
+        with mock.patch.dict(os.environ, {"TG_TEST_BOT_TOKEN": token}):
+            self.assertEqual(self.up()[0], 0)
+            document = json.loads(self.bind_file().read_text())
+            self.assertEqual((document["schema"], document["bot_id"]), ("deep-qa/tg-relay-bot@1", "111111"))
+            self.assertEqual(stat_mode(self.bind_file()), 0o600)
+            self.assertNotIn(token.partition(":")[2], self.bind_file().read_text(), "the file holds the id and the SHA-256, never the token")
+            self.assertEqual(json.loads(self.run_cmd("status", "--run", RUN)[1])["bot_allowed"], True)
+            self.assertEqual(self.run_cmd("down", "--run", RUN)[0], 0)
+            self.assertFalse(self.bind_file().exists(), "down removes the bot file")
+            self.assertEqual(self.up("--mode", "record")[0], 0)
+            self.assertFalse(self.bind_file().exists(), "a record relay forwards nothing: no bot file, no mount")
+            run = [c for c in self.docker.calls if c[:2] == ["docker", "run"]][-1]
+            self.assertNotIn("/bind:ro", " ".join(run))
+
+    def test_allow_bot_writes_the_id_and_the_digest_only_and_refuses_what_is_not_a_token_or_a_foreign_variable(self):
+        self.assertEqual(self.run_cmd("allow-bot", "--run", RUN)[0], 4)                               # no relay yet
+        self.assertEqual(self.up("--mode", "record")[0], 0)
+        self.assertEqual(self.run_cmd("allow-bot", "--run", RUN)[0], 4)                               # a record relay needs no bot
+        self.assertEqual(self.run_cmd("down", "--run", RUN)[0], 0)
+        self.assertEqual(self.up()[0], 0)
+        token = fake_token()
+        other = fake_token("z")
+        env = {"TG_TEST_BOT_TOKEN": token, "QA_OTHER_BOT": other, "GITHUB_TOKEN": other, "TG_TEST_SHORT": "123:abc"}
+        with mock.patch.dict(os.environ, env):
+            code, out, err = self.run_cmd("allow-bot", "--run", RUN)
+            self.assertEqual(code, 0, err)
+            self.assertIn("id 111111", out)
+            self.assertNotIn(token.partition(":")[2], out + err + json.dumps(self.notes))                # a token is never printed or noted
+            first = self.bind_file().read_text()
+            self.assertEqual(stat_mode(self.bind_file()), 0o600)
+            self.assertEqual(self.run_cmd("allow-bot", "--run", RUN, "--token-env", "QA_OTHER_BOT")[0], 0)
+            self.assertNotEqual(self.bind_file().read_text(), first, "a second call replaces the first: a run has one test bot")
+            for name in ("GITHUB_TOKEN", "PATH", "LD_PRELOAD", "bad name"):
+                self.assertEqual(self.run_cmd("allow-bot", "--run", RUN, "--token-env", name)[0], 2, name)
+            self.assertEqual(self.run_cmd("allow-bot", "--run", RUN, "--token-env", "TG_TEST_SHORT")[0], 2)      # not a bot token
+            self.assertEqual(self.run_cmd("allow-bot", "--run", RUN, "--token-env", "TG_TEST_UNSET")[0], 4)
+            self.assertEqual(self.run_cmd("allow-bot", "--run", RUN, "--clear")[0], 0)
+            self.assertFalse(self.bind_file().exists())
+        for call in self.docker.calls:
+            self.assertNotIn(token.partition(":")[2], " ".join(call))
+
+    def test_the_bot_file_is_never_written_through_a_link(self):
+        self.assertEqual(self.up()[0], 0)
+        outside = self.root / "outside.txt"
+        outside.write_text("keep", encoding="utf-8")
+        self.bind_file().symlink_to(outside)
+        with mock.patch.dict(os.environ, {"TG_TEST_BOT_TOKEN": fake_token()}):
+            code, _out, _err = self.run_cmd("allow-bot", "--run", RUN)
+        self.assertEqual(code, 2)
+        self.assertEqual(outside.read_text(encoding="utf-8"), "keep")
+
+    def test_a_failed_start_whose_undo_fails_says_so_and_exits_4(self):                              # final fix wave B7
+        def refuse(*_args, **_kwargs):
+            raise tg_relay.LedgerNoteError(5, "the guard refused the ledger note (exit 1)")
+
+        with mock.patch.object(tg_relay, "ledger_note", refuse):
+            self.docker.fail.add("docker rm")                                                          # the container cannot be removed
+            code, _out, err = self.up()
+            self.assertEqual(code, 4, err)                                                             # not the 5 of the ledger note: the leftover is what the human must act on
+            self.assertIn("could not be undone", err)
+            self.assertIn(RELAY, err)
+            self.assertIn("first failure: the relay is not left running without a ledger note", err)
+            self.assertIn(RELAY, self.docker.containers)                                               # it is still there, and the message said so
+            self.docker.fail.clear()
+            self.assertEqual(self.run_cmd("down", "--run", RUN)[0], 0)                                 # the way out the message names
+            self.docker.fail.add("network rm")                                                         # the container goes, a network cannot
+            code, _out, err = self.up()
+            self.assertEqual(code, 4, err)
+            self.assertIn("could not be undone", err)
+            self.assertIn(TG_IN, err)
+            self.assertEqual(self.docker.containers, {})
+            self.docker.fail.clear()
+            self.assertEqual(self.run_cmd("down", "--run", RUN)[0], 0)
+            self.assertEqual({n for n in self.docker.networks if "_tg_" in n}, set())
+        self.docker.fail.add("network connect")                                                        # an unwind that works keeps the first failure's own exit code and says nothing more
+        code, _out, err = self.up()
+        self.assertEqual(code, 4)
+        self.assertNotIn("could not be undone", err)
+
     def test_up_refuses_a_network_that_is_not_this_runs_or_not_isolated_and_never_removes_it(self):
         self.docker.networks[TG_IN] = {"labels": {"deep-qa.run": OTHER_RUN}, "internal": True, "driver": "bridge", "isolated": True}
         self.docker.members[TG_IN] = {}
@@ -1230,8 +1515,8 @@ class Wrapper(unittest.TestCase):
         self.assertNotIn(token.split(":")[1], everything)
         self.assertFalse(re.search(r"\d{6,12}:[A-Za-z0-9_-]{20,}", everything), "no argument or note has the shape of a bot token")
         for call in self.docker.calls:
-            if call[:2] == ["docker", "run"]:
-                self.assertEqual([call[i + 1] for i, w in enumerate(call) if w == "-e"], ["DO_NOT_TRACK=1"])
+            if call[:2] == ["docker", "run"]:                                                          # the relay is told the PATH of its bot file, never a token
+                self.assertEqual([call[i + 1] for i, w in enumerate(call) if w == "-e"], ["DO_NOT_TRACK=1", "TG_RELAY_BOT_FILE=/bind/allowed-bot.json"])
 
     def test_an_unknown_run_and_a_bad_run_id_are_usage_errors(self):
         self.assertEqual(self.run_cmd("up", "--run", "20261214-120000-ffff")[0], 2)
@@ -1255,7 +1540,7 @@ class Documents(unittest.TestCase):
         def subcommand(line):                                        # the first word that is not the global `--root VALUE`
             words = test_docs.parse_arguments(line)[1]
             return words[2] if words[:1] == ["--root"] else words[0]
-        self.assertEqual({subcommand(line) for line in lines}, {"up", "attach", "status", "down"})
+        self.assertEqual({subcommand(line) for line in lines}, {"up", "allow-bot", "attach", "status", "down"})
         text = (TELEGRAM / "references/telegram-network.md").read_text(encoding="utf-8")
         for needle in ("HTTP_PORT", "SOCKS_PORT", "recorded.jsonl", "relay.refused.jsonl", "hostile input", "tgrelay", "qa-<run>_tg_in", "qa-<run>_tg_out", "UNVERIFIED"):
             self.assertIn(needle, text)

@@ -3,13 +3,17 @@
 It runs inside the pinned `python-slim` image as `qa-<run>-tgrelay` and is mounted read-only; the standard library is all it uses. The app under test (a bot) and the test user's
 client are hostile peers: every request is bounded, judged on its raw bytes and answered or refused, and nothing a peer sends can change where the relay connects.
 
-1. **Bot API calls on test paths** (HTTP, `--http-port`). `GET` and `POST` of exactly `/bot<id>:<token>/test/<method>` (`ROUTE_RE`, judged on the raw request target before any decoding) go to
-   `api.telegram.org:443`, and nowhere else: the upstream host, port and SNI are constants, the certificate is verified (`ssl.create_default_context()`, `check_hostname`, `CERT_REQUIRED`),
+1. **Bot API calls on test paths of THE RUN'S TEST BOT** (HTTP, `--http-port`). `GET` and `POST` of exactly `/bot<id>:<token>/test/<method>` (`ROUTE_RE`, judged on the raw request target before any decoding)
+   go to `api.telegram.org:443`, and nowhere else: the upstream host, port and SNI are constants, the certificate is verified (`ssl.create_default_context()`, `check_hostname`, `CERT_REQUIRED`),
    the address it resolves to must be a public one, a `Host` header or an absolute-URI request target changes nothing, and an upstream redirect is returned as it came, never followed.
-   `--mode record` answers a fake Bot API instead, appends each call (method, query, payload) to `--record-log` and needs no outbound network.
+   **Only the run's own token is forwarded** (`BotBinding`): the relay learns the test bot's id and the SHA-256 of its token from a mode-0600 file that the file named by the variable `TG_RELAY_BOT_FILE`
+   holds (never from an argument, never the token itself), re-reads it when it changes, and refuses every other `<id>:<token>` with a 403 before anything leaves the machine, so a hostile bot on the
+   internal network cannot use the relay to reach a test chat of its own. Until the file holds a bot, forward mode refuses every Bot API path. A refusal is appended, masked, to `--refused-log`.
+   `--mode record` answers a fake Bot API instead, appends each call (method, query, payload) to `--record-log` and needs no outbound network (it forwards nothing, so it binds nothing).
 2. **TCP to the pinned test data centres** (SOCKS5, `--socks-port`, forward mode only). No authentication, `CONNECT` with an IPv4 address to an address and a port of `test-dcs.json` only;
    `BIND`, `UDP ASSOCIATE`, a domain name and IPv6 are refused with the proper reply codes. The table comes from `test-dcs.json`, read once at the start (`--pins`), and a refused destination is
-   appended to `--refused-log` for the human (address, port, time) and never widens it.
+   appended to `--refused-log` for the human (address, port, time) and never widens it. **SOCKS listens on the relay's own address on the internal network of the driver only** (`--socks-listen auto`:
+   the address the container's host name resolves to, which is its first network, `qa-<run>_tg_in`): the bot's network, which the relay joins for the Bot API port alone, has no listener on the SOCKS port.
 
 The bot token never reaches a log, a record, an error message or a command line: the path is always logged through `mask_path`, the forward mode logs no request body, and the record mode
 replaces the token inside a recorded payload. What `--record-log` holds is hostile input for every later reader (whatever the bot sent, escaped as JSON): the importer cleans and masks it on
@@ -24,6 +28,8 @@ sys.dont_write_bytecode = True
 
 import argparse
 import asyncio
+import hashlib
+import hmac
 import http.client
 import ipaddress
 import json
@@ -32,6 +38,7 @@ import re
 import signal
 import socket
 import ssl
+import stat
 import struct
 import threading
 import time
@@ -44,6 +51,9 @@ HTTP_PORT = 8081                          # the relay's own ports inside its con
 SOCKS_PORT = 1080
 LISTEN_HOSTS = ("0.0.0.0", "127.0.0.1")   # a container listens on all its interfaces; a test on the loopback
 MODES = ("forward", "record")
+BOT_FILE_VAR = "TG_RELAY_BOT_FILE"        # the variable that names the file of the run's test bot (the wrapper sets it; the file holds no token)
+BOT_SCHEMA = "deep-qa/tg-relay-bot@1"
+MAX_BOT_FILE_BYTES = 4096
 
 ROUTE_RE = re.compile(r"/bot(\d{1,12}:[A-Za-z0-9_-]{20,})/test/([A-Za-z]{1,64})", re.ASCII)
 QUERY_RE = re.compile(r"[A-Za-z0-9._~!$&'()*+,;=:@%/?-]*", re.ASCII)
@@ -208,6 +218,86 @@ def init_pins(path: str) -> Pins:
     global _PINS
     _PINS = load_pins(path)
     return _PINS
+
+
+# ---------------------------------------------------------------- the run's one test bot
+
+_BOT_ID_RE = re.compile(r"[0-9]{1,12}", re.ASCII)
+_SHA256_RE = re.compile(r"[0-9a-f]{64}", re.ASCII)
+
+
+class BotBinding:
+    """The test bot whose token the forward mode relays, and no other. The relay is told by a small file (`TG_RELAY_BOT_FILE`, mounted read-only from a folder the wrapper
+    writes; mode 0600, at most 4 KiB) that holds `{"schema": "deep-qa/tg-relay-bot@1", "bot_id": "<digits>", "token_sha256": "<64 hex>"}`: the token's id and the SHA-256 of the whole
+    token, never the token. The file is read again on every request (it is tiny, and a bot that is made after the relay is up is picked up without a restart); it is opened with
+    `O_NOFOLLOW` and must be a regular file. A missing, unreadable, oversize or malformed file binds nothing, and nothing is relayed until it holds a bot."""
+
+    def __init__(self, path: Optional[str]) -> None:
+        self.path = path
+
+    def current(self) -> Optional[Tuple[str, str]]:
+        """`(bot id, token sha256)` the file holds now, or None."""
+        if not self.path:
+            return None
+        try:
+            fd = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+        except OSError:
+            return None
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_BOT_FILE_BYTES:
+                return None
+            data = os.read(fd, MAX_BOT_FILE_BYTES + 1)
+        except OSError:
+            return None
+        finally:
+            os.close(fd)
+        try:
+            document = json.loads(data.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError, RecursionError):
+            return None
+        if not isinstance(document, dict) or document.get("schema") != BOT_SCHEMA:
+            return None
+        bot_id, digest = document.get("bot_id"), document.get("token_sha256")
+        if not isinstance(bot_id, str) or _BOT_ID_RE.fullmatch(bot_id) is None or not isinstance(digest, str) or _SHA256_RE.fullmatch(digest) is None:
+            return None
+        return bot_id, digest
+
+    def verdict(self, token: Optional[str]) -> str:
+        """`ok` when `token` (`<id>:<secret>`) is the bound bot's, else `no-bot-allowed` (the file binds nothing) or `not-the-runs-bot`. Both parts are compared in constant time."""
+        bound = self.current()
+        if bound is None:
+            return "no-bot-allowed"
+        if not isinstance(token, str) or ":" not in token:
+            return "not-the-runs-bot"
+        same_id = hmac.compare_digest(token.partition(":")[0].encode("ascii", "replace"), bound[0].encode("ascii"))
+        same_token = hmac.compare_digest(hashlib.sha256(token.encode("utf-8", "replace")).hexdigest().encode("ascii"), bound[1].encode("ascii"))
+        return "ok" if same_id and same_token else "not-the-runs-bot"
+
+
+def own_address(hostname: Optional[Callable[[], str]] = None, resolver: Optional[Callable[[str], str]] = None) -> str:
+    """The relay's own IPv4 address on the first network its container joined (`qa-<run>_tg_in`): the address its host name resolves to, which Docker writes into `/etc/hosts` when it
+    creates the container and does not change when the container joins another network later. ValueError for an answer that is not a private, non-loopback IPv4 address."""
+    name = (hostname or socket.gethostname)()
+    found = (resolver or socket.gethostbyname)(name)
+    try:
+        address = ipaddress.IPv4Address(found)
+    except ValueError:
+        raise ValueError("the container's own address is not an IPv4 address") from None
+    if address.is_loopback or address.is_unspecified or not address.is_private:
+        raise ValueError("the container's own address is not a private one: its host name does not resolve to its network")
+    return str(address)
+
+
+def check_socks_listen(value: str) -> str:
+    """The address SOCKS listens on: an IPv4 address that is not `0.0.0.0` (the relay never listens on every interface for SOCKS: a network it joins later would reach it). ValueError otherwise."""
+    try:
+        address = ipaddress.IPv4Address(value)
+    except (ValueError, TypeError):
+        raise ValueError("the SOCKS address is `auto` or a dotted IPv4 address") from None
+    if address.is_unspecified or address.is_multicast or str(address) != value:
+        raise ValueError("SOCKS never listens on 0.0.0.0, a multicast address or a non-plain form")
+    return value
 
 
 # ---------------------------------------------------------------- logs
@@ -539,7 +629,8 @@ class Relay:
 
     def __init__(self, mode: str, *, pins: Optional[Pins] = None, record_log: Optional[JsonlLog] = None, refused_log: Optional[JsonlLog] = None,
                  upstream: Optional[Callable[..., UpstreamResponse]] = None, open_target: Optional[Callable[..., Any]] = None,
-                 listen: str = "0.0.0.0", http_port: int = HTTP_PORT, socks_port: int = SOCKS_PORT, record_sleep_max: float = 2.0) -> None:
+                 listen: str = "0.0.0.0", http_port: int = HTTP_PORT, socks_port: int = SOCKS_PORT, record_sleep_max: float = 2.0,
+                 bot_file: Optional[str] = None, socks_listen: Optional[str] = None) -> None:
         if mode not in MODES:
             raise ValueError("mode is forward or record")
         if listen not in LISTEN_HOSTS:
@@ -551,6 +642,8 @@ class Relay:
         self.upstream = upstream if upstream is not None else https_upstream
         self.open_target = open_target if open_target is not None else _open_target
         self.listen = listen
+        self.socks_listen = check_socks_listen(socks_listen if socks_listen is not None else ("127.0.0.1" if listen == "0.0.0.0" else listen))     # no address given: the loopback, never every interface
+        self.binding = BotBinding(bot_file)
         self.http_port = http_port
         self.socks_port = socks_port
         self.record_sleep_max = record_sleep_max
@@ -593,6 +686,12 @@ class Relay:
             return _response(status, _error_body(status, decision.why))
         if decision.kind == "record":
             return await self.record(request)
+        token = token_of(request.target)
+        verdict = self.binding.verdict(token)
+        if verdict != "ok":                               # a token that is not the run's test bot's goes nowhere, whoever on the internal network sent it
+            self._log_bot_refused(token, method_of(request.target), verdict)
+            log("refused %s %s: %s" % (request.method, shown, verdict))
+            return _response(403, _error_body(403, "the relay forwards the run's test bot only"))
         headers = [(k, v) for k, v in request.headers if k in FORWARDED_REQUEST_HEADERS and v]
         loop = asyncio.get_running_loop()
         try:
@@ -689,6 +788,15 @@ class Relay:
         await self._reply(writer, 0)
         return up
 
+    def _log_bot_refused(self, token: Optional[str], method: str, why: str) -> None:
+        """One line per distinct (bot id, method, reason) in the refused log: the id of the bot is public, the secret part of the token never reaches the line."""
+        bot_id = token.partition(":")[0] if isinstance(token, str) else ""
+        key = ("bot-token", bot_id, method, why)
+        if key in self.refused_seen or len(self.refused_seen) >= MAX_REFUSED_LINES:
+            return
+        self.refused_seen.add(key)
+        self.refused_log.append({"t": _now(), "kind": "bot-token", "why": why, "bot_id": _clean(bot_id, 12), "method": _clean(method, 64), "reply": 403})
+
     def _log_refused(self, cmd: int, atyp: int, shown: str, port: int, code: int) -> None:
         key = (cmd, atyp, shown, port)
         if key in self.refused_seen or len(self.refused_seen) >= MAX_REFUSED_LINES:
@@ -718,7 +826,7 @@ class Relay:
         servers = [await asyncio.start_server(self.handle_http, self.listen, self.http_port, limit=2 * MAX_HEADER_LINE)]
         ports = {"http": servers[0].sockets[0].getsockname()[1]}
         if self.mode == "forward":
-            servers.append(await asyncio.start_server(self.handle_socks, self.listen, self.socks_port))
+            servers.append(await asyncio.start_server(self.handle_socks, self.socks_listen, self.socks_port))
             ports["socks"] = servers[1].sockets[0].getsockname()[1]
         return servers, ports
 
@@ -791,7 +899,8 @@ def serve(relay: Relay, *, ready: Optional[threading.Event] = None, stop: Option
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="relay_server.py", description="The Telegram relay: test-path Bot API calls and SOCKS5 to the pinned test data centres.")
     parser.add_argument("--mode", choices=MODES, default="forward", help="forward: relay to the Bot API and the test data centres; record: answer a fake Bot API, no outbound network")
-    parser.add_argument("--listen", choices=LISTEN_HOSTS, default="0.0.0.0")
+    parser.add_argument("--listen", choices=LISTEN_HOSTS, default="0.0.0.0", help="where the Bot API port listens (the bot's network needs it)")
+    parser.add_argument("--socks-listen", default="auto", help="where SOCKS5 listens: `auto` (the relay's own address on the first network of its container, the driver's) or an IPv4 address; never 0.0.0.0")
     parser.add_argument("--http-port", type=int, default=HTTP_PORT)
     parser.add_argument("--socks-port", type=int, default=SOCKS_PORT)
     parser.add_argument("--pins", default="/relay/test-dcs.json", help="the pinned test-DC table (read once)")
@@ -811,12 +920,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 2
     try:
         pins = init_pins(args.pins) if args.mode == "forward" else None
+        socks_listen = None
+        if args.mode == "forward":
+            socks_listen = own_address() if args.socks_listen == "auto" else check_socks_listen(args.socks_listen)
         record_log = JsonlLog(args.record_log, MAX_RECORD_BYTES, MAX_RECORD_LINES)
         refused_log = JsonlLog(args.refused_log, MAX_REFUSED_BYTES, MAX_REFUSED_LINES)
     except (OSError, ValueError) as exc:
         sys.stderr.write("relay: cannot start: %s\n" % _clean(type(exc).__name__ if isinstance(exc, OSError) else exc, 120))
         return 2
-    relay = Relay(args.mode, pins=pins, record_log=record_log, refused_log=refused_log, listen=args.listen, http_port=args.http_port, socks_port=args.socks_port)
+    relay = Relay(args.mode, pins=pins, record_log=record_log, refused_log=refused_log, listen=args.listen, http_port=args.http_port, socks_port=args.socks_port,
+                  bot_file=os.environ.get(BOT_FILE_VAR) or None, socks_listen=socks_listen)
     stop = threading.Event()
     for number in (signal.SIGTERM, signal.SIGINT):
         signal.signal(number, lambda *_: stop.set())

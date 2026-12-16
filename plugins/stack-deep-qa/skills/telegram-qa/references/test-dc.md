@@ -16,7 +16,8 @@ Every Telegram test step of the public core runs against Telegram's TEST environ
 2. `tg_accounts.py provision --role a` (and `b` for the checks that need two accounts): the driver (`qa-<run>-tguser`) signs a fresh number up through the relay's SOCKS5 port. The code is the digit five
    times, six when the first is rejected; a flood wait on the number picks a new number. The session is written to a private file, mode 0600, outside any `.deep-qa` folder, removed at `down`.
 3. `tg_accounts.py bot`: a scripted dialogue with the test BotFather (`/newbot`, a name, a username made from the run's nonce ending in `bot`) and the token parsed from the reply into a private file. When it
-   fails, the human-supplied `TG_TEST_BOT_TOKEN` is the fallback; with neither, ask the owner once.
+   fails, the human-supplied `TG_TEST_BOT_TOKEN` is the fallback; with neither, ask the owner once. Either way the relay is then told which bot is the run's (its id and the token's SHA-256, `tg_relay.py allow-bot`): it
+   forwards that token and no other.
 4. `tg_user.py op ...` for each step, through the guard as `mutate` for the one bot.
 5. `tg_purge.py purge` after the report, then `tg_accounts.py down`.
 

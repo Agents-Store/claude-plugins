@@ -47,6 +47,7 @@ RELAY_PORT = 1080
 DEFAULT_DC = 2
 CONNECT_TIMEOUT = 15
 _USERNAME_RE = re.compile(r"@?([A-Za-z][A-Za-z0-9_]{2,31})", re.ASCII)
+_TEST_PHONE_RE = re.compile(r"99966[123][0-9]{4}", re.ASCII)         # Telegram's test numbers: 99966, the data centre digit, four digits
 PACING = {"per_chat_interval_s": SEND_INTERVAL, "flood_sleep_max_s": FLOOD_SLEEP_MAX, "max_messages_read": MAX_ITEMS}
 
 
@@ -318,6 +319,8 @@ class Driver:
         phone, code = args.get("phone"), args.get("code")
         if not isinstance(phone, str) or not isinstance(code, str):
             raise _Refused("unsupported", "signup takes a phone and a code")
+        if _TEST_PHONE_RE.fullmatch(phone) is None:                   # defence in depth: the caller makes the number, the driver still never signs a real one up
+            raise _Refused("not_in_scope", "signup takes a Telegram test number (99966, a data centre digit 1 to 3 and four digits) and no other")
         errors = self.tl.errors
         self.client.send_code_request(phone)
         try:

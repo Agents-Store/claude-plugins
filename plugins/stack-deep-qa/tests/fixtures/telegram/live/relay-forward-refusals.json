@@ -1,0 +1,19 @@
+{
+  "before_bind": {
+    "foreign": 403,
+    "own": 403,
+    "same_id": 403,
+    "socks": "ConnectionRefusedError"
+  },
+  "after_bind_foreign": {
+    "foreign": 403,
+    "same_id": 403
+  },
+  "reasons": [
+    "no-bot-allowed",
+    "not-the-runs-bot"
+  ],
+  "socks_from_the_bot_network": "not open",
+  "socks_from_tg_in": "answered",
+  "socks_on_relay_loopback": "refused"
+}

@@ -131,24 +131,33 @@ def confirmed_evidence(run_dir: Path) -> Set[str]:
     return kept
 
 
+class NotPurged(ValueError):
+    """An evidence file whose text could not be judged, so it was neither stripped nor cleared: larger than `MAX_EVIDENCE_BYTES`, or not valid JSON. `str()` is the reason."""
+
+
 def strip_evidence(fd: int, name: str) -> int:
-    """Take the message text out of one evidence file (`name` in the open folder `fd`) that came from a transcript: 1 when it was rewritten, 0 when it holds none (another source, already purged, not JSON, no
-    plain file). The file is opened with `O_NOFOLLOW` and rewritten through a temporary file in the same folder and a rename, by descriptor."""
+    """Take the message text out of one evidence file (`name` in the open folder `fd`) that came from a transcript: 1 when it was rewritten, 0 when it holds none (another source, already purged, another
+    schema, no plain file). NotPurged for a file that is larger than 4 MiB or is not valid JSON: such a file may hold message text that was not taken out, so it is a failure the caller names, never a quiet 0.
+    The file is opened with `O_NOFOLLOW` and rewritten through a temporary file in the same folder and a rename, by descriptor."""
     try:
         handle = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=fd)
     except FileNotFoundError:
         return 0
     try:
         info = os.fstat(handle)
-        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_EVIDENCE_BYTES:
+        if not stat.S_ISREG(info.st_mode):
             return 0
+        if info.st_size > MAX_EVIDENCE_BYTES:
+            raise NotPurged("larger than %d MiB" % (MAX_EVIDENCE_BYTES // (1024 * 1024)))
         data = os.read(handle, MAX_EVIDENCE_BYTES + 1)
     finally:
         os.close(handle)
+    if len(data) > MAX_EVIDENCE_BYTES:
+        raise NotPurged("larger than %d MiB" % (MAX_EVIDENCE_BYTES // (1024 * 1024)))
     try:
         document = loads_bounded(data.decode("utf-8"), 32)
     except (ValueError, UnicodeDecodeError, RecursionError):
-        return 0
+        raise NotPurged("not valid JSON") from None
     if not isinstance(document, dict) or document.get("schema") != EVIDENCE_SCHEMA:
         return 0
     source = document.get("source")
@@ -239,6 +248,8 @@ def purge_transcripts(run_dir: Path, keep: Set[str]) -> int:
                         continue
                     try:
                         count += strip_evidence(evidence, name)
+                    except NotPurged as exc:                                 # not judged, so not known to be free of message text: named, and the run is not reported purged
+                        failures.append("evidence/telegram/%s (%s)" % (name, exc))
                     except OSError:
                         failures.append("evidence/telegram/" + name)
             finally:

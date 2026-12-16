@@ -181,8 +181,11 @@ def baseline_path(root: Path, name: str) -> Path:
 def read_baseline(root: Path, name: str) -> Optional[Dict[str, Any]]:
     """The baseline of `name`, or None when there is none. ValueError for a file that is not a baseline document (it is never read as an empty baseline)."""
     path = baseline_path(root, name)
-    if not os.path.lexists(str(path)):
-        return None
+    try:
+        if not importkit.present(path):
+            return None
+    except importkit.Skip as exc:
+        raise ValueError("the baseline %s cannot be checked (%s)" % (name, exc))
     try:
         document = importkit.read_json(path, base=paths.state_dir(Path(root)))
     except importkit.Skip as exc:
@@ -1142,7 +1145,12 @@ def read_inventory(folder: Path) -> Tuple[Dict[str, Any], List[dict], int, Dict[
     def read(name: str) -> Optional[dict]:
         nonlocal files
         path = folder / "inventory" / name
-        if not os.path.lexists(str(path)):
+        try:
+            there = importkit.present(path)
+        except importkit.Skip as exc:
+            fail("inventory/" + name, "the file could not be checked (%s)" % exc)
+            return None
+        if not there:
             fail("inventory/" + name, "the file is missing")
             return None
         try:

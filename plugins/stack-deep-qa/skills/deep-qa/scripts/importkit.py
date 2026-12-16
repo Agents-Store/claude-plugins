@@ -77,6 +77,19 @@ def _chain_plain(base: Optional[Path], path: Path) -> None:
             raise Skip("cannot be read") from None
 
 
+def present(path: Path) -> bool:
+    """Whether something (a link, a broken one included) stands at `path`, asked with `lstat`. Only FileNotFoundError means absent. Any other error (a folder that cannot be searched,
+    a name that is too long, a link loop, a parent that is a file) is `Skip`: `os.path.lexists` reads every one of them as "not there", and a result folder that cannot be searched would
+    then read as one that holds no results, a clean run. A caller that gets `Skip` marks the run incomplete."""
+    try:
+        os.lstat(str(path))
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError) as exc:
+        raise Skip("cannot be checked (%s)" % (getattr(exc, "strerror", None) or type(exc).__name__)) from None
+    return True
+
+
 def read_plain(path: Path, limit: int, *, base: Optional[Path] = None, truncate: bool = False) -> bytes:
     """The bytes of a regular file that is not a link (and below `base` with no link on the way): at most `limit` of them (`Skip` for a bigger file, unless
     `truncate` is set: then its first `limit`)."""

@@ -183,10 +183,10 @@ class Session:
         project = self.project
         name = "qa-%s-tgprobe" % self.run_id
         argv = ["docker", "run", "--rm", "--name", name, "--network", "qa-%s_default" % self.run_id, "--label", "%s=%s" % (provision.RUN_LABEL, self.run_id), "--user", "0:0", "--cap-drop", "ALL",
-                "--security-opt", "no-new-privileges", "--read-only", "--tmpfs", "/tmp", "--pids-limit", "256", "--memory", "1g", "--cpus", "2", "-e", "TG_TEST_BOT_TOKEN", "-e", "TG_HOOK_PHRASE",
+                "--security-opt", "no-new-privileges", "--read-only", "--tmpfs", "/tmp", "--pids-limit", "256", "--memory", "1g", "--cpus", "2", "-e", "TG_TEST_BOT_TOKEN", "-e", "TG_TEST_HOOK_PHRASE",
                 "-e", "PYTHONDONTWRITEBYTECODE=1", "-e", "HOME=/tmp", "-v", "%s:/plugin:ro" % PLUGIN, "-v", "%s:/project" % project.root, "-w", "/project", PROBE_IMAGE,
                 "python3", "-B", "/plugin/skills/telegram-qa/scripts/%s" % script, "--root", "/project", *args]
-        env = dict(os.environ, TG_TEST_BOT_TOKEN=project.token, TG_HOOK_PHRASE=project.hook_secret)
+        env = dict(os.environ, TG_TEST_BOT_TOKEN=project.token, TG_TEST_HOOK_PHRASE=project.hook_secret)
         done = subprocess.run(argv, capture_output=True, text=True, env=env, timeout=timeout)
         return done.returncode, done.stdout, done.stderr
 

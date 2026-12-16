@@ -5,8 +5,8 @@ internet. The relay is the one container of a run, besides the publisher, with a
 
 | What | Where it listens | What it allows |
 |---|---|---|
-| Bot API calls | `HTTP_PORT` (8081) | `GET` and `POST` of exactly `/bot<id>:<token>/test/<method>`, to the Bot API host, nothing else |
-| TCP through SOCKS5 | `SOCKS_PORT` (1080), forward mode | `CONNECT` with an IPv4 address to one of the three addresses and one of the two ports of `assets/telegram/test-dcs.json` |
+| Bot API calls | `HTTP_PORT` (8081), on every network the relay joins | `GET` and `POST` of exactly `/bot<id>:<token>/test/<method>` **for the run's own test bot's token only**, to the Bot API host, nothing else |
+| TCP through SOCKS5 | `SOCKS_PORT` (1080), forward mode, on the relay's address on `qa-<run>_tg_in` only | `CONNECT` with an IPv4 address to one of the three addresses and one of the two ports of `assets/telegram/test-dcs.json` |
 
 `HTTP_PORT` and `SOCKS_PORT` are named constants of `tg_relay.py` (and defaults of `relay_server.py`; a test keeps the two equal).
 
@@ -16,6 +16,7 @@ internet. The relay is the one container of a run, besides the publisher, with a
 RUN=<run id>
 python3 skills/telegram-qa/scripts/tg_relay.py up --run "$RUN" --mode forward --service bot --env-name TG_API_ROOT
 python3 skills/deep-qa/scripts/sandbox.py up --run "$RUN" --compose .deep-qa/runs/"$RUN"/telegram/relay.override.yml
+python3 skills/telegram-qa/scripts/tg_relay.py allow-bot --run "$RUN" --token-env TG_TEST_BOT_TOKEN
 python3 skills/telegram-qa/scripts/tg_relay.py attach --run "$RUN"
 python3 skills/telegram-qa/scripts/tg_relay.py status --run "$RUN"
 python3 skills/telegram-qa/scripts/tg_relay.py down --run "$RUN"
@@ -24,6 +25,10 @@ python3 skills/telegram-qa/scripts/tg_relay.py down --run "$RUN"
 - `up` creates the networks, starts the relay and writes `runs/<run>/telegram/relay.json`. With `--service` it also writes `relay.override.yml`, which sets exactly one variable of that Compose
   service, `NAME=http://tgrelay:8081` (`--env-name`, default `TG_API_ROOT`; a name that is not a valid variable name, or that changes how a process starts or reaches the network, is refused).
   `--mode record` starts a fake Bot API instead: no outbound network, no SOCKS, every call the bot makes is appended to `recorded.jsonl`. `--dry-run` prints the docker commands and changes nothing.
+- `allow-bot` tells the forward relay which test bot is the run's: it reads the token from the environment, by name (default `TG_TEST_BOT_TOKEN`; a name starts with `TG_TEST_` or `QA_`), and writes
+  `runs/<run>/telegram/relay-bind/allowed-bot.json` (mode 0600): the bot's id and the SHA-256 of its token, never the token. The folder is mounted read-only into the relay at `/bind`, the variable
+  `TG_RELAY_BOT_FILE` names the file (nothing about the bot is on a command line), and the relay reads it again on every request, so a bot made after the relay is up is picked up at once. `up` does the same
+  when `TG_TEST_BOT_TOKEN` is already set, and `tg_accounts.py bot` does it once it holds the BotFather's token. `--clear` forgets the bot. A run has one test bot: a second call replaces the first.
 - `attach` joins the relay, as `tgrelay`, to every internal network of the Compose project. It is idempotent and is run after `sandbox.py up` and after `sandbox.py reset` (a reset takes the relay
   off the old networks itself, because a network with an endpoint cannot be removed). It refuses a project network that is not internal and gateway-isolated, and one on which another container
   already answers to `tgrelay`.
@@ -38,10 +43,19 @@ python3 skills/telegram-qa/scripts/tg_relay.py down --run "$RUN"
 | `qa-<run>_tg_out` | plain bridge, run label | the relay alone |
 | each project network | internal (Compose) | the relay as `tgrelay`, by `attach` |
 
+The relay joins the bot's network for the Bot API port alone. **SOCKS is bound to the relay's own address on `tg_in`** (`--socks-listen auto`: the address the container's host name resolves to, which Docker
+writes when it creates the container on `tg_in`, its first network, and does not change when the container joins another one), so a container on the bot's network finds nothing listening on the SOCKS port
+and cannot use the relay as a second route to the three test data centres.
+
 A scanner, the bot's own service, a publisher, a container of another run, a name that differs in case or by a suffix (`-tgrelay2`, `-tgrelay-x`) and an empty name are refused both.
 
 ## What the relay refuses (the bot is hostile input)
 
+- **A token that is not the run's test bot's.** Until `allow-bot` (or `up` with `TG_TEST_BOT_TOKEN`, or `tg_accounts.py bot`) has told it which bot is the run's, forward mode refuses every Bot API path with a
+  403; afterwards it forwards a request only when the token's id and the SHA-256 of the whole token (compared in constant time) are the bound bot's, and answers every other `<id>:<token>` with a 403 before anything
+  leaves the machine. Each distinct refusal is one line of `relay.refused.jsonl` (`{"kind": "bot-token", "why": "no-bot-allowed" or "not-the-runs-bot", "bot_id": ..., "method": ..., "reply": 403}`): the id of the
+  refused bot, never the secret part. A hostile bot on the internal network therefore cannot use the relay to send the read-only project mount, or anything else, to a test chat of its own. What stays: a bot that
+  holds the run's own token (it is the run's bot) can call any `/test/` Bot API method for itself.
 - A path that is not exactly `/bot<id>:<token>/test/<method>` (`ROUTE_RE`, judged on the raw request target before any decoding): no `/file/...`, no path without `/test/`, no `..`, no `%2f`, `%2F`
   or `%5c`, no doubled slash, no other host. An absolute-URI request target and a `Host` header change nothing: the upstream is the constant Bot API host on port 443 with a verified certificate and
   SNI, an upstream redirect is returned as it came and never followed, and the address the host resolves to must be public.
@@ -72,4 +86,4 @@ public addresses, and the publication gate's strict scope reports them (`public-
 - The record log is a single file mounted alone into a `--read-only` container: the host read it while the relay was running (appended records visible at once), and `tg_relay.py down` (a `docker stop`) closed it with the `{"end": true, "records": n, "dropped": 0}` line (`relay-record-clean.jsonl`, `relay-record-buggy.jsonl`). `read_log_state` called both logs complete.
 - Compose does not adopt a network of a derived name that it did not make: with `qa-demo_tg_out` present and a project that names `tg_out`, `compose up` stopped with `network ... was found but has incorrect label set to ""`; the sandbox refuses such a project before that (`compose-existing-network.txt`).
 - The fake `getMe` of the record mode was not a valid answer for aiogram 3.34.0 (nine required flags missing, `ClientDecodeError`): fixed, see `frameworks.md`. Record mode answers `true` for every method that is not `getMe`, `getUpdates` or a send, edit, copy or forward call, so a bot that reads a result from another method gets a bare `true`. **Only aiogram's required `getMe` fields are pinned** by a recorded list (`aiogram-getme-required.json`); the `BOT_INFO` of the grammY, Telegraf and python-telegram-bot test templates has no such check, and their pinned versions were not run live.
-- Not tried, UNVERIFIED and pending: the forward mode, SOCKS5 with Telethon, `relay.refused.jsonl` (all outbound, test-DC class only).
+- Not tried, UNVERIFIED and pending: the forward mode's traffic, SOCKS5 with Telethon (all outbound, test-DC class only). What the offline class does show of the forward relay, with no byte leaving the machine (`tests/live/test_live_telegram.py`, `ForwardRelay`): it refuses every token before a bot is bound and a foreign token after, it logs the refusals masked in `relay.refused.jsonl`, and a container on the bot's network cannot reach the SOCKS port while one on `tg_in` can.

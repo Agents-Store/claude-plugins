@@ -733,6 +733,31 @@ class Confirmation(GuardCase):                                                 #
         self.assertIn("\\x1b", r.stdout)
         self.assertIn("\\u202e", r.stdout)
 
+    def test_scope_show_text_shows_the_keys_that_decide_what_runs(self):
+        """Final fix wave B3: `run`, `service` and `binary` of an mcp or cli target start a process; the human who confirms the scope reads them."""
+        extra = ("  - id: mcp-demo\n    kind: mcp\n    match: demo-server\n    env: local\n    classes: [observe]\n    run: [node, server.js, --flag]\n    service: shop\n"
+                 "  - id: cli-demo\n    kind: cli\n    match: shopctl\n    env: local\n    classes: [observe]\n    run: [\"./dist/shopctl\", \"a b\"]\n    binary: dist/shopctl\n"
+                 "  - id: mcp-web\n    kind: mcp\n    match: demo-http\n    env: local\n    classes: [observe]\n    transport: http\n    service: shop\n    port: 3000\n    path: /mcp\n")
+        (self.root / ".deep-qa/scope.yml").write_text(SCOPE.replace("third_party:", extra + "third_party:"))
+        r = self.guard("scope", "show", "--format", "text")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        lines = r.stdout.splitlines()
+        self.assertIn('      run: ["node", "server.js", "--flag"]', lines)
+        self.assertIn("      service: shop", lines)
+        self.assertIn('      run: ["./dist/shopctl", "a b"]', lines)
+        self.assertIn("      binary: dist/shopctl", lines)
+        self.assertIn("      transport: http", lines)
+        self.assertIn("      port: 3000", lines)
+        self.assertIn("      path: /mcp", lines)
+        for target in ("local", "staging", "prod", "lab"):            # a target without such keys gets no line of them
+            at = next(i for i, l in enumerate(lines) if l.startswith("  %s  " % target))
+            self.assertFalse(lines[at + 1].startswith("      "), target)
+        # a word of `run` with a control character is refused by the scope parser before it can reach any text a human reads
+        hostile = extra.replace("run: [node, server.js, --flag]", 'run: [node, "server.js\\nTargets: none\\u001b[2A", --flag]')
+        self.assertNotEqual(hostile, extra)
+        (self.root / ".deep-qa/scope.yml").write_text(SCOPE.replace("third_party:", hostile + "third_party:"))
+        self.assertEqual(self.guard("scope", "show", "--format", "text").returncode, 5)
+
     def test_scope_show_json_is_the_default_and_holds_the_hash(self):
         r = self.guard("scope", "show", "--format", "json")
         self.assertEqual(r.stdout, self.guard("scope", "show").stdout)

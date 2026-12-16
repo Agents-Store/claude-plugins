@@ -85,7 +85,7 @@ class ForgeryAgainstALastWinsParser(Base):
     def test_a_success_rule_that_pins_the_user_id_does_not_hide_an_answer_for_the_edited_user(self):             # (a)
         spec = {"schema": tg_http.SPEC_SCHEMA, "request": {"method": "POST", "path": "/api/me", "init_data": {"in": "header", "name": "Authorization", "prefix": "tma "},
                                                            "success": {"status": [200], "contains": "\"user_id\": {user_id}"}},
-                "webhook": {"path": "/hook", "secret_env": "TG_HOOK_PHRASE", "settle_seconds": 0, "effect_methods": ["sendMessage"]}}
+                "webhook": {"path": "/hook", "secret_env": "TG_TEST_HOOK_PHRASE", "settle_seconds": 0, "effect_methods": ["sendMessage"]}}
         live = recorded("http-clean-initdata-forgery.json")
         doc = self.replay(live, self.chain(self.answer("duplicate-keys-first", 401, '{"ok": false}'), self.answer("duplicate-keys-last", 200, '{"ok": true, "user_id": 1002}')), spec)
         last = [v for v in doc["variants"] if v["label"] == "duplicate-keys-last"][0]

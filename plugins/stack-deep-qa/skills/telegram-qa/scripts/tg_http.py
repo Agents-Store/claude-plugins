@@ -155,12 +155,32 @@ def _string(value: Any, where: str, pattern: "re.Pattern[str]", limit: int = 512
     return value
 
 
-def _env_name(value: Any, where: str) -> str:
+SECRET_ENV_PREFIXES = ("TG_TEST_", "QA_")                    # the variables a spec may name for a secret: the plugin's own test names, unless the scope lists another by name
+_SCOPE_VAR_RE = re.compile(r"\$\{([A-Z_][A-Z0-9_]*)\}")
+
+
+def scope_variable_names(scope: Any) -> "frozenset[str]":
+    """The environment variables the scope itself names, as `${NAME}` in a role's fields or a target's `match`: the human read these names when they confirmed the scope."""
+    names = set()
+    for role in getattr(scope, "roles", None) or ():
+        for value in (role.values() if isinstance(role, dict) else ()):
+            if isinstance(value, str):
+                names.update(_SCOPE_VAR_RE.findall(value))
+    for target in getattr(scope, "targets", None) or ():
+        names.update(_SCOPE_VAR_RE.findall(getattr(target, "match", "") or ""))
+    return frozenset(names)
+
+
+def _env_name(value: Any, where: str, listed: "frozenset[str]" = frozenset()) -> str:
+    """An environment-variable name whose VALUE the plugin reads and sends (the bot token that signs initData, the webhook's secret header). The value goes to a URL the scope names, so the name must
+    be one that no ambient variable (`AWS_SECRET_ACCESS_KEY`, `GITHUB_TOKEN`) can be: it starts with `TG_TEST_` or `QA_`, or the scope lists it as `${NAME}`. SpecError otherwise."""
     name = _string(value, where, _ENV_RE, 64)
     try:
         tg_relay.check_env_name(name)
     except ValueError:
         raise SpecError("%s names a variable that changes how a process starts" % where) from None
+    if not name.startswith(SECRET_ENV_PREFIXES) and name not in listed:
+        raise SpecError("%s names %s: a variable that holds a secret starts with %s, or is one the scope lists as ${NAME}" % (where, name, " or ".join(SECRET_ENV_PREFIXES)))
     return name
 
 
@@ -202,7 +222,7 @@ def _path(value: Any, where: str) -> str:
     return text
 
 
-def read_spec(path: Path, base: Path) -> Dict[str, Any]:
+def read_spec(path: Path, base: Path, listed: "frozenset[str]" = frozenset()) -> Dict[str, Any]:
     """The spec, validated: `{token_env, user, other_user, request, substitution, webhook}` (`request` and `webhook` may be None). SpecError for a file that is not one of the schema: unknown keys, wrong types,
     a header that would break the framing, a path with `..`, initData placed in a URL. The file is read as a plain file below `base` (no link), at most `MAX_SPEC_BYTES` (a larger file is refused, not cut), JSON nested at most 32 deep."""
     try:
@@ -216,7 +236,7 @@ def read_spec(path: Path, base: Path) -> Dict[str, Any]:
     other = _user(top["other_user"], "other_user") if "other_user" in top else dict(user, id=user["id"] + 1, first_name="Bob", username="bob_demo")
     if other["id"] == user["id"]:
         raise SpecError("other_user is another account")
-    spec: Dict[str, Any] = {"token_env": _env_name(top.get("token_env", DEFAULT_TOKEN_ENV), "token_env"), "user": user, "other_user": other, "request": None, "substitution": None, "webhook": None}
+    spec: Dict[str, Any] = {"token_env": _env_name(top.get("token_env", DEFAULT_TOKEN_ENV), "token_env", listed), "user": user, "other_user": other, "request": None, "substitution": None, "webhook": None}
     if "request" in top:
         spec["request"] = _request(top["request"])
     if "substitution" in top:
@@ -225,7 +245,7 @@ def read_spec(path: Path, base: Path) -> Dict[str, Any]:
             raise SpecError("substitution.in is path, query, json or form")
         spec["substitution"] = {"in": sub["in"], "name": _string(sub["name"], "substitution.name", _FIELD_RE, 64)}
     if "webhook" in top:
-        spec["webhook"] = _webhook(top["webhook"])
+        spec["webhook"] = _webhook(top["webhook"], listed)
     return spec
 
 
@@ -272,7 +292,7 @@ def _request(value: Any) -> Dict[str, Any]:
             "success": {"status": list(statuses), **texts}}
 
 
-def _webhook(value: Any) -> Dict[str, Any]:
+def _webhook(value: Any, listed: "frozenset[str]" = frozenset()) -> Dict[str, Any]:
     w = _object(value, "webhook", ("path", "secret_env", "settle_seconds", "effect_methods", "text"), ("path",))
     settle = w.get("settle_seconds", DEFAULT_SETTLE)
     if isinstance(settle, bool) or not isinstance(settle, (int, float)) or not 0 <= settle <= MAX_SETTLE:
@@ -280,7 +300,7 @@ def _webhook(value: Any) -> Dict[str, Any]:
     methods = w.get("effect_methods", [])
     if not isinstance(methods, list) or len(methods) > 20:
         raise SpecError("webhook.effect_methods is a list of Bot API method names")
-    return {"path": _path(w["path"], "webhook.path"), "secret_env": _env_name(w["secret_env"], "webhook.secret_env") if w.get("secret_env") is not None else None,
+    return {"path": _path(w["path"], "webhook.path"), "secret_env": _env_name(w["secret_env"], "webhook.secret_env", listed) if w.get("secret_env") is not None else None,
             "settle": float(settle), "effect_methods": [_string(m, "webhook.effect_methods", re.compile(r"[A-Za-z]{1,64}"), 64) for m in methods],
             "text": _string(w.get("text", "/start"), "webhook.text", re.compile(r"[\x20-\x7e]{1,100}"), 100)}
 
@@ -863,11 +883,11 @@ def _need_for(case: str, spec: Mapping[str, Any]) -> None:
         raise Stop(2, "the spec has no `request` block (where the app takes initData)")
 
 
-def _load(args: argparse.Namespace, root: Path) -> Tuple[Path, Dict[str, Any]]:
+def _load(args: argparse.Namespace, root: Path, scope: Any = None) -> Tuple[Path, Dict[str, Any]]:
     run_dir = cmdkit.need_run(root, args.run)
     path = _spec_path(root, run_dir, args.spec)
     try:
-        spec = read_spec(path, run_dir)
+        spec = read_spec(path, run_dir, scope_variable_names(scope))
     except SpecError as exc:
         raise Stop(2, "the spec is refused: %s" % plain_text(str(exc), 200))
     _need_for(args.case, spec)
@@ -907,7 +927,7 @@ def cmd_exec(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
     base = _base_url(args.url)
     _scope_url(scope, base)
     _judge_targets(root, args.run, cmdkit.flow_arg(args.flow), bot, base)
-    _path_, spec = _load(args, root)
+    _path_, spec = _load(args, root, scope)
     token = environ.get(spec["token_env"]) or None
     secret = environ.get(spec["webhook"]["secret_env"]) if spec["webhook"] and spec["webhook"]["secret_env"] else None
     if args.case != "webhook-secret" and not token:
@@ -944,7 +964,7 @@ def cmd_run(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
     bot = tg_cmd.pick_bot(scope, args.target)
     base = _base_url(args.url)
     _scope_url(scope, base)
-    spec_path, spec = _load(args, root)
+    spec_path, spec = _load(args, root, scope)
     delay = pace_for(scope, base).delay_ms / 1000.0
     least, worst = timeout_bounds(args.case, delay, spec["webhook"]["settle"] if spec["webhook"] else 0.0)
     timeout = args.timeout if args.timeout is not None else min(MAX_TIMEOUT, max(DEFAULT_TIMEOUT, worst))

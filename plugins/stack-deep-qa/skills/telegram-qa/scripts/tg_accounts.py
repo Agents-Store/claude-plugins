@@ -379,6 +379,10 @@ def cmd_bot(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
         register(root, args.run, file=token_file)
     except OSError as exc:
         raise Stop(5, "cannot store the token: %s" % type(exc).__name__)
+    try:
+        tg_relay.bind_bot(root, args.run, token)             # the forward relay relays this bot's token and no other (its id and the token's SHA-256: never the token)
+    except (OSError, ValueError) as exc:
+        raise Stop(5, "cannot tell the relay which bot is the run's: %s" % plain_text(str(exc), 120))
     state["bot"] = {"source": source, "username": username, "token_file": TOKEN_FILE}
     write_state(root, args.run, state)
     _note(root, args.run, "bot", True, time.monotonic() - began)

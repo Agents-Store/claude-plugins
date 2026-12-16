@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import hashlib
 import json
 import os
 import random
@@ -258,12 +259,29 @@ class DriverOps(unittest.TestCase):
         client.send_code_request = lambda phone: None
         client.sign_in = mock.Mock(side_effect=FakeCodeInvalid())
         client.get_me = lambda: types.SimpleNamespace(id=5)
-        self.assertEqual(driver.run("signup", {"phone": "x", "code": "22222"}), {"error": "code_invalid"})
+        self.assertEqual(driver.run("signup", {"phone": TEST_PHONE, "code": "22222"}), {"error": "code_invalid"})
         client.sign_in = mock.Mock(side_effect=FakeUnoccupied())
         client.sign_up = mock.Mock()
-        out = driver.run("signup", {"phone": "x", "code": "22222", "first_name": "QA"})
+        out = driver.run("signup", {"phone": TEST_PHONE, "code": "22222", "first_name": "QA"})
         self.assertEqual(out, {"user_id": 5, "signed_up": True})
         client.sign_up.assert_called_once_with("22222", first_name="QA", last_name="")
+
+    def test_signup_takes_a_telegram_test_number_and_no_other(self):                                  # final fix wave B6
+        for phone in ("x", "", "+" + TEST_PHONE, " " + TEST_PHONE, TEST_PHONE + "\n", TEST_PHONE[:-1], TEST_PHONE + "0", "99966" + "0" + "1234", "99966" + "4" + "1234",
+                      "99967" + "1" + "1234", "15555550100", "\uff19" * 10, TEST_PHONE.replace("9", "\u0669", 1), None, 99966 * 100000):
+            driver, client, _clock = make_driver()
+            client.send_code_request = mock.Mock()
+            client.sign_in = mock.Mock()
+            out = driver.run("signup", {"phone": phone, "code": "22222"})
+            self.assertEqual(out["error"], "unsupported" if not isinstance(phone, str) else "not_in_scope", repr(phone))
+            client.send_code_request.assert_not_called()                                                 # nothing was asked of Telegram for a number that is not a test number
+            client.sign_in.assert_not_called()
+        for dc in "123":
+            driver, client, _clock = make_driver()
+            client.send_code_request = mock.Mock()
+            client.sign_in = mock.Mock(side_effect=FakeCodeInvalid())
+            self.assertEqual(driver.run("signup", {"phone": "99966" + dc + "4711", "code": "22222"}), {"error": "code_invalid"})
+            client.send_code_request.assert_called_once()
 
     def test_the_driver_file_imports_telethon_only_inside_connect(self):
         source = (PLUGIN / "skills/telegram-qa/assets/telegram/tg_driver.py").read_text()
@@ -641,6 +659,11 @@ class Accounts(Base):
         self.assertEqual(stat.S_IMODE(os.stat(token_file).st_mode), 0o600)
         self.assertEqual(self.state()["bot"], {"source": "botfather", "username": tg_accounts.bot_username(RUN), "token_file": "bot.token"})
         self.assertNotIn(TOKEN, self.everything())                                                # the token is in the private file only
+        bound = self.run_dir / "telegram/relay-bind/allowed-bot.json"                              # final fix wave B1: the forward relay is told this bot, by its id and the token's digest
+        document = json.loads(bound.read_text())
+        self.assertEqual((document["schema"], document["bot_id"], document["token_sha256"]), ("deep-qa/tg-relay-bot@1", TOKEN.partition(":")[0], hashlib.sha256(TOKEN.encode()).hexdigest()))
+        self.assertEqual(stat.S_IMODE(os.stat(bound).st_mode), 0o600)
+        self.assertNotIn(TOKEN.partition(":")[2], bound.read_text())
         self.assertRegex(tg_accounts.bot_username(RUN), r"^[a-z][a-z0-9_]{2,28}bot$")
         self.assertTrue(5 <= len(tg_accounts.bot_username(RUN)) <= 32)
         # the dialogue fails (BotFather says no): the supplied token is the fallback
@@ -1172,6 +1195,9 @@ class Operations(Base):
             self.assertNotIn(value, registry_text)                                                   # the registry names files and numbers, never a secret's content
 
 
+TEST_PHONE = "99966" + "2" + "4711"                                    # joined here: a test number
+
+
 class Purge(Base):
     def seed(self, with_confirmed=True):
         user = self.run_dir / "telegram/user"
@@ -1205,6 +1231,34 @@ class Purge(Base):
         seam = json.loads((self.run_dir / "evidence/telegram/seam.json").read_text())
         self.assertIn("secret words", json.dumps(seam))                                              # the project's own text, not Telegram's: not touched
         self.assertEqual(tg_purge.purge_transcripts(self.run_dir, keep), 0)                          # idempotent
+
+    def test_an_evidence_file_that_is_too_large_or_not_json_is_a_named_failure_not_a_quiet_keep(self):      # final fix wave B5
+        self.seed()
+        evidence = self.run_dir / "evidence/telegram"
+        (evidence / "huge.json").write_bytes(b" " * (tg_purge.MAX_EVIDENCE_BYTES + 1))
+        (evidence / "broken.json").write_text("{not json")
+        (evidence / "binary.json").write_bytes(b"\xff\xfe\x00")
+        (evidence / "other.json").write_text(json.dumps({"schema": "deep-qa/other@1"}))                  # valid JSON of another schema: not this layer's, nothing to strip
+        with self.assertRaises(tg_purge.PurgeError) as caught:
+            tg_purge.purge_transcripts(self.run_dir, set())
+        text = str(caught.exception)
+        self.assertIn("evidence/telegram/huge.json (larger than 4 MiB)", text)
+        self.assertIn("evidence/telegram/broken.json (not valid JSON)", text)
+        self.assertIn("evidence/telegram/binary.json (not valid JSON)", text)
+        self.assertNotIn("other.json", text)
+        self.assertTrue(json.loads((evidence / "drop.json").read_text())["purged"])                 # the rest of the run was still purged
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(tg_purge.main(["--root", str(self.root), "purge", "--run", RUN]), 5)       # the run is not reported purged
+        self.assertIn("broken.json (not valid JSON)", err.getvalue())
+        keep = {"evidence/telegram/huge.json", "evidence/telegram/broken.json", "evidence/telegram/binary.json"}
+        self.assertEqual(tg_purge.purge_transcripts(self.run_dir, keep), 0)                          # evidence that is kept whole on purpose is not a failure
+        with self.assertRaises(ValueError):
+            fd = os.open(str(evidence), os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                tg_purge.strip_evidence(fd, "broken.json")
+            finally:
+                os.close(fd)
 
     def test_the_cli_keeps_the_evidence_of_confirmed_findings_and_a_failed_removal_exits_5(self):
         self.seed()

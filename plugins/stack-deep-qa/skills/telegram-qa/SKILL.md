@@ -126,6 +126,8 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/tg_user.py" --root . op --run "$RUN" --targ
 python3 "${CLAUDE_SKILL_DIR}/scripts/tg_accounts.py" --root . down --run "$RUN"
 ```
 
+- The forward relay forwards the Bot API calls of the run's own test bot and no other token (`tg_accounts.py bot` tells it which; `tg_relay.py allow-bot` does when the bot's token is supplied in `TG_TEST_BOT_TOKEN`),
+  and its SOCKS port is open to the driver's network alone ([telegram-network](references/telegram-network.md)).
 - The flow, the reserved test numbers and the operations are in [test-dc](references/test-dc.md) and [tg-user-contract](references/tg-user-contract.md). A step needs the owner's `api_id` and `api_hash`; without them ask
   the owner once and report the layer as skipped with that reason. One operation runs at a time, at one message a second, and a flood wait longer than 60 seconds is returned, never retried in a loop.
 - The oracles are `callback-idor` (account B's forged callback reveals or changes account A's object; it needs a control), `handler-exception`, `no-reply` (after a clean-state repeat), `injection-canary`,
