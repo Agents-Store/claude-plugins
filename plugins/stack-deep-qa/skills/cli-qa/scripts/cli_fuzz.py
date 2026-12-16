@@ -104,7 +104,7 @@ _GO_MINIMIZING_RE = re.compile(r"^\s*fuzz: (?:elapsed: [^,\n]*, )?minimizing\b",
 _GO_SEED_RE = re.compile(r"failure while testing seed corpus entry: (\S+)")
 _GO_SEED_OURS_RE = re.compile(r"%s/%s([0-9]{1,6})" % (GO_FUZZ_NAME, re.escape(GO_SEED_PREFIX)), re.ASCII)      # ASCII digits only: `\d` would take an Arabic-Indic digit too
 _GO_PANIC_RE = re.compile(r"^\s*(?:testing\.go:\d+:\s*)?(panic: .+)$", re.M)
-_GO_RECOVERED_RE = re.compile(r"\s*\[recovered[^\]\n]*\]\s*$")
+_GO_RECOVERED_TAIL_RE = re.compile(r"\[recovered[^\]\n]*\]")          # matched against the tail only (`go_signal`): a pattern with a leading `\s*` scanned from every space of a hostile line
 _GO_TERMINATED_RE = re.compile(r"^\s*(fuzzing process (?:hung or )?terminated unexpectedly:? .+)$", re.M)
 _GO_FRAME_RE = re.compile(r"(%s/[A-Za-z0-9_./-]+\.go):(\d+)" % re.escape(PROJECT_DIR))
 _GO_BYTES_RE = re.compile(r'^\[\]byte\(("(?:[^"\\\n]|\\.)*")\)\s*$', re.M)
@@ -213,7 +213,7 @@ def seeds(tree: Mapping[str, Any], *, nonce: str = "0") -> List[Seed]:
             if kind and kind != "bool":
                 for _label, value in boundary_values(nonce):
                     groups["boundary"].append(_seed("boundary", path + [name, value]))
-        arguments = [a for a in node.get("args") or [] if isinstance(a, Mapping) and isinstance(a.get("name"), str)][:MAX_POSITIONALS] if path else []
+        arguments = [a for a in node.get("args") or [] if isinstance(a, Mapping) and isinstance(a.get("name"), str)][:MAX_POSITIONALS] if path else []          # `if path`: the root's arguments are the command words of the tree (argparse's `COMMAND`), not values to fuzz
         for index in range(len(arguments)):                                     # the boundary values of every positional argument too (`greet ""`): the live Go fuzz found its crash only by luck without them
             for _label, value in boundary_values(nonce):
                 groups["boundary"].append(_seed("boundary", path + [value if at == index else "qa-" + nonce for at in range(len(arguments))]))
@@ -348,7 +348,16 @@ class GoReport:
 def go_signal(line: str) -> str:
     """The signature of a `panic:` (or worker) line without the ` [recovered]` or ` [recovered, repanicked]` that Go appends when a panic passes through `testing`: the fuzz run and the replay of the
     same input say the same panic with and without it (recorded live, task 19: with it the replay "crashed differently" and no crash reproduced)."""
-    return importkit.signature(_GO_RECOVERED_RE.sub("", line))
+    return importkit.signature(_cut_recovered(line))
+
+
+def _cut_recovered(line: str) -> str:
+    """`line` without a trailing ` [recovered...]`, in linear time: the line is the target's own output, so no pattern is scanned over it from every position (a leading `\\s*` made 40,000 spaces take 2 s)."""
+    text = line.rstrip()
+    at = text.rfind("[recovered")
+    if at > 0 and _GO_RECOVERED_TAIL_RE.fullmatch(text, at):
+        return text[:at].rstrip()
+    return line
 
 
 def parse_go_output(text: str, exit_code: Optional[int]) -> GoReport:

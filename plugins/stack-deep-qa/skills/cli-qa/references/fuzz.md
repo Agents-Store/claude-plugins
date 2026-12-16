@@ -17,7 +17,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/cli_results.py" --root . candidates --run "
 ## Seeds
 
 `corpus` reads `runs/<run>/cli/tree.json` and writes `runs/<run>/cli/fuzz/seeds.json` (under `.deep-qa/`, never in the plugin tree; at most 300 seeds and 256 KiB): the bare command (`missing-required`
-when the command has a required argument), each flag alone with a typed placeholder, the boundary values of every flag that takes a value and of every positional argument of a command, the others getting a plain word (empty, `0`, `-1`, 2^31, 2^63, a string of 1,000 characters, a path
+when the command has a required argument), each flag alone with a typed placeholder, the boundary values of every flag that takes a value and of every positional argument of a command, the others getting a plain word; the positional of the ROOT command gets none, because the root's arguments are the words of the command tree (empty, `0`, `-1`, 2^31, 2^63, a string of 1,000 characters, a path
 with `..`), flags whose help says they exclude each other, and one standard-input blob. Every seed is built **at run time from fragments and the run's nonce**: no corpus of attack strings is kept in a file, a
 fixture or a test. The standard-input seed is for `cli_cmd.py run --stdin FILE` (the Go and Python harnesses fuzz the command line).
 

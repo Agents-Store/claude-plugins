@@ -16,6 +16,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -703,8 +704,62 @@ class LiveRecordings(unittest.TestCase):
         fuzzed = cli_fuzz._GO_PANIC_RE.search((FIXTURES / "cli/live/go-fuzz-output-seed-failure.txt").read_text()).group(1)
         self.assertNotIn("recovered", fuzzed)
         self.assertEqual(cli_fuzz.go_signal(line), cli_fuzz.go_signal(fuzzed))                   # without this the replay "crashed differently" and no crash was ever confirmed
+        self.assertIn("--- FAIL: FuzzRun/crash-0", replay)                                         # the name the replay runs: the plugin's own harness on the same program, `-run=FuzzRun/crash-0`
+        def first_frame(text, start):
+            for frame in cli_fuzz._GO_FRAME_RE.finditer(text, start):
+                rel = frame.group(1)[len(cli_fuzz.PROJECT_DIR) + 1:]
+                if rel.rsplit("/", 1)[-1] != cli_fuzz.GO_HARNESS_FILE and not rel.startswith("vendor/"):
+                    return "%s:%s" % (rel, frame.group(2))
+            return "-"
+        fuzz_text = (FIXTURES / "cli/live/go-fuzz-output-seed-failure.txt").read_text()
+        replay_match, fuzz_match = cli_fuzz._GO_PANIC_RE.search(replay), cli_fuzz._GO_PANIC_RE.search(fuzz_text)
+        frames = (first_frame(fuzz_text, fuzz_match.end()), first_frame(replay, replay_match.end()))
+        self.assertEqual(frames, ("main.go:27", "main.go:27"))
+        ids = [cli_fuzz.crash_id("same-input", cli_fuzz.go_signal(m.group(1)), frame) for m, frame in ((fuzz_match, frames[0]), (replay_match, frames[1]))]
+        self.assertEqual(ids[0], ids[1])                                                          # the whole identity (signal and first frame) of the fuzz run and of its replay is one
         self.assertEqual(cli_fuzz.go_signal("panic: boom [recovered]"), "panic: boom")
         self.assertEqual(cli_fuzz.go_signal("panic: [recovered] in the middle"), "panic: [recovered] in the middle")        # only the suffix is cut
+
+
+class HostileGoLines(unittest.TestCase):
+    """The panic line is the target's own output: cutting its `[recovered]` tail reads it in linear time (a regex that scanned from every space took 2 s for 40,000 spaces and minutes at the 400 KiB limit)."""
+
+    @staticmethod
+    def best(call, argument, rounds=3):
+        times = []
+        for _ in range(rounds):
+            began = time.perf_counter()
+            call(argument)
+            times.append(time.perf_counter() - began)
+        return min(times)
+
+    def test_a_line_of_spaces_or_of_unclosed_markers_is_cut_in_linear_time(self):
+        for build in (lambda n: "panic: x" + " " * n + "y", lambda n: "panic: x" + " [recovered" * n, lambda n: "panic: x" + "[recovered" + " " * n,
+                      lambda n: "panic: x [recovered" + "[" * n):
+            small, large = build(5000), build(20000)                                        # four times more: 4x when linear, 16x when quadratic
+            one = self.best(cli_fuzz._cut_recovered, small)
+            four = self.best(cli_fuzz._cut_recovered, large)
+            self.assertLessEqual(four, 9 * max(one, 0.002), (one, four))
+        self.assertLess(self.best(cli_fuzz._cut_recovered, "panic: x" + " " * 200000 + "y", 1), 1.0)                 # 200,000 spaces
+        self.assertLess(self.best(cli_fuzz._cut_recovered, "panic: x" + " [recovered" * 20000, 1), 1.0)               # 20,000 repeats
+
+    def test_the_cut_keeps_what_it_always_kept_and_the_old_pattern_would_have_failed_the_timing(self):
+        import re
+        self.assertEqual(cli_fuzz._cut_recovered("panic: boom [recovered, repanicked]  "), "panic: boom")
+        self.assertEqual(cli_fuzz._cut_recovered("panic: boom"), "panic: boom")
+        self.assertEqual(cli_fuzz._cut_recovered("panic: [recovered] in the middle"), "panic: [recovered] in the middle")
+        self.assertEqual(cli_fuzz._cut_recovered("panic: a [recovered] [recovered]"), "panic: a [recovered]")           # only the last tail
+        self.assertEqual(cli_fuzz._cut_recovered("panic: x [recovered"), "panic: x [recovered")                          # unclosed: not a tail
+        old = re.compile(r"\s*\[recovered[^\]\n]*\]\s*$")                                            # the pattern of the first version: the same timing test must fail for it
+        line = lambda n: "panic: x" + " " * n + "y"
+        one = self.best(lambda text: old.sub("", text), line(4000), 5)
+        four = self.best(lambda text: old.sub("", text), line(16000), 5)                           # 4x the spaces: about 16x the time (2 s at 40,000 spaces on an idle machine)
+        self.assertGreater(four, 6 * max(one, 0.0005), (one, four))                                   # well above the 4x of linear time, with room for the noise that made 16x read 8.4x once
+
+    def test_the_signal_of_a_hostile_line_is_still_a_signature(self):
+        text = cli_fuzz.go_signal("panic: x" + " " * 3000 + "y [recovered, repanicked]")
+        self.assertTrue(text.startswith("panic: x"))
+        self.assertNotIn("recovered", text)
 
 
 class Seeds(unittest.TestCase):
