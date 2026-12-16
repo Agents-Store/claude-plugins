@@ -57,3 +57,11 @@ Format:
 **Fix:** `references/common-endpoints.md` section 11 covers the one thing that was missing — calling the API from an n8n HTTP Request node (credential instead of `$env`, which n8n 2.x blocks by default) — with the canonical `$eq` filter, the response shape and the variable-name mapping. Only the local `api-reference` skill was edited; the vendored `nocobase-*` skills were not touched.
 **Root cause:** A tool-specific recipe lived in the stack plugin because the technology plugin had no section for "called from another service".
 **Severity:** Minor
+
+## 2026-12-07 — refresh: broken REST recipes and the NocoBase 3 split
+
+**Problem:** First full review. Several curl recipes did not match the server: `collections:destroy` sent the name in a body (the server then matches every user-defined collection and drops it); `pm:enable|disable` sent a body instead of `filterByTk`; association `:add`/`:set` and `users/<id>/roles:add` wrapped the keys in `values`; `apiKeys:create` sent `role` as a string and no `expiresIn`; `roles:setDefaultRole` has no server handler; `uiSchemas:patch` put the uid in the path; the workflow walkthrough ran the workflow twice and said a disabled workflow is rejected; a token was "verified" with the public `app:getInfo`. Upstream also split: `docs.nocobase.com` now documents NocoBase 3 and the 2.x docs moved to `nocode.docs.nocobase.com`.
+**Fix:** Corrected the recipes in `api-reference` and `examples`, marked the plugin as NocoBase 2 only in `overview`, `cli-recipes` and `README.md`, moved the documentation links and updated the CLI version facts (2.2.57 / beta 2.3.0-beta.32 / alpha 2.4.0-alpha.23). The `nb` command tree did not change since 2.2.20.
+**Source:** server code at https://github.com/nocobase/nocobase/tree/v2.2.56 (`core/resourcer`, `core/actions`, `core/acl`, `plugin-api-keys`, `plugin-acl`, `plugin-workflow`, `plugin-data-source-main`, `plugin-ui-schema-storage`), npm `@nocobase/cli` 2.2.20 against 2.2.57, https://docs.nocobase.com/faq/from-v2.md (2026-12-07). Checked by reading the code, not against a running app.
+**Root cause:** The recipes were written from the shape of the SDK calls and the OpenAPI summaries; nothing compared them with how the server reads a request.
+**Severity:** Critical

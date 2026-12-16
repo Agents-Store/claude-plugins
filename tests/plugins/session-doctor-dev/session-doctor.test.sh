@@ -451,6 +451,13 @@ eff() {
 assert_contains "effortLevel=low (user)" "$(eff sonnet)" "effortLevel from user settings works for Sonnet"
 assert_eq "model default" "$(eff opus)" "for Opus 5.5 effortLevel from user settings is ignored"
 assert_contains "effortLevel=low (user)" "$(eff claude-opus-4-1)" "for Opus 4.x effortLevel from user settings works"
+CAPS="$(py 'from doctor_areas import effort_cap
+layers = [{"scope": "user", "data": {"maxEffortLevel": "high"}},
+          {"scope": "project", "data": {"maxEffortLevel": "medium", "modelSettings": {"opus": {"maxEffortLevel": "max"}}}},
+          {"scope": "local", "data": {"modelSettings": {"sonnet": {"maxEffortLevel": "low"}}}}]
+print(effort_cap(layers, "opus"), effort_cap(layers, "sonnet"), effort_cap(layers[1:2], "opus"))')"
+assert_eq "('high', 'user') ('low', 'local') (None, None)" "$CAPS" \
+  "maxEffortLevel: the lowest cap wins, a top-level key counts, a model's own max lifts its file's cap"
 
 # ═══ section: instructions ═══════════════════════════════════════════════════
 echo "▸ instructions"
@@ -564,6 +571,8 @@ INJECT="$(grep -E '^!`python3 ' "$SKILL" 2>/dev/null)"
 for part in '${CLAUDE_SKILL_DIR}/scripts/session_doctor.py' '--session "${CLAUDE_SESSION_ID}"' '--args "$ARGUMENTS"' '|| true'; do
   assert_contains "$part" "$INJECT" "the injection contains $part"
 done
+SKILL_TEXT="$(tr '\n' ' ' < "$SKILL" 2>/dev/null)"
+assert_contains "do not run the command yourself" "$SKILL_TEXT" "a policy or hook refusal of the injection is not worked around"
 LINES="$(wc -l < "$SKILL" 2>/dev/null | tr -d ' ')"
 assert_eq "yes" "$([ "${LINES:-999}" -lt 500 ] && echo yes || echo no)" "SKILL.md is shorter than 500 lines"
 

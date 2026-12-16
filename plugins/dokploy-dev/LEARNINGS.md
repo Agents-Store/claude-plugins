@@ -1,5 +1,13 @@
 # LEARNINGS.md — dokploy-dev
 
+## 2026-12-05 — refresh: Dokploy server 0.31.8; published MCP/CLI still 0.30.7
+
+**Problem:** The plugin described Dokploy 0.30.x. The server moved to 0.31.8 (692 REST operations, 90 added, `ai.get` and `stripe.startFreeTrial` removed) while `@dokploy/mcp` and `@dokploy/cli` stayed at 0.30.7, so "versions in lockstep" no longer held. The recommended server (>= 0.30.0) predates critical advisories fixed in 0.31.0/0.31.1. A source check also showed older errors: `ai-suggest` is a Compose generator (not an advisor), `ai-deploy` creates a Compose service, Ollama takes no `/v1`, generated domains are `sslip.io`, the MariaDB API default `mariadb:6` is not on Docker Hub, several default images and curated REST examples were wrong.
+**Fix:** Updated those statements; recommended server is now the latest 0.31.x (at least 0.31.1). The two full operation indexes stay a v0.30.7 snapshot (the published MCP/CLI surface) and say so. Regenerate them, the counts and the MCP snapshot when a 0.31 `@dokploy/mcp` is published.
+**Method:** release notes and security advisories of Dokploy/dokploy; server source at v0.31.8; the generated OpenAPI in the open version-bump pull request of Dokploy/mcp compared with its v0.30.7 tag; JSON examples checked against both schemas.
+**Source:** https://github.com/Dokploy/dokploy/releases/tag/v0.31.8 , https://github.com/Dokploy/dokploy/security/advisories , https://github.com/Dokploy/mcp/pull/116
+**Severity:** Major
+
 ## [2026-10-03] — doc-alignment: v1.7.0 — realignment v0.29.14 → v0.30.7 (604 operations / 57 categories), redaction on by default
 
 **Feature:** Full alignment with Dokploy v0.30.x. API surface 546 → **604 operations across 57 categories** (+60 new, −2 removed, per the live REST OpenAPI document of v0.30.7; upstream latest tag is v0.30.8 with empty release notes). `@dokploy/mcp` and `@dokploy/cli` are both 0.30.7 and expose exactly those 604 tools / commands (57 CLI groups).

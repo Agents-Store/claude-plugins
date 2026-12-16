@@ -1,6 +1,6 @@
 # nextjs-provision
 
-Next.js provisioning plugin for the Agents Store marketplace. Knowledge base for setting up shadcn/ui and shadcn studio in Next.js projects -- component installation, theme configuration, project scaffolding, MCP server integration, and multi-registry component search across the 400+ registries (593 on 2026-11-24, with health status) of the official shadcn directory (ui.shadcn.com/r/registries.json).
+Next.js provisioning plugin for the Agents Store marketplace. Knowledge base for setting up shadcn/ui and shadcn studio in Next.js projects -- component installation, theme configuration, project scaffolding, MCP server integration, and multi-registry component search across the 400+ registries (653 on 2026-12-07, with health status) of the official shadcn directory (ui.shadcn.com/r/registries.json).
 
 ## Type
 
@@ -35,7 +35,7 @@ Technology (Level 1) with MCP -- one stdio-based MCP server for component search
 
 - A Next.js project (13+ with App Router)
 - Tailwind CSS 3.x or 4.x configured (the `cn` package that `init` installs since shadcn CLI 4.21 supports Tailwind v4 only; v3 projects stay on `tailwind-merge` v2)
-- React 18/19; Base UI is the default component base since July 2026 (Radix and React Aria supported via `-b`)
+- React 18/19; Base UI is the default component base since July 2026 (Radix, React Aria and UI SDK, a beta, via `-b`; shadcn studio items need Base UI or Radix)
 - TypeScript (recommended)
 - For shadcn studio premium: EMAIL and LICENSE_KEY in .env
 
@@ -58,12 +58,12 @@ The community server `@jpisnice/shadcn-ui-mcp-server` shipped up to 1.2.x was re
 This plugin includes knowledge of the registries in the official shadcn directory (`unavailable` and hidden ones excluded, `degraded` ones flagged):
 
 - **Animation**: MagicUI, Aceternity UI (degraded), Animate UI, Cult UI, Motion Primitives
-- **Extended UI**: COSS (@coss, formerly Origin UI), DiceUI, BaseCN, 8bitCN, BoldKit
+- **Extended UI**: COSS (@coss, formerly Origin UI), DiceUI (degraded), BaseCN, 8bitCN, BoldKit
 - **Blocks**: BundUI, Blocks.so, Efferd (degraded)
 - **E-Commerce**: Commercn (@commercn)
 - **AI/Chat**: AI Elements (degraded), Assistant UI, Tool UI
 - **File Upload**: Better Upload
-- **Editors/AI**: @kibo-ui, @plate (editor), @reui, @kokonutui, @intentui, @tailark (degraded) and more — 593 in the directory on 2026-11-24
+- **Editors/AI**: @kibo-ui, @plate (editor), @reui, @kokonutui, @intentui, @tailark (degraded) and more — 653 in the directory on 2026-12-07
 
 Use the `component-search` skill or `/search-components` command to find and install components across all registries.
 

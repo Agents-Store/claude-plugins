@@ -10,8 +10,8 @@ Directus development plugin for Claude Code. Knowledge base for working with Dir
 
 ## Prerequisites
 
-- Directus v11.12+ (tested up to v12.4.1) with MCP enabled (Settings > AI > Model Context Protocol)
-- OAuth sign-in (recommended) or a Directus access token for a dedicated user whose policies grant only what the work needs
+- Directus v11.12+ (tested up to v12.7.0) with MCP enabled (Settings > AI > Model Context Protocol)
+- OAuth sign-in (recommended) or a Directus access token for a dedicated user whose policies grant only what the work needs. The MCP tools for collections, fields, relations, flows and operations require an admin user
 
 ### Directus 12 notes
 
@@ -20,7 +20,9 @@ Directus development plugin for Claude Code. Knowledge base for working with Dir
 - **`/server/health` needs a token**; use `/server/ping` for liveness probes.
 - A collection with status **Inactive** answers `403 COLLECTION_INACTIVE` on REST, GraphQL, WebSockets and MCP (12.4.0+). Use 12.4.1 or later: 12.4.0 breaks reading `directus_folders` as a non-admin.
 - `IP_TRUST_PROXY` now defaults to `false`; set it when Directus runs behind a reverse proxy.
-- The JavaScript SDK moves with Directus: `@directus/sdk` 26 targets Directus 12.4 and needs Node 22 or later.
+- The JavaScript SDK moves with Directus: `@directus/sdk` 27 targets Directus 12.5 to 12.7 and needs Node 22 or later.
+- Directus 12.6.0 and later run on Node 26 (the Docker image includes it); this matters when you host Directus without Docker or build extensions.
+- 12.7.0 casts environment variables strictly and limits the size of `filter` and `deep` queries.
 
 ## Installation
 
@@ -91,7 +93,7 @@ Or in the project's `.mcp.json` (for Stack Plugins with `${VAR}`):
 | flow-automation | Flows, operations, triggers, data chains, flow folders, calling an external app (cache revalidation) |
 | file-management | Files, assets, folders, imports |
 | api-reference | REST API endpoints and curl examples, policies and access endpoints |
-| sdk-patterns | @directus/sdk 26 composable client, login, server-side use in Next.js (fetch options, per-request tokens, relations), content versions, policies |
+| sdk-patterns | @directus/sdk 27 composable client, login, server-side use in Next.js (fetch options, per-request tokens, relations), content versions, policies |
 | docker-local-dev | Run Directus 12 locally with Docker Compose (PostgreSQL, Redis, loopback port, health checks, Live Preview) |
 | troubleshoot | Common errors, diagnostics, MCP issues, Directus 12 notes |
 | examples | End-to-end scenarios and tool call patterns |

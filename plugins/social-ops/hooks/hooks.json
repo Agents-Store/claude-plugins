@@ -1,0 +1,29 @@
+{
+  "description": "Nothing is published without a person: social.py schedule --yes asks (and is denied in headless runs), other writes to Postiz from Bash are denied, and only the reading tools of the postiz MCP server pass.",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/hooks/guard.sh\"",
+            "timeout": 10,
+            "statusMessage": "Checking the command for a social post"
+          }
+        ]
+      },
+      {
+        "matcher": "mcp__plugin_social-ops_postiz__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/hooks/guard.sh\"",
+            "timeout": 10,
+            "statusMessage": "Checking the Postiz tool"
+          }
+        ]
+      }
+    ]
+  }
+}

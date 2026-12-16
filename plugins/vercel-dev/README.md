@@ -16,7 +16,7 @@
 ### Prerequisites
 
 - One of the supported AI coding tools listed above
-- Node.js 18+
+- Node.js 20+
 - [Bun](https://bun.sh)
 
 ### Installation

@@ -17,7 +17,7 @@
  *   node check_deps.js --install    # Check and auto-install missing deps
  *
  * Output: JSON { ready, missing[], installed{}, installCommands[] }
- * `ready` is true when Node >= 20, the npm modules and the Playwright browser are
+ * `ready` is true when Node is supported (20.16+ but not 21, or 22.3+), the npm modules and the Playwright browser are
  * all in place. pandoc and the pandoc PDF engines are optional extras: they are
  * listed in `missing` but do not change `ready`.
  */
@@ -95,13 +95,13 @@ async function main() {
   const installCommands = [];
   const autoInstalled = [];
 
-  // --- Node.js version (pdfkit >= 0.19 and Playwright need Node 20+; see "engines" in package.json) ---
-  const nodeMajor = Number(process.versions.node.split(".")[0]);
-  const nodeTooOld = nodeMajor < 20;
+  // --- Node.js version (Playwright needs Node 20+, pdf-parse 2.x needs 20.16+ or 22.3+; see "engines" in package.json) ---
+  const [nodeMajor, nodeMinor] = process.versions.node.split(".").map(Number);
+  const nodeTooOld = nodeMajor < 20 || (nodeMajor === 20 && nodeMinor < 16) || nodeMajor === 21 || (nodeMajor === 22 && nodeMinor < 3);
   if (nodeTooOld) {
     missing.push({
       type: "node_version",
-      description: `Node.js ${process.versions.node} is too old: pdfkit and Playwright need Node.js 20 or newer`,
+      description: `Node.js ${process.versions.node} is not supported: Playwright and pdf-parse need Node.js 20.16+ (not 21) or 22.3+`,
       required: true,
     });
   }

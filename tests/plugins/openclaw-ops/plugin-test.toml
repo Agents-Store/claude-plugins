@@ -26,15 +26,15 @@ always_on_tokens = 4800
 [behavior.case."q-docs-research-5"]
 threshold = 0.5
 
-# OpenClaw: the plugin was verified against release 2026.11.10 (stable on 2026-11-27: heartbeat as an automation task, offline memory and
+# OpenClaw: the plugin was verified against release 2026.12.6 (refresh 2026-12-09, after 2026.11.10 from the 2026-11-27 review: heartbeat as an automation task, offline memory and
 # models auth commands, the 2026.9.5 bridge in versions.py unchanged; LEARNINGS 2026-11-27). No vendored paths. The npm package and docs.openclaw.ai are
 # the main sources; GitHub releases follow the same stream.
 [upstream]
-reviewed = 2026-11-27
+reviewed = 2026-12-09
 [[upstream.source]]
 kind = "npm"
 id = "openclaw"
-pinned = "2026.11.10"
+pinned = "2026.12.6"
 [[upstream.source]]
 kind = "docs"
 url = "https://docs.openclaw.ai/llms.txt"

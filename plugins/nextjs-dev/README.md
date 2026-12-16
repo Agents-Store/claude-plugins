@@ -57,13 +57,22 @@ Technology (Level 1) — knowledge-only, no MCP server bundled.
 
 ## Prerequisites
 
-- A Next.js project (16.x recommended, pinned `next@^16.4.5` — earlier 16.x patches miss critical and medium security fixes; 14+ minimum for App Router content)
+- A Next.js project (16.x recommended, pinned `next@^16.5.1` — releases below 16.4.5 miss critical and medium security fixes; 14+ minimum for App Router content)
 - Node.js 22 or 24 LTS recommended (Next.js 16 formally requires >=20.9.0, but Node 20 is end-of-life)
 - For MCP integration: install `next-devtools-mcp` in your project and run `next@^16.4.5` (dev servers before 16.3.8 expose `/_next/mcp` without an origin check)
 
 ## Installation
 
 Install as a Claude Code plugin from the Agents Store marketplace.
+
+## What's New in v1.7.2
+
+Aligned with `next@16.5.1`:
+- **Caching** — `'use cache'` keys now follow the function's code, so entries in a durable cache handler can outlive a deploy
+- **Defaults** — Turbopack garbage collection is on; `next dev` writes its `AGENTS.md` blocks on every start
+- **Prefetching** — `<Link prefetch="navigation">` can load content deferred with `navigation()`
+- **Corrected advice** — `priority` replaced on images, `default.tsx` build rule narrowed, `.env*` kept out of Docker images, Vitest install and `instant()` CI setup fixed
+- **Versions** — recommended range `next@^16.5.1`, ahead of the security release announced for 2026-12-15
 
 ## What's New in v1.7.0
 

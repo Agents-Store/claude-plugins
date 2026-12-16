@@ -74,3 +74,35 @@ These are defects or gaps in the **vendored** files. They are not fixed here (th
 **Fix:** The local fence is relabelled ```jsonc. The vendored files stay exactly as upstream ships them: every skill directory that `scripts/sync-n8n-skills.sh` mirrors (all except the six local ones) is listed under `[skip]` for `skill-snippets` and `skill-links` in `tests/plugins/n8n-dev/plugin-test.toml`. A label or link fixed in those directories is overwritten by the next `rsync --delete`, and once `skill-snippets` is blocking the weekly sync PR would fail CI.
 **Root cause:** Upstream labels pseudo-JSON as ```json and uses a relative link that is valid only from the skill's parent directory. Fix it upstream (czlonkowski/n8n-skills), not here.
 **Severity:** Minor
+
+## 2026-12-02 — refresh: n8n 3.4.2, n8n-mcp 2.104.2, @n8n/cli 1.4.1
+
+**Problem:** The plugin was aligned with n8n 2.41.6, n8n-mcp 2.91.0 and @n8n/cli 0.20.0. Since then n8n 3.0 removed npm installs and many legacy nodes and changed defaults (task runner timeout, unverified community packages, CSP, storage directory), the public API grew from 154 to 195 operations (new Agent, AiPreference and CredentialTypePolicy tags, dependency routes, `promotions/connections` replaced by `promotions/environments`, opt-in rate limits and idempotency keys), the native MCP server replaced `delete_agent` with `archive_agent` and added agent-session, skills, preference, dependency and migration-report tools, n8n-mcp gained `n8n_manage_variables` and a patched Node.js requirement, and the CLI publish and unpublish commands began applying changes to a running instance.
+**Fix:** `api-reference`: the spec was re-bundled from tag `n8n@3.4.2` (same procedure as 2026-10-03; every operation now lives in the generated decorator-routes file), the tag tables were regenerated with the new scopes and routes, new tags added, rate-limit and idempotency notes replaced the "no official rate limits" line. `cli-recipes`: npm installs are gone in 3.x, publish and unpublish no longer always need a restart, `@n8n/cli` is 1.4.1. `n8n-native-mcp` and `setup`: tool groups and counts, `archive_agent`, session tools, `update_credential_description`, `publish_workflow` name and description, "Workflows enabled" page name, 29 external tools with `n8n_manage_variables`, Node.js requirement. `troubleshoot`: a section for the symptoms of an upgrade to 3.x. `n8n-developer` and the README: versions and counts.
+**Root cause:** A pinned version moved across a major release; every number and tool list in the plugin was a snapshot of 2.41.
+**Severity:** Major — a 3.x user would get npm install advice, a deleted agent tool, removed API routes and a wrong restart rule.
+**Sources:** n8n docs v3.0 breaking changes and MCP tools reference (2026-12-02), n8n release notes 2.47.0 / 2.49.0 / 2.50.0 / 3.0.0, n8n sources at tags `n8n@2.41.6` and `n8n@3.4.2`, n8n-mcp releases 2.92.0 to 2.104.2, `@n8n/cli` 1.4.1 package.
+
+## 2026-12-06 — refresh: n8n 3.4.4, n8n-mcp 2.106.0
+
+**Problem:** n8n-mcp 2.106.0 is the first release built on n8n 3.x, so `npx n8n-mcp` against a 2.x instance now reports removed nodes as errors. The chatbot scenario still used the legacy HTTP Request Tool node, which n8n 3.0 removed. n8n 3.4.4 makes the native MCP node tools return a node's default version instead of the latest one. Deleting a published workflow answers 409 and the plugin did not say so.
+**Fix:** `examples` (chatbot scenario): `n8n-nodes-base.httpRequestTool` with `$fromAI()`. `setup` and the README: pin `n8n-mcp@2.105` for n8n 2.x; built-in node count. `troubleshoot`: `NODE_REMOVED` and the published-workflow delete error. `api-reference`: the 409 on delete. `n8n-native-mcp`: default node version.
+**Root cause:** Upstream moved to the 3.x node set; the earlier 3.x review did not check the node types used by the example scenarios.
+**Severity:** Major — the chatbot example failed on a 3.x instance.
+**Sources:** n8n releases 3.4.3 and 3.4.4 and the sources at tag `n8n@3.4.4`, n8n-mcp CHANGELOG 2.105.0 and 2.106.0 (2026-12-06).
+
+## 2026-12-08 — refresh: n8n 3.5.4, @n8n/cli 1.5.0
+
+**Problem:** n8n 3.5 changed the public API: `PUT /promotions/settings` became `PATCH` (partial update, new `requireApproval` setting), and the Agent, ExecutionLimits and Promotions tags gained nine operations (agent run, stop, executions and version history; instance execution limits; promotion reviews), so the bundled spec and its 195-operation tables described 3.4. n8n package export and import now also need the `aiPreference:*` scopes when a package carries Preferences. The native `update_workflow` tool gained a `setNodeNotes` operation that the operation table did not list. `cli-recipes` still named `@n8n/cli` 1.4.1.
+**Fix:** `api-reference`: spec re-bundled from tag `n8n@3.5.4` with the 2026-10-03 procedure (the same script reproduces the old 3.4.4 bundle byte for byte), Agent, N8nPackage and Promotions tables regenerated, new ExecutionLimits table, overview and notes updated to 204 operations across 31 tags. `n8n-native-mcp`: `setNodeNotes` (3.5+). `cli-recipes`: `@n8n/cli` 1.5.0. README and `n8n-developer`: counts and version.
+**Root cause:** A minor n8n release moved the API surface the plugin bundles as a snapshot.
+**Severity:** Minor — one documented route (`PUT /promotions/settings`) no longer exists in 3.5; everything else was missing, not wrong.
+**Sources:** n8n releases 3.5.0 to 3.5.4 and 3.4.5 (GitHub, 2026-12-01 to 2026-12-07), n8n sources at tags `n8n@3.4.4` and `n8n@3.5.4` (`packages/cli/src/public-api/v1`, `packages/cli/src/modules/mcp`), `@n8n/cli` 1.4.1 and 1.5.0 npm packages.
+
+## 2026-12-12 — refresh: n8n 3.5.6, n8n-mcp 2.107.0
+
+**Problem:** n8n 3.5 made Webhook 2.3 and Form Trigger 2.8 the default node versions, and n8n-mcp releases before 2.107.0 reject them; the troubleshoot advice for a version mismatch (autofix or edit `typeVersion`) would have changed a valid workflow. n8n's 2026-12-10 security advisories are fixed in 3.5.6 and 2.50.9 and the plugin named no patched release. The guide, the agent and the chatbot scenario said an LLM node's `@builderHint` names the model to use; the hint only describes how to choose one (already so on 2.50.9), and node defaults are not a recommendation.
+**Fix:** `setup`: n8n-mcp 2.107.0+ for 3.5 instances; patched n8n releases. `troubleshoot`: the `exceeds maximum supported version` error. `n8n-native-mcp`, `n8n-developer`, `examples` (chatbot scenario): take models from the live model list.
+**Root cause:** A patch release carried security fixes, the n8n-mcp node database follows one n8n line, and the earlier reviews did not re-read the model hint after it changed.
+**Severity:** Major — an unpatched instance allows code execution on the host; the version error leads to a wrong edit.
+**Sources:** n8n releases 3.5.5 and 3.5.6, the n8n GitHub security advisories GHSA-wmc2-39vm-5q69 and GHSA-crff-57pm-j5ph, `model-builder-hints.ts` at tags `n8n@2.50.9` to `n8n@3.5.6`, n8n-mcp CHANGELOG 2.107.0 and both node databases (2026-12-12).

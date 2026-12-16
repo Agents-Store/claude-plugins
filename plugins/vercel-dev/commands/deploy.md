@@ -34,15 +34,15 @@ Run these checks before any deployment. Stop on failure and print actionable gui
    - Run `vercel teams ls` and `git log -1 --format='%ae'` to check if the git author email matches the team owner.
    - On Hobby plans, only the team owner can deploy. If emails don't match, warn the user and suggest: `git config user.email "<team-owner-email>"` followed by an empty commit (`git commit --allow-empty -m "chore: update deploy author"`).
 9. **Env vars for preview?** — If deploying a preview and the project has no Git integration (`vercel.json` has no `github` config or project was linked without Git):
-   - Preview env vars may not be configured. Check `vercel env ls` for Preview entries.
+   - Preview env vars may not be configured. Check `vercel env ls --environment preview`.
    - If missing: add them to Preview non-interactively. The Git branch is optional (`--git-branch` only narrows it):
      ```bash
-     vercel env add KEY preview --value "value" --yes
+     vercel env add KEY --environment preview --value "value" --yes
      ```
      `--value` is visible in the process list and shell history; for secrets pipe the value on stdin instead.
-   - Or pass env vars for this deploy only via `-b` (build-time) and `-e` (runtime) flags — still valid, nothing is stored:
+   - Or pass env vars for this deploy only via `--build-env` (build-time) and `--env` (runtime) flags — still valid, nothing is stored:
      ```bash
-     vercel deploy -b KEY="value" -e KEY="value"
+     vercel deploy --build-env KEY="value" --env KEY="value"
      ```
    - Read required vars from `.env.local` or `.env.example`.
 10. **Observability preflight** (production deploys only) —
@@ -133,8 +133,8 @@ vercel inspect <deployment-url>
 vercel ls
 
 # View logs for a deployment
-vercel logs <deployment-url>
-vercel logs <deployment-url> --follow
+vercel logs --deployment <url>
+vercel logs requests --since 1h
 ```
 
 Extract: deployment state (READY / ERROR / QUEUED / BUILDING), build duration, framework, Node.js version, function count.
@@ -144,7 +144,7 @@ Extract: deployment state (READY / ERROR / QUEUED / BUILDING), build duration, f
 If the deployment state is **ERROR** or the deploy command exited non-zero:
 
 ```bash
-vercel logs <deployment-url>
+vercel inspect <deployment-url> --logs
 ```
 
 Present the last 50 lines of build logs to help diagnose the failure. Highlight any lines containing `error`, `Error`, `ERR!`, or `FATAL`.
@@ -158,7 +158,7 @@ If the deployment state is **READY**, note the URL is live and accessible.
 For production deployments, wait 60 seconds after READY state, then scan for early runtime errors:
 
 ```bash
-vercel logs <deployment-url> --level error --since 1h
+vercel logs --deployment <deployment-url> --query 'level:error' --since 1h
 ```
 
 Or via MCP if available: use `get_runtime_logs` with level filter `error`.
@@ -169,7 +169,7 @@ Or via MCP if available: use `get_runtime_logs` with level filter `error`.
 |---------|--------|
 | No errors | ✓ Clean deploy — no runtime errors in first hour |
 | Errors detected | List error count and first 5 unique error messages. Suggest: check drain payloads for correlated traces, review function logs in Dashboard |
-| 500 status codes in logs | Correlate timestamps with drain data (if configured) or `vercel logs <url> --json` for structured output. Flag for immediate investigation |
+| 500 status codes in logs | Correlate timestamps with drain data (if configured) or `vercel logs requests --deployment <url> --query 'httpStatus >= 500' --json` for structured output. Flag for immediate investigation |
 | Timeout errors | Check function duration limits in `vercel.json` or project settings. Consider increasing `maxDuration` |
 
 **Fallback (no drains):**
@@ -177,11 +177,11 @@ Or via MCP if available: use `get_runtime_logs` with level filter `error`.
 If no drains are configured, the error scan relies on CLI and Dashboard:
 
 ```bash
-# Stream live errors
-vercel logs <deployment-url> --level error --follow
+# Recent errors (a bounded query; `vercel logs` no longer streams)
+vercel logs --deployment <deployment-url> --query 'level:error' --since 15m
 
-# JSON output for parsing
-vercel logs <deployment-url> --level error --since 1h --json
+# JSON Lines for parsing
+vercel logs --deployment <deployment-url> --query 'level:error' --since 1h --json
 ```
 
 > For richer post-deploy monitoring, configure drains to forward logs/traces to an external platform via Dashboard or REST API.
@@ -211,7 +211,7 @@ For production deploys, also include:
 
 ```
 ### Post-Deploy Observability
-- **Error scan**: <N errors found / clean> (scanned via vercel logs --level error --since 1h)
+- **Error scan**: <N errors found / clean> (via vercel logs --query level:error --since 1h)
 - **Drains**: <N configured / none>
 - **Monitoring**: <active / gaps identified>
 ```
@@ -226,5 +226,5 @@ Based on the deployment outcome:
 - **Build error** → "Check the build logs above. Common fixes: verify `build` script in package.json, check for missing env vars with `/env list`, ensure dependencies are installed."
 - **Missing env vars** → "Run `/env pull` to sync environment variables locally, or `/env list` to review what's configured on Vercel."
 - **Monorepo issues** → "Set the Root Directory in Project Settings to the app's folder; `vercel.json` has no `rootDirectory` key."
-- **Post-deploy errors detected** → "Review errors above. Check `vercel logs <url> --level error` for details. If drains are configured, correlate with external monitoring."
+- **Post-deploy errors detected** → "Review errors above. Check `vercel logs --query level:error`. If drains are configured, correlate with external monitoring."
 - **No monitoring configured** → "Set up drains or install an error tracking integration before the next production deploy. Run `/status` for a full observability diagnostic."

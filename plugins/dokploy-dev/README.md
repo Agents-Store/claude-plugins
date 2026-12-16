@@ -2,7 +2,7 @@
 
 Dokploy self-hosted PaaS development plugin for Claude Code. Deploy applications, provision databases, manage domains, Docker Compose stacks, backups, server operations — **and debug failed deployments end-to-end** with AI-powered log analysis.
 
-Uses the **official** `@dokploy/mcp` server (maintained by the Dokploy team). Aligned with Dokploy **v0.30.x** (OpenAPI verified on v0.30.7; upstream latest v0.30.8).
+Uses the **official** `@dokploy/mcp` server (maintained by the Dokploy team). Aligned with Dokploy **v0.31.x** (server 0.31.8, checked 2026-12-05). The latest published `@dokploy/mcp` and `@dokploy/cli` are 0.30.7, so MCP tools and CLI commands cover the v0.30.7 surface; the 90 operations added since are REST only.
 
 **Reads runtime logs of every container** — including each container in a Docker Compose stack — over the API/MCP (no SSH/Beszel), and diagnoses errors end-to-end.
 
@@ -11,8 +11,8 @@ Uses the **official** `@dokploy/mcp` server (maintained by the Dokploy team). Al
 | Interface | Package | Tools/Endpoints | Logs/debug? |
 |-----------|---------|-----------------|-------------|
 | MCP Server | `@dokploy/mcp` | 604 tools across 57 categories (secret fields redacted by default) | ✅ runtime + build logs, AI analysis, docker introspection |
-| REST API | — | 604 endpoints (OpenAPI v0.30.7) | ✅ `GET /api/*.readLogs` |
-| CLI | `@dokploy/cli` | 604 auto-generated commands in 57 groups (`dokploy <group> <action>`), 1:1 with the API | ✅ `<group> read-logs` commands |
+| REST API | — | 692 endpoints on 0.31.8 (604 indexed here, from v0.30.7) | ✅ `GET /api/*.readLogs` |
+| CLI | `@dokploy/cli` | 604 auto-generated commands in 57 groups (`dokploy <group> <action>`), 1:1 with the v0.30.7 API | ✅ `<group> read-logs` commands |
 
 ## Skills
 
@@ -20,11 +20,11 @@ Uses the **official** `@dokploy/mcp` server (maintained by the Dokploy team). Al
 |-------|-------------|
 | `setup` | Verify MCP connection, CLI installation, and API access |
 | `mcp-patterns` | Core MCP tools by category with usage patterns, Docker networks, vault/DNS providers, and the redaction rules (filterable via `DOKPLOY_TOOL_PRESET` / `DOKPLOY_ENABLED_TAGS`) |
-| `api-reference` | REST API endpoint reference: two exhaustive operation indexes (604 operations) plus 7 curated reference files (projects/apps, databases, domains, compose/docker, server/settings, ai-and-debugging, schedule-patch-previews) |
-| `cli-recipes` | Auto-generated CLI (0.30.x): auth, command model, provisioning + read-logs recipes |
+| `api-reference` | REST API endpoint reference: two operation indexes (the 604 operations of v0.30.7) plus 7 curated reference files (projects/apps, databases, domains, compose/docker, server/settings, ai-and-debugging, schedule-patch-previews) |
+| `cli-recipes` | Auto-generated CLI (0.30.7): auth, command model, provisioning + read-logs recipes |
 | `read-logs` | Read runtime + build logs of any resource — app, **every container in a Compose stack**, database, or deployment — with `tail`/`since`/`search` and AI-triage handoff |
 | `debug-deploy` | End-to-end failed-deployment decision tree — failed-run lookup → build/runtime logs → container/Traefik inspection → AI summary → recovery |
-| `ai-assist` | Configure AI providers and call `ai-analyzeLogs` / `ai-suggest` for log analysis and recommendations |
+| `ai-assist` | Configure AI providers, analyse logs with `ai-analyzeLogs`, generate Compose suggestions with `ai-suggest` |
 | `troubleshoot` | Symptom-to-cause reference table (domain, database, Docker, Traefik, MCP issues) |
 | `examples` | End-to-end deployment AND debug scenarios with concrete tool chains |
 
@@ -88,7 +88,7 @@ Removed in v0.30: `settings-cleanRedis` / `settings-reloadRedis` were removed in
 
 - A running Dokploy instance
 - Dokploy API key (generate in Dokploy dashboard under user settings)
-- Recommended Dokploy server >= v0.30.0 (includes the v0.29.13 command-injection/IDOR security batch and the 20 fixes backported in its hotfix, the Route53 SSRF and compose `serviceName` command-injection fixes, and Traefik 3.6.25). The v0.30 features listed above (networks, vault/DNS providers, Docker host diagnostics) need a v0.30 server
+- Recommended Dokploy server: the latest 0.31.x, and at least v0.31.1 — earlier versions carry published critical advisories (command injection, cross-organization access, member-to-root) that 0.30.x never received; v0.31.5 also closes admin account-takeover paths (https://github.com/Dokploy/dokploy/security/advisories). The v0.30 features listed above (networks, vault/DNS providers, Docker host diagnostics) are all included
 
 ## Configuration
 

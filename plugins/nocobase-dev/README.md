@@ -2,7 +2,9 @@
 
 Development plugin for **NocoBase v2** — every realistic management and development scenario covered through the **`nb` CLI** (primary surface) or the **REST API** (fallback when CLI is unavailable or inconvenient).
 
-This plugin **auto-syncs** with [`nocobase/skills`](https://github.com/nocobase/skills) weekly. The 20 upstream skills (prefixed `nocobase-*` under `skills/`) are sync-managed — do not edit them by hand. The 5 unprefixed skills (`overview`, `auth`, `cli-recipes`, `api-reference`, `examples`) are hand-maintained custom additions: the router, authentication, the `nb` CLI recipes and the REST-API path. Last sync: upstream `686de87` (`v2.0.58`, 2026-09-04); command forms were checked against `@nocobase/cli` 2.2.20.
+This plugin **auto-syncs** with [`nocobase/skills`](https://github.com/nocobase/skills) weekly. The 20 upstream skills (prefixed `nocobase-*` under `skills/`) are sync-managed — do not edit them by hand. The 5 unprefixed skills (`overview`, `auth`, `cli-recipes`, `api-reference`, `examples`) are hand-maintained custom additions: the router, authentication, the `nb` CLI recipes and the REST-API path. Last sync: upstream `686de87` (`v2.0.58`, 2026-09-04); command forms were checked against `@nocobase/cli` 2.2.57 and the REST recipes against the NocoBase 2.2.56 server code.
+
+The plugin covers **NocoBase 2** only. NocoBase 3 is a separate product line with its own documentation (`docs.nocobase.com`) and skills ([`nocobase/skills-v3`](https://github.com/nocobase/skills-v3)).
 
 ## What's inside
 
@@ -60,7 +62,7 @@ nb init --ui                     # browser-based first-time setup (install a new
 nb app start                     # later runs
 ```
 
-Connecting an agent to an existing NocoBase needs NocoBase **2.1.0 or newer**. The stable channel is the plugin's default; `@nocobase/cli@alpha` is only needed for `nb portal` (Portal lifecycle), which the stable and beta channels do not contain — `docs.nocobase.com` currently installs `@alpha` for that reason. Detailed rules in `nocobase-env-manage` and `cli-recipes`.
+Connecting an agent to an existing NocoBase needs NocoBase **2.1.0 or newer**. The stable channel is the plugin's default; `@nocobase/cli@alpha` is only needed for `nb portal` (Portal lifecycle), which the stable and beta channels do not contain — the NocoBase 2 quick start (`nocode.docs.nocobase.com`) currently installs `@alpha`. Detailed rules in `nocobase-env-manage` and `cli-recipes`.
 
 ## Environment variables
 
@@ -152,8 +154,8 @@ The script only ever writes to `skills/nocobase-*/`; hand-maintained skills are 
 
 - Upstream skills: [`nocobase/skills`](https://github.com/nocobase/skills) (auto-synced weekly).
 - OpenAPI: NocoBase v2.1.0-beta.29 snapshot (`references/openapi/nocobase.json`); NocoBase stable is 2.2.x, so the live app's schema (`nb api --help`, `swagger:getUrls`) is authoritative.
-- CLI reference: <https://docs.nocobase.com/api/cli/index.md>; MCP: <https://docs.nocobase.com/ai/mcp>.
-- Official docs: <https://docs.nocobase.com>, <https://docs.nocobase.com/ai/quick-start>.
+- CLI reference: <https://nocode.docs.nocobase.com/api/cli/index.md>; MCP: <https://nocode.docs.nocobase.com/ai/mcp>.
+- Official NocoBase 2 docs: <https://nocode.docs.nocobase.com>, <https://nocode.docs.nocobase.com/ai/quick-start>.
 
 ## Versioning
 

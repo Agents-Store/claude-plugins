@@ -2,7 +2,7 @@
 
 Claude Code plugin that turns Claude into a **grammY** specialist for building Telegram bots in Node.js, Deno, or TypeScript.
 
-grammY is the modern Telegram Bot framework — see https://grammy.dev. This plugin gives Claude authoritative knowledge of grammY's bot core, filter-query DSL, middleware system, all official `@grammyjs/*` plugins, and deployment patterns across every supported hosting platform. It targets **grammY 1.46 (Telegram Bot API 10.3)**.
+grammY is the modern Telegram Bot framework — see https://grammy.dev. This plugin gives Claude authoritative knowledge of grammY's bot core, filter-query DSL, middleware system, all official `@grammyjs/*` plugins, and deployment patterns across every supported hosting platform. It targets **grammY 1.48 (Telegram Bot API 10.5)**.
 
 ## What you get
 
@@ -46,7 +46,7 @@ No environment variables. No `.mcp.json`. Pure knowledge plugin.
 
 ## Prerequisites
 
-- Node.js 22 or 24 LTS (or Deno 2.x, or Bun 1.x) for actually running a bot you build — Node 18 and 20 are end-of-life.
+- Node.js 24 or 26 LTS (22 is maintained until April 2027), or Bun 1.x, or Deno 2.x, for actually running a bot you build — Node 18 and 20 are end-of-life.
 - A bot token from [@BotFather](https://t.me/BotFather) for your bot.
 
 Claude doesn't need either to give you grammY code — the prerequisites are for your bot, not the plugin.

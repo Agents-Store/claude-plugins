@@ -46,7 +46,7 @@ timeout = 300
 # watched here; google-ads (the Python client) is the earliest public signal of a new Google Ads API version,
 # meta-ads is the official Meta command-line tool that the Meta launch reference documents.
 [upstream]
-reviewed = 2026-11-14
+reviewed = 2026-12-12
 [[upstream.source]]
 kind = "pypi"
 id = "google-ads-mcp"
@@ -54,7 +54,7 @@ pinned = "0.0.6"
 [[upstream.source]]
 kind = "pypi"
 id = "google-ads"
-pinned = "35.1.0"
+pinned = "35.2.0"
 [[upstream.source]]
 kind = "pypi"
 id = "meta-ads"

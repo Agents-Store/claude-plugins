@@ -25,7 +25,7 @@ Parse from "$ARGUMENTS".
    - See `community-source-discovery` skill and `references/GITHUB_SOURCES.md` for repo details
 
 2. **Search community platforms** (if source is community or all):
-   - Use `~~search` with queries targeting known platforms: `"<query> n8n workflow site:n8nworkflows.xyz OR site:n8nflow.net"`
+   - Use `~~search` with queries targeting known platforms: `"<query> n8n workflow site:n8nworkflows.xyz OR site:n8nfind.net"`
    - See `references/COMMUNITY_PLATFORMS.md` for platform details
 
 3. **Display results:**

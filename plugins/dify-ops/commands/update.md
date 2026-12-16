@@ -136,16 +136,17 @@ On STOP do not run Step 4 or later: no merge, no `docker compose up -d`. Hand th
 
 If `CUR` or `TGT` could not be read the gate fails closed and stops the same way.
 
-**Release notes for every step.** For each stable tag after `CUR` up to the target, show only the sections that matter (the headings vary by release: environment variable or configuration changes, database migrations, upgrade guide):
+**Release notes for every step.** For each stable tag after `CUR` up to the target, show only the sections that matter (the headings vary by release: breaking changes, environment variable or configuration changes, database migrations, upgrade guide; since 1.21.0 the top-level headings are HTML `<h2>` tags, not `##` lines):
 
 ```bash
 cd "$DIFY_ROOT"
 git tag --list | grep -E "$STABLE" | sort -V | awk -v lo="$CUR" -v hi="$TARGET" 'p{print} $0==lo{p=1} $0==hi{exit}' | while read -r T; do
   echo "=== $T ==="
   gh release view "$T" -R langgenius/dify --json body -q .body 2>/dev/null \
-    | awk '{ l = tolower($0) }
-         l ~ /^##+ (environment variable changes|configuration and integration changes|database migrations|upgrade guide)/ { p = 1 }
-         l ~ /^## / && l !~ /^## (environment variable changes|configuration and integration changes|database migrations|upgrade guide)/ { p = 0 }
+    | awk 'BEGIN { N = "(breaking changes|environment variable changes|configuration and integration changes|database migrations|upgrade guide)" }
+         { l = tolower($0) }
+         l ~ ("^(##+ |<h[23][^>]*>)" N) { p = 1 }
+         l ~ /^(## |<h2)/ && l !~ ("^(## |<h2[^>]*>)" N) { p = 0 }
          l ~ /^### (detailed changes|developer spotlight)/ { p = 0 }
          p'
 done
@@ -301,6 +302,7 @@ Then check these, by key name only (full table in the `env-sync` skill):
 
 - `COMPOSE_PROFILES` contains `collaboration`, or the `api_websocket` service never starts
 - `DIFY_AGENT_LOCAL_SANDBOX_AUTH_TOKEN` (required from 1.18.0) is set and not empty; when it is missing or empty, offer to generate one without printing it: `sed -i '/^DIFY_AGENT_LOCAL_SANDBOX_AUTH_TOKEN=$/d' .env && printf 'DIFY_AGENT_LOCAL_SANDBOX_AUTH_TOKEN=%s\n' "$(openssl rand -hex 32)" >> .env`. Keep an existing value unchanged on every later update
+- `DIFY_AGENT_API_TOKEN` (1.21.0: an empty token means HTTP 503 from `agent_backend`; Compose falls back to a development token) is set to your own non-empty value in `.env`; when it is missing or empty, offer to generate one without printing it: `sed -i '/^DIFY_AGENT_API_TOKEN=$/d' .env && printf 'DIFY_AGENT_API_TOKEN=%s\n' "$(openssl rand -hex 32)" >> .env`.
 - `envs/core-services/shared.env` exists: from 1.20.0 no service loads it. Rename it to `api-worker.env`, or merge only the missing keys when `api-worker.env` exists (existing values win, empty ones included)
 - `PLUGIN_DAEMON_KEY` and `PLUGIN_DIFY_INNER_API_KEY`, when you set them, belong in the root `.env` (1.19.0): set in a service file only, they cause HTTP 401 between the plugin daemon and its clients
 - `EDITION` was renamed `DEPLOYMENT_EDITION` in 1.17.0

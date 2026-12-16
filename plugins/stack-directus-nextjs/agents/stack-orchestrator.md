@@ -79,7 +79,7 @@ This plugin declares the Directus MCP server in its own `.mcp.json`, so the tool
 - Verify collections exist before writing read code
 - Create sample data for development
 
-The MCP server acts with the permissions of the token's user. MCP must be switched on in Directus (Settings → AI).
+The MCP server acts with the permissions of the token's user. MCP must be switched on in Directus (Settings → AI). `collections`, `fields`, `relations`, `flows` and `operations` are admin only: when one answers `You must be an admin to access this tool`, have the user make that change in Studio (or on a local instance with an administrator token). Do not suggest putting an administrator token into a deployed app.
 
 Where to defer for tool detail:
 - Directus tool actions, field types, filtering, SDK, Flows, local Docker: the `directus-dev` skills (`mcp-tools`, `sdk-patterns`, `flow-automation`, `docker-local-dev`)
@@ -101,6 +101,7 @@ Where to defer for tool detail:
 - Relational fields in TypeScript are unions: `author: string | Author`. In a query they are nested objects: `{ author: ['name'] }`, never `'author.name'`
 - `decimal` fields arrive as strings; a new Directus 12 collection has a boolean `archived`, not a `status` string
 - Use `generateStaticParams` and `generateMetadata` for content pages (`params` is a Promise)
+- Check `next.config.ts` for `cacheComponents` before writing reads: new apps from `create-next-app` 16.4+ have it on, and then reads are `'use cache'` functions, not `requestTagged` (`init-project`, "Pick the caching model")
 
 ## Response Style
 

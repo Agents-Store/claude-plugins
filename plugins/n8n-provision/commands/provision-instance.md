@@ -49,7 +49,7 @@ Parse from "$ARGUMENTS".
 6. **Post-provisioning report:**
    - All deployed workflows with IDs
    - Credential setup checklist
-   - Publish instructions (workflows are drafts; n8n 2.x calls the step Publish)
+   - Publish instructions (workflows are drafts; since n8n 2.0 the step is called Publish)
    - Optional post-flight security audit via `~~instance_audit`
    - Any failures and remediation steps
 

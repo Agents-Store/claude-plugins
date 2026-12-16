@@ -132,7 +132,7 @@
       "name": "document-generator-ops",
       "source": "./plugins/document-generator-ops",
       "description": "Professional document generator plugin. Create business proposals, invoices, reports, presentations, and contracts in PDF, DOCX, and PPTX. Convert between MD, DOCX, PDF, HTML, and PPTX using open-source libraries (docx-js, Playwright, pptxgenjs, pandoc).",
-      "version": "3.1.8",
+      "version": "3.1.10",
       "author": {
         "name": "AGENTS.STORE"
       },
@@ -157,7 +157,7 @@
       "name": "openclaw-ops",
       "source": "./plugins/openclaw-ops",
       "description": "Day-two operations for a fleet of self-hosted OpenClaw gateway instances on one Docker host. Discovers every instance from the live Docker state instead of hard-coded paths, classifies it ok / degraded / down / alien, and drives the repair work: health and liveness reporting, provider-auth triage (expired, emptied and shadowed OAuth profiles, shared-credential token sink), config surgery with a snapshot and an executable rollback, memory and embedding repair, shared skills and plugins consolidation, secret-delivery audit by key name only, security audit, version-drift and channel-aware upgrades, and reference-instance cloning. Mutations are dry-run behind an eight-block plan, need --yes, and need a typed confirmation when irreversible. Secrets are reported as fingerprint, presence and expiry — never as values. No MCP server and no required environment variables: the one optional variable, OPENCLAW_OPS_CONFIG, is an escape hatch for the fleet-config path, and deployment specifics live in that operator-owned config outside the repository. Also carries the workspace persona guides (AGENTS.md, SOUL.md, USER.md, IDENTITY.md, standing orders, bootstrap, memory, session analysis) taken over from the retired openclaw-configurator.",
-      "version": "1.3.0",
+      "version": "1.3.1",
       "author": {
         "name": "AGENTS.STORE"
       },
@@ -191,7 +191,7 @@
       "name": "directus-dev",
       "source": "./plugins/directus-dev",
       "description": "Directus development plugin. Knowledge base for working with Directus MCP tools (12 tools), REST API, and @directus/sdk. Covers collections, items, fields, relations, files, flows, operations, and schema design.",
-      "version": "1.4.9",
+      "version": "1.5.0",
       "author": {
         "name": "AGENTS.STORE"
       },
@@ -215,7 +215,7 @@
       "name": "nextjs-dev",
       "source": "./plugins/nextjs-dev",
       "description": "Next.js development plugin. Knowledge base for building modern Next.js 16 applications with App Router, Server/Client Components, data fetching, Cache Components, performance optimization, and the next-devtools-mcp toolchain.",
-      "version": "1.7.1",
+      "version": "1.7.2",
       "author": {
         "name": "AGENTS.STORE"
       },
@@ -239,7 +239,7 @@
       "name": "nextjs-provision",
       "source": "./plugins/nextjs-provision",
       "description": "Next.js provisioning plugin. Set up shadcn/ui and shadcn studio — component installation, theme configuration, MCP server setup, project scaffolding, and multi-registry component search across the 400+ registries of the official directory.",
-      "version": "1.4.1",
+      "version": "1.4.2",
       "author": {
         "name": "AGENTS.STORE"
       },
@@ -263,7 +263,7 @@
       "name": "dify-ops",
       "source": "./plugins/dify-ops",
       "description": "Dify self-hosted update operations plugin. Pre-flight the target release and the bundled Weaviate migration path, back up volumes with the stack down, merge a release tag into the local dev branch, sync .env variables, and pull and restart containers for Dify Docker deployments.",
-      "version": "1.3.0",
+      "version": "1.3.1",
       "author": {
         "name": "AGENTS.STORE"
       },
@@ -283,7 +283,7 @@
       "name": "stack-directus-nextjs",
       "source": "./plugins/stack-directus-nextjs",
       "description": "Directus + Next.js architecture plugin. How Directus (content, files, access) and a Next.js App Router frontend fit together: who holds the token, how the cache is invalidated, how assets and types cross the boundary, who owns the session, and a production checklist. Tool knowledge comes from its dependencies.",
-      "version": "2.0.5",
+      "version": "2.1.0",
       "author": {
         "name": "AGENTS.STORE"
       },
@@ -303,7 +303,7 @@
       "name": "stack-directus-nextjs-trigger",
       "source": "./plugins/stack-directus-nextjs-trigger",
       "description": "Directus + Next.js + Trigger.dev architecture plugin. How Directus (content, files, access), a Next.js App Router frontend and self-hosted Trigger.dev (durable and scheduled work) fit together: who holds which token, how the cache is invalidated, how a Directus change reaches a task and the result reaches the page, who owns the session, and a production checklist. Tool knowledge comes from its dependencies.",
-      "version": "3.0.5",
+      "version": "3.1.0",
       "author": {
         "name": "AGENTS.STORE"
       },
@@ -373,8 +373,8 @@
     {
       "name": "trigger-dev",
       "source": "./plugins/trigger-dev",
-      "description": "Trigger.dev dev plugin for Agents Store. Comprehensive development knowledge for building background tasks, AI agent workflows, and durable execution on self-hosted Trigger.dev v4 (baseline server 4.4.4; newer features are marked with the server version they need) — SDK patterns, CLI recipes, deployment, full 41-tool MCP reference, TRQL queries and dashboards, managed prompts, chat agents, dev-server control, realtime API, and troubleshooting.",
-      "version": "1.5.7",
+      "description": "Trigger.dev dev plugin for Agents Store. Comprehensive development knowledge for building background tasks, AI agent workflows, and durable execution on self-hosted Trigger.dev v4 (baseline server 4.4.4; newer features are marked with the server version they need) — SDK patterns, CLI recipes, deployment, 55-tool MCP reference (CLI 4.9), TRQL queries and dashboards, managed prompts, chat agents, dev-server control, realtime API, and troubleshooting.",
+      "version": "1.5.9",
       "author": {
         "name": "AGENTS.STORE"
       },
@@ -502,7 +502,7 @@
       "name": "postgresql-external-dev",
       "source": "./plugins/postgresql-external-dev",
       "description": "PostgreSQL knowledge for low-code stacks. Schema design for external database connections (compatible SQL patterns for NocoDB and NocoBase — table creation, column types, relations, indexes, anti-patterns), plus the 29-tool PostgreSQL MCP reference and the PostgREST REST API.",
-      "version": "1.2.9",
+      "version": "1.2.10",
       "author": {
         "name": "AGENTS.STORE"
       },
@@ -526,8 +526,8 @@
     {
       "name": "dokploy-dev",
       "source": "./plugins/dokploy-dev",
-      "description": "Dokploy self-hosted PaaS development plugin (aligned with Dokploy v0.30.x). Deploy applications, provision 6 database types (Postgres, MySQL, MariaDB, MongoDB, Redis, LibSQL), manage domains and Docker Compose stacks, AND debug failed deployments end-to-end — reads runtime logs of every container (including each container in a Docker Compose stack) over the API/MCP with tail/since/search, plus AI-powered log analysis (ai-analyzeLogs), Docker container and host introspection (server health, events, disk usage, images, volumes), Traefik diagnosis, and a guided recovery chain. Complete MCP/REST coverage: all 604 operations across 57 categories indexed with params — covers per-service Docker network management, vault (external secrets) providers, DNS providers, forward-auth SSO domain protection, SCIM provisioning, build concurrency, and the auto-generated @dokploy/cli (604 commands incl. read-logs). Uses the official @dokploy/mcp server (secret fields are redacted by default since 0.30.0) plus debugging-focused slash commands including /compose-logs.",
-      "version": "1.7.4",
+      "description": "Dokploy self-hosted PaaS development plugin (aligned with Dokploy v0.31.x). Deploy applications, provision 6 database types (Postgres, MySQL, MariaDB, MongoDB, Redis, LibSQL), manage domains and Docker Compose stacks, AND debug failed deployments end-to-end — reads runtime logs of every container (including each container in a Docker Compose stack) over the API/MCP with tail/since/search, plus AI-powered log analysis (ai-analyzeLogs), Docker container and host introspection (server health, events, disk usage, images, volumes), Traefik diagnosis, and a guided recovery chain. MCP/REST reference: the 604 operations in 57 categories of v0.30.7 (the published MCP and CLI surface) indexed with params — covers per-service Docker network management, vault (external secrets) providers, DNS providers, forward-auth SSO domain protection, SCIM provisioning, build concurrency, and the auto-generated @dokploy/cli (604 commands incl. read-logs). Uses the official @dokploy/mcp server (secret fields are redacted by default since 0.30.0) plus debugging-focused slash commands including /compose-logs.",
+      "version": "1.8.0",
       "author": {
         "name": "AGENTS.STORE"
       },
@@ -549,7 +549,7 @@
         "log-analysis",
         "runtime-logs",
         "compose-logs",
-        "dokploy-v0.30",
+        "dokploy-v0.31",
         "dev",
         "agents-store"
       ],
@@ -629,7 +629,7 @@
       "name": "n8n-dev",
       "source": "./plugins/n8n-dev",
       "description": "n8n workflow automation dev plugin. MCP tools guide (external + native), workflow patterns, expression syntax, validation, node configuration, Code node patterns, REST API reference, CLI recipes, and troubleshooting.",
-      "version": "1.2.7",
+      "version": "1.3.3",
       "author": {
         "name": "AGENTS.STORE"
       },
@@ -646,8 +646,8 @@
     {
       "name": "n8n-provision",
       "source": "./plugins/n8n-provision",
-      "description": "n8n instance provisioning plugin. Discover workflows from the official template library (12,900+ templates), GitHub repos, and community platforms, then analyze, import, and batch-deploy them to provision an n8n instance.",
-      "version": "1.1.3",
+      "description": "n8n instance provisioning plugin. Discover workflows from the official template library (14,000+ templates), GitHub repos, and community platforms, then analyze, import, and batch-deploy them to provision an n8n instance.",
+      "version": "1.2.2",
       "author": {
         "name": "AGENTS.STORE"
       },
@@ -669,7 +669,7 @@
       "name": "nocobase-dev",
       "source": "./plugins/nocobase-dev",
       "description": "NocoBase v2 development plugin. CLI primary (nb CLI 2.2, stable channel) + REST API fallback (bundled OpenAPI snapshot v2.1.0-beta.29, 272 endpoints). Auto-syncs 20 official upstream skills from nocobase/skills weekly via GitHub Action; UI authoring enters through nocobase-portal-manage. 5 custom skills (overview, auth, cli-recipes, api-reference, examples). Env vars: NB_URL + NB_USER + NB_PASSWORD (sign-in) or NB_URL + NB_TOKEN (API Key).",
-      "version": "2.2.3",
+      "version": "2.2.4",
       "author": {
         "name": "AGENTS.STORE"
       },
@@ -699,7 +699,7 @@
       "name": "stack-composable-stack-v1",
       "source": "./plugins/stack-composable-stack-v1",
       "description": "Composable Stack v1 architecture plugin. How PostgreSQL (direct MCP + PostgREST API), NocoDB, n8n, Trigger.dev, and NocoBase (prod + dev sandbox) fit together for data-driven applications with low-code interfaces: layer roles, data-access selection, integration patterns between services, and project bootstrap. Tool knowledge comes from its dependencies.",
-      "version": "3.0.6",
+      "version": "3.0.7",
       "author": {
         "name": "AGENTS.STORE"
       },
@@ -742,7 +742,7 @@
       "name": "grammy-dev",
       "source": "./plugins/grammy-dev",
       "description": "grammY (Telegram bot framework) dev plugin for Agents Store. Covers bot core, filter queries, middleware, commands, keyboards, sessions, conversations, files, payments, deployment, scaling, and the full @grammyjs/* plugin catalog for Node.js/Deno/TypeScript bot developers.",
-      "version": "1.1.3",
+      "version": "1.2.0",
       "author": {
         "name": "AGENTS.STORE"
       },
@@ -764,7 +764,7 @@
       "name": "payloadcms-dev",
       "source": "./plugins/payloadcms-dev",
       "description": "PayloadCMS dev plugin for Agents Store. Covers collections, fields, globals, hooks, access control, authentication, queries, data management (trash/query presets/folders), localization, adapters, Lexical rich text, admin customization, jobs queue, plugin development, official plugins, Next.js integration, deployment, CLI, migrations, and end-to-end scenarios for TypeScript developers building with Payload v3.",
-      "version": "1.5.1",
+      "version": "1.5.3",
       "author": {
         "name": "AGENTS.STORE"
       },
@@ -846,7 +846,7 @@
       "name": "mattermost-ops",
       "source": "./plugins/mattermost-ops",
       "description": "Mattermost collaboration ops plugin. Drive the full Mattermost REST API v4 by curl — users, teams, channels (public/private/DM/group), posts & threads, reactions, files, custom emoji, webhooks, slash commands, bots, OAuth apps, plus system administration: config, RBAC roles & schemes, LDAP/SAML groups, compliance, data retention, plugins, jobs, and analytics. Authenticates with MATTERMOST_ADMIN_USERNAME + MATTERMOST_ADMIN_PASSWORD to obtain a session token against MATTERMOST_API_URL.",
-      "version": "1.1.4",
+      "version": "1.1.5",
       "author": {
         "name": "AGENTS.STORE"
       },
@@ -895,7 +895,7 @@
       "name": "infisical-dev",
       "source": "./plugins/infisical-dev",
       "description": "Infisical CLI dev plugin for Agents Store. Complete command-line coverage for secrets management — install & auth, infisical run/secrets/export, dynamic secrets, secret scanning with pre-commit hooks, machine-identity CI/CD auth, self-hosted, and troubleshooting.",
-      "version": "1.1.1",
+      "version": "1.2.0",
       "author": {
         "name": "AGENTS.STORE"
       },
@@ -943,7 +943,7 @@
       "name": "chatwoot-dev",
       "source": "./plugins/chatwoot-dev",
       "description": "Chatwoot dev plugin for Agents Store. Full REST API coverage (Application, Platform, and Public/Client APIs) with bundled OpenAPI specs, official chatwoot CLI recipes, webhook & agent-bot automation, and troubleshooting for developers building on Chatwoot. Authenticates with the api-access-token header (hyphenated, proxy-safe) via CHATWOOT_API_KEY against CHATWOOT_BASE_URL.",
-      "version": "1.2.1",
+      "version": "1.2.2",
       "author": {
         "name": "AGENTS.STORE"
       },
@@ -1057,7 +1057,7 @@
       "name": "session-doctor-dev",
       "source": "./plugins/session-doctor-dev",
       "description": "Read-only audit of a Claude Code session: where it runs, what context it loaded, which model and effort it used, the skills it invoked, every HTTP request with its status code, and the status of each API token seen in the session — with concrete fixes.",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "author": {
         "name": "AGENTS.STORE"
       },
@@ -1119,8 +1119,8 @@
     {
       "name": "stack-ads",
       "source": "./plugins/stack-ads",
-      "description": "Paid advertising stack for any project. Researches the product and its market, derives targeting, writes ad copy, generates images, video and voice-over, launches paused campaigns on Google Ads, Meta, TikTok and LinkedIn (drafts there) from a reviewed dry-run plan with budget ceilings and a rollback ledger, and reports results. Walks the user through obtaining every key. Integrates Google Ads, Search Console, Meta, TikTok, LinkedIn, Firecrawl, Apify, DataForSEO, OpenAI, Gemini and fal.ai via MCP and one dependency-free toolkit.",
-      "version": "1.1.5",
+      "description": "Paid advertising stack for any project. Researches the product and its market, derives targeting, writes ad copy, generates images, video and voice-over, launches paused campaigns on Google Ads, Meta, TikTok and LinkedIn (drafts there) from a reviewed dry-run plan with budget ceilings and a rollback ledger, and reports results. Walks the user through obtaining every key. Integrates Google Ads, Search Console, Meta, TikTok, LinkedIn, Firecrawl, Apify, DataForSEO, OpenAI, Gemini, fal.ai and ElevenLabs (voice-over with an automatic voice choice) via MCP and one dependency-free toolkit.",
+      "version": "1.2.1",
       "author": {
         "name": "AGENTS.STORE"
       },
@@ -1140,7 +1140,8 @@
         "dataforseo",
         "openai",
         "gemini",
-        "fal-ai"
+        "fal-ai",
+        "elevenlabs"
       ],
       "category": "stack"
     },
@@ -1148,7 +1149,7 @@
       "name": "agent-guard-ops",
       "source": "./plugins/agent-guard-ops",
       "description": "Safety guards for Claude Code, three PreToolUse hooks that ask before the riskiest operations and stay silent on everyday work: irreversible deletion, takeover of the host or of the guards themselves, and secrets leaving the machine. One hook for Bash, one for MCP tools, one for the file tools. Never blocks, only asks. The host's own production paths, trusted domains and API hosts are set once in the plugin options, nothing is built into the code.",
-      "version": "1.0.3",
+      "version": "1.0.5",
       "author": {
         "name": "AGENTS.STORE"
       },
@@ -1169,7 +1170,7 @@
       "name": "skillhub-ops",
       "source": "./plugins/skillhub-ops",
       "description": "Operate a SkillHub skills registry with the agents-store CLI: publish a skill from any project folder through the skills repository, keep every project in sync with the library, add a library skill to a project, give a person a read-only key, and check what is installed and what can be updated.",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "author": {
         "name": "AGENTS.STORE"
       },
@@ -1182,6 +1183,49 @@
         "publish",
         "sync",
         "library",
+        "ops"
+      ],
+      "category": "operations"
+    },
+    {
+      "name": "social-ops",
+      "source": "./plugins/social-ops",
+      "description": "Organic social posting for a product through a self-hosted Postiz: brand voice from the product's site and code, a monthly plan, weekly drafts kept as files, one approval per brand and week, then a batch scheduled to Facebook, Instagram and X (LinkedIn later). Every publish waits for a person: the week is sent only with the approval code of the texts the person read, a run without a person cannot post, and a guard hook refuses Postiz MCP writes and asks about other Postiz calls. Health check of channels and stuck posts.",
+      "version": "0.2.0",
+      "author": {
+        "name": "AGENTS.STORE"
+      },
+      "keywords": [
+        "social",
+        "ops",
+        "agents-store",
+        "postiz",
+        "facebook",
+        "instagram",
+        "social-media",
+        "scheduling",
+        "content-calendar"
+      ],
+      "category": "marketing"
+    },
+    {
+      "name": "remote-browser-ops",
+      "source": "./plugins/remote-browser-ops",
+      "description": "A throwaway Chrome for an agent on a remote Linux server. A person signs in to it through a password-protected screen link (a quick tunnel), then the agent or a subagent drives the signed-in browser over CDP with short, predictable commands, and removes everything at the end. For consoles that only a person can sign in to: store consoles, cloud consoles, SaaS admin panels.",
+      "version": "1.0.0",
+      "author": {
+        "name": "AGENTS.STORE"
+      },
+      "keywords": [
+        "browser",
+        "chrome",
+        "cdp",
+        "playwright",
+        "remote",
+        "sign-in",
+        "tunnel",
+        "docker",
+        "console",
         "ops"
       ],
       "category": "operations"

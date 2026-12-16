@@ -57,8 +57,8 @@ turn; retry budget zero (`gate.RETRY_RULES: openclaw-update`) — a stopped gate
 
 ## Phase 5 — post-checks, and the two traps
 
-Run the post-check ladder from `instance-upgrade` (digest vs pin · `doctor` then restart — already done
-by the image entrypoint for an image upgrade · `health --json` with queues · readiness **with the
+Run the post-check ladder from `instance-upgrade` (digest vs pin · `doctor` then restart — for an image upgrade
+the entrypoint starts the gateway directly and migrates in place, with no separate Doctor pass · `health --json` with queues · readiness **with the
 bearer** · `doctor --post-upgrade`, exit 1 only for an error-level finding, warnings read from the
 document · lint vs baseline at `--severity-min info`, where exit 2 is a failed run), then its two traps:
 `fleet.cron.duplicates-after-upgrade`, `fleet.model.primary-overwritten`.

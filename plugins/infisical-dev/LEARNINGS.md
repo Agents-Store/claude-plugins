@@ -10,6 +10,13 @@ Accumulated fixes and discoveries for the Infisical CLI plugin. Newest first.
 **Severity:** Critical / Major / Minor
 -->
 
+## 2026-12-06 — refresh: CLI 0.45 `secrets-manager` commands, `.infisical.yaml`, removed PAM command
+
+**Problem:** the plugin was aligned with CLI 0.43.138. It taught the top-level `run` / `secrets` / `export` forms that are now hidden legacy commands, said `init` writes `.infisical.json`, listed `pam agentic access` (removed) and `agent-vault proxy --enrollment-token` (no longer used). Two examples were broken: `lease create --ttl=3600` asks for 3600 milliseconds, and `export --format=json | jq 'keys'` prints array indices.
+**Fix:** examples use `infisical secrets-manager` (>= 0.45.2) with the legacy forms named; `secrets create` / `update` replace `set` there; deletes need `--yes` without a terminal; `.infisical.yaml` with the environment and folder resolution order; PAM, Agent Vault and `bootstrap --setup-token` updated; `--ttl=1h`, `jq 'map(.key)'`.
+**Source:** release notes https://github.com/Infisical/cli/releases (v0.43.139 to v0.45.19), `--help` of the release binaries, https://infisical.com/docs/cli/project-config and https://infisical.com/docs/cli/reference (read 2026-12-06).
+**Severity:** Major
+
 ## [2026-10-03] — cli-reference, setup, troubleshoot, ci-cd-auth, agent: `INFISICAL_DOMAIN`, `--domain` on login, vault backends
 **Problem:** the plugin called the older API-URL variable the preferred way to pick an instance, said `--domain` on `login` is ignored, and listed `keychain` as a value of `infisical vault set`.
 **Fix:** instance order is now `--domain`, `INFISICAL_DOMAIN` (or the older variable when it is unset), `domain` in `.infisical.json`, US Cloud. `--domain` is a global flag and the docs' own example is `infisical login --domain=https://eu.infisical.com`, so the "ignored" rows are gone; a `--domain` / `INFISICAL_DOMAIN` naming a different instance than the logged-in profile makes the command fail, and `agent` and `token renew` are called out as the two commands that do not follow the profile. `vault set` takes `file` or `auto` (checked with `infisical vault set --help`); `auto` falls back to `file` by itself, and switching drops every profile.

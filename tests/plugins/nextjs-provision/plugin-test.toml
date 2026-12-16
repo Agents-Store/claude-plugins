@@ -1,14 +1,14 @@
 [mcp.shadcn]
 start = "ci"
 
-# shadcn/ui: the plugin was verified against shadcn CLI 4.23.0 (README, setup, mcp-tools, troubleshoot, LEARNINGS 2026-11-24).
+# shadcn/ui: the plugin was verified against shadcn CLI 4.24.1 (README, setup, mcp-tools, troubleshoot, LEARNINGS 2026-12-07).
 # No vendored paths: skip_paths is not needed. The official shadcn MCP (npx shadcn@latest mcp) is checked by mcp-list and is not listed here.
 [upstream]
-reviewed = 2026-11-24
+reviewed = 2026-12-07
 [[upstream.source]]
 kind = "npm"
 id = "shadcn"
-pinned = "4.23.0"
+pinned = "4.24.1"
 [[upstream.source]]
 kind = "docs"
 url = "https://ui.shadcn.com/docs"

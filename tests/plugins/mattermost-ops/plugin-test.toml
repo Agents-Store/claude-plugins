@@ -1,10 +1,11 @@
-# Mattermost: the plugin was verified against server v11.11.1 (OpenAPI v4 built from tag v11.11.1) plus notes on v12.0 behavior (text as of 2026-10-03).
+# Mattermost: the plugin was verified against server v12.1.1 (OpenAPI v4 built from tag v12.1.1) plus the v12.0 behavior notes (text as of 2026-12-01).
 # The specification in skills/api-reference/references is rebuilt by refresh using the recipe in LEARNINGS.md, so skip_paths is not needed.
 [upstream]
+reviewed = 2026-12-01
 [[upstream.source]]
 kind = "github-release"
 id = "mattermost/mattermost"
-pinned = "11.11.1"
+pinned = "12.1.1"
 [[upstream.source]]
 kind = "docs"
 url = "https://docs.mattermost.com/about/mattermost-server-releases.html"

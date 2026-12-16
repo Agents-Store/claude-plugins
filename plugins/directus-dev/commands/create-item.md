@@ -26,7 +26,7 @@ Follow the `item-operations` skill (`${CLAUDE_PLUGIN_ROOT}/skills/item-operation
      "data": [{ "field1": "value1", "field2": "value2" }]
    }
    ```
-   **Remember: data is ALWAYS an array**
+   **Send `data` as an array** (a singleton collection takes one object)
 6. Display the created item with its ID
 7. Suggest viewing the item or creating more
 

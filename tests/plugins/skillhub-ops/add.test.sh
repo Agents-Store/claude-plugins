@@ -89,4 +89,14 @@ run "$ADD" other/alpha --dir "$P" --yes
 assert_eq "the same skill folder from another shelf: refused" 1 "$RC"
 assert_eq "the same skill folder from another shelf: list untouched" '["demo/alpha"]' "$(list)"
 
+# -- review fixes: a temporary file that cannot be made stops the add before the list or the sync is touched ----------------------------------
+mkdir -p "$T_TMP/mktemp-fails"; printf '#!/usr/bin/env bash\nexit 1\n' >"$T_TMP/mktemp-fails/mktemp"; chmod +x "$T_TMP/mktemp-fails/mktemp"
+new_project nomk
+printf '{"skills": ["demo/b"]}\n' >"$P/.agents-store-skills.json"
+PATH="$T_TMP/mktemp-fails:$PATH" run_rootsafe "$ADD" demo/a --dir "$P" --yes
+assert_eq "no temporary file: exit 1" 1 "$RC"
+assert_contains "no temporary file: says so" "$OUT" "could not make a temporary file"
+assert_eq "no temporary file: the list is unchanged" '["demo/b"]' "$(list)"
+assert_eq "no temporary file: the sync did not run" "" "$(cat "$FAKE_LOG")"
+
 t_summary

@@ -1,0 +1,15 @@
+{
+  "event": "PreToolUse",
+  "matcher": "mcp__plugin_social-ops_postiz__.*",
+  "stdin": {
+    "hook_event_name": "PreToolUse",
+    "tool_name": "mcp__plugin_social-ops_postiz__schedulePostTool",
+    "tool_input": {}
+  },
+  "expect": {
+    "exit": 0,
+    "json": {
+      "hookSpecificOutput.permissionDecision": "deny"
+    }
+  }
+}

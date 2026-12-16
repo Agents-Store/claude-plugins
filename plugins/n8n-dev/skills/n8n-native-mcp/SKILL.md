@@ -5,7 +5,7 @@ description: Guide for the n8n native (instance-level) MCP server. Use when crea
 
 # n8n Native MCP Server
 
-The official MCP server built into n8n (endpoint `/mcp-server/http`). **54 tools** on n8n 2.41 — the exact set depends on the n8n version and on what the connected user may do, so read the live tool list rather than trusting a number. Workflows are written as TypeScript SDK code, not raw JSON; edits are atomic operation lists; Agents are a separate artifact configured as JSON.
+The official MCP server built into n8n (endpoint `/mcp-server/http`). **About 70 tools** on n8n 3.4 (54 on 2.41) — the exact set depends on the n8n version and on what the connected user may do, so read the live tool list rather than trusting a number. Workflows are written as TypeScript SDK code, not raw JSON; edits are atomic operation lists; Agents are a separate artifact configured as JSON.
 
 ---
 
@@ -17,12 +17,14 @@ The official MCP server built into n8n (endpoint `/mcp-server/http`). **54 tools
 | **Workflow management** (5) | `search_workflows`, `get_workflow_details`, `publish_workflow`, `unpublish_workflow`, `archive_workflow` |
 | **Executions and tests** (5) | `execute_workflow`, `get_workflow_execution`, `search_workflow_executions`, `prepare_workflow_pin_data`, `test_workflow` |
 | **Versions** (4) | `get_workflow_history`, `get_workflow_version`, `get_workflow_versions_diff`, `restore_workflow_version` |
-| **Credentials** (1) | `list_credentials` (read-only, never returns secrets) |
+| **Credentials** (2) | `list_credentials` (read-only, never returns secrets), `update_credential_description` (n8n 2.47+) |
 | **Organisation** (6) | `search_projects`, `search_folders`, `create_folder`, `update_folder`, `move_workflows_to_folder`, `list_workflow_tags` |
 | **Data tables** (8) | `search_data_tables`, `create_data_table`, `rename_data_table`, `add_data_table_column`, `rename_data_table_column`, `delete_data_table_column`, `get_data_table_rows`, `add_data_table_rows` |
-| **Agents** (15, Preview) | `get_agent_builder_reference`, `discover_agent_assets`, `create_agent`, `get_agent`, `search_agents`, `mutate_agent`, `validate_agent`, `call_agent`, `publish_agent`, `unpublish_agent`, `revert_agent`, `list_agent_versions`, `delete_agent`, `update_agent_integration`, `verify_agent_mcp_server` |
+| **Agents** (18, Preview) | `get_agent_builder_reference`, `discover_agent_assets`, `create_agent`, `get_agent`, `search_agents`, `mutate_agent`, `validate_agent`, `call_agent`, `publish_agent`, `unpublish_agent`, `revert_agent`, `list_agent_versions`, `archive_agent` (n8n 2.49+; it replaced `delete_agent`), `move_agent`, `update_agent_integration`, `verify_agent_mcp_server`, `list_agent_sessions`, `get_agent_session` (sessions: n8n 2.47+) |
 
-The n8n docs also list instance-context tools (`get_instance_context`, `get_instance_activity`, `expand_instance_activity`, `get_node_usage`). They are not exposed on every instance; use them only when they appear in the live tool list.
+The n8n docs also list instance-context tools (`get_instance_context`, `get_instance_activity`, `expand_instance_activity`, `get_node_usage`, and from n8n 2.49 `get_dependencies`, which shows what uses a workflow, credential or data table). They are not exposed on every instance; use them only when they appear in the live tool list.
+
+Newer releases add tool families that this guide does not cover in depth: skills (`search_n8n_skills`, `get_skill`, `create_skill`, `update_skill`, `delete_skill`, and from n8n 2.50 skill sources: `list_skill_sources`, `discover_skill_source`, `import_skills_from_source`), saved preferences (`get_user_preferences`, `save_user_preference`, `update_user_preference`, `undo_user_preference`) and migration-report tools for the 3.0 upgrade (`get_migration_report`, `get_migration_findings`, `migrate_workflow`, `set_migration_finding_status`, from n8n 2.49). Check the live tool list and each tool's schema before you rely on them.
 
 Tool names carry the `workflow` word from n8n 2.34 on (`get_workflow_sdk_reference`, `get_workflow_execution`, `search_workflow_executions`, `prepare_workflow_pin_data`, `list_workflow_tags`). If a call fails with "unknown tool", you are looking at a name from an older guide: check the live list.
 
@@ -30,7 +32,7 @@ Tool names carry the `workflow` word from n8n 2.34 on (`get_workflow_sdk_referen
 
 | Capability | n8n |
 |-----------|-----|
-| Instance-level MCP, "Workflows exposed" page | 2.2.0 |
+| Instance-level MCP, "Workflows enabled" page (called "Workflows exposed" before 2.42) | 2.2.0 |
 | Builder tools (create and edit workflows) | 2.13.0 |
 | `update_workflow` as atomic operations (was full replacement) | 2.20.0 |
 | `get_workflow_best_practices` | 2.26.0 |
@@ -49,7 +51,7 @@ Nothing works until the instance allows it. Tell the user when a call is refused
 
 1. **Enable MCP on the instance** — **Settings > Instance-level MCP > Enable MCP access** (instance owner or admin). Self-hosted: `N8N_DISABLED_MODULES=mcp` removes the feature entirely.
 2. **Connect the client** — **Settings > Instance-level MCP > Connect**, then pick the **OAuth (recommended)** tab or the **API key** tab (a personal access token tied to the user). The server URL ends in `/mcp-server/http`.
-3. **Expose each workflow** — a workflow must have **Available in MCP** switched on (workflow menu > Settings, the "Workflows exposed" page, or per project/folder from 2.24). Only published workflows with a webhook, form, schedule or chat trigger are eligible. The one exception is `search_workflows`, which returns **previews** of every workflow the user can see. Newly created workflows can be exposed automatically (**Auto-expose new workflows**, rolling out from 2.36, off by default).
+3. **Expose each workflow** — a workflow must have **Available in MCP** switched on (workflow menu > Settings, the "Workflows enabled" page, or per project/folder from 2.24). Only published workflows with a webhook, form, schedule or chat trigger are eligible. The one exception is `search_workflows`, which returns **previews** of every workflow the user can see. Newly created workflows can be exposed automatically (**Auto-expose new workflows**, rolling out from 2.36, off by default).
 4. **Agents** are exposed the same way (**Agents exposed**); the agent tools only operate on agents with `availableInMCP: true`.
 
 Which tools work on which workflows: the builder and edit tools work on unpublished workflows; `execute_workflow` with `executionMode: "production"` runs the **published** version, `"manual"` runs the current draft.
@@ -135,6 +137,8 @@ mcp__n8n-native-mcp__get_node_types(nodeIds: [
 
 Include the discriminators from `search_nodes`; without them you get the base type, which lacks operation-specific parameters. The result also carries `@builderHint` annotations and `@searchListMethod` / `@loadOptionsMethod` markers (see `explore_node_resources`).
 
+From n8n 3.4.4, a request without `version` (and a `search_nodes` result) gives the node's **default** version, the one a new node gets in the editor, which can be older than the newest one. Write that version in the code; pass `version` only when you need a newer opt-in version.
+
 #### `validate_node_config`
 
 Validate one or several node configurations in isolation, before you assemble the workflow. Read-only, needs no existing workflow, up to 50 nodes per call.
@@ -191,7 +195,7 @@ Operation `type` values:
 
 | Area | Operations |
 |------|------------|
-| Nodes | `addNode`, `removeNode`, `renameNode`, `setNodePosition`, `setNodeDisabled`, `setNodeSettings` |
+| Nodes | `addNode`, `removeNode`, `renameNode`, `setNodePosition`, `setNodeDisabled`, `setNodeSettings`, `setNodeNotes` (3.5+: `nodeName`, `notes`, `""` clears it; `notesInFlow` shows it under the node) |
 | Parameters | `updateNodeParameters` (`parameters`, `replace`), `setNodeParameter` (`nodeName`, RFC 6901 `path`, `value`) |
 | Credentials | `setNodeCredential` (`nodeName`, `credentialKey`, `credentialId`, `credentialName`) |
 | Connections | `addConnection`, `removeConnection` (`source`, `target`, `sourceIndex`, `targetIndex`, `connectionType`, default `main`) |
@@ -230,7 +234,7 @@ Filters: `query` (name or description), `projectId`, `folderId` (`"0"` = project
 
 In n8n 2.x "activate" became **publish**: the workflow body is a *draft*; what runs in production is the *published version*.
 
-- `publish_workflow(workflowId, versionId?)` — publishes the current draft, or a specific version
+- `publish_workflow(workflowId, versionId?, name?, description?)` — publishes the current draft, or a specific version; `name` and `description` label the published version in the workflow history (n8n 2.49+, short title plus a one-line summary of what changed)
 - `unpublish_workflow(workflowId)` — stops triggers and production execution
 - `archive_workflow(workflowId)` — removes it from the active list without deleting
 
@@ -335,7 +339,7 @@ get_agent_builder_reference → discover_agent_assets → create_agent
 4. **`mutate_agent(agentId, baseConfigHash, operation)`** — **one** operation per call, always with the **latest** `configHash` (from `get_agent` or the previous mutation). Operations: `config.replace`, `config.patch` (JSON Patch), `skill.upsert` / `skill.delete`, `task.upsert` / `task.delete` (cron schedule), `customTool.upsert` / `customTool.delete`. A stale hash is rejected; re-read and retry.
 5. **`validate_agent(agentId)`** — checks the draft, sidecar references and the credentials the user can access.
 6. **`call_agent(agentId, request)`** — tests the draft through the Preview chat. It uses **real tools and credentials**, so side effects are possible. Start with `{ "type": "message", "message": "...", "sessionId"? }`. A returned approval is for the **human** to decide; resume with `{ "type": "approval", "approved": true|false, "continuation": {...} }` only after they answer.
-7. **`publish_agent`** — **only after the user explicitly asks or confirms**; finishing a build is not approval. It activates tasks and integrations. `unpublish_agent`, `revert_agent`, `list_agent_versions`, `delete_agent`, `update_agent_integration` and `verify_agent_mcp_server` cover the rest of the lifecycle.
+7. **`publish_agent`** — **only after the user explicitly asks or confirms**; finishing a build is not approval. It activates tasks and integrations. `unpublish_agent`, `revert_agent`, `list_agent_versions`, `archive_agent` (n8n 2.49+, which replaced `delete_agent`; an archived agent is unpublished and hidden, and a user can restore it in n8n), `move_agent`, `update_agent_integration` and `verify_agent_mcp_server` cover the rest of the lifecycle.
 
 `search_agents` lists agents; the tools only operate on agents with **Available in MCP** on. The same agents are reachable through the external server's `n8n_manage_agents`; the vendored **n8n-agents** skill covers designing them and the AI Agent node.
 
@@ -369,7 +373,7 @@ A webhook that processes data and sends a Slack message.
 3. `search_nodes(queries: ["webhook", "slack", "set", "if"])` — returns `n8n-nodes-base.webhook`, `n8n-nodes-base.slack` (resource `message`, operation `send`), `n8n-nodes-base.set`, `n8n-nodes-base.if`.
 4. `get_node_types(nodeIds: [{ "nodeId": "n8n-nodes-base.webhook" }, { "nodeId": "n8n-nodes-base.slack", "resource": "message", "operation": "send" }, { "nodeId": "n8n-nodes-base.set" }, { "nodeId": "n8n-nodes-base.if" }])`.
 5. `list_credentials(type: "slackApi")` — use the real credential, or `newCredential('Slack Bot')` in the code when none exists yet.
-6. **Write the code** from the SDK patterns and the exact parameter names. **Follow every `@builderHint`** in the type definitions — for example the recommended model default for an LLM node. The hint reflects current best practice, so take model names from it, not from memory.
+6. **Write the code** from the SDK patterns and the exact parameter names. **Follow every `@builderHint`** in the type definitions. On an LLM node's model field the hint says how to choose rather than which model: keep a working or requested model, otherwise pick a current one from the node's model list (`explore_node_resources`, with the connected credential). Do not take a model name from memory or from the node's default.
 7. `validate_workflow(code: "<your SDK code>")` — fix and repeat until clean.
 8. `create_workflow_from_code(code, name, description, versionName)` — report `targetProject` / `targetFolder`.
 9. `prepare_workflow_pin_data` → `test_workflow`, or `execute_workflow(executionMode: "manual", ...)` — then `get_workflow_execution` for the result.

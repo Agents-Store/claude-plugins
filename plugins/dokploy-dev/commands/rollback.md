@@ -49,7 +49,7 @@ Parse from "$ARGUMENTS".
 
 6. **Verify:**
    - Poll `application-one` (or `compose-one`) until `applicationStatus: running`.
-   - `docker-getContainersByAppLabel { appName }` to confirm the image tag matches the rolled-back version.
+   - `docker-getContainersByAppLabel { appName, type: "standalone" }` to confirm the image tag matches the rolled-back version.
    - `domain-validateDomain` if domains are attached.
    - Curl the endpoint to confirm responsive.
 
