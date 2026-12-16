@@ -2,6 +2,25 @@
 
 Fixes, corrections and discoveries made while using this plugin. Newest first.
 
+## 2026-12-16 — hooks (1.0.7): a heredoc's pipeline ended at a comment; a shell name from braces or a parameter
+
+**Problem:** a third automated security review, of the 1.0.6 commit, found two more ways around the heredoc check. The
+text after a body was matched line by line by hand, so a later line ending in `| # note` or `|&` ended the pipeline
+before the `ssh host` it feeds. And a shell name was read only after quote removal: `{bash,-s} <<EOF` (brace expansion
+makes it `bash -s`), `$'\x62ash'` inside an unclosed `$( … )` and `S=bash; $S <<EOF` were no shell. 1.0.5 and 1.0.6 let
+all of them through. The probe that followed the fix found three more of the same kind: a stepped range
+(`ba{s..s..1}h`), a backquoted program (`` `cat f` <<EOF ``), and `source /dev/stdin`, `.` and `eval "$(cat)"`, which
+run the body.
+**Fix:** all the text after a body goes to the splitter, which already ends a pipeline where bash does (it joins a line
+after `|`, `&&` or `||`, over comments and blank lines); the hand-made line matching is gone. A name is read after
+`$'…'` is decoded and a brace list expanded (the innermost list first, a stepped range with every term of its range;
+more than 256 words, or a range longer than that, counts as a shell without building it). A program word that is a
+parameter, a substitution or a backquote may be a shell, since what it holds is not known, and so may `eval`, `source`
+and `.`. Measured on 6000 commands from the last sessions: one more ask, a script for a remote host written through `$S`
+(ssh in a variable) whose body writes `/etc/…`; with `ssh` written out, 1.0.6 asks the same. 24 new cases (17 asks), 11
+new mutants.
+**Found by:** the security-guidance review of the 1.0.6 commit, and the probe after its fix.
+
 ## 2026-12-16 — hooks: ANSI-C quotes hid names and paths; 1.0.5 hid text after `$( … )#` and after `)]]`
 
 **What happened.** The splitter of 1.0.5 learned comments and `[[ … ]]`, and an automated review of its merge found two
