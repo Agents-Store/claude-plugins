@@ -804,7 +804,11 @@ def write_candidates(run_dir: Path, built: Sequence[dict], notes: Sequence[str],
     out = out or confine_out(run_dir, str(run_dir / "candidates" / (PROBE_CANDIDATES + ".json")))
     kept: Dict[str, dict] = {}
     other: List[dict] = []
-    if os.path.lexists(str(out)):
+    try:
+        there = importkit.present(out)
+    except importkit.Skip as exc:                         # the earlier candidates cannot be told from none: writing now would replace them
+        raise Stop(5, "candidates/%s.json cannot be checked (%s): nothing is written over it" % (PROBE_CANDIDATES, exc))
+    if there:
         try:
             earlier = importkit.read_json(out)
         except importkit.Skip:
@@ -829,7 +833,11 @@ def read_tools(run_dir: Path) -> Tuple[List[dict], Dict[str, str]]:
     """`(tools, {era, spec_revision})` from the inventory; Stop 5 when the tools list is not complete (an incomplete list is a failed input, never an empty server) and Stop 4 when there is none."""
     folder = run_dir / SURFACE
     path = folder / "inventory" / "tools.json"
-    if not os.path.lexists(str(path)):
+    try:
+        there = importkit.present(path)
+    except importkit.Skip as exc:
+        raise Stop(5, "inventory/tools.json cannot be checked (%s)" % exc)
+    if not there:
         raise Stop(4, "there is no inventory: run mcp_cmd.py inventory first")
     try:
         document = importkit.read_json(path, base=folder)

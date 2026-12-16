@@ -323,11 +323,11 @@ class BotBinding(QuietMixin, unittest.TestCase):
             seen["socks"] = relay.socks_listen
 
         with mock.patch.object(relay_server, "serve", fake_serve), mock.patch.dict(os.environ, {relay_server.BOT_FILE_VAR: "/bind/allowed-bot.json"}):
-            self.assertEqual(relay_server.main(["--mode", "forward", "--pins", str(TGASSETS / "test-dcs.json"), "--socks-listen", "127.0.0.9", "--http-port", "18081", "--socks-port", "11080"]), 0)
-        self.assertEqual(seen, {"file": "/bind/allowed-bot.json", "socks": "127.0.0.9"})
+            self.assertEqual(relay_server.main(["--mode", "forward", "--pins", str(TGASSETS / "test-dcs.json"), "--socks-listen", "192.0.2.9", "--socks-subnet", "192.0.2.0/24", "--http-port", "18081", "--socks-port", "11080"]), 0)
+        self.assertEqual(seen, {"file": "/bind/allowed-bot.json", "socks": "192.0.2.9"})
         with mock.patch.object(relay_server, "serve", fake_serve), mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop(relay_server.BOT_FILE_VAR, None)
-            self.assertEqual(relay_server.main(["--mode", "forward", "--pins", str(TGASSETS / "test-dcs.json"), "--socks-listen", "127.0.0.9", "--http-port", "18081", "--socks-port", "11080"]), 0)
+            self.assertEqual(relay_server.main(["--mode", "forward", "--pins", str(TGASSETS / "test-dcs.json"), "--socks-listen", "192.0.2.9", "--socks-subnet", "192.0.2.0/24", "--http-port", "18081", "--socks-port", "11080"]), 0)
         self.assertIsNone(seen["file"])                                                                # nothing bound: every Bot API path is refused
 
 
@@ -365,12 +365,52 @@ class SocksAddress(QuietMixin, unittest.TestCase):
             with self.assertRaises(ValueError, msg=label):
                 relay_server.own_address(lambda: "abc123", resolve(found))
         with mock.patch.object(relay_server, "own_address", side_effect=OSError("no host name")):
-            self.assertEqual(relay_server.main(["--mode", "forward", "--pins", str(TGASSETS / "test-dcs.json"), "--http-port", "18081", "--socks-port", "11080"]), 2)      # no address: the relay does not start
-        self.assertEqual(relay_server.main(["--mode", "forward", "--pins", str(TGASSETS / "test-dcs.json"), "--socks-listen", "0.0.0.0", "--http-port", "18081", "--socks-port", "11080"]), 2)
+            self.assertEqual(relay_server.main(["--mode", "forward", "--pins", str(TGASSETS / "test-dcs.json"), "--socks-subnet", "192.0.2.0/24", "--http-port", "18081", "--socks-port", "11080"]), 2)      # no address: the relay does not start
+        self.assertEqual(relay_server.main(["--mode", "forward", "--pins", str(TGASSETS / "test-dcs.json"), "--socks-listen", "0.0.0.0", "--socks-subnet", "192.0.2.0/24", "--http-port", "18081", "--socks-port", "11080"]), 2)
+
+    def test_an_address_outside_the_drivers_subnet_makes_the_relay_refuse_to_start(self):                # closing round R2
+        subnet = "172.30.0.0/24"                                                                        # what the engine says `tg_in` is
+        resolve = lambda found: (lambda name: found)
+        self.assertEqual(relay_server.socks_address("auto", subnet, lambda: "abc123", resolve("172.30.0.2")), "172.30.0.2")
+        for label, found in (("the bot's network", "172.19.0.7"), ("a 10 net", "10.20.0.3"), ("a 192.168 net", "192.168.5.9"), ("next to the subnet", "172.30.1.2")):
+            with self.assertRaises(ValueError, msg=label) as raised:
+                relay_server.socks_address("auto", subnet, lambda: "abc123", resolve(found))
+            self.assertIn("not inside", str(raised.exception), label)
+        for bad in ("", None, "not a network", "172.30.0.5/24", "127.0.0.0/8", "0.0.0.0/0", ".".join(("224", "0", "0", "0")) + "/4", "172.30.0.2/32", "::1/128", "10.0.0.0/7"):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                relay_server.socks_address("auto", bad, lambda: "abc123", resolve("172.30.0.2"))       # no usable subnet: nothing to fall back to
+        self.assertEqual(relay_server.socks_address("172.30.0.9", subnet), "172.30.0.9")
+        with self.assertRaises(ValueError):
+            relay_server.socks_address("172.19.0.7", subnet)                                             # an explicit address is judged the same way
+        with self.assertRaises(ValueError):
+            relay_server.Relay("forward", pins=pinned(), socks_listen="172.19.0.7", socks_subnet=subnet)
+        self.assertEqual(relay_server.Relay("forward", pins=pinned(), socks_listen="172.30.0.9", socks_subnet=subnet).socks_listen, "172.30.0.9")
+        # main: the real start-up path exits 2 for each of them, and never reaches `serve`
+        calls = []
+        with mock.patch.object(relay_server, "serve", lambda *a, **k: calls.append(1)):
+            base = ["--mode", "forward", "--pins", str(TGASSETS / "test-dcs.json"), "--http-port", "18081", "--socks-port", "11080"]
+            with mock.patch.object(relay_server, "own_address", return_value="172.19.0.7"):
+                self.assertEqual(relay_server.main(base + ["--socks-subnet", subnet]), 2)             # auto resolves to the bot's network
+            self.assertEqual(relay_server.main(base + ["--socks-listen", "172.19.0.7", "--socks-subnet", subnet]), 2)
+            self.assertEqual(relay_server.main(base), 2)                                                # forward mode with no subnet at all
+            with mock.patch.object(relay_server, "own_address", return_value="172.30.0.2"):
+                self.assertEqual(relay_server.main(base + ["--socks-subnet", subnet]), 0)
+        self.assertEqual(calls, [1])                                                                    # only the last one started
+
+    def test_the_wrapper_reads_the_subnet_of_tg_in_from_the_engine_and_stops_without_one(self):        # closing round R2, the wrapper's half
+        described = {"IPAM": {"Config": [{"Subnet": "172.30.0.0/24", "Gateway": "172.30.0.1"}, {"Subnet": "fd00::/64"}]}}
+        self.assertEqual(tg_relay.socks_subnet_of(described), "172.30.0.0/24")
+        for bad in (None, {}, {"IPAM": None}, {"IPAM": {"Config": []}}, {"IPAM": {"Config": [{"Subnet": "fd00::/64"}]}},
+                    {"IPAM": {"Config": [{"Subnet": "172.30.0.0/24"}, {"Subnet": "172.31.0.0/24"}]}}):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                tg_relay.socks_subnet_of(bad)
 
     def test_the_wrapper_asks_for_auto_and_the_relay_is_told_where_its_bot_file_is(self):
-        args = tg_relay.server_args("forward")
+        args = tg_relay.server_args("forward", "172.30.0.0/24")
         self.assertEqual(args[args.index("--socks-listen") + 1], "auto")
+        self.assertEqual(args[args.index("--socks-subnet") + 1], "172.30.0.0/24")
+        with self.assertRaises(ValueError):
+            tg_relay.server_args("forward")                                                         # no subnet: no command
         self.assertNotIn("--bot-file", args)
 
 
@@ -883,7 +923,7 @@ class Admission(unittest.TestCase):
     def test_relay_container_argv_is_hardened_and_only_it_has_the_out_network(self):
         folder = make_project(self, {"x/relay_server.py": "", "x/test-dcs.json": "{}", "t/recorded.jsonl": ""})
         sources = {"relay.refused.jsonl": folder / "t/recorded.jsonl"}
-        argv = tg_relay.relay_argv(RUN, "forward", self.lock, folder / "x", sources, provision.FALLBACK_USER)
+        argv = tg_relay.relay_argv(RUN, "forward", self.lock, folder / "x", sources, provision.FALLBACK_USER, None, "172.30.0.0/24")
         text = " ".join(argv)
         for needle in ("--read-only", "--cap-drop ALL", "--security-opt no-new-privileges", "--pids-limit 512", "--memory 512m", "--memory-swap 512m", "--cpus 1", "--network " + TG_IN,
                        "--network-alias=tgrelay", "--name " + RELAY, "--user %s" % provision.FALLBACK_USER, "--label deep-qa.run=" + RUN, "--label deep-qa.tool=tg-relay", "-e DO_NOT_TRACK=1",
@@ -899,11 +939,12 @@ class Admission(unittest.TestCase):
         self.assertTrue(argv[argv.index("--user") + 1] != "0:0")
         self.assertEqual(argv[argv.index(self.lock["python-slim"]["image"] if False else provision.image_ref("python-slim", self.lock)) + 1:][:2], ["-B", "/relay/relay_server.py"])
         # the forward relay is told where its bot file is: one folder, read-only, and the variable that names the file; never the token
-        bound = tg_relay.relay_argv(RUN, "forward", self.lock, folder / "x", sources, provision.FALLBACK_USER, folder / "t")
+        bound = tg_relay.relay_argv(RUN, "forward", self.lock, folder / "x", sources, provision.FALLBACK_USER, folder / "t", "172.30.0.0/24")
         self.assertEqual([bound[i + 1] for i, word in enumerate(bound) if word == "-v"], ["%s:/relay:ro" % (folder / "x"), "%s:/log/relay.refused.jsonl:rw" % (folder / "t/recorded.jsonl"), "%s:/bind:ro" % (folder / "t")])
         self.assertEqual([bound[i + 1] for i, word in enumerate(bound) if word == "-e"], ["DO_NOT_TRACK=1", "TG_RELAY_BOT_FILE=/bind/allowed-bot.json"])
         self.assertNotIn("--bot-file", bound)
         self.assertEqual(bound[bound.index("--socks-listen") + 1], "auto")
+        self.assertEqual(bound[bound.index("--socks-subnet") + 1], "172.30.0.0/24")                 # the relay is told where SOCKS may listen: inside the driver's network
         # a record-mode relay has the same shape with its own log
         record = tg_relay.relay_argv(RUN, "record", self.lock, folder / "x", {"recorded.jsonl": folder / "t/recorded.jsonl"}, provision.FALLBACK_USER)
         self.assertIn("--record-log", record)
@@ -1370,6 +1411,29 @@ class Wrapper(unittest.TestCase):
             code, _out, _err = self.run_cmd("allow-bot", "--run", RUN)
         self.assertEqual(code, 2)
         self.assertEqual(outside.read_text(encoding="utf-8"), "keep")
+
+    def test_up_passes_the_subnet_the_engine_reports_for_tg_in_and_stops_when_it_reports_none(self):        # closing round R2
+        self.assertEqual(self.up()[0], 0)
+        run = next(c for c in self.docker.calls if c[:2] == ["docker", "run"])
+        self.assertEqual(run[run.index("--socks-subnet") + 1], "172.30.0.0/24")                         # the fake engine's subnet for every network
+        self.assertLess([i for i, c in enumerate(self.docker.calls) if c[:3] == ["docker", "network", "inspect"] and c[-1] == TG_IN][0],
+                        [i for i, c in enumerate(self.docker.calls) if c[:2] == ["docker", "run"]][0])      # read before the relay starts
+        self.run_cmd("down", "--run", RUN)
+        original = self.docker.__class__.__call__
+
+        def no_ipam(docker, argv, **kw):
+            code, out, err = original(docker, argv, **kw)
+            if argv[:3] == ["docker", "network", "inspect"] and argv[-1] == TG_IN and code == 0:
+                document = json.loads(out)
+                document[0]["IPAM"] = {"Driver": "default", "Config": []}
+                out = json.dumps(document)
+            return code, out, err
+
+        with mock.patch.object(self.docker.__class__, "__call__", no_ipam):
+            code, _out, err = self.up()
+        self.assertEqual(code, 4, err)
+        self.assertIn("IPv4 subnets", err)
+        self.assertEqual((self.docker.containers, {n for n in self.docker.networks if "_tg_" in n}), ({}, set()), "no relay was started, and the networks it made are removed")
 
     def test_a_failed_start_whose_undo_fails_says_so_and_exits_4(self):                              # final fix wave B7
         def refuse(*_args, **_kwargs):

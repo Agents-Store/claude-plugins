@@ -632,7 +632,10 @@ def _read_hurl(builder: _Builder, folder: Path, run_root: Path) -> Tuple[int, in
     project_paths = _project_paths(builder.invocation)
     path = folder / "report.json"
     if not _regular(path):
-        return 0, 0 if not os.path.lexists(str(path)) else 1
+        try:
+            return 0, 1 if importkit.present(path) else 0                # a report that cannot be checked is a skipped file, not an absent one
+        except importkit.Skip:
+            return 0, 1
     try:
         document = read_bounded_json(path, LIMITS["hurl_bytes"], LIMITS["depth"])
     except (ValueError, OSError, RecursionError):

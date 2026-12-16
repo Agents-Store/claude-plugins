@@ -12,9 +12,12 @@ from pathlib import Path
 from unittest import mock
 
 from helpers import *  # noqa: F401,F403
+import api_results
+import cli_discover
 import cli_results
 import importkit
 import mcp_lint
+import mcp_probe
 import mcp_results
 import secrets_scrub
 import tg_results
@@ -207,10 +210,63 @@ class Tui(unittest.TestCase):
         self.assertEqual(tui_cmd.read_raw(Ctx), (None, False))                            # the caller names a capture that is not read a problem of the session
 
 
+class ClosingRound(unittest.TestCase):
+    """The four places the first round did not list (closing round): the same rule, each with a test that fails on `os.path.lexists`."""
+
+    def setUp(self):
+        self.root = make_project(self, {})
+        self.run_dir = self.root / ".deep-qa/runs" / RUN
+        self.run_dir.mkdir(parents=True)
+        guard = secrets_scrub.active(self.root)
+        guard.__enter__()
+        self.addCleanup(guard.__exit__, None, None, None)
+
+    def test_a_hurl_report_that_cannot_be_checked_is_a_skipped_file_not_an_absent_one(self):
+        folder = self.run_dir / "api/hurl/1"
+        folder.mkdir(parents=True)
+        self.assertEqual(api_results.candidates("hurl", folder, run_dir=self.run_dir)["skipped"], 0)       # absent: nothing to read
+        (folder / "report.json").write_text("[]")
+        deny(self, "hurl/1/report.json")
+        found = api_results.candidates("hurl", folder, run_dir=self.run_dir)
+        self.assertGreaterEqual(found["skipped"], 1)
+
+    def test_a_command_tree_that_cannot_be_checked_is_an_error_not_no_tree(self):
+        (self.run_dir / "cli").mkdir()
+        self.assertIsNone(cli_discover.read_tree(self.run_dir))
+        (self.run_dir / "cli/tree.json").write_text("{}")
+        deny(self, "cli/tree.json")
+        with self.assertRaises(ValueError) as raised:
+            cli_discover.read_tree(self.run_dir)
+        self.assertIn("cannot be checked", str(raised.exception))
+
+    def test_an_mcp_inventory_that_cannot_be_checked_is_exit_5_not_the_exit_4_of_no_inventory(self):
+        with self.assertRaises(mcp_probe.Stop) as raised:
+            mcp_probe.read_tools(self.run_dir)
+        self.assertEqual(raised.exception.code, 4)
+        (self.run_dir / "mcp/inventory").mkdir(parents=True)
+        (self.run_dir / "mcp/inventory/tools.json").write_text("{}")
+        deny(self, "inventory/tools.json")
+        with self.assertRaises(mcp_probe.Stop) as raised:
+            mcp_probe.read_tools(self.run_dir)
+        self.assertEqual(raised.exception.code, 5)
+        self.assertIn("cannot be checked", raised.exception.message)
+
+    def test_earlier_probe_candidates_that_cannot_be_checked_are_not_written_over(self):
+        out = self.run_dir / "candidates" / "mcp-probe.json"
+        out.parent.mkdir()
+        out.write_text(json.dumps({"candidates": [], "other": [{"message": "an earlier note"}]}))
+        deny(self, "candidates/mcp-probe.json")
+        with self.assertRaises(mcp_probe.Stop) as raised:
+            mcp_probe.write_candidates(self.run_dir, [], ["a new note"], out)
+        self.assertEqual(raised.exception.code, 5)
+        self.assertIn("earlier note", out.read_text())                                                   # untouched
+
+
 class NoPlaceStillAsksLexists(unittest.TestCase):
     def test_the_ten_places_of_the_review_no_longer_use_lexists(self):
         here = Path(__file__).resolve().parents[1] / "skills"
-        for rel in ("telegram-qa/scripts/tg_results.py", "mcp-qa/scripts/mcp_results.py", "cli-qa/scripts/cli_results.py", "mcp-qa/scripts/mcp_lint.py", "cli-qa/scripts/tui_cmd.py"):
+        for rel in ("telegram-qa/scripts/tg_results.py", "mcp-qa/scripts/mcp_results.py", "cli-qa/scripts/cli_results.py", "mcp-qa/scripts/mcp_lint.py", "cli-qa/scripts/tui_cmd.py",
+                    "api-qa/scripts/api_results.py", "cli-qa/scripts/cli_discover.py", "mcp-qa/scripts/mcp_probe.py"):
             self.assertNotIn("lexists", (here / rel).read_text(encoding="utf-8"), rel)
 
 

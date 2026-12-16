@@ -1615,8 +1615,11 @@ def _help_flag_names(document: Mapping[str, Any]) -> Set[str]:
 def read_tree(run_dir: Path) -> Optional[Dict[str, Any]]:
     """The run's `tree.json`, read as a plain bounded JSON file; None when there is none; ValueError for a damaged one."""
     path = run_dir / SURFACE / "tree.json"
-    if not os.path.lexists(str(path)):
-        return None
+    try:
+        if not importkit.present(path):
+            return None
+    except importkit.Skip as exc:
+        raise ValueError("tree.json cannot be checked: %s" % exc) from None
     try:
         doc = importkit.read_json(path, base=run_dir)
     except importkit.Skip as exc:

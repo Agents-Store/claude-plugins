@@ -13,7 +13,8 @@ client are hostile peers: every request is bounded, judged on its raw bytes and 
 2. **TCP to the pinned test data centres** (SOCKS5, `--socks-port`, forward mode only). No authentication, `CONNECT` with an IPv4 address to an address and a port of `test-dcs.json` only;
    `BIND`, `UDP ASSOCIATE`, a domain name and IPv6 are refused with the proper reply codes. The table comes from `test-dcs.json`, read once at the start (`--pins`), and a refused destination is
    appended to `--refused-log` for the human (address, port, time) and never widens it. **SOCKS listens on the relay's own address on the internal network of the driver only** (`--socks-listen auto`:
-   the address the container's host name resolves to, which is its first network, `qa-<run>_tg_in`): the bot's network, which the relay joins for the Bot API port alone, has no listener on the SOCKS port.
+   the address the container's host name resolves to, which is its first network, `qa-<run>_tg_in`) **and only when that address lies inside `--socks-subnet`**, the subnet of `tg_in` that the wrapper
+   read from the engine: otherwise the relay exits 2 and does not start. The bot's network, which the relay joins for the Bot API port alone, has no listener on the SOCKS port.
 
 The bot token never reaches a log, a record, an error message or a command line: the path is always logged through `mask_path`, the forward mode logs no request body, and the record mode
 replaces the token inside a recorded payload. What `--record-log` holds is hostile input for every later reader (whatever the bot sent, escaped as JSON): the importer cleans and masks it on
@@ -287,6 +288,25 @@ def own_address(hostname: Optional[Callable[[], str]] = None, resolver: Optional
     if address.is_loopback or address.is_unspecified or not address.is_private:
         raise ValueError("the container's own address is not a private one: its host name does not resolve to its network")
     return str(address)
+
+
+def socks_address(listen: str, subnet: Optional[str], hostname: Optional[Callable[[], str]] = None, resolver: Optional[Callable[[str], str]] = None) -> str:
+    """The address SOCKS listens on, judged against the subnet of the driver's network (`qa-<run>_tg_in`, which the wrapper reads from the engine and passes as `--socks-subnet`):
+    `listen` is `auto` (`own_address`) or an IPv4 address, and the result must lie INSIDE `subnet`. An address that is private and not loopback is not enough: the first network the
+    container joined is the driver's only while Docker keeps its word, and an address on the bot's network would put SOCKS where the bot can reach it. No subnet, a subnet that is
+    not a private IPv4 network, or an address outside it is ValueError: the relay does not start and falls back to nothing."""
+    if not isinstance(subnet, str) or not subnet:
+        raise ValueError("the SOCKS subnet (the driver's network) is not given: SOCKS has nowhere it may listen")
+    try:
+        network = ipaddress.IPv4Network(subnet, strict=True)
+    except (ValueError, TypeError):
+        raise ValueError("the SOCKS subnet is a dotted IPv4 network in its network form") from None
+    if network.is_loopback or network.is_unspecified or network.is_multicast or network.prefixlen < 8 or network.prefixlen > 30:
+        raise ValueError("the SOCKS subnet is not a network a container of a run can have")
+    address = own_address(hostname, resolver) if listen == "auto" else check_socks_listen(listen)
+    if ipaddress.IPv4Address(address) not in network:
+        raise ValueError("the SOCKS address is not inside the driver's network: SOCKS never listens elsewhere")
+    return address
 
 
 def check_socks_listen(value: str) -> str:
@@ -630,7 +650,7 @@ class Relay:
     def __init__(self, mode: str, *, pins: Optional[Pins] = None, record_log: Optional[JsonlLog] = None, refused_log: Optional[JsonlLog] = None,
                  upstream: Optional[Callable[..., UpstreamResponse]] = None, open_target: Optional[Callable[..., Any]] = None,
                  listen: str = "0.0.0.0", http_port: int = HTTP_PORT, socks_port: int = SOCKS_PORT, record_sleep_max: float = 2.0,
-                 bot_file: Optional[str] = None, socks_listen: Optional[str] = None) -> None:
+                 bot_file: Optional[str] = None, socks_listen: Optional[str] = None, socks_subnet: Optional[str] = None) -> None:
         if mode not in MODES:
             raise ValueError("mode is forward or record")
         if listen not in LISTEN_HOSTS:
@@ -643,6 +663,8 @@ class Relay:
         self.open_target = open_target if open_target is not None else _open_target
         self.listen = listen
         self.socks_listen = check_socks_listen(socks_listen if socks_listen is not None else ("127.0.0.1" if listen == "0.0.0.0" else listen))     # no address given: the loopback, never every interface
+        if socks_subnet is not None:                           # a subnet that is given binds the address, whoever chose it
+            socks_address(self.socks_listen, socks_subnet)
         self.binding = BotBinding(bot_file)
         self.http_port = http_port
         self.socks_port = socks_port
@@ -901,6 +923,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--mode", choices=MODES, default="forward", help="forward: relay to the Bot API and the test data centres; record: answer a fake Bot API, no outbound network")
     parser.add_argument("--listen", choices=LISTEN_HOSTS, default="0.0.0.0", help="where the Bot API port listens (the bot's network needs it)")
     parser.add_argument("--socks-listen", default="auto", help="where SOCKS5 listens: `auto` (the relay's own address on the first network of its container, the driver's) or an IPv4 address; never 0.0.0.0")
+    parser.add_argument("--socks-subnet", default=None, help="the subnet of the driver's network: forward mode starts only when the SOCKS address lies inside it (exit 2 otherwise)")
     parser.add_argument("--http-port", type=int, default=HTTP_PORT)
     parser.add_argument("--socks-port", type=int, default=SOCKS_PORT)
     parser.add_argument("--pins", default="/relay/test-dcs.json", help="the pinned test-DC table (read once)")
@@ -922,14 +945,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         pins = init_pins(args.pins) if args.mode == "forward" else None
         socks_listen = None
         if args.mode == "forward":
-            socks_listen = own_address() if args.socks_listen == "auto" else check_socks_listen(args.socks_listen)
+            socks_listen = socks_address(args.socks_listen, args.socks_subnet)
         record_log = JsonlLog(args.record_log, MAX_RECORD_BYTES, MAX_RECORD_LINES)
         refused_log = JsonlLog(args.refused_log, MAX_REFUSED_BYTES, MAX_REFUSED_LINES)
     except (OSError, ValueError) as exc:
         sys.stderr.write("relay: cannot start: %s\n" % _clean(type(exc).__name__ if isinstance(exc, OSError) else exc, 120))
         return 2
     relay = Relay(args.mode, pins=pins, record_log=record_log, refused_log=refused_log, listen=args.listen, http_port=args.http_port, socks_port=args.socks_port,
-                  bot_file=os.environ.get(BOT_FILE_VAR) or None, socks_listen=socks_listen)
+                  bot_file=os.environ.get(BOT_FILE_VAR) or None, socks_listen=socks_listen, socks_subnet=args.socks_subnet if args.mode == "forward" else None)
     stop = threading.Event()
     for number in (signal.SIGTERM, signal.SIGINT):
         signal.signal(number, lambda *_: stop.set())

@@ -44,7 +44,8 @@ python3 skills/telegram-qa/scripts/tg_relay.py down --run "$RUN"
 | each project network | internal (Compose) | the relay as `tgrelay`, by `attach` |
 
 The relay joins the bot's network for the Bot API port alone. **SOCKS is bound to the relay's own address on `tg_in`** (`--socks-listen auto`: the address the container's host name resolves to, which Docker
-writes when it creates the container on `tg_in`, its first network, and does not change when the container joins another one), so a container on the bot's network finds nothing listening on the SOCKS port
+writes when it creates the container on `tg_in`, its first network, and does not change when the container joins another one) **and only when that address lies inside the subnet of `tg_in`**: `tg_relay.py up` reads the subnet from `docker network inspect` after it creates the network and passes it as `--socks-subnet`; the relay exits 2 at start
+when the address is outside it (or no subnet is given), and never falls back to another address, so a container on the bot's network finds nothing listening on the SOCKS port
 and cannot use the relay as a second route to the three test data centres.
 
 A scanner, the bot's own service, a publisher, a container of another run, a name that differs in case or by a suffix (`-tgrelay2`, `-tgrelay-x`) and an empty name are refused both.

@@ -24,7 +24,8 @@ is already set), and the relay reads it again on every request. Until it holds a
 SOCKS listens on the relay's address on `tg_in` alone (`--socks-listen auto`), so the bot's network, which the relay joins for the Bot API port, has no SOCKS listener.
 
 `down` removes the relay container and both networks, each only when it carries this run's label, and clears `relay.json` and the override only after it has confirmed they are gone. It prunes
-nothing. The bot token never passes through this wrapper: the relay reads it from the request path and logs it only masked.
+nothing. The bot token is never written, printed or logged here: `allow-bot` and `up` read it from the environment by name, keep only its id and its SHA-256 (`bind_bot`), and the relay reads the token from the
+request path and logs it only masked.
 
 Exit codes: 0 ok, 2 usage, 4 refused or unavailable (an image that is not installed, a network that is not what it should be, an object that could not be removed), 5 bad state.
 """
@@ -130,12 +131,31 @@ def override_text(service: str, env_name: str) -> str:
             "services:\n  %s:\n    environment:\n      %s: %s\n" % (json.dumps(service), json.dumps(env_name), json.dumps(api_root())))
 
 
-def server_args(mode: str) -> List[str]:
-    """The relay's command line inside its container (the interpreter is the image's `python3`, the entrypoint)."""
+def socks_subnet_of(described: Any) -> str:
+    """The one IPv4 subnet of the inspected network `tg_in` (`docker network inspect`, `IPAM.Config[].Subnet`), as a network string; ValueError for none or for several (the relay's SOCKS address
+    is judged against it, and a choice between two subnets would be a guess)."""
+    config = described.get("IPAM", {}).get("Config") if isinstance(described, dict) and isinstance(described.get("IPAM"), dict) else None
+    found = []
+    for entry in config if isinstance(config, list) else []:
+        subnet = entry.get("Subnet") if isinstance(entry, dict) else None
+        if isinstance(subnet, str) and ":" not in subnet:
+            found.append(subnet)
+    if len(found) != 1:
+        raise ValueError("the network has %d IPv4 subnets, and SOCKS needs exactly one to listen inside" % len(found))
+    return found[0]
+
+
+def server_args(mode: str, socks_subnet: Optional[str] = None) -> List[str]:
+    """The relay's command line inside its container (the interpreter is the image's `python3`, the entrypoint). The forward mode names the subnet of `tg_in`: the relay starts only when its SOCKS
+    address lies inside it."""
     if mode not in MODES:
         raise ValueError("mode is forward or record")
     args = ["-B", "%s/%s" % (CODE_MOUNT, SERVER_NAME), "--mode", mode, "--listen", "0.0.0.0", "--http-port", str(HTTP_PORT), "--socks-port", str(SOCKS_PORT),
             "--socks-listen", "auto", "--pins", "%s/%s" % (CODE_MOUNT, PINS_NAME)]
+    if mode == "forward":
+        if socks_subnet is None:
+            raise ValueError("the forward relay is told the subnet of the driver's network")
+        args += ["--socks-subnet", socks_subnet]
     args += ["--record-log", "%s/%s" % (LOG_MOUNT, RECORDED_NAME)] if mode == "record" else ["--refused-log", "%s/%s" % (LOG_MOUNT, REFUSED_NAME)]
     return args
 
@@ -156,7 +176,8 @@ def create_network_argv(run_id: str, side: str) -> List[str]:
     return argv + ["--label", "%s=%s" % (provision.RUN_LABEL, run_id), name]
 
 
-def relay_argv(run_id: str, mode: str, lock: dict, code_folder: Path, log_sources: Mapping[str, Path], user: str, bind_folder: Optional[Path] = None) -> List[str]:
+def relay_argv(run_id: str, mode: str, lock: dict, code_folder: Path, log_sources: Mapping[str, Path], user: str, bind_folder: Optional[Path] = None,
+               socks_subnet: Optional[str] = None) -> List[str]:
     """The `docker run` command of the relay: `provision.docker_argv` for `python-slim` on `qa-<run>_tg_in` under `qa-<run>-tgrelay` with the alias `tgrelay`, the code read-only and
     each log file alone read-write. The forward mode joins `qa-<run>_tg_out` afterwards (`connect_argv`). With `bind_folder` (the forward mode's folder of the run's bot file) the folder is
     mounted read-only at `/bind` and `TG_RELAY_BOT_FILE=/bind/allowed-bot.json` names the file: the path, never the token, is what the container is told."""
@@ -166,7 +187,7 @@ def relay_argv(run_id: str, mode: str, lock: dict, code_folder: Path, log_source
     if bind_folder is not None:
         mounts.append(Mount(Path(bind_folder), BIND_MOUNT, "ro"))
         fixed = {BOT_FILE_VAR: "%s/%s" % (BIND_MOUNT, BIND_NAME)}
-    return provision.docker_argv(provision.FORWARDER_TOOL, server_args(mode), lock=lock, network=provision.tg_network_name(run_id, "in"), mounts=mounts, env=fixed,
+    return provision.docker_argv(provision.FORWARDER_TOOL, server_args(mode, socks_subnet), lock=lock, network=provision.tg_network_name(run_id, "in"), mounts=mounts, env=fixed,
                                  entrypoint="python3", labels={provision.RUN_LABEL: run_id, provision.TOOL_LABEL: provision.RELAY_TOOL},
                                  name=provision.tgrelay_name(run_id), detach=True, memory=MEMORY, cpus=CPUS, user=user, aliases=(ALIAS,))
 
@@ -454,7 +475,7 @@ def _network(ctx: Ctx, name: str) -> Optional[dict]:
     return described if isinstance(described, dict) else None
 
 
-def _create_network(ctx: Ctx, side: str) -> None:
+def _create_network(ctx: Ctx, side: str) -> dict:
     """Create one of the relay's networks, then check it is this run's, and (the internal side) internal and gateway-isolated, as a publisher checks a project network. A network that is there
     already must pass the same check (a repeated `up` after a half-done one)."""
     name = provision.tg_network_name(ctx.run_id, side)
@@ -471,6 +492,7 @@ def _create_network(ctx: Ctx, side: str) -> None:
             raise Stop(4, "refused: the network %s %s" % (name, problem))
     elif described.get("Internal") or described.get("Driver") != "bridge":
         raise Stop(4, "refused: the network %s is not the plain bridge the relay's outbound side is" % name)
+    return described
 
 
 def _remove_container(ctx: Ctx) -> bool:
@@ -548,8 +570,9 @@ def cmd_up(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> 
     code_folder = run_dir / "sandbox" / CODE_FOLDER
     sources = {name: run_dir / SURFACE / name for name in log_files(mode)}
     bind_folder = run_dir / SURFACE / BIND_FOLDER if mode == "forward" else None
+    placeholder = "<the subnet of %s, read after the network is created>" % provision.tg_network_name(args.run, "in") if mode == "forward" else None
     try:
-        command = relay_argv(args.run, mode, lock, code_folder, sources, user, bind_folder)
+        command = relay_argv(args.run, mode, lock, code_folder, sources, user, bind_folder, placeholder)
     except ValueError as exc:
         raise Stop(2, plain_text(str(exc), 300))
     sides = ("in", "out") if mode == "forward" else ("in",)
@@ -584,8 +607,16 @@ def cmd_up(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> 
         raise Stop(5, "cannot prepare the relay's folders: %s" % plain_text(str(exc), 200))
     started = False
     try:
+        subnet = None
         for side in sides:
-            _create_network(ctx, side)
+            described = _create_network(ctx, side)
+            if side == "in" and mode == "forward":
+                try:
+                    subnet = socks_subnet_of(described)             # SOCKS listens inside this subnet or the relay does not start
+                except ValueError as exc:
+                    raise Stop(4, "refused: the network %s: %s" % (provision.tg_network_name(args.run, "in"), plain_text(str(exc), 160)))
+        if mode == "forward":
+            command = relay_argv(args.run, mode, lock, code_folder, sources, user, bind_folder, subnet)
         code, _out, err = ctx.ask(command, 120.0)
         if code != 0:
             raise Stop(4, "cannot start the relay: %s" % _brief(err))
