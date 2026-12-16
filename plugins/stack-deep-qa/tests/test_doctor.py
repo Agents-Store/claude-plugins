@@ -102,7 +102,8 @@ class Base(unittest.TestCase):
 
         def with_mobile_tools(lock, environ, runner, *args, **kwargs):          # the pinned SDK, Maestro and JDK count as installed: the backends are about the rest
             rows = real_status(lock, environ, runner, *args, **kwargs)
-            return [{**row, "installed": True} if row["name"] in MOBILE_TOOLS or row["name"] in self.plan5_installed else row for row in rows]
+            # a plan 5 pin is installed exactly when the test says so, whatever this machine has (the live task installs them for real: a test about a missing pin must not see them)
+            return [{**row, "installed": row["name"] in self.plan5_installed} if row["name"] in PLAN5_PINS else {**row, "installed": True} if row["name"] in MOBILE_TOOLS else row for row in rows]
         patcher = mock.patch.object(provision, "status", with_mobile_tools)
         patcher.start()
         self.addCleanup(patcher.stop)
