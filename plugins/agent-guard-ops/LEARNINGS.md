@@ -7,9 +7,20 @@ Fixes, corrections and discoveries made while using this plugin. Newest first.
 **Problem:** the deletion of a system folder wrapped in `{ …; }`, `( … )`, a function body `f() { …; }`, a case arm,
 `coproc` or `exec` passed without a prompt, while the same deletion alone asked. The splitter cut a command only at
 `;`, `|`, `&&`, `||`, `&` and newlines, so the program word was `{` or `(rm`, which no check knows.
-**Fix:** a bare `(` and `)` split the command too, and each piece carries its subshell depth, so a `cd` inside
-`( … )` ends with the subshell; `$(`, `<(` and `>(` stay inside their word as before. `{`, `}`, `function NAME`,
-`coproc` and `exec` are dropped in front of the command they run. 40 cases, 24 of them asks, and 9 mutants.
+**Fix:** a bare `(` and `)` split the command too, and each piece carries its subshell depth; `$(`, `<(` and `>(`
+stay inside their word as before. `{`, `}`, `function NAME`, `coproc` and `exec` are dropped in front of the command
+they run, and a redirection in front of the command word is checked, then skipped: dropping `}` once turned
+`} >/etc/hosts` into a program named `hosts`. The splitter knows `case … in … esac` (a pattern, `a|b)`, runs nothing
+and is no pipe), keeps `[[ … ]]` whole and drops a `#` comment. Where a subshell ends cannot always be told for sure,
+and an unknown folder lets a command pass, so with a subshell in the text the guard reads it twice, a `cd` inside it
+ended and kept, and asks if either reading asks; an empty piece between two sibling subshells carries the depth. The
+pipe checks take a whole `( … )` or `{ …; }` group, with the redirections after it, as one stage, and find `psql`
+inside a group. A shell that reads a heredoc inside a group still has its body read. The `&` of `2>&1` and `&>`
+ends no command (in 1.0.4 `>/dev/null 2>&1 rm …` passed), and `|&` is a pipe. 96 cases, 58 of them asks, and 27
+mutants.
+**Found by:** the first version of this fix lost a redirection glued to `}`, `)` or `exec`, which 1.0.4 caught; the
+code review (Opus) found it with the sibling subshells, the heredocs in groups, the `{ }` pipes and two false alarms
+(`[[ … =~ (a|bash) ]]`, `case … in a|bash)`), all fixed here.
 **Root cause:** the guard was tested on simple commands and on the forms of a word, not on the compound commands of
 the shell grammar.
 **Severity:** High

