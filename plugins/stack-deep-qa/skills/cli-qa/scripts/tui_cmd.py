@@ -6,11 +6,13 @@
 **One container per session**, `qa-<run>-tui`, started by `target_run.argv` (read-only root, no capability, `--network none`, a non-root user, a PTY, the scratch folder `runs/<run>/cli/tui-scratch` as the
 only writable mount) inside `qa_guard.py run --target cli:NAME --surface cli --class mutate`. `down` removes it by name and by label (`target_run.cleanup`); a session that is killed halfway
 (`cmdkit.unwind_on_signals`) removes its container in the `finally` of `up`. Every later action is `docker exec` of one command of the driver, through the guard at the class the real reader gives
-(`tools.tui_test_class`, `tools.tmux_class`): `get ...` and `capture-pane` read `observe`, typing and keys `mutate`. **The `tape` command of tui-test is never built**: a tape runs shell commands that are not sandboxed.
+(`tools.tui_test_class`, `tools.tmux_class`): `get clipboard`, `get title` and tmux's `capture-pane` and status read `observe`; typing, keys, `expect`, `wait`, and the tui-test commands `text` (the screen) and `state` read `mutate`
+(the reader gives every tui-test command but `get` that class), so the first call of a tui-test snapshot needs `mutate` in the scope's classes for the target. **The `tape` command of tui-test is never built**: a tape runs shell commands that are not sandboxed.
 
-**Driver `tui-test`** (Microsoft's, release archive pinned in the lock, mounted read-only into the container): the container's main process is `tui-test --session <run> run <program>`; the screen is read with
-`get viewport --json`, and the interpreted state of the terminal is the evidence for the hostile-output oracle: `get clipboard` holds what an OSC 52 write set, `get title` the window title. The exact
-words of every command are in ONE table, `TUI_COMMANDS`; `type`, `press` and `get title` are UNVERIFIED (Task 19 reads them from `tui-test agent-context`) and `up` says which driver it used.
+**Driver `tui-test`** (Microsoft's, release archive pinned in the lock, mounted read-only into the container; `references/tui.md` has what the live run recorded): `tui-test run` spawns the session in a daemon and
+RETURNS, so the container's main process is only `sleep` (`KEEP_ALIVE`) and the program starts in an exec: `tui-test --session <run> run --cols C --rows R -- <program>`. The screen is read with `text`, the
+program's exit code with `state` (`exited`), and the interpreted state of the terminal is the evidence for the hostile-output oracle: `get clipboard` holds what an OSC 52 write set, `get title` the window title.
+The exact words of every command are in ONE table, `TUI_COMMANDS` (checked against `tui-test agent-context`); flags come before the `--` guard and values after it, so a value that starts with `-` is data. `up` says which driver it used.
 **Driver `tmux`** (the fallback, only when `tmux -V` in the image says 3.1 or later, else `unsupported: no tmux >= 3.1 in the image`): a private socket (`-L`), `-f /dev/null`, `set-clipboard off`,
 `allow-passthrough off`, `remain-on-exit on`, and `pipe-pane` writing the program's raw bytes to the scratch folder from its first output; tmux interprets what the program prints, so the raw capture is the only
 way to see that an OSC 52 was sent. `--driver auto` (default) takes tui-test when it is installed and its container stays up, else tmux, else says why neither works.

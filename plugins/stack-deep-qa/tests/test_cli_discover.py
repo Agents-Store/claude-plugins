@@ -1430,6 +1430,34 @@ class LiveRecordings(unittest.TestCase):
         greet = cli_discover.parse_help("usage: " + usage + "\n\npositional arguments:\n  name        who to greet\n\noptions:\n  -h, --help  show this help message and exit\n  --shout     upper-case the greeting\n")
         self.assertEqual([p.name for p in greet.positionals], ["name"])
 
+    def test_the_program_word_of_a_usage_is_never_an_argument_and_hostile_usages_and_helps_are_bounded(self):
+        self.assertEqual([p.name for p in cli_discover._usage_positionals("ACME serve NAME")], ["NAME"])          # the first word is the program, whatever it is spelled like
+        self.assertEqual(cli_discover._usage_positionals("ACME"), [])
+        many = "acme " + " ".join("ARG%d" % n for n in range(20000))
+        self.assertEqual(len(cli_discover._usage_positionals(many)), cli_discover.MAX_ITEMS)                  # the cap holds before the list grows, not after
+        self.assertEqual(cli_discover._usage_positionals("acme " + "X" * 100000), [])                          # a word over the name limit is no placeholder
+        self.assertEqual([p.name for p in cli_discover._usage_positionals("acme " + "[" * 50000 + "A" + "]" * 50000)], ["A"])      # the innermost token only, read at once
+
+        def timed(call, argument):
+            best = []
+            for _ in range(3):
+                began = time.perf_counter()
+                call(argument)
+                best.append(time.perf_counter() - began)
+            return min(best)
+        usage = lambda n: "acme " + " ".join("NAME%d" % (i % 7) for i in range(n))
+        self.assertLessEqual(timed(cli_discover._usage_positionals, usage(40000)), 9 * max(timed(cli_discover._usage_positionals, usage(10000)), 0.01))
+        # the `bare_entry` path of `parse_help`: a bare positional followed by thousands of nested lines, or by lines of any other depth
+        nested = lambda n: "usage: p COMMAND\n\npositional arguments:\n  COMMAND\n" + "".join("    c%d   about %d\n" % (i, i) for i in range(n))
+        node = cli_discover.parse_help(nested(20000))
+        self.assertEqual(len(node.commands), cli_discover.MAX_ITEMS)
+        self.assertEqual(node.commands[0][0], "c0")
+        self.assertLessEqual(timed(cli_discover.parse_help, nested(8000)), 9 * max(timed(cli_discover.parse_help, nested(2000)), 0.05))
+        deeper = "usage: p COMMAND\n\npositional arguments:\n  COMMAND\n      far   a description that wraps\n   odd   one column too many\n"
+        self.assertEqual(cli_discover.parse_help(deeper).commands, [])                                         # only the step argparse itself uses (2 columns) makes a command
+        self.assertEqual(cli_discover.parse_help("usage: p\n\npositional arguments:\n    orphan   a nested line with no bare entry above it\n").commands, [])
+        self.assertEqual(cli_discover.parse_help("usage: p FILE\n\npositional arguments:\n  FILE   a file\n    wrapped   text of the description\n").commands, [])        # an entry with a description on its line has no children
+
     def test_a_bare_upper_case_placeholder_in_a_usage_is_a_positional(self):                  # Cobra's `Use: "greet NAME"` prints `acme greet NAME [flags]`: no brackets (recorded live, task 19)
         greet = cli_discover.parse_help((FIX / "live/help-cobra-greet.txt").read_text())
         self.assertEqual([(p.name, p.required) for p in greet.positionals], [("NAME", True)])

@@ -194,6 +194,16 @@ class Table(unittest.TestCase):
         self.assertNotIn("exit-code", {w for words in tui_cmd.TUI_COMMANDS.values() for w in words})          # `expect exit-code` fails for a `run` session: "no command exit code tracked yet"
         self.assertNotIn("viewport", {w for words in tui_cmd.TUI_COMMANDS.values() for w in words})           # `get viewport` is only the scroll position
 
+    def test_the_module_says_what_the_driver_does_and_the_classes_it_says_are_the_readers(self):
+        text = tui_cmd.__doc__
+        for stale in ("get viewport", "UNVERIFIED", "run <program>`; the screen"):
+            self.assertNotIn(stale, text)
+        for word in ("`sleep`", "`text`", "`state`", "`mutate`", "KEEP_ALIVE"):
+            self.assertIn(word, text)
+        for action, wanted in (("viewport", "mutate"), ("state", "mutate"), ("type", "mutate"), ("press", "mutate"), ("clipboard", "observe"), ("title", "observe")):
+            values = ("x",) if action in ("type", "press") else ()
+            self.assertEqual(tools.tui_test_class(tui_cmd.tui_words(action, *values, session=RUN)), wanted, action)
+
     def test_the_tape_subcommand_is_never_built(self):
         self.assertNotIn("tape", {w for words in tui_cmd.TUI_COMMANDS.values() for w in words})
         with self.assertRaises(ValueError):

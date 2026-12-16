@@ -391,12 +391,14 @@ def _usage_positionals(usage: str) -> List[Positional]:
             continue
         found.append(Positional(name, required))
     seen = {p.name for p in found}
-    for word in usage.split():                              # a bare upper-case placeholder (`greet NAME`, `set KEY VALUE`, `docker run IMAGE`): Cobra's `Use` strings and many hand-written usages carry no brackets (recorded live, task 19)
+    for word in usage.split()[1:]:                          # the first word is the program (`ACME serve NAME` has no argument `ACME`); a bare upper-case placeholder (`greet NAME`, `set KEY VALUE`, `docker run IMAGE`): Cobra's `Use` strings and many hand-written usages carry no brackets (recorded live, task 19)
         match = _BARE_PLACEHOLDER_RE.fullmatch(word)
         if match is None or match.group(1).lower() in _IGNORED_USAGE or match.group(1) in seen:
             continue
         seen.add(match.group(1))
         found.append(Positional(match.group(1), True))
+        if len(found) >= MAX_ITEMS:                          # a hostile usage of thousands of upper-case words keeps no more than the cap
+            break
     return found[:MAX_ITEMS]
 
 
