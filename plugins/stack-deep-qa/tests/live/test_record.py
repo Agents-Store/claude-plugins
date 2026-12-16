@@ -33,6 +33,13 @@ def documents(path):
 
 
 class Recorder(unittest.TestCase):
+    def test_the_go_toolchain_folder_of_a_stack_trace_is_a_placeholder(self):
+        text = "\t/usr/local/go/src/testing/testing.go:2078 +0x1b0\n\texample.test/acme.init.func1\n\t/scratch/project/main.go:27 +0x157\n"
+        out = record.rewrite(text)
+        self.assertIn("<goroot>/src/testing/testing.go:2078", out)
+        self.assertIn("/scratch/project/main.go:27", out)                                  # a path of the run's own copy is not the toolchain's
+        self.assertEqual(record.rewrite(out), out)
+
     def test_free_text_fields_become_placeholders_and_the_rest_stays(self):
         text = json.dumps({"data": [{"id": 7, "name": "Apple Juice", "description": "text that a person wrote about it", "price": 1.99}],
                            "rules": [{"id": "CVE-0000-0001", "properties": {"security-severity": "7.5"},

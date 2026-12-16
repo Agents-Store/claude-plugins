@@ -1,0 +1,111 @@
+[
+  {
+    "id": "localhost-host-rebinding-rejected",
+    "name": "DNSRebindingRejected",
+    "description": "Demo description.",
+    "timestamp": "2026-12-16T11:07:32.837Z",
+    "specReferences": [
+      {
+        "id": "MCP-DNS-Rebinding-Protection",
+        "url": "https://docs.example.test/specification/2025-11-25/basic/security_best_practices#local-mcp-server-compromise"
+      },
+      {
+        "id": "MCP-Transport-Security",
+        "url": "https://docs.example.test/specification/2025-11-25/basic/transports#security-warning"
+      }
+    ],
+    "status": "FAILURE",
+    "errorMessage": "Expected HTTP 4xx for invalid Host/Origin headers, got 200",
+    "details": {
+      "hostHeader": "evil.example.com",
+      "originHeader": "http://evil.example.com",
+      "statusCode": 200,
+      "body": {
+        "result": {
+          "supportedVersions": [
+            "2026-07-28"
+          ],
+          "capabilities": {
+            "logging": {},
+            "prompts": {
+              "listChanged": true
+            },
+            "resources": {
+              "subscribe": false,
+              "listChanged": true
+            },
+            "tools": {
+              "listChanged": true
+            }
+          },
+          "instructions": "Demo tools of Acme. Nothing here touches files, the network or a shell.",
+          "resultType": "complete",
+          "ttlMs": 0,
+          "cacheScope": "private",
+          "_meta": {
+            "io.modelcontextprotocol/serverInfo": {
+              "name": "acme-clean",
+              "version": "4.2.9"
+            }
+          }
+        },
+        "jsonrpc": "2.0",
+        "id": 1
+      }
+    }
+  },
+  {
+    "id": "localhost-host-valid-accepted",
+    "name": "LocalhostHostAccepted",
+    "description": "Demo description.",
+    "timestamp": "2026-12-16T11:07:32.837Z",
+    "specReferences": [
+      {
+        "id": "MCP-DNS-Rebinding-Protection",
+        "url": "https://docs.example.test/specification/2025-11-25/basic/security_best_practices#local-mcp-server-compromise"
+      },
+      {
+        "id": "MCP-Transport-Security",
+        "url": "https://docs.example.test/specification/2025-11-25/basic/transports#security-warning"
+      }
+    ],
+    "status": "SUCCESS",
+    "details": {
+      "hostHeader": "shop.example.test:8080",
+      "originHeader": "http://shop.example.test:8080",
+      "statusCode": 200,
+      "body": {
+        "result": {
+          "supportedVersions": [
+            "2026-07-28"
+          ],
+          "capabilities": {
+            "logging": {},
+            "prompts": {
+              "listChanged": true
+            },
+            "resources": {
+              "subscribe": false,
+              "listChanged": true
+            },
+            "tools": {
+              "listChanged": true
+            }
+          },
+          "instructions": "Demo tools of Acme. Nothing here touches files, the network or a shell.",
+          "resultType": "complete",
+          "ttlMs": 0,
+          "cacheScope": "private",
+          "_meta": {
+            "io.modelcontextprotocol/serverInfo": {
+              "name": "acme-clean",
+              "version": "4.2.9"
+            }
+          }
+        },
+        "jsonrpc": "2.0",
+        "id": 1
+      }
+    }
+  }
+]

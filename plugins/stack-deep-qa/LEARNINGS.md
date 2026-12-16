@@ -88,6 +88,7 @@ Decisions of plan 2 (web, API and static security) that a later maintainer must 
 - Trivy: before any change of its pin, read the March 2026 advisory (GHSA-69fq-xp46-6x23) again and read the digest from GHCR, Docker Hub and ECR Public; the owner decides, and 0.69.4, 0.69.5 and 0.69.6 are never written into the lock.
 - Base images `python:3.12-slim` and `debian:trixie-slim`: at each refresh read the new index digest with `docker buildx imagetools inspect` and check the base image's security notes; no mutable tag.
 - Betterleaks stays on 1.x while 2.0 exists only as release candidates.
+- Base image `golang` 1.27.4-bookworm (the live Go Cobra fixture's base, `tests/live/fixtures/cli_go`; used by no wrapper): at each refresh read the new index digest with `docker buildx imagetools inspect`, rebuild the fixture (`go mod vendor` reads the modules pinned by its `go.sum`) and re-run the Go parts of `tests/live/test_live_mcp_cli.py`; no mutable tag.
 - Squid (image `ubuntu/squid`, Canonical's build, GPL-2.0-or-later, image only): at each refresh read the new index digest with `docker buildx imagetools inspect`, record the version that the binary reports (`squid -v`, 7.7 for the tag 7.2-26.04) beside the tag, and re-run `tests/live/test_live_egress.py`; no upstream release is a source because the image tag is not Squid's own release number.
 - Google's Android pieces (`android-sdk`, `android-image-34` and `android-build`, no upstream source: Google publishes only repository XML): at each refresh re-read `repository2-3.xml` and the system-image XML, compare every revision and sha1 with the lock, compute the new sha256 of each zip, and compare the sha256 of the `android-sdk-license` text with `licence_sha256`; a changed licence text goes to the owner, never into the lock on its own.
 - Plan 5 pins the refresh does not read right: **the Inspector's npm `latest` tag is v2 today and `v1-latest` is the old line** (pin an exact version, never a tag); **the conformance suite is an alpha line** (0.2.0-alpha.12; its `latest` tag, 0.1.16, lacks the 2026-07-28 scenarios, so an update means reading the release notes for the era flags `--protocol-era` and `--requirements`); **tui-test** is a pre-1.0 Rust rewrite whose musl archive digests come from its GitHub release (the npm package `@microsoft/tui-test` is another artefact and is not pinned; its `beta` and `latest` tags differ); **Telethon** is archived on GitHub and developed on Codeberg (PyPI is what the refresh watches; read the Codeberg tags for a security note the refresh cannot see, and re-read which SOCKS library `telethon/network/connection/connection.py` imports, and whether `pyaes` has a wheel by then, at each bump). Also at each bump: bats-core's tags are annotated, so copy the peeled commit (`git ls-remote ... 'refs/tags/<tag>^{}'`).
@@ -710,3 +711,42 @@ hostile peer, and, on Telegram's side, content that may not be kept or fed to a 
 script name must read every script that sends, from one table.
 **Severity:** Major
 - UNVERIFIED until the live task: the DC port (443 or 80), the five or six digit code, `sign_up` with an operator's own `api_id`, Telethon through the relay's SOCKS5 with `rdns` off, the wording of the test BotFather.
+
+## 2026-12-16 — plan 5 task 19: the MCP, CLI and TUI surfaces on seeded pairs, live on this server
+
+**Problem:** Tasks 6 to 12 wrote the MCP bridge, the lint and probes, the command discovery, the oracles, the terminal driver, the bats files and the fuzz layer from the tools' manuals. Fourteen answers were UNVERIFIED. The
+live run (`tests/live/test_live_mcp_cli.py`, DEEP_QA_LIVE=1; fixtures `tests/live/fixtures/{mcp,cli,tui}_*`: FastMCP 4.2.9 pair, argparse and argcomplete 3.9.1 pair, a Go 1.27.4 Cobra 1.10.2 program, a curses pair
+with tmux 3.5a) found seven things wrong; each is fixed with a unit test built from the recorded output (`tests/fixtures/{mcp,cli,tui,astgrep}/live/`).
+**Fix:**
+- `conformance` wrote no result file: the suite saves `checks.json` only with `--output-dir`, and it refuses `--scenario` together with `--requirements`. The command now passes `--output-dir /out/results` and refuses `--scenario` (exit 2).
+- `dns-rebinding-protection` failed on a clean stdio server behind `mcp-proxy` (the HTTP layer is the proxy's) and became a `protocol-violation` candidate: a bridged run now sets it aside as `skipped_bridge`.
+- `parse_help` read none of the commands of an argparse program whose sub-parsers have a `metavar` (the tree held the root alone); a Cobra `Use: "greet NAME"` gave no positional; `-h` beside `--help` and a vendored Cobra's own flags were
+  reported as flag drift. All four fixed in `cli_discover.py`.
+- The fuzz seeds had no boundary values for positional arguments (`greet ""` was found by luck, one run in four), and the usage line's own options (`[-h]`, `[--shout]`) were read as positional arguments; a replay of a Go crash through `testing` says `[recovered, repanicked]` and no crash was ever confirmed ("crashed
+  differently"): `go_signal` cuts the suffix.
+- The tui-test driver was built on a wrong picture: `run` returns (the daemon holds the terminal), `get viewport` is the scroll position, `expect exit-code` fails for a `run` session and a value that starts with `-` needs `--` after
+  the flags. The container's main process is now a `sleep`, the program starts in an exec, the screen is `text`, the exit code is `state`'s `exited`; the generated bats file for a terminal session follows. The tmux driver lost the
+  first line of a crash trace to its own `Pane is dead` line (capture `-S -20`, status first, tail of the non-blank lines).
+- `test_doctor` counted the machine's real installs of the plan 5 pins; it now takes them from the test's own list only.
+**Root cause:** Every one of these was a guess about a tool's behaviour written down as code. A recorded answer is the only test that can fail when the tool says something else.
+**Severity:** Major
+
+TOOLS5 section 16 and the carries of Tasks 6 to 12, one row each (`settled` = answered live and recorded; `pending` = not tried, with the reason):
+
+| Item | State | Answer, or why pending |
+|---|---|---|
+| 1 conformance 2026-07-28 through `mcp-proxy` with `--upstreamProtocol auto`, Python and TypeScript servers | settled for FastMCP, pending TypeScript | the bridge started by hand with `auto` served a modern FastMCP stdio server and started it once; both requirement sets ran through it. No TypeScript fixture was built (not cheap: it needs npm packages outside the approved list). The Python proxy (another program) stays unproven |
+| 2 outbound calls of the runner, `--output json` | settled | no `--output json`; `--output-dir` is the way; no sign of an outbound attempt in the output (absence is not proof) |
+| 3 `npm ci --ignore-scripts` and a scratch `HOME` | settled | the Inspector works without `postinstall`, `npm_scripts` stays false; with `HOME` a real folder nothing landed in it (`inspector-home-listing.txt`) |
+| 4 does `--protocol-era auto` start a stdio target twice | settled, moot | the Inspector never starts the target here (it talks HTTP to the bridge); the proxy starts it once per bridge |
+| 5 tui-test on a minimal image, offline; OSC 52 queries; the host terminal; signatures | settled | static musl binary ran offline, read-only, tmpfs HOME; the emulator answers OSC 52, colour, cursor and attribute queries; no escape reached the plugin's output; no signature published |
+| 6 tmux `capture-pane -J`, `pipe-pane`, `allow-passthrough`, package version | settled on 3.5a, floors pending | 3.5a from Debian trixie; the 3.1 floor cannot be tried (no image with 3.1) |
+| 9 `PYTHON_ARGCOMPLETE_OK`; Cobra `__complete`; clap; urfave v2/v3 | settled for argcomplete and Cobra; pending clap and urfave | no marker is needed; no Rust or urfave program was built |
+| 12 FastMCP 4.2.9 eras | settled | both eras from one process |
+| Compose image naming (Task 4) | settled | the target's image is read from the run-labelled container of the service (`service_image`); images are built beforehand and tagged `dq-live-<fixture>:<tag>` |
+| http MCP targets: `--header` with Host and Origin, `dns-rebinding`, `auth-boundary`, the canary on an http target | pending | an http target needs the plugin's publisher to open a port; the owner's rule for this run forbids it on this server |
+| generated MCP tests against the real packages | partly settled | the Python file ran against fastmcp 4.2.9 in memory with a stand-in for pytest (three tests passed); pytest-asyncio, the TypeScript file, vitest and the `@modelcontextprotocol` packages are outside the approved installs: pending. `Client.call_tool` raises `ToolError` for an error result, and the generated wrong-typed test handles it |
+| the exact musl failure text of the bridge | pending | no musl image is in the approved list |
+| ast-grep rules on real sources | settled for argparse and Cobra; Commander pending | recorded hits; two defects fixed (vendored code, `-h`) |
+| bats: JUnit names, `bats_load_library`, a writable project copy, FD 3 | settled | four files passed with the pinned trio; the background job is gone with the new session start |
+| Go fuzz output lines, seed names, replay, Hypothesis | settled for Go and the Python crash; pending the rest | the Go output lines, the `deepqa-seed-NNN` failure and the `[recovered, repanicked]` replay are recorded; Go `-timeout` over 600 s, the disk use of a one-hour build and Hypothesis on a failing explicit example or `Flaky` stay pending; a program that hangs inside `main` leaves the Python run incomplete |

@@ -104,6 +104,7 @@ Every external engine is listed once in `skills/deep-qa/tools.lock.json`; a vers
 | `yq` | 4.54.3 | MIT | reading and writing YAML |
 | `python-slim` | 3.12-slim | PSF-2.0 | runs the loopback forwarder |
 | `debian-slim` | trixie-slim | DFSG-free (mixed licences) | runs release binaries and ast-grep |
+| `golang` | 1.27.4-bookworm | BSD-3-Clause | the base of the live Go Cobra fixture of the test suite (`tests/live`); no wrapper starts it |
 | `zap` | 2.17.1 | Apache-2.0 | OWASP ZAP through its Automation Framework: crawl, passive and active scan of a running target |
 | `nuclei` | 3.11.1 | MIT | template-driven DAST (`-dast`) of a running target, on pinned offline templates |
 | `nuclei-templates` | 10.5.4 | MIT | the pinned templates archive Nuclei reads (a checksummed download, unpacked once and mounted read-only) |

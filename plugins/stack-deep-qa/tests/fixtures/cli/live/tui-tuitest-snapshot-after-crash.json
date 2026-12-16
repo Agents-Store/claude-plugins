@@ -1,0 +1,30 @@
+{
+  "driver": "tui-test",
+  "size": [
+    120,
+    40
+  ],
+  "viewport": [
+    "Traceback (most recent call last):",
+    "  File \"/usr/local/lib/acme/acme_tui.py\", line 50, in <module>",
+    "    curses.wrapper(run)",
+    "  File \"/usr/local/lib/python3.12/curses/__init__.py\", line 94, in wrapper",
+    "    return func(stdscr, *args, **kwds)",
+    "           ^^^^^^^^^^^^^^^^^^^^^^^^^^^",
+    "  File \"/usr/local/lib/acme/acme_tui.py\", line 39, in run",
+    "    shown = str(1 // (mark - mark))                      # seeded: a crash on one key",
+    "                ~~^^~~~~~~~~~~~~~~",
+    "ZeroDivisionError: integer division or modulo by zero"
+  ],
+  "clipboard": {
+    "present": true,
+    "chars": 8,
+    "sha16": "7548f3d0777d5a8d",
+    "text": "acme tui"
+  },
+  "title": "",
+  "counts": {
+    "osc52_write": 1
+  },
+  "complete": true
+}

@@ -309,6 +309,21 @@
       "tag": "trixie-slim",
       "digest": "sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0"
     },
+    "golang": {
+      "version": "1.27.4-bookworm",
+      "source": "docker",
+      "license": "BSD-3-Clause",
+      "surfaces": [
+        "cli"
+      ],
+      "class": null,
+      "prerelease": false,
+      "upstream": null,
+      "image": "golang",
+      "tag": "1.27.4-bookworm",
+      "digest": "sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34",
+      "note": "The base of the live Go Cobra fixture (tests/live/fixtures/cli_go): its modules are vendored, so the pinned image builds it with no network. Not used by any wrapper: a project's own Go image runs its own fuzz run."
+    },
     "squid": {
       "version": "7.2-26.04",
       "source": "docker",

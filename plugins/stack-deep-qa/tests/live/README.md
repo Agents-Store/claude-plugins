@@ -103,6 +103,29 @@ machine are installed first, each with the human's yes: `provision.py install --
 Everything free is done before the order (so a failure there costs nothing), the machine lives only as long as the class, and `docker ps -a --filter label=deep-qa.run` must print nothing afterwards.
 No host, address or login of the machine is ever written: the recordings go through `record.rewrite` and are refused when they still hold either.
 
+## The MCP, CLI and TUI fixtures (plan 5, task 19)
+
+`test_live_mcp_cli.py` runs the plan 5 surfaces on seeded pairs (a clean and a buggy one), each its own image built from the plugin's pinned `python-slim` by `mcp_cli_live.build_image` and tagged `dq-live-<fixture>:<tag>`:
+
+| Fixture | What it is | Seeded in the buggy one |
+|---|---|---|
+| `fixtures/mcp_clean`, `mcp_buggy` | a FastMCP 4.2.9 stdio server (wheels installed by hash) | a command injection, a path traversal, an SSRF fetch, a poisoned description assembled at start-up, a rug pull after two listings, `execute_sql`; `server_wire.py` lists an invalid input schema |
+| `fixtures/cli_clean`, `cli_buggy` | a Python argparse command line with argcomplete 3.9.1 | a crash on an empty argument, a hang, a trace on stderr with exit 0, a flag in code that the help hides, an OSC 52 write on benign input |
+| `fixtures/cli_go` | a Go 1.27.4 Cobra 1.10.2 program, modules vendored (build needs no network), base image `golang` pinned in `tools.lock.json` | `greet ""` panics (fuzz, `crash`, `binary:` mode) |
+| `fixtures/tui_clean`, `tui_buggy` | a Python curses menu, tmux 3.5a from the image | an OSC 52 write at start, a crash on the key `x`; `probe_queries.py` asks the terminal four questions |
+
+Nothing publishes a port: a stdio server, a command line and a terminal program need none, and the Compose file of each fixture only holds the image (`sleep`), because the target runner starts the program itself in its own
+hardened container (`--network none`). The plugin's publisher (`publish.py`) is never used. The tools these tests need are installed first, each with the human's yes: `node`, `inspector`, `conformance`, `mcp-proxy`,
+`tui-test`, `bats`, `bats-support`, `bats-assert`, `hypothesis`, `golang` (the pinned image), `python-slim` and `debian-slim`. A test skips, naming the tool, when one is missing.
+
+```bash
+DEEP_QA_LIVE=1 DEEP_QA_LIVE_RECORD=1 python3 -B -m unittest discover -s tests/live -p test_live_mcp_cli.py -v    # about 20 minutes; the images are built on the first run
+docker rmi dq-live-mcp-clean:fastmcp-4.2.9 dq-live-mcp-buggy:fastmcp-4.2.9 dq-live-cli-clean:argcomplete-3.9.1 dq-live-cli-buggy:argcomplete-3.9.1 \
+           dq-live-cli-go:cobra-1.10.2 dq-live-tui-clean:tmux dq-live-tui-buggy:tmux                                  # when you are done: by tag, never a prune
+```
+
+With `DEEP_QA_LIVE_RECORD=1` the outputs that answer an UNVERIFIED item are written to `tests/fixtures/{mcp,cli,tui}/live/` through `record.py`. What stays pending, and why, is in `LEARNINGS.md` (the table of TOOLS5 section 16 items).
+
 ## The demo target and its consent
 
 `targets.json` pins OWASP Juice Shop (MIT) and Mailpit (MIT), each by digest with its tag, licence and source. They are not in

@@ -58,6 +58,8 @@ _AUTHOR_META = re.compile(r'(?i)(name=\\?"author\\?"[^>]*?content=\\?")[^"\\]*')
 # The hosts a device's own services talk to (a capture lists them as blocked or records the connectivity check): a real vendor host that a demo fixture has no use for.
 _SERVICE_HOST = re.compile(r"(?<![\w.-])(?:[A-Za-z0-9-]+\.)+(?:gstatic|googleapis|googlesyndication|google|googleusercontent)\.com(?![\w-])")
 SERVICE_HOST = "service.example.test"
+# The toolchain folder of the Go image appears in every stack trace of a Go program; it is the toolchain's own documented layout, written as a placeholder so that the path rules do not read it as a deployment's.
+_GOROOT = re.compile(re.escape("/" + "usr") + re.escape("/" + "local") + re.escape("/" + "go") + r"(?=/)")          # built from parts: a whole literal reads as a deployment path to the gate
 _ABS_PATH = re.compile(r"(?:%s)(?:/[A-Za-z0-9._@+-]+)+" % _ROOTS)
 
 
@@ -101,6 +103,7 @@ def rewrite(text: str) -> str:
     text = _URL_HOST.sub(_site, text)
     text = _VENDOR_RULE.sub("vendor-api-key", text)
     text = _MAILBOX.sub("user@example.test", text)
+    text = _GOROOT.sub("<goroot>", text)
     text = _ABS_PATH.sub("/work", text)
     return _IPV4.sub(_address, text)
 

@@ -1,0 +1,12 @@
+{
+  "class": "argument-injection",
+  "tool": "echo",
+  "status": "pass",
+  "parameters": {
+    "text": {
+      "status": "pass",
+      "reason": "",
+      "hits": []
+    }
+  }
+}

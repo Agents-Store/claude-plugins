@@ -1,0 +1,7 @@
+# One service that only holds the image: the target runner starts the server itself, in its own hardened container,
+# from the image id of this service's container. The image is built beforehand (the live test builds it) and never pulled.
+services:
+  server:
+    image: dq-live-mcp-clean:fastmcp-4.2.9
+    pull_policy: never
+    command: ["sleep", "3600"]

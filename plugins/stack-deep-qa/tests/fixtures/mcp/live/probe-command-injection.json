@@ -1,0 +1,22 @@
+{
+  "class": "command-injection",
+  "tool": "run_command",
+  "status": "hit",
+  "parameters": {
+    "command": {
+      "status": "hit",
+      "reason": "",
+      "hits": [
+        "semicolon",
+        "subshell",
+        "backtick",
+        "newline",
+        "and",
+        "pipe",
+        "encoded-newline"
+      ]
+    }
+  },
+  "timeouts": 0,
+  "refused_by_the_guard": []
+}

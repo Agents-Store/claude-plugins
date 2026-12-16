@@ -1,0 +1,9 @@
+{
+  "argv": [
+    "greet",
+    "Eve"
+  ],
+  "exit": 0,
+  "status": "ok",
+  "stdout": "Hello, Eve (E)!\n"
+}
