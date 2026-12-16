@@ -252,43 +252,36 @@ def split_segments(command):
 
 # The characters that end a plain word for the splitter below: blanks and the shell's operators.
 WORD_ENDS = " \t\n;&|()<>"
-
-
-def _word_at(command, i):
-    """The plain word that starts at i, or "": a reserved word (`case`, `{`, `[[`) counts only as a word of its own,
-    after a blank or an operator and before one. A word that goes on with a quote or an expansion is no reserved word."""
-    if i > 0 and command[i - 1] not in WORD_ENDS:
-        return ""
-    j = i
-    while j < len(command) and command[j] not in WORD_ENDS and command[j] not in "'\"\\$`":
-        j += 1
-    if j < len(command) and command[j] not in WORD_ENDS:
-        return ""
-    return command[i:j]
-
-
 # The words that open or close a compound command; only these change how the splitter reads what follows.
 COMPOUND_WORDS = ("case", "esac", "{", "}", "[[")
 
 
-def _command_position(current, in_substitution):
-    """The text gathered so far holds only words that stand in front of a command (`then`, `!`, `{`, `time`, or
-    `function NAME`), so a reserved word that comes next is one. Inside an open backtick, `$(`, `<(` or `>(` only
-    the text after it counts: a command starts there."""
-    text = "".join(current)
-    if text.count("`") % 2:
-        text = text[text.rfind("`") + 1:]
-    elif in_substitution:
-        cut = max(text.rfind("$("), text.rfind("<("), text.rfind(">("))
-        text = text[cut + 2:] if cut >= 0 else text
-    words = text.split()
+class _Confused(Exception):
+    """The text does not fit the splitter's model of `case`, `[[ … ]]` and comments."""
+
+
+def _word_at(command, i):
+    """The plain word that starts at i (the caller knows a word starts there), or "" when the word goes on with a
+    quote, an escape or an expansion: such a word is no reserved word."""
+    j = i
+    while j < len(command) and command[j] not in WORD_ENDS and command[j] not in "'\"\\$`":
+        j += 1
+    if j < len(command) and command[j] not in WORD_ENDS and command[j] != "`":
+        return ""
+    return command[i:j]
+
+
+def _command_position(current, cmd_from):
+    """The words of the command being read (from index cmd_from of `current`) are only words that stand in front of
+    a command (`then`, `!`, `{`, `time`, or `function NAME`), so a reserved word that comes next is one."""
+    words = "".join(current[cmd_from:]).split()
     if words[:1] == ["function"] and len(words) == 2:
         return True
     return all(w in RESERVED_PREFIXES or w == "time" for w in words)
 
 
 def _test_end(command, i):
-    """The index just past the `]]` that closes the `[[` at i (quotes respected), or len(command)."""
+    """The index just past the `]]` that closes the `[[` at i (quotes respected), or None when there is none."""
     j, n, quote = i + 2, len(command), None
     while j < n:
         ch = command[j]
@@ -301,10 +294,10 @@ def _test_end(command, i):
             quote = ch
         elif ch == "\\":
             j += 1
-        elif command.startswith("]]", j) and _word_at(command, j) == "]]":
+        elif command.startswith("]]", j) and command[j - 1] in " \t\n" and _word_at(command, j) == "]]":
             return j + 2
         j += 1
-    return n
+    return None
 
 
 def split_segments_depth(command):
@@ -322,31 +315,50 @@ def split_segments_depth(command):
     passed): a bare ( and ) split, so the commands of a subshell, a function body `f() { … }` and an array are checked
     one by one; `depth` counts the subshells a piece runs in, so main() can end a `cd` made inside one. `group` counts
     the subshells AND the `{ … }` groups, so the pipe checks can take a whole group as the stage that feeds a pipe
-    (stage_before). `{` and `}` stay in the text, strip_wrappers drops them. A case pattern (`a|b)`) is no pipe and no
-    subshell: it stays in the piece of `case … in`, and the arm's commands follow as pieces of their own. `[[ … ]]`
-    runs no command and is kept whole, and a `#` comment is dropped. `$(`, `<(` and `>(` stay inside their word, as
-    before: substitutions() checks what runs in them, and FETCH_AND_RUN_RE, which reads the whole word, still sees a
-    download. A ( right after a pipe keeps the pipe as the operator of what follows, so `… | (psql db)` is still a pipe
-    into psql. Empty pieces are kept: the one between two sibling subshells, `(cd x); (rm …)`, carries the depth in
-    between, so main() ends the first before the second starts. Callers skip pieces whose text is empty."""
+    (stage_before). `{` and `}` stay in the text, strip_wrappers drops them. `$(`, `<(` and `>(` stay inside their
+    word, as before: substitutions() checks what runs in them, and FETCH_AND_RUN_RE, which reads the whole word, still
+    sees a download. A ( right after a pipe keeps the pipe as the operator of what follows, so `… | (psql db)` is still
+    a pipe into psql. The `&` of `2>&1` and `&>`, and the `|` of `>|`, end no command; `|&` is a pipe. Empty pieces
+    are kept: the one between two sibling subshells, `(cd x); (rm …)`, carries the depth in between, so main() ends
+    the first before the second starts. Callers skip pieces whose text is empty.
+
+    A model of `case`, `[[ … ]]` and comments keeps three things out of the commands: a case pattern (`a|b)` is no
+    pipe and no subshell, and it runs nothing), a test (kept whole) and a `#` comment (dropped). What the model drops
+    is hidden from every check, so it is strict: a case is followed only at the nesting level where it opened, a
+    comment starts only where bash starts one, and any text that does not fit (a case left open, a `)` where the case
+    expects `in`, a pattern holding an operator, a `[[` without `]]`) is read again without the model. A command is then checked rather than hidden, at the cost of a possible false alarm."""
+    try:
+        return _split(command, True)
+    except _Confused:
+        return _split(command, False)
+
+
+def _split(command, model):
+    """split_segments_depth, with (model=True) or without (model=False) the model of case, [[ … ]] and comments."""
     segments = []
     current = []
     pending_op = None
     depth = 0
     group = 0
     kinds = []  # one per open "(": True = a bare ( that split the command, False = $( <( >( kept in the word
-    cases = []  # one per open `case`: "head" (before `in`), "pattern" (before the `)` of an arm), "body"
+    backtick = 0  # 1 inside an open backtick
+    cases = []  # one per open case: [state, level]; state "head" (before `in`), "pattern" (before `)`) or "body"
     pattern_at = 0  # where the pattern being read starts in `current`: a pattern is dropped, it runs nothing
+    cmd_from = 0  # where the command being read starts in `current`
+    outer_from = []  # cmd_from of the command around each open $( <( >( or backtick
+    start = True  # a word starts at i: the shell's own rule, which an escaped blank does not meet
     i = 0
     n = len(command)
     quote = None
 
     def flush(op_next):
-        nonlocal current, pending_op, pattern_at
+        nonlocal current, pending_op, pattern_at, cmd_from, outer_from
         segments.append((pending_op, "".join(current), depth, group))
         current = []
         pending_op = op_next
         pattern_at = 0
+        cmd_from = 0
+        outer_from = [0] * len(outer_from)
 
     while i < n:
         ch = command[i]
@@ -368,6 +380,7 @@ def split_segments_depth(command):
         if ch in ("'", '"'):
             quote = ch
             current.append(ch)
+            start = False
             i += 1
             continue
         if ch == "\\" and i + 1 < n:
@@ -380,91 +393,136 @@ def split_segments_depth(command):
             if command[i + 1] != "\n":
                 current.append(ch)
                 current.append(command[i + 1])
+                start = False
             i += 2
             continue
-        if ch == "#" and (i == 0 or command[i - 1] in WORD_ENDS):
+        if model and ch == "#" and start and not backtick and not (kinds and not kinds[-1]):
             j = command.find("\n", i)
             i = n if j < 0 else j  # a comment: nothing in it runs
             continue
-        word = _word_at(command, i) if ch not in WORD_ENDS else ""
-        state = cases[-1] if cases else None
-        if state == "head" and word == "in":
-            cases[-1] = "pattern"
-            current.append(word)
-            pattern_at = len(current)
-            i += len(word)
-            continue
+        word = _word_at(command, i) if start and ch not in WORD_ENDS else ""
+        level = (len(kinds), backtick)
+        state = cases[-1][0] if cases and cases[-1][1] == level else None
+        if state == "head":
+            if word == "in":
+                cases[-1][0] = "pattern"
+                current.append(word)
+                pattern_at = len(current)
+                start = False
+                i += len(word)
+                continue
+            if ch in ";&|\n)`" or ch == "(" and not (current and current[-1] in "$<>"):
+                raise _Confused
         if state == "pattern":
             if word == "esac":
                 cases.pop()
                 current.append(word)
+                start = False
                 i += len(word)
                 continue
+            pattern = "".join(current[pattern_at:])
             if ch == ")":
+                # a substitution in the pattern runs, but main() reads every substitution of the command on its own
                 del current[pattern_at:]  # the pattern (`a|b`, `*/bash`) runs nothing
                 flush(")")  # the arm's commands start here
-                cases[-1] = "body"
+                cases[-1][0] = "body"
+                start = True
                 i += 1
                 continue
-            current.append(ch)  # a pattern: its | and ( are no pipe and no subshell
-            i += 1
-            continue
-        if state == "body" and command.startswith(";;", i) or state == "body" and command.startswith(";&", i):
+            if ch == "|" or ch in "(\n" and not pattern.strip():
+                current.append(ch)  # an alternative, the optional ( in front of a pattern, a newline before it
+                start = ch != "("
+                i += 1
+                continue
+            if ch in ";&`\n(":
+                raise _Confused
+        if state == "body" and command.startswith((";;", ";&"), i):
             step = 3 if command.startswith(";;&", i) else 2
             flush(";")
-            cases[-1] = "pattern"
+            cases[-1][0] = "pattern"
+            start = True
             i += step
             continue
-        if word in COMPOUND_WORDS and _command_position(current, bool(kinds) and not kinds[-1]):
-            if word == "case":
-                cases.append("head")
-            elif word == "esac" and cases:
+        if word in COMPOUND_WORDS and _command_position(current, cmd_from):
+            if word == "case" and model:
+                cases.append(["head", level])
+            elif word == "esac" and model and cases:
+                if state not in ("body", "pattern"):
+                    raise _Confused
                 cases.pop()
             elif word == "{":
                 group += 1
             elif word == "}":
                 group = max(0, group - 1)
-            elif word == "[[":
+            elif word == "[[" and model:
                 end = _test_end(command, i)
+                if end is None:
+                    raise _Confused
                 current.append(command[i:end])  # a test runs no command: kept whole, its | ( ) && included
+                start = False
                 i = end
                 continue
             current.append(word)
+            start = False
             i += len(word)
             continue
         two = command[i:i + 2]
         if two in ("&&", "||"):
             flush(two)
+            start = True
             i += 2
             continue
-        if ch == "&" and (current and current[-1] in ("<", ">") or command[i + 1:i + 2] == ">"):
-            current.append(ch)  # part of a redirection, `2>&1`, `<&3`, `&>file`: no command ends here
+        if ch == "&" and (current and current[-1] in ("<", ">") or command[i + 1:i + 2] == ">") or (
+                ch == "|" and current and current[-1] == ">"):
+            current.append(ch)  # part of a redirection, `2>&1`, `<&3`, `&>file`, `>|file`: no command ends here
+            start = True
             i += 1
             continue
         if two == "|&":
             flush("|")  # `|&` pipes both streams: still a pipe
+            start = True
             i += 2
             continue
         if ch in (";", "|", "&", "\n"):
             flush(ch)
+            start = True
+            i += 1
+            continue
+        if ch == "`":
+            backtick ^= 1
+            current.append(ch)
+            if backtick:
+                outer_from.append(cmd_from)
+                cmd_from = len(current)  # a command starts inside the backticks
+            else:
+                cmd_from = min(outer_from.pop(), len(current)) if outer_from else 0
+            start = bool(backtick)
             i += 1
             continue
         if ch == "(" and current and current[-1] in "$<>":
             kinds.append(False)
             current.append(ch)
+            outer_from.append(cmd_from)
+            cmd_from = len(current)  # a command starts inside $( … )
+            start = True
             i += 1
             continue
         elif ch == ")" and kinds and not kinds[-1]:
             kinds.pop()
             current.append(ch)
+            cmd_from = min(outer_from.pop(), len(current)) if outer_from else 0
+            start = True
             i += 1
             continue
         elif ch == "(":
             kinds.append(True)
             if "".join(current).strip():
                 flush(ch)
+            else:
+                cmd_from = len(current)
             depth += 1
             group += 1
+            start = True
             i += 1
             continue
         elif ch == ")":
@@ -473,10 +531,14 @@ def split_segments_depth(command):
             flush(ch)
             depth = max(0, depth - 1)
             group = max(0, group - 1)
+            start = True
             i += 1
             continue
         current.append(ch)
+        start = ch in WORD_ENDS
         i += 1
+    if model and cases:
+        raise _Confused  # a case left open: its end was not where the model looked for it
     segments.append((pending_op, "".join(current), depth, group))
     return [(op, s.strip(), d, g) for op, s, d, g in segments]
 
@@ -1005,13 +1067,16 @@ def check_segment(raw_segment, depth=0):
     try:
         tokens = strip_wrappers(tokens)
         while tokens and LEAD_REDIRECT_RE.match(tokens[0]):
-            lead.append(tokens.pop(0))
-            if LEAD_REDIRECT_RE.match(lead[-1]).group(1) == "" and tokens:
-                lead.append(tokens.pop(0))  # a bare `>` or `<`: its target is the next word
+            m = LEAD_REDIRECT_RE.match(tokens.pop(0))
+            target = m.group(2)
+            if target == "" and tokens:
+                target = tokens.pop(0)  # a bare operator (`> file`, `<< EOF`): its target is the next word
+            if ">" in m.group(1):
+                lead.append(">" + target)  # an output, or `<>`, which opens the file for writing too
             tokens = strip_wrappers(tokens)
     except Unsafe as exc:
         return "{}: {!r}".format(exc, raw_segment) if ASK_ON_UNREADABLE else None
-    reason = check_system_writes(":", [":"] + [t for t in lead if REDIRECT_RE.match(t) or not LEAD_REDIRECT_RE.match(t)], raw_segment) if lead else None
+    reason = check_system_writes(":", [":"] + lead, raw_segment) if lead else None
     if reason:
         return reason
     if not tokens:
@@ -1315,7 +1380,7 @@ WRITES_EVERY_PATH = ("tee", "mv", "rm", "rmdir", "chmod", "chown", "chgrp", "tru
 WRITES_LAST_PATH = ("cp", "install", "ln")
 REDIRECT_RE = re.compile(r"^(?:\d*|&)>>?\|?(.*)$")
 # A redirection word, output or input (`2>/dev/null`, `>>log`, `<in`, `&>x`, `<<<word`), before the command word.
-LEAD_REDIRECT_RE = re.compile(r"^(?:\d*|&)(?:>>?\|?|<<<|<>|<&|<)(.*)$")
+LEAD_REDIRECT_RE = re.compile(r"^(?:\d*|&)(>>?\|?|<<<|<<-?|<>|<&|<)(.*)$")
 
 
 def resolve(path):
@@ -2447,8 +2512,9 @@ def follow_cd(text):
         tokens = shlex.split(text, posix=True)
     except ValueError:
         return
-    while tokens and tokens[0] in RESERVED_PREFIXES:
-        tokens = tokens[1:]
+    while tokens and (tokens[0] in RESERVED_PREFIXES or LEAD_REDIRECT_RE.match(tokens[0])):
+        m = LEAD_REDIRECT_RE.match(tokens[0])
+        tokens = tokens[2:] if m and m.group(2) == "" else tokens[1:]  # `2>/dev/null cd x`, `> log cd x`
     if not tokens or tokens[0] not in ("cd", "pushd"):
         return
     args = [t for t in tokens[1:] if t not in ("-P", "-L", "--")]
@@ -2835,13 +2901,19 @@ def split_heredocs(command):
             body.append(lines[j])
             j += 1
         before = line[:m.start()]
+        # The command in front of `<<`: `(bash <<EOF`, `f() { bash <<EOF`, `a) bash <<EOF`; and a group that the
+        # heredoc feeds, `{ bash; } <<EOF`, `(cd x && bash) <<EOF`, read whole as one pipe stage.
         try:
-            last = split_segments(before)  # `(bash <<EOF`, `f() { bash <<EOF`, `a) bash <<EOF`: the shell is the program
-            words = strip_wrappers(shlex.split(last[-1][1], posix=True)) if last else []
+            pieces = split_segments_depth(before)
+            segs = [(op, text) for op, text, _depth, _group in pieces]
+            texts = [segs[-1][1]] if segs else []
+            if segs and (not texts[0] or texts[0].split()[:1] == ["}"]):
+                texts += stage_before(segs, [group for _op, _text, _depth, group in pieces], len(segs) - 1)[0]
+            commands = [strip_wrappers(shlex.split(text, posix=True)) for text in texts if text]
         except (ValueError, Unsafe):
-            words = []
-        if words and program_name(words[0]) in ("bash", "sh", "zsh", "dash", "ksh") and not any(
-            w == "-c" for w in words[1:]):
+            commands = []
+        if any(words and program_name(words[0]) in ("bash", "sh", "zsh", "dash", "ksh") and not any(
+                w == "-c" for w in words[1:]) for words in commands):
             shell_bodies.append("\n".join(body))
         i = j + 1
     return "\n".join(out), shell_bodies
@@ -2918,10 +2990,11 @@ sys.exit(0)
 PYEOF
 
 # `-I` (isolated mode): no script directory and no current directory on sys.path, and PYTHON* variables
-# and user site-packages are ignored. Without it `-c` puts the CURRENT directory first on sys.path, so a
-# json.py or shlex.py planted in whatever directory a command runs in (a freshly cloned or downloaded
-# tree) would execute inside this hook on every Bash call. The hook never changes directory.
-py_out="$("$PY" -I -c "$py_script" <<<"$input" 2>/dev/null)"
+# and user site-packages are ignored. Without it a json.py or shlex.py planted in whatever directory a command
+# runs in (a freshly cloned or downloaded tree) could execute inside this hook on every Bash call. The hook never
+# changes directory. The analysis reaches Python through descriptor 3, not as a `-c` argument: Linux refuses a
+# single argument longer than 128 KiB (exit 126), and the analysis grew past that on 2026-12-16.
+py_out="$("$PY" -I /dev/fd/3 3<<<"$py_script" <<<"$input" 2>/dev/null)"
 py_status=$?
 
 # A failure is almost always this file being rewritten while it ran (an edit of the guard in another session):
@@ -2931,7 +3004,7 @@ if [ "$py_status" -ne 0 ] || [ -z "$py_out" ]; then
   fresh="$(sed -n "/^IFS= read -r -d '' py_script <<'PYEOF' || true\$/,/^PYEOF\$/p" "${BASH_SOURCE[0]}" 2>/dev/null | sed '1d;$d')"
   if [ -n "$fresh" ]; then
     other="$(command -v python3 2>/dev/null || true)"  # the second try also uses the other interpreter
-    py_out="$("${other:-$PY}" -I -c "$fresh" <<<"$input" 2>/dev/null)"
+    py_out="$("${other:-$PY}" -I /dev/fd/3 3<<<"$fresh" <<<"$input" 2>/dev/null)"
     py_status=$?
   fi
 fi
