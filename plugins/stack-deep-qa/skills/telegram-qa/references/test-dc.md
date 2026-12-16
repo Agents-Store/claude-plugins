@@ -22,7 +22,7 @@ Every Telegram test step of the public core runs against Telegram's TEST environ
 
 The application's own `api_id` and `api_hash` (`TG_TEST_API_ID`, `TG_TEST_API_HASH`, from the Telegram developer tools of the operator) reach the container by name only.
 
-## What the live check of 2026-12-16 settled, and what stays pending (task 20)
+## What the live check of 2026-12-16 settled, and what stays pending, UNVERIFIED (task 20)
 
 The offline class ran on this machine (the relay in record mode, a seeded pair of aiogram bots, no outbound traffic). The test-DC class did not run: the owner has not supplied `TG_TEST_API_ID` and
 `TG_TEST_API_HASH`, so every item below that needs the test environment is **pending**, never passed. Evidence is in `tests/fixtures/telegram/live/` and `tests/live/test_live_telegram.py`.
