@@ -250,7 +250,7 @@ mutant $B guard-bash.sh "heredocs: a body a shell reads is checked" '        ret
     return [] if quoted' '        return []
     return [] if quoted'
 mutant $B guard-bash.sh "heredocs: ssh reads its body" '(?:bash|sh|zsh|dash|ksh|ssh)' '(?:bash|sh|zsh|dash|ksh)'
-mutant $B guard-bash.sh "heredocs: a shell in the heredoc's pipeline reads the body" '    if any(SHELL_WORD_RE.search(piece) for piece in _pipeline_of(context, at)):' '    if False:'
+mutant $B guard-bash.sh "heredocs: a shell in the heredoc's pipeline reads the body" '    if any(_names_shell(piece) for piece in _pipeline_of(context, at)):' '    if False:'
 mutant $B guard-bash.sh "heredocs: the lines a heredoc continues count" '    while k > 0 and text[k - 1] == "\\":' '    while False:'
 mutant $B guard-bash.sh "heredocs: what follows << counts" '        after = split_segments_depth(context[at:], aside=False)' '        after = []'
 mutant $B guard-bash.sh "heredocs: a command after the heredoc's pipeline reads nothing" '            if k and op != "|":
