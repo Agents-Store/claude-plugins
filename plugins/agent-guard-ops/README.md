@@ -61,7 +61,7 @@ The settings file itself is a guarded path: a write to `~/.claude/settings.json`
 
 ## Limits
 
-This is a tripwire for the agent's own commands, not a sandbox. Not modelled: what a script file does once it runs, functions and aliases defined earlier in the session, variables set earlier in the same command, git aliases, arithmetic evaluation. Claude Code's permission rules (`permissions` in `settings.json`) are the real boundary. See the header of `hooks/guard-bash.sh` for the full list.
+This is a tripwire for the agent's own commands, not a sandbox. Not modelled: what a script file does once it runs, functions and aliases defined earlier in the session, variables set earlier in the same command, git aliases, arithmetic evaluation. A command inside `{ … }`, `( … )`, a function body or a case arm, and what `exec` or `coproc` runs, is read like any other. Claude Code's permission rules (`permissions` in `settings.json`) are the real boundary. See the header of `hooks/guard-bash.sh` for the full list.
 
 ## Tests
 

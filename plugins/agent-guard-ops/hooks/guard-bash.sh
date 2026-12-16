@@ -7,7 +7,8 @@
 # the permission rules and the auto-mode classifier, because a guard that asks on every `$(...)` is approved blindly,
 # which protects nothing. So ASK_ON_UNREADABLE below is False.
 # Not modelled: what a script FILE does once it runs, functions and aliases defined earlier in the session, variables
-# set earlier in the same command line.
+# set earlier in the same command line. Read like plain commands: the inside of `{ … }`, `( … )`, a function body, a
+# case arm, `$( … )`, and what `exec`, `coproc`, `time`, `nohup`, `sudo`, `env` and `xargs` run.
 #
 # WHAT THIS IS. A best-effort TRIPWIRE for the agent's own commands, not a sandbox: it makes the agent stop and ask
 # before the common destructive ones (force pushes, `rm -rf`, volume deletes, `pkill`). Claude Code's permission rules
@@ -244,6 +245,11 @@ def allow():
 
 
 def split_segments(command):
+    """The (operator_before, text) pairs of split_segments_depth, without the depth."""
+    return [(op, text) for op, text, _depth in split_segments_depth(command)]
+
+
+def split_segments_depth(command):
     """Split on unquoted &&, ||, ;, |, & and newlines, tracking quote state by
     hand so an operator character INSIDE a quoted string (a commit message, a
     SQL string passed to psql -c) never causes a false split: a `git commit -m "<a destructive command>"` is one
@@ -254,10 +260,20 @@ def split_segments(command):
     segment's stdin came from a pipe" (operator_before == "|") apart from
     "this segment is just the next command in a && chain", which matters for
     detecting SQL piped into a database client's stdin rather than passed on
-    its command line."""
+    its command line.
+
+    A bare unquoted ( and ) split too, and each piece carries the subshell DEPTH it runs at: the commands of a
+    subshell `( … )`, a function body `f() { … }`, a case arm `a) …` and an array are checked one by one, where `(rm`
+    used to be read as the program name and passed (2026-12-16). `$(`, `<(` and `>(` stay inside their word, as before:
+    substitutions() checks what runs in them, and FETCH_AND_RUN_RE, which reads the whole word, still sees a download.
+    A ( right after a pipe keeps the pipe as the operator of what follows, so `… | (psql db)` is still a pipe into
+    psql. The depth lets main() end a `cd` made inside a subshell when the subshell ends. `{` and `}` are words, not
+    characters: strip_wrappers drops them."""
     segments = []
     current = []
     pending_op = None
+    depth = 0
+    kinds = []  # one per open "(": True = a bare ( that split the command, False = $( <( >( kept in the word
     i = 0
     n = len(command)
     quote = None
@@ -297,21 +313,49 @@ def split_segments(command):
             continue
         two = command[i:i + 2]
         if two in ("&&", "||"):
-            segments.append((pending_op, "".join(current)))
+            segments.append((pending_op, "".join(current), depth))
             current = []
             pending_op = two
             i += 2
             continue
         if ch in (";", "|", "&", "\n"):
-            segments.append((pending_op, "".join(current)))
+            segments.append((pending_op, "".join(current), depth))
             current = []
             pending_op = ch
             i += 1
             continue
+        if ch == "(" and current and current[-1] in "$<>":
+            kinds.append(False)
+            current.append(ch)
+            i += 1
+            continue
+        if ch == ")" and kinds and not kinds[-1]:
+            kinds.pop()
+            current.append(ch)
+            i += 1
+            continue
+        if ch == "(":
+            kinds.append(True)
+            if "".join(current).strip():
+                segments.append((pending_op, "".join(current), depth))
+                current = []
+                pending_op = ch
+            depth += 1
+            i += 1
+            continue
+        if ch == ")":
+            if kinds:
+                kinds.pop()
+            segments.append((pending_op, "".join(current), depth))
+            current = []
+            pending_op = ch
+            depth = max(0, depth - 1)
+            i += 1
+            continue
         current.append(ch)
         i += 1
-    segments.append((pending_op, "".join(current)))
-    return [(op, s.strip()) for op, s in segments if s.strip()]
+    segments.append((pending_op, "".join(current), depth))
+    return [(op, s.strip(), d) for op, s, d in segments if s.strip()]
 
 
 SQL_DANGER_RE = re.compile(
@@ -470,9 +514,9 @@ def skip_options(t, with_value=()):
     return t
 
 
-# Words the shell puts in front of the next command (`if true; then rm …`, `for … do rm …`, `! rm …`): the command
-# that runs is the one behind them.
-RESERVED_PREFIXES = ("then", "else", "elif", "do", "if", "while", "until", "!")
+# Words the shell puts in front of the next command (`if true; then rm …`, `for … do rm …`, `! rm …`, `{ rm …; }`):
+# the command that runs is the one behind them. `}` stands in front of a redirection of the whole group.
+RESERVED_PREFIXES = ("then", "else", "elif", "do", "if", "while", "until", "!", "{", "}")
 
 # xargs options (GNU findutils): flags, options that take a value, and options with an optional ATTACHED value.
 XARGS_SHORT_FLAGS = "0oprtx"
@@ -606,6 +650,13 @@ def strip_wrappers(tokens):
             t = t[1:]
         elif t[0] in RESERVED_PREFIXES:
             t = t[1:]
+        elif t[0] == "function":
+            t = t[2:]  # `function NAME { … }`: the body follows the name
+        elif t[0] == "coproc":
+            # `coproc cmd args` runs cmd; `coproc NAME { cmd; }` names the group first
+            t = t[2:] if len(t) > 2 and t[2] == "{" else t[1:]
+        elif prog == "exec":
+            t = skip_options(t[1:], ("-a",))  # `exec cmd` replaces the shell with cmd
         elif prog in ("nohup", "noglob", "builtin"):
             t = t[1:]
             if t and t[0] == "--":
@@ -2241,6 +2292,8 @@ def follow_cd(text):
         tokens = shlex.split(text, posix=True)
     except ValueError:
         return
+    while tokens and tokens[0] in RESERVED_PREFIXES:
+        tokens = tokens[1:]
     if not tokens or tokens[0] not in ("cd", "pushd"):
         return
     args = [t for t in tokens[1:] if t not in ("-P", "-L", "--")]
@@ -2670,13 +2723,19 @@ def main():
     start_cwd = CWD
     for text in [command] + shell_bodies + substitutions(command):
         CWD = start_cwd
-        segments = split_segments(text)
-        for op, seg in segments:
+        pieces = split_segments_depth(text)
+        outer = []  # the directory outside each open subshell: a `cd` inside ( … ) ends with it
+        for op, seg, depth in pieces:
+            while len(outer) > depth:
+                CWD = outer.pop()
+            while len(outer) < depth:
+                outer.append(CWD)
             reason = check_piped_interpreter(op, seg) or check_segment(seg)
             if reason:
                 ask(reason)
                 return
             follow_cd(seg)
+        segments = [(op, seg) for op, seg, _depth in pieces]
         reason = check_sql_piped_into_psql(segments) or check_exfil_pipeline(segments)
         if reason:
             ask(reason)

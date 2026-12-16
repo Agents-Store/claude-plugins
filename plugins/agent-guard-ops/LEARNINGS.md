@@ -2,6 +2,18 @@
 
 Fixes, corrections and discoveries made while using this plugin. Newest first.
 
+## 2026-12-16 — hooks: a command inside a group, a subshell or a function body passed unread
+
+**Problem:** the deletion of a system folder wrapped in `{ …; }`, `( … )`, a function body `f() { …; }`, a case arm,
+`coproc` or `exec` passed without a prompt, while the same deletion alone asked. The splitter cut a command only at
+`;`, `|`, `&&`, `||`, `&` and newlines, so the program word was `{` or `(rm`, which no check knows.
+**Fix:** a bare `(` and `)` split the command too, and each piece carries its subshell depth, so a `cd` inside
+`( … )` ends with the subshell; `$(`, `<(` and `>(` stay inside their word as before. `{`, `}`, `function NAME`,
+`coproc` and `exec` are dropped in front of the command they run. 40 cases, 24 of them asks, and 9 mutants.
+**Root cause:** the guard was tested on simple commands and on the forms of a word, not on the compound commands of
+the shell grammar.
+**Severity:** High
+
 ## 2026-12-15 — tests: a case label ran its own sample command and deleted a system folder of a server
 
 **Problem:** the sample commands stand in the bash source of `tests/guard-bash.test.sh`. A new case, not published yet,

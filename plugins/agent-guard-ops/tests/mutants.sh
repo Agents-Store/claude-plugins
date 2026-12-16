@@ -131,6 +131,19 @@ mutant $B guard-bash.sh "nginx: a glued value is read (-squit)"         'value =
 mutant $B guard-bash.sh "nginx: -s stop asks"                           'if ch == "s" and value in ("stop", "quit"):' 'if False:'
 mutant $B guard-bash.sh "nginx: -e takes a value (-e/tmp/pp.log)"   'if ch in "se":' 'if ch in "s":'
 mutant $B guard-bash.sh "nginx: silent inside docker exec"              'if prog in NGINX_PROGRAMS and not IN_CONTAINER:' 'if prog in NGINX_PROGRAMS:'
+# groups, subshells, function bodies and case arms (2026-12-16); the names hold no dollar sign, they are bash text
+mutant $B guard-bash.sh "groups: a bare ( splits the command"          '            kinds.append(True)
+            if "".join(current).strip():' '            kinds.append(True)
+            current.append(ch); i += 1; continue
+            if "".join(current).strip():'
+mutant $B guard-bash.sh "groups: { and } are reserved words"           '"until", "!", "{", "}")' '"until", "!")'
+mutant $B guard-bash.sh "groups: function NAME is skipped"             'elif t[0] == "function":' 'elif False:'
+mutant $B guard-bash.sh "groups: coproc runs its command"              'elif t[0] == "coproc":' 'elif False:'
+mutant $B guard-bash.sh "groups: exec runs its command"                'elif prog == "exec":' 'elif False:'
+mutant $B guard-bash.sh "groups: a cd in a subshell ends with it"      '                CWD = outer.pop()' '                outer.pop()'
+mutant $B guard-bash.sh "groups: substitutions stay in their word"     'if ch == "(" and current and current[-1] in "$<>":' 'if False:'
+mutant $B guard-bash.sh "groups: a ( after a pipe keeps the pipe"      '            if "".join(current).strip():' '            if True:'
+mutant $B guard-bash.sh "groups: a cd behind { is followed"            '    while tokens and tokens[0] in RESERVED_PREFIXES:' '    while False:'
 wait
 for v in $(seq 1 "$n"); do cat "$D/$v.verdict"; done
 ! cat "$D"/*.verdict | grep -q '^\(SURVIVED\|BAD\)'

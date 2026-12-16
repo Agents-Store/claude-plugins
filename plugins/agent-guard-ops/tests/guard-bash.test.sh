@@ -630,4 +630,49 @@ check "a relative item is ignored (not a path of the host)" 'echo x >> data/rela
 check "~ in an item means the home"              'echo x >> ~/data/example-home/y' ask
 CFG_PRODUCTION_PATHS="$(tok '["@PROD@","@EXTRA@"]')"
 
+# 2026-12-16: a command inside { … }, ( … ), a function body or a case arm was read as the program "{" or "(rm" and
+# passed. Labels stay in single quotes and hold no dollar sign: a label is bash text too (LEARNINGS 2026-12-15).
+echo "=== groups, subshells, function bodies and case arms are read like plain commands"
+check 'brace group'                              '{ @RMRF@ @ETC@; }' ask
+check 'subshell with spaces'                     '( @RMRF@ @ETC@ )' ask
+check 'subshell without spaces'                  '(@RMRF@ @ETC@)' ask
+check 'subshell with a redirection after it'     '(@RMRF@ @ETC@) 2>/dev/null' ask
+check 'nested subshells'                         '((@RMRF@ @ETC@) )' ask
+check 'subshell inside a substitution'           'echo $( (@RMRF@ @ETC@) )' ask
+check 'brace group after &&'                     'true && { @RMRF@ @ETC@; }' ask
+check 'subshell after a pipe'                    'echo x @P@ (@RMRF@ @ETC@)' ask
+check 'function body, f()'                       'f(){ @RMRF@ @ETC@;}; f' ask
+check 'function body, f ()'                      'f () { @RMRF@ @ETC@; }; f' ask
+check 'function body, function f'                'function f { @RMRF@ @ETC@; }; f' ask
+check 'function body, function f()'              'function f() { @RMRF@ @ETC@; }; f' ask
+check 'if with a subshell condition'             'if ( @RMRF@ @ETC@ ); then :; fi' ask
+check 'while with a brace group condition'       'while { @RMRF@ @ETC@; }; do :; done' ask
+check 'case arm'                                 'case x in a) @RMRF@ @ETC@;; esac' ask
+check 'coproc'                                   'coproc @RMRF@ @ETC@' ask
+check 'named coproc with a group'                'coproc w { @RMRF@ @ETC@; }' ask
+check 'exec'                                     'exec @RMRF@ @ETC@' ask
+check 'cd inside a subshell'                     '(cd @ETC@ && @RMRF@ ssh)' ask
+check 'force push in a brace group'              '{ git push --force origin main; }' ask
+check 'volume rm in a subshell'                  '( docker volume rm x )' ask
+check 'SQL piped into a subshell psql'           'echo "DROP TABLE calls;" @P@ (psql crm)' ask
+check 'a cd in a subshell ends with it'          '(cd /tmp/x && true); @RMRF@ .' ask
+check 'brace group output into a system file'    '{ echo x; } > @ETC@/hosts' ask
+echo "=== the same shapes with harmless commands: no prompt"
+check 'brace group, harmless'                    '{ echo hi; }' allow
+check 'subshell, harmless'                       '( echo hi )' allow
+check 'function, harmless'                       'f() { ls; }; f' allow
+check 'function keyword, harmless'               'function f { ls; }' allow
+check 'case arm, harmless'                       'case x in a) echo a;; esac' allow
+check 'coproc, harmless'                         'coproc sleep 1' allow
+check 'exec, harmless'                           'exec bash' allow
+check 'exec with redirections only'              'exec >/tmp/x.log 2>&1' allow
+check 'array assignment'                         'arr=(a b c); echo ok' allow
+check 'process substitution'                     'diff <(sort a) <(sort b)' allow
+check 'output process substitution'              'tee >(gzip > out.gz) < in' allow
+check 'arithmetic command'                       '((i++)); echo ok' allow
+check 'scratch delete in a subshell'             '(@RMRF@ /tmp/x)' allow
+check 'parentheses in a quoted commit message'   'git commit -m "fix(guard): read ( and { groups"' allow
+check 'regex group in a test'                    '[[ x =~ ^(a@P@b)$ ]] && echo y' allow
+check 'a cd in a brace group stays'              '{ cd /tmp/x; }; @RMRF@ .' allow
+
 finish guard-bash.test.sh
