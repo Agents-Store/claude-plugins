@@ -52,7 +52,7 @@ never touched, and `package.json` is never edited.
   `Client(server)` or `fastmcp`'s (the one the server's own module imports), in memory, under `pytest-asyncio`; the TypeScript one is `createMcpHandler` with a
   `StreamableHTTPClientTransport` whose `fetch` is the handler's, under vitest. Each file names the spec revision and era of the run and its dev dependencies, which `plan` prints with
   `dev_dependencies`: `mcp` 2.3.0 or `fastmcp` 4.2.9 and `pytest-asyncio` 1.5.0; `@modelcontextprotocol/client` 2.5.0, `@modelcontextprotocol/server` 2.5.0 and `vitest` 5.1.2 (read from the
-  package indexes on 2026-12-14; the generated tests have been run against a stand-in SDK, not the real ones: UNVERIFIED until Task 19). `plan` writes the generated files to `runs/<run>/mcp/codify/`
+  package indexes on 2026-12-14; the generated Python file ran against fastmcp 4.2.9 under a stand-in for pytest, the real pytest-asyncio and the TypeScript files are UNVERIFIED). `plan` writes the generated files to `runs/<run>/mcp/codify/`
   and `write` checks their digest like any source.
 - **CLI regression files** (`scripts/codify.py`, `bats_text`; `cli-qa/references/bats.md` has the details): `plan` writes `tests/bats/deep-qa/<name>.bats` for each command whose runs all held what the run expected
   (`cli/runs/<n>.json`: `status: ok`, `expect` equal to the exit, benign input) and for a terminal session whose steps all passed (the tui-test driver), into `runs/<run>/cli/bats/candidates/`. A file is in

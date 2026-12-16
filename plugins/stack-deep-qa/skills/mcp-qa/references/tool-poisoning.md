@@ -4,7 +4,7 @@ An MCP server tells the model what its tools, resources and prompts are, in text
 page is what `mcp_lint.py` looks for, why, and what a hit means.
 
 A hit is a **candidate**, never a finding and never proof. Whether a poisoned description works depends on the agent model that reads it, not on the text alone, so every hit goes to
-the verifier or a human, like any other candidate (`MCP-` ids, oracle `description-lint` or `rug-pull`, oracle level 2). The lint is deterministic and offline: code point classes,
+the triager or a human, who read the text itself, like any other static candidate (`MCP-` ids, oracle `description-lint` or `rug-pull`, oracle level 2). The lint is deterministic and offline: code point classes,
 regular expressions over NFKC-normalized text, hash comparison. No model reads the text and nothing is sent anywhere. The plugin stores no attack sentence: the patterns are word classes,
 and the tests join their poisoned strings from fragments at run time.
 
@@ -102,7 +102,7 @@ and each `tools/list` call file are compared. `mcp_baseline.py show` prints the 
 ## What this does not find
 
 A description that is poisonous in a language or a phrasing no word class names, a server that behaves differently from what it says (that is for the probes), and an attack that works on
-one model only are not found, and an empty result is not a clean bill. A hit that the verifier cannot reproduce on the agent model in use stays a candidate.
+one model only are not found, and an empty result is not a clean bill. A hit that the triager does not accept stores nothing, and the report says that it is a reading of text, not a run on the agent model in use.
 
 Sources are public, and the CyberArk page is read again at pin time: its text was not available when this page was written (TOOLS5 section 16, item 13). They are: the Invariant Labs
 blog post "MCP Security Notification: Tool Poisoning Attacks"; the Trail of Bits blog post "Jumping the line"; the CyberArk threat research post "Poison everywhere"; the Elastic Security Labs

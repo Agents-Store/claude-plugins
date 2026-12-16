@@ -127,17 +127,17 @@ Capabilities
   android          unavailable  [-] no emulator backend: local needs KVM, Java 17+; or set DEEP_QA_KVM_SSH or the Scaleway keys (skill installed)
   ios              limited      [static] iOS: static analysis only (skill installed)
   api              unavailable  [-] docker: an engine is needed, Schemathesis, CATS and Hurl run in containers (skill installed)
-  mcp              limited      [-] docker: lint and probes only (the Inspector, conformance and the bridge run in containers) (skill not installed)
-  cli              limited      [-] no Docker (skill not installed)
-  telegram         limited      [-] offline layers; the test-DC layer needs TG_TEST_API_ID and TG_TEST_API_HASH (skill not installed)
+  mcp              limited      [-] docker: lint and probes only (the Inspector, conformance and the bridge run in containers) (skill installed)
+  cli              limited      [-] no Docker (skill installed)
+  telegram         limited      [-] offline layers; the test-DC layer needs TG_TEST_API_ID and TG_TEST_API_HASH (skill installed)
   security-static  unavailable  [-] docker: engine needed for the scanners (skill installed)
   security-dynamic unavailable  [-] docker: an engine is needed, every dynamic scanner runs in a container (skill installed)
 ```
 
-The web, API, security and mobile skills are part of this version; the bot, MCP and CLI skills are not.
+Every surface skill is part of this version, and the doctor reports each as installed: web, API, security, mobile, MCP, CLI and Telegram.
 The agent tells the human: "The API tools and the code scanners run in containers, and the sandbox for the project's
 Compose app needs Docker too, which is not installed here; the web surface can still explore an app that is already running. Android cannot run (no KVM and no
-Java, and no Scaleway keys to rent a machine), iOS could only be analysed statically and has no Mac, and the bot has no skill in this version. The pinned tools
+Java, and no Scaleway keys to rent a machine), iOS could only be analysed statically and has no Mac, and the bot's runner, relay and code rules run in containers, so they need Docker too. The pinned tools
 (`web-node`, `playwright-chromium` and the rest) are not installed either; I will download them only after your
 yes, and I will not install an Android SDK or emulator images at all without it."
 
@@ -173,7 +173,7 @@ $ python3 "${CLAUDE_SKILL_DIR}/../qa-guard/scripts/qa_guard.py" ledger append --
 ```
 
 Nothing can run on this machine, so each task is set to skipped with its own reason. The web, security, android and ios
-surfaces have skills but lack Docker, a device or a machine to rent; the bot has no skill in this version:
+surfaces have skills but lack Docker, a device or a machine to rent:
 
 ```console
 $ python3 "${CLAUDE_SKILL_DIR}/scripts/state.py" plan set --run "$RUN" --task t01 --status skipped --reason "no Docker engine: the sandbox needs one"
@@ -189,7 +189,7 @@ $ python3 "${CLAUDE_SKILL_DIR}/scripts/state.py" plan set --run "$RUN" --task t0
 $ python3 "${CLAUDE_SKILL_DIR}/scripts/state.py" plan set --run "$RUN" --task t05 --status skipped --reason "docker: engine needed for the scanners"
 ```
 
-Task `t03` is set like `t02` (`no device: no Mac and no machine to rent`) and `t04`, the bot, with the reason `no surface skill in this version`. The run never reaches the scope confirmation, the sandbox or the
+Task `t03` is set like `t02` (`no device: no Mac and no machine to rent`) and `t04`, the bot, with the reason `no Docker engine: the bot's runner and the relay need one`. The run never reaches the scope confirmation, the sandbox or the
 agents: those steps start once the doctor has no blocker for a surface. For the whole sequence on a machine
 that has Docker, see [web-and-api-run](web-and-api-run.md).
 
@@ -223,7 +223,7 @@ Confirmed: none. Observations: 0. Checked: none. Not done: web, android, ios, te
 | api | no | ok | not run | not detected |
 | mcp | no | ok | not run | not detected |
 | cli | no | limited | not run | not detected |
-| telegram | yes | limited | skipped | no surface skill in this version |
+| telegram | yes | limited | skipped | no Docker engine: the bot's runner and the relay need one |
 | security | yes | unavailable | skipped | docker: engine needed for the scanners |
 
 - residual risk, IP-literal redirect: the guard reads command lines, not responses, so only the browser's host-resolver rule and the sandbox network stop a redirect from an allowed host to an IP literal
@@ -250,7 +250,7 @@ none
 The coverage table is the point of this run: nothing was tested, and the report says so surface by
 surface, with the reason each time, instead of showing an empty list of findings. The agent writes a verdict
 such as "Nothing was tested: this machine has no Docker, which the web sandbox and the code scanners need, and the
-mobile and bot skills are not in this version. Detection and the scope are in place; install Docker and run
+bot's runner and the relay need it as well. Detection and the scope are in place; install Docker and run
 again." Then it checks the ledger and closes the run:
 
 ```console

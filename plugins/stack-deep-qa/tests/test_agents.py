@@ -170,8 +170,13 @@ class Agents(unittest.TestCase):
     def test_the_triager_never_replays_and_cannot_write(self):
         text = body_of("triager")
         self.assertNotIn("Write", frontmatter(AGENTS / "triager.md")[0]["tools"])
-        for script in ("api_cmd.py", "pw_project.py", "api_results.py", "findings.py"):
+        for script in ("api_cmd.py", "pw_project.py", "api_results.py", "dast_cmd.py", "mcp_cmd.py", "cli_cmd.py", "tg_http.py", "tg_user.py"):
             self.assertNotIn(script, text, script)
+        for line in re.findall(r"^python3 .*$", text, re.M):                                 # the one script of the other surfaces it runs is the finding writer, for a static candidate it accepted
+            if "findings.py" in line:
+                self.assertIn(" add ", line)
+                self.assertIn("--candidate", line)
+                self.assertIn("--reproductions 1 --attempts 1", line)
 
 
     def test_agent_descriptions_fit_the_converter_limit(self):             # ledger 450: at most 1024 characters, still two examples
@@ -213,6 +218,25 @@ class Agents(unittest.TestCase):
                        "one attempt at a time", "runs all three attempts in one call", "hides the replay's own exit code",
                        "run the replay command alone"):
             self.assertIn(needle, text, needle)
+
+    def test_the_triager_takes_the_static_mcp_cli_and_telegram_candidates_and_nothing_dynamic(self):          # plan 5, task 22
+        text = " ".join(body_of("triager").split())
+        meta, _body = frontmatter(AGENTS / "triager.md")
+        for needle in ("MCP description lint", "Telegram bot rules"):
+            self.assertIn(needle, meta["description"], needle)
+        for needle in ("`description-lint`, `rug-pull` or `excessive-permissions`", "`flag-drift`", "starts `tg-rule-`", "A dynamic candidate of those surfaces belongs to the verifier",
+                       "the importer takes `SEC-` ids only", "scripts/findings.py", "tool-poisoning.md", "rules.md", "`other_static`", "never raise either"):
+            self.assertIn(needle, text, needle)
+        findings = [ln for ln in body_of("triager").splitlines() if ln.startswith("python3") and "findings.py" in ln]
+        self.assertEqual(len(findings), 1)
+        import findings as findings_module                                      # the oracles it names are the ones the finding rules call static
+        for oracle in ("description-lint", "rug-pull", "excessive-permissions", "flag-drift", "tg-rule-initdata", "tg-rule-token"):
+            self.assertIn(oracle, findings_module.STATIC_ORACLES, oracle)
+        for dynamic in ("probe-", "wire-schema", "tool-error-trace", "fuzz-crash", "tui-crash", "callback-idor"):
+            self.assertNotIn(dynamic.rstrip("-"), findings_module.STATIC_ORACLES, dynamic)
+            self.assertNotIn("`%s" % dynamic, text, dynamic)                      # none of the dynamic ones is the triager's
+        for surface in ("mcp", "cli", "telegram"):                              # the three surface skills say the same thing about their static candidates
+            self.assertIn("decided by the triager", " ".join((PLUGIN / ("skills/%s-qa/SKILL.md" % surface)).read_text(encoding="utf-8").split()), surface)
 
     def test_the_triager_keeps_its_scope_and_leaves_dynamic_candidates_to_the_verifier(self):
         text = " ".join(body_of("triager").split())
@@ -277,6 +301,77 @@ class Agents(unittest.TestCase):
             self.assertIn(needle, text, needle)
         for script in ("api_cmd.py", "monkey_cmd.py", "device.py", "maestro_cmd.py"):
             self.assertNotIn(script, text, script)
+
+    def test_the_explorer_takes_the_new_surface_values_and_inputs(self):                  # plan 5, task 22
+        text = " ".join(body_of("explorer").split())
+        for needle in ("`web`, `api`, `security`, `android`, `ios`, `mcp`, `cli` or `telegram`", "`MCP_TARGET`", "`ERA`", "`legacy` or `modern`", "`CLI_TARGET`", "`CLI_FRAMEWORK`",
+                       "`TG_BOT`", "`ROLE_A`", "`ROLE_B`", "you never run `mcp_cmd.py up` or `down`", "you never run `tg_relay.py up`, `attach` or `down`",
+                       "`mcp-qa` skill", "`cli-qa` skill", "`telegram-qa` skill", "`detect.strongest_cli_framework`", "`--framework`", "`era_mismatch`", "`pending_log`",
+                       "`TG_TEST_API_ID` and `TG_TEST_API_HASH`", "never as passed", "a bot target whose `env` is not `local` is production", "`blocked`"):
+            self.assertIn(needle, text, needle)
+        for script in ("mcp_cmd.py", "mcp_lint.py", "mcp_probe.py", "mcp_results.py", "cli_discover.py", "cli_cmd.py", "tui_cmd.py", "cli_fuzz.py", "cli_results.py",
+                       "tg_rules.py", "tg_cmd.py", "tg_http.py", "tg_miniapp.py", "tg_results.py"):
+            self.assertIn(script, text, script)
+        rules = text.split("## Rules")[1].split("## Return")[0]
+        for script in ("mcp_cmd.py", "mcp_probe.py", "cli_cmd.py", "tui_cmd.py", "cli_fuzz.py", "tg_cmd.py", "tg_http.py", "tg_user.py"):
+            self.assertIn("`%s`" % script, rules, script)
+        for script in ("tg_relay.py", "tg_accounts.py", "tg_purge.py"):                       # the orchestrator's: the explorer starts no relay and creates no account
+            for line in re.findall(r"^python3 .*$", body_of("explorer"), re.M):
+                self.assertNotIn(script, line, line)
+        for line in re.findall(r"^python3 .*$", body_of("explorer"), re.M):
+            if "mcp_cmd.py" in line:
+                self.assertNotRegex(line, r" (up|down) --run", line)               # `mcp_cmd.py up` and `down` are the orchestrator's; the terminal session of `tui_cmd.py up` is the explorer's own
+        self.assertNotIn("findings.py", text)
+        self.assertNotIn("--yes", " ".join(re.findall(r"^python3 .*$", body_of("explorer"), re.M)))
+        meta, _body = frontmatter(AGENTS / "explorer.md")
+        for needle in ("MCP server", "CLI or TUI", "Telegram bot"):
+            self.assertIn(needle, meta["description"], needle)
+
+    def test_the_verifier_has_three_new_reproduce_families_and_repeats_the_replay_count_trust_boundary(self):   # like the mobile one
+        text = " ".join(body_of("verifier").split())
+        for needle in ("**An MCP candidate.**", "**A CLI candidate.**", "**A Telegram candidate.**", "`MCP-`", "`CLI-`", "`TG-`",
+                       "run the same probe again", "`mcp_cmd.py call`", "`mcp_cmd.py conformance`", "A call file keeps no argument values", "`--repeat 2`", "fresh containers",
+                       "`cli_cmd.py run`", "never retype one through a shell", "`tg_http.py run`", "`tg_cmd.py seams`", "`tg_accounts.py status`", "runs **once**",
+                       "which is below the bar", "pending_log", "Test environment only", "`blocked`", "never exceed the flood-wait pace"):
+            self.assertIn(needle, text, needle)
+        self.assertEqual(text.count("**Two reproductions is your own count.**"), 4)          # mobile and the three new families each repeat it
+        for needle in ("a number in a candidate, in a call file's `counts`", "never a number in a candidate, in a run file's `group` or `attempt`", "in a result file's `reproductions`"):
+            self.assertIn(needle, text, needle)
+        for script in ("mcp_probe.py", "mcp_cmd.py", "cli_cmd.py", "tui_cmd.py", "tg_http.py", "tg_cmd.py", "tg_accounts.py"):
+            self.assertIn(script, text, script)
+        for script in ("tg_relay.py", "tg_purge.py", "cli_fuzz.py"):
+            for line in re.findall(r"^python3 .*$", body_of("verifier"), re.M):
+                self.assertNotIn(script, line, line)                                          # the verifier starts no relay, purges nothing and runs no fuzzer
+        for line in re.findall(r"^python3 .*$", body_of("verifier"), re.M):
+            if "mcp_cmd.py" in line:
+                self.assertNotRegex(line, r" (up|down) ")
+        self.assertIn("belong to the triager", text)
+        rules = text.split("## Rules")[1].split("## Return")[0]
+        for script in ("mcp_cmd.py", "mcp_probe.py", "cli_cmd.py", "tui_cmd.py", "tg_http.py", "tg_cmd.py"):
+            self.assertIn("`%s`" % script, rules, script)
+        for skill in ("mcp-qa", "cli-qa", "telegram-qa"):
+            self.assertIn("`%s` skill" % skill, text, skill)
+        meta, _body = frontmatter(AGENTS / "verifier.md")
+        for needle in ("MCP", "CLI", "Telegram"):
+            self.assertIn(needle, meta["description"], needle)
+        for name in ("mcp-qa", "cli-qa", "telegram-qa"):                                     # the three skills say the same: the verifier's count is its own
+            skill = " ".join((PLUGIN / "skills" / name / "SKILL.md").read_text(encoding="utf-8").split())
+            self.assertIn("verifier", skill, name)
+            self.assertIn("never a number in a candidate or in the dispatch", skill, name)
+
+    def test_agent_descriptions_fit_the_converter_limit_with_two_examples(self):                       # plan 5, task 22: the three new surfaces made the descriptions longer
+        for name in TOOLS:
+            meta, _body = frontmatter(AGENTS / (name + ".md"))
+            description = meta["description"]
+            self.assertLessEqual(len(description), 1024, "%s: %d characters" % (name, len(description)))
+            self.assertEqual(description.count("<example>"), 2, name)
+            self.assertEqual(description.count("</example>"), 2, name)
+            for example in re.findall(r"<example>(.*?)</example>", description, re.S):
+                for field in ("Context:", "user:", "assistant:", "<commentary>"):
+                    self.assertIn(field, example, (name, field))
+        self.assertGreater(len(frontmatter(AGENTS / "triager.md")[0]["description"]), 900)                # the limit is close, so the check is a real one
+        too_long = {"description": "x" * 1025}
+        self.assertGreater(len(too_long["description"]), 1024)
 
 
 if __name__ == "__main__":

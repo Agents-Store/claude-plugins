@@ -151,7 +151,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/cli_cmd.py" --root . regress --run "$RUN" -
 | `CLI-` | `flag-drift` (level 2, static) | `cli_discover.py flags` |
 
 - An explorer leaves candidates and never stores a finding. The verifier runs the recorded argv again in fresh containers; its count of reproductions is its own, never a number in a candidate or in the dispatch
-  message. A candidate nobody reproduced stays a candidate. The finding lands on the node `cli:ANY:/<route>` of the app model.
+  message. A candidate nobody reproduced stays a candidate; the static `flag-drift` ones are decided by the triager and never replayed. The finding lands on the node `cli:ANY:/<route>` of the app model.
 - The scanner notes of this surface are `cli-discover` (static), `cli-run`, `tui-test`, `bats` and `fuzz` (dynamic); the wrappers write them, and a failed scanner is never a clean surface.
 
 ## What this does not do

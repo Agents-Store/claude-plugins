@@ -14,16 +14,16 @@ read the code or run locally without network (steps 1 and the static part of 4) 
 | 2. Scope | `cache/surfaces.json` | `scope.draft.yml`, then `scope.yml` by the human | plan 1 (draft, guard) |
 | 3. Environment | `scope.yml` | nothing in the project; an ephemeral test environment | plan 2 (local compose project or the URL the human gives); plan 3 adds the scanner networks and the egress proxy for a staging host; plan 4 adds rented machines (`lease.py`) for the Android emulator and the iOS simulator; plan 6 adds remote Docker hosts |
 | 4. App model | code, schemas, the live interface | `app-model.json` | plan 2 (schema); later plans add surfaces |
-| 5. Flows | `app-model.json`, `scope.yml` roles | flows in the plan and in the model | plan 2 for web and API; plan 4 mobile; plan 5 MCP, CLI, Telegram |
+| 5. Flows | `app-model.json`, `scope.yml` roles | flows in the plan and in the model | plan 2 for web and API; plan 4 mobile; plan 5 builds MCP, CLI and Telegram |
 | 6. Execution | flows, `scope.yml` | `evidence/`, ledger entries, `junit/` | the surface skills, same plans as step 5; plan 3 adds the dynamic scanners (ZAP, Nuclei) and the role matrix |
 | 7. Verification | evidence of a candidate finding | `findings.jsonl` | plan 1 (format and rules); plan 2 (verifier agent); plan 3 (replay of `DAST-` and role-matrix candidates, dalfox) |
 | 8. Codification | confirmed flows and bugs | regression tests in a branch of the project | plan 2 |
 | 9. Top-up | coverage, ledger | new flows | plan 2; plan 6 calibrates the limits |
 | 10. Report | plan, findings, ledger, caches | `report.md`, `findings.sarif`, `junit/deep-qa.xml` | plan 1 (`report.py`) |
 
-This version delivers the web, API and security surfaces (static and dynamic), so a run does every step above for them. The
-other surfaces (Android, iOS, MCP, CLI, Telegram) are marked `skipped` with the reason
-`no surface skill in this version`. The report lists the dynamic scanners in their own section.
+This version delivers the web, API and security surfaces (static and dynamic), the mobile pair (plan 4) and the MCP, CLI and Telegram surfaces (plan 5), so a run does every step above for them. The LLM
+surfaces of the target (garak, PyRIT, promptfoo) are plan 6. A detected surface whose skill is not installed is marked `skipped` with the reason `no surface skill in this version`, and a part that
+the machine cannot run is skipped with its own reason. The report lists the dynamic scanners in their own section.
 The capability check comes first: `doctor.py` runs the guard's own `doctor` under a fixed 10 second timeout like
 every command it starts, so a stuck guard shows as a failed check instead of a hang.
 

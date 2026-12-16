@@ -1,6 +1,6 @@
 # Provisioning: the pinned tools
 
-Every external engine of the web, API and static-security surfaces is listed once in `skills/deep-qa/tools.lock.json`.
+Every external engine of the web, API, security, mobile, MCP, CLI and Telegram surfaces is listed once in `skills/deep-qa/tools.lock.json`.
 `scripts/provision.py` is the only script that installs, verifies or locates them. A version, digest or checksum
 appears in the lock file and nowhere else.
 

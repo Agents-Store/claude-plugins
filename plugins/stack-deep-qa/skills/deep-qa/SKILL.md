@@ -7,7 +7,8 @@ description: "Deep QA and security testing of a whole application, as a careful 
 
 Runs one deep QA pass over a project: finds its surfaces, drafts a scope for the human, checks what
 this machine can test, plans the run, drives the web, API and security surfaces (static and dynamic) in a local sandbox
-or against a staging host and the mobile surfaces (an Android emulator or an iOS simulator on a rented machine), verifies what they find, records findings and writes the report. The human writes the scope; the guard
+or against a staging host, the mobile surfaces (an Android emulator or an iOS simulator on a rented machine), and the MCP server, command-line and Telegram bot surfaces (each in its runner or behind the plugin's relay),
+verifies what they find, records findings and writes the report. The human writes the scope; the guard
 ([qa-guard](../qa-guard/SKILL.md)) enforces it for every action above `observe`. The steps in order are in
 [Run](#run).
 
@@ -77,7 +78,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/provision.py" status
 ```
 
 2. **Run.** `new-run` prints the run id and the absolute run folder; then one plan task per surface in scope
-   (`web`, `api`, `security`, and `android` or `ios` for an app target; `mcp`, `cli` and `telegram` are skipped, see [Surfaces](#surfaces)).
+   (`web`, `api`, `security`, `android` or `ios` for an app target, and `mcp`, `cli` or `telegram` for a target of that kind, see [Surfaces](#surfaces)).
    Modes and budgets: [modes](references/modes.md).
 
 ```bash
@@ -171,6 +172,10 @@ python3 "${CLAUDE_SKILL_DIR}/../mobile-qa/scripts/build_app.py" build-ios-simula
 
    Then run `device.py up` with the backend and the lease of 4a (the two commands at the end of 4a).
 
+   For a `telegram` task the sandbox is where the record-mode relay joins the bot's Compose project: `tg_relay.py up --mode record`, then `sandbox.py up` with the override file it wrote, then `tg_relay.py attach`
+   (the commands are in [telegram-qa](../telegram-qa/SKILL.md), layer 2; the relay is the one container with a route out, and it forwards test paths only). For an `mcp` task with a stdio target the sandbox is not needed:
+   `mcp_cmd.py up` starts the server behind the stdio bridge in the target runner (step 7a); an `http` target is the sandbox's published port.
+
 6. **Model and exploration.** Fill the app model from the source, then let the explorers map the surfaces and write
    flows ([app-model](references/app-model.md)). For an Android app the model also takes the manifest (`import-android-manifest`, the merged one of a build when there is one) and each screen's view hierarchy; its
    screens are pages named `android:/<class relative to the package>`, so `com.example.shop.ui.Login` is `android:/ui.Login`.
@@ -187,6 +192,29 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/flows.py" list --run "$RUN" --json
    and leaves `MOB-` candidates; `mobsec_cmd.py` reads the app without running it (mobsfscan, jadx, MobSF) and leaves evidence for `static_import.py candidates`, which makes the `SEC-` ones for the triager; and on Android
    `traffic_cmd.py` captures the app's API into the api surface, so run it before the api explorer when the app has no OpenAPI file. Monkey, the traffic capture and a custom-scheme deep link are Android only
    today: an iOS task for them is skipped with that reason.
+7a. **MCP server.** Only when the plan has an `mcp` task and the scope has an `mcp:<name>` target (and the loopback `host` target that its commands need). The orchestrator starts the server and ends it in step 12,
+   because the verifier replays against it; the `mcp` explorer and the verifier never run `up` or `down`. The explorer lists what the server offers, lints the descriptions, probes the tools and runs the conformance suite, and leaves
+   `MCP-` candidates ([mcp-qa](../mcp-qa/SKILL.md) has the order, the classes, the files and what is still UNVERIFIED, the `http` targets among it). A run that ends `era_mismatch` is `blocked`: run `down`, then `up --upstream`
+   with the other era, and dispatch the explorer again with `ERA`. The baseline of `mcp_baseline.py accept` is the human's decision (`--yes` after their yes). The static candidates (`description-lint`, `rug-pull`,
+   `excessive-permissions`) go to the triager, not the verifier.
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/../mcp-qa/scripts/mcp_cmd.py" up --run "$RUN" --target "$MCP_TARGET"
+python3 "${CLAUDE_SKILL_DIR}/../mcp-qa/scripts/mcp_cmd.py" down --run "$RUN"
+```
+
+7b. **Command line and terminal programs.** Only when the plan has a `cli` task. The program runs only in the target runner, so the orchestrator starts nothing: the `cli` explorer finds the commands, runs them with benign and
+   malformed input, drives a full-screen program in its own terminal session, and in `deep` mode fuzzes, and leaves `CLI-` candidates ([cli-qa](../cli-qa/SKILL.md)). It passes `--framework` to the discovery: the name `detect.py` gave
+   the `cli` surface, or, when the project names several, the one `detect.strongest_cli_framework` picks. The regression files come from `codify.py plan` (step 10) and run with `cli_cmd.py regress`; only a file that passed counts.
+   The static `flag-drift` candidates go to the triager.
+
+7c. **Telegram bot.** Only when the plan has a `telegram` task and the scope has a `bot:@<name>` target; **the Telegram test environment only**. The orchestrator brings the relay and the sandbox up (the Telegram lines of step 5) and keeps them up until step 12. The
+   `webhook-secret` case judges the relay's closed log and ends `pending_log`: the agent reports it as `blocked` with that reason, and the orchestrator runs `tg_relay.py down`, then `tg_http.py judge`, then brings the relay up again for the next
+   attempt. The `telegram` explorer runs the layers of [telegram-qa](../telegram-qa/SKILL.md) in order: the code rules, the handlers offline, the `initData`
+   and webhook cases over HTTP, the Mini App in a browser and, last, the test accounts, and leaves `TG-` candidates. The last layer needs the owner's `TG_TEST_API_ID` and `TG_TEST_API_HASH`: without them it is a skipped
+   task with that reason, never a pass, and the doctor's `telegram` row says the same. After the report (step 11) run `tg_purge.py purge` and `tg_accounts.py down`; Telegram message text stays in the run folder until then. The static `tg-rule-*`
+   candidates go to the triager.
+
 8. **Dynamic security.** After the surfaces and before verification, when a target is running: the run's sandbox, or a staging
    host that the scope lists. ZAP and Nuclei scan one origin per run through the guard at class `active-scan`, in a container that
    reaches only that origin (the sandbox through the forwarder, a staging host through the egress proxy), and leave `DAST-`
@@ -211,7 +239,9 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/findings.py" add --run "$RUN" --candidate "
 ```
 
    A web candidate is stored the same way, by its `WEB-` id and the numbers the verifier measured; no text of the page goes
-   on a command line. Static candidates go through the triage of `security-qa`.
+   on a command line. Static candidates go through the triage of `security-qa`: the `SEC-` ones, and the static `MCP-`, `CLI-` and `TG-` ones (`description-lint`, `rug-pull`,
+   `excessive-permissions`, `flag-drift`, `tg-rule-*`), which the triager reads in the project's own text and code. A static candidate is never replayed. The dynamic `MCP-`, `CLI-` and `TG-` candidates are the verifier's:
+   it replays the recorded call or probe, the recorded argv or the HTTP case, and a Telegram account case at most once, and only while the run's account is still valid.
 10. **Codify.** Show the human `plan`, ask once whether to create the local branch with those regression tests, and
    run `write --yes` only after a yes:
 
@@ -236,9 +266,15 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" sweep --kind namespace-macos
    report says that the machine still exists and still costs. The report's `Machines` section lists each lease from its deletion entry in the ledger, so build the report after this step: a machine deleted afterwards still shows as `RUNNING` there. One with no deletion is flagged `RUNNING`.
 
 11. **Report.** `report.py build` (see [Report](#report)), after step 10a, so that the machines it lists are deleted ones: coverage, flows, blocked origins, static scanners, findings.
-12. **Sandbox down.** Removes this run's containers, volumes and forwarder, and nothing else:
+12. **Sandbox down.** The wrappers' own sessions first (the MCP bridge, the terminal session, the relay and the test accounts, each only when the run started one and still holds it), then everything the sandbox holds; `sandbox.py down` removes this
+    run's containers, volumes and forwarder, and nothing else:
 
 ```bash
+python3 "${CLAUDE_SKILL_DIR}/../mcp-qa/scripts/mcp_cmd.py" down --run "$RUN"
+python3 "${CLAUDE_SKILL_DIR}/../cli-qa/scripts/tui_cmd.py" down --run "$RUN"
+python3 "${CLAUDE_SKILL_DIR}/../telegram-qa/scripts/tg_relay.py" down --run "$RUN"
+python3 "${CLAUDE_SKILL_DIR}/../telegram-qa/scripts/tg_purge.py" purge --run "$RUN"
+python3 "${CLAUDE_SKILL_DIR}/../telegram-qa/scripts/tg_accounts.py" down --run "$RUN"
 python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" down --run "$RUN"
 ```
 
@@ -249,11 +285,14 @@ step 8 applies one for security after the web and api explorers have finished: a
 first, so the wrapper refuses it (exit 4, a lock on the run), and everything that goes through the run's egress proxy (`api_cmd.py`, `zap_cmd.py`, `nuclei_cmd.py`, `dast_cmd.py`, and the role matrix, which sends its cells through `api_cmd.py`'s Hurl run) runs one at a time per run, and a ZAP full scan changes the state that web flows reset between attempts. The web explorer and verifier do not use the proxy. Each explorer gets `ROOT` (the project root), `RUN`, `SKILLS`, its `SURFACE` and that surface's facts (the base URL;
 for api the service, its container port, the spec and the roles; for security the target `BASE`, the spec or the URL list and the
 roles; for `android` or `ios` the device backend `DEVICE`, the origins the app talks to `BACKEND`, the app's id `APP_ID` and the built file `APK`). A mobile explorer starts only when
-the device is up, and one at a time: a run has one device. When the explorers are done, dispatch one `verifier`
-for the web flows, one for the API candidate ids, one for the `DAST-` candidate ids and one for the `MOB-` ids of the platform whose device is still up, the API and `DAST-` ones one after the other (their replays use the proxy); each gets `ROOT`, `RUN`, `SKILLS`, the flow or the candidate ids
+the device is up, and one at a time: a run has one device. The `mcp` explorer gets `MCP_TARGET` (`mcp:<name>`) and, after an `era_mismatch`, `ERA` (`legacy` or `modern`); the `cli` explorer gets `CLI_TARGET` (`cli:<name>`)
+and, when the orchestrator knows it, `CLI_FRAMEWORK`; the `telegram` explorer gets `TG_BOT` (`bot:@<name>`), `BASE` (the app's own origin, when it has a Mini App or a webhook) and `ROLE_A` and `ROLE_B`, the roles of the two
+test accounts. These three use no egress proxy, so they can run beside the web and api explorers; each starts only when its server, relay or runner is ready (7a to 7c). When the explorers are done, dispatch one `verifier`
+for the web flows, one for the API candidate ids, one for the `DAST-` candidate ids, one for the `MOB-` ids of the platform whose device is still up, and one each for the dynamic `MCP-`, `CLI-` and `TG-` ids, the API and `DAST-` ones one after the other (their replays use the proxy); each gets `ROOT`, `RUN`, `SKILLS`, the flow or the candidate ids
 and `BASE`, the base URL its Hurl replays target (the forwarded API address from `sandbox.py ports`, or the scope's
 target outside the sandbox). The verifier is told which candidates to check, never what the explorer concluded.
-Dispatch the `triager` with `ROOT`, `RUN` and `SKILLS` once `static_scan.py` and `static_import.py candidates` have run.
+Dispatch the `triager` with `ROOT`, `RUN` and `SKILLS` once `static_scan.py` and `static_import.py candidates` have run, and after `mcp_lint.py scan`, `mcp_probe.py permissions`, `cli_discover.py flags` and `tg_rules.py scan` and their importers
+have left the static `MCP-`, `CLI-` and `TG-` candidates.
 The agents never pass `--yes`; you do, after the human's yes.
 
 **Elsewhere** (no agent dispatch), run the same steps yourself in order. Verification is then a second pass over
@@ -299,10 +338,10 @@ python3 "${CLAUDE_SKILL_DIR}/../qa-guard/scripts/qa_guard.py" ledger append --ru
 
 The pipeline of a surface ([pipeline](references/pipeline.md): app model, flows, execution, verification,
 codification, top-up) belongs to the surface skills. Set a task to `running` when its surface starts and
-to `done` when it ends. This version has surface skills for `web`, `api`, `security` (static and dynamic) and the mobile pair `android` and `ios` ([mobile-qa](../mobile-qa/SKILL.md)).
-A detected surface whose skill is not installed (the doctor reports `skill_installed`), or that this version does
-not cover (`mcp`, `cli`, `telegram`), gets its task set to `skipped` with the reason
-`no surface skill in this version`. An `android` or `ios` task that cannot get a device is skipped with the reason from step 4a (no machine, key, budget, stock or sandbox), and a part of it that a platform cannot do
+to `done` when it ends. This version has surface skills for `web`, `api`, `security` (static and dynamic), the mobile pair `android` and `ios` ([mobile-qa](../mobile-qa/SKILL.md)) and the three of plan 5:
+`mcp` ([mcp-qa](../mcp-qa/SKILL.md)), `cli` ([cli-qa](../cli-qa/SKILL.md)) and `telegram` ([telegram-qa](../telegram-qa/SKILL.md)). A detected surface whose skill is not installed (the doctor reports `skill_installed`) gets its task set to `skipped`
+with the reason `no surface skill in this version`. A part of a surface that the machine or the run cannot do is skipped with its own reason, never as a pass: no Docker for the runner, an `http` MCP target
+that the sandbox cannot publish, the fuzz layer of a run that is not in `deep` mode, the Telegram test-DC layer without `TG_TEST_API_ID` and `TG_TEST_API_HASH`. An `android` or `ios` task that cannot get a device is skipped with the reason from step 4a (no machine, key, budget, stock or sandbox), and a part of it that a platform cannot do
 (Monkey and the traffic capture on iOS) is skipped with that reason too. A done task whose scanners all failed is shown as `failed` in the report, not checked.
 
 ```bash
@@ -319,7 +358,8 @@ Record every finding with `findings.py add` (format: [findings-format](reference
 python3 "${CLAUDE_SKILL_DIR}/scripts/findings.py" add --run "$RUN" --file "$FINDING"
 ```
 
-A finding made from a candidate (`API-`, `SEC-`, `DAST-`, `WEB-`, `MOB-`, `MCP-`, `CLI-` or `TG-` id) is stored with `--candidate` instead (step 9 of [Run](#run)).
+A finding made from a candidate (`API-`, `SEC-`, `DAST-`, `WEB-`, `MOB-`, `MCP-`, `CLI-` or `TG-` id) is stored with `--candidate` instead (step 9 of [Run](#run)); a static one needs one reproduction, so the triager stores it, and every
+other one needs two by the verifier's own count.
 
 - A bug counts only after it reproduces from a clean state at least 2 times out of 3. Record the real
   numbers in `reproductions`. A finding below that stays unconfirmed and out of the counts.

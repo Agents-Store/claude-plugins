@@ -145,7 +145,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/mcp_results.py" candidates --run "$RUN" --d
 | `MCP-` | `server-down`, `tool-error-trace` (level 1) | the call files |
 
 - An explorer leaves candidates and never stores a finding. The verifier reproduces each one from its evidence file twice (the recorded call or the probe); the count is the verifier's own, never a number in a candidate
-  or in the dispatch message. A candidate nobody reproduced stays a candidate.
+  or in the dispatch message. A candidate nobody reproduced stays a candidate. The static ones (`description-lint`, `rug-pull`, `excessive-permissions`) are decided by the triager, which reads the text and stores an accepted one; they are never replayed.
 - `codify.py plan` writes the negative tests of confirmed probe findings and a snapshot of the listing, in the project's own test folder ([codify](../deep-qa/references/codify.md)):
 
 ```bash

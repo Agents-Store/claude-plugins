@@ -715,8 +715,8 @@ class MobileDocs(unittest.TestCase):                                     # plan 
         run = skill.split("## Run")[1].split("## Plan and budget")[0]
         numbered = [int(m.group(1)) for m in re.finditer(r"^(\d+)\. \*\*", run, re.M)]
         self.assertEqual(numbered, list(range(1, 14)))
-        extra = [m.group(1) for m in re.finditer(r"^(\d+a)\. \*\*", run, re.M)]
-        self.assertEqual(extra, ["4a", "10a"])
+        extra = [m.group(1) for m in re.finditer(r"^(\d+[a-c])\. \*\*", run, re.M)]
+        self.assertEqual(extra, ["4a", "7a", "7b", "7c", "10a"])                  # plan 5 adds 7a, 7b and 7c; nothing is renumbered
         order = {m.group(1): m.start() for m in re.finditer(r"^(\d+a?)\. \*\*", run, re.M)}
         self.assertLess(order["4"], order["4a"])
         self.assertLess(order["4a"], order["5"])
@@ -754,11 +754,113 @@ class MobileDocs(unittest.TestCase):                                     # plan 
     def test_the_surfaces_section_no_longer_skips_android_and_ios_for_lack_of_a_skill(self):
         text = flat(self.DEEP / "SKILL.md")
         self.assertNotIn("(`android`, `ios`, `mcp`, `cli`, `telegram`)", text)
-        self.has(text, "(`mcp`, `cli`, `telegram`)")
         self.has(text, "the mobile pair `android` and `ios`")
         self.has(text, "An `android` or `ios` task that cannot get a device is skipped")
         self.has(text, "Build the report only after the device is down and the leases are deleted (step 10a)")
         self.has(text, "take the sandbox down (step 12 of [Run](#run))")
+
+    def test_run_steps_are_not_renumbered_and_7a_7b_7c_exist(self):                               # plan 5, task 22
+        skill = (self.DEEP / "SKILL.md").read_text(encoding="utf-8")
+        run = skill.split("## Run")[1].split("## Plan and budget")[0]
+        order = {m.group(1): m.start() for m in re.finditer(r"^(\d+[a-c]?)\. \*\*", run, re.M)}
+        self.assertEqual(list(order), ["1", "2", "3", "4", "4a", "5", "6", "7", "7a", "7b", "7c", "8", "9", "10", "10a", "11", "12", "13"])
+        self.assertEqual(sorted(order.values()), list(order.values()))
+        flat_run = " ".join(run.split())
+        a = flat_run.split("7a. **MCP server.**")[1].split("7b. **Command line")[0]
+        for needle in ("`mcp` task", "`mcp:<name>`", "loopback `host` target", "The orchestrator starts the server and ends it in step 12", "the `mcp` explorer and the verifier never run `up` or `down`",
+                       "`era_mismatch`", "`ERA`", "`mcp_baseline.py accept`", "`--yes` after their yes", "mcp-qa", "`description-lint`", "go to the triager", "mcp_cmd.py\" up --run", "mcp_cmd.py\" down --run"):
+            self.has(a, needle)
+        b = flat_run.split("7b. **Command line and terminal programs.**")[1].split("7c. **Telegram bot.**")[0]
+        for needle in ("`cli` task", "target runner", "starts nothing", "`--framework`", "`detect.strongest_cli_framework`", "`codify.py plan`", "`cli_cmd.py regress`", "only a file that passed counts", "`flag-drift`", "cli-qa"):
+            self.has(b, needle)
+        c = flat_run.split("7c. **Telegram bot.**")[1].split("8. **Dynamic security.**")[0]
+        for needle in ("`telegram` task", "`bot:@<name>`", "the Telegram test environment only", "relay", "`pending_log`", "`tg_http.py judge`", "`TG_TEST_API_ID` and `TG_TEST_API_HASH`", "skipped task",
+                       "never a pass", "`tg_purge.py purge`", "`tg_accounts.py down`", "After the report (step 11)", "`tg-rule-*`", "telegram-qa"):
+            self.has(c, needle)
+        step5 = flat_run.split("5. **Sandbox.**")[1].split("6. **Model and exploration.**")[0]                  # the bot-relay line and the stdio-bridge line
+        for needle in ("`tg_relay.py up --mode record`", "`tg_relay.py attach`", "the one container with a route out", "`mcp_cmd.py up` starts the server behind the stdio bridge"):
+            self.has(step5, needle)
+        agents = flat_run.split("**In Claude Code**")[1].split("**Elsewhere**")[0]
+        for needle in ("`MCP_TARGET`", "`ERA`", "`CLI_TARGET`", "`CLI_FRAMEWORK`", "`TG_BOT`", "`ROLE_A` and `ROLE_B`", "one each for the dynamic `MCP-`, `CLI-` and `TG-` ids", "`tg_rules.py scan`", "static `MCP-`, `CLI-` and `TG-` candidates"):
+            self.has(agents, needle)
+        end = flat_run.split("12. **Sandbox down.**")[1].split("13. **End.**")[0]
+        for needle in ("mcp_cmd.py\" down", "tui_cmd.py\" down", "tg_relay.py\" down", "tg_purge.py\" purge", "tg_accounts.py\" down", "sandbox.py\" down"):
+            self.has(end, needle)
+        self.assertLess(end.index("tg_purge.py"), end.index("sandbox.py\" down"))
+        self.assertLess(skill.count("\n"), 500)
+        self.assertLess(skill.index("11. **Report.**"), skill.index("12. **Sandbox down.**"))
+
+    def test_the_surfaces_section_no_longer_skips_mcp_cli_and_telegram(self):                      # plan 5, task 22
+        text = flat(self.DEEP / "SKILL.md")
+        surfaces = text.split("## Surfaces")[1].split("## Findings")[0]
+        for needle in ("`mcp` ([mcp-qa](../mcp-qa/SKILL.md))", "`cli` ([cli-qa](../cli-qa/SKILL.md))", "`telegram` ([telegram-qa](../telegram-qa/SKILL.md))", "the three of plan 5",
+                       "the Telegram test-DC layer without `TG_TEST_API_ID` and `TG_TEST_API_HASH`", "no surface skill in this version"):
+            self.has(surfaces, needle)
+        self.assertNotIn("that this version does not cover", surfaces)
+        self.assertNotRegex(surfaces, r"not cover \(`mcp`")
+        run = text.split("## Run")[1].split("## Plan and budget")[0]
+        self.assertNotIn("`mcp`, `cli` and `telegram` are skipped", run)
+        self.has(run, "`mcp`, `cli` or `telegram` for a target of that kind")
+        intro = text.split("## Paths")[0]
+        for needle in ("MCP server, command-line and Telegram bot surfaces", "security surfaces (static and dynamic)"):
+            self.has(intro, needle)
+        # the report path for a missing skill file stays (tests/test_report.py removes a real file in a temporary copy)
+        self.has(surfaces, "(the doctor reports `skill_installed`)")
+
+    def test_candidate_prefixes_in_step_9_and_findings_name_mcp_cli_and_tg(self):                  # plan 5, task 22
+        text = flat(self.DEEP / "SKILL.md")
+        step9 = text.split("9. **Verification.**")[1].split("10. **Codify.**")[0]
+        for needle in ("`MCP-`, `CLI-` or `TG-`", "the static `MCP-`, `CLI-` and `TG-` ones", "`description-lint`", "`flag-drift`", "`tg-rule-*`", "A static candidate is never replayed",
+                       "a Telegram account case at most once"):
+            self.has(step9, needle)
+        findings_section = text.split("## Findings")[1].split("## Report")[0]
+        for needle in ("`MCP-`, `CLI-` or `TG-` id", "so the triager stores it", "the verifier's own count"):
+            self.has(findings_section, needle)
+        reference = flat(self.DEEP / "references/findings-format.md")
+        for needle in ("`MCP-`, `CLI-` or `TG-` id", "the triager stores the static `SEC-`, `MCP-`, `CLI-` and `TG-` candidates"):
+            self.has(reference, needle)
+        for surface in ("mcp", "cli", "telegram"):                                              # the oracles the doc calls static are the finding rules' own
+            self.has(flat(self.DEEP / "references/findings-format.md"), surface)
+        import findings as findings_module
+        for oracle in ("description-lint", "rug-pull", "excessive-permissions", "flag-drift", "tg-rule-token"):
+            self.assertIn(oracle, findings_module.STATIC_ORACLES, oracle)
+
+    def test_pipeline_says_plan_5_builds_mcp_cli_and_telegram_and_plan_6_the_llm_surfaces(self):  # plan 5, task 22
+        pipeline = flat(self.DEEP / "references/pipeline.md")
+        row = next(r for r in (self.DEEP / "references/pipeline.md").read_text(encoding="utf-8").splitlines() if r.startswith("| 5. Flows"))
+        self.has(row, "plan 5 builds MCP, CLI and Telegram")
+        self.has(pipeline, "the MCP, CLI and Telegram surfaces (plan 5)")
+        self.has(pipeline, "The LLM surfaces of the target (garak, PyRIT, promptfoo) are plan 6")
+        self.assertNotIn("(Android, iOS, MCP, CLI, Telegram) are marked `skipped`", pipeline)
+        self.assertNotRegex(pipeline, r"other surfaces[^.]*skipped")
+        self.has(pipeline, "A detected surface whose skill is not installed is marked `skipped` with the reason `no surface skill in this version`")
+
+    def test_no_doc_says_the_remote_docker_engine_or_the_scan_server_moved(self):                     # they stay plan 6
+        offences = []
+        for path in markdown_files() + [PLUGIN / "README.md"]:
+            for number, line in enumerate(path.read_text(encoding="utf-8").split("\n"), 1):
+                for clause in RE_CLAUSE.split(line):
+                    if re.search(r"remote (Docker )?(engine|host)|scan server|separate scan", clause, re.I) and re.search(r"plan 5", clause, re.I):
+                        offences.append("%s:%d %s" % (path.relative_to(PLUGIN), number, clause.strip()[:100]))
+        self.assertEqual(offences, [])
+        self.has(flat(self.DEEP / "references/environment.md"), "`remote Docker engine: needs plan 6`")
+        self.has(flat(PLUGIN / "README.md"), "the remote Docker host and the separate scan server are plan 6")
+        self.has(flat(self.DEEP / "references/pipeline.md"), "plan 6 adds remote Docker hosts")
+        planted = "The separate scan server arrives in plan 5."                                          # the scan can fail
+        self.assertTrue(re.search(r"scan server", planted, re.I) and re.search(r"plan 5", planted, re.I))
+
+    def test_the_first_run_scenario_says_every_surface_skill_is_installed(self):                      # plan 5, task 22: L136, L140, L176 and the lines that followed them
+        first = flat(PLUGIN / "skills/examples/references/scenarios/first-run.md")
+        for stale in ("(skill not installed)", "the bot, MCP and CLI skills are not", "the bot has no skill in this version", "bot skills are not in this version",
+                      "the bot has no skill", "no surface skill in this version"):
+            self.assertNotIn(stale, first, stale)
+        for needle in ("mcp limited [-] docker: lint and probes only", "(skill installed)", "Every surface skill is part of this version",
+                       "offline layers; the test-DC layer needs TG_TEST_API_ID and TG_TEST_API_HASH (skill installed)", "`t04`, the bot, with the reason `no Docker engine: the bot's runner and the relay need one`"):
+            self.has(first, needle)
+        text = (PLUGIN / "skills/examples/references/scenarios/first-run.md").read_text(encoding="utf-8")
+        rows = [line for line in text.split("\n") if re.match(r"  (mcp|cli|telegram)\s+(ok|limited|unavailable)", line)]
+        self.assertEqual(len(rows), 3)
+        self.assertTrue(all(row.endswith("(skill installed)") for row in rows), rows)
 
     def test_the_mobile_skill_states_what_the_live_runs_settled(self):
         text = flat(self.MOBILE / "SKILL.md")

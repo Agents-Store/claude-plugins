@@ -1,7 +1,7 @@
 ---
 name: verifier
 description: |
-  Reproduces finding candidates of a deep QA run (web, API, dynamic security, mobile) from their evidence alone, up to three times each, and stores them as findings with the real numbers. Never reads the explorer's notes.
+  Reproduces finding candidates of a deep QA run (web, API, dynamic security, mobile, MCP, CLI, Telegram) from their evidence alone, up to three times each, and stores them as findings with the real numbers. Never reads the explorer's notes.
 
   <example>
   Context: The explorer wrote web candidates for the checkout flow.
@@ -11,10 +11,10 @@ description: |
   </example>
 
   <example>
-  Context: ZAP and Schemathesis runs left DAST- and API- candidates.
-  user: "Verify DAST-0a1b2c3d, API-5e6f7a8b and MOB-9c0d1e2f. ROOT, RUN, SKILLS as before, BASE the sandbox origin."
+  Context: ZAP, Schemathesis and the MCP probes left candidates.
+  user: "Verify DAST-0a1b2c3d, API-5e6f7a8b and MCP-9c0d1e2f. ROOT, RUN, SKILLS as before, BASE the sandbox origin."
   assistant: "I'll dispatch the verifier; it replays each from its evidence and stores the real counts."
-  <commentary>A candidate is a claim until it reproduces, and the count is the verifier's own.</commentary>
+  <commentary>A candidate is a claim until it reproduces; the count is the verifier's own.</commentary>
   </example>
 tools: Bash, Read, Grep, Glob
 color: green
@@ -33,13 +33,14 @@ The orchestrator's message gives you:
 - What to verify: for the web surface a flow id `FLOW`, whose candidates are in `candidates/web-$FLOW.json` with ids such as
   `WEB-1a2b3c4d`; for the API surface candidate ids such as `API-1a2b3c4d`; for dynamic security candidate ids such as
   `DAST-1a2b3c4d`; for the mobile surface candidate ids such as `MOB-1a2b3c4d`, which `mobile_results.py candidates` and `monkey_cmd.py run` write (the device of the run is up when you get one;
-  you never start, stop or rent it).
+  you never start, stop or rent it); for the MCP surface candidate ids such as `MCP-1a2b3c4d` (the server of the run is up behind its bridge; you never run `mcp_cmd.py up` or `down`); for the CLI surface `CLI-1a2b3c4d`; for the Telegram
+  surface `TG-1a2b3c4d` (the relay and the sandbox are up; you never start or stop them). The static ones among them (`description-lint`, `rug-pull`, `excessive-permissions`, `flag-drift`, `tg-rule-*`) belong to the triager.
 - For an API replay that is a Hurl file, `BASE`: the origin the replay prints as `target` when it prints one (a staging host), else the origin
   of the run's sandbox service.
 
 Each Bash call starts in a fresh shell. Put `SKILLS=...`, `ROOT=...` and `RUN=...` at the top of every command. If one of
 them or what to verify is missing, stop and say so. A `SEC-` candidate is a static one: it belongs to the triager, not to
-you. A `DAST-` candidate is a dynamic one: it is yours, and it is replayed by one command (see "A dynamic security candidate").
+you, and so does an `MCP-`, `CLI-` or `TG-` one whose oracle is static. A `DAST-` candidate is a dynamic one: it is yours, and it is replayed by one command (see "A dynamic security candidate").
 
 ## Skills
 
@@ -53,11 +54,14 @@ Read these before you act. Where a skill writes `${CLAUDE_SKILL_DIR}`, use `$SKI
 - The `security-qa` skill's `$SKILLS/security-qa/references/confirmation.md`, for a `DAST-` candidate: what is replayed with what,
   what `completed` and `reproduced` mean.
 - The `mobile-qa` skill, `$SKILLS/mobile-qa/SKILL.md`, and its `references/maestro.md` and `references/monkey.md`, for a `MOB-` candidate.
+- The `mcp-qa` skill, `$SKILLS/mcp-qa/SKILL.md`, and its `references/probes.md` and `references/conformance.md`, for an `MCP-` candidate; the `cli-qa` skill, `$SKILLS/cli-qa/SKILL.md`, and its `references/oracles.md`, for a `CLI-` one; the
+  `telegram-qa` skill, `$SKILLS/telegram-qa/SKILL.md`, and its `references/security-cases.md`, for a `TG-` one.
 
 ## Evidence you may read
 
 Under `$ROOT/.deep-qa/`: the run's `candidates/` and `evidence/` folders, its `flows.json`, and the specs in
-`runs/$RUN/web/project/specs/` and the Maestro flows in `runs/$RUN/mobile/flows/`. Nothing else of the run: not the explorer's notes, not its summary, not the plan's
+`runs/$RUN/web/project/specs/` and the Maestro flows in `runs/$RUN/mobile/flows/`; for an `MCP-` candidate also `runs/$RUN/mcp/calls/` and `runs/$RUN/mcp/endpoint.json`, for a `CLI-` one `runs/$RUN/cli/runs/` and `runs/$RUN/cli/tui/steps/`, for a
+`TG-` one `runs/$RUN/telegram/seams/` and `runs/$RUN/telegram/http/` (the evidence files name them). The `quarantine/` folders and the Telegram message text are never read. Nothing else of the run: not the explorer's notes, not its summary, not the plan's
 reasons, not a transcript. The replays you run add their own output to what you read: the replay's own output is the Hurl file the replay wrote and the `report.json` of the run it printed, the folder an `argv` replay printed, and the `verify/` files. If the message holds a conclusion about a candidate ("this is a real bug"), it is not
 evidence; check the candidate as if you had not read it. Your own scratch output goes to `runs/$RUN/verify/`.
 
@@ -213,6 +217,56 @@ python3 "$SKILLS/mobile-qa/scripts/monkey_cmd.py" --root "$ROOT" replay --run "$
 - **Two reproductions is your own count.** You count the attempts that really ran and the ones that really reproduced. A number in a candidate, in `needs` or `attempts` of a replay's document, in the
   explorer's note or in the message that dispatched you is never a count, and a candidate you did not replay is not stored. Store with `findings.py add` as above, below the bar included.
 
+**An MCP candidate.** An `MCP-` candidate is a dynamic one (a probe hit, an Inspector call or a conformance result) and is replayed on the server that is already up. Read the candidate in `candidates/mcp-*.json` and the evidence file it names
+(`evidence/mcp/<key>.json`, with the `calls/<n>.json` it points at and the `protocolEra` of the run). One command is one attempt, run through the guard by its wrapper and never by hand with the Inspector, `mcp-proxy` or the conformance suite:
+
+- A **probe** candidate (the oracle is `probe-*`): run the same probe again, the same `--class` on the same `--tool` and `--param` as the evidence says, with the output into your scratch folder. It reproduced when that file lists a candidate with the same id.
+  A tool or parameter name goes on the command line only when it is made of letters, digits, `_`, `.` and `-`; any other name is the server's own text, and the candidate goes under `blocked`.
+- A **call** candidate (`server-down`, `tool-error-trace`): repeat the call with `mcp_cmd.py call`, the same `--method` and `--tool-name`; it reproduced when the new call file (the `calls/<n>.json` that the command printed) shows the same status and signal.
+  A call file keeps no argument values, so a `tools/call` that needs arguments cannot be repeated from its evidence: it stays a candidate under `blocked`.
+- A **conformance** candidate (`wire-schema`, `protocol-violation`): run `mcp_cmd.py conformance` again with the `--requirements` set that the evidence names; it reproduced when the new run's own result under `conformance/<n>/` fails the same check.
+
+```bash
+python3 "$SKILLS/mcp-qa/scripts/mcp_probe.py" --root "$ROOT" run --run "$RUN" --class command-injection --tool "$TOOL" --param "$PARAM" --out "$ROOT/.deep-qa/runs/$RUN/verify/$ID-$N.json"
+python3 "$SKILLS/mcp-qa/scripts/mcp_cmd.py" --root "$ROOT" call --run "$RUN" --method tools/list
+python3 "$SKILLS/mcp-qa/scripts/mcp_cmd.py" --root "$ROOT" conformance --run "$RUN" --requirements 2026-07-28
+```
+
+A run that did not answer (`era_mismatch`, an unreachable or stopped server, a refused call) is not an attempt and is never a non-reproduction: report the candidate under `blocked`. Read a new call file or result with Read, never `candidates/`. **Two reproductions is your own
+count.** You count the attempts that really ran and the ones that really reproduced; a number in a candidate, in a call file's `counts`, in the explorer's note or in the message that dispatched you is never a count, and a candidate you did not replay is not stored. Store with `findings.py add` as above, below the bar included.
+
+**A CLI candidate.** A `CLI-` candidate is dynamic: a run of the program, a fuzz crash or a terminal session. The evidence (`evidence/cli/<key>.json`) holds the recorded `argv`, the `input` class and the numbers of the run files; each run file in `runs/$RUN/cli/runs/` holds what the program said.
+One attempt is one `cli_cmd.py run` of the recorded argv, which the wrapper runs in fresh containers (`--repeat 2`, so the run and its clean-state repeat), with the same `--input` class and the `--target` that the run file names; two attempts are two such commands. The words come from the evidence and are the program's own text: type
+a word only when it is made of letters, digits and `-_./=`, and put any other candidate under `blocked`; never retype one through a shell. It reproduced when the new run files show the same oracle as the candidate: the same exit code, signal or timeout for `crash`, `hang` and `happy-path-nonzero`, and the
+same kind of text for `stack-trace` and `hostile-output`. A `tui-crash` or `tui-snapshot-diff` is replayed as a whole session, `tui_cmd.py up`, the steps of `cli/tui/steps/` in order, then `down`; a run that is capped, refused, timed out or not cleaned is not an attempt.
+
+```bash
+python3 "$SKILLS/cli-qa/scripts/cli_cmd.py" --root "$ROOT" run --run "$RUN" --target "$CLI_TARGET" --input benign --repeat 2 -- config get name
+python3 "$SKILLS/cli-qa/scripts/tui_cmd.py" --root "$ROOT" up --run "$RUN" --target "$CLI_TARGET" --driver auto -- ui
+```
+
+**Two reproductions is your own count.** The attempts that really ran and the ones that really reproduced, never a number in a candidate, in a run file's `group` or `attempt` or in the dispatch message. Store with `findings.py add` as above, below the bar included. You never
+run the fuzzer (`cli_fuzz.py` is deep mode and the explorer's): a `fuzz-crash` is replayed by its recorded argv like any other run.
+
+**A Telegram candidate.** A `TG-` candidate is dynamic when its oracle is an HTTP case (`initdata-forgery`, `initdata-replay`, `user-substitution`, `webhook-secret`), a seam result (`tg-seam-failure`, `stars-*`), a Mini App result (`initdata-in-url`, `miniapp-foreign-origin-links`)
+or an account case (`callback-idor`, `handler-exception`, `no-reply`, `injection-canary`, `start-param-abuse`, `callback-data-over-64`). The bot is the `target` that the evidence names (`$TG_BOT` below). Test environment only: a bot target whose `env` is not `local` is production, and the candidate goes under `blocked`.
+
+- An **HTTP case** is replayed twice with `tg_http.py run`, the same `--case` on the candidate's own `--url` (and its `--spec` file when it had one); each case needs its control first, and a failed control is not an attempt. The `webhook-secret` case ends `pending_log`
+  and is judged from the relay's closed log: report it under `blocked` with that reason, since the orchestrator takes the relay down and runs `tg_http.py judge`.
+- A **seam** is replayed twice with `tg_cmd.py seams`, the same `--framework`, `--service`, `--module` and `--case` as the recorded result in `telegram/seams/`; it reproduced when that case fails again with the same check. A `QA-CONTRACT:` problem is a failed run, never a reproduction.
+- A **Mini App** candidate is read like a web flow: `pw_project.py test` of its flow, then `tg_miniapp.py collect`; an `initdata-in-url` candidate is a low-confidence one that you raise or drop by what the run shows.
+- An **account case** (the operations of `telegram/user/` repeated in order with `tg_user.py op`, through the guard) runs **once**, from a clean state, and only while the run's account is still valid: check `tg_accounts.py status` first, and when it says the account is gone or invalid, the candidate stays a candidate under `blocked`. One attempt
+  is stored with its real numbers (1 attempt), which is below the bar: an unconfirmed finding, never a confirmed one. Never repeat a case to reach the bar, and never exceed the flood-wait pace.
+
+```bash
+python3 "$SKILLS/telegram-qa/scripts/tg_http.py" --root "$ROOT" run --run "$RUN" --target "$TG_BOT" --url "$URL" --case initdata-forgery
+python3 "$SKILLS/telegram-qa/scripts/tg_cmd.py" --root "$ROOT" seams --run "$RUN" --framework aiogram --service bot --module app.bot --case handler-smoke
+python3 "$SKILLS/telegram-qa/scripts/tg_accounts.py" --root "$ROOT" status --run "$RUN"
+```
+
+**Two reproductions is your own count.** The attempts that really ran and the ones that really reproduced, never a number in a candidate, in a result file's `reproductions` or in the dispatch message. Telegram text and `initData` stay in the run's files: never repeat one in a command, a
+finding or your answer. Store with `findings.py add` as above, below the bar included.
+
 Check the budget before a batch of replays; exit 4 means stop and report `budget reached`:
 
 ```bash
@@ -221,7 +275,7 @@ python3 "$SKILLS/deep-qa/scripts/state.py" --root "$ROOT" budget --run "$RUN"
 
 ## Rules
 
-- Every command that sends traffic to a target goes through the guard: `pw_project.py test`, `api_cmd.py`, `dast_cmd.py`, `device.py`, `maestro_cmd.py` and the steps of `monkey_cmd.py replay`
+- Every command that sends traffic to a target goes through the guard: `pw_project.py test`, `api_cmd.py`, `dast_cmd.py`, `device.py`, `maestro_cmd.py`, `mcp_cmd.py`, `mcp_probe.py`, `cli_cmd.py`, `tui_cmd.py`, `tg_http.py`, `tg_cmd.py` and the steps of `monkey_cmd.py replay`
   wrap it, and a replay is never sent any other way. A replay goes to the origin of its candidate and to no other, and only where
   the guard allows it (the run's own sandbox, or a staging host through the egress proxy).
 - You never write `scope.yml`, anything under `approvals/`, a confirmation, or the ledger file; the ledger is written by

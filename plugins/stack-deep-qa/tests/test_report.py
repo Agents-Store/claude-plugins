@@ -425,17 +425,49 @@ class Content(unittest.TestCase):
         root, rid, run = make_run(self, cache=False)
         write_cache(root, surfaces=("api", "mcp", "cli", "web"), doctor={
             "api": {"status": "unavailable", "reason": "no openapi tool", "skill_installed": True},
-            "mcp": {"status": "ok", "skill_installed": False},
+            "mcp": {"status": "ok", "skill_installed": True},
             "cli": {"status": "ok", "skill_installed": True}})
         build(root, rid)
         rows = {m.group(1): m.group(0) for m in re.finditer(r"^\| (\w+) \|.*$",
                                                             (run / "report.md").read_text(encoding="utf-8"), re.M)}
         self.assertIn("not run", rows["api"])
         self.assertIn("no openapi tool", rows["api"])
-        self.assertIn("no surface skill in this version", rows["mcp"])
+        self.assertIn("not planned", rows["mcp"])                                  # an installed MCP skill is no longer an example of a missing one: the next test removes a real file
         self.assertIn("not planned", rows["cli"])
         self.assertIn("not detected", rows["ios"])
         self.assertIn("not detected", rows["telegram"])
+
+    def test_report_names_a_surface_whose_skill_file_is_missing_without_the_old_mcp_example(self):
+        """The doctor's own `skill_installed` reads the file, so a surface whose SKILL.md is gone from a temporary copy of the plugin's skills is `no surface skill in this version`; the shipped folder has a file for every surface."""
+        import collections
+        import doctor
+        import pathlib
+        import shutil
+        import tempfile
+        checks = collections.defaultdict(lambda: {"status": "ok", "detail": ""})                 # every check answers ok: only the skill files differ
+
+        def installed(skills):
+            caps = doctor.capabilities(checks, {}, skills)
+            return {surface: cap["skill_installed"] for surface, cap in caps.items()}, caps
+        real, _caps = installed(PLUGIN / "skills")
+        self.assertEqual([s for s, ok in real.items() if not ok], [])                          # the shipped plugin has a skill for every surface the doctor names
+        for gone, surface in (("mcp-qa", "mcp"), ("cli-qa", "cli"), ("telegram-qa", "telegram")):
+            with tempfile.TemporaryDirectory() as folder:
+                copy = pathlib.Path(folder)
+                for source in PLUGIN.glob("skills/*/SKILL.md"):
+                    (copy / source.parent.name).mkdir()
+                    shutil.copy(source, copy / source.parent.name / "SKILL.md")
+                (copy / gone / "SKILL.md").unlink()
+                flags, caps = installed(copy)
+            self.assertEqual([s for s, ok in flags.items() if not ok], [surface])
+            root, rid, run = make_run(self, cache=False)
+            write_cache(root, surfaces=(surface, "cli" if surface != "cli" else "mcp"), doctor={s: {"status": c["status"], "skill_installed": c["skill_installed"]} for s, c in caps.items()})
+            build(root, rid)
+            rows = {m.group(1): m.group(0) for m in re.finditer(r"^\| (\w+) \|.*$", (run / "report.md").read_text(encoding="utf-8"), re.M)}
+            self.assertIn("no surface skill in this version", rows[surface])
+            other = "cli" if surface != "cli" else "mcp"
+            self.assertNotIn("no surface skill in this version", rows[other])                  # a surface whose file is there is `not planned`, not missing
+            self.assertIn("not planned", rows[other])
 
     def test_without_a_doctor_cache_a_detected_surface_has_no_skill(self):
         root, rid, run = make_run(self, cache=False)

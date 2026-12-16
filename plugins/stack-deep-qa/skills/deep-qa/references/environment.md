@@ -2,7 +2,7 @@
 
 `scripts/sandbox.py` brings the project's own Docker Compose app up for one run, keeps it reachable on loopback
 only, and removes it afterwards. The app services have no route out: every network of the project is internal, and the
-publishers (`qa-<run>-pub`, `qa-<run>-pub-<purpose>`) are the only containers the sandbox itself creates on a non-internal network (the egress proxy of a staging session sits on `egress_out`, see below). Web, API and static-security work that needs the app running uses it; nothing
+publishers (`qa-<run>-pub`, `qa-<run>-pub-<purpose>`) are the only containers the sandbox itself creates on a non-internal network (the egress proxy of a staging session sits on `egress_out`, see below). Web, API, static-security, `http` MCP and Telegram work that needs the app running uses it (the bot's relay joins its Compose project, see telegram-qa); nothing
 here touches a live target. The Compose app and its images are the project's business: the sandbox runs them as
 they are and changes only how they are named, published and networked.
 

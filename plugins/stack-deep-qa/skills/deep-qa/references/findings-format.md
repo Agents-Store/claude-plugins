@@ -75,7 +75,7 @@ Never write these; they are computed, and a value that does not match is refused
 2. **No exploit, no report.** A `security` finding from a dynamic oracle needs at least one `evidence`
    path. Static oracles (`sast`, `sca`, `secrets`, `iac`, and from the MCP, CLI and Telegram surfaces `description-lint`, `flag-drift`, `excessive-permissions`, `rug-pull` and the `tg-rule-*` reads) do not. The dynamic names of the Telegram surface are `tg-seam-failure`, `stars-*`, `initdata-in-url` and `miniapp-foreign-origin-links`.
 3. **Confirmation.** A finding is confirmed when it is a `bug` or `security`, not `muted`, and reproduced
-   from a clean state at least twice (`passed >= 2`); a static oracle needs once. Everything else stays in
+   from a clean state at least twice (`passed >= 2`); a static oracle needs once (the triager stores the static `SEC-`, `MCP-`, `CLI-` and `TG-` candidates; the verifier stores the others, by its own count). Everything else stays in
    the report as unconfirmed or as an observation. Only confirmed findings count.
 4. **Status.** `new` and `known` findings are reported; `muted` ones are stored but left out of every
    list and count. Flaky means it passed on a retry from a clean environment; record it with the real

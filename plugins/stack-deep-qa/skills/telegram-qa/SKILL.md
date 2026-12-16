@@ -140,7 +140,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/tg_purge.py" --root . purge --run "$RUN"
 ```
 
 - An explorer leaves candidates and never stores a finding. The verifier repeats the HTTP cases and the seams twice; a Telethon case runs once from a clean state, and only when the run's account is still valid,
-  otherwise the candidate stays a candidate. The verifier's count of reproductions is its own, never a number in a candidate or in the dispatch message.
+  otherwise the candidate stays a candidate. The verifier's count of reproductions is its own, never a number in a candidate or in the dispatch message. The static `tg-rule-*` candidates of layer 0 are decided by the triager, which reads the code, and are never replayed.
 - **Purge after the report**, not before it: `purge` removes the transcript, the operation results and the message text of unconfirmed evidence, and exits 5 when a removal fails. The evidence of a confirmed finding
   stays, and `--keep EVIDENCE` names a further evidence file that stays whole; `--dry-run` says which evidence stays and changes nothing. Then `tg_accounts.py down`.
 - The scanner notes of this surface are `tg-rules` (static), `tg-seams`, `tg-http`, `tg-miniapp` and `telethon` (dynamic); the relay writes its own infrastructure note. A failed scanner is never a clean surface.

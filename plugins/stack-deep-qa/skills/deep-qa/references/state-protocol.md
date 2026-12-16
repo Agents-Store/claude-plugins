@@ -63,7 +63,7 @@ unfinished (and `resume` offers it) while it has no `ended_at` and has no tasks 
       "surface": "web",
       "title": "Check the web surface",
       "status": "skipped",
-      "reason": "no surface skill in this version",
+      "reason": "no Docker engine: the sandbox needs one",
       "updated_at": "2026-12-03T12:03:10Z"
     },
     {
