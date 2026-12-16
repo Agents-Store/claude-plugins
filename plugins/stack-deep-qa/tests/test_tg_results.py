@@ -331,13 +331,43 @@ class Linear(Base):
                 result = self.run_candidates()
         return time.process_time() - began, result
 
+    # 250 against 1000 groups: four times the lines, so 4x when linear and 16x when quadratic; the limit of 9x sits between them with room for a machine at load 10, and the floor of 0.2 s keeps a
+    # reading of a few milliseconds from deciding (a ratio of 2.6 against 500 groups failed about one run in eight at that load).
+    RATIO, FLOOR = 9.0, 0.2
+
+    @classmethod
+    def linear_enough(cls, small, large):
+        return large <= cls.RATIO * max(small, cls.FLOOR)
+
     def test_a_transcript_of_one_case_is_read_in_time_linear_in_its_lines(self):
         self.timed(60)                                                                                # warm the lazy parts
-        one, first = min((self.timed(250) for _ in range(2)), key=lambda pair: pair[0])               # the best of two: a noisy first run is not the reader's time
-        two, second = min((self.timed(500) for _ in range(2)), key=lambda pair: pair[0])
+        one, first = min((self.timed(250) for _ in range(3)), key=lambda pair: pair[0])               # the best of three: a noisy run is not the reader's time
+        two, second = min((self.timed(1000) for _ in range(3)), key=lambda pair: pair[0])
         self.assertGreater(len(first["candidates"]), 0)
         self.assertEqual(self.oracles(first), self.oracles(second))                                  # the same findings at both sizes
-        self.assertLessEqual(two, 2.6 * max(one, 0.1), "%.3fs at 2750 lines, %.3fs at 5500" % (one, two))
+        self.assertTrue(self.linear_enough(one, two), "%.3fs at 2750 lines, %.3fs at 11000" % (one, two))
+
+    def test_the_same_limit_fails_for_a_reader_that_scans_the_case_for_every_line(self):
+        def quadratic(lines):                                                                         # a stand-in that does what the old reader did: look at every line again for each line
+            count = 0
+            for _ in range(lines):
+                for _ in range(lines):
+                    count += 1
+            return count
+        lines = 500
+        while True:                                                                                   # a size at which the small reading takes at least the floor, whatever this machine is
+            began = time.process_time()
+            quadratic(lines)
+            one = time.process_time() - began
+            if one >= self.FLOOR * 1.25:
+                break
+            lines = int(lines * 1.5)
+        began = time.process_time()
+        quadratic(lines * 4)
+        two = time.process_time() - began
+        self.assertFalse(self.linear_enough(one, two), (one, two))
+        self.assertTrue(self.linear_enough(one, one * 4.2))                                           # and linear time passes with the noise of a loaded machine
+        self.assertTrue(self.linear_enough(0.01, 0.05))                                               # a few milliseconds are below the floor: no ratio of them decides
 
     @slow_only
     def test_the_full_size_transcript_is_read_inside_four_minutes_masking_included(self):          # DEEP_QA_SLOW=1: the 20,000-line cap
