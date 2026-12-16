@@ -730,9 +730,10 @@ class Forgery(Base):
         self.assertEqual((doc["status"], doc["complete"]), ("findings", True))
         self.assertEqual(doc["control"]["verdict"], "accepted")
         names = {f["variants"][0] for f in doc["findings"]}
-        # the app reads the LAST of two repeated `user` fields: `duplicate-keys-last` makes it serve the edited user (a finding), `duplicate-keys-first` makes it serve the string's own (a note, task 20)
-        self.assertEqual(names, {"user-edited-old-hash", "hash-dropped", "other-token", "signature-swapped", "duplicate-keys-last"})
-        self.assertEqual([n.split(" ")[0] for n in doc["notes"]], ["duplicate-keys-first"])
+        # the stand-in never checks the hash, so BOTH repeated-user strings pass: the hash cannot cover `user` (one finding for the pair, task 20 fix round 1)
+        self.assertEqual(names, {"user-edited-old-hash", "hash-dropped", "other-token", "signature-swapped", "duplicate-keys-first"})
+        pair = [f for f in doc["findings"] if f["variants"][0] == "duplicate-keys-first"][0]
+        self.assertEqual(pair["variants"], ["duplicate-keys-first", "duplicate-keys-last"])
         for finding in doc["findings"]:
             self.assertEqual((finding["oracle"], finding["control"], finding["confidence"]), ("initdata-forgery-accepted", "control", "high"))
             self.assertEqual(finding["evidence"]["control_status"], 200)

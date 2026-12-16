@@ -566,22 +566,52 @@ def case_forgery(ctx: Ctx) -> Dict[str, Any]:
     ctx.redact.add_init_data(valid)
     if not _controls(ctx, doc, valid):
         return doc
+    own = str(ctx.spec["user"]["id"])
+    ok_status = ctx.spec["request"]["success"]["status"]
+    repeated: Dict[str, Dict[str, Any]] = {}
     for variant in initdata.forge_variants(valid, ctx.token or ""):
-        repeated = variant.name in REPEATED_USER_VARIANTS
-        result = probe(ctx, variant.name, variant.init_data, expect=variant.expect, why=variant.why, look_for=_edited_ids(variant.init_data, ctx.spec["user"]["id"]) if repeated else ())
+        again = variant.name in REPEATED_USER_VARIANTS
+        edited = _edited_ids(variant.init_data, ctx.spec["user"]["id"]) if again else []
+        result = probe(ctx, variant.name, variant.init_data, expect=variant.expect, why=variant.why, look_for=edited + [own] if again else ())
         doc["variants"].append(result)
-        if variant.expect == "accept":
+        if again:
+            result["edited_ids"] = edited
+            repeated[variant.name] = result
+        elif variant.expect == "accept":
             if result["verdict"] == "rejected":
                 doc["notes"].append("the reordered control was rejected: the server does not sort the fields, which real Telegram clients (no promised order) may trip over")
-        elif result["verdict"] == "accepted" and repeated and not result["names"]:
-            # a server that reads one of two repeated `user` fields accepts exactly one of the two strings (the one whose signed field it reads) and then serves the string's own user: that is no forgery
-            # (the live run of task 20 showed a correct last-wins parser accept `duplicate-keys-first`); only an answer that names the EDITED user shows that the app read the other field
-            doc["notes"].append("%s was accepted, but the answer does not name the edited user, so the app served the string's own user: no finding. A parser that reads one of two repeated fields accepts exactly one "
-                                "of the two strings; to test the mismatch, have the endpoint echo the user id" % variant.name)
         elif result["verdict"] == "accepted":
-            doc["findings"].append(_finding("initdata-forgery", doc, "high", "initData variant %s is accepted%s" % (variant.name, " and the answer names the edited user" if repeated else ""),
-                                            "a forged initData is rejected (4xx)", "HTTP %s, a success by the spec's rule" % result["status"], [variant.name]))
+            doc["findings"].append(_finding("initdata-forgery", doc, "high", "initData variant %s is accepted" % variant.name, "a forged initData is rejected (4xx)",
+                                            "HTTP %s, a success by the spec's rule" % result["status"], [variant.name]))
+    _judge_repeated(doc, repeated, own, ok_status)
     return _finish(doc)
+
+
+def _judge_repeated(doc: Dict[str, Any], repeated: Mapping[str, Dict[str, Any]], own: str, ok_status: Sequence[int]) -> None:
+    """The two strings that hold a signed `user` and an edited one. A parser that reads ONE of two repeated fields accepts exactly one of them and serves the string's own user (the live run of task 20
+    showed a correct last-wins bot do that), so an acceptance alone proves nothing:
+    both strings accepted: the hash cannot cover `user` at all, a finding;
+    an answer (any status the spec calls a success, whatever else its success rule says) that names the EDITED user's id: the app read the other field, a finding;
+    an accepted answer that names the string's own id and not the edited one: the app served the signed user, a note;
+    an accepted answer that names neither: which field the app read is not known, so a LOW-confidence finding that says "verify", never a clean result."""
+    first, last = repeated.get("duplicate-keys-first"), repeated.get("duplicate-keys-last")
+    if first and last and first["verdict"] == "accepted" and last["verdict"] == "accepted":
+        doc["findings"].append(_finding("initdata-forgery", doc, "high", "both repeated-user strings are accepted, so the hash does not cover the user field", "a forged initData is rejected (4xx)",
+                                        "HTTP %s and %s, both a success by the spec's rule" % (first["status"], last["status"]), ["duplicate-keys-first", "duplicate-keys-last"]))
+        return
+    for name, result in repeated.items():
+        edited = [x for x in result.get("names", []) if x in result.get("edited_ids", [])]
+        in_status = result.get("status") in ok_status
+        if in_status and edited:
+            doc["findings"].append(_finding("initdata-forgery", doc, "high", "initData variant %s is accepted and the answer names the edited user" % name, "a forged initData is rejected (4xx)",
+                                            "HTTP %s, the answer names user %s, not the signed one" % (result["status"], edited[0]), [name]))
+        elif result["verdict"] == "accepted" and own in result.get("names", []):
+            doc["notes"].append("%s was accepted, and the answer names the string's own user, so the app read the signed field: no finding. A parser that reads one of two repeated fields accepts exactly one "
+                                "of the two strings" % name)
+        elif result["verdict"] == "accepted":
+            doc["findings"].append(_finding("initdata-forgery", doc, "low", "verify: %s is accepted and the answer does not echo the user" % name, "a forged initData is rejected, or the answer shows the signed user",
+                                            "HTTP %s, a success by the spec's rule, naming neither the signed nor the edited user: which field the app read is not known" % result["status"], [name]))
+            doc["notes"].append("%s was accepted and the answer names no user id: have the endpoint echo the user id to settle which field the app reads" % name)
 
 
 def case_replay(ctx: Ctx) -> Dict[str, Any]:
