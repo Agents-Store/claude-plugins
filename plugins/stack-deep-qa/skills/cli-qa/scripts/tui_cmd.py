@@ -82,31 +82,35 @@ MAX_LINE = 400
 MAX_STEPS = 500
 MAX_NODES = 20000
 
-# The words of every tui-test command, in ONE place. VERIFIED from the README and `references/cli.md` (TOOLS5 8.2, 8.4): `run`, `expect text`, `get viewport`, `get clipboard`, `wait exit`,
-# `expect exit-code`, `close` and the global `--json`. UNVERIFIED (Task 19 reads them from `tui-test agent-context` and records the answer in references/tui.md): `type`, `press` and `get title`.
-# There is no `tape`: a tape runs shell commands that are not sandboxed, and nothing here builds one.
+# The words of every tui-test command, in ONE place. VERIFIED live (task 19, tui-test 0.1.1: `agent-context` and a session in a container, `references/tui.md` has the answers): `run` spawns the session and
+# RETURNS (the daemon that holds the terminal keeps running in the container, so the container's own main process is a plain `sleep` and every command is a `docker exec`), `type TEXT`, `key press KEY...`,
+# `expect text TEXT`, `text` (the screen as `{"text": ...}`), `state` (`exited`, `exit_signal`, the cursor, the modes), `get clipboard` and `get title` (`{"value": ...}`), `wait exit` and `close`.
+# `get viewport` is only the scroll position and `expect exit-code` fails for a program started with `run` ("no command exit code tracked yet"): the screen is `text` and the exit code is `state`.
+# There is no `tape` here: a tape runs shell commands that are not sandboxed, and nothing builds one.
 TUI_COMMANDS: Dict[str, Tuple[str, ...]] = {
     "run": ("run",),
     "type": ("type",),
-    "press": ("press",),
+    "press": ("key", "press"),
     "expect_text": ("expect", "text"),
-    "viewport": ("get", "viewport"),
+    "viewport": ("text",),
+    "state": ("state",),
     "clipboard": ("get", "clipboard"),
     "title": ("get", "title"),
     "wait_exit": ("wait", "exit"),
-    "expect_exit": ("expect", "exit-code"),
     "close": ("close",),
 }
 TUI_JSON = "--json"
 TUI_SESSION = "--session"
 TUI_TIMEOUT = "--timeout"
+TUI_GUARD = "--"                      # a value that starts with `-` is a value only after this word; every flag (`--json`, `--timeout`, `--cols`) stands BEFORE it (recorded live: `type -- -x --json` is a usage error)
+KEEP_ALIVE = ("sleep", "86400")       # the session container's main process for tui-test: `run` returns, so something else has to hold the container up (the runner's `--rm` removes it at `down`)
 
 # The words of every tmux command, in ONE place, after the program and the private socket.
 TMUX_SOCKET = "deepqa"
 TMUX_SESSION = "qa"
 TMUX_MIN = (3, 1)
 TMUX_COMMANDS: Dict[str, Tuple[str, ...]] = {
-    "capture": ("capture-pane", "-p", "-J", "-t", TMUX_SESSION),
+    "capture": ("capture-pane", "-p", "-J", "-S", "-20", "-t", TMUX_SESSION),      # `-S -20`: the 20 lines above the screen too: tmux's own `Pane is dead` line scrolls the first line of a trace out of the window (recorded live, task 19)
     "literal": ("send-keys", "-t", TMUX_SESSION, "-H"),            # typed text goes as hex bytes: no character of it is read by tmux as syntax (a trailing `;`, a backslash, a leading `-`)
     "key": ("send-keys", "-t", TMUX_SESSION),
     "status": ("display-message", "-p", "-t", TMUX_SESSION, "#{pane_dead} #{pane_dead_status} #{pane_dead_signal}"),
@@ -121,19 +125,23 @@ _NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", re.ASCII)
 
 # ---------------------------------------------------------------- the pure builders
 
-def tui_words(action: str, *values: str, session: str, timeout_ms: Optional[int] = None) -> List[str]:
-    """The words after the `tui-test` program for `action` of `TUI_COMMANDS`: `--session S [--timeout MS] <command words> <values> [--json]`. `run` is the container's main process and carries
-    no `--json`. ValueError for an action the table does not hold (there is no `tape`) and for a value that is not a plain word list."""
+def tui_words(action: str, *values: str, session: str, timeout_ms: Optional[int] = None, options: Sequence[str] = ()) -> List[str]:
+    """The words after the `tui-test` program for `action` of `TUI_COMMANDS`: `--session S <command words> [--timeout MS] [--json] [options] [-- values]`. The flags come before the `--` guard, the values after
+    it, so a value that starts with `-` is data and never a flag. `run` carries no `--json` (its answer is its own); `options` are flags of the command (`--cols`, `--rows`). ValueError for an action the
+    table does not hold (there is no `tape`) and for a value that is not a plain word list."""
     if action not in TUI_COMMANDS:
         raise ValueError("%s is not a tui-test command of this driver" % plain_text(str(action), 40))
     if any(not isinstance(v, str) or "\x00" in v for v in values):
         raise ValueError("a driver value is text")
-    words = [TUI_SESSION, session]
+    words = [TUI_SESSION, session] + list(TUI_COMMANDS[action])
     if timeout_ms is not None:
         words += [TUI_TIMEOUT, str(int(timeout_ms))]
-    words += list(TUI_COMMANDS[action]) + list(values)
     if action != "run":
         words.append(TUI_JSON)
+    words += [str(o) for o in options]
+    if values:
+        words.append(TUI_GUARD)
+        words += list(values)
     return words
 
 
@@ -174,8 +182,15 @@ def tmux_start_words(program: Sequence[str]) -> List[str]:
              "pipe-pane", "-o", "-t", TMUX_SESSION, "cat >> %s/%s" % (target_run.SCRATCH_DIR, RAW_FILE), ";", "wait-for", "qa-session-ends"])
 
 
-def tui_start_words(session: str, program: Sequence[str]) -> List[str]:
-    return [TUI_BIN] + tui_words("run", *program, session=session)
+def tui_start_words() -> List[str]:
+    """The container's main process for tui-test: only a keep-alive (`KEEP_ALIVE`). `tui-test run` spawns the session in a daemon and returns, so the program is started by `tui_run_words` in a `docker exec`."""
+    return list(KEEP_ALIVE)
+
+
+def tui_run_words(session: str, program: Sequence[str]) -> List[str]:
+    """The words after the `tui-test` program that start the session: `--session S run --cols C --rows R -- PROGRAM ARGS...` (the guard keeps a program word that starts with `-` a program word)."""
+    cols, rows = SIZE
+    return tui_words("run", *program, session=session, options=["--cols", str(cols), "--rows", str(rows)])
 
 
 def parse_tmux_version(text: str) -> Optional[Tuple[int, int]]:
@@ -246,12 +261,16 @@ def text_of(data: Any) -> Optional[str]:
 
 
 def exit_of(data: Any) -> Optional[int]:
-    """The exit code a driver answer carries (`exit_code`, `exitCode`, `exit-code` or `code`), if it carries one."""
+    """The exit code a driver answer carries: `exited` of tui-test's `state` (the program's own exit code, `null` while it runs; recorded live), or `exit_code`, `exitCode`, `exit-code`, `code` or
+    `status` of a driver that names it so. A `state` that names `exit_signal` and no code is `128 + signal`."""
     if isinstance(data, dict):
-        for key in ("exit_code", "exitCode", "exit-code", "code", "status"):
+        for key in ("exited", "exit_code", "exitCode", "exit-code", "code", "status"):
             value = data.get(key)
             if isinstance(value, int) and not isinstance(value, bool):
                 return value
+        signal = data.get("exit_signal")
+        if isinstance(signal, int) and not isinstance(signal, bool) and signal > 0:
+            return 128 + signal
         for value in data.values():
             if isinstance(value, dict):
                 found = exit_of(value)
@@ -299,7 +318,8 @@ def parse_answer(raw: Any) -> Tuple[Any, bool, str]:
     except (ValueError, RecursionError):
         return None, False, "the driver's answer is not JSON"
     if not isinstance(document, dict) or document.get("ok") is not True:
-        why = termtext.visible(str(document.get("error"))[:120]) if isinstance(document, dict) and document.get("error") else "the driver said it failed"
+        said = document.get("message") or document.get("error") if isinstance(document, dict) else None           # `{"ok": false, "message": ..., "kind": "assertion"}` is the real shape
+        why = termtext.visible(str(said)[:120]) if said else "the driver said it failed"
         return None, False, "the driver answered not ok (%s)" % plain_text(why, 120)
     return document.get("data"), True, ""
 
@@ -407,7 +427,7 @@ def start_command(ctx: "cli_discover.Ctx", driver: str, program: Sequence[str]) 
         scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
     cols, rows = SIZE
     mounts = _mounts(ctx) if driver == "tui-test" else []
-    words = tui_start_words(ctx.run_id, program) if driver == "tui-test" else tmux_start_words(program)
+    words = tui_start_words() if driver == "tui-test" else tmux_start_words(program)
     return target_run.argv(ctx.launch, [], root=ctx.root, run_id=ctx.run_id, lock=ctx.lock, name=container(ctx), network="none", pty=True, detach=True, command=words, tool_mounts=mounts,
                            scratch=scratch, env={"TERM": TERM, "COLUMNS": str(cols), "LINES": str(rows)}, image=ctx.image, environ=ctx.environ, dry_run=ctx.dry)
 
@@ -457,6 +477,9 @@ def _start(ctx: "cli_discover.Ctx", driver: str, program: Sequence[str]) -> Opti
     guard = guarded(ctx.root, ctx.target, "mutate", ctx.run_id, SURFACE, START_TIMEOUT + GUARD_SLACK, command, ctx.flow)
     if ctx.dry:
         sys.stdout.write(json.dumps(guard) + "\n")
+        if driver == "tui-test":                                                           # the program itself starts in an exec of that container
+            spawn = exec_command(ctx, TUI_BIN, tui_run_words(ctx.run_id, program))
+            sys.stdout.write(json.dumps(guarded(ctx.root, ctx.target, tools.required_class(spawn) or "mutate", ctx.run_id, SURFACE, START_TIMEOUT + GUARD_SLACK, spawn, ctx.flow)) + "\n")
         return None
     left = cli_discover._stop_container(ctx) or cli_discover._clear_scratch(_scratch(ctx))
     if left is not None:
@@ -469,6 +492,11 @@ def _start(ctx: "cli_discover.Ctx", driver: str, program: Sequence[str]) -> Opti
             SLEEP(1.0)
             if not _running(ctx):
                 return "the container stopped right after it started (the driver's main process returned)"
+        if driver == "tui-test":                                                           # `run` spawns the session in a daemon and returns: the program starts in an exec of the running container
+            code, out, err = run_in_container(ctx, ctx.target, TUI_BIN, tui_run_words(ctx.run_id, program), START_TIMEOUT)
+            if code != 0:
+                cli_discover._stop_container(ctx)
+                return "tui-test run failed (exit %s: %s)" % (code, plain_text(termtext.visible(_text(err))[:160], 160))
         return None
     except BaseException:
         cli_discover._stop_container(ctx)
@@ -526,8 +554,8 @@ def _driver_call(ctx: "cli_discover.Ctx", session: Mapping[str, Any], action: st
     """One command of the session's driver: `(exit, data, ok, why, counts)`; `counts` is what the sanitizer finds in the answer. A tui-test answer is JSON (`parse_answer`); a tmux answer is text."""
     target = str(session["target"])
     if session["driver"] == "tui-test":
-        kind = {"expect-text": "expect_text", "wait-exit": "wait_exit", "expect-exit": "expect_exit"}.get(action, action)
-        words = tui_words(kind, *values, session=ctx.run_id, timeout_ms=int(timeout * 1000) if kind in ("expect_text", "wait_exit", "expect_exit") else None)
+        kind = {"expect-text": "expect_text", "wait-exit": "wait_exit", "expect-exit": "wait_exit"}.get(action, action)         # `expect-exit` waits, then reads `state` (`read_exit`)
+        words = tui_words(kind, *(() if kind == "wait_exit" else values), session=ctx.run_id, timeout_ms=int(timeout * 1000) if kind in ("expect_text", "wait_exit") else None)
         code, out, err = run_in_container(ctx, target, TUI_BIN, words, timeout)
         if code == 124:
             return code, None, False, "no answer within %d seconds" % timeout, {}
@@ -543,6 +571,23 @@ def _driver_call(ctx: "cli_discover.Ctx", session: Mapping[str, Any], action: st
     cleaned = termtext.clean(out, limit=EXEC_LIMIT)
     counts = {k: v for k, v in cleaned.counts.items() if v}
     return code, cleaned.text, code == 0, "" if code == 0 else "tmux exited %d: %s" % (code, plain_text(termtext.visible(_text(err))[:120], 120)), counts
+
+
+def screen_tail(lines: Sequence[str]) -> str:
+    """The last 20 non-blank lines of a screen, without tmux's own `Pane is dead (status N, DATE)` line: what the program printed last. A capture is the whole window, so a trace that the program printed from the top
+    row is followed by blank rows and by that line, and the last 20 raw lines would hold neither (recorded live, task 19)."""
+    kept = [line for line in lines if line.strip() and not line.startswith("Pane is dead")]
+    return "\n".join(_clip_lines(kept)[-20:])
+
+
+def read_exit(ctx: "cli_discover.Ctx", session: Mapping[str, Any], timeout: float) -> Tuple[Optional[int], str]:
+    """`(exit code, tail)` of a tui-test session whose program has ended: `exited` (or the signal) of `state`, and the last lines of the screen the program left (a Python or Rust crash prints its trace there:
+    the tail is what lets `cli_results.py` see a panic with an exit code that is not a signal). `(None, "")` when `state` answers nothing that holds a code."""
+    _code, data, ok, _why, _counts = _driver_call(ctx, session, "state", timeout=timeout)
+    found = exit_of(data) if ok else None
+    _code, screen, ok, _why, _counts = _driver_call(ctx, session, "viewport", timeout=timeout)
+    lines = lines_of(screen) if ok else None
+    return found, screen_tail(lines or [])
 
 
 def cmd_step(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
@@ -570,16 +615,23 @@ def cmd_step(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
         raise Stop(4, "the session holds %d steps: down it and start another" % MAX_STEPS)
     values = [] if value is None else [value]
     code, data, ok, why, counts = _driver_call(ctx, session, action, *values, timeout=float(timeout))
+    found: Optional[int] = None
+    tail = ""
+    asked = int(value) if action == "expect-exit" else None
+    if action in ("wait-exit", "expect-exit") and session["driver"] == "tui-test" and ok:
+        found, tail = read_exit(ctx, session, float(timeout))                 # `wait exit` says the program ended; its code is in `state`, the screen it left in `text`
+        if found is None:
+            ok, why = False, "the state answer holds no exit code"
+        elif asked is not None and found != asked:
+            ok, why = False, "the program exited with %d, not %d" % (found, asked)
     n = _next(tui_dir(ctx.run_dir) / "steps", r"\d{1,9}\.json")
     record = {"schema": STEP_SCHEMA, "n": n, "action": action, "value": value, "status": "ok" if ok else "failed", "why": why, "exit": code, "counts": counts}
     if action == "type":
         _add(session["input_counts"], counts_in(value))
     if action in ("wait-exit", "expect-exit"):
-        found = exit_of(data) if session["driver"] == "tui-test" else None
-        asked = int(value) if action == "expect-exit" else None
         seen = found if found is not None else (asked if ok else None)
         if seen is not None:                                   # `expected` is only "the code a step asked for": a crash signal in it is a `tui-crash` all the same (`cli_results.py`)
-            session["exit"] = {"code": seen, "signal": cli_results.signal_of(seen), "expected": asked is not None and seen == asked, "tail": ""}
+            session["exit"] = {"code": seen, "signal": cli_results.signal_of(seen), "expected": asked is not None and seen == asked, "tail": tail}
     if not ok:
         session["complete"] = False
         session["why"] = plain_text(why, 160)
@@ -641,18 +693,20 @@ def cmd_snapshot(args: argparse.Namespace, root: Path, environ: Mapping[str, str
         _add(counts, c)
         screen = lines
     else:
+        # the pane's status is read BEFORE the screen: a program that crashes between the two reads would otherwise be seen as dead with a screen that does not yet hold its trace
+        # (recorded live, task 19: a snapshot taken a moment after the crashing key held an empty screen and `Pane is dead`)
+        _code, status, ok2, why2, _c2 = _driver_call(ctx, session, "status", timeout=timeout)
         _code, data, ok, why, c = _driver_call(ctx, session, "capture", timeout=timeout)
         screen = data.split("\n") if ok and isinstance(data, str) else None
         if screen is None:
             problems.append(why or "the capture holds no screen")
-        _code, status, ok2, why2, _c2 = _driver_call(ctx, session, "status", timeout=timeout)
         if ok2 and isinstance(status, str):
             parts = status.strip().split(" ")
             if parts and parts[0] == "1":
                 number = int(parts[1]) if len(parts) > 1 and parts[1].lstrip("-").isdigit() else None
                 sig = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else None
                 session["exit"] = {"code": 128 + sig if sig else number, "signal": sig, "expected": bool((session.get("exit") or {}).get("expected")),
-                                   "tail": "\n".join(_clip_lines(screen or [])[-20:])}
+                                   "tail": screen_tail(screen or [])}
         elif not ok2:
             problems.append(why2)
         _code, shown_title, ok3, why3, _c3 = _driver_call(ctx, session, "title", timeout=timeout)

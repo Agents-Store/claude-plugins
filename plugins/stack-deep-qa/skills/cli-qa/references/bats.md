@@ -19,8 +19,8 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/cli_cmd.py" --root . regress --run "$RUN" -
   output in every record of that command (a command that printed different things in different runs has no file, and a note says so). The file `run`s the argv (`run --separate-stderr -- "${QA_PROGRAM[@]}" 'word' ...`), asserts the exit (`assert_success` or `assert_failure N`) and the output (`assert_output -- 'text'`
   for a one-line output, `assert_output --partial -- 'first line'` for a longer one). The output is left out of the assertion, with a note, when it holds anything the sanitizer removed, a masked value, a
   secret value or a character that cannot be written (a tab, a carriage return).
-- **A terminal session whose steps all passed** (the tui-test driver, a complete session, no crash at the end): the file starts `tui-test --session S run PROGRAM 3>&- &` (the job lets go of bats' descriptor 3, so a step that fails before `close` cannot hold the whole run to bats' timeout) and defines a `teardown` that kills and waits for it, runs each step with the commands of
-  `TUI_COMMANDS` in `tui_cmd.py` (`run "$TUI_TEST" '--session' 'S' 'type' 'text' '--json'` and `assert_success`) and closes the session. A tmux session has no bats form (a note says so). No tape is ever written.
+- **A terminal session whose steps all passed** (the tui-test driver, a complete session, no crash at the end): the file starts the session with a plain `run "$TUI_TEST" --session S run --cols 120 --rows 40 -- "${QA_PROGRAM[@]}"` (`tui-test run` spawns the session in a daemon and returns, so there is no background job and bats' descriptor 3 is not held), runs each step with the commands of
+  `TUI_COMMANDS` in `tui_cmd.py` (`run "$TUI_TEST" '--session' 'S' 'type' '--json' '--' 'text'` and `assert_success`; an `expect-exit N` step waits for the exit and then asserts `"exited":N` in `state`, because `expect exit-code` fails for a `run` session) and a `teardown` closes the session whatever happened. A tmux session has no bats form (a note says so). No tape is ever written.
 - The program words come from the confirmed scope (`run` of the target). The file name is `cli-<12 hex>.bats` or `tui-<12 hex>.bats`.
 
 ## Everything the CLI said is data: one single-quoted word, or the case is dropped
@@ -52,6 +52,12 @@ file passes.
 it ran at least one test and none failed or was skipped. `codify.py` copies a file only when the **newest** result that names it says it passed **with the same SHA-256** (an edited file is not the file that
 passed); a newest result that cannot be read stops the search; a failing file is listed in `plan["bats"]["not_passed"] ` and is not copied.
 
-UNVERIFIED until Task 19 runs them live, with the fallback in brackets: the JUnit names a file by `testsuite@name` or `testcase@classname` (both are read); `bats_load_library` at the top of a file finds the
-libraries through `BATS_LIB_PATH`; the project copy is readable and writable by the container user (the host process hands each copied folder and file to it by descriptor when it runs as root: `fchown` to `provision.unprivileged_user()`; a caller that is not root already is that user); the names `type` and `press` of tui-test and its foreground `run` (see `tui.md`: a TUI file that
-fails is not kept).
+## Recorded live (task 19)
+
+bats-core 1.14.0 with bats-support 0.3.0 and bats-assert 2.2.4 (the pinned trio, mounted read-only into the program's own `python-slim` image, `--network none`) ran four generated files and all four passed:
+three CLI files (`greet Eve`, `echo hello`, `config get name` of the clean fixture) and one terminal-session file (press `j`, expect `Customers`, press `q`, wait for the exit, expect exit code 0, with the pinned tui-test).
+`bats_load_library bats-support` and `bats-assert` found the libraries through `BATS_LIB_PATH` (the trio's mount folder); the project copy in the scratch folder was readable and writable by the container user (the
+host process was root and handed it over by descriptor); the JUnit report names each file (`files` of `result.json` is keyed by file name with its tests, failures and skips; `tests/fixtures/cli/live/bats-result.json`). The bats
+run takes about a second. The terminal file the first generator wrote did not work against the real tui-test: it started `tui-test run` as a background job and asserted `expect exit-code`, and `run` returns while the
+code is not tracked; the file now starts the session with a plain bats `run` and asserts `"exited":N` in `state` (`tests/fixtures/cli/live/bats-tui-session.bats`). With no background job there is no descriptor 3 to hold.
+Pending: a file for a program whose image has no bash (`unsupported: no bash in the image` is covered by unit tests only).

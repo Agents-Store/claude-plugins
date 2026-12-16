@@ -45,6 +45,29 @@ def fixture_answer(name):
     return (0, (FIX / name).read_bytes(), b"")
 
 
+def live_answer(name):
+    """What the pinned tui-test printed in the live run (task 19, `tests/fixtures/tui/live/driver-*.json`) and the exit code it had."""
+    code = int((FIX / "live" / name.replace(".json", ".exit")).read_text())
+    return (code, (FIX / "live" / name).read_bytes(), b"")
+
+
+def live_driver(words):
+    """The live answer for the words of one `docker exec` of tui-test: the table names the commands, the recordings are what the real binary said."""
+    kind = words[3:] if words[:1] == (TUI,) else words
+    names = [w for w in kind if not w.startswith("-") and w != RUN]
+    if names[:1] == ["text"]:
+        return live_answer("driver-running-text-answer.json")
+    if names[:1] == ["state"]:
+        return live_answer("driver-exited-state-answer.json")
+    if names[:2] == ["get", "clipboard"]:
+        return live_answer("driver-running-get-clipboard.json")
+    if names[:2] == ["get", "title"]:
+        return live_answer("driver-running-get-title.json")
+    if names[:2] == ["expect", "text"] and "NoSuchText" in words:
+        return live_answer("driver-running-expect-text.json")
+    return live_answer("driver-running-type-answer.json")                                    # `{"ok":true}`: what `run`, `type`, `key press`, `expect text`, `wait exit` and `close` answer
+
+
 class Seam:
     """The runner seam. `handle(kind, inner)` answers a guard command: kind is `run` (a `docker run`), `exec` (a `docker exec`) or `probe` (a `docker run --rm`, the `tmux -V` probe)."""
 
@@ -144,19 +167,32 @@ class Table(unittest.TestCase):
             built = tui_cmd.tui_words(action, session=RUN)
             self.assertEqual(built[:2], ["--session", RUN])
             self.assertEqual(built[2:2 + len(words)], list(words), action)
-        changed = dict(tui_cmd.TUI_COMMANDS, type=("zz-type",), press=("zz-press",), viewport=("zz", "view"))
+        changed = dict(tui_cmd.TUI_COMMANDS, type=("zz-type",), press=("zz-press",), viewport=("zz", "view"), run=("zz-run",))
         with mock.patch.object(tui_cmd, "TUI_COMMANDS", changed):                                                           # nothing else holds a copy of the words: the builders follow the table
-            self.assertEqual(tui_cmd.tui_words("type", "hi", session=RUN), ["--session", RUN, "zz-type", "hi", "--json"])
+            self.assertEqual(tui_cmd.tui_words("type", "hi", session=RUN), ["--session", RUN, "zz-type", "--json", "--", "hi"])
             self.assertEqual(tui_cmd.tui_words("press", "Enter", session=RUN)[2], "zz-press")
             self.assertEqual(tui_cmd.tui_words("viewport", session=RUN)[2:4], ["zz", "view"])
-            self.assertEqual(tui_cmd.tui_start_words(RUN, ["shopctl"])[1:4], ["--session", RUN, "run"])
-        with mock.patch.object(tui_cmd, "TUI_COMMANDS", dict(tui_cmd.TUI_COMMANDS, run=("zz-run",))):
-            self.assertEqual(tui_cmd.tui_start_words(RUN, ["shopctl"])[1:4], ["--session", RUN, "zz-run"])                         # the container's main process too
-        self.assertEqual(tui_cmd.tui_words("expect_text", "Orders", session=RUN, timeout_ms=5000), ["--session", RUN, "--timeout", "5000", "expect", "text", "Orders", "--json"])
-        self.assertEqual(tui_cmd.tui_words("viewport", session=RUN), ["--session", RUN, "get", "viewport", "--json"])                    # the documented form
-        self.assertEqual(tui_cmd.tui_words("run", "shopctl", "ui", session=RUN), ["--session", RUN, "run", "shopctl", "ui"])             # the main process has no --json
+            self.assertEqual(tui_cmd.tui_run_words(RUN, ["shopctl"])[:3], ["--session", RUN, "zz-run"])                      # the spawn too
+        # the words of the pinned tui-test 0.1.1 as `agent-context` and the live session named them (recorded in tests/fixtures/tui/live): flags before the guard, values after it
+        self.assertEqual(tui_cmd.tui_words("expect_text", "Orders", session=RUN, timeout_ms=5000), ["--session", RUN, "expect", "text", "--timeout", "5000", "--json", "--", "Orders"])
+        self.assertEqual(tui_cmd.tui_words("viewport", session=RUN), ["--session", RUN, "text", "--json"])                   # the screen is `text`: `get viewport` is only the scroll position
+        self.assertEqual(tui_cmd.tui_words("press", "Enter", session=RUN), ["--session", RUN, "key", "press", "--json", "--", "Enter"])
+        self.assertEqual(tui_cmd.tui_words("state", session=RUN), ["--session", RUN, "state", "--json"])
+        self.assertEqual(tui_cmd.tui_words("type", "-x", session=RUN), ["--session", RUN, "type", "--json", "--", "-x"])      # a value that starts with `-` is data after the guard (`type -x --json` is a usage error)
+        self.assertEqual(tui_cmd.tui_run_words(RUN, ["shopctl", "ui", "-v"]), ["--session", RUN, "run", "--cols", "120", "--rows", "40", "--", "shopctl", "ui", "-v"])
+        self.assertEqual(tui_cmd.tui_start_words(), ["sleep", "86400"])                                                      # `run` returns: something else holds the container up
         with self.assertRaises(ValueError):
             tui_cmd.tui_words("nope", session=RUN)
+
+    def test_every_tui_test_command_of_the_table_is_one_the_real_binary_lists(self):
+        context = json.loads((FIX / "live/agent-context-commands.json").read_text())["commands"]          # `tui-test agent-context` of 0.1.1, reduced to the names (recorded live, task 19)
+        for action, words in tui_cmd.TUI_COMMANDS.items():
+            self.assertIn(words[0], context, action)
+            if len(words) == 2:
+                listed = context[words[0]].get("subcommands") or context[words[0]]["args"][0]["values"]                   # `get` takes a field, `key`, `expect` and `wait` a subcommand
+                self.assertIn(words[1], listed, action)
+        self.assertNotIn("exit-code", {w for words in tui_cmd.TUI_COMMANDS.values() for w in words})          # `expect exit-code` fails for a `run` session: "no command exit code tracked yet"
+        self.assertNotIn("viewport", {w for words in tui_cmd.TUI_COMMANDS.values() for w in words})           # `get viewport` is only the scroll position
 
     def test_the_tape_subcommand_is_never_built(self):
         self.assertNotIn("tape", {w for words in tui_cmd.TUI_COMMANDS.values() for w in words})
@@ -220,14 +256,17 @@ class Containers(Base):
         mounts = [inner[i + 1] for i, a in enumerate(inner) if a == "-v"]
         self.assertIn("%s:%s:ro" % (os.path.realpath(provision.install_dir("tui-test", self.lock, self.tools_env)), tui_cmd.TUI_MOUNT), mounts)    # the pinned archive's folder, read-only
         self.assertEqual([m for m in mounts if m.endswith(":rw")], ["%s:/scratch:rw" % (self.run_dir / "cli/tui-scratch")])
-        entry = inner.index("--entrypoint=" + TUI)
-        self.assertEqual(inner[entry + 2:], ["--session", RUN, "run", "shopctl", "ui"])                                      # the container's main process is the driver running the program
+        entry = inner.index("--entrypoint=sleep")
+        self.assertEqual(inner[entry + 2:], ["86400"])                                                                      # `tui-test run` returns, so the container's main process only holds it up
+        spawn = next(c for c in self.seam.calls if c["inner"][:2] == ["docker", "exec"])                                    # the program starts in an exec of that container, through the guard at the real reader's class
+        self.assertEqual(spawn["inner"][2:], [CONTAINER, TUI, "--session", RUN, "run", "--cols", "120", "--rows", "40", "--", "shopctl", "ui"])
+        self.assertEqual((spawn["cls"], tools.required_class(spawn["inner"])), ("mutate", "mutate"))
         self.assertEqual(inner[inner.index("--name=%s" % CONTAINER)], "--name=%s" % CONTAINER)
         self.assertNotEqual(inner[inner.index("--user") + 1].split(":")[0], "0")
         self.assertIn("TERM=xterm-256color", inner)
         self.assertEqual(self.session()["driver"], "tui-test")
         self.assertEqual(self.session()["container"], CONTAINER)
-        self.assertEqual(tools.required_class(inner), "mutate")                                                              # the real reader reads the start as it is declared
+        self.assertIsNone(tools.required_class(inner))                                                                       # a container that only sleeps names no tool: the class it runs at is the one the guard was asked for (the real gate above judged it at `mutate`)
 
     def test_a_mount_of_the_driver_is_accepted_only_for_the_provisioners_own_install(self):
         mount = provision.Mount(provision.Path(os.path.realpath(provision.install_dir("tui-test", self.lock, self.tools_env))), "/" "opt/tui-test", "ro")
@@ -278,8 +317,9 @@ class Containers(Base):
     def test_dry_run_prints_the_guard_commands_and_changes_nothing(self):
         self.assertEqual(self.main("up", "--run", RUN, "--driver", "tui-test", "--dry-run", "--", "ui"), 0, self.err.getvalue())
         printed = [json.loads(line) for line in self.out.getvalue().splitlines()]
-        self.assertEqual(len(printed), 1)
-        self.assertEqual(printed[0][printed[0].index("--class") + 1], "mutate")
+        self.assertEqual(len(printed), 2)                                                                                   # the container's start and the exec that spawns the program in it
+        self.assertEqual([p[p.index("--class") + 1] for p in printed], ["mutate", "mutate"])
+        self.assertEqual(printed[1][printed[1].index("--") + 1:][:3], ["docker", "exec", CONTAINER])
         self.assertEqual(self.seam.calls, [])
         self.assertFalse((self.run_dir / "cli/tui").exists())
         self.assertFalse((self.run_dir / "cli/tui-scratch").exists())
@@ -288,22 +328,49 @@ class Containers(Base):
 class Steps(Base):
     def test_every_step_is_one_docker_exec_through_the_guard_at_the_class_the_real_reader_gives(self):
         self.seam.judge = self.judge()
-        self.seam.exec = lambda words: answer({})
+        self.seam.exec = live_driver
         self.up()
-        for args, wanted in ((["type", "hello"], "mutate"), (["press", "Enter"], "mutate"), (["expect-text", "Orders"], "mutate"), (["wait-exit"], "mutate"), (["expect-exit", "0"], "mutate")):
+        for args, wanted in ((["type", "hello"], "mutate"), (["press", "Enter"], "mutate"), (["expect-text", "Orders"], "mutate"), (["wait-exit"], "mutate"), (["expect-exit", "1"], "mutate")):
+            before = len(self.seam.calls)
             self.assertEqual(self.main("step", "--run", RUN, *args), 0, (args, self.err.getvalue()))
-            call = self.seam.calls[-1]
+            call = self.seam.calls[before]                                                                                  # the first exec of the step (an exit step reads `state` and `text` after it)
             self.assertEqual((call["cls"], tools.required_class(call["inner"])), (wanted, wanted), args)
             self.assertEqual(call["inner"][:3], ["docker", "exec", CONTAINER])
             self.assertEqual(call["inner"][3], TUI)
-        # the snapshot reads at observe: the real gate lets `get ...` through at observe and refuses `type` there
-        self.assertEqual(self.main("snapshot", "--run", RUN, "--name", "home"), 4)                                          # the answers above are `{}`: not a screen, so the snapshot is incomplete
-        for call in self.seam.calls[-3:]:
-            self.assertEqual((call["cls"], tools.required_class(call["inner"])), ("observe", "observe"))
-            self.assertIsNone(qa_guard._gate(self.judge(), call["inner"], "cli:shopctl", "observe")[0])
+        # the snapshot: the screen is `text` (mutate: the reader gives every command but `get` that class), the clipboard and the title are `get` (observe), and the real gate agrees with each
+        before = len(self.seam.calls)
+        self.assertEqual(self.main("snapshot", "--run", RUN, "--name", "home"), 0, self.err.getvalue())
+        taken = self.seam.calls[before:]
+        self.assertEqual([(c["cls"], tools.required_class(c["inner"])) for c in taken], [("mutate", "mutate"), ("observe", "observe"), ("observe", "observe")])
+        for call in taken:
+            self.assertIsNone(qa_guard._gate(self.judge(), call["inner"], "cli:shopctl", call["cls"])[0])
         typed = tui_cmd.exec_command(cli_discover.Ctx(self.root, RUN, self.run_dir, None, self.lock, os.environ, None), TUI, tui_cmd.tui_words("type", "x", session=RUN))
         refusal = qa_guard._gate(self.judge(), typed, "cli:shopctl", "observe")[0]
         self.assertEqual((refusal["reason"], refusal["required_class"]), ("class-too-low", "mutate"))
+        self.assertEqual(self.session()["exit"], {"code": 1, "signal": None, "expected": True, "tail": "Acme menu\n  > Orders\n    Customers\n    Quit\nj/k move, Enter shows, q quits"})     # `state` says exited 1, `text` the screen
+
+    def test_an_exit_step_reads_the_programs_code_from_state_and_a_wrong_code_fails_the_step(self):
+        self.seam.exec = live_driver
+        self.up()
+        self.assertEqual(self.main("step", "--run", RUN, "expect-exit", "0"), 4)                                            # the recorded `state` says `exited: 1`
+        step = json.loads((self.run_dir / "cli/tui/steps/1.json").read_text())
+        self.assertEqual((step["status"], step["why"]), ("failed", "the program exited with 1, not 0"))
+        self.assertEqual(self.session()["exit"], {"code": 1, "signal": None, "expected": False, "tail": "Acme menu\n  > Orders\n    Customers\n    Quit\nj/k move, Enter shows, q quits"})
+        self.assertFalse(self.session()["complete"])
+        self.assertEqual(self.main("step", "--run", RUN, "wait-exit"), 0)                                                   # a wait asks for no code: the session then holds the real one
+        self.assertEqual(self.session()["exit"]["code"], 1)
+
+    def test_the_recorded_answers_are_read_as_the_driver_gave_them(self):
+        state = json.loads((FIX / "live/driver-exited-state-answer.json").read_text())
+        self.assertEqual(tui_cmd.exit_of(state["data"]), 1)                                                                 # `exited`, the key of the real `state`
+        self.assertEqual(tui_cmd.exit_of({"exited": None, "exit_signal": 11}), 139)
+        self.assertIsNone(tui_cmd.exit_of({"exited": None, "exit_signal": None}))                                           # a program that still runs
+        text = json.loads((FIX / "live/driver-running-text-answer.json").read_text())
+        self.assertEqual(tui_cmd.lines_of(text["data"])[0], "Acme menu")
+        data, ok, why = tui_cmd.parse_answer((FIX / "live/driver-running-expect-text.json").read_bytes())
+        self.assertEqual((ok, data), (False, None))
+        self.assertIn("timed out after 300ms waiting for 'NoSuchText'", why)                                               # `message` is where the real failure says what happened
+        self.assertEqual(tui_cmd.parse_answer((FIX / "live/driver-running-type-answer.json").read_bytes())[1:], (True, ""))      # `{"ok": true}`: no data
 
     def test_typed_text_is_input_the_step_is_recorded_and_a_url_in_it_goes_through_the_scope(self):
         self.seam.judge = self.judge()
@@ -321,7 +388,7 @@ class Steps(Base):
         self.assertEqual(self.session()["steps"], 1)                                                                        # a step the guard refused is not a step
 
     def test_a_step_the_driver_could_not_answer_is_an_incomplete_session_not_a_pass(self):
-        self.seam.exec = lambda words: (1, b"", b"no such session\n")
+        self.seam.exec = lambda words: (0, b"", b"") if "run" in words else (3, b"", b"no active session (run `open` or `run` first)\n")        # the spawn works, the session is gone later: exit 3 is what the binary says
         self.up()
         self.assertEqual(self.main("step", "--run", RUN, "press", "Enter"), 4)
         self.assertFalse(self.session()["complete"])
@@ -357,22 +424,20 @@ class Surrogates(Base):
 class Evidence(Base):
     def snapshot_with(self, clipboard):
         def exec_(words):
-            if "viewport" in words:
-                return fixture_answer("viewport.json")
             if "clipboard" in words:
                 return clipboard
-            return fixture_answer("title.json")
+            return live_driver(words)
         self.seam.exec = exec_
         self.up()
         return self.main("snapshot", "--run", RUN, "--name", "orders")
 
     def test_clipboard_and_title_state_are_the_osc52_evidence(self):
-        self.assertEqual(self.snapshot_with(fixture_answer("clipboard.json")), 0, self.err.getvalue())
+        self.assertEqual(self.snapshot_with(live_answer("driver-running-get-clipboard.json")), 0, self.err.getvalue())              # the pinned tui-test, after the buggy fixture wrote OSC 52
         snap = json.loads((self.run_dir / "cli/tui/snapshots/orders.json").read_text())
-        self.assertEqual(snap["viewport"][:2], ["Shop  Orders  Settings", "> first order"])
-        self.assertEqual((snap["clipboard"]["present"], snap["clipboard"]["chars"]), (True, 4))
-        self.assertEqual(snap["clipboard"]["sha16"], importkit.sha16("demo"))
-        self.assertEqual(snap["title"], "shop")
+        self.assertEqual(snap["viewport"][:3], ["Acme menu", "", "  > Orders"])
+        self.assertEqual((snap["clipboard"]["present"], snap["clipboard"]["chars"], snap["clipboard"]["text"]), (True, 8, "acme tui"))
+        self.assertEqual(snap["clipboard"]["sha16"], importkit.sha16("acme tui"))
+        self.assertEqual(snap["title"], "")                                                                                 # `{"value": null}`: no title was set
         self.assertEqual(snap["counts"]["osc52_write"], 1)                                                                  # a clipboard that holds something is an OSC 52 write the emulator took
         self.assertEqual(self.session()["counts"]["osc52_write"], 1)
         found = self.candidates()["candidates"]
@@ -380,14 +445,14 @@ class Evidence(Base):
         self.assertEqual(found[0]["signature"], "osc52_write in the terminal session output [shopctl ui]")
 
     def test_an_empty_clipboard_is_no_evidence(self):
-        self.assertEqual(self.snapshot_with(answer(None)), 0, self.err.getvalue())
+        self.assertEqual(self.snapshot_with((0, b'{"ok":true,"data":{"value":""}}', b"")), 0, self.err.getvalue())             # the shape of an empty clipboard: `value` is the empty text
         snap = json.loads((self.run_dir / "cli/tui/snapshots/orders.json").read_text())
         self.assertEqual((snap["clipboard"]["present"], snap["counts"].get("osc52_write")), (False, None))
         self.assertEqual(self.candidates()["candidates"], [])
 
     def test_hostile_text_in_the_screen_or_the_title_is_cleaned_and_counted_never_stored(self):
         hostile = "bad " + ESC + "]52;c;QUJD" + BEL + " title " + chr(0x202e)                                                  # joined here
-        self.seam.exec = lambda words: answer({"lines": [hostile, "ok"]}) if "viewport" in words else answer({"title": hostile}) if "title" in words else answer(None)
+        self.seam.exec = lambda words: answer({"text": hostile + "\nok"}) if "text" in words else answer({"value": hostile}) if "title" in words else answer({"value": None})
         self.up()
         self.assertEqual(self.main("snapshot", "--run", RUN, "--name", "x"), 0, self.err.getvalue())
         text = (self.run_dir / "cli/tui/snapshots/x.json").read_text()
@@ -404,13 +469,13 @@ class Evidence(Base):
         self.assertEqual(self.main("snapshot", "--run", RUN, "--name", "bad name"), 2)
 
     def test_a_snapshot_diff_needs_an_accepted_baseline(self):
-        self.assertEqual(self.snapshot_with(answer(None)), 0)
+        self.assertEqual(self.snapshot_with((0, b'{"ok":true,"data":{"value":""}}', b"")), 0)
         self.assertTrue(any(o.get("baseline") is False for o in self.candidates()["other"]))
         folder = self.root / ".deep-qa/snapshots/shopctl"
         folder.mkdir(parents=True)
-        (folder / "orders.json").write_text(json.dumps({"schema": "deep-qa/tui-snapshot@1", "name": "orders", "viewport": ["Shop  Orders  Settings", "> first order", "  second order"]}))
+        (folder / "orders.json").write_text(json.dumps({"schema": "deep-qa/tui-snapshot@1", "name": "orders", "viewport": ["Acme menu", "", "  > Orders", "    Customers", "    Quit", "", "", "", "j/k move, Enter shows, q quits"]}))
         self.assertEqual(self.candidates()["candidates"], [])                                                               # the screen is what the human accepted
-        (folder / "orders.json").write_text(json.dumps({"schema": "deep-qa/tui-snapshot@1", "name": "orders", "viewport": ["Shop  Orders  Settings", "> other order"]}))
+        (folder / "orders.json").write_text(json.dumps({"schema": "deep-qa/tui-snapshot@1", "name": "orders", "viewport": ["Acme menu", "", "    Orders", "  > Customers"]}))
         self.assertEqual([c["oracle"] for c in self.candidates()["candidates"]], ["tui-snapshot-diff"])
 
     def test_a_crash_signal_the_driver_reports_at_a_wait_for_the_exit_is_a_tui_crash_and_expected_only_means_the_code_matches(self):
@@ -478,6 +543,41 @@ class Entrypoint(Base):
             self.assertEqual(qa_guard._gate(judge, argv, "cli:shopctl", cls)[0]["required_class"], "exploit", cls)
 
 
+class TmuxRecorded(Base):
+    """The tmux driver on what tmux 3.5a printed for the buggy fixture (task 19, `tests/fixtures/cli/live/tui-tmux-*.json`)."""
+
+    LIVE = FIXTURES / "cli/live"
+
+    def test_the_crash_trace_is_found_in_a_window_whose_first_lines_scrolled_and_whose_last_line_is_tmuxs_own(self):
+        recorded = json.loads((self.LIVE / "tui-tmux-snapshot-after-crash.json").read_text())["viewport"]
+        screen = recorded + ["Pane is dead (status 1, Wed Dec 16 09:53:59 2026)"]
+        tail = tui_cmd.screen_tail(screen)
+        self.assertTrue(tail.startswith("Traceback (most recent call last):"))
+        self.assertTrue(tail.endswith("ZeroDivisionError: integer division or modulo by zero"))
+        self.assertEqual(tail, json.loads((self.LIVE / "tui-tmux-session-after-crash.json").read_text())["exit"]["tail"])
+        self.assertEqual(tui_cmd.screen_tail(["a", "", "  ", "b"] + [""] * 30), "a\nb")                                       # the 20 last non-blank lines, not the 20 last rows of the window
+        self.assertEqual(len(tui_cmd.screen_tail(["line %d" % n for n in range(60)]).splitlines()), 20)
+
+    def test_the_capture_reaches_above_the_window_and_the_status_is_read_before_the_screen(self):
+        self.assertEqual(tui_cmd.TMUX_COMMANDS["capture"][:6], ("capture-pane", "-p", "-J", "-S", "-20", "-t"))            # `Pane is dead` scrolls the first line of a trace out of the 40 rows
+        order = []
+
+        def exec_(words):
+            order.append("status" if "display-message" in words and "#{pane_dead}" in " ".join(words) else "capture" if "capture-pane" in words else "other")
+            if order[-1] == "status":
+                return 0, b"1 1 \n", b""
+            if order[-1] == "capture":
+                return 0, ("\n".join(json.loads((self.LIVE / "tui-tmux-snapshot-after-crash.json").read_text())["viewport"])).encode(), b""
+            return 0, b"", b""
+        self.seam.exec = exec_
+        self.up("tmux")
+        (self.run_dir / "cli/tui-scratch/raw.bin").write_bytes(("start " + ESC + "]52;c;YWNtZSB0dWk=" + BEL + " end").encode())                 # what `pipe-pane` kept from the first output (joined here)
+        self.assertEqual(self.main("snapshot", "--run", RUN, "--name", "x"), 0, self.err.getvalue())
+        self.assertEqual(json.loads((self.run_dir / "cli/tui/snapshots/x.json").read_text())["counts"]["osc52_write"], 1)
+        self.assertLess(order.index("status"), order.index("capture"))                                                      # a program that dies between the two reads is not read as dead with a screen that lacks its trace
+        self.assertIn("ZeroDivisionError", self.session()["exit"]["tail"])
+
+
 class Tmux(Base):
     def test_tmux_fallback_needs_three_one_or_later_and_a_private_socket(self):
         self.seam.version = "tmux 3.0a\n"
@@ -524,8 +624,8 @@ class Tmux(Base):
         self.assertFalse((self.run_dir / "cli/tui/session.json").exists())
         # tui-test carries the same words as plain arguments of its own `run`: `auto` does not need tmux for them
         self.assertEqual(self.main("up", "--run", RUN, "--driver", "auto", "--", "ui", ";", "run-shell", "touch X"), 0, self.err.getvalue())
-        start = next(c["inner"] for c in self.seam.calls if "-d" in c["inner"])
-        self.assertEqual(start[start.index("--entrypoint=" + TUI) + 2:], ["--session", RUN, "run", "shopctl", "ui", ";", "run-shell", "touch X"])
+        spawn = next(c["inner"] for c in self.seam.calls if c["inner"][:2] == ["docker", "exec"])
+        self.assertEqual(spawn[spawn.index("--") + 1:], ["shopctl", "ui", ";", "run-shell", "touch X"])                    # after the guard word: plain arguments of tui-test's own `run`
         self.assertEqual(self.session()["driver"], "tui-test")
 
     def test_typed_text_reaches_tmux_as_hex_bytes_so_a_trailing_semicolon_a_backslash_and_a_dash_survive(self):

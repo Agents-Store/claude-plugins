@@ -573,6 +573,7 @@ class McpCodify(unittest.TestCase):
         self.assertIn("Spec revision 2025-11-25, protocol era legacy", text)
         self.assertIn('SPEC_REVISION = "2025-11-25"', text)
         self.assertIn("Dev dependencies: fastmcp==4.2.9, pytest-asyncio==1.5.0", text)
+        self.assertLess(text.index('getattr(tool, "input_schema"'), text.index('getattr(tool, "inputSchema"'))              # the v2 name first: the old one warns in fastmcp 4.2.9 (the generated file ran against it live, task 19)
         self.assertEqual(plan["dev_dependencies"], {"fastmcp": "4.2.9", "pytest-asyncio": "1.5.0"})
         self.assertEqual(self.main("plan", "--run", RUN), 0, self.err)
         self.assertEqual(json.loads(self.out)["dev_dependencies"], {"fastmcp": "4.2.9", "pytest-asyncio": "1.5.0"})                 # `plan` prints them
@@ -1584,28 +1585,35 @@ class BatsCodify(unittest.TestCase):
         self.assertIn('TUI_TEST="${TUI_TEST:-tui-test}"', text)
         # every step is the command the driver's own table spells, one word at a time
         session = re.search(r"'--session' '([^']+)'", text).group(1)
-        for kind, values in (("expect_text", ["Welcome"]), ("type", ["q"]), ("press", ["Enter"]), ("wait_exit", []), ("expect_exit", ["0"]), ("close", [])):
-            words = tui_cmd.tui_words(kind, *values, session=session, timeout_ms=30000 if kind in ("expect_text", "wait_exit", "expect_exit") else None)
-            self.assertIn('run "$TUI_TEST" ' + " ".join("'%s'" % w for w in words), text, kind)
-        self.assertRegex(text, r"(?m)^  \"\$TUI_TEST\" '--session' '[^']+' 'run' \"\$\{QA_PROGRAM\[@\]\}\" 3>&- &$")           # the background job lets go of bats' descriptor 3
-        self.assertRegex(text, r'(?s)\nteardown\(\) \{\n.*kill "\$QA_TUI_PID".*wait "\$QA_TUI_PID".*\n\}\n')                      # and a failed step cannot leave it running
-        # behaviour, with the generated lines themselves: the job holds no descriptor 3, and `teardown` ends it
+        for kind, values in (("expect_text", ["Welcome"]), ("type", ["q"]), ("press", ["Enter"]), ("wait_exit", []), ("close", [])):
+            words = tui_cmd.tui_words(kind, *values, session=session, timeout_ms=30000 if kind in ("expect_text", "wait_exit") else None)
+            if kind == "close":
+                self.assertIn(" ".join("'%s'" % w for w in words), text)                                                       # `teardown` closes the session
+            else:
+                self.assertIn('run "$TUI_TEST" ' + " ".join("'%s'" % w for w in words), text, kind)
+        # `expect-exit 0` waits for the exit and then reads `state`: the code of a `run` session is in `state`, `expect exit-code` fails for it (recorded live)
+        self.assertIn("assert_output --partial '\"exited\":0'", text)
+        self.assertNotIn("exit-code", text)
+        # `tui-test run` returns: the file starts it with a plain bats `run`, with the guard before the program words, and no background job is left to hold bats' descriptor 3
+        self.assertRegex(text, r"(?m)^  run \"\$TUI_TEST\" '--session' '[^']+' 'run' '--cols' '120' '--rows' '40' '--' \"\$\{QA_PROGRAM\[@\]\}\"$")
+        self.assertNotIn("3>&-", text)
+        self.assertNotIn("QA_TUI_PID", text)
+        # behaviour, with the generated lines themselves: `teardown` closes the session even when no step ran
         with tempfile.TemporaryDirectory() as folder:
+            log = Path(folder) / "calls.log"
             fake = Path(folder) / "fake-tui"
-            fake.write_text("#!/bin/sh\nexec sleep 30\n")
+            fake.write_text("#!/bin/sh\necho \"$@\" >> %s\n" % log)
             fake.chmod(0o755)
-            background = next(l for l in text.splitlines() if l.endswith("3>&- &"))
             teardown = text[text.index("teardown() {"):text.index("}\n", text.index("teardown() {") + 40) + 2]
-            script = "exec 3>/dev/null\nTUI_TEST=%s\nQA_PROGRAM=(x)\n%s\nQA_TUI_PID=$!\nsleep 0.3\nif [ -e /proc/$QA_TUI_PID/fd/3 ]; then echo HOLDS3; fi\n%s\nteardown\nif kill -0 $QA_TUI_PID 2>/dev/null; then echo RUNNING; fi\necho DONE\n" % (fake, background.strip(), teardown)
+            script = "TUI_TEST=%s\n%s\nteardown\necho DONE\n" % (fake, teardown)
             done = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
             self.assertEqual((done.stdout.split(), done.returncode), (["DONE"], 0), done.stderr)
-            held = script.replace(" 3>&- &", " &")                                                                                  # without the redirection the job does hold it: the check can fail
-            self.assertIn("HOLDS3", subprocess.run(["bash", "-c", held], capture_output=True, text=True, timeout=30).stdout)
+            self.assertEqual(log.read_text().split(), ["--session", session, "close", "--json"])
         # the words come from TUI_COMMANDS: change the table and the file changes
         table = dict(tui_cmd.TUI_COMMANDS, type=("send",))
         with mock.patch.object(tui_cmd, "TUI_COMMANDS", table):
             changed = codify.bats_text({"kind": "tui", "name": name, "session": session, "run": RUN, "program": ["shopctl", "ui"], "steps": [{"action": "type", "value": "q"}]})
-        self.assertIn("'send' 'q'", changed)
+        self.assertIn("'send' '--json' '--' 'q'", changed)
         self.assertNotIn("'type' 'q'", changed)
         self.assertNotIn("tape", text)                                                                                              # a tape runs shell commands: never written
         # a session that did not pass, a tmux session, a crash and a missing step file have no bats file
@@ -1657,7 +1665,7 @@ class BatsCodify(unittest.TestCase):
             program = shlex.split(next(l for l in commands if l.startswith("QA_PROGRAM=")).split("=", 1)[1].strip("()"))
             self.assertEqual(program, case["program"])
             if case["kind"] == "tui":
-                typed = [shlex.split(l.strip())[-2] for l in text.splitlines() if "'type'" in l]
+                typed = [shlex.split(l.strip())[-1] for l in text.splitlines() if "'type'" in l]               # the value is the last word, after the `--` guard
                 self.assertEqual(typed, words)
             # the title of a test is plain words or the name, never a value of the program
             title = next(l for l in text.splitlines() if l.startswith("@test"))

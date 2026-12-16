@@ -257,7 +257,7 @@ def _open():
 
 
 def _digest(tool):
-    schema = getattr(tool, "inputSchema", None) or getattr(tool, "input_schema", None) or {}
+    schema = getattr(tool, "input_schema", None) or getattr(tool, "inputSchema", None) or {}      # `inputSchema` is deprecated in the SDK v2 clients and warns (recorded live, task 19)
     body = {"name": tool.name, "description": getattr(tool, "description", None) or "", "inputSchema": schema}
     return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
 

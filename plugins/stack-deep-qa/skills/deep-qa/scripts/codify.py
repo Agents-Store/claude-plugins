@@ -381,8 +381,8 @@ MAX_BATS_OUTPUT = 400                    # characters of an expected output line
 _SAFE_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", re.ASCII)       # a file name, a session name: letters, digits and ._-
 _TITLE_WORD_RE = re.compile(r"[A-Za-z0-9._:-]{1,40}", re.ASCII)               # a word that may stand in the title of a test
 _UNWRITABLE = frozenset(("Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"))           # control, format, surrogate, private, unassigned, line and paragraph separators
-_TUI_KINDS = {"expect-text": "expect_text", "wait-exit": "wait_exit", "expect-exit": "expect_exit"}
-_TUI_TIMED = frozenset(("expect_text", "wait_exit", "expect_exit"))
+_TUI_KINDS = {"expect-text": "expect_text", "wait-exit": "wait_exit", "expect-exit": "wait_exit"}          # `expect-exit N` waits for the exit, then reads `state` (the code is not tracked for a `run` session: recorded live, task 19)
+_TUI_TIMED = frozenset(("expect_text", "wait_exit"))
 _SHA40_RE = re.compile(r"[0-9a-f]{40}", re.ASCII)
 _VERSION_WORD_RE = re.compile(r"[0-9A-Za-z][0-9A-Za-z._-]{0,30}", re.ASCII)
 
@@ -486,17 +486,19 @@ def bats_text(case: Mapping) -> str:
         steps = case.get("steps")
         if isinstance(steps, (str, bytes)) or not isinstance(steps, Sequence) or not 1 <= len(steps) <= tui_cmd.MAX_STEPS:
             raise ValueError("a terminal case has 1 to %d steps" % tui_cmd.MAX_STEPS)
-        # The session runs in the background of the test. bats gives every test its own descriptor 3 and waits for it to close: a job that inherits it and outlives a failed step would hold the whole run until bats'
-        # timeout, and every file of that run would lose its pass. So the job closes 3 (`3>&-`), and `teardown` ends it whatever happened before `close`.
-        lines += ['TUI_TEST="${TUI_TEST:-tui-test}"', "", "teardown() {", '  if [ -n "${QA_TUI_PID:-}" ]; then', '    kill "$QA_TUI_PID" 2>/dev/null || true', '    wait "$QA_TUI_PID" 2>/dev/null || true', "  fi", "}", "",
+        # `tui-test run` spawns the session in a daemon and returns (recorded live, task 19), so the file starts it with a plain `run` and no background job: `teardown` closes the session whatever
+        # happened before the last step. A program word that starts with `-` is data after the `--` guard of `tui_cmd.tui_words`.
+        run_words = tui_cmd.tui_words("run", session=session, options=["--cols", str(tui_cmd.SIZE[0]), "--rows", str(tui_cmd.SIZE[1])]) + [tui_cmd.TUI_GUARD]
+        close_words = tui_cmd.tui_words("close", session=session)
+        lines += ['TUI_TEST="${TUI_TEST:-tui-test}"', "", "teardown() {", '  "$TUI_TEST" %s >/dev/null 2>&1 || true' % " ".join(shell_word(w) for w in close_words), "}", "",
                   '@test "%s" {' % "tui %s" % name,
-                  "  \"$TUI_TEST\" %s \"${QA_PROGRAM[@]}\" 3>&- &" % " ".join(shell_word(w) for w in tui_cmd.tui_words("run", session=session)), "  QA_TUI_PID=$!"]
+                  "  run \"$TUI_TEST\" %s \"${QA_PROGRAM[@]}\"" % " ".join(shell_word(w) for w in run_words), "  assert_success"]
         for step in steps:
             if not isinstance(step, Mapping) or step.get("action") not in tui_cmd.STEPS:
                 raise ValueError("a step is one of %s" % ", ".join(tui_cmd.STEPS))
             action, value = step["action"], step.get("value")
             kind_word = _TUI_KINDS.get(action, action)
-            if action in ("wait-exit",):
+            if action in ("wait-exit", "expect-exit"):
                 values: List[str] = []
             elif isinstance(value, str):
                 values = [value]
@@ -504,7 +506,12 @@ def bats_text(case: Mapping) -> str:
                 raise ValueError("a %s step has a value" % action)
             words = tui_cmd.tui_words(kind_word, *values, session=session, timeout_ms=30000 if kind_word in _TUI_TIMED else None)
             lines += ["  run \"$TUI_TEST\" %s" % " ".join(shell_word(w) for w in words), "  assert_success"]
-        lines += ["  run \"$TUI_TEST\" %s" % " ".join(shell_word(w) for w in tui_cmd.tui_words("close", session=session)), "  assert_success", '  wait "$QA_TUI_PID" || true', "}"]
+            if action == "expect-exit":
+                if not isinstance(value, str) or not value.isdigit() or int(value) > 255:
+                    raise ValueError("an expect-exit step has an exit code of 0 to 255")
+                state_words = tui_cmd.tui_words("state", session=session)
+                lines += ["  run \"$TUI_TEST\" %s" % " ".join(shell_word(w) for w in state_words), "  assert_output --partial %s" % shell_word('"exited":%d' % int(value))]
+        lines += ["}"]
     return "\n".join(lines) + "\n"
 
 
