@@ -101,6 +101,7 @@ class ForgeryAgainstALastWinsParser(Base):
         self.assertEqual((finding["variants"], finding["confidence"]), (["duplicate-keys-first"], "low"))
         self.assertTrue(finding["title"].startswith("verify:"))
         self.assertIn("does not echo the user", finding["title"])
+        self.assertIn("A correct parser that reads one of the two fields and does not echo the user produces this too", finding["actual"])      # the finding says it can be a false alarm
         found = self.candidates()["candidates"]
         self.assertEqual([(c["oracle"], c["confidence"]) for c in found], [("initdata-forgery-accepted", "low")])   # the importer carries it: the run does not read clean
         self.assertTrue(found[0]["title"].startswith("verify:"))

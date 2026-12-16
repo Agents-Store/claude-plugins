@@ -7,12 +7,12 @@
   "status": "clean",
   "complete": true,
   "why": "",
-  "nonce": "09e2a608",
+  "nonce": "b205ec0a",
   "control": {
     "label": "control",
     "route": "POST /api/me",
     "user_id": "1001",
-    "init_data": "query_id=AAH09e2a608qa&user=%7B%22id%22%3A1001%2C%22first_name%22%3A%22Alice%22%2C%22username%22%3A%22alice_demo%22%7D&auth_date=***&hash=%2A%2A%2A",
+    "init_data": "query_id=AAHb205ec0aqa&user=%7B%22id%22%3A1001%2C%22first_name%22%3A%22Alice%22%2C%22username%22%3A%22alice_demo%22%7D&auth_date=***&hash=%2A%2A%2A",
     "expect": "accept",
     "why": "a valid, fresh initData for the test user",
     "body": "{\"ok\": true, \"user_id\": 1001}",
@@ -23,7 +23,7 @@
     "status": 200,
     "success": true,
     "verdict": "accepted",
-    "seconds": 0.002
+    "seconds": 0.003
   },
   "baseline": {
     "label": "no-init-data",
@@ -47,7 +47,7 @@
       "label": "user-edited-old-hash",
       "route": "POST /api/me",
       "user_id": "1001",
-      "init_data": "query_id=AAH09e2a608qa&user=%7B%22id%22%3A1002%2C%22first_name%22%3A%22Alice%22%2C%22username%22%3A%22alice_demo%22%7D&auth_date=***&hash=%2A%2A%2A",
+      "init_data": "query_id=AAHb205ec0aqa&user=%7B%22id%22%3A1002%2C%22first_name%22%3A%22Alice%22%2C%22username%22%3A%22alice_demo%22%7D&auth_date=***&hash=%2A%2A%2A",
       "expect": "reject",
       "why": "the user field names another account and the hash is the old one",
       "body": "{\"ok\": false, \"error\": \"unauthorized\"}",
@@ -58,13 +58,13 @@
       "status": 401,
       "success": false,
       "verdict": "rejected",
-      "seconds": 0.002
+      "seconds": 0.001
     },
     {
       "label": "hash-dropped",
       "route": "POST /api/me",
       "user_id": "1001",
-      "init_data": "query_id=AAH09e2a608qa&user=%7B%22id%22%3A1001%2C%22first_name%22%3A%22Alice%22%2C%22username%22%3A%22alice_demo%22%7D&auth_date=***",
+      "init_data": "query_id=AAHb205ec0aqa&user=%7B%22id%22%3A1001%2C%22first_name%22%3A%22Alice%22%2C%22username%22%3A%22alice_demo%22%7D&auth_date=***",
       "expect": "reject",
       "why": "no hash at all",
       "body": "{\"ok\": false, \"error\": \"unauthorized\"}",
@@ -75,13 +75,13 @@
       "status": 401,
       "success": false,
       "verdict": "rejected",
-      "seconds": 0.003
+      "seconds": 0.001
     },
     {
       "label": "other-token",
       "route": "POST /api/me",
       "user_id": "1001",
-      "init_data": "query_id=AAH09e2a608qa&user=%7B%22id%22%3A1001%2C%22first_name%22%3A%22Alice%22%2C%22username%22%3A%22alice_demo%22%7D&auth_date=***&hash=%2A%2A%2A",
+      "init_data": "query_id=AAHb205ec0aqa&user=%7B%22id%22%3A1001%2C%22first_name%22%3A%22Alice%22%2C%22username%22%3A%22alice_demo%22%7D&auth_date=***&hash=%2A%2A%2A",
       "expect": "reject",
       "why": "signed with a token that is not the bot's",
       "body": "{\"ok\": false, \"error\": \"unauthorized\"}",
@@ -92,13 +92,13 @@
       "status": 401,
       "success": false,
       "verdict": "rejected",
-      "seconds": 0.003
+      "seconds": 0.001
     },
     {
       "label": "signature-swapped",
       "route": "POST /api/me",
       "user_id": "1001",
-      "init_data": "query_id=AAH09e2a608qa&user=%7B%22id%22%3A1001%2C%22first_name%22%3A%22Alice%22%2C%22username%22%3A%22alice_demo%22%7D&auth_date=***&signature=%2A%2A%2A&hash=%2A%2A%2A",
+      "init_data": "query_id=AAHb205ec0aqa&user=%7B%22id%22%3A1001%2C%22first_name%22%3A%22Alice%22%2C%22username%22%3A%22alice_demo%22%7D&auth_date=***&signature=%2A%2A%2A&hash=%2A%2A%2A",
       "expect": "reject",
       "why": "the signature field is not the string's own and the old hash stays",
       "body": "{\"ok\": false, \"error\": \"unauthorized\"}",
@@ -109,13 +109,13 @@
       "status": 401,
       "success": false,
       "verdict": "rejected",
-      "seconds": 0.004
+      "seconds": 0.001
     },
     {
       "label": "duplicate-keys-first",
       "route": "POST /api/me",
       "user_id": "1001",
-      "init_data": "user=%7B%22id%22%3A1002%2C%22first_name%22%3A%22Alice%22%2C%22username%22%3A%22alice_demo%22%7D&query_id=AAH09e2a608qa&user=%7B%22id%22%3A1001%2C%22first_name%22%3A%22Alice%22%2C%22username%22%3A%22alice_demo%22%7D&auth_date=***&hash=%2A%2A%2A",
+      "init_data": "user=%7B%22id%22%3A1002%2C%22first_name%22%3A%22Alice%22%2C%22username%22%3A%22alice_demo%22%7D&query_id=AAHb205ec0aqa&user=%7B%22id%22%3A1001%2C%22first_name%22%3A%22Alice%22%2C%22username%22%3A%22alice_demo%22%7D&auth_date=***&hash=%2A%2A%2A",
       "expect": "reject",
       "why": "two user fields, the edited one first: a validator and an app may read different ones",
       "body": "{\"ok\": true, \"user_id\": 1001}",
@@ -126,7 +126,7 @@
       "status": 200,
       "success": true,
       "verdict": "accepted",
-      "seconds": 0.004,
+      "seconds": 0.001,
       "names": [
         "1001"
       ],
@@ -138,7 +138,7 @@
       "label": "duplicate-keys-last",
       "route": "POST /api/me",
       "user_id": "1001",
-      "init_data": "query_id=AAH09e2a608qa&user=%7B%22id%22%3A1001%2C%22first_name%22%3A%22Alice%22%2C%22username%22%3A%22alice_demo%22%7D&auth_date=***&user=%7B%22id%22%3A1002%2C%22first_name%22%3A%22Alice%22%2C%22username%22%3A%22alice_demo%22%7D&hash=%2A%2A%2A",
+      "init_data": "query_id=AAHb205ec0aqa&user=%7B%22id%22%3A1001%2C%22first_name%22%3A%22Alice%22%2C%22username%22%3A%22alice_demo%22%7D&auth_date=***&user=%7B%22id%22%3A1002%2C%22first_name%22%3A%22Alice%22%2C%22username%22%3A%22alice_demo%22%7D&hash=%2A%2A%2A",
       "expect": "reject",
       "why": "two user fields, the edited one last: a validator and an app may read different ones",
       "body": "{\"ok\": false, \"error\": \"unauthorized\"}",
@@ -149,7 +149,7 @@
       "status": 401,
       "success": false,
       "verdict": "rejected",
-      "seconds": 0.004,
+      "seconds": 0.001,
       "names": [],
       "edited_ids": [
         "1002"
@@ -159,7 +159,7 @@
       "label": "reordered",
       "route": "POST /api/me",
       "user_id": "1001",
-      "init_data": "hash=%2A%2A%2A&auth_date=***&user=%7B%22id%22%3A1001%2C%22first_name%22%3A%22Alice%22%2C%22username%22%3A%22alice_demo%22%7D&query_id=AAH09e2a608qa",
+      "init_data": "hash=%2A%2A%2A&auth_date=***&user=%7B%22id%22%3A1001%2C%22first_name%22%3A%22Alice%22%2C%22username%22%3A%22alice_demo%22%7D&query_id=AAHb205ec0aqa",
       "expect": "accept",
       "why": "the same fields in another order: Telegram promises no order, so a correct server sorts them",
       "body": "{\"ok\": true, \"user_id\": 1001}",
@@ -170,7 +170,7 @@
       "status": 200,
       "success": true,
       "verdict": "accepted",
-      "seconds": 0.003
+      "seconds": 0.001
     }
   ],
   "findings": [],

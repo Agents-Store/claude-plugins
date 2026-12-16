@@ -610,7 +610,7 @@ def _judge_repeated(doc: Dict[str, Any], repeated: Mapping[str, Dict[str, Any]],
                                 "of the two strings" % name)
         elif result["verdict"] == "accepted":
             doc["findings"].append(_finding("initdata-forgery", doc, "low", "verify: %s is accepted and the answer does not echo the user" % name, "a forged initData is rejected, or the answer shows the signed user",
-                                            "HTTP %s, a success by the spec's rule, naming neither the signed nor the edited user: which field the app read is not known" % result["status"], [name]))
+                                            "HTTP %s, a success by the spec's rule, naming neither the signed nor the edited user: which field the app read is not known. A correct parser that reads one of the two fields and does not echo the user produces this too: verify by hand or have the endpoint echo the user id" % result["status"], [name]))
             doc["notes"].append("%s was accepted and the answer names no user id: have the endpoint echo the user id to settle which field the app reads" % name)
 
 

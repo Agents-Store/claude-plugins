@@ -141,6 +141,41 @@ class DcBodies(unittest.TestCase):
         import tg_user
         self.assertIsNotNone(tg_user._NAME_RE.fullmatch(name))
 
+    def test_a_send_that_failed_or_a_missing_gap_cannot_pass_the_pacing_check(self):
+        import tg_live as T
+        ok = {"message_id": 5}
+        self.assertEqual(T.check_delivered_and_paced([ok, ok, ok], [10.0, 11.2, 12.5]), [1.2, 1.3])
+        self.assertEqual(T.check_delivered_and_paced([ok, {"error": "flood_wait", "wait_seconds": 30}, ok], [10.0, 12.0]), [2.0])
+        for answers, marks in (([{"error": "rpc_error"}] * 4, []),                                       # four sends that all failed
+                               ([ok, {"error": "timeout"}, ok], [10.0, 12.0]),                             # one that failed among delivered ones
+                               ([ok, {"message_id": None}], [10.0, 12.0]),                                 # no message id
+                               ([ok, {"error": "flood_wait"}], [10.0, 12.0]),                              # a flood wait with no seconds
+                               ([ok], [10.0]),                                                             # no gap to measure
+                               ([ok, ok, ok], [10.0, 10.4, 12.0])):                                        # a gap under the pace
+            with self.assertRaises(AssertionError, msg=repr(answers)):
+                T.check_delivered_and_paced(answers, marks)
+
+    def test_a_supplied_bot_token_skips_the_bot_bodies_only_on_purpose_and_never_passes_the_first(self):
+        import test_live_telegram as M
+
+        class Fake:
+            def __init__(self, source):
+                self.source = source
+
+            def state(self):
+                return {"bot": {"source": self.source, "username": None}}
+        case = M.TestDc("test_test_dc_login_signup_and_botfather_dialogue")
+        case.need_botfather_bot(Fake("botfather"))                                                            # a BotFather bot: nothing happens
+        with mock.patch.dict(os.environ, {"TG_TEST_BOT_TOKEN": "x"}):
+            with self.assertRaises(unittest.SkipTest) as caught:
+                case.need_botfather_bot(Fake("supplied"))
+        self.assertIn("supplied on purpose", str(caught.exception))
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("TG_TEST_BOT_TOKEN", None)
+            with self.assertRaises(AssertionError):                                                           # no token was supplied and the bot is not BotFather's: that is a failure, not a skip
+                case.need_botfather_bot(Fake("supplied"))
+        self.assertIn('state["bot"]["source"], "botfather"', (Path(__file__).resolve().parent / "test_live_telegram.py").read_text())
+
     def test_the_bodies_have_no_placeholder_that_can_only_fail(self):
         text = (Path(__file__).resolve().parent / "test_live_telegram.py").read_text()
         self.assertNotIn("not written yet", text)

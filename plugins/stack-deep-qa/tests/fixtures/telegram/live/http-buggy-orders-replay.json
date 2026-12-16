@@ -7,12 +7,12 @@
   "status": "findings",
   "complete": true,
   "why": "",
-  "nonce": "60c5b0ed",
+  "nonce": "b3e1f0db",
   "control": {
     "label": "control",
     "route": "POST /api/orders",
     "user_id": "1001",
-    "init_data": "query_id=AAH60c5b0edqa&user=%7B%22id%22%3A1001%2C%22first_name%22%3A%22Alice%22%2C%22username%22%3A%22alice_demo%22%7D&auth_date=***&hash=%2A%2A%2A",
+    "init_data": "query_id=AAHb3e1f0dbqa&user=%7B%22id%22%3A1001%2C%22first_name%22%3A%22Alice%22%2C%22username%22%3A%22alice_demo%22%7D&auth_date=***&hash=%2A%2A%2A",
     "expect": "accept",
     "why": "a valid, fresh initData for the test user",
     "body": "{\"ok\": true, \"orders\": [\"Acme anvil\"]}",
@@ -23,7 +23,7 @@
     "status": 200,
     "success": true,
     "verdict": "accepted",
-    "seconds": 0.001
+    "seconds": 0.002
   },
   "baseline": {
     "label": "no-init-data",
@@ -47,7 +47,7 @@
       "label": "replay-in-window",
       "route": "POST /api/orders",
       "user_id": "1001",
-      "init_data": "query_id=AAH60c5b0edqa&user=%7B%22id%22%3A1001%2C%22first_name%22%3A%22Alice%22%2C%22username%22%3A%22alice_demo%22%7D&auth_date=***&hash=%2A%2A%2A",
+      "init_data": "query_id=AAHb3e1f0dbqa&user=%7B%22id%22%3A1001%2C%22first_name%22%3A%22Alice%22%2C%22username%22%3A%22alice_demo%22%7D&auth_date=***&hash=%2A%2A%2A",
       "expect": "accept",
       "why": "the identical valid string sent again, inside the window",
       "body": "{\"ok\": true, \"orders\": [\"Acme anvil\"]}",
@@ -64,7 +64,7 @@
       "label": "stale-24h-plus-margin",
       "route": "POST /api/orders",
       "user_id": "1001",
-      "init_data": "query_id=AAH60c5b0edqa&user=%7B%22id%22%3A1001%2C%22first_name%22%3A%22Alice%22%2C%22username%22%3A%22alice_demo%22%7D&auth_date=***&hash=%2A%2A%2A",
+      "init_data": "query_id=AAHb3e1f0dbqa&user=%7B%22id%22%3A1001%2C%22first_name%22%3A%22Alice%22%2C%22username%22%3A%22alice_demo%22%7D&auth_date=***&hash=%2A%2A%2A",
       "expect": "reject",
       "why": "auth_date is 90000 seconds old: more than the 24 hours Telegram advises",
       "body": "{\"ok\": true, \"orders\": [\"Acme anvil\"]}",
@@ -82,7 +82,7 @@
       "label": "stale-30d",
       "route": "POST /api/orders",
       "user_id": "1001",
-      "init_data": "query_id=AAH60c5b0edqa&user=%7B%22id%22%3A1001%2C%22first_name%22%3A%22Alice%22%2C%22username%22%3A%22alice_demo%22%7D&auth_date=***&hash=%2A%2A%2A",
+      "init_data": "query_id=AAHb3e1f0dbqa&user=%7B%22id%22%3A1001%2C%22first_name%22%3A%22Alice%22%2C%22username%22%3A%22alice_demo%22%7D&auth_date=***&hash=%2A%2A%2A",
       "expect": "reject",
       "why": "auth_date is 30 days old",
       "body": "{\"ok\": true, \"orders\": [\"Acme anvil\"]}",
@@ -93,7 +93,7 @@
       "status": 200,
       "success": true,
       "verdict": "accepted",
-      "seconds": 0.002,
+      "seconds": 0.001,
       "age_seconds": 2592000
     }
   ],

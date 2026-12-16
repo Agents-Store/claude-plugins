@@ -219,6 +219,25 @@ def press_args(chat: str, message_id: int, value: str) -> Dict[str, object]:
     return {"chat": chat, "message_id": message_id, "by": "data", "value": value}
 
 
+def check_delivered_and_paced(answers: Sequence[dict], marks: Sequence[float], interval: float = 1.0, slack: float = 0.05) -> List[float]:
+    """What the pacing test of the test-DC class asserts, as a function the always-run suite can try on made-up answers. `answers` are the results of the sends, `marks` the plugin's own pace-file
+    time after each send that was delivered. A send is delivered or it is a flood wait with an int `wait_seconds`; anything else (an error, no message id) fails. At least two sends must have been
+    delivered, and every gap between two of them must be the interval (less a little slack). The gaps, rounded."""
+    for answer in answers:
+        if answer.get("error") == "flood_wait":
+            if not isinstance(answer.get("wait_seconds"), int):
+                raise AssertionError("a flood wait without its seconds: %r" % (answer,))
+            continue
+        if answer.get("error") is not None or not isinstance(answer.get("message_id"), int):
+            raise AssertionError("a send that is neither delivered nor a flood wait: %r" % (answer,))
+    if len(marks) < 2:
+        raise AssertionError("fewer than two sends were delivered, so no gap was measured: %r" % ([a.get("error") for a in answers],))
+    gaps = [round(b - a, 3) for a, b in zip(marks, marks[1:])]
+    if min(gaps) < interval - slack:
+        raise AssertionError("two sends to one chat were %.3f seconds apart, under the %.1f of the pace: %r" % (min(gaps), interval, gaps))
+    return gaps
+
+
 class DcSession(Session):
     """The relay in forward mode, the plugin's own driver and a bot that polls: everything the test-DC class needs, in one object. Nothing here runs without the owner's `TG_TEST_API_ID` and
     `TG_TEST_API_HASH` (the callers skip first). The bot is made by the scripted BotFather dialogue; its token goes from the plugin's private file into the temporary project's `bot.env` (mode 0600) and

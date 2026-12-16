@@ -518,6 +518,15 @@ class TestDc(unittest.TestCase):
             done = s.accounts("provision", "--role", role)
             self.assertEqual(done.returncode, 0, "provision %s: %s" % (role, done.stderr.strip()[-400:]))
 
+    def need_botfather_bot(self, s: "T.DcSession") -> None:
+        """The bodies that talk to the bot need its username, which only a bot made by BotFather has. A token that the owner supplied on purpose (`TG_TEST_BOT_TOKEN`) skips them, and the skip says so;
+        any other bot of another source is a failure: the first test is the one that proves the dialogue works."""
+        source = s.state()["bot"]["source"]
+        if source != "botfather":
+            if os.environ.get("TG_TEST_BOT_TOKEN"):
+                self.skipTest("TG_TEST_BOT_TOKEN was supplied on purpose, so the bot is not BotFather's and its username is unknown: the scope cannot name it (the dialogue itself is the first test's job)")
+            self.fail("the bot's source is %r, not botfather, and no token was supplied" % source)
+
     def test_test_dc_login_signup_and_botfather_dialogue(self):
         import stat
         import tg_accounts
@@ -536,6 +545,8 @@ class TestDc(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(token_file.stat().st_mode), 0o600)
         self.assertRegex(token_file.read_text(encoding="ascii").strip(), tg_accounts.TOKEN_FULL_RE.pattern + "$")       # the token has the shape of a bot token
         state = s.state()
+        self.assertEqual(state["bot"]["source"], "botfather", "the scripted BotFather dialogue failed and the supplied TG_TEST_BOT_TOKEN was used instead: the dialogue is not proven")
+        self.assertRegex(state["bot"]["username"], r"^qa_[0-9a-f]{12}_bot$")
         values = s.run_values()
         self.assertGreaterEqual(len(values), 4)                                                                  # the session, the token, a number, the api_hash: the grep below has something to find
         self.assertEqual(self.grep_values(s, values), [], "a number, a session, a token or a credential is in a run file")
@@ -558,8 +569,7 @@ class TestDc(unittest.TestCase):
         self.assertNotEqual(owners["a"], owners["b"])
         done = s.accounts("bot")
         self.assertEqual(done.returncode, 0, done.stderr.strip()[-400:])
-        if s.state()["bot"].get("username") is None:
-            self.skipTest("the bot was not made by BotFather (a supplied token): its username is unknown, so the scope cannot name it")
+        self.need_botfather_bot(s)
         s.retarget()
         s.start_bot(owners)
         import time
@@ -579,41 +589,47 @@ class TestDc(unittest.TestCase):
         return {"control": control, "probe": probe, "oracles": sorted(c["oracle"] for c in found["candidates"]), "complete": found["complete"]}
 
     def test_callback_idor_with_a_second_account_and_a_forged_callback(self):
-        clean, buggy = self.idor("tg_bot_clean"), self.idor("tg_bot_buggy")
-        for name, got in (("clean", clean), ("buggy", buggy)):
-            self.assertIn("Acme rocket skates", got["control"].get("answer_text", ""), name)                      # the control: B on its own order works, so a refusal below means something
-        self.assertIn("Acme anvil", buggy["probe"].get("answer_text", ""))                                         # the buggy bot answers B with A's object ...
-        self.assertIn("callback-idor", buggy["oracles"])
-        self.assertNotIn("Acme anvil", clean["probe"].get("answer_text", ""))                                      # ... and the clean one refuses
-        self.assertNotIn("callback-idor", clean["oracles"])
-        rec("test-dc-callback-idor.json", dumps({"forged_callback_accepted_by_telegram": True, "answer_fields": sorted(buggy["probe"]), "clean": {"probe_answer": clean["probe"].get("answer_text"), "oracles": clean["oracles"]},
-                                                 "buggy": {"oracles": buggy["oracles"]}}))
+        """The BUGGY bot: B presses A's order with forged data and gets A's object."""
+        got = self.idor("tg_bot_buggy")
+        self.assertIn("Acme rocket skates", got["control"].get("answer_text", ""))                                 # the control: B on its own order works, so a refusal elsewhere means something
+        self.assertIn("Acme anvil", got["probe"].get("answer_text", ""))                                           # the buggy bot answers B with A's object
+        self.assertIn("callback-idor", got["oracles"])
+        rec("test-dc-callback-idor-buggy.json", dumps({"forged_callback_answered": True, "answer_fields": sorted(got["probe"]), "oracles": got["oracles"]}))
+
+    def test_callback_idor_is_refused_by_the_clean_bot(self):
+        """The CLEAN bot: the same forged press gets the refusal text, not an empty answer and not A's object."""
+        got = self.idor("tg_bot_clean")
+        self.assertIn("Acme rocket skates", got["control"].get("answer_text", ""))
+        self.assertNotIn("Acme anvil", got["probe"].get("answer_text", ""))
+        self.assertIn("No such order", got["probe"].get("answer_text", ""))                                        # a refusal, said in words: an empty answer would pass the line above
+        self.assertNotIn("callback-idor", got["oracles"])
+        rec("test-dc-callback-idor-clean.json", dumps({"probe_answer": got["probe"].get("answer_text"), "alert": got["probe"].get("alert"), "oracles": got["oracles"]}))
 
     def test_floodwait_is_paced_and_the_run_stays_inside_the_test_environment(self):
-        import time
         import ledger
         s = T.DcSession(self, "tg_bot_clean")
         s.up_relay()
         self.provision(s, "a")
         self.assertEqual(s.accounts("bot").returncode, 0)
-        if s.state()["bot"].get("username") is None:
-            self.skipTest("the bot was not made by BotFather (a supplied token): its username is unknown")
+        self.need_botfather_bot(s)
         s.retarget()
         chat, count = s.bot_username(), 4
-        began = time.monotonic()
-        answers = [s.op("a", "send_text", T.send_args(chat, "ping %d" % n)) for n in range(count)]
-        elapsed = time.monotonic() - began
+        pace = s.project.telegram() / "user" / "pace.json"
+        marks, answers = [], []
+        for n in range(count):
+            answer = s.op("a", "send_text", T.send_args(chat, "ping %d" % n))
+            answers.append(answer)
+            if answer.get("error") is None:
+                marks.append(json.loads(pace.read_text(encoding="utf-8"))["t"])                                    # the plugin's own time of this send, read right after it
         waits = [a for a in answers if a.get("error") == "flood_wait"]
-        for a in waits:
-            self.assertIsInstance(a.get("wait_seconds"), int)                                                      # a flood wait over a minute is returned, never retried in a loop
-        self.assertGreaterEqual(elapsed, (count - 1) * 1.0 - 0.5)                                                  # one message a second to a chat, across the operations
+        gaps = T.check_delivered_and_paced(answers, marks)                                                         # every send delivered (or a flood wait with its seconds), and the gaps are the pace: the plugin's own pace-file times, container start-up included
         entries = ledger.read(s.project.root / ".deep-qa" / "runs" / s.run_id / "ledger.jsonl")
         sends = [e for e in entries if e.get("surface") == "telegram" and e.get("class") == "mutate"]
         self.assertGreaterEqual(len(sends), count)                                                                 # every send went through the guard and was written down
         self.assertTrue(ledger.verify(s.project.root / ".deep-qa" / "runs" / s.run_id / "ledger.jsonl").ok)
         log = s.project.telegram() / "relay.refused.jsonl"
         refused = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines() if line.startswith("{")] if log.exists() else []
-        rec("test-dc-flood.json", dumps({"messages": count, "seconds_at_least": round(elapsed, 1) >= (count - 1) * 1.0 - 0.5, "flood_waits": [a.get("wait_seconds") for a in waits],
+        rec("test-dc-flood.json", dumps({"messages": count, "delivered": len(marks), "min_gap_seconds_at_least_one": min(gaps) >= 0.95, "flood_waits": [a.get("wait_seconds") for a in waits],
                                          "relay_refused_destinations": len(refused)}))
         s.accounts("down")
         s.down()
@@ -624,8 +640,7 @@ class TestDc(unittest.TestCase):
         s.up_relay()
         self.provision(s, "a")
         self.assertEqual(s.accounts("bot").returncode, 0)
-        if s.state()["bot"].get("username") is None:
-            self.skipTest("the bot was not made by BotFather (a supplied token): its username is unknown")
+        self.need_botfather_bot(s)
         s.retarget()
         marker = "marker-" + s.run_id.replace("-", "")
         s.op("a", "send_text", T.send_args(s.bot_username(), marker))
