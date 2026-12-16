@@ -2,6 +2,39 @@
 
 Fixes, corrections and discoveries made while using this plugin. Newest first.
 
+## 2026-12-16 — hooks: a command inside a group, a subshell or a function body passed unread
+
+**Problem:** the deletion of a system folder wrapped in `{ …; }`, `( … )`, a function body `f() { …; }`, a case arm,
+`coproc` or `exec` passed without a prompt, while the same deletion alone asked. The splitter cut a command only at
+`;`, `|`, `&&`, `||`, `&` and newlines, so the program word was `{` or `(rm`, which no check knows.
+**Fix:** a bare `(` and `)` split the command too, and each piece carries its subshell depth; `$(`, `<(` and `>(`
+stay inside their word as before. `{`, `}`, `function NAME`, `coproc` and `exec` are dropped in front of the command
+they run, and a redirection in front of the command word is checked, then skipped: dropping `}` once turned
+`} >/etc/hosts` into a program named `hosts`. The splitter knows `case … in … esac` (a pattern, `a|b)`, runs nothing
+and is no pipe), keeps `[[ … ]]` whole and drops a `#` comment. What that model drops is hidden from every check, so
+it is strict: a case is followed only at the nesting level where it opened, a comment starts only where bash starts
+one (not after an escaped blank or a backtick), and a text that does not fit
+(a case left open, a `)` where the case expects `in`, an operator in a pattern, a `[[` without `]]`) is read again
+without the model. Where a subshell ends cannot always be told for sure,
+and an unknown folder lets a command pass, so with a subshell in the text the guard reads it twice, a `cd` inside it
+ended and kept, and asks if either reading asks; an empty piece between two sibling subshells carries the depth. The
+pipe checks take a whole `( … )` or `{ …; }` group, with the redirections after it, as one stage, and find `psql`
+inside a group. A shell that reads a heredoc inside a group still has its body read. The `&` of `2>&1` and `&>`
+ends no command (in 1.0.4 `>/dev/null 2>&1 rm …` passed), the `|` of `>|` neither, and `|&` is a pipe. A `<<` or
+`<>` in front of the command and a redirection in front of `cd` are read. The Python part now reaches the interpreter
+through a descriptor, not as a `-c` argument: it grew past the 128 KiB Linux allows for one argument, and every
+command asked (exit 126). 126 cases, 79 of them asks, and 35 mutants. `tests/mutants.sh` ended with
+`! cat … | grep -q`, which could exit 0 with a surviving mutant (grep stops early, cat dies of SIGPIPE, pipefail);
+grep now reads the verdicts itself.
+**Found by:** the first version of this fix lost a redirection glued to `}`, `)` or `exec`, which 1.0.4 caught; the
+code review (Opus) found it with the sibling subshells, the heredocs in groups, the `{ }` pipes and two false alarms
+(`[[ … =~ (a|bash) ]]`, `case … in a|bash)`), all fixed here. Its re-review found that the case model could lose
+track (`((case)); for … in …`, a case inside backticks, an `in` inside `$( )`) and hide the rest of the text, and that
+an escaped blank before `#` opened a comment: both asked in 1.0.4, both fixed here by the strict model above.
+**Root cause:** the guard was tested on simple commands and on the forms of a word, not on the compound commands of
+the shell grammar.
+**Severity:** High
+
 ## 2026-12-15 — tests: a case label ran its own sample command and deleted a system folder of a server
 
 **Problem:** the sample commands stand in the bash source of `tests/guard-bash.test.sh`. A new case, not published yet,

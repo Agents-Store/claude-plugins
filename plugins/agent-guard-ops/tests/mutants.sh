@@ -131,7 +131,57 @@ mutant $B guard-bash.sh "nginx: a glued value is read (-squit)"         'value =
 mutant $B guard-bash.sh "nginx: -s stop asks"                           'if ch == "s" and value in ("stop", "quit"):' 'if False:'
 mutant $B guard-bash.sh "nginx: -e takes a value (-e/tmp/pp.log)"   'if ch in "se":' 'if ch in "s":'
 mutant $B guard-bash.sh "nginx: silent inside docker exec"              'if prog in NGINX_PROGRAMS and not IN_CONTAINER:' 'if prog in NGINX_PROGRAMS:'
+# groups, subshells, function bodies and case arms (2026-12-16); the names hold no dollar sign, they are bash text
+mutant $B guard-bash.sh "groups: a bare ( splits the command"          '            kinds.append(True)
+            if "".join(current).strip():' '            kinds.append(True)
+            current.append(ch); i += 1; continue
+            if "".join(current).strip():'
+mutant $B guard-bash.sh "groups: { and } are reserved words"           '"until", "!", "{", "}")' '"until", "!")'
+mutant $B guard-bash.sh "groups: function NAME is skipped"             'elif t[0] == "function":' 'elif False:'
+mutant $B guard-bash.sh "groups: coproc runs its command"              'elif t[0] == "coproc":' 'elif False:'
+mutant $B guard-bash.sh "groups: exec runs its command"                'elif prog == "exec":' 'elif False:'
+mutant $B guard-bash.sh "groups: a cd in a subshell ends with it"      '                        CWD = inner' '                        pass'
+mutant $B guard-bash.sh "groups: a subshell is read both ways"         'for subshells_end in ((True, False) if any(piece[2] for piece in pieces) else (True,)):' 'for subshells_end in (True,):'
+mutant $B guard-bash.sh "groups: a ( … ) group is one pipe stage"      'if j > 0 and (closes or (groups[j] > groups[idx] and groups[j - 1] > groups[idx])):' 'if False:'
+mutant $B guard-bash.sh "groups: a } closes a pipe stage"              'closes = segments[j][0] == ")" or segments[j][1].split()[:1] == ["}"]' 'closes = segments[j][0] == ")"'
+mutant $B guard-bash.sh "groups: a { opens a group"                    '                group += 1
+            elif word == "}":' '                group += 0
+            elif word == "}":'
+mutant $B guard-bash.sh "groups: psql inside a group is found"         'tokens = strip_wrappers(shlex.split(text, posix=True))  # psql inside' 'tokens = (shlex.split(text, posix=True))  # psql inside'
+mutant $B guard-bash.sh "groups: a redirection in front is read"       'while tokens and LEAD_REDIRECT_RE.match(tokens[0]):' 'while False:'
+mutant $B guard-bash.sh "groups: the amp of a redirection ends nothing"  'if ch == "&" and (current and current[-1] in ("<", ">") or' 'if False and (current and current[-1] in ("<", ">") or'
+mutant $B guard-bash.sh "groups: a pipe of both streams is a pipe"     '            flush("|")  # `|&` pipes both streams' '            flush("&")  # `|&` pipes both streams'
+mutant $B guard-bash.sh "groups: a bare redirection takes its word"    'if target == "" and tokens:' 'if False:'
+mutant $B guard-bash.sh "groups: an empty piece keeps the depth"       'return [(op, s.strip(), d, g) for op, s, d, g in segments]' 'return [(op, s.strip(), d, g) for op, s, d, g in segments if s.strip()]'
+mutant $B guard-bash.sh "groups: case opens on its word"               '            if word == "case" and model:' '            if False:'
+mutant $B guard-bash.sh "groups: a case pattern is no pipe"            '        if state == "pattern":' '        if False:'
+mutant $B guard-bash.sh "groups: a case pattern runs nothing"          'del current[pattern_at:]' 'pass'
+mutant $B guard-bash.sh "groups: two semicolons start the next pattern" 'if state == "body" and command.startswith((";;", ";&"), i):' 'if False:'
+mutant $B guard-bash.sh "groups: a test is kept whole"                 '            elif word == "[[" and model:' '            elif False:'
+mutant $B guard-bash.sh "groups: a comment runs nothing"               'if model and ch == "#" and start and not backtick and not (kinds and not kinds[-1]):' 'if False:'
+mutant $B guard-bash.sh "groups: a command starts inside a substitution" '            cmd_from = len(current)  # a command starts inside $( … )' '            pass'
+mutant $B guard-bash.sh "groups: a heredoc shell is found inside a group" '            pieces = split_segments_depth(before)' '            pieces = [(None, re.split(r"[|;&]", before)[-1], 0, 0)]'
+mutant $B guard-bash.sh "groups: a heredoc feeds a whole group"        'texts += stage_before(segs, [group for _op, _text, _depth, group in pieces], len(segs) - 1)[0]' 'texts += []'
+mutant $B guard-bash.sh "groups: a case follows only its level"        'state = cases[-1][0] if cases and cases[-1][1] == level else None' 'state = cases[-1][0] if cases else None'
+mutant $B guard-bash.sh "groups: an escaped blank starts no word"      '                current.append(command[i + 1])
+                start = False' '                current.append(command[i + 1])
+                start = command[i + 1] in WORD_ENDS'
+mutant $B guard-bash.sh "groups: a hash after a backtick is no comment" 'and start and not backtick and' 'and start and'
+mutant $B guard-bash.sh "groups: a case left open is read again"       '    if model and cases:
+        raise _Confused' '    if False:
+        raise _Confused'
+mutant $B guard-bash.sh "groups: an operator in a pattern is read again" '            if ch in ";&`\n(":' '            if False:'
+mutant $B guard-bash.sh "groups: a test without its end is read again" '        j += 1
+    return None' '        j += 1
+    return n'
+mutant $B guard-bash.sh "groups: substitutions stay in their word"     'if ch == "(" and current and current[-1] in "$<>":' 'if False:'
+mutant $B guard-bash.sh "groups: a ( after a pipe keeps the pipe"      '            if "".join(current).strip():' '            if True:'
+mutant $B guard-bash.sh "groups: a cd behind { is followed"            '    while tokens and (tokens[0] in RESERVED_PREFIXES or LEAD_REDIRECT_RE.match(tokens[0])):' '    while False:'
+mutant $B guard-bash.sh "groups: a cd behind a redirection is followed" 'while tokens and (tokens[0] in RESERVED_PREFIXES or LEAD_REDIRECT_RE.match(tokens[0])):' 'while tokens and (tokens[0] in RESERVED_PREFIXES):'
 wait
 for v in $(seq 1 "$n"); do cat "$D/$v.verdict"; done
-! cat "$D"/*.verdict | grep -q '^\(SURVIVED\|BAD\)'
-exit $?
+# grep reads the files itself: `! cat … | grep -q` exited 0 when grep stopped early and cat died of SIGPIPE (pipefail)
+if grep -q '^\(SURVIVED\|BAD\)' "$D"/*.verdict; then
+  exit 1
+fi
+exit 0
