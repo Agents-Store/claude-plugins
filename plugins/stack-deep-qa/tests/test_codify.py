@@ -1592,7 +1592,7 @@ class BatsCodify(unittest.TestCase):
             else:
                 self.assertIn('run "$TUI_TEST" ' + " ".join("'%s'" % w for w in words), text, kind)
         # `expect-exit 0` waits for the exit and then reads `state`: the code of a `run` session is in `state`, `expect exit-code` fails for it (recorded live)
-        self.assertIn("assert_output --partial '\"exited\":0'", text)
+        self.assertIn("assert_output --regexp '\"exited\":0[,}]'", text)
         self.assertNotIn("exit-code", text)
         # `tui-test run` returns: the file starts it with a plain bats `run`, with the guard before the program words, and no background job is left to hold bats' descriptor 3
         self.assertRegex(text, r"(?m)^  run \"\$TUI_TEST\" '--session' '[^']+' 'run' '--cols' '120' '--rows' '40' '--' \"\$\{QA_PROGRAM\[@\]\}\"$")
@@ -1628,6 +1628,21 @@ class BatsCodify(unittest.TestCase):
         self.session()
         (self.run_dir / "cli/tui/steps/3.json").unlink()
         self.assertEqual([c for c in codify.plan(self.root, RUN)["bats"]["candidates"] if c["kind"] == "tui"], [])
+
+    def test_an_expect_exit_step_passes_on_that_code_and_on_no_other_that_shares_its_digits(self):
+        import shlex
+        import subprocess as sp
+        def state(code):                                                                                   # the compact answer of `tui-test state --json` (sorted keys, no spaces), recorded live
+            return json.dumps({"ok": True, "data": {"cwd": None, "exit_signal": None, "exited": code, "last_command": None}}, separators=(",", ":"), sort_keys=True)
+        for expected in (0, 1, 2, 127, 255):
+            text = codify.bats_text({"kind": "tui", "name": "tui-x", "session": "qa-1", "run": RUN, "program": ["shopctl", "ui"], "steps": [{"action": "expect-exit", "value": str(expected)}]})
+            line = next(l for l in text.splitlines() if "assert_output" in l)
+            regexp = shlex.split(line.strip())[-1]
+            for found in (0, 1, 2, 10, 11, 12, 19, 20, 100, 126, 127, 128, 255, None):
+                seen = sp.run(["bash", "-c", '[[ "$1" =~ $2 ]]', "x", state(found), regexp], capture_output=True).returncode == 0                 # bats-assert's --regexp is bash's `=~`
+                self.assertEqual(seen, found == expected, (expected, found, regexp))
+        self.assertEqual(sp.run(["bash", "-c", '[[ "$1" =~ $2 ]]', "x", '{"data":{"exited":1}}', '"exited":1[,}]'], capture_output=True).returncode, 0)     # the closing brace, when `exited` is the last key
+        self.assertNotIn("--partial '\"exited\"", codify.bats_text({"kind": "tui", "name": "tui-x", "session": "qa-1", "run": RUN, "program": ["shopctl"], "steps": [{"action": "expect-exit", "value": "1"}]}))
 
     def hostile_values(self):
         """Hostile values built from fragments at run time (nothing is stored whole): a command substitution, a backtick, a separator, a pipe, `&&`, a newline then a command, a quote, a double quote,

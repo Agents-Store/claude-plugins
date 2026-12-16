@@ -31,5 +31,5 @@ teardown() {
   run "$TUI_TEST" '--session' 'qa-6f435557' 'wait' 'exit' '--timeout' '30000' '--json'
   assert_success
   run "$TUI_TEST" '--session' 'qa-6f435557' 'state' '--json'
-  assert_output --partial '"exited":0'
+  assert_output --regexp '"exited":0[,}]'
 }

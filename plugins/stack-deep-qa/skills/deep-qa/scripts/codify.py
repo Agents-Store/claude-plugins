@@ -510,7 +510,8 @@ def bats_text(case: Mapping) -> str:
                 if not isinstance(value, str) or not value.isdigit() or int(value) > 255:
                     raise ValueError("an expect-exit step has an exit code of 0 to 255")
                 state_words = tui_cmd.tui_words("state", session=session)
-                lines += ["  run \"$TUI_TEST\" %s" % " ".join(shell_word(w) for w in state_words), "  assert_output --partial %s" % shell_word('"exited":%d' % int(value))]
+                # a regular expression with a closing delimiter: `--partial '"exited":1'` also passed for 10 to 19 and 127 (the real compact answer is `"exited":1,"last_command":null...`)
+                lines += ["  run \"$TUI_TEST\" %s" % " ".join(shell_word(w) for w in state_words), "  assert_output --regexp %s" % shell_word('"exited":%d[,}]' % int(value))]
         lines += ["}"]
     return "\n".join(lines) + "\n"
 
