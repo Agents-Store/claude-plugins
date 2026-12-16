@@ -36,6 +36,7 @@ import sandbox  # noqa: E402
 import targets  # noqa: E402
 from provision import Mount  # noqa: E402
 
+EUID = os.geteuid                     # patchable: who owns the folders this process makes (a test that fakes the uid of a hand-over leaves this one real)
 RUNNER = provision.RUNNER             # patchable, as in provision.py and sandbox.py: runner(argv, *, env, cwd, timeout) -> (code, out, err)
 LABEL = provision.RUN_LABEL
 TOOL_LABEL = provision.TOOL_LABEL
@@ -338,7 +339,7 @@ def _private_dir(path: Path) -> None:
     except FileNotFoundError:
         os.mkdir(os.fspath(path), 0o700)
         info = os.lstat(os.fspath(path))
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != EUID():
         raise ValueError("%s is not a folder of this user" % plain_text(path.name, 64))
     os.chmod(os.fspath(path), 0o700)
 

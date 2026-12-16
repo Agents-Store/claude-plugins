@@ -643,7 +643,10 @@ class GoRun(FuzzBase):
         self.assertEqual(taken["."][1], 0o700)                                                         # the scratch folder was narrowed, not only created with a mode
         self.assertGreater(len(taken), 10)
         for name, (ino, mode, is_dir) in taken.items():
-            self.assertIn(ino, owned, name)                                                            # every folder and file went to the container user, by descriptor
+            if name == "." and os.geteuid() != 0:                                                       # the scratch folder itself is `hand_over`'s: a caller that is not root made it and is the container user already
+                self.assertNotIn(ino, owned, name)
+            else:
+                self.assertIn(ino, owned, name)                                                            # every folder and file went to the container user, by descriptor
             self.assertEqual(mode & 0o077, 0, name)                                                    # no bit for group or other anywhere
             self.assertEqual(mode, 0o700 if is_dir or name in ("project/run.sh", "project/dist/shopctl") else 0o600, name)       # folders 0700; files 0600, 0700 where the source had an execute bit
         self.assertEqual(taken["project/.env"][1], 0o600)                                              # a private file stays private

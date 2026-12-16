@@ -153,6 +153,7 @@ CLOCK: Callable[[], float] = time.time
 SLEEP: Callable[[float], None] = time.sleep
 RANDOM: Callable[[int], bytes] = os.urandom
 MONOTONIC: Callable[[], float] = time.monotonic     # the look for a lost machine is bounded by this, so a clock set back cannot stretch it
+EUID: Callable[[], int] = os.geteuid                 # who the caller is when the deadline's manager is chosen (only root gets a system timer); a test sets it without faking the owner of real files
 
 
 def _has_systemd() -> bool:
@@ -1059,7 +1060,7 @@ def arm_deadline(root: Path, rec: Mapping[str, Any], env_file: Path, at: float, 
     seconds = max(1, int(at - CLOCK()))
     command = [sys.executable, "-B", _script(), "delete", "--lease", lease_id, "--env-file", str(env_file)]      # no project: the deadline needs nothing in it
     if HAS_SYSTEMD():
-        scopes = [("systemd-run", [])] if os.geteuid() == 0 else [("systemd-run-user", ["--user"])]      # a system timer would run as root in a user's folders: only root gets one
+        scopes = [("systemd-run", [])] if EUID() == 0 else [("systemd-run-user", ["--user"])]      # a system timer would run as root in a user's folders: only root gets one
         for how, scope in scopes:
             if scope and not _lingering(environ):
                 continue

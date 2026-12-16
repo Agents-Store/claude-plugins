@@ -571,7 +571,10 @@ class Regress(Base):
         self.assertGreater(len(taken), 8)
         executable = {"project/run.sh", "project/dist/shopctl"}
         for name, (ino, mode, is_dir) in taken.items():
-            self.assertIn(ino, owned, name)                                                                                 # every entry was handed over, by its descriptor
+            if name == "." and os.geteuid() != 0:                                                       # the scratch folder itself is `hand_over`'s: a caller that is not root made it and is the container user already
+                self.assertNotIn(ino, owned, name)
+            else:
+                self.assertIn(ino, owned, name)                                                                                 # every entry was handed over, by its descriptor
             self.assertEqual(mode & 0o077, 0, name)                                                                         # and nothing is open to group or other
             self.assertEqual(mode, 0o700 if is_dir or name in executable else 0o600, name)
         self.assertEqual(taken["project/.env"][1], 0o600)                                                                   # a private file of the project stays private

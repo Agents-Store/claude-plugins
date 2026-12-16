@@ -1259,6 +1259,21 @@ class FixRound2(ToolsFixtures):
                                     root=self.root, mounts=[Mount(surface / "out", "/results", "rw")])
         self.assertEqual(self.chowned, [])
 
+    def test_a_run_folder_that_belongs_to_another_user_is_refused_whoever_the_caller_is(self):
+        folder = self.root / ".deep-qa/runs" / RUN / "scratch-probe"
+        folder.mkdir()
+        os.chmod(str(folder), 0o755)
+        target_run._private_dir(folder)                                                      # the caller's own folder is accepted and narrowed to 0700
+        self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o700)
+        with mock.patch.object(target_run, "EUID", lambda: os.geteuid() + 1):                # the same folder seen by a caller that is somebody else: it is not theirs
+            with self.assertRaises(ValueError) as caught:
+                target_run._private_dir(folder)
+        self.assertIn("not a folder of this user", str(caught.exception))
+        link = folder.with_name("scratch-link")
+        os.symlink(str(folder), str(link))
+        with self.assertRaises(ValueError):                                                  # a link is never a folder of the caller
+            target_run._private_dir(link)
+
     def test_the_normal_hand_over_still_works_through_the_descriptor(self):
         surface = self.root / ".deep-qa/runs" / RUN / "mcp"
         scratch = surface / "out"

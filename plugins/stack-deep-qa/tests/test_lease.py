@@ -107,6 +107,7 @@ class Base(unittest.TestCase):
         self.push_envs = []
         self.spawned = []
         self.systemd = True
+        self.euid = 0                                                                                # the deadline's manager is chosen by who the caller is: root by default, as_user() sets another
 
         def opener(method, url, headers, body, timeout):
             self.timeline.events.append(("api", method, url.split("api.scaleway.com", 1)[1].split("?")[0]))
@@ -139,7 +140,7 @@ class Base(unittest.TestCase):
             return code
         for target, name, value in ((lease, "BOOKKEEP", bookkeeping), (lease, "OPENER", opener), (lease, "RUNNER", runner), (lease, "PUSH", push), (lease, "SPAWN", spawn),
                                     (lease, "CLOCK", self.clock.now), (lease, "MONOTONIC", self.clock.now), (lease, "SLEEP", self.clock.sleep), (scw_api, "SLEEP", self.clock.sleep),
-                                    (lease, "HAS_SYSTEMD", lambda: self.systemd), (lease, "RANDOM", lambda n: bytes.fromhex("1a2b3c4d")[:n]),
+                                    (lease, "HAS_SYSTEMD", lambda: self.systemd), (lease, "EUID", lambda: self.euid), (lease, "RANDOM", lambda n: bytes.fromhex("1a2b3c4d")[:n]),
                                     (lease, "subprocess", LedgerAppendInProcess())):          # the ledger entries run the guard's own code here, not in a child (0.1 s each); one test below starts the real guard
             patcher = mock.patch.object(target, name, value)
             patcher.start()
@@ -1357,6 +1358,7 @@ class Deadline(Base):
         patcher = mock.patch.multiple(lease.os, geteuid=lambda: 1000, getuid=lambda: 1000)
         patcher.start()
         self.addCleanup(patcher.stop)
+        self.euid = 1000
 
     def test_a_user_who_lingers_gets_a_user_timer(self):
         self.as_user()
@@ -2113,6 +2115,7 @@ class RoundFour(Base):
     def test_a_user_timer_that_may_exist_after_a_timeout_is_stopped_in_its_own_scope_before_the_sleeper(self):
         mock.patch.multiple(lease.os, geteuid=lambda: 1000, getuid=lambda: 1000).start()
         self.addCleanup(mock.patch.stopall)
+        self.euid = 1000
         units = self.tracking_manager(timeouts=1, linger=True)
         self.create()
         self.assertEqual(self.record()["deadline_how"], "sleeper:4242")
@@ -2885,6 +2888,7 @@ class DeadlineAlone(Base):
         patcher = mock.patch.multiple(lease.os, geteuid=lambda: 1000, getuid=lambda: 1000)
         patcher.start()
         self.addCleanup(patcher.stop)
+        self.euid = 1000
 
     def test_a_user_who_lingers_gets_a_user_timer_and_never_a_system_one(self):
         self.as_user()

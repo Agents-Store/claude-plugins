@@ -773,6 +773,24 @@ class Client:
         return self.server.call(name, arguments)
 '''
 
+STUB_PYTEST = '''"""A stand-in for `pytest`, which the generated file imports only for its asyncio marker and `skip`: the run below calls each test function itself (a machine without pytest runs it too)."""
+
+
+class Skipped(BaseException):
+    """What `pytest.skip` raises: not an Exception, as in pytest."""
+
+
+def skip(reason=""):
+    raise Skipped(reason)
+
+
+class _Mark:
+    asyncio = object()
+
+
+mark = _Mark()
+'''
+
 STUB_SERVER = '''"""The server under test, in the mode the test sets: `safe`, or a defect named in MODES."""
 import json
 import os
@@ -859,6 +877,7 @@ class GeneratedPython(unittest.TestCase):
         folder = Path(tempfile.mkdtemp(prefix="deepqa-generated-"))
         self.addCleanup(shutil.rmtree, str(folder), True)
         (folder / "fastmcp.py").write_text(STUB_SDK)
+        (folder / "pytest.py").write_text(STUB_PYTEST)
         (folder / "demo_srv.py").write_text(STUB_SERVER)
         self.folder = folder
         self.tools = FIXTURES / "mcp/probe-tools.json"
