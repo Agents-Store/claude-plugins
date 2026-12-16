@@ -1731,6 +1731,21 @@ class Plan5Classes(unittest.TestCase):
                 i += 2
             return i if i < len(words) else None
 
+        def offending_words(wrapper, words):
+            """`(the distinctive table names among `words`, whether the one exempt word was seen)` for a documented line of `wrapper`: the production rule of this test, which the planted cases below call too.
+            The one distinctive word that is a SUBCOMMAND of a wrapper is the suite's own name (ledger 190), `mcp_cmd.py conformance`: the guard reads it as the scanner it is and the class it declares is
+            `active-scan`. It is exempt only as the first positional word of `mcp_cmd.py`, never as the value of an option and never for another wrapper."""
+            at = subcommand(words)
+            bad, exempt = [], False
+            for index, word in enumerate(words):
+                base = tools._base(word).split("@")[0]
+                if index == at and wrapper == "mcp_cmd" and word == "conformance":
+                    self.assertEqual(required_class(["python3", "mcp_cmd.py"] + list(words)), "active-scan", (wrapper, words))
+                    exempt = True
+                elif base in distinctive:
+                    bad.append(base)
+            return bad, exempt
+
         for path in sorted(set(files)):
             for line in path.read_text(encoding="utf-8").splitlines():
                 match = line_re.match(line)
@@ -1741,27 +1756,22 @@ class Plan5Classes(unittest.TestCase):
                     words = shlex.split(match.group(2))
                 except ValueError:
                     continue
-                at = subcommand(words)
-                for index, word in enumerate(words):
-                    base = tools._base(word).split("@")[0]
-                    if index == at and match.group(1) == "mcp_cmd" and word == "conformance":
-                        # ledger 190: the one distinctive word that is a SUBCOMMAND of a wrapper (the suite's own name), and the guard reads it as the scanner it is: active-scan, which is the class
-                        # `mcp_cmd.py conformance` declares. It is exempt only here: first positional word of `mcp_cmd.py`, never as the value of an option.
-                        self.assertEqual(required_class(["python3", "mcp_cmd.py"] + words), "active-scan", (str(path), line))
-                        conformance += 1
-                        continue
-                    self.assertNotIn(base, distinctive, (str(path), line))
+                bad, exempt = offending_words(match.group(1), words)
+                conformance += exempt
+                self.assertEqual(bad, [], (str(path), line))
         # the scan can fail: a planted line is found, and the class it would get is read from the real reader
         planted = 'python3 "${CLAUDE_SKILL_DIR}/scripts/mcp_cmd.py" up --run "$RUN" --tool mcp-proxy'
         self.assertIsNotNone(line_re.match(planted))
         self.assertEqual(required_class(["python3", "mcp_cmd.py", "up", "--tool", "mcp-proxy"]), "mutate")
-        self.assertIn("mcp-proxy", {tools._base(w) for w in shlex.split(line_re.match(planted).group(2))} & distinctive)
-        # the exemption is the subcommand position of `mcp_cmd.py` and nothing else: the same word as an option value, or a subcommand of another wrapper, is not exempt
-        for words, wrapper in ((["up", "--run", "R", "--target", "conformance"], "mcp_cmd"), (["conformance"], "mcp_probe"), (["up", "conformance"], "mcp_cmd"), (["--tool", "conformance", "conformance"], "mcp_cmd")):
-            at = subcommand(words)
-            exempt = [i for i, w in enumerate(words) if i == at and wrapper == "mcp_cmd" and w == "conformance"]
-            self.assertEqual(exempt, [], (wrapper, words))
-        self.assertEqual([i for i, w in enumerate(["--root", ".", "conformance"]) if i == subcommand(["--root", ".", "conformance"]) and w == "conformance"], [2])
+        self.assertEqual(offending_words("mcp_cmd", shlex.split(line_re.match(planted).group(2))), (["mcp-proxy"], False))
+        # the exemption is the subcommand position of `mcp_cmd.py` and nothing else, and these calls run the same helper as the loop above: the word as an option value, as a second word, or as a
+        # subcommand of another wrapper is reported; dropping the position check from the helper makes the first three fail
+        for wrapper, words, expected in (("mcp_cmd", ["up", "--run", "R", "--target", "conformance"], ["conformance"]), ("mcp_probe", ["conformance"], ["conformance"]),
+                                         ("mcp_cmd", ["--tool", "conformance", "conformance"], ["conformance", "conformance"]), ("mcp_cmd", ["up", "conformance"], ["conformance"]),
+                                         ("cli_cmd", ["--root", ".", "conformance"], ["conformance"])):
+            self.assertEqual(offending_words(wrapper, words), (expected, False), (wrapper, words))
+        self.assertEqual(offending_words("mcp_cmd", ["--root", ".", "conformance", "--run", "R", "--requirements", "2026-07-28"]), ([], True))
+        self.assertEqual(offending_words("mcp_cmd", ["conformance", "--run", "R", "--requirements", "2026-07-28"]), ([], True))
         self.assertGreaterEqual(found, 4)                                                       # the scan bites: the documented wrapper lines of the plugin are found
         self.assertGreaterEqual(conformance, 4)                                                 # and the exempt subcommand is found where it is documented (skill, scenario, reference)
 

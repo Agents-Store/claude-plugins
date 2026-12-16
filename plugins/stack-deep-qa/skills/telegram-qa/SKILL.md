@@ -9,9 +9,9 @@ The Telegram surface of a deep QA run. It tests a bot in layers that need less a
 and webhook requests sent to the bot's own backend, a Mini App in a browser with a stubbed Telegram client, and, last, test accounts on Telegram's **test environment**. It turns what failed into `TG-` candidates for
 the verifier. Every action on the bot goes through the guard ([qa-guard](../qa-guard/SKILL.md)). The orchestrator is [deep-qa](../deep-qa/SKILL.md).
 
-**Test environment only.** The public core never sends a message to a production bot: the plugin's driver answers a production bot target with exit 4, and the same refusal stays when another driver is bound. The
-operator's own `api_id`, test accounts, no capture or export of a chat, replies purged after the report, and no Telegram text in anything the plugin ships are rules of the terms the layer follows, in
-[tos](references/tos.md) and [test-dc](references/test-dc.md); this skill repeats none of them. The account contract (`~~tg-user`) is in [tg-user-contract](references/tg-user-contract.md) and `CONNECTORS.md`.
+**Test environment only.** The plugin's own driver (`tg_user.py`) declares the test environment only and refuses a production bot target with exit 4. A driver that the user binds may declare production; that is its own
+contract ([tg-user-contract](references/tg-user-contract.md), `CONNECTORS.md`), and this skill runs only the plugin's own. The terms the layer follows and its guardrails are in [tos](references/tos.md) and
+[test-dc](references/test-dc.md); this skill does not repeat them.
 
 ## What runs, in which order, and at which class
 
@@ -23,7 +23,7 @@ The first four layers need no Telegram account and no network beyond the bot's o
 | 1 seams | `tg_gen.py`, `tg_cmd.py seams` | `mutate` | synthetic updates fed to the project's own handlers in its own runner, offline; records every Bot API call |
 | 2 HTTP | `tg_http.py run`, `judge` | `active-scan` | forged `initData`, stale `initData`, user substitution, webhook secret, sent to the app's own endpoints |
 | 3 Mini App | `tg_miniapp.py`, the web-qa spec project | `observe` or `mutate` | a generated Playwright spec with a stub of the client and signed fake `initData` |
-| 4 accounts | `tg_relay.py`, `tg_accounts.py`, `tg_user.py` | `mutate` | test accounts and a test bot on the test environment; **pending**, see below |
+| 4 accounts | `tg_relay.py`, `tg_accounts.py`, `tg_user.py` | `mutate` for `tg_user.py op` only | test accounts and a test bot on the test environment; only `op` runs through the guard, the relay and the accounts are logged infrastructure; **pending**, see below |
 | 5 candidates | `tg_results.py candidates`, `tg_purge.py purge` | none | the `TG-` candidates, then the message text is removed |
 
 ## Paths and rules
@@ -142,12 +142,12 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/tg_purge.py" --root . purge --run "$RUN"
 - An explorer leaves candidates and never stores a finding. The verifier repeats the HTTP cases and the seams twice; a Telethon case runs once from a clean state, and only when the run's account is still valid,
   otherwise the candidate stays a candidate. The verifier's count of reproductions is its own, never a number in a candidate or in the dispatch message.
 - **Purge after the report**, not before it: `purge` removes the transcript, the operation results and the message text of unconfirmed evidence, and exits 5 when a removal fails. The evidence of a confirmed finding
-  stays. Then `tg_accounts.py down`.
+  stays, and `--keep EVIDENCE` names a further evidence file that stays whole; `--dry-run` says which evidence stays and changes nothing. Then `tg_accounts.py down`.
 - The scanner notes of this surface are `tg-rules` (static), `tg-seams`, `tg-http`, `tg-miniapp` and `telethon` (dynamic); the relay writes its own infrastructure note. A failed scanner is never a clean surface.
 
 ## What this does not do
 
-No production Telegram, no payload corpus, no tape, no LLM judge, no Stars payment and no export of a chat. It does not click a Mini App in a real client, does not run a bot on the host, and tests only the one bot
+No production Telegram through the plugin's own driver, no payload corpus, no tape, no LLM judge, no Stars payment and no export of a chat. It does not click a Mini App in a real client, does not run a bot on the host, and tests only the one bot
 of the scope at the pace of the guard. A bot stack outside grammY, aiogram, python-telegram-bot and Telegraf has no seam tests.
 
 ## What the live runs settled, and what is still UNVERIFIED
@@ -166,7 +166,9 @@ Settled offline on this machine (2026-12-16, a seeded pair of aiogram 3.34.0 bot
   `api_id` and `api_hash` are not supplied yet, so none of this has run;
 - **the Mini App browser run**: that the SDK's own boot completes against the launch environment, that the stub is served for the page's real script tag in Chromium, and `request.allHeaders()` of an `Authorization`
   header. The three projects are written and the pinned SDK build matches the lock, but no browser ran;
-- the grammY and Telegraf seam tests (no live fixture), python-telegram-bot's `_request` swap beyond 22.8, and the Semgrep alternatives to the rules.
+- the test-side `getUpdates` on the test path for the update types of a flow, and `setWebhook` with its secret header on the test environment (the framework side is settled for aiogram 3.34.0);
+- **a real test client opening a Mini App** from a local HTTP URL, with `initData` whose `signature` validates against the test key (a manual check, not automated here);
+- the grammY and Telegraf seam tests run live (Node bots need packages outside the approved installs; their static rules are measured), python-telegram-bot's `_request` swap beyond 22.8, and the Semgrep alternatives to the rules.
 
 ## References
 

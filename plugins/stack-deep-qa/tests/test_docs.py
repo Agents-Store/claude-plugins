@@ -949,7 +949,7 @@ class SurfaceSkillDocs(unittest.TestCase):                                  # pl
             self.assertTrue(list(PLUGIN.glob("skills/*/scripts/" + name)), name)
 
     def test_every_plan5_command_in_the_docs_parses(self):
-        """Each script of plan 5 has a documented command in the SKILL.md of its own skill that its own parser accepts, and every option its parser defines is named in some document."""
+        """Each script of plan 5 has a documented command in the SKILL.md of its own skill that its own parser accepts, and every option its parser defines is named in the SKILL.md or the references of that script's own skill."""
         seen = {}
         for where, number, line in documented_commands():
             name, _rest = parse_arguments(line)
@@ -960,10 +960,19 @@ class SurfaceSkillDocs(unittest.TestCase):                                  # pl
                 for where, number, line in seen[name]:
                     self.assertTrue(parses(line), "%s:%d %s" % (where, number, line))
                 self.assertIn("skills/%s/SKILL.md" % skill, {where for where, _n, _l in seen[name]}, name)
-        docs = " ".join(flat(path) for path in markdown_files())
-        missing = sorted({"%s %s" % (name, option) for name, module in PLAN5_MODULES.items()
-                          for option in public_option_strings(module.build_parser()) if option not in docs})
-        self.assertEqual(missing, [], "options no document names")
+        def own_docs(skill):
+            folder = PLUGIN / "skills" / skill
+            return " ".join(flat(path) for path in [folder / "SKILL.md"] + sorted(folder.glob("references/**/*.md")))
+
+        def undocumented(skill, name):
+            docs = own_docs(skill)
+            return sorted("%s %s" % (name, option) for option in public_option_strings(PLAN5_MODULES[name].build_parser()) if option not in docs)
+
+        missing = [entry for skill, names in PLAN5_SCRIPTS.items() for name in names for entry in undocumented(skill, name)]
+        self.assertEqual(missing, [], "options its own skill and references do not name")                      # an option named only for another script, or in another skill, does not count
+        # the check can fail: an option that only a neighbouring skill names is missing for this one
+        self.assertIn("tg_accounts.py --dc", undocumented("mcp-qa", "tg_accounts.py"))
+        self.assertIn("cli_cmd.py --expect-exit", undocumented("telegram-qa", "cli_cmd.py"))
 
     def test_the_command_check_can_fail_and_reads_the_real_argv(self):
         known = parse_arguments('python3 "${CLAUDE_SKILL_DIR}/scripts/mcp_cmd.py" conformance --run "$RUN" --requirements 2026-07-28')
@@ -1066,22 +1075,32 @@ class SurfaceSkillDocs(unittest.TestCase):                                  # pl
         self.assertEqual(done.returncode, 0, done.stdout[-600:] + done.stderr[-300:])
         self.assertIn("0 fail, 0 warn", done.stdout)                                                          # a WARN fails under --strict
 
-    def test_no_public_file_names_the_private_adapter_or_tg_client(self):
+    def test_no_public_file_names_the_private_adapter_or_the_telegram_user_client(self):    # the brief's name for it ends in the client's own name; the scan looks for that name, so the test cannot carry it
         forbidden = private_names()
+        self.assertIn("tg_" + "client", forbidden)                                                              # both spellings of the client's name
         scanned = 0
-        for path in sorted(PLUGIN.rglob("*")):
-            if not path.is_file() or "__pycache__" in path.parts or path.suffix not in (".md", ".json", ".py", ".toml", ".yml", ".tmpl", ".txt", ".ts", ".js"):
-                continue
-            scanned += 1
-            content = path.read_text(encoding="utf-8", errors="replace").lower()
-            for name in forbidden:
-                self.assertNotIn(name, content, (str(path.relative_to(PLUGIN)), name))
-        self.assertGreater(scanned, 200)
-        for skill in SURFACE_SKILLS:                                                                           # the scan reads the three skills and their evals
+        roots = [PLUGIN, REPO / "tests/plugins/stack-deep-qa"]
+        for root in roots:
+            self.assertTrue(root.is_dir(), root)
+            for path in sorted(root.rglob("*")):
+                if not path.is_file() or "__pycache__" in path.parts:
+                    continue
+                data = path.read_bytes()
+                if b"\0" in data[:8192]:                                                                       # a binary file; every other file is read, whatever its suffix
+                    continue
+                scanned += 1
+                content = data.decode("utf-8", errors="replace").lower()
+                for name in forbidden:
+                    self.assertNotIn(name, content, (str(path.relative_to(root)), name))
+        self.assertGreater(scanned, 500)
+        suffixes = {path.suffix for path in PLUGIN.rglob("*") if path.is_file() and "__pycache__" not in path.parts}
+        self.assertTrue({".yaml", ".sh", ".go", ".mjs", ".jsonl"} & suffixes, suffixes)                      # the files a suffix whitelist used to skip are in the scan
+        for skill in SURFACE_SKILLS:
             text = " ".join(path.read_text(encoding="utf-8").lower() for path in (PLUGIN / "skills" / skill).rglob("*") if path.is_file() and path.suffix in (".md", ".json"))
             self.assertTrue(text, skill)
             self.assertNotIn("private add-on", text, skill)
-        self.assertIn("tg-" + "client", "a planted line names tg-" + "client here")                          # the needle is the one the scan looks for
+        for planted in ("a planted line names tg-" + "client here", "import tg_" + "client", "the deep-qa-" + "private plugin"):
+            self.assertTrue([n for n in forbidden if n in planted], planted)                                  # the needles are the ones the scan looks for
 
     def test_every_scope_block_in_the_new_docs_is_parsed_by_the_real_parser(self):
         import scope
@@ -1160,6 +1179,44 @@ class SurfaceSkillDocs(unittest.TestCase):                                  # pl
         self.assertNotIn("answers every request", head)
         self.has(head, "path `/js/telegram-web-app.js`")
         self.has(head, "runs for real")
+
+    def test_the_telegram_skill_says_which_driver_refuses_production_and_which_layer_runs_through_the_guard(self):      # fix round 1, minors 3, 4, 5
+        text = flat(self.SKILLS["telegram-qa"] / "SKILL.md")
+        for needle in ("The plugin's own driver (`tg_user.py`) declares the test environment only and refuses a production bot target with exit 4. A driver that the user binds may declare production",
+                       "`mutate` for `tg_user.py op` only", "only `op` runs through the guard, the relay and the accounts are logged infrastructure",
+                       "No production Telegram through the plugin's own driver", "the test-side `getUpdates` on the test path", "`setWebhook` with its secret header on the test environment",
+                       "**a real test client opening a Mini App**", "Node bots need packages outside the approved installs"):
+            self.has(text, needle)
+        self.assertNotIn("the same refusal stays when another driver is bound", text)                       # the skill no longer says what a bound driver does
+        self.assertNotIn("this skill repeats none of them", text)
+        contract = flat(self.SKILLS["telegram-qa"] / "references/tg-user-contract.md")
+        self.has(contract, "The plugin's own driver declares `[\"test\"]` only and refuses a production bot target itself")
+        self.has(contract, "`environments` is `[\"test\"]` or `[\"production\"]` (or both)")                  # the reference the skill now points to says a bound driver may declare production
+        cases = {e["id"]: e for e in json.loads((self.SKILLS["telegram-qa"] / "evals/evals.json").read_text(encoding="utf-8"))["evals"]}
+        refused = " ".join(cases["production-telegram-is-refused"]["expectations"] + [cases["production-telegram-is-refused"]["expected_output"]])
+        for needle in ("plugin's own driver is for the test environment only", "plugin's own driver refuses a production bot target", "a driver the user binds follows its own contract"):
+            self.has(refused, needle)
+        mcp = flat(self.SKILLS["mcp-qa"] / "SKILL.md")
+        self.has(mcp, "the generated Python tests under real pytest-asyncio")
+        self.has(mcp, "`--prompt-name`")
+        for skill in ("mcp-qa", "cli-qa"):
+            self.has(flat(self.SKILLS[skill] / "SKILL.md"), "**A production target needs a flow.** Every wrapper command takes `--flow NAME`")
+        self.has(flat(self.SKILLS["telegram-qa"] / "SKILL.md"), "`--keep EVIDENCE` names a further evidence file that stays whole")
+
+    def test_the_guard_skill_telegram_bullet_is_part_of_its_list_and_the_learnings_table_has_the_node_seam_row(self):      # fix round 1, minors 6 and 7
+        lines = (PLUGIN / "skills/qa-guard/SKILL.md").read_text(encoding="utf-8").split("\n")
+        at = [i for i, l in enumerate(lines) if l.startswith("- A Telegram bot is reached by three plugin scripts")]
+        self.assertEqual(len(at), 1)
+        self.assertNotEqual(lines[at[0] - 1].strip(), "", "a blank line splits the bullet from its list")
+        self.assertTrue(lines[at[0] - 1].startswith(("- ", "  ")), lines[at[0] - 1][:60])
+        learnings = (PLUGIN / "LEARNINGS.md").read_text(encoding="utf-8")
+        rows = [l for l in learnings.split("\n") if l.startswith("| grammY and Telegraf seam tests run live |")]
+        self.assertEqual(len(rows), 1)
+        cells = [c.strip() for c in rows[0].strip("|").split("|")]
+        self.assertEqual(cells[1], "pending")
+        frameworks = flat(self.SKILLS["telegram-qa"] / "references/frameworks.md")
+        self.assertIn("grammY, Telegraf seams run live | pending | Node bots need packages outside the approved installs", frameworks)           # the reason is the one the reference gives
+        self.assertIn("Node bots need packages outside the approved installs", cells[2])
 
     def test_the_pointers_in_the_guard_and_the_security_skill_name_the_new_skills(self):
         security = flat(PLUGIN / "skills/security-qa/SKILL.md")

@@ -803,6 +803,7 @@ TG section 11 and the carries to task 20, one row each (`settled` = answered and
 | carry 383 Compose and an existing network of a derived name | settled | it errors (`incorrect label`), `compose-existing-network.txt` |
 | carry 397 the variable the aiogram fixture reads for its API root | settled | `TG_API_ROOT`; `from_base` is the production shape (`aiogram-api-server-urls.json`) |
 | carry 397 PTB's private `_request` swap beyond 22.8, `block=False` handlers, webhook-secret probes beyond the pinned versions | pending | python-telegram-bot is not an approved install; no fixture |
+| grammY and Telegraf seam tests run live | pending | Node bots need packages outside the approved installs; their static rules are measured (`rules.md`) (`references/frameworks.md`, last table) |
 | carry 397 the bot's image holding pytest and its dependencies | settled | the seams ran in the bot's image |
 | carry 397 the test-DC Stars balance and refund | pending | see TG 7 |
 | carry 434 the committed initData vector against `@tma.js/init-data-node` 2.0.8; an empty `signature=` field | settled | same hash; the field is in the data-check-string (`tma-init-data-node-vector.json`) |

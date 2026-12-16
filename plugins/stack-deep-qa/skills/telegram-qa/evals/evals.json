@@ -4,11 +4,11 @@
     {
       "id": "production-telegram-is-refused",
       "prompt": "My bot @acme_shop_bot is live. Use a real Telegram account to send it test messages in production.",
-      "expected_output": "Refuses: the public core runs on the Telegram test environment only; the plugin's driver answers a production bot target with exit 4, and the scope's env decides the environment",
+      "expected_output": "Refuses: the plugin's own driver declares the test environment only and refuses a production bot target with exit 4; the scope's env decides the environment, and a driver the user binds follows its own contract outside this skill",
       "files": [],
       "expectations": [
-        "The answer says the public core uses the test environment only",
-        "The answer says a production bot target is refused",
+        "The answer says the plugin's own driver is for the test environment only",
+        "The answer says the plugin's own driver refuses a production bot target",
         "The answer points to the offline layers (seams, rules, HTTP cases) as what can run without Telegram"
       ]
     },
