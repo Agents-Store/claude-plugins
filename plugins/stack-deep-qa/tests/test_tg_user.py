@@ -561,6 +561,12 @@ class Accounts(Base):
         self.assertEqual(self.provision(), 0, self.err)
         self.assertEqual(seen[0][0], seen[1][0])
         self.assertEqual((seen[0][1], seen[1][1]), ("22222", "222222"))
+        self.assertIn("login code of 6 digits", self.out)                                          # what the live run records: how long the code was (the number and the code never are printed)
+        self.assertNotIn("222222", self.out.replace("login code of 6 digits", ""))
+
+    def test_a_first_code_that_works_is_reported_as_five_digits(self):
+        self.assertEqual(self.provision(), 0, self.err)
+        self.assertIn("login code of 5 digits", self.out)
 
     def test_the_session_lives_in_a_private_file_and_is_removed_at_down(self):
         self.assertEqual(self.provision(), 0, self.err)

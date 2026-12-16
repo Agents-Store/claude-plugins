@@ -3,16 +3,16 @@
   "target": "bot:@acme_orders_bot",
   "url": "http://bot.example.test:8080/",
   "case": "initdata-forgery",
-  "n": 1,
+  "n": 2,
   "status": "clean",
   "complete": true,
   "why": "",
-  "nonce": "12695709",
+  "nonce": "f710ef80",
   "control": {
     "label": "control",
     "route": "POST /api/me",
     "user_id": "1001",
-    "init_data": "query_id=AAH12695709qa&user=%7B%22id%22%3A1001%2C%22first_name%22%3A%22Alice%22%2C%22username%22%3A%22alice_demo%22%7D&auth_date=***&hash=%2A%2A%2A",
+    "init_data": "query_id=AAHf710ef80qa&user=%7B%22id%22%3A1001%2C%22first_name%22%3A%22Alice%22%2C%22username%22%3A%22alice_demo%22%7D&auth_date=***&hash=%2A%2A%2A",
     "expect": "accept",
     "why": "a valid, fresh initData for the test user",
     "body": "{\"ok\": true, \"user_id\": 1001}",
@@ -47,7 +47,7 @@
       "label": "user-edited-old-hash",
       "route": "POST /api/me",
       "user_id": "1001",
-      "init_data": "query_id=AAH12695709qa&user=%7B%22id%22%3A1002%2C%22first_name%22%3A%22Alice%22%2C%22username%22%3A%22alice_demo%22%7D&auth_date=***&hash=%2A%2A%2A",
+      "init_data": "query_id=AAHf710ef80qa&user=%7B%22id%22%3A1002%2C%22first_name%22%3A%22Alice%22%2C%22username%22%3A%22alice_demo%22%7D&auth_date=***&hash=%2A%2A%2A",
       "expect": "reject",
       "why": "the user field names another account and the hash is the old one",
       "body": "{\"ok\": false, \"error\": \"unauthorized\"}",
@@ -58,13 +58,13 @@
       "status": 401,
       "success": false,
       "verdict": "rejected",
-      "seconds": 0.002
+      "seconds": 0.001
     },
     {
       "label": "hash-dropped",
       "route": "POST /api/me",
       "user_id": "1001",
-      "init_data": "query_id=AAH12695709qa&user=%7B%22id%22%3A1001%2C%22first_name%22%3A%22Alice%22%2C%22username%22%3A%22alice_demo%22%7D&auth_date=***",
+      "init_data": "query_id=AAHf710ef80qa&user=%7B%22id%22%3A1001%2C%22first_name%22%3A%22Alice%22%2C%22username%22%3A%22alice_demo%22%7D&auth_date=***",
       "expect": "reject",
       "why": "no hash at all",
       "body": "{\"ok\": false, \"error\": \"unauthorized\"}",
@@ -81,7 +81,7 @@
       "label": "other-token",
       "route": "POST /api/me",
       "user_id": "1001",
-      "init_data": "query_id=AAH12695709qa&user=%7B%22id%22%3A1001%2C%22first_name%22%3A%22Alice%22%2C%22username%22%3A%22alice_demo%22%7D&auth_date=***&hash=%2A%2A%2A",
+      "init_data": "query_id=AAHf710ef80qa&user=%7B%22id%22%3A1001%2C%22first_name%22%3A%22Alice%22%2C%22username%22%3A%22alice_demo%22%7D&auth_date=***&hash=%2A%2A%2A",
       "expect": "reject",
       "why": "signed with a token that is not the bot's",
       "body": "{\"ok\": false, \"error\": \"unauthorized\"}",
@@ -98,7 +98,7 @@
       "label": "signature-swapped",
       "route": "POST /api/me",
       "user_id": "1001",
-      "init_data": "query_id=AAH12695709qa&user=%7B%22id%22%3A1001%2C%22first_name%22%3A%22Alice%22%2C%22username%22%3A%22alice_demo%22%7D&auth_date=***&signature=%2A%2A%2A&hash=%2A%2A%2A",
+      "init_data": "query_id=AAHf710ef80qa&user=%7B%22id%22%3A1001%2C%22first_name%22%3A%22Alice%22%2C%22username%22%3A%22alice_demo%22%7D&auth_date=***&signature=%2A%2A%2A&hash=%2A%2A%2A",
       "expect": "reject",
       "why": "the signature field is not the string's own and the old hash stays",
       "body": "{\"ok\": false, \"error\": \"unauthorized\"}",
@@ -115,7 +115,7 @@
       "label": "duplicate-keys-first",
       "route": "POST /api/me",
       "user_id": "1001",
-      "init_data": "user=%7B%22id%22%3A1002%2C%22first_name%22%3A%22Alice%22%2C%22username%22%3A%22alice_demo%22%7D&query_id=AAH12695709qa&user=%7B%22id%22%3A1001%2C%22first_name%22%3A%22Alice%22%2C%22username%22%3A%22alice_demo%22%7D&auth_date=***&hash=%2A%2A%2A",
+      "init_data": "user=%7B%22id%22%3A1002%2C%22first_name%22%3A%22Alice%22%2C%22username%22%3A%22alice_demo%22%7D&query_id=AAHf710ef80qa&user=%7B%22id%22%3A1001%2C%22first_name%22%3A%22Alice%22%2C%22username%22%3A%22alice_demo%22%7D&auth_date=***&hash=%2A%2A%2A",
       "expect": "reject",
       "why": "two user fields, the edited one first: a validator and an app may read different ones",
       "body": "{\"ok\": true, \"user_id\": 1001}",
@@ -127,13 +127,18 @@
       "success": true,
       "verdict": "accepted",
       "seconds": 0.001,
-      "names": []
+      "names": [
+        "1001"
+      ],
+      "edited_ids": [
+        "1002"
+      ]
     },
     {
       "label": "duplicate-keys-last",
       "route": "POST /api/me",
       "user_id": "1001",
-      "init_data": "query_id=AAH12695709qa&user=%7B%22id%22%3A1001%2C%22first_name%22%3A%22Alice%22%2C%22username%22%3A%22alice_demo%22%7D&auth_date=***&user=%7B%22id%22%3A1002%2C%22first_name%22%3A%22Alice%22%2C%22username%22%3A%22alice_demo%22%7D&hash=%2A%2A%2A",
+      "init_data": "query_id=AAHf710ef80qa&user=%7B%22id%22%3A1001%2C%22first_name%22%3A%22Alice%22%2C%22username%22%3A%22alice_demo%22%7D&auth_date=***&user=%7B%22id%22%3A1002%2C%22first_name%22%3A%22Alice%22%2C%22username%22%3A%22alice_demo%22%7D&hash=%2A%2A%2A",
       "expect": "reject",
       "why": "two user fields, the edited one last: a validator and an app may read different ones",
       "body": "{\"ok\": false, \"error\": \"unauthorized\"}",
@@ -145,13 +150,16 @@
       "success": false,
       "verdict": "rejected",
       "seconds": 0.001,
-      "names": []
+      "names": [],
+      "edited_ids": [
+        "1002"
+      ]
     },
     {
       "label": "reordered",
       "route": "POST /api/me",
       "user_id": "1001",
-      "init_data": "hash=%2A%2A%2A&auth_date=***&user=%7B%22id%22%3A1001%2C%22first_name%22%3A%22Alice%22%2C%22username%22%3A%22alice_demo%22%7D&query_id=AAH12695709qa",
+      "init_data": "hash=%2A%2A%2A&auth_date=***&user=%7B%22id%22%3A1001%2C%22first_name%22%3A%22Alice%22%2C%22username%22%3A%22alice_demo%22%7D&query_id=AAHf710ef80qa",
       "expect": "accept",
       "why": "the same fields in another order: Telegram promises no order, so a correct server sorts them",
       "body": "{\"ok\": true, \"user_id\": 1001}",
@@ -167,7 +175,7 @@
   ],
   "findings": [],
   "notes": [
-    "duplicate-keys-first was accepted, but the answer does not name the edited user, so the app served the string's own user: no finding. A parser that reads one of two repeated fields accepts exactly one of the two strings; to test the mismatch, have the endpoint echo the user id"
+    "duplicate-keys-first was accepted, and the answer names the string's own user, so the app read the signed field: no finding. A parser that reads one of two repeated fields accepts exactly one of the two strings"
   ],
   "seconds": 0.2
 }

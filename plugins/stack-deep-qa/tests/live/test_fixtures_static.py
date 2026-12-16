@@ -118,6 +118,35 @@ class TelegramFixtures(unittest.TestCase):
         self.assertNotIn("auth_date", (FIXTURES / "tg_bot_buggy" / "app" / "checks.py").read_text().split('"""', 2)[2])
 
 
+class DcBodies(unittest.TestCase):
+    """The test-DC bodies cannot run here (no credentials): what they send is held to the driver's own argument check, so a wrong key fails now and not in a credentialed run."""
+
+    def test_the_arguments_the_bodies_build_pass_the_driver_argument_check_with_their_ctx(self):
+        import tg_live as T
+        import tg_user
+        run = "20261216-130000-abcd"
+        chat = "qa_0123456789ab_bot"
+        tg_user.check_args("send_text", T.send_args(chat, "ping 1"), run)
+        tg_user.check_args("wait_reply", T.wait_args(chat, 7), run)
+        args, ctx = tg_user.check_args("press_button", dict(T.press_args(chat, 9, "order:1"), ctx={"case": "idor", "step": "probe", "owner": "a", "marker": "Acme anvil"}), run)
+        self.assertEqual((args["by"], args["value"], ctx["owner"], ctx["step"]), ("data", "order:1", "a", "probe"))
+        tg_user.check_args("press_button", dict(T.press_args(chat, 9, "order:2"), ctx={"case": "idor", "step": "control", "owner": "b"}), run)
+        with self.assertRaises(ValueError):                                                                     # the check does refuse a wrong key
+            tg_user.check_args("press_button", {"chat": chat, "message_id": 9, "by": "data", "val": "x"}, run)
+
+    def test_the_bot_username_of_a_run_is_known_before_the_bot_exists_and_is_a_valid_name(self):
+        import tg_accounts
+        name = tg_accounts.bot_username("20261216-130000-abcd")
+        self.assertRegex(name, r"^qa_[0-9a-f]{12}_bot$")
+        import tg_user
+        self.assertIsNotNone(tg_user._NAME_RE.fullmatch(name))
+
+    def test_the_bodies_have_no_placeholder_that_can_only_fail(self):
+        text = (Path(__file__).resolve().parent / "test_live_telegram.py").read_text()
+        self.assertNotIn("not written yet", text)
+        self.assertNotIn('self.fail("not', text)
+
+
 class Skips(unittest.TestCase):
     def test_a_fixture_image_that_cannot_be_built_skips_the_class_with_the_reason(self):
         with mock.patch.object(harness, "docker", lambda *args, **kw: (1, "", "pull access denied")):

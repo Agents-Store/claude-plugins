@@ -19,6 +19,7 @@ from app.bot import dp
 from app.checks import user_of
 
 PORT = 8080
+POLL = os.environ.get("TG_POLL") == "1"          # a live run on the Telegram test environment has no public HTTPS port: the bot asks for its updates instead
 
 
 def make_bot() -> Bot:
@@ -57,16 +58,22 @@ async def announce(bot: Bot) -> None:
             await asyncio.sleep(2)
 
 
+async def poll(bot: Bot) -> None:
+    await announce(bot)
+    await dp.start_polling(bot, handle_signals=False, allowed_updates=["message", "callback_query"])
+
+
 def main() -> None:
     bot = make_bot()
     app = web.Application()
     SimpleRequestHandler(dispatcher=dp, bot=bot).register(app, path="/webhook")
     app.router.add_post("/api/me", me)
     app.router.add_post("/api/orders", orders)
-    setup_application(app, dp, bot=bot)
+    if not POLL:
+        setup_application(app, dp, bot=bot)
 
     async def start(_app: web.Application) -> None:
-        _app["announce"] = asyncio.ensure_future(announce(bot))
+        _app["announce"] = asyncio.ensure_future(poll(bot) if POLL else announce(bot))
 
     app.on_startup.append(start)
     web.run_app(app, host="0.0.0.0", port=PORT, print=None)

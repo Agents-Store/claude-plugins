@@ -295,7 +295,7 @@ def cmd_provision(args: argparse.Namespace, root: Path, environ: Mapping[str, st
         first = tg_user.canary_specs(args.run, "profile")[1]["text"][:60]
     caller = Caller(root, args.run, args.role, session_dir, environ, [BOTFATHER], session_mode="rw")
     why = "no number was tried"
-    done = False
+    done, digits = False, 0
     for _ in range(MAX_NUMBERS):
         phone = test_number(dc, RNG)
         register(root, args.run, phone=phone)                              # a number is hidden before it is sent anywhere
@@ -303,7 +303,7 @@ def cmd_provision(args: argparse.Namespace, root: Path, environ: Mapping[str, st
             answer = caller("signup", {"phone": phone, "code": login_code(dc, repeats), "first_name": first, "last_name": last, "dc": dc})
             error = answer.get("error") if isinstance(answer, dict) else "driver_failed"
             if error is None:
-                done = True
+                done, digits = True, len(login_code(dc, repeats))
                 break
             why = str(error)
             if error != "code_invalid":
@@ -326,7 +326,7 @@ def cmd_provision(args: argparse.Namespace, root: Path, environ: Mapping[str, st
     state["roles"][args.role] = {"dc": dc, "session": args.role + SESSION_SUFFIX, "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
     write_state(root, args.run, state)
     _note(root, args.run, "provision", True, time.monotonic() - began)
-    sys.stdout.write("account %s provisioned on test data centre %d (the session is a private file; it is removed by tg_accounts.py down)\n" % (args.role, dc))
+    sys.stdout.write("account %s provisioned on test data centre %d (login code of %d digits; the session is a private file; it is removed by tg_accounts.py down)\n" % (args.role, dc, digits))
     return 0
 
 

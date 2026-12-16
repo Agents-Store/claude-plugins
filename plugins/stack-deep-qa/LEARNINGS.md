@@ -766,6 +766,10 @@ machine (no `-p`, no host network, no listener, no publisher), the only installs
 - `tg_http.py`'s `initdata-forgery` reported a high-confidence forgery on a correct bot: a parser that reads the last of two repeated `user` fields accepts `duplicate-keys-first` (the signed field comes last) and serves the string's own
   user. A repeated-field acceptance is now a note, and a finding only when the answer names the edited user's id (`names` in the variant). Tests: `test_tg_http_live.ForgeryAgainstALastWinsParser` (the recorded answers of the
   real bot replayed through the case, plus the same answers with the edited id), and the changed expectation of `test_tg_http` (a last-wins stand-in: `duplicate-keys-last` is the finding).
+Fix round 1 (the review of this task) widened the second fix and wrote the test-DC bodies. The forgery oracle now judges the two repeated-user strings together: both accepted is a finding (the hash cannot cover `user`); an answer that
+names the edited id is a finding whatever the spec's success rule says about the id; an accepted answer that names the signed id is a note; an accepted answer that names neither is a LOW finding that says "verify" (it reaches the report,
+never a clean result). The four test-DC bodies are written (relay forward mode, BotFather, a polling bot, two accounts, a forged callback, pacing, purge); the bots poll (`TG_POLL=1`) and take their order owners from `ORDER_OWNER_A` and
+`ORDER_OWNER_B`; the bodies cannot run without the owner's credentials, so they are still pending, and their arguments are held to the driver's own check (`test_fixtures_static.DcBodies`).
 **Root cause:** Both were written from the documentation of the thing under test: Telegram's `getMe` has been growing flags for a year, and a duplicate-key variant is only a forgery when the app reads the other field.
 **Severity:** Major (the first made every aiogram bot behind the relay retry `getMe` for a minute; the second reported a correct server as vulnerable)
 
@@ -790,7 +794,7 @@ TG section 11 and the carries to task 20, one row each (`settled` = answered and
 | TG 7 a Stars balance on test, `sendInvoice` XTR, `refundStarPayment` | pending | an opt-in probe, not run; the Stars seams need no balance and were not run live (the fixture has no invoice) |
 | TG 8 a real test client opening a local Mini App | pending | manual, not automated |
 | TG 9 the `@tma.js/sdk` boot path, the stub served for the real script tag, `request.allHeaders()` | pending | needs a browser and a port; the three projects are written, the SDK build's size and sha256 match the lock (`miniapp-write-project.json`) |
-| TG 10 R1 to R7 on all four frameworks with measured false positives | settled | 0 false positives on four clean bots, 0 missed seeded flaws on four buggy ones (`rules-matrix.json`, `rules.md`); the Semgrep alternatives and `gh attestation verify` of the ast-grep release are pending (an outbound call; not in the installs) |
+| TG 10 R1 to R7 on all four frameworks with measured false positives | partly settled | on the plugin's own fixtures: 0 false positives on four clean bots, 0 missed seeded flaws on four buggy ones (`rules-matrix.json`, `rules.md`). These counts come from fixtures of a few dozen lines that the plugin wrote, not a rate over real projects. Pending: the Semgrep alternatives and `gh attestation verify` of the ast-grep release (an outbound call; not in the installs) |
 | TG 11 the private add-on's MCP client details | pending | the private add-on's own check: it needs the owner's QA phone and a scoped production bot |
 | TG 12 the English Terms of Service and the benchmarking clause | not run | the owner's reading, not a run |
 | TG 13 `node-telegram-bot-api`, `grammy-emulate` | not run | not in the plan's installs |

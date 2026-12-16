@@ -104,6 +104,23 @@ class Offline(unittest.TestCase):
                 "request": {"method": "POST", "path": "/api/me", "init_data": {"in": "header", "name": "Authorization", "prefix": "tma "}, "success": {"status": [200], "contains": "\"ok\": true"}},
                 "webhook": {"path": T.HOOK_PATH, "secret_env": "TG_HOOK_PHRASE", "settle_seconds": 2, "effect_methods": ["sendMessage"], "text": "/start"}}
         (p.telegram() / "http-cases.json").write_text(json.dumps(spec), encoding="utf-8")
+        # a path that is not `/bot<id>:<token>/test/<method>` goes nowhere: the bot's container asks the relay for it (the production shape of getMe, a file path) and the log stays as it was
+        before = len(s.records())
+        refused = {}
+        for name, path in (("no-test-segment", "/bot%s/getMe" % p.token), ("file-path", "/file/bot%s/test/x" % p.token)):
+            code, said, err = T.exec_python(s.container(), "import urllib.request, urllib.error\ntry:\n    print(urllib.request.urlopen('http://tgrelay:%d%s', timeout=10).status)\n"
+                                           "except urllib.error.HTTPError as e:\n    print(e.code)\n" % (8081, path))
+            self.assertEqual(code, 0, err[-300:])
+            refused[name] = int(said.strip().splitlines()[-1])
+            self.assertGreaterEqual(refused[name], 400, name)
+        self.assertEqual(len(s.records()), before)                                                           # nothing of it was recorded, so nothing would have gone upstream
+        out["refused_paths"] = refused
+        orders = dict(spec, request=dict(spec["request"], path="/api/orders"))
+        (p.telegram() / "http-cases-orders.json").write_text(json.dumps(orders), encoding="utf-8")        # the hand-written check of `/api/orders` (the buggy bot's `checks.py`) gets its own case
+        code, text, err = s.plugin_in_container("tg_http.py", "run", "--run", run, "--target", "bot:" + T.BOT_NAME, "--url", "http://%s:%d/" % (T.ALIAS, T.PORT), "--case", "initdata-replay",
+                                               "--spec", ".deep-qa/runs/%s/telegram/http-cases-orders.json" % run)
+        self.assertEqual(code, 0, err[-600:])
+        out["orders_replay"] = json.loads(text.strip().splitlines()[-1])
         http = {}
         for case in ("initdata-forgery", "initdata-replay", "webhook-secret"):
             code, text, err = s.plugin_in_container("tg_http.py", "run", "--run", run, "--target", "bot:" + T.BOT_NAME, "--url", "http://%s:%d/" % (T.ALIAS, T.PORT), "--case", case)
@@ -120,6 +137,9 @@ class Offline(unittest.TestCase):
         results = {}
         for path in sorted((p.telegram() / "http").glob("*/result.json"), key=lambda q: int(q.parent.name)):
             doc = read(path)
+            if path.parent.name == str(out["orders_replay"]["n"]):
+                out["orders"] = doc
+                continue
             results[doc["case"]] = doc
         out["http"] = results
         done = p.script(TGQA / "tg_results.py", "candidates", "--run", run, "--dir", ".deep-qa/runs/%s/telegram" % run)
@@ -142,12 +162,15 @@ class Offline(unittest.TestCase):
         self.assertEqual(out["log_end"]["dropped"], 0)
         for case, doc in out["http"].items():
             self.assertEqual((doc["status"], doc["complete"], doc["findings"]), ("clean", True, []), case)
+        self.assertEqual((out["orders"]["status"], out["orders"]["findings"]), ("clean", []))               # `/api/orders` checks the age too
         self.assertEqual(out["candidates"]["candidates"], [])
         self.assertTrue(out["candidates"]["complete"])
         rec("relay-record-clean.jsonl", stable_log(out["log_text"]))
         rec("seams-aiogram-clean.json", dumps(trimmed(out["seams"], "stdout", "stderr", "seconds")))
         for case, doc in out["http"].items():
             rec("http-clean-%s.json" % case, dumps(doc))
+        rec("http-clean-orders-replay.json", dumps(out["orders"]))
+        rec("relay-refused-paths.json", dumps(out["refused_paths"]))
 
     def test_webhook_without_secret_and_auth_date_unchecked_are_found_on_the_buggy_bot_only(self):
         out = self.drive("tg_bot_buggy", "buggy")
@@ -159,11 +182,13 @@ class Offline(unittest.TestCase):
         self.assertEqual((http["initdata-forgery"]["status"], http["initdata-forgery"]["findings"]), ("clean", []))   # its hash check is right: only the age is missing
         for doc in http.values():
             self.assertTrue(doc["complete"])
+        self.assertEqual([f["oracle"] for f in out["orders"]["findings"]], ["auth-date-unchecked"])         # the hand-written check with `!=` and no `auth_date` (`checks.py`, R2) is exercised too
         seams = out["seams"]
         self.assertEqual((seams["complete"], seams["summary"]), (True, {"pass": 3, "fail": 1, "skip": 0, "error": 0, "missing": 0}))
         self.assertEqual(seams["files"]["test_tg_aiogram_callback_data_length.py"]["tests"]["callback-data-bytes"]["outcome"], "fail")
         found = sorted({c["oracle"] for c in out["candidates"]["candidates"]})
         self.assertEqual(found, ["auth-date-unchecked", "callback-data-over-64", "tg-seam-failure", "webhook-no-secret"])
+        self.assertGreaterEqual(len([c for c in out["candidates"]["candidates"] if c["oracle"] == "auth-date-unchecked"]), 2)       # one per endpoint: `/api/me` and `/api/orders`
         lengths = []
         for row in (json.loads(l) for l in out["log_text"].splitlines()):
             if row.get("method") == "sendMessage":
@@ -174,6 +199,7 @@ class Offline(unittest.TestCase):
         rec("seams-aiogram-buggy.json", dumps(trimmed(out["seams"], "stdout", "stderr", "seconds")))
         for case, doc in http.items():
             rec("http-buggy-%s.json" % case, dumps(doc))
+        rec("http-buggy-orders-replay.json", dumps(out["orders"]))
         rec("candidates-buggy.json", dumps({"oracles": found, "count": len(out["candidates"]["candidates"]), "complete": out["candidates"]["complete"]}))
 
     # ---- what the pinned aiogram makes of the relay's fake answers
@@ -273,8 +299,21 @@ class Offline(unittest.TestCase):
         rec("miniapp-write-project.json", dumps({mode: {k: doc[k] for k in ("mode", "spec", "files", "sdk", "dropped")} for mode, doc in wrote.items()}))
 
     def test_mini_app_cases_in_three_launch_modes_run_against_the_fixture_page(self):
-        raise unittest.SkipTest("pending %s: a browser run needs a browser and a port to reach the page; the approved installs of this run hold neither a Playwright browser nor a way to open one "
-                                "(owner's rule 1: no port, no publisher). The three projects are written and checked above." % datetime.date.today().isoformat())
+        harness.need_tool("web-node")                          # gated on what is installed: it runs as far as the installs allow and stops where a port would be needed
+        harness.need_tool("playwright-chromium")
+        harness.need_tool("tma-node")
+        site = "http://%s:%d" % (T.MINIAPP_HOST, T.PORT)
+        scope = "  - id: miniapp\n    kind: url\n    match: %s/\n    env: local\n    classes: [observe, mutate]\n    rate: {rps: 50, burst: 100}\n" % site
+        p = T.TgProject(self, "tg_bot_clean", scope_extra=scope)
+        done = p.script(WEBQA / "pw_project.py", "init", "--run", p.run_id, "--base", site, timeout=600.0)
+        self.assertEqual(done.returncode, 0, done.stderr[-400:])
+        for mode in ("direct-link", "attachment-menu", "keyboard-button"):
+            done = p.script(TGQA / "tg_miniapp.py", "write-project", "--run", p.run_id, "--url", site, "--mode", mode, "--out", "web/project", "--sdk", timeout=300.0)
+            self.assertEqual(done.returncode, 0, (mode, done.stderr[-400:]))
+        for mode in ("direct-link", "attachment-menu", "keyboard-button"):
+            self.assertTrue((p.run_dir / "web" / "project" / "specs" / ("tg-miniapp-%s.spec.ts" % mode)).is_file(), mode)
+        raise unittest.SkipTest("pending %s: the browser installs are present and the three projects are written, but the page is reached only through a published port, which the owner's rule 1 "
+                                "forbids on this machine (no port, no publisher): the browser run itself stays pending until the owner allows one" % datetime.date.today().isoformat())
 
     # ---- the pinned libraries
     def test_the_pinned_init_data_library_agrees_with_the_committed_vector_and_signs_an_empty_signature_field(self):
@@ -375,7 +414,7 @@ print(json.dumps(out))
             subprocess.run(["docker", "compose", "-p", project, "-f", str(folder / "compose.yml"), "down", "--remove-orphans"], capture_output=True, text=True, timeout=120)
         self.assertNotEqual(done.returncode, 0, "Compose adopted the network it did not make")
         self.assertIn("incorrect label", done.stderr)                                                    # it errors, naming the label: `sandbox.py` already refuses a project that names `tg_out` itself
-        rec("compose-existing-network.txt", re.sub(r"[0-9a-f]{12,}", "<id>", done.stderr.strip().replace(project, "qa-demo").replace(".".join(("com", "docker", "compose", "network")), "<the compose network label>")) + "\n")
+        rec("compose-existing-network.txt", re.sub(r'(?m)^time="[^"]*" ', "", re.sub(r"[0-9a-f]{12,}", "<id>", done.stderr.strip().replace(project, "qa-demo").replace(".".join(("com", "docker", "compose", "network")), "<the compose network label>"))) + "\n")
 
     def test_a_single_file_session_mount_is_writable_in_place_on_a_read_only_root(self):
         harness.need_tool("python-slim")
@@ -403,6 +442,39 @@ print(json.dumps(out))
         self.assertEqual(session.read_text(encoding="utf-8"), "demo-session")                         # the host sees it: a single-file mount stays appended and written
         self.assertNotEqual(facts["new_file_beside"], "created")                                      # nothing else can be made beside it on a read-only root
         rec("single-file-session-mount.json", dumps(facts))
+
+    # ---- polling, and what a purge leaves
+    def test_a_bot_in_polling_mode_asks_the_relay_for_updates(self):
+        s = T.Session(self, "tg_bot_clean", env={"TG_POLL": "1"}).start()                                       # what the test-DC class uses: no public address, no webhook
+        found = s.wait_for_call("getUpdates", seconds=60.0)
+        self.assertRegex(found[0]["path"], r"^/bot\d+:\*\*\*/test/getUpdates$")
+        self.assertNotIn("get_me failed", s.bot_log())
+
+    def test_the_purge_takes_out_every_planted_transcript_session_and_hash_and_leaves_none_in_a_run_file(self):
+        import hashlib
+        p = T.TgProject(self, "tg_bot_clean")
+        user = p.telegram() / "user"
+        (user / "ops" / "1").mkdir(parents=True)
+        (user / "io").mkdir()
+        marker = "marker-" + hashlib.sha256(p.run_id.encode()).hexdigest()[:16]
+        api_hash = "".join(chr(ord("a") + (int(c, 16) % 26)) for c in hashlib.sha256((p.run_id + "h").encode()).hexdigest()[:32])         # a made-up api_hash: 32 letters
+        session = "S" + hashlib.sha256((p.run_id + "s").encode()).hexdigest()
+        text = json.dumps({"schema": "deep-qa/tg-transcript@1", "n": 1, "role": "a", "op": "send_text", "sent": {"text": marker}, "result": {"messages": [{"text": marker + " api_hash=" + api_hash + " " + session}]}})
+        for path in (user / "transcript.jsonl", user / "ops" / "1" / "result.json", user / "io" / "args.json"):
+            path.write_text(text + "\n", encoding="utf-8")
+        evidence = p.telegram().parent / "evidence" / "telegram"
+        evidence.mkdir(parents=True)
+        (evidence / "abc123.json").write_text(json.dumps({"schema": "deep-qa/tg-evidence@1", "source": {"kind": "transcript"}, "transcript": [{"text": marker}], "excerpt": marker + " " + session}), encoding="utf-8")
+        found = subprocess.run(["grep", "-r", "-l", "-F", "--", marker, str(p.run_dir)], capture_output=True, text=True).stdout.split()
+        self.assertGreaterEqual(len(found), 3, found)                                                            # planted: the check below can fail
+        done = p.script(TGQA / "tg_purge.py", "purge", "--run", p.run_id)
+        self.assertEqual(done.returncode, 0, done.stderr[-400:])
+        for value in (marker, api_hash, session):
+            left = subprocess.run(["grep", "-r", "-l", "-F", "--", value, str(p.root / ".deep-qa")], capture_output=True, text=True).stdout.split()
+            self.assertEqual(left, [], "the purge left %s in %s" % (value[:6], left))
+        self.assertTrue((evidence / "abc123.json").is_file())                                                    # the evidence file stays, without its text
+        self.assertTrue(read(evidence / "abc123.json").get("purged"))
+
 
 # ---------------------------------------------------------------- after the offline class (a class name that sorts right after `Offline`)
 
@@ -433,17 +505,140 @@ class TestDc(unittest.TestCase):
         for tool in ("telethon", "python-slim", "debian-slim"):
             harness.need_tool(tool)
 
+    def grep_values(self, s: "T.DcSession", values) -> list:
+        """The files of this run that hold any of `values` (the project's `.deep-qa` folder, which holds the ledger, the results, the transcript and the state): a list of (file, which value index)."""
+        left = []
+        for index, value in enumerate(values):
+            done = subprocess.run(["grep", "-r", "-l", "-F", "--", value, str(s.project.root / ".deep-qa")], capture_output=True, text=True)
+            left += [(name, index) for name in done.stdout.split()]
+        return left
+
+    def provision(self, s: "T.DcSession", *roles: str) -> None:
+        for role in roles:
+            done = s.accounts("provision", "--role", role)
+            self.assertEqual(done.returncode, 0, "provision %s: %s" % (role, done.stderr.strip()[-400:]))
+
     def test_test_dc_login_signup_and_botfather_dialogue(self):
-        self.fail("not written yet: the credentials exist now, and this body is written and verified in the run that uses them (task 20 resume)")
+        import stat
+        import tg_accounts
+        s = T.DcSession(self, "tg_bot_clean")
+        s.up_relay()
+        done = s.accounts("provision", "--role", "a")
+        self.assertEqual(done.returncode, 0, done.stderr.strip()[-400:])
+        self.assertRegex(done.stdout, r"provisioned on test data centre [123]")
+        digits = re.search(r"login code of (\d) digits", done.stdout)
+        session = s.session_dir() / "a.session"
+        self.assertEqual(stat.S_IMODE(session.stat().st_mode), 0o600)
+        self.assertNotIn(".deep-qa", os.path.realpath(str(session)))                                           # outside any run folder
+        done = s.accounts("bot")
+        self.assertEqual(done.returncode, 0, done.stderr.strip()[-400:])
+        token_file = s.session_dir() / tg_accounts.TOKEN_FILE
+        self.assertEqual(stat.S_IMODE(token_file.stat().st_mode), 0o600)
+        self.assertRegex(token_file.read_text(encoding="ascii").strip(), tg_accounts.TOKEN_FULL_RE.pattern + "$")       # the token has the shape of a bot token
+        state = s.state()
+        values = s.run_values()
+        self.assertGreaterEqual(len(values), 4)                                                                  # the session, the token, a number, the api_hash: the grep below has something to find
+        self.assertEqual(self.grep_values(s, values), [], "a number, a session, a token or a credential is in a run file")
+        refused = []
+        log = s.project.telegram() / "relay.refused.jsonl"
+        if log.exists():
+            refused = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines() if line.startswith("{")]
+        pins = read(Path(TGQA).parent / "assets" / "telegram" / "test-dcs.json")
+        rec("test-dc-login.json", dumps({"data_centre": state["roles"]["a"]["dc"], "login_code_digits": int(digits.group(1)) if digits else None, "pinned_ports": pins.get("ports"),
+                                         "bot_source": state["bot"]["source"], "token_shape_ok": True, "relay_refused_destinations": [{"port": r.get("port")} for r in refused]}))
+        self.assertEqual(s.accounts("down").returncode, 0)
+        self.assertEqual(s.down().returncode, 0)
+        self.assertEqual(harness.labelled_objects(s.run_id)["containers"], [])                                    # the driver's and the relay's containers are gone, by label
+
+    def idor(self, fixture: str) -> dict:
+        s = T.DcSession(self, fixture)
+        s.up_relay()
+        self.provision(s, "a", "b")
+        owners = {role: s.whoami(role) for role in ("a", "b")}
+        self.assertNotEqual(owners["a"], owners["b"])
+        done = s.accounts("bot")
+        self.assertEqual(done.returncode, 0, done.stderr.strip()[-400:])
+        if s.state()["bot"].get("username") is None:
+            self.skipTest("the bot was not made by BotFather (a supplied token): its username is unknown, so the scope cannot name it")
+        s.retarget()
+        s.start_bot(owners)
+        import time
+        time.sleep(15.0)                                                                                          # the bot's first getUpdates through the relay
+        chat = s.bot_username()
+        mine = {role: s.send_and_wait(role, "/orders") for role in ("a", "b")}                                    # each account sees only its own order, with the button of its own data
+        self.assertTrue(mine["b"].get("buttons"), mine["b"])
+        control = s.op("b", "press_button", T.press_args(chat, mine["b"]["message_id"], "order:2"), ctx={"case": "idor", "step": "control", "owner": "b"})
+        probe = s.op("b", "press_button", T.press_args(chat, mine["b"]["message_id"], "order:1"),
+                     ctx={"case": "idor", "step": "probe", "owner": "a", "marker": "Acme anvil"})                # account B presses account A's order with the forged data of a button it was never given
+        done = s.project.script(TGQA / "tg_results.py", "candidates", "--run", s.run_id, "--dir", ".deep-qa/runs/%s/telegram" % s.run_id)
+        self.assertEqual(done.returncode, 0, done.stderr[-400:])
+        found = read(Path(s.project.json_line(done)["out"]))
+        self.assertEqual(self.grep_values(s, s.run_values()), [])
+        s.accounts("down")
+        s.down()
+        return {"control": control, "probe": probe, "oracles": sorted(c["oracle"] for c in found["candidates"]), "complete": found["complete"]}
 
     def test_callback_idor_with_a_second_account_and_a_forged_callback(self):
-        self.fail("not written yet: the credentials exist now, and this body is written and verified in the run that uses them (task 20 resume)")
+        clean, buggy = self.idor("tg_bot_clean"), self.idor("tg_bot_buggy")
+        for name, got in (("clean", clean), ("buggy", buggy)):
+            self.assertIn("Acme rocket skates", got["control"].get("answer_text", ""), name)                      # the control: B on its own order works, so a refusal below means something
+        self.assertIn("Acme anvil", buggy["probe"].get("answer_text", ""))                                         # the buggy bot answers B with A's object ...
+        self.assertIn("callback-idor", buggy["oracles"])
+        self.assertNotIn("Acme anvil", clean["probe"].get("answer_text", ""))                                      # ... and the clean one refuses
+        self.assertNotIn("callback-idor", clean["oracles"])
+        rec("test-dc-callback-idor.json", dumps({"forged_callback_accepted_by_telegram": True, "answer_fields": sorted(buggy["probe"]), "clean": {"probe_answer": clean["probe"].get("answer_text"), "oracles": clean["oracles"]},
+                                                 "buggy": {"oracles": buggy["oracles"]}}))
 
     def test_floodwait_is_paced_and_the_run_stays_inside_the_test_environment(self):
-        self.fail("not written yet: the credentials exist now, and this body is written and verified in the run that uses them (task 20 resume)")
+        import time
+        import ledger
+        s = T.DcSession(self, "tg_bot_clean")
+        s.up_relay()
+        self.provision(s, "a")
+        self.assertEqual(s.accounts("bot").returncode, 0)
+        if s.state()["bot"].get("username") is None:
+            self.skipTest("the bot was not made by BotFather (a supplied token): its username is unknown")
+        s.retarget()
+        chat, count = s.bot_username(), 4
+        began = time.monotonic()
+        answers = [s.op("a", "send_text", T.send_args(chat, "ping %d" % n)) for n in range(count)]
+        elapsed = time.monotonic() - began
+        waits = [a for a in answers if a.get("error") == "flood_wait"]
+        for a in waits:
+            self.assertIsInstance(a.get("wait_seconds"), int)                                                      # a flood wait over a minute is returned, never retried in a loop
+        self.assertGreaterEqual(elapsed, (count - 1) * 1.0 - 0.5)                                                  # one message a second to a chat, across the operations
+        entries = ledger.read(s.project.root / ".deep-qa" / "runs" / s.run_id / "ledger.jsonl")
+        sends = [e for e in entries if e.get("surface") == "telegram" and e.get("class") == "mutate"]
+        self.assertGreaterEqual(len(sends), count)                                                                 # every send went through the guard and was written down
+        self.assertTrue(ledger.verify(s.project.root / ".deep-qa" / "runs" / s.run_id / "ledger.jsonl").ok)
+        log = s.project.telegram() / "relay.refused.jsonl"
+        refused = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines() if line.startswith("{")] if log.exists() else []
+        rec("test-dc-flood.json", dumps({"messages": count, "seconds_at_least": round(elapsed, 1) >= (count - 1) * 1.0 - 0.5, "flood_waits": [a.get("wait_seconds") for a in waits],
+                                         "relay_refused_destinations": len(refused)}))
+        s.accounts("down")
+        s.down()
+        self.assertEqual(refused, [], "Telethon asked for a destination that is not one of the three pinned test data centres (this answers the help.getConfig question: pin it or refuse it)")
 
     def test_transcripts_are_purged_and_no_credential_is_in_any_run_file(self):
-        self.fail("not written yet: the credentials exist now, and this body is written and verified in the run that uses them (task 20 resume)")
+        s = T.DcSession(self, "tg_bot_clean")
+        s.up_relay()
+        self.provision(s, "a")
+        self.assertEqual(s.accounts("bot").returncode, 0)
+        if s.state()["bot"].get("username") is None:
+            self.skipTest("the bot was not made by BotFather (a supplied token): its username is unknown")
+        s.retarget()
+        marker = "marker-" + s.run_id.replace("-", "")
+        s.op("a", "send_text", T.send_args(s.bot_username(), marker))
+        transcript = s.project.telegram() / "user" / "transcript.jsonl"
+        self.assertIn(marker, transcript.read_text(encoding="utf-8"))                                              # the text is in the run folder until the report is done
+        values = s.run_values() + [marker]
+        self.assertEqual(self.grep_values(s, [v for v in values if v != marker]), [])                              # and the credentials never were
+        done = s.project.script(TGQA / "tg_purge.py", "purge", "--run", s.run_id)
+        self.assertEqual(done.returncode, 0, done.stderr[-400:])
+        self.assertEqual(self.grep_values(s, values), [])                                                          # now neither the text nor any credential is anywhere in the run's files
+        self.assertFalse(transcript.exists())
+        s.accounts("down")
+        s.down()
 
 
 if __name__ == "__main__":
