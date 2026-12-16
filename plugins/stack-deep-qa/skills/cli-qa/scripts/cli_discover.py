@@ -324,6 +324,7 @@ _FLAG_TOKEN_RE = re.compile(r"(-{1,2}[A-Za-z0-9][A-Za-z0-9._-]*)(?:=(.*))?")
 _NO_FLAG_RE = re.compile(r"--\[no-\]([A-Za-z0-9][A-Za-z0-9._-]*)")
 _VALUE_RE = re.compile(r"<[^>]{1,40}>|\[[^\]]{1,40}\]|[A-Z][A-Z0-9_]{0,30}|int|int8|int16|int32|int64|uint|uint8|uint16|uint32|uint64|float|float32|float64|string|strings|bool|duration"
                        r"|stringArray|stringSlice|stringToString|ints|ip|bytes|count|path|file|dir|num|number|n")
+_BARE_PLACEHOLDER_RE = re.compile(r"([A-Z][A-Z0-9_]{1,30})(?:\.\.\.)?", re.ASCII)
 _USAGE_TOKEN_RE = re.compile(r"<([^<>\s]{1,40})>|\[([^\[\]\s]{1,40})\]")
 _IGNORED_USAGE = frozenset(("flags", "options", "command", "commands", "subcommand", "args", "arguments", "global-flags"))
 
@@ -382,10 +383,20 @@ def _usage_positionals(usage: str) -> List[Positional]:
     found: List[Positional] = []
     for match in _USAGE_TOKEN_RE.finditer(usage):
         required = match.group(1) is not None
-        name = (match.group(1) or match.group(2)).rstrip(".").strip("-")
+        raw = match.group(1) or match.group(2)
+        if raw.startswith("-"):                             # `[-h]`, `[--shout]`: an option of the usage line, never an argument (recorded live, task 19: argparse's `greet [-h] [--shout] name` gave the arguments `h` and `shout`)
+            continue
+        name = raw.rstrip(".").strip("-")
         if name.lower() in _IGNORED_USAGE or _POSITIONAL_RE.fullmatch(name) is None:
             continue
         found.append(Positional(name, required))
+    seen = {p.name for p in found}
+    for word in usage.split():                              # a bare upper-case placeholder (`greet NAME`, `set KEY VALUE`, `docker run IMAGE`): Cobra's `Use` strings and many hand-written usages carry no brackets (recorded live, task 19)
+        match = _BARE_PLACEHOLDER_RE.fullmatch(word)
+        if match is None or match.group(1).lower() in _IGNORED_USAGE or match.group(1) in seen:
+            continue
+        seen.add(match.group(1))
+        found.append(Positional(match.group(1), True))
     return found[:MAX_ITEMS]
 
 
@@ -398,6 +409,7 @@ def parse_help(text: str) -> HelpNode:
     entry_indent: Optional[int] = None
     usage_lines: List[str] = []
     in_usage = False
+    bare_entry = False
     for raw in text.replace("\r\n", "\n").replace("\t", "        ").split("\n")[:20000]:
         line = raw.rstrip()
         if not line.strip():
@@ -437,7 +449,12 @@ def parse_help(text: str) -> HelpNode:
         if entry_indent is None:
             entry_indent = _indent(line)
         if _indent(line) > entry_indent:
-            continue                                               # a wrapped description, or argparse's commands under their `{a,b}` line
+            # a wrapped description, or argparse's commands under their `{a,b}` line; or, when the sub-parsers have a `metavar` (`COMMAND`), the commands themselves, listed one
+            # step (2 columns, argparse's own increment) under the bare metavar line that is the previous entry (recorded live on argparse in Python 3.12, task 19)
+            if kind == "args" and bare_entry and _indent(line) == entry_indent + 2:
+                node.commands += _command_of(line)
+            continue
+        bare_entry = False
         if kind == "commands":
             node.commands += _command_of(line)
         else:                                                      # positionals: `<dir>  description`, `dir`, or argparse's `{serve,config}`
@@ -449,6 +466,7 @@ def parse_help(text: str) -> HelpNode:
                 name = first.strip("<>[]").rstrip(".")
                 if _POSITIONAL_RE.fullmatch(name):
                     node.positionals.append(Positional(name, not first.startswith("[")))
+                    bare_entry = len(line.split()) == 1
     node.commands = node.commands[:MAX_ITEMS]
     node.usage = _clip(" ".join(usage_lines), 300)
     known = {p.name for p in node.positionals}
@@ -1583,8 +1601,12 @@ def cmd_tree(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
 def _help_flag_names(document: Mapping[str, Any]) -> Set[str]:
     names: Set[str] = set()
     for node in document.get("nodes", []):
+        mine: Set[str] = set()
         for flag in node.get("flags", []) if isinstance(node, dict) else []:
-            names.update(n for n in flag.get("names", []) if isinstance(n, str))
+            mine.update(n for n in flag.get("names", []) if isinstance(n, str))
+        if "--help" in mine:                                       # `-h` beside `--help` in one command is the parser's own short alias (argparse and Cobra add both; Cobra's `__complete` lists it as an entry of its own): declared nowhere in the code
+            mine.discard("-h")
+        names |= mine
     return names
 
 
@@ -1602,11 +1624,16 @@ def read_tree(run_dir: Path) -> Optional[Dict[str, Any]]:
     return doc
 
 
+# The folders of other people's code are not the project's parser: a vendored Cobra declares `--version`, `-v` and `--no-descriptions` for every program built with it (recorded live, task 19,
+# on a Go module with `vendor/`: the drift listed them as flags "in code only"). `--globs '!...'` is ast-grep's own exclude; the plain `!vendor` form does not match below the first folder.
+AST_EXCLUDES = ("--globs", "!**/vendor/**", "--globs", "!**/node_modules/**")
+
+
 def ast_command(ctx: Ctx, rule: str, source: Path, binary: Path) -> List[str]:
     """`ast-grep scan -r /rules/<rule>.yml --json=stream /src` in `debian-slim`: the pinned binary, the plugin's rules and the source mounted read-only, no network, no target code."""
     if not re.fullmatch(r"[a-z]+-flags", rule):
         raise ValueError("a rule is one of the plugin's own")
-    return provision.docker_argv("debian-slim", ["scan", "-r", "/rules/%s.yml" % rule, "--json=stream", "/src"], lock=ctx.lock,
+    return provision.docker_argv("debian-slim", ["scan", "-r", "/rules/%s.yml" % rule, "--json=stream", *AST_EXCLUDES, "/src"], lock=ctx.lock,
                                  mounts=[provision.Mount(binary, "/tools/ast-grep", "ro"), provision.Mount(RULES_DIR, "/rules", "ro"), provision.Mount(source, "/src", "ro")],
                                  entrypoint="/tools/ast-grep", labels={provision.RUN_LABEL: ctx.run_id})
 

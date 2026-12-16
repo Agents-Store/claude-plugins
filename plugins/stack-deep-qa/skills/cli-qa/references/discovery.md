@@ -59,7 +59,27 @@ Cobra can disable `__complete` (`CompletionOptions.DisableDefaultCmd` removes `c
   character that no command or flag name holds. argcomplete writes its answer to the file, in the scratch folder, the one writable mount; the host reads it only after the container was removed.
 - **clap**: `COMPLETE=bash <program>` prints a registration script when the application opted in (`clap_complete` dynamic completion) and its ordinary output when it did not (`probe clap: not_opted_in`).
   Only the registration is checked; clap's own completion call needs an IFS of a newline, which the runner's `env` does not pass.
-- **urfave/cli v3**: whether the bash form prints `name` or `name:description` is UNVERIFIED (Task 19 records it); both are read.
+- **urfave/cli v3**: whether the bash form prints `name` or `name:description` is **pending** (task 19 had no urfave fixture); both are read. clap's `COMPLETE=bash` output and urfave/cli v2's hidden flag are pending for the
+  same reason: no Rust or urfave program was built (the one Go fixture is Cobra).
+
+## What the live run recorded (task 19)
+
+Fixtures: `tests/live/fixtures/cli_clean` and `cli_buggy` (Python argparse with argcomplete 3.9.1) and `cli_go` (Go 1.27.4, Cobra 1.10.2, modules vendored). Recordings: `tests/fixtures/cli/live/`.
+
+- **argcomplete.** `PYTHON_ARGCOMPLETE_OK` is not needed for a direct `_ARGCOMPLETE=1` call: a copy of the program without the marker line answered the same (`-h%--help%--version%greet%echo%config%wait%export%parse` with
+  `_ARGCOMPLETE_IFS=%`), and the whole tree came from the probe. The marker matters only to the shell hooks that scan scripts for it.
+- **Cobra.** `__complete <path> ""` answers `value<TAB>description` lines and `:4` on stdout, `Completion ended with directive: ShellCompDirectiveNoFileComp` on stderr; `__complete greet -` lists `--help`, `-h` and
+  `--shout`. The whole tree (12 commands, `completion` and `help` included) came from the probe in the runner. A program that disables `__complete` is not in the fixture: that case stays covered by the unit fixtures.
+- **`argparse` help.** With `add_subparsers(metavar="COMMAND")` the commands are listed one step under the bare `COMMAND` line of `positional arguments:`; the parser read none of them until the live run found it, and the tree held
+  the root alone (the probe's six names were dropped as "values, not commands"). Fixed in `parse_help`, with the two recorded help texts as fixtures. A usage with a bare upper-case placeholder (Cobra's `greet NAME`) now yields
+  a positional too, which is what lets the fuzz seeds mark `greet` as needing an argument.
+- **The code rules** (`argparse-flags.yml`, `cobra-flags.yml`) ran against the real sources with the pinned ast-grep 0.51.3 (recordings `tests/fixtures/astgrep/live/hits-*.jsonl`): the argparse rule found every `add_argument` flag
+  of the program, the hidden `--debug-dump` among them (the drift: `in_code_only: ["--debug-dump"]`), and the Cobra rule found `--shout`. Two things the run found wrong, both fixed: the scan read `vendor/`, so a vendored Cobra's own
+  `--version`, `-v` and `--no-descriptions` were "flags in code" of the project (the rules now exclude `vendor` and `node_modules` with ast-grep's `--globs '!**/vendor/**'`), and `-h` beside `--help` was reported as a flag
+  that only the help shows (argparse and Cobra add it; Cobra's `__complete` lists it as an entry of its own). What the rules still cannot read is a flag whose name is a variable: `--no-descriptions` (declared by Cobra's
+  completion command through a constant) stays in `in_help_only`. The Commander rule was not run (no TypeScript fixture).
+- **`binary:` mode.** A static Go binary built once from the vendored module in the pinned `golang` image with no network (`go build -mod=vendor`, `CGO_ENABLED=0`), copied into the run's own folder and mounted into the pinned
+  `debian-slim`, ran (`greet Eve` answered `Hello, Eve (E)!`) and was discovered through `__complete` like the service form.
 
 ## The scratch folder
 
@@ -98,6 +118,5 @@ Everything the CLI prints is cleaned with `termtext.clean` before it is parsed, 
 `assets/ast-grep-cli/{argparse,cobra,commander}-flags.yml` run in the pinned `ast-grep` mounted read-only into `debian-slim` (no network, the source read-only). A hit is labelled `confidence: medium`:
 the rules cannot say which sub-command owns a flag, and a flag spelled by a variable is not found. Python `argparse` (also behind argcomplete), Cobra `Flags()`, `PersistentFlags()` and `LocalFlags()` calls and
 Commander `.option`, `.requiredOption` and `new Option` are read; TypeScript Commander sources need a copy of the rule with `language: typescript`. Every other parser (click, typer, urfave, clap, yargs,
-TUI frameworks) is `unsupported` in `flags.json`, which says so. The rules were written to the documented ast-grep output shape and checked on hand-written output fixtures; their match against real
-sources is UNVERIFIED until the live run (Task 19) records it. `drift.in_code_only` are flags the code declares and the help does not show; `drift.in_help_only` the reverse (`--help` itself is
+TUI frameworks) is `unsupported` in `flags.json`, which says so. The rules were written to the documented ast-grep output shape and, in task 19, run against real sources (see the section below). `drift.in_code_only` are flags the code declares and the help does not show; `drift.in_help_only` the reverse (`--help` itself is
 ignored: the parser adds it).

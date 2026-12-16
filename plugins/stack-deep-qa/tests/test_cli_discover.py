@@ -1393,5 +1393,73 @@ class Commands(Base):
             self.assertEqual(detect.strongest_cli_framework([name]), name)
 
 
+class LiveRecordings(unittest.TestCase):
+    """What the real argparse, argcomplete and Cobra programs of the live fixtures printed (task 19, `tests/fixtures/cli/live/`), read by the real parsers."""
+
+    def test_the_commands_under_an_argparse_metavar_are_commands(self):             # `add_subparsers(metavar="COMMAND")`: argparse lists them one step under the bare `COMMAND` line
+        root = cli_discover.parse_help((FIX / "live/help-argparse-metavar-root.txt").read_text())
+        self.assertEqual([c for c, _d in root.commands], ["greet", "echo", "config", "wait", "export", "parse"])
+        self.assertEqual(dict(root.commands)["config"], "read and change the demo settings")
+        config = cli_discover.parse_help((FIX / "live/help-argparse-metavar-config.txt").read_text())
+        self.assertEqual([c for c, _d in config.commands], ["get", "set"])
+        self.assertEqual({n for f in root.flags for n in f.names}, {"-h", "--help", "--version"})
+
+    def test_a_wrapped_description_under_a_bare_positional_is_still_not_a_command(self):
+        text = "usage: p [-h] NAME\n\npositional arguments:\n  NAME\n                        the very long description that argparse wraps under the name\n\noptions:\n  -h, --help  show this help message and exit\n"
+        node = cli_discover.parse_help(text)
+        self.assertEqual(node.commands, [])
+        self.assertIn("NAME", [p.name for p in node.positionals])
+
+    def test_the_parsers_short_help_alias_is_no_drift_but_a_short_flag_of_a_command_without_help_is(self):
+        both = {"nodes": [{"flags": [{"names": ["--help", "-h"]}, {"names": ["-h"]}, {"names": ["--shout"]}]}]}
+        self.assertEqual(cli_discover._help_flag_names(both), {"--help", "--shout"})
+        host = {"nodes": [{"flags": [{"names": ["--help", "-h"]}]}, {"flags": [{"names": ["-h", "--host"]}]}]}
+        self.assertEqual(cli_discover._help_flag_names(host), {"--help", "-h", "--host"})        # `-h` is `--host` of the second command: it stays
+
+    def test_the_flag_rules_leave_out_vendored_code(self):
+        ctx = mock.Mock(lock=provision.load_lock(), run_id=RUN)
+        command = cli_discover.ast_command(ctx, "cobra-flags", Path("/src"), Path("/tools/ast-grep"))
+        self.assertIn("!**/vendor/**", command)
+        self.assertIn("!**/node_modules/**", command)
+        self.assertLess(command.index("!**/vendor/**"), command.index("/src"))
+
+    def test_an_option_of_the_usage_line_is_never_a_positional(self):                       # argparse's `acme greet [-h] [--shout] name` (recorded live, task 19)
+        usage = "acme greet [-h] [--shout] name"
+        self.assertEqual(cli_discover._usage_positionals(usage), [])
+        self.assertEqual([p.name for p in cli_discover._usage_positionals("acme run [-v] [--out FILE] <image> [extra]")], ["image", "extra"])
+        greet = cli_discover.parse_help("usage: " + usage + "\n\npositional arguments:\n  name        who to greet\n\noptions:\n  -h, --help  show this help message and exit\n  --shout     upper-case the greeting\n")
+        self.assertEqual([p.name for p in greet.positionals], ["name"])
+
+    def test_a_bare_upper_case_placeholder_in_a_usage_is_a_positional(self):                  # Cobra's `Use: "greet NAME"` prints `acme greet NAME [flags]`: no brackets (recorded live, task 19)
+        greet = cli_discover.parse_help((FIX / "live/help-cobra-greet.txt").read_text())
+        self.assertEqual([(p.name, p.required) for p in greet.positionals], [("NAME", True)])
+        self.assertEqual({n for f in greet.flags for n in f.names}, {"-h", "--help", "--shout"})
+        pair = cli_discover.parse_help((FIX / "live/help-cobra-config-set.txt").read_text())
+        self.assertEqual([p.name for p in pair.positionals], ["KEY", "VALUE"])
+        argparse_root = cli_discover.parse_help((FIX / "live/help-argparse-metavar-root.txt").read_text())
+        self.assertNotIn("FLAGS", [p.name for p in argparse_root.positionals])
+        for words in ("acme run [OPTIONS] IMAGE [COMMAND] [ARG...]", "acme [flags] COMMAND ...", "acme serve ARGS"):
+            self.assertEqual([p.name for p in cli_discover._usage_positionals(words) if p.name in ("COMMAND", "ARGS", "OPTIONS", "FLAGS")], [], words)       # the words that name the rest of the line are no argument
+
+    def test_the_real_output_of_the_ast_grep_rules_on_the_live_sources_is_read(self):         # `ast-grep scan -r <rule> --json=stream` 0.51.3 on the buggy argparse program and on the Cobra one
+        argparse_hits = cli_discover.flag_hits((FIXTURES / "astgrep/live/hits-argparse-live.jsonl").read_text(), "argparse")
+        names = {n for h in argparse_hits for n in [h["flag"], *h["aliases"]]}
+        self.assertEqual(names, {"--version", "--shout", "--seconds", "--format", "--debug-dump"})
+        self.assertEqual(sorted(h["flag"] for h in argparse_hits).count("--debug-dump"), 1)               # the flag whose help the program hides is declared in code
+        cobra_hits = cli_discover.flag_hits((FIXTURES / "astgrep/live/hits-cobra-live.jsonl").read_text(), "cobra")
+        self.assertEqual([(h["flag"], h["aliases"]) for h in cobra_hits], [("--shout", [])])
+        drift = cli_discover.flag_drift(names, {"--version", "--shout", "--seconds", "--format", "--help"})
+        self.assertEqual((drift.in_code_only, drift.in_help_only), (["--debug-dump"], []))
+
+    def test_the_live_argcomplete_answer_and_the_cobra_answers_are_read(self):
+        out = (FIX / "live/argcomplete-out-live.txt").read_text()
+        self.assertEqual(cli_discover.parse_argcomplete(out, ifs="%"), ["-h", "--help", "--version", "greet", "echo", "config", "wait", "export", "parse"])
+        root = cli_discover.parse_cobra_complete((FIX / "live/cobra-complete-root.txt").read_text(), (FIX / "live/cobra-complete-root.stderr").read_text())
+        self.assertEqual([name for name, _d in root.items], ["completion", "config", "echo", "greet", "help"])
+        flags = cli_discover.parse_cobra_complete((FIX / "live/cobra-complete-greet-flags.txt").read_text())
+        self.assertEqual([name for name, _d in flags.items], ["--help", "-h", "--shout"])
+        self.assertEqual(flags.directive, 4)
+
+
 if __name__ == "__main__":
     unittest.main()
