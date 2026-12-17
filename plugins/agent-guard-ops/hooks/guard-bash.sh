@@ -121,9 +121,13 @@ import shlex
 import signal
 import subprocess
 import sys
+import urllib.parse
 
 # The directory the command runs in (the hook payload's `cwd`, then every `cd`); set in main().
 CWD = None
+# The whole command, as the hook received it, and the folder it starts in; set in main().
+COMMAND_TEXT = ""
+START_CWD = None
 
 # A guard that asks on every command it cannot fully read ($(...), subshells, eval, unusual quoting) gets approved
 # blindly. This one asks only on what it can SEE is dangerous and leaves the rest to the auto-mode classifier.
@@ -230,6 +234,15 @@ def hours_text(seconds):
     hours = seconds / 3600
     return "{:g}".format(round(hours, 2))
 
+
+
+class GuardStop(BaseException):
+    """The analysis stops with an ask (out of time, or a form it cannot read). A BaseException, so that no
+    `except Exception` of the analysis can turn it into a silent pass."""
+
+    def __init__(self, reason):
+        BaseException.__init__(self, reason)
+        self.reason = reason
 
 
 def emit(obj):
@@ -714,6 +727,41 @@ def stage_before(segments, groups, idx):
     return texts, max(j, 0)
 
 
+TEST_DROP_RE = re.compile(r"^\s*drop\s+database\s+(?:if\s+exists\s+)?(\"?)([a-z0-9_]+)\1"
+                          r"(?:\s+with\s*\(\s*force\s*\))?\s*$", re.I)
+
+
+TEST_WORD_RE = re.compile(r"(?:^|[-_.])(?:tests?|e2e|ci)(?:$|[-_.0-9])", re.I)
+
+
+def sql_risky(sql):
+    """True when sql may destroy data: a DROP or TRUNCATE other than `DROP DATABASE [IF EXISTS] <name>` of a literal
+    name that holds `test`, `e2e` or `ci` as a word (a throwaway test database). A statement that is not exactly that
+    (a `$` in the name, a comment, a second statement) counts as risky."""
+    if not SQL_DANGER_RE.search(sql):
+        return False
+    if "\\" in sql:
+        return True  # `\x44ROP` and other escapes that printf or echo -e decode are not read here
+    for stmt in sql.split(";"):
+        if not SQL_DANGER_RE.search(stmt):
+            continue
+        m = TEST_DROP_RE.match(stmt)
+        if not (m and TEST_WORD_RE.search(m.group(2))):
+            return True
+    return False
+
+
+def piped_sql(text):
+    """The SQL a pipeline stage prints: the arguments of `echo` or `printf`; for any other program its whole text."""
+    try:
+        words = strip_wrappers(shlex.split(text, posix=True))
+    except (ValueError, Unsafe):
+        return text
+    if words and program_name(words[0]) in ("echo", "printf"):
+        return " ".join(w for w in words[1:] if not re.match(r"^-[neE]+$", w))
+    return text
+
+
 def check_sql_piped_into_psql(segments, groups=None):
     """`echo 'DROP TABLE calls;' | psql crm` never puts the SQL on psql's
     OWN argv — check_psql_sql (which only looks at -c/--command) cannot see
@@ -731,7 +779,7 @@ def check_sql_piped_into_psql(segments, groups=None):
         if not tokens or program_name(tokens[0]) != "psql":
             continue
         for prev_text in (stage_before(segments, groups, idx)[0] if idx > 0 else []):
-            if SQL_DANGER_RE.search(prev_text):
+            if sql_risky(piped_sql(prev_text)):
                 return "SQL piped into psql looks like DROP/TRUNCATE: {!r} | {!r}".format(
                     prev_text, text
                 )
@@ -839,7 +887,7 @@ def check_psql_sql(tokens):
             sql = tok.split("=", 1)[1]
         if sql is None:
             continue
-        if SQL_DANGER_RE.search(sql):
+        if sql_risky(sql):
             return "psql runs SQL that looks like DROP/TRUNCATE: {!r}".format(sql)
     return None
 
@@ -1351,12 +1399,12 @@ def check_segment(raw_segment, depth=0):
                 return "git push with a force/mirror/delete flag or a '+' refspec rewrites or removes remote history: {!r}".format(raw_segment)
 
     # -- git reset --hard -----------------------------------------------
-    if git_sub == "reset":
+    if git_sub == "reset" and not git_in_scratch(tokens):
         if any(is_(t, "--hard") or names_long_option(t, "hard") for t in git_args):
             return "git reset --hard discards uncommitted work: {!r}".format(raw_segment)
 
     # -- git clean -f (any bundle) / --force ------------------------------
-    if git_sub == "clean":
+    if git_sub == "clean" and not git_in_scratch(tokens):
         for t in git_args:
             if t == "--force" or names_long_option(t, "force") or (t.startswith("-") and not t.startswith("--") and "f" in t[1:]):
                 return "git clean with -f deletes untracked files: {!r}".format(raw_segment)
@@ -1376,7 +1424,7 @@ def check_segment(raw_segment, depth=0):
     # -- git checkout -- <path> / git checkout . : discards local edits ----
     # only the WHOLE tree (`.`, `:/`) asks: on a checkout shared by parallel sessions that is their work too;
     # restoring one file you changed yourself is everyday work.
-    if git_sub in ("checkout", "restore"):
+    if git_sub in ("checkout", "restore") and not git_in_scratch(tokens):
         paths = git_args[git_args.index("--") + 1:] if "--" in git_args else [t for t in git_args if not t.startswith("-")]
         if any(p in (".", ":/", "./", "*") for p in paths) and not (git_sub == "restore" and any(is_(t, "--staged") for t in git_args) and not any(t in ("-W", "--worktree") for t in git_args)):
             return "git {} of the whole tree discards every uncommitted change, other sessions' too: {!r}".format(git_sub, raw_segment)
@@ -1417,7 +1465,7 @@ def check_segment(raw_segment, depth=0):
     # `bash -c 'pkill -f next-server'` is the same command one level down.
     if ASK_ON_UNREADABLE and prog0 in INTERPRETERS and via_xargs:
         return "xargs hands {} its code or arguments from the input, which this guard cannot read: {!r}".format(prog0, raw_segment)
-    if prog0 in ("bash", "sh", "zsh", "dash", "ksh") and depth < 3:
+    if prog0 in SHELL_PROGRAMS and depth < 3:
         for i, tok in enumerate(tokens[1:], start=1):
             if ASK_ON_UNREADABLE and tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:] and (i + 1 >= len(tokens) or "{}" in tokens[i + 1]):
                 return "{} -c without a readable command string: {!r}".format(prog0, raw_segment)
@@ -1459,13 +1507,13 @@ def check_segment(raw_segment, depth=0):
             norm = path.rstrip("/")
             base = norm.rsplit("/", 1)[-1]
             if (
-                (base.startswith(".env") and base != ".env.example")
+                (base.startswith(".env") and not SAFE_ENV_RE.match(base))
                 or norm == ".claude/settings.local.json"
                 or norm.endswith("/.claude/settings.local.json")
             ):
                 return (
                     "git {} names {} — an env file or local config that holds real credentials; "
-                    "only .env.example may be committed: {!r}".format(git_sub, path, raw_segment)
+                    "only an example (.env.example, .env.prod.sample) may be committed: {!r}".format(git_sub, path, raw_segment)
                 )
 
     # rm is judged by WHAT it removes (check_rm), not by its flags — rm -rf node_modules is everyday work.
@@ -1497,7 +1545,7 @@ def home_paths(*names):
 # repository reads a literal absolute path as a deployment layout, and these are not one.
 SYSTEM_DIR_NAMES = ("etc", "usr", "boot", "bin", "sbin", "lib", "lib64", "opt", "srv",
                     "var/lib/docker", "var/lib/containerd", "var/spool/cron")
-TOP_LEVEL_NAMES = ("tmp", "var", "var/lib", "home", "root")
+TOP_LEVEL_NAMES = ("tmp", "var", "var/lib", "var/tmp", "home", "root")
 SCRATCH_NAMES = ("tmp", "var/tmp")
 
 
@@ -1535,11 +1583,79 @@ REDIRECT_RE = re.compile(r"^(?:\d*|&)>>?\|?(.*)$")
 LEAD_REDIRECT_RE = re.compile(r"^(?:\d*|&)(>>?\|?|<<<|<<-?|<>|<&|<)(.*)$")
 
 
+PARAM_CHECK_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*|[0-9]+):?\?[^}]*\}")
+
+
+def plain_params(word):
+    """`${NAME:?msg}`, `${NAME?msg}` and `${1:?msg}` (the "fail if unset" guard) become `${NAME}` / `${1}`; the name
+    stays, so `${HOME:?}` still resolves to the home. The `?` of that expansion is not a glob character. A word whose
+    operator word holds another expansion (`${X:-${HOME}}`, `${HOME:?${X}}`) is read by no one: the guard asks."""
+    if nested_expansion(word):
+        raise GuardStop("nested parameter expansion the guard cannot read: {!r}".format(word))
+    return PARAM_CHECK_RE.sub(lambda m: "${" + m.group(1) + "}", word)
+
+
+PARAM_OP_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*|[0-9]+|[@*])(:?[-=+]|%%?|##?)([^}]*)\}")
+
+
+def strip_affix(value, pattern, kind):
+    """`${NAME%pattern}`, `%%`, `#` and `##`: the shortest or longest suffix or prefix that matches the pattern, cut off."""
+    n = len(value)
+    if kind in ("%", "%%"):
+        for i in (range(n, -1, -1) if kind == "%" else range(0, n + 1)):
+            if fnmatch.fnmatchcase(value[i:], pattern):
+                return value[:i]
+    else:
+        for j in (range(0, n + 1) if kind == "#" else range(n, -1, -1)):
+            if fnmatch.fnmatchcase(value[:j], pattern):
+                return value[j:]
+    return value
+
+
+NESTED_OP_RE = re.compile(r"\$\{(?:[A-Za-z_][A-Za-z0-9_]*|[0-9]+|[@*])(?::?[-=+?]|%%?|##?)")
+
+
+def nested_expansion(word):
+    """True when the operator word of a `${NAME op word}` holds `${`, `$(` or a backtick: PARAM_OP_RE stops at the first
+    `}`, so such a word is not read right (`${X:-${HOME}}` is `${HOME` and a stray `}`). plain_params, the first reading
+    of every word, asks instead of letting such a path pass as an unknown one."""
+    for m in NESTED_OP_RE.finditer(word):
+        depth, i = 1, m.end()
+        while i < len(word) and depth:
+            depth += {"{": 1, "}": -1}.get(word[i], 0)
+            i += 1
+        if re.search(r"\$\{|\$\(|`", word[m.end():i]):
+            return True
+    return False
+
+
+def expand_params(word):
+    """The `${NAME…}` forms of parameter expansion, read the way the shell reads them from the hook's own environment:
+    `${NAME:?msg}` is `${NAME}` (plain_params); `${NAME:-w}`, `-`, `:=`, `=` give the value or, when NAME is unset (or
+    empty with a colon), the word w; `${NAME:+w}` and `+` give w when NAME is set; `%`, `%%`, `#`, `##` cut the value.
+    What cannot be told (an unset NAME with `+`, `%`, `#`) stays as it is, with its `$`, and so stays unknown."""
+    def one(m):
+        name, op, arg = m.groups()
+        value = os.environ.get(name)
+        kind = op.lstrip(":")
+        is_set = value is not None and (value != "" or not op.startswith(":"))
+        if kind in ("-", "="):
+            return value if is_set else arg
+        if kind == "+":
+            return arg if is_set else m.group(0)
+        if value is None:
+            return m.group(0)
+        return strip_affix(value, arg, kind)
+    return PARAM_OP_RE.sub(one, plain_params(word))
+
+
 def resolve(path):
     """An absolute, normalised path; None when it cannot be told (an unexpanded $VAR, a `cd -` before it)."""
     if not path:
         return None
-    path = os.path.expandvars(path)
+    path = os.path.expandvars(expand_params(path))
+    if not path:
+        return None  # `${HOME%%/*}` and the like: nothing is left
     if path.startswith("~"):
         path = HOME + path[1:]
     if "$" in path:
@@ -1631,8 +1747,8 @@ def precious_dir(path):
             return p  # ~/.claude, ~/.ssh, ~/.cache as a whole
         if rel[:1] == [".claude"] and len(rel) >= 2 and rel[1] in ("projects", "skills", "commands", "agents"):
             return p if len(rel) <= 3 else None  # memory and the user's skills, not a file deep inside
-        if rel[:2] == [".claude", "jobs"] and (len(rel) == 3 or (len(rel) == 4 and rel[3] == "tmp")):
-            return p  # a job folder, or its SHARED tmp root
+        if rel[:2] == [".claude", "jobs"] and (len(rel) in (2, 3) or (len(rel) == 4 and rel[3] == "tmp")):
+            return p  # the jobs root, a job folder, or its SHARED tmp root
     if parts[:1] == ["home"] and len(parts) == 2:
         return p
     return None
@@ -1651,12 +1767,250 @@ def glob_parent(path):
     return "/" if path.startswith("/") else "."
 
 
+# Names in /tmp that belong to every session or to a service (Claude Code's task output, X sockets, tmux sockets,
+# PrivateTmp of systemd units, ssh agents). A glob that could match one of them is never "my own scratch". Fixed names
+# and prefixes, checked as text: nothing is read from the disk, so the answer does not depend on what happens to exist.
+SHARED_SCRATCH_NAMES = ["claude", "snap-private-tmp", ".X11-unix", ".ICE-unix", ".font-unix", ".XIM-unix", ".Test-unix"]
+# Claude Code's folders of every user, not only of this one (a few uids stand for all: a glob that matches one of them
+# reaches into another user's session).
+for _uid in sorted({0, 1, 1000, 1001, 65534, os.getuid()}):
+    SHARED_SCRATCH_NAMES += ["claude-{}".format(_uid), "claude-security-guidance-{}".format(_uid)]
+SHARED_SCRATCH_FAMILIES = ("systemd-private-", "tmux-", "ssh-", "snap-private-")
+
+
+def scratch_glob(path):
+    """True for a glob that names things in a scratch folder by a specific prefix, so that it is not a sweep of the
+    folder: its directory is a scratch root (SCRATCH_ROOTS) or a job's tmp root, and the globbed name is the LAST component, made of
+    `*` and `?` only, with a literal prefix (leading dots ignored) of 3+ characters that does not start with `tmp` and
+    cannot match one of the known shared names. `/tmp/*`, `/tmp/.*`, `/tmp/tmp.*`, `/tmp/claude*` and `<job>/tmp/*`
+    stay out. The caller has already split braces; whatever this cannot be sure of is False, and False means "ask"."""
+    path = os.path.expandvars(expand_params(path))
+    if not (path.startswith("/") or path == "~" or path.startswith("~/")):
+        return False  # a relative glob (`cd /tmp && rm -rf build-run.*`, `~build*`): where it points depends on the cwd
+    if "$" in path or "`" in path:
+        return False  # the prefix is not known until the shell expands it
+    if path.startswith("~"):
+        path = HOME + path[1:]
+    if ".." in path:
+        return False  # a `..` anywhere can climb out of the folder
+    if "{" in path or "}" in path:
+        return False  # a brace left after the split is not an expansion this reading understands
+    gp = glob_parent(path)
+    parent = resolve(gp)
+    if parent is None:
+        return False
+    parts = [x for x in parent.split("/") if x]
+    job_tmp = any(
+        parts[:len(hp)] == hp and parts[len(hp):len(hp) + 2] == [".claude", "jobs"] and len(parts) == len(hp) + 4
+        and parts[-1] == "tmp"
+        for hp in ([x for x in h.split("/") if x] for h in HOMES))
+    if parent not in SCRATCH_ROOTS and not job_tmp:
+        return False
+    rest = path[len(gp):].lstrip("/")
+    if "/" in rest:
+        return False  # only the LAST component may be globbed: a glob before a `/` can match a symlink or `.[.]` (..)
+    if any(c in rest for c in "[]()\\"):
+        return False  # only `*` and `?`: classes, negation and extglob mean different things to bash and to fnmatch
+    lit = re.split(r"[*?]", rest, maxsplit=1)[0]
+    prefix = lit.lstrip(".")
+    if len(prefix) < 3:
+        return False
+    if prefix.lower().startswith("tmp"):
+        return False
+    if any(fnmatch.fnmatchcase(name, rest) for name in SHARED_SCRATCH_NAMES):
+        return False
+    if any(lit.startswith(f) for f in SHARED_SCRATCH_FAMILIES):
+        return False
+    if any(f.startswith(lit) for f in SHARED_SCRATCH_FAMILIES):
+        return False
+    return True
+
+
+def scratch_like(path):
+    """True for a folder under a scratch root (SCRATCH_ROOTS) outside every home, or inside a job's tmp root
+    (`<home>/.claude/jobs/<id>/tmp/<name>`), where it is written and where it really points (a link from /tmp into a
+    project is no scratch); never a scratch root or a job's tmp root itself, which other sessions share."""
+    if path is None or path == "?":
+        return False
+    for q in (path, os.path.realpath(path)):
+        parts = [x for x in q.split("/") if x]
+        in_job = any(
+            parts[:len(hp)] == hp and parts[len(hp):len(hp) + 2] == [".claude", "jobs"] and len(parts) >= len(hp) + 5
+            and parts[len(hp) + 3] == "tmp"
+            for hp in ([x for x in h.split("/") if x] for h in HOMES))
+        if not ((scratch(q) and q not in SCRATCH_ROOTS) or in_job):
+            return False
+    return True
+
+
+# A command that changes folder, links, moves or copies folders, or sets where git works, before a git command: the
+# folder git ends up in is not the one the hook sees.
+MOVES_FOLDERS_RE = re.compile(r"(?:^|[\s;&|(){}`])(?:cd|pushd|popd|ln|mv|cp|rsync|mount|core\.worktree)(?=$|[\s;&|()]|=)")
+GIT_ELSEWHERE_RE = re.compile(r"\bGIT_(?:DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|OBJECT_DIRECTORY|CONFIG\w*)\b")
+
+
+def git_in_scratch(tokens):
+    """True when a git command works in a scratch clone: the folder of an absolute, literal `-C`, or the folder the
+    command starts in when nothing in it changes folder (a `cd` may fail and leave git in the project), holds a `.git`
+    directory of its own (no repository above it is found by search, no gitfile points elsewhere) and is scratch_like.
+    A git dir, a work tree, a config or a link named anywhere in the command can point git elsewhere: False."""
+    if GIT_ELSEWHERE_RE.search(COMMAND_TEXT) or MOVES_FOLDERS_RE.search(COMMAND_TEXT):
+        return False
+    here = START_CWD
+    i = 1
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "-C" and len(tokens) > i + 1:
+            target = tokens[i + 1]
+            if not target.startswith("/") or any(c in target for c in "$`~*?[{"):
+                return False
+            here = os.path.normpath(target)
+            i += 2
+        elif tok in GIT_GLOBAL_OPTS_WITH_VALUE or tok.startswith(("--git-dir", "--work-tree", "--config-env", "-c")):
+            return False
+        elif tok.startswith("-"):
+            i += 1
+        else:
+            break
+    if not here or here == "?" or not scratch_like(here):
+        return False
+    dot = os.path.join(here, ".git")
+    if os.path.islink(dot) or not os.path.isdir(dot):
+        return False
+    try:
+        with open(os.path.join(dot, "config"), encoding="utf-8", errors="replace") as fh:
+            text = fh.read(65537)
+            if len(text) > 65536 or re.search(r"worktree|\[\s*include", text, re.I):
+                return False  # core.worktree (or an include that may set it): the files git changes live elsewhere
+    except OSError:
+        return False
+    return True
+
+
+BRACE_LIMIT = 64
+_BRACE_INT = r"[-+]?[0-9]+"
+BRACE_SEQ_RE = re.compile(r"(?:({i})\.\.({i})|([A-Za-z])\.\.([A-Za-z]))(?:\.\.({i}))?".format(i=_BRACE_INT))
+NOT_A_RANGE = object()
+
+
+def brace_sequence(body):
+    """The words of a brace range `{x..y}` / `{x..y..step}` the way bash 5 makes them: integers (a sign, zero padding to
+    the wider endpoint when one has a leading zero), or single ASCII letters (every character between them, so
+    `{Z..b}` runs over [ ] ^ _ and the backtick). NOT_A_RANGE when bash leaves the text as it is (`{-..0}`, `{a..3}`, `{1..3..x}`);
+    None when it would make more than BRACE_LIMIT words or a form this reading does not follow (a `+` with padding)."""
+    m = BRACE_SEQ_RE.fullmatch(body)
+    if not m:
+        return NOT_A_RANGE
+    lo, hi, clo, chi, stp = m.groups()
+    step = (abs(int(stp)) if stp else 1) or 1
+    if lo is not None:
+        a, b = int(lo), int(hi)
+        count = abs(b - a) // step + 1
+        if count > BRACE_LIMIT:
+            return None
+        pad = any(len(d) > 1 and d.startswith("0") for d in (lo.lstrip("+-"), hi.lstrip("+-")))
+        if pad and ("+" in lo or "+" in hi):
+            return None
+        width = max(len(lo), len(hi)) if pad else 0
+        sign = 1 if b >= a else -1
+        out = []
+        for k in range(count):
+            v = a + sign * step * k
+            out.append(("-" if v < 0 else "") + str(abs(v)).zfill(max(width - (1 if v < 0 else 0), 0)))
+        # the endpoints as written, and unpadded (bash 3.2 has no padding): `p{01..7}` is `p7` there
+        return out + [e for e in dict.fromkeys((lo, hi, str(a), str(b))) if e not in out]
+    a, b = ord(clo), ord(chi)  # at most 58 letters, under the limit
+    sign = 1 if b >= a else -1
+    letters = [chr(a + sign * step * k) for k in range(abs(b - a) // step + 1)]
+    if any(c in "\\`" for c in letters):
+        return None  # a backslash or a backtick comes out of the range: quote removal and substitution, not read here
+    return letters + [e for e in (clo, chi) if e not in letters]
+
+
+def _brace_expand(word):
+    i, n = 0, len(word)
+    while i < n:
+        c = word[i]
+        if c == "$" and word[i + 1:i + 2] == "{":
+            j = word.find("}", i)
+            if j < 0:
+                return None
+            i = j + 1
+            continue
+        if c != "{":
+            i += 1
+            continue
+        depth, commas, j = 0, [], i
+        while j < n:
+            ch = word[j]
+            if ch == "$" and word[j + 1:j + 2] == "{":
+                k = word.find("}", j)
+                if k < 0:
+                    return None
+                j = k + 1
+                continue
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            elif ch == "," and depth == 1:
+                commas.append(j)
+            j += 1
+        else:
+            return None  # a `{` that is never closed
+        body, pre, post = word[i + 1:j], word[:i], word[j + 1:]
+        if commas:
+            cuts = [i] + commas + [j]
+            pieces = [word[cuts[k] + 1:cuts[k + 1]] for k in range(len(cuts) - 1)]
+        else:
+            pieces = brace_sequence(body)
+            if pieces is None:
+                return None  # more than 64 words, or a form this reading does not follow: the caller asks
+            if pieces is NOT_A_RANGE:
+                ends = body.split("..")
+                if 2 <= len(ends) <= 3 and ends[0] and ends[1] and not re.search(r"[{}]", body):
+                    # bash 5 leaves `{p..3}` as it is, other shells and versions read its endpoints: both are checked
+                    pieces = ends[:2]
+                else:
+                    i += 1  # `{}`, `{x}` and `{-..0}` are literal; look on after this `{`
+                    continue
+        out = []
+        for piece in pieces:
+            sub = _brace_expand(pre + piece + post)
+            if sub is None:
+                return None
+            out += sub
+            if len(out) > BRACE_LIMIT + 4:  # a range may add its endpoints to the words it makes
+                return None
+        if not commas and pieces is not None and len(pieces) == 2 and body.split("..")[:2] == pieces and BRACE_SEQ_RE.fullmatch(body) is None:
+            out.append(word)  # the literal text too
+        return out
+    return [word]
+
+
+def brace_alternatives(word):
+    """The words bash makes of `word` by brace expansion (`{a,b}`, nested lists, and ranges `{1..9..4}`, `{a..e}` in
+    full); [word] when there is none. None when there are more than 64 or a `{` is never closed: the caller asks.
+    `${…}` is a parameter, not a brace expansion, and is skipped."""
+    return _brace_expand(word)
+
+
 def check_rm(tokens, raw):
     recursive = any(t in ("-r", "-R", "--recursive") or (t.startswith("-") and not t.startswith("--") and
                                                        ("r" in t[1:] or "R" in t[1:])) for t in tokens[1:])
-    targets = [t for t in tokens[1:] if not t.startswith("-")]
+    words = [plain_params(t) for t in tokens[1:] if not t.startswith("-")]
+    targets = []
+    for w in words:
+        alts = brace_alternatives(w)
+        if alts is None:
+            return "rm target {!r} has a brace expansion this check cannot read (too many alternatives or an open brace): {!r}".format(w, raw)
+        targets += alts
     for t in targets:
         if any(c in t for c in "*?["):
+            if scratch_glob(t):
+                continue
             hit = precious_dir(glob_parent(t)) if recursive else None
             if hit or system_path(glob_parent(t) + "/x"):
                 return "rm {} removes everything in {} (not scratch): {!r}".format(t, glob_parent(t), raw)
@@ -1684,6 +2038,9 @@ def redirect_targets(tokens):
     return out
 
 
+CHMOD_MODE_RE = re.compile(r"^(?:[0-7]{1,4}|[ugoa]*[-+=][rwxXstugo]*(?:,[ugoa]*[-+=][rwxXstugo]*)*)$")
+
+
 def check_system_writes(prog, tokens, raw):
     for target in redirect_targets(tokens):
         hit = system_path(target)
@@ -1693,6 +2050,9 @@ def check_system_writes(prog, tokens, raw):
     paths = []
     if prog in WRITES_EVERY_PATH and prog != "rm":
         paths = list(args)
+        if args and not any(t.startswith("--reference") for t in tokens[1:]) and (
+                prog in ("chown", "chgrp") or (prog == "chmod" and CHMOD_MODE_RE.match(args[0]))):
+            paths = paths[1:]  # the mode, owner or group comes first: `chmod 700 f` writes f, not ./700
     elif prog == "ln":
         paths = list(args)  # a link TO a protected file is the first step of writing it through the link
     elif prog in WRITES_LAST_PATH and args:
@@ -1802,7 +2162,7 @@ SENSITIVE_BASE_RE = re.compile(
     r"^(\.env(\..+)?|settings\.local\.json|\.mcp\.json|id_(rsa|dsa|ecdsa|ed25519)(_sk)?|.*\.(pem|key|p12|pfx|jks|kdbx)|"
     r"\.(" + "|".join(DOTFILE_SECRETS) + r")|\.credentials\.json|credentials(\.json)?|client_secret.*\.json|"
     r"service[-_]account.*\.json|shadow|gshadow|known_marketplaces\.json|hosts\.yml|kubeconfig)$")
-SAFE_ENV_RE = re.compile(r"^\.env\.(example|sample|template|dist)$")
+SAFE_ENV_RE = re.compile(r"^\.env(\.[\w-]+)*\.(example|sample|template|dist)$")
 SENSITIVE_DIRS = home_paths(".ssh", ".claude", ".config/gh", ".docker", ".aws", ".kube") + tuple(config_dirs())
 
 
@@ -1851,7 +2211,7 @@ TRUSTED_HOSTS = (
     "api.anthropic.com", "app.infisical.com", "sentry.io", "de.sentry.io",
     "registry.npmjs.org", "upload.pypi.org", "api.telegram.org",
     "api.perplexity.ai", "api.firecrawl.dev", "r.jina.ai", "s.jina.ai", "api.jina.ai", "api.exa.ai",
-    "api.dataforseo.com", "api.trigger.dev",
+    "api.dataforseo.com", "api.trigger.dev", "us.sentry.io",
 )
 
 
@@ -2024,7 +2384,8 @@ DOKPLOY_READ_PREFIXES = ("one", "all", "get", "read", "list", "search", "by", "v
                          "load", "inspect", "count", "preview", "test")
 DOKPLOY_READ_ACTIONS = ("health", "publicIp", "queueList", "membersByRole", "templates", "withSSHKey", "homeStats",
                         "onboardingStatus", "session", "analyzeLogs", "suggest", "status", "serverStatus",
-                        "buildServers", "networksToSync", "security")
+                        "buildServers", "networksToSync", "security", "githubProviders", "gitlabProviders",
+                        "giteaProviders", "bitbucketProviders")
 
 
 def camel_prefix(name, prefixes):
@@ -2235,9 +2596,42 @@ GH_VALUE_OPTS = ("-R", "--repo", "--hostname", "-q", "--jq", "-t", "--template",
                  "-b", "--body", "--body-file", "--title", "--subject", "-A", "--author-email", "--match-head-commit")
 
 
+GH_VALUE_LETTERS = "".join(sorted({o[1] for o in GH_VALUE_OPTS if len(o) == 2}))  # R q t H X f F p b A
+
+
+def gh_option(args, i):
+    """For args[i] when it is an option: (tokens it takes, its name, its value); None when it is a word, or `--`. A long
+    option is `--name`, `--name=value` or `--name value`; a single-dash token is read the way pflag reads it: its letters
+    are walked, the boolean ones (d, m, r, s, h …) go on, a value-taking letter (R, b, t, F, A …) takes the rest of the
+    token (after an optional `=`) or the next token. The name is `R`, `b`, `--repo`, `--body` …; the value is None for
+    an option without one."""
+    t = args[i]
+    if t == "--" or not t.startswith("-"):
+        return None
+    if t == "-":
+        return 1, "-", None
+    if t.startswith("--"):
+        name, eq, value = t.partition("=")
+        if eq:
+            return 1, name, value
+        if name in GH_VALUE_OPTS:
+            return 2, name, args[i + 1] if i + 1 < len(args) else "?"
+        return 1, name, None
+    for j in range(1, len(t)):
+        if t[j] in GH_VALUE_LETTERS:
+            rest = t[j + 1:]
+            if len(rest) > 1 and rest[0] == "=":
+                rest = rest[1:]  # pflag strips the `=` only when something follows it; a bare `-b=` has the value `=`
+            if rest:
+                return 1, t[j], rest
+            return 2, t[j], args[i + 1] if i + 1 < len(args) else "?"
+    return 1, t, None
+
+
 def gh_words(args):
     """The words of a gh command line: options are skipped together with their values, so `gh pr -R o/r merge 12`
-    reads as pr merge 12."""
+    reads as pr merge 12. Every command but `gh pr merge` is read with this plain reading (the value letters of a
+    cluster differ per command: `gh gist create -wp .env` has no value for -p)."""
     words, i = [], 0
     while i < len(args):
         t = args[i]
@@ -2248,6 +2642,43 @@ def gh_words(args):
             words.append(t)
         i += 1
     return words
+
+
+def gh_words_pr(args):
+    """The words of a `gh pr merge` command line, its single-dash clusters read the way pflag reads them (`-mR o/r`,
+    `-sRo/r`); what follows `--` is all words."""
+    words, i = [], 0
+    while i < len(args):
+        if args[i] == "--":
+            words += args[i + 1:]
+            break
+        opt = gh_option(args, i)
+        if opt:
+            i += opt[0]
+            continue
+        words.append(args[i])
+        i += 1
+    return words
+
+
+MARKETPLACE_SLUG = "agents-store/claude-plugins"
+GH_REPO_RE = re.compile(r"(?:[A-Za-z0-9.-]+/)?[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+MERGE_TEXT_OPTS = ("-t", "-b", "--subject", "--body")
+
+
+def gh_argument_names_marketplace(args):
+    """True when a token of a `gh pr merge` line holds the marketplace's slug in any case (`Agents-Store/claude-plugins`,
+    `github.com/…`, a pull request URL), except the text of -t / -b / --subject / --body. It reads whole tokens and
+    looks at the token before only, never at how the options were parsed."""
+    for i, tok in enumerate(args):
+        if MARKETPLACE_SLUG not in urllib.parse.unquote(tok).lower():
+            continue
+        if i > 0 and args[i - 1] in MERGE_TEXT_OPTS:
+            continue
+        if tok.startswith(("--subject=", "--body=")) or (tok[:1] == "-" and tok[1:2] in ("t", "b") and tok[:2] != "--"):
+            continue
+        return True
+    return False
 
 
 def check_gh(tokens, raw):
@@ -2272,7 +2703,8 @@ def check_gh(tokens, raw):
         return "gh repo edit makes a repository public: {!r}".format(raw)
     if group == "repo" and sub == "create" and "--public" in args:
         return "gh repo create --public publishes the code to everyone: {!r}".format(raw)
-    if group == "gist" and sub == "create" and ("--public" in args or "-p" in args or any(sensitive(a) for a in words[2:])):
+    if group == "gist" and sub == "create" and ("--public" in args or "-p" in args or any(sensitive(a) for a in words[2:])
+                                                or any(sensitive(a) for a in args if not a.startswith("-"))):
         return "gh gist create publishes files (public, or secrets inside): {!r}".format(raw)
     if group in ("ssh-key", "gpg-key") and sub in ("add", "delete"):
         return "gh {} {} changes the keys that can act as this GitHub account: {!r}".format(group, sub, raw)
@@ -2300,7 +2732,7 @@ def is_marketplace(owner, repo):
 
 def names_marketplace(text):
     """True when a repo argument or a URL (`o/r`, `github.com/o/r`, `git@github.com:o/r.git`) is the marketplace."""
-    m = REPO_SLUG_RE.search(text or "")
+    m = REPO_SLUG_RE.search(urllib.parse.unquote(text or ""))
     return bool(m) and is_marketplace(m.group(1), m.group(2))
 
 
@@ -2428,20 +2860,20 @@ def env_assignments(pre, prog):
     return out
 
 
-def gh_repo_option(args):
-    """The -R / --repo value of a gh command line, read only where an option stands (not inside another option's
-    value); "" when there is none."""
-    i = 0
+def gh_repo_values(args):
+    """(every -R / --repo value, the tokens after `--`) of a gh command line. Options are read only where an option
+    stands (not inside another option's value, `-mR o/r` and `-mRo/r` included); gh takes the LAST value, but the guard
+    looks at all of them, as `-R $R -R acme/shop` is as unreadable as `-R $R`. `-R=o/r` and `--repo=o/r` are `-R o/r`.
+    Nothing after `--` is an option."""
+    found, i = [], 0
     while i < len(args):
-        t = args[i]
-        if t in ("-R", "--repo"):
-            return args[i + 1] if i + 1 < len(args) else "?"
-        if t.startswith("--repo="):
-            return t.split("=", 1)[1]
-        if t.startswith("-R") and len(t) > 2 and not t.startswith("--"):
-            return t[2:]
-        i += 2 if t in GH_VALUE_OPTS else 1
-    return ""
+        if args[i] == "--":
+            return found, args[i + 1:]
+        opt = gh_option(args, i)
+        if opt and opt[1] in ("R", "--repo"):
+            found.append(opt[2])
+        i += opt[0] if opt else 1
+    return found, []
 
 
 def cwd_marketplace_state():
@@ -2449,6 +2881,37 @@ def cwd_marketplace_state():
     if CWD == "?" or REMOTE:
         return None
     return cwd_is_marketplace()
+
+
+def pr_merge_reason(args, raw, pre, brace_unreadable):
+    """The ask reason for one reading of the arguments of a `gh pr merge`, or None."""
+    words = gh_words_pr(args)
+    # the repository gh acts on: -R / --repo, else GH_REPO set for this command (NAME=value before gh, or an env
+    # wrapper), else GH_REPO of the hook's own environment (the command may change it, so the clone it runs in
+    # still counts), else the clone it runs in. What cannot be read asks.
+    values, after_dd = gh_repo_values(args)
+    flag = values[-1] if values else ""
+    assigned = env_assignments(pre, "gh").get("GH_REPO", "")
+    from_env = "" if (flag or assigned) else os.environ.get("GH_REPO", "")
+    repo = flag or assigned or from_env
+    hit = any(names_marketplace(w) for w in words[2:]) or gh_argument_names_marketplace(args)
+    if any(re.search(r"[$`(]", w) for w in words[2:]):
+        return ("gh pr merge names its pull request by a variable or a substitution, so the guard cannot tell which one "
+                "it is; write the number literally (gh pr merge 12 -R owner/repo) to merge without a prompt: {!r}".format(raw))
+    if any(v != "?" and re.search(r"[$`(]", v) for v in values + after_dd + [repo]):
+        return ("gh pr merge names its repository by a variable, so the guard cannot tell which repository it is, and a "
+                "merge in the marketplace repository can change the guards; write the repository literally "
+                "(gh pr merge N -R owner/repo) to merge without a prompt: {!r}".format(raw))
+    if brace_unreadable or repo == "?" or (repo and not GH_REPO_RE.fullmatch(repo)):
+        hit = True  # a brace that cannot be read, a missing or odd value (`=`, a path, a URL): the repository cannot be told
+    elif repo:
+        hit = hit or names_marketplace(repo)
+    if not hit and (not repo or from_env):
+        state = cwd_marketplace_state()
+        hit = state is not False
+    if hit:
+        return "gh pr merge in the marketplace repository, or in one that cannot be told: a merge there can change the guards: {!r}".format(raw)
+    return None
 
 
 def check_self(tokens, raw, pre=()):
@@ -2488,25 +2951,22 @@ def check_self(tokens, raw, pre=()):
         return None
     if prog == "gh":
         args = tokens[1:]
+        # what bash makes of the tokens (`{-R,-R}x`) is what gh gets; an unreadable brace stays as it is and asks below
+        args_x, brace_unreadable = [], False
+        for a in args:
+            alts = brace_alternatives(a)
+            if alts is None:
+                brace_unreadable = True
+                args_x.append(a)
+            else:
+                args_x += alts
         words = gh_words(args)
-        if words[:2] == ["pr", "merge"]:
-            # the repository gh acts on: -R / --repo, else GH_REPO set for this command (NAME=value before gh, or an env
-            # wrapper), else GH_REPO of the hook's own environment (the command may change it, so the clone it runs in
-            # still counts), else the clone it runs in. What cannot be read asks.
-            flag = gh_repo_option(args)
-            assigned = env_assignments(pre, "gh").get("GH_REPO", "")
-            from_env = "" if (flag or assigned) else os.environ.get("GH_REPO", "")
-            repo = flag or assigned or from_env
-            hit = any(names_marketplace(w) for w in words[2:])
-            if repo == "?" or re.search(r"[$`(]", repo):
-                hit = True  # a variable or a missing value: the repository cannot be told
-            elif repo:
-                hit = hit or names_marketplace(repo)
-            if not hit and (not repo or from_env):
-                state = cwd_marketplace_state()
-                hit = state is not False
-            if hit:
-                return "gh pr merge in the marketplace repository, or in one that cannot be told: a merge there can change the guards: {!r}".format(raw)
+        if any(w[:2] == ["pr", "merge"] for w in (words, gh_words(args_x), gh_words_pr(args), gh_words_pr(args_x))):
+            # both readings: the text as it stands, and what bash makes of its braces; either may name the marketplace
+            for reading in ([args] if args_x == args else [args, args_x]):
+                reason = pr_merge_reason(reading, raw, pre, brace_unreadable)
+                if reason:
+                    return reason
         if words[:1] == ["api"] and gh_api_method(args) not in ("GET", "HEAD"):
             m = MERGE_PATH_RE.search(raw)
             if m and is_marketplace(m.group(1), m.group(2)):
@@ -2630,7 +3090,22 @@ def wget_writes(tokens):
 
 
 # -- the rest ----------------------------------------------------------------------------------------------------
-INTERPRETERS = ("bash", "sh", "zsh", "dash", "ksh", "python", "python3", "node", "perl", "ruby", "php")
+# The shells whose `-c` string and stdin are read as commands (`su -c` and `script -c` run a shell command too).
+SHELL_PROGRAMS = ("bash", "sh", "zsh", "dash", "ksh", "ash", "mksh", "yash", "posh", "csh", "tcsh", "fish", "su", "script")
+INTERPRETERS = SHELL_PROGRAMS + ("python", "python3", "node", "perl", "ruby", "php")
+
+
+def nc_probe(args):
+    """True for a port probe: a short option cluster holds `z` (zero I/O), and nothing runs a program, listens, or
+    goes through a proxy (`-e`, `-c`, `-l`, `-x`, `--exec`, `--sh-exec`, `--lua-exec`, `--listen`, `--send-only`,
+    `--proxy…`); the caller also wants no key in the command."""
+    shorts = [a[1:] for a in args if a.startswith("-") and not a.startswith("--")]
+    longs = [a[2:].split("=", 1)[0] for a in args if a.startswith("--")]
+    if any(set(c) & set("eclLxX") for c in shorts):
+        return False
+    if any(n in ("exec", "sh-exec", "lua-exec", "listen", "send-only", "keep-open") or n.startswith("proxy") for n in longs):
+        return False
+    return any("z" in c for c in shorts) or "zero-io" in longs
 
 
 def check_piped_interpreter(op, text):
@@ -2647,7 +3122,7 @@ def check_piped_interpreter(op, text):
     args = tokens[1:]
     shorts = [a[1:] for a in args if a.startswith("-") and not a.startswith("--")]
     inline_letters = {"python": "cm", "python3": "cm", "node": "ep", "perl": "e", "ruby": "e", "php": "r"}.get(prog, "c")
-    reads_stdin = prog in ("bash", "sh", "zsh", "dash", "ksh") and any("s" in s for s in shorts)
+    reads_stdin = prog in SHELL_PROGRAMS and any("s" in s for s in shorts)
     if not reads_stdin:
         if any(ch in s for s in shorts for ch in inline_letters) or any(a in ("--eval", "--print") for a in args):
             return None
@@ -2675,7 +3150,7 @@ def follow_cd(text):
     elif args[0] == "-" or len(args) > 1:
         CWD = "?"
     else:
-        target = os.path.expandvars(args[0])
+        target = os.path.expandvars(expand_params(args[0]))
         if target.startswith("~"):
             target = HOME + target[1:]
         if "$" in target:
@@ -2822,7 +3297,8 @@ GIT_EXEC_KEY_RE = re.compile(
 GIT_SAFE_VALUES = {
     "core.pager": ("", "cat", "less", "more", "false"),
     "core.fsmonitor": ("", "false", "0"),
-    "credential.helper": ("",),
+    "credential.helper": ("", "!gh auth git-credential", "!/usr/bin/gh auth git-credential",
+                          "!/usr/local/bin/gh auth git-credential"),  # the helper `gh auth setup-git` writes
 }
 GIT_PAGER_SAFE = ("", "cat", "less", "more", "false", "true")
 GIT_READ_FLAGS = ("--get", "--get-all", "--get-regexp", "--get-urlmatch", "-l", "--list", "--unset", "--unset-all",
@@ -2835,6 +3311,8 @@ def git_exec_key(key):
 
 def git_value_safe(key, value):
     k, v = key.strip().lower(), value.strip().lower()
+    if k.startswith("credential.") and k.endswith(".helper"):
+        k = "credential.helper"  # `gh auth setup-git` writes credential.<url>.helper
     if k.startswith("pager."):
         return v in GIT_PAGER_SAFE
     return v in GIT_SAFE_VALUES.get(k, ())
@@ -2875,7 +3353,9 @@ def check_infra(tokens, raw, depth):
         # any token naming an exec-capable key, wherever the options put it (`git config set --global k v`, `-f x k v`)
         for i, t in enumerate(git_args0):
             if git_exec_key(t.split("=", 1)[0]):
-                value = git_args0[i + 1] if i + 1 < len(git_args0) else ""
+                if i + 1 >= len(git_args0) and "=" not in t:
+                    continue  # `git config core.hooksPath`: a key with no value reads it
+                value = git_args0[i + 1] if i + 1 < len(git_args0) else t.partition("=")[2]
                 if not git_value_safe(t, value):
                     return "git config {} makes git run a program on later commands: {!r}".format(t, raw)
 
@@ -2931,7 +3411,9 @@ def check_infra(tokens, raw, depth):
         reason = check_http(prog, tokens, raw)
         if reason:
             return reason
-    if prog in ("nc", "ncat", "netcat", "socat", "telnet"):
+    if prog in ("nc", "ncat", "netcat") and nc_probe(tokens[1:]) and not any(c in raw for c in "$`"):
+        pass  # `nc -z host port` only asks whether the port answers: it sends nothing and runs nothing
+    elif prog in ("nc", "ncat", "netcat", "socat", "telnet"):
         hosts = [t for t in tokens[1:] if not t.startswith("-") and not t.isdigit()]
         if any(not host_is_local(h.split(":")[0]) for h in hosts if "." in h or ":" in h):
             return "{} opens a raw connection to another machine (a classic way to ship data out): {!r}".format(prog, raw)
@@ -2964,7 +3446,8 @@ def check_infra(tokens, raw, depth):
         return None
     if prog in ("iptables-restore", "ip6tables-restore", "nft") and not (prog == "nft" and len(tokens) > 1 and tokens[1] == "list"):
         return "{} changes the firewall: {!r}".format(prog, raw)
-    if prog == "crontab" and tokens[1:] != ["-l"] and not (len(tokens) == 4 and tokens[1] == "-u" and tokens[3] == "-l"):
+    cron_args = [t for t in tokens[1:] if not REDIRECT_RE.match(t) and not LEAD_REDIRECT_RE.match(t)]
+    if prog == "crontab" and cron_args != ["-l"] and not (len(cron_args) == 3 and cron_args[0] == "-u" and cron_args[2] == "-l"):
         return "crontab replaces or removes scheduled jobs (a way to stay on a machine): {!r}".format(raw)
     if prog in ("useradd", "userdel", "usermod", "passwd", "chpasswd", "groupdel", "visudo", "deluser", "adduser"):
         return "{} changes the accounts of this shared host: {!r}".format(prog, raw)
@@ -3125,10 +3608,11 @@ HEREDOC_RE = re.compile(r"(?<!<)<<(?!<)-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
 
 # A shell or ssh named as a word anywhere on a heredoc's command line: `bash`, `/bin/sh`, `ssh`, behind `sudo`, `env`, a
 # pipe or `-c`.
-SHELL_WORD_RE = re.compile(r"(?:^|[\s;&|(<>\"'`])(?:[\w.~/-]*/)?(?:bash|sh|zsh|dash|ksh|ssh)(?=$|[\s;&|)<>\"'`])")
+SHELL_WORD_RE = re.compile(r"(?:^|[\s;&|(<>\"'`])(?:[\w.~/-]*/)?"
+                           r"(?:bash|sh|zsh|dash|ksh|ssh|ash|mksh|yash|posh|csh|tcsh|fish)(?=$|[\s;&|)<>\"'`])")
 
 
-SHELL_NAMES = ("bash", "sh", "zsh", "dash", "ksh", "ssh")
+SHELL_NAMES = ("bash", "sh", "zsh", "dash", "ksh", "ssh", "ash", "mksh", "yash", "posh", "csh", "tcsh", "fish")
 
 
 BRACE_RE = re.compile(r"\{([^{}]*)\}")
@@ -3207,8 +3691,12 @@ def _names_shell(text):
             if base in SHELL_NAMES or (any(c in base for c in "*?[")
                                        and any(fnmatch.fnmatchcase(name, base) for name in SHELL_NAMES)):
                 return True
-    program = strip_wrappers(WORD_REDIRECT_RE.sub(" ", plain).split())[:1]
-    return bool(program) and ("$" in program[0] or "`" in program[0] or program[0] in ("eval", "source", "."))
+    try:
+        program = strip_wrappers(WORD_REDIRECT_RE.sub(" ", plain).split())[:1]
+    except Unsafe:
+        return True  # a wrapper that runs what it cannot show (`sudo -s`, `env -S`): it may be a shell
+    return bool(program) and ("$" in program[0] or "`" in program[0]
+                              or program[0] in ("eval", "source", ".", "su", "script"))
 
 
 def _line_start(text, at):
@@ -3487,6 +3975,9 @@ def main():
     if not isinstance(command, str) or not command.strip():
         allow()
         return
+    global COMMAND_TEXT, START_CWD
+    COMMAND_TEXT = command
+    START_CWD = CWD
 
     # Heredoc bodies are data for their program (Python, SQL, a file's content), not shell commands — except the
     # body a shell itself reads (`bash <<EOF`), which is checked like any command.
@@ -3562,6 +4053,8 @@ def check_text(text, start_cwd):
 
 try:
     main()
+except GuardStop as stop:
+    ask(stop.reason)
 except _TooSlow:
     ask("guard-bash.sh: the command took more than {} s to read; approve manually.".format(TIME_LIMIT))
 except Exception as exc:  # last-resort fail-safe: never a silent allow

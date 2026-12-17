@@ -2,6 +2,38 @@
 
 Fixes, corrections and discoveries made while using this plugin. Newest first.
 
+## 2026-12-17 — hooks (1.1.0): the owner approved ~600 prompts per 20 sessions; most were false alarms
+
+**Problem:** the audit of 20 parent sessions (2026-12-14, STACKMAKER-125) counted 609 prompts of these guards, every one
+approved, most of them at night. 279 were `rm "${D:?}"`: the `?` of the expansion was read as a glob. The rest: a
+scratch glob with its own prefix (`rm /tmp/build-run.*`), git in a scratch clone, psql dropping a test database, `nc -z`
+probes, a script file piped into bash, example env files, a Sentry region host and the Dokploy provider lists. A replay
+of 6000 commands of later sessions found more: chmod's mode read as a path (`chmod 700 f` in a production folder wrote
+`<folder>/700`), `crontab -l 2>/dev/null`, `git config <key>` (a read) and the gh credential helper.
+**Fix:** each of them passes, with an ask twin in the suite and a mutant: `${NAME:?}` is the variable; a glob passes
+only in `/tmp`, `var/tmp` or a job's tmp, in the last component, with a prefix of 3+ characters that is not `tmp` or a
+shared name (Claude Code's folders of other users included); git reset, clean and checkout pass in a clone with its own
+`.git` directory (no link, no `core.worktree`) under `/tmp` or a job's tmp, named by `git -C <absolute path>` or the
+folder the command starts in, when nothing in the command changes folder, links, moves or names a git dir; `DROP
+DATABASE` passes for a literal name holding `test`, `e2e` or `ci` as a word; `nc -z` of a literal host without `-e`,
+`-c`, `-l` or a proxy. A `${X:-${Y}}` default word that holds another expansion is not read; a path made of it asks.
+Seven more shells (ash, mksh, yash, posh, csh, tcsh, fish), `su` and `script` are read like bash: their `-c` string,
+their heredoc body and a pipe into them.
+**Review before release:** a key sent to a host named after it (`$AIRTABLE_TOKEN` to Airtable's API host) passed in a
+draft; anyone who registers `airtable.<tld>` could take the key, so it asks again: list such hosts in
+`trusted_api_hosts`. A dry-run push passed too; `--no-dry-run` cancels it, so it asks again. So does a script file piped
+into its interpreter (`cat gen.sh | bash`): four reviews in a row found a way to feed that `cat` something else (stdin,
+a fifo, a device, a link). And a draft trusted a `cd` before git: a failed `cd` leaves `git clean -fdx` in the project.
+A DROP or TRUNCATE inside a young test container passed in a draft too; every review found another way to point its psql
+at another database, so it asks again.
+**Not changed:** `gh pr merge -R $R` still asks (every way of following the variable produced parser differentials in
+review; the ask says to write the repository literally), and Payload rewinds still ask (the config may read another
+variable than `DATABASE_URI`).
+**Measured:** 6000 Bash commands of recent sessions: 92 asks with 1.0.7, 43 with 1.1.0, none new; every one left was
+read and is a real risk or a deliberate ask.
+**Root cause:** checks that matched a command's words without what bash makes of them (a `?` in `${…}`, a mode).
+**Severity:** Major
+
 ## 2026-12-16 — hooks (1.0.7): a heredoc's pipeline ended at a comment; a shell name from braces or a parameter
 
 **Problem:** a third automated security review, of the 1.0.6 commit, found two more ways around the heredoc check. The
@@ -136,7 +168,6 @@ suite in a throwaway one (ordinary user, no network, no host folder), and CI use
 **Root cause:** destructive text kept where a shell parses it, in a suite trusted to be harmless without isolation.
 **When adding a case:** single quotes for the label and the command.
 **Severity:** Critical
-
 ## 2026-12-01 — hooks: the Bash and MCP guards blocked every call on macOS /bin/bash 3.2
 
 **Problem:** On a Mac without a newer bash on PATH, Claude Code runs a hook as `bash <hook>` with bash 3.2. There

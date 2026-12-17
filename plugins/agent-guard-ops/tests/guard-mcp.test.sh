@@ -145,4 +145,9 @@ check mcp__claude_ai_Google_Drive__share_file '{}' ask
 check mcp__demo-cms__findPosts '{}' allow
 CFG=on
 
+# the provider lists of the Dokploy git routers only read (STACKMAKER-125 Task 5); github-update stays an ask above
+for t in github-githubProviders gitlab-gitlabProviders gitea-giteaProviders bitbucket-bitbucketProviders; do
+  check "mcp__dokploy__$t" '{}' allow
+done
+
 finish guard-mcp.test.sh
