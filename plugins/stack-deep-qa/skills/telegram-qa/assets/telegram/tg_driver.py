@@ -322,13 +322,16 @@ class Driver:
         if _TEST_PHONE_RE.fullmatch(phone) is None:                   # defence in depth: the caller makes the number, the driver still never signs a real one up
             raise _Refused("not_in_scope", "signup takes a Telegram test number (99966, a data centre digit 1 to 3 and four digits) and no other")
         errors = self.tl.errors
-        self.client.send_code_request(phone)
+        sent = self.client.send_code_request(phone)
+        sent_type = getattr(sent, "type", None)                      # the live run of 2026-12-17: Telegram announces the kind and the length of the code it wants (SentCodeTypeSms, 5); a rejected code reports both
+        length = getattr(sent_type, "length", None)
+        shape = "%s length=%s" % (type(sent_type).__name__ if sent_type is not None else "unknown", length if isinstance(length, int) else "unknown")
         try:
             self.client.sign_in(phone, code)
         except errors.PhoneNumberUnoccupiedError:
             self.client.sign_up(code, first_name=_text(args.get("first_name") or "QA", 64), last_name=_text(args.get("last_name") or "", 64))
-        except (errors.PhoneCodeInvalidError, errors.PhoneCodeEmptyError):
-            return error("code_invalid")
+        except (errors.PhoneCodeInvalidError, errors.PhoneCodeEmptyError) as exc:
+            return error("code_invalid", detail="%s %s" % (type(exc).__name__, shape))
         me = self.client.get_me()
         return {"user_id": int(me.id), "signed_up": True}
 

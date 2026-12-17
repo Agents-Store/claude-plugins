@@ -259,7 +259,7 @@ class DriverOps(unittest.TestCase):
         client.send_code_request = lambda phone: None
         client.sign_in = mock.Mock(side_effect=FakeCodeInvalid())
         client.get_me = lambda: types.SimpleNamespace(id=5)
-        self.assertEqual(driver.run("signup", {"phone": TEST_PHONE, "code": "22222"}), {"error": "code_invalid"})
+        self.assertEqual(driver.run("signup", {"phone": TEST_PHONE, "code": "22222"}), {"error": "code_invalid", "detail": "FakeCodeInvalid unknown length=unknown"})
         client.sign_in = mock.Mock(side_effect=FakeUnoccupied())
         client.sign_up = mock.Mock()
         out = driver.run("signup", {"phone": TEST_PHONE, "code": "22222", "first_name": "QA"})
@@ -280,8 +280,23 @@ class DriverOps(unittest.TestCase):
             driver, client, _clock = make_driver()
             client.send_code_request = mock.Mock()
             client.sign_in = mock.Mock(side_effect=FakeCodeInvalid())
-            self.assertEqual(driver.run("signup", {"phone": "99966" + dc + "4711", "code": "22222"}), {"error": "code_invalid"})
+            out = driver.run("signup", {"phone": "99966" + dc + "4711", "code": "22222"})
+            self.assertEqual(out["error"], "code_invalid")
             client.send_code_request.assert_called_once()
+
+    def test_a_rejected_code_says_what_telegram_announced_and_never_the_number_or_the_code(self):
+        """The live run of 2026-12-17: every documented code was rejected on DC 1, 2 and 3 while Telegram announced an SMS code of five digits; the bare `code_invalid` hid that."""
+        driver, client, _clock = make_driver()
+        sms = type("SentCodeTypeSms", (), {})()
+        sms.length = 5
+        client.send_code_request = lambda phone: types.SimpleNamespace(type=sms)
+        client.sign_in = mock.Mock(side_effect=FakeCodeInvalid())
+        out = driver.run("signup", {"phone": TEST_PHONE, "code": "22222"})
+        self.assertEqual(out, {"error": "code_invalid", "detail": "FakeCodeInvalid SentCodeTypeSms length=5"})
+        self.assertNotIn(TEST_PHONE, json.dumps(out))
+        self.assertNotIn("22222", json.dumps(out))
+        client.send_code_request = lambda phone: types.SimpleNamespace(type=types.SimpleNamespace(length="five"))
+        self.assertEqual(driver.run("signup", {"phone": TEST_PHONE, "code": "22222"})["detail"], "FakeCodeInvalid SimpleNamespace length=unknown")    # a length that is not an int is not repeated
 
     def test_the_driver_file_imports_telethon_only_inside_connect(self):
         source = (PLUGIN / "skills/telegram-qa/assets/telegram/tg_driver.py").read_text()
@@ -566,6 +581,15 @@ class Accounts(Base):
         self.docker.handler = lambda *a: {"error": "flood_wait", "wait_seconds": 300}           # every number floods: stop after the limit, leave no session
         self.assertEqual(self.provision("b"), 4)
         self.assertIn("could not be signed up (flood_wait)", self.err)
+
+    def test_a_code_that_is_rejected_both_ways_stops_with_what_telegram_announced(self):
+        """The live run of 2026-12-17 (the same failure on DC 1, 2 and 3): the stop names the announced kind and length, never the number or the code."""
+        self.docker.handler = lambda *a: {"error": "code_invalid", "detail": "PhoneCodeInvalidError SentCodeTypeSms length=5"}
+        self.assertEqual(self.provision(), 4)
+        self.assertIn("could not be signed up (code_invalid, PhoneCodeInvalidError SentCodeTypeSms length=5)", self.err)
+        self.assertEqual([p for p in self.run_dir.rglob("*") if p.suffix == ".session"], [])       # no session file left in the run
+        self.assertNotRegex(self.err, r"99966\d{5}")
+        self.assertNotIn("22222", self.err)
 
     def test_a_rejected_code_is_retried_at_six_digits_on_the_same_number(self):
         seen = []

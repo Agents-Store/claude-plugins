@@ -294,7 +294,7 @@ def cmd_provision(args: argparse.Namespace, root: Path, environ: Mapping[str, st
     if args.profile == "canary":
         first = tg_user.canary_specs(args.run, "profile")[1]["text"][:60]
     caller = Caller(root, args.run, args.role, session_dir, environ, [BOTFATHER], session_mode="rw")
-    why = "no number was tried"
+    why, detail = "no number was tried", ""
     done, digits = False, 0
     for _ in range(MAX_NUMBERS):
         phone = test_number(dc, RNG)
@@ -306,6 +306,7 @@ def cmd_provision(args: argparse.Namespace, root: Path, environ: Mapping[str, st
                 done, digits = True, len(login_code(dc, repeats))
                 break
             why = str(error)
+            detail = plain_text(str(answer.get("detail") or ""), 160) if isinstance(answer, dict) else ""      # what the driver saw (the error class, the kind and length of the code Telegram announced), never a number or a code
             if error != "code_invalid":
                 break
         if done or why != "flood_wait":
@@ -314,7 +315,7 @@ def cmd_provision(args: argparse.Namespace, root: Path, environ: Mapping[str, st
     if not done:
         _cleanup_failed_session(root, args.run, session_file, created, session_dir, state)
         _note(root, args.run, "provision", False, time.monotonic() - began, why if why in tg_user.ERRORS else "driver_failed")
-        raise Stop(4, "the account could not be signed up (%s): see references/test-dc.md" % (why if why in tg_user.ERRORS else "driver_failed"))
+        raise Stop(4, "the account could not be signed up (%s%s): see references/test-dc.md" % (why if why in tg_user.ERRORS else "driver_failed", ", " + detail if detail else ""))
     try:
         _need_private_file(session_file)
         if session_file.stat().st_size == 0:
