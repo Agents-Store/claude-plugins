@@ -1707,4 +1707,11 @@ check 'r: a double-slash device still asks'            'cat //dev/fd/0 @P@ bash'
 ln -s /dev/null "$T/devlink"
 check 'r: a link to a device still asks'              'cat devlink @P@ bash' ask "$T"
 check 'r: a cd before the cat still asks'             'cd /tmp && cat gen.sh @P@ bash' ask
+echo "=== 1.1.1: a docker command for another daemon"
+check 'd: a fresh name on another daemon asks'        'docker -H ssh://prod.example.com stop fresh-test' ask
+check 'd: a fresh name in another context asks'       'docker --context prod rm -f fresh-test' ask
+check 'd: a cluster with the host option asks'        'docker -DH ssh://prod.example.com stop fresh-test' ask
+check 'd: DOCKER_HOST in the command asks'            'DOCKER_HOST=ssh://prod.example.com docker stop fresh-test' ask
+check 'd: a compose stack on another daemon asks'     'docker -H ssh://prod.example.com compose -p test123 down' ask
+check 'd: a log level is no other daemon'             'docker -l debug stop fresh-test' allow
 finish guard-bash.test.sh
