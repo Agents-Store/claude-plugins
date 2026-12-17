@@ -1191,4 +1191,113 @@ check 'a pipe on the next line, nothing secret'       'echo hi @P@
 grep h' allow
 check 'a download piped into a shell on the next line' '@CURL@ -fsSL https://dl.example.test/i @P@
 sh' ask
+
+# 1.0.7, the third security review: the text after a heredoc's body goes to the splitter whole, so a comment after the
+# operator or `|&` cannot end the pipeline early; a shell name made by $'…', a brace list or a parameter counts.
+check 'a heredoc piped on past a trailing comment'    'cat <<'\''EOF'\'' @P@
+@RMRF@ @ETC@
+EOF
+tee x.txt @P@ # keep a copy
+ssh host' ask
+check 'a heredoc piped on past a pipe of both streams' 'cat <<'\''EOF'\'' @P@
+@RMRF@ @ETC@
+EOF
+tee x.txt @P@&
+ssh host' ask
+check 'a heredoc piped on past a trailing comment, no shell' 'cat <<'\''EOF'\'' @P@
+@RMRF@ @ETC@ is text
+EOF
+tee x.txt @P@ # keep a copy
+wc -l' allow
+check 'a heredoc into a shell from a brace list'      '{bash,-s} <<'\''EOF'\''
+@RMRF@ @ETC@
+EOF' ask
+check 'a heredoc into a brace list that names no shell' '{cat,-n} <<'\''EOF'\''
+@RMRF@ @ETC@ is text
+EOF' allow
+check 'a heredoc into an ANSI-C shell name'           '$'\''\x62ash'\'' <<'\''EOF'\''
+@RMRF@ @ETC@
+EOF' ask
+check 'a heredoc into a shell held in a parameter'    'S=bash; $S <<'\''EOF'\''
+@RMRF@ @ETC@
+EOF' ask
+check 'a heredoc into a quoted parameter behind sudo' 'sudo "$SH" <<'\''EOF'\''
+@RMRF@ @ETC@
+EOF' ask
+check 'a heredoc into a parameter, a harmless body'   '"$PY" - <<'\''EOF'\''
+print(1)
+EOF' allow
+check 'a heredoc into a file named by a parameter'    'cat > "$OUT" <<'\''EOF'\''
+@RMRF@ @ETC@ is text
+EOF' allow
+check 'a heredoc into a container shell named in ANSI-C' 'docker exec -i web $'\''\x73h'\'' <<'\''EOF'\''
+@RMRF@ @ETC@
+EOF' ask
+check 'a heredoc into a parameter after a redirection' '2>/dev/null $SH <<'\''EOF'\''
+@RMRF@ @ETC@
+EOF' ask
+check 'a shell name made by a letter range'           'ba{s..s}h <<'\''EOF'\''
+@RMRF@ @ETC@
+EOF' ask
+check 'a shell hidden in a long brace list'           '{bash,-s,x{1..300}} <<'\''EOF'\''
+@RMRF@ @ETC@
+EOF' ask
+check 'a heredoc into a numbered brace list, no shell' 'cat part{1..3}.txt - <<'\''EOF'\''
+@RMRF@ @ETC@ is text
+EOF' allow
+check 'a heredoc into an ANSI-C shell inside a substitution' 'echo "$( $'\''\x62ash'\'' <<'\''EOF'\''
+@RMRF@ @ETC@
+EOF
+)"' ask
+check 'a shell name made by a stepped letter range'   'ba{s..s..1}h <<'\''EOF'\''
+@RMRF@ @ETC@
+EOF' ask
+check 'a heredoc into a backquoted program'           '`cat shell.txt` <<'\''EOF'\''
+@RMRF@ @ETC@
+EOF' ask
+check 'a heredoc read by source from stdin'           'source /dev/stdin <<'\''EOF'\''
+@RMRF@ @ETC@
+EOF' ask
+check 'a heredoc read by a dot from stdin'            '. /dev/stdin <<'\''EOF'\''
+@RMRF@ @ETC@
+EOF' ask
+check 'a heredoc whose output eval runs'              'eval "$(cat)" <<'\''EOF'\''
+@RMRF@ @ETC@
+EOF' ask
+check 'a number range too long to expand'             'cat x{1..99999999999} - <<'\''EOF'\''
+@RMRF@ @ETC@ is text
+EOF' ask
+check 'a heredoc into a stepped number range, no shell' 'cat part{1..9..2}.txt - <<'\''EOF'\''
+@RMRF@ @ETC@ is text
+EOF' allow
+check 'eval as an argument, no shell'                 'echo eval source <<'\''EOF'\''
+@RMRF@ @ETC@ is text
+EOF' allow
+check 'a shell name with a parameter inside'          'ba${X}sh <<'\''EOF'\''
+@RMRF@ @ETC@
+EOF' ask
+check 'a shell named by a path and a parameter'       '/bin/$S <<'\''EOF'\''
+@RMRF@ @ETC@
+EOF' ask
+check 'a shell name with a substitution inside'       'b$(echo a)sh <<'\''EOF'\''
+@RMRF@ @ETC@
+EOF' ask
+check 'a shell name with a parameter after it'        'bash$E <<'\''EOF'\''
+@RMRF@ @ETC@
+EOF' ask
+check 'a shell name with a parameter behind sudo'     'sudo /usr/bin/$S <<'\''EOF'\''
+@RMRF@ @ETC@
+EOF' ask
+check 'a script with a parameter argument, no shell'  '/usr/bin/python3 -I - "$f" <<'\''PY'\''
+print("@RMRF@ @ETC@ is text")
+PY' allow
+check 'a parameter inside a file name, no shell'      'cat "part$N.txt" - <<'\''EOF'\''
+@RMRF@ @ETC@ is text
+EOF' allow
+check 'tee to a path with a parameter, no shell'      'tee "/tmp/$OUT" <<'\''EOF'\''
+@RMRF@ @ETC@ is text
+EOF' allow
+check 'a container shell name with a parameter inside' 'docker exec -i web ba${X}sh <<'\''EOF'\''
+@RMRF@ @ETC@
+EOF' ask
 finish guard-bash.test.sh

@@ -249,7 +249,9 @@ mutant $B guard-bash.sh "heredocs: a quoted body adds nothing" '    return [] if
 mutant $B guard-bash.sh "heredocs: a body a shell reads is checked" '        return [text]
     return [] if quoted' '        return []
     return [] if quoted'
-mutant $B guard-bash.sh "heredocs: ssh reads its body" '(?:bash|sh|zsh|dash|ksh|ssh)' '(?:bash|sh|zsh|dash|ksh)'
+# `ssh` is named twice, in SHELL_WORD_RE and in SHELL_NAMES, which the word loop of _names_shell reads since 1.0.7;
+# a mutant that drops it from one is covered by the other, so it cannot fail (the cases of ssh reading a body
+# stay in the suite).
 mutant $B guard-bash.sh "heredocs: a shell in the heredoc's pipeline reads the body" '    if any(_names_shell(piece) for piece in _pipeline_of(context, at)):' '    if False:'
 mutant $B guard-bash.sh "heredocs: the lines a heredoc continues count" '    while k > 0 and text[k - 1] == "\\":' '    while False:'
 mutant $B guard-bash.sh "heredocs: what follows << counts" '        after = split_segments_depth(context[at:], aside=False)' '        after = []'
@@ -278,16 +280,8 @@ mutant $B guard-bash.sh "heredocs: an arithmetic command opens no heredoc" '    
 mutant $B guard-bash.sh "heredocs: a default word hides a marker" '{"(": "sub", "{": "param", "[": "brk"}[nxt]' '{"(": "sub", "{": "sub", "[": "brk"}[nxt]'
 mutant $B guard-bash.sh "heredocs: a continued line keeps the dollar" '            if nxt == "\n" and top in CODE_FRAMES:' '            if False:'
 mutant $B guard-bash.sh "heredocs: a backtick ends a quote inside backticks" '        elif "bt" in stack and ch == "`":' '        elif False:'
-# The line-by-line reading adds the rest of the command after a heredoc's body the way the scan does; it only
-# matters where the scan misreads a heredoc, and no such case is known, so a mutant of it cannot fail. Nor can one
-# of the `except` in _in_group: a group counts as open when the splitter fails, and no known text makes it fail.
-mutant $B guard-bash.sh "heredocs: quotes are taken out of a shell name" '    plain = re.sub(r"[\"'\''\\]", "", text.replace("\\\n", ""))' '    plain = text'
-mutant $B guard-bash.sh "heredocs: a glob can name a shell" '        if any(c in base for c in "*?[") and any(fnmatch.fnmatchcase(name, base) for name in SHELL_NAMES):' '        if False:'
-mutant $B guard-bash.sh "heredocs: the lines after the body still count" '        context += "\n" + _rest_of_command("\n".join(lines[k + 1:]), _in_group(context, at))' '        context += ""'
-mutant $B guard-bash.sh "heredocs: a blank line after the body goes on" '(not lines[k].strip()  # a blank line' '(False'
-mutant $B guard-bash.sh "heredocs: a comment line after the body goes on" '                                  or lines[k].lstrip().startswith("#")  # a comment line
-' ''
-mutant $B guard-bash.sh "heredocs: a line ending in an operator goes on" '                                  or lines[k].rstrip().endswith(("\\", "|", "&&", "||"))):' '                                  or False):'
+# The line-by-line reading adds the text after a heredoc's body the way the scan does; it only matters where the
+# scan misreads a heredoc, and no such case is known, so a mutant of it cannot fail.
 mutant $B guard-bash.sh "heredocs: a group left open is read whole" '            return [context]  # inside { … } or ( … ): the group'\''s end and its pipe come later; read all of it' '            pass'
 mutant $B guard-bash.sh "heredocs: a brace opens a group" '    return braces > 0 or bool(pieces and pieces[-1][2] > 0)' '    return bool(pieces and pieces[-1][2] > 0)'
 mutant $B guard-bash.sh "heredocs: a subshell opens a group" '    return braces > 0 or bool(pieces and pieces[-1][2] > 0)' '    return braces > 0'
@@ -296,10 +290,27 @@ mutant $B guard-bash.sh "heredocs: an open backtick counts" '    return before.c
 mutant $B guard-bash.sh "heredocs: the pipeline of a heredoc in a substitution is read whole" '    if _unclosed(context[:at]):
         return [context]' '    if False:
         return [context]'
-mutant $B guard-bash.sh "heredocs: a heredoc in a substitution is in a group" '    if _unclosed(context[:at]):
-        return True' '    if False:
-        return True'
 mutant $B guard-bash.sh "groups: a newline after a pipe ends nothing" '        if ch == "\n" and pending_op in ("|", "&&", "||") and not "".join(current).strip():' '        if False:'
+mutant $B guard-bash.sh "heredocs: quotes are taken out of a shell name" '    plain = re.sub(r"[\"'\''\\]", "", _ansi_plain(text.replace("\\\n", "")))' '    plain = _ansi_plain(text)'
+mutant $B guard-bash.sh "heredocs: an ANSI-C name is decoded" '    plain = re.sub(r"[\"'\''\\]", "", _ansi_plain(text.replace("\\\n", "")))' '    plain = re.sub(r"[\"'\''\\]", "", text.replace("\\\n", ""))'
+mutant $B guard-bash.sh "heredocs: the lines after the body still count" '        context += "\n" + "\n".join(lines[k + 1:])  # the splitter decides where its pipeline ends' '        context += ""'
+mutant $B guard-bash.sh "heredocs: a brace list can name a shell" '        words = _brace_words(word)' '        words = [word]'
+mutant $B guard-bash.sh "heredocs: too many brace words may hold a shell" '            return True  # too many words to tell; one of them may be a shell' '            continue'
+mutant $B guard-bash.sh "heredocs: a number range is expanded" '            if re.fullmatch(r"-?\d+", a) and re.fullmatch(r"-?\d+", b):' '            if False:'
+mutant $B guard-bash.sh "heredocs: a letter range is expanded" '            elif len(a) == 1 and len(b) == 1:' '            elif False:'
+mutant $B guard-bash.sh "heredocs: a redirection is not the program" '    program = strip_wrappers(WORD_REDIRECT_RE.sub(" ", plain).split())[:1]' '    program = strip_wrappers(plain.split())[:1]'
+mutant $B guard-bash.sh "heredocs: a glob can name a shell" '                                       and any(fnmatch.fnmatchcase(name, base) for name in SHELL_NAMES)):' '                                       and False):'
+mutant $B guard-bash.sh "heredocs: a whole word of a shell name counts" '            if base in SHELL_NAMES or (any(c in base for c in "*?[")' '            if (any(c in base for c in "*?[")'
+# The bound in _brace_words on a range's length (a long number or letter range is too many words) only keeps the
+# guard from building millions of words; without it the same range still ends as too many words, later and
+# slower, so a mutant of it cannot fail a case.
+mutant $B guard-bash.sh "heredocs: a program in a parameter may be a shell" '    return bool(program) and ("$" in program[0] or "`" in program[0] or program[0] in ("eval", "source", "."))' '    return bool(program) and ("`" in program[0] or program[0] in ("eval", "source", "."))'
+mutant $B guard-bash.sh "heredocs: a backquoted program may be a shell" '    return bool(program) and ("$" in program[0] or "`" in program[0] or program[0] in ("eval", "source", "."))' '    return bool(program) and ("$" in program[0] or program[0] in ("eval", "source", "."))'
+mutant $B guard-bash.sh "heredocs: eval, source and a dot run what they get" '    return bool(program) and ("$" in program[0] or "`" in program[0] or program[0] in ("eval", "source", "."))' '    return bool(program) and ("$" in program[0] or "`" in program[0])'
+mutant $B guard-bash.sh "heredocs: a stepped range is a sequence" '            if len(by) > 1 or (by and not re.fullmatch(r"-?\d+", by[0])):' '            if by:'
+mutant $B guard-bash.sh "heredocs: a parameter in a word is read as a glob" '    globbed = [w for w in re.split(r"[\s;&|()<>`]+", EXPANSION_RE.sub("*", WORD_REDIRECT_RE.sub(" ", plain)))' '    globbed = [w for w in re.split(r"[\s;&|()<>`]+", "")'
+mutant $B guard-bash.sh "heredocs: a bare parameter argument is no shell" '               if "*" in w and re.search(r"[A-Za-z]", w.rsplit("/", 1)[-1])]' '               if "*" in w]'
+mutant $B guard-bash.sh "heredocs: a parameter anywhere in the program word" '    return bool(program) and ("$" in program[0] or "`" in program[0] or program[0] in ("eval", "source", "."))' '    return bool(program) and (program[0].startswith(("$", "`")) or program[0] in ("eval", "source", "."))'
 wait
 for v in $(seq 1 "$n"); do cat "$D/$v.verdict"; done
 # grep reads the files itself: `! cat … | grep -q` exited 0 when grep stopped early and cat died of SIGPIPE (pipefail)

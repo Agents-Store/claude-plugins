@@ -14,8 +14,11 @@
 # backticks (unescaped the way bash does), `eval`, `sh -c` and a heredoc body with an unquoted delimiter are read too;
 # a heredoc body is read as commands when a shell or ssh stands anywhere in the pipeline it feeds (`bash <<EOF`,
 # `<<EOF bash`, `cat <<EOF | sh`, `ssh host <<EOF`, `docker exec -i c sh <<EOF`, `bash -c "$(cat)" <<EOF`), also when
-# the pipe goes on after the body (a `|` at the line end, a group or a substitution closed later) and when the name
-# is quoted or a glob (`b'a'sh`, `/bin/b*sh`). A `|`, `&&` or `||` at a line end joins the next line, as in bash.
+# the pipe goes on after the body (all the text after it goes to the splitter, which joins a line after `|`, `&&`
+# or `||` as bash does) and when the name is quoted, a glob, a brace list or `$'…'` (`b'a'sh`, `/bin/b*sh`,
+# `{bash,-s}`); a program word that is a parameter or a substitution (`$S <<EOF`, a backquote) may be a shell, so
+# it counts, and so do `eval`, `source` and `.`, which run what they are given; a parameter inside a word is read
+# as a glob (`ba${X}sh`).
 # Heredocs are found two ways, line by line and the way bash reads quotes, and a command asks if either reading asks.
 # The text of a comment, and the inside of a test that holds a `]]` word, are read as commands in their place: a
 # comment or a test end the splitter places where bash does not would hide one. A command that takes more than
@@ -3128,33 +3131,84 @@ SHELL_WORD_RE = re.compile(r"(?:^|[\s;&|(<>\"'`])(?:[\w.~/-]*/)?(?:bash|sh|zsh|d
 SHELL_NAMES = ("bash", "sh", "zsh", "dash", "ksh", "ssh")
 
 
+BRACE_RE = re.compile(r"\{([^{}]*)\}")
+WORD_REDIRECT_RE = re.compile(r"\d*(?:<<-?|<<<|&>>?|>>|[<>]&?)\s*\S*")
+EXPANSION_RE = re.compile(r"\$\{[^}]*\}|\$\([^)]*\)?|\$\w+|\$[@*#?$!-]|`[^`]*`?|\$")
+
+
+def _ansi_plain(text):
+    """text with every $'…' string replaced by what bash makes of it (`$'\\x62ash'` is `bash`)."""
+    out, i = [], 0
+    while True:
+        j = text.find("$'", i)
+        if j < 0:
+            return "".join(out) + text[i:]
+        end = ansi_c_end(text, j + 2)
+        out.append(text[i:j] + ansi_c_decode(text[j + 2:end]))
+        i = end + 1
+
+
+def _brace_words(word, limit=256):
+    """The words bash makes of word by brace expansion (`{bash,-s}` is `bash -s`, `/bin/{ba,}sh`, `x{1..3}`), the
+    innermost list first, which gives every word bash gives (and, nested, a few more); None past `limit` words."""
+    todo, out = [word], []
+    while todo:
+        w = todo.pop()
+        m = next((m for m in BRACE_RE.finditer(w) if "," in m.group(1) or ".." in m.group(1)), None)
+        if not m:
+            out.append(w)
+            continue
+        inner = m.group(1)
+        if "," in inner:
+            parts = inner.split(",")
+        else:
+            a, b, *by = inner.split("..")  # `{1..9..2}`: every term in the range, a step only drops some
+            if len(by) > 1 or (by and not re.fullmatch(r"-?\d+", by[0])):
+                out.append(w)  # not a sequence bash expands
+                continue
+            if re.fullmatch(r"-?\d+", a) and re.fullmatch(r"-?\d+", b):
+                if max(len(a), len(b)) > 9 or abs(int(b) - int(a)) >= limit:
+                    return None
+                step = 1 if int(b) >= int(a) else -1
+                parts = [str(k) for k in range(int(a), int(b) + step, step)]
+            elif len(a) == 1 and len(b) == 1:
+                if abs(ord(b) - ord(a)) >= limit:
+                    return None
+                step = 1 if b >= a else -1
+                parts = [chr(k) for k in range(ord(a), ord(b) + step, step)]
+            else:
+                out.append(w)  # not a sequence bash expands
+                continue
+        todo += [w[:m.start()] + part + w[m.end():] for part in parts]
+        if len(todo) + len(out) > limit:
+            return None
+    return out
+
+
 def _names_shell(text):
-    """Whether text names a shell or ssh as a word, the way bash would read the word: quotes and backslashes taken
-    out first (`b'a'sh`, `ba\\sh`, `"bash"`), and a glob that matches a shell's name counts (`/bin/b*sh`)."""
-    plain = re.sub(r"[\"'\\]", "", text.replace("\\\n", ""))
+    """Whether text may name a shell or ssh as a word, the way bash would read the word: `$'…'` decoded, quotes and
+    backslashes taken out (`b'a'sh`, `ba\\sh`, `"bash"`), a brace list expanded (`{bash,-s}`), and a glob that
+    matches a shell's name counts (`/bin/b*sh`). A program word that is a parameter or a substitution (`$S`, `"$SH"`,
+    `$(…)`, a backquote) may be a shell too, since what it holds is not known here, and so may `eval`, `source` and
+    `.`, which run what they are given (`source /dev/stdin <<EOF`). A word with a parameter or a substitution in it
+    is read with a glob in its place (`ba${X}sh` is `ba*sh`), outside redirections; an argument that is only a
+    parameter (`python3 - "$f"`) is no shell, as it may be anything."""
+    plain = re.sub(r"[\"'\\]", "", _ansi_plain(text.replace("\\\n", "")))
     if SHELL_WORD_RE.search(plain):
         return True
-    for word in re.split(r"[\s;&|()<>`]+", plain):
-        base = word.rsplit("/", 1)[-1]
-        if any(c in base for c in "*?[") and any(fnmatch.fnmatchcase(name, base) for name in SHELL_NAMES):
-            return True
-    return False
-
-
-def _rest_of_command(rest, in_group):
-    """The text after a heredoc's body that may still belong to its command, for the splitter to decide: the line
-    after the body, with the blank lines, comment lines and lines ending in `\\`, `|`, `&&` or `||` before it and
-    the lines those go on to; all of it when the heredoc stands inside a `{ … }` or `( … )` group, whose end, and the
-    pipe after it, may come lines later (`} | bash`). A line a newline separates stays a command of its own."""
-    if in_group:
-        return rest
-    lines = rest.split("\n")
-    k = 0
-    while k < len(lines) - 1 and (not lines[k].strip()  # a blank line
-                                  or lines[k].lstrip().startswith("#")  # a comment line
-                                  or lines[k].rstrip().endswith(("\\", "|", "&&", "||"))):
-        k += 1
-    return "\n".join(lines[:k + 1])
+    globbed = [w for w in re.split(r"[\s;&|()<>`]+", EXPANSION_RE.sub("*", WORD_REDIRECT_RE.sub(" ", plain)))
+               if "*" in w and re.search(r"[A-Za-z]", w.rsplit("/", 1)[-1])]
+    for word in re.split(r"[\s;&|()<>`]+", plain) + globbed:
+        words = _brace_words(word)
+        if words is None:
+            return True  # too many words to tell; one of them may be a shell
+        for each in words:
+            base = each.rsplit("/", 1)[-1]
+            if base in SHELL_NAMES or (any(c in base for c in "*?[")
+                                       and any(fnmatch.fnmatchcase(name, base) for name in SHELL_NAMES)):
+                return True
+    program = strip_wrappers(WORD_REDIRECT_RE.sub(" ", plain).split())[:1]
+    return bool(program) and ("$" in program[0] or "`" in program[0] or program[0] in ("eval", "source", "."))
 
 
 def _line_start(text, at):
@@ -3209,24 +3263,14 @@ def _pipeline_of(context, at):
         return [context]
 
 
-def _in_group(context, at):
-    """Whether the heredoc at context[at] stands inside a group left open in front of it; open when unsure."""
-    if _unclosed(context[:at]):
-        return True
-    try:
-        return _open_group(split_segments_depth(context[:at], aside=False))
-    except (ValueError, Unsafe, _Confused):
-        return True
-
-
 def _body_texts(context, at, quoted, body):
     """What a heredoc body adds to the texts that are checked. All of it when a shell may read it: a shell or ssh is
-    named as a word in the pipeline the heredoc feeds (_pipeline_of), in front of `<<` or after it, behind a pipe or a
-    redirection, `-c` included (`bash -c "$(cat)"` reads it, and so does `bash -c "$(cat <<EOF … )"`). `context` is the
-    heredoc's command line (the lines it continues, and what follows `<<` up to the body), `at` where `<<` stands in
-    it. A false alarm costs less there than a hidden command. Otherwise the substitutions of a body whose delimiter is
-    not quoted, which bash runs (`cat <<EOF` with `$(…)` in it), and nothing of a quoted body, which a program reads
-    as data (Python, SQL, a file's content)."""
+    named as a word in the pipeline the heredoc feeds (_pipeline_of), in front of `<<` or after it, behind a pipe or
+    a redirection, `-c` included (`bash -c "$(cat)"` reads it, and so does `bash -c "$(cat <<EOF … )"`). `context` is
+    the heredoc's command line (the lines it continues, what follows `<<` up to the body, and all the text after the
+    body), `at` where `<<` stands in it. A false alarm costs less there than a hidden command. Otherwise the
+    substitutions of a body whose delimiter is not quoted, which bash runs (`cat <<EOF` with `$(…)` in it), and
+    nothing of a quoted body, which a program reads as data (Python, SQL, a file's content)."""
     text = "\n".join(body)
     if any(_names_shell(piece) for piece in _pipeline_of(context, at)):
         return [text]
@@ -3256,7 +3300,7 @@ def _heredocs_by_line(command):
             j += 1
         ls = _line_start(command, starts[i])
         context, at = command[ls:starts[i] + len(line)], starts[i] + m.start() - ls
-        context += "\n" + _rest_of_command("\n".join(lines[j + 1:]), _in_group(context, at))
+        context += "\n" + "\n".join(lines[j + 1:])  # the splitter decides where its pipeline ends
         texts += _body_texts(context, at, m.group(1), body)
         i = j + 1
     return "\n".join(out), texts
@@ -3404,7 +3448,7 @@ def _heredocs_by_scan(command):
             k += 1
         ls = _line_start(command, m.start())
         context, at = command[ls:q], m.start() - ls
-        context += "\n" + _rest_of_command("\n".join(lines[k + 1:]), _in_group(context, at))
+        context += "\n" + "\n".join(lines[k + 1:])  # the splitter decides where its pipeline ends
         texts += _body_texts(context, at, m.group(1), lines[:k])
         command = command[:q + 1] + "\n".join(lines[k + 1:])
     return command, texts
