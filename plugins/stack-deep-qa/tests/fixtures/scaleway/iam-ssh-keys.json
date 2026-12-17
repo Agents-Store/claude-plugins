@@ -1,0 +1,16 @@
+{
+  "ssh_keys": [
+    {
+      "id": "ssh-key-demo-1",
+      "name": "deep-qa-demo",
+      "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIdemoplaceholderkeymaterial0000000000000 demo@example.test",
+      "fingerprint": "256 SHA256:demo-placeholder-fingerprint (ED25519)",
+      "created_at": "2026-12-10T10:00:00.000000Z",
+      "updated_at": "2026-12-10T10:00:00.000000Z",
+      "organization_id": "organization-demo",
+      "project_id": "project-demo",
+      "disabled": false
+    }
+  ],
+  "total_count": 1
+}

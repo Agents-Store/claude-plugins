@@ -1,0 +1,125 @@
+# Role matrix
+
+The role x operation x foreign-object replay (spec section 8.3) covers what Schemathesis' BOLA check cannot: writes and cases with
+several roles. `role_matrix.py` builds the matrix, records who owns what, sends the cells and re-checks what leaked. It never invents a request
+body: a write cell is sent without one.
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/scripts/role_matrix.py" --root "$ROOT" build --run "$RUN" --spec .deep-qa/openapi.yaml
+python3 "${CLAUDE_SKILL_DIR}/scripts/role_matrix.py" --root "$ROOT" build --run "$RUN" --spec .deep-qa/openapi.yaml --privileged admin
+python3 "${CLAUDE_SKILL_DIR}/scripts/role_matrix.py" --root "$ROOT" own --run "$RUN" --role alice --operation 'GET /orders/{id}' --id 1001
+python3 "${CLAUDE_SKILL_DIR}/scripts/role_matrix.py" --root "$ROOT" own --run "$RUN" --role bob --operation 'GET /orders/{id}' --id 1002
+python3 "${CLAUDE_SKILL_DIR}/scripts/role_matrix.py" --root "$ROOT" show --run "$RUN" --cells
+python3 "${CLAUDE_SKILL_DIR}/scripts/role_matrix.py" --root "$ROOT" run --run "$RUN" --base "$BASE"
+python3 "${CLAUDE_SKILL_DIR}/scripts/role_matrix.py" --root "$ROOT" run --run "$RUN" --base "$BASE" --writes
+python3 "${CLAUDE_SKILL_DIR}/scripts/role_matrix.py" --root "$ROOT" check --run "$RUN" --base "$BASE" --cell "$CELL"
+```
+
+## Steps
+
+1. `build` reads the OpenAPI document (JSON, or YAML through the pinned yq reader, so a YAML spec needs the `yq` image) and the
+   roles of `scope.yml`. The spec must lie inside the project (exit 2 otherwise). Run it again after the spec or the scope's roles
+   change: it keeps the owners that still fit and reports `dropped_owners`. `--privileged ROLE` (repeatable) names a role that is
+   legitimately served other roles' objects, such as an admin or a support role; see below. Without the flag a rebuild keeps the
+   earlier list, `--no-privileged` clears it.
+2. `own` records, once per role and object, which object that role owns: the object the operation addresses and its id. The id comes
+   from the sandbox seed or from an object a flow created (read it from the flow's own response, never guess). Recording the same
+   role and object again replaces the id. Do this for at least two roles: with one role the only foreign actor is `anonymous`, so a run covers no role against another role. Anonymous is always a foreign actor, because it owns nothing.
+3. `show` prints the roles, operations, owners and counts, and `coverage` (see below); `--cells` adds every cell.
+4. `run` sends the cells. `check` sends one cell's actor and owner again.
+
+## Coverage: what a green matrix does not cover
+
+`show` and `run` print `coverage`: how many operations have cells, how many do not and why, with the first 50 listed. An operation
+has no cell when its path holds several parameters (one id fills one parameter: `multi_parameter` counts them) or when no owner is
+recorded for its object yet (`own` it). Routes with no parameter are not rows at all: `build` counts them as `collections_left_out`.
+A run with no leak says nothing about any of these, and with fewer than two roles in `scope.yml` no foreign role is tested at all
+(`run` prints that in `notes`). Say it in the report.
+
+## Running the cells (`run`)
+
+`run --base URL [--cell M-...]... [--writes]` sends one guarded Hurl run per cell through `api_cmd.py hurl`'s own code (the same
+route, the role token in a private file, the scrub, the guard's rate limits and approvals): class `observe` for GET, HEAD and
+OPTIONS, `mutate` for a write. The Hurl file is the operation's method and path with the owner's id, an `Authorization: Bearer
+{{token}}` line unless the actor is `anonymous`, `HTTP *` and a capture of the status. An anonymous cell has no Authorization line,
+no `--role` and no secrets file.
+
+- **Writes.** A write cell runs only with `--writes` and only when `--base` is a published port of the run's own sandbox; each is
+  followed by `sandbox.py reset`, and a reset that fails ends the run with exit 4. On staging or production only read cells run
+  (the output's `writes` says so) and every write cell is `skipped`.
+- **Order.** Read groups first. In a group (one operation on one owner's object) the owner's own cell goes first; a foreign cell is
+  judged against what the owner just got. `--cell` sends the named cells and the owner cell of each.
+- **Judging.** `leak`: `expect` is `deny`, the owner got a 2xx and so did the actor. `inconclusive`: the owner's own request did not
+  succeed (the role may not perform the operation, or the id is wrong), a denied cell was answered with a 5xx (a server error is
+  no denial; the reason carries the status), or an operation without a security requirement answered an actor with a non-2xx;
+  never a candidate. `ok`: the answer is what `expect` says. `failed`: no response. `blocked`: the guard refused
+  an earlier cell of the class (the first guard code ends the exit code). `skipped`: a write cell that may not run.
+- **Candidates.** `candidates/api-matrix.json`, `API-` ids built as the other importers build them, oracle `bola` (a read), `bfla` (a
+  write, CWE-285) or `ignored-auth` (anonymous). Evidence under `evidence/api/role-matrix/`: the owner's and the actor's status and a
+  masked excerpt of at most 2000 characters of each response. A body is never sent, so a write cell on an operation that needs one
+  is `inconclusive` or `ok` (the target answered 4xx), never a candidate: the matrix does not prove writes safe.
+- **Files.** `results.json` (schema `deep-qa/role-matrix-results@1`: one row per cell with `outcome`, `status`, `owner_status`,
+  `reason` and the Hurl run `folder`, plus `counts`). Every run merges into the earlier files: a cell's row and candidate are
+  replaced only by a real judgement (`ok`, `leak`, `inconclusive`). A rerun that sent nothing (`skipped`: no `--writes`, off the
+  sandbox), was refused (`blocked`) or got no response (`failed`) keeps the earlier row and candidate and adds `last_attempt` to the
+  row. A run that ends early (a failed reset, an error, Ctrl-C) still writes the rows it judged and an `error` note.
+- **Ledger.** Every run writes a note `{"scanner": "role-matrix", "status", "exit", "results", "seconds"}` (`results` is the number of
+  candidates), with `error` when it did not run to its end; the guard's codes give the same outcomes as the scanners.
+
+## Re-checking (`check`)
+
+`check --base URL --cell M-...` sends the actor's cell and the owner's again and prints `{"reproduced": bool, "completed": bool,
+"actor_status", "owner_status", ...}`. `reproduced` is true when the actor was served again (2xx) and the owner still is.
+`completed` is false when a request got no response or the guard did not run it: that is not an attempt. A write cell needs
+`--writes` and the run's own sandbox (exit 4 otherwise) and is followed by a reset after each request. The owner's own cell and a
+cell that expects `allow` are refused (exit 2), and so is a cell whose candidate recorded another request than the matrix derives
+now (`own` recorded the owner's id again): run the cell again with `run --cell`, then check it. Every path after the first request
+prints one JSON object and writes a ledger note, and a write that was sent is always followed by a reset attempt. A matrix candidate's `api_results.py replay` is this command.
+
+## What is in `runs/<run>/api/matrix/matrix.json`
+
+Schema `deep-qa/role-matrix@1`. Every key below is required and no other key is allowed.
+
+| Key | Content |
+|---|---|
+| `schema` | `deep-qa/role-matrix@1` |
+| `operations` | `{id, method, path, params, secured}` per operation whose path holds a `{param}`; `id` is `METHOD /path/{param}` |
+| `roles` | the roles of `scope.yml` in order, then `anonymous` |
+| `privileged` | the roles that are legitimately served other roles' objects: scope roles, never `anonymous`, each once |
+| `owners` | `{object, id, role}`: the object (the path up to its parameter, parameters written `{}`, so `/orders/{id}/invoice` is the object `/orders/{}`), its id and the role that owns it |
+| `cells` | `{id, operation, actor, object, owner, expect}`: one actor against one operation on one owned object |
+
+- `secured` is the operation's own `security` when it has one, else the document's. An empty list, or a list with an empty
+  requirement `{}`, means public. A `security` value that is not a list of objects ends `build` with exit 5.
+- `expect` is `allow` when the actor owns the object, is privileged or the operation is not secured, otherwise `deny`. A public
+  operation therefore expects success for everyone, anonymous included: it is never "ignored authentication". A privileged role's
+  foreign cells expect `allow`, so an admin that reads or changes other roles' objects is not a leak, while every other role and
+  anonymous still expect `deny`. Name the privileged roles when you build: without it every admin cell is a `leak` and its
+  candidate replays "reproduce" trivially. The list is validated on read like the rest, and the cells stay derived from it.
+  **Privilege is per role, not per operation.** A role that is privileged for reads is expected to be served every operation on
+  other roles' objects, writes included, so its write cells expect `allow` and a write that it should not be allowed (a support role
+  that may read orders but not delete them) is not reported as `bfla`. Name a role privileged only when it may do all of it, and say in the report
+  that the privileged roles' write access was not tested.
+- A cell id is `M-` and 8 hex digits of the sha256 of `operation|actor|object|owner`: it does not change when an owner's id changes.
+- Only an operation with exactly one path parameter has cells (one id fills one parameter). An operation with several is a row
+  that never has a cell; `build` counts them as `multi_parameter_rows_without_cells`, and `own` refuses them with exit 2.
+- Collection routes (no parameter) are left out and counted as `collections_left_out`.
+
+## Refusals and bounds
+
+| Input | Result |
+|---|---|
+| a spec outside the project, a missing file, an operation not in the matrix, a role not in the scope, `anonymous` as an owner | exit 2 |
+| no matrix yet (`own`, `show` before `build`) | exit 2, the message names `build` |
+| an owner id with `/`, `..`, `%`, white space, a control character, a character outside letters, digits and `._~@:+=,-`, over 128 characters, or the value of a role or target secret | exit 2 |
+| a role named `anonymous`, a repeated role name or more than 31 roles in `scope.yml` | exit 2 |
+| a matrix with another version, a missing or extra key, a wrong type, a link, over 32 MiB, or cells that are not what the other keys derive | exit 5 |
+| a spec that is not JSON or YAML text, has no `paths`, or has more than 2000 operations with an object parameter | exit 5 |
+| a matrix that would hold the value of a role secret, or more than 500 owners or 40000 cells | exit 5 for a secret in the spec, exit 2 for the counts |
+| the yq image is not installed | exit 4 |
+| `run` or `check` with a base that is not an http(s) origin, a role without a token, an unknown cell, a matrix with no cells; `check` of the owner's own cell or of a cell that expects `allow` | exit 2 |
+| a failed sandbox reset, a missing Hurl image, a refused Hurl file; `check` of a write cell without `--writes` or off the run's sandbox | exit 4 |
+| the guard did not run a cell (124 timeout, 125 refused, 126, 127) | results are written; the first such code is the exit code |
+| a cell's tool exited with 124 to 127 itself (`docker run` exits 125 on an engine error; the guard reports it as 123) | that cell is `failed` ("the target gave no response"); no class is blocked and the next cell is tried |
+
+An owner id is object data, not a secret. It still goes through the project's value scrub, and so does every text the command prints.

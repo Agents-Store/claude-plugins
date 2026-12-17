@@ -1,0 +1,6 @@
+sources/com/example/shop/MainActivity.java
+sources/com/example/shop/LoginActivity.java
+sources/com/example/shop/crypto/Vault.java
+sources/com/example/shop/net/ApiClient.java
+sources/com/example/shop/util/Ids.java
+sources/com/example/shop/web/ShopWebView.java

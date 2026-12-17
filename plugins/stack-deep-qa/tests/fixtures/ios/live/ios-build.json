@@ -1,0 +1,11 @@
+{
+  "app_on_mac": "deepqa-ios-20260101-000000-0000/demoexpoapp.app",
+  "bundle_id": "com.example.expoblank",
+  "dirty": false,
+  "framework": "expo",
+  "ipa": "mobile/app.ipa",
+  "schema": "deep-qa/ios-build@1",
+  "sha256": "110be5f163d6fa32ac4e4ec1d2e1af850edd969961a7fb880cfa78df0f305f06",
+  "warnings": [],
+  "where": "mac:lease-d56da70a"
+}

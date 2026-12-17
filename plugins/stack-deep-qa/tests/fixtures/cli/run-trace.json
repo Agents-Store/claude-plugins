@@ -1,0 +1,36 @@
+{
+ "schema": "deep-qa/cli-run@1",
+ "n": 1,
+ "target": "cli:shopctl",
+ "argv": [
+  "config",
+  "get",
+  "name"
+ ],
+ "kind": "run",
+ "input": "benign",
+ "class": "mutate",
+ "group": "g1",
+ "attempt": 1,
+ "status": "ok",
+ "why": "",
+ "exit": 0,
+ "signal": null,
+ "timed_out": false,
+ "timeout": 20.0,
+ "seconds": 0.2,
+ "expect": null,
+ "stdout": "",
+ "stderr": "Traceback (most recent call last):\n  File \"app.py\", line 12, in get\n    raise KeyError(name)\nKeyError: 'name'\nrecovered, using the default\n",
+ "counts": {},
+ "input_counts": {},
+ "raw_sha256": {
+  "stdout": "0000000000000000000000000000000000000000000000000000000000000000",
+  "stderr": "0000000000000000000000000000000000000000000000000000000000000000"
+ },
+ "truncated": {
+  "stdout": false,
+  "stderr": false
+ },
+ "stdin_sha256": null
+}

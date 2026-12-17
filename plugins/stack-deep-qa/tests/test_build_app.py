@@ -1,0 +1,1370 @@
+"""Plan 4 task 8: `build_app.py`, a debug APK build with a preflight.
+
+No test runs npm, Gradle, Flutter, aapt2 or ssh: the long steps, the aapt2 and java calls, the pipe to a lease and the fetch from it are fakes behind the
+module's seams (`STEP`, `RUNNER`, `PIPE`, `FETCH`, `FREE`, `WHICH` and `kvm.RUNNER`). `git` and `tar` are real, on a throw-away repository, because the
+copy of the project is the thing under test. The demo lease host is `203.0.113.9`; it, its login and the user's own paths never reach an output.
+"""
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from unittest import mock
+
+from helpers import *  # noqa: F401,F403  (puts the guard, the deep-qa and the mobile-qa scripts on sys.path)
+import build_app
+import common
+import devstate
+import kvm
+import lease
+import provision
+import state
+from cmdkit import Stop
+from scope import draft_text
+
+APP = "com.example.shop"
+OTHER = "com.example.other"
+LEASED_HOST = "203.0.113.9"
+LEASE_USER = "ubuntu"
+LOCK = provision.load_lock()
+SCOPE = draft_text({"project": "acme-shop", "surfaces": [{"surface": "android", "path": ".", "ids": {"android": APP}}]})
+BADGING = (FIXTURES / "android" / "aapt2-badging.txt").read_text(encoding="utf-8")
+WRAPPER = (FIXTURES / "android" / "gradle-wrapper.properties").read_text(encoding="utf-8")
+APP_JSON = (FIXTURES / "android" / "app.json").read_text(encoding="utf-8")
+GRADLE_BUILD = (FIXTURES / "android" / "gradle-build.txt").read_text(encoding="utf-8")
+APK_BYTES = b"PK\x03\x04 a debug apk of the demo shop"
+GIB = 1024 ** 3
+GIT_ENV = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com",
+           "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull}
+
+FILES = {
+    "expo": {"package.json": '{"name": "demo", "dependencies": {"expo": "58.1.2"}}', "package-lock.json": "{}", "app.json": APP_JSON},
+    "react-native": {"package.json": '{"name": "demo", "dependencies": {"react-native": "0.89.0"}}', "package-lock.json": "{}",
+                     "android/gradlew": "#!/bin/sh\n", "android/gradle/wrapper/gradle-wrapper.properties": WRAPPER, "android/app/build.gradle": GRADLE_BUILD},
+    "flutter": {"pubspec.yaml": "name: demo\ndependencies:\n  flutter:\n    sdk: flutter\n", "android/gradlew": "#!/bin/sh\n",
+                "android/gradle/wrapper/gradle-wrapper.properties": WRAPPER, "android/app/build.gradle": GRADLE_BUILD},
+    "native-android": {"gradlew": "#!/bin/sh\n", "gradle/wrapper/gradle-wrapper.properties": WRAPPER, "app/build.gradle": GRADLE_BUILD, "settings.gradle": "include ':app'\n"},
+}
+PATHS = {"expo": ".", "react-native": ".", "flutter": ".", "native-android": "app"}
+APK_AT = {"expo": "android/app/build/outputs/apk/release", "react-native": "android/app/build/outputs/apk/release",
+          "flutter": "build/app/outputs/flutter-apk", "native-android": "app/build/outputs/apk/debug"}
+APK_NAME = {"expo": "app-release.apk", "react-native": "app-release.apk", "flutter": "app-debug.apk", "native-android": "app-debug.apk"}
+
+
+def git(root: Path, *args: str) -> str:
+    done = subprocess.run(["git", *args], cwd=str(root), env={**os.environ, **GIT_ENV}, capture_output=True, text=True, check=True)
+    return done.stdout
+
+
+class Fake:
+    """Every seam of `build_app.py` and of the ssh runner of `kvm.py`; `timeline` keeps what ran, in order."""
+
+    def __init__(self, test: unittest.TestCase, framework: str, project: Path) -> None:
+        self.test, self.framework, self.project = test, framework, project
+        self.timeline = []
+        self.package = APP
+        self.flutter_json = json.dumps({"frameworkVersion": "3.50.2", "channel": "stable"})
+        self.free = 100 * GIB
+        self.on_path = {"node": "/usr/bin/node", "npm": "/usr/bin/npm", "flutter": "flutter-bin"}
+        self.codes = {}                                   # step name -> exit code
+        self.limit_reached = set()                        # step names that run for their whole time limit before they end
+        self.remote_elapsed = {}                          # a marker of the ssh script -> seconds it took
+        self.now = 1000.0
+        self.run_envs = []
+        self.tails = {}                                   # step name -> log text
+        self.apks = None                                  # files a Gradle or Flutter step leaves, relative to its cwd; None: the framework's own
+        self.copy_listing = None
+        self.first_cwd = None
+        self.step_cwds = []
+        self.step_envs = []
+        self.remote_codes = {}                            # a marker of the ssh script -> exit code
+        self.remote_out = {}                              # a marker -> stdout
+        self.remote_apks = [APK_NAME[framework]]
+        self.remote_sha = hashlib.sha256(APK_BYTES).hexdigest()
+        self.fetched = APK_BYTES
+        self.facts = {"sdkmanager": "1", "java": 'openjdk version "17.0.21" 2026-10-20', "platforms": "android-35", "licences": "0", "free_kb": str(100 * 1024 * 1024),
+                      "node": "1", "flutter": "1"}
+
+    # ---- build_app.RUNNER
+    def runner(self, argv, *, env=None, cwd=None, timeout=None, input=None):
+        argv = [str(w) for w in argv]
+        self.timeline.append(("run", argv))
+        self.run_envs.append((argv, dict(env or {})))
+        if argv[0] == "git":
+            return provision.run_command(argv, env={**(env or {}), **GIT_ENV}, cwd=cwd, timeout=timeout)
+        if argv[0].endswith("aapt2"):
+            return (0, "package: name='%s' versionCode='1'\n" % self.package, "") if self.package == APP else (0, BADGING.replace(APP, self.package), "")
+        if argv[0].endswith("flutter") and "--version" in argv:
+            return 0, self.flutter_json, ""
+        return 0, "", ""
+
+    # ---- build_app.STEP
+    def step(self, argv, env, cwd, timeout, log):
+        argv = [str(w) for w in argv]
+        self.timeline.append(("step", argv))
+        self.step_cwds.append(cwd)
+        self.step_envs.append(dict(env))
+        cwd = Path(cwd)
+        if self.first_cwd is None:
+            self.first_cwd = cwd
+            self.copy_listing = sorted(str(p.relative_to(cwd)) for p in cwd.rglob("*") if p.is_file())
+        name = self.name_of(argv)
+        Path(log).write_text(self.tails.get(name, "log of %s\n" % name), encoding="utf-8")
+        code = self.codes.get(name, 0)
+        if name in self.limit_reached:
+            self.now += timeout
+        if code != 0:
+            return code
+        if name == "npm ci":
+            (cwd / "node_modules/.bin").mkdir(parents=True, exist_ok=True)
+            (cwd / "node_modules/.bin/expo").write_text("#!/bin/sh\n", encoding="utf-8")
+        elif name == "expo prebuild":
+            shutil.rmtree(str(cwd / "android"), ignore_errors=True)
+            shutil.rmtree(str(cwd / "ios"), ignore_errors=True)
+            (cwd / "android/gradle/wrapper").mkdir(parents=True)
+            (cwd / "android/gradlew").write_text("#!/bin/sh\n", encoding="utf-8")
+            (cwd / "android/gradle/wrapper/gradle-wrapper.properties").write_text(WRAPPER, encoding="utf-8")
+        elif name in ("gradle", "flutter"):
+            relative = self.apks if self.apks is not None else self.default_apks(name)
+            for rel, content in relative:
+                target = cwd / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if isinstance(content, str) and content.startswith("->"):
+                    target.symlink_to(content[2:])
+                else:
+                    target.write_bytes(content)
+        return 0
+
+    def default_apks(self, name):
+        if self.framework == "flutter":
+            return [("build/app/outputs/flutter-apk/app-debug.apk", APK_BYTES)]
+        if self.framework == "native-android":
+            return [("app/build/outputs/apk/debug/app-debug.apk", APK_BYTES)]
+        return [("app/build/outputs/apk/release/app-release.apk", APK_BYTES)]               # Expo and React Native build `release`; cwd is <project>/android
+
+    @staticmethod
+    def name_of(argv):
+        words = " ".join(argv)
+        for needle, name in (("npm ci", "npm ci"), ("expo prebuild", "expo prebuild"), ("gradlew", "gradle")):
+            if needle in words:
+                return name
+        if argv[0] == "flutter" and "build" in argv:
+            return "flutter"
+        return words
+
+    # ---- build_app.PIPE, build_app.FETCH, build_app.FREE, build_app.WHICH
+    def pipe(self, producer, consumer, env, cwd, timeout):
+        self.timeline.append(("pipe", [str(w) for w in producer], [str(w) for w in consumer]))
+        if str(consumer[0]) == "ssh":
+            code = self.remote_codes.get("tar -x", 0)
+            return code, "" if code == 0 else "the copy over ssh failed (exit %d)" % code
+        return build_app._pipe(producer, consumer, env, cwd, timeout)
+
+    def fetch(self, argv, dest, env, timeout):
+        self.timeline.append(("fetch", [str(w) for w in argv], str(dest)))
+        Path(dest).write_bytes(self.fetched)
+        return self.remote_codes.get("fetch", 0)
+
+    def clock(self):
+        return self.now
+
+    def free_bytes(self, path):
+        return self.free
+
+    def which(self, name, path=None):
+        return self.on_path.get(name)
+
+    # ---- kvm.RUNNER (what runs on the lease)
+    def ssh(self, argv, *, env=None, cwd=None, timeout=None, **kw):
+        argv = [str(w) for w in argv]
+        self.timeline.append(("ssh", argv))
+        script = argv[-1]
+        for marker, code in self.remote_codes.items():
+            if marker in script and marker not in ("tar -x", "fetch"):
+                self.now += self.remote_elapsed.get(marker, 0)
+                return code, self.remote_out.get(marker, "log tail %s %s\n" % (LEASED_HOST, LEASE_USER)), "stderr names %s" % LEASED_HOST
+        if "sdkmanager=" in script:
+            return 0, "".join("%s=%s\n" % kv for kv in self.facts.items()), ""
+        if "sha256sum" in script:
+            return 0, "%s  app-debug.apk %s\n" % (self.remote_sha, LEASE_USER), ""
+        if "outputs/apk/debug" in script or "outputs/apk/release" in script or "flutter-apk" in script:
+            return 0, "".join(name + "\n" for name in self.remote_apks), ""
+        return 0, "log tail\n", ""
+
+    # ---- reading the timeline
+    def steps(self):
+        return [e[1] for e in self.timeline if e[0] == "step"]
+
+    def runs(self):
+        return [e[1] for e in self.timeline if e[0] == "run"]
+
+    def ssh_scripts(self):
+        return [e[1][-1] for e in self.timeline if e[0] == "ssh"]
+
+
+class Base(unittest.TestCase):
+    FRAMEWORK = "expo"
+
+    def setUp(self):
+        self.project = make_project(self, {})
+        self.root = self.project
+        for rel, text in FILES[self.FRAMEWORK].items():
+            self.put(rel, text)
+        self.put(".deep-qa/scope.yml", SCOPE)
+        git(self.root, "init", "-q")
+        self.commit()
+        self.run_id = state.new_run(self.root, "standard")
+        self.write_surfaces(self.FRAMEWORK)
+        self.tools_dir = make_project(self, {})
+        self.tmp = make_project(self, {})
+        self.user_home = make_project(self, {})
+        self.environ = {"DEEP_QA_TOOLS_DIR": str(self.tools_dir), "PATH": os.environ.get("PATH", ""), "HOME": str(self.user_home), "TMPDIR": str(self.tmp),
+                        "LANG": "C.UTF-8", "SCW_SECRET_KEY": "scw-demo-secret-value", "DEEP_QA_SSH_KEY": str(self.user_home / "id_demo"),
+                        "AWS_SECRET_ACCESS_KEY": "aws-demo-secret-value", "NPM_TOKEN": "npm-demo-token-value"}
+        self.fake = Fake(self, self.FRAMEWORK, self.root)
+        self.install_pinned()
+        patchers = [mock.patch.object(build_app, "RUNNER", self.fake.runner), mock.patch.object(build_app, "STEP", self.fake.step),
+                    mock.patch.object(build_app, "PIPE", self.fake.pipe), mock.patch.object(build_app, "FETCH", self.fake.fetch),
+                    mock.patch.object(build_app, "FREE", self.fake.free_bytes), mock.patch.object(build_app, "CLOCK", self.fake.clock), mock.patch.object(build_app, "WHICH", self.fake.which),
+                    mock.patch.object(kvm, "RUNNER", self.fake.ssh), mock.patch.object(common, "subprocess", LedgerAppendInProcess()),
+                    mock.patch.dict(os.environ, self.environ, clear=True)]
+        for patcher in patchers:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    # ---- the project
+    def put(self, rel, text):
+        path = self.root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        if rel.endswith("gradlew"):
+            path.chmod(0o755)
+
+    def commit(self):
+        git(self.root, "add", "--", ".", ":!.deep-qa")
+        git(self.root, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "demo", "--allow-empty")
+
+    def write_surfaces(self, framework, path=None, ids=APP):
+        data = {"schema": "deep-qa/surfaces@1", "root": ".", "truncated": False, "compose": [],
+                "surfaces": [{"surface": "android", "framework": framework, "path": PATHS[framework] if path is None else path, "evidence": [],
+                              "ids": {"android": ids} if ids else {}}]}
+        common.write_json_atomic(self.root / ".deep-qa/cache/surfaces.json", data)
+
+    # ---- the toolchain
+    def sdk(self, environ=None):
+        return provision.android_root("android-sdk", LOCK, environ or self.environ)
+
+    def install_pinned(self):
+        sdk = self.sdk()
+        (sdk / "cmdline-tools/latest/bin").mkdir(parents=True)
+        (sdk / "cmdline-tools/latest/bin/sdkmanager").write_text("#!/bin/sh\n", encoding="utf-8")
+        (sdk / "platforms/android-35").mkdir(parents=True)
+        (sdk / "build-tools/36.0.0").mkdir(parents=True)
+        (sdk / "build-tools/36.0.0/aapt2").write_text("#!/bin/sh\n", encoding="utf-8")
+        node = provision.release_target("node", LOCK, self.environ) / "bin"
+        node.mkdir(parents=True)
+        (node / "node").write_text("#!/bin/sh\n", encoding="utf-8")
+        jdk = provision.java_home(LOCK, self.environ)
+        (jdk / "bin").mkdir(parents=True)
+        (jdk / "bin/java").write_text("#!/bin/sh\n", encoding="utf-8")
+        (jdk / "release").write_text('JAVA_VERSION="17.0.21"\n', encoding="utf-8")
+
+    def install_user_sdk(self):
+        home = make_project(self, {"sdk/cmdline-tools/latest/bin/sdkmanager": "x", "sdk/build-tools/35.0.0/aapt2": "x", "sdk/build-tools/9.0.0/aapt2": "x",
+                                   "sdk/platforms/android-35/android.jar": "x", "sdk/licenses/android-sdk-license": "24333f8a63b6825ea9c5514f83c2829b004d1fee\n",
+                                   "jdk/bin/java": "x", "jdk/release": 'JAVA_VERSION="17.0.2"\nIMPLEMENTOR="Example"\n',
+                                   "jdk21/bin/java": "x", "jdk21/release": 'JAVA_VERSION="21.0.4"\n', "jdk8/bin/java": "x", "jdk8/release": 'JAVA_VERSION="1.8.0_402"\n',
+                                   "nojdk/bin/java": "x"})
+        return home / "sdk", home / "jdk"
+
+    # ---- the command
+    def main(self, *args, environ=None):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            if environ is not None:
+                with mock.patch.dict(os.environ, environ, clear=True):
+                    code = build_app.main(["--root", str(self.root), *args])
+            else:
+                code = build_app.main(["--root", str(self.root), *args])
+        return code, out.getvalue(), err.getvalue()
+
+    def build(self, *extra, expect=0, environ=None):
+        code, out, err = self.main("build-android-debug", "--run", self.run_id, *extra, environ=environ)
+        self.assertEqual(code, expect, out + err)
+        return out, err
+
+    def preflight(self, *extra, expect=0):
+        code, out, err = self.main("preflight", "--run", self.run_id, *extra)
+        self.assertEqual(code, expect, out + err)
+        return out + err
+
+    def mobile(self):
+        return common.paths.run_dir(self.root, self.run_id) / "mobile"
+
+    def result(self):
+        return json.loads((self.mobile() / "build.json").read_text(encoding="utf-8"))
+
+    def nothing_written(self):
+        self.assertFalse((self.mobile() / "build.json").exists())
+        self.assertFalse((self.mobile() / "app.apk").exists())
+
+    def everything_written(self):
+        text = []
+        for path in (self.root / ".deep-qa").rglob("*"):
+            if path.is_file() and "lease" not in path.name and "leases" not in path.parts:                         # the lease record is the lease module's own, and holds the address
+                text.append(path.read_bytes().decode("utf-8", "replace"))
+        return "\n".join(text)
+
+    def plant_lease(self, ip=LEASED_HOST, user=LEASE_USER):
+        lease.save_record(self.root, {"id": "lease-one", "kind": lease.KIND_METAL, "zone": "fr-par-2", "run_id": self.run_id, "server_id": "srv-1",
+                                      "name": "deepqa-%s-abcd" % self.run_id, "ip": ip, "ssh_user": user, "prepared_at": "2026-12-10T12:00:00Z"})
+
+
+# ---------------------------------------------------------------- the package of an APK
+
+class PackageOf(Base):
+    def test_package_of_reads_the_recorded_transcript_of_the_real_aapt2(self):                       # Task 14: aapt2 36.0.0 on the pinned demo APK, not a hand-written transcript
+        recorded = (FIXTURES / "android" / "live" / "aapt2-badging.txt").read_text(encoding="utf-8")
+        calls = []
+
+        def runner(argv, **kw):
+            calls.append(list(argv))
+            return 0, recorded, ""
+        self.assertEqual(build_app.package_of(Path("/p/app.apk"), runner=runner), "com.app.damnvulnerablebank")
+        self.assertEqual(calls[0][1:3], ["dump", "badging"])
+        self.assertTrue(recorded.splitlines()[1].startswith("package: name="))                       # a comment line first, then aapt2's own first line
+        self.assertIn("targetSdkVersion:'29'", recorded)
+
+    def test_package_of_reads_the_package_line_of_aapt2_dump_badging(self):
+        calls = []
+
+        def runner(argv, **kw):
+            calls.append(list(argv))
+            return 0, BADGING, ""
+        self.assertEqual(build_app.package_of(Path("x.apk"), runner=runner, aapt2="/sdk/build-tools/36.0.0/aapt2"), APP)
+        self.assertEqual(calls, [["/sdk/build-tools/36.0.0/aapt2", "dump", "badging", "x.apk"]])
+
+    def test_an_apk_whose_package_cannot_be_read_is_never_accepted(self):
+        for code, out in ((1, ""), (0, ""), (0, "no package line here\n"), (0, "package: name='not a package'\n"), (0, "package: name=''\n")):
+            with self.assertRaises(Stop, msg=(code, out)) as caught:
+                build_app.package_of(Path("x.apk"), runner=lambda argv, **kw: (code, out, "error"), aapt2="aapt2")
+            self.assertEqual(caught.exception.code, 4)
+
+    def test_the_apk_flag_skips_the_build_and_still_reads_the_package(self):
+        self.put("debug/app-debug.apk", "x")
+        (self.root / "debug/app-debug.apk").write_bytes(APK_BYTES)
+        out, _err = self.build("--apk", "debug/app-debug.apk")
+        self.assertEqual(self.fake.steps(), [])                                       # nothing was built
+        self.assertFalse([e for e in self.fake.timeline if e[0] in ("pipe", "ssh", "fetch")])
+        aapt = [argv for argv in self.fake.runs() if argv[0].endswith("aapt2")]
+        self.assertEqual(len(aapt), 1)
+        self.assertEqual(aapt[0][1:3], ["dump", "badging"])
+        result = self.result()
+        self.assertEqual((result["package"], result["where"], result["framework"]), (APP, "supplied", None))
+        self.assertEqual(result["sha256"], hashlib.sha256(APK_BYTES).hexdigest())
+        self.assertEqual((self.mobile() / "app.apk").read_bytes(), APK_BYTES)
+        self.assertEqual(json.loads(out)["package"], APP)
+
+    def test_apk_package_must_match_the_scope_app(self):                          # Review Focus 5: an APK of another package is exit 4, nothing written, nothing installed
+        self.put("other.apk", "x")
+        (self.root / "other.apk").write_bytes(APK_BYTES)
+        self.fake.package = OTHER
+        code, _out, err = self.main("build-android-debug", "--run", self.run_id, "--apk", "other.apk")
+        self.assertEqual(code, 4, err)
+        self.assertIn(APP, err)
+        self.nothing_written()
+        self.assertEqual([argv for argv in self.fake.runs() if argv[0] in ("adb", "maestro")], [])
+
+    def test_without_aapt2_both_the_apk_flag_and_the_build_exit_4_and_name_the_install(self):
+        (self.sdk() / "build-tools/36.0.0/aapt2").unlink()
+        self.put("debug/app-debug.apk", "x")
+        for args in (("--apk", "debug/app-debug.apk"), ()):
+            code, _out, err = self.main("build-android-debug", "--run", self.run_id, *args)
+            self.assertEqual(code, 4, err)
+            self.assertIn("provision.py install --tool android-sdk --packages platform-tools,build-tools-36.0.0", err)
+        self.nothing_written()
+        self.assertEqual(self.fake.steps(), [])
+
+    def test_the_apk_flag_takes_a_file_inside_the_project_and_not_a_lease(self):
+        outside = make_project(self, {"a.apk": "x"})
+        code, _out, err = self.main("build-android-debug", "--run", self.run_id, "--apk", str(outside / "a.apk"))
+        self.assertEqual(code, 2, err)
+        self.put("a.apk", "x")
+        code, _out, err = self.main("build-android-debug", "--run", self.run_id, "--apk", "a.apk", "--where", "lease:lease-one")
+        self.assertEqual(code, 2, err)
+        self.nothing_written()
+
+
+# ---------------------------------------------------------------- the copy
+
+class TheCopy(Base):
+    def test_expo_prebuild_runs_only_in_a_temporary_copy(self):                  # TOOLS 6.1: prebuild deletes android/ and ios/; the owner's tree is untouched
+        self.put("android/old.txt", "the owner's native folder")
+        self.commit()
+        before = sorted(str(p.relative_to(self.root)) for p in self.root.rglob("*") if ".git/" not in str(p) and ".deep-qa" not in str(p))
+        self.build()
+        after = sorted(str(p.relative_to(self.root)) for p in self.root.rglob("*") if ".git/" not in str(p) and ".deep-qa" not in str(p))
+        self.assertEqual(before, after)                                           # android/old.txt is still there, no node_modules appeared
+        self.assertTrue((self.root / "android/old.txt").is_file())
+        self.assertFalse((self.root / "node_modules").exists())
+        self.assertTrue(self.fake.step_cwds)
+        for cwd in self.fake.step_cwds:
+            self.assertFalse(Path(cwd).resolve().is_relative_to(self.root.resolve()), cwd)       # outside the project
+            self.assertTrue(Path(cwd).resolve().is_relative_to(self.tmp.resolve()), cwd)         # under TMPDIR
+        self.assertEqual(os.listdir(str(self.tmp)), [])                          # removed afterwards
+
+    def test_the_copy_holds_only_tracked_files(self):                            # git archive HEAD; dirty: true when the tree has changes
+        self.put("scratch.txt", "untracked")
+        self.put("node_modules/leftover/index.js", "x")
+        self.put(".gitignore", "node_modules/\n")
+        self.build()
+        self.assertEqual(self.fake.copy_listing, ["app.json", "package-lock.json", "package.json"])
+        self.assertTrue(self.result()["dirty"])
+        git(self.root, "add", "--", ".gitignore", "scratch.txt")
+        git(self.root, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "more")
+        self.build()
+        self.assertFalse(self.result()["dirty"])                                  # node_modules is ignored, everything else is committed
+
+    def test_a_dirty_tree_ignores_the_state_folder(self):
+        self.build()
+        self.assertFalse(self.result()["dirty"])                                  # .deep-qa is untracked and does not count
+        self.put("package.json", '{"name": "changed", "dependencies": {"expo": "58.1.2"}}')
+        self.build()
+        self.assertTrue(self.result()["dirty"])
+
+    def test_the_state_folder_never_reaches_the_copy_even_when_it_is_tracked(self):
+        self.put(".deep-qa/notes/leak.txt", "a secret that a tracked state folder would carry")
+        git(self.root, "add", "-f", "--", ".deep-qa/notes/leak.txt")
+        git(self.root, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "tracked state")
+        self.build()
+        self.assertEqual(self.fake.copy_listing, ["app.json", "package-lock.json", "package.json"])      # gone before the first build step
+        self.assertFalse(any(".deep-qa" in cwd for cwd in self.fake.step_cwds))
+
+    def test_a_state_folder_that_cannot_be_removed_from_the_copy_stops_the_build(self):                   # final fix wave C6: the removal is not fail-open
+        self.put(".deep-qa/notes/leak.txt", "a secret that a tracked state folder would carry")
+        git(self.root, "add", "-f", "--", ".deep-qa/notes/leak.txt")
+        git(self.root, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "tracked state")
+        with mock.patch.object(build_app, "_discard", lambda path: None):                                  # a removal that silently did nothing
+            code, _out, err = self.main("build-android-debug", "--run", self.run_id)
+        self.assertEqual(code, 4, err)
+        self.assertIn("state folder could not be removed", err)
+        self.assertEqual(self.fake.steps(), [])                                                           # nothing was built
+        self.nothing_written()
+
+    def test_git_runs_without_the_fsmonitor_hook(self):
+        self.build()
+        gits = [argv for argv in self.fake.runs() if argv[0] == "git"]
+        self.assertTrue(gits)
+        for argv in gits:
+            self.assertEqual(argv[1:3], ["-c", "core.fsmonitor=false"], argv)
+        pipe = next(e for e in self.fake.timeline if e[0] == "pipe")
+        self.assertEqual(pipe[1][:4], ["git", "-c", "core.fsmonitor=false", "archive"])
+
+    def test_a_project_without_a_commit_or_a_repository_is_refused(self):
+        shutil.rmtree(str(self.root / ".git"))
+        code, out, err = self.main("build-android-debug", "--run", self.run_id)
+        self.assertEqual(code, 4, err)
+        self.assertIn("git", out + err)
+        self.assertEqual(self.fake.steps(), [])
+        self.nothing_written()
+
+    def test_the_copy_is_removed_when_a_step_fails(self):
+        self.fake.codes["gradle"] = 1
+        self.fake.tails["gradle"] = "FAILURE: Build failed with an exception.\n"
+        code, _out, err = self.main("build-android-debug", "--run", self.run_id)
+        self.assertEqual(code, 4, err)
+        self.assertIn("gradle", err)
+        self.assertIn("exit 1", err)
+        self.assertIn("Build failed with an exception", err)                      # the tail of the log is shown
+        self.assertEqual(os.listdir(str(self.tmp)), [])
+        self.nothing_written()
+
+    def test_a_step_past_its_timeout_exits_124(self):
+        self.fake.codes["npm ci"] = 124
+        self.fake.limit_reached.add("npm ci")
+        code, _out, err = self.main("build-android-debug", "--run", self.run_id)
+        self.assertEqual(code, 124, err)
+        self.assertIn("npm ci", err)
+        self.assertIn("time limit", err)
+        self.assertEqual(os.listdir(str(self.tmp)), [])
+
+    def test_a_step_killed_before_its_limit_is_exit_4_and_not_a_timeout(self):          # a Gradle out-of-memory kill is 137 long before the limit
+        for code in (137, 143, 139):
+            self.fake.codes["gradle"] = code
+            result, _out, err = self.main("build-android-debug", "--run", self.run_id)
+            self.assertEqual(result, 4, (code, err))
+            self.assertIn("gradle assembleRelease", err)                                  # an Expo build is a release build
+            self.assertIn("killed (out of memory or stopped)", err)
+            self.assertIn("exit %d" % code, err)
+            self.assertNotIn("time limit", err)
+        self.fake.codes["gradle"] = 124                                                 # a step that itself ends with 124 long before the limit is only a failed step
+        result, _out, err = self.main("build-android-debug", "--run", self.run_id)
+        self.assertEqual(result, 4, err)
+        self.assertIn("failed (exit 124)", err)
+        self.assertNotIn("time limit", err)
+        self.fake.codes["gradle"] = 137                                                 # the same 137 after the whole limit is the kill that follows a timeout
+        self.fake.limit_reached.add("gradle")
+        result, _out, err = self.main("build-android-debug", "--run", self.run_id)
+        self.assertEqual(result, 124, err)
+        self.assertIn("time limit", err)
+        self.nothing_written()
+
+    def test_a_signal_while_a_step_runs_still_removes_the_copy(self):
+        def killed(argv, env, cwd, timeout, log):
+            raise SystemExit(143)
+        with mock.patch.object(build_app, "STEP", killed):
+            with self.assertRaises(SystemExit):
+                self.main("build-android-debug", "--run", self.run_id)
+        self.assertEqual(os.listdir(str(self.tmp)), [])
+
+    def test_the_copy_is_made_mode_0700(self):
+        seen = []
+        original = self.fake.step
+
+        def spy(argv, env, cwd, timeout, log):
+            seen.append(os.stat(str(Path(cwd).parent if Path(cwd).name == "android" else cwd)).st_mode & 0o777)
+            return original(argv, env, cwd, timeout, log)
+        with mock.patch.object(build_app, "STEP", spy):
+            self.build()
+        self.assertEqual(set(seen), {0o700})
+
+
+# ---------------------------------------------------------------- the frameworks
+
+class Expo(Base):
+    def test_expo_build_argv_and_environment(self):                              # npm ci --ignore-scripts, the project's own expo, ./gradlew assembleRelease (final fix wave B3)
+        self.build()
+        steps = self.fake.steps()
+        self.assertEqual(steps[0], ["npm", "ci", "--ignore-scripts"])
+        self.assertEqual(steps[1], ["node_modules/.bin/expo", "prebuild", "--platform", "android", "--no-install"])
+        self.assertEqual(steps[2][:2], ["./gradlew", "assembleRelease"])
+        self.assertNotIn("assembleDebug", steps[2])
+        self.assertIn("--no-daemon", steps[2])
+        self.assertIn("-Pandroid.builder.sdkDownload=false", steps[2])
+        self.assertEqual(len(steps), 3)
+        self.assertFalse([w for argv in steps for w in argv if "npx" in w])
+        cwds = [Path(c) for c in self.fake.step_cwds]
+        self.assertEqual(cwds[2], cwds[1] / "android")                            # Gradle runs where prebuild made it
+        for env in self.fake.step_envs:
+            self.assertEqual(env["CI"], "1")
+            self.assertEqual(env["EXPO_NO_TELEMETRY"], "1")
+            self.assertEqual(env["DO_NOT_TRACK"], "1")
+            self.assertEqual(env["GRADLE_OPTS"], "-Dorg.gradle.daemon=false")
+            self.assertEqual(env["ORG_GRADLE_PROJECT_android.builder.sdkDownload"], "false")
+
+    def test_the_build_environment_is_an_allow_list(self):
+        self.environ_with = dict(self.environ, GRADLE_USER_HOME=str(self.user_home / "gradle"), ANDROID_SDK_ROOT=str(self.sdk()), GITHUB_TOKEN="gh-demo-token",
+                                 DEEP_QA_TOOLS_DIR=str(self.tools_dir), EXPO_TOKEN="expo-demo-token", SSH_AUTH_SOCK="/tmp/agent")
+        self.build(environ=self.environ_with)
+        allowed = {"PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "JAVA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "GRADLE_USER_HOME", "CI", "EXPO_NO_TELEMETRY",
+                   "DO_NOT_TRACK", "GRADLE_OPTS", "ORG_GRADLE_PROJECT_android.builder.sdkDownload"}
+        for env in self.fake.step_envs:
+            self.assertEqual(set(env) - allowed, set(), env)
+            self.assertEqual(env["GRADLE_USER_HOME"], str(self.user_home / "gradle"))
+            self.assertEqual(env["HOME"], str(self.user_home))
+        everything = json.dumps(self.fake.step_envs)
+        for secret in ("scw-demo-secret-value", "aws-demo-secret-value", "npm-demo-token-value", "gh-demo-token", "expo-demo-token", "/tmp/agent"):
+            self.assertNotIn(secret, everything)
+
+    def test_the_pinned_toolchain_is_used_when_the_user_has_none(self):
+        del self.fake.on_path["node"]                                              # no node of the user's on PATH either
+        self.build()
+        env = self.fake.step_envs[0]
+        self.assertEqual(env["ANDROID_HOME"], str(self.sdk()))
+        self.assertEqual(env["JAVA_HOME"], str(provision.java_home(LOCK, self.environ)))
+        result = self.result()
+        self.assertEqual((result["sdk"], result["jdk"], result["node"]), ("pinned", "pinned", "pinned"))
+        self.assertTrue(env["PATH"].startswith(str(provision.java_home(LOCK, self.environ) / "bin")))
+        self.assertIn(str(provision.release_target("node", LOCK, self.environ) / "bin"), env["PATH"])
+
+    def test_the_users_node_on_path_wins_and_the_pinned_one_is_not_put_on_path(self):
+        self.build()
+        self.assertEqual(self.result()["node"], "user")
+        self.assertNotIn(str(provision.release_target("node", LOCK, self.environ) / "bin"), self.fake.step_envs[0]["PATH"])
+
+    def test_each_tool_is_decided_on_its_own(self):
+        sdk, jdk = self.install_user_sdk()
+        sdk_only = dict(self.environ, ANDROID_HOME=str(sdk))
+        self.build(environ=sdk_only)
+        env = self.fake.step_envs[0]
+        self.assertEqual((env["ANDROID_HOME"], env["JAVA_HOME"]), (str(sdk), str(provision.java_home(LOCK, self.environ))))
+        self.assertEqual((self.result()["sdk"], self.result()["jdk"]), ("user", "pinned"))
+        java_only = dict(self.environ, JAVA_HOME=str(jdk))                         # JAVA_HOME alone is no reason to give up the pinned SDK
+        self.build(environ=java_only)
+        env = self.fake.step_envs[-1]
+        self.assertEqual((env["ANDROID_HOME"], env["JAVA_HOME"]), (str(self.sdk()), str(jdk)))
+        self.assertEqual((self.result()["sdk"], self.result()["jdk"]), ("pinned", "user"))
+        root_only = dict(self.environ, ANDROID_SDK_ROOT=str(sdk))                  # the older variable counts when ANDROID_HOME is not set
+        self.build(environ=root_only)
+        self.assertEqual(self.fake.step_envs[-1]["ANDROID_HOME"], str(sdk))
+        self.assertEqual(self.result()["sdk"], "user")
+
+    def test_a_users_jdk_that_is_not_17_is_not_used_and_not_a_failure(self):
+        sdk, jdk = self.install_user_sdk()
+        for name, why in (("jdk21", "JDK 21"), ("jdk8", "JDK 8"), ("nojdk", "release file can be read")):
+            environ = dict(self.environ, JAVA_HOME=str(jdk.parent / name))
+            code, out, err = self.main("preflight", "--run", self.run_id, environ=environ)
+            self.assertEqual(code, 0, (name, out, err))
+            line = next(l for l in out.splitlines() if "jdk:" in l)
+            self.assertTrue(line.startswith("ok"), line)
+            self.assertIn(why, line)                                               # the row says why the pinned JDK is used
+            self.assertIn("pinned", line)
+            self.assertNotIn(str(jdk.parent), out)
+            self.build(environ=environ)
+            self.assertEqual(self.fake.step_envs[-1]["JAVA_HOME"], str(provision.java_home(LOCK, self.environ)))
+            self.assertEqual(self.result()["jdk"], "pinned")
+        self.build(environ=dict(self.environ, JAVA_HOME=str(jdk)))                 # release says 17: the user's own is used
+        self.assertEqual((self.fake.step_envs[-1]["JAVA_HOME"], self.result()["jdk"]), (str(jdk), "user"))
+
+    def test_the_users_own_toolchain_wins_on_a_local_build_and_no_path_is_recorded(self):
+        sdk, jdk = self.install_user_sdk()
+        self.build(environ=dict(self.environ, ANDROID_HOME=str(sdk), JAVA_HOME=str(jdk)))
+        env = self.fake.step_envs[0]
+        self.assertEqual((env["ANDROID_HOME"], env["JAVA_HOME"]), (str(sdk), str(jdk)))
+        self.assertEqual((self.result()["sdk"], self.result()["jdk"], self.result()["node"]), ("user", "user", "user"))
+        aapt = [argv for argv in self.fake.runs() if argv[0].endswith("aapt2")][0]
+        self.assertEqual(aapt[0], str(sdk / "build-tools/35.0.0/aapt2"))             # 35.0.0 is the highest numbered folder that holds an aapt2: 9.0.0 sorts below it
+        text = (self.mobile() / "build.json").read_text(encoding="utf-8") + self.everything_written()
+        self.assertNotIn(str(sdk), text)
+        self.assertNotIn(str(self.tools_dir), text)
+
+    def test_nothing_is_installed_downloaded_or_accepted(self):
+        self.build()
+        commands = [argv[0].rsplit("/", 1)[-1] for argv in self.fake.steps() + self.fake.runs()]
+        for forbidden in ("sdkmanager", "android", "avdmanager", "adb", "maestro"):
+            self.assertNotIn(forbidden, commands)
+        self.assertFalse([w for argv in self.fake.steps() + self.fake.runs() for w in argv if "licen" in w])
+        self.assertFalse((self.sdk() / "licenses").exists())                       # the preflight reports licences and never writes one
+
+    def test_build_json_holds_the_result_and_the_apk_is_a_copy_of_the_build_output(self):
+        out, _err = self.build()
+        result = self.result()
+        self.assertEqual(set(result), {"schema", "apk", "sha256", "package", "framework", "where", "dirty", "sdk", "jdk", "node", "warnings", "variant"})
+        self.assertEqual(result["variant"], "release")
+        self.assertEqual((result["apk"], result["package"], result["framework"], result["where"]), ("mobile/app.apk", APP, "expo", "local"))
+        self.assertEqual(result["sha256"], hashlib.sha256(APK_BYTES).hexdigest())
+        self.assertEqual((self.mobile() / "app.apk").read_bytes(), APK_BYTES)
+        self.assertEqual(json.loads(out), result)
+        self.assertEqual(os.stat(str(self.mobile() / "app.apk")).st_mode & 0o777, 0o600)
+        self.assertIn("android-debug", self.everything_written())                     # the ledger has a note of it
+        self.assertNotIn(str(self.tmp), self.everything_written() + out)
+
+
+class ReactNative(Base):
+    FRAMEWORK = "react-native"
+
+    def test_only_a_flutter_step_gets_the_flutter_switch(self):
+        self.build()
+        for env in self.fake.step_envs:
+            self.assertNotIn("FLUTTER_SUPPRESS_ANALYTICS", env)
+
+    def test_react_native_runs_the_gradle_release_build(self):                   # final fix wave B3: a Debug build asks Metro for its bundle
+        self.build()
+        steps = self.fake.steps()
+        self.assertEqual(steps[0], ["npm", "ci", "--ignore-scripts"])
+        self.assertEqual(steps[1][:2], ["./gradlew", "assembleRelease"])
+        self.assertEqual(self.result()["variant"], "release")
+        self.assertEqual(len(steps), 2)
+        self.assertEqual(Path(self.fake.step_cwds[1]).name, "android")
+        self.assertEqual(self.result()["framework"], "react-native")
+
+
+class Flutter(Base):
+    FRAMEWORK = "flutter"
+
+    def test_flutter_uses_the_flutter_on_path_and_records_its_version(self):
+        self.build()
+        self.assertEqual(self.fake.steps(), [["flutter", "--suppress-analytics", "build", "apk", "--debug"]])
+        self.assertEqual(self.result()["flutter_version"], "3.50.2")
+        env = self.fake.step_envs[0]
+        self.assertEqual(env["GRADLE_OPTS"], "-Dorg.gradle.daemon=false")          # a Flutter build runs Gradle too
+        self.assertEqual(env["ORG_GRADLE_PROJECT_android.builder.sdkDownload"], "false")
+
+    def test_flutter_telemetry_is_off_for_the_run_by_flag_and_variable_and_never_for_good(self):
+        self.build()
+        probe = next((argv, env) for argv, env in self.fake.run_envs if argv[0] == "flutter")
+        self.assertEqual(probe[0], ["flutter", "--suppress-analytics", "--version", "--machine"])     # the version probe too
+        self.assertEqual(probe[1]["FLUTTER_SUPPRESS_ANALYTICS"], "true")
+        self.assertEqual(self.fake.step_envs[0]["FLUTTER_SUPPRESS_ANALYTICS"], "true")
+        for argv in self.fake.steps() + self.fake.runs():
+            self.assertNotIn("--disable-analytics", argv)                                           # that one writes the user's own settings
+            self.assertNotIn("config", argv)
+
+    def test_a_missing_flutter_is_a_clear_refusal(self):
+        del self.fake.on_path["flutter"]
+        code, out, err = self.main("build-android-debug", "--run", self.run_id)
+        self.assertEqual(code, 4, err)
+        self.assertIn("flutter", out + err)
+        self.assertEqual(self.fake.steps(), [])
+        self.nothing_written()
+
+    def test_the_flutter_apk_is_found_in_the_flutter_folder(self):
+        self.fake.apks = [("build/app/outputs/flutter-apk/app-debug.apk", APK_BYTES), ("build/app/outputs/flutter-apk/app-debug.apk.sha1", b"x")]
+        self.build()
+        self.assertEqual(self.result()["package"], APP)
+
+
+class Native(Base):
+    FRAMEWORK = "native-android"
+
+    def test_a_native_project_runs_the_wrapper_where_it_is(self):
+        self.build()
+        self.assertEqual(len(self.fake.steps()), 1)
+        self.assertEqual(self.fake.steps()[0][:2], ["./gradlew", "assembleDebug"])
+        self.assertEqual(self.result()["framework"], "native")
+
+
+class FindingTheApk(Base):
+    def test_the_apk_is_found_by_glob_and_must_be_exactly_one(self):
+        self.fake.apks = []
+        code, _out, err = self.main("build-android-debug", "--run", self.run_id)
+        self.assertEqual(code, 4, err)
+        self.assertIn("no apk", err.lower())
+        self.fake.apks = [("app/build/outputs/apk/release/app-release.apk", APK_BYTES), ("app/build/outputs/apk/release/app-other-release.apk", APK_BYTES)]
+        code, _out, err = self.main("build-android-debug", "--run", self.run_id)
+        self.assertEqual(code, 4, err)
+        self.assertIn("2 apk", err.lower())
+        self.nothing_written()
+        self.fake.apks = [("app/build/outputs/apk/release/whatever-name.apk", APK_BYTES)]                 # the name is not the contract
+        self.build()
+        self.assertEqual(self.result()["package"], APP)
+
+    def test_a_release_apk_that_gradle_did_not_sign_is_refused_with_the_way_out(self):          # final fix wave B3: the project's release build type has a keystore of its own
+        self.fake.apks = [("app/build/outputs/apk/release/app-release-unsigned.apk", APK_BYTES)]
+        code, _out, err = self.main("build-android-debug", "--run", self.run_id)
+        self.assertEqual(code, 4, err)
+        self.assertIn("unsigned", err)
+        self.assertIn("--apk", err)
+        self.nothing_written()
+
+    def test_only_expo_and_react_native_are_release_builds(self):
+        self.assertEqual({f: build_app.android_variant(f) for f in ("expo", "react-native", "flutter", "native")},
+                         {"expo": "release", "react-native": "release", "flutter": "debug", "native": "debug"})
+        for framework, rel in (("expo", "."), ("react-native", "."), ("flutter", "."), ("native", ".")):
+            project = build_app.Project(framework, rel, None if framework == "flutter" else ("." if framework == "native" else "android"))
+            folder = project.apk_place()[0]
+            self.assertIn("/apk/release" if framework in ("expo", "react-native") else ("/apk/debug" if framework == "native" else "flutter-apk"), folder)
+            words = [w for step in build_app.plan(project) for w in step.argv]
+            self.assertEqual("assembleRelease" in words, framework in ("expo", "react-native"), framework)
+            self.assertEqual("assembleDebug" in words, framework == "native", framework)
+            self.assertEqual("--debug" in words, framework == "flutter", framework)
+
+    def test_an_apk_that_is_a_link_is_refused(self):
+        self.fake.apks = [("app/build/outputs/apk/release/app-release.apk", "->" + str(self.user_home / "id_demo"))]
+        (self.user_home / "id_demo").write_text("a private key", encoding="utf-8")
+        code, _out, err = self.main("build-android-debug", "--run", self.run_id)
+        self.assertEqual(code, 4, err)
+        self.nothing_written()
+
+    def test_an_apk_of_another_package_is_refused_after_a_build_too(self):
+        self.fake.package = OTHER
+        code, _out, err = self.main("build-android-debug", "--run", self.run_id)
+        self.assertEqual(code, 4, err)
+        self.nothing_written()
+        self.assertEqual(os.listdir(str(self.tmp)), [])
+
+    def test_an_unsupported_framework_and_a_missing_detection_are_refusals(self):
+        self.write_surfaces("capacitor", path=".")
+        code, _out, err = self.main("build-android-debug", "--run", self.run_id)
+        self.assertEqual(code, 4, err)
+        self.assertIn("--apk", err)
+        (self.root / ".deep-qa/cache/surfaces.json").unlink()
+        code, _out, err = self.main("build-android-debug", "--run", self.run_id)
+        self.assertEqual(code, 4, err)
+        self.assertIn("detect.py", err)
+        self.assertEqual(self.fake.steps(), [])
+
+    def test_a_project_folder_that_leaves_the_copy_is_refused(self):
+        for bad in ("..", "../x", "/etc", "a/../..", "a\nb"):
+            self.write_surfaces("expo", path=bad)
+            code, _out, err = self.main("build-android-debug", "--run", self.run_id)
+            self.assertEqual(code, 4, (bad, err))
+        self.assertEqual(self.fake.steps(), [])
+
+
+# ---------------------------------------------------------------- the choice of the app
+
+class TheApp(Base):
+    def test_the_device_of_the_run_decides_the_app(self):
+        dev = devstate.Device("local-kvm", "emulator-5554", 35, 5037, APP, None, None, [], None)
+        devstate.save(self.root, self.run_id, dev)
+        self.build()
+        self.assertEqual(self.result()["package"], APP)
+        scope = (self.root / ".deep-qa/scope.yml").read_text(encoding="utf-8")
+        (self.root / ".deep-qa/scope.yml").write_text(scope.replace("targets:", "targets:\n  - id: other-app\n    kind: app\n    match: %s\n    env: local\n"
+                                                                    "    classes: [observe, mutate]\n    platform: android\n    backends: []\n" % OTHER, 1), encoding="utf-8")
+        code, _out, err = self.main("build-android-debug", "--run", self.run_id)       # two targets, but the device already says which
+        self.assertEqual(code, 0, err)
+        code, _out, err = self.main("build-android-debug", "--run", self.run_id, "--app", "other-app")
+        self.assertEqual(code, 2, err)
+        code, _out, err = self.main("preflight", "--run", self.run_id, "--app", "other-app")
+        self.assertEqual(code, 2, err)
+
+    def test_several_android_targets_need_app_and_none_is_exit_4(self):
+        scope = (self.root / ".deep-qa/scope.yml").read_text(encoding="utf-8")
+        (self.root / ".deep-qa/scope.yml").write_text(scope.replace("targets:", "targets:\n  - id: other-app\n    kind: app\n    match: %s\n    env: local\n"
+                                                                    "    classes: [observe, mutate]\n    platform: android\n    backends: []\n" % OTHER, 1), encoding="utf-8")
+        for command in ("build-android-debug", "preflight"):
+            code, _out, err = self.main(command, "--run", self.run_id)
+            self.assertEqual(code, 2, err)
+            self.assertIn("--app", err)
+        code, _out, err = self.main("preflight", "--run", self.run_id, "--app", "no-such-target")
+        self.assertEqual(code, 2, err)
+        (self.root / ".deep-qa/scope.yml").write_text(draft_text({"project": "acme-shop", "surfaces": [{"surface": "web", "path": "web"}]}), encoding="utf-8")
+        code, _out, err = self.main("preflight", "--run", self.run_id)
+        self.assertEqual(code, 4, err)
+
+    def test_usage_errors(self):
+        for args in (("build-android-debug",), ("preflight", "--run", "not-a-run"), ("build-android-debug", "--run", self.run_id, "--where", "elsewhere"),
+                     ("build-android-debug", "--run", self.run_id, "--where", "lease:"), ("build-android-debug", "--run", self.run_id, "--where", "lease:a b")):
+            code, _out, err = self.main(*args)
+            self.assertEqual(code, 2, (args, err))
+
+
+# ---------------------------------------------------------------- the preflight
+
+class Preflight(Base):
+    def rows(self, text):
+        return {line.split(":")[0].split(None, 1)[1].strip(): line.split()[0] for line in text.splitlines() if line.startswith(("ok", "WARN", "FAIL"))}
+
+    def test_a_good_machine_passes_with_one_warning_about_the_licences(self):
+        text = self.preflight()
+        rows = self.rows(text)
+        for name in ("project", "android sdk", "jdk", "platform", "aapt2", "node", "free disk"):
+            self.assertEqual(rows[name], "ok", text)
+        self.assertEqual(rows["licences"], "WARN", text)                           # the pinned install writes none, on purpose: reported, never accepted
+        self.assertEqual(self.fake.steps(), [])
+        self.assertFalse((self.sdk() / "licenses").exists())
+
+    def test_preflight_names_each_missing_prerequisite(self):
+        sdk = self.sdk()
+        (sdk / "cmdline-tools/latest/bin/sdkmanager").unlink()
+        self.assertIn("sdkmanager", self.check_fail("android sdk"))
+        (sdk / "cmdline-tools/latest/bin/sdkmanager").write_text("x", encoding="utf-8")
+        jdk = provision.java_home(LOCK, self.environ)
+        (jdk / "bin/java").unlink()
+        (jdk / "release").unlink()
+        self.assertIn("temurin-jdk", self.check_fail("jdk"))                       # no pinned JDK and none of the user's
+        (jdk / "bin/java").write_text("x", encoding="utf-8")
+        (jdk / "release").write_text('JAVA_VERSION="17.0.21"\n', encoding="utf-8")
+        (sdk / "platforms/android-35").rmdir()
+        self.assertIn("35", self.check_fail("platform"))
+        (sdk / "platforms/android-35").mkdir()
+        (sdk / "build-tools/36.0.0/aapt2").unlink()
+        self.assertIn("provision.py install --tool android-sdk --packages platform-tools,build-tools-36.0.0", self.check_fail("aapt2"))
+        (sdk / "build-tools/36.0.0/aapt2").write_text("x", encoding="utf-8")
+        self.fake.free = 9 * GIB
+        self.assertIn("10", self.check_fail("free disk"))
+        self.fake.free = 10 * GIB
+        self.assertEqual(self.rows(self.preflight())["free disk"], "ok")
+        del self.fake.on_path["npm"]
+        self.assertEqual(self.rows(self.preflight())["node"], "ok")                   # the pinned Node steps in when the user's is not whole
+        node = provision.release_target("node", LOCK, self.environ) / "bin/node"
+        node.unlink()
+        self.assertIn("node", self.check_fail("node"))
+
+    def check_fail(self, name):
+        text = self.preflight(expect=4)
+        self.assertEqual(self.rows(text)[name], "FAIL", text)
+        return "\n".join(line for line in text.splitlines() if line.startswith("FAIL") and name in line)
+
+    def test_the_platform_is_the_one_the_project_compiles_against(self):
+        self.write_surfaces("native-android")
+        for rel, text in FILES["native-android"].items():
+            self.put(rel, text)
+        self.put("app/build.gradle", GRADLE_BUILD.replace("compileSdk 35", "compileSdk = 36"))
+        self.commit()
+        self.assertIn("36", self.check_fail("platform"))
+        self.put("app/build.gradle", GRADLE_BUILD.replace("compileSdk 35", "compileSdkVersion rootProject.ext.compileSdkVersion"))
+        self.commit()
+        self.assertEqual(self.rows(self.preflight())["platform"], "ok")             # not a number: any installed platform will do for the check
+
+    def test_the_preflight_reads_the_commit_that_is_built_not_the_working_tree(self):
+        self.write_surfaces("native-android")
+        for rel, text in FILES["native-android"].items():
+            self.put(rel, text)
+        self.commit()
+        self.put("app/build.gradle", GRADLE_BUILD.replace("compileSdk 35", "compileSdk = 36"))             # not committed
+        self.put("gradle/wrapper/gradle-wrapper.properties", WRAPPER + "distributionSha256Sum=" + "0" * 64 + "\n")
+        rows = self.rows(self.preflight())
+        self.assertEqual((rows["platform"], rows["gradle wrapper"]), ("ok", "WARN"))                       # HEAD says 35 and no checksum
+        self.commit()
+        rows = self.rows(self.preflight(expect=4))
+        self.assertEqual((rows["platform"], rows["gradle wrapper"]), ("FAIL", "ok"))
+        self.put("app/build.gradle", GRADLE_BUILD)
+        self.assertEqual(self.rows(self.preflight(expect=4))["platform"], "FAIL")                          # an uncommitted fix is not seen either
+
+    def test_a_wrapper_without_a_distribution_checksum_is_a_warning(self):
+        self.write_surfaces("react-native")
+        for rel, text in FILES["react-native"].items():
+            self.put(rel, text)
+        self.commit()
+        text = self.preflight()                                                    # warned, never fixed, exit 0
+        self.assertEqual(self.rows(text)["gradle wrapper"], "WARN", text)
+        self.assertIn("distributionSha256Sum", text)
+        self.assertEqual((self.root / "android/gradle/wrapper/gradle-wrapper.properties").read_text(encoding="utf-8"), WRAPPER)
+        self.put("android/gradle/wrapper/gradle-wrapper.properties", WRAPPER + "distributionSha256Sum=" + "0" * 64 + "\n")
+        self.commit()
+        self.assertEqual(self.rows(self.preflight())["gradle wrapper"], "ok")
+
+    def test_the_wrapper_warning_reaches_build_json_for_an_expo_prebuild_too(self):
+        self.build()
+        self.assertTrue([w for w in self.result()["warnings"] if "distributionSha256Sum" in w])
+        self.assertTrue([w for w in self.result()["warnings"] if "licence" in w])
+
+    def test_a_failed_preflight_stops_the_build_and_prints_the_rows(self):
+        (self.sdk() / "cmdline-tools/latest/bin/sdkmanager").unlink()
+        code, out, err = self.main("build-android-debug", "--run", self.run_id)
+        self.assertEqual(code, 4, err)
+        self.assertIn("FAIL android sdk", out + err)
+        self.assertEqual(self.fake.steps(), [])
+        self.assertEqual([e for e in self.fake.timeline if e[0] == "pipe"], [])      # no copy was made
+        self.nothing_written()
+
+    def test_the_users_sdk_is_the_one_that_is_looked_at_when_ANDROID_HOME_is_set(self):
+        sdk, jdk = self.install_user_sdk()
+        text = self.main("preflight", "--run", self.run_id, environ=dict(self.environ, ANDROID_HOME=str(sdk)))[1]
+        self.assertIn("user SDK", text)
+        self.assertEqual(self.rows(text)["android sdk"], "ok", text)
+        self.assertEqual(self.rows(text)["licences"], "ok", text)                    # the user's SDK has a licence file
+        (sdk / "cmdline-tools/latest/bin/sdkmanager").unlink()
+        code, out, err = self.main("preflight", "--run", self.run_id, environ=dict(self.environ, ANDROID_HOME=str(sdk)))
+        self.assertEqual(code, 4, err)
+        self.assertNotIn("install --tool android-sdk --yes", out)                    # the pinned install is no cure for the user's own SDK
+        self.assertNotIn(str(sdk), out + err)
+
+
+# ---------------------------------------------------------------- a lease
+
+class Remote(Base):
+    def setUp(self):
+        super().setUp()
+        self.plant_lease()
+
+    def build_remote(self, *extra, expect=0):
+        return self.build("--where", "lease:lease-one", *extra, expect=expect)
+
+    def test_a_remote_build_ships_git_archive_and_fetches_the_apk_with_its_sha256(self):
+        out, err = self.build_remote()
+        pipes = [e for e in self.fake.timeline if e[0] == "pipe"]
+        self.assertEqual(len(pipes), 1)
+        self.assertEqual(pipes[0][1], ["git", "-c", "core.fsmonitor=false", "archive", "HEAD"])
+        consumer = pipes[0][2]
+        self.assertEqual(consumer[0], "ssh")
+        self.assertEqual(consumer[consumer.index("-F") + 1], os.devnull)              # a lease is reached under -F /dev/null
+        script = consumer[-1]
+        self.assertIn("deepqa-build-%s" % self.run_id, script)
+        self.assertIn("tar -x", script)
+        self.assertLess(script.index("tar -x"), script.index(".deep-qa"))             # the state folder is removed on the lease right after extraction
+        self.assertEqual(self.fake.steps(), [])                                       # nothing is built here
+        scripts = self.fake.ssh_scripts()
+        self.assertTrue(all('export PATH="$HOME"/.cache/deep-qa/tools/node/' in script for script in scripts))     # the pinned node is on the lease's PATH
+        order = [next(i for i, s in enumerate(scripts) if needle in s) for needle in ("npm ci --ignore-scripts", "expo prebuild", "gradlew assembleRelease", "sha256sum")]
+        self.assertEqual(order, sorted(order))
+        for script in scripts:
+            if "gradlew" in script:
+                self.assertIn("ORG_GRADLE_PROJECT_android.builder.sdkDownload=false", script)
+                self.assertIn("-Dorg.gradle.daemon=false", script)
+                self.assertIn("env -i", script)                                       # an allow-listed environment, not the login's
+                self.assertIn("timeout -k", script)
+        fetch = next(e for e in self.fake.timeline if e[0] == "fetch")
+        self.assertEqual(fetch[1][0], "ssh")
+        self.assertIn("head -c", fetch[1][-1])
+        self.assertIn("deepqa-build-%s" % self.run_id, fetch[1][-1])
+        result = self.result()
+        self.assertEqual((result["where"], result["sdk"], result["package"]), ("lease:lease-one", "pinned", APP))
+        self.assertEqual(result["sha256"], hashlib.sha256(APK_BYTES).hexdigest())
+        self.assertEqual((self.mobile() / "app.apk").read_bytes(), APK_BYTES)
+        self.assertIn("rm -rf", scripts[-1])                                          # the folder on the lease is removed afterwards
+        self.assertIn("deepqa-build-%s" % self.run_id, scripts[-1])
+
+    def test_a_checksum_mismatch_exits_5_and_writes_nothing(self):
+        self.fake.fetched = APK_BYTES + b"tampered"
+        code, _out, err = self.main("build-android-debug", "--run", self.run_id, "--where", "lease:lease-one")
+        self.assertEqual(code, 5, err)
+        self.nothing_written()
+        self.assertIn("rm -rf", self.fake.ssh_scripts()[-1])                           # still cleaned up
+        self.assertEqual(os.listdir(str(self.tmp)), [])
+
+    def test_the_host_the_address_and_the_login_never_reach_an_output(self):
+        self.fake.remote_codes["gradlew"] = 1
+        code, out, err = self.main("build-android-debug", "--run", self.run_id, "--where", "lease:lease-one")
+        self.assertEqual(code, 4, err)
+        self.assertIn("log tail", err)                                                 # the tail of the log is shown ...
+        for secret in (LEASED_HOST, LEASE_USER):
+            self.assertNotIn(secret, out + err)                                        # ... with the host and the login masked
+            self.assertNotIn(secret, self.everything_written())
+        self.assertIn("gradle", err)
+        self.assertIn("exit 1", err)
+
+    def test_a_successful_remote_build_leaks_nothing_either(self):
+        out, err = self.build_remote()
+        for secret in (LEASED_HOST, LEASE_USER):
+            self.assertNotIn(secret, out + err)
+            self.assertNotIn(secret, self.everything_written())
+            self.assertNotIn(secret, (self.mobile() / "build.json").read_text(encoding="utf-8"))
+
+    def test_a_short_login_is_masked_too(self):
+        self.plant_lease(user="bob")
+        self.fake.remote_codes["gradlew"] = 1
+        self.fake.remote_out["gradlew"] = "downloading for bob at %s\n" % LEASED_HOST
+        code, out, err = self.main("build-android-debug", "--run", self.run_id, "--where", "lease:lease-one")
+        self.assertEqual(code, 4, err)
+        self.assertNotIn("bob", out + err)
+        self.assertNotIn(LEASED_HOST, out + err)
+        self.assertEqual(build_app.mask_lease("bob and bobby and %s" % LEASED_HOST, ["bob", LEASED_HOST]), "*** and bobby and ***")
+
+    def test_the_script_that_ships_the_project_to_the_lease_checks_that_the_state_folder_is_gone(self):          # final fix wave C6
+        code, _out, err = self.main("build-android-debug", "--run", self.run_id, "--where", "lease:lease-one")
+        self.assertEqual(code, 0, err)
+        pipes = [e for e in self.fake.timeline if e[0] == "pipe"]
+        script = pipes[0][2][-1]
+        self.assertIn('rm -rf -- "$HOME/deepqa-build-%s/.deep-qa" && test ! -e "$HOME/deepqa-build-%s/.deep-qa"' % (self.run_id, self.run_id), script)
+
+    def test_a_remote_step_past_its_timeout_exits_124(self):
+        self.fake.remote_codes["npm ci"] = 124
+        self.fake.remote_elapsed["npm ci"] = 1300
+        code, _out, err = self.main("build-android-debug", "--run", self.run_id, "--where", "lease:lease-one")
+        self.assertEqual(code, 124, err)
+        self.assertIn("npm ci", err)
+        self.assertIn("rm -rf", self.fake.ssh_scripts()[-1])
+
+    def test_on_a_lease_the_clock_decides_between_a_kill_and_a_timeout(self):
+        self.fake.remote_codes["gradlew"] = 137                                          # an out-of-memory kill, long before the limit
+        code, _out, err = self.main("build-android-debug", "--run", self.run_id, "--where", "lease:lease-one")
+        self.assertEqual(code, 4, err)
+        self.assertIn("killed (out of memory or stopped)", err)
+        self.assertIn("gradle assembleRelease", err)
+        self.assertNotIn("time limit", err)
+        self.fake.remote_elapsed["gradlew"] = 3700                                       # `timeout -k` ended the step with a KILL after the limit
+        code, _out, err = self.main("build-android-debug", "--run", self.run_id, "--where", "lease:lease-one")
+        self.assertEqual(code, 124, err)
+        self.assertIn("time limit", err)
+        self.fake.remote_codes["gradlew"] = 255                                          # ssh itself failed: neither
+        self.fake.remote_elapsed["gradlew"] = 1
+        code, _out, err = self.main("build-android-debug", "--run", self.run_id, "--where", "lease:lease-one")
+        self.assertEqual(code, 4, err)
+        self.assertNotIn("killed", err)
+        self.assertNotIn("time limit", err)
+
+    def test_a_failed_copy_to_the_lease_is_exit_4_and_the_folder_is_still_removed(self):
+        self.fake.remote_codes["tar -x"] = 255
+        code, _out, err = self.main("build-android-debug", "--run", self.run_id, "--where", "lease:lease-one")
+        self.assertEqual(code, 4, err)
+        self.assertIn("rm -rf", self.fake.ssh_scripts()[-1])
+        self.assertNotIn(LEASED_HOST, err)
+
+    def test_the_apk_on_the_lease_must_be_exactly_one(self):
+        self.fake.remote_apks = []
+        code, _out, err = self.main("build-android-debug", "--run", self.run_id, "--where", "lease:lease-one")
+        self.assertEqual(code, 4, err)
+        self.fake.remote_apks = ["a-debug.apk", "b-debug.apk"]
+        code, _out, err = self.main("build-android-debug", "--run", self.run_id, "--where", "lease:lease-one")
+        self.assertEqual(code, 4, err)
+        self.nothing_written()
+
+    def test_the_remote_preflight_names_what_the_lease_lacks(self):
+        for key, value, needle in (("sdkmanager", "0", "sdkmanager"), ("java", 'openjdk version "21.0.4" 2026-07-16', "17"), ("platforms", "", "35"),
+                                   ("free_kb", str(9 * 1024 * 1024), "10"), ("node", "0", "node")):
+            self.fake.facts = {**Fake(self, "expo", self.root).facts, key: value}
+            code, out, err = self.main("preflight", "--run", self.run_id, "--where", "lease:lease-one")
+            self.assertEqual(code, 4, (key, out, err))
+            self.assertIn(needle, "\n".join(l for l in (out + err).splitlines() if l.startswith("FAIL")), key)
+            for secret in (LEASED_HOST, LEASE_USER):
+                self.assertNotIn(secret, out + err)
+        self.fake.facts = Fake(self, "expo", self.root).facts
+        self.assertEqual(self.main("preflight", "--run", self.run_id, "--where", "lease:lease-one")[0], 0)
+
+    def test_aapt2_is_needed_on_the_agent_machine_for_a_remote_build_too(self):
+        (self.sdk() / "build-tools/36.0.0/aapt2").unlink()
+        code, out, err = self.main("build-android-debug", "--run", self.run_id, "--where", "lease:lease-one")
+        self.assertEqual(code, 4, err)
+        self.assertIn("provision.py install --tool android-sdk --packages platform-tools,build-tools-36.0.0", out + err)
+        self.assertEqual([e for e in self.fake.timeline if e[0] in ("pipe", "fetch")], [])
+
+    def test_a_lease_of_another_run_or_a_missing_lease_is_refused(self):
+        code, _out, err = self.main("build-android-debug", "--run", self.run_id, "--where", "lease:nothing")
+        self.assertEqual(code, 2, err)
+        self.assertEqual([e for e in self.fake.timeline if e[0] == "pipe"], [])
+
+    def test_the_hosts_tool_paths_are_linux_x86_64_whatever_this_machine_is(self):
+        def computed():
+            return kvm.remote_env(LOCK), build_app.Lease(self.root, self.run_id, "lease-one", self.environ, LOCK).prefix, provision.mobile_env(LOCK, {"HOME": "<home>"})["JAVA_HOME"]
+
+        def on(system, machine):
+            return mock.patch.multiple(provision.platform, system=lambda: system, machine=lambda: machine)
+        with on("Linux", "x86_64"):
+            linux = computed()
+        with on("Darwin", "arm64"):
+            mac = computed()
+        self.assertNotEqual(linux[2], mac[2])                                       # this machine's own JDK folder does follow its platform ...
+        self.assertEqual(mac[:2], linux[:2])                                        # ... the host's never does
+        self.assertNotIn("Contents/Home", mac[0])
+        self.assertIn("node-v24.24.0-linux-x64", mac[1])
+        with on("Linux", "aarch64"):
+            self.assertEqual(computed()[:2], linux[:2])
+
+    def test_the_remote_folder_name_is_checked_against_the_run_id_pattern(self):
+        self.assertEqual(build_app.remote_dir(self.run_id), "deepqa-build-" + self.run_id)
+        for bad in ("../x", "20261210-101500-abcd; rm -rf ~", "x", ""):
+            with self.assertRaises(ValueError):
+                build_app.remote_dir(bad)
+
+
+CATALOG = (FIXTURES / "android" / "live" / "libs.versions.toml").read_text(encoding="utf-8")
+
+
+class Parts(unittest.TestCase):
+    """The SDK parts a React Native build asks for (Task 14, round 1): read from the version catalogue the live run recorded, pinned by the lock, installed only when the human agreed."""
+
+    def test_the_recorded_catalogue_asks_for_four_parts_and_the_lock_pins_all_of_them(self):
+        asks = build_app.sdk_asks(CATALOG)
+        self.assertEqual(asks, ["platforms;android-37", "build-tools;37.0.0", "ndk;27.1.12297006", "cmake;3.22.1"])
+        pinned, unpinned = build_app.pinned_parts(asks, LOCK)
+        self.assertEqual(unpinned, [])
+        self.assertEqual(pinned["platforms;android-37"], ("android-build", "platform-37"))                    # `android-37` is answered by the platform `37.0`
+        self.assertEqual({v[0] for v in pinned.values()}, {"android-build"})
+        self.assertEqual(build_app.sdk_asks("nothing = 1"), [])
+        pinned, unpinned = build_app.pinned_parts(["ndk;99.0.1", "platforms;android-35"], LOCK)
+        self.assertEqual((unpinned, pinned["platforms;android-35"][0]), (["ndk;99.0.1"], "android-sdk"))
+
+    def test_a_catalogue_with_hostile_text_asks_for_nothing_odd(self):
+        text = 'compileSdk = "37; rm -rf /"\nbuildTools = "37.0.0\\n"\nndkVersion = "27.1"\n'
+        self.assertEqual(build_app.sdk_asks(text), ["ndk;27.1", "cmake;3.22.1"])
+
+
+class RemoteParts(Base):
+    def build_remote(self, *extra, expect=0):
+        return self.build("--where", "lease:lease-one", *extra, expect=expect)
+
+    def setUp(self):
+        super().setUp()
+        self.plant_lease()
+        self.calls = []
+        present = []
+        self.present = present
+
+        def text(machine, relative):
+            return CATALOG if relative.endswith("libs.versions.toml") else ""
+
+        def parts_present(machine, paths_):
+            self.calls.append(("present", list(paths_)))
+            return [p for p in paths_ if p in present]
+
+        def install_parts(machine, names):
+            self.calls.append(("install", list(names)))
+        for name, func in (("text", text), ("parts_present", parts_present), ("install_parts", install_parts)):
+            patcher = mock.patch.object(build_app.Lease, name, func)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_missing_parts_stop_the_build_before_gradle_and_name_the_command(self):
+        code, out, err = self.main("build-android-debug", "--run", self.run_id, "--where", "lease:lease-one")
+        self.assertEqual(code, 4, err)
+        self.assertIn("platforms;android-37", err)
+        self.assertIn("provision.py install --tool android-build --packages platform-37,build-tools-37.0.0,ndk-27.1.12297006,cmake-3.22.1 --yes", err)
+        self.assertIn("--install-sdk-parts", err)
+        self.assertEqual([c for c in self.calls if c[0] == "install"], [])
+        self.assertFalse([s for s in self.fake.ssh_scripts() if "gradlew" in s])                 # Gradle never started
+
+    def test_with_the_humans_agreement_they_are_installed_on_the_lease_before_gradle(self):
+        out, err = self.build_remote("--install-sdk-parts")
+        self.assertEqual([c for c in self.calls if c[0] == "install"], [("install", ["platform-37", "build-tools-37.0.0", "ndk-27.1.12297006", "cmake-3.22.1"])])
+        self.assertIn("SDK parts installed", " ".join(self.result()["warnings"]))
+        self.assertTrue([s for s in self.fake.ssh_scripts() if "gradlew" in s])
+
+    def test_parts_that_are_there_are_not_installed_again(self):
+        self.present.extend(["platforms;android-37.0", "build-tools;37.0.0", "ndk;27.1.12297006", "cmake;3.22.1"])         # the lock's own paths: the folder is android-37.0
+        self.build_remote("--install-sdk-parts")
+        self.assertEqual([c for c in self.calls if c[0] == "install"], [])
+        self.assertEqual([c for c in self.calls if c[0] == "present"][0][1], ["platforms;android-37.0", "build-tools;37.0.0", "ndk;27.1.12297006", "cmake;3.22.1"])
+
+    def test_the_folders_that_provision_makes_are_the_folders_the_check_finds(self):                  # not a mock of the ask: the real script, in a real SDK folder named by the installer
+        import subprocess
+        import tempfile
+        pinned, _unpinned = build_app.pinned_parts(build_app.sdk_asks(CATALOG), LOCK)
+        paths_ = [build_app.real_path(ask, pinned, LOCK) for ask in pinned]
+        self.assertIn("platforms;android-37.0", paths_)
+        with tempfile.TemporaryDirectory() as tmp:
+            for pkg in ("platform-37", "build-tools-37.0.0", "ndk-27.1.12297006", "cmake-3.22.1"):
+                folder = provision.sdk_package_dir("android-build", pkg, LOCK, {"DEEP_QA_TOOLS_DIR": tmp})
+                folder.mkdir(parents=True)
+                (folder / "source.properties").write_text("Pkg.Revision=1\n", encoding="utf-8")
+            self.assertTrue((Path(tmp) / "android-build").exists() or any(Path(tmp).rglob("android-37.0")), "the installer's own name for the platform folder")
+            root = next(p for p in Path(tmp).rglob("android-37.0")).parents[1]
+            out = subprocess.run(["bash", "-c", build_app.parts_script(paths_)], env={"ANDROID_HOME": str(root), "PATH": os.environ["PATH"]}, capture_output=True, text=True, timeout=30).stdout
+            self.assertEqual(sorted(out.split()), sorted(paths_))                                     # all four are found, platform 37 included
+            self.assertEqual(subprocess.run(["bash", "-c", build_app.parts_script(["platforms;android-37"])], env={"ANDROID_HOME": str(root), "PATH": os.environ["PATH"]},
+                                            capture_output=True, text=True, timeout=30).stdout.split(), [])       # the ask's own name is not a folder
+
+    def test_a_part_the_lock_does_not_pin_stops_the_build_with_its_name(self):
+        with mock.patch.object(build_app.Lease, "text", lambda machine, relative: 'compileSdk = "37"\nndkVersion = "99.1.1"\n' if relative.endswith("toml") else ""):
+            code, out, err = self.main("build-android-debug", "--run", self.run_id, "--where", "lease:lease-one", "--install-sdk-parts")
+        self.assertEqual(code, 4, err)
+        self.assertIn("ndk;99.1.1", err)
+        self.assertIn("does not pin", err)
+
+
+class RemoteFlutter(Base):
+    FRAMEWORK = "flutter"
+
+    def test_flutter_telemetry_is_off_on_a_lease_too(self):
+        self.plant_lease()
+        self.build("--where", "lease:lease-one")
+        scripts = self.fake.ssh_scripts()
+        build = next(script for script in scripts if "build apk" in script)
+        self.assertIn("FLUTTER_SUPPRESS_ANALYTICS=true", build)
+        self.assertIn("flutter --suppress-analytics build apk --debug", build)
+        probe = next(script for script in scripts if "--version" in script)
+        self.assertIn("FLUTTER_SUPPRESS_ANALYTICS=true", probe)
+        self.assertIn("flutter --suppress-analytics --version --machine", probe)
+        self.assertFalse([script for script in scripts if "--disable-analytics" in script])
+        self.assertEqual(self.result()["where"], "lease:lease-one")
+
+
+class ApkEdges(Base):
+    """What `--apk` may name, and what `stage` opens."""
+
+    def plant(self, rel="a.apk", data=APK_BYTES):
+        path = self.root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        return path
+
+    def refused(self, *args, code):
+        result, _out, err = self.main("build-android-debug", "--run", self.run_id, *args)
+        self.assertEqual(result, code, err)
+        self.nothing_written()
+        self.assertEqual([argv for argv in self.fake.runs() if argv[0].endswith("aapt2")], [])         # it was refused before anything read it
+        return err
+
+    def test_a_link_that_leaves_the_project_is_refused(self):
+        outside = make_project(self, {"real.apk": "x"})
+        (outside / "real.apk").write_bytes(APK_BYTES)
+        (self.root / "link.apk").symlink_to(outside / "real.apk")
+        self.refused("--apk", "link.apk", code=2)
+
+    def test_a_link_to_a_file_inside_the_project_is_the_file_it_names(self):
+        self.plant("real/app-debug.apk")
+        (self.root / "link.apk").symlink_to(self.root / "real/app-debug.apk")
+        self.build("--apk", "link.apk")
+        self.assertEqual((self.mobile() / "app.apk").read_bytes(), APK_BYTES)
+
+    def test_a_folder_is_refused(self):
+        (self.root / "folder.apk").mkdir()
+        self.refused("--apk", "folder.apk", code=2)
+
+    def test_a_file_of_the_state_folder_is_refused(self):
+        err = self.refused("--apk", ".deep-qa/scope.yml", code=2)
+        self.assertIn("state folder", err)
+        (self.root / "other.apk").symlink_to(self.root / ".deep-qa/scope.yml")                           # a link into it is the file it names
+        self.refused("--apk", "other.apk", code=2)
+
+    def test_a_file_over_the_size_limit_is_refused(self):
+        path = self.root / "huge.apk"
+        with open(str(path), "wb") as handle:
+            handle.truncate(build_app.APK_LIMIT + 1)                                                    # sparse: no disk is used
+        err = self.refused("--apk", "huge.apk", code=2)
+        self.assertIn("larger than", err)
+
+    def test_stage_opens_the_source_without_following_a_link_and_checks_what_it_opened(self):
+        folder = common.paths.run_dir(self.root, self.run_id)
+        real = self.plant()
+        (self.root / "link.apk").symlink_to(real)
+        (self.root / "dir.apk").mkdir()
+        os.mkfifo(str(self.root / "pipe.apk"))
+        for name in ("link.apk", "dir.apk", "pipe.apk", "missing.apk"):
+            with self.assertRaises(Stop, msg=name) as caught:
+                build_app.stage(folder, self.root / name)
+            self.assertEqual(caught.exception.code, 4, name)
+        with mock.patch.object(build_app, "APK_LIMIT", len(APK_BYTES) - 1):
+            with self.assertRaises(Stop) as caught:
+                build_app.stage(folder, real)
+        self.assertEqual(caught.exception.code, 4)
+        self.assertEqual([p.name for p in (folder / "mobile").iterdir()], [])                           # no half-copy was left
+        temp, sha = build_app.stage(folder, real)
+        self.assertEqual((temp.read_bytes(), sha), (APK_BYTES, hashlib.sha256(APK_BYTES).hexdigest()))
+
+
+# ---------------------------------------------------------------- the real step runner and the helpers
+
+class RealSeams(unittest.TestCase):
+    def test_a_step_past_its_timeout_is_killed_with_its_own_process_group_only(self):
+        folder = make_project(self, {})
+        log = folder / "step.log"
+        beat = folder / "heartbeat"
+        script = ("import subprocess, sys, time\n"
+                  "subprocess.Popen([sys.executable, '-c', 'import sys, time\\nwhile True:\\n    open(sys.argv[1], \"a\").write(\"x\")\\n    time.sleep(0.1)', sys.argv[1]])\n"
+                  "time.sleep(60)\n")
+        bystander = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        self.addCleanup(lambda: (bystander.kill(), bystander.wait()))
+        started = time.monotonic()
+        code = build_app._step([sys.executable, "-c", script, str(beat)], dict(os.environ), str(folder), 2.0, log)
+        self.assertEqual(code, 124)
+        self.assertLess(time.monotonic() - started, 30)
+        self.assertGreater(beat.stat().st_size, 0)                                    # the grandchild was running
+        time.sleep(0.3)
+        size = beat.stat().st_size
+        time.sleep(1.0)
+        self.assertEqual(beat.stat().st_size, size)                                   # and is not any more: the whole group of the step was stopped
+        self.assertIsNone(bystander.poll())                                           # a process of ours outside the step's group is untouched
+
+    def test_a_step_returns_its_exit_code_and_writes_its_output_to_the_log(self):
+        folder = make_project(self, {})
+        log = folder / "step.log"
+        code = build_app._step([sys.executable, "-c", "import sys; print('out'); print('err', file=sys.stderr); sys.exit(3)"], dict(os.environ), str(folder), 30.0, log)
+        self.assertEqual(code, 3)
+        self.assertEqual(sorted(log.read_text(encoding="utf-8").split()), ["err", "out"])
+        self.assertEqual(os.stat(str(log)).st_mode & 0o777, 0o600)
+        self.assertEqual(build_app._step(["no-such-command-here"], dict(os.environ), str(folder), 30.0, log), 127)
+
+    def test_mask_lease_hides_each_value_whole_and_a_short_one_as_a_word(self):
+        text = "root@203.0.113.9 ran as root; rooted is a word; user bob"
+        masked = build_app.mask_lease(text, ["203.0.113.9", "root", "bob"])
+        self.assertNotIn("203.0.113.9", masked)
+        self.assertNotIn("bob", masked)
+        self.assertNotIn("root@", masked)
+        self.assertIn("rooted", masked)
+        self.assertEqual(build_app.mask_lease("nothing here", []), "nothing here")
+
+    def test_the_tail_of_a_log_is_cleaned_of_terminal_controls(self):
+        self.assertEqual(build_app.clean_tail("ok\x1b[31mred\x1b[0m\ttab\r\nline\x07" + chr(0x202E) + "end"), "ok?[31mred?[0m\ttab\nline??end")
+
+    def test_the_checksum_line_without_a_checksum_is_a_warning_and_with_one_is_none(self):
+        self.assertIn("distributionSha256Sum", build_app.wrapper_warning(WRAPPER))
+        self.assertIsNone(build_app.wrapper_warning(WRAPPER + "distributionSha256Sum=" + "a" * 64 + "\n"))
+        self.assertIn("distributionSha256Sum", build_app.wrapper_warning(WRAPPER + "#distributionSha256Sum=" + "a" * 64 + "\n"))
+
+    def test_the_compile_sdk_of_a_gradle_file(self):
+        for text, number in (("compileSdk 35", 35), ("compileSdk = 36", 36), ("compileSdkVersion 34", 34), ("compileSdkVersion = 35\n", 35),
+                             ("compileSdk rootProject.ext.compileSdkVersion", None), ("", None), ("compileSdk = libs.versions.compile.get().toInt()", None)):
+            self.assertEqual(build_app.compile_sdk(text), number, text)
+        self.assertEqual(build_app.compile_sdk(GRADLE_BUILD), 35)
+
+    def test_the_java_major_version(self):
+        for text, number in (('openjdk version "17.0.21" 2026-10-20', 17), ('java version "1.8.0_402"', 8), ('openjdk version "21" 2026-09-16', 21), ("", None), ("nothing", None)):
+            self.assertEqual(build_app.java_major(text), number, text)
+
+    def test_the_real_pipe_copies_a_stream_between_two_commands_and_reports_a_failing_end(self):
+        folder = make_project(self, {"a.txt": "hello"})
+        target = folder / "out"
+        target.mkdir()
+        code, message = build_app._pipe(["tar", "-c", "a.txt"], ["tar", "-x", "-C", str(target)], dict(os.environ), str(folder), 30.0)
+        self.assertEqual((code, message), (0, ""))
+        self.assertEqual((target / "a.txt").read_text(encoding="utf-8"), "hello")
+        code, message = build_app._pipe(["tar", "-c", "missing.txt"], ["tar", "-x", "-C", str(target)], dict(os.environ), str(folder), 30.0)
+        self.assertNotEqual(code, 0)
+        self.assertTrue(message)
+        self.assertEqual(build_app._pipe(["no-such-command-here"], ["tar", "-x"], dict(os.environ), str(folder), 30.0)[0], 127)
+        self.assertEqual(build_app._pipe(["tar", "-c", "a.txt"], ["no-such-command-here"], dict(os.environ), str(folder), 30.0)[0], 127)
+
+
+if __name__ == "__main__":
+    unittest.main()

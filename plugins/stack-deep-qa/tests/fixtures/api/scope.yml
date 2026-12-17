@@ -1,0 +1,22 @@
+version: 1
+project: acme-shop
+capability_level: L0
+lease_budget_eur: 0
+targets:
+  - id: local-ip
+    kind: host
+    match: 127.0.0.1
+    env: local
+    classes: [observe, mutate, active-scan]
+    rate: {rps: 5, burst: 10}
+  - id: local-host
+    kind: host
+    match: localhost
+    env: local
+    classes: [observe, mutate, active-scan]
+    rate: {rps: 5, burst: 10}
+roles:
+  - name: alice
+    token: ${DEEP_QA_ALICE_TOKEN}
+  - name: bob
+    token: ${DEEP_QA_BOB_TOKEN}

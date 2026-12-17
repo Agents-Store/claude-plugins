@@ -1,0 +1,13 @@
+{
+  "openapi": "3.0.3",
+  "info": {"title": "Demo Shop API", "version": "1.0.0"},
+  "paths": {
+    "/products": {"get": {"operationId": "listProducts", "responses": {"200": {"description": "ok"}}}},
+    "/orders": {"post": {"operationId": "createOrder", "responses": {"201": {"description": "created"}}}},
+    "/orders/{id}": {
+      "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "integer"}}],
+      "get": {"operationId": "getOrder", "responses": {"200": {"description": "ok"}}},
+      "delete": {"operationId": "deleteOrder", "responses": {"204": {"description": "gone"}}}
+    }
+  }
+}

@@ -1,0 +1,27 @@
+WARNING: The SDK Manager CLI tool (sdkmanager) is deprecated. Android CLI will be used instead.
+The 'android' binary can also be found in the cmdline-tools directory, and 'android sdk' is the replacement for 'sdkmanager'.
+To learn more about the Android CLI and how to use it, see the documentation (https://d.android.com/tools/agents/android-cli)
+
+Tip: For the best experience using Android CLI with agents, we strongly recommend running android init to install the necessary skills and resources.
+
+Downloading Android CLI...
+Unpacking embedded installation...
+
+Terms of Service and License Agreement for the Android Software Development Kit
+
+
+Google collects usage data for the Android CLI, such as commands, sub-commands, and flags used. This data does not include custom parameters or identifiable information. This information helps improve the tool and is collected in accordance with Google's Privacy Policy.
+
+https://policies.google.com/privacy
+
+Disable Android CLI metrics collection by using the --no-metrics flag.
+
+Tip: For the best experience using Android CLI with agents, we strongly recommend running android init to install the necessary skills and resources.
+Installed packages:
+  build-tools/36.0.0                                  unknown   ->        36.0.0   Android SDK Build-Tools 36                
+  cmdline-tools/latest                                unknown   ->        24.0.0   Android SDK Command-line Tools (latest)   
+  emulator                                            unknown   ->        37.3.10  Android Emulator                          
+  platform-tools                                      unknown   ->        37.0.3   Android SDK Platform-Tools                
+  platforms/android-35                                unknown   ->        2.0.0    Android SDK Platform 35                   
+  system-images/android-34/google_apis/x86_64         unknown   ->        14.0.0   Google APIs Intel x86_64 Atom System Image
+  system-images/android-35/google_apis/x86_64         unknown   ->        9.0.0    Google APIs Intel x86_64 Atom System Image

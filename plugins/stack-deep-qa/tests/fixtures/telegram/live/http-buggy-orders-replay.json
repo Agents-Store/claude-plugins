@@ -1,0 +1,128 @@
+{
+  "schema": "deep-qa/tg-http@1",
+  "target": "bot:@acme_orders_bot",
+  "url": "http://bot.example.test:8080/",
+  "case": "initdata-replay",
+  "n": 1,
+  "status": "findings",
+  "complete": true,
+  "why": "",
+  "nonce": "b3e1f0db",
+  "control": {
+    "label": "control",
+    "route": "POST /api/orders",
+    "user_id": "1001",
+    "init_data": "query_id=AAHb3e1f0dbqa&user=%7B%22id%22%3A1001%2C%22first_name%22%3A%22Alice%22%2C%22username%22%3A%22alice_demo%22%7D&auth_date=***&hash=%2A%2A%2A",
+    "expect": "accept",
+    "why": "a valid, fresh initData for the test user",
+    "body": "{\"ok\": true, \"orders\": [\"Acme anvil\"]}",
+    "body_bytes": 38,
+    "body_sha256": "16471d3148667b53ca79780fc9a7ec369d7b8c3b5b253b069fe67d2139fbaf5d",
+    "truncated": false,
+    "hidden": {},
+    "status": 200,
+    "success": true,
+    "verdict": "accepted",
+    "seconds": 0.002
+  },
+  "baseline": {
+    "label": "no-init-data",
+    "route": "POST /api/orders",
+    "user_id": "1001",
+    "init_data": null,
+    "expect": "reject",
+    "why": "the same request with no initData at all",
+    "body": "{\"ok\": false, \"error\": \"unauthorized\"}",
+    "body_bytes": 38,
+    "body_sha256": "b69483806e99921f74b114b22f3195243d66a93c78e82dbaa95301914251664f",
+    "truncated": false,
+    "hidden": {},
+    "status": 401,
+    "success": false,
+    "verdict": "rejected",
+    "seconds": 0.001
+  },
+  "variants": [
+    {
+      "label": "replay-in-window",
+      "route": "POST /api/orders",
+      "user_id": "1001",
+      "init_data": "query_id=AAHb3e1f0dbqa&user=%7B%22id%22%3A1001%2C%22first_name%22%3A%22Alice%22%2C%22username%22%3A%22alice_demo%22%7D&auth_date=***&hash=%2A%2A%2A",
+      "expect": "accept",
+      "why": "the identical valid string sent again, inside the window",
+      "body": "{\"ok\": true, \"orders\": [\"Acme anvil\"]}",
+      "body_bytes": 38,
+      "body_sha256": "16471d3148667b53ca79780fc9a7ec369d7b8c3b5b253b069fe67d2139fbaf5d",
+      "truncated": false,
+      "hidden": {},
+      "status": 200,
+      "success": true,
+      "verdict": "accepted",
+      "seconds": 0.001
+    },
+    {
+      "label": "stale-24h-plus-margin",
+      "route": "POST /api/orders",
+      "user_id": "1001",
+      "init_data": "query_id=AAHb3e1f0dbqa&user=%7B%22id%22%3A1001%2C%22first_name%22%3A%22Alice%22%2C%22username%22%3A%22alice_demo%22%7D&auth_date=***&hash=%2A%2A%2A",
+      "expect": "reject",
+      "why": "auth_date is 90000 seconds old: more than the 24 hours Telegram advises",
+      "body": "{\"ok\": true, \"orders\": [\"Acme anvil\"]}",
+      "body_bytes": 38,
+      "body_sha256": "16471d3148667b53ca79780fc9a7ec369d7b8c3b5b253b069fe67d2139fbaf5d",
+      "truncated": false,
+      "hidden": {},
+      "status": 200,
+      "success": true,
+      "verdict": "accepted",
+      "seconds": 0.001,
+      "age_seconds": 90000
+    },
+    {
+      "label": "stale-30d",
+      "route": "POST /api/orders",
+      "user_id": "1001",
+      "init_data": "query_id=AAHb3e1f0dbqa&user=%7B%22id%22%3A1001%2C%22first_name%22%3A%22Alice%22%2C%22username%22%3A%22alice_demo%22%7D&auth_date=***&hash=%2A%2A%2A",
+      "expect": "reject",
+      "why": "auth_date is 30 days old",
+      "body": "{\"ok\": true, \"orders\": [\"Acme anvil\"]}",
+      "body_bytes": 38,
+      "body_sha256": "16471d3148667b53ca79780fc9a7ec369d7b8c3b5b253b069fe67d2139fbaf5d",
+      "truncated": false,
+      "hidden": {},
+      "status": 200,
+      "success": true,
+      "verdict": "accepted",
+      "seconds": 0.001,
+      "age_seconds": 2592000
+    }
+  ],
+  "findings": [
+    {
+      "oracle": "auth-date-unchecked",
+      "confidence": "high",
+      "title": "an old auth_date is accepted (stale-24h-plus-margin, stale-30d)",
+      "route": "POST /api/orders",
+      "expected": "an initData older than 24 hours is rejected",
+      "actual": "accepted at age 2592000 seconds",
+      "signature": "auth-date-unchecked stale-24h-plus-margin,stale-30d",
+      "variants": [
+        "stale-24h-plus-margin",
+        "stale-30d"
+      ],
+      "control": "control",
+      "evidence": {
+        "control_status": 200,
+        "accepted_ages_seconds": [
+          90000,
+          2592000
+        ],
+        "window": "no limit at 30 days"
+      }
+    }
+  ],
+  "notes": [
+    "the identical fresh string is accepted a second time: initData is not bound to a session, so a replay inside the window is always possible; this is the window length, not a bypass"
+  ],
+  "seconds": 0.1
+}

@@ -1,0 +1,14 @@
+# avdmanager 24.0 on the leased machine, an SDK folder unpacked by provision.py (recorded 2026-12-12)
+$ ls emulator/package.xml     # the emulator zip, as Google ships it: source.properties and no package.xml
+ls: cannot access 'emulator/package.xml': No such file or directory
+$ echo no | avdmanager create avd -n deepqa -k system-images;android-35;google_apis;x86_64 -f
+Loading local repository...
+Auto-selecting single ABI x86_64
+Do you wish to create a custom hardware profile? [no] Error: "emulator" package must be installed!
+null
+# the other packages: avdmanager's own loader writes their package.xml from source.properties on this first run (all four exist afterwards)
+# a package.xml of this plugin's generic kind for the system image as well (the first fix) hid its details:
+$ echo no | avdmanager create avd -n deepqa -k system-images;android-35;google_apis;x86_64 -f
+Error: Package System Image x86_64 with Google APIs. (system-images;android-35;google_apis;x86_64) contains no system images. Valid system image paths are:
+null
+# with a package.xml for the emulator alone, the AVD is made: the prompt is answered no, exit 0

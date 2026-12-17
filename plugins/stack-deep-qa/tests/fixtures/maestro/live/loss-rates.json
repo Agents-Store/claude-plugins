@@ -1,0 +1,390 @@
+{
+  "runs_each": 10,
+  "candidates": {
+    "baseline": {
+      "flags": [],
+      "reconnect_after_each_loss": false,
+      "up_s": 54.5,
+      "lost": 5,
+      "runs": 10,
+      "loss_rate": 0.5,
+      "loss_after_a_loss": "2 of 5",
+      "loss_after_a_pass": "3 of 4",
+      "outcomes": [
+        {
+          "n": 1,
+          "since_boot_s": 0.0,
+          "passed": true,
+          "lost": false
+        },
+        {
+          "n": 2,
+          "since_boot_s": 40.4,
+          "passed": false,
+          "lost": true
+        },
+        {
+          "n": 3,
+          "since_boot_s": 56.5,
+          "passed": false,
+          "lost": true
+        },
+        {
+          "n": 4,
+          "since_boot_s": 72.0,
+          "passed": false,
+          "lost": true
+        },
+        {
+          "n": 5,
+          "since_boot_s": 86.2,
+          "passed": false,
+          "lost": false
+        },
+        {
+          "n": 6,
+          "since_boot_s": 135.6,
+          "passed": false,
+          "lost": true
+        },
+        {
+          "n": 7,
+          "since_boot_s": 163.1,
+          "passed": false,
+          "lost": false
+        },
+        {
+          "n": 8,
+          "since_boot_s": 211.6,
+          "passed": false,
+          "lost": true
+        },
+        {
+          "n": 9,
+          "since_boot_s": 225.9,
+          "passed": false,
+          "lost": false
+        },
+        {
+          "n": 10,
+          "since_boot_s": 274.5,
+          "passed": false,
+          "lost": false
+        }
+      ],
+      "passed_but_not_lost": [
+        5,
+        7,
+        9,
+        10
+      ]
+    },
+    "adb reconnect offline after a loss": {
+      "flags": [],
+      "reconnect_after_each_loss": true,
+      "up_s": 54.8,
+      "lost": 8,
+      "runs": 10,
+      "loss_rate": 0.8,
+      "loss_after_a_loss": "6 of 7",
+      "loss_after_a_pass": "2 of 2",
+      "outcomes": [
+        {
+          "n": 1,
+          "since_boot_s": 0.0,
+          "passed": true,
+          "lost": false
+        },
+        {
+          "n": 2,
+          "since_boot_s": 40.4,
+          "passed": false,
+          "lost": true
+        },
+        {
+          "n": 3,
+          "since_boot_s": 62.0,
+          "passed": false,
+          "lost": true
+        },
+        {
+          "n": 4,
+          "since_boot_s": 85.0,
+          "passed": false,
+          "lost": true
+        },
+        {
+          "n": 5,
+          "since_boot_s": 106.6,
+          "passed": false,
+          "lost": true
+        },
+        {
+          "n": 6,
+          "since_boot_s": 128.3,
+          "passed": false,
+          "lost": true
+        },
+        {
+          "n": 7,
+          "since_boot_s": 150.2,
+          "passed": false,
+          "lost": true
+        },
+        {
+          "n": 8,
+          "since_boot_s": 171.7,
+          "passed": false,
+          "lost": true
+        },
+        {
+          "n": 9,
+          "since_boot_s": 193.8,
+          "passed": false,
+          "lost": false
+        },
+        {
+          "n": 10,
+          "since_boot_s": 241.4,
+          "passed": false,
+          "lost": true
+        }
+      ],
+      "passed_but_not_lost": [
+        9
+      ]
+    },
+    "gpu swangle_indirect": {
+      "flags": [
+        "--gpu",
+        "swangle_indirect"
+      ],
+      "reconnect_after_each_loss": false,
+      "up_s": 51.9,
+      "lost": 8,
+      "runs": 10,
+      "loss_rate": 0.8,
+      "loss_after_a_loss": "6 of 7",
+      "loss_after_a_pass": "2 of 2",
+      "outcomes": [
+        {
+          "n": 1,
+          "since_boot_s": 0.0,
+          "passed": true,
+          "lost": false
+        },
+        {
+          "n": 2,
+          "since_boot_s": 41.3,
+          "passed": false,
+          "lost": true
+        },
+        {
+          "n": 3,
+          "since_boot_s": 56.4,
+          "passed": false,
+          "lost": true
+        },
+        {
+          "n": 4,
+          "since_boot_s": 70.9,
+          "passed": false,
+          "lost": true
+        },
+        {
+          "n": 5,
+          "since_boot_s": 84.9,
+          "passed": false,
+          "lost": true
+        },
+        {
+          "n": 6,
+          "since_boot_s": 98.7,
+          "passed": false,
+          "lost": true
+        },
+        {
+          "n": 7,
+          "since_boot_s": 112.6,
+          "passed": false,
+          "lost": true
+        },
+        {
+          "n": 8,
+          "since_boot_s": 126.3,
+          "passed": false,
+          "lost": false
+        },
+        {
+          "n": 9,
+          "since_boot_s": 174.1,
+          "passed": false,
+          "lost": true
+        },
+        {
+          "n": 10,
+          "since_boot_s": 187.8,
+          "passed": false,
+          "lost": true
+        }
+      ],
+      "passed_but_not_lost": [
+        8
+      ]
+    },
+    "gpu guest": {
+      "flags": [
+        "--gpu",
+        "guest"
+      ],
+      "reconnect_after_each_loss": false,
+      "up_s": 52.4,
+      "lost": 10,
+      "runs": 10,
+      "loss_rate": 1.0,
+      "loss_after_a_loss": "9 of 9",
+      "loss_after_a_pass": "0 of 0",
+      "outcomes": [
+        {
+          "n": 1,
+          "since_boot_s": 0.0,
+          "passed": false,
+          "lost": true
+        },
+        {
+          "n": 2,
+          "since_boot_s": 18.3,
+          "passed": false,
+          "lost": true
+        },
+        {
+          "n": 3,
+          "since_boot_s": 50.6,
+          "passed": false,
+          "lost": true
+        },
+        {
+          "n": 4,
+          "since_boot_s": 65.4,
+          "passed": false,
+          "lost": true
+        },
+        {
+          "n": 5,
+          "since_boot_s": 79.9,
+          "passed": false,
+          "lost": true
+        },
+        {
+          "n": 6,
+          "since_boot_s": 105.3,
+          "passed": false,
+          "lost": true
+        },
+        {
+          "n": 7,
+          "since_boot_s": 120.6,
+          "passed": false,
+          "lost": true
+        },
+        {
+          "n": 8,
+          "since_boot_s": 134.8,
+          "passed": false,
+          "lost": true
+        },
+        {
+          "n": 9,
+          "since_boot_s": 149.0,
+          "passed": false,
+          "lost": true
+        },
+        {
+          "n": 10,
+          "since_boot_s": 163.1,
+          "passed": false,
+          "lost": true
+        }
+      ],
+      "passed_but_not_lost": []
+    },
+    "memory 4096 MB and 6 cores": {
+      "flags": [
+        "--memory-mb",
+        "4096",
+        "--cores",
+        "6"
+      ],
+      "reconnect_after_each_loss": false,
+      "up_s": 51.5,
+      "lost": 0,
+      "runs": 10,
+      "loss_rate": 0.0,
+      "loss_after_a_loss": "0 of 0",
+      "loss_after_a_pass": "0 of 9",
+      "outcomes": [
+        {
+          "n": 1,
+          "since_boot_s": 0.0,
+          "passed": true,
+          "lost": false
+        },
+        {
+          "n": 2,
+          "since_boot_s": 35.4,
+          "passed": true,
+          "lost": false
+        },
+        {
+          "n": 3,
+          "since_boot_s": 65.5,
+          "passed": true,
+          "lost": false
+        },
+        {
+          "n": 4,
+          "since_boot_s": 95.9,
+          "passed": true,
+          "lost": false
+        },
+        {
+          "n": 5,
+          "since_boot_s": 126.0,
+          "passed": true,
+          "lost": false
+        },
+        {
+          "n": 6,
+          "since_boot_s": 156.4,
+          "passed": true,
+          "lost": false
+        },
+        {
+          "n": 7,
+          "since_boot_s": 186.6,
+          "passed": true,
+          "lost": false
+        },
+        {
+          "n": 8,
+          "since_boot_s": 216.7,
+          "passed": true,
+          "lost": false
+        },
+        {
+          "n": 9,
+          "since_boot_s": 246.9,
+          "passed": true,
+          "lost": false
+        },
+        {
+          "n": 10,
+          "since_boot_s": 277.4,
+          "passed": true,
+          "lost": false
+        }
+      ],
+      "passed_but_not_lost": []
+    }
+  }
+}

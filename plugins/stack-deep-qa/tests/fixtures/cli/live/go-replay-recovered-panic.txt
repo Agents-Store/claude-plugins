@@ -1,0 +1,35 @@
+--- FAIL: FuzzRun (0.00s)
+    --- FAIL: FuzzRun/crash-0 (0.00s)
+panic: runtime error: slice bounds out of range [:1] with length 0 [recovered, repanicked]
+
+goroutine 9 [running]:
+testing.tRunner.func1.2({0x8662f0, 0x3343939b40f0})
+	<goroot>/src/testing/testing.go:2125 +0x232
+testing.tRunner.func1()
+	<goroot>/src/testing/testing.go:2128 +0x329
+panic({0x8662f0?, 0x3343939b40f0?})
+	<goroot>/src/runtime/panic.go:859 +0x125
+example.test/acme.init.func1(0x334393998200?, {0x3343939b85d0?, 0x4?, 0x626391?})
+	/scratch/project/main.go:27 +0x157
+github.com/spf13/cobra.(*Command).execute(0x899100, {0x3343939b85a0, 0x1, 0x1})
+	/scratch/project/vendor/github.com/spf13/cobra/command.go:1015 +0xb3c
+github.com/spf13/cobra.(*Command).ExecuteC(0x898e28)
+	/scratch/project/vendor/github.com/spf13/cobra/command.go:1148 +0x450
+github.com/spf13/cobra.(*Command).Execute(...)
+	/scratch/project/vendor/github.com/spf13/cobra/command.go:1071
+example.test/acme.deepQARun({0x334393a3a300?, 0x6?, 0x646ac0?})
+	/scratch/project/zz_deepqa_fuzz_test.go:29 +0xcc
+example.test/acme.FuzzRun.func1(0x0?, {0x3343939ae330?, 0x0?, 0x48cab3?})
+	/scratch/project/zz_deepqa_fuzz_test.go:13 +0x4a
+reflect.Value.call({0x82b288?, 0x876a90?, 0x13?}, {0x6263b5, 0x4}, {0x334393a5ad80, 0x2, 0x2?})
+	<goroot>/src/reflect/value.go:586 +0xed9
+reflect.Value.Call({0x82b288?, 0x876a90?, 0x516f68?}, {0x334393a5ad80?, 0x872db0?, 0x670a72?})
+	<goroot>/src/reflect/value.go:369 +0xb9
+testing.(*F).Fuzz.func1.1(0x334393b1a248?)
+	<goroot>/src/testing/fuzz.go:341 +0x312
+testing.tRunner(0x334393b1a248, 0x334393b28000)
+	<goroot>/src/testing/testing.go:2195 +0xea
+created by testing.(*F).Fuzz.func1 in goroutine 8
+	<goroot>/src/testing/fuzz.go:328 +0x678
+FAIL	example.test/acme	0.004s
+FAIL

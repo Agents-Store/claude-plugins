@@ -1,0 +1,7 @@
+# MobSF 4.7.1 image, --read-only, MOBSF_API_ONLY=1, no tmpfs on the migrations folder, no jadx (recorded 2026-12-12)
+Migrations for 'StaticAnalyzer':
+Traceback (most recent call last):
+OSError: [Errno 30] Read-only file system: '/work'
+[ERROR] Error during JADX installation
+urllib.error.URLError: <urlopen error [Errno -3] Temporary failure in name resolution>
+POST /api/v1/scan -> 500 no such table: StaticAnalyzer_recentscansdb

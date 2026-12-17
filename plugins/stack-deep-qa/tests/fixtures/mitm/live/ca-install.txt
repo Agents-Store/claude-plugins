@@ -1,0 +1,2 @@
+{"tool": "traffic", "status": "ran", "ca": "3efd346d.0", "verified": false, "unverified": "the app target lists no https backend to ask through the proxy"}
+the CA is installed but was not verified: the app target lists no https backend to ask through the proxy

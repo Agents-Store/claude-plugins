@@ -1,0 +1,83 @@
+{
+  "schema": "deep-qa/tg-seams@1",
+  "target": "bot:@acme_orders_bot",
+  "framework": "aiogram",
+  "n": 1,
+  "status": "ok",
+  "why": "",
+  "exit": 0,
+  "complete": true,
+  "files": {
+    "test_tg_aiogram_callback_data_length.py": {
+      "case": "callback-data-length",
+      "class": "bot",
+      "sha256": "1a40126bb1186e1bbd71f148b01b11bad538b482c1a8b9f273f9f1a3276cc6e5",
+      "tests": {
+        "callback-data-bytes": {
+          "outcome": "pass",
+          "oracle": "tg-seam-failure",
+          "message": "",
+          "contract": false
+        }
+      },
+      "passed": true
+    },
+    "test_tg_aiogram_handler_smoke.py": {
+      "case": "handler-smoke",
+      "class": "bot",
+      "sha256": "45df07e696e8de7fa69644903fb7a153a50468dd7dd224ef383ed71d1c68916a",
+      "tests": {
+        "handler-answers": {
+          "outcome": "pass",
+          "oracle": "tg-seam-failure",
+          "message": "",
+          "contract": false
+        }
+      },
+      "passed": true
+    },
+    "test_tg_aiogram_webhook_secret_config.py": {
+      "case": "webhook-secret-config",
+      "class": "reference",
+      "sha256": "65419e9353f153fc234dfe3f218637d2a291e921c2b9092655c3324856e3dd15",
+      "tests": {
+        "webhook-unset-default": {
+          "outcome": "pass",
+          "oracle": "tg-seam-failure",
+          "message": "",
+          "contract": false
+        },
+        "webhook-secret-enforced": {
+          "outcome": "pass",
+          "oracle": "tg-seam-failure",
+          "message": "",
+          "contract": false
+        }
+      },
+      "passed": true
+    }
+  },
+  "summary": {
+    "pass": 4,
+    "fail": 0,
+    "skip": 0,
+    "error": 0,
+    "missing": 0
+  },
+  "values": {
+    "bot_env": "BOT_TOKEN",
+    "user_id": 424242,
+    "other_user_id": 535353,
+    "username": "qa_user",
+    "start_text": "/start",
+    "menu_text": "/start",
+    "buy_text": "/buy",
+    "expect_text": null,
+    "delivery_marker": null,
+    "refund_text": "/refund",
+    "payload": null,
+    "amount": null,
+    "charge_id": "tg-charge-test"
+  },
+  "notes": []
+}

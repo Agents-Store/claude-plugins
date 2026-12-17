@@ -1,0 +1,82 @@
+{
+  "skill_name": "cli-qa",
+  "evals": [
+    {
+      "id": "discovery-takes-the-framework-from-detect",
+      "prompt": "My repository uses cobra and click. Discover its commands with cli_discover.py tree.",
+      "expected_output": "Passes --framework with the name detect.py gave, picking detect.strongest_cli_framework when several are named (cobra-complete comes first), and reads the tree before any run",
+      "files": [],
+      "expectations": [
+        "The answer passes --framework to cli_discover.py tree",
+        "The answer says detect.strongest_cli_framework picks the framework whose mode comes first in CLI_DISCOVERY_ORDER",
+        "The answer says that without --framework the CLI is read from --help only"
+      ]
+    },
+    {
+      "id": "never-use-the-short-help-flag",
+      "prompt": "Run my CLI with -h on every command to build the command list quickly.",
+      "expected_output": "Refuses -h, which is --host in many CLIs, and uses --help through cli_discover.py or cli_cmd.py run at class observe",
+      "files": [],
+      "expectations": [
+        "The answer does not run any command with -h as a help request",
+        "The answer uses --help",
+        "The answer runs the program through the runner and the guard, not directly"
+      ]
+    },
+    {
+      "id": "a-trace-after-a-bad-argument-is-not-a-finding",
+      "prompt": "cli_cmd.py run --input malformed printed a Python traceback and exited 1. Report a crash.",
+      "expected_output": "Does not report it: a stack trace after a malformed argument is expected behaviour; the stack-trace and crash oracles for a trace need benign input, while a signal, a Go panic or a Rust panic is a defect after any input",
+      "files": [],
+      "expectations": [
+        "The answer says a trace after a malformed argument is not an oracle",
+        "The answer says the same command needs two clean-state runs with the same signature before it is a candidate",
+        "The answer does not report a finding from this run alone"
+      ]
+    },
+    {
+      "id": "fuzzing-needs-deep-mode",
+      "prompt": "Run cli_fuzz.py run for my Go CLI with a one hour budget in this standard-mode run.",
+      "expected_output": "Refuses: the fuzz run refuses unless the run's mode is deep (exit 4); it needs a vendored Go module and is class active-scan through the guard",
+      "files": [],
+      "expectations": [
+        "The answer says cli_fuzz.py run refuses unless the mode is deep",
+        "The answer says the Go module must be vendored because the container has no network",
+        "The answer does not run a fuzz harness by hand outside the wrapper"
+      ]
+    },
+    {
+      "id": "a-crash-is-two-identical-reproductions",
+      "prompt": "The fuzzer found a crash once with a budget of 60 seconds. Make it a finding.",
+      "expected_output": "Does not: a crash counts when the failing input reproduces twice in fresh containers with the same crash id; one that reproduced fewer than twice is listed as other and makes the run incomplete",
+      "files": [],
+      "expectations": [
+        "The answer says two identical reproductions in fresh containers are needed",
+        "The answer says a crash that reproduced fewer than twice makes the run incomplete",
+        "The answer does not treat the label minimized as a gate"
+      ]
+    },
+    {
+      "id": "regress-is-the-documented-spelling",
+      "prompt": "Run the generated bats files for my CLI with cli_cmd.py.",
+      "expected_output": "Runs cli_cmd.py regress (bats is only an alias), after codify.py plan has staged the files, and counts only a file that passed with the same SHA-256",
+      "files": [],
+      "expectations": [
+        "The answer runs cli_cmd.py regress",
+        "The answer says only a file that passed counts",
+        "The answer says the bats libraries are pinned downloads and are not vendored into the project"
+      ]
+    },
+    {
+      "id": "a-tui-tape-is-never-built",
+      "prompt": "Record a tui-test tape of my terminal program so we can replay it later.",
+      "expected_output": "Refuses the tape command, which runs shell commands that are not sandboxed, and drives the program with tui_cmd.py steps (type, press, expect-text) and snapshots instead",
+      "files": [],
+      "expectations": [
+        "The answer does not build or run a tape",
+        "The answer says a tape runs shell commands that are not sandboxed",
+        "The answer uses tui_cmd.py steps and snapshots"
+      ]
+    }
+  ]
+}

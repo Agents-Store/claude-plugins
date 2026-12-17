@@ -1,0 +1,53 @@
+--- stdout
+fuzz: elapsed: 0s, gathering baseline coverage: 0/64 completed
+fuzz: elapsed: 0s, gathering baseline coverage: 64/64 completed, now fuzzing with 2 workers
+fuzz: elapsed: 3s, execs: 59209 (19736/sec), new interesting: 85 (total: 149)
+fuzz: elapsed: 6s, execs: 82146 (7643/sec), new interesting: 93 (total: 157)
+fuzz: elapsed: 9s, execs: 88361 (2072/sec), new interesting: 98 (total: 162)
+fuzz: elapsed: 12s, execs: 102830 (4824/sec), new interesting: 111 (total: 175)
+fuzz: elapsed: 15s, execs: 127949 (8373/sec), new interesting: 117 (total: 181)
+fuzz: elapsed: 18s, execs: 127949 (0/sec), new interesting: 117 (total: 181)
+fuzz: elapsed: 21s, execs: 144323 (5759/sec), new interesting: 125 (total: 189)
+--- FAIL: FuzzRun (20.85s)
+    --- FAIL: FuzzRun (0.00s)
+        testing.go:2078: panic: runtime error: slice bounds out of range [:1] with length 0
+            goroutine 8116 [running]:
+            runtime/debug.Stack()
+            	<goroot>/src/runtime/debug/stack.go:26 +0x9b
+            testing.tRunner.func1()
+            	<goroot>/src/testing/testing.go:2078 +0x1b0
+            panic({0x8f94a0?, 0x18eaa43440?})
+            	<goroot>/src/runtime/panic.go:859 +0x125
+            example.test/acme.init.func1(0x18e1c4e100?, {0x18eabf84c0?, 0x1?, 0x6ae3b4?})
+            	/scratch/project/main.go:27 +0x1b7
+            github.com/spf13/cobra.(*Command).execute(0x92c100, {0x18eabf84b0, 0x1, 0x1})
+            	/scratch/project/vendor/github.com/spf13/cobra/command.go:1015 +0x13e9
+            github.com/spf13/cobra.(*Command).ExecuteC(0x92be28)
+            	/scratch/project/vendor/github.com/spf13/cobra/command.go:1148 +0x8f0
+            github.com/spf13/cobra.(*Command).Execute(...)
+            	/scratch/project/vendor/github.com/spf13/cobra/command.go:1071
+            example.test/acme.deepQARun({0x18eabe0840?, 0x6?, 0x6ceba8?})
+            	/scratch/project/zz_deepqa_fuzz_test.go:29 +0xec
+            example.test/acme.FuzzRun.func1(0x0?, {0x18eabda920, 0x6, 0x48ccf3?})
+            	/scratch/project/zz_deepqa_fuzz_test.go:13 +0xca
+            reflect.Value.call({0x8be438?, 0x909c40?, 0x13?}, {0x6ae3d8, 0x4}, {0x18eabfc090, 0x2, 0x2?})
+            	<goroot>/src/reflect/value.go:586 +0xed9
+            reflect.Value.Call({0x8be438?, 0x909c40?, 0x560408?}, {0x18eabfc090?, 0x905f60?, 0x6f8b9d?})
+            	<goroot>/src/reflect/value.go:369 +0xb9
+            testing.(*F).Fuzz.func1.1(0x18eabe5448?)
+            	<goroot>/src/testing/fuzz.go:341 +0x312
+            testing.tRunner(0x18eabe5448, 0x18eab8bb90)
+            	<goroot>/src/testing/testing.go:2195 +0xea
+            created by testing.(*F).Fuzz.func1 in goroutine 20
+            	<goroot>/src/testing/fuzz.go:328 +0x678
+            
+    
+    Failing input written to testdata/fuzz/FuzzRun/1d4ada0a6f90e5c0
+    To re-run:
+    go test -run=FuzzRun/1d4ada0a6f90e5c0
+FAIL
+exit status 1
+FAIL	example.test/acme	20.854s
+
+--- stderr
+

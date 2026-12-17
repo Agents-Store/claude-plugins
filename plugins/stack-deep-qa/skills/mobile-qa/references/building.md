@@ -1,0 +1,145 @@
+# Building the APK (debug, and release for Expo and React Native)
+
+(The iOS simulator build, `build_app.py build-ios-simulator`, runs on a Mac and is described in [ios-mac.md](ios-mac.md).)
+
+`build_app.py` (`scripts/build_app.py`) turns the project into the APK that the device runs (a debug build, except for Expo and React Native: see the table). It does nothing else: it never installs the
+APK on a device (the Maestro wrapper does that, and it reads the package again with the same `package_of`), and it never installs, downloads or
+accepts anything for the toolchain.
+
+```bash
+RUN=<run id>
+python3 skills/mobile-qa/scripts/build_app.py preflight --run "$RUN"
+python3 skills/mobile-qa/scripts/build_app.py build-android-debug --run "$RUN"
+python3 skills/mobile-qa/scripts/build_app.py build-android-debug --run "$RUN" --where lease:LEASE_ID
+python3 skills/mobile-qa/scripts/build_app.py build-android-debug --run "$RUN" --apk path/inside/the/project/app-debug.apk
+```
+
+`--app TARGET_ID` goes with every command when the scope has several Android app targets, with the same meaning as in `device.py`; when the run
+already has a device (`device.json`), its app decides and a different `--app` is exit 2.
+
+## What it writes
+
+`runs/<run>/mobile/app.apk` and `runs/<run>/mobile/build.json`, and only when the package of the APK, read with `aapt2 dump badging`, is the scope's
+app. Anything else exits 4 and writes nothing.
+
+```json
+{"schema": "deep-qa/build@1", "apk": "mobile/app.apk", "sha256": "...", "package": "com.example.shop", "framework": "expo",
+ "where": "local", "dirty": false, "sdk": "pinned", "jdk": "pinned", "node": "user", "variant": "release", "warnings": []}
+```
+
+`where` is `local`, `lease:<id>` or `supplied` (`--apk`). `dirty` is true when `git status --porcelain` lists anything but `.deep-qa`: the build is of
+`git archive HEAD`, so uncommitted changes are not in it. `sdk`, `jdk` and `node` (only when a Node step ran) are each `user` or `pinned`, never a path. `variant` is `release` for Expo and React Native and `debug` for the others (an APK given with `--apk` has none). Flutter adds `flutter_version`. `warnings` holds
+the preflight's warnings and the Gradle wrapper warning. No host, address, login or path of a lease is ever written.
+
+## The copy, and what runs in it
+
+The owner's tree is never built in. `git archive HEAD` is extracted into a new mode-0700 folder under `TMPDIR` (outside the project), `.deep-qa` is
+removed from it before any step, and the folder is removed afterwards, on a failure too. `expo prebuild` deletes and recreates `android/` and
+`ios/`: that happens in the copy only. git runs with `-c core.fsmonitor=false`.
+
+| Framework (from `detect.py --write`) | Steps, in the copy |
+|---|---|
+| `expo` | `npm ci --ignore-scripts`, `node_modules/.bin/expo prebuild --platform android --no-install` (the project's own `expo`, never `npx`), `./gradlew assembleRelease` in `android/` |
+| `react-native` | `npm ci --ignore-scripts`, `./gradlew assembleRelease` in `android/` |
+| `flutter` | `flutter --suppress-analytics build apk --debug`, with the `flutter` on `PATH` (not pinned; its version is recorded) |
+| native Android | `./gradlew assembleDebug` where the project's `gradlew` is |
+
+**Expo and React Native are built as `release`.** A Debug build of these two asks a Metro server for its JavaScript, and nothing serves one to an emulator on a rented machine: it shows the red "No script URL provided"
+screen that an iOS Debug build showed on the Mac. The release variant embeds the bundle. It is signed with the project's debug keystore, because the default templates of both frameworks give `release` the debug
+signing configuration (`signingConfig signingConfigs.debug`). **The limit:** a project whose `release` build type names a keystore of its own leaves `app-release-unsigned.apk`; the build stops with exit 4 and
+says so, and the APK is then built by the user (signed, release or debug) and passed in with `--apk`. Flutter's debug build is self-contained and a native project has no Metro, so both stay debug.
+**Proven live, for one case:** the live class `tests/live/test_live_expo_release.py` ran on one short lease at `15967a64` and passed all three tests: the Expo blank template (one SDK) was built with `assembleRelease` on the lease in 513 s,
+the signed APK was installed and launched, and one Maestro flow that asserts the first screen passed on the first try, with no "No script URL provided" in logcat. Only that SDK and that template were tried:
+a React Native project without Expo, Capacitor and other JavaScript frameworks are unproven (Flutter's debug build is self-contained and a native project has no Metro).
+
+Every Gradle run gets `--no-daemon` and `-Pandroid.builder.sdkDownload=false` (Flutter's through `GRADLE_OPTS` and
+`ORG_GRADLE_PROJECT_android.builder.sdkDownload=false`), so Gradle cannot fetch SDK packages. `sdkmanager` and `android` are never run; the
+preflight only checks that `cmdline-tools/latest/bin/sdkmanager` exists. The APK is found by glob (`android/app/build/outputs/apk/release/*.apk` for Expo and React Native,
+`build/app/outputs/flutter-apk/*debug.apk`, `<module>/build/outputs/apk/debug/*.apk`) and there must be exactly one.
+
+Flutter's telemetry is switched off for the run only: every Flutter call gets `--suppress-analytics` (the version probe too) and every Flutter step gets
+`FLUTTER_SUPPRESS_ANALYTICS=true`, locally and on a lease. The persistent `flutter --disable-analytics` is never used, because it writes the user's own settings.
+
+The time limits are this plugin's: `npm ci` 20 minutes, the prebuild 10, Gradle or Flutter 60. A step past its limit is stopped with its own process
+group and nothing else, and the command exits 124. The clock decides, not the exit code: a step that ran its whole limit timed out (on a lease, `timeout -k` may
+end it with 137 after the limit, which is still a timeout); a step that dies by a signal before its limit (137 from an out-of-memory kill, or any other 128+n) is
+exit 4, "killed (out of memory or stopped)", with the step's name. The preflight wants 10 GiB free on the filesystem of the build folder (TOOLS names no figure).
+
+## The environment is an allow-list
+
+A step sees `PATH`, `HOME`, `LANG`, `LC_ALL`, `TMPDIR`, `JAVA_HOME`, `ANDROID_HOME`, `ANDROID_SDK_ROOT` and `GRADLE_USER_HOME` (those that are set) and `CI=1`,
+`EXPO_NO_TELEMETRY=1`, `DO_NOT_TRACK=1`, `GRADLE_OPTS=-Dorg.gradle.daemon=false` and the Gradle property above. Nothing else: no `SCW_*`, no
+`DEEP_QA_*`, no token of the user's shell. A debug build that needs a secret (a signing key, a registry token) is therefore built by the user and
+passed in with `--apk`.
+
+## Local or on a lease
+
+A local build runs the project's own code (its npm install and Gradle scripts, with the network open) as the user, with the user's files. A
+repository you do not trust is built on a lease: `--where lease:ID` ships `git archive HEAD` over ssh into `~/deepqa-build-<run>` on the prepared
+lease, builds there with the pinned SDK, fetches the APK, compares its sha256 with the lease's own `sha256sum` (a mismatch is exit 5) and removes the
+folder. The lease's host, address and login never reach the output, `build.json` or the ledger. `aapt2` is needed on this machine too, because the
+fetched APK is read here.
+
+A local build decides each tool on its own, and a lease build always uses the pinned tools:
+
+- SDK: your `ANDROID_HOME` (else `ANDROID_SDK_ROOT`) when set, else the pinned SDK.
+- JDK: your `JAVA_HOME` when set and its `release` file says `JAVA_VERSION` 17 (the file is read, java is not run), else the pinned JDK 17. A JDK of
+  another version is not a failure and not used: the preflight row says why.
+- Node and npm: yours on `PATH` when both are there, else the pinned Node (its folder is put on `PATH` only then).
+
+## aapt2 and the preflight
+
+`aapt2` comes with the build-tools of the SDK in use (yours, or the pinned `build-tools-36.0.0`). A build on a lease needs it on this machine too, because the
+fetched APK is read here. Without it both `--apk` and the build exit 4, because an APK whose package cannot be read is never accepted; `doctor.py` has an
+`aapt2` row that warns and names the same install:
+
+```bash
+python3 -B skills/deep-qa/scripts/provision.py install --tool android-sdk --packages platform-tools,build-tools-36.0.0
+```
+
+`preflight` prints one row per check (`ok`, `WARN` or `FAIL`) and exits 4 when any is a `FAIL`; `build-android-debug` runs it first. The rows: the
+project (a git repository with a commit, a detected Android project), the SDK (`ANDROID_HOME` with `sdkmanager`), JDK 17, the platform for the
+project's `compileSdk`, `aapt2`, licences, `node` or `flutter`, free disk and the Gradle wrapper. `compileSdk` and the wrapper are read from the commit
+that is built (`git show HEAD:<path>`), not from the working tree; `dirty` still says when the tree differs. Two rows only warn:
+
+- licences: the pinned install writes no `licenses/` files on purpose, and this tool never accepts one. If Gradle refuses the build for a licence,
+  accept it yourself.
+- gradle wrapper: a `gradle-wrapper.properties` without `distributionSha256Sum` means Gradle downloads a distribution that nothing verifies. It is
+  reported and never changed.
+
+## Exit codes
+
+| Exit | Case |
+|---|---|
+| 0 | built (or `--apk` accepted), or a preflight with no `FAIL` |
+| 2 | usage: a bad option, `--apk` with `--where`, an unknown lease, `--app` that disagrees with the device, an `--apk` that is not a plain file of the project (a folder, a link that leaves it, a file of `.deep-qa`, over 1 GiB) |
+| 4 | a failed preflight, an APK of another package, no or several APKs, a step killed before its limit, a missing `flutter`, `node` or `aapt2`, a failed build step |
+| 5 | bad state, or the checksum of the fetched APK does not match |
+| 124 | a step past its time limit |
+
+## What the live run settled (2026-12-12) and what it left open
+
+The Expo blank template of the pins (`expo@58.1.2`, `expo-template-blank@58.0.39`, a lockfile made with `npm install --package-lock-only --ignore-scripts`, one commit) was built on a prepared lease
+with `--where lease:ID`.
+
+- **`expo prebuild` is clean by default** in the pinned `@expo/cli`: `npm ci --ignore-scripts` and `expo prebuild --platform android --no-install` ran in the copy, `android/` was made there and the
+  project had none afterwards (the live test asserts it).
+- **The first pinned SDK could not build a current Expo app, and the second try stopped earlier than planned.** Gradle (AGP 9, Gradle 9.4.1) reached the configuration of `:app` and stopped: first
+  `NDK not configured ... Preferred NDK version is '28.2.13676358'`. React Native 0.88's version catalog asks for `compileSdk 37` (the package `platforms;android-37.0`), `buildTools 37.0.0`,
+  `ndkVersion 27.1.12297006` and CMake 3.22.1, and `sdkDownload=false` forbids Gradle to fetch them. With those four unpacked by hand on the lease, AGP still did not find the target (`Failed to find target
+  with hash string 'android-37.0'`): that platform's `source.properties` says `AndroidVersion.ApiLevel=37.0`, which the repository loader that writes `package.xml` for the other packages cannot read.
+  The lock now pins the four pieces as the entry **`android-build`** (sha256 read on the lease, sha1 of Google's repository, `Pkg.Revision`, the licence plan; never installed by `lease.py prepare`), the platform's
+  `package.xml` is written by `provision.py` with `api-level 37.0` (checked with `avdmanager` on a scratch SDK), and `build_app.py` reads `compileSdk`, `buildTools` and `ndkVersion` from the project's version
+  catalogue before Gradle: it names the missing pinned parts and the command (live: `fixtures/android/live/build-preflight.txt`), and **`--install-sdk-parts`** (the human's agreement to Google's SDK terms; the
+  live test gives it, the owner having ruled so for rented machines) installs them on the lease first. A part that no lock entry pins stops the build with its name.
+  **The acceptance build passed in the third session.** The second session's install of the parts had stopped with `provision.py` exit 5: the NDK zip holds 35 relative symbolic links (all inside its own folder) and
+  two header files that differ in case alone (`xt_CONNMARK.h` and `xt_connmark.h`), and the extractor refused the links and compared names case-folded. The lock entry of the NDK now says `"links": "inside"` and
+  `"exact_names": true`; the extractor makes such links with the check of a tar link (resolved by the file system when made, and every link resolved again once the last one is made), and compares names
+  exactly for the packages the lock flags (the others keep the case-fold guarantee). Then, on a prepared lease: the preflight named the four parts (`fixtures/android/live/build-preflight.txt`),
+  `--install-sdk-parts` installed them, and `npm ci`, `expo prebuild`, `./gradlew assembleDebug` built the Expo blank app in **390 seconds in all** (the lease has no `licenses/` folder: AGP did not ask for one). The result is
+  `build.json` (recorded, `fixtures/android/live/build.json`): package `com.example.expoblank`, `mobile/app.apk`, sha256, `sdk`, `jdk` and `node` `pinned`. The APK was found by the glob `*.apk` in
+  `android/app/build/outputs/apk/debug` (exactly one matched; that this is the folder Gradle writes for Expo 58 is inferred from that, the folder itself was not listed); **Gradle's own file name was not recorded** (the plugin copies the APK to `mobile/app.apk`, the build folder is
+  removed). The build warned that `gradle-wrapper.properties` has no `distributionSha256Sum` (reported, never changed).
+- Open: the output name of Gradle's APK and the names of Flutter's (the Expo build's own file name was not recorded), the dotted `ORG_GRADLE_PROJECT_android.builder.sdkDownload` through Expo's wrapper,
+  Flutter's analytics switch, `git archive` on a repository with `export-ignore`, and AGP's default build-tools version (the project asked for its own: 37.0.0).
+- The `aapt2` transcript is recorded now (`tests/fixtures/android/live/aapt2-badging.txt`, build-tools 36.0.0 on the demo APK) and `package_of` reads it.

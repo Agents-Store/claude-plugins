@@ -1,0 +1,30 @@
+openapi: 3.0.3
+info:
+  title: The demo shop, drawn from a device capture
+  version: 1.0.0
+servers:
+  - url: https://api.shop.example.test
+paths:
+  /v1/orders:
+    get:
+      summary: GET /v1/orders
+      responses:
+        '200':
+          description: OK
+    post:
+      summary: POST /v1/orders
+      responses:
+        '201':
+          description: Created
+  /v1/orders/{id}:
+    get:
+      summary: GET /v1/orders/{id}
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: OK

@@ -1,0 +1,10 @@
+# One service, the bot. It listens on 8080 inside the project's internal network; no port is published and the project's own network is the only one it joins.
+# `bot.env` (the token and the webhook secret) is written by the live test at run time, mode 0600; `TG_API_ROOT` is set by the relay's override file.
+services:
+  bot:
+    image: dq-live-tg-bot-clean:aiogram-3.34.0
+    pull_policy: never
+    env_file: [bot.env]
+    networks:
+      default:
+        aliases: [bot.example.test]

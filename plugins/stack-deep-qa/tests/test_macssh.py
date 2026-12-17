@@ -1,0 +1,1602 @@
+"""Plan 4 task 15: the iOS simulator over ssh (`macssh.py`, `device.py up --backend mac-ssh`), the simulator build, Maestro on the Mac, static iOS and the darwin pins.
+
+No test rents or reaches a Mac, runs ssh, xcodebuild, simctl or Maestro, or downloads anything: every process seam (`kvm.RUNNER`, `kvm.SPAWN`, `build_app.PIPE`, `build_app.FETCH`,
+`maestro_cmd.RUN`) is a fake whose answers follow the fixtures of `tests/fixtures/ios` and ruling 3 of the task (a Mac of 2026-12-12: zsh is the login shell, Xcode 26.1.1, iOS runtimes
+26.0 to 26.2). The demo Mac is `tester@mac.example.test`, the leased one `203.0.113.9` with the login `builder`; neither may be printed, written to a file of the run or put in the ledger.
+The commands of the wrappers go through the real gate of the guard (plan 3 ruling J1), not through a fake judge.
+"""
+from __future__ import annotations
+
+import contextlib
+import copy
+import hashlib
+import io
+import json
+import os
+import re
+import shlex
+import shutil
+import stat
+import subprocess
+import tarfile
+import zipfile
+from unittest import mock
+
+from helpers import *  # noqa: F401,F403  (puts the guard, the deep-qa and the mobile-qa scripts on sys.path)
+import app_model
+import build_app
+import common
+import devstate
+import device
+import doctor
+import kvm
+import lease
+import macssh
+import maestro_cmd
+import mobile_results
+import mobsec_cmd
+import provision
+import qa_guard
+import secrets_scrub
+import state
+import tools
+from cmdkit import Stop
+from scope import draft_text
+
+BUNDLE = "com.example.shop"
+OTHER = "com.example.other"
+MAC = "tester@mac.example.test"
+LEASED = "203.0.113.9"
+LEASE_LOGIN = "builder"
+LOCK = provision.load_lock()
+FIXTURES_IOS = FIXTURES / "ios"
+DEVICES_TEXT = (FIXTURES_IOS / "simctl-devices.json").read_text(encoding="utf-8")
+SHOWSDKS_TEXT = (FIXTURES_IOS / "xcodebuild-showsdks.txt").read_text(encoding="utf-8")
+CHOSEN = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"          # iPhone 17 Pro of iOS 26.2: the newest runtime, an iPhone, shut down, not the booted "iPhone 17"
+BOOTED = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+USER_VALUE = "alice-demo-user-name"
+SECRET_VALUE = "Pw-demo-ZZ-4471-secret"
+ROLE_ENV = {"DEEP_QA_ALICE_USER": USER_VALUE, "DEEP_QA_ALICE_PASSWORD": SECRET_VALUE}
+PORTS = {"web": {"3000": 41001}, "api": {"8080": 41002}}
+SCOPE = draft_text({"project": "acme-shop", "surfaces": [{"surface": "ios", "path": "apps/mobile", "ids": {"ios": BUNDLE}}]}).replace(
+    "roles: []", "roles:\n  - name: alice\n    username: ${DEEP_QA_ALICE_USER}\n    password: ${DEEP_QA_ALICE_PASSWORD}") + (
+    "  - id: shop-staging\n    kind: host\n    match: shop.example.test\n    env: staging\n    classes: [observe, mutate]\n")
+SURFACES = {"surfaces": [{"surface": "ios", "framework": "expo", "path": ".", "ids": {"ios": BUNDLE}}]}
+
+
+def make_ipa(bundle=BUNDLE, app="Shop.app", binary=True, extra=()):
+    """The bytes of an `.ipa`: `Payload/<App>.app/Info.plist` (a binary plist, as Xcode writes it) and a binary."""
+    import plistlib
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("Payload/%s/Info.plist" % app, plistlib.dumps({"CFBundleIdentifier": bundle, "CFBundleName": "Shop"}, fmt=plistlib.FMT_BINARY if binary else plistlib.FMT_XML))
+        archive.writestr("Payload/%s/Shop" % app, b"\xcf\xfa\xed\xfe")
+        for name in extra:
+            archive.writestr(name, b"x")
+    return buffer.getvalue()
+
+
+def make_tar(files, extra=None):
+    """A tar of `files` (name -> bytes); `extra` adds raw members (`tarfile.TarInfo`, data)."""
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as bundle:
+        for name, data in files.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            bundle.addfile(info, io.BytesIO(data))
+        for info, data in (extra or []):
+            bundle.addfile(info, io.BytesIO(data) if data is not None else None)
+    return buffer.getvalue()
+
+
+def unwrap(remote):
+    """The words of a remote command `/bin/sh -c '<line>'`, as `/bin/sh` reads the line; `None` for any other form."""
+    try:
+        outer = shlex.split(remote)
+        if outer[:2] != ["/bin/sh", "-c"] or len(outer) != 3:
+            return None
+        return shlex.split(outer[2])
+    except ValueError:
+        return None
+
+
+class Mac:
+    """Every seam of the Mac in one place, recording what happened in one ordered `timeline`; `proc` is a stand-in for `/proc`."""
+
+    def __init__(self, test: unittest.TestCase, devices_text: str = DEVICES_TEXT) -> None:
+        self.test = test
+        self.timeline = []
+        self.devices_text = devices_text
+        self.booted = set()
+        self.codes = {}                          # a marker in a remote line -> its exit code
+        self.listening = set()
+        self.gateway = False
+        self.no_listener = False
+        self.proc = make_project(test, {})
+        self.alive = set()
+        self.pids = iter(range(7171, 7200))
+        self.now = 1000.0
+        self.plutil = BUNDLE
+        self.sdks = SHOWSDKS_TEXT
+        self.apps = ["Shop.app"]
+        self.listing = ["Shop.xcodeproj", "Shop.xcworkspace", "Pods.xcworkspace"]
+        self.ipa = make_ipa()
+        self.sha = None                          # what the Mac says the .ipa's checksum is (None: the right one)
+        self.podfile = False
+        self.facts = "xcode=1\nnode=1\npod=1\nflutter=0\nfree_kb=%d\n" % (50 * 1024 ** 2)
+        self.step_codes = {}                     # a marker in a step script -> its exit code
+        self.step_tail = ""
+        self.guard_answer = (0, "", "")
+        self.maestro_tar = None                  # what the Mac's run folder holds when it is fetched (a tar)
+        self.png = b"\x89PNG demo"
+        self.fetch_code = 0
+        self.stdin_of = []                       # every text that went to a remote command's standard input
+        self.removed = []
+        self.guarded = []                        # every command line that went through the guard
+
+    # ---- the seams
+    def runner(self, argv, *, env=None, cwd=None, timeout=None, **kw):
+        argv = [str(w) for w in argv]
+        self.timeline.append(("run", argv, dict(kw)))
+        if "qa_guard.py" in " ".join(argv[:3]):
+            self.guarded.append(argv)
+            return self.guard_answer
+        if argv[:2] == ["ssh", "-G"]:
+            return 0, "", ""
+        if argv[0] == "ssh":
+            return self.ssh(argv, kw.get("input"))
+        if argv[0] == "git":
+            return 0, "", ""
+        return 0, "", ""
+
+    def ssh(self, argv, stdin):
+        remote = argv[-1]
+        if stdin is not None:
+            self.stdin_of.append(stdin)
+        if remote == "/bin/bash -s":
+            return self.script(stdin or "")
+        words = unwrap(remote)
+        if words is None:
+            return 0, "", ""
+        for marker, code in self.codes.items():
+            if marker in " ".join(words):
+                return code, "", "ssh: connect to host %s port 22: Connection refused (%s)" % (LEASED, LEASE_LOGIN)
+        line = " ".join(words)
+        if words[:2] == ["xcrun", "simctl"]:
+            return self.simctl(words[2:])
+        if words[:1] == ["netstat"]:
+            address = "*" if self.gateway else "127.0.0.1"
+            lines = "".join("tcp4       0      0  %s.%d         *.*                    LISTEN\n" % (address, port) for port in sorted(self.listening)) if not self.no_listener else ""
+            return 0, "Active Internet connections (including servers)\nProto Recv-Q Send-Q  Local Address          Foreign Address        (state)\n" + lines, ""
+        if words[:2] == ["xcodebuild", "-showsdks"]:
+            return 0, self.sdks, ""
+        if words[:1] == ["plutil"]:
+            return 0, self.plutil + "\n", ""
+        if "rm" in words[:1] or line.startswith("umask"):
+            self.removed.append(line)
+        return 0, "", ""
+
+    def simctl(self, args):
+        if args[:3] == ["list", "devices", "available"]:
+            data = json.loads(self.devices_text)
+            for devices in data["devices"].values():
+                for item in devices:
+                    if item["udid"] in self.booted:
+                        item["state"] = "Booted"
+            return 0, json.dumps(data), ""
+        if args[0] == "boot":
+            self.booted.add(args[1])
+        if args[0] == "shutdown":
+            self.booted.discard(args[1])
+        return 0, "", ""
+
+    def script(self, text):
+        for marker, code in self.codes.items():
+            if marker in text:
+                return code, "", ""
+        if text.startswith('test -f "$HOME"/'):
+            return (0 if self.podfile else 1), "", ""
+        if "xcodebuild -version" in text:
+            return 0, self.facts, ""
+        if "plutil -extract" in text:
+            return 0, self.plutil + "\n", ""
+        if "ls -1" in text:
+            return 0, "".join(name + "\n" for name in self.listing), ""
+        if "for f in *.app" in text:
+            return 0, "".join(name + "\n" for name in self.apps), ""
+        if "shasum -a 256" in text:
+            return 0, "%s  %s\n" % (self.sha or hashlib.sha256(self.ipa).hexdigest(), build_app.IPA_FILE), ""
+        if "flutter --suppress-analytics" in text:
+            return 0, json.dumps({"frameworkVersion": "3.99.0"}) + "\n", ""
+        if text.startswith("D=\"$HOME\"/deepqa-build"):                # a build step
+            for marker, code in self.step_codes.items():
+                if marker in text:
+                    return code, self.step_tail, ""
+            return 0, "", ""
+        if "rm -rf" in text:
+            self.removed.append(text)
+        return 0, "", ""
+
+    def spawn(self, argv, *, env=None, log=None):
+        argv = [str(w) for w in argv]
+        pid = next(self.pids)
+        self.timeline.append(("spawn", argv, {"pid": pid, "log": log}))
+        folder = self.proc / str(pid)
+        folder.mkdir()
+        (folder / "cmdline").write_bytes(b"\0".join(w.encode() for w in argv) + b"\0")
+        self.alive.add(pid)
+        if argv[0] == "ssh":
+            self.listening = {int(argv[i + 1].split(":")[1]) for i, word in enumerate(argv) if word == "-R"}
+        return pid
+
+    def kill(self, pid, sig):
+        self.timeline.append(("kill", pid, sig))
+        self.alive.discard(pid)
+        folder = self.proc / str(pid)
+        if folder.is_dir():
+            (folder / "cmdline").unlink()
+            folder.rmdir()
+        self.listening = set()
+
+    def port_free(self, port):
+        return True
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+    def clock(self):
+        return self.now
+
+    def pipe(self, producer, consumer, env, cwd, timeout):
+        self.timeline.append(("pipe", [str(w) for w in producer], [str(w) for w in consumer]))
+        return 0, ""
+
+    def fetch(self, argv, dest, env, timeout):
+        argv = [str(w) for w in argv]
+        self.timeline.append(("fetch", argv))
+        if self.fetch_code:
+            return self.fetch_code
+        words = unwrap(argv[-1]) or []
+        if words[:1] == ["head"] and words[-1].endswith(build_app.IPA_FILE):
+            data = self.ipa
+        elif words[:1] == ["head"]:
+            data = self.png
+        elif words[:2] == ["tar", "-c"]:
+            data = self.maestro_tar if self.maestro_tar is not None else make_tar({})
+        else:
+            data = b""
+        Path(dest).write_bytes(data)
+        return 0
+
+    # ---- reading the timeline
+    def runs(self):
+        return [e[1] for e in self.timeline if e[0] == "run"]
+
+    def remotes(self):
+        """The remote command word lists of every ssh call that ran as `/bin/sh -c`, in order; a call through the guard is read from what follows its `--`."""
+        found = []
+        for argv in self.runs():
+            if "qa_guard.py" in " ".join(argv[:3]):
+                argv = argv[argv.index("--") + 1:]
+            if argv[0] == "ssh":
+                words = unwrap(argv[-1])
+                if words is not None:
+                    found.append(words)
+        return found
+
+    def simctl_calls(self):
+        return [words[2:] for words in self.remotes() if words[:2] == ["xcrun", "simctl"]]
+
+
+class Base(unittest.TestCase):
+    ENV_HOST = MAC
+
+    def setUp(self):
+        self.root = make_project(self, {".deep-qa/scope.yml": SCOPE, ".deep-qa/cache/surfaces.json": json.dumps(SURFACES), "flows/login.yaml": "# a flow\n"})
+        self.run_id = state.new_run(self.root, "standard")
+        self.run_dir = common.paths.run_dir(self.root, self.run_id)
+        self.tools_dir = make_project(self, {})
+        self.home = make_project(self, {})
+        self.mac = Mac(self)
+        self.write_ports(PORTS)
+        self.environ = {"DEEP_QA_MAC_SSH": self.ENV_HOST, "DEEP_QA_TOOLS_DIR": str(self.tools_dir), "PATH": os.environ.get("PATH", ""), "HOME": str(self.home),
+                        "TMPDIR": str(self.home), "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "SCW_SECRET_KEY": "scw-demo-secret-value", **ROLE_ENV}
+        patchers = [mock.patch.object(kvm, "RUNNER", self.mac.runner), mock.patch.object(build_app, "RUNNER", self.mac.runner),
+                    mock.patch.object(kvm, "SPAWN", self.mac.spawn), mock.patch.object(kvm, "KILL", self.mac.kill), mock.patch.object(kvm, "PORT_FREE", self.mac.port_free),
+                    mock.patch.object(kvm, "SLEEP", self.mac.sleep), mock.patch.object(kvm, "CLOCK", self.mac.clock), mock.patch.object(kvm, "PROC_ROOT", self.mac.proc),
+                    mock.patch.object(build_app, "PIPE", self.mac.pipe), mock.patch.object(build_app, "FETCH", self.mac.fetch),
+                    mock.patch.object(build_app, "CLOCK", self.mac.clock),
+                    mock.patch.object(common, "subprocess", LedgerAppendInProcess()), mock.patch.dict(os.environ, self.environ, clear=True)]
+        for patcher in patchers:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def write_ports(self, services):
+        import sandbox
+        common.write_json_atomic(self.run_dir / "env.json", {"schema": sandbox.ENV_SCHEMA, "project": "demo", "compose_files": [], "services": services, "seeds": []})
+
+    def call(self, module, *args, environ=None):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            if environ is not None:
+                with mock.patch.dict(os.environ, environ, clear=True):
+                    code = module.main(["--root", str(self.root), *args])
+            else:
+                code = module.main(["--root", str(self.root), *args])
+        return code, out.getvalue(), err.getvalue()
+
+    def up(self, *extra, expect=0, environ=None):
+        code, out, err = self.call(device, "up", "--run", self.run_id, "--backend", "mac-ssh", *extra, environ=environ)
+        self.assertEqual(code, expect, out + err)
+        return out, err
+
+    def device(self):
+        return devstate.load(self.root, self.run_id)
+
+    def plant_device(self, **over):
+        found = dict(backend="mac-ssh", serial=None, api=26, adb_server=None, app=BUNDLE, ssh="DEEP_QA_MAC_SSH", lease=None, tunnels=[], emulator_pid=None, udid=CHOSEN, ports=[],
+                     snapshot=False, adb_started=False)
+        found.update(over)
+        dev = devstate.Device(**found)
+        devstate.save(self.root, self.run_id, dev)
+        return dev
+
+    def everything_written(self):
+        text = []
+        for path in (self.root / ".deep-qa").rglob("*"):
+            if path.is_file():
+                text.append(path.read_bytes().decode("utf-8", "replace"))
+        return "\n".join(text)
+
+
+# ---------------------------------------------------------------- the remote forms
+
+class RemoteForms(unittest.TestCase):
+    """Ruling 2: the Mac's login shell is zsh, where an unquoted `$VAR` is not split into words. Nothing relies on word splitting."""
+
+    HARD = ["printf", "%s|", "a b", "$HOME", "=ls", "*", "it's", "x;y", "~", "a\tb", "", "$(id)", "`id`", "\\", '"q"', "{a,b}", "!x", "#c"]
+
+    def test_a_command_is_one_quoted_sh_c_word(self):
+        self.assertEqual(macssh.sh_command(["xcrun", "simctl", "list", "devices", "available", "-j"]), "/bin/sh -c 'xcrun simctl list devices available -j'")
+        for argv in (self.HARD, ["echo", "plain"], ["xcrun", "simctl", "launch", CHOSEN, BUNDLE]):
+            remote = macssh.sh_command(argv)
+            outer = shlex.split(remote)
+            self.assertEqual(len(outer), 3, remote)                          # the login shell sees /bin/sh, -c and one string, and nothing of its own to expand
+            self.assertEqual(outer[:2], ["/bin/sh", "-c"])
+            self.assertEqual(shlex.split(outer[2]), argv)                     # and /bin/sh gets back exactly the words
+
+    def test_a_script_of_several_lines_goes_on_stdin_as_bash_s(self):
+        self.assertEqual(macssh.script_command(), "/bin/bash -s")
+        self.assertEqual(macssh.BASH_STDIN, "/bin/bash -s")
+        calls = []
+
+        def runner(argv, *, env=None, cwd=None, timeout=None, **kw):
+            calls.append((list(argv), kw))
+            return 0, "out", ""
+        host = kvm.Host("DEEP_QA_MAC_SSH", None, ["-o", "BatchMode=yes"], MAC)
+        with mock.patch.object(kvm, "RUNNER", runner):
+            self.assertEqual(macssh.remote_script(host, "set -e\nX='a b'\nfor w in $X; do echo $w; done\n", {"PATH": "/usr/bin"}), (0, "out"))
+        argv, kw = calls[0]
+        self.assertEqual(argv[-1], "/bin/bash -s")                            # the text is not part of the command line
+        self.assertEqual(kw["input"], "set -e\nX='a b'\nfor w in $X; do echo $w; done\n")
+        self.assertNotIn("echo $w", " ".join(argv))
+        self.assertEqual(argv[argv.index("--") + 1], MAC)                     # the target only after `--`
+
+    def test_the_form_survives_a_real_shell_with_the_hostile_words(self):
+        expected = "a b|$HOME|=ls|*|it's|x;y|~|a\tb||$(id)|`id`|\\|\"q\"|{a,b}|!x|#c|"
+        shells = [name for name in ("bash", "zsh") if shutil.which(name)]
+        self.assertTrue(shells)
+        for shell in shells:
+            with self.subTest(shell):
+                done = subprocess.run([shell, "-c", macssh.sh_command(self.HARD)], capture_output=True, text=True, timeout=30, cwd="/")
+                self.assertEqual((done.returncode, done.stdout, done.stderr), (0, expected, ""))
+
+    def test_the_forms_refuse_what_cannot_be_one_line(self):
+        for bad in (["echo", "a\nb"], ["echo", "a\x00b"], []):
+            with self.assertRaises(ValueError):
+                macssh.sh_line(bad)
+
+    def test_the_login_is_never_on_a_command_line_a_path_is_relative_to_the_home(self):
+        self.assertNotIn("/" + "Users" + "/", macssh.sh_command(["xcrun", "simctl", "install", CHOSEN, macssh.FOLDER % "20261203-120000-abcd" + "/Shop.app"]))
+
+
+class Sudo(unittest.TestCase):
+    PASSWORD = "Sudo-demo-pw-3319"
+
+    def run_sudo(self, environ):
+        calls = []
+
+        def runner(argv, *, env=None, cwd=None, timeout=None, **kw):
+            calls.append((list(argv), dict(env or {}), kw))
+            return 0, "done", ""
+        host = kvm.Host("DEEP_QA_MAC_SSH", None, ["-o", "BatchMode=yes"], MAC)
+        with mock.patch.object(kvm, "RUNNER", runner):
+            result = macssh.remote_sudo(host, ["xcodebuild", "-runFirstLaunch"], environ)
+        return result, calls[0]
+
+    def test_the_sudo_password_goes_through_standard_input_only(self):
+        result, (argv, env, kw) = self.run_sudo({"PATH": "/usr/bin", SUDO_VAR: self.PASSWORD})
+        self.assertEqual(result, (0, "done"))
+        self.assertEqual(kw["input"], self.PASSWORD + "\n")
+        self.assertEqual(unwrap(argv[-1]), ["sudo", "-S", "-p", "", "--", "xcodebuild", "-runFirstLaunch"])
+        self.assertNotIn(self.PASSWORD, json.dumps([argv, env]))                           # no argument and no environment variable of the process
+        result, (argv, _env, kw) = self.run_sudo({"PATH": "/usr/bin"})
+        self.assertEqual(unwrap(argv[-1]), ["sudo", "-n", "--", "xcodebuild", "-runFirstLaunch"])         # none set: sudo fails at once when it asks for one
+        self.assertIsNone(kw.get("input"))
+        for bad in ("a\nb", "a\rb", "a\x00b"):
+            with self.assertRaises(Stop):
+                macssh.sudo_password({SUDO_VAR: bad})
+        self.assertIsNone(macssh.sudo_password({SUDO_VAR: ""}))
+
+
+SUDO_VAR = macssh.SUDO_VAR
+
+
+class SimctlArgv(unittest.TestCase):
+    def test_every_simctl_call_names_the_udid(self):
+        for sub in ("boot", "bootstatus", "shutdown", "install", "uninstall", "launch", "terminate", "openurl", "io", "keychain"):
+            self.assertEqual(macssh.simctl_argv(sub, CHOSEN, "x")[:4], ["xcrun", "simctl", sub, CHOSEN])
+            for bad in ("booted", "all", "iPhone 17", "", "$X", CHOSEN[:-1], CHOSEN + "x"):
+                with self.assertRaises(ValueError, msg=(sub, bad)):
+                    macssh.simctl_argv(sub, bad, "x")
+            with self.assertRaises(ValueError):
+                macssh.simctl_argv(sub)                                     # a simulator is never left out
+        self.assertEqual(macssh.simctl_argv("list", "devices"), ["xcrun", "simctl", "list", "devices"])
+        for sub in ("create", "erase", "delete", "spawn", "privacy", "frobnicate", ""):
+            with self.assertRaises(ValueError, msg=sub):
+                macssh.simctl_argv(sub, CHOSEN)                                # nothing is created or erased by this plugin: the subcommand list is closed
+        with self.assertRaises(ValueError):
+            macssh.simctl_argv()
+
+    def test_the_class_of_a_simctl_command_is_the_guards_own(self):
+        self.assertEqual(macssh.guarded_class(macssh.simctl_argv("io", CHOSEN, "screenshot", "a.png")), "observe")
+        self.assertEqual(macssh.guarded_class(macssh.list_argv()), "observe")
+        for sub in ("install", "launch", "uninstall", "terminate", "openurl", "keychain"):
+            self.assertEqual(macssh.guarded_class(macssh.simctl_argv(sub, CHOSEN, "x")), "mutate", sub)
+
+
+# ---------------------------------------------------------------- choosing the simulator
+
+class Choice(unittest.TestCase):
+    def test_simulator_choice_is_an_existing_iphone_with_the_newest_runtime(self):
+        sims = macssh.parse_devices(DEVICES_TEXT)
+        self.assertEqual(len(sims), 13)                                           # the watch and the unavailable iPhone are left out
+        chosen = macssh.choose_simulator(sims)
+        self.assertEqual((chosen.udid, chosen.name, chosen.runtime, chosen.major, chosen.state), (CHOSEN, "iPhone 17 Pro", "com.apple.CoreSimulator.SimRuntime.iOS-26-2", 26, "Shutdown"))
+        self.assertIn(chosen, sims)                                                # an existing device: its UDID is in the list, nothing is made up
+        self.assertNotEqual(chosen.udid, BOOTED)                                   # the booted "iPhone 17" is somebody else's
+        self.assertTrue(chosen.name.startswith("iPhone"))
+
+    def test_the_runtime_decides_before_the_model_and_a_booted_one_is_never_taken(self):
+        def sim(udid, name, runtime, state="Shutdown"):
+            return macssh.Simulator(udid, name, "com.apple.CoreSimulator.SimRuntime.iOS-" + runtime, state)
+        a, b, c, d = ["%s-%s-%s-%s-%s" % tuple(ch * n for n in (8, 4, 4, 4, 12)) for ch in "1234"]
+        self.assertEqual(macssh.choose_simulator([sim(a, "iPhone 17", "26-0"), sim(b, "iPhone 16", "26-2")]).udid, b)          # a newer runtime beats a newer model
+        self.assertEqual(macssh.choose_simulator([sim(a, "iPhone 17", "26-0"), sim(b, "iPhone 17", "26-1", "Booted")]).udid, a)  # the newest runtime has none that is free
+        self.assertEqual(macssh.choose_simulator([sim(a, "iPhone 17 Pro", "26-2"), sim(b, "iPhone 17", "26-2")]).udid, b)       # the plain model of the highest number first
+        self.assertEqual(macssh.choose_simulator([sim(a, "iPhone 16e", "26-2"), sim(b, "iPhone 17 Pro", "26-2")]).udid, b)
+        self.assertEqual(macssh.choose_simulator([sim(a, "iPhone SE (3rd generation)", "26-2"), sim(b, "iPhone 15", "26-2")]).udid, b)
+        self.assertEqual(macssh.choose_simulator([sim(a, "iPad Pro", "26-2"), sim(b, "iPhone 15", "18-6")]).udid, b)             # an iPad is no iPhone
+        self.assertEqual(macssh.choose_simulator([sim(a, "iPhone 17", "26-10"), sim(b, "iPhone 17", "26-9")]).udid, a)         # 26.10 is newer than 26.9
+        self.assertEqual(macssh.choose_simulator([sim(c, "iPhone 17", "26-2"), sim(d, "iPhone 17", "26-2")]).udid, c)          # the same on both: the smaller UDID, always the same one
+
+    def test_a_missing_runtime_is_a_clear_refusal_not_a_create(self):               # xcodebuild -downloadPlatform belongs to prepare (Task 16)
+        for text, needle in ((json.dumps({"devices": {}}), "no iOS simulator runtime"),
+                             (json.dumps({"devices": {"com.apple.CoreSimulator.SimRuntime.watchOS-26-1": [{"udid": "1" * 8 + "-" + "1" * 4 + "-" + "1" * 4 + "-" + "1" * 4 + "-" + "1" * 12,
+                                                                                                          "name": "Apple Watch", "state": "Shutdown"}]}}), "no iOS simulator runtime"),
+                             (json.dumps({"devices": {"com.apple.CoreSimulator.SimRuntime.iOS-26-2": [{"udid": "1" * 8 + "-" + "1" * 4 + "-" + "1" * 4 + "-" + "1" * 4 + "-" + "1" * 12,
+                                                                                                      "name": "iPad Air", "state": "Shutdown"}]}}), "no iPhone simulator")):
+            with self.assertRaises(Stop) as caught:
+                macssh.choose_simulator(macssh.parse_devices(text))
+            self.assertEqual(caught.exception.code, 4)
+            self.assertIn(needle, caught.exception.message)
+            self.assertIn("-downloadPlatform iOS", caught.exception.message)
+        for text in ("not json", "[]", '"x"', "null"):
+            with self.assertRaises(Stop):
+                macssh.parse_devices(text)
+
+    def test_every_iphone_booted_by_someone_else_is_a_refusal(self):
+        data = json.loads(DEVICES_TEXT)
+        for devices in data["devices"].values():
+            for item in devices:
+                item["state"] = "Booted"
+        with self.assertRaises(Stop) as caught:
+            macssh.choose_simulator(macssh.parse_devices(json.dumps(data)))
+        self.assertIn("already booted by someone else", caught.exception.message)
+
+    def test_the_runtime_identifier_is_read_as_a_version(self):
+        self.assertEqual(macssh.runtime_version("com.apple.CoreSimulator.SimRuntime.iOS-26-2"), (26, 2))
+        for other in ("com.apple.CoreSimulator.SimRuntime.watchOS-26-1", "iOS-26-2", "com.apple.CoreSimulator.SimRuntime.iOS-", "com.apple.CoreSimulator.SimRuntime.iOS-x", None, 5):
+            self.assertIsNone(macssh.runtime_version(other), other)
+
+    def test_the_simulator_sdk_is_read_from_xcodebuild_showsdks(self):
+        self.assertEqual(macssh.simulator_sdk(SHOWSDKS_TEXT), "26.1")
+        self.assertIsNone(macssh.simulator_sdk("iOS SDKs:\n\tiOS 26.1\t-sdk iphoneos26.1\n"))
+        self.assertIsNone(macssh.simulator_sdk(""))
+
+
+# ---------------------------------------------------------------- the device record
+
+class DeviceRecord(unittest.TestCase):
+    def make(self, **over):
+        found = dict(backend="mac-ssh", serial=None, api=26, adb_server=None, app=BUNDLE, ssh="DEEP_QA_MAC_SSH", lease=None, tunnels=[1234], emulator_pid=None, udid=CHOSEN, ports=[41001],
+                     snapshot=False, adb_started=False)
+        found.update(over)
+        return devstate.Device(**found)
+
+    def test_a_simulator_record_round_trips_and_holds_no_host(self):
+        dev = self.make()
+        again = devstate.Device.from_json(json.loads(json.dumps(dev.to_json())))
+        self.assertEqual(again, dev)
+        self.assertEqual(self.make(ssh="lease", lease="lease-one").lease, "lease-one")
+        self.assertNotIn("tester", json.dumps(dev.to_json()))
+
+    def test_what_makes_no_sense_for_a_simulator_is_refused(self):
+        for over in ({"serial": "emulator-5554"}, {"adb_server": 5037}, {"udid": None}, {"udid": "booted"}, {"udid": "not-a-udid"}, {"api": 14}, {"api": True},
+                     {"app": "a b"}, {"app": "x"}, {"snapshot": True}, {"adb_started": True}, {"emulator_pid": 4242}, {"ssh": None}, {"ssh": "DEEP_QA_KVM_SSH"},
+                     {"ssh": "lease", "lease": None}, {"backend": "elsewhere"}):
+            with self.assertRaises((ValueError, TypeError), msg=over):
+                self.make(**over)
+        for over in ({"backend": "remote-kvm", "ssh": "DEEP_QA_MAC_SSH"}, {"backend": "remote-kvm", "serial": "emulator-5554", "api": 35, "adb_server": 5037, "ssh": "DEEP_QA_MAC_SSH", "udid": None},
+                     {"backend": "local-kvm", "serial": "emulator-5554", "api": 35, "adb_server": 5037, "ssh": None, "udid": CHOSEN}):
+            with self.assertRaises((ValueError, TypeError), msg=over):
+                self.make(**over)
+
+    def test_an_android_record_still_needs_its_serial_and_an_adb_port(self):
+        with self.assertRaises(ValueError):
+            devstate.Device("local-kvm", None, 35, 5037, "com.example.shop", None, None, [], None)
+        with self.assertRaises(ValueError):
+            devstate.Device("local-kvm", "emulator-5554", 35, None, "com.example.shop", None, None, [], None)
+
+    def test_adb_never_runs_for_a_simulator(self):
+        import adbtool
+        with self.assertRaises(ValueError):
+            adbtool.adb_argv(self.make(), "devices")
+
+
+# ---------------------------------------------------------------- up and down
+
+class Up(Base):
+    def test_up_picks_the_simulator_boots_it_and_forwards_only_the_published_ports(self):           # Review Focus 2, as on Android
+        out, _err = self.up()
+        dev = self.device()
+        self.assertEqual((dev.backend, dev.udid, dev.api, dev.app, dev.serial, dev.adb_server, dev.ssh, dev.lease, dev.ports), ("mac-ssh", CHOSEN, 26, BUNDLE, None, None, "DEEP_QA_MAC_SSH", None, [41001, 41002]))
+        self.assertEqual(json.loads(out)["udid"], CHOSEN)
+        self.assertEqual(self.mac.simctl_calls()[0], ["list", "devices", "available", "-j"])
+        self.assertEqual([c for c in self.mac.simctl_calls() if c[0] != "list"], [["boot", CHOSEN], ["bootstatus", CHOSEN, "-b"]])
+        self.assertIn(CHOSEN, self.mac.booted)
+        tunnels = [e[1] for e in self.mac.timeline if e[0] == "spawn"]
+        self.assertEqual(len(tunnels), 1)
+        words = tunnels[0]
+        reverse = [words[i + 1] for i, word in enumerate(words) if word == "-R"]
+        self.assertEqual(sorted(reverse), sorted(kvm.forward(p) for p in (41001, 41002)))                          # the sandbox's published ports and nothing else
+        for word in ("-L", "-D", "-W", "-w", "-J"):
+            self.assertNotIn(word, words)
+        self.assertIn("ExitOnForwardFailure=yes", words)
+        self.assertIn("-N", words)
+        self.assertEqual(words[words.index("--") + 1], MAC)
+        self.assertEqual(dev.tunnels, [next(e[2]["pid"] for e in self.mac.timeline if e[0] == "spawn")])
+        self.assertTrue(macssh.is_our_tunnel(words))
+        self.assertFalse(macssh.is_our_tunnel(words + ["-L", kvm.forward(kvm.ADB_PORT)]))
+        self.assertFalse([w for w in self.mac.remotes() if "adb" in w[:1]])                    # no adb server, no adb reverse: the simulator shares the Mac's network
+
+    def test_reverse_forwards_only_published_ports_to_the_mac(self):
+        self.write_ports({"web": {"3000": 41001}, "db": {}})
+        self.up()
+        words = next(e[1] for e in self.mac.timeline if e[0] == "spawn")
+        self.assertEqual([words[i + 1] for i, word in enumerate(words) if word == "-R"], [kvm.forward(41001)])
+        self.assertEqual(self.device().ports, [41001])
+
+    def test_no_published_port_means_no_tunnel(self):
+        self.write_ports({})
+        self.up()
+        self.assertFalse([e for e in self.mac.timeline if e[0] == "spawn"])
+        self.assertEqual((self.device().tunnels, self.device().ports), ([], []))
+
+    def test_a_port_that_listens_beyond_the_macs_loopback_tears_everything_down(self):
+        self.mac.gateway = True
+        code, _out, err = self.call(device, "up", "--run", self.run_id, "--backend", "mac-ssh")
+        self.assertEqual(code, 4, err)
+        self.assertIn("GatewayPorts", err)
+        self.assertIsNone(self.device())
+        self.assertTrue([e for e in self.mac.timeline if e[0] == "kill"])                       # the tunnel is stopped
+        self.assertNotIn(CHOSEN, self.mac.booted)                                               # and the simulator shut down again
+        self.assertIn(["shutdown", CHOSEN], self.mac.simctl_calls())
+
+    def test_a_boot_that_failed_leaves_nothing_of_ours_so_nothing_is_shut_down(self):          # the simulator may be somebody else's by now
+        self.mac.codes["boot " + CHOSEN] = 149
+        code, _out, err = self.call(device, "up", "--run", self.run_id, "--backend", "mac-ssh")
+        self.assertEqual(code, 4, err)
+        self.assertNotIn("shutdown", [c[0] for c in self.mac.simctl_calls()])
+        self.assertIsNone(self.device())
+
+    def test_a_failed_boot_status_shuts_the_simulator_down_and_leaves_no_record(self):
+        self.mac.codes["bootstatus"] = 1
+        code, _out, err = self.call(device, "up", "--run", self.run_id, "--backend", "mac-ssh")
+        self.assertEqual(code, 4, err)
+        self.assertIsNone(self.device())
+        self.assertIn(["shutdown", CHOSEN], self.mac.simctl_calls())
+        self.assertNotIn("mac.example.test", err)                                                # what ssh printed (it names the host) is never repeated
+
+    def test_a_mac_without_a_runtime_is_refused_and_nothing_is_booted_created_or_downloaded(self):
+        self.mac.devices_text = json.dumps({"devices": {}})
+        code, _out, err = self.call(device, "up", "--run", self.run_id, "--backend", "mac-ssh")
+        self.assertEqual(code, 4, err)
+        self.assertIn("no iOS simulator runtime", err)
+        self.assertIn("-downloadPlatform iOS", err)
+        self.assertEqual(self.mac.simctl_calls(), [["list", "devices", "available", "-j"]])
+        self.assertFalse([w for w in self.mac.remotes() if "xcodebuild" in w[:1] or w[2:3] in (["create"], ["boot"])])
+        self.assertIsNone(self.device())
+
+    def test_the_options_of_an_emulator_are_refused(self):
+        for extra in (("--api", "35"), ("--save-snapshot",), ("--gpu", "guest"), ("--memory-mb", "4096"), ("--cores", "2")):
+            self.up(*extra, expect=2)
+        self.assertEqual(self.mac.timeline, [])
+
+    def test_a_lease_goes_with_a_remote_backend_only(self):
+        code, _out, err = self.call(device, "up", "--run", self.run_id, "--backend", "local-kvm", "--lease", "lease-one")
+        self.assertEqual(code, 2, err)
+
+    def test_the_scope_must_name_an_ios_app_and_a_bare_ip_is_not_a_host(self):
+        (self.root / ".deep-qa/scope.yml").write_text(SCOPE.replace("platform: ios", "platform: android"), encoding="utf-8")
+        self.assertIn("ios app target", self.call(device, "up", "--run", self.run_id, "--backend", "mac-ssh")[2])
+        (self.root / ".deep-qa/scope.yml").write_text(SCOPE, encoding="utf-8")
+        code, _out, err = self.call(device, "up", "--run", self.run_id, "--backend", "mac-ssh", environ={**self.environ, "DEEP_QA_MAC_SSH": "203.0.113.50"})
+        self.assertEqual(code, 4, err)
+        self.assertIn("bare IP address", err)
+        self.assertNotIn("203.0.113.50", err)
+        for value in ("", "-oProxyCommand=x", "a b"):
+            self.assertEqual(self.call(device, "up", "--run", self.run_id, "--backend", "mac-ssh", environ={**self.environ, "DEEP_QA_MAC_SSH": value})[0], 4, value)
+
+    def test_a_user_ssh_configuration_that_forwards_ports_is_refused_and_names_the_variable(self):
+        def runner(argv, **kw):
+            if argv[:2] == ["ssh", "-G"]:
+                return 0, "remoteforward 8080 127.0.0.1:8080\n", ""
+            return self.mac.runner(argv, **kw)
+        with mock.patch.object(kvm, "RUNNER", runner):
+            code, _out, err = self.call(device, "up", "--run", self.run_id, "--backend", "mac-ssh")
+        self.assertEqual(code, 4, err)
+        self.assertIn("DEEP_QA_MAC_SSH", err)
+        self.assertIn("RemoteForward", err)
+        self.assertEqual(self.mac.simctl_calls(), [])
+
+    def test_status_and_down_stop_the_simulator_the_tunnel_and_remove_the_runs_folders(self):
+        self.up()
+        pid = self.device().tunnels[0]
+        code, out, err = self.call(device, "status", "--run", self.run_id)
+        self.assertEqual(code, 0, err)
+        info = json.loads(out)
+        self.assertEqual((info["udid"], info["simulator_state"], info["tunnels_alive"]), (CHOSEN, "Booted", [True]))
+        self.assertNotIn(MAC, out)
+        code, out, err = self.call(device, "down", "--run", self.run_id)
+        self.assertEqual(code, 0, out + err)
+        self.assertIsNone(self.device())
+        self.assertNotIn(CHOSEN, self.mac.booted)
+        self.assertTrue([e for e in self.mac.timeline if e[0] == "kill" and e[1] == pid])
+        self.assertTrue([text for text in self.mac.removed if macssh.FOLDER % self.run_id in text])           # `deepqa-ios-<run>` goes with the run
+
+    def test_down_of_a_simulator_that_is_off_already_is_not_a_failure(self):
+        self.up()
+        self.mac.booted.clear()
+        self.mac.codes["shutdown"] = 149                                                          # simctl refuses to shut down a device that is shut down
+        code, out, err = self.call(device, "down", "--run", self.run_id)
+        self.assertEqual(code, 0, out + err)
+        self.assertIsNone(self.device())
+
+    def test_down_that_cannot_shut_the_simulator_down_keeps_the_record(self):
+        self.up()
+        self.mac.codes["shutdown"] = 1
+        code, _out, err = self.call(device, "down", "--run", self.run_id)
+        self.assertEqual(code, 4, err)
+        self.assertIn("simulator", err)
+        self.assertIsNotNone(self.device())
+        self.mac.codes.clear()
+        self.assertEqual(self.call(device, "down", "--run", self.run_id)[0], 0)
+
+    def test_nothing_of_the_mac_is_written_or_printed(self):
+        key = make_project(self, {"id_demo": ""}) / "id_demo"
+        lease.save_record(self.root, {"id": "lease-one", "kind": lease.KIND_APPLE, "zone": "fr-par-3", "run_id": self.run_id, "server_id": "srv-1", "name": "deepqa-%s-abcd" % self.run_id,
+                                      "ip": LEASED, "ssh_user": LEASE_LOGIN})
+        environ = {k: v for k, v in self.environ.items() if k != "DEEP_QA_MAC_SSH"}
+        environ["DEEP_QA_SSH_KEY"] = str(key)
+        code, out, err = self.call(device, "up", "--run", self.run_id, "--backend", "mac-ssh", "--lease", "lease-one", environ=environ)
+        self.assertEqual(code, 0, out + err)
+        dev = self.device()
+        self.assertEqual((dev.ssh, dev.lease), ("lease", "lease-one"))
+        self.assertNotIn(LEASED, json.dumps(dev.to_json()))
+        for argv in self.mac.runs():                                                          # a lease's Mac is reached with the lease's own pinned ssh options, or by its alias
+            if "-F" in argv and argv[argv.index("-F") + 1] != os.devnull:
+                self.assertEqual(argv[argv.index("--") + 1], "deepqa-lease-lease-one")        # the alias of a run-private configuration: no address on the command line
+                self.assertNotIn(LEASED, " ".join(argv))
+                config = Path(argv[argv.index("-F") + 1]).read_text(encoding="utf-8")
+                self.assertIn("HostName %s" % LEASED, config)
+                self.assertEqual(stat.S_IMODE(os.stat(argv[argv.index("-F") + 1]).st_mode), 0o600)
+            else:
+                self.assertEqual(argv[argv.index("-l") + 1], LEASE_LOGIN)
+                self.assertEqual(argv[argv.index("--") + 1], LEASED)
+                self.assertIn("UserKnownHostsFile=%s" % lease._hosts_path(self.root, "lease-one"), argv)
+        code, out2, err2 = self.call(device, "status", "--run", self.run_id, environ=environ)
+        self.assertEqual(code, 0, err2)
+        private = self.run_dir / "device/ssh_config"
+        self.assertEqual(stat.S_IMODE(os.stat(str(private)).st_mode), 0o600)                 # the one file that holds the address: private, in the run's own folder
+        written = "\n".join(p.read_bytes().decode("utf-8", "replace") for p in (self.root / ".deep-qa").rglob("*") if p.is_file() and p != private and p.name != "leases.json")
+        code, out3, err3 = self.call(device, "down", "--run", self.run_id, environ=environ)
+        self.assertEqual(code, 0, out3 + err3)
+        self.assertIn("lease.py delete --lease lease-one", out3)
+        self.assertFalse(private.exists())                                                    # and `down` removes it
+        for text in (out, err, out2, err2, out3, err3, written):
+            for secret in (LEASED, LEASE_LOGIN):
+                self.assertNotIn(secret, text)
+
+    def test_the_alias_configuration_leaves_room_for_a_proxy_command_and_adds_none(self):
+        host = kvm.Host("lease", "lease-one", [], LEASED, {"user": LEASE_LOGIN, "key": "/keys/id_demo", "known_hosts": "/keys/known_hosts"})
+        text = host.alias_config()
+        self.assertNotIn("ProxyCommand", text)
+        self.assertEqual(host.alias_extra(), [])
+
+        class Gateway(kvm.Host):
+            def alias_extra(self):
+                return ["ProxyCommand ssh -W %h:%p gateway.example.test"]
+        gateway = Gateway("lease", "lease-one", [], LEASED, {"user": LEASE_LOGIN, "key": "/keys/id_demo", "known_hosts": "/keys/known_hosts"})
+        self.assertIn("    ProxyCommand ssh -W %h:%p gateway.example.test\n", gateway.alias_config())
+        self.assertEqual(text.splitlines()[0], "Host deepqa-lease-lease-one")
+
+    def test_a_lease_of_another_kind_or_run_is_not_a_mac(self):
+        for change in ({"kind": lease.KIND_METAL, "zone": "fr-par-2"}, {"run_id": "20200101-000000-abcd"}, {"deleted_at": "2026-12-12T00:00:00Z"}, {"ip": None}):
+            with self.subTest(change):
+                lease.save_record(self.root, {"id": "lease-one", "kind": lease.KIND_APPLE, "zone": "fr-par-3", "run_id": self.run_id, "server_id": "srv-1", "name": "deepqa-%s-abcd" % self.run_id,
+                                              "ip": LEASED, "ssh_user": LEASE_LOGIN, **change})
+                code, _out, err = self.call(device, "up", "--run", self.run_id, "--backend", "mac-ssh", "--lease", "lease-one", environ={**self.environ, "DEEP_QA_SSH_KEY": "/keys/id_demo"})
+                self.assertEqual(code, 4, err)
+                self.assertNotIn(LEASED, err)
+
+
+class Listeners(unittest.TestCase):
+    def test_netstat_output_is_read_by_address_and_port(self):
+        text = ("Active Internet connections (including servers)\n"
+                "Proto Recv-Q Send-Q  Local Address          Foreign Address        (state)\n"
+                "tcp4       0      0  127.0.0.1.41001        *.*                    LISTEN\n"
+                "tcp6       0      0  ::1.41002              *.*                    LISTEN\n"
+                "tcp4       0      0  *.41003                *.*                    LISTEN\n"
+                "tcp4       0      0  192.0.2.7.22           198.51.100.4.50000     ESTABLISHED\n")
+        self.assertEqual(macssh.parse_listeners(text), {41001: ["127.0.0.1"], 41002: ["::1"], 41003: ["*"]})
+
+
+# ---------------------------------------------------------------- the commands on the app, guarded
+
+class Guarded(Base):
+    def setUp(self):
+        super().setUp()
+        self.dev = self.plant_device()
+
+    def tail(self, argv):
+        return argv[argv.index("--") + 1:]
+
+    def judge(self, confirmed=True):
+        if confirmed:
+            confirm_scope(self.root, self.run_id)
+        return qa_guard.Judge(self.root, qa_guard.load_state(self.root), self.run_id, None)
+
+    def dry(self, module, *args, environ=None):
+        code, out, err = self.call(module, *args, "--dry-run", environ=environ)
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.mac.runs(), [], "a dry run runs nothing")
+        return json.loads(out)["commands"]
+
+    def test_dry_run_commands_pass_the_real_gate(self):                                  # plan 3 ruling J1
+        self.build_ios()
+        cases = [("screenshot", device, ("screenshot", "--run", self.run_id, "--out", str(self.run_dir / "evidence/ios/home.png")), "observe"),
+                 ("launch", device, ("launch", "--run", self.run_id), "mutate"),
+                 ("reset", device, ("reset", "--run", self.run_id), "mutate"),
+                 ("install", maestro_cmd, ("install", "--run", self.run_id), "mutate")]
+        planned = []
+        for name, module, args, wanted in cases:
+            commands = self.dry(module, *args)
+            self.assertTrue(commands, name)
+            planned += [(name, argv, wanted) for argv in commands]
+        unconfirmed = self.judge(confirmed=False)
+        for name, argv, _wanted in planned:                                              # the gate asks while the human has not confirmed the scope
+            command, cls = argv[argv.index("--") + 1:], argv[argv.index("--class") + 1]
+            if cls != "observe":
+                self.assertEqual(qa_guard._gate(unconfirmed, command, "app:" + BUNDLE, cls)[0]["reason"], "scope-unconfirmed", name)
+        confirmed = self.judge()                                                         # a new judge: the confirmation is read once per judge
+        classes = {}
+        for name, argv, wanted in planned:
+            command, cls = argv[argv.index("--") + 1:], argv[argv.index("--class") + 1]
+            classes.setdefault(name, []).append(cls)
+            self.assertEqual(argv[argv.index("--surface") + 1], "ios", name)
+            self.assertEqual(argv[argv.index("--target") + 1], "app:" + BUNDLE, name)
+            self.assertEqual(command[0], "ssh", name)
+            remote = unwrap(command[-1])
+            self.assertEqual(remote[:2], ["xcrun", "simctl"], name)
+            self.assertEqual(remote[3], CHOSEN, name)                                    # the simulator is named by its UDID
+            self.assertIsNone(qa_guard._gate(confirmed, command, "app:" + BUNDLE, cls)[0], (name, cls))
+            self.assertEqual(qa_guard._gate(confirmed, command, "app:" + OTHER, cls)[0]["reason"], "out-of-scope", name)
+            if cls != "observe":                                                         # the declared class is the least there is: a lower one is refused
+                self.assertEqual(qa_guard._gate(confirmed, command, "app:" + BUNDLE, "observe")[0]["reason"], "class-too-low", name)
+        self.assertEqual(classes, {"screenshot": ["observe"], "launch": ["mutate"], "reset": ["mutate", "mutate"], "install": ["mutate"]})
+        self.assertEqual(self.mac.runs(), [])
+
+    def test_the_maestro_dry_run_passes_the_real_gate_and_names_the_simulator(self):
+        self.write_flow()
+        commands = self.dry(maestro_cmd, "test", "--run", self.run_id, "--flow", "flows/login.yaml", "--role", "alice", "--where", "mac")
+        self.assertEqual(len(commands), 1)
+        argv = commands[0]
+        command = self.tail(argv)
+        confirmed = self.judge()
+        cls = argv[argv.index("--class") + 1]
+        self.assertEqual(cls, "mutate")
+        self.assertIsNone(qa_guard._gate(confirmed, command, "app:" + BUNDLE, cls)[0])
+        self.assertEqual(qa_guard._gate(confirmed, command, "app:" + BUNDLE, "observe")[0]["reason"], "class-too-low")
+        self.assertEqual(qa_guard._gate(confirmed, command, "app:" + OTHER, cls)[0]["reason"], "out-of-scope")
+        for secret in (USER_VALUE, SECRET_VALUE):
+            self.assertNotIn(secret, json.dumps(commands))
+
+    def test_every_simctl_call_of_the_wrappers_names_the_simulator(self):
+        self.build_ios()
+        (self.run_dir / "evidence/ios").mkdir(parents=True)
+        for module, args in ((device, ("launch",)), (device, ("reset",)), (maestro_cmd, ("install",)), (device, ("screenshot", "--out", str(self.run_dir / "evidence/ios/home.png")))):
+            code, out, err = self.call(module, args[0], "--run", self.run_id, *args[1:])
+            self.assertEqual(code, 0, out + err)
+        seen = [c for c in self.mac.simctl_calls() if c[0] != "list"]
+        self.assertEqual([c[0] for c in seen], ["launch", "terminate", "uninstall", "install", "io"])
+        for call in seen:
+            self.assertEqual(call[1], CHOSEN, call)
+
+    def build_ios(self, bundle=BUNDLE, sha=None):
+        mobile = self.run_dir / "mobile"
+        mobile.mkdir(exist_ok=True)
+        common.write_json_atomic(mobile / build_app.IOS_RESULT_FILE, {"schema": build_app.IOS_SCHEMA, "ipa": "mobile/app.ipa", "sha256": sha or "0" * 64, "bundle_id": bundle,
+                                                                      "framework": "expo", "where": "mac", "dirty": False, "app_on_mac": "%s/Shop.app" % (macssh.FOLDER % self.run_id), "warnings": []})
+
+    def write_flow(self, docs=None):
+        path = self.root / "flows/login.yaml"
+        path.write_text("# a flow\n", encoding="utf-8")
+        self.docs = docs or [{"appId": BUNDLE, "name": "login"}, ["launchApp", {"tapOn": "Sign in"}, {"inputText": "${MAESTRO_USERNAME}"}, {"inputText": "${MAESTRO_PASSWORD}"}, {"assertVisible": "Welcome"}]]
+        patcher = mock.patch.object(app_model, "RUNNER", self.yq)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def yq(self, argv, **kw):
+        argv = [str(w) for w in argv]
+        if argv[:3] == ["docker", "image", "inspect"]:
+            return 0, "", ""
+        return 0, "".join(json.dumps(doc, indent=2) + "\n" for doc in self.docs), ""
+
+    def test_reset_uninstalls_and_an_android_only_command_is_refused(self):
+        code, out, err = self.call(device, "reset", "--run", self.run_id)
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual([c[0] for c in self.mac.simctl_calls()], ["terminate", "uninstall"])
+        self.assertEqual(json.loads(out)["reset"], "uninstall")
+        self.assertEqual(self.call(device, "reset", "--run", self.run_id, "--snapshot")[0], 2)
+        self.assertEqual(self.call(device, "shell", "--run", self.run_id, "--", "getprop")[0], 2)
+        self.assertEqual(self.call(device, "dump", "--run", self.run_id)[0], 2)
+
+    def test_the_screenshot_is_fetched_from_the_mac_and_removed_there(self):
+        target = self.run_dir / "evidence/ios/home.png"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        code, out, err = self.call(device, "screenshot", "--run", self.run_id, "--out", str(target))
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(target.read_bytes(), self.mac.png)
+        self.assertEqual(json.loads(out), {"screenshot": str(target)})
+        io_call = [c for c in self.mac.simctl_calls() if c[0] == "io"][0]
+        self.assertEqual(io_call[:3], ["io", CHOSEN, "screenshot"])
+        self.assertTrue(io_call[3].startswith(macssh.FOLDER % self.run_id + "/shot-"))      # relative to the login's home: no login name
+        self.assertFalse(os.path.isabs(io_call[3]))
+        self.assertTrue([w for w in self.mac.remotes() if w[:2] == ["rm", "-f"] and w[-1] == io_call[3]])
+        self.assertEqual(sorted(p.name for p in target.parent.iterdir()), ["home.png"])        # no temporary file is left behind
+        self.assertEqual(self.call(device, "screenshot", "--run", self.run_id, "--out", "/tmp/elsewhere.png")[0], 2)
+
+    def test_a_tunnel_that_is_gone_stops_the_guarded_commands(self):
+        self.plant_device(tunnels=[9999], ports=[41001])
+        code, _out, err = self.call(device, "launch", "--run", self.run_id)
+        self.assertEqual(code, 4, err)
+        self.assertIn("tunnel", err)
+        self.assertEqual(self.mac.runs(), [])
+
+
+# ---------------------------------------------------------------- the simulator build
+
+class IosBuild(Base):
+    def setUp(self):
+        super().setUp()
+        patcher = mock.patch.object(provision, "release_target", wraps=provision.release_target)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def build(self, *extra, expect=0, environ=None):
+        code, out, err = self.call(build_app, "build-ios-simulator", "--run", self.run_id, *extra, environ=environ)
+        self.assertEqual(code, expect, out + err)
+        return out, err
+
+    def scripts(self):
+        return self.mac.stdin_of
+
+    def steps(self):
+        return [text for text in self.mac.stdin_of if text.startswith('D="$HOME"/deepqa-build')]
+
+    def test_ios_build_uses_a_copy_and_only_tracked_files(self):
+        out, _err = self.build()
+        pipes = [e for e in self.mac.timeline if e[0] == "pipe"]
+        self.assertEqual(len(pipes), 1)
+        producer, consumer = pipes[0][1], pipes[0][2]
+        self.assertEqual(producer, ["git", "-c", "core.fsmonitor=false", "archive", "HEAD"])           # tracked files of the commit only: no untracked file, no .env
+        shipped = unwrap(consumer[-1])
+        self.assertEqual(shipped[:2], ["/bin/sh", "-c"])
+        line = shipped[2]
+        folder = "deepqa-build-" + self.run_id
+        self.assertIn("mkdir -m 0700 -- %s" % folder, line)
+        self.assertIn("tar -x --no-same-owner -f - -C %s" % folder, line)                              # into a folder of the Mac, never into the owner's tree
+        self.assertIn("rm -rf -- %s/.deep-qa" % folder, line)                                          # the state folder never reaches the build
+        self.assertEqual(consumer[consumer.index("--") + 1], MAC)
+        self.assertEqual([e for e in self.mac.timeline if e[0] == "pipe" and e[1][0] != "git"], [])
+        self.assertTrue([text for text in self.mac.removed if folder in text])                        # the copy on the Mac is removed afterwards
+        self.assertFalse((self.run_dir / "device/ssh_config").exists())
+        result = json.loads(out)
+        self.assertEqual((result["bundle_id"], result["framework"], result["where"], result["dirty"]), (BUNDLE, "expo", "mac", False))
+        self.assertEqual((self.run_dir / "mobile" / build_app.IPA_FILE).read_bytes(), self.mac.ipa)
+        self.assertEqual(result["sha256"], hashlib.sha256(self.mac.ipa).hexdigest())
+        self.assertEqual(result["app_on_mac"], "%s/Shop.app" % (macssh.FOLDER % self.run_id))
+        self.assertEqual(json.loads((self.run_dir / "mobile" / build_app.IOS_RESULT_FILE).read_text()), result)
+        self.assertFalse([p for p in (self.run_dir / "mobile").iterdir() if p.name.startswith(".")])     # no temporary file is left
+        self.assertTrue(self.mac.ipa.startswith(b"PK"))
+
+    def test_the_steps_of_an_expo_build_run_in_order_in_the_copy_with_a_clean_environment(self):
+        self.build()
+        steps = self.steps()
+        self.assertEqual(len(steps), 4)
+        kinds = [("npm ci --ignore-scripts" in s, "expo prebuild --platform ios --no-install" in s, "pod install" in s, "xcodebuild" in s) for s in steps]
+        self.assertEqual(kinds, [(True, False, False, False), (False, True, False, False), (False, False, True, False), (False, False, False, True)])
+        for text in steps:
+            self.assertIn("env -i HOME=\"$HOME\"", text)                                                  # an allow-listed environment
+            self.assertIn("cd \"$D\"/", text)
+            self.assertIn("alarm shift", text)                                                           # macOS has no timeout(1): the limit is perl's alarm
+            self.assertNotIn("SCW_", text)
+            self.assertNotIn("DEEP_QA", text)
+            self.assertIn("EXPO_NO_TELEMETRY=1", text)
+            self.assertIn("COCOAPODS_DISABLE_STATS=true", text)
+        self.assertIn("node_modules/.bin/expo", steps[1])                                                 # the project's own expo, never npx
+        self.assertNotIn("npx", " ".join(steps))
+        xcodebuild = steps[3]
+        for word in ("-workspace Shop.xcworkspace", "-scheme Shop", "-configuration Release", "-sdk iphonesimulator", "-derivedDataPath %s" % build_app.IOS_DERIVED, "CODE_SIGNING_ALLOWED=NO"):
+            self.assertIn(word, xcodebuild)
+        self.assertNotIn("Pods.xcworkspace", xcodebuild)
+        self.assertIn("deepqa-build-%s" % self.run_id, xcodebuild)
+        self.assertEqual(xcodebuild.split("cd \"$D\"/")[1].split(" ")[0], "ios")                               # in the ios folder of the copy
+
+    def test_expo_and_react_native_build_release_so_the_bundle_is_embedded_and_native_builds_debug(self):      # live run, Task 16: a Debug build showed "No script URL provided"
+        self.assertEqual([build_app.ios_configuration(f) for f in ("expo", "react-native", "native", "flutter")], ["Release", "Release", "Debug", "Debug"])
+        self.assertEqual(build_app.ios_products("Release"), build_app.IOS_DERIVED + "/Build/Products/Release-iphonesimulator")
+        self.assertEqual(build_app.ios_products("Debug"), build_app.IOS_DERIVED + "/Build/Products/Debug-iphonesimulator")
+
+    def test_react_native_flutter_and_native_projects_have_their_own_steps(self):
+        expected = {"react-native": ["npm ci", "pod install", "xcodebuild"], "flutter": ["build ios --simulator"], "native": ["xcodebuild"], "native with a Podfile": ["pod install", "xcodebuild"]}
+        for framework, wanted in expected.items():
+            with self.subTest(framework):
+                self.mac.podfile = framework.endswith("Podfile")
+                self.mac.stdin_of.clear()
+                self.mac.timeline.clear()
+                source = {"react-native": "react-native", "flutter": "flutter", "native": "native-ios", "native with a Podfile": "native-ios"}[framework]
+                common.write_json_atomic(self.root / ".deep-qa/cache/surfaces.json", {"surfaces": [{"surface": "ios", "framework": source, "path": "apps/shop", "ids": {"ios": BUNDLE}}]})
+                self.mac.facts = "xcode=1\nnode=1\npod=1\nflutter=1\nfree_kb=%d\n" % (50 * 1024 ** 2)
+                self.build()
+                steps = self.steps()
+                self.assertEqual(len(steps), len(wanted), steps)
+                for text, needle in zip(steps, wanted):
+                    self.assertIn(needle, text)
+                if framework == "flutter":
+                    self.assertIn("flutter --suppress-analytics build ios --simulator", steps[0])
+                    self.assertIn("FLUTTER_SUPPRESS_ANALYTICS=true", steps[0])
+                    self.assertNotIn("--disable-analytics", " ".join(steps))                             # the persistent setting would write the user's own
+                    self.assertEqual(json.loads((self.run_dir / "mobile" / build_app.IOS_RESULT_FILE).read_text())["flutter_version"], "3.99.0")
+
+    def test_ios_bundle_id_must_match_the_scope_app(self):                                                 # Review Focus 5
+        self.mac.plutil = OTHER
+        out, err = self.build(expect=4)
+        self.assertIn(OTHER, err)
+        self.assertIn("not of the scope's app", err)
+        self.assertEqual(os.listdir(str(self.run_dir / "mobile")) if (self.run_dir / "mobile").is_dir() else [], [])      # nothing written
+        self.assertFalse([e for e in self.mac.timeline if e[0] == "fetch"])                                # and nothing fetched from the Mac
+        self.assertTrue([text for text in self.mac.removed if "deepqa-build-" in text])                    # the Mac's copy is removed on a failure too
+
+    def test_a_fetched_ipa_of_another_app_is_refused_even_when_the_mac_said_it_was_the_right_one(self):
+        self.mac.ipa = make_ipa(bundle=OTHER)
+        out, err = self.build(expect=4)
+        self.assertIn("not of the scope's app", err)
+        self.assertEqual(os.listdir(str(self.run_dir / "mobile")) if (self.run_dir / "mobile").is_dir() else [], [])
+
+    def test_a_checksum_that_differs_is_exit_5_and_writes_nothing(self):
+        self.mac.sha = "f" * 64
+        out, err = self.build(expect=5)
+        self.assertIn("checksum", err)
+        self.assertEqual(os.listdir(str(self.run_dir / "mobile")) if (self.run_dir / "mobile").is_dir() else [], [])
+
+    def test_the_app_is_exactly_one_and_the_scope_must_name_an_ios_app(self):
+        for apps in ([], ["A.app", "B.app"], ["../x.app"]):
+            self.mac.apps = apps
+            _out, err = self.build(expect=4)
+            self.assertIn(".app", err)
+        self.mac.apps = ["Shop.app"]
+        for listing in ([], ["A.xcworkspace", "B.xcworkspace"], ["Pods.xcworkspace"]):
+            self.mac.listing = listing
+            self.assertIn("exactly one", self.build(expect=4)[1])
+        (self.root / ".deep-qa/scope.yml").write_text(SCOPE.replace("platform: ios", "platform: android"), encoding="utf-8")
+        self.assertIn("ios app target", self.build(expect=4)[1])
+
+    def test_a_failed_step_is_exit_4_with_its_name_the_copy_is_removed_and_the_hang_is_stopped(self):
+        self.mac.step_codes["expo prebuild"] = 3
+        self.mac.step_tail = "error: prebuild failed\n"
+        _out, err = self.build(expect=4)
+        self.assertIn("step expo prebuild failed (exit 3)", err)
+        self.assertIn("error: prebuild failed", err)
+        self.assertTrue([text for text in self.mac.removed if "deepqa-build-" in text])
+        self.assertEqual(os.listdir(str(self.run_dir / "mobile")) if (self.run_dir / "mobile").is_dir() else [], [])
+        self.mac.step_codes.clear()
+        self.mac.step_codes["xcodebuild"] = 142                                                           # perl's alarm (SIGALRM) after the limit
+        def slow():
+            slow.now += 4000.0
+            return slow.now
+        slow.now = 0.0
+        with mock.patch.object(build_app, "CLOCK", slow):
+            self.mac.timeline.clear()
+            _out, err = self.build(expect=124)
+        self.assertIn("ran past its time limit", err)
+        self.assertTrue([text for text in self.mac.stdin_of if "pkill" in text and "/deepqa-build-%s/" % self.run_id in text])      # what the step started is stopped, by the folder's exact name
+
+    def test_the_preflight_names_what_the_mac_lacks_and_nothing_is_shipped(self):
+        for facts, needle in (("xcode=0\nnode=1\npod=1\nflutter=0\nfree_kb=99999999\n", "xcodebuild does not answer"), ("xcode=1\nnode=0\npod=1\nflutter=0\nfree_kb=99999999\n", "node and npm"),
+                              ("xcode=1\nnode=1\npod=0\nflutter=0\nfree_kb=99999999\n", "pod is not available"), ("xcode=1\nnode=1\npod=1\nflutter=0\nfree_kb=100\n", "free on the Mac")):
+            self.mac.facts = facts
+            _out, err = self.build(expect=4)
+            self.assertIn(needle, err)
+            self.assertFalse([e for e in self.mac.timeline if e[0] == "pipe"], needle)
+        self.mac.facts = "xcode=1\nnode=1\npod=1\nflutter=0\nfree_kb=99999999\n"
+        self.mac.sdks = "iOS SDKs:\n\tiOS 26.1\t-sdk iphoneos26.1\n"
+        self.assertIn("lists no iOS Simulator SDK", self.build(expect=4)[1])
+
+    def test_where_is_mac_never_local_and_a_lease_is_named_by_its_id(self):
+        for value in ("local", "lease:x", "mac:", "mac:a b", "elsewhere"):
+            self.assertEqual(self.call(build_app, "build-ios-simulator", "--run", self.run_id, "--where", value)[0], 2, value)
+        self.assertEqual(self.mac.timeline, [])
+        self.assertIsNone(build_app.parse_mac_where(None))
+        self.assertIsNone(build_app.parse_mac_where("mac"))
+        self.assertEqual(build_app.parse_mac_where("mac:lease-one"), "lease-one")
+
+    def test_the_mac_of_the_devices_run_builds_when_there_is_one(self):
+        self.plant_device()
+        self.build()
+        self.assertEqual(self.device().udid, CHOSEN)
+        with mock.patch.dict(os.environ, {k: v for k, v in self.environ.items() if k != "DEEP_QA_MAC_SSH"}, clear=True):
+            code, _out, err = self.call(build_app, "build-ios-simulator", "--run", self.run_id, environ={k: v for k, v in self.environ.items() if k != "DEEP_QA_MAC_SSH"})
+        self.assertEqual(code, 4, err)                                                                    # the device's Mac is named by DEEP_QA_MAC_SSH: gone, so no host
+        self.assertIn("DEEP_QA_MAC_SSH", err)
+
+    def test_the_android_commands_stay_strict_about_their_app(self):
+        # an iOS target whose id is also an Android applicationId is not an Android target
+        self.assertEqual(devstate.ios_app(self.root, None), BUNDLE)
+        with self.assertRaises(Stop) as caught:
+            build_app.resolve_app(self.root, self.run_id, None)
+        self.assertEqual(caught.exception.code, 4)
+        self.assertIn("no android app target", caught.exception.message)
+        with self.assertRaises(Stop):
+            build_app.resolve_app(self.root, self.run_id, "ios-app")
+        apk = self.root / "app-debug.apk"
+        apk.write_bytes(b"PK-apk")
+        for args in (("preflight",), ("build-android-debug",), ("build-android-debug", "--apk", "app-debug.apk")):
+            code, out, err = self.call(build_app, args[0], "--run", self.run_id, *args[1:])
+            self.assertEqual(code, 4, (args, out, err))
+            self.assertIn("no android app target", err)
+            self.assertFalse((self.run_dir / "mobile" / build_app.APK_FILE).exists())
+        self.assertEqual(self.mac.runs(), [])
+        self.plant_device()                                                                              # and the device of an iOS run is not an Android device
+        with self.assertRaises(Stop) as caught:
+            build_app.resolve_app(self.root, self.run_id, None)
+        self.assertEqual(caught.exception.code, 4)
+        self.assertIn("iOS simulator", caught.exception.message)
+        self.assertEqual(self.call(build_app, "build-android-debug", "--run", self.run_id)[0], 4)
+        self.assertFalse((self.run_dir / "mobile" / build_app.APK_FILE).exists())
+        self.assertEqual(build_app.resolve_flow_app(self.root, self.run_id), BUNDLE)                    # only the flow check reads both
+        devstate.remove(self.root, self.run_id)
+        self.assertEqual(build_app.resolve_flow_app(self.root, self.run_id), BUNDLE)
+
+    def test_a_flow_check_still_prefers_the_android_app_when_the_scope_has_one(self):
+        both = SCOPE.replace("targets:\n", "targets:\n  - id: android-app\n    kind: app\n    match: com.example.droid\n    env: local\n    classes: [observe, mutate, active-scan]\n    platform: android\n    backends: []\n")
+        (self.root / ".deep-qa/scope.yml").write_text(both, encoding="utf-8")
+        self.assertEqual(build_app.resolve_flow_app(self.root, self.run_id), "com.example.droid")
+
+    def test_the_android_build_still_finds_the_android_project(self):
+        common.write_json_atomic(self.root / ".deep-qa/cache/surfaces.json", {"surfaces": [{"surface": "android", "framework": "native-android", "path": "app", "ids": {"android": BUNDLE}},
+                                                                                       {"surface": "ios", "framework": "native-ios", "path": "ios", "ids": {"ios": BUNDLE}}]})
+        android = build_app.find_project(self.root, BUNDLE, lambda rel: rel.endswith("gradlew"))
+        self.assertEqual((android.framework, android.rel), ("native", "app"))
+        ios = build_app.find_project(self.root, BUNDLE, lambda rel: False, "ios")
+        self.assertEqual((ios.framework, ios.rel, ios.gradle_rel), ("native", "ios", None))
+
+    def test_an_ipa_is_read_without_unpacking_it(self):
+        path = self.root / "a.ipa"
+        path.write_bytes(make_ipa())
+        self.assertEqual(build_app.ipa_bundle_id(path), BUNDLE)
+        path.write_bytes(make_ipa(binary=False))
+        self.assertEqual(build_app.ipa_bundle_id(path), BUNDLE)
+        for data in (b"PK-not-a-zip", b"", make_ipa(extra=("Payload/Other.app/Info.plist",)), make_ipa().replace(b"Info.plist", b"Info.xxxxx"), make_ipa(bundle="a b")):
+            path.write_bytes(data)
+            with self.assertRaises(Stop):
+                build_app.ipa_bundle_id(path)
+
+
+class ScriptsKeepTheirStdin(Base):
+    """A script reaches the Mac as `/bin/bash -s`, which reads the rest of it from the same pipe: a child that reads standard input would swallow the lines after it (the tail of the log,
+    the exit code). Run for real, with children that do read it."""
+
+    def machine(self):
+        host = kvm.Host("DEEP_QA_MAC_SSH", None, [], MAC)
+        return build_app.MacMachine(self.root, self.run_id, host, None, self.environ, LOCK, [])
+
+    def bash(self, text, home, path=None):
+        env = {"HOME": str(home), "PATH": path or os.environ["PATH"], "LANG": "C"}
+        return subprocess.run(["bash", "-s"], input=text, capture_output=True, text=True, timeout=60, env=env, cwd="/")
+
+    def test_a_step_whose_child_reads_standard_input_still_reports_its_tail_and_its_exit_code(self):
+        machine = self.machine()
+        home = make_project(self, {})
+        (home / machine.rdir / "sub").mkdir(parents=True)
+        step = build_app.Step("demo", ("sh", "-c", "cat > /dev/null; echo child-ran; exit 7"), "sub", 30)
+        done = self.bash(machine.step_script(step), home)
+        self.assertEqual((done.returncode, done.stdout, done.stderr), (7, "child-ran\n--- the lines of the log that name an error\n", ""))
+        self.assertIn("< /dev/null", machine.step_script(step))
+        broken = self.bash(machine.step_script(step).replace(" < /dev/null", ""), home)                 # the control: without the redirect the lines after the child are gone
+        self.assertNotEqual((broken.returncode, broken.stdout), (7, "child-ran\n--- the lines of the log that name an error\n"))
+        ok = self.bash(machine.step_script(build_app.Step("demo", ("sh", "-c", "cat > /dev/null; echo fine"), "sub", 30)), home)
+        self.assertEqual((ok.returncode, ok.stdout), (0, "fine\n"))
+        self.assertEqual(self.bash(machine.step_script(build_app.Step("demo", ("true",), "missing", 30)), home).returncode, 97)
+
+    def test_a_failed_step_also_names_the_error_lines_of_its_log_and_a_good_one_does_not(self):               # live run, Task 16: the tail alone ended in notes
+        machine = self.machine()
+        home = make_project(self, {})
+        (home / machine.rdir / "sub").mkdir(parents=True)
+        noisy = "echo '    export CLANG_WARN_OBJC_ROOT_CLASS=YES_ERROR'; echo 'note: a run script will run: error: not'; i=0; while [ $i -lt 400 ]; do echo note-line-$i; i=$((i+1)); done; echo 'x.swift:3:1: error: cannot find boom in scope'; i=0; while [ $i -lt 400 ]; do echo trailing-note-$i; i=$((i+1)); done; exit 65"
+        done = self.bash(machine.step_script(build_app.Step("demo", ("sh", "-c", noisy), "sub", 30)), home)
+        self.assertEqual(done.returncode, 65)
+        self.assertIn("--- the lines of the log that name an error\nx.swift:3:1: error: cannot find boom in scope\n", done.stdout)
+        self.assertNotIn("export CLANG", done.stdout.split("name an error", 1)[1])                   # settings that happen to end in ERROR and notes are not error lines
+        self.assertNotIn("note: a run script", done.stdout.split("name an error", 1)[1])
+        ok = self.bash(machine.step_script(build_app.Step("demo", ("sh", "-c", "echo 'a: error: not a failure'"), "sub", 30)), home)
+        self.assertEqual((ok.returncode, "name an error" in ok.stdout), (0, False))
+
+    def test_every_other_script_of_the_build_runs_to_its_end_with_commands_that_read_standard_input(self):
+        machine = self.machine()
+        stubs = make_project(self, {})
+        home = make_project(self, {})
+        (home / machine.rdir / "ios").mkdir(parents=True)
+        for name in ("xcodebuild", "plutil", "flutter", "shasum", "pkill", "ditto", "zip"):
+            stub = stubs / name
+            stub.write_text("#!/bin/sh\ncat > /dev/null\necho stub-%s\n" % name, encoding="utf-8")
+            stub.chmod(0o755)
+        path = "%s:%s" % (stubs, os.environ["PATH"])
+        seen = []
+        machine.script = lambda text, timeout: seen.append(text) or (0, "")
+        for call in (machine.facts, lambda: machine.has_file("Podfile"), lambda: machine.listing("ios"), lambda: machine.app_names("ios"), lambda: machine.bundle_id("ios", "Shop.app"),
+                     lambda: machine.package("ios", "Shop.app"), machine.sha256, machine.flutter_version, machine.kill_build, machine.remove):
+            try:
+                call()
+            except Stop:
+                pass                                                  # the canned answer is empty: only the script's text matters here
+        self.assertEqual(len(seen), 10)
+        for text in seen:
+            body = text.replace("/usr/bin/zip", str(stubs / "zip"))
+            if "exit 0" in body:
+                body = body.replace("exit 0", "")
+            done = self.bash(body + "echo END\n", home, path)
+            self.assertTrue(done.stdout.rstrip().endswith("END"), (text, done.stdout, done.stderr))     # the last line ran: nothing after a child was swallowed
+        for external in ("xcodebuild -version", "ditto --", "-qry", "plutil -extract", "--version --machine", "shasum -a 256", "pkill -u"):
+            for text in seen:
+                for line in text.splitlines():
+                    if external in line:
+                        self.assertIn("/dev/null", line.split(external, 1)[1] if external != "xcodebuild -version" else line, line)
+
+
+# ---------------------------------------------------------------- Maestro on the Mac
+
+class MaestroOnMac(Guarded):
+    def setUp(self):
+        super().setUp()
+        self.steps = []
+        self.write_flow()
+        report = (FIXTURES / "maestro/report.xml").read_text(encoding="utf-8")
+        self.mac.maestro_tar = make_tar({"./report.xml": report.encode("utf-8"), "./artifacts/2026-12-12_120000/login/commands.json": b"[]",
+                                         "./artifacts/2026-12-12_120000/login/logs/maestro.log": b"maestro finished\n"})
+        patcher = mock.patch.object(maestro_cmd, "RUN", self.step)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def step(self, argv, env, cwd, timeout, log):
+        argv = [str(w) for w in argv]
+        self.steps.append((argv, dict(env)))
+        Path(log).write_text("maestro finished\n", encoding="utf-8")
+        return 0
+
+    def test_maestro_on_the_mac_targets_the_simulator_udid_and_fetches_junit(self):
+        code, out, err = self.call(maestro_cmd, "test", "--run", self.run_id, "--flow", "flows/login.yaml", "--role", "alice", "--where", "mac")
+        self.assertEqual(code, 0, out + err)
+        argv, env = self.steps[0]
+        command = argv[argv.index("--") + 1:]
+        self.assertEqual(argv[argv.index("--surface") + 1], "ios")
+        self.assertEqual(argv[argv.index("--class") + 1], "mutate")
+        self.assertEqual(command[0], "ssh")
+        remote = unwrap(command[-1])
+        self.assertEqual(remote[:2], [".", "./deepqa-maestro-%s-1/env.sh" % self.run_id])                  # the environment file is sourced, then Maestro replaces the shell
+        self.assertEqual(remote[2:4], ["&&", "exec"])
+        maestro = remote[4]
+        self.assertTrue(maestro.endswith("maestro/bin/maestro"), maestro)
+        self.assertFalse(os.path.isabs(maestro))                                                          # relative to the login's home on the Mac
+        self.assertIn("darwin", json.dumps(LOCK["tools"]["maestro"]["assets"]))
+        tail = remote[5:]
+        self.assertEqual(tail[:4], ["--device", CHOSEN, "test", "--format"])                              # the global --device comes before `test`
+        self.assertEqual(tail[tail.index("--format") + 1], "junit")
+        for option in ("--output", "--test-output-dir", "--debug-output"):
+            self.assertTrue(tail[tail.index(option) + 1].startswith("deepqa-maestro-%s-1/" % self.run_id), option)
+        self.assertEqual(tail[-1], "deepqa-maestro-%s-1/flows/login.yaml" % self.run_id)
+        for word in ("--analyze", "-e", "--shard-all"):
+            self.assertNotIn(word, tail)
+        # the report and the artifacts come back into the run's folder, and the run's folder on the Mac is removed
+        folder = self.run_dir / "mobile/maestro/1"
+        self.assertTrue((folder / "report.xml").is_file())
+        self.assertTrue((folder / "artifacts/2026-12-12_120000/login/logs/maestro.log").is_file())
+        self.assertFalse((folder / maestro_cmd.FETCH_NAME).exists())
+        summary = json.loads(out)
+        self.assertEqual((summary["tool"], summary["where"]), ("maestro", "mac"))
+        removals = [w for w in self.mac.remotes() if w[:3] == ["rm", "-rf", "--"]]
+        self.assertEqual(removals[-1][3], "deepqa-maestro-%s-1" % self.run_id)
+        notes = [json.loads(line) for line in (self.run_dir / "ledger.jsonl").read_text().splitlines() if '"scanner"' in line] if (self.run_dir / "ledger.jsonl").exists() else []
+        self.assertTrue(all(n.get("surface", "ios") == "ios" for n in notes))
+
+    def test_the_role_values_reach_the_mac_only_through_a_private_file(self):
+        self.call(maestro_cmd, "test", "--run", self.run_id, "--flow", "flows/login.yaml", "--role", "alice", "--where", "mac")
+        everything = json.dumps([e[1:3] if e[0] == "pipe" else e[1] for e in self.mac.timeline if e[0] in ("run", "pipe", "fetch", "spawn")] + self.steps)    # the argv of every process: standard input is the file's way in
+        for value in (USER_VALUE, SECRET_VALUE):
+            self.assertNotIn(value, everything)                                                           # no argv, no environment of a process here
+        env_text = [t for t in self.mac.stdin_of if "export MAESTRO_PASSWORD" in t]
+        self.assertEqual(len(env_text), 1)
+        self.assertIn("export MAESTRO_PASSWORD=%s" % shlex.quote(SECRET_VALUE), env_text[0])
+        self.assertIn("export MAESTRO_CLI_NO_ANALYTICS=1", env_text[0])
+        self.assertIn("export JAVA_HOME=\"$HOME/.cache/deep-qa/tools/temurin-jdk/", env_text[0])
+        self.assertIn("Contents/Home", env_text[0])
+        blob = [shlex.split(argv[-1])[2] for argv in self.mac.runs() if argv[0] == "ssh" and argv[-1].startswith("/bin/sh -c 'umask 077")]
+        self.assertTrue(blob and "mkdir -m 0700" in blob[0] and "cat > " in blob[0])                       # the folder is private and the file is made under umask 077
+        for text in (self.everything_written(), (self.run_dir / "mobile/maestro/1/run.log").read_text(encoding="utf-8")):
+            for value in (USER_VALUE, SECRET_VALUE):
+                self.assertNotIn(value, text)
+
+    def test_a_flow_that_typed_a_role_value_keeps_no_image(self):
+        self.mac.maestro_tar = make_tar({"./report.xml": (FIXTURES / "maestro/report.xml").read_bytes(), "./artifacts/t/login/screenshots/step-001.png": b"\x89PNG secret on screen"})
+        self.call(maestro_cmd, "test", "--run", self.run_id, "--flow", "flows/login.yaml", "--role", "alice", "--where", "mac")
+        self.assertEqual(list((self.run_dir / "mobile/maestro/1").rglob("*.png")), [])
+
+    def test_a_tar_from_the_mac_that_leaves_its_folder_is_refused_and_the_run_still_ends_cleanly(self):
+        link = tarfile.TarInfo("./artifacts/link")
+        link.type = tarfile.SYMTYPE
+        link.linkname = "/etc/passwd"
+        self.mac.maestro_tar = make_tar({"../escape.txt": b"x"}, [(link, None)])
+        code, out, err = self.call(maestro_cmd, "test", "--run", self.run_id, "--flow", "flows/login.yaml", "--where", "mac")
+        summary = json.loads(out)
+        self.assertEqual(summary["status"], "failed", out + err)                                         # no report was reached: a failed run, never a pass
+        self.assertIn("nothing could be fetched", summary["error"])
+        self.assertFalse((self.run_dir / "mobile/maestro/escape.txt").exists())
+        self.assertFalse((self.run_dir / "mobile/maestro/1/report.xml").exists())
+        self.assertTrue([w for w in self.mac.remotes() if w[:3] == ["rm", "-rf", "--"]])                   # the Mac's folder is removed anyway
+
+    def test_a_flow_is_checked_against_the_ios_bundle_id_with_or_without_a_simulator(self):
+        for planted in (True, False):
+            if not planted:
+                devstate.remove(self.root, self.run_id)
+            code, out, err = self.call(maestro_cmd, "check", "--run", self.run_id, "--flow", "flows/login.yaml")
+            self.assertEqual(code, 0, out + err)
+            self.assertEqual(json.loads(out)["flow"], "login")
+        self.write_flow([{"appId": OTHER, "name": "login"}, ["launchApp"]])
+        self.assertEqual(self.call(maestro_cmd, "check", "--run", self.run_id, "--flow", "flows/login.yaml")[0], 4)
+
+    def run_fetching(self, data):
+        self.mac.maestro_tar = data
+        code, out, err = self.call(maestro_cmd, "test", "--run", self.run_id, "--flow", "flows/login.yaml", "--where", "mac")
+        folder = self.run_dir / "mobile/maestro/1"
+        self.assertEqual(code, 0, out + err)                                                          # an allowed exit code, never a traceback (exit 1)
+        summary = json.loads(out)
+        self.assertEqual(summary["status"], "failed", out)                                           # the run's record is written, and it is a failed run, never a pass
+        self.assertIn("nothing could be fetched", summary["error"])
+        for name in (maestro_cmd.FETCH_NAME, maestro_cmd.UNPACKED, "report.xml", "artifacts"):         # nothing of a bad tar is kept, and no temporary file is left
+            self.assertFalse((folder / name).exists(), name)
+        self.assertTrue([w for w in self.mac.remotes() if w[:3] == ["rm", "-rf", "--"]])
+        return err
+
+    def test_the_fetch_is_bounded_on_the_mac_and_a_larger_stream_is_refused(self):
+        report = (FIXTURES / "maestro/report.xml").read_bytes()
+        with mock.patch.object(macssh, "FETCH_LIMIT", 600):
+            err = self.run_fetching(make_tar({"./report.xml": report, "./artifacts/video.mp4": b"v" * 4000}))
+        self.assertIn("size limit of the fetch", err)
+        fetches = [e[1] for e in self.mac.timeline if e[0] == "fetch"]
+        self.assertEqual(len(fetches), 1)
+        line = shlex.split(fetches[0][-1])[2]
+        self.assertIn("| head -c %d" % 601, line)                                                    # the remote stream stops one byte past the limit
+        self.assertTrue(line.startswith("tar -c -f - --exclude ./env.sh --exclude ./flows -C deepqa-maestro-%s-1 ." % self.run_id))
+
+    def test_an_empty_a_truncated_or_a_mid_member_tar_is_a_failed_run_and_keeps_nothing(self):
+        report = (FIXTURES / "maestro/report.xml").read_bytes()
+        whole = make_tar({"./report.xml": report, "./artifacts/big.bin": b"b" * 9000})
+        for label, data in (("empty", b""), ("a header only", whole[:300]), ("cut inside a member", whole[:512 + -(-len(report) // 512) * 512 + 512 + 3000]), ("garbage", b"not a tar at all" * 100)):
+            with self.subTest(label):
+                self.mac.timeline.clear()
+                shutil.rmtree(str(self.run_dir / "mobile/maestro"), ignore_errors=True)
+                err = self.run_fetching(data)
+                self.assertIn("unpack check", err)
+                self.assertIn("not a readable tar", err)
+
+    def test_a_tar_with_a_name_the_run_already_has_is_refused_whole(self):
+        err = self.run_fetching(make_tar({"./report.xml": (FIXTURES / "maestro/report.xml").read_bytes(), "./typed.json": b"{}"}))
+        self.assertIn("has already", err)
+        self.assertEqual(json.loads((self.run_dir / "mobile/maestro/1/typed.json").read_text())["schema"], "deep-qa/maestro-typed@1")           # the run's own file is not replaced
+
+    def test_where_mac_is_for_a_simulator_only(self):
+        self.plant_device(backend="local-kvm", serial="emulator-5554", api=35, adb_server=5037, ssh=None, udid=None)
+        self.assertEqual(self.call(maestro_cmd, "test", "--run", self.run_id, "--flow", "flows/login.yaml", "--where", "mac")[0], 2)
+        self.assertEqual(self.mac.runs(), [])
+
+    def test_a_flow_of_another_app_is_refused_on_ios_as_on_android(self):
+        self.write_flow([{"appId": OTHER, "name": "login"}, ["launchApp"]])
+        code, _out, err = self.call(maestro_cmd, "test", "--run", self.run_id, "--flow", "flows/login.yaml", "--where", "mac")
+        self.assertEqual(code, 4, err)
+        self.assertIn("another app", err)
+        self.assertEqual(self.steps, [])
+        self.assertEqual([e for e in self.mac.timeline if e[0] == "pipe"], [])                           # nothing was copied to the Mac
+
+    def test_install_reads_the_bundle_id_again_on_the_mac_and_installs_nothing_of_another_app(self):
+        self.build_ios()
+        self.mac.timeline.clear()
+        code, out, err = self.call(maestro_cmd, "install", "--run", self.run_id)
+        self.assertEqual(code, 0, out + err)
+        place = "%s/Shop.app" % (macssh.FOLDER % self.run_id)
+        remotes = self.mac.remotes()
+        self.assertEqual(remotes[0], ["plutil", "-extract", "CFBundleIdentifier", "raw", "-o", "-", place + "/Info.plist"])
+        guarded = [argv for argv in self.mac.runs() if "qa_guard.py" in " ".join(argv[:3])]
+        self.assertEqual(len(guarded), 1)
+        self.assertEqual(unwrap(guarded[0][-1]), ["xcrun", "simctl", "install", CHOSEN, place])
+        self.mac.plutil = OTHER
+        self.mac.timeline.clear()
+        code, _out, err = self.call(maestro_cmd, "install", "--run", self.run_id)
+        self.assertEqual(code, 4, err)
+        self.assertEqual([argv for argv in self.mac.runs() if "qa_guard.py" in " ".join(argv[:3])], [])
+        self.build_ios(bundle=OTHER)
+        self.assertEqual(self.call(maestro_cmd, "install", "--run", self.run_id)[0], 4)
+        self.assertEqual(self.call(maestro_cmd, "install", "--run", self.run_id, "--apk", "x.apk")[0], 2)
+
+    def test_install_refuses_a_record_that_names_another_place(self):
+        self.build_ios()
+        record = json.loads((self.run_dir / "mobile" / build_app.IOS_RESULT_FILE).read_text())
+        for place in ("/Applications/Safari.app", "deepqa-ios-other/Shop.app", "%s/../x.app" % (macssh.FOLDER % self.run_id), "%s/a b;rm.app" % (macssh.FOLDER % self.run_id), None):
+            common.write_json_atomic(self.run_dir / "mobile" / build_app.IOS_RESULT_FILE, {**record, "app_on_mac": place})
+            self.assertEqual(self.call(maestro_cmd, "install", "--run", self.run_id)[0], 5, place)
+        self.assertEqual([argv for argv in self.mac.runs() if "qa_guard.py" in " ".join(argv[:3])], [])
+
+    def test_install_without_a_build_says_so(self):
+        code, _out, err = self.call(maestro_cmd, "install", "--run", self.run_id)
+        self.assertEqual(code, 4, err)
+        self.assertIn("build-ios-simulator", err)
+
+
+# ---------------------------------------------------------------- what comes back from the Mac
+
+class Untar(unittest.TestCase):
+    def unpack(self, data):
+        folder = make_project(self, {})
+        archive = folder / "in.tar"
+        archive.write_bytes(data)
+        target = folder / "out"
+        target.mkdir()
+        return target, lambda **kw: macssh.safe_untar(archive, target, **kw)
+
+    def test_regular_files_and_folders_are_unpacked_new(self):
+        target, run = self.unpack(make_tar({"./report.xml": b"<x/>", "artifacts/a/b.txt": b"b"}))
+        self.assertEqual(run(), 2)
+        self.assertEqual((target / "report.xml").read_bytes(), b"<x/>")
+        self.assertEqual((target / "artifacts/a/b.txt").read_bytes(), b"b")
+        self.assertEqual(os.stat(str(target / "report.xml")).st_mode & 0o777, 0o600)
+
+    def test_everything_else_is_refused(self):
+        def special(kind, name="x", link="/etc/passwd"):
+            info = tarfile.TarInfo(name)
+            info.type = kind
+            info.linkname = link
+            return (info, None)
+        for label, data in (("a parent folder", make_tar({"../x": b"x"})), ("an absolute name", make_tar({"/" + "etc/x": b"x"})), ("a nested parent", make_tar({"a/../../x": b"x"})),
+                            ("a symbolic link", make_tar({}, [special(tarfile.SYMTYPE)])), ("a hard link", make_tar({}, [special(tarfile.LNKTYPE, link="report.xml")])),
+                            ("a device", make_tar({}, [special(tarfile.CHRTYPE)])), ("a fifo", make_tar({}, [special(tarfile.FIFOTYPE)])), ("a backslash", make_tar({"a\\b": b"x"}))):
+            target, run = self.unpack(data)
+            with self.assertRaises(Stop, msg=label):
+                run()
+            self.assertEqual(list(target.rglob("*")) if label != "a nested parent" else [], [] if label != "a nested parent" else [], label)
+        target, run = self.unpack(make_tar({"a": b"1", "b": b"2", "c": b"3"}))
+        with self.assertRaises(Stop):
+            run(max_members=2)
+        target, run = self.unpack(make_tar({"a": b"12345"}))
+        with self.assertRaises(Stop):
+            run(max_bytes=4)
+
+    def test_a_damaged_tar_is_a_stop_and_never_a_tarfile_error(self):
+        whole = make_tar({"a": b"1" * 9000})
+        for data in (b"", b"x" * 20, whole[:700], whole[:512 + 3000]):
+            target, run = self.unpack(data)
+            with self.assertRaises(Stop) as caught:
+                run()
+            self.assertEqual(caught.exception.code, 4)
+            self.assertIn("not a readable tar", caught.exception.message)
+
+    def test_a_file_that_is_there_is_never_written_through(self):
+        target, run = self.unpack(make_tar({"report.xml": b"new"}))
+        outside = target.parent / "outside.txt"
+        outside.write_text("keep", encoding="utf-8")
+        os.symlink(str(outside), str(target / "report.xml"))
+        with self.assertRaises((Stop, OSError)):
+            run()
+        self.assertEqual(outside.read_text(encoding="utf-8"), "keep")
+
+
+# ---------------------------------------------------------------- the doctor
+
+class DoctorMac(unittest.TestCase):
+    def run_doctor(self, environ, probe=True, ssh=(0, DEVICES_TEXT)):
+        calls = []
+
+        def runner(argv):
+            calls.append(list(argv))
+            if argv[0] == "ssh":
+                return ssh
+            return 127, ""
+        result = doctor.run_checks(make_project(self, {}), environ, which=lambda name: None, runner=runner, host=doctor.Host("Linux", "n/a", 100.0, 16.0),
+                                   skills_dir=make_project(self, {}), probe=probe, surfaces=set())
+        return result, calls
+
+    def test_doctor_reports_ios_backends_static_mac_ssh_and_never_the_host(self):
+        result, calls = self.run_doctor({"DEEP_QA_MAC_SSH": MAC})
+        ios = result["capabilities"]["ios"]
+        self.assertEqual((ios["status"], ios["backends"]), ("ok", ["static", "mac-ssh"]))
+        self.assertEqual(result["checks"]["mac_ios"]["status"], "ok")
+        self.assertIn("3 iOS runtime(s) and 10 iPhone simulator(s)", result["checks"]["mac_ios"]["detail"])
+        mac_calls = [c for c in calls if c[0] == "ssh" and c[-1] == doctor.MAC_IOS_COMMAND]
+        self.assertEqual(len(mac_calls), 1)
+        self.assertEqual(mac_calls[0][-3], "--")
+        self.assertEqual(mac_calls[0][-2], MAC)                                                           # the target only after `--`
+        self.assertEqual(shlex.split(doctor.MAC_IOS_COMMAND), ["/bin/sh", "-c", "xcrun simctl list devices available -j"])
+        for text in (json.dumps(result), doctor.render_text(result)):
+            for secret in ("mac.example.test", "tester"):
+                self.assertNotIn(secret, text)
+        without = self.run_doctor({})[0]
+        self.assertEqual((without["capabilities"]["ios"]["status"], without["capabilities"]["ios"]["backends"]), ("limited", ["static"]))
+        self.assertEqual((without["checks"]["mac_ios"]["status"], without["checks"]["mac_ssh"]["status"]), ("missing", "missing"))
+
+    def test_without_probe_the_mac_is_set_and_not_asked(self):
+        result, calls = self.run_doctor({"DEEP_QA_MAC_SSH": MAC}, probe=False)
+        self.assertEqual(result["checks"]["mac_ios"]["detail"], "set, not probed (use --probe)")
+        self.assertEqual([c for c in calls if c[0] == "ssh"], [])
+        self.assertEqual(result["capabilities"]["ios"]["backends"], ["static", "mac-ssh"])
+
+    def test_a_mac_that_has_no_simulator_is_not_a_backend(self):
+        for ssh, needle in (((255, ""), "exit 255"), ((0, ""), "no iOS simulator runtime"), ((0, json.dumps({"devices": {}})), "no iOS simulator runtime"),
+                            ((0, json.dumps({"devices": {"com.apple.CoreSimulator.SimRuntime.iOS-26-2": [{"name": "iPad Air", "udid": "1"}]}})), "no iPhone simulator")):
+            with self.subTest(needle):
+                result, _calls = self.run_doctor({"DEEP_QA_MAC_SSH": MAC}, ssh=ssh)
+                self.assertEqual(result["checks"]["mac_ios"]["status"], "fail")
+                self.assertIn(needle, result["checks"]["mac_ios"]["detail"])
+                self.assertEqual(result["capabilities"]["ios"]["backends"], ["static"])
+                self.assertNotIn("mac.example.test", json.dumps(result))
+
+    def test_the_check_ids_name_the_new_row(self):
+        self.assertEqual(doctor.CHECK_IDS[doctor.CHECK_IDS.index("mac_ssh") + 1], "mac_ios")
+        self.assertEqual(tuple(self.run_doctor({})[0]["checks"]), doctor.CHECK_IDS)
+
+
+# ---------------------------------------------------------------- the darwin pins
+
+class DarwinPins(unittest.TestCase):
+    PLATFORMS = ("linux-x86_64", "linux-aarch64", "darwin-arm64")
+    TOOLS = ("temurin-jdk", "maestro")
+
+    def lock(self):
+        return copy.deepcopy(LOCK)
+
+    def test_darwin_assets_are_checked_like_linux_ones(self):
+        for name in self.TOOLS:
+            entry = LOCK["tools"][name]
+            self.assertIn("ios", entry["surfaces"], name)
+            self.assertEqual(sorted(entry["assets"]), sorted(self.PLATFORMS), name)
+            for key in self.PLATFORMS:
+                asset = entry["assets"][key]
+                self.assertRegex(asset["sha256"], r"^[0-9a-f]{64}$", (name, key))
+                self.assertIn(asset["sha256_source"], ("recorded", "vendor"), (name, key))
+                self.assertIn(asset["archive"], ("tar.gz", "zip"), (name, key))
+                self.assertTrue(asset["url"].startswith("https://github.com/"), (name, key))
+        jdk = LOCK["tools"]["temurin-jdk"]
+        self.assertEqual(jdk["assets"]["darwin-arm64"]["url"], "https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.21.1%2B2/OpenJDK17U-jdk_aarch64_mac_hotspot_17.0.21.1_2.tar.gz")
+        self.assertEqual(jdk["assets"]["darwin-arm64"]["sha256"], "2a88ccb044a8fb00957be93245da6357c11b55717511509d147cbcc5d93b2109")      # Adoptium's API, 2026-12-12
+        self.assertEqual(jdk["assets"]["darwin-arm64"]["path"], jdk["assets"]["linux-x86_64"]["path"])
+        self.assertEqual(jdk["bins"]["java"]["darwin-arm64"], "Contents/Home/bin/java")                                                       # a Mac's JDK is a bundle
+        maestro = LOCK["tools"]["maestro"]
+        self.assertEqual({k: maestro["assets"][k]["sha256"] for k in self.PLATFORMS}, {k: "ccc536679ed35e3a84b7e9e5c364f2371204c291fb331fec8c00e3e496dda5ff" for k in self.PLATFORMS})
+        self.assertEqual(len({maestro["assets"][k]["url"] for k in self.PLATFORMS}), 1)                                                      # one archive for every platform
+        base = {"DEEP_QA_TOOLS_DIR": "/__tools__"}
+        self.assertTrue(str(provision.java_home(LOCK, base, "darwin-arm64")).endswith("jdk-17.0.21.1+2/Contents/Home"))
+        self.assertTrue(str(provision.java_home(LOCK, base, "linux-x86_64")).endswith("jdk-17.0.21.1+2"))
+        self.assertEqual(provision.release_target("maestro", LOCK, base, "darwin-arm64"), provision.release_target("maestro", LOCK, base, "linux-x86_64"))
+
+    def test_the_lock_check_refuses_the_same_faults_for_every_platform(self):
+        faults = {"a short digest": lambda a: a.update(sha256="a" * 63), "no digest": lambda a: a.pop("sha256"), "an upper case digest": lambda a: a.update(sha256="A" * 64),
+                  "an unknown archive kind": lambda a: a.update(archive="rar"), "an unsafe path": lambda a: a.update(path="../x"), "a missing path": lambda a: a.pop("path")}
+        for name in ("temurin-jdk",):
+            for key in self.PLATFORMS:
+                for label, fault in faults.items():
+                    lock = self.lock()
+                    fault(lock["tools"][name]["assets"][key])
+                    with self.assertRaises(provision.IntegrityError, msg=(name, key, label)):
+                        provision._check_release_entry(name, lock["tools"][name])
+        for key in self.PLATFORMS:                                                                       # an archive for every platform: one platform may not differ
+            for field, value in (("url", "https://example.test/maestro.zip"), ("sha256", "b" * 64), ("path", "other")):
+                lock = self.lock()
+                lock["tools"]["maestro"]["assets"][key][field] = value
+                with self.assertRaises(provision.IntegrityError, msg=(key, field)):
+                    provision._check_release_entry("maestro", lock["tools"]["maestro"])
+        lock = self.lock()                                                                               # a Mac build is pinned only for a tool that serves iOS
+        lock["tools"]["temurin-jdk"]["surfaces"] = ["android"]
+        with self.assertRaises(provision.IntegrityError):
+            provision._check_release_entry("temurin-jdk", lock["tools"]["temurin-jdk"])
+        lock = self.lock()
+        del lock["tools"]["temurin-jdk"]["assets"]["linux-aarch64"]                                       # both Linux platforms are required: the Mac's is the optional one
+        with self.assertRaises(provision.IntegrityError):
+            provision._check_release_entry("temurin-jdk", lock["tools"]["temurin-jdk"])
+        lock = self.lock()
+        del lock["tools"]["temurin-jdk"]["assets"]["darwin-arm64"]
+        provision._check_release_entry("temurin-jdk", lock["tools"]["temurin-jdk"])
+
+    def test_the_download_is_verified_against_the_pinned_digest_on_a_mac_as_on_linux(self):
+        from test_provision import make_zip
+        listing = {"jdk-17.0.21.1+2/Contents/Home/bin/java": (b"#!/bin/sh\n", 0o755), "jdk-17.0.21.1+2/Contents/Home/release": (b'JAVA_VERSION="17.0.21"\n', 0o644)}
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w:gz") as bundle:
+            for name, (data, mode) in listing.items():
+                info = tarfile.TarInfo(name)
+                info.size, info.mode = len(data), mode
+                bundle.addfile(info, io.BytesIO(data))
+        data = buffer.getvalue()
+        lock = self.lock()
+        for asset in lock["tools"]["temurin-jdk"]["assets"].values():
+            asset["sha256"] = hashlib.sha256(data).hexdigest()
+        tools_dir = make_project(self, {})
+        env = {"DEEP_QA_TOOLS_DIR": str(tools_dir)}
+        served = []
+
+        def fake(url, dest, limit):
+            served.append(url)
+            dest.write_bytes(data)
+        mac = (mock.patch.object(provision.platform, "system", lambda: "Darwin"), mock.patch.object(provision.platform, "machine", lambda: "arm64"))
+        with mock.patch.object(provision, "DOWNLOAD", fake), mock.patch.object(provision, "load_lock", lambda *a, **k: lock), mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO()):
+            with mac[0], mac[1]:
+                self.assertEqual(provision.main(["install", "--tool", "temurin-jdk", "--yes"], environ=env), 0)
+                self.assertEqual(served, [lock["tools"]["temurin-jdk"]["assets"]["darwin-arm64"]["url"]])
+                self.assertTrue(provision.bin_path("temurin-jdk", "java", lock, env).as_posix().endswith("Contents/Home/bin/java"))
+            lock["tools"]["temurin-jdk"]["assets"]["darwin-arm64"]["sha256"] = "c" * 64                  # a download that is not the pinned one is refused, as on Linux
+            shutil.rmtree(str(tools_dir / "temurin-jdk"), ignore_errors=True)
+            with mac[0], mac[1]:
+                self.assertEqual(provision.main(["install", "--tool", "temurin-jdk", "--yes"], environ=env), 5)
+            self.assertFalse((tools_dir / "temurin-jdk").exists() and any((tools_dir / "temurin-jdk").rglob("java")))
+
+    def test_the_mac_toolchain_is_the_darwin_one_under_the_logins_home(self):
+        env = macssh.tools_env(LOCK)
+        self.assertTrue(env["JAVA_HOME"].startswith(kvm.HOME_MARK + "/") and env["JAVA_HOME"].endswith("jdk-17.0.21.1+2/Contents/Home"), env["JAVA_HOME"])
+        self.assertTrue(env["MAESTRO"].endswith("maestro/maestro/bin/maestro") or env["MAESTRO"].endswith("/bin/maestro"), env["MAESTRO"])
+        self.assertEqual(env["MAESTRO_CLI_NO_ANALYTICS"], "1")
+        self.assertEqual(env["DO_NOT_TRACK"], "1")
+        self.assertEqual(maestro_cmd.mac_maestro_path(LOCK), env["MAESTRO"].replace(kvm.HOME_MARK + "/", ""))
+        text = maestro_cmd.mac_env_text(LOCK, {"MAESTRO_USERNAME": "it's me"})
+        self.assertIn("export MAESTRO_USERNAME='it'\"'\"'s me'", text)
+        self.assertTrue(text.endswith("\n"))
+
+
+if __name__ == "__main__":
+    unittest.main()

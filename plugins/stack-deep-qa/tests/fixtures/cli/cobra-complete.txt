@@ -1,0 +1,5 @@
+completion	Generate the autocompletion script for the specified shell
+config	Read and write the configuration
+help	Help about any command
+serve	Run the shop server
+:4

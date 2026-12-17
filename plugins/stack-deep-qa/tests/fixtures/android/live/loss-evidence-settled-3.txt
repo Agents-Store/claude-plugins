@@ -1,0 +1,139 @@
+== the device log, lines about adbd, lmkd, deaths and the boot (44 of them, the last 60)
+12-12 14:11:25.613   461  5125 I adbd    : host-17: connection terminated: write failed
+12-12 14:11:25.614   461   461 I adbd    : host-17: offline
+12-12 14:11:25.614   461   461 I adbd    : destroying transport host-17
+12-12 14:11:25.614   461   461 I adbd    : BlockingConnectionAdapter(host-17): stopping
+12-12 14:11:25.615   461  5124 I adbd    : host-17: read failed: Success
+12-12 14:11:25.615   461   461 I adbd    : BlockingConnectionAdapter(host-17): stopped
+12-12 14:11:25.615   461   461 I adbd    : BlockingConnectionAdapter(host-17): destructing
+12-12 14:11:25.615   461   461 I adbd    : BlockingConnectionAdapter(host-17): already stopped
+12-12 14:11:26.257   461  5340 I adbd    : host-18: read thread spawning
+12-12 14:11:26.257   461  5341 I adbd    : host-18: write thread spawning
+12-12 14:11:26.257   461   461 I adbd    : host-18: already offline
+12-12 14:11:26.257   461   461 I adbd    : authentication not required
+12-12 14:11:26.864   582   614 I ActivityManager: Killing 5285:dev.mobile.maestro/u0a214 (adj 0): stop dev.mobile.maestro due to deletePackageX
+12-12 14:11:26.912   461   461 I adbd    : Remote process closed the socket (on MSG_PEEK)
+12-12 14:11:26.913   380   380 I Zygote  : Process 5285 exited due to signal 9 (Killed)
+12-12 14:11:27.127     0     0 I binder  : undelivered transaction 430471, process died.
+12-12 14:11:26.943   582  1826 V UiAutomationManager: UiAutomation service owner died
+12-12 14:11:26.989   582   582 D OomAdjuster: Not killing cached processes
+12-12 14:11:27.340     0     0 I servicemanager: Caller(pid=582,uid=1000,sid=u:r:system_server:s0) Since 'android.system.virtualizationmaintenance' could not be found trying to start it as a lazy AIDL service. (if it's not configured to be a lazy service, it may be stuck starting or still starting).
+12-12 14:11:27.237   582   593 I system_server: Background concurrent mark compact GC freed 17MB AllocSpace bytes, 42(1180KB) LOS objects, 45% free, 28MB/52MB, paused 6.412ms,2.856ms total 292.805ms
+12-12 14:11:27.252   582   595 W system_server: ApkAssets: Deleting an ApkAssets object '<empty> and /product/priv-app/Velvet/Velvet.apk' with 1 weak references
+12-12 14:11:27.256   582   595 W system_server: ApkAssets: Deleting an ApkAssets object '<empty> and ZGVtbyByZXNwb25zZSBib2R5.apk' with 1 weak references
+12-12 14:11:27.257   582   595 W system_server: ApkAssets: Deleting an ApkAssets object '<empty> and /product/app/GoogleTTS/GoogleTTS.apk' with 1 weak references
+12-12 14:11:27.258   582   595 W system_server: ApkAssets: Deleting an ApkAssets object '<empty> and <app folder>/~~AWZPX8i0oQERDSn5RVqlaA==/dev.mobile.maestro-RXlWGhYU_qB-qNj0_gPIsg==/base.apk' with 1 weak references
+12-12 14:11:27.266   582   595 W system_server: ApkAssets: Deleting an ApkAssets object '<empty> and /system/priv-app/InputDevices/InputDevices.apk' with 1 weak references
+12-12 14:11:27.267   582   595 W system_server: ApkAssets: Deleting an ApkAssets object '<empty> and /system_ZGVtbyByZXNwb25zZSBib2R5.apk' with 1 weak references
+12-12 14:11:27.267   582   595 W system_server: ApkAssets: Deleting an ApkAssets object '/product/overlay/AccessibilityMenu__sdk_gphone64_x86_64__auto_generated_rro_product.apk' with 1 weak references
+12-12 14:11:27.268   582   595 W system_server: ApkAssets: Deleting an ApkAssets object '<empty> and /product/app/talkback/talkback.apk' with 1 weak references
+12-12 14:11:27.269   582   595 W system_server: ApkAssets: Deleting an ApkAssets object 'ZGVtbyByZXNwb25zZSBib2R5.apk' with 1 weak references
+12-12 14:11:27.269   582   595 W system_server: ApkAssets: Deleting an ApkAssets object '<empty> and ZGVtbyByZXNwb25zZSBib2R5.apk' with 1 weak references
+12-12 14:11:27.271   582   595 W system_server: ApkAssets: Deleting an ApkAssets object '<empty> and /product/app/Drive/Drive.apk' with 1 weak references
+12-12 14:11:27.272   582   595 W system_server: ApkAssets: Deleting an ApkAssets object '<empty> and ZGVtbyByZXNwb25zZSBib2R5.apk' with 1 weak references
+12-12 14:11:27.681   582   593 I system_server: Background concurrent mark compact GC freed 10MB AllocSpace bytes, 26(700KB) LOS objects, 47% free, 26MB/50MB, paused 3.310ms,3.012ms total 241.370ms
+12-12 14:11:27.682   582   595 W system_server: ApkAssets: Deleting an ApkAssets object '<empty> and /product/priv-app/PrebuiltGmsCore/PrebuiltGmsCore.apk' with 1 weak references
+12-12 14:11:27.686   582   595 W system_server: ApkAssets: Deleting an ApkAssets object '<empty> and ZGVtbyByZXNwb25zZSBib2R5.apk' with 1 weak references
+12-12 14:11:27.687   582   595 W system_server: ApkAssets: Deleting an ApkAssets object '<empty> and /product/app/GoogleTTS/GoogleTTS.apk' with 1 weak references
+12-12 14:11:27.688   582   595 W system_server: ApkAssets: Deleting an ApkAssets object '<empty> and /system/priv-app/InputDevices/InputDevices.apk' with 1 weak references
+12-12 14:11:27.688   582   595 W system_server: ApkAssets: Deleting an ApkAssets object '<empty> and /system_ZGVtbyByZXNwb25zZSBib2R5.apk' with 1 weak references
+12-12 14:11:27.688   582   595 W system_server: ApkAssets: Deleting an ApkAssets object '/product/overlay/AccessibilityMenu__sdk_gphone64_x86_64__auto_generated_rro_product.apk' with 1 weak references
+12-12 14:11:27.688   582   595 W system_server: ApkAssets: Deleting an ApkAssets object '<empty> and /product/app/talkback/talkback.apk' with 1 weak references
+12-12 14:11:27.688   582   595 W system_server: ApkAssets: Deleting an ApkAssets object 'ZGVtbyByZXNwb25zZSBib2R5.apk' with 1 weak references
+12-12 14:11:27.689   582   595 W system_server: ApkAssets: Deleting an ApkAssets object '<empty> and ZGVtbyByZXNwb25zZSBib2R5.apk' with 1 weak references
+12-12 14:11:27.689   582   595 W system_server: ApkAssets: Deleting an ApkAssets object '<empty> and /product/app/Drive/Drive.apk' with 1 weak references
+12-12 14:11:27.692   582   595 W system_server: ApkAssets: Deleting an ApkAssets object '<empty> and ZGVtbyByZXNwb25zZSBib2R5.apk' with 1 weak references
+== on the leased machine (exit 0)
+== uptime and memory
+ 14:11:30 up 27 min,  3 users,  load average: 2.72, 4.44, 3.71
+               total        used        free      shared  buff/cache   available
+Mem:          193368        5797      178612           4       10297      187571
+== adb server log
+12-12 14:04:20.661  8941  8941 I adb     : adb.cpp:1288 adb server killed by remote request
+12-12 14:04:20.677  8941  8941 I adb     : blame_kill.cpp:283 kill-server process callchain
+12-12 14:04:20.677  8941  8941 I adb     : blame_kill.cpp:297 pid:10647 cmdline:adb kill-server
+12-12 14:04:20.677  8941  8941 I adb     : blame_kill.cpp:297 pid:10614 cmdline:bash -c export ANDROID_AVD_HOME="$HOME"/.cache/deep-qa/tools/.android/avd; export ANDROID_HOME="$HOME"/.cache/deep-qa/tools/android-sdk/api35; export ANDROID_USER_HOME="$HOME"/.cache/deep-qa/tools/.android; export DO_NOT_TRACK=1; export EXPO_NO_TELEMETRY=1; export JAVA_HOME="$HOME"/.cache/deep-qa/tools/temurin-jdk/17.0.21.1_2/jdk-192.0.2.1+2; export MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED=true; export MAESTRO_CLI_NO_ANALYTICS=1; export MAESTRO_DISABLE_UPDATE_CHECK=true; export SEMGREP_ENABLE_VERSION_CHECK=0; export SEMGREP_SEND_METRICS=off; export PATH="$HOME"/.cache/deep-qa/tools/android-sdk/api35/platform-tools:"$HOME"/.cache/deep-qa/tools/android-sdk/api35/emulator:"$HOME"/.cache/deep-qa/tools/android-sdk/api35/cmdline-tools/latest/bin:"$HOME"/.cache/deep-qa/tools/temurin-jdk/17.0.21.1_2/jdk-192.0.2.1+2/bin:"$PATH"; for p in 8949; do if tr '\0' ' ' < /proc/$p/cmdline 2>/dev/null | grep -q -E '^([^ ]*/)?(emulator[A-Za-z0-9_.-]*|qemu-system-[A-Za-z0-9_.-]*) (.* )?-avd deepqa( |$)'; then adb -s emulator-5554 emu kill >/dev/null 2>&1; sleep 5; if tr '\0' ' ' < /proc/$p/cmdline 2>/dev/null | grep -q -E '^([^ ]*/)?(emulator[A-Za-z0-9_.-]*|qemu-system-[A-Za-z0-9_.-]*) (.* )?-avd deepqa( |$)'; then kill $p; fi; fi; done; adb kill-server >/dev/null 2>&1
+12-12 14:04:20.678  8941  8941 I adb     : transport.cpp:1127 kicking transport 0x7b13b40016a0 emulator-5554
+12-12 14:04:20.678  8941 10552 I adb     : transport.cpp:1226 emulator-5554: connection terminated: read failed
+--- adb starting (pid 10880) ---
+12-12 14:04:25.297 10880 10880 I adb     : main.cpp:65 Android Debug Bridge version 1.0.41
+12-12 14:04:25.297 10880 10880 I adb     : main.cpp:65 Version 37.0.3-16887417
+12-12 14:04:25.297 10880 10880 I adb     : main.cpp:65 Installed as /work
+12-12 14:04:25.297 10880 10880 I adb     : main.cpp:65 Running on Linux 6.8.0-146-generic (x86_64)
+12-12 14:04:25.297 10880 10880 I adb     : main.cpp:65 
+12-12 14:05:40.858 10880 10880 W adb     : sockets.cpp:324 timeout expired while flushing socket, closing
+12-12 14:06:22.477 10880 11068 I adb     : transport.cpp:1226 emulator-5554: connection terminated: read failed
+12-12 14:06:23.477 10880 10880 W adb     : sockets.cpp:324 timeout expired while flushing socket, closing
+12-12 14:06:23.484 10880 10880 W adb     : sockets.cpp:324 timeout expired while flushing socket, closing
+12-12 14:06:23.491 10880 10880 W adb     : sockets.cpp:324 timeout expired while flushing socket, closing
+12-12 14:06:23.493 10880 10880 W adb     : sockets.cpp:324 timeout expired while flushing socket, closing
+12-12 14:06:30.812 10880 10880 I adb     : adb.cpp:1288 adb server killed by remote request
+12-12 14:06:30.830 10880 10880 I adb     : blame_kill.cpp:283 kill-server process callchain
+12-12 14:06:30.830 10880 10880 I adb     : blame_kill.cpp:297 pid:13589 cmdline:adb kill-server
+12-12 14:06:30.830 10880 10880 I adb     : blame_kill.cpp:297 pid:13555 cmdline:bash -c export ANDROID_AVD_HOME="$HOME"/.cache/deep-qa/tools/.android/avd; export ANDROID_HOME="$HOME"/.cache/deep-qa/tools/android-sdk/api35; export ANDROID_USER_HOME="$HOME"/.cache/deep-qa/tools/.android; export DO_NOT_TRACK=1; export EXPO_NO_TELEMETRY=1; export JAVA_HOME="$HOME"/.cache/deep-qa/tools/temurin-jdk/17.0.21.1_2/jdk-192.0.2.1+2; export MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED=true; export MAESTRO_CLI_NO_ANALYTICS=1; export MAESTRO_DISABLE_UPDATE_CHECK=true; export SEMGREP_ENABLE_VERSION_CHECK=0; export SEMGREP_SEND_METRICS=off; export PATH="$HOME"/.cache/deep-qa/tools/android-sdk/api35/platform-tools:"$HOME"/.cache/deep-qa/tools/android-sdk/api35/emulator:"$HOME"/.cache/deep-qa/tools/android-sdk/api35/cmdline-tools/latest/bin:"$HOME"/.cache/deep-qa/tools/temurin-jdk/17.0.21.1_2/jdk-192.0.2.1+2/bin:"$PATH"; for p in 10888; do if tr '\0' ' ' < /proc/$p/cmdline 2>/dev/null | grep -q -E '^([^ ]*/)?(emulator[A-Za-z0-9_.-]*|qemu-system-[A-Za-z0-9_.-]*) (.* )?-avd deepqa( |$)'; then adb -s emulator-5554 emu kill >/dev/null 2>&1; sleep 5; if tr '\0' ' ' < /proc/$p/cmdline 2>/dev/null | grep -q -E '^([^ ]*/)?(emulator[A-Za-z0-9_.-]*|qemu-system-[A-Za-z0-9_.-]*) (.* )?-avd deepqa( |$)'; then kill $p; fi; fi; done; adb kill-server >/dev/null 2>&1
+12-12 14:06:30.831 10880 10880 I adb     : transport.cpp:1127 kicking transport 0x7bace80041d0 emulator-5554
+12-12 14:06:30.831 10880 13431 I adb     : transport.cpp:1226 emulator-5554: connection terminated: read failed
+--- adb starting (pid 13821) ---
+12-12 14:06:35.295 13821 13821 I adb     : main.cpp:65 Android Debug Bridge version 1.0.41
+12-12 14:06:35.295 13821 13821 I adb     : main.cpp:65 Version 37.0.3-16887417
+12-12 14:06:35.295 13821 13821 I adb     : main.cpp:65 Installed as /work
+12-12 14:06:35.295 13821 13821 I adb     : main.cpp:65 Running on Linux 6.8.0-146-generic (x86_64)
+12-12 14:06:35.295 13821 13821 I adb     : main.cpp:65 
+12-12 14:10:55.951 13821 14011 I adb     : transport.cpp:1226 emulator-5554: connection terminated: read failed
+12-12 14:10:56.952 13821 13821 W adb     : sockets.cpp:324 timeout expired while flushing socket, closing
+12-12 14:11:11.088 13821 15574 I adb     : transport.cpp:1226 emulator-5554: connection terminated: read failed
+12-12 14:11:12.088 13821 13821 W adb     : sockets.cpp:324 timeout expired while flushing socket, closing
+12-12 14:11:12.251 13821 13821 W adb     : sockets.cpp:324 timeout expired while flushing socket, closing
+12-12 14:11:12.315 13821 13821 W adb     : sockets.cpp:324 timeout expired while flushing socket, closing
+12-12 14:11:12.743 13821 13821 W adb     : sockets.cpp:324 timeout expired while flushing socket, closing
+12-12 14:11:12.805 13821 13821 W adb     : sockets.cpp:324 timeout expired while flushing socket, closing
+12-12 14:11:26.170 13821 15639 I adb     : transport.cpp:1226 emulator-5554: connection terminated: read failed
+12-12 14:11:27.170 13821 13821 W adb     : sockets.cpp:324 timeout expired while flushing socket, closing
+12-12 14:11:27.295 13821 13821 W adb     : sockets.cpp:324 timeout expired while flushing socket, closing
+12-12 14:11:27.359 13821 13821 W adb     : sockets.cpp:324 timeout expired while flushing socket, closing
+12-12 14:11:27.703 13821 13821 W adb     : sockets.cpp:324 timeout expired while flushing socket, closing
+12-12 14:11:27.766 13821 13821 W adb     : sockets.cpp:324 timeout expired while flushing socket, closing
+== emulator log
+INFO         |   androidboot.logcat=*:V
+INFO         |   androidboot.opengles.version=196608
+INFO         |   androidboot.qemu=1
+INFO         |   androidboot.qemu.avd_name=deepqa
+INFO         |   androidboot.qemu.camera_hq_edge_processing=0
+INFO         |   androidboot.qemu.camera_protocol_ver=1
+INFO         |   androidboot.qemu.cpuvulkan.version=4206592
+INFO         |   androidboot.qemu.gltransport.drawFlushInterval=800
+INFO         |   androidboot.qemu.gltransport.name=pipe
+INFO         |   androidboot.qemu.hwcodec.avcdec=2
+INFO         |   androidboot.qemu.hwcodec.hevcdec=2
+INFO         |   androidboot.qemu.hwcodec.vpxdec=2
+INFO         |   androidboot.qemu.settings.system.screen_off_timeout=2147483647
+INFO         |   androidboot.qemu.skin=320x640
+INFO         |   androidboot.qemu.virtiowifi=1
+INFO         |   androidboot.qemu.vsync=60
+INFO         |   androidboot.serialno=EMULATOR37X3X10X0
+INFO         |   androidboot.vbmeta.digest=b3271ba499104f4631ae3723913d5c12574e01715fce5b82d60beed097ead264
+INFO         |   androidboot.vbmeta.hash_alg=sha256
+INFO         |   androidboot.vbmeta.size=6720
+INFO         |   androidboot.veritymode=enforcing
+host doesn't support requested feature: CPUID.80000001H:ECX.abm [bit 5]
+host doesn't support requested feature: CPUID.80000001H:ECX.abm [bit 5]
+host doesn't support requested feature: CPUID.80000001H:ECX.abm [bit 5]
+host doesn't support requested feature: CPUID.80000001H:ECX.abm [bit 5]
+WARNING: cannnot unmap ptr 0x79ea7a801000 as it is in the protected range from 0x79e9da800000 to 0x79ea7aa00000
+INFO         | Monitoring duration of emulator setup.
+INFO         | Activated packet streamer for bluetooth emulation
+INFO         | Successfully initialized netsim WiFi
+INFO         | Setting display: 0 configuration to: 320x640, dpi: 160x160 
+INFO         | setDisplayActiveConfig: id:0, 320x640
+INFO         | emulatorSetupEnvironment: Environment scene is not required
+INFO         | Loading snapshot 'default_boot'...
+WARNING      | Device 'cache' does not have the requested snapshot 'default_boot'
+
+WARNING      | Failed to load snapshot 'default_boot'
+USER_INFO    | The emulator is performing a cold boot without a saved state because there's no snapshot and you have configured it not to save on exit.
+INFO         | Boot completed in 49770 ms
+INFO         | Increasing screen off timeout, logcat buffer size to 2M.
+== kernel
+== processes
+13821 adb -L tcp:5037 fork-server server --reply-fd 4
+13829 /work -avd deepqa -no-window -no-

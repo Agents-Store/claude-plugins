@@ -1,0 +1,41 @@
+:Monkey: seed=1234 count=500
+:AllowPackage: com.example.shop
+:IncludeCategory: android.intent.category.LAUNCHER
+:IncludeCategory: android.intent.category.MONKEY
+// Event percentages:
+//   0: 15.0%
+//   1: 10.0%
+//   2: 2.0%
+//   3: 15.0%
+//   4: -0.0%
+//   5: -0.0%
+//   6: 25.0%
+//   7: 15.0%
+//   8: 2.0%
+//   9: 2.0%
+//   10: 1.0%
+//   11: 13.0%
+:Switch: #Intent;action=android.intent.action.MAIN;category=android.intent.category.LAUNCHER;launchFlags=0x10200000;component=com.example.shop/.MainActivity;end
+    // Allowing start of Intent { act=android.intent.action.MAIN cat=[android.intent.category.LAUNCHER] cmp=com.example.shop/.MainActivity } in package com.example.shop
+:Sending Touch (ACTION_DOWN): 0:(540.0,1200.0)
+:Sending Touch (ACTION_UP): 0:(540.0,1200.0)
+:Sending Trackball (ACTION_MOVE): 0:(-4.0,2.0)
+// CRASH: com.example.shop (pid 4242)
+// Short Msg: java.lang.NullPointerException
+// Long Msg: java.lang.NullPointerException: Attempt to invoke virtual method 'int java.util.List.size()' on a null object reference
+// Build Label: example/sdk_gphone64_x86_64/emu64xa:15/AE3A.240806.043/1234567:userdebug/dev-keys
+// Build Changelist: 1234567
+// Build Time: 1700000000000
+// java.lang.NullPointerException: Attempt to invoke virtual method 'int java.util.List.size()' on a null object reference
+// 	at com.example.shop.cart.CartViewModel.total(CartViewModel.kt:42)
+// 	at com.example.shop.cart.CartFragment.onViewCreated(CartFragment.kt:17)
+// 	at androidx.fragment.app.Fragment.performViewCreated(Fragment.java:3128)
+// 	at android.os.Looper.loop(Looper.java:288)
+//
+** Monkey aborted due to error.
+Events injected: 38
+:Sending rotation degree=0, persist=false
+:Dropped: keys=0 pointers=0 trackballs=0 flips=0 rotations=0
+
+## Network stats: elapsed time=7603ms (0ms mobile, 0ms wifi, 7603ms not connected)
+** System appears to have crashed at event 38 of 500 using seed 1234

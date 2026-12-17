@@ -1,0 +1,1 @@
+-h%--help%--version%greet%echo%config%wait%export%parse

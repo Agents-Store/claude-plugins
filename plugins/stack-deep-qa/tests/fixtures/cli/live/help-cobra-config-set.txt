@@ -1,0 +1,7 @@
+change one setting
+
+Usage:
+  acme config set KEY VALUE [flags]
+
+Flags:
+  -h, --help   help for set

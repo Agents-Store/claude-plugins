@@ -1,0 +1,84 @@
+{
+  "boots": {
+    "control": {
+      "settle": false,
+      "up_s": 55.5,
+      "settled": null
+    },
+    "direct": {
+      "settle": false,
+      "up_s": 59.3,
+      "settled": null
+    },
+    "settled": {
+      "settle": true,
+      "up_s": 250.0,
+      "settled": "bootanim 0.4s, dexopt 174.4s, quiet 15.0s"
+    }
+  },
+  "runs": [
+    {
+      "tag": "control-1",
+      "how": "forwarded adb server",
+      "since_boot_s": 0.0,
+      "passed": true,
+      "lost": false
+    },
+    {
+      "tag": "control-2",
+      "how": "forwarded adb server",
+      "since_boot_s": 42.6,
+      "passed": false,
+      "lost": true
+    },
+    {
+      "tag": "control-3",
+      "how": "forwarded adb server",
+      "since_boot_s": 64.7,
+      "passed": false,
+      "lost": true
+    },
+    {
+      "tag": "direct-1",
+      "how": "on the leased machine",
+      "since_boot_s": 0.0,
+      "passed": true,
+      "lost": false,
+      "detail": "exit=0\n\nWaiting for flows to complete...\n[Passed] health (24s)\n\n1/1 Flow Passed in 24s"
+    },
+    {
+      "tag": "direct-2",
+      "how": "on the leased machine",
+      "since_boot_s": 40.7,
+      "passed": false,
+      "lost": true,
+      "detail": "                                                            \u2502\n\u2570\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u256f\n\n14:06:22.485 [ERROR] maestro.orchestra.Orchestra.executeCommands: [Command execution] CommandFailed: Command failed (host:transport:emulator-5554): device offline\nmaestro.android.DeviceServerDiedException: Device server died during 'deviceInfo' on emulator-5554 (87ms since last byte, connection age 5931ms): StatusRuntimeException: UNAVAILABLE\nCaused by: java.io.IOException: Command failed (host:transport:emulator-5554): device offline"
+    },
+    {
+      "tag": "settled-1",
+      "how": "forwarded adb server",
+      "since_boot_s": 0.0,
+      "passed": false,
+      "lost": true
+    },
+    {
+      "tag": "settled-2",
+      "how": "forwarded adb server",
+      "since_boot_s": 16.7,
+      "passed": false,
+      "lost": true
+    },
+    {
+      "tag": "settled-3",
+      "how": "forwarded adb server",
+      "since_boot_s": 31.5,
+      "passed": false,
+      "lost": true
+    }
+  ],
+  "settled_runs_passed": [
+    false,
+    false,
+    false
+  ]
+}

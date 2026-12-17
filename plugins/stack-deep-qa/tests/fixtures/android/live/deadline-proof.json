@@ -1,0 +1,11 @@
+{
+  "deadline_how": "systemd-run",
+  "deadline_s": 1800,
+  "gone": true,
+  "looks": 11,
+  "offer": "EM-B112X-SSD",
+  "seconds_after_deadline_when_404_seen": 36.0,
+  "timer_active_while_waiting": true,
+  "ttl_minutes": 30,
+  "zone": "fr-par-2"
+}

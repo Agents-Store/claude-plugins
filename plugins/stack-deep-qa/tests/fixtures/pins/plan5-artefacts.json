@@ -1,0 +1,160 @@
+{
+ "recorded": "2026-12-14",
+ "method": "Every value below was computed on 2026-12-14 from bytes downloaded for this purpose, never copied from the lock: the sha512 of each npm tarball the committed lockfiles name (npm-registry download of the `resolved` address), the sha256 of each wheel and source archive (PyPI download), the sha256 and members of each release archive (GitHub download), and the peeled commit of each git tag (git ls-remote). The `bin` maps are read from the package.json inside the downloaded tarballs. Nothing was installed and no script ran.",
+ "npm": {
+  "inspector": {
+   "packages": 159,
+   "digest": "e75afb5300af6c3677bc8ce2afd5d6e830da79b04fa4b42c4ba4530c14395ac3",
+   "top": {
+    "@modelcontextprotocol/inspector": {
+     "version": "2.19.0",
+     "integrity": "sha512-ayxixjyC/fkoFxtjEyeZKpzutDx1sUhb3MGlUxg0VOIoxodlLYHg+U3cbwEbjH9AfTCDBuepoduoSPqS8xMmUw==",
+     "bin": {
+      "inspector": "./clients/launcher/build/index.js",
+      "mcp-inspector": "./clients/launcher/build/index.js",
+      "mcpdo": "./clients/mcpdo/build/mcp-bin.js"
+     },
+     "install_scripts": {
+      "postinstall": "node scripts/install-clients.mjs"
+     }
+    }
+   }
+  },
+  "conformance": {
+   "packages": 119,
+   "digest": "fd96120b6c4073d55fc25f3aea15ced587be559aad954ea0bc6981e21da11d8c",
+   "top": {
+    "@modelcontextprotocol/conformance": {
+     "version": "0.2.0-alpha.12",
+     "integrity": "sha512-eXtZFgmtZiU5SsvXty+RGXGnyIqEVm3GLU/HZmg1wMjtKOocPZZgD9HQKd30oJhio5UB0wFJmsc6r8u48Q+EYA==",
+     "bin": {
+      "conformance": "dist/index.js"
+     },
+     "install_scripts": {}
+    }
+   }
+  },
+  "mcp-proxy": {
+   "packages": 16,
+   "digest": "eab181c9bbb5d4ac990c8a06bf9365bbef39f59b7c49bda8232796f07471c055",
+   "top": {
+    "mcp-proxy": {
+     "version": "6.11.8",
+     "integrity": "sha512-23cwhNqv2GpYVmwS8Y4w2kjf3NIhPSo92YD1BOSGg01/i3+jfqJ+EjQ6725Y4ete6h3yIO3g5zDsCAm8eX0wZw==",
+     "bin": {
+      "mcp-proxy": "dist/bin/mcp-proxy.mjs"
+     },
+     "install_scripts": {}
+    }
+   }
+  },
+  "tma-node": {
+   "packages": 13,
+   "digest": "05316700b99ae7c166b66b15d2ddf555e0ddfe0ef0c2462c2cd41899a91f6ee0",
+   "top": {
+    "@tma.js/sdk": {
+     "version": "3.3.0",
+     "integrity": "sha512-Hs9cx2lgUPlHL/RO7uKBF00SrOnFV9BLpJ1/r/fW2b/ITqeo4dh4iTmJ/U6h0cSFk5682ZGUSoPVdGJVENsIuA==",
+     "bin": {},
+     "install_scripts": {}
+    },
+    "@tma.js/init-data-node": {
+     "version": "2.0.8",
+     "integrity": "sha512-OK4uLAXOg/uMnmdS0ngcPVJCh3FJLQfk/BpBpxyk5mYBV7cHSidXzyC7AtygfoNgAoadlbDLh1aQANVRUbgjQg==",
+     "bin": {},
+     "install_scripts": {}
+    }
+   }
+  }
+ },
+ "wheels": {
+  "telethon": {
+   "telethon==1.46.0": {
+    "wheels": {
+     "telethon-1.46.0-py3-none-any.whl": "c56e55e4a1f95fde556fe13459a542fc758e8ba501c0bf76f2fc5d8409fa81cb"
+    },
+    "requires": [
+     "pyaes",
+     "rsa"
+    ]
+   },
+   "rsa==4.9.1": {
+    "wheels": {
+     "rsa-4.9.1-py3-none-any.whl": "68635866661c6836b8d39430f97a996acbd61bfa49406748ea243539fe239762"
+    },
+    "requires": [
+     "pyasn1"
+    ]
+   },
+   "pyasn1==0.6.5": {
+    "wheels": {
+     "pyasn1-0.6.5-py3-none-any.whl": "4017b0fce125096b8573b39c989fdb1a4b19cf761e683398184550fea0e66587"
+    },
+    "requires": []
+   },
+   "python-socks==3.2.2": {
+    "wheels": {
+     "python_socks-3.2.2-py3-none-any.whl": "e0d464617bc24fb9511cf668ce67ea87efdcfec19d60ac149ad301065058f443"
+    },
+    "requires": []
+   }
+  },
+  "hypothesis": {
+   "hypothesis==6.173.2": {
+    "wheels": {
+     "hypothesis-6.173.2-cp311-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl": "ced5de32cfa133f9f8bf50bfb23ce043df65d050648e686b95693d1763f50e69",
+     "hypothesis-6.173.2-cp311-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl": "8330ea612c68fd3df6fb942713ca4dbee8b7168d8dee2e6f7f1005b96ffe5fa6",
+     "hypothesis-6.173.2-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.whl": "7e609bed6399f32cc5f69c0dd040856a5d8747f427c496d6706f7fd7551501b9",
+     "hypothesis-6.173.2-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl": "158eadbf2415ce36ed52bb88204d75d366cc5bcda494b8cbe7f178ce53066780"
+    },
+    "requires": [
+     "sortedcontainers"
+    ]
+   },
+   "sortedcontainers==2.4.0": {
+    "wheels": {
+     "sortedcontainers-2.4.0-py2.py3-none-any.whl": "a163dcaede0f1c021485e957a39245190e74249897e2ae4b2aa38595db237ee0"
+    },
+    "requires": []
+   }
+  },
+  "sdist": {
+   "pyaes==1.6.1": "02c1b1405c38d3c370b085fb952dd8bea3fadcee6411ad99f312cc129c536d8f"
+  }
+ },
+ "release": {
+  "tui-test": {
+   "linux-x86_64": {
+    "sha256": "7bc4b706abac448b0f7043c93ed66e39c40444da395564d80ac7c0462d377795",
+    "members": [
+     "tui-test"
+    ],
+    "mode": "0o755"
+   },
+   "linux-aarch64": {
+    "sha256": "f041c826ebf23762613fec969611eb071f7b96bbe65bb2e2404d74445eae9bee",
+    "members": [
+     "tui-test"
+    ],
+    "mode": "0o755"
+   }
+  }
+ },
+ "git": {
+  "bats": {
+   "repo": "https://github.com/bats-core/bats-core",
+   "tag": "v1.14.0",
+   "commit": "eb7f42f8d608ac693d7a4b67474f6714ea68cfc5"
+  },
+  "bats-support": {
+   "repo": "https://github.com/bats-core/bats-support",
+   "tag": "v0.3.0",
+   "commit": "24a72e14349690bcbf7c151b9d2d1cdd32d36eb1"
+  },
+  "bats-assert": {
+   "repo": "https://github.com/bats-core/bats-assert",
+   "tag": "v2.2.4",
+   "commit": "f1e9280eaae8f86cbe278a687e6ba755bc802c1a"
+  }
+ }
+}

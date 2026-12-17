@@ -1,0 +1,203 @@
+# Leases: renting a machine for the Android emulator or an iOS simulator
+
+The Android emulator needs KVM and never runs on the machine of the agent. A run that tests an Android app rents a bare-metal Linux
+machine from Scaleway (Elastic Metal), tests there and deletes it. An iOS simulator needs a Mac: a run that tests an iOS app rents one (a Namespace macOS instance, or a Scaleway Mac mini,
+below) and does the same. `scripts/lease.py` does all of it; `scripts/scw_api.py` is its client of
+the Scaleway API (one host, bounded JSON, the key in one header and nowhere else). The owner's rule, which every choice below follows:
+**every machine is deleted right after its tests, and an independent deadline deletes it if nothing else does.**
+
+## Commands
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" offers
+python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" create --run "$RUN"
+python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" create --run "$RUN" --zone fr-par-2 --ttl-minutes 240 --yes
+python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" prepare --run "$RUN" --lease "$LEASE" --surface android
+python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" delete --lease "$LEASE"
+python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" status
+python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" sweep
+python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" sweep --delete
+python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" delete --server "$SERVER" --zone fr-par-2 --yes
+python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" forget --lease "$LEASE" --yes
+# a Mac (the iOS surface)
+python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" create --kind namespace-macos --run "$RUN" --shape 6x14 --minutes 90
+python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" create --kind namespace-macos --run "$RUN" --shape 6x14 --minutes 90 --yes
+python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" prepare --run "$RUN" --lease "$LEASE" --surface ios
+python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" sweep --kind namespace-macos
+python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" sweep --kind namespace-macos --run "$RUN"
+python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" stock --kind apple-silicon
+python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" create --kind apple-silicon --run "$RUN" --type M2-M --yes
+```
+
+- `create` without `--yes` prints the offer it would order, the price of the minimum term, what the whole deadline can cost, and the Android SDK
+  licence plan (`provision.py install --tool android-sdk` without `--yes`: licence ids, the address of the terms, `licence_sha256`, the packages),
+  and exits 3. **`--yes` is the human's consent to that price and to those terms**: pass it only after the human agreed.
+- Exit codes: 0 ok, 2 usage, 3 ask (consent missing), 4 refused or unavailable (no keys, no offer in stock, a budget that is used up, a machine that is not the
+  plugin's own, a delete that did not work), 5 bad state or integrity.
+
+## The environment
+
+| Variable | Used for |
+|---|---|
+| `SCW_SECRET_KEY`, `SCW_DEFAULT_PROJECT_ID` | the API key and the id of the separate Scaleway project; the key touches only that project |
+| `SCW_ACCESS_KEY` | the key's access half; checked by the doctor, not sent |
+| `DEEP_QA_SSH_KEY` | the private key whose `.pub` is registered in the project; the project key is found by matching the public half, never by a name. For a Namespace Mac the key is not registered anywhere: its public half is given to the instance at create |
+| `NSC_TOKEN_FILE` | a Namespace Mac only: the path of a token file for the `nsc` CLI (or log in with `nsc login` and leave it unset); the file is passed by path and never read or printed here |
+
+Values come from the environment only. No value is printed, written to `leases.json`, the ledger, the report or any command line.
+
+## What `create` does
+
+1. Reads the hourly offers of the zones (`fr-par-1`, `fr-par-2`, `nl-ams-1`, `nl-ams-2`, or the one `--zone`) and the OS list of each. It picks the cheapest
+   `price_per_hour` among offers that are enabled, in stock (`low` or `available`), billed hourly in EUR, x86, without a GPU, with at least 6 cores, 32 GB of memory and
+   only SSD or NVMe disks, and that can install Ubuntu 24.04 (found by name and version in `GET /os`; the login user is that OS record's own default).
+2. Shows the price and the licence plan. Exit 3 without `--yes`.
+3. Checks the budget (below). A budget of `0`, which the draft scope carries, refuses every create.
+4. Orders the machine with the tags `deep-qa` and `run:<run id>`, the name `deepqa-<run id>-<random>`, Ubuntu 24.04 and the project's SSH key.
+5. **Arms first.** `create` takes the run's budget lock, then, from just before the order until the record is saved and a deletion deadline is armed, runs as one critical section with SIGINT, SIGTERM and SIGHUP blocked
+   (a signal that arrives meanwhile is raised when the section ends, with the deadline already armed; two layers hold it, the thread's signal mask and a handler that only notes the signal, because a signal sent to the process can be taken by another thread). If a signal has already been noted right before the order, the order is not sent at all, and nothing in it waits or retries (the order has one attempt and one timeout). The
+   deadline is armed by the machine's id when the order answered, and by its exact name when it did not. Only then does anything else run: the ledger entry `lease.created`, the check
+   of the answer (it must carry the plugin's tag and run id or the ordered name; a machine that came back with neither is recorded as the order's own and deleted at once), the look for a
+   lost machine, a delete, the waits. A failed or interrupted delete therefore always leaves a deadline in charge, and the message says so.
+   **One thing inside the held section does wait:** when the deadline cannot be armed at all (or the record cannot be saved), the machine is deleted right there, and that delete polls the
+   machine until it is gone, for up to about 5 minutes (30 looks, 10 seconds apart). A signal that arrives meanwhile is raised afterwards. Every handler on this path catches every `Exception`
+   (and a `BaseException` where a signal can land), never a list of types, so a failure nobody listed still ends in a delete or a deadline. Whatever fails, the reservation reaches the ledger or the
+   lease record, even when the arm failed and the delete failed too.
+6. Waits for the machine to be `ready` with its install `completed` (every 30 seconds, gives up at 60 minutes or at the deadline), then for SSH (back-off, 15 minutes).
+7. Any failure after the order (a timeout, an install that errors, SSH that never answers, a ledger that cannot be written, a signal) runs the delete path before the command
+   ends, with the record the command holds in memory, so a damaged `leases.json` never stops it.
+8. An order that got no clear answer (a timeout, a 5xx, a cut connection, an answer without an id) has its deadline armed by name, its money reserved, and is then looked for by its exact
+   name until 90 seconds have passed by the clock (each look is one attempt with a 10-second timeout, so retries cannot stretch the bound), because a machine just ordered can be listed
+   late. A machine found is deleted. When none is found, the deadline that looks for it by name deletes it if it appears late. The message of the command says which of these holds.
+
+`prepare` copies `deep-qa` and `qa-guard` to the machine (`tar | ssh`), runs `assets/lease/prepare-linux.sh` (the X11 and audio libraries the emulator needs, `unzip`, `python3-venv`, and
+the login in the `kvm` group), opens a **new** SSH session and tests `/dev/kvm`, then runs `provision.py install --tool NAME --yes` there for each pinned tool of the surface that is not a
+container. It refuses (and deletes the machine) when the lease record lacks the licence plan or carries a `licence_sha256` that differs from the lock's. A failed `prepare` deletes the machine too.
+
+## Money
+
+- Elastic Metal is billed per started hour while the machine exists, even powered off. `min_term_eur = price_per_hour x 1 + fee`.
+- `create` reserves `ceil(ttl / 60) x price_per_hour + fee` (a 240-minute deadline can cost four times the minimum term) and writes it as `lease.created` with `--eur`.
+- The deadline is `--ttl-minutes`, but at most five minutes before the end of the last reserved hour, so a delete that takes a few minutes never starts an hour that was not reserved
+  (240 minutes becomes 235). The timer's accuracy is set to one second.
+- `lease_budget_eur` in `scope.yml` is cumulative per run: the sum of the run's earlier leases plus this reservation must stay within it, else exit 4 (checked again inside a lock just
+  before the order). Per lease the count is the larger of two figures: the ledger's (the `lease.deleted` entry's `--eur`, `ceil(hours) x price + fee` from the order to the deletion, when
+  there is one, else what `lease.created` reserved) and the lease record's (`actual_eur` once deleted, else `estimated_eur`). A ledger entry that was not written, or a wrong one, never lowers it.
+- The report has a `Machines` section (lease, kind, lifetime, EUR, state); a machine with no deletion entry is flagged `RUNNING`.
+
+## The deletion deadline
+
+An independent deadline is armed when the machine exists, before the first wait:
+
+- Where systemd runs (`systemctl is-system-running` answers `running`, `degraded`, `starting` or `maintenance`), a transient `systemd-run --on-active=<seconds>` timer named
+  `deepqa-lease-<lease id>` runs `lease.py delete`. Root gets a system timer. Another user gets a user timer **only when `loginctl` reports
+  `Linger=yes`** for that user, else the sleeper (never a system timer: it would run as root in the user's folders). The key reaches the timer through a mode-0600 `EnvironmentFile` that is **outside the project** (see below), never a command line or the unit. The unit is also given `Environment=XDG_STATE_HOME=<the resolved state home>`, because it does not inherit ours.
+  The service retries after 60 seconds while the delete fails, which stays inside the five-minute margin. `EnvironmentFile` has a leading minus, so a file that is already gone does
+  not make the unit fail to start. When the manager fails after it may have created the unit (a timeout), the unit is stopped by its name before the next way is tried, so two deadlines never
+  exist; one that survives anyway finds the lease closed and exits 0, which ends the retry loop.
+- Without systemd, or when no timer could be set, a detached sleeper (`lease.py deadline-sleeper`, started in its own session) reads the same file, sleeps to the deadline and deletes,
+  retrying every minute until the delete works, for up to a day (a machine that is still there costs more than a process that sleeps).
+- If neither can be armed the machine is deleted at once and `create` exits 4.
+- **Where the key file lives.** Never inside the project: a Compose service that bind-mounts the project folder or a `COPY . .` in a Dockerfile would hand the owner's key to the app under test, and mode 0600 does not stop a container that runs as root. The file is `${XDG_STATE_HOME:-~/.local/state}/deep-qa/leases/<hash of the resolved project root>/<lease id>.env` (the hash is the first 32 hex digits of the SHA-256 of the resolved root; every level is a real folder of mode 0700 and the file is mode 0600, written with `O_EXCL` and `O_NOFOLLOW`). `create` refuses with exit 4, before anything is ordered, when the state home resolves inside the project (a link into it counts) or when neither an absolute `XDG_STATE_HOME` nor a `HOME` that is a folder is available, or when the path has a blank, quote or other character a systemd `Environment=` cannot carry. A deadline therefore survives a wiped `.deep-qa` (`git clean -fdx`): the timer and the sleeper need only that file. The path is always recomputed from the project root and the lease id, never read from a record. `leases.json` and `<id>.known_hosts` (a host key, no secret) stay in `.deep-qa/`; nothing else in the project holds the key.
+- **The deadline trusts the state home and needs nothing from the project.** `leases.json`, `scope.yml` and every other file in the project can be written by an app under test (a bind mount), and a project can also hold a lock forever, replace a folder by a link or a file by a pipe. So the timer and the sleeper never look at the project:
+  - Their command lines name no project: the unit runs `lease.py delete --lease <id> --env-file <key file>`, the sleeper `lease.py deadline-sleeper --lease <id> --at <epoch> --env-file <key file>`. `main` runs neither of them through the project checks (`check_state_dir`, the scope scrub), and they open, lock and check nothing in the project before or while the machine is deleted.
+  - Everything they need is the key file and the state home. The key file's path is checked first: absolute, `<state home>/deep-qa/leases/<32 hex digits>/<lease id>.env`, no link on the way; anything else exits 2 and nothing is removed. Its facts (kind, zone, run, exact name, server id, trusted flag) are the facts of the delete; the lock that keeps two deletes of one lease apart is `<lease id>.delete.lock` beside the key file, in the state home, and it is never taken together with a project file: a person's `delete` reads the project first, takes the lock only for the API call and the state home's own files, and writes the project after releasing it.
+  - A closed record can never end a deadline: it is not read. The API is asked, and a 404 for the key file's server id confirms the machine is gone. Every completed delete, by the deadline or by a person (and a sweep that closes a gone machine), leaves a small private marker `<lease id>.done` (lease id, outcome, time and the deleted server id) beside the key file. A marker is proof only when it is a regular file of mode 0600 (opened without following a link or waiting for a pipe) holding JSON with this lease's id, a known outcome (`deleted` or `gone`), a time and the server id; an empty or broken file, another lease's marker, a link, a pipe or a loose mode is no marker, and `create` removes any old `<id>.done` or `<id>.lost` when it writes the key file. A deadline that finds no key file reads the marker: with one, the lease is finished and it exits 0 (printing the marker's outcome); with neither, it exits **5** and says `no key file and no record that the delete finished: check the Scaleway console`, because the machine may still be running (the unit then fails and retries, and `systemctl --failed` shows it). The sleeper runs detached with no log, so when it ends without having deleted the machine (its key file lost without a valid marker, or a day of failed tries) it also leaves a private `<lease id>.lost` file (lease, reason, time) in the state home's folder: `sweep` (exit 4, `lost` in its JSON) and `doctor` report it loudly ("a deadline could not run for lease X; check the Scaleway console"), `prune_finished` never removes it. The lost marker holds the facts the key file vouched when the sleeper last read it (kind, zone, run, name, server id), written through a temporary file and `os.replace`. It goes only with a completed delete, or a 404, for exactly those facts: with the key file gone, `delete --lease` aims at the marker's facts and not at `leases.json`'s. Facts that came from `leases.json` alone (a lost marker with no facts, because the key file was gone before the sleeper ever read it) delete what they name but never clear a lost marker and never write a done marker. A done marker also records kind and zone, and the settle for a closed record asks about the marker's kind, zone and server id, never the record's. **How a person clears a lost marker that nothing else clears:** check the Scaleway console, then `lease.py forget --lease "$LEASE" --yes`; it asks the API nothing, deletes nothing, warns that the machine may still be running and removes only the marker. A key file refused for its mode or owner leaves the lost marker at once and the sleeper keeps retrying (a later completed delete removes the marker). As a net for any silent failure (a sleeper that could not even write its marker), `sweep` (`unproven` in its JSON, exit 4) and `doctor` name every open record in `leases.json` whose `deadline_at` passed more than 15 minutes ago (the key file's deadline, `DEEP_QA_LEASE_DEADLINE`, when the key file exists: a project cannot move it) and that has no valid `.done` marker: "lease X is past its deadline with no proof it was deleted: check the Scaleway console". `sweep` also warns (stderr, `unvouched` in its JSON, exit 4) for every machine with the plugin's tag that no open record and no key file of this project names. It never reports `deleted` on its own guess.
+  - **Afterwards**, the project's side (close the record in `leases.json`, write the `lease.deleted` ledger entry, stop the timer, remove the known-hosts file) is done by a child process, `lease.py --root <project> bookkeep ...`, that is killed after 60 seconds. The key file holds the project's root (as hex) for this; only the child is given it. A child that hangs, fails, or cannot start never changes the deadline's outcome or exit code; a record left open is closed by the next `sweep`, and an honest closed record is left as it was. No ledger call is made when the project is gone.
+  - Commands run by a person in the project (`delete --lease` without `--env-file`, `prepare`, `sweep`, the failure paths of `create`) still read `leases.json`, with the key file first: where the two disagree the key file wins, with a warning. The same rule that a closed record alone does not end a delete while a key file exists holds there too.
+  - "Not inside the project" is decided by file identity (`os.path.samefile`) on every existing level of the key folder, not by the text of the path, so another spelling of the same folder on a case-insensitive file system is caught.
+  - A user who is not root gets a **user** timer only when `loginctl` says `Linger=yes`, else the sleeper. A system timer is never tried for them: it would run as root in the user's folders and could not read the user's key file.
+  - The sweep takes a lease's server id and name from the key file first, as `delete` does: a record in the project that names another machine cannot make a 404 close a lease. On the record's word alone (no key file) a sweep may close the record, but it never removes a key file, stops a deadline or writes a marker.
+  - **An open record vouches for nothing.** `leases.json` can be written by an app under test, so a machine that carries the plugin's tag is named by a key file or it is `unvouched` in `sweep`, whatever an open record says, and an open record with no key file and no valid done marker is `unproven` at once, its own deadline ignored (a forged far deadline cannot silence it). `delete --lease` that finds the machine already gone on the record's word alone (no key file, no lost marker's facts, no deadline environment) exits 4 and keeps the key file, the deadline and the ledger as they are; a sweep or a delete that confirms a `gone` on vouched facts closes the lease and writes its `lease.deleted` entry (once), so the report shows it as deleted.
+  - Markers older than seven days, and lock files that no key file needs and nobody holds, are removed by the next `create` or `sweep` of the same project; a folder that still holds a marker or a lock file stays until then, and is removed with them. `doctor.py` names the key files of this project whose lease is not open in `leases.json` (also when the project's own state was wiped) and only counts the key files of other projects (no path, no name).
+- The environment file also holds what the deadline needs to find the machine without `leases.json`: the lease id, kind, zone, run, exact name, server id (empty while unknown), price,
+  fee and start. It is read only when it is the user's own file with mode 0600. `delete --lease` builds the record from it when `leases.json` has none or cannot be read.
+
+What each survives:
+
+| Deadline | Logout | Reboot of the machine | Container teardown |
+|---|---|---|---|
+| system timer (root only) | yes | no: transient units are gone after a boot | no, when the manager is the container's own |
+| user timer (lingering user only) | yes, because of the linger | no | no |
+| detached sleeper | yes (own session) | no | no |
+
+None survives a reboot or the end of a container, so the sweep (below) and the console are the net after a crash of the machine that runs the agent.
+
+The delete path removes the environment file and the private known-hosts file and stops the timer or the sleeper (a sleeper only by PID after its command line proves it is that lease's).
+The timer is transient: **a reboot of the machine that runs the agent drops it.** The net is the sweep, and after a crash of that machine check the Scaleway console.
+
+## Sweep and delete
+
+- `sweep` lists this plugin's machines that exist at Scaleway: Elastic Metal by the `deep-qa` tag with a run tag, Apple silicon (which has no tags) by a `deepqa-<run id>-` name. Each is `known`
+  (a live record names it) or `unknown`, and `overdue` when it is past its deadline. It only reads. Run it at the start of a run (Run step 1) and before a device step (4a): the doctor row
+  `leases_remote` does the same whenever the Scaleway keys are set, without `--probe`; with `--probe` it also counts the Namespace instances labelled `app=deep-qa` (`nsc list` through the helpers of `lease.py`: a count and the kind, never an id, a cluster or a token), and when `nsc` or its token file is missing, or the list fails, it says it could not check Namespace and never says there is nothing.
+- `sweep --delete` deletes the overdue machines that a record names. A machine that no record names is deleted only by `delete --server ID --zone ZONE --yes`, after a human has looked at the list.
+- `delete` and `sweep` touch only machines that carry the plugin's tag and a run id (or the name prefix) and belong to the configured project (an answer with no project id is refused too);
+  any other server is refused whatever its id. A machine whose id equals the lease record's `server_id` and whose name equals the record's name exactly is also accepted, even if its tags are gone.
+- `sweep --delete` closes a record as gone only after a `GET` of that machine answered 404; a list that merely lacks a machine proves nothing.
+  A Mac inside Apple's 24-hour minimum cannot be deleted yet: `delete` schedules the deletion (`PATCH schedule_deletion`), prints `scheduled`, **refuses with exit 4 and names the time** (`deletable_at`); the machine still exists and the sweep still lists it. The local deadline (below) deletes it ten minutes after `deletable_at`.
+
+## A Scaleway Mac mini (`--kind apple-silicon`)
+
+A Mac mini is the Apple silicon product of the same API (`apple-silicon`). `lease.py stock --kind apple-silicon` reads the types of both zones (`fr-par-1`, `fr-par-3`: the zone is data, taken from the zone that has the stock)
+with their `stock` word (`no_stock`, `low_stock`, `high_stock`), the minimum lease and what it costs; it creates nothing. `create --kind apple-silicon --run R --type M2-M|M4-S [--yes]`:
+
+- takes the type string from `GET /server-types` (upper case) and a type with `low_stock` or `high_stock`; the price shown at consent is the public catalogue's hourly price (read without the key) times the
+  `minimum_lease_duration` of that type: **Apple's 24 hour minimum is paid whatever is done**, and the budget counts it whole (`lease_budget_eur`);
+- orders the default OS (another OS adds about an hour of delivery), `commitment_type: duration_24h`, `enable_vpc: false`. Apple silicon has no tags, so the run is in the name `deepqa-<run id>-<random>`; the SSH
+  keys of the project's IAM are what the Mac gets, and `create` checks that `DEEP_QA_SSH_KEY` is one of them;
+- calls `PATCH {"schedule_deletion": true}` right after the order, arms a local deadline for `deletable_at` plus ten minutes (the same timer or sleeper as an Elastic Metal lease), and waits for `ready`, then for ssh
+  slowly: thirty seconds apart, at most ten tries (repeated failed logins trigger `fail2ban` on the Mac);
+- never stores the sudo password: `prepare` reads it from the server object and sends it to `sudo -S` on standard input, as the first line that `assets/lease/prepare-macos.sh --sudo-stdin` reads.
+
+The live check of this kind is **pending**: skipped, with the reason "no Apple silicon stock on 2026-12-12; tests ran on Namespace" (2026-12-12). The unit tests cover it against fixtures recorded with read-only calls (`tests/fixtures/scaleway/`: server types, OS list and the price catalogue). **`apple-server.json` is pending**: a server object cannot be recorded without a Mac, so it holds the shape documented in the Scaleway API quickstart (see the README of that folder) with placeholder values, until a Mac mini is first rented.
+
+## A Namespace Mac (`--kind namespace-macos`)
+
+Namespace rents macOS instances by the minute, driven through its `nsc` CLI (there is no HTTP client of our own). Prerequisites: `nsc` on `PATH`, and either the CLI logged in (`nsc login`) or `NSC_TOKEN_FILE` naming a token file
+made with `nsc token create --user` and instance grants (create, destroy, exec, get, list, refresh, ssh and wait; see `nsc token create --help` for the grant format). `doctor.py --probe` reports whether `nsc` and a token file are
+present, and never a token.
+
+`create --kind namespace-macos --run R --shape 6x14 --minutes N [--yes]`. USD per minute, from the Namespace documentation of 2026-12-12 (the price table has a date: look it up again before a large run):
+
+| Shape (CPU x GB) | Prepaid | Overage |
+|---|---|---|
+| `4x7` | 0.04 | 0.06 |
+| `6x14` | 0.06 | 0.09 |
+| `6x28` | 0.075 | 0.1125 |
+| `12x28` | 0.12 | 0.18 |
+
+- Minutes are 10 to 180. The consent shows the shape, the minutes and the total **at the overage price**; the budget counts USD as EUR, which is conservative.
+- The call is `nsc create --machine_type macos/arm64:<shape> --selectors macos.version=26.x,image.with=xcode-26 --duration <N>m --ephemeral --ssh_key <the path of the lease key's .pub> --label app=deep-qa --label deepqa-run=<run> --cidfile <private> --output_json_to <private> --wait_timeout 12m`.
+  The record and the reservation are written before it runs. The two private files hold the instance id and its cluster; they are read once and removed.
+- **The deadline is the server's**: `--duration` ends the instance by itself, so there is no local timer. It is the backstop, never the plan: the instance is destroyed right after the tests.
+- An instance is the plugin's own only when **both** labels are on it, read from `nsc list --all --label app=deep-qa --label deepqa-run=<run> -o json` (an entry that prints no labels is not proven ours; `nsc describe` prints `null` for a running ephemeral instance, so it cannot be the proof). `delete` is `nsc destroy <id> --force`, and afterwards `nsc describe <id>` must find nothing;
+  an instance with one label, or with another run's, is never touched. `sweep --kind namespace-macos --run R [--delete]` lists or destroys the instances that carry both labels of that run. `sweep --kind namespace-macos` without `--run` lists every instance labelled `app=deep-qa` (`nsc list --all --label app=deep-qa -o json`): a count, and a count per run label, never an id or a cluster; it never deletes, and `--delete` without `--run` is refused (exit 2). The doctor's `leases_remote` row reads the same list, with `--probe`.
+- The record keeps the instance id, the cluster (the first label of the instance's `ingress_domain`) and the deadline; `status` never prints the cluster.
+- **Prepare** goes through the plain-SSH gateway `<instance id>@ssh.<cluster>.namespace.so`, which allows command channels only (no `-L`, no `-R`): it enables the Mac's own sshd (`sudo -n launchctl enable system/com.openssh.sshd` and `bootstrap system
+  /System/Library/LaunchDaemons/ssh.plist`, an already loaded service is no failure), appends the lease's public key to the login's key file (folder 700, file 600), checks `nc -z 127.0.0.1 22`, and then runs `prepare-macos.sh --sudo-n`
+  (sudo needs no password there) through the inner hop, and `provision.py install` for the darwin-arm64 JDK and Maestro.
+- **The hop.** Every later command reaches the Mac's sshd through a `ProxyCommand` that runs `ssh -F /dev/null -i <lease key> -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o UserKnownHostsFile=<gateway known_hosts> -o StrictHostKeyChecking=accept-new ... -- <id>@ssh.<cluster>.namespace.so nc 127.0.0.1 22`;
+  the inner hop is `User runner` with `HostKeyAlias deepqa-lease-<lease id>`, its own known-hosts file and the lease key. The instance id must match `^[a-z0-9]{6,40}$`, the cluster `^[a-z0-9-]{2,40}$`, and no path may hold a control character, quote, blank or `%`. The simulator's `-R` tunnel
+  (`device.py up --backend mac-ssh --lease`) goes through that inner sshd (`ClearAllForwardings=no` on the command line, the configuration's own `yes` would clear it): the gateway refuses `-L` and `-R` itself, and the nested hop's `-R 127.0.0.1:P:127.0.0.1:P` works.
+- `nsc ssh <instance> <command...>` is a remote shell like `ssh`: the guard and the hook read the words after the instance id as they read them after an ssh host. Every other `nsc` subcommand is not a scanner.
+- Namespace bills per minute; make sure your use fits Apple's macOS licence.
+- Signals are held for the whole `nsc create`, up to the create timeout (15 minutes): a terminal Ctrl-C still reaches the `nsc` child, which ends the call, but a bare `kill -TERM` of `lease.py` waits until `nsc` returns, and then the instance that was made is destroyed and the signal is raised.
+- Checked live on 2026-12-12 (six sessions of 4 to 6 minutes, destroyed each time): the label key `deepqa-run` is accepted; `--ssh_key` takes the path of the `.pub` file; `create` waits for the Mac and returns in about 30 s; `nsc list -o json` names an instance by `cluster_id` and
+  prints `labels` as an object; `nsc describe` prints `null` for a running ephemeral instance, so ownership is read from the list filtered by both labels and `describe` only has to find nothing after a destroy. `ios-mac.md` has the rest.
+
+## State
+
+`.deep-qa/leases.json` holds one record per lease (`server_id` is null while an order has no known machine): `id`, `provider`, `kind`, `zone`, `run_id`, `server_id`, `name`, `ip`, `ssh_user`, `offer`, `price_per_hour`, `fee`, `estimated_eur`, `created_at`,
+`deadline_at`, `deadline_how`, `deleted_at`, `licence_plan_shown`, `licence_sha256`, `known_hosts`, `env_file`. No password, no sudo password and no VNC data. `.deep-qa/leases/` (mode 0700) holds the
+known-hosts file (and lock files); the deadline's environment file is in the state home, outside the project. A Namespace record has `kind`, `run_id`, `shape`, `minutes`, `price_per_minute`, `labels`, `server_id` (the instance id), `cluster`,
+`deadline_at` and `deadline_how: server-duration`; it has no key file. Both files are removed when the machine is deleted. SSH runs with `StrictHostKeyChecking=accept-new` and that private known-hosts file, `IdentitiesOnly`,
+no agent and no shared connection.
+
+## Checked live on 2026-12-10, and not yet checked
+
+Read-only `GET`s recorded the fixtures in `tests/fixtures/scaleway/`: an offer carries `price_per_hour` and `fee` as money objects (`units`, `nanos`), `cpus`, `memories` and `disks` as lists
+(a disk `type` is `SSD`, `NVMe`, `HDD` or `MMC`), `stock` and `enable`; the OS list names the system `Ubuntu` with the version `24.04 LTS (Noble Numbat)` and carries the login user; the project's SSH
+keys carry the public key. An Elastic Metal machine of the `EM-B112X-SSD` type installed Ubuntu 24.04 in about 17 minutes and answered SSH about 4 minutes after `ready`; `/dev/kvm` was there.
+Settled by the live Android run of 2026-12-12 on an Elastic Metal machine: a tag with a colon (`run:<id>`) is accepted and kept (the fallback `run-<id>` stays, and every reader accepts both). Still not checked, because no Apple silicon stock was
+available on that date: the server shape of a created Mac mini (`apple-server.json` is written from the SDK), and the error a Mac gives before `deletable_at`.

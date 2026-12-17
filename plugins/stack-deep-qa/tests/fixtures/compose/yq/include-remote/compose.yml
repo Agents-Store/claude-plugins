@@ -1,0 +1,2 @@
+include: [oci://registry.example.test/acme/stack:1]
+services: {web: {image: example/shop}}

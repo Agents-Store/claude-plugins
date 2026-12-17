@@ -1,0 +1,150 @@
+  bash arg: -p
+  bash arg: com.app.damnvulnerablebank
+  bash arg: -s
+  bash arg: 1234
+  bash arg: --throttle
+  bash arg: 200
+  bash arg: -v
+  bash arg: -v
+  bash arg: --pct-syskeys
+  bash arg: 0
+  bash arg: --pct-appswitch
+  bash arg: 5
+  bash arg: --ignore-security-exceptions
+  bash arg: --monitor-native-crashes
+  bash arg: 60
+:Monkey: seed=1234 count=60
+:AllowPackage: com.app.damnvulnerablebank
+:IncludeCategory: android.intent.category.LAUNCHER
+:IncludeCategory: android.intent.category.MONKEY
+// Selecting main activities from category android.intent.category.LAUNCHER
+//   + Using main activity com.app.damnvulnerablebank.SplashScreen (from package com.app.damnvulnerablebank)
+// Selecting main activities from category android.intent.category.MONKEY
+// Seeded: 1234
+// Event percentages:
+//   0: 14.84375%
+//   1: 9.895833%
+//   2: 1.9791666%
+//   3: 14.84375%
+//   4: -0.0%
+//   5: -0.0%
+//   6: 24.739582%
+//   7: 14.84375%
+//   8: -0.0%
+//   9: 5.0%
+//   10: 0.9895833%
+//   11: 12.864583%
+:Switch: #Intent;action=android.intent.action.MAIN;category=android.intent.category.LAUNCHER;launchFlags=0x10200000;component=com.app.damnvulnerablebank/.SplashScreen;end
+    // Allowing start of Intent { act=android.intent.action.MAIN cat=[android.intent.category.LAUNCHER] cmp=com.app.damnvulnerablebank/.SplashScreen } in package com.app.damnvulnerablebank
+Sleeping for 200 milliseconds
+:Sending Touch (ACTION_DOWN): 0:(173.0,60.0)
+:Sending Touch (ACTION_POINTER_DOWN 1): 0:(176.64551,59.86133) 1:(209.0,329.0)
+:Sending Touch (ACTION_MOVE): 0:(184.7959,54.217773) 1:(208.15527,309.71484)
+:Sending Touch (ACTION_MOVE): 0:(191.86426,54.072266) 1:(206.16992,301.43457)
+:Sending Touch (ACTION_MOVE): 0:(200.45117,53.43457) 1:(199.33984,300.4248)
+:Sending Touch (ACTION_MOVE): 0:(201.00488,51.23535) 1:(199.18164,284.96777)
+:Sending Touch (ACTION_MOVE): 0:(206.40527,48.833984) 1:(192.7539,278.9961)
+:Sending Touch (ACTION_MOVE): 0:(222.1748,45.243164) 1:(188.9707,264.59375)
+:Sending Touch (ACTION_MOVE): 0:(235.33008,43.902344) 1:(187.3877,257.04004)
+:Sending Touch (ACTION_POINTER_UP 1): 0:(243.85938,43.55078) 1:(186.68652,246.4375)
+:Sending Touch (ACTION_UP): 0:(257.33105,35.347656)
+Sleeping for 200 milliseconds
+:Sending Key (ACTION_DOWN): 22    // KEYCODE_DPAD_RIGHT
+:Sending Key (ACTION_UP): 22    // KEYCODE_DPAD_RIGHT
+Sleeping for 200 milliseconds
+:Sending Touch (ACTION_DOWN): 0:(197.0,100.0)
+:Sending Touch (ACTION_UP): 0:(185.29785,86.859375)
+Sleeping for 200 milliseconds
+:Sending Key (ACTION_DOWN): 21    // KEYCODE_DPAD_LEFT
+:Sending Key (ACTION_UP): 21    // KEYCODE_DPAD_LEFT
+Sleeping for 200 milliseconds
+:Sending Flip keyboardOpen=false
+Got IOException performing flipjava.io.FileNotFoundException: /dev/input/event0: open failed: EACCES (Permission denied)
+    // Injection Failed
+Sleeping for 200 milliseconds
+:Sending Touch (ACTION_DOWN): 0:(142.0,23.0)
+:Sending Touch (ACTION_MOVE): 0:(137.11426,34.21289)
+:Sending Touch (ACTION_MOVE): 0:(136.11523,35.22754)
+:Sending Touch (ACTION_MOVE): 0:(134.00977,45.246094)
+:Sending Touch (ACTION_MOVE): 0:(125.12402,46.109375)
+:Sending Touch (ACTION_MOVE): 0:(114.958984,50.058594)
+:Sending Touch (ACTION_MOVE): 0:(108.68164,60.35742)
+:Sending Touch (ACTION_UP): 0:(97.33008,64.28613)
+Sleeping for 200 milliseconds
+:Sending Key (ACTION_DOWN): 21    // KEYCODE_DPAD_LEFT
+:Sending Key (ACTION_UP): 21    // KEYCODE_DPAD_LEFT
+Sleeping for 200 milliseconds
+:Sending Touch (ACTION_DOWN): 0:(196.0,271.0)
+:Sending Touch (ACTION_UP): 0:(205.99707,270.9619)
+Sleeping for 200 milliseconds
+:Sending Key (ACTION_DOWN): 272    // KEYCODE_MEDIA_SKIP_FORWARD
+:Sending Key (ACTION_UP): 272    // KEYCODE_MEDIA_SKIP_FORWARD
+Sleeping for 200 milliseconds
+:Sending Key (ACTION_DOWN): 22    // KEYCODE_DPAD_RIGHT
+:Sending Key (ACTION_UP): 22    // KEYCODE_DPAD_RIGHT
+Sleeping for 200 milliseconds
+    // Allowing start of Intent { cmp=com.app.damnvulnerablebank/.MainActivity } in package com.app.damnvulnerablebank
+    // activityResuming(com.app.damnvulnerablebank)
+:Sending Touch (ACTION_DOWN): 0:(68.0,331.0)
+:Sending Touch (ACTION_UP): 0:(67.60449,321.87793)
+Sleeping for 200 milliseconds
+:Sending Touch (ACTION_DOWN): 0:(41.0,96.0)
+:Sending Touch (ACTION_UP): 0:(41.728516,97.109375)
+Sleeping for 200 milliseconds
+:Sending Key (ACTION_DOWN): 22    // KEYCODE_DPAD_RIGHT
+:Sending Key (ACTION_UP): 22    // KEYCODE_DPAD_RIGHT
+Sleeping for 200 milliseconds
+:Sending Trackball (ACTION_MOVE): 0:(4.0,-4.0)
+:Sending Trackball (ACTION_MOVE): 0:(-2.0,1.0)
+:Sending Trackball (ACTION_MOVE): 0:(-5.0,-4.0)
+:Sending Trackball (ACTION_MOVE): 0:(1.0,-5.0)
+:Sending Trackball (ACTION_MOVE): 0:(-5.0,-1.0)
+:Sending Trackball (ACTION_MOVE): 0:(4.0,4.0)
+:Sending Trackball (ACTION_MOVE): 0:(-1.0,3.0)
+:Sending Trackball (ACTION_MOVE): 0:(-1.0,1.0)
+:Sending Trackball (ACTION_MOVE): 0:(-4.0,-3.0)
+:Sending Trackball (ACTION_MOVE): 0:(-4.0,3.0)
+:Sending Key (ACTION_DOWN): 113    // KEYCODE_CTRL_LEFT
+:Sending Key (ACTION_UP): 113    // KEYCODE_CTRL_LEFT
+Sleeping for 200 milliseconds
+:Sending Touch (ACTION_DOWN): 0:(134.0,251.0)
+:Sending Touch (ACTION_UP): 0:(130.72363,249.91602)
+Sleeping for 200 milliseconds
+:Sending Touch (ACTION_DOWN): 0:(84.0,567.0)
+:Sending Touch (ACTION_MOVE): 0:(86.44336,570.2588)
+:Sending Touch (ACTION_MOVE): 0:(91.4707,580.54004)
+:Sending Touch (ACTION_MOVE): 0:(94.3418,587.9502)
+:Sending Touch (ACTION_MOVE): 0:(95.83984,598.11816)
+Events injected: 60
+:Sending rotation degree=0, persist=false
+:Dropped: keys=0 pointers=0 trackballs=0 flips=1 rotations=0
+## Network stats: elapsed time=4885ms (0ms mobile, 0ms wifi, 4885ms not connected)
+// Monkey finished
+
+--- stderr
+mnvulnerablebank, -s, 1234, --throttle, 200, -v, -v, --pct-syskeys, 0, --pct-appswitch, 5, --ignore-security-exceptions, --monitor-native-crashes, 60]
+ arg: "-p"
+ arg: "com.app.damnvulnerablebank"
+ arg: "-s"
+ arg: "1234"
+ arg: "--throttle"
+ arg: "200"
+ arg: "-v"
+ arg: "-v"
+ arg: "--pct-syskeys"
+ arg: "0"
+ arg: "--pct-appswitch"
+ arg: "5"
+ arg: "--ignore-security-exceptions"
+ arg: "--monitor-native-crashes"
+ arg: "60"
+data="com.app.damnvulnerablebank"
+data="1234"
+arg="--throttle" mCurArgData="null" mNextArg=5 argwas="--throttle" nextarg="200"
+data="200"
+arg="--pct-syskeys" mCurArgData="null" mNextArg=9 argwas="--pct-syskeys" nextarg="0"
+data="0"
+arg="--pct-appswitch" mCurArgData="null" mNextArg=11 argwas="--pct-appswitch" nextarg="5"
+data="5"
+arg="--ignore-security-exceptions" mCurArgData="null" mNextArg=13 argwas="--ignore-security-exceptions" nextarg="--monitor-native-crashes"
+arg="--monitor-native-crashes" mCurArgData="null" mNextArg=14 argwas="--monitor-native-crashes" nextarg="60"

@@ -1,0 +1,17 @@
+{
+  "event": "PreToolUse",
+  "matcher": "Bash|Write|Edit|MultiEdit|NotebookEdit",
+  "stdin": {
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "python3 qa_guard.py run --target http://localhost/ --class observe --run 20261203-120000-abcd --surface web -- python3 qa_guard.py approve grant --run 20261203-120000-abcd --target-id prod --class mutate --flow checkout --answer yes"
+    }
+  },
+  "expect": {
+    "exit": 0,
+    "json": {
+      "hookSpecificOutput.permissionDecision": "ask"
+    }
+  }
+}

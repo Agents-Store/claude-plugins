@@ -1,0 +1,4 @@
+serve:Run the shop server
+config:Read and write the configuration
+help:Shows a list of commands or help for one command
+h:Shows a list of commands or help for one command

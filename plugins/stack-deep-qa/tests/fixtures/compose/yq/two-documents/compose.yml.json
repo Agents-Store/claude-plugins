@@ -1,0 +1,12 @@
+{
+  "services": {
+    "web": {
+      "image": "example/shop"
+    }
+  }
+}
+{
+  "include": [
+    "@PARENT@/host.yaml"
+  ]
+}

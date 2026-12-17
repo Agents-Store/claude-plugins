@@ -1,0 +1,25 @@
+Usage: conformance server [options]
+
+Run conformance tests against a server implementation
+
+Options:
+  --url <url>                 URL of the server to test
+  --scenario <scenario>       Scenario to test (defaults to active suite if not
+                              specified)
+  --suite <suite>             Suite to run: "active" (default, excludes pending
+                              and draft), "all", "draft", or "pending" (default:
+                              "active")
+  --expected-failures <path>  Path to YAML file listing expected failures
+                              (baseline)
+  -o, --output-dir <path>     Save results to this directory
+  --spec-version <version>    Filter scenarios by spec version (cumulative for
+                              date versions)
+  --force                     Run a scenario even if it is not applicable at the
+                              requested --spec-version
+  --requirements <revision>   Run exactly the scenarios a spec revision
+                              requires, frozen at its release (e.g. 2026-07-28).
+                              Replaces --suite and --spec-version
+  --timeout <ms>              Per-scenario timeout in milliseconds (default:
+                              "30000")
+  --verbose                   Show verbose output (JSON instead of pretty print)
+  -h, --help                  display help for command

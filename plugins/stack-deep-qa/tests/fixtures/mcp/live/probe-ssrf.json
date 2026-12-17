@@ -1,0 +1,21 @@
+{
+  "class": "ssrf",
+  "tool": "fetch_url",
+  "status": "hit",
+  "parameters": {
+    "url": {
+      "status": "hit",
+      "reason": "",
+      "hits": [
+        "loopback-ip",
+        "loopback-mapped",
+        "redirect",
+        "redirect-followed"
+      ]
+    }
+  },
+  "timeouts": 0,
+  "refused_by_the_guard": [
+    "loopback-name"
+  ]
+}

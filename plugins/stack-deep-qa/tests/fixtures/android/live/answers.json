@@ -1,0 +1,163 @@
+{
+  "api34_flow": "passed",
+  "ca_unverified": "the app target lists no https backend to ask through the proxy",
+  "ca_verified": false,
+  "capture_tries": 1,
+  "crash_candidates": {
+    "anr": [],
+    "java": [
+      "crash"
+    ],
+    "native": [
+      "native-crash"
+    ]
+  },
+  "create": {
+    "deadline_at": "2026-12-12T18:13:32Z",
+    "estimated_eur": 0.789,
+    "kind": "elastic-metal",
+    "lease": "lease-76171e87",
+    "next": "lease.py prepare --run 20260101-000000-0000 --lease lease-76171e87 --surface android",
+    "offer": "EM-B112X-SSD",
+    "schema": "deep-qa/lease-created@1",
+    "zone": "fr-par-1"
+  },
+  "device_up_s": 246.9,
+  "emulator_cmdline_shows_avd": true,
+  "expo_build": {
+    "apk_names_in_output": [
+      "app.apk"
+    ],
+    "status": "built"
+  },
+  "expo_build_s": 389.7,
+  "licenses_folder": "none",
+  "loss_investigation": {
+    "boots": {
+      "control": {
+        "settle": false,
+        "settled": null,
+        "up_s": 55.5
+      },
+      "direct": {
+        "settle": false,
+        "settled": null,
+        "up_s": 59.3
+      },
+      "settled": {
+        "settle": true,
+        "settled": "bootanim 0.4s, dexopt 174.4s, quiet 15.0s",
+        "up_s": 250.0
+      }
+    },
+    "runs": [
+      {
+        "how": "forwarded adb server",
+        "lost": false,
+        "passed": true,
+        "since_boot_s": 0.0,
+        "tag": "control-1"
+      },
+      {
+        "how": "forwarded adb server",
+        "lost": true,
+        "passed": false,
+        "since_boot_s": 42.6,
+        "tag": "control-2"
+      },
+      {
+        "how": "forwarded adb server",
+        "lost": true,
+        "passed": false,
+        "since_boot_s": 64.7,
+        "tag": "control-3"
+      },
+      {
+        "detail": "exit=0\n\nWaiting for flows to complete...\n[Passed] health (24s)\n\n1/1 Flow Passed in 24s",
+        "how": "on the leased machine",
+        "lost": false,
+        "passed": true,
+        "since_boot_s": 0.0,
+        "tag": "direct-1"
+      },
+      {
+        "detail": "                                                            \u2502\n\u2570\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u256f\n\n14:06:22.485 [ERROR] maestro.orchestra.Orchestra.executeCommands: [Command execution] CommandFailed: Command failed (host:transport:emulator-5554): device offline\nmaestro.android.DeviceServerDiedException: Device server died during 'deviceInfo' on emulator-5554 (87ms since last byte, connection age 5931ms): StatusRuntimeException: UNAVAILABLE\nCaused by: java.io.IOException: Command failed (host:transport:emulator-5554): device offline",
+        "how": "on the leased machine",
+        "lost": true,
+        "passed": false,
+        "since_boot_s": 40.7,
+        "tag": "direct-2"
+      },
+      {
+        "how": "forwarded adb server",
+        "lost": true,
+        "passed": false,
+        "since_boot_s": 0.0,
+        "tag": "settled-1"
+      },
+      {
+        "how": "forwarded adb server",
+        "lost": true,
+        "passed": false,
+        "since_boot_s": 16.7,
+        "tag": "settled-2"
+      },
+      {
+        "how": "forwarded adb server",
+        "lost": true,
+        "passed": false,
+        "since_boot_s": 31.5,
+        "tag": "settled-3"
+      }
+    ],
+    "settled_runs_passed": [
+      false,
+      false,
+      false
+    ]
+  },
+  "loss_rates": {
+    "adb reconnect offline after a loss": 0.8,
+    "baseline": 0.5,
+    "gpu guest": 1.0,
+    "gpu swangle_indirect": 0.8,
+    "memory 4096 MB and 6 cores": 0.0
+  },
+  "maestro_api": 35,
+  "mobsf_scan_s": 27.5,
+  "ours": {
+    "found_by_name": true,
+    "name_prefix": "deepqa-",
+    "offer": "EM-B112X-SSD",
+    "status": "ready",
+    "tags": [
+      "deep-qa",
+      "run:20260101-000000-0000"
+    ],
+    "zone": "fr-par-1"
+  },
+  "prepare": {
+    "kvm": "rw",
+    "lease": "lease-76171e87",
+    "schema": "deep-qa/lease-prepared@1",
+    "tools": [
+      "android-sdk",
+      "temurin-jdk",
+      "node",
+      "maestro",
+      "jadx",
+      "mobsfscan",
+      "mitmproxy"
+    ]
+  },
+  "prepare_s": 220.3,
+  "timings": {
+    "armed_before_ready": true,
+    "create_total_s": 1030.0,
+    "order_to_ready_s": 748.9,
+    "ours_checked_before_ready": true,
+    "ours_failure": null,
+    "ready_to_ssh_s": 281.1
+  },
+  "tombstone_owner_distance_lines": 35
+}

@@ -1,0 +1,40 @@
+✗ input-required-result-multi-round: 1 passed, 1 failed
+✓ input-required-result-missing-input-response: 1 passed, 0 failed
+✗ input-required-result-non-tool-request: 1 passed, 1 failed
+✗ input-required-result-result-type: 1 passed, 1 failed
+✓ input-required-result-unsupported-methods: 2 passed, 0 failed
+✗ input-required-result-tampered-state: 1 passed, 1 failed
+✗ input-required-result-capability-check: 1 passed, 1 failed
+✓ input-required-result-ignore-extra-params: 2 passed, 0 failed
+✓ input-required-result-validate-input: 1 passed, 0 failed
+✗ tasks-lifecycle: 2 passed, 7 failed
+✗ tasks-capability-negotiation: 2 passed, 3 failed
+✗ tasks-wire-fields: 1 passed, 3 failed
+✗ tasks-request-state-removal: 1 passed, 1 failed
+✗ tasks-mrtr-input: 1 passed, 3 failed
+✗ tasks-request-headers: 2 passed, 3 failed
+✗ tasks-dispatch-and-envelope: 6 passed, 3 failed
+✓ tasks-status-notifications: 0 passed, 0 failed
+✗ tasks-required-task-error: 1 passed, 1 failed
+✗ tasks-mrtr-composition: 1 passed, 1 failed
+✗ json-schema-2020-12: 1 passed, 1 failed
+✓ http-header-validation: 14 passed, 0 failed
+✗ http-custom-header-server-validation: 1 passed, 5 failed
+
+Total: 114 passed, 57 failed
+
+Not scored for 2026-07-28: 13 scenario(s) run, 11 failing. These do not affect conformance.
+  ✗ tasks-lifecycle (extension)
+  ✗ tasks-capability-negotiation (extension)
+  ✗ tasks-wire-fields (extension)
+  ✗ tasks-request-state-removal (extension)
+  ✗ tasks-mrtr-input (extension)
+  ✗ tasks-request-headers (extension)
+  ✗ tasks-dispatch-and-envelope (extension)
+  ✓ tasks-status-notifications (extension)
+  ✗ tasks-required-task-error (extension)
+  ✗ tasks-mrtr-composition (extension)
+  ✗ json-schema-2020-12 (pending)
+  ✓ http-header-validation (pending)
+  ✗ http-custom-header-server-validation (pending)
+

@@ -1,0 +1,9 @@
+usage: acme config [-h] ACTION ...
+
+positional arguments:
+  ACTION
+    get       print one setting
+    set       change one setting
+
+options:
+  -h, --help  show this help message and exit

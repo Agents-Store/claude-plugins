@@ -1,0 +1,7 @@
+# One service that only holds the image: the terminal driver starts the program itself, in its own hardened container. The image is built
+# beforehand (the live test builds it) and never pulled.
+services:
+  app:
+    image: dq-live-tui-buggy:tmux
+    pull_policy: never
+    command: ["sleep", "3600"]

@@ -1,0 +1,1375 @@
+"""The documentation is part of the product: every skill's frontmatter is strict YAML and every command it shows exists."""
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import pathlib
+import re
+import shlex
+import unittest
+from typing import Iterator, List, Optional, Tuple
+
+from helpers import *  # noqa: F401,F403  (puts the guard and deep-qa scripts on sys.path)
+import api_cmd
+import build_app
+import api_results
+import role_matrix
+import app_model
+import codify
+import detect
+import device
+import doctor
+import findings
+import flows
+import forwarder
+import heal_check
+import lease
+import maestro_cmd
+import mobile_results
+import mcp_cmd
+import mcp_baseline
+import mcp_probe
+import canary_listener
+import tg_relay
+import tg_gen
+import tg_cmd
+import tg_http
+import tg_miniapp
+import tg_rules
+import tg_user
+import tg_accounts
+import tg_results
+import tg_purge
+import cli_cmd
+import cli_discover
+import cli_fuzz
+import cli_results
+import tui_cmd
+import mcp_lint
+import mcp_results
+import mobsec_cmd
+import monkey_cmd
+import origins
+import provision
+import pw_project
+import pw_results
+import qa_guard
+import report
+import sandbox
+import state
+import static_import
+import static_scan
+import totp
+import traffic_cmd
+import dast_import
+import zap_cmd
+import nuclei_cmd
+import dast_cmd
+from findings import COMPUTED, normalize
+from scope_yaml import loads as subset_loads
+
+setUpModule, tearDownModule = module_scrub_scope()                 # the writers scrub for a named project
+
+PARSERS = {
+    "qa_guard.py": qa_guard.build_parser,
+    "state.py": state.build_parser,
+    "detect.py": detect.build_parser,
+    "doctor.py": doctor.build_parser,
+    "findings.py": findings.build_parser,
+    "report.py": report.build_parser,
+    "app_model.py": app_model.build_parser,
+    "flows.py": flows.build_parser,
+    "codify.py": codify.build_parser,
+    "origins.py": origins.build_parser,
+    "pw_project.py": pw_project.build_parser,
+    "pw_results.py": pw_results.build_parser,
+    "heal_check.py": heal_check.build_parser,
+    "provision.py": provision.build_parser,
+    "lease.py": lease.build_parser,
+    "sandbox.py": sandbox.build_parser,
+    "totp.py": totp.build_parser,
+    "forwarder.py": forwarder.build_parser,
+    "api_cmd.py": api_cmd.build_parser,
+    "api_results.py": api_results.build_parser,
+    "role_matrix.py": role_matrix.build_parser,
+    "static_scan.py": static_scan.build_parser,
+    "static_import.py": static_import.build_parser,
+    "zap_cmd.py": zap_cmd.build_parser,
+    "nuclei_cmd.py": nuclei_cmd.build_parser,
+    "dast_cmd.py": dast_cmd.build_parser,
+    "dast_import.py": dast_import.build_parser,
+    "device.py": device.build_parser,
+    "build_app.py": build_app.build_parser,
+    "maestro_cmd.py": maestro_cmd.build_parser,
+    "mobile_results.py": mobile_results.build_parser,
+    "mobsec_cmd.py": mobsec_cmd.build_parser,
+    "monkey_cmd.py": monkey_cmd.build_parser,
+    "traffic_cmd.py": traffic_cmd.build_parser,
+    "mcp_cmd.py": mcp_cmd.build_parser,
+    "mcp_results.py": mcp_results.build_parser,
+    "mcp_lint.py": mcp_lint.build_parser,
+    "mcp_baseline.py": mcp_baseline.build_parser,
+    "mcp_probe.py": mcp_probe.build_parser,
+    "canary_listener.py": canary_listener.build_parser,
+    "cli_discover.py": cli_discover.build_parser,
+    "cli_cmd.py": cli_cmd.build_parser,
+    "cli_fuzz.py": cli_fuzz.build_parser,
+    "cli_results.py": cli_results.build_parser,
+    "tui_cmd.py": tui_cmd.build_parser,
+    "tg_relay.py": tg_relay.build_parser,
+    "tg_gen.py": tg_gen.build_parser,
+    "tg_cmd.py": tg_cmd.build_parser,
+    "tg_http.py": tg_http.build_parser,
+    "tg_rules.py": tg_rules.build_parser,
+    "tg_miniapp.py": tg_miniapp.build_parser,
+    "tg_user.py": tg_user.build_parser,
+    "tg_accounts.py": tg_accounts.build_parser,
+    "tg_results.py": tg_results.build_parser,
+    "tg_purge.py": tg_purge.build_parser,
+}
+RE_FENCE = re.compile(r"^[ \t]*```bash[ \t]*\n(.*?)^[ \t]*```[ \t]*$", re.S | re.M)
+RE_CONSOLE = re.compile(r"^[ \t]*```console[ \t]*\n(.*?)^[ \t]*```[ \t]*$", re.S | re.M)
+RE_SCRIPT = re.compile(r"\b(%s)\b" % "|".join(re.escape(name) for name in PARSERS))
+RE_RUN_VARIABLE = re.compile(r"\$\{?RUN\}?")
+RUN_ID = "20261203-120000-abcd"
+OPERATORS = ("|", ">", ">>", "&&", "||", ";")
+
+
+def yaml_or_subset_agent(path):
+    """The description of an agent file: its frontmatter `description` (a block scalar or a plain one), as text."""
+    block = frontmatter_block(path) or ""
+    match = re.search(r"^description:[ \t]*(.*?)(?=^\w[\w-]*:|\Z)", block, re.S | re.M)
+    return match.group(1) if match else ""
+
+
+def frontmatter_block(path):
+    match = re.match(r"---\n(.*?)\n---\n", path.read_text(encoding="utf-8"), re.S)
+    return match.group(1) if match else None
+
+
+def yaml_or_subset(path):
+    """The parsed frontmatter: PyYAML when it is installed, else the plugin's own subset parser."""
+    block = frontmatter_block(path)
+    if block is None:
+        raise AssertionError("%s has no frontmatter" % path)
+    try:
+        import yaml
+    except ImportError:
+        return subset_loads(block)
+    return yaml.safe_load(block)
+
+
+
+def private_name_hits_in_names(root, needles):
+    """`(relative path, needle)` for every file or folder below `root` whose NAME (any part of its relative path, lower-cased) holds one of `needles`: the scan of a file's content reads
+    no names, and a file called after one of them is as much a mention as a line."""
+    hits = []
+    for path in sorted(root.rglob("*")):
+        relative = path.relative_to(root)
+        if "__pycache__" in relative.parts:
+            continue
+        shown = relative.as_posix()
+        for needle in needles:
+            if needle in shown.lower():
+                hits.append((shown, needle))
+                break
+    return hits
+
+
+class Frontmatter(unittest.TestCase):
+    """Ten of the eleven targets copy SKILL.md as written and read it with strict YAML parsers."""
+
+    FILES = sorted(PLUGIN.glob("skills/*/SKILL.md"))
+
+    def test_every_skill_is_known_and_there_are_ten(self):
+        self.assertEqual(len(self.FILES), 10)
+        names = {"deep-qa", "qa-guard", "examples", "web-qa", "api-qa", "security-qa", "mobile-qa", "mcp-qa", "cli-qa", "telegram-qa"}
+        self.assertEqual({p.parent.name for p in self.FILES}, names)
+        self.assertEqual({p.name for p in PLUGIN.glob("skills/*") if p.is_dir()}, names)           # no folder without its SKILL.md: the exception of the three plan 5 folders is gone
+        for name in SURFACE_SKILLS:
+            self.assertTrue((PLUGIN / "skills" / name / "SKILL.md").is_file(), name)
+
+    def test_plain_values_carry_nothing_a_strict_yaml_parser_trips_over(self):
+        self.assertEqual(len(self.FILES), 10)
+        problems = []
+        for path in self.FILES:
+            block = frontmatter_block(path)
+            self.assertIsNotNone(block, "%s has no frontmatter" % path.name)
+            for line in block.split("\n"):
+                pair = re.match(r"([A-Za-z][\w-]*):[ \t]+(.*)$", line)        # a top-level "key: value" line
+                if not pair or pair.group(2)[:1] in "\"'|>[{":                # quoted, block and flow values are safe
+                    continue
+                value = pair.group(2)
+                if ": " in value or " #" in value or value.endswith(":") or value[:1] in "@`*&!%?-":
+                    problems.append("%s: %s holds ': ', ' #' or a leading special character: reword or quote it"
+                                    % (path.relative_to(PLUGIN), pair.group(1)))
+        self.assertEqual(problems, [], "\n" + "\n".join(problems))
+
+    def test_frontmatter_parses_with_a_real_yaml_parser_when_one_is_installed(self):
+        try:
+            import yaml
+        except ImportError:
+            self.skipTest("PyYAML is not installed; the rule above covers the known hazards")
+        for path in self.FILES:
+            data = yaml.safe_load(frontmatter_block(path))
+            self.assertIsInstance(data.get("description"), str, path.name)
+            self.assertEqual(data.get("name"), path.parent.name, path.name)
+
+    def test_descriptions_are_short_and_quote_three_triggers(self):
+        for path in self.FILES:
+            d = yaml_or_subset(path)["description"]
+            self.assertLess(len(d), 300, path)
+            self.assertGreaterEqual(d.count("'") // 2, 3, path)
+
+    def test_skill_bodies_stay_under_500_lines_and_avoid_the_plugin_root(self):
+        for path in self.FILES:
+            text = path.read_text(encoding="utf-8")
+            self.assertLess(text.count("\n"), 500, path)
+            self.assertNotIn("CLAUDE_PLUGIN_ROOT", text, path)
+
+
+def markdown_files() -> List:
+    return (sorted(PLUGIN.glob("skills/*/SKILL.md")) + sorted(PLUGIN.glob("skills/*/references/**/*.md"))
+            + sorted(AGENTS.glob("*.md")))
+
+
+def logical_lines(fence: str) -> Iterator[str]:
+    """The lines of a fence with backslash continuations joined."""
+    for line in fence.replace("\\\n", " ").split("\n"):
+        line = line.strip()
+        if line:
+            yield line
+
+
+def parse_arguments(line: str) -> Optional[Tuple[str, List[str]]]:
+    """`(script name, arguments after the script path)` of one documented command line."""
+    tokens = shlex.split(line)
+    if not tokens or tokens[0] != "python3":
+        raise AssertionError("a documented command starts with `python3 `: %s" % line)
+    for index, token in enumerate(tokens):
+        name = token.replace("\\", "/").rsplit("/", 1)[-1]
+        if name in PARSERS:
+            break
+    else:
+        return None
+    rest: List[str] = []
+    for token in tokens[index + 1:]:
+        if token in OPERATORS or token.startswith("<"):                 # a pipe, a redirect or a here-document
+            break
+        rest.append(RUN_ID if RE_RUN_VARIABLE.fullmatch(token) else ("x" if "$" in token else token))
+    return name, rest
+
+
+def documented_commands() -> Iterator[Tuple[str, int, str]]:
+    for path in markdown_files():
+        text = path.read_text(encoding="utf-8")
+        for fence in RE_FENCE.finditer(text):
+            number = text.count("\n", 0, fence.start(1)) + 1
+            for line in logical_lines(fence.group(1)):
+                if RE_SCRIPT.search(line):
+                    yield str(path.relative_to(PLUGIN)), number, line
+
+
+def console_lines() -> Iterator[Tuple[str, str]]:
+    """Every `$ ` command line of every console fence, with its backslash continuations joined."""
+    for path in markdown_files():
+        for fence in RE_CONSOLE.finditer(path.read_text(encoding="utf-8")):
+            for line in logical_lines(fence.group(1)):
+                if line.startswith("$ "):
+                    yield str(path.relative_to(PLUGIN)), line[2:].strip()
+
+
+def parses(line: str) -> bool:
+    """True when the documented command line is accepted by the parser of the script it names."""
+    try:
+        parsed = parse_arguments(line)
+    except (AssertionError, ValueError):
+        return False
+    if parsed is None:
+        return False
+    name, rest = parsed
+    sink = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(sink), contextlib.redirect_stdout(sink):
+            PARSERS[name]().parse_args(rest)
+    except SystemExit as exc:
+        return exc.code in (0, None)
+    return True
+
+
+class DocumentedCommands(unittest.TestCase):
+    def test_every_documented_command_parses_with_the_real_parser(self):
+        failures, count = [], 0
+        for where, number, line in documented_commands():
+            try:
+                parsed = parse_arguments(line)
+            except (AssertionError, ValueError) as exc:
+                failures.append("%s:%d %s -> %s" % (where, number, line, exc))
+                continue
+            if parsed is None:
+                failures.append("%s:%d no known script on the line: %s" % (where, number, line))
+                continue
+            name, rest = parsed
+            sink = io.StringIO()
+            try:
+                with contextlib.redirect_stderr(sink), contextlib.redirect_stdout(sink):
+                    PARSERS[name]().parse_args(rest)
+            except SystemExit as exc:
+                if exc.code not in (0, None):
+                    last = sink.getvalue().strip().splitlines()[-1:] or ["rejected"]
+                    failures.append("%s:%d %s -> %s" % (where, number, line, last[0]))
+                    continue
+            count += 1
+        self.assertEqual(failures, [], "\n" + "\n".join(failures))
+        self.assertGreaterEqual(count, 15)
+
+    def test_no_json_built_from_target_text_is_put_on_a_command_line(self):       # security review M6
+        """`--json`, `--node` and `--edge` never take a variable or an inline object, and `flows.py add` takes `--file`:
+        the text of a page would reach a shell. The `--flow "$FLOW"` of the other commands is a flow id."""
+        inline = re.compile(r"--(?:json|node|edge)(?:\s+|=)[\"']?[\$\{]")
+        flow_json = re.compile(r"--flow(?:\s+|=)[\"']?[\$\{]")
+        offences, checked = [], 0
+        for path in markdown_files():
+            for number, line in enumerate(path.read_text(encoding="utf-8").split("\n"), 1):
+                checked += 1
+                adds_flow = "flows.py" in line and re.search(r"\badd\b", line) is not None
+                if inline.search(line) or (adds_flow and flow_json.search(line)):
+                    offences.append("%s:%d %s" % (path.relative_to(PLUGIN), number, line.strip()[:120]))
+        self.assertGreater(checked, 1000)
+        self.assertEqual(offences, [])
+
+    def test_the_spec_project_folder_and_heal_are_defined_before_they_are_used(self):   # ledger T9, minor 2
+        for path in (PLUGIN / "skills/web-qa/SKILL.md", PLUGIN / "skills/web-qa/references/healing.md",
+                     AGENTS / "explorer.md"):
+            text = path.read_text(encoding="utf-8")
+            used = text.index("$PROJECT")
+            defined = re.search(r"^PROJECT=\"?\$ROOT/\.deep-qa/runs/\$RUN/web/project\"?$", text, re.M)
+            self.assertIsNotNone(defined, path.name)
+            self.assertLess(defined.start(), used, path.name)
+            if "$PROJECT/heal" in text:
+                made = text.index('mkdir -p "$PROJECT/heal"')
+                self.assertLess(made, text.index("$PROJECT/heal/"), path.name)
+            if "cp specs/<flow>.spec.ts heal/" in text:
+                self.assertLess(text.index('mkdir -p "$PROJECT/heal"'), text.index("cp specs/<flow>.spec.ts heal/"))
+
+    def test_the_readme_and_the_run_section_state_the_host_and_compose_limits(self):   # final review minors 3 and 6
+        readme = (PLUGIN / "README.md").read_text(encoding="utf-8")
+        requirements = readme.split("## Requirements")[1].split("## Where each part runs")[0]
+        for needle in ("Linux hosts only", "Opengrep", "CATS", "Without a Compose file", "Hurl against a running target",
+                       "Schemathesis"):
+            self.assertIn(needle, requirements)
+        run_section = (PLUGIN / "skills/deep-qa/SKILL.md").read_text(encoding="utf-8").split("5. **Sandbox.**")[1].split("6. **Model")[0]
+        for needle in ("A project without a Compose file has no sandbox", "`sandbox.py up` exits 2",
+                       "Hurl against a running target"):
+            self.assertIn(needle, run_section)
+
+    def test_the_hurl_reference_says_uploads_are_not_supported(self):         # task 12 fix round, ruling 1
+        text = " ".join((PLUGIN / "skills/api-qa/references/hurl.md").read_text(encoding="utf-8").split())
+        skill = " ".join((PLUGIN / "skills/api-qa/SKILL.md").read_text(encoding="utf-8").split())
+        for needle in ("file,<path>;", "not supported", "upload"):
+            self.assertIn(needle, text)
+        self.assertIn("upload tests through the Hurl wrapper are not supported", skill)
+
+    def test_the_forget_command_is_documented_and_parses(self):                   # task 5b, fix round 5
+        lines = [line for _where, _number, line in documented_commands() if "lease.py" in line and " forget " in line]
+        self.assertTrue(lines)
+        for line in lines:
+            self.assertTrue(parses(line), line)
+        self.assertIn("forget", PARSERS["lease.py"]().format_help())
+
+    def test_console_fences_parse(self):                                          # triage 258
+        count = 0
+        for path, line in console_lines():
+            self.assertTrue(parses(line), (path, line))
+            count += 1
+        self.assertGreaterEqual(count, 10)
+
+    def test_findings_format_example_id_matches_normalize(self):                  # triage 262
+        doc = (DEEPQA.parent / "references/findings-format.md").read_text(encoding="utf-8")
+        examples = [json.loads(m.group(1)) for m in re.finditer(r"```json\n(\{.*?\})\n```", doc, re.S)]
+        findings_shown = [e for e in examples if "title" in e]
+        self.assertGreaterEqual(len(findings_shown), 2)
+        ids = {normalize({k: v for k, v in e.items() if k not in COMPUTED})["id"] for e in findings_shown}
+        stored = [e for e in examples if "title" not in e and "id" in e]          # the `finding.added` detail
+        self.assertEqual(len(stored), 1)
+        self.assertIn(stored[0]["id"], ids)
+        self.assertEqual(stored[0]["id"], normalize({k: v for k, v in findings_shown[0].items()
+                                                     if k not in COMPUTED})["id"])
+
+    def test_the_confirmation_reference_agrees_with_the_routing_in_the_code(self):          # task 8 review, round 1
+        raw = (PLUGIN / "skills/security-qa/references/confirmation.md").read_text(encoding="utf-8")
+        text = " ".join(raw.split())
+        # the oracles dalfox confirms are the ones the code sends it, and a persistent or DOM XSS is said to go to its own scanner
+        for oracle in dast_cmd.REFLECTED_XSS_ORACLES:
+            self.assertIn("`%s`" % oracle, text)
+        dalfox_row = next(row for row in raw.splitlines() if row.startswith("| a reflected-XSS oracle"))
+        for not_reflected in ("zap-40014", "zap-40026"):
+            self.assertNotIn(not_reflected, dalfox_row)
+        scanner_row = next(row for row in raw.splitlines() if row.startswith("| a persistent or DOM-based XSS"))
+        for phrase in ("zap-40014", "zap-40026", "the scanner that found it", "a reflection and not a stored or a DOM flow"):
+            self.assertIn(phrase, scanner_row)
+        for needle in ("--reproduced-by", "reproduced_by", "evidence file is missing, unreadable", "original payload again",
+                       "TLS is not verified", "--insecure=false", "Unrecognised active scan rule ID", "src/payload/remote.rs",
+                       "the author's asset host", "nothing needs switching off"):
+            self.assertIn(needle, text, needle)
+        learnings = (PLUGIN / "LEARNINGS.md").read_text(encoding="utf-8")
+        for needle in ("persistent", "re-sends", "TLS"):
+            self.assertIn(needle, learnings, needle)
+        verifier = " ".join((PLUGIN / "agents/verifier.md").read_text(encoding="utf-8").split())
+        self.assertIn("--reproduced-by", verifier)
+
+
+def flat(path) -> str:
+    """The text of a file with every run of white space as one space, so a needle is not broken by a line wrap."""
+    return " ".join(path.read_text(encoding="utf-8").split())
+
+
+def option_strings(parser) -> Iterator[str]:
+    """Every long option of a parser and of the sub-parsers under it, `--help` left out."""
+    import argparse
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            for sub in action.choices.values():
+                yield from option_strings(sub)
+        for option in action.option_strings:
+            if option.startswith("--") and option != "--help":
+                yield option
+
+
+DYNAMIC_SCRIPTS = {"zap_cmd.py": zap_cmd, "nuclei_cmd.py": nuclei_cmd, "dast_cmd.py": dast_cmd, "dast_import.py": dast_import,
+                   "role_matrix.py": role_matrix}
+
+
+class DynamicSecurityDocs(unittest.TestCase):                            # plan 3, task 15
+    SEC = PLUGIN / "skills/security-qa"
+    API = PLUGIN / "skills/api-qa"
+    DEEP = PLUGIN / "skills/deep-qa"
+
+    def has(self, text, needle):
+        """`needle` is in `text`; a failure names the needle and not the whole document."""
+        if needle not in text:
+            self.fail("missing: %s" % needle)
+
+    def test_every_dynamic_command_in_the_docs_parses(self):
+        """Each dynamic script has a documented command that its own parser accepts, and every option its parser defines is named somewhere."""
+        seen = {}
+        for where, number, line in documented_commands():
+            name, _rest = parse_arguments(line)
+            seen.setdefault(name, []).append((where, number, line))
+        for name, module in DYNAMIC_SCRIPTS.items():
+            self.assertTrue(seen.get(name), "%s has no documented command" % name)
+            for where, number, line in seen[name]:
+                self.assertTrue(parses(line), "%s:%d %s" % (where, number, line))
+            documented_in = {where for where, _n, _l in seen[name]}
+            self.assertTrue(documented_in & {"skills/security-qa/SKILL.md", "skills/api-qa/SKILL.md"}, (name, documented_in))
+        subcommands = {line.split(" --run ")[0].split()[-1] if " --run " in line else None
+                       for rows in seen.values() for _w, _n, line in rows}
+        for word in ("zap", "nuclei", "replay", "candidates", "build", "own", "show", "run", "check"):
+            self.assertIn(word, subcommands, word)
+        docs = " ".join(flat(path) for path in markdown_files())
+        missing = sorted({"%s %s" % (name, option) for name, module in DYNAMIC_SCRIPTS.items()
+                          for option in option_strings(module.build_parser()) if option not in docs})
+        self.assertEqual(missing, [], "options no document names")
+
+    def test_no_doc_says_plan_3_is_missing(self):
+        offences = []
+        for path in markdown_files():
+            for number, line in enumerate(path.read_text(encoding="utf-8").split("\n"), 1):
+                if re.search(r"(needs|until|reserved for|arriv\w+ in|awaits|waits for|comes with) plan 3|plan 3 (adds it|will|arrives|brings)|"
+                             r"plan 3\)? (is|are) (missing|not)", line, re.I):
+                    offences.append("%s:%d %s" % (path.relative_to(PLUGIN), number, line.strip()[:100]))
+                if re.search(r"dynamic security[^.]*not in this version|not in this version \(plan 3\)", line, re.I):
+                    offences.append("%s:%d %s" % (path.relative_to(PLUGIN), number, line.strip()[:100]))
+        self.assertEqual(offences, [])
+        readme = (PLUGIN / "README.md").read_text(encoding="utf-8")
+        self.assertNotIn("Dynamic security (scanners against a running target) is not in this version", readme)
+        self.assertNotIn("until plan 3", readme)
+        self.assertNotIn("arriving in plan 3", readme)
+        self.assertNotIn("(plan 3); the doctor", readme)
+        surface_table = readme.split("## The surfaces")[1].split("## How a run goes")[0]
+        row = next((r for r in surface_table.splitlines() if r.startswith("| Security (dynamic) |")), "")
+        for needle in ("`security-qa`", "ZAP", "Nuclei", "dalfox", "role matrix", "egress proxy", "sandbox"):
+            self.has(row, needle)
+
+    def test_plan_numbers_follow_the_owner_decision_of_2026_12_08(self):         # rented machines and the remote engine are plan 6
+        state = flat(self.DEEP / "references/state-protocol.md")
+        self.assertIn("leases.json rented machines (lease.py)", state)                  # plan 4 moved the leases to `lease.py`; the remote engine stays plan 6
+        self.assertIn("`lease.created`, `lease.deleted` | `lease.py`", state)
+        env = flat(self.DEEP / "references/environment.md")
+        self.assertIn("`remote Docker engine: needs plan 6`", env)
+        self.assertNotIn("plan 3", env)
+        pipeline = (self.DEEP / "references/pipeline.md").read_text(encoding="utf-8")
+        environment_row = next(r for r in pipeline.splitlines() if r.startswith("| 3. Environment"))
+        self.assertIn("plan 4 adds rented machines (`lease.py`) for the Android emulator and the iOS simulator", environment_row)
+        self.assertIn("plan 6 adds remote Docker hosts", environment_row)
+        self.assertNotIn("leased machines", environment_row)
+        for row in (r for r in pipeline.splitlines() if r.startswith("| 6. Execution") or r.startswith("| 7. Verification")):
+            self.assertIn("plan 3", row)                                         # dynamic security is delivered by plan 3
+        self.assertIn("ZAP", pipeline)
+        readme = flat(PLUGIN / "README.md")
+        self.assertIn("refuses a non-local engine until plan 6", readme)
+        self.assertIn("used only for rented machines (`lease.py`)", readme)
+        self.assertIn("A remote Docker engine is refused until plan 6.", readme)
+
+    def test_the_security_skill_covers_the_dynamic_half(self):
+        text = flat(self.SEC / "SKILL.md")
+        self.assertNotIn("plan 3 adds it", text)
+        self.assertNotIn("The static half of the security surface", text)
+        self.assertNotIn("(scanners against a running target on a leased machine)", text)
+        self.assertIn("## Dynamic security", self.SEC.joinpath("SKILL.md").read_text(encoding="utf-8"))
+        for needle in ("`active-scan`", "`exploit`", "`capability_level: L2`", "sandbox", "staging", "egress proxy",
+                       "references/network.md", "ZAP", "Nuclei", "dalfox", "no exploit, no report", "two reproductions",
+                       "`DAST-`", "a candidate is not a finding", "no sqlmap",
+                       "zap_cmd.py", "nuclei_cmd.py", "dast_import.py", "dast_cmd.py", "provision.py", "--tool zap", "--tool nuclei",
+                       "--tool nuclei-templates", "--tool dalfox", "--tool squid"):
+            self.has(text, needle)
+        # L181: the raw folders get the value pass only
+        for needle in ("value pass only", "`Basic` header", "base64", "minted by a login flow", "stay in the raw files",
+                       "treat `dast/` as sensitive"):
+            self.has(text, needle)
+        description = yaml_or_subset(self.SEC / "SKILL.md")["description"]
+        for needle in ("ZAP", "Nuclei", "static"):
+            self.has(description, needle)
+        # its exit codes are in the table next to the static ones
+        for script in ("zap_cmd.py", "nuclei_cmd.py", "dast_cmd.py", "dast_import.py"):
+            self.assertRegex(text, r"\| `%s` \|" % re.escape(script))
+
+    def test_the_dynamic_rules_state_what_the_scanner_network_and_the_guard_each_hold(self):
+        text = flat(self.SEC / "SKILL.md")
+        for needle in ("never gets `bridge`", "one guarded run per origin", "an IP literal", "exactly the `host:port` pairs",
+                       "one at a time per run", "`sandbox.py down`", "a replay is a GET", "does not prove"):
+            self.has(text, needle)
+
+    def test_the_network_reference_names_the_two_routes_the_proxy_and_what_the_guard_cannot_see(self):
+        text = flat(self.SEC / "references/network.md")
+        for heading in ("## The two routes", "## The egress proxy", "## Gateway isolation", "## What the guard cannot see"):
+            self.has(text, heading)
+        for needle in ("`container:qa-<run>-fwd`", "`qa-<run>_egress_in`", "`qa-<run>_egress_out`", "`qa-<run>-egress`", "3128",
+                       "IP-literal", "`bridge`", "`BRIDGE_OK`", "`-ni`", "`-pt http`", "`--proxy`", "`SCAN_NET_TOOLS`",
+                       "host:port", "a redirect", "the network is the control", "the guard is the door",
+                       "`sandbox.py status`", "`sandbox.py down`", "a tool that ignores its proxy setting"):
+            self.has(text, needle)
+        scanners = flat(self.SEC / "references/scanners.md")
+        for needle in ("## Dynamic scanners", "`zap`", "`nuclei`", "`dalfox`", "`squid`", "references/zap.md",
+                       "references/nuclei.md", "references/confirmation.md", "references/network.md"):
+            self.has(scanners, needle.replace("references/", ""))
+        self.assertIn("references/network.md", flat(self.SEC / "SKILL.md"))
+        self.assertIn("(references/network.md)", flat(self.SEC / "SKILL.md"))
+
+    def test_the_zap_reference_says_a_killed_wrapper_leaves_its_env_file(self):                 # ledger 210
+        text = flat(self.SEC / "references/zap.md")
+        for needle in ("SIGKILL", "temporary folder", "mode-0600 file"):
+            self.has(text, needle)
+
+    def test_findings_format_matches_the_report_and_the_value_scrub(self):                      # ledger 183 and 352
+        text = flat(self.DEEP / "references/findings-format.md")
+        self.assertNotIn("dynamic security is not in this", text)
+        for needle in ("one row per dynamic scanner", "an ordinary word", "merge", "masked fingerprint"):
+            self.has(text, needle)
+
+    def test_the_role_matrix_docs_name_anonymous_and_the_privilege_limit(self):                 # ledger 285 and 307
+        reference = flat(self.API / "references/role-matrix.md")
+        skill = flat(self.API / "SKILL.md")
+        self.assertNotIn("one role gives no foreign actor", reference)
+        self.assertIn("Anonymous is always a foreign actor", reference)
+        for text in (reference, skill):
+            for needle in ("per role, not per operation", "--privileged", "bfla"):
+                self.has(text, needle)
+        self.assertIn("not reported", reference)
+        self.assertIn("`role_matrix.py`", skill)
+        rows = [r for r in self.API.joinpath("SKILL.md").read_text(encoding="utf-8").splitlines() if r.startswith("| `role_matrix.py` |")]
+        self.assertEqual(len(rows), 1)
+
+    def test_the_hurl_reference_says_free_text_with_file_comma_is_refused(self):                # ledger 341
+        text = flat(self.API / "references/hurl.md")
+        for needle in ("free text", "over-refusal", "directly before `file`", "[Multipart]", "[Form]", "[Asserts]", "[Captures]"):
+            self.has(text, needle)
+
+    def test_the_web_skill_names_every_refused_name_and_stores_by_candidate_id(self):          # ledger 479
+        text = flat(PLUGIN / "skills/web-qa/SKILL.md")
+        for needle in ("`process` (other than `process.env`)", "`module`", "`eval`", "`Function`", "`getBuiltinModule`", "`binding`",
+                       "`createRequire`", "`import.meta`", "`findings.py add --candidate`"):
+            self.has(text, needle)
+        self.assertNotIn("findings.py add --file", text)
+
+    def test_the_run_section_has_a_dynamic_step_between_the_surfaces_and_the_verification(self):   # final review minor 6
+        skill = (self.DEEP / "SKILL.md").read_text(encoding="utf-8")
+        run = skill.split("## Run")[1].split("## Plan and budget")[0]
+        steps = {int(m.group(1)): m.group(2) for m in re.finditer(r"^(\d+)\. \*\*([^*]+)\*\*", run, re.M)}
+        self.assertEqual([steps[n] for n in range(7, 11)], ["Surfaces.", "Dynamic security.", "Verification.", "Codify."])
+        self.assertEqual(steps[13], "End.")
+        dynamic = " ".join(run.split("8. **Dynamic security.**")[1].split("9. **Verification.**")[0].split())
+        for needle in ("zap_cmd.py", "nuclei_cmd.py", "dast_import.py", "role_matrix.py", "`DAST-`", "active-scan",
+                       "A project without a Compose file", "`--target` of a staging host", "skipped task", "needs the human's yes"):
+            self.has(dynamic, needle)
+        flat_skill = " ".join(skill.split())
+        for needle in ("(step 9 of [Run](#run))", "(step 12 of [Run](#run))", "steps 6 to 9 use the plugin's agents",
+                       "security surfaces (static and dynamic)", "`security` (static and dynamic)"):
+            self.has(flat_skill, needle)
+        self.assertNotIn("the static half of `security`", flat_skill)
+        scenario = flat(PLUGIN / "skills/examples/references/scenarios/web-and-api-run.md")
+        self.assertIn("regression tests (step 10)", scenario)
+        self.assertIn("thirteen ordered steps", flat(PLUGIN / "README.md"))
+
+    def test_no_eval_still_says_a_staging_scan_is_refused_for_lack_of_a_version(self):          # staging runs through the egress proxy now
+        text = flat(self.API / "evals/evals.json")
+        self.assertNotIn("in this version", text)
+        self.assertNotIn("run only against a port of the run's own Compose sandbox", text)
+        evals = flat(self.SEC / "evals/evals.json")
+        self.assertNotIn("not in this version", evals)
+        self.assertNotIn("leased machine", evals)
+
+    def test_everything_that_uses_the_egress_proxy_runs_one_at_a_time_and_security_comes_last(self):   # task 15, fix round 1
+        """`egress.start` has one caller, `scanrun.session`, and `scanrun.session` is called by api_cmd, zap_cmd, nuclei_cmd and dast_cmd
+        (the role matrix sends its cells through api_cmd's Hurl run); the web surface never starts the proxy. A second start replaces the
+        first, so those never run together, and the security explorer starts after the web and api explorers have finished."""
+        import subprocess
+        callers = subprocess.run(["grep", "-rlE", r"scanrun\.session\(|with scanrun\.session", str(PLUGIN / "skills")],
+                                 capture_output=True, text=True).stdout.split()
+        self.assertEqual(sorted(pathlib.Path(c).name for c in callers if c.endswith(".py")),
+                         ["api_cmd.py", "dast_cmd.py", "nuclei_cmd.py", "zap_cmd.py"])
+        rule_files = {"deep-qa SKILL": flat(self.DEEP / "SKILL.md"), "network.md": flat(self.SEC / "references/network.md"),
+                      "security-qa SKILL": flat(self.SEC / "SKILL.md"), "README": flat(PLUGIN / "README.md")}
+        for name, text in rule_files.items():
+            self.has(text, "one at a time per run")
+            self.has(text, "after the web and api explorers have finished")
+            for script in ("`api_cmd.py`", "`zap_cmd.py`", "`nuclei_cmd.py`", "`dast_cmd.py"):
+                self.has(text, script)
+            self.assertNotIn("security) in parallel", text, name)
+        self.assertNotIn("(web, api and, when step 8 applies, security)", rule_files["deep-qa SKILL"])
+        self.has(rule_files["deep-qa SKILL"], "The web explorer and verifier do not use the proxy")
+
+    def test_the_residual_risk_line_does_not_say_the_networks_close_a_docker_run_by_hand(self):
+        text = flat(PLUGIN / "README.md")
+        line = text.split("An agent can still start `docker run` or a script outside the guard.")[1].split(" - The hook is a second layer")[0]
+        self.has(line, "network limits do not close this risk")
+        self.has(line, "test accounts without extra rights")
+        self.assertNotIn("they hold the plugin's own containers, not one the agent starts itself", line)
+        self.has(flat(self.SEC / "references/network.md"), "an agent without the hook can still run `docker run` by hand")
+
+    def test_the_guard_skill_describes_the_hook_and_the_class_rule_as_they_are_now(self):
+        text = flat(PLUGIN / "skills/qa-guard/SKILL.md")
+        for needle in ("256 KiB", "decoded", "no exemption for the importers", "ten importers", "exact path"):
+            self.has(text, needle)
+        self.assertNotIn("fixed in", text)
+
+
+MOBILE_SCRIPTS = {"device.py": device, "build_app.py": build_app, "maestro_cmd.py": maestro_cmd, "mobile_results.py": mobile_results,
+                  "monkey_cmd.py": monkey_cmd, "mobsec_cmd.py": mobsec_cmd, "traffic_cmd.py": traffic_cmd, "lease.py": lease}
+RE_CLAUSE = re.compile(r"[;|]|\.\s")
+RE_LEASE_WORD = re.compile(r"\blease|\brented machine|\bremote-kvm", re.I)
+
+
+def public_option_strings(parser) -> Iterator[str]:
+    """`option_strings` without the options of a sub-command whose help is suppressed (`lease.py bookkeep` and `deadline-sleeper` are the timer's own)."""
+    import argparse
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            hidden = {choice.dest for choice in action._choices_actions if choice.help is argparse.SUPPRESS}
+            for name, sub in action.choices.items():
+                if name not in hidden:
+                    yield from public_option_strings(sub)
+        for option in action.option_strings:
+            if option.startswith("--") and option != "--help":
+                yield option
+
+
+class MobileDocs(unittest.TestCase):                                     # plan 4, task 17
+    MOBILE = PLUGIN / "skills/mobile-qa"
+    DEEP = PLUGIN / "skills/deep-qa"
+
+    def has(self, text, needle):
+        if needle not in text:
+            self.fail("missing: %s" % needle)
+
+    def test_every_mobile_command_in_the_docs_parses(self):
+        """Each script of plan 4 has a documented command that its own parser accepts, and every option its parser defines is named somewhere."""
+        seen = {}
+        for where, number, line in documented_commands():
+            name, _rest = parse_arguments(line)
+            seen.setdefault(name, []).append((where, number, line))
+        for name, module in MOBILE_SCRIPTS.items():
+            self.assertTrue(seen.get(name), "%s has no documented command" % name)
+            for where, number, line in seen[name]:
+                self.assertTrue(parses(line), "%s:%d %s" % (where, number, line))
+        for name in ("device.py", "build_app.py", "maestro_cmd.py", "mobile_results.py", "monkey_cmd.py", "mobsec_cmd.py", "traffic_cmd.py"):
+            self.assertIn("skills/mobile-qa/SKILL.md", {where for where, _n, _l in seen[name]}, name)
+        self.assertIn("skills/deep-qa/SKILL.md", {where for where, _n, _l in seen["lease.py"]})
+        docs = " ".join(flat(path) for path in markdown_files())
+        missing = sorted({"%s %s" % (name, option) for name, module in MOBILE_SCRIPTS.items()
+                          for option in public_option_strings(module.build_parser()) if option not in docs})
+        self.assertEqual(missing, [], "options no document names")
+
+    def test_no_doc_says_leases_or_remote_kvm_wait_for_plan_6(self):
+        """Rented machines and `remote-kvm` are plan 4. The remote Docker engine and the separate scan server are still plan 6."""
+        offences = []
+        for path in markdown_files() + [PLUGIN / "README.md"]:
+            for number, line in enumerate(path.read_text(encoding="utf-8").split("\n"), 1):
+                for clause in RE_CLAUSE.split(line):
+                    if "plan 6" in clause and RE_LEASE_WORD.search(clause):
+                        offences.append("%s:%d %s" % (path.relative_to(PLUGIN), number, clause.strip()[:100]))
+        self.assertEqual(offences, [])
+        readme_rows = {}                                                  # the plan table of the README: a row is named by the number in its first cell
+        for line in (PLUGIN / "README.md").read_text(encoding="utf-8").split("\n"):
+            cell = re.match(r"^\|\s*(\d+)\s*\|(.*)$", line)
+            if cell:
+                readme_rows[int(cell.group(1))] = cell.group(2)
+        self.assertEqual(sorted(readme_rows), [3, 4, 5, 6])
+        self.assertIsNone(RE_LEASE_WORD.search(readme_rows[6]), readme_rows[6])
+        for needle in ("remote Docker host", "scan server", "Strix"):
+            self.has(readme_rows[6], needle)
+        for needle in ("`local-kvm`", "`remote-kvm`", "`mac-ssh`", "Namespace", "Scaleway Mac mini", "Cloud device farms are not part of it"):
+            self.has(readme_rows[4], needle)
+        self.assertNotIn("cloud device backends", readme_rows[4])
+        self.has(flat(self.DEEP / "references/environment.md"), "`remote Docker engine: needs plan 6`")
+        self.has(flat(PLUGIN / "README.md"), "the remote Docker host and the separate scan server are plan 6")
+        self.has(flat(PLUGIN / "README.md"), "rented machines for the mobile devices came with plan 4, in 0.4.0")
+        self.has(flat(self.DEEP / "references/environment.md"), "A rented machine (`lease.py`, plan 4) is not a remote engine")
+
+    def test_run_steps_are_not_renumbered(self):
+        skill = (self.DEEP / "SKILL.md").read_text(encoding="utf-8")
+        run = skill.split("## Run")[1].split("## Plan and budget")[0]
+        numbered = [int(m.group(1)) for m in re.finditer(r"^(\d+)\. \*\*", run, re.M)]
+        self.assertEqual(numbered, list(range(1, 14)))
+        extra = [m.group(1) for m in re.finditer(r"^(\d+[a-c])\. \*\*", run, re.M)]
+        self.assertEqual(extra, ["4a", "7a", "7b", "7c", "10a"])                  # plan 5 adds 7a, 7b and 7c; nothing is renumbered
+        order = {m.group(1): m.start() for m in re.finditer(r"^(\d+a?)\. \*\*", run, re.M)}
+        self.assertLess(order["4"], order["4a"])
+        self.assertLess(order["4a"], order["5"])
+        self.assertLess(order["10"], order["10a"])                      # final fix wave B1: the machines are deleted before the report is built, or the report shows them RUNNING
+        self.assertLess(order["10a"], order["11"])
+        self.assertLess(order["11"], order["12"])
+        step5 = skill.split("5. **Sandbox.**")[1].split("6. **Model and exploration.**")[0]          # 4a, 5 and 7 are read in order: step 5 says when to build and start the device
+        for needle in ("now build the app (`build_app.py ...`) and run `device.py up` (4a)", "build_app.py\" build-android-debug", "build_app.py\" build-ios-simulator"):
+            self.has(" ".join(step5.split()), needle)
+        step7 = " ".join(skill.split("7. **Surfaces.**")[1].split("8. **Dynamic security.**")[0].split())
+        self.has(step7, "builds the app and starts the device (the last lines of step 5)")
+        self.assertNotIn("starts the device (4a)", step7)
+
+    def test_the_run_steps_rent_check_and_delete_every_kind_of_machine(self):          # PF-C23 and the lease steps
+        run = flat(self.DEEP / "SKILL.md").split("4a. **Machine and device.**")[1].split("5. **Sandbox.**")[0]
+        for needle in ("lease.py\" sweep", "this only reads", "`elastic-metal`", "`namespace-macos`", "`apple-silicon`", "`--duration`", "`NSC_TOKEN_FILE`",
+                       "`nsc login`", "`deletable_at`", "Apple's 24 hour minimum", "prints the price and exits 3", "the owner's budget applies", "`lease_budget_eur`",
+                       "only after their yes", "`prepare`", "deletes the machine when it fails", "one device at a time"):
+            self.has(run, needle)
+        self.assertLess(run.index("sweep"), run.index("create"))                    # a forgotten machine is found before anything new is rented
+        for needle in ("It does **not** see a Namespace instance", "`sweep --kind namespace-macos` without `--run` lists every instance labelled", "`app=deep-qa`", "deletes nothing",
+                       "`--delete` destroys them and needs `--run`", "`status` prints every lease record with its `run_id` and `kind`"):
+            self.has(run, needle)
+        for stale in ("no `lease.py` command lists them across runs", "`sweep --kind namespace-macos` needs `--run`"):
+            self.assertNotIn(stale, run)
+        self.assertNotIn("names the leases of the run", flat(self.DEEP / "SKILL.md"))
+        self.has(flat(self.DEEP / "SKILL.md"), "`lease.py status` lists every lease record, each with its `run_id`")
+        self.has(run, "who destroys it with their own `nsc`")                                   # final fix wave C11: an instance whose run folder is gone
+        end = flat(self.DEEP / "SKILL.md").split("10a. **Device down, machines deleted.**")[1].split("11. **Report.**")[0]
+        for needle in ("device.py\" down", "lease.py\" delete --lease", "lease.py\" sweep", "--kind namespace-macos", "expects nothing left", "never deletes a machine",
+                       "`deletable_at`", "`scheduled`", "`RUNNING`", "on every path of the run", "who destroys it with their own `nsc destroy ID --force`"):
+            self.has(end, needle)
+        self.has(flat(self.DEEP / "SKILL.md"), "`leases_remote`")
+
+    def test_the_surfaces_section_no_longer_skips_android_and_ios_for_lack_of_a_skill(self):
+        text = flat(self.DEEP / "SKILL.md")
+        self.assertNotIn("(`android`, `ios`, `mcp`, `cli`, `telegram`)", text)
+        self.has(text, "the mobile pair `android` and `ios`")
+        self.has(text, "An `android` or `ios` task that cannot get a device is skipped")
+        self.has(text, "Build the report only after the device is down and the leases are deleted (step 10a)")
+        self.has(text, "take the sandbox down (step 12 of [Run](#run))")
+
+    def test_run_steps_are_not_renumbered_and_7a_7b_7c_exist(self):                               # plan 5, task 22
+        skill = (self.DEEP / "SKILL.md").read_text(encoding="utf-8")
+        run = skill.split("## Run")[1].split("## Plan and budget")[0]
+        order = {m.group(1): m.start() for m in re.finditer(r"^(\d+[a-c]?)\. \*\*", run, re.M)}
+        self.assertEqual(list(order), ["1", "2", "3", "4", "4a", "5", "6", "7", "7a", "7b", "7c", "8", "9", "10", "10a", "11", "12", "13"])
+        self.assertEqual(sorted(order.values()), list(order.values()))
+        flat_run = " ".join(run.split())
+        a = flat_run.split("7a. **MCP server.**")[1].split("7b. **Command line")[0]
+        for needle in ("`mcp` task", "`mcp:<name>`", "loopback `host` target", "The orchestrator starts the server and ends it in step 12", "the `mcp` explorer and the verifier never run `up` or `down`",
+                       "`era_mismatch`", "`ERA`", "`mcp_baseline.py accept`", "`--yes` after their yes", "mcp-qa", "`description-lint`", "go to the triager", "mcp_cmd.py\" up --run", "mcp_cmd.py\" down --run"):
+            self.has(a, needle)
+        b = flat_run.split("7b. **Command line and terminal programs.**")[1].split("7c. **Telegram bot.**")[0]
+        for needle in ("`cli` task", "target runner", "starts nothing", "`cli_discover.py tree`, then `flags`", "makes the static `flag-drift` candidates", "`--framework`", "`detect.strongest_cli_framework`", "`codify.py plan`", "`cli_cmd.py regress`", "only a file that passed counts", "`flag-drift`", "cli-qa"):
+            self.has(b, needle)
+        c = flat_run.split("7c. **Telegram bot.**")[1].split("8. **Dynamic security.**")[0]
+        for needle in ("`telegram` task", "`bot:@<name>`", "the Telegram test environment only", "relay", "`pending_log`", "`tg_http.py judge`", "`TG_TEST_API_ID` and `TG_TEST_API_HASH`", "skipped task",
+                       "never a pass", "the explorer reports it in `blocked`", "A `webhook-secret` candidate is not replayed by the verifier", "stays a candidate", "`tg_purge.py purge`", "`tg_accounts.py down`", "After the report (step 11)", "`tg-rule-*`", "telegram-qa"):
+            self.has(c, needle)
+        step5 = flat_run.split("5. **Sandbox.**")[1].split("6. **Model and exploration.**")[0]                  # the bot-relay line and the stdio-bridge line
+        for needle in ("`tg_relay.py up --mode record`", "`tg_relay.py attach`", "the one container with a route out", "`mcp_cmd.py up` starts the server behind the stdio bridge"):
+            self.has(step5, needle)
+        flags_lines = [line for where, _n, line in documented_commands() if where == "agents/explorer.md" and "cli_discover.py" in line and " flags " in line]
+        self.assertEqual(len(flags_lines), 1)
+        self.assertTrue(parses(flags_lines[0]), flags_lines[0])                               # fix round 1: the line the explorer gets is accepted by the real parser
+        self.assertFalse(parses(flags_lines[0].replace(" flags ", " flags --no-such-option ")))
+        agents = flat_run.split("**In Claude Code**")[1].split("**Elsewhere**")[0]
+        for needle in ("`MCP_TARGET`", "`ERA`", "`CLI_TARGET`", "`CLI_FRAMEWORK`", "`TG_BOT`", "`ROLE_A` and `ROLE_B`", "one each for the dynamic `MCP-`, `CLI-` and `TG-` ids", "`tg_rules.py scan`", "static `MCP-`, `CLI-` and `TG-` candidates"):
+            self.has(agents, needle)
+        end = flat_run.split("12. **Sandbox down.**")[1].split("13. **End.**")[0]
+        for needle in ("mcp_cmd.py\" down", "tui_cmd.py\" down", "tg_relay.py\" down", "tg_purge.py\" purge", "tg_accounts.py\" down", "sandbox.py\" down"):
+            self.has(end, needle)
+        self.assertLess(end.index("tg_purge.py"), end.index("sandbox.py\" down"))
+        self.assertLess(skill.count("\n"), 500)
+        self.assertLess(skill.index("11. **Report.**"), skill.index("12. **Sandbox down.**"))
+
+    def test_the_surfaces_section_no_longer_skips_mcp_cli_and_telegram(self):                      # plan 5, task 22
+        text = flat(self.DEEP / "SKILL.md")
+        surfaces = text.split("## Surfaces")[1].split("## Findings")[0]
+        for needle in ("`mcp` ([mcp-qa](../mcp-qa/SKILL.md))", "`cli` ([cli-qa](../cli-qa/SKILL.md))", "`telegram` ([telegram-qa](../telegram-qa/SKILL.md))", "the three of plan 5",
+                       "the Telegram test-DC layer without `TG_TEST_API_ID` and `TG_TEST_API_HASH`", "no surface skill in this version"):
+            self.has(surfaces, needle)
+        self.assertNotIn("that this version does not cover", surfaces)
+        self.assertNotRegex(surfaces, r"not cover \(`mcp`")
+        run = text.split("## Run")[1].split("## Plan and budget")[0]
+        self.assertNotIn("`mcp`, `cli` and `telegram` are skipped", run)
+        self.has(run, "`mcp`, `cli` or `telegram` for a target of that kind")
+        intro = text.split("## Paths")[0]
+        for needle in ("MCP server, command-line and Telegram bot surfaces", "security surfaces (static and dynamic)"):
+            self.has(intro, needle)
+        # the report path for a missing skill file stays (tests/test_report.py removes a real file in a temporary copy)
+        self.has(surfaces, "(the doctor reports `skill_installed`)")
+
+    def test_candidate_prefixes_in_step_9_and_findings_name_mcp_cli_and_tg(self):                  # plan 5, task 22
+        text = flat(self.DEEP / "SKILL.md")
+        step9 = text.split("9. **Verification.**")[1].split("10. **Codify.**")[0]
+        for needle in ("`MCP-`, `CLI-` or `TG-`", "the static `MCP-`, `CLI-` and `TG-` ones", "`description-lint`", "`flag-drift`", "`tg-rule-*`", "A static candidate is never replayed",
+                       "a Telegram account case at most once"):
+            self.has(step9, needle)
+        findings_section = text.split("## Findings")[1].split("## Report")[0]
+        for needle in ("`MCP-`, `CLI-` or `TG-` id", "so the triager stores it", "the verifier's own count"):
+            self.has(findings_section, needle)
+        reference = flat(self.DEEP / "references/findings-format.md")
+        for needle in ("`MCP-`, `CLI-` or `TG-` id", "the triager stores the static `SEC-`, `MCP-`, `CLI-` and `TG-` candidates"):
+            self.has(reference, needle)
+        for surface in ("mcp", "cli", "telegram"):                                              # the oracles the doc calls static are the finding rules' own
+            self.has(flat(self.DEEP / "references/findings-format.md"), surface)
+        import findings as findings_module
+        for oracle in ("description-lint", "rug-pull", "excessive-permissions", "flag-drift", "tg-rule-token"):
+            self.assertIn(oracle, findings_module.STATIC_ORACLES, oracle)
+
+    def test_pipeline_says_plan_5_builds_mcp_cli_and_telegram_and_plan_6_the_llm_surfaces(self):  # plan 5, task 22
+        pipeline = flat(self.DEEP / "references/pipeline.md")
+        row = next(r for r in (self.DEEP / "references/pipeline.md").read_text(encoding="utf-8").splitlines() if r.startswith("| 5. Flows"))
+        self.has(row, "plan 5 builds MCP, CLI and Telegram")
+        self.has(pipeline, "the MCP, CLI and Telegram surfaces (plan 5)")
+        self.has(pipeline, "The LLM surfaces of the target (garak, PyRIT, promptfoo) are plan 6")
+        self.assertNotIn("(Android, iOS, MCP, CLI, Telegram) are marked `skipped`", pipeline)
+        self.assertNotRegex(pipeline, r"other surfaces[^.]*skipped")
+        self.has(pipeline, "A detected surface whose skill is not installed is marked `skipped` with the reason `no surface skill in this version`")
+
+    def test_no_doc_says_the_remote_docker_engine_or_the_scan_server_moved(self):                     # they stay plan 6
+        offences = []
+        for path in markdown_files() + [PLUGIN / "README.md"]:
+            for number, line in enumerate(path.read_text(encoding="utf-8").split("\n"), 1):
+                for clause in RE_CLAUSE.split(line):
+                    if re.search(r"remote (Docker )?(engine|host)|scan server|separate scan", clause, re.I) and re.search(r"plan 5", clause, re.I):
+                        offences.append("%s:%d %s" % (path.relative_to(PLUGIN), number, clause.strip()[:100]))
+        self.assertEqual(offences, [])
+        self.has(flat(self.DEEP / "references/environment.md"), "`remote Docker engine: needs plan 6`")
+        self.has(flat(PLUGIN / "README.md"), "the remote Docker host and the separate scan server are plan 6")
+        self.has(flat(self.DEEP / "references/pipeline.md"), "plan 6 adds remote Docker hosts")
+        planted = "The separate scan server arrives in plan 5."                                          # the scan can fail
+        self.assertTrue(re.search(r"scan server", planted, re.I) and re.search(r"plan 5", planted, re.I))
+
+    def test_the_first_run_scenario_says_every_surface_skill_is_installed(self):                      # plan 5, task 22: L136, L140, L176 and the lines that followed them
+        first = flat(PLUGIN / "skills/examples/references/scenarios/first-run.md")
+        for stale in ("(skill not installed)", "the bot, MCP and CLI skills are not", "the bot has no skill in this version", "bot skills are not in this version",
+                      "the bot has no skill", "no surface skill in this version"):
+            self.assertNotIn(stale, first, stale)
+        for needle in ("mcp limited [-] docker: lint and probes only", "(skill installed)", "Every surface skill is part of this version",
+                       "offline layers; the test-DC layer needs TG_TEST_API_ID and TG_TEST_API_HASH (skill installed)", "`t04`, the bot, with the reason `no Docker engine: the bot's runner and the relay need one`"):
+            self.has(first, needle)
+        text = (PLUGIN / "skills/examples/references/scenarios/first-run.md").read_text(encoding="utf-8")
+        rows = [line for line in text.split("\n") if re.match(r"  (mcp|cli|telegram)\s+(ok|limited|unavailable)", line)]
+        self.assertEqual(len(rows), 3)
+        self.assertTrue(all(row.endswith("(skill installed)") for row in rows), rows)
+
+    def test_the_mobile_skill_states_what_the_live_runs_settled(self):
+        text = flat(self.MOBILE / "SKILL.md")
+        for needle in ("**An Expo or React Native simulator build is Release**", "No script URL provided", "Maestro over bare ssh with no GUI session works",
+                       "A Namespace gateway refuses port forwarding", "through the Mac's own sshd", "a custom-scheme `openLink` is not allowed on iOS",
+                       "Monkey | yes | **no**, Android only", "Traffic capture and the API draft | yes | **no**, Android only",
+                       "`android:/ui.Login`", "android:/<class relative to the package>"):
+            self.has(text, needle)
+        ios = flat(self.MOBILE / "references/ios-mac.md")
+        for needle in ("**the gateway refuses port forwarding**", "## Current limits", "**Monkey is Android only.**", "**The traffic capture is Android only.**",
+                       "**A custom-scheme deep link is refused in an iOS flow.**", "**observed on 2026-12-12, not a rule:**", "SDK 58", "SDK 54"):
+            self.has(ios, needle)
+        self.assertNotIn("the iOS run uses SDK 54", ios)
+
+    def test_a_device_lost_run_is_run_once_more_and_a_second_loss_is_infrastructure(self):
+        text = flat(self.MOBILE / "SKILL.md")
+        for needle in ("`device-lost`", "does not run the flow again", "run the flow **once more** through the guard",
+                       "A second loss of the same flow in a row is an infrastructure problem", "never as a finding about the app"):
+            self.has(text, needle)
+        self.has(flat(self.MOBILE / "references/maestro.md"), "a second loss of the same flow in a row")
+        self.has(text, "the orchestrator runs `down` and then `up`")
+        self.has(flat(self.MOBILE / "references/maestro.md"), "the orchestrator, not an explorer or a verifier, runs `device.py down`")
+        self.assertNotIn("Task 17 carries", flat(self.MOBILE / "references/maestro.md"))
+        for agent in ("explorer", "verifier"):
+            self.has(flat(AGENTS / (agent + ".md")), "device-lost")
+
+    def test_activity_nodes_are_spelled_relative_to_the_package_everywhere(self):
+        for path in markdown_files() + [PLUGIN / "skills/examples/references/scenarios/mobile-run.md"]:
+            for number, line in enumerate(path.read_text(encoding="utf-8").split("\n"), 1):
+                for node in re.findall(r"android:/([A-Za-z0-9_.$#]+)", line):
+                    self.assertFalse(node.startswith("com.") or node.startswith("."), "%s:%d %s" % (path.relative_to(PLUGIN), number, line.strip()[:100]))
+        self.has(flat(self.DEEP / "references/app-model.md"), "`android:/<class relative to the package>`")
+        scenario = flat(PLUGIN / "skills/examples/references/scenarios/mobile-run.md")
+        for needle in ("`android:/ui.Login`", "the class of an activity, written relative to the package", "lease.py\" sweep", "`device-lost`", "the verifier counts that itself",
+                       "http://127.0.0.1:3000", "`10.0.2.2` is refused", "Pointing the app at the sandbox"):
+            self.has(scenario, needle)
+
+    def test_the_mobile_skill_says_how_the_app_reaches_the_sandbox(self):                # final fix wave B4
+        text = flat(self.MOBILE / "SKILL.md")
+        for needle in ("### Pointing the app at the sandbox", "`http://127.0.0.1:<port>`", "**`10.0.2.2` (the emulator's alias of its host) is refused**", "`adb reverse tcp:P tcp:P`",
+                       "Allow cleartext HTTP to loopback", "`usesCleartextTraffic`", "backends: [http://127.0.0.1:<port>]"):
+            self.has(text, needle)
+
+    def test_the_other_surfaces_name_what_the_mobile_one_gives_them(self):
+        security = (PLUGIN / "skills/security-qa/SKILL.md").read_text(encoding="utf-8")
+        self.has(security, "## Mobile apps (static)")
+        for needle in ("mobsec_cmd.py", "`SEC-` candidates with oracle `sast`", "MASTG-TEST-nnnn", "--network none", "MobSF"):
+            self.has(flat(PLUGIN / "skills/security-qa/SKILL.md"), needle)
+        api = flat(PLUGIN / "skills/api-qa/SKILL.md")
+        for needle in ("traffic_cmd.py capture", "traffic_cmd.py openapi", "the role matrix and the other tools take it as a spec", "derived from traffic", "no capture on iOS yet"):
+            self.has(api, needle)
+        guard = flat(PLUGIN / "skills/qa-guard/SKILL.md")
+        for needle in ("## Mobile apps", "`app:<package>`", "`--surface android`", "`xcrun simctl`", "`nsc ssh <instance> <command>`", "before `lease.py create --yes`",
+                       "only the PreToolUse hook (`hooks/guard.py`) reads it", "the guard's `run` reads no `nsc ssh` command", "Only `lease.py create --yes` rents a machine"):
+            self.has(guard, needle)
+        self.assertNotIn("the guard reads the words after the instance id", guard)
+        mobile = flat(self.MOBILE / "SKILL.md")                                           # jadx feeds mobsfscan; it is not a source of candidates
+        self.has(mobile, "mobsfscan and MobSF (static); jadx only leaves decompiled sources and a file list, which mobsfscan reads again")
+        self.assertNotIn("mobsfscan, MobSF and jadx (static)", mobile)
+        self.has(flat(PLUGIN / "skills/security-qa/SKILL.md"), "| jadx | decompiles an APK; no candidates of its own")
+        self.assertNotIn("| MobSF (offline), jadx |", flat(PLUGIN / "skills/security-qa/SKILL.md"))
+
+    def test_the_examples_skill_lists_the_mobile_scenario(self):
+        skill = flat(PLUGIN / "skills/examples/SKILL.md")
+        self.has(skill, "Seven scenarios")
+        for name in ("mobile-run", "mcp-run", "cli-run", "telegram-run"):
+            self.has(skill, "references/scenarios/%s.md" % name)
+            self.assertTrue((PLUGIN / "skills/examples/references/scenarios" / (name + ".md")).is_file(), name)
+        self.has(skill, "references/scenarios/mobile-run.md")
+        self.assertTrue((PLUGIN / "skills/examples/references/scenarios/mobile-run.md").is_file())
+        first = flat(PLUGIN / "skills/examples/references/scenarios/first-run.md")
+        self.assertNotIn("the mobile, bot, MCP and CLI skills are not", first)
+        self.has(first, "no device: no KVM, no host and no Scaleway keys")
+
+    def test_every_scope_block_of_the_example_scenarios_is_a_valid_scope(self):
+        """A scenario that says "the scope is saved" shows a scope the real parser accepts: no dropped target, no error. A block that is only an excerpt gets `version: 1`."""
+        import scope
+        seen = []
+        for path in sorted((PLUGIN / "skills/examples/references/scenarios").glob("*.md")):
+            for match in re.finditer(r"^```yaml\n(.*?)^```", path.read_text(encoding="utf-8"), re.S | re.M):
+                block = match.group(1)
+                if not re.search(r"^targets:", block, re.M):
+                    continue
+                if not re.search(r"^version:", block, re.M):
+                    block = "version: 1\n" + block
+                environ = {name: ("@acmeshopbot" if "BOT" in name else "com.example.shop") for name in re.findall(r"\$\{(\w+)\}", block)}
+                parsed = scope.parse_scope(block, environ)
+                self.assertEqual(parsed.errors, (), "%s: %s" % (path.name, parsed.errors))
+                declared = len(re.findall(r"^  - id:", block, re.M))
+                self.assertEqual(len(parsed.targets), declared, path.name)
+                seen.append(path.name)
+        self.assertIn("mobile-run.md", seen)
+        for name in ("mcp-run.md", "cli-run.md", "telegram-run.md"):
+            self.assertIn(name, seen)
+        self.assertIn("first-run.md", seen)
+        self.assertIn("production-approval.md", seen)
+        text = (PLUGIN / "skills/examples/references/scenarios/mobile-run.md").read_text(encoding="utf-8")
+        self.assertIn("    match: com.example.shop\n", text)
+        self.assertNotIn("match: app:", text)
+
+    def test_every_doc_scope_block_with_run_keys_parses(self):                  # plan 5, task 3
+        """A scope block in any plugin document that carries a launch key (`run`, `service`, `binary`, `transport`, `port`, `path` under a target) is read by the
+        real parser: no unknown key, no dropped target. A block that still holds the draft's `CHANGE-ME` may fail on that placeholder alone."""
+        import scope
+        launch = re.compile(r"^    (?:run|service|binary|transport|port|path):", re.M)
+        seen = []
+        for path in sorted(PLUGIN.rglob("*.md")):
+            if "fixtures" in path.parts:
+                continue
+            for match in re.finditer(r"^```yaml\n(.*?)^```", path.read_text(encoding="utf-8"), re.S | re.M):
+                block = match.group(1)
+                if not re.search(r"^targets:", block, re.M) or not launch.search(block):
+                    continue
+                if not re.search(r"^version:", block, re.M):
+                    block = "version: 1\n" + block
+                environ = {name: ("@acmeshopbot" if "BOT" in name else "com.example.shop") for name in re.findall(r"\$\{(\w+)\}", block)}
+                parsed = scope.parse_scope(block, environ)
+                if "CHANGE-ME" in block:
+                    self.assertTrue(parsed.errors and all("CHANGE-ME" in e for e in parsed.errors), "%s: %s" % (path.name, parsed.errors))
+                else:
+                    self.assertEqual(parsed.errors, (), "%s: %s" % (path.name, parsed.errors))
+                    self.assertEqual(len(parsed.targets), len(re.findall(r"^  - id:", block, re.M)), path.name)
+                seen.append((path.name, tuple(sorted({t.kind for t in parsed.targets if t.kind in ("mcp", "cli")}))))
+        self.assertIn(("scope-format.md", ("cli", "mcp")), seen)
+        shown = scope.parse_scope((PLUGIN / "skills/qa-guard/references/scope-format.md").read_text(encoding="utf-8").split("```yaml\n", 1)[1].split("```", 1)[0],
+                                  {"DEEP_QA_ADMIN_USER": "x", "DEEP_QA_ADMIN_PASSWORD": "y"})
+        self.assertEqual(shown.errors, ())
+        by = {t.id: t for t in shown.targets}
+        self.assertEqual((by["shop-mcp"].run, by["shop-mcp"].service, by["shop-mcp"].transport), (("node", "dist/server.js"), "mcp", "stdio"))
+        self.assertEqual((by["shop-mcp-http"].transport, by["shop-mcp-http"].port, by["shop-mcp-http"].path, by["shop-mcp-http"].run), ("http", 8080, "/mcp", ()))
+        self.assertEqual((by["shopctl"].run, by["shopctl"].binary, by["shopctl"].service), (("shopctl",), "dist/shopctl", None))
+
+    def test_the_scope_reference_documents_every_launch_key_and_the_placeholder(self):
+        text = flat(PLUGIN / "skills/qa-guard/references/scope-format.md")
+        for key in ("run", "service", "binary", "transport", "port", "path"):
+            self.assertRegex(text, r"\| `%s` \| `(?:mcp|cli|mcp` and `cli)` " % key, key)
+        for needle in ("`CHANGE-ME` is the draft's placeholder", "a drafted scope stays unconfirmed until the human replaces every one", "never a shell line",
+                       "no command string goes to a shell or an interpreter", "Known gaps, which this check does not close", "`tmux new sh`", "starts with a letter, a digit or an underscore", "no link on the way", "The guard reads the scope with the project root", "default `/mcp`", "## Starting an MCP server or a CLI"):
+            self.has(text, needle)
+        pipeline = flat(PLUGIN / "skills/deep-qa/references/pipeline.md")
+        for needle in ("`ids.mcp`", "`detect.CLI_DISCOVERY`", "click, typer, argparse, commander and yargs are read from `--help` only"):
+            self.has(pipeline, needle)
+
+    def test_mobile_evals_have_enough_triggers_and_two_russian_true_cases(self):
+        triggers = json.loads((self.MOBILE / "evals/triggers.json").read_text(encoding="utf-8"))
+        true = [q for q in triggers if q["should_trigger"]]
+        false = [q for q in triggers if not q["should_trigger"]]
+        self.assertGreaterEqual(len(true), 8)
+        self.assertGreaterEqual(len(false), 8)
+        cyrillic = re.compile("[А-Яа-яЁё]")
+        self.assertGreaterEqual(sum(1 for q in true if cyrillic.search(q["query"])), 2)
+        covered = " ".join(q["query"].lower() for q in true)
+        for word in ("android", "ios", "emulator", "monkey", "traffic", "mobsf"):
+            self.assertIn(word, covered, word)
+        quality = json.loads((self.MOBILE / "evals/evals.json").read_text(encoding="utf-8"))
+        self.assertEqual(quality["skill_name"], "mobile-qa")
+        ids = [e["id"] for e in quality["evals"]]
+        self.assertEqual(len(ids), len(set(ids)))
+        self.assertGreaterEqual(len(ids), 6)
+        for needed in ("second-device-loss-is-infrastructure", "ios-has-no-monkey-and-no-traffic-capture", "expo-simulator-build-is-release",
+                       "a-lease-needs-the-price-and-a-yes"):
+            self.assertIn(needed, ids)
+        for case in quality["evals"]:
+            self.assertGreaterEqual(len(case["expectations"]), 2, case["id"])
+            self.assertFalse(cyrillic.search(json.dumps(case, ensure_ascii=False)), case["id"])          # Russian only as a quoted trigger phrase
+
+
+PLAN5_MODULES = {"mcp_cmd.py": mcp_cmd, "mcp_results.py": mcp_results, "mcp_lint.py": mcp_lint, "mcp_probe.py": mcp_probe, "mcp_baseline.py": mcp_baseline,
+                 "cli_discover.py": cli_discover, "cli_cmd.py": cli_cmd, "cli_results.py": cli_results, "tui_cmd.py": tui_cmd, "cli_fuzz.py": cli_fuzz,
+                 "tg_relay.py": tg_relay, "tg_gen.py": tg_gen, "tg_cmd.py": tg_cmd, "tg_http.py": tg_http, "tg_rules.py": tg_rules, "tg_miniapp.py": tg_miniapp,
+                 "tg_user.py": tg_user, "tg_accounts.py": tg_accounts, "tg_results.py": tg_results, "tg_purge.py": tg_purge}
+PLAN5_NEEDS_A_QUOTED_TRIGGER = re.compile(r"'[^']{5,}'")
+
+
+class SurfaceSkillDocs(unittest.TestCase):                                  # plan 5, task 21
+    SKILLS = {name: PLUGIN / "skills" / name for name in SURFACE_SKILLS}
+    CYRILLIC = re.compile("[А-Яа-яЁё]")
+
+    def has(self, text, needle):
+        if needle not in text:
+            self.fail("missing: %s" % needle)
+
+    def test_the_module_table_covers_every_plan5_script_that_has_a_documented_command(self):
+        owned = {name for names in PLAN5_SCRIPTS.values() for name in names}
+        self.assertEqual(owned, set(PLAN5_MODULES))
+        for name in owned:
+            self.assertIn(name, PARSERS, name)
+            self.assertTrue(list(PLUGIN.glob("skills/*/scripts/" + name)), name)
+
+    def test_every_plan5_command_in_the_docs_parses(self):
+        """Each script of plan 5 has a documented command in the SKILL.md of its own skill that its own parser accepts, and every option its parser defines is named in the SKILL.md or the references of that script's own skill."""
+        seen = {}
+        for where, number, line in documented_commands():
+            name, _rest = parse_arguments(line)
+            seen.setdefault(name, []).append((where, number, line))
+        for skill, names in PLAN5_SCRIPTS.items():
+            for name in names:
+                self.assertTrue(seen.get(name), "%s has no documented command" % name)
+                for where, number, line in seen[name]:
+                    self.assertTrue(parses(line), "%s:%d %s" % (where, number, line))
+                self.assertIn("skills/%s/SKILL.md" % skill, {where for where, _n, _l in seen[name]}, name)
+        def own_docs(skill):
+            folder = PLUGIN / "skills" / skill
+            return " ".join(flat(path) for path in [folder / "SKILL.md"] + sorted(folder.glob("references/**/*.md")))
+
+        def undocumented(skill, name):
+            docs = own_docs(skill)
+            return sorted("%s %s" % (name, option) for option in public_option_strings(PLAN5_MODULES[name].build_parser()) if option not in docs)
+
+        missing = [entry for skill, names in PLAN5_SCRIPTS.items() for name in names for entry in undocumented(skill, name)]
+        self.assertEqual(missing, [], "options its own skill and references do not name")                      # an option named only for another script, or in another skill, does not count
+        # the check can fail: an option that only a neighbouring skill names is missing for this one
+        self.assertIn("tg_accounts.py --dc", undocumented("mcp-qa", "tg_accounts.py"))
+        self.assertIn("cli_cmd.py --expect-exit", undocumented("telegram-qa", "cli_cmd.py"))
+
+    def test_the_command_check_can_fail_and_reads_the_real_argv(self):
+        known = parse_arguments('python3 "${CLAUDE_SKILL_DIR}/scripts/mcp_cmd.py" conformance --run "$RUN" --requirements 2026-07-28')
+        self.assertEqual(known, ("mcp_cmd.py", ["conformance", "--run", RUN_ID, "--requirements", "2026-07-28"]))
+        for bad in ('python3 "${CLAUDE_SKILL_DIR}/scripts/mcp_cmd.py" conformance --run "$RUN" --requirements 2020-01-01',      # a requirement set the parser does not know
+                    'python3 "${CLAUDE_SKILL_DIR}/scripts/mcp_cmd.py" conformance --run "$RUN" --scenario x',                 # no requirement set: required
+                    'python3 "${CLAUDE_SKILL_DIR}/scripts/cli_cmd.py" --root . nosuchcommand --run "$RUN"',
+                    'python3 "${CLAUDE_SKILL_DIR}/scripts/tg_http.py" --root . run --run "$RUN" --case no-such-case',
+                    'python3 "${CLAUDE_SKILL_DIR}/scripts/tg_purge.py" --root . purge --run "$RUN" --yes'):
+            self.assertFalse(parses(bad), bad)
+        self.assertTrue(parses('python3 "${CLAUDE_SKILL_DIR}/scripts/cli_cmd.py" --root . bats --run "$RUN"'))                # the alias still parses
+        self.assertTrue(parses('python3 "${CLAUDE_SKILL_DIR}/scripts/cli_cmd.py" --root . regress --run "$RUN"'))
+
+    def test_the_conformance_line_is_documented_and_the_subcommand_word_is_the_guards_own_reading(self):         # ledger 190
+        lines = [line for where, _n, line in documented_commands() if where == "skills/mcp-qa/SKILL.md" and " conformance " in line]
+        self.assertGreaterEqual(len(lines), 2)
+        for line in lines:
+            self.assertTrue(parses(line), line)
+        import tools
+        self.assertEqual(tools.required_class(["python3", "mcp_cmd.py", "conformance", "--run", "R", "--requirements", "2026-07-28"]), "active-scan")        # the word that names the suite raises the class, which is right
+        self.assertEqual(tools.required_class(["python3", "mcp_cmd.py", "--root", ".", "conformance", "--run", "R", "--requirements", "2025-11-25"]), "active-scan")
+
+    def test_new_skill_descriptions_are_strict_yaml_and_under_300_characters(self):
+        for name, folder in self.SKILLS.items():
+            path = folder / "SKILL.md"
+            block = frontmatter_block(path)
+            self.assertIsNotNone(block, name)
+            lines = block.split("\n")
+            self.assertEqual([l.split(":", 1)[0] for l in lines if re.match(r"[A-Za-z]", l)], ["name", "description"], name)
+            self.assertTrue(lines[1].startswith('description: "') and lines[1].endswith('"'), name)          # quoted, so no `: ` or ` #` inside can trip a parser
+            data = yaml_or_subset(path)
+            self.assertEqual(sorted(data), ["description", "name"], name)
+            self.assertEqual(data["name"], name)
+            self.assertIsInstance(data["description"], str)
+            self.assertLess(len(data["description"]), 300, name)
+            self.assertGreaterEqual(len(PLAN5_NEEDS_A_QUOTED_TRIGGER.findall(data["description"])), 3, name)
+            self.assertFalse(self.CYRILLIC.search(path.read_text(encoding="utf-8")), name)                       # English only in plugins/
+            self.assertLess(path.read_text(encoding="utf-8").count("\n"), 500, name)
+            self.assertNotIn("CLAUDE_PLUGIN_ROOT", path.read_text(encoding="utf-8"))
+        try:
+            import yaml
+        except ImportError:
+            return
+        for name, folder in self.SKILLS.items():
+            self.assertEqual(yaml.safe_load(frontmatter_block(folder / "SKILL.md"))["name"], name)
+        self.assertRaises(yaml.YAMLError, yaml.safe_load, 'name: x\ndescription: Use for: a colon that is not quoted')          # the hazard the test above keeps out of the files
+
+    def test_new_evals_have_enough_triggers_and_two_russian_true_cases(self):
+        token = re.compile(TOKEN_SHAPE)
+        wanted = {"mcp-qa": ("tool", "conformance", "poison", "inventory", "probe"),
+                  "cli-qa": ("command", "fuzz", "tui", "flag", "terminal"),
+                  "telegram-qa": ("telegram", "webhook", "initdata", "mini app", "bot")}
+        for name, folder in self.SKILLS.items():
+            triggers = json.loads((folder / "evals/triggers.json").read_text(encoding="utf-8"))
+            self.assertLessEqual(len(triggers), 20, name)
+            true = [q for q in triggers if q["should_trigger"]]
+            false = [q for q in triggers if not q["should_trigger"]]
+            self.assertGreaterEqual(len(true), 5, name)
+            self.assertGreaterEqual(len(false), 5, name)
+            self.assertEqual(len({q["query"] for q in triggers}), len(triggers), name)
+            self.assertGreaterEqual(sum(1 for q in true if self.CYRILLIC.search(q["query"])), 2, name)
+            covered = " ".join(q["query"].lower() for q in true)
+            for word in wanted[name]:
+                self.assertIn(word, covered, (name, word))
+            quality = json.loads((folder / "evals/evals.json").read_text(encoding="utf-8"))
+            self.assertEqual(quality["skill_name"], name)
+            ids = [e["id"] for e in quality["evals"]]
+            self.assertEqual(len(ids), len(set(ids)), name)
+            self.assertGreaterEqual(len(ids), 6, name)
+            for case in quality["evals"]:
+                self.assertGreaterEqual(len(case["expectations"]), 2, case["id"])
+                text = json.dumps(case, ensure_ascii=False)
+                self.assertFalse(self.CYRILLIC.search(text), case["id"])                                       # Russian only as a quoted trigger phrase
+                self.assertIsNone(token.search(text), case["id"])                                              # no token, no token-shaped string
+                self.assertNotRegex(text, r"\+\d{9,}|\b\d{9,}\b", case["id"])                                  # no phone number or Telegram id
+            raw = " ".join((folder / "evals" / f).read_text(encoding="utf-8") for f in ("evals.json", "triggers.json"))
+            self.assertIsNone(token.search(raw), name)
+        self.assertIsNotNone(token.search("123456789:AAH" + "a" * 32))                                          # the check can fail: a token-shaped string is seen
+        self.assertIsNone(token.search("111111:fake-test-token"))
+        mcp = json.loads((self.SKILLS["mcp-qa"] / "evals/evals.json").read_text(encoding="utf-8"))
+        self.assertIn("an-http-target-is-unverified", [e["id"] for e in mcp["evals"]])
+        telegram = json.loads((self.SKILLS["telegram-qa"] / "evals/evals.json").read_text(encoding="utf-8"))
+        for needed in ("production-telegram-is-refused", "the-test-dc-class-is-pending", "the-miniapp-browser-run-is-pending"):
+            self.assertIn(needed, [e["id"] for e in telegram["evals"]])
+
+    def test_the_always_on_budget_holds_with_three_more_descriptions(self):
+        descriptions = {path.parent.name: yaml_or_subset(path)["description"] for path in PLUGIN.glob("skills/*/SKILL.md")}
+        self.assertEqual(len(descriptions), 10)
+        agents = [yaml_or_subset_agent(path) for path in sorted(AGENTS.glob("*.md"))]
+        everything = sum(len(d) for d in descriptions.values()) + sum(len(a) for a in agents)
+        self.assertLess(everything / 3.5, 3000, "descriptions alone, at about 3.5 characters a token, are over the budget")       # a cheap bound that needs no claude CLI
+        import shutil
+        import subprocess
+        repo = REPO
+        runner = repo / "scripts/plugin_test.py"
+        if shutil.which("claude") is None or not runner.is_file():
+            self.skipTest("no claude CLI or no scripts/plugin_test.py: the always-on budget is read by `plugin_test.py --strict --check skill-budget`")
+        done = subprocess.run([sys.executable, "-B", str(runner), "--plugin", "stack-deep-qa", "--strict", "--check", "skill-budget", "--repo", str(repo)],
+                              capture_output=True, text=True, timeout=300, cwd=str(repo))
+        self.assertEqual(done.returncode, 0, done.stdout[-600:] + done.stderr[-300:])
+        self.assertIn("0 fail, 0 warn", done.stdout)                                                          # a WARN fails under --strict
+
+    def test_no_public_file_names_the_private_adapter_or_the_telegram_user_client(self):    # the brief's name for it ends in the client's own name; the scan looks for that name, so the test cannot carry it
+        forbidden = private_names()
+        self.assertIn("tg_" + "client", forbidden)                                                              # both spellings of the client's name
+        scanned = 0
+        roots = [PLUGIN, REPO / "tests/plugins/stack-deep-qa"]
+        for root in roots:
+            self.assertTrue(root.is_dir(), root)
+            self.assertEqual(private_name_hits_in_names(root, forbidden), [], root.name)                       # final fix wave B8: a file or a folder NAMED after it is as much a mention as a line
+            for path in sorted(root.rglob("*")):
+                if not path.is_file() or "__pycache__" in path.parts:
+                    continue
+                data = path.read_bytes()
+                if b"\0" in data[:8192]:                                                                       # a binary file; every other file is read, whatever its suffix
+                    continue
+                scanned += 1
+                content = data.decode("utf-8", errors="replace").lower()
+                for name in forbidden:
+                    self.assertNotIn(name, content, (str(path.relative_to(root)), name))
+        self.assertGreater(scanned, 500)
+        import json
+        market = next(p for p in json.loads((REPO / ".claude-plugin/marketplace.json").read_text(encoding="utf-8"))["plugins"] if p["name"] == "stack-deep-qa")
+        outside = {".env.example": (REPO / ".env.example").read_text(encoding="utf-8"),                      # the repository's own files that name this plugin, read from the checkout only
+                   "marketplace.json (the plugin's entry)": json.dumps(market)}
+        self.assertIn("stack-deep-qa", outside[".env.example"])
+        self.assertEqual(market["name"], "stack-deep-qa")
+        for label, content in outside.items():
+            for name in forbidden:
+                self.assertNotIn(name, content.lower(), (label, name))
+        suffixes = {path.suffix for path in PLUGIN.rglob("*") if path.is_file() and "__pycache__" not in path.parts}
+        self.assertTrue({".yaml", ".sh", ".go", ".mjs", ".jsonl"} & suffixes, suffixes)                      # the files a suffix whitelist used to skip are in the scan
+        for skill in SURFACE_SKILLS:
+            text = " ".join(path.read_text(encoding="utf-8").lower() for path in (PLUGIN / "skills" / skill).rglob("*") if path.is_file() and path.suffix in (".md", ".json"))
+            self.assertTrue(text, skill)
+            self.assertNotIn("private add-on", text, skill)
+        with tempfile.TemporaryDirectory() as tmp:                                                            # the name scan can fail: a planted file and a planted folder are both named
+            tree = Path(tmp)
+            (tree / ("notes-for-" + forbidden[0])).mkdir()
+            (tree / "docs").mkdir()
+            (tree / "docs" / ("the_" + forbidden[3].upper() + ".md")).write_text("clean text\n")
+            (tree / "docs" / "fine.md").write_text("clean text\n")
+            (tree / "__pycache__").mkdir()
+            self.assertEqual(sorted(hit[0] for hit in private_name_hits_in_names(tree, forbidden)), ["docs/the_" + forbidden[3].upper() + ".md", "notes-for-" + forbidden[0]])
+        for planted in ("a planted line names tg-" + "client here", "import tg_" + "client", "the deep-qa-" + "private plugin"):
+            self.assertTrue([n for n in forbidden if n in planted], planted)                                  # the needles are the ones the scan looks for
+
+    def test_every_scope_block_in_the_new_docs_is_parsed_by_the_real_parser(self):
+        import scope
+        expected = {PLUGIN / "skills/mcp-qa/SKILL.md": {"mcp", "host"}, PLUGIN / "skills/cli-qa/SKILL.md": {"cli"}, PLUGIN / "skills/telegram-qa/SKILL.md": {"bot", "url"},
+                    PLUGIN / "skills/examples/references/scenarios/mcp-run.md": {"mcp", "host"}, PLUGIN / "skills/examples/references/scenarios/cli-run.md": {"cli"},
+                    PLUGIN / "skills/examples/references/scenarios/telegram-run.md": {"bot", "url"}}
+        for path, kinds in expected.items():
+            blocks = [m.group(1) for m in re.finditer(r"^```yaml\n(.*?)^```", path.read_text(encoding="utf-8"), re.S | re.M) if re.search(r"^targets:", m.group(1), re.M)]
+            self.assertTrue(blocks, path.name)
+            for block in blocks:
+                environ = {name: "@acmeshopbot" for name in re.findall(r"\$\{(\w+)\}", block)}
+                parsed = scope.parse_scope(block, environ)
+                self.assertEqual(parsed.errors, (), "%s: %s" % (path.name, parsed.errors))
+                self.assertEqual(len(parsed.targets), len(re.findall(r"^  - id:", block, re.M)), path.name)
+                self.assertEqual({t.kind for t in parsed.targets}, kinds, path.name)
+                for target in parsed.targets:
+                    if target.kind in ("mcp", "cli"):
+                        self.assertTrue(target.run and (target.service or target.binary), (path.name, target.id))
+        planted = "version: 1\ntargets:\n  - id: shopctl\n    kind: cli\n    match: shopctl\n    env: local\n    classes: [observe]\n    run: [shopctl]\n    binary: dist/shopctl\n    shell: bash\n"
+        self.assertTrue(scope.parse_scope(planted, {}).errors)                                                  # the parser refuses a key it does not know, so the loop above can fail
+
+    def test_the_mcp_skill_writes_the_lint_note_and_states_what_is_unverified(self):
+        text = flat(self.SKILLS["mcp-qa"] / "SKILL.md")
+        for needle in ("**The skill writes the lint's ledger note.**", "The importers spawn nothing and log nothing", "--event note --surface mcp", '"scanner": "mcp-lint"',
+                       "**UNVERIFIED, pending a live check, never to be reported as passed:**", "every `http` target", "`auth-boundary`, `dns-rebinding` and `ssrf`",
+                       "a TypeScript server behind the bridge", "`skipped_bridge`", "`era_mismatch`", "No payload corpus, no tape, no LLM judge",
+                       "**loopback `host` target**", "There is no `--scenario`", "The verifier reproduces each one", "the count is the verifier's own"):
+            self.has(text, needle)
+        fences = [line for where, _n, line in documented_commands() if where == "skills/mcp-qa/SKILL.md"]
+        notes = [l for l in fences if "ledger append" in l and "mcp-lint" in l]
+        self.assertEqual(len(notes), 1)
+        self.assertTrue(parses(notes[0]), notes[0])                                                    # the note is a command the guard's own parser accepts
+        self.assertEqual(json.loads(re.search(r"--detail '(\{.*\})'", notes[0]).group(1))["scanner"], "mcp-lint")
+        self.assertNotIn("tool poisoning is verified", text.lower())
+
+    def test_the_cli_skill_passes_the_framework_and_writes_regress_with_bats_as_an_alias(self):
+        text = flat(self.SKILLS["cli-qa"] / "SKILL.md")
+        for needle in ("**Pass `--framework`.**", "`detect.strongest_cli_framework`", "`detect.CLI_DISCOVERY_ORDER`", "`cobra-complete`, `urfave-completion`, `argcomplete`, `clap-registration`, `help-only`, `tui`",
+                       "`cli_cmd.py regress`", "`bats` stays an alias", "refuses unless the run's mode is `deep`", "never built", "`-h` is never a help request",
+                       "**UNVERIFIED, pending a live check, never to be reported as passed:**", "clap's `COMPLETE=bash` output", "two identical reproductions", "Incomplete is not clean"):
+            self.has(text, needle)
+        fences = [line for where, _n, line in documented_commands() if where == "skills/cli-qa/SKILL.md"]
+        self.assertTrue([l for l in fences if " regress " in l])
+        self.assertTrue([l for l in fences if "--framework" in l and "cli_discover.py" in l])
+        import tools
+        for line in fences:
+            words = shlex.split(line)
+            self.assertNotIn("bats", {tools._base(w) for w in words}, line)                           # a documented line never carries the word the guard reads as a tool
+        import detect
+        self.assertEqual(detect.strongest_cli_framework(["click", "cobra", "argcomplete"]), "cobra")                    # the rule the skill states
+        self.assertEqual(detect.CLI_DISCOVERY_ORDER, ("cobra-complete", "urfave-completion", "argcomplete", "clap-registration", "help-only", "tui"))
+
+    def test_the_telegram_skill_keeps_the_guardrails_by_reference_and_names_what_is_pending(self):
+        text = flat(self.SKILLS["telegram-qa"] / "SKILL.md")
+        for needle in ("**Test environment only.**", "[tos](references/tos.md)", "[test-dc](references/test-dc.md)", "[tg-user-contract](references/tg-user-contract.md)", "`CONNECTORS.md`",
+                       "**the Telegram test-DC class**", "**the Mini App browser run**", "stopped at the login", "none of this has run",
+                       "**UNVERIFIED, pending a live check, never to be reported as passed:**", "`pending_log`", "**Purge after the report**", "exits 5 when a removal fails",
+                       "vendored classic copy of `telegram-web-app.js` runs for real", "its method calls are not recorded", "**candidate** of low confidence (medium severity)"):
+            self.has(text, needle)
+        for copied in ("ghost mode", "self-destructing", "benchmarking", "save_chat_data", "Content Licensing", "Bot Platform Developer Terms"):
+            self.assertNotIn(copied, text, copied)                                                                 # repeated by reference, not copied
+        for host in ("api.telegram.org", "core.telegram.org", "telegram.org/"):
+            for skill in SURFACE_SKILLS:
+                self.assertNotIn(host, (self.SKILLS[skill] / "SKILL.md").read_text(encoding="utf-8"), (skill, host))
+        for name in ("tos.md", "test-dc.md", "tg-user-contract.md"):
+            self.assertTrue((self.SKILLS["telegram-qa"] / "references" / name).is_file(), name)
+        self.assertNotRegex(text, r"(?i)test-dc class (?:passed|is verified|was verified)")
+
+    def test_the_miniapp_carries_are_fixed_in_the_reference_and_the_stub(self):                       # ledger 495
+        reference = flat(self.SKILLS["telegram-qa"] / "references/miniapp.md")
+        self.assertNotIn("`initdata-in-url` (high)", reference)
+        for needle in ("a candidate of low confidence and medium severity", "a vendored classic script runs for real", "its method calls are not recorded"):
+            self.has(reference, needle)
+        stub = (self.SKILLS["telegram-qa"] / "assets/telegram/miniapp/stub-webapp.js").read_text(encoding="utf-8")
+        head = stub.split("(function () {")[0]
+        self.assertNotIn("answers every request", head)
+        self.has(head, "path `/js/telegram-web-app.js`")
+        self.has(head, "runs for real")
+
+    def test_the_telegram_skill_says_which_driver_refuses_production_and_which_layer_runs_through_the_guard(self):      # fix round 1, minors 3, 4, 5
+        text = flat(self.SKILLS["telegram-qa"] / "SKILL.md")
+        for needle in ("The plugin's own driver (`tg_user.py`) declares the test environment only and refuses a production bot target with exit 4. A driver that the user binds may declare production",
+                       "`mutate` for `tg_user.py op` only", "only `op` runs through the guard, the relay and the accounts are logged infrastructure",
+                       "No production Telegram through the plugin's own driver", "the test-side `getUpdates` on the test path", "`setWebhook` with its secret header on the test environment",
+                       "**a real test client opening a Mini App**", "Node bots need packages outside the approved installs"):
+            self.has(text, needle)
+        self.assertNotIn("the same refusal stays when another driver is bound", text)                       # the skill no longer says what a bound driver does
+        self.assertNotIn("this skill repeats none of them", text)
+        contract = flat(self.SKILLS["telegram-qa"] / "references/tg-user-contract.md")
+        self.has(contract, "The plugin's own driver declares `[\"test\"]` only and refuses a production bot target itself")
+        self.has(contract, "`environments` is `[\"test\"]` or `[\"production\"]` (or both)")                  # the reference the skill now points to says a bound driver may declare production
+        cases = {e["id"]: e for e in json.loads((self.SKILLS["telegram-qa"] / "evals/evals.json").read_text(encoding="utf-8"))["evals"]}
+        refused = " ".join(cases["production-telegram-is-refused"]["expectations"] + [cases["production-telegram-is-refused"]["expected_output"]])
+        for needle in ("plugin's own driver is for the test environment only", "plugin's own driver refuses a production bot target", "a driver the user binds follows its own contract"):
+            self.has(refused, needle)
+        mcp = flat(self.SKILLS["mcp-qa"] / "SKILL.md")
+        self.has(mcp, "the generated Python tests under real pytest-asyncio")
+        self.has(mcp, "`--prompt-name`")
+        for skill in ("mcp-qa", "cli-qa"):
+            self.has(flat(self.SKILLS[skill] / "SKILL.md"), "**A production target needs a flow.** Every wrapper command takes `--flow NAME`")
+        self.has(flat(self.SKILLS["telegram-qa"] / "SKILL.md"), "`--keep EVIDENCE` names a further evidence file that stays whole")
+
+    def test_the_guard_skill_telegram_bullet_is_part_of_its_list_and_the_learnings_table_has_the_node_seam_row(self):      # fix round 1, minors 6 and 7
+        lines = (PLUGIN / "skills/qa-guard/SKILL.md").read_text(encoding="utf-8").split("\n")
+        at = [i for i, l in enumerate(lines) if l.startswith("- A Telegram bot is reached by three plugin scripts")]
+        self.assertEqual(len(at), 1)
+        self.assertNotEqual(lines[at[0] - 1].strip(), "", "a blank line splits the bullet from its list")
+        self.assertTrue(lines[at[0] - 1].startswith(("- ", "  ")), lines[at[0] - 1][:60])
+        learnings = (PLUGIN / "LEARNINGS.md").read_text(encoding="utf-8")
+        rows = [l for l in learnings.split("\n") if l.startswith("| grammY and Telegraf seam tests run live |")]
+        self.assertEqual(len(rows), 1)
+        cells = [c.strip() for c in rows[0].strip("|").split("|")]
+        self.assertEqual(cells[1], "pending")
+        frameworks = flat(self.SKILLS["telegram-qa"] / "references/frameworks.md")
+        self.assertIn("grammY, Telegraf seams run live | pending | Node bots need packages outside the approved installs", frameworks)           # the reason is the one the reference gives
+        self.assertIn("Node bots need packages outside the approved installs", cells[2])
+
+    def test_the_pointers_in_the_guard_and_the_security_skill_name_the_new_skills(self):
+        security = flat(PLUGIN / "skills/security-qa/SKILL.md")
+        for needle in ("## MCP servers, command lines and Telegram bots", "[mcp-qa](../mcp-qa/SKILL.md)", "[cli-qa](../cli-qa/SKILL.md)", "[telegram-qa](../telegram-qa/SKILL.md)", "`MCP-`, `CLI-` and `TG-`"):
+            self.has(security, needle)
+        guard = flat(PLUGIN / "skills/qa-guard/SKILL.md")
+        for needle in ("`tg_http.py exec` is `active-scan` and `tg_user.py exec` is `mutate`", "a hand start is refused at a lower class", "bot target whose `env` is not `local` is production"):
+            self.has(guard, needle)
+        import tools
+        self.assertEqual(tools.required_class(["python3", "tg_http.py", "exec", "--run", "R"]), "active-scan")        # the sentence is the table's own reading
+        self.assertEqual(tools.required_class(["python3", "tg_user.py", "exec", "--run", "R"]), "mutate")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,19 @@
+<?xml version='1.0' encoding='UTF-8'?>
+<!-- A documented shape of the JUnit file of Maestro 2.13.0, not a recording (Task 14 replaces it). -->
+<testsuites>
+  <testsuite name="Test Suite" device="emulator-5554" tests="5" failures="4" time="41.7">
+    <testcase id="login" name="login" classname="login" time="5.2" status="SUCCESS"/>
+    <testcase id="checkout" name="checkout" classname="checkout" time="9.8" status="ERROR">
+      <failure>Assertion is false: "Order placed" is visible</failure>
+    </testcase>
+    <testcase id="profile" name="profile" classname="profile" time="6.5" status="ERROR">
+      <failure>Element not found: Text matching regex: Profile</failure>
+    </testcase>
+    <testcase id="settings" name="settings" classname="settings" time="8.4" status="ERROR">
+      <failure>Element not found: Text matching regex: Save</failure>
+    </testcase>
+    <testcase id="sync" name="sync" classname="sync" time="11.8" status="ERROR">
+      <failure>Element not found: Text matching regex: Synced</failure>
+    </testcase>
+  </testsuite>
+</testsuites>

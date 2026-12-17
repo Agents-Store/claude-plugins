@@ -1,0 +1,182 @@
+# stack-deep-qa: stdlib scripts inside its skills, one PreToolUse guard hook, no MCP servers in v1.
+[budget]
+always_on_tokens = 3000
+
+# The plugin's own tests: guard, state, detection, doctor, report, hook, docs contract.
+# -B keeps bytecode out of the plugin tree.
+# The default run proves linear time at small sizes and keeps the flood tests just over their caps. Before a release, run the same
+# command with DEEP_QA_SLOW=1: the timing proofs at the hook's real 256 KiB limit (and at 1 MiB) and the floods at the real caps run too.
+[[unit]]
+name = "stack-deep-qa unittest"
+run = "python3 -B -m unittest discover -s tests"
+cwd = "plugins/stack-deep-qa"
+needs = ["python3"]
+timeout = 1200
+
+[upstream]
+reviewed = 2026-12-16
+# One source per pinned tool of skills/deep-qa/tools.lock.json, each npm package of web-node its own.
+# Trivy (held at 0.69.3 on purpose), Squid (Canonical's image, pinned by tag and digest), the Android SDK pieces (Google's repository XML is not an
+# upstream kind) and the base images are not sources: see LEARNINGS.md, manual checklist.
+[[upstream.source]]
+kind = "npm"
+id = "@playwright/test"
+pinned = "1.65.2"
+[[upstream.source]]
+kind = "npm"
+id = "@axe-core/playwright"
+pinned = "4.14.1"
+[[upstream.source]]
+kind = "npm"
+id = "@playwright/cli"
+pinned = "0.1.25"
+[[upstream.source]]
+kind = "npm"
+id = "@ast-grep/cli"
+pinned = "0.51.3"
+[[upstream.source]]
+kind = "pypi"
+id = "mitmproxy2swagger"
+pinned = "0.15.0"
+[[upstream.source]]
+kind = "github-release"
+id = "schemathesis/schemathesis"
+pinned = "v4.34.4"
+[[upstream.source]]
+kind = "github-release"
+id = "owasp-noir/noir"
+pinned = "v1.5.0"
+[[upstream.source]]
+kind = "github-release"
+id = "google/osv-scanner"
+pinned = "v2.7.1"
+[[upstream.source]]
+kind = "github-release"
+id = "anchore/syft"
+pinned = "v1.57.2"
+[[upstream.source]]
+kind = "github-release"
+id = "zizmorcore/zizmor"
+pinned = "v1.33.1"
+[[upstream.source]]
+kind = "github-release"
+id = "betterleaks/betterleaks"
+pinned = "v1.10.1"
+[[upstream.source]]
+kind = "github-release"
+id = "trufflesecurity/trufflehog"
+pinned = "v3.100.1"
+[[upstream.source]]
+kind = "github-release"
+id = "Orange-OpenSource/hurl"
+pinned = "8.1.0"
+[[upstream.source]]
+kind = "github-release"
+id = "mikefarah/yq"
+pinned = "v4.54.3"
+[[upstream.source]]
+kind = "github-release"
+id = "opengrep/opengrep"
+pinned = "v2.1.0"
+[[upstream.source]]
+kind = "github-release"
+id = "Endava/cats"
+pinned = "cats-15.6.0"
+[[upstream.source]]
+kind = "github-release"
+id = "zaproxy/zaproxy"
+pinned = "v2.17.1"
+[[upstream.source]]
+kind = "github-release"
+id = "projectdiscovery/nuclei"
+pinned = "v3.11.1"
+[[upstream.source]]
+kind = "github-release"
+id = "projectdiscovery/nuclei-templates"
+pinned = "v10.5.4"
+[[upstream.source]]
+kind = "github-release"
+id = "hahwul/dalfox"
+pinned = "v3.3.0"
+# Plan 4 (mobile). The Google Android pieces have no upstream source (the manual checklist in LEARNINGS.md covers them).
+[[upstream.source]]
+kind = "github-release"
+id = "adoptium/temurin17-binaries"
+pinned = "jdk-17.0.21.1+2"
+[[upstream.source]]
+kind = "github-release"
+id = "nodejs/node"
+pinned = "v24.24.0"
+[[upstream.source]]
+kind = "github-release"
+id = "mobile-dev-inc/maestro"
+pinned = "cli-2.13.0"
+[[upstream.source]]
+kind = "github-release"
+id = "skylot/jadx"
+pinned = "v1.5.7"
+[[upstream.source]]
+kind = "pypi"
+id = "mobsfscan"
+pinned = "1.2.0"
+[[upstream.source]]
+kind = "github-release"
+id = "MobSF/Mobile-Security-Framework-MobSF"
+pinned = "v4.7.1"
+[[upstream.source]]
+kind = "pypi"
+id = "mitmproxy"
+pinned = "12.3.1"
+# Plan 5 (MCP, CLI, TUI, Telegram). One source per pin of skills/deep-qa/tools.lock.json, each npm package of tma-node its own. Telethon's GitHub repository is archived (development is
+# on Codeberg): PyPI is what the refresh watches, and LEARNINGS.md, manual checklist, says what else to read.
+[[upstream.source]]
+kind = "npm"
+id = "@modelcontextprotocol/inspector"
+pinned = "2.19.0"
+[[upstream.source]]
+kind = "npm"
+id = "@modelcontextprotocol/conformance"
+pinned = "0.2.0-alpha.12"
+[[upstream.source]]
+kind = "npm"
+id = "mcp-proxy"
+pinned = "6.11.8"
+[[upstream.source]]
+kind = "npm"
+id = "@tma.js/sdk"
+pinned = "3.3.0"
+[[upstream.source]]
+kind = "npm"
+id = "@tma.js/init-data-node"
+pinned = "2.0.8"
+[[upstream.source]]
+kind = "github-release"
+id = "microsoft/tui-test"
+pinned = "0.1.1"
+[[upstream.source]]
+kind = "github-tag"
+id = "bats-core/bats-core"
+pinned = "v1.14.0"
+[[upstream.source]]
+kind = "github-tag"
+id = "bats-core/bats-support"
+pinned = "v0.3.0"
+[[upstream.source]]
+kind = "github-tag"
+id = "bats-core/bats-assert"
+pinned = "v2.2.4"
+[[upstream.source]]
+kind = "pypi"
+id = "telethon"
+pinned = "1.46.0"
+[[upstream.source]]
+kind = "pypi"
+id = "hypothesis"
+pinned = "6.173.2"
+# Formats the skeleton writes and the hook contract it relies on.
+[[upstream.source]]
+kind = "docs"
+url = "https://docs.oasis-open.org/sarif/sarif/v2.1.0/sarif-v2.1.0.html"
+[[upstream.source]]
+kind = "docs"
+url = "https://code.claude.com/docs/en/hooks"

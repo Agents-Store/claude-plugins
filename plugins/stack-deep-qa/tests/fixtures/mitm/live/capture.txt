@@ -1,0 +1,2 @@
+{"tool": "traffic", "entries": 8, "tls_handshake_failures": 0, "blocked": ["service.example.test:443", "service.example.test:80", "service.example.test:443", "service.example.test:80"], "hints": [], "flow_exit": 0, "status": "ran", "out": "/work"}
+the device was lost during the run: restart the device (device.py down, then up) and run the flow again: the failure is the infrastructure's, never a finding

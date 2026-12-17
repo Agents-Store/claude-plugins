@@ -1,0 +1,55 @@
+# The conformance suite
+
+The official suite runs against the endpoint `up` wrote. One run uses one requirement set, which also fixes the wire: `--requirements 2026-07-28` is the stateless lifecycle,
+`--requirements 2025-11-25` the stateful one. A server that speaks both is run twice. The command is the `conformance` command of `mcp_cmd.py`; it is an active scan, so the
+guard asks for the class `active-scan`, and the suite's container has no network of its own: it joins the namespace of the target (or of the run's forwarder) and reaches nothing else.
+The suite has no route out: it shares the namespace of the bridged target, which has no network. The live run (task 19, `@modelcontextprotocol/conformance` 0.2.0-alpha.12) shows no sign of an outbound attempt in its output (no name-resolution or connection error that names another host), which is what a container with no route would show if it tried; absence of a log line is not proof of absence of an attempt.
+
+There is no `--scenario`: the suite refuses it together with a requirement set (`--requirements cannot be combined with --scenario: a requirement set already fixes which scenarios run.`, recorded live), so
+`mcp_cmd.py conformance` refuses it first, with exit 2 and the same reason. Run the whole set: every scenario leaves its own result folder and the importer sorts them.
+
+## Where the result is
+
+The suite writes `results/server-<scenario>-<timestamp>/checks.json` in its working folder, which is `runs/<run>/mcp/conformance/<n>/` (read-write, a subfolder of the surface folder,
+never the surface folder itself). The suite writes `checks.json` only when it is given `--output-dir` (`-o`), which the command always passes (`/out/results`); without it a run leaves no result file and ends as "the suite left no checks.json" (recorded live). `--output json` does not exist on the `server` command (its help is `tests/fixtures/mcp/live/conformance-server-help.txt`); `--verbose` prints JSON instead of the pretty report and is not used. The importer reads `checks.json` and nothing else. Next to
+the results, `invocation.json` says the requirement set, the era, the scenario and whether the server is bridged.
+
+## What counts
+
+`mcp_results.classify_check(scenario, check, bridged=...)` sorts every check:
+
+| Result | Meaning |
+|---|---|
+| `pass` | the check's status is `SUCCESS`, `INFO` or `WARNING` |
+| `fail` | a failed `wire-schema-valid` in any scenario, or a failed check of a structure scenario: `tools-list`, `resources-list`, `prompts-list`, `caching`, `dns-rebinding-protection` |
+| `not_applicable` | a failure in a scenario bound to the suite's own reference server, or a `SKIPPED` check |
+| `skipped_bridge` | elicitation, sampling and roots scenarios of a bridged server: `mcp-proxy` does not carry a request from the server to the client |
+| `unknown` | a status the importer does not know (none, a boolean, an empty or a new word): never a pass, noted and not scored |
+| `harness_error` | `wire-schema-harness-error` failed: the suite's own message was invalid, a failed run, never a finding against the server |
+
+Why `not_applicable`: most scenarios call tools, resources and prompts by fixed names that only the suite's reference server has (`test_simple_text`, `test_image_content`, ...).
+Against a server of its own they fail by construction: `tools-call-*`, `resources-read-*`, `resources-templates-read`, `prompts-get-*`, `input-required-*`, `tasks-*`,
+`completion-complete`, `server-stateless`, `sep-2164-resource-not-found`, `server-sse-multiple-streams` and the header and schema scenarios. A scenario the table does not know is not scored
+either: a false defect costs more than a missed one. The importer lists what it set aside, with the reason, as `set_aside`; the report says it.
+
+A bridged stdio server is measured through `mcp-proxy`, which re-serializes the messages: a `wire-schema-valid` failure there is still a finding of the combination. The proxy (6.11.8) does not repair
+an invalid message: a hand-written stdio server that lists `inputSchema.type: "array"` reaches the suite's client as it is, and the `tools-list` scenario fails on it with the client's own message
+(`tests/fixtures/mcp/live/conformance-checks-tools-list-wire-defect.json`). The suite's `wire-schema-valid` check passed on the same run (5 messages validated, no violation): it did not see that message, so the
+structure scenario is what finds such a defect, and the candidate is a `protocol-violation`, not a `wire-schema`.
+
+**Scenarios about the HTTP layer are the bridge's.** `dns-rebinding-protection` fails on a clean FastMCP stdio server behind the bridge (`Expected HTTP 4xx for invalid Host/Origin headers, got 200`,
+`tests/fixtures/mcp/live/conformance-checks-dns-rebinding.json`): the layer that answers is `mcp-proxy`, which accepts any `Host`. A bridged run therefore sets that scenario aside (`skipped_bridge`,
+"the HTTP layer is the bridge's"); an `http` target is scored on it.
+
+| Oracle | Check | Level | Severity |
+|---|---|---|---|
+| `wire-schema` | `wire-schema-valid` failed: a message of the server does not fit the schema of the spec | 1 | high |
+| `protocol-violation` | any other failed check of a structure scenario | 1 | medium |
+
+A run whose results say the protocol version is not supported (`-32022`, a failed `server/discover`) is an era mismatch: no candidate, a failed run with the other requirement set as
+the hint.
+
+```bash
+RUN=<run id>
+python3 skills/mcp-qa/scripts/mcp_results.py candidates --run "$RUN" --dir ".deep-qa/runs/$RUN/mcp"
+```

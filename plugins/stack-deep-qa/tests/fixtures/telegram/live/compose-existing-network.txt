@@ -1,0 +1,2 @@
+level=warning msg="a network with name qa-demo_tg_out exists but was not created by compose.\nSet `external: true` to use an existing network"
+network qa-demo_tg_out was found but has incorrect label <the compose network label> set to "" (expected: "tg_out")

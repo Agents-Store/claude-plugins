@@ -1,0 +1,23 @@
+{
+  "openapi": "3.1.0",
+  "info": {"title": "Acme Corp orders", "version": "1.0.0"},
+  "paths": {
+    "/orders/{id}": {
+      "get": {
+        "operationId": "getOrder",
+        "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "integer"}}],
+        "responses": {"200": {"description": "The order"}, "404": {"description": "No such order"}}
+      }
+    },
+    "/orders": {
+      "post": {
+        "operationId": "createOrder",
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"type": "object", "properties": {"item": {"type": "string"}}, "required": ["item"]}}}
+        },
+        "responses": {"201": {"description": "Created"}}
+      }
+    }
+  }
+}

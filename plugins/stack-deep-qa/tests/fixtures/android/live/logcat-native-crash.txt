@@ -1,0 +1,62 @@
+12-12 16:06:26.411  3343  3376 I BugleRcsEngine: No RCS Configuration was found in Bugle for simID: redacted-pii:sim_id[chars:20,last3:897] [CONTEXT log_prefix="ProvisioningEngineDataRetriever" thread_id=59 ]
+12-12 16:06:26.447  7961  7961 F libc    : Fatal signal 11 (SIGSEGV), code 0 (SI_USER from pid 8026, uid 0) in tid 7961 (nvulnerablebank), pid 7961 (nvulnerablebank)
+12-12 16:06:26.506  8031  8031 E crash_dump64: failed to get the guest state header for thread 7961: Bad address
+12-12 16:06:26.508  8031  8031 E crash_dump64: failed to get the guest state header for thread 7963: Bad address
+12-12 16:06:26.509  8031  8031 E crash_dump64: failed to get the guest state header for thread 7964: Bad address
+12-12 16:06:26.509  8031  8031 E crash_dump64: failed to get the guest state header for thread 7965: Bad address
+12-12 16:06:26.510  8031  8031 E crash_dump64: failed to get the guest state header for thread 7966: Bad address
+12-12 16:06:26.510  8031  8031 E crash_dump64: failed to get the guest state header for thread 7967: Bad address
+12-12 16:06:26.510  8031  8031 E crash_dump64: failed to get the guest state header for thread 7968: Bad address
+12-12 16:06:26.510  8031  8031 E crash_dump64: failed to get the guest state header for thread 7969: Bad address
+12-12 16:06:26.511  8031  8031 E crash_dump64: failed to get the guest state header for thread 7970: Bad address
+12-12 16:06:26.511  8031  8031 E crash_dump64: failed to get the guest state header for thread 7971: Bad address
+12-12 16:06:26.511  8031  8031 E crash_dump64: failed to get the guest state header for thread 7972: Bad address
+12-12 16:06:26.512  8031  8031 E crash_dump64: failed to get the guest state header for thread 7974: Bad address
+12-12 16:06:26.512  8031  8031 E crash_dump64: failed to get the guest state header for thread 7975: Bad address
+12-12 16:06:26.512  8031  8031 E crash_dump64: failed to get the guest state header for thread 7977: Bad address
+12-12 16:06:26.512  8031  8031 E crash_dump64: failed to get the guest state header for thread 7978: Bad address
+12-12 16:06:26.513  8031  8031 E crash_dump64: failed to get the guest state header for thread 7985: Bad address
+12-12 16:06:26.513  8031  8031 E crash_dump64: failed to get the guest state header for thread 7987: Bad address
+12-12 16:06:26.513  8031  8031 E crash_dump64: failed to get the guest state header for thread 7988: Bad address
+12-12 16:06:26.513  8031  8031 E crash_dump64: failed to get the guest state header for thread 7994: Bad address
+12-12 16:06:26.514  8031  8031 E crash_dump64: failed to get the guest state header for thread 7995: Bad address
+12-12 16:06:26.514  8031  8031 E crash_dump64: failed to get the guest state header for thread 8008: Bad address
+12-12 16:06:26.514  8031  8031 E crash_dump64: failed to get the guest state header for thread 8030: Bad address
+12-12 16:06:26.533  8031  8031 I crash_dump64: obtaining output fd from tombstoned, type: kDebuggerdTombstoneProto
+12-12 16:06:26.535   252   252 I tombstoned: received crash request for pid 7961
+12-12 16:06:26.537  8031  8031 I crash_dump64: performing dump of process 7961 (target tid = 7961)
+12-12 16:06:27.417     0     0 I logd    : logdr: UID=10209 GID=10209 PID=8031 n tail=500 logMask=8 pid=7961 start=0ns deadline=0ns
+12-12 16:06:27.421     0     0 I logd    : logdr: UID=10209 GID=10209 PID=8031 n tail=500 logMask=1 pid=7961 start=0ns deadline=0ns
+12-12 16:06:26.957  8031  8031 F DEBUG   : *** *** *** *** *** *** *** *** *** *** *** *** *** *** *** ***
+12-12 16:06:26.957  8031  8031 F DEBUG   : Build fingerprint: 'google/sdk_gphone64_x86_64/emu64xa:15/AE3A.240806.043/12960925:userdebug/dev-keys'
+12-12 16:06:26.957  8031  8031 F DEBUG   : Revision: '0'
+12-12 16:06:26.957  8031  8031 F DEBUG   : ABI: 'x86_64'
+12-12 16:06:26.957  8031  8031 F DEBUG   : Timestamp: 2026-12-12 16:06:26.553561932+0000
+12-12 16:06:26.957  8031  8031 F DEBUG   : Process uptime: 20s
+12-12 16:06:26.957  8031  8031 F DEBUG   : Cmdline: com.app.damnvulnerablebank
+12-12 16:06:26.957  8031  8031 F DEBUG   : pid: 7961, tid: 7961, name: nvulnerablebank  >>> com.app.damnvulnerablebank <<<
+12-12 16:06:26.957  8031  8031 F DEBUG   : uid: 10209
+12-12 16:06:26.957  8031  8031 F DEBUG   : signal 11 (SIGSEGV), code 0 (SI_USER from pid 8026, uid 0), fault addr --------
+12-12 16:06:26.957  8031  8031 F DEBUG   :     rax fffffffffffffffc  rbx 00000000ffffffff  rcx 00007f98a116975a  rdx 0000000000000010
+12-12 16:06:26.957  8031  8031 F DEBUG   :     r8  0000000000000000  r9  0000000000000008  r10 00000000ffffffff  r11 0000000000000246
+12-12 16:06:26.957  8031  8031 F DEBUG   :     r12 0000000000000000  r13 0000000000000000  r14 00007ffce6f48240  r15 00007f965aa9ff10
+12-12 16:06:26.957  8031  8031 F DEBUG   :     rdi 000000000000004b  rsi 00007ffce6f48270
+12-12 16:06:26.957  8031  8031 F DEBUG   :     rbp 00007ffce6f48360  rsp 00007ffce6f481e8  rip 00007f98a116975a
+12-12 16:06:26.957  8031  8031 F DEBUG   : 23 total frames
+12-12 16:06:26.957  8031  8031 F DEBUG   : backtrace:
+12-12 16:06:26.957  8031  8031 F DEBUG   :       #00 pc 00000000000ce75a  /apex/com.android.runtime/lib64/bionic/libc.so (__epoll_pwait+10) (BuildId: eb58b4d427279994f00c0e1818477e4f)
+12-12 16:06:26.957  8031  8031 F DEBUG   :       #01 pc 00000000000130c4  /system/lib64/libutils.so (android::Looper::pollOnce(int, int*, int*, void**)+308) (BuildId: f128755c26519c61f5cd218576eff285)
+12-12 16:06:26.957  8031  8031 F DEBUG   :       #02 pc 00000000001825e3  /system/lib64/libandroid_runtime.so (android::android_os_MessageQueue_nativePollOnce(_JNIEnv*, _jobject*, long, int)+35) (BuildId: 74e467b22a4c3107eac51948743c9977)
+12-12 16:06:26.957  8031  8031 F DEBUG   :       #03 pc 00000000001f99e3  /system/framework/x86_64/boot-framework.oat (art_jni_trampoline+131) (BuildId: bc047a67a4076b80992fbdfabdfba12acbd1924a)
+12-12 16:06:26.957  8031  8031 F DEBUG   :       #04 pc 000000000053127b  /system/framework/x86_64/boot-framework.oat (android.os.MessageQueue.next+283) (BuildId: bc047a67a4076b80992fbdfabdfba12acbd1924a)
+12-12 16:06:26.957  8031  8031 F DEBUG   :       #05 pc 000000000052ea7c  /system/framework/x86_64/boot-framework.oat (android.os.Looper.loopOnce+140) (BuildId: bc047a67a4076b80992fbdfabdfba12acbd1924a)
+12-12 16:06:26.957  8031  8031 F DEBUG   :       #06 pc 000000000052e93b  /system/framework/x86_64/boot-framework.oat (android.os.Looper.loop+235) (BuildId: bc047a67a4076b80992fbdfabdfba12acbd1924a)
+12-12 16:06:26.957  8031  8031 F DEBUG   :       #07 pc 000000000030a33c  /system/framework/x86_64/boot-framework.oat (android.app.ActivityThread.main+1500) (BuildId: bc047a67a4076b80992fbdfabdfba12acbd1924a)
+12-12 16:06:26.957  8031  8031 F DEBUG   :       #08 pc 00000000002124b6  /apex/com.android.art/lib64/libart.so (art_quick_invoke_static_stub+806) (BuildId: 62338b1c62e3991543c9b8b8bae2b361)
+12-12 16:06:26.957  8031  8031 F DEBUG   :       #09 pc 0000000000474c24  /apex/com.android.art/lib64/libart.so (art::ArtMethod::Invoke(art::Thread*, unsigned int*, unsigned int, art::JValue*, char const*)+228) (BuildId: 62338b1c62e3991543c9b8b8bae2b361)
+12-12 16:06:26.957  8031  8031 F DEBUG   :       #10 pc 00000000008745ea  /apex/com.android.art/lib64/libart.so (_jobject* art::InvokeMethod<(art::PointerSize)8>(art::ScopedObjectAccessAlreadyRunnable const&, _jobject*, _jobject*, _jobject*, unsigned long)+2218) (BuildId: 62338b1c62e3991543c9b8b8bae2b361)
+12-12 16:06:26.957  8031  8031 F DEBUG   :       #11 pc 00000000007d00b7  /apex/com.android.art/lib64/libart.so (art::Method_invoke(_JNIEnv*, _jobject*, _jobject*, _jobjectArray*) (.__uniq.165753521025965369065708152063621506277)+39) (BuildId: 62338b1c62e3991543c9b8b8bae2b361)
+12-12 16:06:26.958  8031  8031 F DEBUG   :       #12 pc 00000000000a672f  /system/framework/x86_64/boot.oat (art_jni_trampoline+127) (BuildId: 68b5d9df423be4ebd4a6c38087fc90e635afb135)
+12-12 16:06:26.958  8031  8031 F DEBUG   :       #13 pc 0000000000810405  /system/framework/x86_64/boot-framework.oat (com.android.internal.os.RuntimeInit$MethodAndArgsCaller.run+117) (BuildId: bc047a67a4076b80992fbdfabdfba12acbd1924a)
+12-12 16:06:26.958  8031  8031 F DEBUG   :       #14 pc 00000000008196f0  /system/framework/x86_64/boot-framework.oat (com.android.internal.os.ZygoteInit.main+2704) (BuildId: bc047a67a4076b80992fbdfabdfba12acbd1924a)
+12-12 16:06:26.958  8031  8031 F DEBUG   :       #15 pc 00000000002124b6  /apex/com.android.art/lib64/libart.so (art_quick_invoke_static_stub+806) (BuildId: 62338b1c62e3991543c9b8b8bae2b361)

@@ -1,0 +1,19 @@
+{
+  "retried_on": "a run that the plugin marked device-lost (maestro_cmd.py: two exact line shapes of Maestro's console and logs)",
+  "tries": {
+    "balance": [
+      "passed",
+      "passed"
+    ],
+    "health": [
+      "infrastructure",
+      "passed",
+      "passed",
+      "infrastructure",
+      "passed",
+      "infrastructure",
+      "passed",
+      "passed"
+    ]
+  }
+}

@@ -1,0 +1,12 @@
+  use '-sysdir <dir>' to specify a directory where system read-only
+  If '-no-snapshot' or '-no-snapshot-load' is specified
+  unless -no-snapshot-save is also issued.========= help for option -change_country:
+  unless -no-snapshot-save is also issued.========= help for option -change_locale:
+  unless -no-snapshot-save is also issued.========= help for option -dns_server:
+Skip adb authentication dialogue========= help for option -metrics_to_console:
+  Enable metrics reporting in the emulator and print the collected
+  Mutually exclusive with "-metrics-to-file <file>" and "-metrics-collection".
+========= help for option -metrics_collection:
+  Mutually exclusive with "-metrics-to-file <file>" and "-metrics-to-console".
+========= help for option -metrics_to_file:
+  Enable metrics reporting in the emulator and write the collected

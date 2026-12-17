@@ -1,0 +1,94 @@
+== on the leased machine (exit 0)
+== uptime and memory
+ 14:06:25 up 22 min,  3 users,  load average: 7.34, 5.34, 3.53
+               total        used        free      shared  buff/cache   available
+Mem:          193368        6017      179236           4        9442      187351
+== adb server log
+12-12 13:55:36.842  6797  6797 I adb     : main.cpp:65 Android Debug Bridge version 1.0.41
+12-12 13:55:36.842  6797  6797 I adb     : main.cpp:65 Version 37.0.3-16887417
+12-12 13:55:36.842  6797  6797 I adb     : main.cpp:65 Installed as /work
+12-12 13:55:36.842  6797  6797 I adb     : main.cpp:65 Running on Linux 6.8.0-146-generic (x86_64)
+12-12 13:55:36.842  6797  6797 I adb     : main.cpp:65 
+12-12 14:01:52.934  6797  6797 I adb     : adb.cpp:1288 adb server killed by remote request
+12-12 14:01:52.950  6797  6797 I adb     : blame_kill.cpp:283 kill-server process callchain
+12-12 14:01:52.950  6797  6797 I adb     : blame_kill.cpp:297 pid:8707 cmdline:adb kill-server
+12-12 14:01:52.950  6797  6797 I adb     : blame_kill.cpp:297 pid:8673 cmdline:bash -c export ANDROID_AVD_HOME="$HOME"/.cache/deep-qa/tools/.android/avd; export ANDROID_HOME="$HOME"/.cache/deep-qa/tools/android-sdk/api35; export ANDROID_USER_HOME="$HOME"/.cache/deep-qa/tools/.android; export DO_NOT_TRACK=1; export EXPO_NO_TELEMETRY=1; export JAVA_HOME="$HOME"/.cache/deep-qa/tools/temurin-jdk/17.0.21.1_2/jdk-192.0.2.1+2; export MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED=true; export MAESTRO_CLI_NO_ANALYTICS=1; export MAESTRO_DISABLE_UPDATE_CHECK=true; export SEMGREP_ENABLE_VERSION_CHECK=0; export SEMGREP_SEND_METRICS=off; export PATH="$HOME"/.cache/deep-qa/tools/android-sdk/api35/platform-tools:"$HOME"/.cache/deep-qa/tools/android-sdk/api35/emulator:"$HOME"/.cache/deep-qa/tools/android-sdk/api35/cmdline-tools/latest/bin:"$HOME"/.cache/deep-qa/tools/temurin-jdk/17.0.21.1_2/jdk-192.0.2.1+2/bin:"$PATH"; for p in 6805; do if tr '\0' ' ' < /proc/$p/cmdline 2>/dev/null | grep -q -E '^([^ ]*/)?(emulator[A-Za-z0-9_.-]*|qemu-system-[A-Za-z0-9_.-]*) (.* )?-avd deepqa( |$)'; then adb -s emulator-5554 emu kill >/dev/null 2>&1; sleep 5; if tr '\0' ' ' < /proc/$p/cmdline 2>/dev/null | grep -q -E '^([^ ]*/)?(emulator[A-Za-z0-9_.-]*|qemu-system-[A-Za-z0-9_.-]*) (.* )?-avd deepqa( |$)'; then kill $p; fi; fi; done; adb kill-server >/dev/null 2>&1
+12-12 14:01:52.950  6797  6797 I adb     : transport.cpp:1127 kicking transport 0x72afb8001b90 emulator-5554
+12-12 14:01:52.950  6797  6985 I adb     : transport.cpp:1226 emulator-5554: connection terminated: read failed
+--- adb starting (pid 8941) ---
+12-12 14:01:57.318  8941  8941 I adb     : main.cpp:65 Android Debug Bridge version 1.0.41
+12-12 14:01:57.318  8941  8941 I adb     : main.cpp:65 Version 37.0.3-16887417
+12-12 14:01:57.318  8941  8941 I adb     : main.cpp:65 Installed as /work
+12-12 14:01:57.318  8941  8941 I adb     : main.cpp:65 Running on Linux 6.8.0-146-generic (x86_64)
+12-12 14:01:57.318  8941  8941 I adb     : main.cpp:65 
+12-12 14:03:33.755  8941  9131 I adb     : transport.cpp:1226 emulator-5554: connection terminated: read failed
+12-12 14:03:36.375  8941 10359 I adb     : transport.cpp:1226 emulator-5554: connection terminated: read failed
+12-12 14:03:53.315  8941 10394 I adb     : transport.cpp:1226 emulator-5554: connection terminated: read failed
+12-12 14:03:54.315  8941  8941 W adb     : sockets.cpp:324 timeout expired while flushing socket, closing
+12-12 14:03:54.474  8941  8941 W adb     : sockets.cpp:324 timeout expired while flushing socket, closing
+12-12 14:03:54.533  8941  8941 W adb     : sockets.cpp:324 timeout expired while flushing socket, closing
+12-12 14:04:10.324  8941 10429 I adb     : transport.cpp:1226 emulator-5554: connection terminated: read failed
+12-12 14:04:11.325  8941  8941 W adb     : sockets.cpp:324 timeout expired while flushing socket, closing
+12-12 14:04:11.486  8941  8941 W adb     : sockets.cpp:324 timeout expired while flushing socket, closing
+12-12 14:04:20.661  8941  8941 I adb     : adb.cpp:1288 adb server killed by remote request
+12-12 14:04:20.677  8941  8941 I adb     : blame_kill.cpp:283 kill-server process callchain
+12-12 14:04:20.677  8941  8941 I adb     : blame_kill.cpp:297 pid:10647 cmdline:adb kill-server
+12-12 14:04:20.677  8941  8941 I adb     : blame_kill.cpp:297 pid:10614 cmdline:bash -c export ANDROID_AVD_HOME="$HOME"/.cache/deep-qa/tools/.android/avd; export ANDROID_HOME="$HOME"/.cache/deep-qa/tools/android-sdk/api35; export ANDROID_USER_HOME="$HOME"/.cache/deep-qa/tools/.android; export DO_NOT_TRACK=1; export EXPO_NO_TELEMETRY=1; export JAVA_HOME="$HOME"/.cache/deep-qa/tools/temurin-jdk/17.0.21.1_2/jdk-192.0.2.1+2; export MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED=true; export MAESTRO_CLI_NO_ANALYTICS=1; export MAESTRO_DISABLE_UPDATE_CHECK=true; export SEMGREP_ENABLE_VERSION_CHECK=0; export SEMGREP_SEND_METRICS=off; export PATH="$HOME"/.cache/deep-qa/tools/android-sdk/api35/platform-tools:"$HOME"/.cache/deep-qa/tools/android-sdk/api35/emulator:"$HOME"/.cache/deep-qa/tools/android-sdk/api35/cmdline-tools/latest/bin:"$HOME"/.cache/deep-qa/tools/temurin-jdk/17.0.21.1_2/jdk-192.0.2.1+2/bin:"$PATH"; for p in 8949; do if tr '\0' ' ' < /proc/$p/cmdline 2>/dev/null | grep -q -E '^([^ ]*/)?(emulator[A-Za-z0-9_.-]*|qemu-system-[A-Za-z0-9_.-]*) (.* )?-avd deepqa( |$)'; then adb -s emulator-5554 emu kill >/dev/null 2>&1; sleep 5; if tr '\0' ' ' < /proc/$p/cmdline 2>/dev/null | grep -q -E '^([^ ]*/)?(emulator[A-Za-z0-9_.-]*|qemu-system-[A-Za-z0-9_.-]*) (.* )?-avd deepqa( |$)'; then kill $p; fi; fi; done; adb kill-server >/dev/null 2>&1
+12-12 14:04:20.678  8941  8941 I adb     : transport.cpp:1127 kicking transport 0x7b13b40016a0 emulator-5554
+12-12 14:04:20.678  8941 10552 I adb     : transport.cpp:1226 emulator-5554: connection terminated: read failed
+--- adb starting (pid 10880) ---
+12-12 14:04:25.297 10880 10880 I adb     : main.cpp:65 Android Debug Bridge version 1.0.41
+12-12 14:04:25.297 10880 10880 I adb     : main.cpp:65 Version 37.0.3-16887417
+12-12 14:04:25.297 10880 10880 I adb     : main.cpp:65 Installed as /work
+12-12 14:04:25.297 10880 10880 I adb     : main.cpp:65 Running on Linux 6.8.0-146-generic (x86_64)
+12-12 14:04:25.297 10880 10880 I adb     : main.cpp:65 
+12-12 14:05:40.858 10880 10880 W adb     : sockets.cpp:324 timeout expired while flushing socket, closing
+12-12 14:06:22.477 10880 11068 I adb     : transport.cpp:1226 emulator-5554: connection terminated: read failed
+12-12 14:06:23.477 10880 10880 W adb     : sockets.cpp:324 timeout expired while flushing socket, closing
+12-12 14:06:23.484 10880 10880 W adb     : sockets.cpp:324 timeout expired while flushing socket, closing
+12-12 14:06:23.491 10880 10880 W adb     : sockets.cpp:324 timeout expired while flushing socket, closing
+12-12 14:06:23.493 10880 10880 W adb     : sockets.cpp:324 timeout expired while flushing socket, closing
+== emulator log
+INFO         |   androidboot.logcat=*:V
+INFO         |   androidboot.opengles.version=196608
+INFO         |   androidboot.qemu=1
+INFO         |   androidboot.qemu.avd_name=deepqa
+INFO         |   androidboot.qemu.camera_hq_edge_processing=0
+INFO         |   androidboot.qemu.camera_protocol_ver=1
+INFO         |   androidboot.qemu.cpuvulkan.version=4206592
+INFO         |   androidboot.qemu.gltransport.drawFlushInterval=800
+INFO         |   androidboot.qemu.gltransport.name=pipe
+INFO         |   androidboot.qemu.hwcodec.avcdec=2
+INFO         |   androidboot.qemu.hwcodec.hevcdec=2
+INFO         |   androidboot.qemu.hwcodec.vpxdec=2
+INFO         |   androidboot.qemu.settings.system.screen_off_timeout=2147483647
+INFO         |   androidboot.qemu.skin=320x640
+INFO         |   androidboot.qemu.virtiowifi=1
+INFO         |   androidboot.qemu.vsync=60
+INFO         |   androidboot.serialno=EMULATOR37X3X10X0
+INFO         |   androidboot.vbmeta.digest=b3271ba499104f4631ae3723913d5c12574e01715fce5b82d60beed097ead264
+INFO         |   androidboot.vbmeta.hash_alg=sha256
+INFO         |   androidboot.vbmeta.size=6720
+INFO         |   androidboot.veritymode=enforcing
+host doesn't support requested feature: CPUID.80000001H:ECX.abm [bit 5]
+host doesn't support requested feature: CPUID.80000001H:ECX.abm [bit 5]
+host doesn't support requested feature: CPUID.80000001H:ECX.abm [bit 5]
+host doesn't support requested feature: CPUID.80000001H:ECX.abm [bit 5]
+WARNING: cannnot unmap ptr 0x7867a0401000 as it is in the protected range from 0x786700400000 to 0x7867a0600000
+INFO         | Monitoring duration of emulator setup.
+INFO         | Successfully initialized netsim WiFi
+INFO         | Activated packet streamer for bluetooth emulation
+INFO         | Setting display: 0 configuration to: 320x640, dpi: 160x160 
+INFO         | setDisplayActiveConfig: id:0, 320x640
+INFO         | emulatorSetupEnvironment: Environment scene is not required
+INFO         | Loading snapshot 'default_boot'...
+WARNING      | Device 'cache' does not have the requested snapshot 'default_boot'
+
+WARNING      | Failed to load snapshot 'default_boot'
+USER_INFO    | The emulator is performing a cold boot without a saved state because there's no snapshot and you have configured it not to save on exit.
+INFO         | Boot completed in 50515 ms
+INFO         | Increasing screen off timeout, logcat buffer size to 2M.
+== kernel
+== processes
+10880 adb -L tcp:5037 fork-server server --reply-fd 4
+10888 /work -avd deepqa -no-window -no-

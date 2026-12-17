@@ -1,0 +1,59 @@
+{
+  "create": {
+    "deadline_at": "2026-12-12T23:39:40Z",
+    "estimated_eur": 10.8,
+    "kind": "namespace-macos",
+    "lease": "lease-d56da70a",
+    "next": "lease.py prepare --run 20260101-000000-0000 --lease lease-d56da70a --surface ios",
+    "schema": "deep-qa/lease-created@1",
+    "shape": "6x14"
+  },
+  "create_s": 36.6,
+  "device_up_exit": 0,
+  "device_up_s": 30.5,
+  "existing_iphones": 25,
+  "ios_build_exit": 0,
+  "ios_build_s": 126.7,
+  "mac": {
+    "arch": "arm64",
+    "os": "26.3.1"
+  },
+  "maestro_over_ssh": {
+    "exit": 0,
+    "output_tail": "{\"tool\": \"maestro\", \"out\": \"/work\", \"scanner\": \"maestro\", \"status\": \"ran\", \"exit\": 0, \"results\": 0, \"seconds\": 30.1, \"flows\": [\"launch\"], \"where\": \"mac\"}",
+    "passed": true
+  },
+  "maestro_run_s": 30.7,
+  "mobsf_ipa": "{\"scanner\": \"mobsf\", \"status\": \"ran\", \"exit\": 0, \"results\": 1, \"seconds\": 46.8, \"run\": \"20260101-000000-0000\"}",
+  "mobsf_ipa_exit": 0,
+  "mobsf_ipa_s": 47.2,
+  "nested_R_reaches_the_sandbox": "200",
+  "nothing_left": true,
+  "ours": {
+    "cluster_first_label_shape": true,
+    "labels": {
+      "app": "deep-qa",
+      "deepqa-run": "20260101-000000-0000"
+    },
+    "listed": true
+  },
+  "prepare": {
+    "kind": "namespace-macos",
+    "lease": "lease-d56da70a",
+    "schema": "deep-qa/lease-prepared@1",
+    "tools": [
+      "temurin-jdk",
+      "maestro"
+    ]
+  },
+  "prepare_s": 26.5,
+  "screenshot_png": true,
+  "session": {
+    "duration_minutes": 120,
+    "ended_at": "2026-12-12T21:45:24Z",
+    "minutes_used": 6,
+    "shape": "6x14",
+    "started_at": "2026-12-12T21:39:39Z"
+  },
+  "xcodebuild_test": "not reached: the demo app has no test target"
+}

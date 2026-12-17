@@ -1,0 +1,8 @@
+{
+  "include": "- path: ../host.yaml\n",
+  "services": {
+    "web": {
+      "image": "example/shop"
+    }
+  }
+}

@@ -1,0 +1,103 @@
+{
+  "name": "shop",
+  "networks": {
+    "default": {
+      "ipam": {},
+      "name": "shop_default"
+    }
+  },
+  "services": {
+    "api": {
+      "command": null,
+      "entrypoint": null,
+      "environment": {
+        "MODE": "test"
+      },
+      "image": "example/base",
+      "labels": {
+        "tier": "backend"
+      },
+      "networks": {
+        "default": null
+      }
+    },
+    "cache": {
+      "command": null,
+      "entrypoint": null,
+      "image": "example/cache",
+      "networks": {
+        "default": null
+      }
+    },
+    "db": {
+      "command": null,
+      "entrypoint": null,
+      "image": "example/db",
+      "networks": {
+        "default": null
+      }
+    },
+    "redis": {
+      "command": null,
+      "entrypoint": null,
+      "image": "example/redis",
+      "networks": {
+        "default": null
+      }
+    },
+    "web": {
+      "command": [
+        "node",
+        "server.js",
+        "--note",
+        "include: is only text here"
+      ],
+      "depends_on": {
+        "db": {
+          "condition": "service_started",
+          "required": true
+        }
+      },
+      "entrypoint": null,
+      "environment": {
+        "WEB_KEY": "web-value"
+      },
+      "healthcheck": {
+        "interval": "10s",
+        "test": [
+          "CMD-SHELL",
+          "pg_isready -U shop"
+        ]
+      },
+      "image": "example/shop:2",
+      "networks": {
+        "default": null
+      },
+      "ports": [
+        {
+          "mode": "ingress",
+          "protocol": "tcp",
+          "published": "8080",
+          "target": 3000
+        }
+      ]
+    },
+    "worker": {
+      "command": [
+        "node",
+        "worker.js"
+      ],
+      "entrypoint": null,
+      "environment": {
+        "MODE": "test"
+      },
+      "image": "example/base",
+      "labels": {
+        "tier": "backend"
+      },
+      "networks": {
+        "default": null
+      }
+    }
+  }
+}

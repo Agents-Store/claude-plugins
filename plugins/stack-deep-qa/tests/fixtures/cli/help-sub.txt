@@ -1,0 +1,17 @@
+Run the shop server.
+
+Usage:
+  shopctl serve [flags] <dir> [name...]
+
+Flags:
+  -p, --port int            port to listen on (default 8080)
+      --tls-cert string     path to the certificate; the file
+                            must be PEM encoded
+  -H, --host <host>         address to bind
+      --timeout=SECONDS     request timeout
+  -q                        quiet
+  -help                     print this text
+
+Global Flags:
+      --config string   config file (default "$HOME/.shopctl.yaml")
+  -v, --verbose         verbose output

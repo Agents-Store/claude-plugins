@@ -1,0 +1,27 @@
+iOS SDKs:
+	iOS 26.1                      	-sdk iphoneos26.1
+
+iOS Simulator SDKs:
+	Simulator - iOS 26.1          	-sdk iphonesimulator26.1
+
+macOS SDKs:
+	DriverKit 25.1                	-sdk driverkit25.1
+	macOS 26.1                    	-sdk macosx26.1
+
+tvOS SDKs:
+	tvOS 26.1                     	-sdk appletvos26.1
+
+tvOS Simulator SDKs:
+	Simulator - tvOS 26.1         	-sdk appletvsimulator26.1
+
+watchOS SDKs:
+	watchOS 26.1                  	-sdk watchos26.1
+
+watchOS Simulator SDKs:
+	Simulator - watchOS 26.1      	-sdk watchsimulator26.1
+
+visionOS SDKs:
+	visionOS 26.1                 	-sdk xros26.1
+
+visionOS Simulator SDKs:
+	Simulator - visionOS 26.1     	-sdk xrsimulator26.1

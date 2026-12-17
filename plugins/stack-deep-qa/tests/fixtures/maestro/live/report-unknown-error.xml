@@ -1,0 +1,8 @@
+<?xml version='1.0' encoding='UTF-8'?>
+<testsuites>
+  <testsuite name="Test Suite" device="error: could not connect to TCP port 5554: Connection refused" tests="1" failures="1" time="2.711" timestamp="2026-12-12T12:36:46">
+    <testcase id="health" name="health" classname="health" file=".deep-qa/runs/20260101-000000-0000/mobile/maestro/1/flows/health.yaml" time="2.703" timestamp="2026-12-12T12:36:46" status="ERROR">
+      <failure>Unknown error</failure>
+    </testcase>
+  </testsuite>
+</testsuites>

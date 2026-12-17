@@ -1,0 +1,77 @@
+{
+  "file_name": "app.apk",
+  "app_name": "Demo Shop",
+  "app_type": "apk",
+  "size": "6.2MB",
+  "md5": "0123456789abcdef0123456789abcdef",
+  "sha1": "0123456789abcdef0123456789abcdef01234567",
+  "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "package_name": "com.example.shop",
+  "main_activity": "com.example.shop.MainActivity",
+  "version_name": "1.4.2",
+  "version_code": "142",
+  "target_sdk": "35",
+  "min_sdk": "26",
+  "max_sdk": "",
+  "permissions": {"android.permission.INTERNET": {"status": "normal", "info": "full Internet access", "description": "Allows an application to create network sockets."}},
+  "urls": [{"urls": ["https://api.example.test/v1/login"], "path": "com/example/shop/net/ApiClient.java"}],
+  "strings": {"strings_apk_res": {"shop_api_key": "fake-example-secret-value"}},
+  "secrets": ["\"shop_api_key\" : \"fake-example-secret-value\""],
+  "certificate_analysis": {
+    "certificate_findings": [
+      ["high", "Application signed with a debug certificate", "The application is signed with the Android debug certificate. Production applications must not be shipped with a debug certificate."],
+      ["info", "Application is signed with v3 signature scheme", "The app is signed with the v3 signature scheme."],
+      ["secure", "Application is signed with a code signing certificate", "Signed with a code signing certificate."]
+    ],
+    "certificate_summary": {"high": 1, "warning": 0, "info": 1}
+  },
+  "manifest_analysis": {
+    "manifest_findings": [
+      {"rule": "app_is_debuggable", "title": "Debug Enabled For App [android:debuggable=true]", "severity": "high",
+       "description": "Debugging was enabled on the app which makes it easier for reverse engineers to hook a debugger to it.", "name": "App", "component": ["App"]},
+      {"rule": "activity_exported", "title": "Activity (com.example.shop.CheckoutActivity) is not Protected.", "severity": "warning",
+       "description": "An Activity is found to be shared with other apps on the device therefore leaving it accessible to any other application on the device.",
+       "name": "com.example.shop.CheckoutActivity", "component": ["com.example.shop.CheckoutActivity"]}
+    ],
+    "manifest_summary": {"high": 1, "warning": 1, "info": 0, "suppressed": 0}
+  },
+  "network_security": {
+    "network_findings": [
+      {"scope": ["*"], "severity": "high", "description": "Base config is configured to bypass certificate pinning."},
+      {"scope": ["shop.example.test"], "severity": "good", "description": "Certificate pinning is configured."}
+    ],
+    "network_summary": {"high": 1, "warning": 0, "info": 0, "secure": 1}
+  },
+  "code_analysis": {
+    "findings": {
+      "android_logging": {
+        "files": {"com/example/shop/LoginActivity.java": "42,57"},
+        "metadata": {"cvss": 7.5, "cwe": "CWE-532: Insertion of Sensitive Information into Log File", "owasp-mobile": "M1: Improper Platform Usage", "masvs": "storage-3",
+                     "ref": "https://github.com/MobSF/owasp-mstg/blob/master/Document/0x05d-Testing-Data-Storage.md#logs", "description": "The App logs information. Sensitive information should never be logged.", "severity": "info"}
+      },
+      "android_hardcoded": {
+        "files": {"com/example/shop/net/ApiClient.java": "17"},
+        "metadata": {"cvss": 7.4, "cwe": "CWE-798: Use of Hard-coded Credentials", "owasp-mobile": "M9: Reverse Engineering", "masvs": "storage-14",
+                     "description": "Files may contain hardcoded sensitive information like usernames, passwords, keys etc. Found: api_key = \"fake-example-secret-value\"", "severity": "warning"}
+      },
+      "android_aes_ecb": {
+        "files": {"com/example/shop/crypto/Vault.java": "88"},
+        "metadata": {"cvss": 5.9, "cwe": "CWE-327: Use of a Broken or Risky Cryptographic Algorithm", "owasp-mobile": "M5: Insufficient Cryptography", "masvs": "crypto-2",
+                     "description": "The App uses ECB mode in Cryptographic encryption algorithm. ECB mode is known to be weak. See MASTG-TEST-0232.", "severity": "high"}
+      },
+      "android_safe_random": {
+        "files": {"com/example/shop/util/Ids.java": "9"},
+        "metadata": {"cvss": 0, "cwe": "CWE-330", "masvs": "crypto-6", "description": "The app uses a secure random generator.", "severity": "secure"}
+      }
+    },
+    "summary": {"high": 1, "warning": 1, "info": 1, "secure": 1, "suppressed": 0}
+  },
+  "android_api": {
+    "api_webview_js": {
+      "files": {"com/example/shop/web/ShopWebView.java": "31,32"},
+      "metadata": {"description": "Loading JavaScript in a WebView.", "severity": "info", "cwe": "CWE-79", "masvs": "platform-6"}
+    }
+  },
+  "security_score": 41,
+  "average_cvss": 6.2
+}

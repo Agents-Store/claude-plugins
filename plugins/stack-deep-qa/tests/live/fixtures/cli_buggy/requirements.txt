@@ -1,0 +1,2 @@
+argcomplete==3.9.1 \
+    --hash=sha256:5bb5a4babbc5d57d2a5a935a3fd2f544f81085ef0102ef47be573f88b5ac2b21

@@ -1,0 +1,25 @@
+{
+  "schema": "deep-qa/live-targets@1",
+  "note": "Demo images for the live suite: started only inside a run's own sandbox on the machine that runs the suite. Both are pulled by digest and never by tag.",
+  "images": {
+    "juice-shop": {
+      "image": "bkimminich/juice-shop",
+      "tag": "v20.5.0",
+      "digest": "sha256:c9fee339f833aafdcd7da115c9b99409f2766de5e2882f0267838efafbfedd09",
+      "license": "MIT",
+      "source": "https://github.com/juice-shop/juice-shop",
+      "digest_read": "registry manifest HEAD, Docker-Content-Digest of the OCI image index of v20.5.0 (registry-1.docker.io, repository bkimminich/juice-shop), checked against the Docker Hub tags API, 2026-12-09",
+      "port": 3000
+    },
+    "mailpit": {
+      "image": "axllent/mailpit",
+      "tag": "v1.34.1",
+      "digest": "sha256:1c0beb8db617aa61841cfcbb166529a6c246f606059038e3b0bf08d609fbfb3d",
+      "license": "MIT",
+      "source": "https://github.com/axllent/mailpit",
+      "digest_read": "registry manifest HEAD, Docker-Content-Digest of the OCI image index of v1.34.1 (registry-1.docker.io, repository axllent/mailpit), checked against the Docker Hub tags API, 2026-12-09",
+      "http_port": 8025,
+      "smtp_port": 1025
+    }
+  }
+}

@@ -1,0 +1,66 @@
+{
+  "schema": "deep-qa/live-android-targets@1",
+  "note": "The two demo apps of the leased Android run (Task 14 of plan 4). Neither is a file of this plugin: App A's APK and source are downloaded at test time onto the machine that needs them, checked against the sha256 below and never committed; App B is generated at test time from the pinned npm packages. Researched 2026-12-12.",
+  "app_a": {
+    "name": "Damn Vulnerable Bank",
+    "package": "com.app.damnvulnerablebank",
+    "license": "MIT",
+    "license_source": "https://github.com/rewanthtammana/Damn-Vulnerable-Bank/blob/5136c3484c704dc74e8837e324ac24b1452a1e31/LICENSE",
+    "license_note": "MIT is OSI-approved. The licence file at the pinned commit and the GitHub licence API (spdx MIT) agree.",
+    "release": "v1.1.0",
+    "commit": "5136c3484c704dc74e8837e324ac24b1452a1e31",
+    "apk": {
+      "url": "https://github.com/rewanthtammana/Damn-Vulnerable-Bank/releases/download/v1.1.0/dvba_v1.1.0.apk",
+      "sha256": "76c308fac6a655a3534771777780e004feb1d91be032857768c891b2baf40ba6",
+      "bytes": 3784858,
+      "note": "The same file is dvba.apk at the pinned commit and at the v1.1.0 tag. targetSdkVersion 29, minSdkVersion 21, usesCleartextTraffic=true, and the first screen has a field for the API address and a Health Check button that shows Api is Up or Api is Down."
+    },
+    "source": {
+      "url": "https://codeload.github.com/rewanthtammana/Damn-Vulnerable-Bank/tar.gz/5136c3484c704dc74e8837e324ac24b1452a1e31",
+      "sha256": "60fc3247964424e15a3bdffe014dc242c938a8d821dd6219a861a3c28faf8802",
+      "bytes": 15499101,
+      "backend_dir": "BackendServer",
+      "port": 3000
+    },
+    "backend_images": {
+      "node": {
+        "image": "node",
+        "tag": "10.19.0",
+        "digest": "sha256:816cfaee24dc2cea534e21d7f9c55f3b22c8bc6af61d8445f8d0178168ef3b28",
+        "note": "the base of the BackendServer Dockerfile (FROM node:10.19.0), by the digest of its image index"
+      },
+      "mysql": {
+        "image": "mysql",
+        "tag": "8.0.21",
+        "digest": "sha256:86b7c83e24c824163927db1016d5ab153a9a04358951be8b236171286e3289a4",
+        "note": "the database of the BackendServer compose file, by the digest of its image index"
+      }
+    },
+    "accounts": "none stored: the backend's database ships the demo accounts; the test registers its own with a random name and password",
+    "commit_note": "the head of the default branch on 2026-12-12 (a documentation change after the last code change). The v1.1.0 tag (af038ad6e816c9dfd0400861aaf6bfd4579cca95) has a backend configuration that points at localhost with an empty database password and does not work in Compose, so the backend is taken from the head; dvba.apk at the head is the same file as the release asset (same sha256)."
+  },
+  "app_b": {
+    "name": "Expo blank template",
+    "license": "MIT",
+    "expo": "58.1.2",
+    "template": {
+      "package": "expo-template-blank",
+      "version": "58.0.39",
+      "note": "the dist-tag sdk-58 of the template package; its `expo` dependency is replaced by the exact pin above before the lockfile is made"
+    },
+    "package": "com.example.expoblank",
+    "note": "Generated at test time into a temporary git repository, for the build path only (npm pack of the template, one lockfile, one commit). Nothing of it is committed."
+  },
+  "app_b_ios": {
+    "name": "Expo blank template (SDK 54, the iOS run)",
+    "license": "MIT",
+    "expo": "54.0.38",
+    "template": {
+      "package": "expo-template-blank",
+      "version": "54.0.47",
+      "note": "the dist-tag sdk-54 of the template package; its `expo` dependency is replaced by the exact pin above before the lockfile is made"
+    },
+    "package": "com.example.expoblank",
+    "note": "The iOS run (Task 16) builds this one: the Expo blank template of SDK 58 (app_b) did not compile on Xcode 26.1.1 of the Namespace image (a Swift 6 data-race error in expo-modules-core, 2026-12-12). Generated at test time into a temporary git repository; nothing of it is committed."
+  }
+}

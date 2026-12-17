@@ -1,0 +1,53 @@
+{
+  "id": "server-demo-1",
+  "organization_id": "organization-demo",
+  "project_id": "project-demo",
+  "name": "deepqa-20261210-101500-abcd-1a2b3c",
+  "description": "deep-qa lease lease-1a2b3c4d",
+  "updated_at": "2026-12-10T10:21:00.000000Z",
+  "created_at": "2026-12-10T10:00:05.000000Z",
+  "status": "ready",
+  "offer_id": "offer-em-b112x-ssd-fr-par-2",
+  "offer_name": "EM-B112X-SSD",
+  "tags": [
+    "deep-qa",
+    "run:20261210-101500-abcd"
+  ],
+  "ips": [
+    {
+      "id": "ip-demo-1",
+      "address": "203.0.113.20",
+      "reverse": "",
+      "version": "IPv4",
+      "reverse_status": "unknown_status",
+      "reverse_status_message": ""
+    },
+    {
+      "id": "ip-demo-2",
+      "address": "2001:db8::20",
+      "reverse": "",
+      "version": "IPv6",
+      "reverse_status": "unknown_status",
+      "reverse_status_message": ""
+    }
+  ],
+  "domain": "",
+  "boot_type": "normal",
+  "zone": "fr-par-2",
+  "install": {
+    "os_id": "os-ubuntu-2404-demo",
+    "hostname": "deepqa-20261210-101500-abcd-1a2b3c",
+    "user": "",
+    "service_user": "",
+    "ssh_key_ids": [
+      "ssh-key-demo-1"
+    ],
+    "status": "completed"
+  },
+  "ping_status": "ping_status_up",
+  "options": [],
+  "rescue_server": null,
+  "protected": false,
+  "placement_group": null,
+  "private_network_ids": []
+}

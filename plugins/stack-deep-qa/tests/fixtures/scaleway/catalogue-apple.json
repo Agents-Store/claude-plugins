@@ -1,0 +1,269 @@
+{
+  "products": [
+    {
+      "badges": [],
+      "description": "Mac Mini M2 - M - month - fr-par-1 (115\u20ac per month)",
+      "locality": {
+        "zone": "fr-par-1"
+      },
+      "price": {
+        "retail_price": {
+          "currency_code": "EUR",
+          "nanos": 0,
+          "units": 115
+        }
+      },
+      "product": "Mac Mini M2 - M",
+      "product_category": "Apple Silicon",
+      "properties": {
+        "apple_silicon": {
+          "range": "M2",
+          "server_type": "M2-M"
+        },
+        "hardware": {
+          "cpu": {
+            "arch": "apple_silicon",
+            "description": "Apple M2, apple_silicon, Sockets: 1, Cores per socket: 8, Threads per core: 1, Frequency: 3.5 GHz",
+            "physical": {
+              "benchmark": 0,
+              "cores_per_socket": 8,
+              "frequency": 3500000000,
+              "sockets": 1,
+              "threads_per_core": 1
+            },
+            "shared": false,
+            "threads": 8,
+            "type": "Apple M2"
+          },
+          "gpu": {
+            "count": 10,
+            "description": "10 x Apple M2",
+            "type": "Apple M2"
+          },
+          "network": {
+            "description": "Internal: 1 Gb/s, Public: 1 Gb/s",
+            "internal_bandwidth": 1000000000,
+            "max_public_bandwidth": 1000000000,
+            "public_bandwidth": 1000000000
+          },
+          "ram": {
+            "description": "16 GiB LPDDR5",
+            "size": 17179869184,
+            "type": "LPDDR5"
+          },
+          "storage": {
+            "description": "Fixed local: 1 x 256 GB SSD",
+            "total": 256000000000
+          }
+        }
+      },
+      "service_category": "BareMetal",
+      "sku": "apple-silicon/m2-m/monthly/run_par1",
+      "status": "general_availability",
+      "unit_of_measure": {
+        "size": 1,
+        "unit": "month"
+      },
+      "variant": "Mac Mini M2 - M - month - fr-par-1"
+    },
+    {
+      "badges": [],
+      "description": "Mac Mini M2 - M - hour - fr-par-1 (0.17\u20ac per hour)",
+      "locality": {
+        "zone": "fr-par-1"
+      },
+      "price": {
+        "retail_price": {
+          "currency_code": "EUR",
+          "nanos": 170000000,
+          "units": 0
+        }
+      },
+      "product": "Mac Mini M2 - M",
+      "product_category": "Apple Silicon",
+      "properties": {
+        "apple_silicon": {
+          "range": "M2",
+          "server_type": "M2-M"
+        },
+        "hardware": {
+          "cpu": {
+            "arch": "apple_silicon",
+            "description": "Apple M2, apple_silicon, Sockets: 1, Cores per socket: 8, Threads per core: 1, Frequency: 3.5 GHz",
+            "physical": {
+              "benchmark": 0,
+              "cores_per_socket": 8,
+              "frequency": 3500000000,
+              "sockets": 1,
+              "threads_per_core": 1
+            },
+            "shared": false,
+            "threads": 8,
+            "type": "Apple M2"
+          },
+          "gpu": {
+            "count": 10,
+            "description": "10 x Apple M2",
+            "type": "Apple M2"
+          },
+          "network": {
+            "description": "Internal: 1 Gb/s, Public: 1 Gb/s",
+            "internal_bandwidth": 1000000000,
+            "max_public_bandwidth": 1000000000,
+            "public_bandwidth": 1000000000
+          },
+          "ram": {
+            "description": "16 GiB LPDDR5",
+            "size": 17179869184,
+            "type": "LPDDR5"
+          },
+          "storage": {
+            "description": "Fixed local: 1 x 256 GB SSD",
+            "total": 256000000000
+          }
+        }
+      },
+      "service_category": "BareMetal",
+      "sku": "apple-silicon/m2-m/run_par1",
+      "status": "general_availability",
+      "unit_of_measure": {
+        "size": 1,
+        "unit": "hour"
+      },
+      "variant": "Mac Mini M2 - M - hour - fr-par-1"
+    },
+    {
+      "badges": [],
+      "description": "Mac Mini M1 - M - hour - fr-par-3 (0.11\u20ac per hour)",
+      "locality": {
+        "zone": "fr-par-3"
+      },
+      "price": {
+        "retail_price": {
+          "currency_code": "EUR",
+          "nanos": 110000000,
+          "units": 0
+        }
+      },
+      "product": "Mac Mini M1 - M",
+      "product_category": "Apple Silicon",
+      "properties": {
+        "apple_silicon": {
+          "range": "M1",
+          "server_type": "M1-M"
+        },
+        "hardware": {
+          "cpu": {
+            "arch": "apple_silicon",
+            "description": "Apple M1, apple_silicon, Sockets: 1, Cores per socket: 8, Threads per core: 1, Frequency: 3.2 GHz",
+            "physical": {
+              "benchmark": 0,
+              "cores_per_socket": 8,
+              "frequency": 3200000000,
+              "sockets": 1,
+              "threads_per_core": 1
+            },
+            "shared": false,
+            "threads": 8,
+            "type": "Apple M1"
+          },
+          "gpu": {
+            "count": 8,
+            "description": "8 x Apple M1",
+            "type": "Apple M1"
+          },
+          "network": {
+            "description": "Internal: 1 Gb/s, Public: 1 Gb/s",
+            "internal_bandwidth": 1000000000,
+            "max_public_bandwidth": 1000000000,
+            "public_bandwidth": 1000000000
+          },
+          "ram": {
+            "description": "8 GiB LPDDR4",
+            "size": 8589934592,
+            "type": "LPDDR4"
+          },
+          "storage": {
+            "description": "Fixed local: 1 x 256 GB SSD",
+            "total": 256000000000
+          }
+        }
+      },
+      "service_category": "BareMetal",
+      "sku": "apple-silicon/m1-m/run_par3",
+      "status": "general_availability",
+      "unit_of_measure": {
+        "size": 1,
+        "unit": "hour"
+      },
+      "variant": "Mac Mini M1 - M - hour - fr-par-3"
+    },
+    {
+      "badges": [],
+      "description": "Mac Mini M4 - S - hour - fr-par-1 (0.22\u20ac per hour)",
+      "locality": {
+        "zone": "fr-par-1"
+      },
+      "price": {
+        "retail_price": {
+          "currency_code": "EUR",
+          "nanos": 220000000,
+          "units": 0
+        }
+      },
+      "product": "Mac Mini M4 - S",
+      "product_category": "Apple Silicon",
+      "properties": {
+        "apple_silicon": {
+          "range": "M4",
+          "server_type": "M4-S"
+        },
+        "hardware": {
+          "cpu": {
+            "arch": "apple_silicon",
+            "description": "Apple M4, apple_silicon, Sockets: 1, Cores per socket: 10, Threads per core: 1, Frequency: 4.4 GHz",
+            "physical": {
+              "benchmark": 0,
+              "cores_per_socket": 10,
+              "frequency": 4400000000,
+              "sockets": 1,
+              "threads_per_core": 1
+            },
+            "shared": false,
+            "threads": 10,
+            "type": "Apple M4"
+          },
+          "gpu": {
+            "count": 10,
+            "description": "10 x Apple M4",
+            "type": "Apple M4"
+          },
+          "network": {
+            "description": "Internal: 1 Gb/s, Public: 1 Gb/s",
+            "internal_bandwidth": 1000000000,
+            "max_public_bandwidth": 1000000000,
+            "public_bandwidth": 1000000000
+          },
+          "ram": {
+            "description": "16 GiB LPDDR5X",
+            "size": 17179869184,
+            "type": "LPDDR5X"
+          },
+          "storage": {
+            "description": "Fixed local: 1 x 256 GB SSD",
+            "total": 256000000000
+          }
+        }
+      },
+      "service_category": "BareMetal",
+      "sku": "apple-silicon/m4-s/run_par1",
+      "status": "general_availability",
+      "unit_of_measure": {
+        "size": 1,
+        "unit": "hour"
+      },
+      "variant": "Mac Mini M4 - S - hour - fr-par-1"
+    }
+  ],
+  "total_count": 4
+}

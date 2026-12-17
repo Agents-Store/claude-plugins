@@ -1,0 +1,24 @@
+{
+  "answer_text": "Order 11 opened",
+  "new_messages": [
+    {
+      "message_id": 201,
+      "from_bot": true,
+      "text": "Order 11: two items",
+      "buttons": [
+        [
+          {
+            "text": "Back",
+            "kind": "callback",
+            "data": "menu",
+            "data_bytes": 4
+          }
+        ]
+      ],
+      "edited": false,
+      "date": "2026-12-14T13:00:00Z",
+      "entities": [],
+      "sha": "31f7ae1b42cb5f50"
+    }
+  ]
+}

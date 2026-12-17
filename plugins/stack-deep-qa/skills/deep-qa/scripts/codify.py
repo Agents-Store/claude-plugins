@@ -1,0 +1,1119 @@
+"""Regression tests from a run: the flows that passed become the project's own tests, on a local branch.
+
+`plan` lists what would be copied (and, for an MCP server, what it generates: see below): the Playwright specs of passed web flows (with the helpers they import from `specs/`, those
+helpers import in turn, and the fixture and the policy file, so the layout is kept and `../deep-qa-fixture` still resolves) into `<test dir>/deep-qa/`, the
+Hurl flows whose newest report says `success: true` into `tests/hurl/deep-qa/`, and the Maestro flows of Android and iOS whose newest JUnit
+case passed into `.maestro/deep-qa/` (with the subflows they run). What is copied is what ran: the private copy of the flows that `maestro_cmd.py test`
+kept next to the report that passed them (`mobile/maestro/<n>/flows/`), read the way `maestro_cmd.Snapshot` reads it and checked again with
+`maestro_cmd.check_flow`; a flow file of `mobile/flows/` that has changed since is refused ("edited since its run"). A flow that fails the check stays out,
+and the plan's `refused` says why. `write` needs `--yes`, which the
+agent passes only after the human agreed. It checks everything first, then creates the branch `deep-qa/<run>` in a
+git worktree under `.deep-qa/codify/<run>`, copies the files (never over a file the project already has, never a
+link, never a file with a secret value in it), commits, and logs `test.generated` once per test file. It never pushes, fetches,
+resets or checks out anything in the main worktree, and never touches `package.json`: the human adds the dev
+dependencies it prints. MCP: for the server of a run that has an inventory, `plan` generates `tests/deep_qa/test_mcp_<name>.py` (a Python server: the SDK client in memory, `pytest-asyncio`) or
+`tests/deep-qa/mcp-<name>.test.ts` (a TypeScript one: `createMcpHandler` and a fetch-overriding `StreamableHTTPClientTransport`, vitest) with a `tools/list` hash snapshot, a plain and a wrong-typed call
+per tool and a negative test for each confirmed probe finding (`mcp_codify.py`); a server in another language is listed under `mcp.unsupported` with the reason and nothing is written for it. The file
+carries the spec revision of the run and its dev dependencies with their pinned versions, which `dev_dependencies` prints too. CLI: for a run of the CLI whose expectation held (a `cli/runs/<n>.json` whose `expect` equals its
+exit, benign input, the same exit in every record of the command) and for a terminal session whose steps all passed (the tui-test driver), `plan` generates `tests/bats/deep-qa/<name>.bats` (`bats_text`: a `@test` that
+`run`s the argv and asserts the exit and the output, or the tui-test commands of the session) into `runs/<run>/cli/bats/candidates/`; **every value is written as one single-quoted shell word or the case is dropped with a note**
+(`shell_word`: no NUL, newline, other control, format or line-separator character), names are letters, digits and `._-`. A file goes into `files` only after `cli_cmd.py regress` ran it in the runner and the newest
+result that names it says it passed, with the SHA-256 that was generated (`_passed_bats`, as `_passed_hurl` does for Hurl); `plan["bats"]` lists what is staged, passed, not passed and dropped. The files print the pinned
+bats trio (nothing is vendored into the project); `BATS_LIB_PATH` names where the libraries are. Telegram: for a bot whose framework seam tests `tg_cmd.py seams` ran (`runs/<run>/telegram/seams/<n>/result.json`), `plan`
+regenerates each file from its fixed template and the values that run kept (`tg_gen.build`: every value a JSON literal, no free text) and copies it into the project's own test folder (`tests/deep_qa/test_tg_<framework>_<case>.py`
+or `tests/deep-qa/tg-<framework>-<case>.test.ts`) **only when the newest result that names it says it passed and the SHA-256 it ran is the one regenerated now**; the dev dependency (pytest, or Node 22.18 or later) is
+printed in `dev_dependencies` and nothing is vendored. A file that did not pass, a template that changed since the run and a result that cannot be read are listed in `plan["telegram"]`. Exit codes: 0 ok, 1 git or the ledger failed after the checks (branch and worktree stay),
+2 usage, 3 needs `--yes`, 4 refused or nothing to codify, 5 unreadable state.
+"""
+from __future__ import annotations
+
+import sys
+
+sys.dont_write_bytecode = True
+
+import argparse
+import hashlib
+import json
+import os
+import posixpath
+import re
+import shlex
+import stat
+import unicodedata
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+
+_HERE = str(Path(__file__).resolve().parent)
+_WEBQA = str(Path(__file__).resolve().parents[2] / "web-qa" / "scripts")
+_MOBQA = str(Path(__file__).resolve().parents[2] / "mobile-qa" / "scripts")
+_MCPQA = str(Path(__file__).resolve().parents[2] / "mcp-qa" / "scripts")
+_CLIQA = str(Path(__file__).resolve().parents[2] / "cli-qa" / "scripts")
+_TGQA = str(Path(__file__).resolve().parents[2] / "telegram-qa" / "scripts")
+for _folder in (_HERE, _WEBQA, _MOBQA, _MCPQA, _CLIQA, _TGQA):
+    if _folder not in sys.path:
+        sys.path.insert(0, _folder)
+
+import app_model  # noqa: E402
+import build_app  # noqa: E402
+import cli_results  # noqa: E402
+import cmdkit  # noqa: E402
+import flows  # noqa: E402
+import maestro_cmd  # noqa: E402
+import mcp_codify  # noqa: E402
+import mobile_results  # noqa: E402
+import provision  # noqa: E402
+import pw_project  # noqa: E402
+import target_run  # noqa: E402
+import tui_cmd  # noqa: E402
+from app_model import Exit  # noqa: E402
+from common import guard_argv, paths, read_bounded_json  # noqa: E402
+from masking import mask_text, mask_text_keep_refs, plain_text  # noqa: E402
+import secret_file  # noqa: E402
+import secrets_scrub  # noqa: E402
+import tg_gen  # noqa: E402
+
+BRANCH_PREFIX = "deep-qa/"
+HURL_DIR = "tests/hurl/deep-qa"
+MAESTRO_DIR = ".maestro/deep-qa"
+BATS_DIR = "tests/bats/deep-qa"         # the bats regression files of CLI runs and terminal sessions (written by `bats_text`, run by `cli_cmd.py regress`)
+MAESTRO_RUNS = "mobile/maestro"         # `maestro_cmd.py test` writes runs/<run>/mobile/maestro/<n>/report.xml
+MAESTRO_FLOWS = "mobile/flows"
+MCP_DIR = "mcp"                         # runs/<run>/mcp/ is where `mcp_cmd.py` and `mcp_probe.py` leave their files
+MCP_GENERATED = "mcp/codify"            # the generated MCP test files, written into the run folder at `plan` so that `write` reads and checks them like any other source
+MCP_DESTINATIONS = (mcp_codify.PY_DIR + "/", mcp_codify.TS_DIR + "/")      # where they land in the project: tests/deep_qa/test_mcp_<name>.py and tests/deep-qa/mcp-<name>.test.ts
+DEFAULT_TEST_DIR = "e2e"
+MAX_FILE_BYTES = 1048576
+MAX_CONFIG_BYTES = 256 * 1024
+MAX_REPORT_BYTES = 16 * 1024 * 1024
+MAX_REPORT_DEPTH = 64
+MAX_REPORTS = 1000
+MAX_FILES = 200
+STATE_FOLDER = ".deep-qa/codify"
+FIXTURE = "deep-qa-fixture.ts"
+POLICY = "policy.ts"
+PROJECT = "web/project"
+CONFIG_NAMES = ("playwright.config.ts", "playwright.config.js", "playwright.config.mjs", "playwright.config.cjs")
+PINNED = ("@playwright/test", "@axe-core/playwright")
+COMMIT_MESSAGE = "test(deep-qa): regression tests from run %s"
+
+RUNNER = provision.RUNNER          # patchable, as in sandbox.py: runner(argv, *, env, cwd, timeout) -> (code, out, err)
+FLOW_READ = None                   # a test's reader of a Maestro flow file (its YAML documents); None is the pinned yq, as `maestro_cmd` reads it
+
+_TEST_DIR_RE = re.compile(r"testDir\s*:\s*['\"]([^'\"]+)['\"]")
+_HURL_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,94}\.hurl", re.ASCII)
+_REQUIRE_TRUE = "export const REQUIRE_POLICY = true"
+_REQUIRE_FALSE = "export const REQUIRE_POLICY = false"
+
+
+# ---------------------------------------------------------------- small helpers
+
+def _say(obj: object) -> None:
+    sys.stdout.write(json.dumps(obj, indent=2) + "\n")
+
+
+def _git(root: Path, *args: str, timeout: float = 120.0) -> Tuple[int, str, str]:
+    return RUNNER(["git", *args], cwd=str(root), timeout=timeout)
+
+
+def _brief(text: str) -> str:
+    first = next((line.strip() for line in text.splitlines() if line.strip()), "")
+    return mask_text(first)[:300]
+
+
+def _clean_rel(value: object) -> bool:
+    """Whether `value` is a relative path that stays where it starts: no empty, `.` or `..` part, no leading `/`,
+    backslash, colon or control character. Run files are untrusted input; flows.json is not validated on load."""
+    return (isinstance(value, str) and 0 < len(value) <= 400 and not value.startswith("/") and "\\" not in value
+            and ":" not in value and not any(ord(c) < 32 or ord(c) == 127 for c in value)
+            and all(part not in ("", ".", "..") for part in value.split("/"))
+            and posixpath.normpath(value) == value)
+
+
+def _regular(base: Path, rel: str) -> Optional[Path]:
+    """`base/rel` when `base`, every folder on the way and the file itself are real (no link), else None."""
+    if not _clean_rel(rel):
+        return None
+    try:
+        if not stat.S_ISDIR(os.lstat(str(base)).st_mode):
+            return None
+        current = Path(base)
+        parts = rel.split("/")
+        for index, part in enumerate(parts):
+            current = current / part
+            mode = os.lstat(str(current)).st_mode
+            if stat.S_ISLNK(mode):
+                return None
+            if not (stat.S_ISREG(mode) if index == len(parts) - 1 else stat.S_ISDIR(mode)):
+                return None
+    except OSError:
+        return None
+    return current
+
+
+def _listing(folder: Path) -> Optional[List[str]]:
+    """The names in a real folder, sorted; None when it is missing, a link, or unreadable."""
+    try:
+        if not stat.S_ISDIR(os.lstat(str(folder)).st_mode):
+            return None
+        return sorted(os.listdir(str(folder)))
+    except OSError:
+        return None
+
+
+# ---------------------------------------------------------------- the plan
+
+def test_dir(root: Path) -> str:
+    """The project's Playwright test folder, relative to `root`: `testDir` of the first config file, else `e2e`.
+    An absolute value, one with `..`, `.` or empty parts, or one that is odd in any other way gives the default."""
+    for name in CONFIG_NAMES:
+        config = Path(root) / name
+        if not config.is_file():
+            continue
+        try:
+            with open(str(config), "rb") as handle:
+                text = handle.read(MAX_CONFIG_BYTES).decode("utf-8", errors="replace")
+        except OSError:
+            return DEFAULT_TEST_DIR
+        match = _TEST_DIR_RE.search(text)
+        if match is None:
+            return DEFAULT_TEST_DIR
+        value = match.group(1)
+        while value.startswith("./"):
+            value = value[2:]
+        value = value.rstrip("/")
+        if (not value or len(value) > 200 or value.startswith("/") or "\\" in value or ":" in value
+                or any(ord(c) < 32 or ord(c) == 127 for c in value)
+                or any(part in ("", ".", "..") or part.lower() == ".git" for part in value.split("/"))):
+            return DEFAULT_TEST_DIR
+        return value
+    return DEFAULT_TEST_DIR
+
+
+def _passed_hurl(run_dir: Path, names: Sequence[str]) -> Tuple[Set[str], int]:
+    """The flow files whose newest report names them with `success: true`, and how many folders or files were
+    unusable. Reports are consulted newest first (the highest integer folder). A newest report that cannot be
+    read stops the search: it might have named the flow, so an older pass must not decide for it."""
+    skipped = 0
+    folders = _listing(run_dir / "api" / "hurl") or []
+    numbered = sorted((n for n in folders if re.fullmatch(r"[0-9]{1,9}", n)), key=int, reverse=True)
+    skipped += len(folders) - len(numbered)
+    wanted = set(names)
+    decided: Dict[str, bool] = {}
+    for count, number in enumerate(numbered):
+        report = _regular(run_dir, "api/hurl/%s/report.json" % number)
+        document: object = None
+        if report is not None and count < MAX_REPORTS:
+            try:
+                document = read_bounded_json(report, MAX_REPORT_BYTES, MAX_REPORT_DEPTH)
+            except (ValueError, OSError, RecursionError):
+                document = None
+        if not isinstance(document, list):
+            skipped += 1
+            break
+        seen: Dict[str, bool] = {}
+        for element in document[:MAX_REPORTS]:
+            if not isinstance(element, dict) or not isinstance(element.get("filename"), str):
+                continue
+            name = element["filename"].replace("\\", "/").rsplit("/", 1)[-1]
+            if name in wanted and name not in decided:
+                seen[name] = seen.get(name, True) and element.get("success") is True
+        decided.update(seen)
+    return {name for name, ok in decided.items() if ok}, skipped
+
+
+def _passed_maestro(run_dir: Path, names: Sequence[str]) -> Tuple[Dict[str, str], int]:
+    """`{flow: the number of the run folder whose report passed it}` for the flows whose newest JUnit report that names them says they passed, and how many folders or files were unusable. Reports are consulted newest first
+    (the highest integer folder under `mobile/maestro`). A newest report that is there but cannot be read stops the search: it might have named the flow, so
+    an older pass must not decide for it. A folder with no report (a run that never reached one) names nothing and is passed over."""
+    skipped = 0
+    folders = _listing(run_dir / MAESTRO_RUNS) or []
+    numbered = sorted((n for n in folders if re.fullmatch(r"[0-9]{1,9}", n)), key=int, reverse=True)
+    skipped += len(folders) - len(numbered)
+    wanted = set(names)
+    decided: Dict[str, Tuple[bool, str]] = {}
+    for count, number in enumerate(numbered):
+        rel = "%s/%s/%s" % (MAESTRO_RUNS, number, mobile_results.REPORT_FILE)
+        if not os.path.lexists(str(run_dir / rel)):
+            skipped += 1
+            continue
+        outcomes: Optional[Dict[str, bool]] = None
+        report = _regular(run_dir, rel)
+        if report is not None and count < MAX_REPORTS:
+            try:
+                outcomes = mobile_results.flow_outcomes(report)
+            except (ValueError, OSError):
+                outcomes = None
+        if outcomes is None:
+            skipped += 1
+            break
+        for name, ok in outcomes.items():
+            if name in wanted and name not in decided:
+                decided[name] = (ok, number)
+    return {name: number for name, (ok, number) in decided.items() if ok}, skipped
+
+
+def _mobile_app(root: Path, run_id: str, surface: str) -> Tuple[str, object]:
+    """`(the scope's app id for the surface, the scope)`; Exit 4 when the scope has none, or is not usable."""
+    try:
+        scope = cmdkit.need_scope(root)
+        if surface == "android":
+            return build_app.devstate.android_app(root, None), scope          # from the scope alone: the run's device may be an iOS simulator (a mixed scope), which `resolve_app` refuses
+    except cmdkit.Stop as exc:
+        raise Exit(5 if exc.code == 5 else 4, "a Maestro flow is read again before it is copied, and that needs the scope's %s app: %s" % (surface, exc.message))
+    apps = [t for t in scope.targets if t.kind == "app" and t.platform == surface]
+    if len(apps) != 1:
+        raise Exit(4, "a Maestro flow is read again before it is copied, and that needs exactly one %s app target in scope.yml (it has %d)" % (surface, len(apps)))
+    return apps[0].match, scope
+
+
+def _same_as_now(run_dir: Path, rel: str, kept: bytes) -> Optional[str]:
+    """None when `mobile/flows/<rel>` is, byte for byte, what the run kept; else the reason it is not."""
+    gone = "edited since its run: %s/%s is gone, or is a link or not a regular file" % (MAESTRO_FLOWS, rel)
+    if _regular(run_dir, "%s/%s" % (MAESTRO_FLOWS, rel)) is None:                 # no link on the way from the run folder
+        return gone
+    try:
+        now = maestro_cmd._read_regular(run_dir / MAESTRO_FLOWS, run_dir / MAESTRO_FLOWS / rel)
+    except maestro_cmd.Refused:
+        return gone
+    return None if now == kept else "edited since its run: %s/%s is not the file that ran" % (MAESTRO_FLOWS, rel)
+
+
+def _checked_copy(root: Path, run_dir: Path, run_id: str, number: str, name: str, app: str, scope: object) -> Tuple[List[Tuple[str, bytes]], Optional[str]]:
+    """`([(path below the flows folder, bytes)], None)` for the flow `name` and its subflows as run `number` ran them (`mobile/maestro/<number>/flows/`), read once through
+    `maestro_cmd.Snapshot` (no link, regular files, at most `FLOW_LIMIT` bytes) and judged by `check_flow` on that very copy; `([], reason)` when it cannot be copied.
+    Stop is `maestro_cmd`'s own for a reader that cannot run (no yq, a damaged lock) and ends the plan."""
+    kept = "%s/%s/flows" % (MAESTRO_RUNS, number)
+    if _regular(run_dir, "%s/%s.yaml" % (kept, name)) is None:
+        return [], "the run kept no copy of this flow (%s/%s.yaml is missing, or a link)" % (kept, name)
+    source = Path(os.path.realpath(str(run_dir / kept)))
+    with secret_file.private_dir() as private:
+        snapshot = maestro_cmd.Snapshot(run_id, source, private)
+        if FLOW_READ is not None:
+            snapshot.parse = FLOW_READ
+        try:
+            result = maestro_cmd.check_flow(source / (name + ".yaml"), root=root, run_id=run_id, app=app, scope=scope, read=snapshot.read)
+            snapshot.verify()
+        except maestro_cmd.Refused as exc:
+            return [], mask_text(str(exc))[:300]
+        found = []
+        for rel in [name + ".yaml"] + list(result.subflows):
+            if not _clean_rel(rel):
+                return [], "it runs a subflow with an unusable path: %s" % mask_text(repr(rel))[:100]
+            found.append((rel, (private / rel).read_bytes()))
+    return found, None
+
+
+def _mobile_files(root: Path, run_dir: Path, run_id: str, document: dict, add) -> Tuple[List[Dict[str, str]], int]:
+    """`(refused, skipped)`: the Maestro flows of the run that passed, added with the subflows they run through `add`; the flows that passed but cannot be
+    copied, each with its reason. A copied file is the one the passing run kept (`_checked_copy`), after `mobile/flows/` is shown to hold the same bytes."""
+    refused: List[Dict[str, str]] = []
+    chosen = [f for f in document["flows"] if f["surface"] in flows.MOBILE_SURFACES and f.get("spec") is not None]
+    for flow in chosen:
+        if not _clean_rel(flow["spec"]):
+            raise Exit(4, "a flow names a spec path that is not a plain relative path: %s" % mask_text(repr(flow["spec"]))[:100])
+    named: Dict[str, dict] = {}
+    for flow in chosen:
+        found = flows.MOBILE_SPEC_RE.fullmatch(flow["spec"])
+        if found is None or ".." in found.group(1):
+            refused.append({"flow": flow["id"], "reason": "its spec is not %s/<name>.yaml" % MAESTRO_FLOWS})
+            continue
+        named.setdefault(found.group(1), flow)
+    if not named:
+        return refused, 0
+    passed, skipped = _passed_maestro(run_dir, sorted(named))
+    contexts: Dict[str, Tuple[str, object]] = {}
+    for name in sorted(passed):
+        flow = named[name]
+        surface = flow["surface"]
+        if surface not in contexts:
+            contexts[surface] = _mobile_app(root, run_id, surface)
+        app, scope = contexts[surface]
+        try:
+            copy, reason = _checked_copy(root, run_dir, run_id, passed[name], name, app, scope)
+        except cmdkit.Stop as exc:
+            raise Exit(5 if exc.code == 5 else 4, "a Maestro flow could not be read again: %s" % _brief(exc.message))
+        for rel, data in copy:
+            reason = reason or _same_as_now(run_dir, rel, data)
+        if reason is not None:
+            refused.append({"flow": flow["id"], "reason": reason})
+            continue
+        kept = "%s/%s/flows" % (MAESTRO_RUNS, passed[name])
+        for rel, data in copy:
+            digest = hashlib.sha256(data).hexdigest()
+            extra = {"surface": surface} if rel == name + ".yaml" else {}
+            add("%s/%s" % (kept, rel), "%s/%s" % (MAESTRO_DIR, rel), sha256=digest, **extra)
+    return refused, skipped
+
+
+def _mcp_files(root: Path, run_dir: Path, run_id: str, add) -> Tuple[List[Dict[str, str]], List[str], Dict[str, str]]:
+    """`(unsupported, notes, dev dependencies)` of the MCP source: the test files `mcp_codify.build` generates from the run's inventory and its confirmed probe findings, written under
+    `runs/<run>/mcp/codify/` (never over a link) and added with the SHA-256 of what was written, so `write` checks that they did not change after the plan. A server in a language the generator has no
+    test client for is `unsupported` with its reason and writes nothing."""
+    built = mcp_codify.build(root, run_dir, run_id)
+    folder = run_dir / MCP_GENERATED
+    for dst, text in built.files:
+        if not any(dst.startswith(prefix) for prefix in MCP_DESTINATIONS) or not _clean_rel(dst):
+            raise Exit(4, "the MCP generator named a destination outside tests/deep_qa and tests/deep-qa: %s" % mask_text(repr(dst))[:100])
+        name = dst.rsplit("/", 1)[-1]
+        data = text.encode("utf-8")
+        if os.path.lexists(str(folder)) and (os.path.islink(str(folder)) or not os.path.isdir(str(folder))):
+            raise Exit(4, "%s is a link or not a folder" % MCP_GENERATED)
+        folder.mkdir(parents=True, exist_ok=True)
+        target = folder / name
+        if target.is_symlink():
+            raise Exit(4, "%s/%s is a link" % (MCP_GENERATED, name))
+        target.write_bytes(data)
+        add("%s/%s" % (MCP_GENERATED, name), dst, sha256=hashlib.sha256(data).hexdigest())
+    return built.unsupported, built.notes, built.dev_dependencies
+
+
+# ---------------------------------------------------------------- bats regression files from CLI runs and terminal sessions
+
+BATS_SCHEMA = "deep-qa/bats@1"
+BATS_RESULTS = "cli/bats"                # `cli_cmd.py regress` writes cli/bats/<n>/result.json
+BATS_STAGED = "cli/bats/candidates"      # what `plan` generates, written into the run folder (as the MCP files are) so that `write` reads and checks it like any other source
+BATS_TOOL_NAMES = ("bats", "bats-support", "bats-assert")
+BATS_LABELS = {"bats": "bats-core", "bats-support": "bats-support", "bats-assert": "bats-assert"}
+MAX_BATS_CASES = 100
+MAX_CASE_RECORDS = 2000
+MAX_BATS_VALUE = 2000                    # characters of one value in a generated file
+MAX_BATS_OUTPUT = 400                    # characters of an expected output line
+_SAFE_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", re.ASCII)       # a file name, a session name: letters, digits and ._-
+_TITLE_WORD_RE = re.compile(r"[A-Za-z0-9._:-]{1,40}", re.ASCII)               # a word that may stand in the title of a test
+_UNWRITABLE = frozenset(("Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"))           # control, format, surrogate, private, unassigned, line and paragraph separators
+_TUI_KINDS = {"expect-text": "expect_text", "wait-exit": "wait_exit", "expect-exit": "wait_exit"}          # `expect-exit N` waits for the exit, then reads `state` (the code is not tracked for a `run` session: recorded live, task 19)
+_TUI_TIMED = frozenset(("expect_text", "wait_exit"))
+_SHA40_RE = re.compile(r"[0-9a-f]{40}", re.ASCII)
+_VERSION_WORD_RE = re.compile(r"[0-9A-Za-z][0-9A-Za-z._-]{0,30}", re.ASCII)
+
+
+def shell_word(value: object) -> str:
+    """`value` as ONE shell word: single-quoted, a quote written as `'\\''`. ValueError for what cannot be written safely: not a string, longer than `MAX_BATS_VALUE`, or holding a NUL, a newline or carriage
+    return, any other control character, a format character (zero width, bidi), a line or paragraph separator (U+2028, U+2029), a surrogate, a private-use or an unassigned code point. Inside single quotes `$`,
+    a backtick, `;`, `|`, `&&`, a double quote and a backslash are plain text; the line characters are refused because bats reads its file line by line (a value with a newline could start a line of its
+    own, even one that reads `@test`), and a NUL ends a shell word silently."""
+    if not isinstance(value, str):
+        raise ValueError("a value is text")
+    if len(value) > MAX_BATS_VALUE:
+        raise ValueError("a value of more than %d characters is not written" % MAX_BATS_VALUE)
+    for char in value:
+        if unicodedata.category(char) in _UNWRITABLE:
+            raise ValueError("a value with a control, line, format or unassigned character (U+%04X) is not written" % ord(char))
+    return "'" + value.replace("'", "'\\''") + "'"
+
+
+def _words(value: object, label: str, low: int, high: int) -> List[str]:
+    if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
+        raise ValueError("%s is a list of words" % label)
+    items = list(value)
+    if not low <= len(items) <= high:
+        raise ValueError("%s is %d to %d words" % (label, low, high))
+    return [shell_word(item) for item in items]
+
+
+def bats_pins() -> List[Tuple[str, str, str, str]]:
+    """`[(tool, label, version, commit)]` of the bats trio, read from `tools.lock.json`: the versions and the commits the generated files print."""
+    try:
+        tools = provision.load_lock()["tools"]
+        found = []
+        for name in BATS_TOOL_NAMES:
+            entry = tools[name]
+            version, commit = str(entry["version"]), str(entry["commit"])
+            if _VERSION_WORD_RE.fullmatch(version) is None or _SHA40_RE.fullmatch(commit) is None:
+                raise ValueError("the pin of %s is not a version and a 40-digit commit" % name)
+            found.append((name, BATS_LABELS[name], version, commit))
+        return found
+    except (provision.IntegrityError, KeyError, TypeError) as exc:
+        raise ValueError("tools.lock.json has no pins for the bats trio (%s)" % type(exc).__name__) from None
+
+
+def _title(words: Sequence[object], fallback: str) -> str:
+    """The title of a test: the plain words of the command when every one is plain, else the file's own safe name. A title is never a value that came from the program."""
+    if words and all(isinstance(w, str) and _TITLE_WORD_RE.fullmatch(w) for w in words) and len(" ".join(words)) <= 60:
+        return " ".join(words)
+    return fallback
+
+
+def bats_header(run_id: str) -> List[str]:
+    if not isinstance(run_id, str) or paths.RUN_ID_RE.fullmatch(run_id) is None:
+        raise ValueError("a case names the run it came from")
+    lines = ["#!/usr/bin/env bats", "# %s: written by stack-deep-qa from run %s. A regression test of the command line; it ran and passed before it was written." % (BATS_SCHEMA, run_id),
+             "# Dev dependencies, pinned to a commit (nothing is vendored into this project; install them yourself):"]
+    for _name, label, version, commit in bats_pins():
+        lines.append("#   %s v%s at %s" % (label, version, commit))
+    lines += ["# Point BATS_LIB_PATH at the folder that holds the bats-support and bats-assert folders, then run: bats tests/bats/deep-qa", "",
+              "bats_require_minimum_version 1.5.0", "bats_load_library bats-support", "bats_load_library bats-assert", ""]
+    return lines
+
+
+def bats_text(case: Mapping) -> str:
+    """The text of one `.bats` file for one case. `case` is `{kind: "cli", name, run, program, argv, expect, stdout?, stdout_mode?}` (a confirmed run of the CLI: `run` of the argv, `assert_success` or
+    `assert_failure N`, and `assert_output` when an output was kept) or `{kind: "tui", name, run, program, steps: [{action, value}]}` (a terminal session whose steps all passed: the tui-test commands of
+    `tui_cmd.TUI_COMMANDS`). Every value (a program word, an argv word, an expected output, the text a step typed) is written as ONE single-quoted shell word (`shell_word`), never raw; the names are
+    letters, digits and `._-`; the title of a test is plain words or the name. ValueError for a case that holds a value that cannot be written safely: nothing is written for it (the caller drops the case
+    and leaves a note). The text is the same for the same case: no clock, no nonce."""
+    if not isinstance(case, Mapping):
+        raise ValueError("a case is a mapping")
+    kind, name = case.get("kind"), case.get("name")
+    if kind not in ("cli", "tui"):
+        raise ValueError("a case is a CLI run or a terminal session")
+    if not isinstance(name, str) or _SAFE_NAME_RE.fullmatch(name) is None:
+        raise ValueError("the name of a case is letters, digits and ._-")
+    program = _words(case.get("program"), "the program", 1, 32)
+    raw_program = list(case["program"])
+    if raw_program[0] == "" or str(raw_program[0]).startswith("-"):
+        raise ValueError("the first word of the program is not an option")
+    lines = bats_header(case.get("run"))
+    lines.append("QA_PROGRAM=(%s)" % " ".join(program))
+    if kind == "cli":
+        argv = _words(case.get("argv", []), "argv", 0, 64)
+        expect = case.get("expect")
+        if not isinstance(expect, int) or isinstance(expect, bool) or not 0 <= expect <= 122:
+            raise ValueError("the expected exit is 0 to 122")
+        lines += ["", '@test "%s" {' % _title(["cli"] + list(case["argv"]), "cli %s" % name),
+                  "  run --separate-stderr -- \"${QA_PROGRAM[@]}\"%s" % "".join(" " + w for w in argv),
+                  "  assert_success" if expect == 0 else "  assert_failure %d" % expect]
+        if case.get("stdout") is not None:
+            mode = case.get("stdout_mode")
+            if mode not in ("exact", "partial"):
+                raise ValueError("an expected output is exact or partial")
+            lines.append("  assert_output%s -- %s" % (" --partial" if mode == "partial" else "", shell_word(case["stdout"])))
+        lines.append("}")
+    else:
+        session = case.get("session")
+        if not isinstance(session, str) or _SAFE_NAME_RE.fullmatch(session) is None:
+            raise ValueError("the session name of a case is letters, digits and ._-")
+        steps = case.get("steps")
+        if isinstance(steps, (str, bytes)) or not isinstance(steps, Sequence) or not 1 <= len(steps) <= tui_cmd.MAX_STEPS:
+            raise ValueError("a terminal case has 1 to %d steps" % tui_cmd.MAX_STEPS)
+        # `tui-test run` spawns the session in a daemon and returns (recorded live, task 19), so the file starts it with a plain `run` and no background job: `teardown` closes the session whatever
+        # happened before the last step. A program word that starts with `-` is data after the `--` guard of `tui_cmd.tui_words`.
+        run_words = tui_cmd.tui_words("run", session=session, options=["--cols", str(tui_cmd.SIZE[0]), "--rows", str(tui_cmd.SIZE[1])]) + [tui_cmd.TUI_GUARD]
+        close_words = tui_cmd.tui_words("close", session=session)
+        lines += ['TUI_TEST="${TUI_TEST:-tui-test}"', "", "teardown() {", '  "$TUI_TEST" %s >/dev/null 2>&1 || true' % " ".join(shell_word(w) for w in close_words), "}", "",
+                  '@test "%s" {' % "tui %s" % name,
+                  "  run \"$TUI_TEST\" %s \"${QA_PROGRAM[@]}\"" % " ".join(shell_word(w) for w in run_words), "  assert_success"]
+        for step in steps:
+            if not isinstance(step, Mapping) or step.get("action") not in tui_cmd.STEPS:
+                raise ValueError("a step is one of %s" % ", ".join(tui_cmd.STEPS))
+            action, value = step["action"], step.get("value")
+            kind_word = _TUI_KINDS.get(action, action)
+            if action in ("wait-exit", "expect-exit"):
+                values: List[str] = []
+            elif isinstance(value, str):
+                values = [value]
+            else:
+                raise ValueError("a %s step has a value" % action)
+            words = tui_cmd.tui_words(kind_word, *values, session=session, timeout_ms=30000 if kind_word in _TUI_TIMED else None)
+            lines += ["  run \"$TUI_TEST\" %s" % " ".join(shell_word(w) for w in words), "  assert_success"]
+            if action == "expect-exit":
+                if not isinstance(value, str) or not value.isdigit() or int(value) > 255:
+                    raise ValueError("an expect-exit step has an exit code of 0 to 255")
+                state_words = tui_cmd.tui_words("state", session=session)
+                # a regular expression with a closing delimiter: `--partial '"exited":1'` also passed for 10 to 19 and 127 (the real compact answer is `"exited":1,"last_command":null...`)
+                lines += ["  run \"$TUI_TEST\" %s" % " ".join(shell_word(w) for w in state_words), "  assert_output --regexp %s" % shell_word('"exited":%d[,}]' % int(value))]
+        lines += ["}"]
+    return "\n".join(lines) + "\n"
+
+
+def _expected_output(root: Path, text: object) -> Optional[Tuple[str, str]]:
+    """`(mode, text)` for the `assert_output` of a run: the whole output when it is one short line, else the first line of it (`partial`); None when the output holds anything that was masked, changed by the
+    sanitizer or looks like a secret, or has no line to assert. Only what a shell word can carry is returned (the caller still writes it through `shell_word`)."""
+    if not isinstance(text, str):
+        return None
+    body = text.replace("\r\n", "\n").rstrip("\n")
+    if not body.strip() or "***" in body or mask_text_keep_refs(body) != body or secrets_scrub.holds_value(body, root):
+        return None
+    lines = body.split("\n")
+    if len(lines) == 1 and len(body) <= MAX_BATS_OUTPUT:
+        return "exact", body
+    first = next((line.strip() for line in lines if line.strip()), "")
+    return ("partial", first) if first and len(first) <= MAX_BATS_OUTPUT else None
+
+
+def _read_run_json(run_dir: Path, rel: str) -> object:
+    """The JSON of a plain file of the run folder (no link on the way); None when it is missing, a link, too large or not JSON."""
+    path = _regular(run_dir, rel)
+    if path is None:
+        return None
+    try:
+        return read_bounded_json(path, MAX_REPORT_BYTES, MAX_REPORT_DEPTH)
+    except (ValueError, OSError, RecursionError):
+        return None
+
+
+def _program_of(root: Path, target: object, cache: Dict[str, Optional[List[str]]], notes: List[str]) -> Optional[List[str]]:
+    """The words that start the program of the CLI target in the confirmed scope (`launch.run`): the first word of every `run` of the generated file. None, with a note, when the scope or the target is not usable."""
+    key = target if isinstance(target, str) else ""
+    if key not in cache:
+        try:
+            launch = target_run.launch_of(cmdkit.need_scope(root), key, root=root)
+            cache[key] = list(launch.run) if launch.transport is None and launch.run else None
+            if cache[key] is None:
+                notes.append("%s has no program to run: no regression file" % plain_text(key, 60))
+        except (cmdkit.Stop, target_run.Refused, ValueError) as exc:
+            cache[key] = None
+            notes.append("the program of %s is not known (%s): no regression file" % (plain_text(key, 60), plain_text(str(getattr(exc, "message", exc)), 100)))
+    return cache[key]
+
+
+def _cli_cases(root: Path, run_dir: Path, run_id: str, notes: List[str], dropped: List[Dict[str, str]]) -> List[Dict[str, Any]]:
+    """One case for each command whose runs all held what the run expected: `status: ok`, an `expect` that equals the exit, benign input, no timeout, no standard input, and the same exit in every record of
+    the command (a command that once exited otherwise is not confirmed). The newest record gives the output."""
+    folder = run_dir / "cli" / "runs"
+    names = sorted((n for n in (_listing(folder) or []) if re.fullmatch(r"[0-9]{1,9}\.json", n)), key=lambda n: int(n.split(".")[0]))[:MAX_CASE_RECORDS]
+    groups: Dict[Tuple[str, ...], List[Dict[str, Any]]] = {}
+    for name in names:
+        document = _read_run_json(run_dir, "cli/runs/" + name)
+        if isinstance(document, dict) and document.get("schema") == cli_results.RUN_SCHEMA and isinstance(document.get("argv"), list) and all(isinstance(w, str) for w in document["argv"]):
+            groups.setdefault(tuple(document["argv"]), []).append(document)
+    cases: List[Dict[str, Any]] = []
+    cache: Dict[str, Optional[List[str]]] = {}
+    for argv, records in sorted(groups.items()):
+        finished = [r for r in records if r.get("status") in cli_results.FINISHED]
+        last = finished[-1] if finished else None
+        if len({_dict(r).get("stdout") for r in finished}) > 1:                       # one command that printed different things in different runs: its output is not a fact, so no file
+            notes.append("`%s` printed different output in different runs: no regression file" % plain_text(" ".join(argv), 80))
+            continue
+        confirmed = (last is not None and last.get("status") == "ok" and isinstance(last.get("expect"), int) and not isinstance(last.get("expect"), bool) and last.get("exit") == last.get("expect")
+                     and last.get("input") == "benign" and last.get("timed_out") is not True and last.get("stdin_sha256") is None and not last.get("input_counts")
+                     and all(r.get("exit") == last.get("exit") and r.get("status") == "ok" for r in finished))
+        if not confirmed:
+            continue
+        program = _program_of(root, last.get("target"), cache, notes)
+        if program is None:
+            continue
+        name = "cli-" + hashlib.sha256("\x00".join(argv).encode("utf-8", "surrogatepass")).hexdigest()[:12]
+        case: Dict[str, Any] = {"kind": "cli", "name": name, "run": run_id, "program": program, "argv": list(argv), "expect": last["exit"], "source": "runs/%s.json" % last.get("n")}
+        expected = _expected_output(root, last.get("stdout")) if not last.get("counts") and not any(_dict(last.get("truncated")).values()) else None
+        if expected is not None:
+            case["stdout_mode"], case["stdout"] = expected
+        cases.append(case)
+    return cases
+
+
+def _dict(value: object) -> Dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _tui_cases(root: Path, run_dir: Path, run_id: str, notes: List[str], dropped: List[Dict[str, str]]) -> List[Dict[str, Any]]:
+    """The terminal session of the run as one case, when it is one that passed: the tui-test driver, a complete session (no failed step, no snapshot or removal that went wrong), at least one step, every step
+    file there with `status: ok`, and no crash signal at the end. A tmux session has no bats form (the tui-test commands are what the file calls) and is left out with a note."""
+    session = _read_run_json(run_dir, "cli/tui/session.json")
+    if not isinstance(session, dict) or session.get("schema") != cli_results.SESSION_SCHEMA:
+        return []
+    if session.get("driver") != "tui-test":
+        notes.append("the terminal session ran under %s: only a tui-test session becomes a bats file" % plain_text(str(session.get("driver")), 20))
+        return []
+    count = session.get("steps")
+    if session.get("complete") is not True or not isinstance(count, int) or isinstance(count, bool) or not 1 <= count <= tui_cmd.MAX_STEPS:
+        notes.append("the terminal session is incomplete or has no steps: no regression file")
+        return []
+    ended = _dict(session.get("exit"))
+    if isinstance(ended.get("code"), int) and cli_results.crash_signal(ended["code"]) is not None:
+        notes.append("the terminal program was killed by a signal: no regression file")
+        return []
+    steps: List[Dict[str, Any]] = []
+    for n in range(1, count + 1):
+        step = _read_run_json(run_dir, "cli/tui/steps/%d.json" % n)
+        if not (isinstance(step, dict) and step.get("schema") == tui_cmd.STEP_SCHEMA and step.get("status") == "ok" and step.get("action") in tui_cmd.STEPS):
+            notes.append("step %d of the terminal session is missing or did not pass: no regression file" % n)
+            return []
+        steps.append({"action": step["action"], "value": step.get("value")})
+    program = session.get("program")
+    if not isinstance(program, list) or not program or not all(isinstance(w, str) for w in program):
+        return []
+    digest = hashlib.sha256(json.dumps([program, steps], sort_keys=True).encode("utf-8", "surrogatepass")).hexdigest()
+    return [{"kind": "tui", "name": "tui-" + digest[:12], "session": "qa-" + digest[12:20], "run": run_id, "program": list(program), "steps": steps, "source": "cli/tui/session.json"}]
+
+
+def _bats_text_checked(root: Path, case: Dict[str, Any], notes: List[str], dropped: List[Dict[str, str]]) -> Optional[str]:
+    """The text of the case, or None when it cannot be written. A value that `shell_word` refuses drops the CASE (an argv word, a program word, a typed text); an expected OUTPUT that it refuses, or that the
+    masker or the project's secret values would change, only drops the assertion (the exit code is still asserted) and says so. A file that would still hold anything the masker or a secret value
+    changes is dropped too, so that `write` never meets it."""
+    plain = {k: v for k, v in case.items() if k not in ("stdout", "stdout_mode")}
+    last = ""
+    for trial in ([case, plain] if case.get("stdout") is not None else [plain]):
+        try:
+            text = bats_text(trial)
+        except ValueError as exc:
+            last = plain_text(str(exc), 160)
+            continue
+        if mask_text_keep_refs(text) != text or secrets_scrub.holds_value(text, root):
+            last = "the file would hold a value that looks like a secret"
+            continue
+        if trial is plain and case.get("stdout") is not None:
+            notes.append("%s: the output is not written (it holds a character or a value that cannot be), so only the exit code is asserted" % case["name"])
+        return text
+    dropped.append({"case": case.get("name", "?"), "reason": last})
+    return None
+
+
+def _stage_candidates(run_dir: Path, texts: Sequence[Tuple[str, str]]) -> None:
+    """Write the generated files to `runs/<run>/cli/bats/candidates/`, and remove the `*.bats` files of an earlier plan that this one did not make. Never through a link."""
+    folder = run_dir / BATS_STAGED
+    for part in ("cli", "cli/bats", BATS_STAGED):
+        here = run_dir / part
+        if os.path.islink(str(here)) or (os.path.lexists(str(here)) and not os.path.isdir(str(here))):
+            raise Exit(4, "%s is a link or not a folder" % part)
+    folder.mkdir(parents=True, exist_ok=True)
+    keep = {name for name, _text in texts}
+    for name in _listing(folder) or []:
+        if name.endswith(".bats") and name not in keep and _regular(run_dir, "%s/%s" % (BATS_STAGED, name)) is not None:
+            os.unlink(str(folder / name))
+    for name, text in texts:
+        target = folder / name
+        if target.is_symlink():
+            raise Exit(4, "%s/%s is a link" % (BATS_STAGED, name))
+        target.write_bytes(text.encode("utf-8"))
+
+
+def _passed_bats(run_dir: Path, wanted: Mapping[str, str]) -> Tuple[Dict[str, Optional[str]], int]:
+    """`({file name: None when it passed, else why not}, unusable)` for the names in `wanted` (name -> the SHA-256 of what `plan` generated). The newest result (the highest `cli/bats/<n>/result.json`) that names a
+    file decides for it, and counts only when that run finished (`status: ok`), the file's own `passed` is true and the SHA-256 it ran is the one generated now (an edited file is not the file that passed).
+    A newest result that cannot be read stops the search: it might have named the file, so an older pass must not decide for it (the rule of `_passed_hurl`)."""
+    skipped = 0
+    folders = _listing(run_dir / BATS_RESULTS) or []
+    numbered = sorted((n for n in folders if re.fullmatch(r"[0-9]{1,9}", n)), key=int, reverse=True)
+    decided: Dict[str, Optional[str]] = {}
+    for count, number in enumerate(numbered):
+        document = _read_run_json(run_dir, "%s/%s/result.json" % (BATS_RESULTS, number)) if count < MAX_REPORTS else None
+        if not isinstance(document, dict) or document.get("schema") != "deep-qa/cli-bats@1" or not isinstance(document.get("files"), dict):
+            skipped += 1
+            break
+        for name, row in document["files"].items():
+            if name not in wanted or name in decided or not isinstance(row, dict):
+                continue
+            if document.get("status") != "ok":
+                decided[name] = "the run did not finish (%s)" % plain_text(str(document.get("status")), 20)
+            elif row.get("sha256") != wanted[name]:
+                decided[name] = "edited since its run: the file that ran is not the file generated now"
+            elif row.get("passed") is True:
+                decided[name] = None
+            else:
+                decided[name] = "it did not pass (%s failed, %s skipped of %s tests)" % (row.get("failed"), row.get("skipped"), row.get("tests"))
+    return decided, skipped
+
+
+def _bats_files(root: Path, run_dir: Path, run_id: str, add) -> Tuple[Dict[str, Any], Dict[str, str]]:
+    """`(the plan's `bats` section, dev dependencies)`: the cases of the run's CLI runs and terminal session, their generated files staged in the run folder, and those that a `cli_cmd.py regress` run passed added
+    to the files `write` copies (`tests/bats/deep-qa/<name>.bats`). Nothing here starts a process."""
+    section: Dict[str, Any] = {"candidates": [], "passed": [], "not_passed": [], "dropped": [], "notes": [], "staged": BATS_STAGED}
+    if _listing(run_dir / "cli") is None:
+        return section, {}
+    notes: List[str] = section["notes"]
+    dropped: List[Dict[str, str]] = section["dropped"]
+    cases = _cli_cases(root, run_dir, run_id, notes, dropped) + _tui_cases(root, run_dir, run_id, notes, dropped)
+    if len(cases) > MAX_BATS_CASES:
+        notes.append("%d cases: the first %d are written" % (len(cases), MAX_BATS_CASES))
+        cases = cases[:MAX_BATS_CASES]
+    texts: List[Tuple[str, str]] = []
+    kinds: Dict[str, str] = {}
+    for case in cases:
+        text = _bats_text_checked(root, case, notes, dropped)
+        if text is not None:
+            texts.append((case["name"] + ".bats", text))
+            kinds[case["name"] + ".bats"] = case["kind"]
+    if texts or os.path.lexists(str(run_dir / BATS_STAGED)):
+        _stage_candidates(run_dir, texts)
+    wanted = {name: hashlib.sha256(text.encode("utf-8")).hexdigest() for name, text in texts}
+    section["candidates"] = [{"name": name, "kind": kinds[name], "sha256": wanted[name]} for name, _text in texts]
+    decided, skipped = _passed_bats(run_dir, wanted)
+    if skipped:
+        notes.append("the newest regression result could not be read: no older result decides for a file")
+    pins: Dict[str, str] = {}
+    for name, _text in texts:
+        reason = decided.get(name, "no `cli_cmd.py regress` run has run it yet")
+        if reason is not None:
+            section["not_passed"].append({"name": name, "reason": reason})
+            continue
+        section["passed"].append(name)
+        add("%s/%s" % (BATS_STAGED, name), "%s/%s" % (BATS_DIR, name), sha256=wanted[name])
+    if section["passed"]:
+        for tool, label, version, commit in bats_pins():
+            pins[label] = "v%s at %s" % (version, commit)
+        if any(kinds[n] == "tui" for n in section["passed"]):
+            pins["tui-test"] = str(provision.load_lock()["tools"]["tui-test"]["version"])
+    return section, pins
+
+
+# ---------------------------------------------------------------- Telegram framework seam tests
+
+TG_SCHEMA = "deep-qa/tg-seams@1"
+TG_RESULTS = "telegram/seams"            # `tg_cmd.py seams` writes telegram/seams/<n>/result.json
+TG_STAGED = "telegram/codify"            # what `plan` regenerates, written into the run folder so that `write` reads and checks it like any other source
+TG_DESTINATIONS = (tg_gen.PY_DIR + "/", tg_gen.TS_DIR + "/")
+TG_DEV_DEPENDENCIES = {"py": {"pytest": "any release (the generated file is plain pytest functions)"},
+                       "ts": {"node": "22.18 or later (runs the generated TypeScript file with node:test; no package is added)"}}
+_TG_NAMES = {tg_gen.file_name(_f, _c): (_f, _c) for _f in tg_gen.FRAMEWORKS for _c in tg_gen.CASES}
+
+
+def is_tg_file(dst: str) -> bool:
+    """True for the destination of a generated Telegram test: a file of the fixed set of `tg_gen.destination`, in the two folders the MCP tests also use."""
+    return dst.startswith(TG_DESTINATIONS) and posixpath.basename(dst) in _TG_NAMES and dst == tg_gen.destination(*_TG_NAMES[posixpath.basename(dst)])
+
+
+def _stage_tg(run_dir: Path, texts: Sequence[Tuple[str, str]]) -> None:
+    """Write the regenerated files to `runs/<run>/telegram/codify/` and remove the generated files of an earlier plan that this one did not make. Never through a link."""
+    folder = run_dir / TG_STAGED
+    for part in ("telegram", TG_STAGED):
+        here = run_dir / part
+        if os.path.islink(str(here)) or (os.path.lexists(str(here)) and not os.path.isdir(str(here))):
+            raise Exit(4, "%s is a link or not a folder" % part)
+    folder.mkdir(parents=True, exist_ok=True)
+    keep = {name for name, _text in texts}
+    for name in _listing(folder) or []:
+        if name in _TG_NAMES and name not in keep and _regular(run_dir, "%s/%s" % (TG_STAGED, name)) is not None:
+            os.unlink(str(folder / name))
+    for name, text in texts:
+        target = folder / name
+        if target.is_symlink():
+            raise Exit(4, "%s/%s is a link" % (TG_STAGED, name))
+        target.write_bytes(text.encode("utf-8"))
+
+
+def _tg_decided(run_dir: Path) -> Tuple[Dict[str, Tuple[Optional[str], Optional[str]]], int]:
+    """`({file name: (why not, the regenerated text)}, unusable)`. The newest result (the highest `telegram/seams/<n>/result.json`) that names a file decides for it. A file passes only when that run finished
+    (`status: ok`), the file's own `passed` is true, its name and framework belong to the fixed set, and the text `tg_gen.build` regenerates now from the values that run kept hashes to the SHA-256 it ran
+    (a template that changed, or a value that was edited or masked, is not the file that passed). A newest result that cannot be read stops the search: an older pass must not decide for a file it might have named."""
+    skipped = 0
+    folders = _listing(run_dir / TG_RESULTS) or []
+    numbered = sorted((n for n in folders if re.fullmatch(r"[0-9]{1,9}", n)), key=int, reverse=True)
+    decided: Dict[str, Tuple[Optional[str], Optional[str]]] = {}
+    for count, number in enumerate(numbered):
+        document = _read_run_json(run_dir, "%s/%s/result.json" % (TG_RESULTS, number)) if count < MAX_REPORTS else None
+        if not isinstance(document, dict) or document.get("schema") != TG_SCHEMA or not isinstance(document.get("files"), dict):
+            skipped += 1
+            break
+        for name, row in document["files"].items():
+            if name in decided or not isinstance(name, str) or name not in _TG_NAMES or not isinstance(row, dict):
+                continue
+            framework, case = _TG_NAMES[name]
+            if document.get("status") != "ok":
+                decided[name] = ("the run did not finish (%s)" % plain_text(str(document.get("status")), 20), None)
+            elif document.get("framework") != framework or row.get("case") != case:
+                decided[name] = ("the result names another framework or case than the file does", None)
+            elif row.get("passed") is not True:
+                decided[name] = ("it did not pass (see its tests in telegram/seams/%s/result.json)" % number, None)
+            else:
+                values = document.get("values")
+                try:
+                    built = tg_gen.build(framework, case, values if isinstance(values, dict) else None)
+                except (ValueError, tg_gen.TemplateError):
+                    built = None
+                text = built.files.get(name) if built is not None else None
+                if text is None:
+                    decided[name] = ("it cannot be regenerated from the values of its run", None)
+                elif hashlib.sha256(text.encode("utf-8")).hexdigest() != row.get("sha256"):
+                    decided[name] = ("edited since its run: the file regenerated now is not the file that ran", None)
+                else:
+                    decided[name] = (None, text)
+    return decided, skipped
+
+
+def _tg_files(run_dir: Path, add) -> Tuple[Dict[str, Any], Dict[str, str]]:
+    """`(the plan's `telegram` section, dev dependencies)`: the generated seam tests that a `tg_cmd.py seams` run passed, staged in the run folder and added to the files `write` copies. Nothing here starts a process."""
+    section: Dict[str, Any] = {"passed": [], "not_passed": [], "notes": [], "staged": TG_STAGED}
+    if _listing(run_dir / TG_RESULTS) is None:
+        return section, {}
+    decided, skipped = _tg_decided(run_dir)
+    if skipped:
+        section["notes"].append("the newest seam result could not be read: no older result decides for a file")
+    texts: List[Tuple[str, str]] = []
+    deps: Dict[str, str] = {}
+    for name in sorted(decided):
+        reason, text = decided[name]
+        if reason is not None or text is None:
+            section["not_passed"].append({"name": name, "reason": reason or "no text"})
+            continue
+        framework, case = _TG_NAMES[name]
+        texts.append((name, text))
+        section["passed"].append(name)
+        deps.update(TG_DEV_DEPENDENCIES[tg_gen.LANGUAGE[framework]])
+    if texts or os.path.lexists(str(run_dir / TG_STAGED)):
+        _stage_tg(run_dir, texts)
+    for name, text in texts:
+        framework, case = _TG_NAMES[name]
+        add("%s/%s" % (TG_STAGED, name), tg_gen.destination(framework, case), sha256=hashlib.sha256(text.encode("utf-8")).hexdigest())
+    return section, deps
+
+
+def plan(root: Path, run_id: str) -> dict:
+    """What `write` would do: `{branch, worktree, files: [{src, dst}], dev_dependencies, skipped, refused, mcp: {unsupported, notes}, bats: {candidates, passed, not_passed, dropped, notes}, telegram: {passed, not_passed, notes}}`. `src` is
+    relative to the run folder, `dst` to the project root; a Maestro file's entry also holds the `sha256` of the bytes that were checked, a flow's its `surface`. `refused` lists the Maestro flows that passed
+    and were not copied, each `{flow, reason}`. Raises Exit(2) for a run that does not exist."""
+    root = Path(root)
+    run_dir = app_model.need_run(root, run_id)
+    try:
+        document = flows.load(run_dir)
+    except ValueError as exc:
+        raise Exit(5, str(exc))
+    base = test_dir(root) + "/deep-qa"
+    files: List[Dict[str, str]] = []
+    taken: Set[str] = set()
+
+    def add(src: str, dst: str, **extra: str) -> None:
+        if dst not in taken:
+            taken.add(dst)
+            files.append({"src": src, "dst": dst, **extra})
+
+    chosen = [f["spec"] for f in document["flows"] if f["surface"] == "web" and f["status"] == "passed"
+              and f.get("spec") is not None]
+    for spec in chosen:
+        if not _clean_rel(spec):
+            raise Exit(4, "a passed flow names a spec path that is not a plain relative path: %s" % mask_text(repr(spec))[:100])
+    specs = sorted({spec for spec in chosen if spec.startswith("specs/")})
+    for spec in specs:
+        add("%s/%s" % (PROJECT, spec), "%s/%s" % (base, spec))
+        for helper in pw_project.spec_helpers(run_dir / PROJECT, spec):      # what the spec imports from specs/, kept as laid out
+            add("%s/%s" % (PROJECT, helper), "%s/%s" % (base, helper))
+    if specs:
+        for name in (FIXTURE, POLICY):
+            add("%s/%s" % (PROJECT, name), "%s/%s" % (base, name))
+
+    skipped = 0
+    listed = _listing(run_dir / "api" / "flows") or []
+    names = []
+    for name in listed:
+        if not name.endswith(".hurl"):
+            continue
+        if _HURL_NAME_RE.fullmatch(name) is None or ".." in name:
+            raise Exit(4, "api/flows holds a file with an unusable name: %s" % mask_text(repr(name))[:100])
+        if _regular(run_dir, "api/flows/" + name) is None:
+            skipped += 1
+            continue
+        names.append(name)
+    passed, bad = _passed_hurl(run_dir, names)
+    skipped += bad
+    for name in names:
+        if name in passed:
+            add("api/flows/" + name, "%s/%s" % (HURL_DIR, name))
+
+    refused, unreadable = _mobile_files(root, run_dir, run_id, document, add)
+    skipped += unreadable
+    unsupported, mcp_notes, mcp_pins = _mcp_files(root, run_dir, run_id, add)
+    bats, bats_pins_found = _bats_files(root, run_dir, run_id, add)
+    telegram, telegram_deps = _tg_files(run_dir, add)
+
+    pins: Dict[str, str] = {}
+    if specs:
+        try:
+            packages = provision.load_lock()["tools"]["web-node"]["packages"]
+            pins = {name: packages[name] for name in PINNED}
+        except (provision.IntegrityError, KeyError, TypeError) as exc:
+            raise Exit(5, "tools.lock.json has no pins for %s (%s)" % (", ".join(PINNED), type(exc).__name__))
+    pins.update(mcp_pins)
+    pins.update(bats_pins_found)
+    pins.update(telegram_deps)
+    branch = BRANCH_PREFIX + run_id
+    return {"branch": branch, "worktree": str(root / STATE_FOLDER / run_id), "files": files,
+            "dev_dependencies": pins, "skipped": skipped, "refused": refused, "mcp": {"unsupported": unsupported, "notes": mcp_notes}, "bats": bats, "telegram": telegram}
+
+
+# ---------------------------------------------------------------- the checks of `write`
+
+def _tracked(root: Path) -> Tuple[Set[str], Set[str]]:
+    """Every path in HEAD, and every folder that holds one."""
+    code, out, err = _git(root, "ls-tree", "-r", "-z", "--name-only", "HEAD")
+    if code != 0:
+        raise Exit(4, "cannot list HEAD: %s" % _brief(err))
+    names = {n for n in out.split("\0") if n}
+    folders: Set[str] = set()
+    for name in names:
+        parts = name.split("/")
+        for i in range(1, len(parts)):
+            folders.add("/".join(parts[:i]))
+    return names, folders
+
+
+def _check_repository(root: Path, branch: str, worktree: Path) -> None:
+    code, out, _err = _git(root, "rev-parse", "--show-toplevel")
+    if code != 0 or os.path.realpath(out.strip()) != os.path.realpath(str(root)):
+        raise Exit(4, "the project root must be the top level of a git repository")
+    code, _out, _err = _git(root, "rev-parse", "--verify", "--quiet", "HEAD")
+    if code != 0:
+        raise Exit(4, "the repository has no commit yet: commit once, then codify")
+    code, _out, _err = _git(root, "rev-parse", "--verify", "--quiet", "refs/heads/" + branch)
+    if code == 0:
+        raise Exit(4, "the branch %s exists; remove it or use another run" % branch)
+    if os.path.lexists(str(worktree)):
+        raise Exit(4, "%s exists; remove it first" % STATE_FOLDER + "/" + worktree.name)
+
+
+def _check_destinations(root: Path, files: Sequence[Dict[str, str]]) -> None:
+    names, folders = _tracked(root)
+    for item in files:
+        dst = item["dst"]
+        parts = dst.split("/")
+        if dst in names or dst in folders or any("/".join(parts[:i]) in names for i in range(1, len(parts))):
+            raise Exit(4, "%s is already in the project; codify never overwrites a file" % mask_text(dst))
+
+
+def _read_sources(run_dir: Path, files: Sequence[Dict[str, str]]) -> Dict[str, bytes]:
+    """The content to write for every destination, after the checks of a source: a regular file inside the run
+    folder, small, UTF-8, holding no secret value. The fixture comes back with the policy requirement off."""
+    project = secrets_scrub.root_of(run_dir)
+    if project is None:                     # the secret values come from the project's scope: with no project there is nothing to check by
+        raise Exit(4, "the run folder is not <project>/.deep-qa/runs/<run id>: codify cannot tell which secret values to look for")
+    out: Dict[str, bytes] = {}
+    for item in files:
+        src = item["src"]
+        path = _regular(run_dir, src)
+        if path is None:
+            raise Exit(4, "%s is missing, or is a link or not a regular file" % mask_text(src))
+        with open(str(path), "rb") as handle:
+            data = handle.read(MAX_FILE_BYTES + 1)
+        if len(data) > MAX_FILE_BYTES:
+            raise Exit(4, "%s is larger than %d bytes" % (mask_text(src), MAX_FILE_BYTES))
+        if "sha256" in item and hashlib.sha256(data).hexdigest() != item["sha256"]:
+            raise Exit(4, "%s changed after it was checked" % mask_text(src))
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            raise Exit(4, "%s is not UTF-8" % mask_text(src)) from None
+        if mask_text_keep_refs(text) != text or secrets_scrub.holds_value(text, project):
+            raise Exit(4, "%s holds a value that looks like a secret; write a reference such as ${VAR} instead"
+                       % mask_text(src))
+        if src.endswith("/" + FIXTURE):
+            if text.count(_REQUIRE_TRUE) != 1:
+                raise Exit(4, "%s must hold '%s' exactly once" % (mask_text(src), _REQUIRE_TRUE))
+            text = text.replace(_REQUIRE_TRUE, _REQUIRE_FALSE)
+        out[item["dst"]] = text.encode("utf-8")
+    return out
+
+
+# ---------------------------------------------------------------- commands
+
+def _commands(worktree: str) -> List[str]:
+    return ["git -C %s log -1 --stat" % shlex.quote(worktree), "git worktree remove %s" % shlex.quote(worktree)]
+
+
+def _log_generated(root: Path, run_id: str, branch: str, files: Sequence[Dict[str, str]]) -> bool:
+    """One `test.generated` entry per codified test file (a spec, a Hurl file or a Maestro flow, not the fixture, the policy or a subflow),
+    with its surface and destination; True when every append worked."""
+    ok = True
+    for item in files:
+        if item.get("surface") in flows.MOBILE_SURFACES:
+            surface = item["surface"]
+        elif item["src"].startswith(PROJECT + "/specs/") and ".spec." in posixpath.basename(item["src"]):
+            surface = "web"
+        elif item["dst"].startswith(HURL_DIR + "/"):
+            surface = "api"
+        elif is_tg_file(item["dst"]):
+            surface = "telegram"
+        elif item["dst"].startswith(MCP_DESTINATIONS):
+            surface = "mcp"
+        elif item["dst"].startswith(BATS_DIR + "/"):
+            surface = "cli"
+        else:
+            continue
+        code, _out, _err = RUNNER(guard_argv("--root", str(root), "ledger", "append", "--run", run_id, "--event",
+                                             "test.generated", "--surface", surface, "--detail",
+                                             json.dumps({"path": item["dst"], "branch": branch})),
+                                  cwd=str(root), timeout=60.0)
+        ok = ok and code == 0
+    return ok
+
+
+def cmd_plan(args: argparse.Namespace) -> int:
+    _say(plan(app_model._root(args), args.run))
+    return 0
+
+
+def cmd_write(args: argparse.Namespace) -> int:
+    root = app_model._root(args)
+    result = plan(root, args.run)
+    files = result["files"]
+    branch, worktree = result["branch"], Path(result["worktree"])
+    if not files:
+        reasons = "; ".join("%s: %s" % (u["target"], u["reason"]) for u in result["mcp"]["unsupported"])
+        waiting = [c["name"] for c in result["bats"]["candidates"]]
+        raise Exit(4, "no passed web flow with a spec, no passed Hurl flow, no passed Maestro flow, no MCP test, no passed bats file and no passed Telegram seam test: nothing to codify"
+                   + (" (%s)" % reasons if reasons else "")
+                   + (" (%d bats file(s) are staged and wait for `cli_cmd.py regress`: only a file that passed counts)" % len(waiting) if waiting else ""))
+    if len(files) > MAX_FILES:
+        raise Exit(4, "%d files is more than the %d codify copies at once" % (len(files), MAX_FILES))
+    for item in files:                      # whatever flows.json or a report held, nothing leaves the run or the worktree
+        if not (_clean_rel(item["src"]) and _clean_rel(item["dst"])):
+            raise Exit(4, "refused: %s is not a plain relative path" % mask_text(repr(item["dst"]))[:100])
+    if not args.yes:
+        _say(dict(result, needs="--yes"))
+        raise Exit(3, "write needs --yes, after the human agreed: it creates branch %s in a worktree and commits %d "
+                      "files: %s" % (branch, len(files), ", ".join(f["dst"] for f in files)))
+
+    run_dir = app_model.need_run(root, args.run)
+    _check_repository(root, branch, worktree)
+    _check_destinations(root, files)
+    content = _read_sources(run_dir, files)
+
+    code, _out, err = _git(root, "worktree", "add", "-b", branch, str(worktree), "HEAD")
+    if code != 0:
+        raise Exit(1, "git worktree add failed: %s" % _brief(err))
+    left = "the worktree %s and the branch %s are left for you" % (worktree, branch)
+    destinations = [f["dst"] for f in files]
+    try:
+        for dst in destinations:
+            target = worktree / dst
+            target.parent.mkdir(parents=True, exist_ok=True)
+            inside = os.path.realpath(str(worktree))
+            if os.path.commonpath([inside, os.path.realpath(str(target.parent))]) != inside:
+                raise Exit(1, "%s would land outside the worktree; %s" % (mask_text(dst), left))
+            with open(str(target), "xb") as handle:
+                handle.write(content[dst])
+    except OSError as exc:
+        raise Exit(1, "cannot write %s (%s); %s" % (mask_text(dst), type(exc).__name__, left))
+    code, _out, err = _git(worktree, "add", "--", *destinations)
+    if code != 0:
+        raise Exit(1, "git add failed: %s; %s" % (_brief(err), left))
+    code, _out, err = _git(worktree, "commit", "-m", COMMIT_MESSAGE % args.run)
+    if code != 0:
+        raise Exit(1, "git commit failed: %s; %s" % (_brief(err), left))
+
+    result["commands"] = _commands(str(worktree))
+    _say(result)
+    if not _log_generated(root, args.run, branch, files):
+        raise Exit(1, "the tests are committed on %s but the ledger note could not be written" % branch)
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="codify.py", description="Passed flows as the project's own tests, "
+                                     "on a local branch in a worktree. Never pushes.", allow_abbrev=False)
+    parser.add_argument("--root", help="project under test (default: the current directory)")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("plan", help="list the files that would be copied, and the dev dependencies to add")
+    p.add_argument("--run", required=True)
+    p.set_defaults(func=cmd_plan)
+
+    p = sub.add_parser("write", help="create branch deep-qa/<run> in a worktree under .deep-qa/codify and commit",
+                      allow_abbrev=False)
+    p.add_argument("--run", required=True)
+    p.add_argument("--yes", action="store_true", help="the human agreed to the branch and the files")
+    p.set_defaults(func=cmd_write)
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_parser()
+    try:
+        args = parser.parse_args(None if argv is None else list(argv))
+    except SystemExit as exc:
+        return exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 2)
+    try:
+        with secrets_scrub.active(app_model._root(args)):          # every writer below scrubs by the project's secret values
+            return int(args.func(args))
+    except Exit as exc:
+        if exc.message:
+            sys.stderr.write("codify: %s\n" % mask_text(exc.message)[:2000])
+        return exc.code
+    except (paths.StateDirError, ValueError) as exc:
+        sys.stderr.write("codify: %s\n" % mask_text(str(exc))[:500])
+        return 5
+    except OSError as exc:
+        sys.stderr.write("codify: cannot read state: %s\n" % type(exc).__name__)
+        return 5
+
+
+if __name__ == "__main__":
+    sys.exit(main())

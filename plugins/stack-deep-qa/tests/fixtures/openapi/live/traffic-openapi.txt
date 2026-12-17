@@ -1,0 +1,1 @@
+the capture holds no request to a backend of the app: there is nothing to draw an API from

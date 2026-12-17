@@ -1,0 +1,375 @@
+from __future__ import annotations
+
+import time
+
+from helpers import *  # noqa: F401,F403
+from masking import mask_text, mask_text_keep_refs, mask_values, mask_values_deep, plain_text, value_forms
+
+
+class ObjectValues(unittest.TestCase):                                         # triage 238
+    def test_multiline_object_value_is_masked_to_its_close(self):
+        text = 'token: {\n  "a": "x1",\n  "b": ["y2"]\n}\nnext: visible'
+        self.assertEqual(mask_text(text), "token: ***\nnext: visible")
+
+    def test_quoted_brackets_do_not_close_the_value(self):
+        self.assertEqual(mask_text('key = {"a": "}", "b": "x2"} tail'), "key = *** tail")
+        self.assertEqual(mask_text("key = ['a]', \"b\\\"]\"] tail"), "key = *** tail")
+
+    def test_after_a_colon_the_rest_of_the_line_is_masked_as_before(self):
+        # `NAME: value` is a header shape: the masked text is masked again to the end of the line, which is what
+        # keeps `mask_text` a fixed point, so text after a closed object on the same line goes with it
+        out = mask_text('key: {"a": "}", "b": "x2"} tail')
+        self.assertEqual(out, "key: ***")
+        self.assertEqual(mask_text(out), out)
+
+    def test_unbalanced_object_value_is_masked_to_the_end(self):
+        self.assertEqual(mask_text('secret: {"a": "x1",\n "b": 2\nrest'), "secret: ***")
+
+    def test_masking_stays_linear_and_idempotent(self):
+        start = time.process_time()
+        out = mask_text("secret: " + "{" * 200000)
+        self.assertLess(time.process_time() - start, 5.0)
+        self.assertEqual(out, "secret: ***")
+        for text in ('auth: [1, {"x": "y"}] z', 'password = {"a": [1, 2]}\nok'):
+            self.assertEqual(mask_text(mask_text(text)), mask_text(text))
+
+
+class KeepReferences(unittest.TestCase):                                       # Ruling F05
+    def test_a_value_that_is_one_reference_stays_visible(self):
+        for text in ('"password": "${VAR}"', "password=${VAR}", "password: ${VAR}", "password={{pw}}",
+                     "api_key='${KEY}'", "Authorization: Bearer ${TOKEN}", "Authorization: Bearer {{token}}",
+                     '"Authorization": "Token ${TOKEN}"', "-H 'Authorization: Bearer ${TOKEN}'", "--token ${TOKEN}",
+                     "https://example.test/x?token=${TOKEN}&a=1", "https://${USER_NAME}:${PASSWORD}@db.example.test/x",
+                     "cookie: ${COOKIE}"):
+            self.assertEqual(mask_text_keep_refs(text), text, text)
+            self.assertNotEqual(mask_text(text), text, text)                   # mask_text still masks every one
+
+    def test_a_literal_next_to_a_reference_is_masked(self):
+        self.assertEqual(mask_text_keep_refs('{"password": "${A}", "token": "literal-1"}'),
+                         '{"password": "${A}", "token": "***"}')
+        self.assertEqual(mask_text_keep_refs("password=${A} token=literal2"), "password=${A} token=***")
+        self.assertEqual(mask_text_keep_refs("Bearer ${T} Bearer literal3"), "Bearer ${T} Bearer ***")
+        self.assertEqual(mask_text_keep_refs("https://u:p@db.example.test"), "https://***@db.example.test")
+
+    def test_a_reference_mixed_with_other_text_is_a_secret(self):
+        for text in ("password=${A}tail", "password=prefix${A}", "password: {{pw}} literal4", "password: ${A} literal4",
+                     "cookie: ${C}; session=literal5", "Authorization: Bearer ${T}x"):
+            masked = mask_text_keep_refs(text)
+            self.assertNotEqual(masked, text, text)
+            self.assertNotIn("literal", masked)
+            self.assertNotIn("tail", masked)
+
+    def test_plain_text_is_untouched_and_the_result_is_a_fixed_point(self):
+        self.assertEqual(mask_text_keep_refs("open the ${PAGE} and click"), "open the ${PAGE} and click")
+        for text in ('{"password": "${A}", "token": "x1"}', "password=${A}tail", "a: ${B}\nsecret: {{c}} d", "token: ${"):
+            once = mask_text_keep_refs(text)
+            self.assertEqual(mask_text_keep_refs(once), once, text)
+
+    def test_hostile_text_stays_linear(self):
+        start = time.process_time()
+        mask_text_keep_refs("password=" + "${" * 100000 + "\n" + "secret: " + "{{" * 100000)
+        self.assertLess(time.process_time() - start, 5.0)
+
+
+class PlainText(unittest.TestCase):
+    def test_controls_breaks_and_bidi_marks_become_visible_escapes(self):
+        out = plain_text("a\x1b[2A\r\nb\u202ec\u2028d\u2029e\x7ff\u200bg\ud800h")
+        self.assertEqual(out, "a\\x1b[2A\\x0d\\x0ab\\u202ec\\u2028d\\u2029e\\x7ff\\u200bg\\ud800h")
+        self.assertTrue(out.isprintable() and out.isascii())
+
+    def test_ordinary_text_is_untouched_and_long_text_is_cut_with_a_marker(self):
+        self.assertEqual(plain_text("Acme Corp: caf\u00e9, *.example.test"), "Acme Corp: caf\u00e9, *.example.test")
+        self.assertEqual(plain_text("x" * 200), "x" * 200)
+        self.assertEqual(plain_text("x" * 201), "x" * 200 + "...[cut]")
+        self.assertEqual(plain_text("abcdef", limit=3), "abc...[cut]")
+
+    def test_other_types_are_printed_as_text(self):
+        self.assertEqual(plain_text(None), "None")
+        self.assertEqual(plain_text(7), "7")
+
+
+class ByValue(unittest.TestCase):                                              # plan 3 task 5
+    VALUE = "Sh0p-demo-pass"                                                   # a demo value
+
+    def test_every_spelling_of_a_value_is_hidden_and_a_short_value_never(self):
+        import base64
+        import urllib.parse
+        forms = value_forms(self.VALUE)
+        for spelling in (self.VALUE, urllib.parse.quote(self.VALUE, safe=""), base64.b64encode(self.VALUE.encode()).decode(),
+                         base64.urlsafe_b64encode(self.VALUE.encode()).decode().rstrip("=")):
+            self.assertIn(spelling, forms)
+            self.assertEqual(mask_values("a %s b" % spelling, forms), "a *** b")
+        self.assertEqual(value_forms("abc12"), frozenset())
+        self.assertEqual(mask_values("abc12", {"abc12"}), "abc12")
+
+    def test_the_xml_and_html_spellings_of_a_value_are_hidden_too(self):               # a JUnit file, a uiautomator dump or a MobSF report escapes what it holds
+        for value, spellings in (('P&ss"w', ('P&amp;ss&quot;w', 'P&amp;ss"w', "P&amp;ss&#34;w", 'P&ss&quot;w')),
+                                 ("<a>b'c", ("&lt;a&gt;b&#39;c", "&lt;a&gt;b&apos;c", "&lt;a&gt;b&#x27;c", "&lt;a&gt;b'c", "<a>b&#39;c", "&lt;a>b'c")),
+                                 ("Pässwörd-ü&1", ("Pässwörd-ü&amp;1",))):
+            forms = value_forms(value)
+            self.assertIn(value, forms)
+            for spelling in spellings:
+                self.assertIn(spelling, forms, spelling)
+                self.assertEqual(mask_values('<node a="%s" b="x"/>' % spelling, forms), '<node a="***" b="x"/>', spelling)
+        self.assertEqual(mask_values('<node t="P&amp;ss&quot;w"/>', value_forms('P&ss"w')), '<node t="***"/>')
+        self.assertNotIn("Sh0p&amp;", "".join(value_forms("Sh0p-demo-pass")))               # a value with no special character gains no form
+
+    def test_the_markup_forms_stay_bounded_and_the_masker_stays_linear(self):
+        import time
+        value = "a&<>\"'bcdef" * 200                                                          # every special character, many times: still one spelling per kind
+        forms = value_forms(value)
+        self.assertLess(len(forms), 400)
+        text = ("x" * 100 + value) * 50 + "&amp;" * 100000
+        start = time.process_time()
+        mask_values(text, forms)
+        self.assertLess(time.process_time() - start, 5.0)
+
+    def test_mask_values_deep_walks_lists_dicts_and_keys_and_keeps_other_types(self):
+        node = {"k": [self.VALUE, 1, None, True, {self.VALUE: "x " + self.VALUE}]}
+        self.assertEqual(mask_values_deep(node, value_forms(self.VALUE)), {"k": ["***", 1, None, True, {"***": "x ***"}]})
+        self.assertIs(mask_values_deep(node, ()), node)
+        self.assertEqual(node["k"][0], self.VALUE)                              # the input is not changed
+
+class EscapedSpaces(unittest.TestCase):                                       # final fix wave B1 (final M1, ledger L400)
+    def test_a_secret_value_with_a_backslash_escaped_space_is_masked_whole(self):
+        for raw, tail in ((r"curl -u user:pa\ ssSECRET u", "ssSECRET"), (r"tool --password my\ pass\ SECRET u", "SECRET"),
+                          (r"curl --cookie a\ b=SECRET123 u", "SECRET123"), (r"curl -b a\ b=SECRET123 u", "SECRET123"),
+                          (r"curl -sb a\ b=SECRET123 u", "SECRET123"), (r"curl -sba\ b=SECRET123 u", "SECRET123"),
+                          (r"curl -vfba\ b=SECRET123 u", "SECRET123"), (r"curl -ba\ b=SECRET123 u", "SECRET123"),
+                          (r"tool --token a\ b\ c\ SECRET u", "SECRET"), (r"tool --api-key=a\ b\ SECRET u", "SECRET"),
+                          (r"curl -uuser:pa\ ssSECRET u", "ssSECRET"), (r"tool --secret a\ b\ c\ d\ e\ SECRET9 u", "SECRET9"),
+                          (r"tool PASSWORD=my\ pass\ SECRET u", "SECRET"), (r"tool api_key=a\ b\ SECRET u", "SECRET"),
+                          ("curl -b 'a b=SECRET123' u", "SECRET123"), ('curl -sb "a b=SECRET123" u', "SECRET123"),
+                          ("curl --cookie 'a b=SECRET123' u", "SECRET123"), (r"curl -u 'user:pa ss\ SECRET' u", "SECRET"),
+                          (r"curl -H 'Cookie: a\ b=SECRET123' u", "SECRET123")):
+            masked = mask_text(raw)
+            self.assertNotIn(tail, masked, raw)
+            self.assertEqual(mask_text(masked), masked, raw)                                   # a fixed point
+            self.assertTrue(masked.endswith(" u"), (raw, masked))                              # and the next word is still there
+            self.assertNotIn(tail, mask_text_keep_refs(raw), raw)
+
+    def test_an_escaped_backslash_ends_the_word_as_a_shell_reads_it(self):
+        self.assertEqual(mask_text(r"curl -u user:pa\\ next"), r"curl -u *** next")
+
+    def test_the_lookalikes_stay_as_they_are(self):
+        for raw in ("ffuf -bs 5", "ls -4lb x", "tool -bs:1 x", "tool -b/x y", "tool -b2 5", "ls -lb x", r"echo a\ b=1", "tool -sb x"):
+            self.assertEqual(mask_text(raw), raw, raw)
+
+    def test_the_escape_patterns_are_linear(self):
+        import time
+        for text in ("curl -u " + "\\ " * 200000, "curl -b " + "a\\ b=" * 100000, "tool --password " + "\\" * 400000, "curl -sb" + "a\\ " * 150000,
+                     "curl " + "-b\\ " * 100000, "tool --token " + "x\\ " * 150000 + "'", "x=" + "\\ " * 200000):
+            start = time.process_time()
+            mask_text(text)
+            self.assertLess(time.process_time() - start, 10.0, text[:20])
+
+
+class MaskingTails(unittest.TestCase):                                        # plan 4, task 2, D1 (plan 3 ledger 464, review focus 3)
+    """Three shapes left their tail visible: a double-quoted value that holds `\\"`, a value continued over a backslash-newline, and URL user-info with an
+    escaped space. Device logs and `adb shell` command lines carry passwords in all three."""
+
+    def check(self, raw, secrets, kept=()):
+        masked = mask_text(raw)
+        for secret in secrets:
+            self.assertNotIn(secret, masked, raw)
+            self.assertNotIn(secret, mask_text_keep_refs(raw), raw)
+        for word in kept:
+            self.assertIn(word, masked, raw)
+        self.assertEqual(mask_text(masked), masked, raw)                                       # a fixed point
+        return masked
+
+    def test_double_quoted_value_with_escaped_quote_is_masked_to_the_end(self):
+        for raw, secrets, kept in (
+                ('curl --password "ab\\"cd efghSECRET" http://x.example.test/', ("efghSECRET", "cd e"), ("http://x.example.test/",)),
+                ('curl --password="ab\\"cd efghSECRET" -v', ("efghSECRET",), ("-v",)),
+                ('tool --token "a\\"b\\"c SECRET9" next', ("SECRET9", "c SEC"), ("next",)),
+                ('curl --api-key "x\\"y z\\" SECRET9" u', ("SECRET9",), (" u",)),
+                ('curl -u "us\\"er:pa ssSECRET" u', ("ssSECRET",), (" u",)),
+                ('tool PASSWORD="my \\"quoted\\" SECRET9" u', ("SECRET9", "quoted"), (" u",)),
+                ('curl --cookie "a\\"b=SECRET123; c=d" u', ("SECRET123",), (" u",)),
+                ('tool --secret "a\\\\" next', (), ("next",))):                  # an escaped backslash ends the string as the shell reads it
+            self.check(raw, secrets, kept)
+        self.assertEqual(mask_text('curl --password "ab\\"cd efghSECRET" http://x.example.test/'), "curl --password *** http://x.example.test/")
+
+    def test_backslash_newline_continues_a_secret_value(self):
+        for raw, secrets, kept in (
+                ("curl --token abcdefSECRET\\\nghijklTAIL next", ("ghijklTAIL",), ("next",)),
+                ("curl --token abcdefSECRET\\\r\nghijklTAIL next", ("ghijklTAIL",), ("next",)),
+                ("TOKEN=abcdefSECRET\\\nghijklTAIL next", ("ghijklTAIL",), ("next",)),
+                ("tool --password a\\\nb\\\nc\\\nTAIL9 next", ("TAIL9",), ("next",)),
+                ("curl -u user:pa\\\nssTAIL9 next", ("ssTAIL9",), ("next",)),
+                ('curl --password "ab\\\ncdTAIL9" next', ("cdTAIL9",), ("next",)),
+                ('PASSWORD="ab\\\ncdTAIL9" next', ("cdTAIL9",), ("next",)),
+                ("Authorization: Bearer abcdef\\\nTAIL9\nnext: visible", ("TAIL9",), ("next: visible",)),
+                ("token: abcdefSECRET\\\nghijklTAIL\nnext: visible", ("ghijklTAIL",), ("next: visible",))):
+            self.check(raw, secrets, kept)
+        self.assertEqual(mask_text("curl --token abcdefSECRET\\\nghijklTAIL next"), "curl --token *** next")
+
+    def test_a_backslash_before_a_line_that_is_not_a_continuation_stays_a_line_end(self):
+        self.assertEqual(mask_text("token: abc\\\\\nnext: visible"), "token: ***\nnext: visible")       # an escaped backslash, then a real line end
+        self.assertEqual(mask_text("TOKEN=abcdef\nnext x"), "TOKEN=***\nnext x")
+
+    def test_url_userinfo_with_an_escaped_space_is_masked(self):
+        for raw, secrets, kept in (
+                ("curl https://user:pa\\ ssSECRET@host.example.test/p", ("ssSECRET", "user:pa"), ("@host.example.test/p",)),
+                ("curl https://us\\@er:passSECRET@host.example.test/p", ("passSECRET", "er:pass"), ("@host.example.test/p",)),
+                ("psql postgresql://u:p\\ w\\ ssSECRET@db.example.test/x", ("ssSECRET",), ("@db.example.test/x",)),
+                ("curl https://user:pa\\\nssSECRET@host.example.test/p", ("ssSECRET",), ("@host.example.test/p",)),
+                ("git clone ssh://git:to\\ ken9@host.example.test/r.git", ("ken9",), ("@host.example.test/r.git",)),
+                ("wss://a\\ b:cSECRET9@h.example.test", ("SECRET9",), ("@h.example.test",))):
+            masked = self.check(raw, secrets, kept)
+            self.assertIn("://***@", masked)
+        self.assertEqual(mask_text("curl https://user:pa\\ ssSECRET@host.example.test/p"), "curl https://***@host.example.test/p")
+
+    def test_a_password_that_ends_in_a_backslash_is_still_masked(self):               # fix round 1, item 2: the old reading ended user-info at the first `@`
+        for raw, want in (("curl https://user:SECRETxyz9\\@host.example.test/p", "curl https://***@host.example.test/p"),
+                          ("https://a\\@b.test/c", "https://***@b.test/c"), ("git clone ssh://git:tok9SECRET\\@h.example.test/r.git", "git clone ssh://***@h.example.test/r.git"),
+                          ("curl https://us\\@er:passSECRET@host.example.test/p", "curl https://***@host.example.test/p")):
+            self.assertEqual(mask_text(raw), want, raw)
+            self.assertEqual(mask_text(mask_text(raw)), mask_text(raw), raw)
+            self.assertNotIn("SECRET", mask_text_keep_refs(raw), raw)
+
+    def test_backslash_crlf_continues_user_info(self):                                  # fix round 1, item 6
+        for raw in ("curl https://user:ab\\\r\nSECRET@host.example.test/p", "curl https://user:ab\\\nSECRET@host.example.test/p",
+                    "curl https://user:a\\\r\nb\\\r\nSECRET@host.example.test/p"):
+            masked = mask_text(raw)
+            self.assertNotIn("SECRET", masked, raw)
+            self.assertEqual(masked, "curl https://***@host.example.test/p", raw)
+
+    def test_the_ordinary_shapes_stay_as_they_were(self):
+        for raw in ("curl https://host.example.test/a@b", "curl https://host.example.test/p?x=1 --user-agent x", "see https://example.test\\ now",
+                    "tool --password", "echo hello world", "ssh://host.example.test/r.git"):
+            self.assertEqual(mask_text(raw), raw, raw)
+        self.assertEqual(mask_text("https://u:p@h.example.test"), "https://***@h.example.test")
+        self.assertEqual(mask_text("curl --password 'a b' next"), "curl --password *** next")
+        self.assertEqual(mask_text('curl --password "a b" next'), "curl --password *** next")
+
+    def test_the_user_info_fallback_is_linear(self):                                    # fix round 1: two alternatives, each one scan
+        for text in ("https://u" + "\\@" * 200000, "https://u" + "\\@x" * 100000 + "/", "https://" + "a\\\r\n" * 100000, "https://" + "\\" * 300000,
+                     ("https://a" + "\\") * 100000, "https://" + "\\@" * 100000 + "/p", "x://" * 100000):
+            start = time.process_time()
+            mask_text(text)
+            self.assertLess(time.process_time() - start, 10.0, text[:24])
+
+    def test_the_new_readers_are_linear(self):
+        for text in ("curl --password " + '"' + '\\"' * 200000, "curl --password " + '"a\\"' * 100000, "tool --token " + "\\\n" * 200000,
+                     "tool --token " + "a\\\n" * 150000 + "'", "x=" + '"\\"' * 200000, "https://" + "\\ " * 200000, "https://u" + "\\@" * 200000,
+                     ("https://a" + "\\ ") * 50000, "https://" * 50000 + "\\ " * 50000, "token: " + "\\\n" * 200000, "token: " + "a\\\r\n" * 100000,
+                     "--password " + '"' * 200000, "--password " + '"a ' * 100000, "https://" + "\\/" * 200000):
+            start = time.process_time()
+            mask_text(text)
+            self.assertLess(time.process_time() - start, 10.0, text[:24])
+
+
+class AttachedCookieFlag(unittest.TestCase):                                  # task 14 review item 5
+    def test_an_attached_cookie_value_is_masked_in_free_text(self):
+        for raw, want in (("curl -bsid=abcdef123456 http://x.example.test/", "curl -b*** http://x.example.test/"),
+                          ('curl -b"sid=abcdef123456; a=b" http://x.example.test/', "curl -b*** http://x.example.test/"),
+                          ("curl -b'sid=abcdef123456' http://x.example.test/", "curl -b*** http://x.example.test/"),
+                          ("curl -bname.x-y=v http://x.example.test/", "curl -b*** http://x.example.test/"),
+                          ("curl -b sid=abcdef123456 http://x.example.test/", "curl -b *** http://x.example.test/"),
+                          ("curl -b=sid http://x.example.test/", "curl -b=*** http://x.example.test/"),
+                          ("a; curl -bsid=abc123456", "a; curl -b***")):
+            self.assertEqual(mask_text(raw), want, raw)
+            self.assertEqual(mask_text(mask_text(raw)), mask_text(raw), raw)               # a fixed point
+            self.assertNotIn("abcdef123456", mask_text(raw))
+
+    def test_another_tools_b_flags_stay_untouched(self):
+        for raw in ("ffuf -bs 5 -mc all", "tool -b2 x", "tool -batch x", "tool -bs", "tool -b", "tool -b2", "ls -bh /tmp",
+                    "tool -bs 5 -batch", "x-b=1", "word-bsid=1", "a-b'c'"):
+            self.assertEqual(mask_text(raw), raw, raw)
+        self.assertEqual(mask_text("ffuf -bs 5 -mc all"), "ffuf -bs 5 -mc all")
+        self.assertEqual(mask_text("ffuf -bs 5 -b sid=abcdef123456"), "ffuf -bs 5 -b ***")
+
+    def test_grouped_short_flags_ending_in_b_take_a_cookie_shaped_value(self):    # fix round 2, O1
+        for raw, want in (("curl -sb sid=abcdef123456 http://x.example.test/", "curl -sb *** http://x.example.test/"),
+                          ("curl -sbsid=abcdef123456 http://x.example.test/", "curl -sb*** http://x.example.test/"),
+                          ('curl -sb"sid=abcdef123456" http://x.example.test/', "curl -sb*** http://x.example.test/"),
+                          ("curl -Lbsid=abcdef123456 http://x.example.test/", "curl -Lb*** http://x.example.test/"),
+                          ("curl -sSLb sid=abcdef123456", "curl -sSLb ***"), ("curl -sb 'sid=abcdef123456 x'", "curl -sb ***"),
+                          ("curl -vsb=sid", "curl -vsb=***")):
+            self.assertEqual(mask_text(raw), want, raw)
+            self.assertEqual(mask_text(mask_text(raw)), mask_text(raw), raw)
+            self.assertNotIn("abcdef123456", mask_text(raw))
+        for raw in ("ffuf -bs 5", "ffuf -bs 5 -mc all", "ls -lb x", "tool -sb x", "tool -sb", "tool -ab 5", "tool -sbs 5", "tool -sbx",
+                    "x-sb=1", "ls -lb /tmp"):
+            self.assertEqual(mask_text(raw), raw, raw)
+
+    def test_cookie_flag_clusters_with_digits_hash_or_any_length(self):             # fix round 3, O1
+        for raw, want in (("curl -4sb sid=S1234567 http://x.example.test/", "curl -4sb *** http://x.example.test/"),
+                          ("curl -sS4b sid=S1234567", "curl -sS4b ***"), ("curl -6sbsid=S1234567 http://x.example.test/", "curl -6sb*** http://x.example.test/"),
+                          ("curl -#sb sid=S1234567", "curl -#sb ***"), ("curl -#sb'sid=S1234567'", "curl -#sb***"),
+                          ("curl -LSsvkfsb sid=S1234567", "curl -LSsvkfsb ***"), ("curl -fsSLkvib sid=S1234567", "curl -fsSLkvib ***"),
+                          ("curl -sb sid%5B0%5D=S1234567 http://x.example.test/", "curl -sb *** http://x.example.test/"),
+                          ("curl -sb a/b:c=S1234567", "curl -sb ***"), ("curl -sbsid%5B0%5D=S1234567", "curl -sb***"),
+                          ("curl -sb a:b/c.d-e_f=S1234567 -v", "curl -sb *** -v"), ("curl -4sb=sid", "curl -4sb=***")):
+            self.assertEqual(mask_text(raw), want, raw)
+            self.assertEqual(mask_text(mask_text(raw)), mask_text(raw), raw)
+            self.assertNotIn("S1234567", mask_text(raw))
+        for raw in ("ffuf -bs 5", "ffuf -bs 5 -mc all", "ls -4lb x", "tool -#b x", "tool -LSsvkfsb x", "curl -4sb cookies.txt", "tool -sbs 5"):
+            self.assertEqual(mask_text(raw), raw, raw)
+
+    def test_cookie_names_with_punctuation_after_a_grouped_flag(self):                # fix round 4, O1
+        for raw, want in (("curl -sb a+b=S1234567 http://x.example.test/", "curl -sb *** http://x.example.test/"),
+                          ("curl -vfba+b=S1234567 http://x.example.test/", "curl -vfb*** http://x.example.test/"),
+                          ("curl -sb sid[0]=S1234567", "curl -sb ***"), ("curl -sba+b=S1234567", "curl -sb***"),
+                          ("curl -sb x!y=S1234567", "curl -sb ***"), ("curl -sb a~b=S1234567", "curl -sb ***"),
+                          ("curl -sb a*b=S1234567", "curl -sb ***"), ("curl -sb a^b=S1234567", "curl -sb ***"),
+                          ("curl -sb a|b=S1234567", "curl -sb ***"), ("curl -sb a&b=S1234567", "curl -sb ***"),
+                          ("curl -sb a$b=S1234567", "curl -sb ***"), ("curl -4sb sid]=S1234567", "curl -4sb ***"),
+                          ("curl -sbsid[0]=S1234567", "curl -sb***"), ("curl -sbx!y=S1234567", "curl -sb***"),
+                          ("curl -Lba~b=S1234567", "curl -Lb***")):
+            self.assertEqual(mask_text(raw), want, raw)
+            self.assertEqual(mask_text(mask_text(raw)), mask_text(raw), raw)
+            self.assertNotIn("S1234567", mask_text(raw))
+        for raw in ("ffuf -bs 5", "ls -4lb x", "tool -sb a+b", "tool -sb x[0]", "tool -sb! x"):         # no cookie shape: left alone
+            self.assertEqual(mask_text(raw), raw, raw)
+
+    def test_a_bare_glued_b_masks_a_name_with_percent_slash_or_colon(self):          # fix round 4, O1
+        for raw, want in (("curl -bsid%5B0%5D=S1234567 http://x.example.test/", "curl -b*** http://x.example.test/"),
+                          ("curl -ba/b:c=S1234567", "curl -b***"), ("curl -bs:1=S1234567", "curl -b***"),
+                          ("curl -b/x=S1234567", "curl -b***"), ("curl -bs%3A1=S1234567 -v", "curl -b*** -v"),
+                          ("curl -ba+b=S1234567", "curl -b***"), ("curl -bsid[0]=S1234567", "curl -b***"),
+                          ("curl -bsid=S1234567", "curl -b***"), ('curl -b"sid=S1234567"', "curl -b***"), ("curl -b'sid=S1234567'", "curl -b***")):
+            self.assertEqual(mask_text(raw), want, raw)
+            self.assertEqual(mask_text(mask_text(raw)), mask_text(raw), raw)
+            self.assertNotIn("S1234567", mask_text(raw))
+        for raw in ("ffuf -bs 5", "ls -4lb x", "ffuf -bs 5 -mc all", "tool -bs:1 x", "tool -b/x y", "tool -b", "tool -bs", "x-b/x=1", "tool -b2 5"):
+            self.assertEqual(mask_text(raw), raw, raw)
+
+    PUNCT = "#;<>?@,(){}'\"\\`+!~*^|&$[]%/:.-_"                                          # every kind of character a cookie name may hold
+
+    def test_a_cookie_name_may_hold_any_character_but_whitespace(self):                # fix round 5, ruling 3: a closed class, not a list
+        for char in self.PUNCT:
+            for raw, want in (("curl -sb a%sb=S1234567 http://x.example.test/" % char, "curl -sb *** http://x.example.test/"),
+                              ("curl -vfba%sb=S1234567 http://x.example.test/" % char, "curl -vfb*** http://x.example.test/"),
+                              ("curl -bs%sd=S1234567 -v" % char, "curl -b*** -v"), ("curl -4sbs%sd=S1234567" % char, "curl -4sb***"),
+                              ("curl -sb %sx=S1234567" % char, "curl -sb ***")):
+                if char != "#":                                  # `#` is a letter of the flag cluster (`-#sb`): the value after `=` is hidden, the name stays
+                    self.assertEqual(mask_text(raw), want, (char, raw))
+                self.assertEqual(mask_text(mask_text(raw)), mask_text(raw), (char, raw))
+                self.assertNotIn("S1234567", mask_text(raw))
+        for raw, want in (("curl -sb a#b=S1234567", "curl -sb ***"), ("curl -vfba@b=S1234567", "curl -vfb***"), ("curl -bsid{x}=S1234567", "curl -b***"),
+                          ("curl -sb a,b=S1234567 x", "curl -sb *** x"), ("curl -sb (a)=S1234567", "curl -sb ***"), ("curl -sb a`b`=S1234567", "curl -sb ***")):
+            self.assertEqual(mask_text(raw), want, raw)
+        for raw in ("ffuf -bs 5", "ls -4lb x", "tool -bs:1 x", "tool -b/x y", "tool -b", "tool -b2 5", "tool -sb a+b", "tool -sb a b=1", "tool -b# x",
+                    "tool -sb ;x", "tool -bs,x y"):
+            self.assertEqual(mask_text(raw), raw, raw)
+
+    def test_the_cookie_name_runs_are_masked_in_linear_time(self):                   # fix round 4: the name set grew, the cost must not
+        import time
+        for text in ("-b;" * (1 << 16), "-b'" * (1 << 16), '-b"' * (1 << 16), "-sb " + "a'" * (1 << 16), "-sb " + "'a" * (1 << 16), "-b#" * (1 << 16) + "=",
+                     "-b/" * (1 << 16), "-b/-b/" * (1 << 15) + "=", ("-b" + "a" * 63 + "/") * (1 << 11), "-sb" + "[" * (1 << 17), "-sb " + "a+" * (1 << 16),
+                     "-bsid" + "%5B" * (1 << 15), "-b+" * (1 << 16) + "x=1", ("-b!" + "=") * (1 << 15), "-" + "b" * (1 << 17) + "/=", " -b/" * (1 << 15)):
+            start = time.process_time()
+            mask_text(text)
+            self.assertLess(time.process_time() - start, 10.0, text[:12])
+
+    def test_a_long_flag_run_is_masked_in_linear_time(self):
+        import time
+        for text in ("-" + "b" * (1 << 17), "-" + "sb" * (1 << 16) + " x=1", "-sb " + "sid=a " * (1 << 14), " -sb" * (1 << 15), "-" + "4" * (1 << 17) + "b x=1",
+                     "-a" * (1 << 16) + "b=1", "-" + "b-" * (1 << 16), ("-sbx" + "=") * (1 << 15), "-sb" + '"' * (1 << 16)):
+            start = time.process_time()
+            mask_text(text)
+            self.assertLess(time.process_time() - start, 10.0, text[:12])
+

@@ -1,0 +1,14 @@
+{
+  "name": "shop",
+  "services": {
+    "web": {
+      "image": "example/shop",
+      "container_name": "shop",
+      "ports": [
+        {"mode": "ingress", "target": 3000, "published": "8080", "protocol": "tcp"}
+      ],
+      "networks": {"default": null}
+    }
+  },
+  "networks": {"default": {"name": "shop_default"}}
+}

@@ -1,0 +1,18 @@
+{
+  "event": "PreToolUse",
+  "matcher": "Bash|Write|Edit|MultiEdit|NotebookEdit",
+  "stdin": {
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "npx --yes @modelcontextprotocol/conformance@0.2.0-alpha.12 server --url http://demo.example.test/mcp"
+    }
+  },
+  "expect": {
+    "exit": 0,
+    "json": {
+      "hookSpecificOutput.permissionDecision": "deny",
+      "hookSpecificOutput.permissionDecisionReason": "stack-deep-qa: run conformance through qa_guard.py run, so scope, rate limit and ledger apply."
+    }
+  }
+}

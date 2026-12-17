@@ -1,0 +1,64 @@
+{
+  "name": "shop",
+  "networks": {
+    "default": {
+      "name": "shop_default"
+    }
+  },
+  "services": {
+    "db": {
+      "image": "example/db",
+      "networks": {
+        "default": null
+      }
+    },
+    "web": {
+      "build": {
+        "context": "@ROOT@/web-src",
+        "dockerfile": "Dockerfile"
+      },
+      "env_file": [
+        {
+          "path": "@ROOT@/web.env",
+          "required": true
+        },
+        {
+          "path": "@PARENT@/outside.env",
+          "required": false
+        }
+      ],
+      "environment": {
+        "K": "${ACME_UNSET_VAR:-fallback}"
+      },
+      "image": "example/shop",
+      "label_file": [
+        "@ROOT@/labels.env"
+      ],
+      "networks": {
+        "default": null
+      },
+      "ports": [
+        {
+          "mode": "ingress",
+          "protocol": "tcp",
+          "target": 3000
+        }
+      ],
+      "security_opt": [
+        "label=disable",
+        "no-new-privileges:true"
+      ],
+      "use_api_socket": true
+    }
+  },
+  "volumes": {
+    "data": {
+      "driver_opts": {
+        "device": "etc",
+        "o": "bind",
+        "type": "none"
+      },
+      "name": "shop_data"
+    }
+  }
+}

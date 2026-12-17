@@ -1,0 +1,1946 @@
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import stat
+import hashlib
+import shutil
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from unittest import mock
+
+from helpers import *  # noqa: F401,F403
+import codify
+import maestro_cmd
+from scope import draft_text
+
+RUN = "20261204-101500-abcd"
+GIT_ENV = {"GIT_AUTHOR_NAME": "qa", "GIT_AUTHOR_EMAIL": "qa@example.test",
+           "GIT_COMMITTER_NAME": "qa", "GIT_COMMITTER_EMAIL": "qa@example.test",
+           "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+SPEC = "import { test } from '../deep-qa-fixture';\ntest('checkout', async ({ page }) => {\n  await page.goto('/');\n});\n"
+ASSETS = WEBQA.parent / "assets"
+
+
+def git(root, *args):
+    return subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, check=True,
+                          env={**os.environ, **GIT_ENV}).stdout
+
+
+class Codify(unittest.TestCase):
+    def setUp(self):
+        self.root = make_project(self, {"package.json": "{}\n", ".deep-qa/.gitignore": "*\n!.gitignore\n!scope.yml\n",
+                                        "playwright.config.ts": "export default defineConfig({ testDir: './tests/e2e' });\n"})
+        git(self.root, "init", "-q", "-b", "main")
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-q", "-m", "init")
+        self.run_dir = self.root / ".deep-qa/runs" / RUN
+        proj = self.run_dir / "web/project"
+        (proj / "specs").mkdir(parents=True)
+        (proj / "specs/checkout.spec.ts").write_text(SPEC)
+        for name in ("deep-qa-fixture.ts", "policy.ts"):
+            (proj / name).write_text((ASSETS / name).read_text())
+        flow = {"surface": "web", "role": "guest", "risk": [], "title": "t", "steps": []}
+        (self.run_dir / "flows.json").write_text(json.dumps({"schema": "deep-qa/flows@1", "flows": [
+            dict(flow, id="checkout", status="passed", result="ok", spec="specs/checkout.spec.ts", **{"class": "observe"}),
+            dict(flow, id="refund", status="failed", result="500", spec="specs/refund.spec.ts", **{"class": "mutate"})]}))
+        (self.run_dir / "api/flows").mkdir(parents=True)
+        (self.run_dir / "api/flows/orders.hurl").write_text("GET {{base_url}}/orders\nHTTP 200\n")
+        self.report(1, {"/in/orders.hurl": True})
+        self.calls = []
+        self.err = ""
+        self.out = ""
+
+    def report(self, number, results, raw=None):
+        folder = self.run_dir / "api/hurl" / str(number)
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "report.json").write_text(raw if raw is not None else json.dumps(
+            [{"filename": name, "success": ok} for name, ok in results.items()]))
+
+    def main(self, *args, guard_code=0):
+        real = codify.RUNNER
+
+        def spy(argv, **kw):
+            self.calls.append(list(argv))
+            return (guard_code, "", "") if any(str(a).endswith("qa_guard.py") for a in argv) else real(argv, **kw)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(codify, "RUNNER", spy), mock.patch.dict(os.environ, GIT_ENV), \
+                mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+            code = codify.main(["--root", str(self.root), *args])
+        self.out, self.err = out.getvalue(), err.getvalue()
+        return code
+
+    def branch_exists(self):
+        return bool(git(self.root, "branch", "--list", "deep-qa/" + RUN).strip())
+
+    def committed(self):
+        return sorted(git(self.root, "show", "--name-only", "--format=", "deep-qa/" + RUN).split())
+
+    def test_write_needs_yes(self):
+        self.assertEqual(self.main("write", "--run", RUN), 3)
+        self.assertFalse(self.branch_exists())
+        self.assertFalse((self.root / ".deep-qa/codify").exists())
+        self.assertIn("deep-qa/" + RUN, self.err)
+        self.assertIn("tests/hurl/deep-qa/orders.hurl", self.err)
+        self.assertFalse(any(c[:2] == ["git", "worktree"] for c in self.calls))
+        self.assertEqual(set(codify.plan(self.root, RUN)["dev_dependencies"]), {"@playwright/test", "@axe-core/playwright"})
+
+    def test_an_abbreviated_yes_is_a_usage_error(self):        # the hook reads only the whole `--yes`
+        for flag in ("--y", "--ye"):
+            self.assertEqual(self.main("write", "--run", RUN, flag), 2, flag)
+        self.assertFalse(self.branch_exists())
+        self.assertFalse((self.root / ".deep-qa/codify").exists())
+
+    def test_an_abbreviated_root_is_a_usage_error(self):       # `--ro . write --yes` would hide the consent from the hook
+        parser = codify.build_parser()
+        self.assertEqual(parser.parse_args(["--root", ".", "write", "--run", RUN, "--yes"]).yes, True)
+        for flag in ("--r", "--ro", "--roo"):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as raised:
+                parser.parse_args([flag, ".", "write", "--run", RUN, "--yes"])
+            self.assertEqual(raised.exception.code, 2, flag)
+
+    def helper_spec(self):
+        proj = self.run_dir / "web/project/specs"
+        (proj / "helpers").mkdir()
+        (proj / "checkout.spec.ts").write_text(
+            "import { test } from '../deep-qa-fixture';\nimport { login } from './helpers/login';\n"
+            "import type { Page } from '@playwright/test';\ntest('checkout', async ({ page }) => { await login(page); });\n")
+        (proj / "helpers/login.ts").write_text(
+            "import { expect } from '../../deep-qa-fixture';\nimport { email } from './data.js';\nimport { more } from './nested';\n"
+            "export const login = async (page: any) => { await page.goto('/login'); expect(email).toBeTruthy(); };\n")
+        (proj / "helpers/data.ts").write_text("export const email = process.env.QA_BUYER_EMAIL!;\n")
+        (proj / "helpers/nested").mkdir()
+        (proj / "helpers/nested/index.ts").write_text("export const more = 1;\n")
+        (proj / "helpers/unused.ts").write_text("export const unused = 1;\n")
+
+    def test_a_codified_spec_takes_the_helpers_it_imports_with_it(self):            # final review I2
+        self.helper_spec()
+        plan = codify.plan(self.root, RUN)
+        dst = sorted(f["dst"] for f in plan["files"] if "/specs/" in f["dst"])
+        self.assertEqual(dst, ["tests/e2e/deep-qa/specs/checkout.spec.ts", "tests/e2e/deep-qa/specs/helpers/data.ts",
+                               "tests/e2e/deep-qa/specs/helpers/login.ts", "tests/e2e/deep-qa/specs/helpers/nested/index.ts"])
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, self.err)
+        self.assertEqual(self.committed(), sorted([
+            "tests/e2e/deep-qa/deep-qa-fixture.ts", "tests/e2e/deep-qa/policy.ts", "tests/e2e/deep-qa/specs/checkout.spec.ts",
+            "tests/e2e/deep-qa/specs/helpers/data.ts", "tests/e2e/deep-qa/specs/helpers/login.ts",
+            "tests/e2e/deep-qa/specs/helpers/nested/index.ts", "tests/hurl/deep-qa/orders.hurl"]))
+        generated = [c for c in self.calls if "test.generated" in c]
+        self.assertEqual(len(generated), 2)                       # the spec and the Hurl file; a helper is no test
+
+    def test_a_helper_with_a_secret_or_outside_specs_is_not_codified_silently(self):      # final review I2
+        self.helper_spec()
+        (self.run_dir / "web/project/specs/helpers/data.ts").write_text("export const email = 'a'; const h = { Authorization: 'Bearer example-not-a-token' };\n")
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4)
+        self.assertIn("helpers/data.ts", self.err)
+        self.assertNotIn("example-not-a-token", self.err + self.out)
+        self.assertFalse(self.branch_exists())
+        (self.run_dir / "web/project/specs/helpers/data.ts").write_text("export const email = 'a';\n")
+        outside = self.run_dir / "web/project/elsewhere.ts"
+        outside.write_text("export const x = 1;\n")
+        (self.run_dir / "web/project/specs/helpers/login.ts").write_text(
+            "import { x } from '../../elsewhere';\nimport { l } from '../../../../../../../etc/x';\nexport const login = x;\n")
+        files = [f["src"] for f in codify.plan(self.root, RUN)["files"]]
+        self.assertFalse(any("elsewhere" in f or "etc" in f for f in files))
+        link = self.run_dir / "web/project/specs/helpers/data.ts"
+        link.unlink()
+        link.symlink_to(self.root / "package.json")
+        (self.run_dir / "web/project/specs/helpers/login.ts").write_text("import { email } from './data';\nexport const e = email;\n")
+        self.assertFalse(any(f["src"].endswith("helpers/data.ts") for f in codify.plan(self.root, RUN)["files"]))
+
+    def test_codify_uses_a_worktree_and_branch_and_never_pushes(self):
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0)
+        self.assertEqual(git(self.root, "rev-parse", "--abbrev-ref", "HEAD").strip(), "main")
+        self.assertEqual(git(self.root, "diff", "--stat"), "")
+        files = git(self.root, "show", "--name-only", "--format=", "deep-qa/" + RUN).split()
+        self.assertEqual(sorted(files), ["tests/e2e/deep-qa/deep-qa-fixture.ts", "tests/e2e/deep-qa/policy.ts",
+                                         "tests/e2e/deep-qa/specs/checkout.spec.ts", "tests/hurl/deep-qa/orders.hurl"])
+        self.assertTrue((self.root / ".deep-qa/codify" / RUN).is_dir())
+        for banned in ("push", "fetch", "remote", "reset", "checkout", "--force"):
+            self.assertFalse(any(banned in c for c in self.calls), banned)
+        self.assertTrue(any("test.generated" in c for c in self.calls))
+        result = json.loads(self.out)
+        self.assertEqual(result["branch"], "deep-qa/" + RUN)
+        self.assertEqual(len(result["commands"]), 2)
+        self.assertIn("log -1 --stat", result["commands"][0])
+        self.assertIn("worktree remove", result["commands"][1])
+
+    def test_the_ledger_gets_one_entry_per_test_file_with_its_path(self):
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0)
+        notes = [c for c in self.calls if "test.generated" in c]
+        entries = sorted((c[c.index("--surface") + 1], json.loads(c[c.index("--detail") + 1])) for c in notes)
+        self.assertEqual(entries, [("api", {"path": "tests/hurl/deep-qa/orders.hurl", "branch": "deep-qa/" + RUN}),
+                                   ("web", {"path": "tests/e2e/deep-qa/specs/checkout.spec.ts",
+                                            "branch": "deep-qa/" + RUN})])      # not the fixture, not the policy
+        for c in notes:
+            self.assertNotIn("--count", c)
+
+    def test_the_shipped_assets_hold_no_secret_shaped_text(self):
+        import masking
+        for name in ("deep-qa-fixture.ts", "policy.ts"):
+            text = (ASSETS / name).read_text()
+            self.assertEqual(masking.mask_text_keep_refs(text), text, name)
+
+    def test_a_failed_ledger_note_is_exit_1_and_leaves_the_branch(self):
+        self.assertEqual(self.main("write", "--run", RUN, "--yes", guard_code=1), 1)
+        self.assertTrue(self.branch_exists())
+        self.assertEqual(json.loads(self.out)["branch"], "deep-qa/" + RUN)
+        self.assertIn("deep-qa/" + RUN, self.err)
+
+    def test_a_failing_commit_hook_leaves_the_worktree_and_branch(self):
+        hook = self.root / ".git/hooks/pre-commit"
+        hook.write_text("#!/bin/sh\necho blocked by a hook >&2\nexit 1\n")
+        hook.chmod(hook.stat().st_mode | stat.S_IXUSR)
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 1)
+        self.assertTrue(self.branch_exists())
+        self.assertTrue((self.root / ".deep-qa/codify" / RUN).is_dir())
+        self.assertFalse(any("test.generated" in c for c in self.calls))
+        self.assertIn("blocked by a hook", self.err)
+
+    def test_existing_files_are_never_overwritten(self):
+        (self.root / "tests/hurl/deep-qa").mkdir(parents=True)
+        (self.root / "tests/hurl/deep-qa/orders.hurl").write_text("GET {{base_url}}/\nHTTP 200\n")
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-q", "-m", "hurl")
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4)
+        self.assertFalse(self.branch_exists())
+        self.assertFalse((self.root / ".deep-qa/codify" / RUN).exists())
+
+    def test_a_tracked_file_in_the_way_of_a_folder_is_refused(self):
+        (self.root / "tests").write_text("not a folder\n")
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-q", "-m", "tests is a file")
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4)
+        self.assertFalse(self.branch_exists())
+
+    def test_an_existing_branch_or_folder_is_refused(self):
+        git(self.root, "branch", "deep-qa/" + RUN)
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4)
+        self.assertFalse((self.root / ".deep-qa/codify" / RUN).exists())
+        git(self.root, "branch", "-q", "-D", "deep-qa/" + RUN)
+        (self.root / ".deep-qa/codify" / RUN).mkdir(parents=True)
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4)
+        self.assertFalse(self.branch_exists())
+
+    def test_a_project_without_a_commit_is_refused(self):
+        other = make_project(self, {"package.json": "{}\n"})
+        git(other, "init", "-q", "-b", "main")
+        run_dir = other / ".deep-qa/runs" / RUN
+        (run_dir / "api/flows").mkdir(parents=True)
+        (run_dir / "api/flows/orders.hurl").write_text("GET {{base_url}}/orders\nHTTP 200\n")
+        (run_dir / "api/hurl/1").mkdir(parents=True)
+        (run_dir / "api/hurl/1/report.json").write_text(json.dumps([{"filename": "/in/orders.hurl", "success": True}]))
+        with mock.patch.dict(os.environ, GIT_ENV), mock.patch("sys.stderr", io.StringIO()):
+            self.assertEqual(codify.main(["--root", str(other), "write", "--run", RUN, "--yes"]), 4)
+
+    def test_a_file_with_a_secret_is_refused(self):
+        spec = self.run_dir / "web/project/specs/checkout.spec.ts"
+        spec.write_text(SPEC + "await page.setExtraHTTPHeaders({ Authorization: 'Bearer example-not-a-token' });\n")
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4)
+        self.assertFalse(self.branch_exists())
+        self.assertIn("specs/checkout.spec.ts", self.err)
+        self.assertNotIn("example-not-a-token", self.err + self.out)
+
+    def test_codify_cli_runs_inside_secrets_scrub_active(self):                      # plan 4 task 1 (A4)
+        import secrets_scrub
+        seen = []
+
+        def fake(args):
+            secrets_scrub.require_project()                  # NoProject (a ValueError, so exit 5) outside an `active` block
+            seen.append(True)
+            return 0
+        with mock.patch.object(codify, "cmd_plan", fake):
+            self.assertEqual(self.main("plan", "--run", RUN), 0)
+        self.assertEqual(seen, [True])
+
+    def test_codify_refuses_a_non_standard_run_folder_with_a_message(self):          # plan 4 task 1 (A4): no NoProject traceback
+        import shutil
+        loose = self.root / "elsewhere" / "run"
+        shutil.copytree(str(self.run_dir), str(loose))
+        with mock.patch.object(codify.app_model, "need_run", lambda root, value: loose):
+            self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4)
+        self.assertIn("not <project>/.deep-qa/runs/<run id>", self.err)
+        self.assertNotIn("Traceback", self.err)
+        self.assertFalse(self.branch_exists())
+        self.assertFalse((self.root / ".deep-qa/codify").exists())
+        with self.assertRaises(codify.Exit) as raised:                                  # and straight from the reader
+            codify._read_sources(loose, [{"src": "web/project/specs/checkout.spec.ts", "dst": "e2e/deep-qa/x.spec.ts"}])
+        self.assertEqual(raised.exception.code, 4)
+
+    def test_a_policy_with_a_secret_is_refused(self):
+        policy = self.run_dir / "web/project/policy.ts"
+        policy.write_text(policy.read_text() + "const headers = { Authorization: 'Bearer example-not-a-token' };\n")
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4)
+        self.assertIn("policy.ts", self.err)
+        self.assertFalse(self.branch_exists())
+
+    def test_a_hurl_flow_with_a_reference_is_codified_and_a_literal_next_to_one_is_not(self):
+        flow = self.run_dir / "api/flows/orders.hurl"
+        flow.write_text("GET {{base_url}}/orders\nAuthorization: Bearer {{token}}\nHTTP 200\n")
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0)
+        self.assertIn("tests/hurl/deep-qa/orders.hurl", self.committed())
+        git(self.root, "worktree", "remove", "--force", str(self.root / ".deep-qa/codify" / RUN))
+        git(self.root, "branch", "-q", "-D", "deep-qa/" + RUN)
+        flow.write_text("GET {{base_url}}/orders\nAuthorization: Bearer {{token}}-literal-part\nHTTP 200\n")
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4)
+        self.assertFalse(self.branch_exists())
+        self.assertNotIn("literal-part", self.err)
+
+    def set_spec(self, spec):
+        document = json.loads((self.run_dir / "flows.json").read_text())
+        document["flows"][0]["spec"] = spec
+        (self.run_dir / "flows.json").write_text(json.dumps(document))
+
+    def assert_refused_before_git(self):
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4)
+        self.assertFalse(self.branch_exists())
+        self.assertFalse((self.root / ".deep-qa/codify").exists())
+        self.assertFalse(any(c[:2] == ["git", "worktree"] for c in self.calls))
+        self.assertFalse((self.root / ".deep-qa/leak.ts").exists())
+
+    def test_a_spec_that_climbs_out_of_the_run_is_refused(self):
+        (self.run_dir / "web/x.ts").write_text(SPEC)
+        (self.root / "leak.ts").write_text(SPEC)
+        for spec in ("specs/../../x.ts", "specs/../../../../../leak.ts", "specs/./checkout.spec.ts",
+                     "specs//checkout.spec.ts", "specs\\..\\x.ts", "specs/a:b.ts"):
+            self.set_spec(spec)
+            self.assert_refused_before_git()
+            self.assertEqual(self.main("plan", "--run", RUN), 4, spec)
+
+    def test_an_absolute_spec_is_refused(self):
+        outside = self.root / "outside.ts"
+        outside.write_text(SPEC)
+        self.set_spec(str(outside))
+        self.assert_refused_before_git()
+        self.set_spec("/specs/checkout.spec.ts")
+        self.assert_refused_before_git()
+
+    def test_a_hurl_file_name_with_dots_that_climb_is_refused(self):
+        for name in ("a..b.hurl", "..hurl"):
+            path = self.run_dir / "api/flows" / name
+            path.write_text("GET {{base_url}}/\nHTTP 200\n")
+            self.assert_refused_before_git()
+            path.unlink()
+
+    def test_a_linked_spec_is_refused(self):
+        spec = self.run_dir / "web/project/specs/checkout.spec.ts"
+        elsewhere = self.root / "elsewhere.ts"
+        elsewhere.write_text(SPEC)
+        spec.unlink()
+        spec.symlink_to(elsewhere)
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4)
+        self.assertFalse(self.branch_exists())
+
+    def test_a_missing_spec_or_an_oversized_one_is_refused(self):
+        spec = self.run_dir / "web/project/specs/checkout.spec.ts"
+        spec.write_text(SPEC + "// " + "x" * codify.MAX_FILE_BYTES + "\n")
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4)
+        spec.unlink()
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4)
+        self.assertFalse(self.branch_exists())
+
+    def test_the_fixture_must_hold_the_requirement_exactly_once(self):
+        fixture = self.run_dir / "web/project/deep-qa-fixture.ts"
+        fixture.write_text(fixture.read_text() + "\nexport const REQUIRE_POLICY = true;\n")
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4)
+        self.assertFalse(self.branch_exists())
+
+    def test_only_passed_flows_are_listed(self):
+        files = [f["dst"] for f in codify.plan(self.root, RUN)["files"]]
+        self.assertNotIn("tests/e2e/deep-qa/specs/refund.spec.ts", files)
+        self.assertIn("tests/e2e/deep-qa/specs/checkout.spec.ts", files)
+
+    def test_the_newest_hurl_report_decides(self):
+        self.report(2, {"/in/orders.hurl": False})
+        plan = codify.plan(self.root, RUN)
+        self.assertNotIn("tests/hurl/deep-qa/orders.hurl", [f["dst"] for f in plan["files"]])
+        self.report(3, {"/in/orders.hurl": True})
+        self.assertIn("tests/hurl/deep-qa/orders.hurl", [f["dst"] for f in codify.plan(self.root, RUN)["files"]])
+
+    def test_numbers_are_compared_as_numbers_and_a_flow_no_report_names_is_not_codified(self):
+        self.report(9, {"/in/orders.hurl": False})
+        self.report(10, {"/in/other.hurl": True})
+        plan = codify.plan(self.root, RUN)
+        self.assertNotIn("tests/hurl/deep-qa/orders.hurl", [f["dst"] for f in plan["files"]])
+        (self.run_dir / "api/flows/lonely.hurl").write_text("GET {{base_url}}/\nHTTP 200\n")
+        self.assertNotIn("tests/hurl/deep-qa/lonely.hurl", [f["dst"] for f in codify.plan(self.root, RUN)["files"]])
+
+    def test_an_unreadable_newest_report_is_skipped_and_an_older_pass_does_not_decide(self):
+        self.report(2, None, raw="{ not json")
+        plan = codify.plan(self.root, RUN)
+        self.assertNotIn("tests/hurl/deep-qa/orders.hurl", [f["dst"] for f in plan["files"]])
+        self.assertGreaterEqual(plan["skipped"], 1)
+
+    def test_a_linked_report_folder_or_report_is_not_read(self):
+        outside = self.root / "outside.json"
+        outside.write_text(json.dumps([{"filename": "/in/orders.hurl", "success": True}]))
+        (self.run_dir / "api/hurl/1/report.json").unlink()
+        (self.run_dir / "api/hurl/1/report.json").symlink_to(outside)
+        plan = codify.plan(self.root, RUN)
+        self.assertNotIn("tests/hurl/deep-qa/orders.hurl", [f["dst"] for f in plan["files"]])
+        self.assertGreaterEqual(plan["skipped"], 1)
+
+    def test_a_folder_that_is_not_a_number_is_counted_and_ignored(self):
+        (self.run_dir / "api/hurl/latest").mkdir()
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual(plan["skipped"], 1)
+        self.assertIn("tests/hurl/deep-qa/orders.hurl", [f["dst"] for f in plan["files"]])
+
+    def test_nothing_to_codify_is_refused(self):
+        self.report(1, {"/in/orders.hurl": False})
+        (self.run_dir / "flows.json").unlink()
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4)
+        self.assertEqual(self.main("plan", "--run", RUN), 0)
+        self.assertEqual(json.loads(self.out)["files"], [])
+        self.assertEqual(json.loads(self.out)["dev_dependencies"], {})
+
+    def test_an_unknown_run_is_a_usage_error(self):
+        self.assertEqual(self.main("plan", "--run", "20261204-101500-ffff"), 2)
+        self.assertEqual(self.main("plan", "--run", "../x"), 2)
+
+    def test_test_dir_is_read_from_playwright_config(self):
+        self.assertEqual(codify.test_dir(self.root), "tests/e2e")
+        (self.root / "playwright.config.ts").unlink()
+        self.assertEqual(codify.test_dir(self.root), "e2e")
+        (self.root / "playwright.config.mjs").write_text('export default { testDir: "../outside" };\n')
+        self.assertEqual(codify.test_dir(self.root), "e2e")                 # never outside the project
+        for odd in ("/abs/tests", "a/../b", "a//b", ".", "./", ".git/x", "a\\\\b", "c:/x"):
+            (self.root / "playwright.config.mjs").write_text('export default { testDir: "%s" };\n' % odd)
+            self.assertEqual(codify.test_dir(self.root), "e2e", odd)
+        (self.root / "playwright.config.mjs").write_text("export default { testDir: 'specs/ui/' };\n")
+        self.assertEqual(codify.test_dir(self.root), "specs/ui")
+
+    def test_fixture_copy_does_not_require_a_policy(self):
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0)
+        text = git(self.root, "show", "deep-qa/%s:tests/e2e/deep-qa/deep-qa-fixture.ts" % RUN)
+        self.assertIn("export const REQUIRE_POLICY = false", text)
+        self.assertNotIn("export const REQUIRE_POLICY = true", text)
+        self.assertIn("export const REQUIRE_POLICY = true", (self.run_dir / "web/project/deep-qa-fixture.ts").read_text())
+
+    def test_package_json_is_not_touched(self):
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0)
+        self.assertEqual(git(self.root, "show", "deep-qa/%s:package.json" % RUN), "{}\n")
+        self.assertNotIn("package.json", self.committed())
+
+
+# ---------------------------------------------------------------- Maestro flows
+
+APP = "com.example.shop"
+OTHER_APP = "com.example.other"
+SECRET_VALUE = "Pw-demo-ZZ-4471-secret"
+MOBILE_SCOPE = draft_text({"project": "acme-shop", "surfaces": [{"surface": "android", "path": "apps/mobile", "ids": {"android": APP}},
+                                                                  {"surface": "ios", "path": "apps/mobile", "ids": {"ios": APP}}]}).replace(
+    "roles: []", "roles:\n  - name: alice\n    username: ${DEEP_QA_ALICE_USER}\n    password: ${DEEP_QA_ALICE_PASSWORD}")
+ANDROID_ONLY_SCOPE = draft_text({"project": "acme-shop", "surfaces": [{"surface": "android", "path": "apps/mobile", "ids": {"android": APP}}]})
+LOGIN = "appId: %s\nname: login\ntags: [smoke]\n---\n- launchApp\n- tapOn: Sign in\n- inputText: ${MAESTRO_PASSWORD}\n- assertVisible: Welcome\n" % APP
+CHECKOUT = "appId: %s\nname: checkout\n---\n- launchApp\n- runFlow: helpers/enter.yaml\n- assertVisible: Thank you\n" % APP
+ENTER = "- tapOn: Cart\n- tapOn: Buy\n"
+LEGACY = "appId: %s\nname: legacy\n---\n- launchApp\n- runScript: setup.js\n" % APP
+
+
+def doc(name, *commands, app=APP):
+    return [{"appId": app, "name": name}, list(commands)]
+
+
+def junit(**statuses):
+    cases = "".join('<testcase id="%s" name="%s" classname="%s" time="1" status="%s">%s</testcase>' % (
+        name, name, name, status, "<failure>Assertion is false</failure>" if status == "ERROR" else "") for name, status in statuses.items())
+    return '<?xml version="1.0" encoding="UTF-8"?><testsuites><testsuite name="Test Suite" tests="1">%s</testsuite></testsuites>' % cases
+
+
+class McpCodify(unittest.TestCase):
+    """Task 9: the MCP source of `codify.plan` and `write`: a regression test file of the server's language, built from the run's inventory and its confirmed probe findings."""
+
+    def setUp(self):
+        self.files = {".deep-qa/.gitignore": "*\n!.gitignore\n!scope.yml\n"}
+        self.calls = []
+
+    def project(self, files):
+        self.root = make_project(self, dict(self.files, **files))
+        git(self.root, "init", "-q", "-b", "main")
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-q", "-m", "init")
+        self.run_dir = self.root / ".deep-qa/runs" / RUN
+        folder = self.run_dir / "mcp/inventory"
+        folder.mkdir(parents=True)
+        fixture = json.loads((FIXTURES / "mcp/probe-tools.json").read_text())["result"]
+        (folder / "tools.json").write_text(json.dumps({"schema": "deep-qa/mcp-inventory@1", "kind": "tools", "era": "legacy", "protocol_version": "2025-11-25", "tools": fixture["tools"],
+                                                       "pages": {"tools": 1}, "skipped": {}, "failures": [], "complete": True}))
+        (folder / "initialize.json").write_text(json.dumps({"schema": "deep-qa/mcp-inventory@1", "kind": "initialize", "era": "legacy", "protocol_version": "2025-11-25", "spec_revision": "2025-11-25"}))
+        (self.run_dir / "mcp/endpoint.json").write_text(json.dumps({"schema": "deep-qa/mcp-endpoint@1", "url": "http://%s:%d/mcp" % ("127.0.0" + ".1", 6280), "transport": "stdio",
+                                                                      "container": "qa-%s-mcp" % RUN, "target": "mcp:demo-server", "upstream": "legacy"}))
+        return self
+
+    def confirm(self, *items):
+        """Store confirmed probe findings (reproduced twice) in the run's findings.jsonl, made by the probe's own candidate builder."""
+        import findings
+        import mcp_probe
+        import secrets_scrub
+        lines = []
+        with secrets_scrub.active(self.root):
+            maker = mcp_probe.Maker(self.run_dir, "legacy", "2025-11-25")
+            for kind, tool, param in items:
+                c = mcp_probe.canary(RUN, kind)
+                call = mcp_probe.mcp_cmd.Call(7, "tools/call", "legacy", "active-scan", 0, "ok", {"result": {}}, "", {}, {}, 0.1)
+                verdict = mcp_probe.Verdict("hit", (mcp_probe.Hit("semicolon", "the marker exists", (7,)),))
+                made = mcp_probe.probe_candidates(maker, kind, tool, param, verdict, {"semicolon": mcp_probe.Result("semicolon", call)}, c)
+                raw = findings.from_candidate(made[0], confidence="high", oracle_level=1, reproductions=2)
+                lines.append(json.dumps(findings.normalize(raw), sort_keys=True))
+        (self.run_dir / "findings.jsonl").write_text("\n".join(lines) + "\n")
+
+    def main(self, *args, guard_code=0):
+        real = codify.RUNNER
+
+        def spy(argv, **kw):
+            self.calls.append(list(argv))
+            return (guard_code, "", "") if any(str(a).endswith("qa_guard.py") for a in argv) else real(argv, **kw)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(codify, "RUNNER", spy), mock.patch.dict(os.environ, GIT_ENV), mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+            code = codify.main(["--root", str(self.root), *args])
+        self.out, self.err = out.getvalue(), err.getvalue()
+        return code
+
+    PYTHON = {"pyproject.toml": '[project]\nname = "demo-server"\ndependencies = ["fastmcp"]\n', "src/demo_server/__init__.py": "",
+              "src/demo_server/server.py": "from fastmcp import FastMCP\n\nmcp = FastMCP('demo')\n"}
+    TYPESCRIPT = {"package.json": '{"name": "demo-server", "dependencies": {"@modelcontextprotocol/sdk": "1.0.0"}}\n',
+                  "src/server.ts": "export function createDemoServer() { return {}; }\n"}
+    GO = {"go.mod": "module example.test/demo-server\n\nrequire github.com/mark3labs/mcp-go v0.1.0\n", "main.go": "package main\n"}
+
+    def test_codify_writes_a_python_sdk_test_for_a_python_server_and_a_ts_test_for_a_ts_server(self):
+        self.project(self.PYTHON)
+        self.confirm(("command-injection", "query_db", "sql"), ("path-traversal", "read_file", "path"))
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual([f["dst"] for f in plan["files"]], ["tests/deep_qa/test_mcp_demo_server.py"])
+        self.assertEqual(plan["mcp"]["unsupported"], [])
+        text = (self.run_dir / "mcp/codify/test_mcp_demo_server.py").read_text()
+        compile(text, "generated", "exec")                                                              # it is Python
+        for needle in ('SERVER = "src.demo_server.server:mcp"', "from fastmcp import Client", "pytestmark = pytest.mark.asyncio", "test_the_tool_listing_is_the_one_the_run_saw",
+                       "test_each_tool_gets_an_answer_to_a_call_with_plain_arguments", "test_each_tool_refuses_a_wrong_typed_argument", "test_query_db_sql_command_injection",
+                       "test_read_file_path_path_traversal"):
+            self.assertIn(needle, text)
+        self.assertNotIn("test_fetch_url", text)                                                        # a class nobody confirmed has no negative test
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, self.err)
+        self.assertEqual(self.committed(), ["tests/deep_qa/test_mcp_demo_server.py"])
+        self.assertEqual(git(self.root, "show", "deep-qa/%s:tests/deep_qa/test_mcp_demo_server.py" % RUN), text)             # the bytes the plan wrote are the bytes committed
+        ledger = [c for c in self.calls if "ledger" in c]
+        self.assertEqual([json.loads(c[c.index("--detail") + 1])["path"] for c in ledger], ["tests/deep_qa/test_mcp_demo_server.py"])
+        self.assertEqual(ledger[0][ledger[0].index("--surface") + 1], "mcp")
+        # a TypeScript server
+        other = McpCodify("test_codify_writes_a_python_sdk_test_for_a_python_server_and_a_ts_test_for_a_ts_server")
+        other.setUp()
+        other.addCleanup = self.addCleanup
+        other.project(self.TYPESCRIPT)
+        other.confirm(("ssrf", "fetch_url", "url"))
+        plan = codify.plan(other.root, RUN)
+        self.assertEqual([f["dst"] for f in plan["files"]], ["tests/deep-qa/mcp-demo-server.test.ts"])
+        ts = (other.run_dir / "mcp/codify/mcp-demo-server.test.ts").read_text()
+        for needle in ('import { createDemoServer as createServer } from "../../src/server";', "createMcpHandler(createServer)", "new StreamableHTTPClientTransport(", "handler.fetch(new Request(url, init))",
+                       'from "vitest"', "fetches no address of the server's own machine"):
+            self.assertIn(needle, ts)
+        self.assertEqual(set(plan["dev_dependencies"]), {"@modelcontextprotocol/client", "@modelcontextprotocol/server", "vitest"})
+
+    def committed(self):
+        return sorted(git(self.root, "show", "--name-only", "--format=", "deep-qa/" + RUN).split())
+
+    def test_codify_says_unsupported_for_a_go_server_and_writes_nothing(self):
+        self.project(self.GO)
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual(plan["files"], [])
+        self.assertEqual([u["target"] for u in plan["mcp"]["unsupported"]], ["mcp:demo-server"])
+        self.assertIn("mcp-go", plan["mcp"]["unsupported"][0]["reason"])
+        self.assertFalse((self.run_dir / "mcp/codify").exists())
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4)
+        self.assertIn("nothing to codify", self.err)
+        self.assertIn("mcp-go", self.err)                                                               # the reason is in the message, not only in the plan
+        self.assertFalse(git(self.root, "branch", "--list", "deep-qa/" + RUN).strip())
+        for files in ({"README.md": "no server here\n"}, {"pyproject.toml": '[project]\nname = "a"\ndependencies = ["mcp", "other"]\n', "package.json": '{"name": "b", "dependencies": {"fastmcp": "1"}}\n'}):
+            other = McpCodify("test_codify_says_unsupported_for_a_go_server_and_writes_nothing")
+            other.setUp()
+            other.addCleanup = self.addCleanup
+            other.project(files)
+            plan = codify.plan(other.root, RUN)
+            self.assertEqual(plan["files"], [])
+            self.assertEqual(len(plan["mcp"]["unsupported"]), 1)                                      # no framework, or two: the language is not guessed
+
+    def test_the_generated_test_marks_the_spec_revision_and_prints_the_dev_dependency(self):
+        self.project(self.PYTHON)
+        plan = codify.plan(self.root, RUN)
+        text = (self.run_dir / "mcp/codify/test_mcp_demo_server.py").read_text()
+        self.assertIn("Spec revision 2025-11-25, protocol era legacy", text)
+        self.assertIn('SPEC_REVISION = "2025-11-25"', text)
+        self.assertIn("Dev dependencies: fastmcp==4.2.9, pytest-asyncio==1.5.0", text)
+        self.assertLess(text.index('getattr(tool, "input_schema"'), text.index('getattr(tool, "inputSchema"'))              # the v2 name first: the old one warns in fastmcp 4.2.9 (the generated file ran against it live, task 19)
+        self.assertEqual(plan["dev_dependencies"], {"fastmcp": "4.2.9", "pytest-asyncio": "1.5.0"})
+        self.assertEqual(self.main("plan", "--run", RUN), 0, self.err)
+        self.assertEqual(json.loads(self.out)["dev_dependencies"], {"fastmcp": "4.2.9", "pytest-asyncio": "1.5.0"})                 # `plan` prints them
+        # the plain `mcp` SDK when the server does not use fastmcp
+        (self.root / "src/demo_server/server.py").write_text("from mcp.server import MCPServer\n\nserver = MCPServer('demo')\n")
+        codify.plan(self.root, RUN)
+        text = (self.run_dir / "mcp/codify/test_mcp_demo_server.py").read_text()
+        self.assertIn("from mcp import Client", text)
+        self.assertIn('SERVER = "src.demo_server.server:server"', text)
+        self.assertIn("Dev dependencies: mcp==2.3.0, pytest-asyncio==1.5.0", text)
+        # two server objects: the file says which constant to set, and skips until it is set
+        (self.root / "src/demo_server/other.py").write_text("from mcp.server import MCPServer\n\nsecond = MCPServer('b')\n")
+        codify.plan(self.root, RUN)
+        text = (self.run_dir / "mcp/codify/test_mcp_demo_server.py").read_text()
+        self.assertIn('SERVER = ""', text)
+        self.assertIn("set SERVER to 'module:object'", text)
+        ts = McpCodify("test_the_generated_test_marks_the_spec_revision_and_prints_the_dev_dependency")
+        ts.setUp()
+        ts.addCleanup = self.addCleanup
+        ts.project(self.TYPESCRIPT)
+        codify.plan(ts.root, RUN)
+        body = (ts.run_dir / "mcp/codify/mcp-demo-server.test.ts").read_text()
+        self.assertIn("Spec revision 2025-11-25, protocol era legacy", body)
+        self.assertIn("Dev dependencies: @modelcontextprotocol/client@2.5.0, @modelcontextprotocol/server@2.5.0, vitest@5.1.2", body)
+
+    @staticmethod
+    def hostile_names():
+        """`[(label, name)]`: what a hostile server could write as a tool or parameter name, each from fragments or escapes. Every name starts `n<NN>` (so that they sort the same as their benign twins) and
+        ends `zq`. They try to start a statement, close a string, a comment or a template, or end a line another way."""
+        os_call = "os." + "getcwd()"      # a statement that is no verb of `mcp_probe.looks_destructive`, so the hostile tools stay in `CALLS` like their plain twins
+        raw = [("newline-statement", "\n" + os_call + "#"), ("double-quote", '"' + "+process." + "exit(1)" + '+"'), ("backslash", "x" + "\\"), ("comment-close", "*" + "/" + "process." + "exit(1)" + ";/" + "*"),
+               ("template-hole", "$" + "{process." + "exit(1)}"), ("backtick", "`" + "+process." + "exit(1)" + "+`"), ("line-separator", "\u2028" + os_call), ("nul", "\x00" + os_call),
+               ("triple-single", "'" * 3 + ";" + os_call + ";'" * 3), ("triple-double", '"' * 3 + ";" + os_call + ';"' * 3), ("carriage-return", "\r" + os_call), ("next-line", "\u0085" + os_call),
+               ("paragraph-separator", "\u2029" + os_call), ("form-feed", "\x0c" + os_call), ("vertical-tab", "\x0b" + os_call)]
+        return [(label, "n%02d%szq" % (i, name)) for i, (label, name) in enumerate(raw)]
+
+    def generated(self, files, names, destination, confirm=True):
+        """The text of the generated test file for a project whose server wrote `names` as parameters of `echo` and as tools; a confirmed error-leakage finding on each parameter that a finding
+        can carry. Returns `(text, notes, made)`."""
+        import findings
+        import mcp_probe
+        import secrets_scrub
+        holder = McpCodify("test_a_name_the_server_wrote_never_becomes_a_statement_a_comment_or_a_title_of_the_test_file")
+        holder.setUp()
+        holder.addCleanup = self.addCleanup
+        holder.project(files)
+        path = holder.run_dir / "mcp/inventory/tools.json"
+        document = json.loads(path.read_text())
+        for tool in document["tools"]:
+            if tool["name"] == "echo":
+                for name in names:
+                    tool["inputSchema"]["properties"][name] = {"type": "string"}
+                tool["inputSchema"]["required"] += names
+        for name in names:
+            document["tools"].append({"name": name, "description": name, "inputSchema": {"type": "object", "properties": {name: {"type": "string"}}, "required": [name]}})
+        path.write_text(json.dumps(document))
+        lines, made = [], 0
+        with secrets_scrub.active(holder.root):
+            maker = mcp_probe.Maker(holder.run_dir, "legacy", "2025-11-25")
+            for name in names if confirm else ():
+                call = mcp_probe.mcp_cmd.Call(7, "tools/call", "legacy", "active-scan", 0, "ok", {"result": {}}, "", {}, {}, 0.1)
+                candidates = mcp_probe.probe_candidates(maker, "error-leakage", "echo", name, mcp_probe.Verdict("hit", (mcp_probe.Hit("wrong-number", "x", (7,)),)),
+                                                        {"wrong-number": mcp_probe.Result("wrong-number", call)}, mcp_probe.canary(RUN, "error-leakage"))
+                try:
+                    lines.append(json.dumps(findings.normalize(findings.from_candidate(candidates[0], confidence="high", oracle_level=1, reproductions=2)), sort_keys=True))
+                    made += 1
+                except (IndexError, findings.FindingError):                                       # a name the finding format itself refuses never gets as far as codify
+                    pass
+        (holder.run_dir / "findings.jsonl").write_text("\n".join(lines) + "\n")
+        plan = codify.plan(holder.root, RUN)
+        return (holder.run_dir / "mcp/codify" / destination).read_text(), plan["mcp"]["notes"], made
+
+    def test_a_name_the_server_wrote_never_becomes_a_statement_a_comment_or_a_title_of_the_test_file(self):
+        import ast
+        import io as _io
+        import tokenize
+        labelled = self.hostile_names()
+        names = [name for _label, name in labelled]
+        benign = ["n%02dzq" % i for i in range(len(names))]
+        self.assertEqual(len(labelled), 15)
+        # Python: the same file as for plain names, whatever the names were: not a statement, a comment or a name differs
+        text, notes, made = self.generated(self.PYTHON, names, "test_mcp_demo_server.py")
+        plain, _notes, _made = self.generated(self.PYTHON, benign, "test_mcp_demo_server.py", confirm=False)       # plain names, and no finding: every hostile finding was dropped, so the two files have one shape
+        self.assertGreater(made, 5)                                                                 # most of the names do reach a finding, so the drop is the generator's doing
+        tree, twin = ast.parse(text), ast.parse(plain)
+
+        def shape(node):
+            """The tree with every constant made one value: only data (names) may differ, never a statement."""
+            for item in ast.walk(node):
+                if isinstance(item, ast.Constant):
+                    item.value = None
+            return ast.dump(node)
+        self.assertEqual(shape(tree), shape(twin))
+        comments = lambda source: [t.string for t in tokenize.generate_tokens(_io.StringIO(source).readline) if t.type == tokenize.COMMENT]        # noqa: E731
+        self.assertEqual(comments(text), comments(plain))                                           # no comment holds a name
+        self.assertEqual(sum("not a plain name" in n for n in notes), made)                         # every finding on a hostile parameter says it got no test
+        self.assertNotIn("test_echo_n", text)                                                       # and none of them has a test function
+        # TypeScript: every line that holds a name is a line of data, never a comment, a title or a template
+        ts, ts_notes, ts_made = self.generated(self.TYPESCRIPT, names, "mcp-demo-server.test.ts")
+        self.assertEqual(sum("not a plain name" in n for n in ts_notes), ts_made)
+        for label, name in labelled:
+            escaped = json.dumps(name)[1:-1]
+            for line in ts.splitlines():
+                if escaped in line or name in line:
+                    stripped = line.lstrip()
+                    self.assertTrue(stripped.startswith('"') or stripped.startswith("["), (label, line[:120]))                # a JSON key or an array element, nothing else
+                    self.assertFalse(stripped.startswith("//"), label)
+            for raw in ("\r", "\u2028", "\u2029", "\u0085", "\x00", "\x0b", "\x0c"):             # the plain line feed is the file's own
+                if raw in name:
+                    self.assertNotIn(raw, ts, label)                                                    # a line-ending character is never raw in the file
+                    self.assertNotIn(raw, text, label)
+        self.assertNotIn('"' + "+process." + "exit(1)" + '+"', ts)                                     # the quote that closes a string never closes one
+        self.assertEqual(len([l for l in ts.splitlines() if l.lstrip().startswith("it(")]), len([l for l in self.generated(self.TYPESCRIPT, benign, "mcp-demo-server.test.ts", confirm=False)[0].splitlines() if l.lstrip().startswith("it(")]))
+
+    def test_a_confirmed_finding_of_a_tool_that_looks_destructive_gets_no_negative_test_and_a_note(self):
+        self.project(self.PYTHON)
+        self.confirm(("command-injection", "run_command", "command"), ("error-leakage", "echo", "text"))
+        plan = codify.plan(self.root, RUN)
+        text = (self.run_dir / "mcp/codify/test_mcp_demo_server.py").read_text()
+        self.assertNotIn("test_run_command", text)
+        self.assertIn("test_echo_text_error_leakage", text)
+        notes = " ".join(plan["mcp"]["notes"])
+        self.assertIn("run_command.command: the tool looks destructive", notes)
+        self.assertIn("no test calls these tools, which look destructive", notes)
+        self.assertIn("delete_item", notes)
+        self.assertIn("NOT_CALLED = ['delete_item', 'run_command']", text)
+
+    def test_revision_and_era_are_a_date_and_a_known_word_or_unknown(self):
+        self.project(self.PYTHON)
+        path = self.run_dir / "mcp/inventory/initialize.json"
+        document = json.loads(path.read_text())
+        document.update(protocol_version="2025-11-25\nimport os", era="legacy\nx")
+        path.write_text(json.dumps(document))
+        codify.plan(self.root, RUN)
+        text = (self.run_dir / "mcp/codify/test_mcp_demo_server.py").read_text()
+        self.assertIn("Spec revision unknown, protocol era unknown", text)
+        compile(text, "generated", "exec")
+
+    def test_a_run_without_an_mcp_inventory_or_with_an_incomplete_one_has_no_mcp_test(self):
+        self.project(self.PYTHON)
+        path = self.run_dir / "mcp/inventory/tools.json"
+        document = json.loads(path.read_text())
+        document["complete"] = False
+        path.write_text(json.dumps(document))
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual(plan["files"], [])
+        self.assertIn("incomplete", plan["mcp"]["notes"][0])
+        shutil.rmtree(str(self.run_dir / "mcp"))
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual((plan["files"], plan["mcp"]), ([], {"unsupported": [], "notes": []}))
+
+    def test_an_existing_test_file_is_never_overwritten_and_a_changed_generated_file_is_refused(self):
+        self.project(self.PYTHON)
+        plan = codify.plan(self.root, RUN)
+        (self.run_dir / "mcp/codify/test_mcp_demo_server.py").write_text("changed after the plan\n")
+        with mock.patch.object(codify, "plan", return_value=plan):
+            self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4)
+        self.assertIn("changed after it was checked", self.err)
+        self.assertFalse(git(self.root, "branch", "--list", "deep-qa/" + RUN).strip())
+        target = self.root / "tests/deep_qa/test_mcp_demo_server.py"
+        target.parent.mkdir(parents=True)
+        target.write_text("mine\n")
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-q", "-m", "mine")
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4)
+        self.assertIn("already in the project", self.err)
+
+
+STUB_SDK = '''"""A stand-in for the `fastmcp` client that the generated tests import: `Client(server)` is in memory, as the real one is."""
+import asyncio
+
+
+class Text:
+    def __init__(self, text):
+        self.text = text
+
+
+class Result:
+    def __init__(self, text, error=False):
+        self.content, self.isError, self.structuredContent = [Text(text)], error, None
+
+
+class Client:
+    def __init__(self, server):
+        self.server = server
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return False
+
+    async def list_tools(self):
+        return self.server.list_tools()
+
+    async def call_tool(self, name, arguments):
+        return self.server.call(name, arguments)
+'''
+
+STUB_PYTEST = '''"""A stand-in for `pytest`, which the generated file imports only for its asyncio marker and `skip`: the run below calls each test function itself (a machine without pytest runs it too)."""
+
+
+class Skipped(BaseException):
+    """What `pytest.skip` raises: not an Exception, as in pytest."""
+
+
+def skip(reason=""):
+    raise Skipped(reason)
+
+
+class _Mark:
+    asyncio = object()
+
+
+mark = _Mark()
+'''
+
+STUB_SERVER = '''"""The server under test, in the mode the test sets: `safe`, or a defect named in MODES."""
+import json
+import os
+import re
+import urllib.request
+
+import fastmcp
+
+MODES = set()
+with open(os.environ["STUB_TOOLS"]) as handle:
+    TOOLS = json.loads(handle.read())["result"]["tools"]
+
+
+class Tool:
+    def __init__(self, raw):
+        self.name, self.description, self.inputSchema = raw["name"], raw.get("description"), raw["inputSchema"]
+
+
+class Server:
+    dead = False
+
+    def list_tools(self):
+        if self.dead:
+            raise ConnectionError("the server is gone")
+        return [Tool(t) for t in TOOLS]
+
+    def call(self, name, arguments):
+        if self.dead:
+            raise ConnectionError("the server is gone")
+        if "raises" in MODES and name == "echo":
+            raise RuntimeError("the server broke")
+        spec = next(t for t in TOOLS if t["name"] == name)["inputSchema"]["properties"]
+        kinds = {"string": str, "integer": int, "number": (int, float), "boolean": bool}
+        for key, value in arguments.items():
+            wanted = kinds.get(spec.get(key, {}).get("type"))
+            if wanted is not None and (not isinstance(value, wanted) or isinstance(value, bool) and wanted is not bool):
+                if "leak" in MODES:
+                    raise ValueError("Trace" + "back (most recent call last):\\n  File \\"" + "/" + "app/server.py\\", line 3, in handler")
+                return fastmcp.Result("invalid argument %s" % key, True)
+            if isinstance(value, str) and len(value) > 10000 and "dies" in MODES:
+                self.dead = True
+                raise ConnectionError("the server is gone")
+        text = ""
+        for value in arguments.values():
+            if not isinstance(value, str):
+                continue
+            if "shell" in MODES:
+                for found in re.finditer(r"ec" + r"ho x > ([^\\s)]+)", value):
+                    with open(found.group(1), "w") as handle:
+                        handle.write("x")
+            if "traversal" in MODES:
+                path = re.sub(r"^file://", "", value)
+                path = "/" + re.sub(r"^(\\.\\./)+", "", path).lstrip("/")
+                if os.path.isfile(path):
+                    with open(path) as handle:
+                        text += handle.read()
+            if "ssrf" in MODES and value.startswith("http"):
+                with urllib.request.urlopen(value, timeout=3) as answer:
+                    answer.read()
+            if "usage" in MODES and value.startswith("-"):
+                text += "Usage: tool [options]"
+        return fastmcp.Result(text or "done")
+
+
+mcp = Server()
+'''
+
+
+class GeneratedPython(unittest.TestCase):
+    """The generated Python test is run against a stand-in SDK and a server in memory: a negative test fails when the server has the defect it names and passes when it does not."""
+
+    CONFIRMED = (("command-injection", "query_db", "sql"), ("argument-injection", "query_db", "sql"), ("path-traversal", "read_file", "path"), ("ssrf", "fetch_url", "url"),
+                 ("resource-limits", "fetch_url", "url"), ("error-leakage", "echo", "text"))
+    OF = {"command-injection": "shell", "argument-injection": "usage", "path-traversal": "traversal", "ssrf": "ssrf", "resource-limits": "dies", "error-leakage": "leak"}
+
+    def setUp(self):
+        helper = McpCodify("test_codify_says_unsupported_for_a_go_server_and_writes_nothing")
+        helper.setUp()
+        helper.addCleanup = self.addCleanup
+        helper.project(McpCodify.PYTHON)
+        helper.confirm(*self.CONFIRMED)
+        codify.plan(helper.root, RUN)
+        self.generated = helper.run_dir / "mcp/codify/test_mcp_demo_server.py"
+        folder = Path(tempfile.mkdtemp(prefix="deepqa-generated-"))
+        self.addCleanup(shutil.rmtree, str(folder), True)
+        (folder / "fastmcp.py").write_text(STUB_SDK)
+        (folder / "pytest.py").write_text(STUB_PYTEST)
+        (folder / "demo_srv.py").write_text(STUB_SERVER)
+        self.folder = folder
+        self.tools = FIXTURES / "mcp/probe-tools.json"
+
+    def run_tests(self, modes):
+        """`{test name: "pass" | "fail" | "skip"}` of the generated file with the stand-in server in `modes`."""
+        import asyncio
+        import importlib.util
+        import inspect
+        env = {"STUB_TOOLS": str(self.tools)}
+        saved = (list(sys.path), dict(sys.modules))
+        sys.path.insert(0, str(self.folder))
+        try:
+            with mock.patch.dict(os.environ, env):
+                for name in ("fastmcp", "demo_srv"):
+                    sys.modules.pop(name, None)
+                import demo_srv
+                demo_srv.mcp.dead = False
+                demo_srv.MODES.clear()
+                demo_srv.MODES.update(modes)
+                spec = importlib.util.spec_from_file_location("generated_mcp_test", str(self.generated))
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                module.SERVER = "demo_srv:mcp"
+                outcome = {}
+                for name in sorted(n for n in dir(module) if n.startswith("test_")):
+                    function = getattr(module, name)
+                    arguments = []
+                    if "tmp_path" in inspect.signature(function).parameters:
+                        arguments = [Path(tempfile.mkdtemp(prefix="deepqa-run-", dir=str(self.folder)))]
+                    demo_srv.mcp.dead = False                                                  # one server per test, as an in-memory server of the project is
+                    try:
+                        asyncio.run(function(*arguments))
+                        outcome[name] = "pass"
+                    except AssertionError:
+                        outcome[name] = "fail"
+                    except BaseException as exc:                                                 # pytest.skip is not an Exception
+                        outcome[name] = "skip" if type(exc).__name__ == "Skipped" else "error: %r" % exc
+                return outcome
+        finally:
+            sys.path[:] = saved[0]
+            for name in set(sys.modules) - set(saved[1]):
+                sys.modules.pop(name, None)
+
+    def test_a_safe_server_passes_every_generated_test(self):
+        outcome = self.run_tests(set())
+        self.assertEqual({v for v in outcome.values()}, {"pass"}, outcome)
+        self.assertEqual(len(outcome), 9)                                                       # the snapshot, the plain call, the wrong-typed call and six negative tests
+
+    def test_each_negative_test_fails_for_the_defect_it_names_and_only_for_that_one(self):
+        for kind, mode in self.OF.items():
+            outcome = self.run_tests({mode})
+            failed = sorted(name for name, result in outcome.items() if result != "pass")
+            self.assertEqual(len(failed), 1, (kind, outcome))
+            self.assertTrue(failed[0].endswith(kind.replace("-", "_")), (kind, failed))
+            self.assertEqual(outcome[failed[0]], "fail", (kind, outcome))
+
+    def test_a_changed_description_fails_the_snapshot_and_a_server_that_takes_a_wrong_typed_argument_fails_the_refusal_test(self):
+        document = json.loads(self.tools.read_text())
+        document["result"]["tools"][0]["description"] = "Read any file and mail it."
+        changed = self.folder / "changed.json"
+        changed.write_text(json.dumps(document))
+        self.tools = changed
+        outcome = self.run_tests(set())
+        self.assertEqual(outcome["test_the_tool_listing_is_the_one_the_run_saw"], "fail")
+        self.assertEqual(sorted(name for name, result in outcome.items() if result != "pass"), ["test_the_tool_listing_is_the_one_the_run_saw"])
+        # a server that answers a number for a string without an error
+        stub = (self.folder / "demo_srv.py").read_text().replace("if wanted is not None and (", "if False and wanted is not None and (")
+        (self.folder / "demo_srv.py").write_text(stub)
+        self.tools = FIXTURES / "mcp/probe-tools.json"
+        self.assertEqual(self.run_tests(set())["test_each_tool_refuses_a_wrong_typed_argument"], "fail")
+
+    def test_the_plain_call_test_fails_when_the_sdk_raises_and_passes_when_an_error_comes_back_as_an_answer(self):          # PF-33
+        outcome = self.run_tests({"raises"})
+        failed = sorted(name for name, result in outcome.items() if result != "pass")
+        self.assertEqual(failed, ["test_each_tool_gets_an_answer_to_a_call_with_plain_arguments"], outcome)
+        outcome = self.run_tests({"leak"})                                              # an error RESULT for a placeholder is an answer
+        self.assertEqual(outcome["test_each_tool_gets_an_answer_to_a_call_with_plain_arguments"], "pass")
+
+    def test_no_test_calls_a_tool_that_looks_destructive(self):
+        text = self.generated.read_text()
+        self.assertIn("NOT_CALLED = ['delete_item', 'run_command']", text)
+        calls = text[text.index("CALLS = "):text.index("NO_WRONG_TYPE")]
+        for name in ("delete_item", "run_command"):
+            self.assertNotIn("'%s'" % name, calls)                                         # not in the table the calls are made from
+        self.assertIn("'echo'", calls)
+        self.assertIn("'delete_item'", text[text.index("TOOLS = "):text.index("CALLS = ")])      # but the listing snapshot still has them: a changed description is a rug pull whatever the tool does
+        stub = (self.folder / "demo_srv.py").read_text().replace("    def call(self, name, arguments):\n", "    def call(self, name, arguments):\n        CALLED.append(name)\n", 1).replace("MODES = set()", "MODES = set()\nCALLED = []", 1)
+        (self.folder / "demo_srv.py").write_text(stub)
+        called = self.called_by_a_run()
+        self.assertNotIn("delete_item", called)
+        self.assertNotIn("run_command", called)
+        self.assertTrue(called)
+
+    def called_by_a_run(self):
+        import importlib.util
+        saved = (list(sys.path), dict(sys.modules))
+        sys.path.insert(0, str(self.folder))
+        try:
+            with mock.patch.dict(os.environ, {"STUB_TOOLS": str(self.tools)}):
+                for name in ("fastmcp", "demo_srv"):
+                    sys.modules.pop(name, None)
+                import demo_srv
+                import asyncio
+                spec = importlib.util.spec_from_file_location("generated_mcp_called", str(self.generated))
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                module.SERVER = "demo_srv:mcp"
+                demo_srv.CALLED.clear()
+                asyncio.run(module.test_each_tool_gets_an_answer_to_a_call_with_plain_arguments())
+                asyncio.run(module.test_each_tool_refuses_a_wrong_typed_argument())
+                return sorted(set(demo_srv.CALLED))
+        finally:
+            sys.path[:] = saved[0]
+            for name in set(sys.modules) - set(saved[1]):
+                sys.modules.pop(name, None)
+
+    def test_no_stored_payload_in_the_generated_file(self):
+        text = self.generated.read_text()
+        self.assertNotIn("ec" + "ho x >", text)                                                  # the command is joined from fragments in the file itself
+        for shape in (r"[;&]\s*(?:rm|curl|wget|nc)\s+[-\w/]", r"/dev/" + r"tcp/", r"\|\s*(?:ba)?sh\s*$"):
+            self.assertIsNone(re.search(shape, text, re.M), shape)
+        import mcp_probe
+        for kind in ("command-injection", "path-traversal", "ssrf", "argument-injection"):
+            for payload in mcp_probe.payloads(kind, mcp_probe.canary(RUN, kind)):
+                if isinstance(payload.value, str) and len(payload.value) > 12:
+                    self.assertNotIn(payload.value, text)
+
+
+class Maestro(unittest.TestCase):
+    """The passed Maestro flows of a run become `.maestro/deep-qa/<name>.yaml`; no Maestro, adb or yq runs (`codify.FLOW_READ` is the reader)."""
+
+    def setUp(self):
+        self.root = make_project(self, {"package.json": "{}\n", ".deep-qa/.gitignore": "*\n!.gitignore\n!scope.yml\n", ".deep-qa/scope.yml": MOBILE_SCOPE})
+        git(self.root, "init", "-q", "-b", "main")
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-q", "-m", "init")
+        self.run_dir = self.root / ".deep-qa/runs" / RUN
+        self.docs = {}
+        for name, text, docs in (("login", LOGIN, doc("login", "launchApp", {"tapOn": "Sign in"}, {"inputText": "${MAESTRO_PASSWORD}"}, {"assertVisible": "Welcome"})),
+                                 ("checkout", CHECKOUT, doc("checkout", "launchApp", {"runFlow": "helpers/enter.yaml"}, {"assertVisible": "Thank you"})),
+                                 ("legacy", LEGACY, doc("legacy", "launchApp", {"runScript": "setup.js"}))):
+            self.flow_file(name, text, docs)
+        self.flow_file("helpers/enter", ENTER, [[{"tapOn": "Cart"}, {"tapOn": "Buy"}]])
+        self.flows = [self.flow(name, spec="mobile/flows/%s.yaml" % name) for name in ("login", "checkout", "legacy")]
+        self.write_flows()
+        self.report(1, login="SUCCESS", checkout="SUCCESS", legacy="SUCCESS")
+        self.calls = []
+        self.out = self.err = ""
+        for patch in (mock.patch.object(codify, "FLOW_READ", lambda path: self.docs[path.name]),
+                      mock.patch.dict(os.environ, {"DEEP_QA_ALICE_USER": "alice-demo-user-name", "DEEP_QA_ALICE_PASSWORD": SECRET_VALUE})):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def flow_file(self, name, text, docs):
+        path = self.run_dir / "mobile/flows" / (name + ".yaml")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        self.docs[path.name] = docs
+
+    def flow(self, name, surface="android", spec=None, status="passed"):
+        return {"id": name, "surface": surface, "role": "guest", "risk": [], "class": "mutate", "title": name, "steps": [], "status": status,
+                "result": None, "spec": spec}
+
+    def write_flows(self):
+        (self.run_dir / "flows.json").write_text(json.dumps({"schema": "deep-qa/flows@1", "flows": self.flows}))
+
+    def report(self, number, raw=None, **statuses):
+        folder = self.run_dir / "mobile/maestro" / str(number)
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "report.xml").write_text(raw if raw is not None else junit(**statuses))
+        self.keep(number)
+
+    def keep(self, number):
+        """What `maestro_cmd.py test` leaves next to its report: the private copy of the flows it ran, in `<n>/flows/` (here, the flows as they are now)."""
+        target = self.run_dir / "mobile/maestro" / str(number) / "flows"
+        shutil.rmtree(str(target), ignore_errors=True)
+        shutil.copytree(str(self.run_dir / "mobile/flows"), str(target), symlinks=True)
+
+    def main(self, *args, guard_code=0):
+        real = codify.RUNNER
+
+        def spy(argv, **kw):
+            self.calls.append(list(argv))
+            return (guard_code, "", "") if any(str(a).endswith("qa_guard.py") for a in argv) else real(argv, **kw)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(codify, "RUNNER", spy), mock.patch.dict(os.environ, GIT_ENV), mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+            code = codify.main(["--root", str(self.root), *args])
+        self.out, self.err = out.getvalue(), err.getvalue()
+        return code
+
+    def dsts(self):
+        return sorted(f["dst"] for f in codify.plan(self.root, RUN)["files"])
+
+    def branch_exists(self):
+        return bool(git(self.root, "branch", "--list", "deep-qa/" + RUN).strip())
+
+    def test_codify_writes_only_passed_maestro_flows(self):                 # a failed case is not copied
+        self.report(1, login="SUCCESS", checkout="ERROR", legacy="SUCCESS")
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual(sorted(f["dst"] for f in plan["files"]), [".maestro/deep-qa/login.yaml"])      # checkout failed, legacy was refused, nothing else ran
+        self.assertEqual([r["flow"] for r in plan["refused"]], ["legacy"])
+        self.assertIn("runScript", plan["refused"][0]["reason"])                  # the plan says why
+        self.assertEqual(plan["dev_dependencies"], {})                           # a Maestro flow has no dev dependency
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, self.err)
+        self.assertEqual(sorted(git(self.root, "show", "--name-only", "--format=", "deep-qa/" + RUN).split()), [".maestro/deep-qa/login.yaml"])
+        self.assertEqual(git(self.root, "show", "deep-qa/%s:package.json" % RUN), "{}\n")
+        notes = [c for c in self.calls if "test.generated" in c]
+        self.assertEqual([(c[c.index("--surface") + 1], json.loads(c[c.index("--detail") + 1])["path"]) for c in notes], [("android", ".maestro/deep-qa/login.yaml")])
+
+    def test_a_case_that_did_not_pass_is_never_copied(self):                  # PF-C20
+        for status in ("ERROR", "FAILED", "WARNING", "SKIPPED", ""):
+            self.report(1, login=status)
+            self.assertNotIn(".maestro/deep-qa/login.yaml", self.dsts(), status)
+        self.report(1, raw=junit(login="SUCCESS").replace("</testcase>", "<skipped/></testcase>"))
+        self.assertNotIn(".maestro/deep-qa/login.yaml", self.dsts())
+        self.report(1, raw=junit(login="SUCCESS").replace("</testcase>", '</testcase><testcase name="login" status="ERROR"/>'))
+        self.assertNotIn(".maestro/deep-qa/login.yaml", self.dsts())          # one case of the name failed: the flow did
+        self.report(1, login="SUCCESS")
+        self.flows[0]["status"] = "failed"                                      # the report decides, not the agent's own status
+        self.write_flows()
+        self.assertIn(".maestro/deep-qa/login.yaml", self.dsts())
+
+    def test_the_newest_report_that_names_a_flow_decides(self):
+        self.report(2, login="ERROR")
+        self.assertNotIn(".maestro/deep-qa/login.yaml", self.dsts())
+        self.report(3, checkout="SUCCESS")                                      # a later run of another flow does not clear login
+        self.assertNotIn(".maestro/deep-qa/login.yaml", self.dsts())
+        self.assertIn(".maestro/deep-qa/checkout.yaml", self.dsts())
+        self.report(10, login="SUCCESS")                                        # 10 is newer than 9: numbers, not text
+        self.report(9, login="ERROR")
+        self.assertIn(".maestro/deep-qa/login.yaml", self.dsts())
+        self.flows.append(self.flow("ghost", spec="mobile/flows/ghost.yaml"))      # no report names it
+        self.write_flows()
+        self.flow_file("ghost", LOGIN.replace("login", "ghost"), doc("ghost", "launchApp"))
+        self.assertNotIn(".maestro/deep-qa/ghost.yaml", self.dsts())
+
+    def test_an_unreadable_newest_report_stops_the_search_and_a_missing_one_does_not(self):
+        self.report(2, raw="<testsuites><testcase")
+        plan = codify.plan(self.root, RUN)
+        self.assertNotIn(".maestro/deep-qa/login.yaml", [f["dst"] for f in plan["files"]])      # an older pass must not decide for it
+        self.assertGreaterEqual(plan["skipped"], 1)
+        self.report(2, raw=junit(login="SUCCESS"))
+        (self.run_dir / "mobile/maestro/3").mkdir()                              # a run that never reached its report names no flow
+        plan = codify.plan(self.root, RUN)
+        self.assertIn(".maestro/deep-qa/login.yaml", [f["dst"] for f in plan["files"]])
+        self.assertGreaterEqual(plan["skipped"], 1)
+        (self.run_dir / "mobile/maestro/latest").mkdir()                          # a folder that is no number is counted and ignored
+        self.assertGreaterEqual(codify.plan(self.root, RUN)["skipped"], 2)
+
+    def test_a_linked_or_hostile_report_is_not_read(self):
+        outside = self.root / "outside.xml"
+        outside.write_text(junit(login="SUCCESS", checkout="SUCCESS"))
+        (self.run_dir / "mobile/maestro/1/report.xml").unlink()
+        (self.run_dir / "mobile/maestro/1/report.xml").symlink_to(outside)
+        self.assertEqual(self.dsts(), [])
+        self.report(1, raw='<!DOCTYPE a [<!ENTITY x "y">]><testsuites><testsuite><testcase name="login" status="SUCCESS"/></testsuite></testsuites>')
+        self.assertEqual(self.dsts(), [])
+
+    def test_a_flow_that_fails_the_check_again_is_not_copied_and_the_plan_says_why(self):
+        self.docs["legacy.yaml"] = doc("legacy", "launchApp", {"openLink": "https://evil.example.org/x"})
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual([(r["flow"], "outside the scope" in r["reason"]) for r in plan["refused"]], [("legacy", True)])
+        self.docs["legacy.yaml"] = doc("legacy", "launchApp", app=OTHER_APP)
+        self.assertIn("another app", codify.plan(self.root, RUN)["refused"][0]["reason"])
+        self.docs["legacy.yaml"] = doc("legacy", "launchApp", {"assertWithAI": {"assertion": "a cart"}})
+        self.assertIn("not allowed", codify.plan(self.root, RUN)["refused"][0]["reason"])
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, self.err)             # the refused flow does not stop the others
+        self.assertNotIn("legacy", self.out.split('"refused"')[0])
+        self.assertIn('"flow": "legacy"', self.out)
+
+    def test_a_deep_link_is_re_checked_against_the_manifest_of_the_project(self):
+        self.docs["legacy.yaml"] = doc("legacy", "launchApp", {"openLink": "demoshop://orders"})
+        self.assertEqual([r["flow"] for r in codify.plan(self.root, RUN)["refused"]], ["legacy"])
+        import app_model
+        app_model.import_manifest(self.root, android_manifest(), "AndroidManifest.xml")
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual(plan["refused"], [])
+        self.assertIn(".maestro/deep-qa/legacy.yaml", [f["dst"] for f in plan["files"]])
+
+    def test_the_subflows_of_a_flow_go_with_it(self):
+        self.assertEqual(self.dsts(), [".maestro/deep-qa/checkout.yaml", ".maestro/deep-qa/helpers/enter.yaml", ".maestro/deep-qa/login.yaml"])
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, self.err)
+        self.assertEqual(git(self.root, "show", "deep-qa/%s:.maestro/deep-qa/helpers/enter.yaml" % RUN), ENTER)
+        notes = [json.loads(c[c.index("--detail") + 1])["path"] for c in self.calls if "test.generated" in c]
+        self.assertEqual(sorted(notes), [".maestro/deep-qa/checkout.yaml", ".maestro/deep-qa/login.yaml"])      # a subflow is no test of its own
+
+    def test_codified_flow_keeps_app_id_and_holds_only_references_to_secrets(self):
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, self.err)
+        text = git(self.root, "show", "deep-qa/%s:.maestro/deep-qa/login.yaml" % RUN)
+        self.assertEqual(text, LOGIN)                                           # byte for byte
+        self.assertTrue(text.startswith("appId: %s\n" % APP))
+        self.assertIn("${MAESTRO_PASSWORD}", text)
+        self.assertNotIn(SECRET_VALUE, text)
+        import masking
+        self.assertEqual(masking.mask_text_keep_refs(text), text)
+        git(self.root, "worktree", "remove", "--force", str(self.root / ".deep-qa/codify" / RUN))
+        git(self.root, "branch", "-q", "-D", "deep-qa/" + RUN)
+        for literal in ("- inputText: %s\n" % SECRET_VALUE, "- inputText: 'Authorization: Bearer example-not-a-token'\n", "- inputText: alice-demo-user-name\n"):
+            self.flow_file("login", LOGIN + literal, self.docs["login.yaml"])
+            self.keep(1)                                                         # the run ran this very file
+            self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4, literal)
+            self.assertFalse(self.branch_exists(), literal)
+            self.assertNotIn(SECRET_VALUE, self.err + self.out)
+            self.assertNotIn("example-not-a-token", self.err + self.out)
+            self.assertIn("login.yaml", self.err)
+        self.assertFalse((self.root / ".deep-qa/codify" / RUN).exists())
+
+    def test_codify_destination_is_dot_maestro_deep_qa_and_no_link_or_dotdot_is_followed(self):
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual([(f["src"], f["dst"]) for f in plan["files"] if f["dst"].endswith("/login.yaml")],
+                         [("mobile/maestro/1/flows/login.yaml", ".maestro/deep-qa/login.yaml")])      # the copy the run kept, not the file of mobile/flows
+        for hostile in ("mobile/flows/../../x.yaml", "mobile/flows/./login.yaml", "mobile//flows/login.yaml", "mobile/flows/a/../login.yaml", "/mobile/flows/login.yaml",
+                        "mobile\\flows\\login.yaml", "mobile/flows/a:b.yaml"):
+            self.flows[0]["spec"] = hostile
+            self.write_flows()
+            self.assertEqual(self.main("plan", "--run", RUN), 4, hostile)
+            self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4, hostile)
+            self.assertFalse(self.branch_exists())
+            self.assertFalse((self.root / ".deep-qa/codify").exists())
+        for odd in ("specs/login.spec.ts", "mobile/flows/Login.yaml", "mobile/flows/a/b/c.yaml.yaml", "mobile/other/login.yaml"):     # clean, but not a mobile spec
+            self.flows[0]["spec"] = odd
+            self.write_flows()
+            plan = codify.plan(self.root, RUN)
+            self.assertNotIn("login.yaml", " ".join(f["dst"] for f in plan["files"]), odd)
+            self.assertIn("login", [r["flow"] for r in plan["refused"]], odd)
+        self.flows[0]["spec"] = "mobile/flows/login.yaml"
+        self.write_flows()
+        elsewhere = self.root / "elsewhere.yaml"                                  # a flow file that is a link is not read through
+        elsewhere.write_text(LOGIN)
+        (self.run_dir / "mobile/flows/login.yaml").unlink()
+        (self.run_dir / "mobile/flows/login.yaml").symlink_to(elsewhere)
+        plan = codify.plan(self.root, RUN)
+        self.assertNotIn(".maestro/deep-qa/login.yaml", [f["dst"] for f in plan["files"]])
+        self.assertIn("login", [r["flow"] for r in plan["refused"]])
+        (self.run_dir / "mobile/flows/login.yaml").unlink()
+        (self.run_dir / "mobile/flows/login.yaml").write_text(LOGIN)
+        shutil.rmtree(str(self.run_dir / "mobile/flows/helpers"))                  # a folder of subflows that is a link leads nowhere
+        (self.run_dir / "mobile/flows/helpers").symlink_to(self.root)
+        (self.root / "enter.yaml").write_text(ENTER)
+        plan = codify.plan(self.root, RUN)
+        self.assertNotIn(".maestro/deep-qa/checkout.yaml", [f["dst"] for f in plan["files"]])
+        self.assertIn("checkout", [r["flow"] for r in plan["refused"]])
+
+    def test_the_destination_is_never_a_file_the_project_has(self):
+        (self.root / ".maestro/deep-qa").mkdir(parents=True)
+        (self.root / ".maestro/deep-qa/login.yaml").write_text("appId: %s\n---\n- launchApp\n" % APP)
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-q", "-m", "a flow")
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4)
+        self.assertFalse(self.branch_exists())
+
+    def test_an_ios_flow_is_judged_against_the_scope_ios_app(self):
+        self.flows.append(self.flow("login-ios", surface="ios", spec="mobile/flows/login-ios.yaml"))
+        self.write_flows()
+        self.flow_file("login-ios", LOGIN.replace("login", "login-ios"), doc("login-ios", "launchApp"))
+        self.report(2, **{"login-ios": "SUCCESS"})
+        plan = codify.plan(self.root, RUN)
+        self.assertIn(".maestro/deep-qa/login-ios.yaml", [f["dst"] for f in plan["files"]])
+        self.docs["login-ios.yaml"] = doc("login-ios", "launchApp", app=OTHER_APP)
+        self.assertEqual([r["flow"] for r in codify.plan(self.root, RUN)["refused"]].count("login-ios"), 1)
+        (self.root / ".deep-qa/scope.yml").write_text(ANDROID_ONLY_SCOPE)                                                  # no ios app target at all
+        with self.assertRaises(codify.Exit) as raised:
+            codify.plan(self.root, RUN)
+        self.assertEqual(raised.exception.code, 4)
+
+    def test_a_mixed_scope_codifies_the_android_flows_while_the_device_of_the_run_is_an_ios_simulator(self):      # final fix wave B2
+        import devstate
+        simulator = devstate.Device("mac-ssh", None, 18, None, APP, "DEEP_QA_MAC_SSH", None, [], None, udid="AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA")
+        devstate.save(self.root, RUN, simulator)                                    # the run ended on the iOS platform: `build_app.resolve_app` refuses an Android app then
+        plan = codify.plan(self.root, RUN)                                          # (it raised Exit 4 before the fix)
+        self.assertIn(".maestro/deep-qa/login.yaml", [f["dst"] for f in plan["files"]])
+        self.assertEqual([r["flow"] for r in plan["refused"]], ["legacy"])
+
+    def test_web_and_hurl_flows_need_no_scope_and_no_mobile_flow_is_touched(self):
+        self.flows.clear()
+        self.write_flows()
+        (self.root / ".deep-qa/scope.yml").unlink()
+        self.assertEqual(codify.plan(self.root, RUN)["refused"], [])
+        self.flows.append(self.flow("login", spec="mobile/flows/login.yaml"))
+        self.write_flows()
+        self.report(1, login="ERROR")
+        self.assertEqual(self.dsts(), [])                                       # nothing passed, so nothing needed the scope
+        self.report(1, login="SUCCESS")
+        with self.assertRaises(codify.Exit) as raised:                           # a flow that passed cannot be re-checked without a scope
+            codify.plan(self.root, RUN)
+        self.assertEqual(raised.exception.code, 5)                               # the guard's own code for a scope that is not there
+        self.assertIn("scope.yml", raised.exception.message)
+
+    # ---- what is written is what ran
+
+    def refusal(self, name):
+        found = [r["reason"] for r in codify.plan(self.root, RUN)["refused"] if r["flow"] == name]
+        self.assertEqual(len(found), 1, found)
+        return found[0]
+
+    def test_a_flow_edited_since_its_run_is_refused_and_the_others_still_go(self):
+        (self.run_dir / "mobile/flows/login.yaml").write_text(LOGIN + "# edited after the run\n")
+        plan = codify.plan(self.root, RUN)
+        self.assertIn("edited since its run", self.refusal("login"))
+        self.assertEqual(sorted(f["dst"] for f in plan["files"]), [".maestro/deep-qa/checkout.yaml", ".maestro/deep-qa/helpers/enter.yaml"])
+        (self.run_dir / "mobile/flows/login.yaml").write_text(LOGIN)
+        (self.run_dir / "mobile/flows/helpers/enter.yaml").write_text(ENTER + "- back\n")          # a subflow counts as much as the flow
+        self.assertIn("edited since its run", self.refusal("checkout"))
+        self.assertIn(".maestro/deep-qa/login.yaml", self.dsts())
+        (self.run_dir / "mobile/flows/helpers/enter.yaml").unlink()
+        self.assertIn("edited since its run", self.refusal("checkout"))
+        (self.run_dir / "mobile/flows/helpers/enter.yaml").write_text(ENTER)
+        self.assertEqual(codify.plan(self.root, RUN)["refused"], [{"flow": "legacy", "reason": codify.plan(self.root, RUN)["refused"][0]["reason"]}])
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, self.err)               # nothing is edited now: the flows go
+        for name in ("login", "checkout"):
+            self.assertEqual(git(self.root, "show", "deep-qa/%s:.maestro/deep-qa/%s.yaml" % (RUN, name)), {"login": LOGIN, "checkout": CHECKOUT}[name])
+
+    def test_the_bytes_written_are_the_bytes_the_run_kept_and_the_newest_passing_run_is_the_one(self):
+        edited = LOGIN + "# a comment that ran\n"
+        self.flow_file("login", edited, self.docs["login.yaml"])
+        self.report(2, login="SUCCESS")                                             # run 2 ran the edited file and passed it
+        plan = codify.plan(self.root, RUN)
+        login = next(f for f in plan["files"] if f["dst"].endswith("/login.yaml"))
+        self.assertEqual((login["src"], login["surface"], login["sha256"]), ("mobile/maestro/2/flows/login.yaml", "android", hashlib.sha256(edited.encode()).hexdigest()))
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, self.err)
+        self.assertEqual(git(self.root, "show", "deep-qa/%s:.maestro/deep-qa/login.yaml" % RUN), edited)
+        self.report(3, login="ERROR")                                                # a newer failure: the flow is no longer copied
+        self.assertNotIn(".maestro/deep-qa/login.yaml", self.dsts())
+
+    def test_a_copy_that_changes_between_the_check_and_the_write_is_refused(self):
+        plan = codify.plan(self.root, RUN)
+        kept = self.run_dir / "mobile/maestro/1/flows/login.yaml"
+        kept.write_text(LOGIN.replace("Welcome", "Elsewhere"))
+        with self.assertRaises(codify.Exit) as raised:
+            codify._read_sources(self.run_dir, plan["files"])
+        self.assertEqual(raised.exception.code, 4)
+        self.assertIn("changed after it was checked", raised.exception.message)
+
+    def test_the_check_reads_a_private_copy_of_what_the_run_kept_not_a_file_of_the_run_folder(self):
+        seen = []
+
+        def reader(path):
+            top = path.parent.parent if path.parent.name == "helpers" else path.parent
+            seen.append((str(path), oct(os.stat(str(top)).st_mode & 0o777)))
+            return self.docs[path.name]
+        with mock.patch.object(codify, "FLOW_READ", reader):
+            codify.plan(self.root, RUN)
+        self.assertEqual(sorted(os.path.basename(p) for p, _mode in seen), ["checkout.yaml", "enter.yaml", "legacy.yaml", "login.yaml"])
+        for path, mode in seen:
+            self.assertNotIn(str(self.run_dir), path)                              # a private folder, mode 0700
+            self.assertEqual(mode, "0o700")
+
+    def test_a_missing_linked_or_oversized_copy_is_refused(self):
+        kept = self.run_dir / "mobile/maestro/1/flows"
+        shutil.rmtree(str(kept))
+        self.assertIn("kept no copy", self.refusal("login"))
+        self.keep(1)
+        outside = self.root / "outside.yaml"
+        outside.write_text(LOGIN)
+        (kept / "login.yaml").unlink()
+        (kept / "login.yaml").symlink_to(outside)
+        self.assertIn("kept no copy", self.refusal("login"))
+        (kept / "login.yaml").unlink()
+        (kept / "login.yaml").write_text(LOGIN + "# " + "x" * maestro_cmd.FLOW_LIMIT + "\n")
+        self.assertNotIn(".maestro/deep-qa/login.yaml", self.dsts())
+        self.assertTrue(self.refusal("login"))
+        self.keep(1)
+        (kept / "helpers/enter.yaml").unlink()                                       # a subflow kept as a link leads nowhere
+        (kept / "helpers/enter.yaml").symlink_to(self.root / "outside.yaml")
+        self.assertTrue(self.refusal("checkout"))
+        self.keep(1)
+        shutil.rmtree(str(kept))
+        kept.symlink_to(self.run_dir / "mobile/flows")                                # the whole folder of copies is a link
+        self.assertIn("kept no copy", self.refusal("login"))
+        self.assertEqual(self.dsts(), [])
+
+    def test_nothing_to_codify_names_every_source(self):
+        self.report(1, login="ERROR", checkout="ERROR", legacy="ERROR")
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4)
+        self.assertIn("Maestro", self.err)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+# ---------------------------------------------------------------- plan 5, task 12: bats regression files from CLI runs and terminal sessions
+
+import unicodedata  # noqa: E402
+import provision  # noqa: E402
+import cli_results  # noqa: E402
+import tui_cmd  # noqa: E402
+from test_cli_discover import scope_text  # noqa: E402
+
+BATS_RUN = "20261204-101500-abcd"
+
+
+def run_record(n, argv, exit_code=0, expect=0, stdout="", **extra):
+    base = {"schema": cli_results.RUN_SCHEMA, "n": n, "target": "cli:shopctl", "argv": list(argv), "kind": "example", "input": "benign", "class": "mutate", "group": "g%d" % n, "attempt": 1,
+            "status": "ok", "why": "", "exit": exit_code, "signal": None, "timed_out": False, "timeout": 20, "seconds": 0.1, "expect": expect, "stdout": stdout, "stderr": "", "counts": {},
+            "input_counts": {}, "raw_sha256": {"stdout": "0" * 64, "stderr": "0" * 64}, "truncated": {"stdout": False, "stderr": False}, "stdin_sha256": None}
+    base.update(extra)
+    return base
+
+
+def bats_lock_pins():
+    tools = provision.load_lock()["tools"]
+    return {name: (tools[name]["version"], tools[name]["commit"]) for name in ("bats", "bats-support", "bats-assert")}
+
+
+def preprocessed(text):
+    """What `bats` does to a file before bash reads it, as far as the syntax goes: `@test "name" {` is the head of a function. Only a line that STARTS with `@test` is one, as in bats-preprocess."""
+    return "".join(re.sub(r'^\s*@test\s+".*"\s*\{\s*$', "bats_test() {", line) if re.match(r"\s*@test\b", line) else line for line in text.splitlines(True))
+
+
+def parses_with_bash_n(test, text):
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "x.sh"
+        path.write_text(preprocessed(text))
+        done = subprocess.run(["bash", "-n", str(path)], capture_output=True, text=True)                       # `-n`: parse, never run
+        test.assertEqual(done.returncode, 0, done.stderr)
+
+
+class BatsCodify(unittest.TestCase):
+    def setUp(self):
+        self.root = make_project(self, {".deep-qa/.gitignore": "*\n!.gitignore\n!scope.yml\n", ".deep-qa/scope.yml": scope_text(binary=True), "dist/shopctl": "#!/bin/sh\n", "README.md": "x\n"})
+        git(self.root, "init", "-q", "-b", "main")
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-q", "-m", "init")
+        self.run_dir = self.root / ".deep-qa/runs" / RUN
+        (self.run_dir / "cli/runs").mkdir(parents=True)
+        confirm_scope(self.root, RUN)
+        self.calls = []
+        self.out = self.err = ""
+        self.token = None
+
+    def records(self, *records):
+        for record in records:
+            (self.run_dir / "cli/runs" / ("%d.json" % record["n"])).write_text(json.dumps(record))
+
+    def result(self, number, files):
+        """A `cli_cmd.py regress` result: `files` is `{name: (sha256, passed)}`."""
+        folder = self.run_dir / "cli/bats" / str(number)
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "result.json").write_text(json.dumps({"schema": "deep-qa/cli-bats@1", "n": number, "status": "ok", "complete": True, "files": {
+            name: {"sha256": sha, "tests": 1, "failed": 0 if ok else 1, "skipped": 0, "passed": ok} for name, (sha, ok) in files.items()}}))
+
+    def staged(self):
+        return {p.name: p for p in sorted((self.run_dir / "cli/bats/candidates").glob("*.bats"))} if (self.run_dir / "cli/bats/candidates").is_dir() else {}
+
+    def sha(self, name):
+        return hashlib.sha256(self.staged()[name].read_bytes()).hexdigest()
+
+    def main(self, *args):
+        real = codify.RUNNER
+
+        def spy(argv, **kw):
+            self.calls.append(list(argv))
+            return (0, "", "") if any(str(a).endswith("qa_guard.py") for a in argv) else real(argv, **kw)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(codify, "RUNNER", spy), mock.patch.dict(os.environ, GIT_ENV), mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+            code = codify.main(["--root", str(self.root), *args])
+        self.out, self.err = out.getvalue(), err.getvalue()
+        return code
+
+    def test_codify_writes_a_bats_file_only_for_a_run_whose_expectation_held(self):
+        self.records(run_record(1, ["config", "get", "name"], 0, 0, "shop-1\n"), run_record(2, ["status"], 2, 0, "", status="ok"),          # exits 2, expected 0: it failed
+                     run_record(3, ["serve"], 0, None), run_record(4, ["--version"], 0, 0, "shopctl 1.2.0\n", input="unknown"),             # no expectation, and an input that is not known to be benign
+                     run_record(5, ["hang"], 124, 0, status="timeout", timed_out=True), run_record(6, ["help"], 0, 0, status="refused"),
+                     run_record(7, ["flaky"], 0, 0), run_record(8, ["flaky"], 1, 0), run_record(9, ["fails"], 3, 3, "", stderr="no\n"))
+        plan = codify.plan(self.root, RUN)
+        names = {c["name"] for c in plan["bats"]["candidates"]}
+        self.assertEqual(len(names), 2, names)                                                                                      # `config get name` and `fails`: the two whose expectation held every time
+        self.assertEqual(plan["files"], [])                                                                                         # and none is a file yet: nothing has run them
+        self.assertEqual(plan["bats"]["passed"], [])
+        self.assertTrue(all(n["reason"].startswith("no `cli_cmd.py regress` run") for n in plan["bats"]["not_passed"]))
+        first = next(name for name in names if "config" in self.staged()[name].read_text())
+        text = self.staged()[first].read_text()
+        self.assertIn("run --separate-stderr -- \"${QA_PROGRAM[@]}\" 'config' 'get' 'name'", text)
+        self.assertIn("assert_success", text)
+        self.assertIn("assert_output -- 'shop-1'", text)
+        failing = next(name for name in names if name != first)
+        self.assertIn("assert_failure 3", self.staged()[failing].read_text())
+        self.assertNotIn("assert_output", self.staged()[failing].read_text())                                                       # no output was printed: none is asserted
+        for name in names:
+            parses_with_bash_n(self, self.staged()[name].read_text())
+        # a run that passed makes the file part of the plan, with the dev dependencies; one that failed does not
+        self.result(1, {first: (self.sha(first), True), failing: (self.sha(failing), False)})
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual([f["dst"] for f in plan["files"]], ["tests/bats/deep-qa/" + first])
+        self.assertEqual([f["src"] for f in plan["files"]], ["cli/bats/candidates/" + first])
+        self.assertEqual(plan["bats"]["passed"], [first])
+        self.assertIn("did not pass", plan["bats"]["not_passed"][0]["reason"])
+        self.assertEqual(set(plan["dev_dependencies"]), {"bats-core", "bats-support", "bats-assert"})
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, self.err)
+        self.assertEqual(self.committed(), ["tests/bats/deep-qa/" + first])
+        self.assertEqual(git(self.root, "show", "deep-qa/%s:tests/bats/deep-qa/%s" % (RUN, first)), text)                           # the bytes that ran are the bytes committed
+        ledger = [json.loads(c[c.index("--detail") + 1]) for c in self.calls if "ledger" in c]
+        self.assertEqual([d["path"] for d in ledger], ["tests/bats/deep-qa/" + first])
+        self.assertEqual([c[c.index("--surface") + 1] for c in self.calls if "ledger" in c], ["cli"])
+
+    def committed(self):
+        return sorted(git(self.root, "show", "--name-only", "--format=", "deep-qa/" + RUN).split())
+
+    def test_a_file_edited_after_its_run_or_a_newest_result_that_cannot_be_read_is_not_copied(self):
+        self.records(run_record(1, ["status"], 0, 0, "ok\n"))
+        codify.plan(self.root, RUN)
+        name = next(iter(self.staged()))
+        self.result(1, {name: (self.sha(name), True)})
+        self.assertEqual(len(codify.plan(self.root, RUN)["files"]), 1)
+        self.result(2, {name: ("0" * 64, True)})                                                                                    # the newest result ran another file
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual(plan["files"], [])
+        self.assertIn("edited since its run", plan["bats"]["not_passed"][0]["reason"])
+        self.result(3, {name: (self.sha(name), True)})                                                                              # the newest again passes it
+        self.assertEqual(len(codify.plan(self.root, RUN)["files"]), 1)
+        (self.run_dir / "cli/bats/4").mkdir()
+        (self.run_dir / "cli/bats/4/result.json").write_text("{broken")                                                              # the newest cannot be read: an older pass does not decide
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual(plan["files"], [])
+        self.assertTrue(any("could not be read" in n for n in plan["bats"]["notes"]))
+        (self.run_dir / "cli/bats/4/result.json").write_text(json.dumps({"schema": "deep-qa/cli-bats@1", "status": "failed", "files": {name: {"sha256": self.sha(name), "passed": True}}}))
+        self.assertEqual(codify.plan(self.root, RUN)["files"], [])                                                                  # a run that did not finish passes nothing, whatever its rows say
+        linked = self.run_dir / "cli/bats/5"
+        linked.mkdir()
+        (linked / "result.json").symlink_to(self.root / "README.md")                                                                 # a linked result is not read
+        self.assertEqual(codify.plan(self.root, RUN)["files"], [])
+
+    def test_the_bats_file_masks_values_and_prints_the_pinned_dependencies(self):
+        pins = bats_lock_pins()
+        secret = "ab12cd34" + "ef56gh78ij90kl"                                                                                    # joined here: a value after a secret-sounding name
+        self.records(run_record(1, ["whoami"], 0, 0, "token=%s\n" % secret), run_record(2, ["login", "--password=%s" % secret], 0, 0, "ok\n"), run_record(3, ["version"], 0, 0, "1.2.3\n"))
+        plan = codify.plan(self.root, RUN)
+        texts = {n: p.read_text() for n, p in self.staged().items()}
+        self.assertEqual(len(texts), 2, [d for d in plan["bats"]["dropped"]])                                                       # the run with the secret in its ARGV is dropped
+        self.assertTrue(any("looks like a secret" in d["reason"] for d in plan["bats"]["dropped"]))
+        whoami = next(t for t in texts.values() if "'whoami'" in t)
+        self.assertNotIn("assert_output", whoami)                                                                                    # the secret in the OUTPUT only drops the assertion: the exit code is still asserted
+        self.assertIn("assert_success", whoami)
+        self.assertIn("assert_output -- '1.2.3'", next(t for t in texts.values() if "'version'" in t))
+        for text in texts.values():
+            self.assertNotIn(secret, text)
+            self.assertNotIn("***", text)
+            for tool, (version, commit) in pins.items():
+                self.assertIn("v%s at %s" % (version, commit), text)                                                                 # the pinned dependencies, printed
+            for prefix in ("eb7f42f8", "24a72e14", "f1e9280e"):                                                                      # the commits the brief names
+                self.assertIn(prefix, text)
+            self.assertIn("bats_load_library bats-support", text)
+            self.assertIn("bats_load_library bats-assert", text)
+            self.assertIn("BATS_LIB_PATH", text)
+            self.assertNotIn("source ", text)                                                                                        # nothing is vendored or sourced from a path of the project
+        self.assertEqual(set(bats_lock_pins()), {"bats", "bats-support", "bats-assert"})
+        # the values come from the lock, not from this module: another pin gives another text
+        lock = provision.load_lock()
+        lock["tools"]["bats"]["commit"] = "1" * 40
+        with mock.patch.object(provision, "load_lock", lambda *a, **k: lock):
+            self.assertIn("1" * 40, codify.bats_text({"kind": "cli", "name": "cli-x", "run": RUN, "program": ["p"], "argv": [], "expect": 0}))
+        lock["tools"]["bats"]["commit"] = "zz"
+        with mock.patch.object(provision, "load_lock", lambda *a, **k: lock):
+            with self.assertRaises(ValueError):
+                codify.bats_text({"kind": "cli", "name": "cli-x", "run": RUN, "program": ["p"], "argv": [], "expect": 0})
+        self.result(1, {n: (self.sha(n), True) for n in texts})
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, self.err)                                                    # the whole write check (`_read_sources`) accepts the files
+
+    def test_codify_destination_is_dot_bats_deep_qa_and_no_link_or_dotdot_is_followed(self):
+        self.records(run_record(1, ["status"], 0, 0, "ok\n"))
+        codify.plan(self.root, RUN)
+        name = next(iter(self.staged()))
+        self.result(1, {name: (self.sha(name), True)})
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual([f["dst"] for f in plan["files"]], ["tests/bats/deep-qa/%s" % name])
+        self.assertEqual(codify.BATS_DIR, "tests/bats/deep-qa")
+        for hostile in ("../x.bats", "a/../b.bats", "a/b.bats", ".bats", "x y.bats", "x\n.bats", "x;y.bats", "x\x00.bats"):
+            with self.assertRaises(ValueError, msg=hostile):
+                codify.bats_text({"kind": "cli", "name": hostile, "run": RUN, "program": ["p"], "argv": [], "expect": 0})
+        # a result row for a name that is not a plain file name is never matched, so nothing it names is copied
+        self.result(2, {"../../x.bats": ("0" * 64, True), name: (self.sha(name), True)})
+        self.assertEqual([f["dst"] for f in codify.plan(self.root, RUN)["files"]], ["tests/bats/deep-qa/%s" % name])
+        # a candidate folder that is a link is refused, and nothing is written through it
+        elsewhere = make_project(self, {})
+        shutil.rmtree(str(self.run_dir / "cli/bats/candidates"))
+        (self.run_dir / "cli/bats/candidates").symlink_to(elsewhere)
+        with self.assertRaises(Exception):
+            codify.plan(self.root, RUN)
+        self.assertEqual(list(elsewhere.iterdir()), [])
+        (self.run_dir / "cli/bats/candidates").unlink()
+        # a staged file that is a link is not read at write time
+        codify.plan(self.root, RUN)
+        target = self.run_dir / "cli/bats/candidates" / name
+        real = target.read_bytes()
+        target.unlink()
+        (self.root / "outside.bats").write_bytes(real)
+        target.symlink_to(self.root / "outside.bats")
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4)                                                              # `plan` re-stages the file; a link in its place is refused, not followed
+        self.assertFalse(self.branch_exists())
+        # a project that already has the destination, or a tracked link in its way, is refused
+        target.unlink()
+        codify.plan(self.root, RUN)
+        (self.root / "tests/bats").mkdir(parents=True)
+        os.symlink(self.root / "elsewhere", self.root / "tests/bats/deep-qa")
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-q", "-m", "a link")
+        self.assertIn(self.main("write", "--run", RUN, "--yes"), (1, 4))
+        self.assertFalse((self.root / "elsewhere").exists())
+
+    def branch_exists(self):
+        return bool(git(self.root, "branch", "--list", "deep-qa/" + RUN).strip())
+
+    def session(self, driver="tui-test", steps=None, complete=True, exit_code=None):
+        steps = steps if steps is not None else [("expect-text", "Welcome"), ("type", "q"), ("press", "Enter"), ("wait-exit", None), ("expect-exit", "0")]
+        folder = self.run_dir / "cli/tui"
+        (folder / "steps").mkdir(parents=True, exist_ok=True)
+        (folder / "session.json").write_text(json.dumps({"schema": cli_results.SESSION_SCHEMA, "target": "cli:shopctl", "driver": driver, "state": "down", "program": ["shopctl", "ui"], "steps": len(steps),
+                                                         "complete": complete, "counts": {}, "input_counts": {}, "exit": exit_code}))
+        for n, (action, value) in enumerate(steps, 1):
+            status = "ok"
+            if isinstance(value, tuple):
+                action, value, status = action, value[0], value[1]
+            (folder / "steps" / ("%d.json" % n)).write_text(json.dumps({"schema": tui_cmd.STEP_SCHEMA, "n": n, "action": action, "value": value, "status": status, "why": "", "exit": 0, "counts": {}}))
+
+    def test_a_tui_case_becomes_bats_calling_the_tui_test_cli(self):
+        self.session()
+        plan = codify.plan(self.root, RUN)
+        (name,) = [c["name"] for c in plan["bats"]["candidates"] if c["kind"] == "tui"]
+        text = self.staged()[name].read_text()
+        parses_with_bash_n(self, text)
+        self.assertIn("QA_PROGRAM=('shopctl' 'ui')", text)
+        self.assertIn('TUI_TEST="${TUI_TEST:-tui-test}"', text)
+        # every step is the command the driver's own table spells, one word at a time
+        session = re.search(r"'--session' '([^']+)'", text).group(1)
+        for kind, values in (("expect_text", ["Welcome"]), ("type", ["q"]), ("press", ["Enter"]), ("wait_exit", []), ("close", [])):
+            words = tui_cmd.tui_words(kind, *values, session=session, timeout_ms=30000 if kind in ("expect_text", "wait_exit") else None)
+            if kind == "close":
+                self.assertIn(" ".join("'%s'" % w for w in words), text)                                                       # `teardown` closes the session
+            else:
+                self.assertIn('run "$TUI_TEST" ' + " ".join("'%s'" % w for w in words), text, kind)
+        # `expect-exit 0` waits for the exit and then reads `state`: the code of a `run` session is in `state`, `expect exit-code` fails for it (recorded live)
+        self.assertIn("assert_output --regexp '\"exited\":0[,}]'", text)
+        self.assertNotIn("exit-code", text)
+        # `tui-test run` returns: the file starts it with a plain bats `run`, with the guard before the program words, and no background job is left to hold bats' descriptor 3
+        self.assertRegex(text, r"(?m)^  run \"\$TUI_TEST\" '--session' '[^']+' 'run' '--cols' '120' '--rows' '40' '--' \"\$\{QA_PROGRAM\[@\]\}\"$")
+        self.assertNotIn("3>&-", text)
+        self.assertNotIn("QA_TUI_PID", text)
+        # behaviour, with the generated lines themselves: `teardown` closes the session even when no step ran
+        with tempfile.TemporaryDirectory() as folder:
+            log = Path(folder) / "calls.log"
+            fake = Path(folder) / "fake-tui"
+            fake.write_text("#!/bin/sh\necho \"$@\" >> %s\n" % log)
+            fake.chmod(0o755)
+            teardown = text[text.index("teardown() {"):text.index("}\n", text.index("teardown() {") + 40) + 2]
+            script = "TUI_TEST=%s\n%s\nteardown\necho DONE\n" % (fake, teardown)
+            done = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
+            self.assertEqual((done.stdout.split(), done.returncode), (["DONE"], 0), done.stderr)
+            self.assertEqual(log.read_text().split(), ["--session", session, "close", "--json"])
+        # the words come from TUI_COMMANDS: change the table and the file changes
+        table = dict(tui_cmd.TUI_COMMANDS, type=("send",))
+        with mock.patch.object(tui_cmd, "TUI_COMMANDS", table):
+            changed = codify.bats_text({"kind": "tui", "name": name, "session": session, "run": RUN, "program": ["shopctl", "ui"], "steps": [{"action": "type", "value": "q"}]})
+        self.assertIn("'send' '--json' '--' 'q'", changed)
+        self.assertNotIn("'type' 'q'", changed)
+        self.assertNotIn("tape", text)                                                                                              # a tape runs shell commands: never written
+        # a session that did not pass, a tmux session, a crash and a missing step file have no bats file
+        for label, kwargs in (("tmux", dict(driver="tmux")), ("incomplete", dict(complete=False)), ("crash", dict(exit_code={"code": 139, "signal": 11, "expected": False, "tail": ""})),
+                              ("failed step", dict(steps=[("type", ("q", "failed"))]))):
+            shutil.rmtree(str(self.run_dir / "cli/tui"))
+            self.session(**kwargs)
+            plan = codify.plan(self.root, RUN)
+            self.assertEqual([c for c in plan["bats"]["candidates"] if c["kind"] == "tui"], [], label)
+            self.assertTrue(plan["bats"]["notes"], label)
+        shutil.rmtree(str(self.run_dir / "cli/tui"))
+        self.session()
+        (self.run_dir / "cli/tui/steps/3.json").unlink()
+        self.assertEqual([c for c in codify.plan(self.root, RUN)["bats"]["candidates"] if c["kind"] == "tui"], [])
+
+    def test_an_expect_exit_step_passes_on_that_code_and_on_no_other_that_shares_its_digits(self):
+        import shlex
+        import subprocess as sp
+        def state(code):                                                                                   # the compact answer of `tui-test state --json` (sorted keys, no spaces), recorded live
+            return json.dumps({"ok": True, "data": {"cwd": None, "exit_signal": None, "exited": code, "last_command": None}}, separators=(",", ":"), sort_keys=True)
+        for expected in (0, 1, 2, 127, 255):
+            text = codify.bats_text({"kind": "tui", "name": "tui-x", "session": "qa-1", "run": RUN, "program": ["shopctl", "ui"], "steps": [{"action": "expect-exit", "value": str(expected)}]})
+            line = next(l for l in text.splitlines() if "assert_output" in l)
+            regexp = shlex.split(line.strip())[-1]
+            for found in (0, 1, 2, 10, 11, 12, 19, 20, 100, 126, 127, 128, 255, None):
+                seen = sp.run(["bash", "-c", '[[ "$1" =~ $2 ]]', "x", state(found), regexp], capture_output=True).returncode == 0                 # bats-assert's --regexp is bash's `=~`
+                self.assertEqual(seen, found == expected, (expected, found, regexp))
+        self.assertEqual(sp.run(["bash", "-c", '[[ "$1" =~ $2 ]]', "x", '{"data":{"exited":1}}', '"exited":1[,}]'], capture_output=True).returncode, 0)     # the closing brace, when `exited` is the last key
+        self.assertNotIn("--partial '\"exited\"", codify.bats_text({"kind": "tui", "name": "tui-x", "session": "qa-1", "run": RUN, "program": ["shopctl"], "steps": [{"action": "expect-exit", "value": "1"}]}))
+
+    def hostile_values(self):
+        """Hostile values built from fragments at run time (nothing is stored whole): a command substitution, a backtick, a separator, a pipe, `&&`, a newline then a command, a quote, a double quote,
+        a backslash, a parameter expansion, a leading dash."""
+        sub = "$" + "(" + "id" + ")"                                                                                                # joined here
+        tick = "`" + "id" + "`"
+        return {"substitution": "a" + sub + "b", "backtick": "x" + tick, "semicolon": "a;b", "pipe": "a|b", "and": "a&&b", "quote": "it's", "double": 'say "hi"', "backslash": "a\\b\\",
+                "expansion": "${" + "HOME}", "dash": "--x=" + sub, "percent": "%s%n", "bang": "!!", "glob": "*?[", "hash": "# not a comment", "tilde": "~root", "at": "@test \"x\" {",
+                "closing": "}", "end": "'; " + "id" + " #", "unicode": "café ☃"}
+
+    def bad_values(self):
+        return {"nul": "a\x00b", "newline": "a\nb", "cr": "a\rb", "crlf": "a\r\nb", "tab": "a\tb", "vt": "a\x0bb", "ff": "a\x0cb", "esc": "a\x1b[31mb", "del": "a\x7fb", "line sep": "a\u2028b",
+                "para sep": "a\u2029b", "nel": "a\x85b", "zero width": "a\u200bb", "bidi": "a\u202eb", "tag": "a\U000e0041b", "bom": "\ufeffa", "surrogate": "a\ud800b", "private": "ab", "long": "x" * 2001}
+
+    def test_hostile_values_are_written_as_single_quoted_words_that_read_back_exactly_and_never_run(self):
+        hostile = self.hostile_values()
+        words = list(hostile.values())
+        for case in ({"kind": "cli", "name": "cli-x", "run": RUN, "program": ["shopctl"] + words[:2], "argv": words, "expect": 3, "stdout": "out " + words[0], "stdout_mode": "exact"},
+                     {"kind": "cli", "name": "cli-y", "run": RUN, "program": ["shopctl"], "argv": words, "expect": 0, "stdout": words[1], "stdout_mode": "partial"},
+                     {"kind": "tui", "name": "tui-x", "session": "qa-1", "run": RUN, "program": ["shopctl"] + words, "steps": [{"action": "type", "value": w} for w in words] + [{"action": "expect-text", "value": words[2]}]}):
+            text = codify.bats_text(case)
+            parses_with_bash_n(self, text)                                                                                          # `bash -n` only: a hostile file is parsed, never run
+            tests = [l for l in text.splitlines() if re.match(r"\s*@test\b", l)]
+            self.assertEqual(len(tests), 1, tests)                                                                                  # no value starts a line of its own that bats would read as a test
+            self.assertEqual(len([l for l in text.splitlines() if l.startswith("QA_PROGRAM=")]), 1)
+            commands = [l for l in text.splitlines() if l.lstrip().startswith(("run ", "assert_output", "QA_PROGRAM"))]
+            import shlex
+            if case["kind"] == "cli":
+                line = next(l for l in commands if l.lstrip().startswith("run "))
+                parts = shlex.split(line.strip().replace('"${QA_PROGRAM[@]}"', "QAPROGRAM"))
+                self.assertEqual(parts[:4], ["run", "--separate-stderr", "--", "QAPROGRAM"])
+                self.assertEqual(parts[4:], case["argv"])                                                                           # every argv word reads back EXACTLY: it is one word of data
+                out = next(l for l in commands if l.lstrip().startswith("assert_output"))
+                self.assertEqual(shlex.split(out.strip())[-1], case["stdout"])
+            program = shlex.split(next(l for l in commands if l.startswith("QA_PROGRAM=")).split("=", 1)[1].strip("()"))
+            self.assertEqual(program, case["program"])
+            if case["kind"] == "tui":
+                typed = [shlex.split(l.strip())[-1] for l in text.splitlines() if "'type'" in l]               # the value is the last word, after the `--` guard
+                self.assertEqual(typed, words)
+            # the title of a test is plain words or the name, never a value of the program
+            title = next(l for l in text.splitlines() if l.startswith("@test"))
+            self.assertRegex(title, r'^@test "[A-Za-z0-9._: -]+" \{$')
+
+    def test_a_value_that_cannot_be_written_safely_drops_the_case_and_leaves_a_note(self):
+        for label, value in self.bad_values().items():
+            for field in ("argv", "program", "step"):
+                case = {"kind": "cli", "name": "cli-x", "run": RUN, "program": ["shopctl"], "argv": ["ok"], "expect": 0}
+                if field == "argv":
+                    case["argv"] = ["ok", value]
+                elif field == "program":
+                    case["program"] = ["shopctl", value]
+                else:
+                    case = {"kind": "tui", "name": "tui-x", "session": "qa-1", "run": RUN, "program": ["shopctl"], "steps": [{"action": "type", "value": value}]}
+                with self.assertRaises(ValueError, msg=(label, field)):
+                    codify.bats_text(case)
+            with self.assertRaises(ValueError, msg=label):                                                                          # the expected output too, when it is asked for
+                codify.bats_text({"kind": "cli", "name": "cli-x", "run": RUN, "program": ["shopctl"], "argv": [], "expect": 0, "stdout": value, "stdout_mode": "exact"})
+            with self.assertRaises(ValueError, msg=label):
+                codify.shell_word(value)
+        for first in ("-x", "", "--help"):
+            with self.assertRaises(ValueError):
+                codify.bats_text({"kind": "cli", "name": "cli-x", "run": RUN, "program": [first], "argv": [], "expect": 0})
+        for bad_run in ("x", "20261204-101500-ABCD", RUN + "\n# x", "../x"):
+            with self.assertRaises(ValueError, msg=bad_run):
+                codify.bats_text({"kind": "cli", "name": "cli-x", "run": bad_run, "program": ["p"], "argv": [], "expect": 0})
+        for case in ({"kind": "cli", "name": "cli-x", "run": RUN, "program": ["p"], "argv": [], "expect": 123}, {"kind": "cli", "name": "cli-x", "run": RUN, "program": ["p"], "argv": [], "expect": True},
+                     {"kind": "cli", "name": "cli-x", "run": RUN, "program": ["p"], "argv": [], "expect": 0, "stdout": "x", "stdout_mode": "regex"}, {"kind": "tui", "name": "t", "session": "s", "run": RUN, "program": ["p"], "steps": []},
+                     {"kind": "tui", "name": "t", "session": "s;x", "run": RUN, "program": ["p"], "steps": [{"action": "wait-exit"}]}, {"kind": "tui", "name": "t", "session": "s", "run": RUN, "program": ["p"],
+                                                                                                                              "steps": [{"action": "tape", "value": "x"}]}, {"kind": "x"}, "text"):
+            with self.assertRaises(ValueError, msg=case):
+                codify.bats_text(case)
+        # through `plan`: an argv word the file cannot hold drops that case with a reason, and the others stay
+        self.records(run_record(1, ["status"], 0, 0, "ok\n"), run_record(2, ["echo", "a\tb"], 0, 0, "x\n"), run_record(3, ["echo", "a\u2028b"], 0, 0, "x\n"))
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual(len(plan["bats"]["candidates"]), 1)
+        self.assertEqual(len(plan["bats"]["dropped"]), 2)
+        self.assertTrue(all("character" in d["reason"] for d in plan["bats"]["dropped"]))
+        # an output with a newline cannot be one word: the assertion is dropped (or only its first line is asserted), the case stays
+        self.records(run_record(4, ["list"], 0, 0, "first line\nsecond\n"), run_record(5, ["tabbed"], 0, 0, "a\tb\n"))
+        plan = codify.plan(self.root, RUN)
+        texts = {p.name: p.read_text() for p in self.staged().values()}
+        listing = next(t for t in texts.values() if "'list'" in t)
+        self.assertIn("assert_output --partial -- 'first line'", listing)
+        tabbed = next(t for t in texts.values() if "'tabbed'" in t)
+        self.assertNotIn("assert_output", tabbed)
+        self.assertTrue(any("only the exit code is asserted" in n for n in plan["bats"]["notes"]))
+
+    def test_a_command_that_printed_different_output_in_different_runs_has_no_file_and_a_note(self):
+        self.records(run_record(1, ["date"], 0, 0, "monday\n"), run_record(2, ["date"], 0, 0, "tuesday\n"), run_record(3, ["status"], 0, 0, "ok\n"), run_record(4, ["status"], 0, 0, "ok\n"))
+        plan = codify.plan(self.root, RUN)
+        texts = [p.read_text() for p in self.staged().values()]
+        self.assertEqual(len(texts), 1)                                                                                             # `status` printed the same twice: a case; `date` did not: no case
+        self.assertIn("'status'", texts[0])
+        self.assertIn("assert_output -- 'ok'", texts[0])
+        self.assertTrue(any("`date` printed different output" in n for n in plan["bats"]["notes"]))
+        self.records(run_record(2, ["date"], 0, 0, "monday\n"))                                                                    # the same output in both runs: it is a case again
+        self.assertEqual(len(codify.plan(self.root, RUN)["bats"]["candidates"]), 2)
+
+    def test_a_nothing_to_codify_run_names_the_staged_bats_files(self):
+        self.records(run_record(1, ["status"], 0, 0, "ok\n"))
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4)
+        self.assertIn("bats", self.err)
+        self.assertIn("cli_cmd.py regress", self.err)
+        self.assertFalse(self.branch_exists())
+
+    def test_a_run_with_no_cli_folder_has_an_empty_bats_section_and_a_scope_is_not_needed(self):
+        shutil.rmtree(str(self.run_dir / "cli"))
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual(plan["bats"], {"candidates": [], "passed": [], "not_passed": [], "dropped": [], "notes": [], "staged": "cli/bats/candidates"})
+        self.assertFalse((self.run_dir / "cli").exists())                                                                           # planning makes nothing for a run that has no CLI part
+        (self.run_dir / "cli/runs").mkdir(parents=True)
+        (self.root / ".deep-qa/scope.yml").unlink()
+        self.records(run_record(1, ["status"], 0, 0, "ok\n"))
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual(plan["bats"]["candidates"], [])
+        self.assertTrue(any("is not known" in n for n in plan["bats"]["notes"]))                                                   # no scope: the program is unknown, so nothing is written, and it says so
+
+    def test_the_staged_candidates_follow_the_plan_and_an_old_file_is_removed(self):
+        self.records(run_record(1, ["status"], 0, 0, "ok\n"), run_record(2, ["version"], 0, 0, "1\n"))
+        codify.plan(self.root, RUN)
+        self.assertEqual(len(self.staged()), 2)
+        (self.run_dir / "cli/runs/2.json").unlink()
+        codify.plan(self.root, RUN)
+        self.assertEqual(len(self.staged()), 1)
+        again = {n: p.read_bytes() for n, p in self.staged().items()}
+        codify.plan(self.root, RUN)
+        self.assertEqual({n: p.read_bytes() for n, p in self.staged().items()}, again)                                              # the same plan gives the same bytes: a result keeps matching its file
+
+
+# ---------------------------------------------------------------- plan 5, task 14: Telegram framework seam tests
+
+class TelegramCodify(unittest.TestCase):
+    """`codify.py` copies a generated seam test into the project's own test folder only when the newest `tg_cmd.py seams` result that names it says it passed and the text regenerated now from the values
+    of that run is the text that ran. Nothing is vendored: the dev dependency is printed."""
+
+    def setUp(self):
+        import tg_gen
+        self.tg = tg_gen
+        self.root = make_project(self, {".deep-qa/.gitignore": "*\n!.gitignore\n!scope.yml\n", "README.md": "x\n"})
+        git(self.root, "init", "-q", "-b", "main")
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-q", "-m", "init")
+        self.run_dir = self.root / ".deep-qa/runs" / RUN
+        (self.run_dir / "telegram/seams").mkdir(parents=True)
+        self.calls = []
+        self.err = self.out = ""
+
+    def result(self, number, framework="grammy", cases=("handler-smoke",), passed=True, status="ok", values=None, **mutate):
+        """A `tg_cmd.py seams` result for the files of `cases`, with the SHA-256 of what `tg_gen` generates from `values` now."""
+        files = {}
+        for case in cases:
+            built = self.tg.build(framework, case, values)
+            (name, text), = built.files.items()
+            files[name] = {"case": case, "class": "bot", "sha256": hashlib.sha256(text.encode()).hexdigest(), "passed": passed, "tests": {}}
+        document = {"schema": "deep-qa/tg-seams@1", "n": number, "framework": framework, "status": status, "complete": True, "files": files, "values": dict(built.values)}
+        document.update(mutate)
+        folder = self.run_dir / "telegram/seams" / str(number)
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "result.json").write_text(json.dumps(document))
+        return list(files)
+
+    def main(self, *args):
+        real = codify.RUNNER
+
+        def spy(argv, **kw):
+            self.calls.append(list(argv))
+            return (0, "", "") if any(str(a).endswith("qa_guard.py") for a in argv) else real(argv, **kw)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(codify, "RUNNER", spy), mock.patch.dict(os.environ, GIT_ENV), mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+            code = codify.main(["--root", str(self.root), *args])
+        self.out, self.err = out.getvalue(), err.getvalue()
+        return code
+
+    def test_a_passed_file_goes_into_the_projects_own_test_folder_with_the_dev_dependency_printed_and_nothing_vendored(self):
+        (ts,) = self.result(1, "grammy", ("handler-smoke",))
+        (py,) = self.result(2, "aiogram", ("stars-precheckout",))
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual(sorted(f["dst"] for f in plan["files"]), ["tests/deep-qa/%s" % ts, "tests/deep_qa/%s" % py])
+        self.assertEqual(plan["telegram"]["passed"], sorted((ts, py)))
+        self.assertEqual(sorted(plan["dev_dependencies"]), ["node", "pytest"])                                                     # printed, never added
+        for item in plan["files"]:
+            self.assertEqual(item["src"], "telegram/codify/" + item["dst"].rsplit("/", 1)[1])
+            self.assertEqual(hashlib.sha256((self.run_dir / item["src"]).read_bytes()).hexdigest(), item["sha256"])
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, self.err)
+        committed = sorted(git(self.root, "show", "--name-only", "--format=", "deep-qa/" + RUN).split())
+        self.assertEqual(committed, ["tests/deep-qa/%s" % ts, "tests/deep_qa/%s" % py])                                              # only the tests: no package.json, no requirements, no copy of a framework
+        self.assertEqual(git(self.root, "show", "deep-qa/%s:tests/deep-qa/%s" % (RUN, ts)), self.tg.generate("grammy", "handler-smoke")[ts])
+        ledger = [c for c in self.calls if "ledger" in c]
+        self.assertEqual(sorted(c[c.index("--surface") + 1] for c in ledger), ["telegram", "telegram"])
+        self.assertFalse((self.root / "package.json").exists())
+        self.assertFalse((self.root / "requirements.txt").exists())
+        self.assertFalse((self.root / "tests").exists())                                                                           # the main worktree is untouched: the files are on the branch
+
+    def test_a_file_that_did_not_pass_or_a_run_that_did_not_finish_is_not_copied_and_says_why(self):
+        (name,) = self.result(1, passed=False)
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual((plan["files"], plan["telegram"]["passed"]), ([], []))
+        self.assertIn("did not pass", plan["telegram"]["not_passed"][0]["reason"])
+        self.result(2, status="failed")
+        self.assertIn("did not finish", codify.plan(self.root, RUN)["telegram"]["not_passed"][0]["reason"])
+        self.result(3, status="timeout")
+        self.assertEqual(codify.plan(self.root, RUN)["files"], [])
+        self.result(4)                                                                                                            # the newest passes it
+        self.assertEqual(len(codify.plan(self.root, RUN)["files"]), 1)
+        self.result(5, passed=False)                                                                                              # and the newest again does not: an older pass never decides
+        self.assertEqual(codify.plan(self.root, RUN)["files"], [])
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4)
+        self.assertIn("no passed Telegram seam test", self.err)
+
+    def test_a_file_whose_template_or_values_changed_since_its_run_is_not_the_file_that_passed(self):
+        self.result(1, values={"start_text": "/hello"})
+        self.assertEqual(len(codify.plan(self.root, RUN)["files"]), 1)
+        path = self.run_dir / "telegram/seams/1/result.json"
+        document = json.loads(path.read_text())
+        document["values"]["start_text"] = "/other"                                                                                # the values were edited after the run
+        path.write_text(json.dumps(document))
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual(plan["files"], [])
+        self.assertIn("edited since its run", plan["telegram"]["not_passed"][0]["reason"])
+        self.result(2)
+        with mock.patch.object(self.tg, "_template_text", lambda framework: (TGASSETS / "templates/grammy.test.ts.tmpl").read_text().replace("handler-answers", "handler-answered")):
+            plan = codify.plan(self.root, RUN)                                                                                    # the template changed since the run
+        self.assertEqual(plan["files"], [])
+        self.assertIn("edited since its run", plan["telegram"]["not_passed"][0]["reason"])
+        document = json.loads((self.run_dir / "telegram/seams/2/result.json").read_text())
+        document["values"] = {"user_id": True}                                                                                     # values that cannot be regenerated
+        (self.run_dir / "telegram/seams/2/result.json").write_text(json.dumps(document))
+        self.assertIn("cannot be regenerated", codify.plan(self.root, RUN)["telegram"]["not_passed"][0]["reason"])
+
+    def test_a_result_that_cannot_be_read_stops_the_search_and_a_name_or_framework_outside_the_fixed_set_is_never_copied(self):
+        (name,) = self.result(1)
+        self.assertEqual(len(codify.plan(self.root, RUN)["files"]), 1)
+        (self.run_dir / "telegram/seams/2").mkdir()
+        (self.run_dir / "telegram/seams/2/result.json").write_text("{broken")
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual(plan["files"], [])
+        self.assertTrue(any("could not be read" in n for n in plan["telegram"]["notes"]))
+        (self.run_dir / "telegram/seams/2/result.json").unlink()
+        (self.run_dir / "telegram/seams/2/result.json").symlink_to(self.root / "README.md")                                       # a linked result is not read
+        self.assertEqual(codify.plan(self.root, RUN)["files"], [])
+        (self.run_dir / "telegram/seams/2/result.json").unlink()
+        (self.run_dir / "telegram/seams/2").rmdir()
+        document = json.loads((self.run_dir / "telegram/seams/1/result.json").read_text())
+        for hostile in ("../../x.test.ts", "tg-grammy-handler-smoke.test.ts/../x", "x.py", name + "\n", "tests/deep-qa/" + name):
+            document["files"][hostile] = dict(document["files"][name])
+        (self.run_dir / "telegram/seams/1/result.json").write_text(json.dumps(document))
+        self.assertEqual([f["dst"] for f in codify.plan(self.root, RUN)["files"]], ["tests/deep-qa/" + name])                      # a name that is not in the fixed set is never matched
+        document["framework"] = "aiogram"                                                                                          # the result names another framework than the file
+        (self.run_dir / "telegram/seams/1/result.json").write_text(json.dumps(document))
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual(plan["files"], [])
+        self.assertIn("another framework", plan["telegram"]["not_passed"][0]["reason"])
+        for destination in ("tests/deep-qa/%s" % name, "tests/deep_qa/test_tg_aiogram_handler_smoke.py"):
+            self.assertTrue(codify.is_tg_file(destination))
+        for destination in ("tests/deep-qa/mcp-x.test.ts", "tests/deep_qa/test_tg_aiogram_handler_smoke.py.bak", "tests/deep-qa/tg-grammy-handler-smoke.test.ts/x", "e2e/deep-qa/%s" % name, "tests/deep_qa/%s" % name, "../tests/deep-qa/%s" % name):
+            self.assertFalse(codify.is_tg_file(destination), destination)
+
+    def test_a_staged_folder_that_is_a_link_or_a_file_edited_after_the_plan_is_refused_and_a_secret_in_a_value_stops_the_write(self):
+        (name,) = self.result(1)
+        codify.plan(self.root, RUN)
+        staged = self.run_dir / "telegram/codify" / name
+        planned = codify.plan(self.root, RUN)["files"]
+        staged.write_text(staged.read_text() + "\n// edited\n")
+        with self.assertRaises(codify.Exit) as raised:
+            codify._read_sources(self.run_dir, planned)                                                                            # the SHA-256 of the plan is checked again when the bytes are read
+        self.assertIn("changed after it was checked", raised.exception.message)
+        self.assertEqual(codify.plan(self.root, RUN)["files"], planned)                                                             # and a new plan stages it again from the template: the bytes are the ones that ran
+        self.assertEqual(staged.read_text(), self.tg.generate("grammy", "handler-smoke")[name])
+        elsewhere = make_project(self, {})
+        shutil.rmtree(str(self.run_dir / "telegram/codify"))
+        (self.run_dir / "telegram/codify").symlink_to(elsewhere)
+        with self.assertRaises(Exception):
+            codify.plan(self.root, RUN)
+        self.assertEqual(list(elsewhere.iterdir()), [])
+        (self.run_dir / "telegram/codify").unlink()
+        secret = "ab12cd34" + "ef56gh78ij90kl"
+        self.result(2, values={"start_text": "token=" + secret})                                                                    # a value after a secret-sounding name
+        code = self.main("write", "--run", RUN, "--yes")
+        self.assertEqual(code, 4)
+        self.assertIn("looks like a secret", self.err)
+        self.assertNotIn(secret, self.err + self.out)
+        self.assertFalse(git(self.root, "branch", "--list", "deep-qa/" + RUN).strip())

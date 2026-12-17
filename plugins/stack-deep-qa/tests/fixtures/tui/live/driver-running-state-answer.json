@@ -1,0 +1,49 @@
+{
+  "ok": true,
+  "data": {
+    "bell_count": 0,
+    "colors": {
+      "background": "#000000",
+      "cursor": "#c0c0c0",
+      "foreground": "#c0c0c0",
+      "palette": {}
+    },
+    "cols": 120,
+    "cursor": {
+      "color": "#c0c0c0",
+      "shape": "block",
+      "visible": false,
+      "x": 30,
+      "y": 8
+    },
+    "cwd": null,
+    "exit_signal": null,
+    "exited": null,
+    "last_command": null,
+    "last_exit": null,
+    "modes": {
+      "alternate_screen": true,
+      "application_cursor_keys": true,
+      "application_keypad": true,
+      "bracketed_paste": false,
+      "cursor_visible": false,
+      "focus_events": false,
+      "insert": false,
+      "origin": false,
+      "wraparound": true
+    },
+    "mouse_mode": "none",
+    "ready": false,
+    "rows": 40,
+    "session_shell": null,
+    "text": "<the screen, see text>",
+    "timeouts": {
+      "command": 30000,
+      "exit": 30000,
+      "idle": 5000,
+      "ready": 30000,
+      "text": 5000
+    },
+    "title": null
+  }
+}

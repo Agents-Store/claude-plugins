@@ -1,0 +1,376 @@
+{
+  "version": "2.1.0",
+  "runs": [
+    {
+      "invocations": [
+        {
+          "executionSuccessful": true,
+          "toolExecutionNotifications": []
+        }
+      ],
+      "results": [
+        {
+          "fingerprints": {
+            "matchBasedId/v1": "fea7105fdf55935902a7db649dac9d47646581b362fb47b2c48925ccafd4cf23f0f46362ebdaed12c9889b5e0d2475cef15bb369d15e695fc321f6a26ce06923_0"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/src/app.py",
+                  "uriBaseId": "%SRCROOT%"
+                },
+                "region": {
+                  "endColumn": 40,
+                  "endLine": 7,
+                  "startColumn": 5,
+                  "startLine": 7
+                }
+              }
+            }
+          ],
+          "message": {
+            "text": "subprocess is called with shell=True: a command built from input can run extra commands. Pass an argument list and leave shell off."
+          },
+          "properties": {},
+          "ruleId": "rules.dq-python-subprocess-shell-true"
+        },
+        {
+          "fingerprints": {
+            "matchBasedId/v1": "5f9639b95f2ae1fa5d5b07b9825473234fde2cbeca60ab3cf697c6b85863fe207e832a903cb2086757555f258d696c42a4c5f74484eaa5268fd5a120212e6341_0"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/src/app.py",
+                  "uriBaseId": "%SRCROOT%"
+                },
+                "region": {
+                  "endColumn": 27,
+                  "endLine": 8,
+                  "startColumn": 12,
+                  "startLine": 8
+                }
+              }
+            }
+          ],
+          "message": {
+            "text": "yaml.load without a safe loader can build arbitrary Python objects from the document: use yaml.safe_load."
+          },
+          "properties": {},
+          "ruleId": "rules.dq-python-yaml-unsafe-load"
+        }
+      ],
+      "tool": {
+        "driver": {
+          "name": "Opengrep",
+          "rules": [
+            {
+              "defaultConfiguration": {
+                "level": "error"
+              },
+              "fullDescription": {
+                "text": "Demo advisory text."
+              },
+              "help": {
+                "markdown": "Demo advisory text.",
+                "text": "Demo advisory text."
+              },
+              "id": "rules.dq-js-child-process-exec-concat",
+              "name": "rules.dq-js-child-process-exec-concat",
+              "properties": {
+                "precision": "very-high",
+                "tags": [
+                  "CWE-78",
+                  "HIGH CONFIDENCE",
+                  "security"
+                ]
+              },
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "defaultConfiguration": {
+                "level": "warning"
+              },
+              "fullDescription": {
+                "text": "Demo advisory text."
+              },
+              "help": {
+                "markdown": "Demo advisory text.",
+                "text": "Demo advisory text."
+              },
+              "id": "rules.dq-js-cors-credentials-wildcard",
+              "name": "rules.dq-js-cors-credentials-wildcard",
+              "properties": {
+                "precision": "very-high",
+                "tags": [
+                  "CWE-942",
+                  "HIGH CONFIDENCE",
+                  "security"
+                ]
+              },
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "defaultConfiguration": {
+                "level": "warning"
+              },
+              "fullDescription": {
+                "text": "Demo advisory text."
+              },
+              "help": {
+                "markdown": "Demo advisory text.",
+                "text": "Demo advisory text."
+              },
+              "id": "rules.dq-js-eval-non-literal",
+              "name": "rules.dq-js-eval-non-literal",
+              "properties": {
+                "precision": "very-high",
+                "tags": [
+                  "CWE-95",
+                  "HIGH CONFIDENCE",
+                  "security"
+                ]
+              },
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "defaultConfiguration": {
+                "level": "warning"
+              },
+              "fullDescription": {
+                "text": "Demo advisory text."
+              },
+              "help": {
+                "markdown": "Demo advisory text.",
+                "text": "Demo advisory text."
+              },
+              "id": "rules.dq-js-express-redirect-query",
+              "name": "rules.dq-js-express-redirect-query",
+              "properties": {
+                "precision": "very-high",
+                "tags": [
+                  "CWE-601",
+                  "HIGH CONFIDENCE",
+                  "security"
+                ]
+              },
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "defaultConfiguration": {
+                "level": "error"
+              },
+              "fullDescription": {
+                "text": "Demo advisory text."
+              },
+              "help": {
+                "markdown": "Demo advisory text.",
+                "text": "Demo advisory text."
+              },
+              "id": "rules.dq-js-jwt-verify-none",
+              "name": "rules.dq-js-jwt-verify-none",
+              "properties": {
+                "precision": "very-high",
+                "tags": [
+                  "CWE-347",
+                  "HIGH CONFIDENCE",
+                  "security"
+                ]
+              },
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "defaultConfiguration": {
+                "level": "warning"
+              },
+              "fullDescription": {
+                "text": "Demo advisory text."
+              },
+              "help": {
+                "markdown": "Demo advisory text.",
+                "text": "Demo advisory text."
+              },
+              "id": "rules.dq-js-react-dangerous-inner-html",
+              "name": "rules.dq-js-react-dangerous-inner-html",
+              "properties": {
+                "precision": "very-high",
+                "tags": [
+                  "CWE-79",
+                  "HIGH CONFIDENCE",
+                  "security"
+                ]
+              },
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "defaultConfiguration": {
+                "level": "warning"
+              },
+              "fullDescription": {
+                "text": "Demo advisory text."
+              },
+              "help": {
+                "markdown": "Demo advisory text.",
+                "text": "Demo advisory text."
+              },
+              "id": "rules.dq-python-flask-debug-true",
+              "name": "rules.dq-python-flask-debug-true",
+              "properties": {
+                "precision": "very-high",
+                "tags": [
+                  "CWE-489",
+                  "MEDIUM CONFIDENCE",
+                  "security"
+                ]
+              },
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "defaultConfiguration": {
+                "level": "warning"
+              },
+              "fullDescription": {
+                "text": "Demo advisory text."
+              },
+              "help": {
+                "markdown": "Demo advisory text.",
+                "text": "Demo advisory text."
+              },
+              "id": "rules.dq-python-pickle-load",
+              "name": "rules.dq-python-pickle-load",
+              "properties": {
+                "precision": "very-high",
+                "tags": [
+                  "CWE-502",
+                  "HIGH CONFIDENCE",
+                  "security"
+                ]
+              },
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "defaultConfiguration": {
+                "level": "warning"
+              },
+              "fullDescription": {
+                "text": "Demo advisory text."
+              },
+              "help": {
+                "markdown": "Demo advisory text.",
+                "text": "Demo advisory text."
+              },
+              "id": "rules.dq-python-requests-verify-false",
+              "name": "rules.dq-python-requests-verify-false",
+              "properties": {
+                "precision": "very-high",
+                "tags": [
+                  "CWE-295",
+                  "HIGH CONFIDENCE",
+                  "security"
+                ]
+              },
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "defaultConfiguration": {
+                "level": "error"
+              },
+              "fullDescription": {
+                "text": "Demo advisory text."
+              },
+              "help": {
+                "markdown": "Demo advisory text.",
+                "text": "Demo advisory text."
+              },
+              "id": "rules.dq-python-sql-string-build",
+              "name": "rules.dq-python-sql-string-build",
+              "properties": {
+                "precision": "very-high",
+                "tags": [
+                  "CWE-89",
+                  "HIGH CONFIDENCE",
+                  "security"
+                ]
+              },
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "defaultConfiguration": {
+                "level": "error"
+              },
+              "fullDescription": {
+                "text": "Demo advisory text."
+              },
+              "help": {
+                "markdown": "Demo advisory text.",
+                "text": "Demo advisory text."
+              },
+              "id": "rules.dq-python-subprocess-shell-true",
+              "name": "rules.dq-python-subprocess-shell-true",
+              "properties": {
+                "precision": "very-high",
+                "tags": [
+                  "CWE-78",
+                  "HIGH CONFIDENCE",
+                  "security"
+                ]
+              },
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "defaultConfiguration": {
+                "level": "error"
+              },
+              "fullDescription": {
+                "text": "Demo advisory text."
+              },
+              "help": {
+                "markdown": "Demo advisory text.",
+                "text": "Demo advisory text."
+              },
+              "id": "rules.dq-python-yaml-unsafe-load",
+              "name": "rules.dq-python-yaml-unsafe-load",
+              "properties": {
+                "precision": "very-high",
+                "tags": [
+                  "CWE-502",
+                  "HIGH CONFIDENCE",
+                  "security"
+                ]
+              },
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            }
+          ],
+          "semanticVersion": "2.1.0"
+        }
+      }
+    }
+  ],
+  "$schema": "https://docs.example.test/sarif/sarif/v2.1.0/os/schemas/sarif-schema-2.1.0.json"
+}

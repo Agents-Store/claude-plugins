@@ -1,0 +1,17 @@
+12-12 16:06:06.987  7784  7784 D AndroidRuntime: Shutting down VM
+--------- beginning of crash
+12-12 16:06:06.987  7784  7784 E AndroidRuntime: FATAL EXCEPTION: main
+12-12 16:06:06.987  7784  7784 E AndroidRuntime: Process: com.app.damnvulnerablebank, PID: 7784
+12-12 16:06:06.987  7784  7784 E AndroidRuntime: android.app.RemoteServiceException$CrashedByAdbException: shell-induced crash
+12-12 16:06:06.987  7784  7784 E AndroidRuntime: 	at android.app.ActivityThread.throwRemoteServiceException(ActivityThread.java:2257)
+12-12 16:06:06.987  7784  7784 E AndroidRuntime: 	at android.app.ActivityThread.-$$Nest$mthrowRemoteServiceException(Unknown Source:0)
+12-12 16:06:06.987  7784  7784 E AndroidRuntime: 	at android.app.ActivityThread$H.handleMessage(ActivityThread.java:2557)
+12-12 16:06:06.987  7784  7784 E AndroidRuntime: 	at android.os.Handler.dispatchMessage(Handler.java:107)
+12-12 16:06:06.987  7784  7784 E AndroidRuntime: 	at android.os.Looper.loopOnce(Looper.java:232)
+12-12 16:06:06.987  7784  7784 E AndroidRuntime: 	at android.os.Looper.loop(Looper.java:317)
+12-12 16:06:06.987  7784  7784 E AndroidRuntime: 	at android.app.ActivityThread.main(ActivityThread.java:8705)
+12-12 16:06:06.987  7784  7784 E AndroidRuntime: 	at java.lang.reflect.Method.invoke(Native Method)
+12-12 16:06:06.987  7784  7784 E AndroidRuntime: 	at com.android.internal.os.RuntimeInit$MethodAndArgsCaller.run(RuntimeInit.java:580)
+12-12 16:06:06.987  7784  7784 E AndroidRuntime: 	at com.android.internal.os.ZygoteInit.main(ZygoteInit.java:886)
+12-12 16:06:06.991   604  7960 I DropBoxManagerService: add tag=data_app_crash isTagEnabled=true flags=0x2
+12-12 16:06:06.992   604  1159 W ActivityTaskManager:   Force finishing activity com.app.damnvulnerablebank/.MainActivity

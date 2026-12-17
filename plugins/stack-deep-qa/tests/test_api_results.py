@@ -1,0 +1,756 @@
+from __future__ import annotations
+
+import json
+
+from helpers import *  # noqa: F401,F403
+import api_cmd
+import api_results
+import findings
+
+setUpModule, tearDownModule = module_scrub_scope()                 # the writers scrub for a named project
+
+FIX = PLUGIN / "tests/fixtures"
+RUN = "20261204-101500-abcd"
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.root = make_project(self, {})
+        self.run_dir = self.root / ".deep-qa/runs" / RUN
+        self.run_dir.mkdir(parents=True)
+
+    def folder(self, files, tool="tool"):
+        d = self.run_dir / "api" / tool / "1"
+        d.mkdir(parents=True, exist_ok=True)
+        for name, data in files.items():
+            (d / name).write_bytes(data if isinstance(data, bytes) else data.encode())
+        return d
+
+
+class LiveOutput(Base):
+    """The importers on what the pinned tools wrote on the live demo app (Schemathesis 4.34.4, CATS 15.6.0, Hurl 8.1.0):
+    recorded by tests/live, rewritten to demo hosts."""
+
+    def test_schemathesis_ndjson_with_sanitised_headers(self):
+        text = (FIX / "schemathesis/live/events.ndjson").read_text()
+        self.assertIn('"Initialize"', text)
+        self.assertNotIn("Bearer ", text)                                           # Schemathesis filters the header itself
+        d = self.folder({"events.ndjson": text}, tool="schemathesis")
+        out = api_results.candidates("schemathesis", d, run_dir=self.run_dir)
+        self.assertEqual((out["skipped"], out["files"]), (0, 1))
+        got = {(c["oracle"], c["route"]) for c in out["candidates"]}
+        self.assertIn(("http-5xx", "POST /rest/user/login"), got)
+        for c in out["candidates"]:
+            self.assertEqual(c["seed"], 7)                                          # from the Initialize line
+            self.assertTrue(c["location"]["uri"].startswith("http://shop.example.test:8080/"), c["location"])
+            self.assertEqual(c["reproductions"], {"passed": 1, "attempts": 1})
+            self.assertNotIn("Bearer", json.dumps(c))
+
+    def test_cats_files_of_every_result_kind(self):
+        d = self.folder({"Test%s.json" % n: (FIX / ("cats/live/Test%s.json" % n)).read_text()
+                         for n in ("Error", "Success", "Warn")}, tool="cats")
+        out = api_results.candidates("cats", d, run_dir=self.run_dir)
+        self.assertEqual((out["skipped"], out["files"]), (0, 3))
+        by_route = {c["route"]: c for c in out["candidates"]}
+        self.assertEqual(by_route["GET /api/Products"]["kind"], "security")         # BypassAuthentication
+        self.assertEqual(by_route["GET /api/Products"]["cwe"], "CWE-287")
+        self.assertEqual(by_route["POST /api/Products"]["kind"], "observation")     # a warning is an observation
+        self.assertEqual(len(out["candidates"]), 2)                                 # the success gives none
+        for c in out["candidates"]:
+            self.assertNotIn("Bearer", json.dumps(c))
+
+    def test_hurl_assert_failure_gives_a_candidate_and_a_runtime_error_gives_none(self):
+        d = self.folder({"report.json": (FIX / "hurl/live/report.json").read_text()}, tool="hurl")
+        out = api_results.candidates("hurl", d, run_dir=self.run_dir)
+        self.assertEqual([(c["oracle"], c["signature"]) for c in out["candidates"]], [("hurl-assert", "catalogue.hurl:15")])
+        report = json.loads((FIX / "hurl/live/report.json").read_text())
+        self.assertEqual(len(report), 2)                                            # runtime-error.hurl is in the report ...
+        self.assertTrue(any(not any(e.get("asserts") for e in f["entries"]) for f in report))   # ... without an assertion
+
+
+class Results(Base):
+    def test_schemathesis_ndjson_is_read_tolerantly(self):                     # Review Focus 2
+        text = (FIX / "schemathesis/events.ndjson").read_text()
+        d = self.folder({"events.ndjson": text + '{"Unknown": {"x": 1}}\n{"truncated": '})
+        out = api_results.candidates("schemathesis", d, run_dir=self.run_dir)
+        self.assertEqual(out["skipped"], 1)
+        self.assertTrue(out["candidates"])
+
+    def test_check_names_map_to_oracles(self):
+        d = self.folder({"events.ndjson": (FIX / "schemathesis/events.ndjson").read_text()})
+        got = {c["oracle"]: c for c in api_results.candidates("schemathesis", d, run_dir=self.run_dir)["candidates"]}
+        self.assertEqual(set(got), {"http-5xx", "bola", "ignored-auth"})
+        self.assertEqual((got["bola"]["kind"], got["bola"]["cwe"]), ("security", "CWE-639"))
+        self.assertEqual(got["http-5xx"]["route"], "GET /orders/{id}")
+
+    def test_cats_tests_map_to_candidates(self):
+        d = self.folder({"Test12.json": (FIX / "cats/Test12.json").read_text(),
+                         "Test13.json": (FIX / "cats/Test13.json").read_text()})
+        out = api_results.candidates("cats", d, run_dir=self.run_dir)
+        self.assertEqual([c["oracle"] for c in out["candidates"]], ["cats"])          # Test13 is a success
+
+    def test_hurl_report_maps_assert_failures(self):
+        d = self.folder({"report.json": (FIX / "hurl/report.json").read_text()})
+        out = api_results.candidates("hurl", d, run_dir=self.run_dir)
+        self.assertEqual([(c["oracle"], c["signature"]) for c in out["candidates"]], [("hurl-assert", "orders.hurl:7")])
+
+    def test_hostile_tool_output_is_bounded(self):                             # Review Focus 2
+        d = self.folder({"events.ndjson": b"\xff\xfe\n" + b"[" * 100000 + b"\n" + b'{"a": 1}\n' * 10})
+        self.assertEqual(api_results.candidates("schemathesis", d, run_dir=self.run_dir)["candidates"], [])
+        many = "".join(json.dumps({"name": "not_a_server_error", "status": "failure", "label": "GET /p%d" % i,
+                                   "message": "500"}) + "\n" for i in range(2000))
+        d = self.folder({"events.ndjson": many})
+        self.assertEqual(len(api_results.candidates("schemathesis", d, run_dir=self.run_dir)["candidates"]),
+                         api_results.MAX_CANDIDATES)
+
+    def test_no_secret_value_reaches_a_candidate(self):
+        text = (FIX / "schemathesis/events.ndjson").read_text().replace("Bearer x", "Bearer tok-alice-example")
+        d = self.folder({"events.ndjson": text})
+        self.assertNotIn("tok-alice-example", json.dumps(api_results.candidates("schemathesis", d, run_dir=self.run_dir)))
+
+    def test_security_candidates_carry_evidence(self):
+        d = self.folder({"events.ndjson": (FIX / "schemathesis/events.ndjson").read_text()})
+        for c in api_results.candidates("schemathesis", d, run_dir=self.run_dir)["candidates"]:
+            if c["kind"] == "security":
+                self.assertTrue(c["evidence"] and (self.run_dir / c["evidence"][0]).is_file())
+
+    def test_replay_hurl_for_a_5xx_asserts_below_500(self):
+        cand = {"id": "API-1a2b3c4d", "oracle": "http-5xx", "route": "GET /orders/{id}",
+                "location": {"method": "GET", "uri": "http://127.0.0.1:%d/orders/7" % 49153}}
+        out = api_results.replay(cand, run_dir=self.run_dir)
+        text = Path(out["hurl"]).read_text()
+        self.assertIn("GET {{base_url}}/orders/7", text)
+        self.assertIn("status < 500", text)
+
+    def test_replay_never_writes_a_token(self):
+        cand = {"id": "API-5e6f7a8b", "oracle": "bola", "route": "GET /orders/{id}", "actor": "bob",
+                "location": {"method": "GET", "uri": "http://127.0.0.1:%d/orders/7" % 49153}}
+        text = Path(api_results.replay(cand, run_dir=self.run_dir)["hurl"]).read_text()
+        self.assertIn("Authorization: Bearer {{token}}", text)
+        self.assertNotIn("tok-", text)
+        other = dict(cand, oracle="schema-violation", seed=42,
+                     invocation={"service": "web", "port": "3000", "spec": "openapi.json", "role": "bob"})
+        argv = api_results.replay(other, run_dir=self.run_dir)["argv"]
+        self.assertTrue(argv[2].endswith("api_cmd.py") and argv[3] == "schemathesis")
+        self.assertEqual(argv[argv.index("--operation") + 1], "GET /orders/{id}")
+        self.assertEqual(argv[argv.index("--seed") + 1], "42")
+        self.assertNotIn("tok-", " ".join(argv))
+
+
+def by_oracle(out):
+    return {c["oracle"]: c for c in out["candidates"]}
+
+
+class RealShapes(Base):
+    """The fixtures follow each tool's own serializer, so the context sits outside the check."""
+
+    def read(self, name="events.ndjson", text=None):
+        d = self.folder({name: text if text is not None else (FIX / "schemathesis/events.ndjson").read_text()})
+        return api_results.candidates("schemathesis", d, run_dir=self.run_dir), d
+
+    def test_status_seed_uri_and_rule_come_from_the_enclosing_recorder(self):
+        out, _ = self.read()
+        got = by_oracle(out)
+        self.assertEqual(got["http-5xx"]["signature"], "http-5xx|GET /orders/{id}|5xx")
+        self.assertEqual(got["ignored-auth"]["signature"], "ignored-auth|GET /orders|2xx")
+        self.assertEqual(got["http-5xx"]["seed"], 42)                      # from the Initialize line
+        self.assertEqual(got["http-5xx"]["location"], {"method": "GET", "uri": "http://shop.example.test/orders/7"})
+        self.assertEqual(got["ignored-auth"]["location"]["uri"], "http://shop.example.test/orders?limit=10")
+        self.assertEqual(got["ignored-auth"]["cwe"], "CWE-287")
+        self.assertEqual(got["bola"]["rule_id"], "object_level_authorization")
+        self.assertEqual([c["severity"] for c in out["candidates"]], ["high", "high", "high"])
+        self.assertNotIn("role", got["bola"])                              # M29: roles come from invocation.peers
+        self.assertEqual(got["bola"]["actor"], "bob")                      # the failing case's own identity, never the owner's
+
+    def test_seed_comes_from_the_initialize_event_only(self):          # LEDGER:310
+        lines = (FIX / "schemathesis/events.ndjson").read_text().splitlines()
+        later = json.dumps({"ScenarioStarted": {"seed": 99, "phase": "fuzzing", "label": "GET /orders"}})
+        flat = json.dumps({"seed": 98, "note": "a flat object with a seed"})
+        text = "\n".join([lines[0], later, flat] + lines[1:] + [later, flat]) + "\n"
+        out, _ = self.read(text=text)
+        self.assertEqual({c["seed"] for c in out["candidates"]}, {42})
+        without = "\n".join([later, flat] + lines[1:]) + "\n"
+        out, _ = self.read(text=without)
+        self.assertTrue(out["candidates"])
+        for c in out["candidates"]:
+            self.assertNotIn("seed", c)                                # no Initialize event: no seed is invented
+        for bad in (True, -1, 2 ** 63, "42"):
+            odd = json.dumps({"Initialize": {"seed": bad}})
+            out, _ = self.read(text="\n".join([odd] + lines[1:]) + "\n")
+            self.assertTrue(all("seed" not in c for c in out["candidates"]), bad)
+
+    def test_ids_are_the_sha16_of_the_signature_and_candidates_are_valid_findings(self):
+        out, _ = self.read()
+        for c in out["candidates"]:
+            self.assertEqual(c["id"], "API-" + findings._sha16(c["signature"])[:8])
+            self.assertEqual(c["reproductions"], {"passed": 1, "attempts": 1})
+            f = findings.normalize(findings.from_candidate(c, confidence="medium", oracle_level=1, reproductions=2))
+            self.assertEqual(f["surface"], "api")
+        self.assertEqual(out["files"], 1)
+        self.assertEqual(out["over_limit"], 0)
+
+    def test_a_bola_candidate_reads_the_peer_request_and_a_successful_check_is_ignored(self):
+        out, _ = self.read()
+        evidence = json.loads((self.run_dir / by_oracle(out)["bola"]["evidence"][0]).read_text())
+        self.assertEqual(evidence["response"]["status_code"], 200)
+        self.assertIn("alice", evidence["response"]["content"])              # the base64 body is decoded
+        self.assertEqual(evidence["request"]["header_names"], ["Authorization"])
+        self.assertEqual(evidence["case"]["auth_identity"], "bob")
+        self.assertEqual({c["route"] for c in out["candidates"]}, {"GET /orders/{id}", "GET /orders"})
+
+    def test_evidence_holds_header_names_never_values(self):
+        text = (FIX / "schemathesis/events.ndjson").read_text().replace("Bearer x", "Bearer tok-bob-example")
+        out, _ = self.read(text=text)
+        for c in out["candidates"]:
+            for rel in c.get("evidence", []):
+                body = (self.run_dir / rel).read_text()
+                self.assertNotIn("tok-bob-example", body)
+                self.assertNotIn("Bearer", body)
+
+    def test_a_secret_in_a_message_or_uri_is_masked(self):
+        line = json.dumps({"name": "not_a_server_error", "status": "failure", "label": "GET /p",
+                           "message": "boom password: hunter2-example token=abcdef123456",
+                           "request": {"method": "GET", "uri": "http://shop.example.test/p?api_key=sekret-example-1"},
+                           "response": {"status_code": 500}})
+        out, _ = self.read(text=line + "\n")
+        blob = json.dumps(out)
+        for secret in ("hunter2-example", "abcdef123456", "sekret-example-1"):
+            self.assertNotIn(secret, blob)
+
+    def test_the_flat_shape_reads_too_and_a_check_without_a_route_is_skipped(self):
+        flat = json.dumps({"name": "ignored_auth", "status": "failed", "label": "GET /x/12", "message": "m",
+                           "response": {"status_code": 200}})
+        nolabel = json.dumps({"name": "not_a_server_error", "status": "failure", "message": "m"})
+        out, _ = self.read(text=flat + "\n" + nolabel + "\n")
+        self.assertEqual([c["route"] for c in out["candidates"]], ["GET /x/{id}"])
+        self.assertEqual(out["skipped"], 1)
+
+    def test_candidates_of_the_same_signature_merge(self):
+        text = (FIX / "schemathesis/events.ndjson").read_text()
+        out, _ = self.read(text=text * 3)
+        self.assertEqual(len(out["candidates"]), 3)
+
+    def test_invocation_json_is_carried_as_names_and_validated(self):
+        d = self.folder({"events.ndjson": (FIX / "schemathesis/events.ndjson").read_text(),
+                         "invocation.json": json.dumps({"schema": "x", "tool": "schemathesis", "service": "web",
+                                                        "port": 3000, "spec": "openapi.json", "role": None,
+                                                        "peers": ["alice", "bob"], "extra": "dropped"})})
+        got = api_results.candidates("schemathesis", d, run_dir=self.run_dir)["candidates"][0]["invocation"]
+        self.assertEqual(got, {"tool": "schemathesis", "service": "web", "port": 3000, "spec": "openapi.json",
+                               "peers": ["alice", "bob"]})
+        d = self.folder({"invocation.json": json.dumps({"service": ["x"], "port": "no", "peers": [1]})}, tool="other")
+        self.assertEqual(api_results._invocation(d), {})
+
+
+class HostileInputs(Base):
+    def test_a_folder_outside_the_runs_api_is_refused(self):
+        outside = self.root / "elsewhere"
+        outside.mkdir()
+        with self.assertRaises(ValueError):
+            api_results.candidates("schemathesis", outside, run_dir=self.run_dir)
+        d = self.folder({}, tool="schemathesis")
+        link = self.run_dir / "api" / "linked"
+        link.symlink_to(outside)
+        with self.assertRaises(ValueError):
+            api_results.candidates("schemathesis", link, run_dir=self.run_dir)
+        with self.assertRaises(ValueError):
+            api_results.candidates("nmap", d, run_dir=self.run_dir)
+
+    def test_symlinks_and_special_files_are_skipped_and_counted(self):
+        secret = self.root / "outside.json"
+        secret.write_text(json.dumps({"result": "error", "fuzzer": "XFuzzer", "request": {"httpMethod": "GET"},
+                                      "contractPath": "/x", "response": {"responseCode": 500}}))
+        d = self.folder({"Test1.json": (FIX / "cats/Test12.json").read_text()}, tool="cats")
+        (d / "Test2.json").symlink_to(secret)
+        os.mkfifo(str(d / "Test3.json"))
+        (d / "Test4.json").mkdir()
+        out = api_results.candidates("cats", d, run_dir=self.run_dir)
+        self.assertEqual([c["rule_id"] for c in out["candidates"]], ["CheckSecurityHeadersFuzzer"])
+        self.assertEqual(out["skipped"], 3)
+        nd = self.folder({}, tool="schemathesis")
+        (nd / "e.ndjson").symlink_to(secret)
+        out = api_results.candidates("schemathesis", nd, run_dir=self.run_dir)
+        self.assertEqual((out["candidates"], out["skipped"], out["files"]), ([], 1, 0))
+
+    def test_cats_files_that_are_too_big_deep_or_not_json_are_skipped(self):
+        d = self.folder({"Test1.json": b"\xff", "Test2.json": "[" * 200, "Test3.json": "[1]",
+                         "Test4.json": " " * (api_results.LIMITS["cats_bytes"] + 1), "Test5.json": "{}"}, tool="cats")
+        out = api_results.candidates("cats", d, run_dir=self.run_dir)
+        self.assertEqual((out["candidates"], out["skipped"]), ([], 4))
+
+    def test_a_line_over_the_limit_is_skipped_and_the_next_line_is_read(self):
+        good = (FIX / "schemathesis/events.ndjson").read_text()
+        big = b'{"x": "' + b"a" * (api_results.LIMITS["line_bytes"] + 10) + b'"}\n'
+        d = self.folder({"events.ndjson": big + good.encode()})
+        out = api_results.candidates("schemathesis", d, run_dir=self.run_dir)
+        self.assertEqual(out["skipped"], 1)
+        self.assertEqual(len(out["candidates"]), 3)
+
+    def test_a_failing_scenario_with_many_cases_is_read(self):               # live: Schemathesis 4.34.4 wrote a line of 1.07 MB
+        # The ScenarioFinished line of a scenario that failed carries every case it generated, and a run with the default
+        # 100 examples makes that line larger than a megabyte: the line that holds the failures must not be the one skipped
+        padding = {"c%d" % i: {"value": {"method": "GET", "path": "/orders", "id": "c%d" % i,
+                                         "headers": {"Authorization": "[Filtered]"}, "query": {"q": "x" * 8000}}}
+                   for i in range(300)}
+        line = {"ScenarioFinished": {"status": "failure", "phase": "fuzzing", "recorder": {
+            "label": "GET /orders", "cases": padding,
+            "checks": {"c1": [{"name": "not_a_server_error", "status": "failure", "message": "500",
+                               "failure_info": {"failure": {"message": "", "operation": "GET /orders"}}}]}}}}
+        text = json.dumps(line) + "\n"
+        self.assertGreater(len(text), 1024 * 1024)
+        d = self.folder({"events.ndjson": text})
+        out = api_results.candidates("schemathesis", d, run_dir=self.run_dir)
+        self.assertEqual((out["skipped"], [c["oracle"] for c in out["candidates"]]), (0, ["http-5xx"]))
+
+    def test_hurl_and_cats_shapes_that_are_wrong_are_skipped(self):
+        d = self.folder({"report.json": "{}"}, tool="hurl")
+        self.assertEqual(api_results.candidates("hurl", d, run_dir=self.run_dir)["skipped"], 1)
+        d = self.folder({"report.json": json.dumps([{"filename": "../../etc/x.hurl", "entries": [
+            {"line": 1, "calls": [], "asserts": [{"success": False, "line": "7"}, {"success": False, "line": 0}]}]}])},
+            tool="hurl")
+        self.assertEqual(api_results.candidates("hurl", d, run_dir=self.run_dir)["candidates"], [])
+
+    def test_a_deeply_nested_value_inside_a_valid_line_cannot_exhaust_the_walk(self):
+        wide = json.dumps({"a": [[{"b": [1] * 50}] * 50] * 50})
+        d = self.folder({"events.ndjson": wide + "\n"})
+        out = api_results.candidates("schemathesis", d, run_dir=self.run_dir)
+        self.assertEqual(out["candidates"], [])
+
+
+class CatsAndHurl(Base):
+    def test_a_cats_security_error_carries_evidence_and_a_warn_is_an_observation(self):
+        doc = json.loads((FIX / "cats/Test12.json").read_text())
+        bypass = dict(doc, fuzzer="BypassAuthenticationFuzzer", testId="Test 20")
+        warn = dict(doc, result="warn", fuzzer="NullValuesInFieldsFuzzer", testId="Test 21")
+        d = self.folder({"Test12.json": json.dumps(doc), "Test20.json": json.dumps(bypass),
+                         "Test21.json": json.dumps(warn)}, tool="cats")
+        got = {c["rule_id"]: c for c in api_results.candidates("cats", d, run_dir=self.run_dir)["candidates"]}
+        self.assertEqual((got["CheckSecurityHeadersFuzzer"]["kind"], got["CheckSecurityHeadersFuzzer"]["cwe"]),
+                         ("security", "CWE-693"))
+        self.assertEqual((got["BypassAuthenticationFuzzer"]["cwe"], got["BypassAuthenticationFuzzer"]["severity"]),
+                         ("CWE-287", "high"))
+        self.assertEqual((got["NullValuesInFieldsFuzzer"]["kind"], got["NullValuesInFieldsFuzzer"]["severity"]),
+                         ("observation", "info"))
+        self.assertNotIn("evidence", got["NullValuesInFieldsFuzzer"])
+        for c in got.values():
+            self.assertEqual(c["route"], "GET /orders")
+            self.assertEqual(c["signature"].split("|")[2], "2xx")
+            findings.normalize(findings.from_candidate(c, confidence="low", oracle_level=1, reproductions=1))
+        proof = (self.run_dir / got["BypassAuthenticationFuzzer"]["evidence"][0]).read_text()
+        self.assertNotIn("DQ_AUTH", proof)                                  # header names only, no values
+
+    def test_hurl_candidate_names_its_source_and_location(self):
+        d = self.run_dir / "api/hurl/1"
+        (d / "in").mkdir(parents=True)
+        (d / "report.json").write_text((FIX / "hurl/report.json").read_text())
+        (d / "in/orders.hurl").write_text("GET {{base_url}}/orders/8\nHTTP *\n")
+        c = api_results.candidates("hurl", d, run_dir=self.run_dir)["candidates"][0]
+        self.assertEqual(c["source"], "api/hurl/1/in/orders.hurl")
+        self.assertEqual(c["location"], {"method": "GET", "uri": "http://shop.example.test/orders/8",
+                                         "file": "orders.hurl", "line": 7})
+        self.assertEqual(c["route"], "GET /orders/{id}")
+        findings.normalize(findings.from_candidate(c, confidence="low", oracle_level=1, reproductions=1))
+
+
+    def test_hurl_candidate_ids_do_not_collide_across_folders(self):   # LEDGER:312
+        def run_in(number, project_path):
+            d = self.run_dir / "api/hurl" / str(number)
+            (d / "in").mkdir(parents=True)
+            (d / "report.json").write_text((FIX / "hurl/report.json").read_text())
+            (d / "in/orders.hurl").write_text("GET {{base_url}}/orders/8\nHTTP *\n")
+            if project_path is not None:
+                (d / "invocation.json").write_text(json.dumps({"tool": "hurl", "spec": ["orders.hurl"],
+                                                               "paths": [project_path], "port": None}))
+            return api_results.candidates("hurl", d, run_dir=self.run_dir)["candidates"][0]
+        a, b = run_in(1, "flows/a/orders.hurl"), run_in(2, "flows/b/orders.hurl")
+        again = run_in(3, "flows/a/orders.hurl")
+        self.assertNotEqual((a["id"], a["signature"]), (b["id"], b["signature"]))
+        self.assertEqual(a["signature"], "flows/a/orders.hurl:7")
+        self.assertEqual(a["id"], "API-" + findings._sha16(a["signature"])[:8])
+        self.assertEqual((again["id"], again["signature"]), (a["id"], a["signature"]))    # the same file, the same finding
+        old = run_in(4, None)                                                              # an older folder with no paths
+        self.assertEqual(old["signature"], "orders.hurl:7")
+        for hostile in ("../x.hurl", "a\nb.hurl", "x" * 400, "/abs/orders.hurl", "flows/c/other.hurl"):
+            odd = run_in(5 + len(hostile), hostile)
+            self.assertEqual(odd["signature"], "orders.hurl:7", hostile)                  # a path that is not plain is not used
+
+
+class Replays(Base):
+    def cand(self, **kw):
+        base = {"id": "API-1a2b3c4d", "oracle": "http-5xx", "route": "GET /orders/{id}",
+                "location": {"method": "GET", "uri": "http://127.0.0.1:%d/orders/7?a=1" % 49153}}
+        base.update(kw)
+        return base
+
+    def test_every_replay_file_passes_the_hurl_gate_and_holds_no_host(self):
+        for oracle, asserts in (("http-5xx", "status < 500"), ("ignored-auth", "status >= 400"), ("bola", "status >= 400")):
+            out = api_results.replay(self.cand(oracle=oracle, actor="bob"), run_dir=self.run_dir)
+            text = Path(out["hurl"]).read_text()
+            self.assertIn(asserts, text)
+            self.assertIn("GET {{base_url}}/orders/7?a=1\n", text)
+            self.assertNotIn("127.0.0.1", text)
+            self.assertEqual(api_cmd.check_hurl(text), "observe")
+            self.assertEqual(Path(out["hurl"]), self.run_dir / "api/replay/API-1a2b3c4d.hurl")
+            self.assertEqual(api_results.mask_text_keep_refs(text), text)
+        text = Path(api_results.replay(self.cand(oracle="ignored-auth"), run_dir=self.run_dir)["hurl"]).read_text()
+        self.assertNotIn("Authorization", text)
+
+    def test_a_post_replay_is_a_mutate_file_for_the_gate(self):
+        out = api_results.replay(self.cand(route="POST /orders", location={"method": "POST", "uri": "http://h.example.test/orders"}),
+                                 run_dir=self.run_dir)
+        self.assertEqual(api_cmd.check_hurl(Path(out["hurl"]).read_text()), "mutate")
+
+    def test_bola_replay_never_runs_as_the_owner(self):               # Task 10: the owner always gets 2xx, so it always "reproduces"
+        self.assertEqual(set(api_results.replay(self.cand(), run_dir=self.run_dir)), {"hurl"})
+        both = {"peers": ["alice", "bob"]}
+        out = api_results.replay(self.cand(oracle="bola", invocation=both, actor="bob"), run_dir=self.run_dir)
+        self.assertEqual(out["roles"], ["bob"])                        # the peer that got in, not alice who owns the object
+        out = api_results.replay(self.cand(oracle="bola", invocation=both, actor="alice"), run_dir=self.run_dir)
+        self.assertEqual(out["roles"], ["alice"])
+        for kind in ({"role": "alice"}, {"role": "bob"}):              # the old fallback: the run's role may be the owner
+            with self.assertRaises(ValueError):
+                api_results.replay(self.cand(oracle="bola", **kind), run_dir=self.run_dir)
+        with self.assertRaises(ValueError):                            # an actor that is no peer of the run is not believed
+            api_results.replay(self.cand(oracle="bola", invocation=both, actor="mallory"), run_dir=self.run_dir)
+        for bad in ("-x", "a b", ["bob"], 7, ""):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                api_results.replay(self.cand(oracle="bola", invocation=both, actor=bad), run_dir=self.run_dir)
+
+    def test_a_bola_candidate_without_an_actor_replays_as_the_seeded_peer_command(self):
+        cand = self.cand(oracle="bola", seed=9, invocation=dict(self.ST, peers=["alice", "bob"]))
+        out = api_results.replay(cand, run_dir=self.run_dir)
+        self.assertEqual(set(out), {"argv"})                           # both peers are compared by Schemathesis itself
+        args = self.parsed(out)
+        self.assertEqual((args.command, args.peers, args.checks, args.seed),
+                         ("schemathesis", "alice,bob", "object_level_authorization", 9))
+        with self.assertRaises(ValueError):
+            api_results.replay(self.cand(oracle="bola", invocation=self.ST), run_dir=self.run_dir)       # no peers, no actor
+
+    def test_replay_carries_brackets_in_a_query(self):                 # LEDGER:309
+        for uri, tail in (("http://h.example.test/items?ids[]=1&ids[]=2", "/items?ids[]=1&ids[]=2"),
+                          ("http://h.example.test/a[0]/b?f[x][y]=3", "/a[0]/b?f[x][y]=3")):
+            out = api_results.replay(self.cand(location={"method": "GET", "uri": uri}), run_dir=self.run_dir)
+            text = Path(out["hurl"]).read_text()
+            self.assertIn("GET {{base_url}}%s\n" % tail, text)
+            self.assertEqual(api_cmd.check_hurl(text), "observe")
+            self.assertEqual(api_results.mask_text_keep_refs(text), text)
+        for uri in ("http://h.example.test/a?x={y}", "http://h.example.test/{id}", "http://h.example.test/a?x=\"1\""):
+            with self.assertRaises(ValueError, msg=uri):               # braces and quotes stay refused
+                api_results.replay(self.cand(location={"method": "GET", "uri": uri}), run_dir=self.run_dir)
+
+    def test_untrusted_candidates_are_refused_and_nothing_is_written(self):
+        bad = [self.cand(id="API-ABCDEF12"), self.cand(id="../x"), self.cand(id="API-1a2b3c4"),
+               self.cand(location={"method": "TRACE", "uri": "http://h.example.test/x"}),
+               self.cand(location={"method": "CONNECT", "uri": "http://h.example.test/x"}),
+               self.cand(location={"method": "GET", "uri": "http://h.example.test/a b"}),
+               self.cand(location={"method": "GET", "uri": "http://h.example.test/a\r\nHost: x"}),
+               self.cand(location={"method": "GET", "uri": "http://h.example.test/a/{{base_url}}"}),
+               self.cand(location={"method": "GET", "uri": "http://h.example.test/a?x=a{{token}}"}),     # only a whole query value may be the reference
+               self.cand(location={"method": "GET", "uri": "http://h.example.test/a\x00b"}),
+               self.cand(location={"method": "GET", "uri": "http://h.example.test/a\tb"}),
+               self.cand(location={"method": "GET", "uri": "http://h.example.test/%s" % ("a" * 2100)}),
+               self.cand(location={"method": "GET"}), self.cand(location={"method": ["GET"], "uri": "http://h.example.test/x"}),
+               self.cand(route="-x /orders"), self.cand(route="GET /a\nb"), self.cand(route=["GET /a"]),
+               self.cand(route="FETCH /a"), self.cand(oracle=7), {"id": "API-1a2b3c4d"}, "not a mapping"]
+        for candidate in bad:
+            with self.assertRaises(ValueError, msg=repr(candidate)[:100]):
+                api_results.replay(candidate, run_dir=self.run_dir)
+        self.assertFalse((self.run_dir / "api/replay").exists())
+
+    def test_the_schemathesis_command_is_refused_for_bad_invocation_values(self):
+        ok = {"service": "web", "port": 3000, "spec": "openapi.json", "role": "bob"}
+        base = self.cand(oracle="schema-violation")
+        for patch in ({"service": "-x"}, {"service": ["web"]}, {"port": 0}, {"port": "x"}, {"port": True},
+                      {"spec": "-x"}, {"spec": ["a.json"]}, {"spec": "a\nb"}, {"role": "-x"}, {"role": ["a"]},
+                      {"spec_path": "/openapi.json"}, {"spec": None}):
+            with self.assertRaises(ValueError, msg=str(patch)):
+                api_results.replay(dict(base, invocation=dict(ok, **patch)), run_dir=self.run_dir)
+        with self.assertRaises(ValueError):
+            api_results.replay(dict(base, invocation=ok, seed="42"), run_dir=self.run_dir)
+        with self.assertRaises(ValueError):
+            api_results.replay(dict(base), run_dir=self.run_dir)
+        spec_path = {k: v for k, v in ok.items() if k != "spec"}
+        argv = api_results.replay(dict(base, invocation=dict(spec_path, spec_path="/openapi.json", role=None)),
+                                  run_dir=self.run_dir)["argv"]
+        self.assertEqual(argv[argv.index("--spec-path") + 1], "/openapi.json")
+        self.assertNotIn("--role", argv)
+        self.assertNotIn("--seed", argv)
+
+    def test_the_command_line_parses_with_the_real_parser(self):
+        cand = self.cand(oracle="schema-violation", seed=7,
+                         invocation={"service": "web", "port": 3000, "spec": "docs/openapi.json", "role": "bob"})
+        argv = api_results.replay(cand, run_dir=self.run_dir)["argv"]
+        self.assertEqual(argv[:2], [sys.executable, "-B"])
+        args = api_cmd.build_parser().parse_args(argv[3:])
+        self.assertEqual((args.command, args.run, args.service, args.port, args.spec, args.role, args.seed, args.operation,
+                          args.checks),
+                         ("schemathesis", RUN, "web", 3000, "docs/openapi.json", "bob", 7, ["GET /orders/{id}"],
+                          "response_schema_conformance"))
+
+    # ---- T11-c1: replays that can reproduce
+
+    ST = {"tool": "schemathesis", "service": "web", "port": 3000, "spec": "docs/openapi.json", "role": "bob"}
+    CATS = {"tool": "cats", "service": "web", "port": 3000, "spec": "docs/openapi.json", "role": "bob"}
+
+    def parsed(self, out):
+        return api_cmd.build_parser().parse_args(out["argv"][3:])
+
+    def test_a_cats_candidate_replays_as_the_cats_command_for_its_own_path(self):
+        cand = self.cand(oracle="cats", route="GET /orders/{id}", rule_id="CheckSecurityHeadersFuzzer", seed=7,
+                         invocation=self.CATS)
+        out = api_results.replay(cand, run_dir=self.run_dir)
+        self.assertEqual(set(out), {"argv"})
+        self.assertTrue(out["argv"][2].endswith("api_cmd.py") and out["argv"][3] == "cats")
+        args = self.parsed(out)
+        self.assertEqual((args.command, args.run, args.service, args.port, args.spec, args.role, args.paths),
+                         ("cats", RUN, "web", 3000, "docs/openapi.json", "bob", "/orders/{id}"))
+        for flag in ("--operation", "--seed", "--checks", "--peers", "--spec-path"):
+            self.assertNotIn(flag, out["argv"])
+        no_role = dict(self.CATS)
+        del no_role["role"]
+        self.assertNotIn("--role", api_results.replay(dict(cand, invocation=no_role), run_dir=self.run_dir)["argv"])
+
+    # ---- Task 11: a staging target replays to the same origin, through the same route
+
+    TARGET = "https://shop.example.test"
+    ST_TARGET = {"tool": "schemathesis", "service": None, "port": None, "target": TARGET, "spec": "docs/openapi.json", "role": "bob"}
+    CATS_TARGET = {"tool": "cats", "service": None, "port": None, "target": TARGET, "spec": "docs/openapi.json", "role": "bob"}
+
+    def test_replay_of_a_staging_candidate_targets_the_same_origin(self):
+        cand = self.cand(oracle="schema-violation", seed=7, invocation=self.ST_TARGET)
+        out = api_results.replay(cand, run_dir=self.run_dir)
+        self.assertEqual(set(out), {"argv"})
+        args = self.parsed(out)
+        self.assertEqual((args.command, args.target, args.service, args.port, args.spec, args.role, args.seed),
+                         ("schemathesis", self.TARGET, None, None, "docs/openapi.json", "bob", 7))
+        for flag in ("--service", "--port"):
+            self.assertNotIn(flag, out["argv"])                          # the same route again: choose_route decides it from the target
+        # a path on the origin, a served schema, a CATS contract and a seeded body-carrying candidate all keep the target as recorded
+        for invocation in (dict(self.ST_TARGET, target=self.TARGET + "/api/v2"), dict(self.ST_TARGET, target="http://shop.example.test:8080/")):
+            args = self.parsed(api_results.replay(dict(cand, invocation=invocation), run_dir=self.run_dir))
+            self.assertEqual(args.target, invocation["target"])
+        no_spec = {k: v for k, v in self.ST_TARGET.items() if k != "spec"}
+        args = self.parsed(api_results.replay(dict(cand, invocation=dict(no_spec, spec_path="/openapi.json")), run_dir=self.run_dir))
+        self.assertEqual((args.target, args.spec_path, args.spec), (self.TARGET, "/openapi.json", None))
+        cats = api_results.replay(self.cand(oracle="cats", route="GET /orders/{id}", rule_id="CheckSecurityHeadersFuzzer", seed=7,
+                                            invocation=self.CATS_TARGET), run_dir=self.run_dir)
+        args = self.parsed(cats)
+        self.assertEqual((args.command, args.target, args.service, args.spec, args.paths), ("cats", self.TARGET, None, "docs/openapi.json", "/orders/{id}"))
+        post = self.cand(oracle="http-5xx", route="POST /orders", seed=3, invocation=self.ST_TARGET,
+                         location={"method": "POST", "uri": "https://shop.example.test/orders"})
+        args = self.parsed(api_results.replay(post, run_dir=self.run_dir))
+        self.assertEqual((args.command, args.target, args.checks), ("schemathesis", self.TARGET, "not_a_server_error"))
+        both = self.cand(oracle="bola", seed=9, invocation=dict(self.ST_TARGET, peers=["alice", "bob"]))
+        args = self.parsed(api_results.replay(both, run_dir=self.run_dir))
+        self.assertEqual((args.target, args.peers), (self.TARGET, "alice,bob"))
+
+    def test_a_candidate_read_from_a_staging_run_replays_to_that_origin(self):
+        d = self.folder({"events.ndjson": (FIX / "schemathesis/events.ndjson").read_text(),
+                         "invocation.json": json.dumps({"schema": "deep-qa/api-invocation@1", "tool": "schemathesis", "service": None,
+                                                        "port": None, "target": self.TARGET, "spec": "openapi.json", "role": "alice",
+                                                        "peers": []})}, tool="schemathesis")
+        found = api_results.candidates("schemathesis", d, run_dir=self.run_dir)["candidates"]
+        self.assertTrue(found)
+        for c in found:
+            self.assertEqual(c["invocation"]["target"], self.TARGET)
+            self.assertNotIn("service", c["invocation"])
+            if c["oracle"] in ("schema-violation", "status-code", "use-after-free", "negative-data-accepted"):
+                self.assertEqual(self.parsed(api_results.replay(c, run_dir=self.run_dir)).target, self.TARGET)
+            elif c["oracle"] in ("http-5xx", "ignored-auth") and c["location"]["method"] in ("GET", "HEAD", "DELETE", "OPTIONS"):
+                out = api_results.replay(c, run_dir=self.run_dir)
+                self.assertEqual(out["target"], self.TARGET)                       # the Hurl file runs with `hurl --target` of the same origin
+                self.assertNotIn("shop.example", Path(out["hurl"]).read_text())
+
+    def test_a_hurl_replay_names_the_origin_the_run_used_and_an_old_invocation_names_none(self):
+        d = self.run_dir / "api/hurl/1"
+        (d / "in").mkdir(parents=True)
+        (d / "report.json").write_text((FIX / "hurl/report.json").read_text())
+        (d / "in/orders.hurl").write_text((FIX / "hurl/ok.hurl").read_text())
+        (d / "invocation.json").write_text(json.dumps({"schema": "deep-qa/api-invocation@1", "tool": "hurl", "service": None, "port": None,
+                                                       "spec": ["orders.hurl"], "paths": ["orders.hurl"], "role": None, "peers": [],
+                                                       "target": self.TARGET, "cls": "observe"}))
+        cand = api_results.candidates("hurl", d, run_dir=self.run_dir)["candidates"][0]
+        self.assertEqual(api_results.replay(cand, run_dir=self.run_dir)["target"], self.TARGET)
+        old = self.cand(invocation={"tool": "schemathesis", "service": "web", "port": 3000, "spec": "openapi.json"})
+        self.assertEqual(set(api_results.replay(old, run_dir=self.run_dir)), {"hurl"})        # a sandbox run: the caller names the base
+
+    def test_a_replay_refuses_a_target_that_is_not_a_plain_origin_or_that_has_a_sandbox_service_too(self):
+        base = self.cand(oracle="schema-violation", seed=7)
+        for patch in ({"target": "-x"}, {"target": "ftp://shop.example.test"}, {"target": "http://u:p@shop.example.test"},
+                      {"target": "https://shop.example.test/?a=1"}, {"target": "https://shop.example.test/#x"}, {"target": "shop.example.test"},
+                      {"target": ["https://shop.example.test"]}, {"target": "https://shop.example.test/a b"}, {"target": "https://"},
+                      {"target": "https://shop.example.test\nx"}, {"service": "web", "port": 3000}, {"service": "web"}, {"port": 3000}):
+            with self.assertRaises(ValueError, msg=str(patch)):
+                api_results.replay(dict(base, invocation=dict(self.ST_TARGET, **patch)), run_dir=self.run_dir)
+        with self.assertRaises(ValueError):
+            api_results.replay(self.cand(invocation=dict(self.ST_TARGET, target="-x")), run_dir=self.run_dir)        # nor in a Hurl replay
+        for bad in ({"target": "https://shop.example.test", "spec": ["a.hurl"]},):
+            with self.assertRaises(ValueError):                                                                  # a Hurl run cannot replay as Schemathesis
+                api_results.replay(dict(base, invocation=dict(self.ST_TARGET, **bad)), run_dir=self.run_dir)
+        self.assertFalse((self.run_dir / "api/replay").exists())
+
+    def test_a_cats_candidate_is_recognised_by_its_invocation_tool_too(self):
+        cand = self.cand(oracle="http-5xx", invocation=self.CATS)
+        self.assertEqual(self.parsed(api_results.replay(cand, run_dir=self.run_dir)).command, "cats")
+
+    def test_a_cats_replay_refuses_what_the_cats_command_cannot_take(self):
+        base = self.cand(oracle="cats", invocation=self.CATS)
+        for patch in ({"service": "-x"}, {"port": 0}, {"spec": "-x"}, {"spec": ["a.json"]}, {"spec": None},
+                      {"role": "-x"}, {"role": ["a"]}, {"spec_path": "/openapi.json"}):
+            with self.assertRaises(ValueError, msg=str(patch)):
+                api_results.replay(dict(base, invocation=dict(self.CATS, **patch)), run_dir=self.run_dir)
+        no_spec = {k: v for k, v in self.CATS.items() if k != "spec"}
+        for invocation in (dict(no_spec, spec_path="/openapi.json"), {}, None):       # cats takes a file, never a served path
+            with self.assertRaises(ValueError, msg=str(invocation)):
+                api_results.replay(dict(base, invocation=invocation), run_dir=self.run_dir)
+        for route in ("GET /orders,items", "GET /a b", "GET /a\nb", "GET orders", "-x /a", ["GET /a"]):
+            with self.assertRaises(ValueError, msg=str(route)):
+                api_results.replay(dict(base, route=route), run_dir=self.run_dir)
+        with self.assertRaises(ValueError):
+            api_results.replay(dict(base, route="GET /a%s" % ("b" * 400)), run_dir=self.run_dir)
+
+    def test_a_body_carrying_candidate_with_a_seed_replays_as_the_seeded_schemathesis_command(self):
+        checks = {"http-5xx": "not_a_server_error", "ignored-auth": "ignored_auth", "bola": "object_level_authorization"}
+        for method in ("POST", "PUT", "PATCH"):
+            for oracle, check in checks.items():
+                invocation = dict(self.ST, peers=["alice", "bob"]) if oracle == "bola" else self.ST
+                cand = self.cand(oracle=oracle, route="%s /orders/{id}" % method, seed=42, invocation=invocation,
+                                 location={"method": method, "uri": "http://h.example.test/orders/7"})
+                out = api_results.replay(cand, run_dir=self.run_dir)
+                self.assertEqual(set(out), {"argv"}, msg=(method, oracle))
+                args = self.parsed(out)
+                self.assertEqual((args.command, args.operation, args.seed, args.checks),
+                                 ("schemathesis", ["%s /orders/{id}" % method], 42, check), msg=(method, oracle))
+                self.assertEqual(args.peers, "alice,bob" if oracle == "bola" else None)
+        self.assertFalse((self.run_dir / "api/replay").exists())
+
+    def test_without_a_seed_or_an_invocation_or_a_body_the_hurl_file_stays(self):
+        post = dict(route="POST /orders", location={"method": "POST", "uri": "http://h.example.test/orders"})
+        out = api_results.replay(self.cand(invocation=self.ST, **post), run_dir=self.run_dir)             # no seed
+        self.assertEqual(set(out), {"hurl"})
+        out = api_results.replay(self.cand(seed=3, **post), run_dir=self.run_dir)                          # no invocation
+        self.assertEqual(set(out), {"hurl"})
+        out = api_results.replay(self.cand(oracle="bola", invocation=dict(self.ST, peers=["a", "b"]), actor="b", **post),
+                                 run_dir=self.run_dir)
+        self.assertEqual((set(out), out["roles"]), ({"hurl", "roles"}, ["b"]))
+        for method in ("GET", "HEAD", "DELETE", "OPTIONS"):                                                # no body: Hurl keeps it
+            cand = self.cand(route="%s /orders/{id}" % method, seed=3, invocation=self.ST,
+                             location={"method": method, "uri": "http://h.example.test/orders/7"})
+            self.assertEqual(set(api_results.replay(cand, run_dir=self.run_dir)), {"hurl"}, msg=method)
+
+    def test_a_body_carrying_bola_replay_needs_peers_and_refuses_bad_values(self):
+        base = self.cand(oracle="bola", route="POST /orders", seed=1, invocation=dict(self.ST, peers=["alice", "bob"]),
+                         location={"method": "POST", "uri": "http://h.example.test/orders"})
+        for peers in ([], ["-x", "bob"], ["a,b", "c"], [["a"], "b"], "alice,bob", ["a" * 70, "b"], ["a b", "c"]):
+            with self.assertRaises(ValueError, msg=str(peers)):
+                api_results.replay(dict(base, invocation=dict(self.ST, peers=peers)), run_dir=self.run_dir)
+        with self.assertRaises(ValueError):
+            api_results.replay(dict(base, invocation=self.ST), run_dir=self.run_dir)
+        for bad in (dict(self.ST, service="-x"), dict(self.ST, port=0), dict(self.ST, spec="-x")):
+            with self.assertRaises(ValueError, msg=str(bad)):       # an invalid invocation never falls back to a body-less file
+                api_results.replay(dict(base, invocation=dict(bad, peers=["a", "b"])), run_dir=self.run_dir)
+        with self.assertRaises(ValueError):
+            api_results.replay(dict(base, seed="1"), run_dir=self.run_dir)
+        self.assertFalse((self.run_dir / "api/replay").exists())
+
+    def test_every_schemathesis_argv_replay_passes_its_own_check(self):
+        for oracle, check in (("status-code", "status_code_conformance"), ("schema-violation", "response_schema_conformance"),
+                              ("negative-data-accepted", "negative_data_rejection"), ("use-after-free", "use_after_free"),
+                              ("http-5xx", "not_a_server_error")):
+            route = "POST /orders" if oracle == "http-5xx" else "GET /orders/{id}"
+            cand = self.cand(oracle=oracle, route=route, seed=5, invocation=self.ST,
+                             location={"method": route.split()[0], "uri": "http://h.example.test/orders/7"})
+            argv = api_results.replay(cand, run_dir=self.run_dir)["argv"]
+            self.assertEqual(argv[argv.index("--checks") + 1], check, msg=oracle)
+            self.assertEqual(self.parsed({"argv": argv}).checks, check)
+        for oracle in ("unknown-oracle", "cats-thing", "hurl-x"):       # no Schemathesis check can repeat these
+            with self.assertRaises(ValueError, msg=oracle):
+                api_results.replay(self.cand(oracle=oracle, invocation=self.ST), run_dir=self.run_dir)
+
+    def test_a_failed_hurl_assert_is_repeated_from_its_checked_input(self):
+        d = self.run_dir / "api/hurl/1"
+        (d / "in").mkdir(parents=True)
+        (d / "report.json").write_text((FIX / "hurl/report.json").read_text())
+        (d / "in/orders.hurl").write_text((FIX / "hurl/ok.hurl").read_text())
+        cand = api_results.candidates("hurl", d, run_dir=self.run_dir)["candidates"][0]
+        out = api_results.replay(cand, run_dir=self.run_dir)
+        self.assertEqual(Path(out["hurl"]).read_text(), (FIX / "hurl/ok.hurl").read_text())
+        for source in (None, "../../outside.hurl", "api/hurl/1/in/missing.hurl", "-x"):
+            with self.assertRaises(ValueError):
+                api_results.replay(dict(cand, source=source), run_dir=self.run_dir)
+        (d / "in/orders.hurl").write_text("GET https://evil.example.test/x\nHTTP *\n")      # never runs, the gate refuses it
+        with self.assertRaises(ValueError):
+            api_results.replay(cand, run_dir=self.run_dir)
+        (d / "in/link.hurl").symlink_to(FIX / "hurl/ok.hurl")
+        with self.assertRaises(ValueError):
+            api_results.replay(dict(cand, source="api/hurl/1/in/link.hurl"), run_dir=self.run_dir)
+
+    def test_a_replay_overwrites_its_own_file(self):
+        api_results.replay(self.cand(), run_dir=self.run_dir)
+        out = api_results.replay(self.cand(location={"method": "GET", "uri": "http://h.example.test/other"}), run_dir=self.run_dir)
+        self.assertIn("/other", Path(out["hurl"]).read_text())
+        self.assertEqual(os.listdir(str(self.run_dir / "api/replay")), ["API-1a2b3c4d.hurl"])
+
+
+class FromCandidate(unittest.TestCase):
+    def test_keeps_the_finding_fields_and_drops_the_bookkeeping(self):
+        cand = {"id": "API-1a2b3c4d", "invocation": {"service": "web"}, "seed": 4, "role": "bob", "source": "x",
+                "title": "t", "surface": "api", "kind": "bug", "severity": "high", "oracle": "http-5xx",
+                "route": "GET /a", "signature": "s", "oracle_level": 2, "reproductions": {"passed": 1, "attempts": 3},
+                "location": {"method": "GET", "uri": "http://h.example.test/a?token=abc123", "junk": 1}}
+        raw = findings.from_candidate(cand, confidence="high", oracle_level="1", reproductions=2)
+        for dropped in ("id", "invocation", "seed", "role", "source"):
+            self.assertNotIn(dropped, raw)
+        self.assertEqual(raw["oracle_level"], 1)
+        self.assertEqual(raw["reproductions"], {"passed": 2, "attempts": 3})
+        self.assertEqual(raw["location"]["uri"], "http://h.example.test/a?token=***")
+        self.assertNotIn("junk", raw["location"])
+        self.assertEqual(findings.from_candidate(cand, confidence="low", oracle_level=1, reproductions=0)["reproductions"],
+                         {"passed": 0, "attempts": 3})
+        self.assertEqual(findings.normalize(raw)["surface"], "api")
+
+    def test_refuses_what_is_not_a_candidate_or_a_count(self):
+        with self.assertRaises(findings.FindingError):
+            findings.from_candidate([], confidence="low", oracle_level=1, reproductions=1)
+        for bad in (True, -1, "2", 1.5):
+            with self.assertRaises(findings.FindingError):
+                findings.from_candidate({}, confidence="low", oracle_level=1, reproductions=bad)
+
+    def test_masks_free_text(self):
+        raw = findings.from_candidate({"title": "t", "actual": "got password: hunter2-example"}, confidence="low",
+                                      oracle_level=1, reproductions=1)
+        self.assertNotIn("hunter2-example", raw["actual"])
+
+
+class CommandLine(Base):
+    def run_cli(self, *args):
+        return run_py(APIQA / "api_results.py", "--root", str(self.root), *args, cwd=self.root)
+
+    def test_candidates_writes_the_default_file_and_replay_finds_the_candidate(self):
+        d = self.folder({"events.ndjson": (FIX / "schemathesis/events.ndjson").read_text()}, tool="schemathesis")
+        r = self.run_cli("candidates", "--run", RUN, "--tool", "schemathesis", "--dir", str(d))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        summary = json.loads(r.stdout)
+        out = self.run_dir / "candidates/api-schemathesis.json"
+        self.assertEqual((Path(summary["out"]), summary["candidates"]), (out, 3))
+        cid = next(c["id"] for c in json.loads(out.read_text())["candidates"] if c["oracle"] == "http-5xx")
+        r = self.run_cli("replay", "--run", RUN, "--candidate", cid)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(Path(json.loads(r.stdout)["hurl"]).is_file())
+        self.assertEqual(self.run_cli("replay", "--run", RUN, "--candidate", "API-00000000").returncode, 2)
+        self.assertEqual(self.run_cli("replay", "--run", RUN, "--candidate", "../x").returncode, 2)
+
+    def test_exit_codes(self):
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        self.assertEqual(self.run_cli("candidates", "--run", RUN, "--tool", "cats", "--dir", str(elsewhere)).returncode, 2)
+        self.assertEqual(self.run_cli("candidates", "--run", RUN, "--tool", "nmap", "--dir", ".").returncode, 2)
+        self.assertEqual(self.run_cli("candidates", "--run", "20261204-000000-ffff", "--tool", "cats", "--dir", ".").returncode, 2)
+        d = self.folder({}, tool="cats")
+        r = self.run_cli("candidates", "--run", RUN, "--tool", "cats", "--dir", "%s" % os.path.relpath(str(d), str(self.root)))
+        self.assertEqual((r.returncode, "no cats output" in r.stderr), (5, True))
+        self.assertEqual(self.run_cli("replay", "--run", RUN, "--candidate", "API-1a2b3c4d").returncode, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

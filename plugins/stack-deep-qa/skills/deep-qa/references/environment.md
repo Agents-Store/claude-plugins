@@ -1,0 +1,303 @@
+# The sandbox: an ephemeral environment per run
+
+`scripts/sandbox.py` brings the project's own Docker Compose app up for one run, keeps it reachable on loopback
+only, and removes it afterwards. The app services have no route out: every network of the project is internal, and the
+publishers (`qa-<run>-pub`, `qa-<run>-pub-<purpose>`) are the only containers the sandbox itself creates on a non-internal network (the egress proxy of a staging session sits on `egress_out`, see below). Web, API, static-security, `http` MCP and Telegram work that needs the app running uses it (the bot's relay joins its Compose project, see telegram-qa); nothing
+here touches a live target. The Compose app and its images are the project's business: the sandbox runs them as
+they are and changes only how they are named, published and networked.
+
+## Commands
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" up --run "$RUN" --compose compose.yml
+python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" ports --run "$RUN" --json
+python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" seed --run "$RUN" --service web -- ./seed.sh --demo
+python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" reset --run "$RUN"
+python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" mail --run "$RUN" --to jane@example.test
+python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" status --json
+python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" down --run "$RUN"
+```
+
+- `up` without `--compose` uses the first of `compose.yaml`, `compose.yml`, `docker-compose.yaml`,
+  `docker-compose.yml` in the project. A Compose file must lie inside the project.
+- Exit codes are the plugin-wide ones: 2 usage, 4 refused or unavailable, 5 a bad state file or lock.
+- The state is `.deep-qa/runs/<run>/env.json` (`deep-qa/env@1`): the project name, the Compose files, the published
+  ports of every service, the forwarder, the seeds, and `started_at` / `stopped_at`.
+
+## What `up` checks first
+
+1. Docker Compose 2.24.4 or newer. The override below uses the `!override` and `!reset` tags, which older
+   versions do not know.
+2. A Docker engine on this machine. A `DOCKER_HOST` that is not `unix://`, or a current context whose endpoint is
+   neither `unix://` nor `npipe://`, exits 4 with `remote Docker engine: needs plan 6`. Until plan 6 the sandbox
+   never drives an engine on another host. A rented machine (`lease.py`, plan 4) is not a remote engine: it runs a device (an Android emulator or an iOS simulator) and its tools over ssh, and the
+   sandbox stays on this machine ([leases](leases.md)).
+3. The pinned `python-slim` image, which runs the forwarder. When it is missing, `up` exits 4 and names
+   `provision.py install --tool python-slim`; installing it needs the human's yes.
+4. The project's merged configuration, read twice: `docker compose config --format json` and `docker compose config
+   --no-interpolate --format json`. The first inlines every `env_file` into `environment` and every `label_file` into `labels`
+   and drops those keys (recorded from Compose v5.2.0 in `tests/fixtures/compose/`), so the files a service reads are judged
+   from the second, which keeps both with absolute paths. Every `docker compose` command runs with the allow-listed
+   environment only (`provision._env`: `PATH`, `HOME`, locale, proxies, `DOCKER_*` and the like), so `${VAR}` in the Compose
+   file is interpolated from the project's own `.env` and those names, never from the rest of the caller's environment: a
+   project that needs a shell variable must set it in its `.env`. The output holds interpolated values, so it
+   is parsed in memory and never printed, logged or saved. It must pass an allow-list, or `up` exits 4 naming the
+   service and the reason, and nothing is started:
+   - a bind source (long or short syntax) resolves, symlinks followed, to the project root or a path under it, and is
+     never `docker.sock`;
+   - no `cap_add`, `devices`, `device_cgroup_rules`, `userns_mode`, `uts`, no `cgroup` other than `private`, no
+     `security_opt` other than `no-new-privileges` true (no `label=`, `seccomp=`, `apparmor=`, `systempaths=` entry), no
+     `privileged: true`;
+   - `pid` and `ipc` are not `host` and do not start with `container:`;
+   - `network_mode` is empty or `service:<a service of this project>`; `volumes_from` names only a service of this project;
+   - a top-level network is not `external`, is not named or driven `host`, `bridge`, `none`, `macvlan` or `ipvlan`;
+   - a top-level volume uses the `local` driver and carries `driver_opts` only for tmpfs (`type: tmpfs`, `device` absent or
+     `tmpfs`, and no `bind` or `rbind` in `o`): a bind, nfs or device option reaches the host, and the engine resolves a relative `device` itself;
+   - a secret or config `file` lies inside the project, and none is read from an environment variable of the host;
+   - a service carries only keys of the fixed allow-list `SERVICE_KEYS` (taken from the service attributes of the Compose
+     Specification, `05-services.md`): `image`, `command`, `entrypoint`, `environment`, `env_file` (inside the project), `ports`,
+     `expose`, `depends_on`, `healthcheck`, `labels`, `restart`, `working_dir`, `user`, `tmpfs`, `read_only`, `init`,
+     `stop_signal`, `stop_grace_period`, `ulimits`, `shm_size`, `extra_hosts`, `hostname`, `container_name`, `logging` (driver
+     `json-file`, `local` or `none`), `deploy` (no reserved devices), the CPU and memory limits, `profiles`, `pull_policy`,
+     `platform`, `networks`, `volumes`, `secrets`, `configs`, and the keys with a check above; `x-` extension fields are ignored.
+     Every other key is refused by name: `use_api_socket` (it mounts the Docker API socket), `provider`, `links`,
+     `external_links`, `gpus`, `runtime`, `group_add`, `cgroup_parent`, `sysctls`, `storage_opt`, `extends`, `develop`, `models`
+     and the lifecycle hooks. A legitimate key that is missing joins the list by a change to `SERVICE_KEYS`;
+   - every file Compose reads must be a regular file inside the project (a folder, for a project directory or a build context) after realpath, and no link among them may
+     leave it: the Compose files, the project's `.env`, every `include` entry (`path`, `env_file` and `project_directory`),
+     every `extends` file, `env_file` and `label_file`, secret and config files, build contexts and Dockerfiles. `compose
+     config` merges `include` and `extends` away and reads `.env` without saying so, so the sandbox reads each Compose file
+     itself, before it runs any `compose config`, through the pinned `yq` image (`compose_read.py`) with full YAML semantics:
+     a container with no network, the file mounted read-only, anchors exploded to the YAML spec, `yq`'s file operators off,
+     a size cap (1 MiB) checked before it starts, a 30 second limit, 512 MB of memory and one CPU, the run label. Whatever
+     the spelling (block or flow style, JSON, quoted or `?` keys, anchors, aliases, tags) the rules apply to what the YAML
+     means. A file that is not exactly one document (a second `---` document is refused: Compose reads one document per
+     file), that `yq` cannot read (an alias bomb is killed at the memory cap) or that repeats a key is refused. The
+     JSON `yq` prints is walked for every key that names a file: each `include` entry (`path`, `env_file`,
+     `project_directory`), `extends` `file`, `env_file`, `label_file`, secret and config `file` and the build context and
+     Dockerfile. A relative `include` or `extends` path is resolved from the folder of the file that names it and must land
+     inside the project, both as Compose joins it and as links lead; a remote path (a URL, `oci://`, a git reference) and a
+     variable in any of these paths are refused (`compose config` would read an `env_file` that a variable points outside the
+     project before its output could be judged), and so is an included or extended file that does any of this;
+   - the top-level keys of the configuration are `services`, `networks`, `volumes`, `secrets`, `configs`, `name` and `x-`
+     fields, nothing else;
+   - `build` has a `context`, `dockerfile` and `additional_contexts` inside the project (an additional context may also be
+     `service:<a service of this project>`), no `network`, `ssh`, `privileged` or `entitlements`, no `cache_from`, `cache_to`,
+     `provenance` or `sbom`, and `secrets` only from files inside the project; a remote (URL or git) context is refused.
+
+### The guard's state is never the app's
+
+The guard's state lives in the project (`.deep-qa`: the scope, the approvals, the hash-chained ledger, `leases.json`, the reports). The app under
+test is the thing being attacked, so it must neither read nor change it:
+
+- **Bind mounts that show the project.** A service whose bind mount covers the state folder (the source is the project root, or any folder above
+  `.deep-qa` inside the project: `.:<target>`, a read-only bind too) gets an empty `tmpfs` folder (1 MiB) laid over the state folder's path inside that
+  container: the mount's target plus the relative path, normalised (`<target>/.deep-qa`). If `.deep-qa` is a link, its real location is covered too. A
+  service that takes volumes from such a service (`volumes_from`, directly or through another) gets the cover with them. Docker cannot give a tmpfs mount
+  to a container that takes volumes from the service (it answers "no such volume"), so the cover of a service that others take volumes from is an empty
+  named volume instead: one per service and path (`qa_cover_<hash>`), mounted without copying anything in (`nocopy`) and carrying the run label, which
+  `compose down -v` removes and so does a clean-up by label (a project volume of that name is refused). Every service also drops the `SYS_ADMIN`
+  capability (the override adds it to the project's own `cap_drop`), so nothing in a container can unmount, move or replace a cover. If the service already mounts something at that exact path (a volume, a `tmpfs`, one taken over
+  with `volumes_from`), `up` exits 4 and says so: mount something else there, or bind a smaller folder. A bind of a sub-folder that does not hold the
+  state folder needs no cover.
+- **Refused, exit 4, naming the service:** a bind mount whose source is the state folder or something inside it (a link to it and a `..` path included);
+  a `configs` or `secrets` `file`, an `env_file` or a `label_file` inside it; a build context, Dockerfile or additional context inside it. Before
+  any `compose config`, the walk of the Compose files refuses the same for what Compose reads on its own: a project `.env` that resolves into the state
+  folder (a link to a file there would put its values in the app's environment), an `include` path, `include` `env_file` or `project_directory`, and an
+  `extends` file inside it (an `extends` file is looked for in the folder of the file that names it and in the `project_directory` of the include that brought that file in, as Compose does, and both are checked). Each message names the project path and what to do about it.
+- **Build contexts, asked of BuildKit.** A service's build context, or one of its `additional_contexts`, that contains the state folder (lexically or by its
+  real path) carries it into the image (`COPY . .`) unless the ignore file keeps it out. The ignore rules of the Docker engine are subtle (the verdict for a
+  folder depends on the result for its parents, on `!` lines that come before the line that excludes it, on runs of stars and on escapes) and every
+  hand-written reader of them was found wrong by a real build, so the sandbox does not read the file: it **runs a probe build** per context and per state
+  path, before `compose up`. The probe is `FROM scratch` and one `COPY` of the state path with `--output type=cacheonly` (nothing is exported, so no copy
+  of the state is ever written, not even when the probe is interrupted), on `--builder default` (a `BUILDX_BUILDER` that names a remote builder cannot
+  receive the state) in the same allow-listed environment Compose gets, with no image, no cache (`--no-cache`) and the run label; nothing of the project
+  runs, BuildKit only reads files. The probe Dockerfile and the copied ignore file live in a private (0700) temporary folder outside the project. It is placed so that BuildKit reads the same ignore file as the service's build: the probe Dockerfile gets the service Dockerfile's
+  name, in the temporary folder, with the Dockerfile-specific ignore file (`<Dockerfile>.dockerignore`) copied beside it when one exists, else the
+  context's own `.dockerignore` applies; an inline Dockerfile (`dockerfile_inline`) goes through stdin, which reads `<context>/.dockerignore` only; an
+  additional context is named with `--build-context` beside an empty main context. A probe that fails with "not found" means the ignore file keeps the path
+  out of the image (accepted); one that succeeds means a real build would copy it (refused, exit 4, with the line to add, `.deep-qa/`, and the ignore file
+  that applies, or "create it" when there is none); **any other failure refuses** (no docker, no buildx, a timeout, a daemon error), so the check fails
+  closed. The temporary folder is removed after the probe. Checked against real builds: `tests/live` builds about fifty ignore files with a full
+  `COPY . /x` and with the probe and requires the same verdict for each, the bypasses of the earlier reader included (`*`, `!**/*.md`, `.deep-qa/`: the
+  `!` line before the last one still brings the run's reports back; `***/.deep-qa`), and every kind of build through `docker compose build`. If the probe
+  still finds the folder after you added `.deep-qa/`, a `!` line (`!**/*.md`) brings its files back: put `.deep-qa/**` after it, or narrow that line.
+
+The sandbox refuses the escapes it knows; it is not a proof that a Compose file is safe. A repository you do not trust
+belongs on a separate machine (plan 6), not on this one. A project whose `.env` is a link out of the project must replace it
+with a regular file.
+
+## The override
+
+`up` writes `.deep-qa/runs/<run>/sandbox/compose.override.yml` and merges it over the project's files. For every
+service it holds:
+
+```text
+services:
+  web:
+    container_name: !reset null
+    labels:
+      deep-qa.run: "<run>"
+    ports: !override []
+    networks:
+      default: {}
+      qa_scan: {}
+networks:
+  default:                  # every network a service joins or the project declares, the implicit default included
+    internal: true
+    labels:
+      deep-qa.run: "<run>"    # on every network, so a cleanup by label covers an explicit `name:` too
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+      com.docker.network.bridge.gateway_mode_ipv6: isolated
+  qa_scan:
+    internal: true
+    labels:
+      deep-qa.run: "<run>"
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+      com.docker.network.bridge.gateway_mode_ipv6: isolated
+```
+
+- `container_name: !reset null` drops a fixed container name, so two runs (or the developer's own stack) never
+  collide on a name. Compose names everything after the project, `qa-<run id>`.
+- `ports: !override []` replaces the project's list instead of appending to it, so the original `0.0.0.0:8080` binding
+  disappears and no service publishes anything itself: a container on an internal network gets no port mapping on this
+  engine (Docker 29.8), so the run's publisher opens the ports instead (see "Ports, the publisher and the forwarder"). Every
+  service whose configuration has a `ports` key gets this line. UDP and SCTP ports are not published at all. A service with
+  no `ports` key gets none.
+- `labels` marks the containers as this run's; `status` and `down` rely on it.
+- Every network of the run is an `internal` network: nothing on it reaches the outside, so **the app services have no route
+  out** and an SSRF payload that makes the app fetch from outside finds no route (a service that needs an outside host
+  gets none: mock it). That holds for `qa_scan` and for every network the project declares or joins, the implicit
+  `default` included. The gateway modes are `isolated` (a bridge-driver option that older engines lack), so the host holds no
+  address on the bridge and a container on it cannot reach the host's own services either; before it starts anything, `up`
+  creates and removes a labelled probe network with those options and exits 4 when the engine cannot ("this Docker
+  engine cannot isolate the gateway of an internal network"). After `compose up` each network that a container of the project is on (read from `docker
+  inspect` of the containers that carry the Compose label, so a network with an explicit `name:` is included) is inspected, and `up`
+  exits 4 and tears down unless it is internal, has no gateway and is this run's (it carries this run's label, which the override puts on
+  every network, or this run's Compose project label; a second run of a project with an explicit network `name:` meets the network the first run made: on Docker 29.8 Compose warns that it "was not created for project"
+  and, because the run label in the override makes the two configurations differ, tries to recreate it, which the engine refuses while the first run is on it (`up`
+  exits 4 with "has active endpoints"); a network adopted unchanged keeps the first run's labels and is refused by this rule), when a service has fewer containers than
+  the configuration asks for (`scale` or `deploy.replicas`, one by default; a service with a disabled profile is not in the configuration), or when
+  the containers or their networks cannot be read. `publish.start` repeats the label rule for every caller before it joins a network. A project network
+  named `publish`, or ending in `_publish`, is refused next to the `qa_scan` reservation. Every service joins `qa_scan`
+  next to the networks it already had (a service with `network_mode` cannot join networks and is skipped).
+
+`up --wait` waits until every service is running or healthy. A one-shot service that exits (a migration or seed
+job) is accepted only when another service depends on it with `condition: service_completed_successfully`;
+otherwise Compose treats the exit as a failure, `up` fails and the sandbox tears everything down (exit 4). Give such
+a job that dependency in the project's Compose file.
+
+## Ports, the publisher and the forwarder
+
+After `up --wait` the sandbox starts the publisher (`publish.py`): a container `qa-<run>-pub` of the pinned `python-slim`
+image (hardened like every tool container) on the run's plain bridge `qa-<run>_publish`. A publisher (`qa-<run>-pub`, or `qa-<run>-pub-<purpose>` for another user) is one of the only containers
+the sandbox itself creates on a non-internal network; the egress proxy of a staging session, on `qa-<run>_egress_out`, is the other kind of container of a run with a route out. It is started with one `-p 127.0.0.1::<slot>` per service port, so Docker
+chooses each host port and publishes it on loopback only, and runs `forwarder.py --listen 0.0.0.0` with one `--map` per
+slot to `<service>:<target port>`. After it started, the publisher is joined to `qa_scan` and every internal network of
+the project, so it finds each service by name (resolved when a connection comes, so a service that restarts is found
+again). It relays the mapped ports and routes nothing, so an app service still has no way out. The sandbox reads the host
+ports with `docker port`; an address that is not `127.0.0.1` stops the run. The result is
+`services: {service: {target_port: host_port}}` in `env.json` (and `publisher` names the container); `ports` prints it.
+The same module serves any other container that needs a loopback port (MobSF, `qa-<run>-pub-mobsf`, started by `mobsec_cmd.py mobsf`): `publish.start`
+checks, for every network it joins, that it is this run's, internal and gateway-isolated; `publish.stop`
+removes one publisher alone, and only `sandbox.py down` removes the publish network.
+
+A scanner container has its own loopback, so it cannot reach a port the host publishes. The forwarder fixes that.
+It is the `python-slim` image running `forwarder.py` (mounted read-only, hardened like every tool container:
+read-only root, no capabilities, no new privileges, no network but `qa-<run>_qa_scan`) and named
+`qa-<run>-fwd`. For each published port it listens on `127.0.0.1:<host port>` and relays to `<service>:<target port>`
+on `qa_scan`. A scanner started with `--network container:qa-<run>-fwd` shares the forwarder's network namespace and
+uses the same URL as the host browser. The relay listens on loopback only (a publisher is the only kind of container that listens
+on all interfaces, and only inside its own network namespace), takes at most 256 connections per listener and drops a
+connection after 300 seconds without traffic. The forwarder is on `qa_scan` and on nothing else, so a scanner in its
+namespace has no interface with a route out.
+
+## Staging targets: the egress proxy
+
+A target outside the sandbox (a staging host) is reached only through a per-run Squid proxy (`egress.py`, the pinned
+`squid` image), never over `bridge`. The run gets two more networks, both labelled with the run: `qa-<run>_egress_in`,
+`internal` with the same isolated gateway as `qa_scan`, which the scanner joins, and `qa-<run>_egress_out`, an ordinary
+network with a route out, which only the proxy `qa-<run>-egress` joins. The proxy publishes no port. The scanner's own proxy
+setting points at `http://qa-<run>-egress:3128`; a tool that ignores that setting has no route and fails.
+
+The proxy allows exactly the `host:port` pairs the guard allowed for the action (`egress.allowed_for`): no other host, no
+other port on an allowed host, no IP-literal destination, CONNECT and plain HTTP only to a listed pair. **A second start
+in the same run replaces the first**: `egress.start` removes the proxy the run already has and starts one with exactly the
+pairs it is given, never the union, so a scanner that needs a staging host runs alone in its run; `scanrun.session` enforces that with a lock on `runs/<run>/egress.lock` (a second wrapper exits 4). The configuration is
+written to `runs/<run>/egress/squid.conf` (folder mode 0700) and mounted read-only; Squid starts from its own binary as the
+image's unprivileged user, with its pid file in `/tmp` and its log on the container's output, so the root file system stays
+read-only. The proxy's log shows each refusal as `TCP_DENIED/403`.
+
+## Seeds and reset
+
+`seed` runs a command inside a service (`docker compose exec -T`) and records `{service, argv}` in `env.json`. A
+command line that carries a credential (`--password=...`) is refused with exit 2: give the service its credentials
+through its own environment or a file in the project, never through the command.
+
+`reset` returns the environment to its first state without changing a single URL:
+
+1. remove the forwarder, take the publisher off the networks of the project (it keeps its container, so Docker keeps its
+   host ports) and run `down -v`;
+2. write the override again and bring the project up; the publisher is joined to the new networks again (a publisher whose
+   mappings no longer match, because the Compose file changed, is replaced and gets other ports);
+3. start the forwarder on the same ports and replay the seeds in order.
+
+## Mail
+
+`mail` needs a service whose image name contains `mailpit` and that publishes port 8025 (exit 4 otherwise). It
+reads the newest message to the address through `qa_guard.py run --class observe`, so the read is checked, rate
+limited and logged like any other action, and prints the subject, the links and the digit codes to stdout. Nothing
+is stored. The links may carry one-time tokens: use them, do not copy them into a finding.
+
+## Status and clean-up
+
+`status` lists every Compose project whose name starts with `qa-`:
+
+- `leftover`: the run's `plan.json` says it ended, but the project is still there;
+- `dead`: its containers are not running, or its forwarder is gone;
+- `running` otherwise.
+
+It also lists, with `"kind": "tool"`, every container that carries the label `deep-qa.run=<run>` and is neither a Compose
+service, nor the forwarder, nor a publisher (those show as `"kind": "publisher"`): the scanner and fuzzer containers that `api_cmd.py` and `static_scan.py` start (every one is
+labelled with its run). They remove themselves when they end; one that is still listed outlived its command.
+
+`status` also lists, with `"kind": "network"`, every network that carries the run label: `qa-<run>_egress_in`,
+`qa-<run>_egress_out`, `qa-<run>_publish` and `qa-<run>_probe`, the probe network that a `sandbox up` killed half way may leave. The egress
+proxy shows as a tool container.
+
+`down` first removes the tool containers of the run (the label value is checked on every row, the id must be hex), then
+removes the forwarder and every publisher (only after `docker inspect` shows the label `deep-qa.run=<run>`), then the egress proxy and its two
+networks (each only after its label is checked), then runs
+`docker compose -p qa-<run> down -v --remove-orphans`, then removes every network that still carries the run label (the
+probe network among them), and sets `stopped_at`. It never prunes anything and never
+names another project; a leftover of an ended run is removed with `down --run` of that run.
+
+## Running a target: `target_run.py`
+
+An MCP server or a CLI under test is the project's own code, so it runs only through `target_run.argv` (a library, no command line): a
+`docker run` with `--rm --read-only --cap-drop ALL --security-opt no-new-privileges --pids-limit 512`, at most 4 CPUs and 8 GB (default 2 and 4 GB),
+the run's label (`deep-qa.run`, `deep-qa.tool=target`), a memory folder for `/tmp` and one owned by the user for `HOME`, `--network none` by default
+(`container:qa-<run>-fwd` and `container:qa-<run>-mcp` of its own run are the only others), the project read-only at `/project` with an empty
+folder over `.deep-qa` inside it, never uid or gid 0 (an explicit numeric `uid:gid`, else the caller's ids, else the fixed id 65534:65534; the `HOME` folder and a read-write `scratch` belong to that id, the scratch handed over only when the caller is root), `-i` only for a stdio session and `-t` only for a terminal. Nothing goes through a shell. The program is the image
+of the Compose service that `sandbox.py up` started (`service_image` reads the id of its run-labelled container) or, for a `binary`, a file of the
+project: it is copied (opened with `O_NOFOLLOW`, regular files only) into the run's own 0700 folder `runs/<run>/targets/<name>/` and that copy is mounted read-only at `/qa/bin/<name>` into the pinned `debian-slim`, so a swap of the project file after the check changes nothing (`launch_of` checks the file itself: a link on the way or a missing file
+is refused at launch). `command` replaces `run`, `entrypoint` defaults to its first word, `scratch` (`runs/<run>/<surface>/...`) is the one
+read-write folder, `env` holds non-secret fixed values and `env_names` the names of secrets. A `command` is held to the rule of `run`: no
+command string handed to a shell or an interpreter.
+
+`start` runs a target detached as `qa-<run>-mcp` (`name(run, role)` builds such names). It is the bridge: `node` and `mcp-proxy` mounted
+read-only (`provision.node_mounts`; a tool mount is accepted only when its source, written as its real path, is exactly the provisioner's `<tools folder>/<name>/<pinned version>` of the tools folder the environment names, every part opened with `O_NOFOLLOW`, and its install marker, also read with `O_NOFOLLOW`, names that tool and version) wrap a stdio server, and the Node tools of `provision.node_argv` (Inspector, conformance, `mcp-proxy`; a
+`debian-slim` container named `qa-<run>-node-<tool>`, with the pinned node and `/opt/<tool>/node_modules/...` mounted read-only; extra mounts are folders inside `runs/<run>/<surface>/`) join its namespace by name. No
+other container may: the check keys on the name, because the CATS scanner runs in the same image. `down` removes target and Node tool containers
+with the other tool containers, by label, one id at a time; `target_run.cleanup` does the same for those two kinds alone.
+
+Two windows are closed and one is not. When the caller is root, a read-write `scratch` folder (and a writable extra mount of a Node tool) is handed to the container user with `fchown` on a descriptor opened part by part with `O_NOFOLLOW`, after its `st_dev` and `st_ino` are compared with the pair recorded when the folder was checked, so a child that the target swapped for a link or another folder while the command was being built is refused and nothing it points to is changed. A `binary` target is mounted from its run-owned copy, not from the project. **Not closed:** Docker mounts a checked tool folder by its path, so a swap between the check and `docker run` is not prevented by the check; the tools folder is the provisioner's own, under the user's cache, and writable only by that user.
+
+## Credentials for a tool
+
+A tool that cannot read a credential from its environment gets it through `secret_file.py`: a file of mode 0600 in
+its own 0700 folder outside any `.deep-qa` folder, deleted when the tool ends, even on failure (`private_dir()` is
+the same for a whole folder). `totp.py code --secret-env NAME` prints the current one-time code for a test account
+whose secret lives in an environment variable; the secret itself is never printed.
