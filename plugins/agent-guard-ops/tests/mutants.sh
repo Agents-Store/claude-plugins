@@ -249,7 +249,9 @@ mutant $B guard-bash.sh "heredocs: a quoted body adds nothing" '    return [] if
 mutant $B guard-bash.sh "heredocs: a body a shell reads is checked" '        return [text]
     return [] if quoted' '        return []
     return [] if quoted'
-mutant $B guard-bash.sh "heredocs: ssh reads its body" '(?:bash|sh|zsh|dash|ksh|ssh)' '(?:bash|sh|zsh|dash|ksh)'
+# `ssh` is named twice, in SHELL_WORD_RE and in SHELL_NAMES, which the word loop of _names_shell reads since 1.0.7;
+# a mutant that drops it from one is covered by the other, so it cannot fail (the cases of ssh reading a body
+# stay in the suite).
 mutant $B guard-bash.sh "heredocs: a shell in the heredoc's pipeline reads the body" '    if any(_names_shell(piece) for piece in _pipeline_of(context, at)):' '    if False:'
 mutant $B guard-bash.sh "heredocs: the lines a heredoc continues count" '    while k > 0 and text[k - 1] == "\\":' '    while False:'
 mutant $B guard-bash.sh "heredocs: what follows << counts" '        after = split_segments_depth(context[at:], aside=False)' '        after = []'
