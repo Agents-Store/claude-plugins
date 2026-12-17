@@ -76,7 +76,8 @@ DOKPLOY_READ_PREFIXES = ("one", "all", "get", "read", "list", "search", "by", "v
                          "load", "inspect", "count", "preview", "test")
 DOKPLOY_READ_ACTIONS = ("health", "publicIp", "queueList", "membersByRole", "templates", "withSSHKey", "homeStats",
                         "onboardingStatus", "session", "analyzeLogs", "suggest", "status", "serverStatus",
-                        "buildServers", "networksToSync", "security")
+                        "buildServers", "networksToSync", "security", "githubProviders", "gitlabProviders",
+                        "giteaProviders", "bitbucketProviders")
 DOKPLOY_READ_ROUTERS = ("overview",)
 DOKPLOY_DANGER_RE = re.compile(r"(delete|remove|clean|prune|kill|drop|setup|reset|deactivate|disconnect|revoke|stop)", re.I)
 DOKPLOY_DANGER_ACTIONS = ("saveEnvironment", "saveExternalPort", "writeContainerFile", "uploadFileToContainer",
