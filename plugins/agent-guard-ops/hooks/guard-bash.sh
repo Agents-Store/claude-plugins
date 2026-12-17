@@ -1882,8 +1882,8 @@ def git_in_scratch(tokens):
         return False
     try:
         with open(os.path.join(dot, "config"), encoding="utf-8", errors="replace") as fh:
-            if re.search(r"^\s*worktree\s*=", fh.read(65536), re.M | re.I):
-                return False  # core.worktree: the files git changes live somewhere else
+            if re.search(r"^\s*(?:worktree\s*=|\[\s*include)", fh.read(65536), re.M | re.I):
+                return False  # core.worktree (or an include that may set it): the files git changes live elsewhere
     except OSError:
         return False
     return True
@@ -2213,7 +2213,7 @@ TRUSTED_HOSTS = (
     "api.anthropic.com", "app.infisical.com", "sentry.io", "de.sentry.io",
     "registry.npmjs.org", "upload.pypi.org", "api.telegram.org",
     "api.perplexity.ai", "api.firecrawl.dev", "r.jina.ai", "s.jina.ai", "api.jina.ai", "api.exa.ai",
-    "api.dataforseo.com", "api.trigger.dev", "us.sentry.io", "graph.facebook.com",
+    "api.dataforseo.com", "api.trigger.dev", "us.sentry.io",
 )
 
 
@@ -2420,8 +2420,11 @@ def elsewhere_db(tokens, inner):
         return True
     if re.search(r"\b(?:DOCKER_HOST|DOCKER_CONTEXT|PGHOST|PGHOSTADDR|PGSERVICE|PGSERVICEFILE)\b", COMMAND_TEXT):
         return True
-    # read as text, so that a psql inside `sh -c '…'` is seen too
-    return bool(re.search(r"(?:^|\s)(?:-h|--host\b)|://|host=|service=", " ".join(inner[1:])))
+    if any(t in ("-e", "--env", "--env-file") or t.startswith(("--env=", "--env-file=")) for t in tokens):
+        return True  # variables handed to the container can point psql elsewhere (PGHOST in a file)
+    if not inner or program_name(inner[0]) != "psql":
+        return True  # only psql run directly: a shell or another program inside can connect anywhere
+    return bool(re.search(r"(?:^|\s)(?:-h|--host\b)|://|host=|hostaddr=|service=", " ".join(inner[1:])))
 
 
 def young_test_container(ref):
@@ -3176,7 +3179,8 @@ def local_source(upstream):
         return False
     files = [w for w in last[1:] if not w.startswith("-")]
     return (bool(last) and program_name(last[0]) == "cat" and bool(files)
-            and not any(w == "-" or "$" in w or w.startswith(("/dev/", "/proc/")) for w in last[1:]))
+            and not any(w == "-" or "$" in w or under("/" + os.path.normpath(w).lstrip("/"), ("/dev", "/proc"))
+                        for w in last[1:]))
 
 
 def check_piped_interpreter(op, text, upstream=()):
@@ -3482,7 +3486,7 @@ def check_infra(tokens, raw, depth):
         reason = check_http(prog, tokens, raw)
         if reason:
             return reason
-    if prog in ("nc", "ncat", "netcat") and nc_probe(tokens[1:]) and not SECRET_VAR_RE.search(raw):
+    if prog in ("nc", "ncat", "netcat") and nc_probe(tokens[1:]) and not any(c in raw for c in "$`"):
         pass  # `nc -z host port` only asks whether the port answers: it sends nothing and runs nothing
     elif prog in ("nc", "ncat", "netcat", "socat", "telnet"):
         hosts = [t for t in tokens[1:] if not t.startswith("-") and not t.isdigit()]

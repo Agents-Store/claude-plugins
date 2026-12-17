@@ -453,8 +453,7 @@ mutant $B guard-bash.sh "t4 pipe: a substitution upstream asks" '        if any(
 mutant $B guard-bash.sh "t4 nc: a -z probe passes" '    return any("z" in c for c in shorts) or "zero-io" in longs' '    return False'
 mutant $B guard-bash.sh "t5 git add: an example env file" '                (base.startswith(".env") and not SAFE_ENV_RE.match(base))' '                (base.startswith(".env"))'
 mutant $B guard-bash.sh "t5 env: an example after any parts" 'SAFE_ENV_RE = re.compile(r"^\.env(\.[\w-]+)*\.(example|sample|template|dist)$")' 'SAFE_ENV_RE = re.compile(r"^\.env\.(example|sample|template|dist)$")'
-mutant $B guard-bash.sh "t5 hosts: us.sentry.io" '"api.trigger.dev", "us.sentry.io", "graph.facebook.com",' '"api.trigger.dev", "graph.facebook.com",'
-mutant $B guard-bash.sh "t5 hosts: graph.facebook.com" '"api.trigger.dev", "us.sentry.io", "graph.facebook.com",' '"api.trigger.dev", "us.sentry.io",'
+mutant $B guard-bash.sh "t5 hosts: us.sentry.io" '"api.trigger.dev", "us.sentry.io",' '"api.trigger.dev",'
 mutant $B guard-bash.sh "t5 chmod: the mode is no path" '            paths = paths[1:]  # the mode, owner or group comes first' '            pass  # the mode, owner or group comes first'
 mutant $B guard-bash.sh "t5 chmod: a reference keeps every path" '        if args and not any(t.startswith("--reference") for t in tokens[1:]) and (' '        if args and ('
 mutant $B guard-bash.sh "t5 crontab: redirections are no arguments" '    cron_args = [t for t in tokens[1:] if not REDIRECT_RE.match(t) and not LEAD_REDIRECT_RE.match(t)]' '    cron_args = tokens[1:]'
@@ -482,10 +481,9 @@ mutant $B guard-bash.sh "r git: a command that moves folders makes it unknown" '
 mutant $B guard-bash.sh "r git: a git dir in the command makes it unknown" '    if GIT_ELSEWHERE_RE.search(COMMAND_TEXT) or MOVES_FOLDERS_RE.search(COMMAND_TEXT):' '    if MOVES_FOLDERS_RE.search(COMMAND_TEXT):'
 mutant $B guard-bash.sh "r git: --git-dir and -c make it unknown" '        elif tok in GIT_GLOBAL_OPTS_WITH_VALUE or tok.startswith(("--git-dir", "--work-tree", "--config-env", "-c")):' '        elif False:'
 mutant $B guard-bash.sh "r git: a .git that is a link is no clone of its own" '    if os.path.islink(dot) or not os.path.isdir(dot):' '    if not os.path.isdir(dot):'
-mutant $B guard-bash.sh "r git: core.worktree in the clone's config" '            if re.search(r"^\s*worktree\s*=", fh.read(65536), re.M | re.I):' '            if False:'
+mutant $B guard-bash.sh "r git: core.worktree in the clone's config" '            if re.search(r"^\s*(?:worktree\s*=|\[\s*include)", fh.read(65536), re.M | re.I):' '            if False:'
 mutant $B guard-bash.sh "r nc: a program to run is no probe" '    if any(set(c) & set("eclLxX") for c in shorts):' '    if False:'
 mutant $B guard-bash.sh "r nc: a proxy is no probe" 'or n.startswith("proxy") for n in longs):' 'for n in longs):'
-mutant $B guard-bash.sh "r nc: a key in the command is no probe" 'and nc_probe(tokens[1:]) and not SECRET_VAR_RE.search(raw):' 'and nc_probe(tokens[1:]):'
 mutant $B guard-bash.sh "r pipe: a redirection into cat is no file" '    if "<" in upstream[-1] or ">" in upstream[-1]:' '    if False:'
 mutant $B guard-bash.sh "r pipe: a socket is no file" '    if any(mark in piece for piece in upstream for mark in ("/dev/tcp", "/dev/udp")):' '    if False:'
 mutant $B guard-bash.sh "r sql: a test database may be dropped" '        if not (m and TEST_WORD_RE.search(m.group(2))):' '        if True:'
@@ -503,6 +501,14 @@ mutant $B guard-bash.sh "r git: the gh helper of a URL" '    if k.startswith("cr
 mutant $B guard-bash.sh "r shells: the -c string of every shell is read" '    if prog0 in SHELL_PROGRAMS and depth < 3:' '    if prog0 in ("bash", "sh", "zsh", "dash", "ksh") and depth < 3:'
 mutant $B guard-bash.sh "r shells: a pipe into every shell asks" 'INTERPRETERS = SHELL_PROGRAMS + (' 'INTERPRETERS = ("bash", "sh", "zsh", "dash", "ksh") + ('
 mutant $B guard-bash.sh "r rm: other users' Claude folders are shared" 'for _uid in sorted({0, 1, 1000, 1001, 65534, os.getuid()}):' 'for _uid in sorted({0, os.getuid()}):'
+mutant $B guard-bash.sh "r nc: a name built at run time is no probe" 'nc_probe(tokens[1:]) and not any(c in raw for c in "$`"):' 'nc_probe(tokens[1:]):'
+mutant $B guard-bash.sh "r docker: only psql run directly" '    if not inner or program_name(inner[0]) != "psql":
+        return True' '    if False:
+        return True'
+mutant $B guard-bash.sh "r docker: env handed to the container" '    if any(t in ("-e", "--env", "--env-file") or t.startswith(("--env=", "--env-file=")) for t in tokens):' '    if False:'
+mutant $B guard-bash.sh "r docker: hostaddr conninfo" '|://|host=|hostaddr=|service="' '|://|host=|service="'
+mutant $B guard-bash.sh "r pipe: a device path is normalised" 'under("/" + os.path.normpath(w).lstrip("/"), ("/dev", "/proc"))' 'w.startswith(("/dev/", "/proc/"))'
+mutant $B guard-bash.sh "r git: an include in the clone's config" 'r"^\s*(?:worktree\s*=|\[\s*include)"' 'r"^\s*(?:worktree\s*=)"'
 wait
 for v in $(seq 1 "$n"); do cat "$D/$v.verdict"; done
 # grep reads the files itself: `! cat … | grep -q` exited 0 when grep stopped early and cat died of SIGPIPE (pipefail)

@@ -7,8 +7,8 @@ Fixes, corrections and discoveries made while using this plugin. Newest first.
 **Problem:** the audit of 20 parent sessions (2026-12-14, STACKMAKER-125) counted 609 prompts of these guards, every one
 approved, most of them at night. 279 were `rm "${D:?}"`: the `?` of the expansion was read as a glob. The rest: a
 scratch glob with its own prefix (`rm /tmp/build-run.*`), git in a scratch clone, psql dropping a test database, `nc -z`
-probes, a script file piped into bash, example env files, two vendor hosts and the Dokploy provider lists. A replay of
-6000 commands of later sessions found more: chmod's mode read as a path (`chmod 700 f` in a production folder wrote
+probes, a script file piped into bash, example env files, a Sentry region host and the Dokploy provider lists. A replay
+of 6000 commands of later sessions found more: chmod's mode read as a path (`chmod 700 f` in a production folder wrote
 `<folder>/700`), `crontab -l 2>/dev/null`, `git config <key>` (a read) and the gh credential helper.
 **Fix:** each of them passes, with an ask twin in the suite and a mutant: `${NAME:?}` is the variable; a glob passes
 only in `/tmp`, `var/tmp` or a job's tmp, in the last component, with a prefix of 3+ characters that is not `tmp` or a
@@ -16,11 +16,12 @@ shared name (Claude Code's folders of other users included); git reset, clean an
 `.git` directory (no link, no `core.worktree`) under `/tmp` or a job's tmp, named by `git -C <absolute path>` or the
 folder the command starts in, when nothing in the command changes folder, links, moves or names a git dir; `DROP
 DATABASE` passes for a literal name holding `test`, `e2e` or `ci` as a word, and any DROP or TRUNCATE inside a running
-container whose own name does, up for less than `long_running_hours`, unless psql is given another host or docker
-another daemon; a pipe into an interpreter passes when `cat` of named files feeds it and nothing earlier in the command
-downloads or opens a socket; `nc -z` without `-e`, `-c`, `-l`, a proxy or a key. A `${X:-${Y}}` default word that holds
-another expansion is not read; a path made of it asks. Seven more shells (ash, mksh, yash, posh, csh, tcsh, fish), `su`
-and `script` are read like bash: their `-c` string, their heredoc body and a pipe into them.
+container whose own name does, up for less than `long_running_hours`, only for psql run directly, with no other host and
+no variables handed to the container, and not when docker is pointed at another daemon; a pipe into an interpreter
+passes when `cat` of named files feeds it and nothing earlier in the command downloads or opens a socket; `nc -z` of a
+literal host without `-e`, `-c`, `-l` or a proxy. A `${X:-${Y}}` default word that holds another expansion is not read;
+a path made of it asks. Seven more shells (ash, mksh, yash, posh, csh, tcsh, fish), `su` and `script` are read like
+bash: their `-c` string, their heredoc body and a pipe into them.
 **Review before release:** a key sent to a host named after it (`$AIRTABLE_TOKEN` to Airtable's API host) passed in a
 draft; anyone who registers `airtable.<tld>` could take the key, so it asks again: list such hosts in
 `trusted_api_hosts`. A dry-run push passed too; `--no-dry-run` cancels it, so it asks again. And a draft trusted a `cd`
