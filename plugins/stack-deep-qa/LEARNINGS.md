@@ -785,12 +785,12 @@ TG section 11 and the carries to task 20, one row each (`settled` = answered and
 
 | Item | State | Answer, or why pending |
 |---|---|---|
-| TG 1 Telethon login on DC 2, port 443 or 80, code length, sign-up with the operator's `api_id`, Python 3.12/3.13/3.14 | pending; 3.12 import settled | no credentials; Telethon 1.46.0 imports under the pinned 3.12 image with every name the driver uses (`telethon-1.46.0-api-names.json`); 3.13 and 3.14 not tried |
+| TG 1 Telethon login on DC 2, port 443 or 80, code length, sign-up with the operator's `api_id`, Python 3.12/3.13/3.14 | pending; 3.12 import and the connection settled | no account could be signed up (2026-12-17): the test DCs announce an SMS code of 5 digits and rejected `XXXXX` and `XXXXXX` on DC 1, 2 and 3; DC 2 answers on 443 and on 80; Telethon 1.46.0 imports under the pinned 3.12 image with every name the driver uses (`telethon-1.46.0-api-names.json`); 3.13 and 3.14 not tried |
 | TG 2 mtcute | not run | out of the plan (mtcute is out) |
-| TG 3 the test BotFather dialogue (prompts, username rules, bots per account, flood) | pending | needs the test DC and the owner's credentials |
-| TG 4 FloodWait numbers on test | pending | same |
-| TG 5 `getUpdates` on `/test/` for the update types of a flow; `setWebhook` and the secret header on test | pending; framework side settled | no credentials. On aiogram 3.34.0 the secret header is enforced when configured and ignored when not (recorded 401/200 answers) |
-| TG 6 a forged `GetBotCallbackAnswerRequest(data=...)` accepted for arbitrary data; the `BotCallbackAnswer` fields | pending; names settled | no credentials. The request names `peer`, `msg_id`, `game`, `data`, `password` and `Message.click(text=, data=)` exists |
+| TG 3 the test BotFather dialogue (prompts, username rules, bots per account, flood) | pending | no account could be signed up (2026-12-17), so BotFather was not reached |
+| TG 4 FloodWait numbers on test | pending | same; about thirty code requests met no flood wait, and no send was made |
+| TG 5 `getUpdates` on `/test/` for the update types of a flow; `setWebhook` and the secret header on test | pending; framework side settled | no account could be signed up (2026-12-17), so no bot token exists. On aiogram 3.34.0 the secret header is enforced when configured and ignored when not (recorded 401/200 answers) |
+| TG 6 a forged `GetBotCallbackAnswerRequest(data=...)` accepted for arbitrary data; the `BotCallbackAnswer` fields | pending; names settled | no account could be signed up (2026-12-17); nothing was observed about a forged answer. The request names `peer`, `msg_id`, `game`, `data`, `password` and `Message.click(text=, data=)` exists |
 | TG 7 a Stars balance on test, `sendInvoice` XTR, `refundStarPayment` | pending | an opt-in probe, not run; the Stars seams need no balance and were not run live (the fixture has no invoice) |
 | TG 8 a real test client opening a local Mini App | pending | manual, not automated |
 | TG 9 the `@tma.js/sdk` boot path, the stub served for the real script tag, `request.allHeaders()` | pending | needs a browser and a port; the three projects are written, the SDK build's size and sha256 match the lock (`miniapp-write-project.json`) |
@@ -799,7 +799,7 @@ TG section 11 and the carries to task 20, one row each (`settled` = answered and
 | TG 12 the English Terms of Service and the benchmarking clause | not run | the owner's reading, not a run |
 | TG 13 `node-telegram-bot-api`, `grammy-emulate` | not run | not in the plan's installs |
 | carry 373 `--network-alias`, `connect --alias`, single-file appended mounts, a clean stop closing the logs | settled | `relay-record-*.jsonl`, `single-file-session-mount.json` |
-| carry 373 Telethon learning further DC addresses from `help.getConfig` | pending | its base client reads `dc_options` from `GetConfigRequest`; `relay.refused.jsonl` of a forward run has to say |
+| carry 373 Telethon learning further DC addresses from `help.getConfig` | pending; connect-time half settled 2026-12-17 | `relay.refused.jsonl` stayed empty over the connect, the config read, the code request and the sign-in on DC 2; no run switched data centres, so a switch to an unpinned address stays open. The config lists DC 1 at another address than the pinned one, on port 80 only |
 | carry 383 Compose and an existing network of a derived name | settled | it errors (`incorrect label`), `compose-existing-network.txt` |
 | carry 397 the variable the aiogram fixture reads for its API root | settled | `TG_API_ROOT`; `from_base` is the production shape (`aiogram-api-server-urls.json`) |
 | carry 397 PTB's private `_request` swap beyond 22.8, `block=False` handlers, webhook-secret probes beyond the pinned versions | pending | python-telegram-bot is not an approved install; no fixture |
@@ -808,7 +808,7 @@ TG section 11 and the carries to task 20, one row each (`settled` = answered and
 | carry 397 the test-DC Stars balance and refund | pending | see TG 7 |
 | carry 434 the committed initData vector against `@tma.js/init-data-node` 2.0.8; an empty `signature=` field | settled | same hash; the field is in the data-check-string (`tma-init-data-node-vector.json`) |
 | carry 484 the stub for the real script tag in Chromium; `request.allHeaders()`; the SDK boot; a test-DC client | pending | see TG 8 and 9 |
-| carry 504 DC port 443 or 80; 5 or 6 digits; `sign_up`; Telethon over SOCKS5 with `rdns` off; the BotFather wording | pending | no credentials; the forward mode is outbound |
+| carry 504 DC port 443 or 80; 5 or 6 digits; `sign_up`; Telethon over SOCKS5 with `rdns` off; the BotFather wording | pending; port and SOCKS5 settled 2026-12-17 | DC 2 answers on 443 and on 80, DC 3 on 443, DC 1 on 443 (at the pinned address) and on 80 (at the address the config lists); Telethon over the relay's SOCKS5 with `rdns` off made its key and asked for a code; the code is announced as 5 digits and the documented one is rejected; `sign_up` and the BotFather wording not reached |
 | carry 504 Docker's single-file session mount on a read-only root | settled | in-place writes work, nothing else can be made beside the file (`single-file-session-mount.json`) |
 | carry 504 the Telethon 1.46.0 API names | settled | `telethon-1.46.0-api-names.json` |
 | TOOLS5 7 and 8 (Cisco `mcp-scanner`, Snyk `agent-scan`) | not run | neither tool is in the plan's installs |
@@ -913,3 +913,13 @@ TG section 11 and the carries to task 20, one row each (`settled` = answered and
 - **The generated MCP test imports `pytest`,** which CI does not install: the codify harness ships a stand-in beside its stand-in SDK (the marker and `skip` only; the harness calls each test itself).
 - **Rule for the next test:** do not fake the uid of a process that also checks who owns real files; patch the seam of the one decision under test, and run the suite once as a user (`runuser -u nobody`) before pushing.
 
+## 2026-12-17 — plan 5 task 20: the test-DC class ran with the owner's credentials and stopped at the login
+
+- **Problem:** the owner supplied `TG_TEST_API_ID` and `TG_TEST_API_HASH`, and the five tests of `TestDc` ran on this machine with the relay in forward mode; all five failed at the sign-up of the first account, so nothing past the login was tried and no PF-31 TG row passed (T1).
+- **What Telegram's test environment did:** it announced `SentCodeTypeSms` of 5 digits on DC 1, 2 and 3 and answered `PHONE_CODE_INVALID` to `XXXXX` and `XXXXXX` (X the DC digit), for fresh numbers and for the documented `9996621234`; DC 2 also refused the digits 0 to 4 repeated, and the sixth wrong attempt on one hash was `PHONE_CODE_EXPIRED` (T2).
+- **Not the driver:** another project reported the same on 2026-10-26 (TDLib 1.8.69, DC 2, `22222`, an SMS of 5 digits). The documentation (core.telegram.org/api/auth, Telethon's test-server page) still says `XXXXX`. The accepted rule is unknown, so the check stays pending and the cause is outside the plugin (T3).
+- **Fix:** a rejected code reported only `code_invalid`, which hid the announced kind and length; the driver now returns `PhoneCodeInvalidError SentCodeTypeSms length=5` as `detail` and `tg_accounts.py provision` puts it in its stop message, never the number or the code. Tests: `test_tg_user` (`test_a_rejected_code_says_what_telegram_announced_and_never_the_number_or_the_code`, `test_a_code_that_is_rejected_both_ways_stops_with_what_telegram_announced`) fail on the old code (T4).
+- **Settled by the run:** Telethon over the relay's SOCKS5 with `rdns` off; the relay's pins reached on DC 1, 2 and 3; DC 2 on port 443 and on 80; `relay.refused.jsonl` empty over connect, config read, code request and sign-in; `help.getConfig` of the test DC says `test_mode` true and lists DC 1 at an address other than the pin, port 80 only (T5).
+- **The pin of DC 1 was left alone:** the pinned address still answered on 443, so the pin is not wrong in effect; moving it to the address of the config (port 80 only there) needs a run that gets past the login. A relay that refuses an address Telethon takes from `help.getConfig` is still the safe default (T6).
+- **Not tried, by rule:** other numbers than `99966XYYYY`, any production Telegram, a real device or a browser login, and a retry loop around the code: five wrong attempts on a hash already expire it. Nothing was recorded as a fixture, because `rec()` runs only after a passing assertion (T7).
+- **To resume:** read Telegram's current test-account text, or sign in once with a real test client to see which code its own flow expects, then run `tests.live.test_live_telegram.TestDc` again with `DEEP_QA_LIVE_TELEGRAM=1`; the first test settles TG 1 and TG 3 and the other four follow from it (T8).

@@ -475,7 +475,7 @@ class PlanFiveRelease(unittest.TestCase):                                       
         flat = self.status()
         rows = self.pf31_rows()
         self.assertGreater(len(rows), 30)                                                               # both tables were read
-        credentials = [r for r in rows if r[1].startswith("pending") and "no credentials" in r[2]]
+        credentials = [r for r in rows if r[1].startswith("pending") and "no account could be signed up" in r[2]]
         browser = [r for r in rows if r[1].startswith("pending") and ("browser" in r[2] or "a browser" in r[2])]
         self.assertTrue(credentials)                                                                    # the table says the test-DC class is pending ...
         self.assertTrue(browser)                                                                        # ... and the Mini App browser run

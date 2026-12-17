@@ -14,7 +14,7 @@ Every Telegram test step of the public core runs against Telegram's TEST environ
 
 1. `tg_relay.py up --mode forward`: the relay (the one container with a route out) and the networks `qa-<run>_tg_in` and `qa-<run>_tg_out`.
 2. `tg_accounts.py provision --role a` (and `b` for the checks that need two accounts): the driver (`qa-<run>-tguser`) signs a fresh number up through the relay's SOCKS5 port. The code is the digit five
-   times, six when the first is rejected; a flood wait on the number picks a new number. The session is written to a private file, mode 0600, outside any `.deep-qa` folder, removed at `down`.
+   times, six when the first is rejected (UNVERIFIED, and refused by the test DCs on 2026-12-17: see the table below); a flood wait on the number picks a new number. The session is written to a private file, mode 0600, outside any `.deep-qa` folder, removed at `down`.
 3. `tg_accounts.py bot`: a scripted dialogue with the test BotFather (`/newbot`, a name, a username made from the run's nonce ending in `bot`) and the token parsed from the reply into a private file. When it
    fails, the human-supplied `TG_TEST_BOT_TOKEN` is the fallback; with neither, ask the owner once. Either way the relay is then told which bot is the run's (its id and the token's SHA-256, `tg_relay.py allow-bot`): it
    forwards that token and no other.
@@ -23,19 +23,22 @@ Every Telegram test step of the public core runs against Telegram's TEST environ
 
 The application's own `api_id` and `api_hash` (`TG_TEST_API_ID`, `TG_TEST_API_HASH`, from the Telegram developer tools of the operator) reach the container by name only.
 
-## What the live check of 2026-12-16 settled, and what stays pending, UNVERIFIED (task 20)
+## What the live checks settled, and what stays pending, UNVERIFIED (task 20)
 
-The offline class ran on this machine (the relay in record mode, a seeded pair of aiogram bots, no outbound traffic). The test-DC class did not run: the owner has not supplied `TG_TEST_API_ID` and
-`TG_TEST_API_HASH`, so every item below that needs the test environment is **pending**, never passed. Evidence is in `tests/fixtures/telegram/live/` and `tests/live/test_live_telegram.py`.
+The offline class ran on this machine on 2026-12-16 (the relay in record mode, a seeded pair of aiogram bots, no outbound traffic). The test-DC class ran for the first time on **2026-12-17**, with the owner's own
+`TG_TEST_API_ID` and `TG_TEST_API_HASH`, the relay in forward mode and Telethon 1.46.0 in the pinned `python-slim` 3.12 image. **It stopped at the login:** the test data centres rejected every login code the
+documentation gives, so no account, no bot and no callback was made, and all five tests of the class failed at the sign-up step. Every item that needs an account is **pending**, never passed. The tests are in
+`tests/live/test_live_telegram.py`; what the run saw is written down in the 2026-12-17 entry of `LEARNINGS.md` (no fixture was recorded: a recording is written only by a passing test).
 
 | Item | State | Answer, or why pending |
 |---|---|---|
-| Login on port 443 or only 80 | pending | needs the test DC and the owner's `api_id` |
-| Five or six digits in the code | pending | the plugin still tries five, then six |
-| `sign_up` of a fresh number with the operator's `api_id`; FloodWait values for sends and BotFather | pending | same |
-| Python 3.12 | settled for the import | Telethon 1.46.0 imports under the pinned `python-slim` 3.12 and holds every name the driver uses (`telethon-1.46.0-api-names.json`): `TelegramClient` with `proxy`, `flood_sleep_threshold`, `timeout`; `errors.FloodWaitError`, `PhoneNumberUnoccupiedError`, `PhoneCodeInvalidError`, `PhoneCodeEmptyError`; `functions.messages.GetBotCallbackAnswerRequest(peer, msg_id, game, data, password)`; `Message.click(text=, data=)`; `session.set_dc(dc_id, server_address, port)`; `sign_up(code, first_name, last_name, phone, phone_code_hash)`; python-socks 3.2.2. Python 3.13 and 3.14 not tried |
-| Telethon over the relay's SOCKS5 with `rdns` off | pending | needs the relay in forward mode, which is outbound traffic (test-DC class only). `Connection` of Telethon names `rdns`; the plain TCP forward stays the named fallback and still needs the owner's agreement |
-| Whether Telethon learns further DC addresses from `help.getConfig` | read in source, pending live | `telegrambaseclient` calls `GetConfigRequest` and reads `dc_options`, so a DC switch may name an address that is not in `test-dcs.json`; the relay would refuse it and write `relay.refused.jsonl`. The live run has to read that file |
-| The test BotFather's wording | pending | the parser still looks for the token shape only and falls back to `TG_TEST_BOT_TOKEN` |
+| Telethon over the relay's SOCKS5 with `rdns` off | settled 2026-12-17 | the driver made its auth key, read `help.getConfig` and asked for a login code through the relay on DC 1, 2 and 3 (the relay's route for it is the pinned addresses only); the plain TCP forward fallback is not needed |
+| Login on port 443 or only 80 | settled for the connection 2026-12-17 | DC 2 answered on 443 and on 80 at its pinned address; DC 3 on 443; DC 1 answered on 443 at its pinned address and on 80 at the address that the test environment's own `help.getConfig` lists for DC 1 (with port 80 only) |
+| Five or six digits in the code | the announced length is settled; the accepted code is pending | Telegram announces `SentCodeTypeSms` with length 5 on all three DCs. `XXXXX` and `XXXXXX` (X the DC digit) were answered `PHONE_CODE_INVALID` on DC 1, 2 and 3, for fresh numbers and for the documented `9996621234`; on DC 2 the repeated digits 0 to 4 were rejected too, and the sixth wrong attempt on one code hash was `PHONE_CODE_EXPIRED`. The documentation (core.telegram.org/api/auth, Telethon's test-server page) still says `XXXXX`. A report by another project from 2026-10-26 (TDLib, DC 2, `22222`, an SMS of 5 digits, `PHONE_CODE_INVALID`) shows the same, so the cause is not this driver. The rule that works is not known |
+| `sign_up` of a fresh number with the operator's `api_id`; FloodWait values for sends and BotFather | pending | not reached: no code was accepted. About thirty code requests in one session met no flood wait |
+| Python 3.12 | settled | Telethon 1.46.0 imports under the pinned `python-slim` 3.12, holds every name the driver uses (`telethon-1.46.0-api-names.json`: `TelegramClient` with `proxy`, `flood_sleep_threshold`, `timeout`; `errors.FloodWaitError`, `PhoneNumberUnoccupiedError`, `PhoneCodeInvalidError`, `PhoneCodeEmptyError`; `functions.messages.GetBotCallbackAnswerRequest(peer, msg_id, game, data, password)`; `Message.click(text=, data=)`; `session.set_dc(dc_id, server_address, port)`; `sign_up(code, first_name, last_name, phone, phone_code_hash)`; python-socks 3.2.2) and, on 2026-12-17, connected and requested a code. Python 3.13 and 3.14 not tried |
+| Whether Telethon learns further DC addresses from `help.getConfig` | partly settled 2026-12-17; a DC switch is pending | `relay.refused.jsonl` stayed empty over the connect, the config read, the code request and the sign-in on DC 2: Telethon asked for no address outside the pins. The config says `test_mode` true and lists DC 1 at an address that is not the pin (port 80 only), DC 2 at its pin on 443 and DC 3 at its pin on 443 and 80, so the pin of DC 1 is an older address that still answers. No run switched data centres, so a switch to an unpinned address is not ruled out |
+| The test BotFather's wording | pending | not reached: it needs an account. The parser still looks for the token shape only and falls back to `TG_TEST_BOT_TOKEN` |
+| `getUpdates` on `/test/` for the update types of a flow; `setWebhook` and its secret header on test; a forged `GetBotCallbackAnswerRequest` | pending | not reached: no bot token exists without BotFather. Nothing about whether a forged callback answer is accepted was observed |
 | Docker's single-file session mount on a read-only root | settled | a file mounted alone into a `--read-only` container can be written in place and the host sees it; nothing else can be created beside it (`single-file-session-mount.json`). The driver writes the session in place, never by rename |
 | The wipe period of the test environment | pending | |

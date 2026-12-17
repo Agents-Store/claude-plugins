@@ -1297,7 +1297,7 @@ class SurfaceSkillDocs(unittest.TestCase):                                  # pl
     def test_the_telegram_skill_keeps_the_guardrails_by_reference_and_names_what_is_pending(self):
         text = flat(self.SKILLS["telegram-qa"] / "SKILL.md")
         for needle in ("**Test environment only.**", "[tos](references/tos.md)", "[test-dc](references/test-dc.md)", "[tg-user-contract](references/tg-user-contract.md)", "`CONNECTORS.md`",
-                       "**the Telegram test-DC class**", "**the Mini App browser run**", "`api_id` and `api_hash` are not supplied yet", "none of this has run",
+                       "**the Telegram test-DC class**", "**the Mini App browser run**", "stopped at the login", "none of this has run",
                        "**UNVERIFIED, pending a live check, never to be reported as passed:**", "`pending_log`", "**Purge after the report**", "exits 5 when a removal fails",
                        "vendored classic copy of `telegram-web-app.js` runs for real", "its method calls are not recorded", "**candidate** of low confidence (medium severity)"):
             self.has(text, needle)

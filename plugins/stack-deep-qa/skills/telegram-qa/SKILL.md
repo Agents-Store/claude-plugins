@@ -163,9 +163,9 @@ Settled offline on this machine (2026-12-16, a seeded pair of aiogram 3.34.0 bot
 
 **UNVERIFIED, pending a live check, never to be reported as passed:**
 
-- **the Telegram test-DC class**: login on port 443 or 80, the code length, `sign_up` with the operator's `api_id`, flood waits, the test BotFather's wording, Telethon over the relay's SOCKS5, whether Telethon
-  learns further data-centre addresses from `help.getConfig` (read `relay.refused.jsonl` of the first forward run), the forged `GetBotCallbackAnswerRequest`, and a Stars balance on the test environment. The owner's
-  `api_id` and `api_hash` are not supplied yet, so none of this has run;
+- **the Telegram test-DC class**: ran once, on 2026-12-17, with the owner's `api_id` and `api_hash`, and stopped at the login: the test data centres announce an SMS code of five digits and rejected the documented
+  `XXXXX` and `XXXXXX` on DC 1, 2 and 3, so none of this has run past the sign-up: `sign_up` with the operator's `api_id`, flood waits, the test BotFather's wording, the forged `GetBotCallbackAnswerRequest`, a polling bot between
+  two accounts, a Stars balance on the test environment, and whether Telethon switches to an address outside the pins (no run switched). Settled by that run: Telethon over the relay's SOCKS5 with `rdns` off, and DC 2 on port 443 and on 80. See `references/test-dc.md`;
 - **the Mini App browser run**: that the SDK's own boot completes against the launch environment, that the stub is served for the page's real script tag in Chromium, and `request.allHeaders()` of an `Authorization`
   header. The three projects are written and the pinned SDK build matches the lock, but no browser ran;
 - the test-side `getUpdates` on the test path for the update types of a flow, and `setWebhook` with its secret header on the test environment (the framework side is settled for aiogram 3.34.0);
