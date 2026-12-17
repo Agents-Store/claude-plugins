@@ -3079,31 +3079,27 @@ def nc_probe(args):
 
 
 def local_source(upstream):
-    """True when what feeds the pipe is `cat` of files named literally (`cat gen.sh | bash` runs what `bash gen.sh` would)
-    and nothing earlier in the text downloads, reaches another machine or substitutes: a script file is the agent's own
-    work, a download is not. Printed text (`printf … | bash`) is not a file: the guard cannot see it as commands here."""
-    if not upstream:
+    """True when the whole command up to the pipe is one `cat` of files named literally (`cat gen.sh | bash` runs what
+    `bash gen.sh` would): a script file is the agent's own work. Anything else before the pipe (a download, a fifo, a
+    `cd`, printed text, a substitution, a redirection) asks. A file that is, or links to, something under /dev, /proc
+    or /sys (stdin, a socket) is no script file."""
+    if len(upstream) != 1:
         return False
-    for piece in upstream:
-        if any(mark in piece for mark in ("$(", "`", "<(", ">(")):
-            return False
-        try:
-            words = strip_wrappers(shlex.split(piece, posix=True))
-        except (ValueError, Unsafe):
-            return False
-        if words and program_name(words[0]) in NETWORK_SENDERS + ("aria2c", "fetch", "rsync", "git"):
-            return False
-    if any(mark in piece for piece in upstream for mark in ("/dev/tcp", "/dev/udp")):
-        return False
-    if "<" in upstream[-1] or ">" in upstream[-1]:
-        return False  # a redirection or a here-string feeds cat: what it reads is not a named file
+    piece = upstream[0]
+    if any(mark in piece for mark in ("$", "`", "<", ">")):
+        return False  # a substitution, a parameter, a redirection or a here-string feeds cat
     try:
-        last = strip_wrappers(shlex.split(upstream[-1], posix=True))
+        last = strip_wrappers(shlex.split(piece, posix=True))
     except (ValueError, Unsafe):
         return False
     files = [w for w in last[1:] if not w.startswith("-")]
-    return (bool(last) and program_name(last[0]) == "cat" and bool(files)
-            and not any(w == "-" or any(x in w for x in ("$", "..", "/dev", "/proc")) for w in last[1:]))
+    if not (last and program_name(last[0]) == "cat" and files) or "-" in files:
+        return False
+    for w in files:
+        real = os.path.realpath(os.path.join(CWD if CWD and CWD != "?" else "/", os.path.expanduser(w)))
+        if ".." in w or under(real, ("/dev", "/proc", "/sys")) or not os.path.isfile(real) and os.path.exists(real):
+            return False
+    return True
 
 
 def check_piped_interpreter(op, text, upstream=()):

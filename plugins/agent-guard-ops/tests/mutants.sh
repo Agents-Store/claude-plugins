@@ -446,10 +446,6 @@ mutant $B guard-bash.sh "r4: a pull request selector of a variable asks" '    if
 mutant $B guard-bash.sh "heredocs: su and script read stdin" '                              or program[0] in ("eval", "source", ".", "su", "script"))' '                              or program[0] in ("eval", "source", "."))'
 mutant $B guard-bash.sh "t4 git: a job tmp root is no scratch clone" '            parts[:len(hp)] == hp and parts[len(hp):len(hp) + 2] == [".claude", "jobs"] and len(parts) >= len(hp) + 5' '            parts[:len(hp)] == hp and parts[len(hp):len(hp) + 2] == [".claude", "jobs"] and len(parts) >= len(hp) + 4'
 mutant $B guard-bash.sh "t4 pipe: a local file passes" '    if op != "|" or local_source(list(upstream)):' '    if op != "|":'
-mutant $B guard-bash.sh "t4 pipe: a download earlier asks" '        if words and program_name(words[0]) in NETWORK_SENDERS + ("aria2c", "fetch", "rsync", "git"):' '        if False:'
-mutant $B guard-bash.sh "t4 pipe: only cat is a file" '    return (bool(last) and program_name(last[0]) == "cat" and bool(files)' '    return (bool(last) and True and bool(files)'
-mutant $B guard-bash.sh "t4 pipe: stdin is no file" '            and not any(w == "-" or any(x in w for x in ("$", "..", "/dev", "/proc")) for w in last[1:]))' '            and not any(any(x in w for x in ("$", "..", "/dev", "/proc")) for w in last[1:]))'
-mutant $B guard-bash.sh "t4 pipe: a substitution upstream asks" '        if any(mark in piece for mark in ("$(", "`", "<(", ">(")):' '        if False:'
 mutant $B guard-bash.sh "t4 nc: a -z probe passes" '    return any("z" in c for c in shorts) or "zero-io" in longs' '    return False'
 mutant $B guard-bash.sh "t5 git add: an example env file" '                (base.startswith(".env") and not SAFE_ENV_RE.match(base))' '                (base.startswith(".env"))'
 mutant $B guard-bash.sh "t5 env: an example after any parts" 'SAFE_ENV_RE = re.compile(r"^\.env(\.[\w-]+)*\.(example|sample|template|dist)$")' 'SAFE_ENV_RE = re.compile(r"^\.env\.(example|sample|template|dist)$")'
@@ -481,8 +477,6 @@ mutant $B guard-bash.sh "r git: a .git that is a link is no clone of its own" ' 
 mutant $B guard-bash.sh "r git: core.worktree in the clone's config" '            if len(text) > 65536 or re.search(r"worktree|\[\s*include", text, re.I):' '            if False:'
 mutant $B guard-bash.sh "r nc: a program to run is no probe" '    if any(set(c) & set("eclLxX") for c in shorts):' '    if False:'
 mutant $B guard-bash.sh "r nc: a proxy is no probe" 'or n.startswith("proxy") for n in longs):' 'for n in longs):'
-mutant $B guard-bash.sh "r pipe: a redirection into cat is no file" '    if "<" in upstream[-1] or ">" in upstream[-1]:' '    if False:'
-mutant $B guard-bash.sh "r pipe: a socket is no file" '    if any(mark in piece for piece in upstream for mark in ("/dev/tcp", "/dev/udp")):' '    if False:'
 mutant $B guard-bash.sh "r sql: a test database may be dropped" '        if not (m and TEST_WORD_RE.search(m.group(2))):' '        if True:'
 mutant $B guard-bash.sh "r sql: test is a whole word" 'TEST_WORD_RE = re.compile(r"(?:^|[-_.])(?:tests?|e2e|ci)(?:$|[-_.0-9])", re.I)' 'TEST_WORD_RE = re.compile(r"test|e2e|ci", re.I)'
 mutant $B guard-bash.sh "r sql: an escape is not read" '    if "\\" in sql:
@@ -493,8 +487,14 @@ mutant $B guard-bash.sh "r shells: the -c string of every shell is read" '    if
 mutant $B guard-bash.sh "r shells: a pipe into every shell asks" 'INTERPRETERS = SHELL_PROGRAMS + (' 'INTERPRETERS = ("bash", "sh", "zsh", "dash", "ksh") + ('
 mutant $B guard-bash.sh "r rm: other users' Claude folders are shared" 'for _uid in sorted({0, 1, 1000, 1001, 65534, os.getuid()}):' 'for _uid in sorted({0, os.getuid()}):'
 mutant $B guard-bash.sh "r nc: a name built at run time is no probe" 'nc_probe(tokens[1:]) and not any(c in raw for c in "$`"):' 'nc_probe(tokens[1:]):'
-mutant $B guard-bash.sh "r pipe: a device path is normalised" '            and not any(w == "-" or any(x in w for x in ("$", "..", "/dev", "/proc")) for w in last[1:]))' '            and not any(w == "-" or any(x in w for x in ("$",)) for w in last[1:]))'
 mutant $B guard-bash.sh "r git: an include in the clone's config" 'r"worktree|\[\s*include"' 'r"worktree"'
+mutant $B guard-bash.sh "p pipe: only a lone cat" '    if len(upstream) != 1:
+        return False
+    piece = upstream[0]' '    piece = upstream[-1]'
+mutant $B guard-bash.sh "p pipe: a mark in the cat asks" '    if any(mark in piece for mark in ("$", "`", "<", ">")):' '    if False:'
+mutant $B guard-bash.sh "p pipe: only cat is a file" '    if not (last and program_name(last[0]) == "cat" and files) or "-" in files:' '    if not (last and files) or "-" in files:'
+mutant $B guard-bash.sh "p pipe: stdin is no file" '    if not (last and program_name(last[0]) == "cat" and files) or "-" in files:' '    if not (last and program_name(last[0]) == "cat" and files):'
+mutant $B guard-bash.sh "p pipe: a device is no file" '        if ".." in w or under(real, ("/dev", "/proc", "/sys")) or not os.path.isfile(real) and os.path.exists(real):' '        if ".." in w:'
 wait
 for v in $(seq 1 "$n"); do cat "$D/$v.verdict"; done
 # grep reads the files itself: `! cat … | grep -q` exited 0 when grep stopped early and cat died of SIGPIPE (pipefail)

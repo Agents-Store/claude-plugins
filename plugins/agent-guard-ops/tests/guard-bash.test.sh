@@ -1703,5 +1703,8 @@ check 'r: a probe of a name with a parameter asks'     'nc -z "$H.example.com" 2
 check 'r: a shell inside a test container asks'        'docker exec fresh-test sh -c "psql -c \"DROP TABLE users\""' ask
 check 'r: an env file of docker exec asks'             'docker exec --env-file x.env fresh-test psql -c "DROP TABLE users"' ask
 check 'r: a hostaddr conninfo asks'                    'docker exec fresh-test psql "hostaddr=192.0.2.7 dbname=shop" -c "DROP TABLE users"' ask
-check 'r: a double-slash device still asks'            'printf "x" @P@ cat //dev/fd/0 @P@ bash' ask
+check 'r: a double-slash device still asks'            'cat //dev/fd/0 @P@ bash' ask
+ln -s /dev/null "$T/devlink"
+check 'r: a link to a device still asks'              'cat devlink @P@ bash' ask "$T"
+check 'r: a cd before the cat still asks'             'cd /tmp && cat gen.sh @P@ bash' ask
 finish guard-bash.test.sh

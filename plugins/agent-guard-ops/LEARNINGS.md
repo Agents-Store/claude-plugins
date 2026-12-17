@@ -15,10 +15,10 @@ only in `/tmp`, `var/tmp` or a job's tmp, in the last component, with a prefix o
 shared name (Claude Code's folders of other users included); git reset, clean and checkout pass in a clone with its own
 `.git` directory (no link, no `core.worktree`) under `/tmp` or a job's tmp, named by `git -C <absolute path>` or the
 folder the command starts in, when nothing in the command changes folder, links, moves or names a git dir; `DROP
-DATABASE` passes for a literal name holding `test`, `e2e` or `ci` as a word; a pipe into an interpreter passes when
-`cat` of named files feeds it and nothing earlier in the command downloads or opens a socket; `nc -z` of a literal host
-without `-e`, `-c`, `-l` or a proxy. A `${X:-${Y}}` default word that holds another expansion is not read; a path made
-of it asks. Seven more shells (ash, mksh, yash, posh, csh, tcsh, fish), `su` and `script` are read like bash: their `-c`
+DATABASE` passes for a literal name holding `test`, `e2e` or `ci` as a word; a pipe into an interpreter passes when the
+whole command before it is one `cat` of regular files (no device, no link to one); `nc -z` of a literal host without
+`-e`, `-c`, `-l` or a proxy. A `${X:-${Y}}` default word that holds another expansion is not read; a path made of it
+asks. Seven more shells (ash, mksh, yash, posh, csh, tcsh, fish), `su` and `script` are read like bash: their `-c`
 string, their heredoc body and a pipe into them.
 **Review before release:** a key sent to a host named after it (`$AIRTABLE_TOKEN` to Airtable's API host) passed in a
 draft; anyone who registers `airtable.<tld>` could take the key, so it asks again: list such hosts in
