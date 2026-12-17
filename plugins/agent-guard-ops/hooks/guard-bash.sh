@@ -2409,6 +2409,36 @@ REMOTE = False  # set while a command for another server (ssh host '…') is che
 IN_CONTAINER = False  # set while the command of a `docker exec` is checked: the host's own services are not there
 
 
+def long_lived(refs):
+    """Names of the given containers that have been up for longer than `long_running_hours` (6 by default): production
+    or another project's stand, not a container this session just started for a test. Unknown (no docker, no such container): []. On a
+    remote server every named container counts: this machine cannot look at it."""
+    refs = [r for r in refs if r and "$" not in r and not r.startswith("-")]
+    if not refs:
+        return []
+    if REMOTE:
+        return refs
+    try:
+        res = subprocess.run(["docker", "inspect", "--format", "{{.Name}}|{{.State.StartedAt}}|{{.State.Running}}"] + refs,
+                             capture_output=True, text=True, timeout=4)
+    except Exception:
+        return []
+    import datetime
+    now = datetime.datetime.now(datetime.timezone.utc)
+    out = []
+    for line in res.stdout.splitlines():
+        try:
+            name, started, running = line.split("|")
+            ts = datetime.datetime.fromisoformat(started[:26].rstrip("Z").split(".")[0]).replace(tzinfo=datetime.timezone.utc)
+        except ValueError:
+            continue
+        if ts.year < 2000:
+            continue  # created, never started
+        if (now - ts).total_seconds() > LONG_LIVED_SECONDS:
+            out.append(name.lstrip("/"))
+    return out
+
+
 def compose_project(tokens, raw):
     for i, t in enumerate(tokens):
         if t in ("-p", "--project-name") and i + 1 < len(tokens):
@@ -3078,33 +3108,9 @@ def nc_probe(args):
     return any("z" in c for c in shorts) or "zero-io" in longs
 
 
-def local_source(upstream):
-    """True when the whole command up to the pipe is one `cat` of files named literally (`cat gen.sh | bash` runs what
-    `bash gen.sh` would): a script file is the agent's own work. Anything else before the pipe (a download, a fifo, a
-    `cd`, printed text, a substitution, a redirection) asks. A file that is, or links to, something under /dev, /proc
-    or /sys (stdin, a socket) is no script file."""
-    if len(upstream) != 1:
-        return False
-    piece = upstream[0]
-    if any(mark in piece for mark in ("$", "`", "<", ">")):
-        return False  # a substitution, a parameter, a redirection or a here-string feeds cat
-    try:
-        last = strip_wrappers(shlex.split(piece, posix=True))
-    except (ValueError, Unsafe):
-        return False
-    files = [w for w in last[1:] if not w.startswith("-")]
-    if not (last and program_name(last[0]) == "cat" and files) or "-" in files:
-        return False
-    for w in files:
-        real = os.path.realpath(os.path.join(CWD if CWD and CWD != "?" else "/", os.path.expanduser(w)))
-        if ".." in w or under(real, ("/dev", "/proc", "/sys")) or not os.path.isfile(real) and os.path.exists(real):
-            return False
-    return True
-
-
-def check_piped_interpreter(op, text, upstream=()):
-    """A download piped into an interpreter: code run unread. `upstream` holds the pieces of the text before this one."""
-    if op != "|" or local_source(list(upstream)):
+def check_piped_interpreter(op, text):
+    """A download piped into an interpreter: code run unread."""
+    if op != "|":
         return None
     try:
         tokens = strip_wrappers(shlex.split(text, posix=True))
@@ -4003,13 +4009,11 @@ def check_substitutions_here(seg):
     try:
         for sub in substitutions(seg):
             CWD = here  # a substitution runs in a subshell: its cd ends with it
-            seen = []
             for op, text, _depth, _group in split_segments_depth(sub):
                 if text:
-                    reason = check_piped_interpreter(op, text, seen) or check_segment(text)
+                    reason = check_piped_interpreter(op, text) or check_segment(text)
                     if reason:
                         return reason
-                    seen.append(text)
                     follow_cd(text)
     finally:
         CWD = here
@@ -4027,7 +4031,6 @@ def check_text(text, start_cwd):
     for subshells_end in ((True, False) if any(piece[2] for piece in pieces) else (True,)):
         CWD = start_cwd
         outer = []  # the directory outside each open subshell
-        seen = []  # the pieces before this one: what may have fed a pipe
         for op, seg, depth, _group in pieces:
             while len(outer) > depth:
                 inner = outer.pop()
@@ -4037,11 +4040,10 @@ def check_text(text, start_cwd):
                 outer.append(CWD)
             if not seg:
                 continue
-            reason = check_piped_interpreter(op, seg, seen) or check_segment(seg) or (
+            reason = check_piped_interpreter(op, seg) or check_segment(seg) or (
                 CWD != start_cwd and check_substitutions_here(seg))
             if reason:
                 return reason
-            seen.append(seg)
             follow_cd(seg)
     real = [piece for piece in pieces if piece[1]]
     segments = [(op, seg) for op, seg, _depth, _group in real]
