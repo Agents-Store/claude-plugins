@@ -500,6 +500,14 @@ class Base(unittest.TestCase):
         (self.site / "telethon").mkdir(parents=True)
         self.addCleanup(lambda: __import__("shutil").rmtree(str(self.site), ignore_errors=True))
         mock.patch.dict(os.environ, {"TG_TEST_API_ID": API_ID, "TG_TEST_API_HASH": HASH_VALUE, "TG_TEST_BOT_TOKEN": ""}).start()
+        made, real_make = [], secret_file.make_private_dir                                      # the session folders of these tests are made in the real temp folder: each test removes the ones it made
+
+        def making(prefix, *args, **kwargs):
+            path = real_make(prefix, *args, **kwargs)
+            made.append(str(path))
+            return path
+        mock.patch.object(secret_file, "make_private_dir", making).start()
+        self.addCleanup(lambda: [shutil.rmtree(folder, ignore_errors=True) for folder in made])
         mock.patch.object(cmdkit, "ledger_note", lambda root, run, detail, surface: self.notes.append((surface, dict(detail)))).start()
         mock.patch.object(provision, "site_dir", lambda name, lock, environ: self.site).start()
         mock.patch.object(tg_user, "SLEEP", lambda s: self.sleeps.append(s)).start()
