@@ -1180,6 +1180,8 @@ def docker_args(tokens):
         tok = tokens[i]
         if tok in DOCKER_GLOBAL_OPTS_WITH_VALUE:
             i += 2
+        elif tok.startswith("-") and not tok.startswith("--") and len(tok) > 2 and tok[-1] in "Hcl":
+            i += 2  # a cluster whose last letter takes the next word (`-DH host`)
         elif tok.startswith("-"):
             i += 1
         else:
