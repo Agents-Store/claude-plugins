@@ -736,12 +736,9 @@ TEST_WORD_RE = re.compile(r"(?:^|[-_.])(?:tests?|e2e|ci)(?:$|[-_.0-9])", re.I)
 
 def sql_risky(sql):
     """True when sql may destroy data: a DROP or TRUNCATE other than `DROP DATABASE [IF EXISTS] <name>` of a literal
-    name that holds `test` (a throwaway test database), or any DROP/TRUNCATE at all inside a test container this session
-    started (EXEC_TEST_DB). A statement that is not exactly that (a `$` in the name, a comment, a second statement)
-    counts as risky."""
+    name that holds `test`, `e2e` or `ci` as a word (a throwaway test database). A statement that is not exactly that
+    (a `$` in the name, a comment, a second statement) counts as risky."""
     if not SQL_DANGER_RE.search(sql):
-        return False
-    if EXEC_TEST_DB:
         return False
     if "\\" in sql:
         return True  # `\x44ROP` and other escapes that printf or echo -e decode are not read here
@@ -1882,7 +1879,8 @@ def git_in_scratch(tokens):
         return False
     try:
         with open(os.path.join(dot, "config"), encoding="utf-8", errors="replace") as fh:
-            if re.search(r"^\s*(?:worktree\s*=|\[\s*include)", fh.read(65536), re.M | re.I):
+            text = fh.read(65537)
+            if len(text) > 65536 or re.search(r"worktree|\[\s*include", text, re.I):
                 return False  # core.worktree (or an include that may set it): the files git changes live elsewhere
     except OSError:
         return False
@@ -2409,78 +2407,6 @@ LONG_LIVED_SECONDS = long_running_seconds()
 
 REMOTE = False  # set while a command for another server (ssh host '…') is checked: its containers are not ours to inspect
 IN_CONTAINER = False  # set while the command of a `docker exec` is checked: the host's own services are not there
-EXEC_TEST_DB = False  # set while the command of a `docker exec` into a young test container is checked (sql_risky)
-
-
-def elsewhere_db(tokens, inner):
-    """True when the SQL of a `docker exec` may reach another database than the container's own: psql given a host, a
-    service or a URI, or docker pointed at another daemon (`-H`, `--context`, DOCKER_HOST)."""
-    head = tokens[:tokens.index("exec")] if "exec" in tokens else tokens
-    if any(t in ("-H", "--host", "-c", "--context") or t.startswith(("--host=", "--context=", "-H")) for t in head[1:]):
-        return True
-    if re.search(r"\b(?:DOCKER_HOST|DOCKER_CONTEXT|PGHOST|PGHOSTADDR|PGSERVICE|PGSERVICEFILE)\b", COMMAND_TEXT):
-        return True
-    if any(t in ("-e", "--env", "--env-file") or t.startswith(("--env=", "--env-file=")) for t in tokens):
-        return True  # variables handed to the container can point psql elsewhere (PGHOST in a file)
-    if not inner or program_name(inner[0]) != "psql":
-        return True  # only psql run directly: a shell or another program inside can connect anywhere
-    return bool(re.search(r"(?:^|\s)(?:-h|--host\b)|://|host=|hostaddr=|service=", " ".join(inner[1:])))
-
-
-def young_test_container(ref):
-    """True when ref names a running container whose own name (as docker reports it, not the prefix or ID given) holds
-    `test`, `tests`, `e2e` or `ci` as a word, and that has been up for no longer than long_running_hours: a stand this
-    session just started. Unknown, remote or a variable: False, and the SQL inside is judged as anywhere else."""
-    if not ref or "$" in ref or "`" in ref or ref.startswith("-") or REMOTE:
-        return False
-    try:
-        res = subprocess.run(["docker", "inspect", "--format", "{{.Name}}|{{.State.StartedAt}}|{{.State.Running}}", ref],
-                             capture_output=True, text=True, timeout=4)
-    except Exception:
-        return False
-    import datetime
-    lines = res.stdout.splitlines()
-    if res.returncode != 0 or len(lines) != 1:
-        return False
-    try:
-        name, started, running = lines[0].split("|")
-        ts = datetime.datetime.fromisoformat(started[:26].rstrip("Z").split(".")[0]).replace(tzinfo=datetime.timezone.utc)
-    except ValueError:
-        return False
-    if running.strip() != "true" or ts.year < 2000 or not TEST_WORD_RE.search(name.lstrip("/")):
-        return False
-    age = (datetime.datetime.now(datetime.timezone.utc) - ts).total_seconds()
-    return 0 <= age <= LONG_LIVED_SECONDS
-
-
-def long_lived(refs):
-    """Names of the given containers that have been up for longer than `long_running_hours` (6 by default): production
-    or another project's stand, not a container this session just started for a test. Unknown (no docker, no such container): []. On a
-    remote server every named container counts: this machine cannot look at it."""
-    refs = [r for r in refs if r and "$" not in r and not r.startswith("-")]
-    if not refs:
-        return []
-    if REMOTE:
-        return refs
-    try:
-        res = subprocess.run(["docker", "inspect", "--format", "{{.Name}}|{{.State.StartedAt}}|{{.State.Running}}"] + refs,
-                             capture_output=True, text=True, timeout=4)
-    except Exception:
-        return []
-    import datetime
-    now = datetime.datetime.now(datetime.timezone.utc)
-    out = []
-    for line in res.stdout.splitlines():
-        try:
-            name, started, running = line.split("|")
-            ts = datetime.datetime.fromisoformat(started[:26].rstrip("Z").split(".")[0]).replace(tzinfo=datetime.timezone.utc)
-        except ValueError:
-            continue
-        if ts.year < 2000:
-            continue  # created, never started
-        if (now - ts).total_seconds() > LONG_LIVED_SECONDS:
-            out.append(name.lstrip("/"))
-    return out
 
 
 def compose_project(tokens, raw):
@@ -2538,7 +2464,7 @@ def exec_inner(rest):
 
 
 def check_docker(tokens, raw, depth):
-    global IN_CONTAINER, EXEC_TEST_DB
+    global IN_CONTAINER
     d_args = docker_args(tokens)
     if not d_args:
         return None
@@ -2554,14 +2480,12 @@ def check_docker(tokens, raw, depth):
     if sub_args and sub_args[0] == "exec" and depth < 3:
         inner = exec_inner(sub_args[1:])
         if inner:
-            saved, saved_db = IN_CONTAINER, EXEC_TEST_DB
+            saved = IN_CONTAINER
             IN_CONTAINER = True
-            ref = sub_args[1:][len(sub_args[1:]) - len(inner) - 1] if len(sub_args) > len(inner) + 1 else None
-            EXEC_TEST_DB = (not is_compose and not elsewhere_db(tokens, inner) and young_test_container(ref))
             try:
                 reason = check_segment(shlex.join(inner), depth + 1)
             finally:
-                IN_CONTAINER, EXEC_TEST_DB = saved, saved_db
+                IN_CONTAINER = saved
             if reason:
                 return "inside the container — " + reason
     if is_compose:
@@ -3179,8 +3103,7 @@ def local_source(upstream):
         return False
     files = [w for w in last[1:] if not w.startswith("-")]
     return (bool(last) and program_name(last[0]) == "cat" and bool(files)
-            and not any(w == "-" or "$" in w or under("/" + os.path.normpath(w).lstrip("/"), ("/dev", "/proc"))
-                        for w in last[1:]))
+            and not any(w == "-" or any(x in w for x in ("$", "..", "/dev", "/proc")) for w in last[1:]))
 
 
 def check_piped_interpreter(op, text, upstream=()):

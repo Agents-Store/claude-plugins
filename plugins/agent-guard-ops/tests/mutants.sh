@@ -448,7 +448,7 @@ mutant $B guard-bash.sh "t4 git: a job tmp root is no scratch clone" '          
 mutant $B guard-bash.sh "t4 pipe: a local file passes" '    if op != "|" or local_source(list(upstream)):' '    if op != "|":'
 mutant $B guard-bash.sh "t4 pipe: a download earlier asks" '        if words and program_name(words[0]) in NETWORK_SENDERS + ("aria2c", "fetch", "rsync", "git"):' '        if False:'
 mutant $B guard-bash.sh "t4 pipe: only cat is a file" '    return (bool(last) and program_name(last[0]) == "cat" and bool(files)' '    return (bool(last) and True and bool(files)'
-mutant $B guard-bash.sh "t4 pipe: stdin is no file" '            and not any(w == "-" or "$" in w' '            and not any("$" in w'
+mutant $B guard-bash.sh "t4 pipe: stdin is no file" '            and not any(w == "-" or any(x in w for x in ("$", "..", "/dev", "/proc")) for w in last[1:]))' '            and not any(any(x in w for x in ("$", "..", "/dev", "/proc")) for w in last[1:]))'
 mutant $B guard-bash.sh "t4 pipe: a substitution upstream asks" '        if any(mark in piece for mark in ("$(", "`", "<(", ">(")):' '        if False:'
 mutant $B guard-bash.sh "t4 nc: a -z probe passes" '    return any("z" in c for c in shorts) or "zero-io" in longs' '    return False'
 mutant $B guard-bash.sh "t5 git add: an example env file" '                (base.startswith(".env") and not SAFE_ENV_RE.match(base))' '                (base.startswith(".env"))'
@@ -460,11 +460,8 @@ mutant $B guard-bash.sh "t5 crontab: redirections are no arguments" '    cron_ar
 mutant $B guard-bash.sh "t5 git config: a key alone reads" '                if i + 1 >= len(git_args0) and "=" not in t:' '                if False:'
 mutant $B guard-bash.sh "t5 git: the gh credential helper" '    "credential.helper": ("", "!gh auth git-credential", "!/usr/bin/gh auth git-credential",' '    "credential.helper": ("", "!/usr/bin/gh auth git-credential",'
 mutant $M guard-mcp.sh "t5 dokploy: provider lists (MCP)" '"security", "githubProviders", "gitlabProviders",' '"security",'
-# young_test_container also wants the container running; the docker shim of the tests runs every container, so a
-# mutant of that cannot fail.
 mutant $B guard-bash.sh "t3 sql: every statement is read" '    for stmt in sql.split(";"):' '    for stmt in sql.split(";")[:1]:'
 mutant $B guard-bash.sh "t3 sql: a pipe stage prints its arguments" '        return " ".join(w for w in words[1:] if not re.match(r"^-[neE]+$", w))' '        return text'
-mutant $B guard-bash.sh "t3 docker: only a young one" '    return 0 <= age <= LONG_LIVED_SECONDS' '    return True'
 # git_in_scratch refuses a relative or unexpanded `-C` before it looks at the folder; such a folder never has a
 # `.git` of its own at the hook's time either, so a mutant of that refusal cannot fail. Nor can one of the /tmp
 # root rule of scratch_like: the suite cannot make /tmp itself a repository.
@@ -481,7 +478,7 @@ mutant $B guard-bash.sh "r git: a command that moves folders makes it unknown" '
 mutant $B guard-bash.sh "r git: a git dir in the command makes it unknown" '    if GIT_ELSEWHERE_RE.search(COMMAND_TEXT) or MOVES_FOLDERS_RE.search(COMMAND_TEXT):' '    if MOVES_FOLDERS_RE.search(COMMAND_TEXT):'
 mutant $B guard-bash.sh "r git: --git-dir and -c make it unknown" '        elif tok in GIT_GLOBAL_OPTS_WITH_VALUE or tok.startswith(("--git-dir", "--work-tree", "--config-env", "-c")):' '        elif False:'
 mutant $B guard-bash.sh "r git: a .git that is a link is no clone of its own" '    if os.path.islink(dot) or not os.path.isdir(dot):' '    if not os.path.isdir(dot):'
-mutant $B guard-bash.sh "r git: core.worktree in the clone's config" '            if re.search(r"^\s*(?:worktree\s*=|\[\s*include)", fh.read(65536), re.M | re.I):' '            if False:'
+mutant $B guard-bash.sh "r git: core.worktree in the clone's config" '            if len(text) > 65536 or re.search(r"worktree|\[\s*include", text, re.I):' '            if False:'
 mutant $B guard-bash.sh "r nc: a program to run is no probe" '    if any(set(c) & set("eclLxX") for c in shorts):' '    if False:'
 mutant $B guard-bash.sh "r nc: a proxy is no probe" 'or n.startswith("proxy") for n in longs):' 'for n in longs):'
 mutant $B guard-bash.sh "r pipe: a redirection into cat is no file" '    if "<" in upstream[-1] or ">" in upstream[-1]:' '    if False:'
@@ -491,24 +488,13 @@ mutant $B guard-bash.sh "r sql: test is a whole word" 'TEST_WORD_RE = re.compile
 mutant $B guard-bash.sh "r sql: an escape is not read" '    if "\\" in sql:
         return True' '    if False:
         return True'
-mutant $B guard-bash.sh "r docker: a young test container" '            EXEC_TEST_DB = (not is_compose and not elsewhere_db(tokens, inner) and young_test_container(ref))' '            EXEC_TEST_DB = False'
-mutant $B guard-bash.sh "r docker: a compose service is no container" '            EXEC_TEST_DB = (not is_compose and not elsewhere_db(tokens, inner) and young_test_container(ref))' '            EXEC_TEST_DB = (not elsewhere_db(tokens, inner) and young_test_container(ref))'
-mutant $B guard-bash.sh "r docker: another database or daemon" '            EXEC_TEST_DB = (not is_compose and not elsewhere_db(tokens, inner) and young_test_container(ref))' '            EXEC_TEST_DB = (not is_compose and young_test_container(ref))'
-mutant $B guard-bash.sh "r docker: the name must look like a test" '    if running.strip() != "true" or ts.year < 2000 or not TEST_WORD_RE.search(name.lstrip("/")):' '    if running.strip() != "true" or ts.year < 2000:'
-mutant $B guard-bash.sh "r docker: -H and --context" '    if any(t in ("-H", "--host", "-c", "--context") or t.startswith(("--host=", "--context=", "-H")) for t in head[1:]):' '    if False:'
-mutant $B guard-bash.sh "r docker: DOCKER_HOST and PGHOST" '    if re.search(r"\b(?:DOCKER_HOST|DOCKER_CONTEXT|PGHOST|PGHOSTADDR|PGSERVICE|PGSERVICEFILE)\b", COMMAND_TEXT):' '    if False:'
 mutant $B guard-bash.sh "r git: the gh helper of a URL" '    if k.startswith("credential.") and k.endswith(".helper"):' '    if False:'
 mutant $B guard-bash.sh "r shells: the -c string of every shell is read" '    if prog0 in SHELL_PROGRAMS and depth < 3:' '    if prog0 in ("bash", "sh", "zsh", "dash", "ksh") and depth < 3:'
 mutant $B guard-bash.sh "r shells: a pipe into every shell asks" 'INTERPRETERS = SHELL_PROGRAMS + (' 'INTERPRETERS = ("bash", "sh", "zsh", "dash", "ksh") + ('
 mutant $B guard-bash.sh "r rm: other users' Claude folders are shared" 'for _uid in sorted({0, 1, 1000, 1001, 65534, os.getuid()}):' 'for _uid in sorted({0, os.getuid()}):'
 mutant $B guard-bash.sh "r nc: a name built at run time is no probe" 'nc_probe(tokens[1:]) and not any(c in raw for c in "$`"):' 'nc_probe(tokens[1:]):'
-mutant $B guard-bash.sh "r docker: only psql run directly" '    if not inner or program_name(inner[0]) != "psql":
-        return True' '    if False:
-        return True'
-mutant $B guard-bash.sh "r docker: env handed to the container" '    if any(t in ("-e", "--env", "--env-file") or t.startswith(("--env=", "--env-file=")) for t in tokens):' '    if False:'
-mutant $B guard-bash.sh "r docker: hostaddr conninfo" '|://|host=|hostaddr=|service="' '|://|host=|service="'
-mutant $B guard-bash.sh "r pipe: a device path is normalised" 'under("/" + os.path.normpath(w).lstrip("/"), ("/dev", "/proc"))' 'w.startswith(("/dev/", "/proc/"))'
-mutant $B guard-bash.sh "r git: an include in the clone's config" 'r"^\s*(?:worktree\s*=|\[\s*include)"' 'r"^\s*(?:worktree\s*=)"'
+mutant $B guard-bash.sh "r pipe: a device path is normalised" '            and not any(w == "-" or any(x in w for x in ("$", "..", "/dev", "/proc")) for w in last[1:]))' '            and not any(w == "-" or any(x in w for x in ("$",)) for w in last[1:]))'
+mutant $B guard-bash.sh "r git: an include in the clone's config" 'r"worktree|\[\s*include"' 'r"worktree"'
 wait
 for v in $(seq 1 "$n"); do cat "$D/$v.verdict"; done
 # grep reads the files itself: `! cat … | grep -q` exited 0 when grep stopped early and cat died of SIGPIPE (pipefail)

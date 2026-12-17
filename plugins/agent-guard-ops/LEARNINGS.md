@@ -15,17 +15,16 @@ only in `/tmp`, `var/tmp` or a job's tmp, in the last component, with a prefix o
 shared name (Claude Code's folders of other users included); git reset, clean and checkout pass in a clone with its own
 `.git` directory (no link, no `core.worktree`) under `/tmp` or a job's tmp, named by `git -C <absolute path>` or the
 folder the command starts in, when nothing in the command changes folder, links, moves or names a git dir; `DROP
-DATABASE` passes for a literal name holding `test`, `e2e` or `ci` as a word, and any DROP or TRUNCATE inside a running
-container whose own name does, up for less than `long_running_hours`, only for psql run directly, with no other host and
-no variables handed to the container, and not when docker is pointed at another daemon; a pipe into an interpreter
-passes when `cat` of named files feeds it and nothing earlier in the command downloads or opens a socket; `nc -z` of a
-literal host without `-e`, `-c`, `-l` or a proxy. A `${X:-${Y}}` default word that holds another expansion is not read;
-a path made of it asks. Seven more shells (ash, mksh, yash, posh, csh, tcsh, fish), `su` and `script` are read like
-bash: their `-c` string, their heredoc body and a pipe into them.
+DATABASE` passes for a literal name holding `test`, `e2e` or `ci` as a word; a pipe into an interpreter passes when
+`cat` of named files feeds it and nothing earlier in the command downloads or opens a socket; `nc -z` of a literal host
+without `-e`, `-c`, `-l` or a proxy. A `${X:-${Y}}` default word that holds another expansion is not read; a path made
+of it asks. Seven more shells (ash, mksh, yash, posh, csh, tcsh, fish), `su` and `script` are read like bash: their `-c`
+string, their heredoc body and a pipe into them.
 **Review before release:** a key sent to a host named after it (`$AIRTABLE_TOKEN` to Airtable's API host) passed in a
 draft; anyone who registers `airtable.<tld>` could take the key, so it asks again: list such hosts in
 `trusted_api_hosts`. A dry-run push passed too; `--no-dry-run` cancels it, so it asks again. And a draft trusted a `cd`
-before git: a failed `cd` leaves `git clean -fdx` in the project.
+before git: a failed `cd` leaves `git clean -fdx` in the project. A DROP or TRUNCATE inside a young test container
+passed in a draft too; every review found another way to point its psql at another database, so it asks again.
 **Not changed:** `gh pr merge -R $R` still asks (every way of following the variable produced parser differentials in
 review; the ask says to write the repository literally), and Payload rewinds still ask (the config may read another
 variable than `DATABASE_URI`).

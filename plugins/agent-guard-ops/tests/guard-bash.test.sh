@@ -1641,8 +1641,8 @@ check 't5: the gh credential helper for one push'     'git -c credential.helper=
 check 't5: another credential helper still asks'      'git -c credential.helper='\''!sh -c x'\'' push origin feat' ask
 check 't5: a forced push still asks'                  'git push --force-with-lease origin feat' ask
 echo "=== Task 3: test databases"
-check 't3: a table dropped in a fresh test container'  'docker exec fresh-test psql -U t -d postgres -c "DROP TABLE users"' allow
-check 't3: a truncate in a fresh test container'       'docker exec -i fresh-test psql -c "TRUNCATE calls"' allow
+check 't3: a table dropped in a fresh test container asks' 'docker exec fresh-test psql -U t -d postgres -c "DROP TABLE users"' ask
+check 't3: a truncate in a fresh test container asks'  'docker exec -i fresh-test psql -c "TRUNCATE calls"' ask
 check 't3: a test database dropped by name'            'psql -h 127.0.0.1 -p 5481 -U app -d postgres -c "DROP DATABASE IF EXISTS shop_test_m7a"' allow
 check 't3: a test database dropped through a pipe'     'echo "DROP DATABASE IF EXISTS app_test;" @P@ psql -U app postgres' allow
 check 't3: a test database dropped with force'         'psql -c "DROP DATABASE shop_test WITH (FORCE)"' allow
