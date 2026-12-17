@@ -417,12 +417,10 @@ mutant $B guard-bash.sh "gh: pr merge is found by the cluster reading too" 'if a
 mutant $B guard-bash.sh "gh: gist create looks at every non-option word" '
                                                 or any(sensitive(a) for a in args if not a.startswith("-"))):' '):'
 mutant $B guard-bash.sh "r4: -R values before the last are looked at" 'for v in values + after_dd + [repo]):' 'for v in [repo]):'
-mutant $B guard-bash.sh "r4: tokens after the double dash are looked at" 'for v in values + after_dd + [repo]):' 'for v in values + [repo]):'
 mutant $B guard-bash.sh "r4: the double dash stops the options" '        if args[i] == "--":
             return found, args[i + 1:]' '        if args[i] == "--":
             i += 1
             continue'
-mutant $B guard-bash.sh "r4: the slug of a URL is decoded (names_marketplace)" 'm = REPO_SLUG_RE.search(urllib.parse.unquote(text or ""))' 'm = REPO_SLUG_RE.search(text or "")'
 mutant $B guard-bash.sh "r4: gh tokens are brace-expanded" '            alts = brace_alternatives(a)
             if alts is None:
                 brace_unreadable = True' '            alts = [a]
@@ -431,11 +429,8 @@ mutant $B guard-bash.sh "r4: gh tokens are brace-expanded" '            alts = b
 mutant $B guard-bash.sh "r4: a brace gh cannot read asks" 'if brace_unreadable or repo == "?"' 'if repo == "?"'
 mutant $B guard-bash.sh "r4: special parameters are names" 'PARAM_OP_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*|[0-9]+|[@*])(:?' 'PARAM_OP_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*|[0-9]+)(:?'
 mutant $B guard-bash.sh "r4: range endpoints as written" 'return out + [e for e in dict.fromkeys((lo, hi, str(a), str(b))) if e not in out]' 'return out'
-mutant $B guard-bash.sh "r4: letter range endpoints" 'return letters + [e for e in (clo, chi) if e not in letters]' 'return letters'
 mutant $B guard-bash.sh "r4: a non-range reads its endpoints" '                    pieces = ends[:2]' '                    i += 1
                     continue'
-mutant $B guard-bash.sh "r4: the literal text of a non-range too" '            out.append(word)  # the literal text too' '            pass'
-mutant $B guard-bash.sh "r4: gh pr merge is read on the original text too" '            for reading in ([args] if args_x == args else [args, args_x]):' '            for reading in [args_x]:'
 mutant $B guard-bash.sh "r4: gh pr merge is read on the expanded text too" '            for reading in ([args] if args_x == args else [args, args_x]):' '            for reading in [args]:'
 mutant $B guard-bash.sh "r4: a pull request selector of a variable asks" '    if any(re.search(r"[$`(]", w) for w in words[2:]):' '    if False:'
 # The false-alarm work of 1.0.3 had its own splitter for groups and subshells, a second time limit and a wrapper
@@ -487,6 +482,9 @@ mutant $B guard-bash.sh "r shells: a pipe into every shell asks" 'INTERPRETERS =
 mutant $B guard-bash.sh "r rm: other users' Claude folders are shared" 'for _uid in sorted({0, 1, 1000, 1001, 65534, os.getuid()}):' 'for _uid in sorted({0, os.getuid()}):'
 mutant $B guard-bash.sh "r nc: a name built at run time is no probe" 'nc_probe(tokens[1:]) and not any(c in raw for c in "$`"):' 'nc_probe(tokens[1:]):'
 mutant $B guard-bash.sh "r git: an include in the clone's config" 'r"worktree|\[\s*include"' 'r"worktree"'
+# Five mutants of the false-alarm work's round 4 (tokens after `--`, a URL's slug decoded, letter range endpoints, the
+# literal text of a non-range, gh pr merge read on the original text) cannot fail on top of 1.0.7: the marketplace
+# check of 1.0.5 to 1.0.7 reads every token whole and asks the same cases on its own. Their cases stay in the suite.
 wait
 for v in $(seq 1 "$n"); do cat "$D/$v.verdict"; done
 # grep reads the files itself: `! cat … | grep -q` exited 0 when grep stopped early and cat died of SIGPIPE (pipefail)
