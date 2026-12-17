@@ -485,6 +485,10 @@ mutant $B guard-bash.sh "r git: an include in the clone's config" 'r"worktree|\[
 # Five mutants of the false-alarm work's round 4 (tokens after `--`, a URL's slug decoded, letter range endpoints, the
 # literal text of a non-range, gh pr merge read on the original text) cannot fail on top of 1.0.7: the marketplace
 # check of 1.0.5 to 1.0.7 reads every token whole and asks the same cases on its own. Their cases stay in the suite.
+mutant $B guard-bash.sh "d docker: another daemon counts as remote" '    if REMOTE or not docker_elsewhere(tokens):' '    if True:'
+mutant $B guard-bash.sh "d docker: DOCKER_HOST in the command" '    return bool(DOCKER_ELSEWHERE_RE.search(COMMAND_TEXT))' '    return False'
+mutant $B guard-bash.sh "d docker: a host option in a cluster" '            if not tok.startswith("--") and any(ch in "Hc" for ch in tok[1:]):' '            if False:'
+mutant $B guard-bash.sh "d docker: a cluster takes the next word" '        elif tok.startswith("-") and not tok.startswith("--") and len(tok) > 2 and tok[-1] in "Hcl":' '        elif False:'
 wait
 for v in $(seq 1 "$n"); do cat "$D/$v.verdict"; done
 # grep reads the files itself: `! cat … | grep -q` exited 0 when grep stopped early and cat died of SIGPIPE (pipefail)

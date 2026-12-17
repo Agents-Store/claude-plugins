@@ -2,6 +2,17 @@
 
 Fixes, corrections and discoveries made while using this plugin. Newest first.
 
+## 2026-12-17 — hooks (1.1.1): docker stop on another daemon was judged by this machine's containers
+
+**Problem:** the commit review of 1.1.0 (STACKMAKER-129) found that `docker -H ssh://<server> stop <name>`, `docker
+--context <ctx> rm -f <name>` and `DOCKER_HOST=… docker …` were checked with `docker inspect` of this machine. A
+container of the other server that is not here, or a young one with the same name here, counted as fresh, so stopping
+production elsewhere passed. Present since the long-running check came in.
+**Fix:** a docker command with a global `-H`/`--host`, `-c`/`--context` or `--config` (alone or in a cluster), or with
+DOCKER_HOST, DOCKER_CONTEXT or DOCKER_CONFIG anywhere in the command, is judged like a command for another server
+(REMOTE): every container or compose stack it names counts as long-lived and asks. 6 cases (5 asks), 3 mutants.
+**Found by:** the security-guidance review of the 1.1.0 commit; the owner chose to close it at once.
+
 ## 2026-12-17 — hooks (1.1.0): the owner approved ~600 prompts per 20 sessions; most were false alarms
 
 **Problem:** the audit of 20 parent sessions (2026-12-14, STACKMAKER-125) counted 609 prompts of these guards, every one

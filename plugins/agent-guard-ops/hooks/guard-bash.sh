@@ -1180,6 +1180,8 @@ def docker_args(tokens):
         tok = tokens[i]
         if tok in DOCKER_GLOBAL_OPTS_WITH_VALUE:
             i += 2
+        elif tok.startswith("-") and not tok.startswith("--") and len(tok) > 2 and tok[-1] in "Hcl":
+            i += 2  # a cluster whose last letter takes the next word (`-DH host`)
         elif tok.startswith("-"):
             i += 1
         else:
@@ -2493,7 +2495,45 @@ def exec_inner(rest):
     return rest[i + 1:]
 
 
+DOCKER_ELSEWHERE_RE = re.compile(r"\bDOCKER_(?:HOST|CONTEXT|CONFIG)\b")
+
+
+def docker_elsewhere(tokens):
+    """True when a docker command may talk to another daemon than this machine's: a global `-H`/`--host`, `-c`/
+    `--context` or `--config` (a config can name a context), alone or in a cluster (`-DH`), or DOCKER_HOST,
+    DOCKER_CONTEXT or DOCKER_CONFIG anywhere in the command. `docker inspect` of this machine cannot see those
+    containers, so long_lived must not call them fresh."""
+    i = 1
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in ("-H", "--host", "-c", "--context", "--config") or tok.startswith(
+                ("--host=", "--context=", "--config=")):
+            return True
+        if tok in DOCKER_GLOBAL_OPTS_WITH_VALUE:
+            i += 2
+        elif tok.startswith("-"):
+            if not tok.startswith("--") and any(ch in "Hc" for ch in tok[1:]):
+                return True  # `-DH host`, `-Hhost`
+            i += 1
+        else:
+            break
+    return bool(DOCKER_ELSEWHERE_RE.search(COMMAND_TEXT))
+
+
 def check_docker(tokens, raw, depth):
+    """check_docker_here, with a command for another Docker daemon judged like one for another server (REMOTE): every
+    container it names counts as long-lived."""
+    global REMOTE
+    if REMOTE or not docker_elsewhere(tokens):
+        return check_docker_here(tokens, raw, depth)
+    REMOTE = True
+    try:
+        return check_docker_here(tokens, raw, depth)
+    finally:
+        REMOTE = False
+
+
+def check_docker_here(tokens, raw, depth):
     global IN_CONTAINER
     d_args = docker_args(tokens)
     if not d_args:
