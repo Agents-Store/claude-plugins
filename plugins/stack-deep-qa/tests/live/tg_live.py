@@ -239,8 +239,8 @@ def check_delivered_and_paced(answers: Sequence[dict], marks: Sequence[float], i
 
 
 class DcSession(Session):
-    """The relay in forward mode, the plugin's own driver and a bot that polls: everything the test-DC class needs, in one object. Nothing here runs without the owner's `TG_TEST_API_ID` and
-    `TG_TEST_API_HASH` (the callers skip first). The bot is made by the scripted BotFather dialogue; its token goes from the plugin's private file into the temporary project's `bot.env` (mode 0600) and
+    """The relay in forward mode, the plugin's own driver and a bot that polls: everything the test-DC class needs, in one object. The class is PARKED (the test DCs no longer make accounts for 99966 numbers):
+    its callers skip with `PARKED_REASON` first, so nothing here runs, and it needs the owner's `TG_TEST_API_ID` and `TG_TEST_API_HASH` once it is resumed. The bot is made by the scripted BotFather dialogue; its token goes from the plugin's private file into the temporary project's `bot.env` (mode 0600) and
     nowhere else. The bot polls (`TG_POLL=1`): `setWebhook` needs a public HTTPS address, and this machine publishes no port."""
 
     def __init__(self, test: unittest.TestCase, fixture: str) -> None:

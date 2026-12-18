@@ -791,7 +791,7 @@ class MobileDocs(unittest.TestCase):                                     # plan 
         for needle in ("`cli` task", "target runner", "starts nothing", "`cli_discover.py tree`, then `flags`", "makes the static `flag-drift` candidates", "`--framework`", "`detect.strongest_cli_framework`", "`codify.py plan`", "`cli_cmd.py regress`", "only a file that passed counts", "`flag-drift`", "cli-qa"):
             self.has(b, needle)
         c = flat_run.split("7c. **Telegram bot.**")[1].split("8. **Dynamic security.**")[0]
-        for needle in ("`telegram` task", "`bot:@<name>`", "the Telegram test environment only", "relay", "`pending_log`", "`tg_http.py judge`", "`TG_TEST_API_ID` and `TG_TEST_API_HASH`", "skipped task",
+        for needle in ("`telegram` task", "`bot:@<name>`", "the offline layers only", "relay record mode, HTTP and seam cases, Mini App `initData`", "parked", "`~~tg-user`", "relay", "`pending_log`", "`tg_http.py judge`", "`TG_TEST_API_ID` and `TG_TEST_API_HASH`", "skipped task",
                        "never a pass", "the explorer reports it in `blocked`", "A `webhook-secret` candidate is not replayed by the verifier", "stays a candidate", "`tg_purge.py purge`", "`tg_accounts.py down`", "After the report (step 11)", "`tg-rule-*`", "telegram-qa"):
             self.has(c, needle)
         step5 = flat_run.split("5. **Sandbox.**")[1].split("6. **Model and exploration.**")[0]                  # the bot-relay line and the stdio-bridge line
@@ -815,7 +815,7 @@ class MobileDocs(unittest.TestCase):                                     # plan 
         text = flat(self.DEEP / "SKILL.md")
         surfaces = text.split("## Surfaces")[1].split("## Findings")[0]
         for needle in ("`mcp` ([mcp-qa](../mcp-qa/SKILL.md))", "`cli` ([cli-qa](../cli-qa/SKILL.md))", "`telegram` ([telegram-qa](../telegram-qa/SKILL.md))", "the three of plan 5",
-                       "the Telegram test-DC layer without `TG_TEST_API_ID` and `TG_TEST_API_HASH`", "no surface skill in this version"):
+                       "the Telegram accounts layer (the test-DC class is parked: the test DCs are closed to new accounts", "no surface skill in this version"):
             self.has(surfaces, needle)
         self.assertNotIn("that this version does not cover", surfaces)
         self.assertNotRegex(surfaces, r"not cover \(`mcp`")
@@ -1346,6 +1346,55 @@ class SurfaceSkillDocs(unittest.TestCase):                                  # pl
         for skill in ("mcp-qa", "cli-qa"):
             self.has(flat(self.SKILLS[skill] / "SKILL.md"), "**A production target needs a flow.** Every wrapper command takes `--flow NAME`")
         self.has(flat(self.SKILLS["telegram-qa"] / "SKILL.md"), "`--keep EVIDENCE` names a further evidence file that stays whole")
+
+    def test_no_doc_promises_test_environment_accounts(self):       # plan 6, task 4: the test DCs no longer make accounts for 99966 numbers (2026-12-17), so the public surface is the offline layers
+        """No document promises that the public plugin creates or uses Telegram test accounts. The one sentence that stays true is the `tg_user.py` driver contract ("declares the test environment only and
+        refuses a production bot target"); it is excluded by that wording, never by file. The doctor's `telegram` row, quoted as the doctor prints it in the examples, is skipped by the doctor's own constant."""
+        docs = [PLUGIN / "README.md"] + sorted((PLUGIN / "skills").rglob("*.md")) + sorted((PLUGIN / "agents").glob("*.md"))
+        self.assertGreater(len(docs), 40)
+
+        def units(text):
+            found, block = [], []
+            for line in text.splitlines():
+                if not line.strip() or re.match(r"\s*(?:[-|#]|\d+\.|```)", line):
+                    found += [" ".join(block)] if block else []
+                    block = [] if not line.strip() else [line]
+                else:
+                    block.append(line)
+            return found + ([" ".join(block)] if block else [])
+        promises = ("the telegram test environment only", "telethon test accounts", "test accounts through telethon", "test accounts on the test environment", "test accounts on telegram's",
+                    "on the telegram test environment through a relay", "a test bot on the test environment", "test accounts and a test bot", "signs the accounts up", "needs the owner's `tg_test_api_id`")
+        marks = ("parked", "`~~tg-user`", "closed to new accounts", "refuses a production bot target")
+        excluded = "refuses a production bot target"
+        seen = {}
+        for path in docs:
+            name = str(path.relative_to(PLUGIN))
+            for unit in units(path.read_text(encoding="utf-8")):
+                low = " ".join(unit.split()).lower()
+                if excluded in low or doctor.TELEGRAM_OFFLINE.lower() in low:                       # the doctor's own row, quoted as it prints (its wording is code, outside this task)
+                    continue
+                for phrase in promises:
+                    self.assertNotIn(phrase, low, (name, phrase))
+                if re.search(r"test accounts?\b|`tg_test_api_id`|tg_test_api_id and", low) and re.search(r"telegram|telethon|\btg[_-]", low) and not name.endswith("references/test-dc.md"):
+                    seen[name] = seen.get(name, 0) + 1
+                    self.assertTrue(any(mark in low for mark in marks), (name, unit[:160]))                        # a mention is parked or points at the driver the user binds
+        for name in ("README.md", "skills/deep-qa/SKILL.md", "skills/telegram-qa/SKILL.md", "agents/explorer.md"):
+            self.assertIn(name, seen, name)
+        for name in ("README.md", "skills/deep-qa/SKILL.md", "skills/telegram-qa/SKILL.md", "skills/telegram-qa/references/test-dc.md", "skills/telegram-qa/references/tg-user-contract.md"):
+            low = flat(PLUGIN / name).lower()
+            self.assertTrue("`~~tg-user`" in low, name)
+            self.assertTrue("closed to new accounts" in low, name)
+        for name in ("README.md", "skills/telegram-qa/SKILL.md", "skills/telegram-qa/references/test-dc.md"):
+            low = flat(PLUGIN / name).lower()
+            for source in ("gotd", "mctl-telegram #854", "#987", "tdlib"):
+                self.assertTrue(source in low, (name, source))
+        skill = flat(PLUGIN / "skills/telegram-qa/SKILL.md")
+        self.has(skill, "Telegram's test DCs stopped provisioning accounts for 99966 numbers in 2026")
+        self.has(skill, "relay record mode, HTTP and seam cases, and Mini App `initData`")
+        rows = {int(m.group(1)): line for line in (PLUGIN / "LEARNINGS.md").read_text(encoding="utf-8").splitlines() for m in [re.match(r"\| TG (\d+) ", line)] if m}
+        for number in (1, 3, 4, 5, 6, 7, 8):                                                                        # the PF-31 rows that needed a test account read the parked wording
+            self.assertIn("parked: test DCs closed to new accounts (2026-12-17)", rows[number], number)
+        self.assertNotIn("reaches the Telegram test environment only", rows[11])
 
     def test_the_guard_skill_telegram_bullet_is_part_of_its_list_and_the_learnings_table_has_the_node_seam_row(self):      # fix round 1, minors 6 and 7
         lines = (PLUGIN / "skills/qa-guard/SKILL.md").read_text(encoding="utf-8").split("\n")

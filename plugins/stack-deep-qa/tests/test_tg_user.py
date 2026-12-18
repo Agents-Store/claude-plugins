@@ -383,7 +383,7 @@ class Terms(unittest.TestCase):
         text = (PLUGIN / "skills/telegram-qa/references/tos.md").read_text()
         for quoted in ("1.4: \"It is forbidden to interfere with the basic functionality of Telegram.", "1.5: \"Your use of the Telegram API is further subject to the Telegram Terms of Service for Content Licensing",
                        "benchmarking", "4.3: \"You agree not to use your TPA to collect, store, aggregate or process data beyond what is essential", "explicit, informed, affirmative and continued consent",
-                       "purged after the report", "API terms 2.1", "test environment only"):
+                       "purged after the report", "API terms 2.1", "closed to new accounts", "`~~tg-user`"):
             self.assertIn(quoted, text)
         for script in ("tg_purge.py", "user/transcript.jsonl"):
             self.assertIn(script, text)

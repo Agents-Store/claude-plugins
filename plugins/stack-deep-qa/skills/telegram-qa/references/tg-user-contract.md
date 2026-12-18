@@ -3,6 +3,9 @@
 A test flow that needs a Telegram account (a user who writes to the bot, presses its buttons, forges a callback) is written once as a list of steps. Each step is one **operation** of this contract, and the
 flow runs through whichever driver the `~~tg-user` chain of `CONNECTORS.md` selects. This file lists the operations, the result shapes and the capability flags once; the drivers and the tests read it.
 
+**The public plugin cannot make the accounts (parked 2026-12-17).** Telegram's test DCs are closed to new accounts for 99966 numbers ([test-dc](test-dc.md) has the facts and the sources), so a live flow runs through a driver that
+the user binds to `~~tg-user`, which brings its own accounts. The contract below is that driver's interface; the plugin's own driver keeps it, and its account commands are parked.
+
 ## Selection
 
 - A driver answers `describe` with `{driver, environments, capabilities, pacing}`. `environments` is `["test"]` or `["production"]` (or both).
@@ -49,7 +52,7 @@ The arguments of a step carry an optional `ctx` object that is never sent to Tel
 earlier step from a clean state), `canary` (`{kind, id}`, which fills the step's text from this run's canary of that id) and `start_param_kind`. A step's reply is read from the step itself and from the
 `wait_reply` or `read_last` of the same role that carries the same `case` and `step`.
 
-## The public driver's commands
+## The public driver's commands (parked: they need an account that cannot be made)
 
 ```bash
 python3 "${CLAUDE_SKILL_DIR}/scripts/tg_user.py" --root . describe
@@ -67,8 +70,8 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/tg_accounts.py" --root . down --run "$RUN"
 - The arguments of an operation are a JSON object on standard input (`--json -`) or in `runs/<run>/telegram/user/io/args.json` (mode 0600, written by the caller); they never stand on a command line, and the
   plugin removes the file when the operation is over. Argv carries only the operation and the role.
 - Every `op` is class `mutate` for the one bot of the confirmed scope, through the guard. The plugin's own container (`qa-<run>-tguser`) has no route but `qa-<run>_tg_in` and the relay's SOCKS5 port.
-- `tg_accounts.py` signs the accounts up (numbers `99966XYYYY`, the documented code), keeps each session in a private file removed by `down`, and makes the test bot through BotFather (or takes
-  `TG_TEST_BOT_TOKEN`). `references/test-dc.md` has the flow and what is still to be verified.
+- `tg_accounts.py` was written to take a fresh number (`99966XYYYY`, the documented code) and keep each session in a private file removed by `down`, and to make the test bot through BotFather (or take
+  `TG_TEST_BOT_TOKEN`); the sign-up is parked, since the test DCs are closed to new accounts. `references/test-dc.md` has the flow and what is still to be verified.
 - `tg_results.py` reads the transcript (`user/transcript.jsonl`), the seam, HTTP, rule and Mini App results and the relay's record, and writes the `TG-` candidates; `tg_purge.py` removes the message text
   after the report, except the evidence of confirmed findings (`references/tos.md`).
 

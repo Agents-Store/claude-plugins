@@ -176,6 +176,37 @@ class DcBodies(unittest.TestCase):
                 case.need_botfather_bot(Fake("supplied"))
         self.assertIn('state["bot"]["source"], "botfather"', (Path(__file__).resolve().parent / "test_live_telegram.py").read_text())
 
+    def test_the_test_dc_class_is_parked_with_its_reason_and_sources(self):
+        """Telegram's test DCs no longer make accounts for the 99966 numbers (2026-12-17): the class skips, with the credential check first and the parked reason always, and never tries to sign in."""
+        import test_live_telegram as M
+        parked = "Telegram's test DCs stopped provisioning accounts for 99966 numbers in 2026; live checks go through a driver bound to `~~tg-user`"
+
+        def boom(*args, **kwargs):
+            raise AssertionError("a parked class must not build a session, so it cannot sign in")
+
+        def skip_reason(env, absent=()):
+            with mock.patch.dict(os.environ, env), mock.patch.object(M.harness, "require_live", lambda cls: None), mock.patch.object(M.T, "DcSession", boom):
+                for name in absent:
+                    os.environ.pop(name, None)
+                with self.assertRaises(unittest.SkipTest) as caught:
+                    M.TestDc.setUpClass()
+            return str(caught.exception)
+
+        ready = skip_reason({"DEEP_QA_LIVE_TELEGRAM": "1", "TG_TEST_API_ID": "1", "TG_TEST_API_HASH": "demo"})                  # every credential is set and the class still does not run
+        self.assertIn(parked, ready)
+        for source in ("gotd", "dcs/test.go", "mctl-telegram #854", "#987", "TDLib issue of 2026-10-26"):
+            self.assertIn(source, ready, source)
+        self.assertNotIn("recorded pending", ready)                                                                              # the credential reason is not the one that is given when they are set
+        missing = skip_reason({"DEEP_QA_LIVE_TELEGRAM": "1"}, absent=("TG_TEST_API_ID", "TG_TEST_API_HASH"))
+        self.assertIn("TG_TEST_API_ID and TG_TEST_API_HASH not supplied", missing)                                              # the credential check stays in front of the parked reason
+        self.assertLess(missing.index("not supplied"), missing.index(parked))
+        optout = skip_reason({}, absent=("DEEP_QA_LIVE_TELEGRAM",))
+        self.assertIn("DEEP_QA_LIVE_TELEGRAM=1 is not set", optout)
+        self.assertIn(parked, optout)
+        self.assertTrue(M.PARKED_REASON.startswith(parked))
+        source = (Path(__file__).resolve().parent / "test_live_telegram.py").read_text()
+        self.assertIn("def test_test_dc_login_signup_and_botfather_dialogue", source)                                           # the bodies stay
+
     def test_the_bodies_have_no_placeholder_that_can_only_fail(self):
         text = (Path(__file__).resolve().parent / "test_live_telegram.py").read_text()
         self.assertNotIn("not written yet", text)

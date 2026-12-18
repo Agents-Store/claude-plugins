@@ -34,5 +34,5 @@ two tests never share one.
 
 ## Not covered here
 
-How a real test account gets a Stars balance, `sendInvoice` in XTR and `refundStarPayment` on the Telegram test environment are UNVERIFIED and are settled by the live task as an opt-in check. Subscription
+How a real test account gets a Stars balance, `sendInvoice` in XTR and `refundStarPayment` on the Telegram test environment are UNVERIFIED and parked with the test-DC class (the test DCs are closed to new accounts); a driver bound to `~~tg-user` can settle them as an opt-in check. Subscription
 payments (`subscription_period`, `Update.subscription`) are not generated.

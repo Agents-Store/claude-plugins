@@ -38,7 +38,7 @@ The orchestrator's message gives you:
   The orchestrator rented the machine, built the app and started the device; you rent nothing, build nothing and never run `lease.py` or `device.py up` or `down`.
   For `mcp` the facts are `MCP_TARGET` (`mcp:<name>`, a target of the scope) and `ERA` (`legacy` or `modern`, given only after an `era_mismatch`: the era the bridge was restarted with). The orchestrator started the server;
   you never run `mcp_cmd.py up` or `down`. For `cli` they are `CLI_TARGET` (`cli:<name>`) and, optionally, `CLI_FRAMEWORK`. For `telegram` they are `TG_BOT` (`bot:@<name>`), `BASE` (the app's own origin, when it has a Mini App
-  or a webhook), and `ROLE_A` and `ROLE_B` (the two test accounts' roles). The orchestrator brought the relay and the sandbox up; you never run `tg_relay.py up`, `attach` or `down`.
+  or a webhook), and `ROLE_A` and `ROLE_B` (the roles of the two accounts of a bound `~~tg-user` driver, when the run has one). The orchestrator brought the relay and the sandbox up; you never run `tg_relay.py up`, `attach` or `down`.
 - Optionally `TASK`, the plan task of the surface.
 
 Each Bash call starts in a fresh shell. Put `SKILLS=...`, `ROOT=...` and `RUN=...` at the top of every command, with the
@@ -176,8 +176,8 @@ python3 "$SKILLS/cli-qa/scripts/cli_fuzz.py" --root "$ROOT" run --run "$RUN" --t
 python3 "$SKILLS/cli-qa/scripts/cli_results.py" --root "$ROOT" candidates --run "$RUN" --dir "$ROOT/.deep-qa/runs/$RUN/cli"
 ```
 
-   For `telegram`: the layers of `telegram-qa` in order, each stopping where the machine, the scope or the credentials do not reach it. The test environment only: a bot target whose `env` is not `local` is production and is `blocked`.
-   Layers 0 to 3 need no Telegram account. The layer of test accounts (`ROLE_A`, `ROLE_B`) needs the owner's `TG_TEST_API_ID` and `TG_TEST_API_HASH`: when the doctor shows them unset, report that layer as skipped with that reason (in `blocked` of your answer, which the orchestrator turns into a skipped task), never as
+   For `telegram`: the layers of `telegram-qa` in order, each stopping where the machine, the scope or the driver do not reach it. Offline layers only: a bot target whose `env` is not `local` is production and is `blocked`.
+   Layers 0 to 3 need no Telegram account. The accounts layer (`ROLE_A`, `ROLE_B`) is parked: Telegram's test DCs are closed to new accounts, so even with `TG_TEST_API_ID` and `TG_TEST_API_HASH` set, report that layer as skipped with that reason unless a `~~tg-user` driver is bound (in `blocked` of your answer, which the orchestrator turns into a skipped task), never as
    passed. The `webhook-secret` case ends `pending_log` and is judged only from the relay's closed log: report it under `blocked` with that reason. Message text and `initData` go into the run's files only; never repeat one in your answer:
 
 ```bash

@@ -503,9 +503,9 @@ class PlanFiveRelease(unittest.TestCase):                                       
         flat = self.status()
         rows = self.pf31_rows()
         self.assertGreater(len(rows), 30)                                                               # both tables were read
-        credentials = [r for r in rows if r[1].startswith("pending") and "no account could be signed up" in r[2]]
+        credentials = [r for r in rows if r[1].startswith("parked: test DCs closed to new accounts (2026-12-17)") and "no account could be signed up" in r[2]]
         browser = [r for r in rows if r[1].startswith("pending") and ("browser" in r[2] or "a browser" in r[2])]
-        self.assertTrue(credentials)                                                                    # the table says the test-DC class is pending ...
+        self.assertTrue(credentials)                                                                    # the table says the test-DC class is parked ...
         self.assertTrue(browser)                                                                        # ... and the Mini App browser run
         for needle in ("**Pending, and never reported as passed:**", "the Telegram test-DC class", "`TG_TEST_API_ID` and `TG_TEST_API_HASH`", "the Mini App browser run", "an http MCP server",
                        "TypeScript MCP servers", "clap", "urfave", "grammY and Telegraf", "the 3.1 floor of tmux"):
@@ -549,7 +549,7 @@ class PlanFiveRelease(unittest.TestCase):                                       
         works = README.split("What works now:")[1].split("**Where it ran live.**")[0]
         flat = " ".join(works.split())
         self.assertIn("an http target has not yet run live: it needs the plugin's publisher to open a port", flat)
-        self.assertIn("this layer has not yet run live, see the pending list below", flat)
+        self.assertIn("the plugin's own test-DC accounts layer is parked, see the pending list below", flat)
         self.assertIn("a React Native app without Expo is unproven", FLAT_README)
 
     def test_the_plan_table_moves_the_llm_surfaces_to_plan_6(self):
@@ -575,7 +575,7 @@ class PlanFiveRelease(unittest.TestCase):                                       
         self.assertRegex(rows["`telegram-qa`"], r"^\| Telegram \|")
         for skill, needles in (("`mcp-qa`", ("Inspector", "conformance", "description lint", "`mcp-proxy`", "runner")),
                                ("`cli-qa`", ("`tui-test`", "tmux", "bats", "Hypothesis", "runner", "`--network none`")),
-                               ("`telegram-qa`", ("test environment only", "relay", "initData", "Mini App", "Telethon", "aiogram"))):
+                               ("`telegram-qa`", ("offline", "`~~tg-user`", "relay", "initData", "Mini App", "Telethon", "aiogram"))):
             for needle in needles:
                 self.assertIn(needle, rows[skill], (skill, needle))
 

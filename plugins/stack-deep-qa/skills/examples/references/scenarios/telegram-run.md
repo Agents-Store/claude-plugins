@@ -2,7 +2,7 @@
 
 Acme Corp's repository also holds a Telegram bot, `@acme_shop_bot`, written with aiogram, and a Mini App on `https://shop.example.test` that the bot opens. The human asks for a deep QA pass of the bot. The agent works
 from the project root. Demo data only; outputs are abbreviated, `...` marks what is left out. The run `20261214-110000-abcd` is already created, the scope is saved and confirmed, and the sandbox is up. This machine has no
-`api_id` and `api_hash` of the owner's, so the layers that need a Telegram account are skipped with that reason. Paths are relative to the project.
+live Telegram account, and the public plugin makes none: Telegram's test DCs are closed to new accounts, so the layer that needs an account is skipped with that reason unless the user binds a `~~tg-user` driver. Paths are relative to the project.
 
 ## 1. The scope names the bot and the app
 
@@ -57,8 +57,8 @@ webhook case ended `pending_log`, because the log is complete only once the rela
 
 ## 4. The account layer is skipped, and the Mini App browser run is pending
 
-The agent did not provision test accounts: `tg_accounts.py provision` needs the owner's `api_id` and `api_hash`, which this machine does not have, so the layer is a skipped task with that reason, and the report says
-"pending", never "passed". The Mini App projects were written (`tg_miniapp.py write-project`, three launch modes), but no browser ran on this machine, so the SDK boot and the stub routing are listed as UNVERIFIED too.
+The agent did not run the accounts layer: it is parked (Telegram's test DCs are closed to new accounts) and no `~~tg-user` driver is bound, so the layer is a skipped task with that reason, and the report says
+"parked", never "passed". The Mini App projects were written (`tg_miniapp.py write-project`, three launch modes), but no browser ran on this machine, so the SDK boot and the stub routing are listed as UNVERIFIED too.
 
 ## 5. Candidates, the report, then the purge
 

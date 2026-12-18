@@ -7,8 +7,9 @@ nothing here publishes a port) and the static rules R1 to R7 on all four framewo
 **The forward relay's own refusals** (`ForwardRelay`, offline: no byte leaves the machine) run with the offline class: the relay in forward mode on its two networks, a probe container on the bot's network, one on the
 driver's, and `docker exec` in the relay. It shows that the relay refuses a foreign bot token (and every token before a bot is bound), and that the SOCKS port is open on the driver's network and not on the bot's.
 
-**The test-DC class** runs only with `DEEP_QA_LIVE=1`, `DEEP_QA_LIVE_TELEGRAM=1`, `TG_TEST_API_ID` and `TG_TEST_API_HASH` (the owner's own application, from my.telegram.org): test accounts on Telegram's test
-environment, the relay in forward mode. Without them each of its tests skips with the reason and the date, and `LEARNINGS.md` records the check as pending, never as passed.
+**The test-DC class** is parked (plan 6, task 4): Telegram's test DCs stopped provisioning accounts for 99966 numbers in 2026, so the public plugin cannot sign a test account up and every test of the class
+skips with `PARKED_REASON`, whatever the environment holds. The bodies stay for a driver that can, and `LEARNINGS.md` records the checks as parked, never as passed. When the credential switches are not set the
+skip says that first (`pending_reason`), then the parked reason.
 
 With `DEEP_QA_LIVE_RECORD=1` the outputs that answer an UNVERIFIED item are written to `tests/fixtures/telegram/live/` through `record.py`.
 """
@@ -55,6 +56,11 @@ def stable_log(text: str) -> str:
 
 def trimmed(doc: dict, *drop: str) -> dict:
     return {key: value for key, value in doc.items() if key not in drop}
+
+
+PARKED = True                                                                                    # the one switch that resumes the class, when an account can be made again
+PARKED_REASON = ("Telegram's test DCs stopped provisioning accounts for 99966 numbers in 2026; live checks go through a driver bound to `~~tg-user` "
+                 "(parked 2026-12-17; sources: gotd/td `dcs/test.go`, mctl-telegram #854 and #987, the TDLib issue of 2026-10-26)")
 
 
 def pending_reason() -> str:
@@ -603,12 +609,15 @@ class OfflineLast(unittest.TestCase):
 # ---------------------------------------------------------------- the test-DC class
 
 class TestDc(unittest.TestCase):
-    """Telegram's TEST environment, with the owner's own `api_id` and `api_hash`, test accounts only, the relay in forward mode. Opt-in; without the credentials every test skips with the reason and the date."""
+    """PARKED. Telegram's TEST environment, with the owner's own `api_id` and `api_hash`, test accounts only, the relay in forward mode. The test DCs no longer make accounts for 99966 numbers, so every test skips
+    with `PARKED_REASON` (the credential reason first when a switch or a credential is missing); the class never signs in. The bodies are kept for a driver that can."""
 
     @classmethod
     def setUpClass(cls):
         harness.require_live(cls)
         reason = pending_reason()
+        if PARKED:
+            raise unittest.SkipTest("; ".join(part for part in (reason, PARKED_REASON) if part))                    # the credential check stays in front of the parked reason
         if reason:
             raise unittest.SkipTest(reason)
         for tool in ("telethon", "python-slim", "debian-slim"):

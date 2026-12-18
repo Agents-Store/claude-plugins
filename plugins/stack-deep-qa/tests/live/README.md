@@ -130,8 +130,9 @@ With `DEEP_QA_LIVE_RECORD=1` the outputs that answer an UNVERIFIED item are writ
 
 `test_live_telegram.py` has two classes. **The offline class** runs under `DEEP_QA_LIVE=1` alone: the plugin's relay in `record` mode (a fake Bot API, no outbound traffic), two aiogram 3.34.0 bots as Compose services, layer 1
 (the generated seam tests, in the bot's own image with `--network none`), layer 2 (the plugin's own `tg_http.py run`), the static rules on all four frameworks' fixtures, the Mini App projects, and a few facts about the pinned libraries
-(`@tma.js/init-data-node`, Telethon) and Docker (a network alias, a single-file mount, Compose and an existing network). **The test-DC class** (`TestDc`) needs `DEEP_QA_LIVE_TELEGRAM=1`, `TG_TEST_API_ID` and `TG_TEST_API_HASH`
-(the owner's own application) and runs the relay in forward mode against Telegram's test environment; without them each of its tests skips with the reason and the date, and `LEARNINGS.md` records the item as pending.
+(`@tma.js/init-data-node`, Telethon) and Docker (a network alias, a single-file mount, Compose and an existing network). **The test-DC class** (`TestDc`) is parked: Telegram's test DCs stopped provisioning accounts for 99966 numbers in 2026 (gotd/td `dcs/test.go`, mctl-telegram #854 and #987, a TDLib issue of 2026-10-26), so every test skips with that reason
+and the sources, after the credential check (`DEEP_QA_LIVE_TELEGRAM=1`, `TG_TEST_API_ID` and `TG_TEST_API_HASH` are named first when missing, and setting them changes nothing); it never signs in. The bodies stay, and `PARKED = False` in
+`test_live_telegram.py` resumes them. A live check goes through a driver bound to `~~tg-user`, and `LEARNINGS.md` records the items as parked.
 
 | Fixture | What it is | Seeded in the buggy one |
 |---|---|---|

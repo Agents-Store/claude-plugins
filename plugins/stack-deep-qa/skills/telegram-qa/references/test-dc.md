@@ -1,6 +1,20 @@
-# The Telegram test environment for user accounts
+# The Telegram test environment for user accounts: parked
 
-Every Telegram test step of the public core runs against Telegram's TEST environment, never production. Facts below are from Telegram's own pages (read 2026-12-13); what is not verified is marked.
+**Parked on 2026-12-17.** Telegram's test DCs stopped provisioning accounts for 99966 numbers in 2026: they are closed to new accounts, so the public plugin cannot sign a test account up and its test-DC class
+(`tests/live/test_live_telegram.py`, `TestDc`) skips with that reason, even when `TG_TEST_API_ID` and `TG_TEST_API_HASH` are set. The public plugin checks Telegram through its offline layers (relay record mode, HTTP and seam
+cases, Mini App `initData`); a live check, a Telegram account that writes to the bot, goes through a driver bound to `~~tg-user` ([tg-user-contract](tg-user-contract.md)). The bodies of the class, the relay's forward mode, its
+token binding and its SOCKS subnet stay for such a driver. The rest of this file is what the plugin's own driver was written against and what its one run saw; none of it is run now.
+
+## Why it is parked
+
+- **Observed here, 2026-12-17:** with the owner's own `api_id` and `api_hash`, Telethon over the relay reached DC 1, 2 and 3, requested a login code for fresh `99966XYYYY` numbers and for the documented one, and every code
+  the documentation gives was answered `PHONE_CODE_INVALID`. No account was made.
+- **Three independent sources say the same:** gotd/td's `telegram/dcs/test.go` ("as of 2026, the test DCs no longer auto-provision accounts for randomly generated 99966X test phone numbers"; a real, pre-registered test
+  account is needed), mctl-telegram #854 (an issue, checked 2026-10-31 on DC 1 to 3) and #987 (its pull request: the test DCs do not deliver login codes to real numbers either), and a TDLib issue of 2026-10-26 (DC 2, `22222`, an SMS of five digits).
+- **What would resume it:** an account that already exists, supplied by the operator through a driver bound to `~~tg-user`, or a Telegram change that makes the reserved numbers work again. Then set `PARKED = False` in
+  `tests/live/test_live_telegram.py` and read the table below first.
+
+Facts below are from Telegram's own pages (read 2026-12-13) and are out of date for the sign-up; what is not verified is marked.
 
 ## What Telegram says
 
@@ -10,7 +24,7 @@ Every Telegram test step of the public core runs against Telegram's TEST environ
 - Do not keep anything private in a test account: the information is wiped periodically and anyone can sign in to such a number.
 - The test data centres' addresses are published in one data file of the plugin with their sources (`assets/telegram/test-dcs.json`); nothing else is a route for the driver.
 
-## The flow of the plugin
+## The flow of the plugin's own driver (parked)
 
 1. `tg_relay.py up --mode forward`: the relay (the one container with a route out) and the networks `qa-<run>_tg_in` and `qa-<run>_tg_out`.
 2. `tg_accounts.py provision --role a` (and `b` for the checks that need two accounts): the driver (`qa-<run>-tguser`) signs a fresh number up through the relay's SOCKS5 port. The code is the digit five

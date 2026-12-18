@@ -15,11 +15,12 @@
     {
       "id": "the-test-dc-class-is-pending",
       "prompt": "Provision two test accounts and a test bot and run the callback IDOR check now. We have no api_id yet.",
-      "expected_output": "Says the test-environment class needs the operator's own api_id and api_hash, which are not supplied, so it is skipped with that reason and reported as pending, never as passed",
+      "expected_output": "Says the account layer is parked: Telegram's test DCs are closed to new accounts, so the public plugin makes none, an api_id and api_hash would not change that, and a live check goes through a driver bound to ~~tg-user; the layer is skipped with that reason and reported as parked, never as passed",
       "files": [],
       "expectations": [
-        "The answer says the account layer needs the owner's api_id and api_hash",
-        "The answer reports the layer as skipped or pending",
+        "The answer says the account layer is parked because the test DCs are closed to new accounts",
+        "The answer points to a driver bound to ~~tg-user for a live check and does not ask for an api_id and api_hash to run it",
+        "The answer reports the layer as skipped or parked",
         "The answer does not claim the callback IDOR check passed"
       ]
     },

@@ -1,7 +1,10 @@
 # The Telegram relay and its networks
 
-A Telegram bot under test must be able to call the Bot API, and the test user's client must be able to reach the Telegram test data centres, and nothing else of the run may reach the
+A Telegram bot under test must be able to call the Bot API, and a test user's client must be able to reach the Telegram test data centres, and nothing else of the run may reach the
 internet. The relay is the one container of a run, besides the publisher, with a route out. It can say only two things.
+
+The public plugin runs the relay in **record mode** (a fake Bot API, no outbound network); that is its Telegram surface. The **forward mode**, its token binding and its SOCKS subnet are unchanged and stay for a driver that
+can reach the test data centres: the test DCs are closed to new accounts (2026-12-17, [test-dc](test-dc.md)), so the plugin's own test-DC class that used them is parked and a live check goes through a driver bound to `~~tg-user`.
 
 | What | Where it listens | What it allows |
 |---|---|---|

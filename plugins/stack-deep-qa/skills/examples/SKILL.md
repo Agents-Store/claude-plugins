@@ -31,8 +31,8 @@ run ids such as `20261203-120000-abcd`). Outputs are abbreviated and paths are r
 - [CLI run](references/scenarios/cli-run.md): the shop's Cobra program in deep mode: discovery with `--framework`, benign and malformed runs and the two-run rule, a terminal session, a fuzz run that refuses
   outside deep mode, and the bats files that `regress` runs and only a passed file reaches the project.
 
-- [Telegram run](references/scenarios/telegram-run.md): the shop's aiogram bot on the test environment: the rules and the offline seam tests, the HTTP cases through the record relay and the closed log, the
-  account layer and the Mini App browser run skipped as pending, and the purge after the report.
+- [Telegram run](references/scenarios/telegram-run.md): the shop's aiogram bot through the offline layers: the rules and the seam tests, the HTTP cases through the record relay and the closed log, the
+  parked account layer (live checks go through `~~tg-user`) and the Mini App browser run skipped as pending, and the purge after the report.
 
 To run the real thing, use [deep-qa](../deep-qa/SKILL.md); to look up a guard command, use
 [qa-guard](../qa-guard/SKILL.md).
