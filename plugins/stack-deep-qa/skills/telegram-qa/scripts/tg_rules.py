@@ -291,8 +291,8 @@ def stage_rules(dest: Path) -> Dict[str, str]:
     return hashes
 
 
-def scan_command(run_id: str, lock: dict, binary: Path, rules: Path, source: Path, rule_file: str) -> List[str]:
-    """`ast-grep scan -r /rules/<file>.yml --json=stream --globs ... /src` in `debian-slim`: the pinned binary, the rules and the source mounted read-only, no network, the run label on the container."""
+def scan_command(run_id: str, lock: dict, binary: Path, rules: Path, source: Path, rule_file: str, dry_run: bool = False) -> List[str]:
+    """`ast-grep scan -r /rules/<file>.yml --json=stream --globs ... /src` in `debian-slim`: the pinned binary, the rules and the source mounted read-only, no network, the run label on the container. A dry run makes nothing (the staged rules folder, and the binary of a machine that has not installed it, may not be there): `dry_run` plans them."""
     if rule_file not in RULE_FILES:
         raise ValueError("a rule file is one of the plugin's own")
     args = ["scan", "-r", "%s/%s.yml" % (RULES_MOUNT, rule_file), "--json=stream"]
@@ -300,7 +300,8 @@ def scan_command(run_id: str, lock: dict, binary: Path, rules: Path, source: Pat
         args += ["--globs", glob]
     args.append(SRC_MOUNT)
     return provision.docker_argv("debian-slim", args, lock=lock, mounts=[provision.Mount(binary, BINARY_MOUNT, "ro"), provision.Mount(rules, RULES_MOUNT, "ro"), provision.Mount(source, SRC_MOUNT, "ro")],
-                                 entrypoint=BINARY_MOUNT, labels={provision.RUN_LABEL: run_id}, user=provision.unprivileged_user())
+                                 entrypoint=BINARY_MOUNT, labels={provision.RUN_LABEL: run_id}, user=provision.unprivileged_user(),
+                                 dry_run=dry_run)
 
 
 def _runner() -> Any:
@@ -342,7 +343,7 @@ def cmd_scan(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
     staged = surface_dir / STAGED
     if args.dry_run:
         for rule_file in RULE_FILES:
-            sys.stdout.write(json.dumps(scan_command(args.run, lock, binary, staged, source, rule_file)) + "\n")
+            sys.stdout.write(json.dumps(scan_command(args.run, lock, binary, staged, source, rule_file, dry_run=True)) + "\n")
         return 0
     surface_dir.mkdir(parents=True, exist_ok=True)
     try:

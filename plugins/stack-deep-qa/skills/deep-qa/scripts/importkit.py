@@ -90,6 +90,16 @@ def present(path: Path) -> bool:
     return True
 
 
+def is_present(path: Path) -> bool:
+    """`present(path)` as a plain bool, for a path whose caller can never stop: a delete, a sweep, a forget and the timer that watches a machine (`lease.py`). A path that cannot be checked (`Skip`)
+    reads as absent there, as `os.path.lexists` did, because an exception in the middle of a deletion would leave a paid machine running; the other callers use `present`, whose `Skip` marks the
+    run incomplete."""
+    try:
+        return present(path)
+    except Skip:
+        return False
+
+
 def read_plain(path: Path, limit: int, *, base: Optional[Path] = None, truncate: bool = False) -> bytes:
     """The bytes of a regular file that is not a link (and below `base` with no link on the way): at most `limit` of them (`Skip` for a bigger file, unless
     `truncate` is set: then its first `limit`)."""

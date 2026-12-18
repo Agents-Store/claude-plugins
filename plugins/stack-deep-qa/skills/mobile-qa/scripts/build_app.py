@@ -67,6 +67,7 @@ for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
         sys.path.insert(0, str(_folder))
 
 import cmdkit  # noqa: E402
+import importkit  # noqa: E402
 from cmdkit import Stop  # noqa: E402
 from common import paths, read_json, write_json_atomic  # noqa: E402
 import devstate  # noqa: E402
@@ -1023,7 +1024,11 @@ def build_locally(ctx: Context, project: Project, work: Path) -> Tuple[Path, Opt
     if code != 0:
         raise Stop(124 if code == 124 else 4, "copying the project failed: %s" % message)
     _discard(src / ".deep-qa")                                           # before any build step: the state folder never reaches the build
-    if os.path.lexists(str(src / ".deep-qa")):                           # `_discard` ignores errors; a folder that is still there is never built over
+    try:
+        left = importkit.present(src / ".deep-qa")                       # `_discard` ignores errors; a folder that is still there, or that cannot be checked, is never built over
+    except importkit.Skip:
+        left = True
+    if left:
         raise Stop(4, "the state folder could not be removed from the copy of the project: nothing was built")
     log = work / "step.log"
     version: Optional[str] = None

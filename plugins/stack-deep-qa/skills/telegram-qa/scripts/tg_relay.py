@@ -177,10 +177,11 @@ def create_network_argv(run_id: str, side: str) -> List[str]:
 
 
 def relay_argv(run_id: str, mode: str, lock: dict, code_folder: Path, log_sources: Mapping[str, Path], user: str, bind_folder: Optional[Path] = None,
-               socks_subnet: Optional[str] = None) -> List[str]:
+               socks_subnet: Optional[str] = None, dry_run: bool = False) -> List[str]:
     """The `docker run` command of the relay: `provision.docker_argv` for `python-slim` on `qa-<run>_tg_in` under `qa-<run>-tgrelay` with the alias `tgrelay`, the code read-only and
     each log file alone read-write. The forward mode joins `qa-<run>_tg_out` afterwards (`connect_argv`). With `bind_folder` (the forward mode's folder of the run's bot file) the folder is
-    mounted read-only at `/bind` and `TG_RELAY_BOT_FILE=/bind/allowed-bot.json` names the file: the path, never the token, is what the container is told."""
+    mounted read-only at `/bind` and `TG_RELAY_BOT_FILE=/bind/allowed-bot.json` names the file: the path, never the token, is what the container is told. Every folder and log file is checked as a mount source that exists (`provision.docker_argv`): a real start builds the command after
+    `cmd_up` has made them, and a dry run (or the early check that makes nothing) passes `dry_run`, which lets them be missing."""
     mounts = [Mount(Path(code_folder), CODE_MOUNT, "ro")]
     mounts += [Mount(Path(source), "%s/%s" % (LOG_MOUNT, name), "rw") for name, source in log_sources.items()]
     fixed = None
@@ -189,7 +190,7 @@ def relay_argv(run_id: str, mode: str, lock: dict, code_folder: Path, log_source
         fixed = {BOT_FILE_VAR: "%s/%s" % (BIND_MOUNT, BIND_NAME)}
     return provision.docker_argv(provision.FORWARDER_TOOL, server_args(mode, socks_subnet), lock=lock, network=provision.tg_network_name(run_id, "in"), mounts=mounts, env=fixed,
                                  entrypoint="python3", labels={provision.RUN_LABEL: run_id, provision.TOOL_LABEL: provision.RELAY_TOOL},
-                                 name=provision.tgrelay_name(run_id), detach=True, memory=MEMORY, cpus=CPUS, user=user, aliases=(ALIAS,))
+                                 name=provision.tgrelay_name(run_id), detach=True, memory=MEMORY, cpus=CPUS, user=user, aliases=(ALIAS,), dry_run=dry_run)
 
 
 # ---------------------------------------------------------------- files: no link is followed
@@ -572,7 +573,7 @@ def cmd_up(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> 
     bind_folder = run_dir / SURFACE / BIND_FOLDER if mode == "forward" else None
     placeholder = "<the subnet of %s, read after the network is created>" % provision.tg_network_name(args.run, "in") if mode == "forward" else None
     try:
-        command = relay_argv(args.run, mode, lock, code_folder, sources, user, bind_folder, placeholder)
+        command = relay_argv(args.run, mode, lock, code_folder, sources, user, bind_folder, placeholder, dry_run=True)       # the early check, and what a dry run shows: no folder is made yet
     except ValueError as exc:
         raise Stop(2, plain_text(str(exc), 300))
     sides = ("in", "out") if mode == "forward" else ("in",)
@@ -615,8 +616,10 @@ def cmd_up(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> 
                     subnet = socks_subnet_of(described)             # SOCKS listens inside this subnet or the relay does not start
                 except ValueError as exc:
                     raise Stop(4, "refused: the network %s: %s" % (provision.tg_network_name(args.run, "in"), plain_text(str(exc), 160)))
-        if mode == "forward":
-            command = relay_argv(args.run, mode, lock, code_folder, sources, user, bind_folder, subnet)
+        try:
+            command = relay_argv(args.run, mode, lock, code_folder, sources, user, bind_folder, subnet)     # the folders are made above: every source exists now (forward mode adds the subnet it read)
+        except ValueError as exc:
+            raise Stop(2, plain_text(str(exc), 300))
         code, _out, err = ctx.ask(command, 120.0)
         if code != 0:
             raise Stop(4, "cannot start the relay: %s" % _brief(err))

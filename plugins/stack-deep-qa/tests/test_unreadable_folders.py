@@ -5,6 +5,7 @@
 apply), so the error is injected where the code asks: `os.lstat` of one named path raises PermissionError, the answer of an unsearchable parent folder."""
 from __future__ import annotations
 
+import ast
 import errno
 import json
 import os
@@ -262,12 +263,90 @@ class ClosingRound(unittest.TestCase):
         self.assertIn("earlier note", out.read_text())                                                   # untouched
 
 
+def lexists_uses(source: str):
+    """The `(line, text)` of every use of `lexists` in `source`: a call or a reference of an attribute or a name called `lexists`, or an import of it. Docstrings and comments are not code and are not read."""
+    found = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Attribute) and node.attr == "lexists":
+            found.append((node.lineno, "attribute"))
+        elif isinstance(node, ast.Name) and node.id == "lexists":
+            found.append((node.lineno, "name"))
+        elif isinstance(node, ast.ImportFrom) and any(alias.name == "lexists" for alias in node.names):
+            found.append((node.lineno, "import"))
+    return found
+
+
 class NoPlaceStillAsksLexists(unittest.TestCase):
-    def test_the_ten_places_of_the_review_no_longer_use_lexists(self):
-        here = Path(__file__).resolve().parents[1] / "skills"
-        for rel in ("telegram-qa/scripts/tg_results.py", "mcp-qa/scripts/mcp_results.py", "cli-qa/scripts/cli_results.py", "mcp-qa/scripts/mcp_lint.py", "cli-qa/scripts/tui_cmd.py",
-                    "api-qa/scripts/api_results.py", "cli-qa/scripts/cli_discover.py", "mcp-qa/scripts/mcp_probe.py"):
-            self.assertNotIn("lexists", (here / rel).read_text(encoding="utf-8"), rel)
+    def test_the_check_reads_code_and_not_words(self):
+        self.assertEqual(lexists_uses('"""os.path.lexists is the old way"""\n# os.path.lexists\nx = "lexists"\n'), [])
+        self.assertEqual(lexists_uses("import os\nif os.path.lexists(p):\n    pass\n"), [(2, "attribute")])
+        self.assertEqual(lexists_uses("from os.path import lexists\nlexists(p)\n"), [(1, "import"), (2, "name")])
+        self.assertEqual(lexists_uses("import posixpath\nposixpath.lexists(p)\n"), [(2, "attribute")])
+
+    def test_no_plugin_script_uses_lexists(self):
+        # `os.path.lexists` says "not there" for every error: a folder that cannot be searched read as one that holds nothing (a clean run, a machine not found, a folder not removed). A script asks
+        # `importkit.present` (`Skip` on any other error than FileNotFoundError), `importkit.is_present` (a bool, for the delete, sweep and forget paths of `lease.py`) or `os.lstat` itself.
+        skills = Path(__file__).resolve().parents[1] / "skills"
+        scripts = sorted(skills.glob("*/scripts/*.py"))
+        self.assertGreater(len(scripts), 50)                                                # the glob found the plugin's scripts: an empty result is not a pass
+        offenders = ["%s:%d (%s)" % (path.relative_to(skills), line, kind) for path in scripts for line, kind in lexists_uses(path.read_text(encoding="utf-8"))]
+        self.assertEqual(offenders, [], "ask importkit.present or importkit.is_present instead: " + ", ".join(offenders))
+
+
+class PlacesThatCannotCheck(unittest.TestCase):
+    """The places that asked `os.path.lexists`, each with the answer it gives now when the path cannot be checked (the error is injected where the code asks: `os.lstat` of one named path)."""
+
+    def setUp(self):
+        self.root = make_project(self, {})
+        self.run_dir = self.root / ".deep-qa/runs" / RUN
+        self.run_dir.mkdir(parents=True)
+
+    def test_is_present_is_a_bool_that_never_raises(self):
+        (self.root / "file").write_text("x")
+        self.assertTrue(importkit.is_present(self.root / "file"))
+        self.assertFalse(importkit.is_present(self.root / "absent"))
+        deny(self, "file")
+        self.assertFalse(importkit.is_present(self.root / "file"))                       # the delete paths go on: it reads as absent, as it did
+        with self.assertRaises(importkit.Skip):
+            importkit.present(self.root / "file")                                        # and the importers still stop
+
+    def test_a_removal_that_cannot_be_checked_is_not_confirmed(self):
+        import secret_file
+        folder = self.root / "private"
+        folder.mkdir()
+        self.assertTrue(secret_file.remove_private_dir(folder))
+        folder.mkdir()
+        (folder / "key").write_text("x")
+        deny(self, "private")
+        self.assertFalse(secret_file.remove_private_dir(folder))
+
+    def test_a_codify_target_that_cannot_be_checked_is_exit_4(self):
+        import codify
+        (self.run_dir / "cli").mkdir()
+        self.assertFalse(codify._there(self.run_dir / "cli" / "bats"))
+        deny(self, "cli/bats")
+        with self.assertRaises(codify.Exit) as raised:
+            codify._there(self.run_dir / "cli" / "bats")
+        self.assertEqual(raised.exception.code, 4)
+
+    def test_the_out_folder_of_a_generator_that_cannot_be_checked_is_refused(self):
+        import tg_gen
+        (self.run_dir / "telegram").mkdir()
+        self.assertEqual(tg_gen.out_folder(self.root, RUN, "tests"), self.run_dir / "telegram" / "tests")
+        deny(self, "telegram/tests")
+        with self.assertRaises(tg_gen.Stop) as raised:
+            tg_gen.out_folder(self.root, RUN, "tests")
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("cannot be checked", raised.exception.message)
+
+    def test_a_run_folder_that_cannot_be_checked_is_refused_and_a_missing_one_is_planned(self):
+        import target_run
+        (self.run_dir / "telegram").mkdir()
+        self.assertEqual(target_run._planned_folder(self.root, RUN, self.run_dir / "telegram" / "new"), self.run_dir / "telegram" / "new")
+        deny(self, "telegram/new")
+        with self.assertRaises(ValueError) as raised:
+            target_run._planned_folder(self.root, RUN, self.run_dir / "telegram" / "new")
+        self.assertIn("cannot be checked", str(raised.exception))
 
 
 if __name__ == "__main__":

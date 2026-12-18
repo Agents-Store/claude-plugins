@@ -55,6 +55,7 @@ import adbtool  # noqa: E402
 import api_cmd  # noqa: E402
 import app_model  # noqa: E402
 import cmdkit  # noqa: E402
+import importkit  # noqa: E402
 from cmdkit import Stop  # noqa: E402
 import cmdline  # noqa: E402
 import common  # noqa: E402
@@ -885,7 +886,11 @@ def recover(ctx: Ctx) -> None:
     the marker and lose what it names. By hand: clear the proxy on the device
     (`settings put global http_proxy :0`) and delete `runs/<run>/mobile/traffic/active.json`."""
     marker = ctx.traffic_dir() / ACTIVE_FILE
-    if not os.path.lexists(str(marker)):
+    try:
+        marked = importkit.present(marker)
+    except importkit.Skip as exc:                      # a marker that cannot be checked may name a proxy that is still set: not read as "no marker"
+        raise Stop(4, "the marker of a killed capture cannot be checked (%s): nothing is undone, and nothing is said to be clean" % plain_text(str(exc), 120))
+    if not marked:
         return
     try:
         data = common.read_json(marker, None)
@@ -909,7 +914,10 @@ def recover(ctx: Ctx) -> None:
             left.append("the reverse of the proxy's port is still there")
     if token is not None:
         site = Site(ctx.dev, ctx.root, ctx.run_id, ctx.lock, ctx.environ, token, ctx.traffic_dir())
-        site.local_dir = site.session_dir() if os.path.lexists(str(site.session_dir())) else None
+        try:
+            site.local_dir = site.session_dir() if importkit.present(site.session_dir()) else None
+        except importkit.Skip:                         # a folder that cannot be checked may hold the key: `remove` tries it and says what is left
+            site.local_dir = site.session_dir()
         left += ["a private folder is left on %s (session-%s)" % (side, token) for side in site.remove()]
     if not devstate.forget_authority(ctx.root, ctx.run_id):
         left.append("the CA of the run could not be removed")

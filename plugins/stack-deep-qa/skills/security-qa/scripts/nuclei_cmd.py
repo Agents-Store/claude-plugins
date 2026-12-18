@@ -464,7 +464,7 @@ def cmd_nuclei(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
         inside = nuclei_argv(inputs=Path("%s/%s" % (IN_DIR, input_name)), input_mode=mode, rate=rate, proxy=route.proxy,
                              secrets=Path(SECRETS_PATH) if secret_file is not None else None, out=Path("%s/%s" % (OUT_DIR, JSONL)))
         command = provision.docker_argv(NUCLEI_TOOL, inside, lock=lock, network=network, mounts=command_mounts,
-                                        labels=scanrun.labels(args.run, NUCLEI_TOOL))
+                                        labels=scanrun.labels(args.run, NUCLEI_TOOL), dry_run=dry)
         return guarded(root, target, ACTION_CLASS, args.run, SURFACE, minutes * 60 + GUARD_SLACK, command, flow)
 
     if dry:

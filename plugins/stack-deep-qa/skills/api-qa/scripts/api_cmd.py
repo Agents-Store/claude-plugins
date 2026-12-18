@@ -589,7 +589,7 @@ def cmd_schemathesis(args: argparse.Namespace, root: Path, environ: Mapping[str,
 
     def build(all_mounts: Sequence[Mount], network: str) -> List[str]:
         command = provision.docker_argv(SCHEMATHESIS_TOOL, arguments, lock=lock, network=network, mounts=all_mounts,
-                                        workdir=OUT_DIR, labels=_run_labels(args.run, SCHEMATHESIS_TOOL))
+                                        workdir=OUT_DIR, labels=_run_labels(args.run, SCHEMATHESIS_TOOL), dry_run=dry)
         return _guard(root, base + "/", ACTIVE_SCAN, args.run, command, SCAN_TIMEOUT, getattr(args, "flow", None))
 
     if not dry:
@@ -646,7 +646,7 @@ def cmd_cats(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
     def build(all_mounts: Sequence[Mount], network: str) -> List[str]:
         command = provision.docker_argv(CATS_IMAGE, arguments, lock=lock, network=network, mounts=all_mounts,
                                         env_names=(AUTH_ENV,) if token is not None else (), workdir=OUT_DIR,
-                                        labels=_run_labels(args.run, CATS_TOOL))
+                                        labels=_run_labels(args.run, CATS_TOOL), dry_run=dry)
         return _guard(root, base + "/", ACTIVE_SCAN, args.run, command, SCAN_TIMEOUT, getattr(args, "flow", None))
 
     env = _guard_env(environ)
@@ -736,7 +736,7 @@ def cmd_hurl(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
 
     def build(all_mounts: Sequence[Mount], network: str) -> List[str]:
         command = provision.docker_argv(HURL_TOOL, arguments, lock=lock, network=network, mounts=all_mounts,
-                                        workdir=OUT_DIR, labels=_run_labels(args.run, HURL_TOOL))
+                                        workdir=OUT_DIR, labels=_run_labels(args.run, HURL_TOOL), dry_run=dry)
         return _guard(root, args.target, cls, args.run, command, HURL_TIMEOUT, getattr(args, "flow", None))
 
     if not dry:

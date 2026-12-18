@@ -258,10 +258,14 @@ class Base(unittest.TestCase):
         self.run_dir = self.root / ".deep-qa/runs" / RUN
         self.run_dir.mkdir(parents=True)
         self.tools = make_project(self, {})
+        for installed in ("jadx", "jdk"):
+            (self.tools / installed).mkdir()                                       # a mount source is a folder that exists (`provision._check_mount`)
         for name, value in (("release_path", lambda tool, lock, environ: self.tools / tool),
                             ("java_home", lambda lock, environ, platform_name=None: self.tools / "jdk"),
                             ("bin_path", lambda tool, bin_name, lock, environ: self.tools / tool / "bin")):
             self.patch(provision, name, value)
+        (self.tools / "mobsfscan" / "1.2.0" / ".venv").mkdir(parents=True)
+        self.patch(provision, "install_dir", lambda tool, lock, environ: self.tools / tool / lock["tools"][tool]["version"])
         self.patch(mobsec_cmd, "SLEEP", lambda seconds: None)
 
     def patch(self, target, name, value):
@@ -463,14 +467,18 @@ class Locks(unittest.TestCase):
             self.assertEqual(len(folders), 1, profile)
             self.assertTrue(folders[0].split(":", 1)[1].startswith("rw,noexec,nosuid,size="), profile)         # a memory folder, never executable
             self.assertEqual(argv[argv.index(folders[0]) - 1], "--tmpfs", profile)
-        # and through `static_scan`, whose constants used to add HOME=/tmp after it
-        argv = static_scan.scanner_argv("mobsfscan", root=Path("/tmp/project"), out=Path("/tmp/out"), lock=LOCK, environ={})
+        # and through `static_scan`, whose constants used to add HOME=/tmp after it (the folders it mounts exist: a mount source does)
+        made = make_project(self, {})
+        for folder in ("project", "out", "tools/mobsfscan/%s/.venv" % LOCK["tools"]["mobsfscan"]["version"]):
+            (made / folder).mkdir(parents=True)
+        project, out, environ = made / "project", made / "out", {"DEEP_QA_TOOLS_DIR": str(made / "tools")}
+        argv = static_scan.scanner_argv("mobsfscan", root=project, out=out, lock=LOCK, environ=environ)
         self.assertEqual([w for w in argv if w.startswith("HOME=")], ["HOME=/mobsfscan-home"])
         self.assertTrue(any(w.startswith("/mobsfscan-home:rw,noexec,nosuid") for w in argv))
         # the limits of the profile apply to the image that runs it
         self.assertEqual((argv[argv.index("--memory") + 1], argv[argv.index("--cpus") + 1]), (LOCK["tools"]["mobsfscan"]["memory"], LOCK["tools"]["mobsfscan"]["cpus"]))
         # a tool without a home keeps `/tmp`
-        argv = static_scan.scanner_argv("betterleaks", root=Path("/tmp/project"), out=Path("/tmp/out"), lock=LOCK, environ={})
+        argv = static_scan.scanner_argv("betterleaks", root=project, out=out, lock=LOCK, environ=environ)
         self.assertEqual([w for w in argv if w.startswith("HOME=")], ["HOME=/tmp"])
 
 

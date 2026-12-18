@@ -1042,15 +1042,49 @@ def _check_env_file(path: object) -> str:
     return text
 
 
-def _resolved(src: str) -> str:
-    """The path with every link followed. A link on the way that this user may not read (`/proc/1/root` for anyone but root) leaves the real folder unknown: ValueError, the path is not mounted."""
+def _resolved(src: str, planned: bool = False) -> str:
+    """The path with every link followed, strictly (`os.path.realpath(strict=True)`, Python 3.10): a name that cannot be looked up is an error, never an ordinary name. Without `strict` an
+    entry that this user may not look up (a link inside a folder it cannot search, a loop of links, a name that is too long) was taken for a plain file and the path was accepted
+    as it stood: a link to the Docker socket in a closed folder passed. Every failure is ValueError, the path is not mounted: a source that does not exist (the caller makes the folder
+    before it asks), a link on the way that this user may not read (`/proc/1/root` for anyone but root), a loop, a name that is too long or has a NUL in it.
+    With `planned` (a dry run only prints the command and makes nothing) the part of the path that does not exist yet may stay missing: the nearest folder that exists is resolved strictly,
+    and the names below it are plain new names (no `.` or `..`; a link that leads nowhere is not a missing name and is refused)."""
+    if planned:
+        return _resolved_planned(src)
     try:
-        return os.path.realpath(src)
-    except OSError as exc:
-        raise ValueError("the mount source cannot be resolved (%s): it is not mounted" % exc.strerror) from None
+        return os.path.realpath(src, strict=True)
+    except FileNotFoundError:
+        raise ValueError("the mount source cannot be resolved: it does not exist (make the folder first, then mount it)") from None
+    except (OSError, ValueError) as exc:
+        raise ValueError("the mount source cannot be resolved (%s): it is not mounted" % (getattr(exc, "strerror", None) or type(exc).__name__)) from None
 
 
-def _check_mount(mount: Mount) -> str:
+def _resolved_planned(src: str) -> str:
+    head, tail = src.rstrip("/") or "/", []
+    while True:
+        try:
+            base = os.path.realpath(head, strict=True)
+            break
+        except FileNotFoundError:
+            try:
+                os.lstat(head)
+            except FileNotFoundError:
+                parent, name = os.path.split(head)
+                if parent == head or name in ("", ".", ".."):
+                    raise ValueError("the mount source cannot be resolved: a planned path has plain new names below a folder that exists") from None
+                tail.append(name)
+                head = parent
+                continue
+            except (OSError, ValueError) as exc:
+                raise ValueError("the mount source cannot be resolved (%s): it is not mounted" % (getattr(exc, "strerror", None) or type(exc).__name__)) from None
+            raise ValueError("the mount source cannot be resolved: a link on its way leads nowhere") from None
+        except (OSError, ValueError) as exc:
+            raise ValueError("the mount source cannot be resolved (%s): it is not mounted" % (getattr(exc, "strerror", None) or type(exc).__name__)) from None
+    return os.path.join(base, *reversed(tail))
+
+
+def _check_mount(mount: Mount, *, planned: bool = False) -> str:
+    """The `-v` text of `mount`, or ValueError. The source must exist and be resolvable (`_resolved`); `planned` (a dry run, which makes nothing) lets the end of the path be missing."""
     src = str(mount.src)
     if mount.mode not in ("ro", "rw"):
         raise ValueError("a mount is ro or rw")
@@ -1059,7 +1093,7 @@ def _check_mount(mount: Mount) -> str:
     if not src or ":" in src or "," in src or "\n" in src:
         raise ValueError("a mount source may not contain ':' or ','")
     # a path with `..` in it names another folder: judge the normalised path, and the one the links lead to
-    for resolve in (os.path.normpath, _resolved):
+    for resolve in (os.path.normpath, lambda text: _resolved(text, planned)):
         candidate = resolve(src)
         if candidate == "/" or os.path.basename(candidate) == "docker.sock":
             raise ValueError("the root folder and the Docker socket are never mounted")
@@ -1101,7 +1135,7 @@ def docker_argv(tool: str, args: Sequence[str], *, lock: dict, network: str = "n
                 user: Optional[str] = None, tmpfs: Sequence[str] = (), exec_tmpfs: Sequence[str] = (),
                 env_file: Optional[Path] = None, publish: Sequence[Publish] = (), profile: Optional[str] = None,
                 tmpfs_limits: Optional[Mapping[str, str]] = None, env: Optional[Mapping[str, str]] = None,
-                home: Optional[str] = None, aliases: Sequence[str] = ()) -> List[str]:
+                home: Optional[str] = None, aliases: Sequence[str] = (), dry_run: bool = False) -> List[str]:
     """The `docker run` command for a pinned image: no network of its own, read-only root, no capabilities,
     capped CPU and memory (swap included), nothing the caller did not name. `tool` is the lock entry; `name` is
     the container name and must be the run's forwarder (`qa-<run>-fwd`), for `squid` the run's proxy
@@ -1120,6 +1154,8 @@ def docker_argv(tool: str, args: Sequence[str], *, lock: dict, network: str = "n
     `DO_NOT_TRACK`, secret-like or also in `env_names`, and a plain value). `home` is the container's HOME as a memory folder owned by the user, for an image
     whose lock entry has no `home` (a Node tool in `debian-slim`); it wins over the entry's. A container named `qa-<run>-node-<tool>` is a Node tool
     (`node_argv`) and may join `container:qa-<run>-mcp`.
+    Every mount source must exist and resolve strictly (`_resolved`): a caller makes its folder before it builds the command. `dry_run` (a command that is only printed, nothing is made) lets the end of
+    a source path be missing (`_resolved(planned=True)`); the part that exists is still resolved and judged.
     Environment variables are passed by name only. A credential that a tool reads only from its environment (ZAP's
     authentication header) goes in `env_file`: a private file of `NAME=value` lines that `docker run --env-file`
     reads (`_check_env_file`); the value is never on the command line.
@@ -1192,7 +1228,7 @@ def docker_argv(tool: str, args: Sequence[str], *, lock: dict, network: str = "n
         raise ValueError("memory folders of %s do not fit under the container's memory of %s" % (", ".join(sized.values()), memory_text))
     mount_args: List[str] = []
     for mount in mounts:
-        mount_args += ["-v", _check_mount(mount)]
+        mount_args += ["-v", _check_mount(mount, planned=dry_run)]
     env_args: List[str] = []
     for env_name in env_names:
         if (not isinstance(env_name, str) or not _ENV_NAME_RE.fullmatch(env_name) or env_name in _PROTECTED_ENV):

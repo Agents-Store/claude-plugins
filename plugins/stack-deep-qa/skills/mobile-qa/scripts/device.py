@@ -47,6 +47,7 @@ import adbtool  # noqa: E402
 import app_model  # noqa: E402
 import build_app  # noqa: E402
 import cmdkit  # noqa: E402
+import importkit  # noqa: E402
 from cmdkit import Stop  # noqa: E402
 from common import paths, read_json  # noqa: E402
 import devstate  # noqa: E402
@@ -318,7 +319,11 @@ def cmd_down(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
     lock = cmdkit.lock_or_stop()
     problems: List[str] = []
     stopped = True
-    if os.path.lexists(str(paths.run_dir(root, args.run).joinpath(*devstate.MARKER_PARTS))):
+    try:
+        marked = importkit.present(paths.run_dir(root, args.run).joinpath(*devstate.MARKER_PARTS))
+    except importkit.Skip:                                                   # a marker that cannot be checked may be there: `recover` asks again and stops (Stop 4) when it still cannot say
+        marked = True
+    if marked:
         import traffic_cmd                                                   # a capture that was killed: the device's proxy, the reverse, both sides' folders and the CA, while the device is up
         traffic_cmd.recover_run(root, args.run, environ)                      # Stop 4 keeps the record, so that `down` can be run again
     if not devstate.forget_authority(root, args.run):                       # the CA of the traffic capture lives as long as the device that trusts it

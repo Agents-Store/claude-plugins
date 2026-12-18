@@ -830,7 +830,7 @@ print(json.dumps({"ran": ran, "failed": failed, "violations": violations}))
         import provision
         from provision import Mount
         argv = provision.docker_argv("zap", ["zap.sh", "-cmd"], lock=provision.load_lock(), network="container:qa-20261209-101500-abcd-fwd",
-                                     mounts=[Mount(Path("/tmp/o"), "/zap/wrk", "rw")], workdir="/zap/wrk")
+                                     mounts=[Mount(make_project(self, {}), "/zap/wrk", "rw")], workdir="/zap/wrk")
         self.assertEqual(required_class(argv), "active-scan")
 
     def test_a_path_that_is_executed_is_still_a_tool(self):                         # plan 3: command position and wrappers

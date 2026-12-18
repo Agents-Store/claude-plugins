@@ -106,7 +106,8 @@ class ComposeRead(unittest.TestCase):
         self.assertEqual(compose_read.TIMEOUT, 30.0)
 
     def test_yq_argv_has_no_network_and_no_file_operators(self):
-        argv = compose_read.yq_argv(Path("/tmp/x/compose.yml"), lock=LOCK, run_id=RUN)
+        compose = make_project(self, {"compose.yml": "services: {}\n"}) / "compose.yml"                    # the file the container reads exists
+        argv = compose_read.yq_argv(compose, lock=LOCK, run_id=RUN)
         self.assertIn("--network", argv)
         self.assertEqual(argv[argv.index("--network") + 1], "none")
         for flag in ("--security-disable-file-ops", "--yaml-fix-merge-anchor-to-spec=true", "-o=json", "explode(.)"):
@@ -115,7 +116,7 @@ class ComposeRead(unittest.TestCase):
         self.assertEqual(argv[argv.index("--label") + 1], "deep-qa.run=" + RUN)
         mounts = [argv[i + 1] for i, word in enumerate(argv) if word == "-v"]
         self.assertEqual(len(mounts), 1)
-        self.assertTrue(mounts[0].startswith("/tmp/x/compose.yml:/in/") and mounts[0].endswith(":ro"), mounts)
+        self.assertTrue(mounts[0].startswith("%s:/in/" % compose) and mounts[0].endswith(":ro"), mounts)
         self.assertEqual(argv[argv.index("-o=json") + 1], "explode(.)")                  # the expression is fixed text
         self.assertEqual(argv[-2], "explode(.)")
         self.assertEqual(argv[-1], mounts[0].split(":")[1])
@@ -303,9 +304,10 @@ class ComposeRead(unittest.TestCase):
         self.assertEqual([c[:2] for c in calls], [["docker", "run"]])
 
     def test_the_yq_container_carries_the_run_label_or_the_unscoped_one(self):         # Review Focus 5
-        argv = compose_read.yq_argv(Path("/tmp/x/doc.yml"), lock=LOCK, run_id=None)
+        document = make_project(self, {"doc.yml": "a: 1\n"}) / "doc.yml"                                  # the file the container reads exists
+        argv = compose_read.yq_argv(document, lock=LOCK, run_id=None)
         self.assertEqual(argv[argv.index("--label") + 1], "deep-qa.run=" + provision.UNSCOPED_RUN)
-        again = compose_read.yq_argv(Path("/tmp/x/doc.yml"), lock=LOCK, run_id=RUN, token="t0k3n")
+        again = compose_read.yq_argv(document, lock=LOCK, run_id=RUN, token="t0k3n")
         labels = [again[i + 1] for i, word in enumerate(again) if word == "--label"]
         self.assertEqual(labels[0], "deep-qa.run=" + RUN)
         self.assertEqual(len(labels), 2)
@@ -343,6 +345,25 @@ class ComposeRead(unittest.TestCase):
             (root / "sub/.env").unlink()
             (root / "sub/.env").mkdir()                                                   # not a regular file
             self.assertIn("project .env", " ".join(compose_read.walk(root, ["compose.yml"], lock=LOCK, run_id=RUN)))
+
+    def test_a_project_env_that_cannot_be_checked_is_a_problem_and_not_an_absent_file(self):
+        # `os.path.lexists` read an unsearchable name as "not there": the project then read as one with no `.env`
+        root = make_project(self, {"compose.yml": "x\n", ".env": "A=1\n"})
+        real = os.lstat
+
+        def lstat(path, *args, **kwargs):
+            if str(path).endswith("/.env"):
+                raise PermissionError(13, "Permission denied", str(path))
+            return real(path, *args, **kwargs)
+
+        def runner(argv, **kw):
+            return 0, json.dumps({"services": {"s": {"image": "x"}}}), ""
+        with mock.patch.object(compose_read, "RUNNER", runner):
+            self.assertEqual(compose_read.walk(root, ["compose.yml"], lock=LOCK, run_id=RUN), [])
+            with mock.patch.object(os, "lstat", lstat):
+                problems = " ".join(compose_read.walk(root, ["compose.yml"], lock=LOCK, run_id=RUN))
+        self.assertIn("project .env", problems)
+        self.assertIn("cannot be checked", problems)
 
     def test_read_problem_is_the_one_path_rule(self):
         other = make_project(self, {"host.env": "A=1\n"})

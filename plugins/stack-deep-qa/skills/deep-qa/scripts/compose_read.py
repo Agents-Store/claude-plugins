@@ -34,6 +34,7 @@ if _HERE not in sys.path:
 
 from common import MAX_JSON_BYTES, loads_bounded, paths  # noqa: E402
 from masking import mask_text, plain_text  # noqa: E402
+import importkit  # noqa: E402
 import provision  # noqa: E402
 from provision import Mount  # noqa: E402
 
@@ -435,7 +436,12 @@ def walk(root: Path, files: Sequence[str], *, lock: dict, run_id: Optional[str])
         problems.append("the Compose files include more than %d files" % MAX_FILES)
     for folder in sorted(folders):
         env = os.path.join(folder, ".env")
-        if os.path.lexists(env):
+        try:
+            there = importkit.present(Path(env))
+        except importkit.Skip as exc:                     # a folder that cannot be searched holds no `.env` for nobody: the project is not read as one that has none
+            problems.append("the project .env of %s %s: it is not read as absent" % (plain_text(os.path.relpath(folder, os.path.realpath(str(root))), 80), plain_text(str(exc), 120)))
+            continue
+        if there:
             problem = read_problem(root, env, "file", "the project .env")
             if problem:
                 problems.append(problem)

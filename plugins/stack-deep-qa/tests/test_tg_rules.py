@@ -290,7 +290,8 @@ class Scan(unittest.TestCase):
         self.addCleanup(mock.patch.stopall)
         mock.patch.object(tg_rules, "RUNNER", self.fake).start()
         mock.patch.object(cmdkit, "ledger_note", lambda root, run, detail, surface: self.notes.append((surface, dict(detail)))).start()
-        mock.patch.object(provision, "bin_path", lambda *a, **k: Path("/tmp/ast-grep-test/ast-grep")).start()
+        self.binary = make_project(self, {"ast-grep": "#!/bin/sh\n"}) / "ast-grep"                           # the faked install: a mount source is a file that exists
+        mock.patch.object(provision, "bin_path", lambda *a, **k: self.binary).start()
         mock.patch.object(cmdkit, "lock_or_stop", lambda: self.lock).start()
         mock.patch.object(provision, "image_ref", lambda tool, lock: "debian@sha256:" + "0" * 64).start()
         self.out, self.err = io.StringIO(), io.StringIO()
@@ -503,10 +504,11 @@ class Scan(unittest.TestCase):
         self.assertNotIn("tg_rules.py", tools.READ_ONLY_SCRIPTS)
         script = str(Path(tg_rules.__file__).resolve())
         self.assertIsNone(tools.required_class(["python3", script, "scan", "--run", "R", "--root", "src"]))
-        command = tg_rules.scan_command(RUN, self.lock, Path("/tmp/ast-grep-test/ast-grep"), Path("/tmp/rules"), Path("/tmp/src"), "webhook-secret-js")
+        rules = make_project(self, {})
+        command = tg_rules.scan_command(RUN, self.lock, self.binary, rules, self.root / "src", "webhook-secret-js")
         self.assertIn(tools.required_class(command), (None, "observe"))                                    # a static read: no class above observe
         with self.assertRaises(ValueError):
-            tg_rules.scan_command(RUN, self.lock, Path("/tmp/ast-grep-test/ast-grep"), Path("/tmp/rules"), Path("/tmp/src"), "../evil")
+            tg_rules.scan_command(RUN, self.lock, self.binary, rules, self.root / "src", "../evil")
 
 
 if __name__ == "__main__":

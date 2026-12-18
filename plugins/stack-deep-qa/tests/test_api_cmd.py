@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import atexit
 import contextlib
 import hashlib
 import io
 import json
 import os
 import stat
+import tempfile
 import time
 from unittest import mock
 
@@ -17,6 +19,13 @@ import paths
 import provision
 import scanrun
 import tools
+
+# the folders a faked CATS install stands for: a mount source is a folder that exists (`provision._check_mount`), so they are made once, in a folder of their own that is removed at exit
+_CATS_TMP = tempfile.TemporaryDirectory(prefix="deep-qa-cats-test-")
+atexit.register(_CATS_TMP.cleanup)
+CATS_HOME = Path(_CATS_TMP.name)
+CATS_BIN = CATS_HOME / "cats"
+CATS_BIN.mkdir()
 
 RUN = "20261204-101500-abcd"
 PORT = 49153
@@ -161,7 +170,7 @@ class Api(ApiBase):
         self.assertEqual(tools.tool_of(argv[argv.index("--") + 1:]), "schemathesis")
         self.assertEqual(tools.required_class(argv[argv.index("--") + 1:]), "active-scan")
         with mock.patch.object(api_cmd.provision, "release_path",
-                               lambda *a, **k: Path("/tmp/deep-qa-cats-test/cats")):
+                               lambda *a, **k: CATS_BIN):
             argv = self.dry("cats", "--run", RUN, "--service", "web", "--port", "3000", "--spec", "openapi.json")
         tail = argv[argv.index("--") + 1:]
         self.assertEqual(tools.tool_of(tail), "cats")
@@ -273,7 +282,7 @@ class Api(ApiBase):
                                       "x.har": json.dumps({"log": {"entries": []}})})
         link = self.root / "link.json"
         link.symlink_to(outside / "openapi.json")                                   # a link that leads out does not count
-        with mock.patch.object(api_cmd.provision, "release_path", lambda *a, **k: Path("/tmp/deep-qa-cats-test/cats")):
+        with mock.patch.object(api_cmd.provision, "release_path", lambda *a, **k: CATS_BIN):
             for command in (self.st()[:-2] + ("--spec", str(outside / "openapi.json")),
                             self.st()[:-2] + ("--spec", "link.json"),
                             ("cats", "--run", RUN, "--service", "web", "--port", "3000", "--spec", str(outside / "openapi.json")),
@@ -341,7 +350,7 @@ class Api(ApiBase):
 
     def test_cats_real_run_puts_the_token_in_the_environment_of_the_guard_child_and_in_no_argv(self):
         with mock.patch.object(api_cmd.provision, "release_path",
-                               lambda *a, **k: Path("/tmp/deep-qa-cats-test/cats")):
+                               lambda *a, **k: CATS_BIN):
             rc, _ = self.main("cats", "--run", RUN, "--service", "web", "--port", "3000", "--spec", "openapi.json",
                               "--role", "alice")
         self.assertEqual(rc, 0)
@@ -366,7 +375,7 @@ class Api(ApiBase):
             return 1, "", ""
 
         with mock.patch.object(api_cmd, "RUNNER", tool_that_clears), \
-                mock.patch.object(api_cmd.provision, "release_path", lambda *a, **k: Path("/tmp/deep-qa-cats-test/cats")), \
+                mock.patch.object(api_cmd.provision, "release_path", lambda *a, **k: CATS_BIN), \
                 mock.patch("sys.stdout", io.StringIO()):
             rc = api_cmd.main(["--root", str(self.root), "cats", "--run", RUN, "--service", "web", "--port", "3000",
                                "--spec", "openapi.json"])
@@ -743,16 +752,16 @@ class Api(ApiBase):
         self.assertEqual(seen["env"]["DO_NOT_TRACK"], "1")
         for name in ("schemathesis", "cats"):            # the other two engines hand the guard child the same environment
             self.seen.clear()
-            with mock.patch.object(api_cmd.provision, "release_path", lambda *a, **k: Path("/tmp/deep-qa-cats-test/cats")), \
-                    mock.patch.object(api_cmd.provision, "install_dir", lambda *a, **k: Path("/tmp/deep-qa-cats-test")):
+            with mock.patch.object(api_cmd.provision, "release_path", lambda *a, **k: CATS_BIN), \
+                    mock.patch.object(api_cmd.provision, "install_dir", lambda *a, **k: CATS_HOME):
                 self.main(name, "--run", RUN, "--service", "web", "--port", "3000", "--spec", "openapi.json",
                           env={"ACME_STAGING_HOST": "127.0.0.1"})
             self.assertEqual(self.kw["env"]["ACME_STAGING_HOST"], "127.0.0.1", name)
 
     def test_every_tool_container_carries_the_run_label_and_the_guard_gets_a_timeout(self):   # final review I4
         (self.root / "ok.hurl").write_text((HURL / "ok.hurl").read_text())
-        with mock.patch.object(api_cmd.provision, "release_path", lambda *a, **k: Path("/tmp/deep-qa-cats-test/cats")), \
-                mock.patch.object(api_cmd.provision, "install_dir", lambda *a, **k: Path("/tmp/deep-qa-cats-test")):
+        with mock.patch.object(api_cmd.provision, "release_path", lambda *a, **k: CATS_BIN), \
+                mock.patch.object(api_cmd.provision, "install_dir", lambda *a, **k: CATS_HOME):
             runs = {"schemathesis": (self.st(), api_cmd.SCAN_TIMEOUT),
                     "cats": (("cats", "--run", RUN, "--service", "web", "--port", "3000", "--spec", "openapi.json"),
                              api_cmd.SCAN_TIMEOUT),
@@ -935,7 +944,7 @@ class Staging(ApiBase):
 
     def setUp(self):
         super().setUp()
-        patch = mock.patch.object(api_cmd.provision, "release_path", lambda *a, **k: Path("/tmp/deep-qa-cats-test/cats"))
+        patch = mock.patch.object(api_cmd.provision, "release_path", lambda *a, **k: CATS_BIN)
         patch.start()
         self.addCleanup(patch.stop)
 

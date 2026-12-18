@@ -3700,6 +3700,25 @@ class VouchedFacts(Base):
         self.assertEqual(self.deletes(), [])
         self.assertEqual(json.loads(self.lease("sweep")[1])["lost"], [])
 
+    def test_a_marker_that_cannot_be_checked_never_raises_in_forget_or_the_sweep(self):
+        # the delete, sweep and forget paths ask `importkit.is_present`: a path that cannot be checked reads as absent there, as `os.path.lexists` did, and no `Skip` escapes to end a deletion half done
+        self.lost_without_facts()
+        real = os.lstat
+        denied = (str(self.lost()), str(self.env_file()))
+
+        def lstat(path, *args, **kwargs):
+            if str(path) in denied:
+                raise PermissionError(13, "Permission denied", str(path))
+            return real(path, *args, **kwargs)
+        with mock.patch.object(os, "lstat", lstat):
+            code, out, err = self.lease("forget", "--lease", self.LEASE, "--yes")
+            self.assertEqual(code, 2, err)                                                      # "no lost marker": a Stop of the command, not a traceback
+            self.assertNotIn("Traceback", err)
+            code, out, err = self.lease("sweep")
+            self.assertNotIn("Traceback", err)
+            self.assertIsInstance(json.loads(out), dict)
+        self.assertTrue(self.lost().exists())                                                    # nothing was removed on the strength of a check that failed
+
     def test_forget_is_parsed_with_its_arguments(self):
         parsed = lease.build_parser().parse_args(["forget", "--lease", self.LEASE, "--yes"])
         self.assertEqual((parsed.command, parsed.lease, parsed.yes), ("forget", self.LEASE, True))

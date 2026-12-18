@@ -29,6 +29,7 @@ for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
         sys.path.insert(0, str(_folder))
 
 import cmdkit  # noqa: E402
+import importkit  # noqa: E402
 from cmdkit import Stop  # noqa: E402
 from common import paths, write_json_atomic  # noqa: E402
 
@@ -248,7 +249,10 @@ def forget_authority(root: Path, run_id: str) -> bool:
                 return False
             return True
     shutil.rmtree(str(here), ignore_errors=True)
-    return not os.path.lexists(str(here))
+    try:
+        return not importkit.present(here)
+    except importkit.Skip:                      # what cannot be checked is not confirmed removed
+        return False
 
 
 def remove(root: Path, run_id: str) -> None:

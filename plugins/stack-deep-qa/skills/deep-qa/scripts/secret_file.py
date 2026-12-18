@@ -54,7 +54,13 @@ def remove_private_dir(folder: Path) -> bool:
         pass
     except OSError:
         return False
-    return not os.path.lexists(str(folder))
+    try:
+        os.lstat(str(folder))
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError):                   # a name that cannot be checked is not confirmed removed (this module is standard-library only: it does not use `importkit`)
+        return False
+    return False
 
 
 @contextlib.contextmanager

@@ -581,11 +581,12 @@ class Install(unittest.TestCase):
 
 class Hardening(unittest.TestCase):
     def test_docker_argv_is_hardened(self):
+        source = make_project(self, {}).resolve()                           # a mount source is a folder that exists
         argv = provision.docker_argv("noir", ["noir", "scan", "/src"], lock=LOCK,
-                                     mounts=[provision.Mount(Path("/tmp/src"), "/src", "ro")], env_names=["DQ_AUTH"])
+                                     mounts=[provision.Mount(source, "/src", "ro")], env_names=["DQ_AUTH"])
         joined = " ".join(argv)
         for part in ("--network none", "--read-only", "--cap-drop ALL", "--security-opt no-new-privileges",
-                     "-e DO_NOT_TRACK=1", "-e DQ_AUTH", "/tmp/src:/src:ro", provision.image_ref("noir", LOCK),
+                     "-e DO_NOT_TRACK=1", "-e DQ_AUTH", "%s:/src:ro" % source, provision.image_ref("noir", LOCK),
                      "--pull never", "--rm", "--pids-limit 512", "--memory 4g", "--memory-swap 4g", "--cpus 4",
                      "--tmpfs /tmp:rw,noexec,nosuid,size=512m"):
             self.assertIn(part, joined)
@@ -704,8 +705,16 @@ class Hardening(unittest.TestCase):
             for mode in ("ro", "rw"):
                 with self.assertRaises(ValueError, msg=(src, mode)):
                     provision._check_mount(provision.Mount(Path(src), "/x", mode))
-        for src in (at("runner"), at("running", "x"), "/tmp/dev", "/tmp/proc", at("var", "runtime"), "/tmp/sys",
-                    "/tmp/a/../b"):
+                with self.assertRaises(ValueError, msg=("planned", src, mode)) as caught:         # refused for what it is, not for being absent: a dry run plans a path that does not exist
+                    provision._check_mount(provision.Mount(Path(src), "/x", mode), planned=True)
+                self.assertNotIn("does not exist", str(caught.exception), (src, mode))
+        for src in (at("runner"), at("running", "x"), at("var", "runtime")):                    # names that start like a system folder and are not one (the folders need not exist: planned)
+            provision._check_mount(provision.Mount(Path(src), "/x", "ro"), planned=True)
+        base = make_project(self, {}).resolve()
+        for name in ("dev", "proc", "sys", "b"):
+            (base / name).mkdir()
+        for src in (base / "dev", base / "proc", base / "sys", base / "a" / ".." / "b"):
+            (base / "a").mkdir(exist_ok=True)
             provision._check_mount(provision.Mount(Path(src), "/x", "ro"))
         with self.assertRaises(ValueError):                       # docker_argv applies the same check
             provision.docker_argv("syft", [], lock=LOCK, mounts=[provision.Mount(Path("/tmp/../" + "run"), "/x", "ro")])
@@ -728,6 +737,67 @@ class Hardening(unittest.TestCase):
             with self.assertRaises(ValueError) as caught:
                 provision._check_mount(provision.Mount(Path("/proc/1/root"), "/x", "ro"))      # the plain path is judged first: a system folder, named as one
         self.assertIn("system folder", str(caught.exception))
+
+    def test_a_mount_source_that_does_not_exist_is_refused(self):
+        # a source that is not there yet is no folder to judge: every link on its way is unknown and Docker would make a root-owned one. The caller makes the folder first, then asks.
+        folder = make_project(self, {})
+        missing = folder / "not-made-yet"
+        with self.assertRaises(ValueError) as caught:
+            provision._check_mount(provision.Mount(missing, "/x", "ro"))
+        self.assertIn("does not exist", str(caught.exception))
+        with self.assertRaises(ValueError):
+            provision.docker_argv("syft", [], lock=LOCK, mounts=[provision.Mount(missing, "/x", "rw")])
+        missing.mkdir()
+        self.assertEqual(provision._check_mount(provision.Mount(missing, "/x", "ro")), "%s:/x:ro" % missing)
+
+    def test_a_dry_run_plans_a_source_that_is_not_there_yet_and_still_judges_the_part_that_is(self):
+        folder = make_project(self, {}).resolve()
+        planned = folder / "out" / "1"                                                  # the run's output folder: a dry run makes nothing
+        self.assertEqual(provision._check_mount(provision.Mount(planned, "/x", "rw"), planned=True), "%s:/x:rw" % planned)
+        argv = provision.docker_argv("syft", [], lock=LOCK, mounts=[provision.Mount(planned, "/x", "rw")], dry_run=True)
+        self.assertIn("%s:/x:rw" % planned, argv)
+        with self.assertRaises(ValueError):                                             # a real run never plans: the same call without dry_run is refused
+            provision.docker_argv("syft", [], lock=LOCK, mounts=[provision.Mount(planned, "/x", "rw")])
+        (folder / "dangling").symlink_to(folder / "nowhere")
+        (folder / "to-proc").symlink_to("/proc")
+        (folder / "to-sock").symlink_to("/var/run/docker.sock")
+        (folder / "plain").write_text("file")
+        for label, src in (("a `..` in the part that is not there", folder / "gone" / ".." / "x"),
+                           ("a link that leads nowhere", folder / "dangling"),
+                           ("a link into a system folder, then a new name", folder / "to-proc" / "new"),
+                           ("a link to the Docker socket, then a new name", folder / "to-sock" / "new"),
+                           ("a parent that is a file", folder / "plain" / "new")):
+            with self.assertRaises(ValueError, msg=label):
+                provision._check_mount(provision.Mount(src, "/x", "ro"), planned=True)
+        for src in (folder / "closed-name", folder / "a" / "b" / "c"):                  # plain new names below a folder that exists
+            provision._check_mount(provision.Mount(src, "/x", "ro"), planned=True)
+
+    def test_a_link_loop_and_a_name_that_cannot_be_looked_up_are_refused_not_accepted(self):
+        folder = make_project(self, {})
+        (folder / "a").symlink_to(folder / "b")
+        (folder / "b").symlink_to(folder / "a")
+        for label, src in (("a loop of links", folder / "a"), ("a name too long", folder / ("n" * 300)), ("a parent that is a file", folder / "f" / "x")):
+            (folder / "f").write_text("file")
+            with self.assertRaises(ValueError, msg=label) as caught:
+                provision._check_mount(provision.Mount(src, "/x", "ro"))
+            self.assertIn("cannot be resolved", str(caught.exception), label)
+
+    @unittest.skipUnless(os.geteuid() != 0, "root searches every folder: the check runs for real as a user that is not root (CI, or `nobody`)")
+    def test_a_link_inside_an_unsearchable_folder_is_refused_for_a_user(self):
+        # the reviewer's case: a link to the Docker socket inside a folder this user cannot search. Without `strict` the unreadable link counted as an ordinary name and the path was accepted.
+        folder = make_project(self, {})
+        closed = folder / "closed"
+        closed.mkdir()
+        link = closed / "sock"
+        link.symlink_to("/var/run/docker.sock")
+        closed.chmod(0)
+        self.addCleanup(closed.chmod, 0o700)
+        for mode in ("ro", "rw"):
+            with self.assertRaises(ValueError, msg=mode) as caught:
+                provision._check_mount(provision.Mount(link, "/x", mode))
+            self.assertIn("cannot be resolved", str(caught.exception))
+        with self.assertRaises(ValueError):
+            provision.docker_argv("syft", [], lock=LOCK, mounts=[provision.Mount(link, "/x", "ro")])
 
     def test_do_not_track_cannot_be_overridden(self):                           # LEDGER:132
         for name in ("DO_NOT_TRACK", "HOME"):
@@ -806,9 +876,10 @@ class Hardening(unittest.TestCase):
                     provision.docker_argv("noir", [], lock=LOCK, mounts=[provision.Mount(Path(src), "/s", mode)])
                 with self.assertRaises(ValueError, msg=("str", src, mode)):
                     provision.docker_argv("noir", [], lock=LOCK, mounts=[provision.Mount(src, "/s", mode)])
+        source = make_project(self, {}).resolve()
         for mode in ("ro", "rw"):
-            argv = provision.docker_argv("noir", [], lock=LOCK, mounts=[provision.Mount(Path("/tmp/src"), "/s", mode)])
-            self.assertIn("/tmp/src:/s:" + mode, argv)
+            argv = provision.docker_argv("noir", [], lock=LOCK, mounts=[provision.Mount(source, "/s", mode)])
+            self.assertIn("%s:/s:%s" % (source, mode), argv)
 
     def test_bridge_is_for_the_database_updates_only(self):
         self.assertEqual(provision.BRIDGE_OK, frozenset({"trivy", "osv-scanner"}))

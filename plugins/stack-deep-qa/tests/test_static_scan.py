@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import atexit
 import contextlib
 import io
 import json
 import os
 import re
+import tempfile
 from unittest import mock
 
 from helpers import *  # noqa: F401,F403
@@ -25,8 +27,19 @@ def call(argv):
         return static_scan.main(argv)
 
 
+# a mount source is a folder that exists (`provision._check_mount`): the installs, the databases and the output folder that the commands name are made once, in a folder that is removed at exit
+_MADE = tempfile.TemporaryDirectory(prefix="deep-qa-static-test-")
+atexit.register(_MADE.cleanup)
+MADE_ENV = {"DEEP_QA_TOOLS_DIR": str(Path(_MADE.name) / "tools")}
+OUT = Path(_MADE.name) / "out"
+OUT.mkdir()
+for _folder in (provision.install_dir("opengrep", LOCK, MADE_ENV), provision.install_dir("mobsfscan", LOCK, MADE_ENV) / static_scan.MOBSFSCAN_VENV,
+                *(provision.tools_dir(MADE_ENV) / found for found in static_scan.DB_DIR.values())):
+    _folder.mkdir(parents=True)
+
+
 def argv_of(name, root, **extra):
-    return static_scan.scanner_argv(name, root=root, out=Path("/tmp/out"), lock=LOCK, environ=extra.get("environ", {}))
+    return static_scan.scanner_argv(name, root=root, out=OUT, lock=LOCK, environ=extra.get("environ", MADE_ENV))
 
 
 class Scan(unittest.TestCase):
@@ -53,7 +66,7 @@ class Scan(unittest.TestCase):
             self.assertIn("--network none", joined, name)
             self.assertIn("--read-only", joined, name)
             self.assertIn("%s:/src:ro" % self.root, joined, name)
-            self.assertIn("/tmp/out:/out:rw", joined, name)
+            self.assertIn("%s:/out:rw" % OUT, joined, name)
             for banned in ("--validation", "--unsafe-auto-load-config", "--probe", "--call-analysis"):
                 self.assertNotIn(banned, joined, name)
         self.assertIn("--no-verification", argv_of("trufflehog", self.root))
@@ -179,7 +192,7 @@ class Scan(unittest.TestCase):
 
     def test_every_scan_container_carries_the_run_label(self):                      # final review I4
         for name in static_scan.SCANNERS:
-            argv = static_scan.scanner_argv(name, root=self.root, out=Path("/tmp/out"), lock=LOCK, environ={}, run=RUN)
+            argv = static_scan.scanner_argv(name, root=self.root, out=OUT, lock=LOCK, environ=MADE_ENV, run=RUN)
             self.assertEqual(argv[argv.index("--label") + 1], "deep-qa.run=" + RUN, name)
             self.assertNotIn("--label", argv_of(name, self.root), name)              # no run, no label
 

@@ -323,7 +323,7 @@ def _make_job(plan: Plan, *, root: Path, run_id: str, lock: dict, rate: Pace, ro
 
         def build_zap(secret: Optional[Path], network: str) -> List[str]:
             command = provision.docker_argv(zap_cmd.ZAP_TOOL, zap_cmd.zap_args(rate, host), lock=lock, network=network, mounts=mounts,
-                                            labels=labels, env_file=secret)
+                                            labels=labels, env_file=secret, dry_run=dry)
             return guarded(root, plan.target, SCANNER_CLASS, run_id, SURFACE, timeout, command, flow)
 
         return Job(tool="zap", label="ZAP", action_class=SCANNER_CLASS, files={zap_cmd.PLAN_NAME: text}, ok_codes=(0, 2), build=build_zap,
@@ -344,7 +344,7 @@ def _make_job(plan: Plan, *, root: Path, run_id: str, lock: dict, rate: Pace, ro
                                             secrets=Path(SECRETS_PATH) if secret is not None else None,
                                             out=Path("%s/%s" % (nuclei_cmd.OUT_DIR, nuclei_cmd.JSONL)))
             command_mounts = list(mounts) + ([Mount(secret, SECRETS_PATH, "ro")] if secret is not None else [])
-            command = provision.docker_argv(nuclei_cmd.NUCLEI_TOOL, inside, lock=lock, network=network, mounts=command_mounts, labels=labels)
+            command = provision.docker_argv(nuclei_cmd.NUCLEI_TOOL, inside, lock=lock, network=network, mounts=command_mounts, labels=labels, dry_run=dry)
             return guarded(root, plan.target, SCANNER_CLASS, run_id, SURFACE, timeout, command, flow)
 
         return Job(tool="nuclei", label="Nuclei", action_class=SCANNER_CLASS, files={}, ok_codes=nuclei_cmd.RUN_EXIT_CODES, build=build_nuclei,
@@ -361,7 +361,7 @@ def _make_job(plan: Plan, *, root: Path, run_id: str, lock: dict, rate: Pace, ro
         inside = dalfox_argv(url=plan.url, param=plan.param or "", rate=rate, proxy=route.proxy,
                              config=Path(DALFOX_CONFIG) if secret is not None else None, out=Path(DALFOX_OUT), scan_seconds=scan_seconds)
         command_mounts = list(mounts) + ([Mount(secret, DALFOX_CONFIG, "ro")] if secret is not None else [])
-        command = provision.docker_argv(DALFOX_TOOL, inside, lock=lock, network=network, mounts=command_mounts, labels=labels)
+        command = provision.docker_argv(DALFOX_TOOL, inside, lock=lock, network=network, mounts=command_mounts, labels=labels, dry_run=dry)
         return guarded(root, plan.target, DALFOX_CLASS, run_id, SURFACE, timeout, command, flow)
 
     return Job(tool=DALFOX_TOOL, label="dalfox", action_class=DALFOX_CLASS, files={}, ok_codes=(0, 1), build=build_dalfox,

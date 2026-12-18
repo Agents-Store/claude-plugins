@@ -40,6 +40,7 @@ for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
         sys.path.insert(0, str(_folder))
 
 import cmdkit  # noqa: E402
+import importkit  # noqa: E402
 from cmdkit import Stop, warn  # noqa: E402
 from common import paths  # noqa: E402
 from masking import plain_text  # noqa: E402
@@ -397,7 +398,11 @@ def out_folder(root: Path, run_id: str, value: str) -> Path:
     current = run_dir
     for part in [SURFACE] + parts:
         current = current / part
-        if os.path.lexists(str(current)) and (os.path.islink(str(current)) or not stat.S_ISDIR(os.lstat(str(current)).st_mode)):
+        try:
+            there = importkit.present(current)
+        except importkit.Skip as exc:
+            raise Stop(2, "--out cannot be checked on the way (%s): nothing is written" % plain_text(str(exc), 120))
+        if there and (os.path.islink(str(current)) or not stat.S_ISDIR(os.lstat(str(current)).st_mode)):
             raise Stop(2, "--out has a link or a file on the way")
     return base / "/".join(parts)
 

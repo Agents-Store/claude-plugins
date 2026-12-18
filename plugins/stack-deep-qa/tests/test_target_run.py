@@ -29,6 +29,17 @@ import tools
 from provision import Mount
 
 RUN = "20261204-101500-abcd"
+_REAL_LSTAT = os.lstat
+
+
+def _real_is_folder(path) -> bool:
+    """Whether `path` is a real folder right now, asked with the unpatched `lstat` (a test that patches `os.lstat` must not ask through it)."""
+    try:
+        return stat.S_ISDIR(_REAL_LSTAT(str(path)).st_mode)
+    except OSError:
+        return False
+
+
 DEMO_MCP_URL = "http://demo.example.test/mcp"
 RUN2 = "20261204-101501-beef"
 IMAGE_ID = "sha256:" + "ab" * 32
@@ -1273,6 +1284,53 @@ class FixRound2(ToolsFixtures):
         os.symlink(str(folder), str(link))
         with self.assertRaises(ValueError):                                                  # a link is never a folder of the caller
             target_run._private_dir(link)
+
+    def test_private_dir_never_chmods_through_a_swapped_link(self):
+        # the folder is swapped for a link to somebody else's folder between the owner check and the chmod: the mode is set on the descriptor that was checked, so the victim is never touched
+        runs = self.root / ".deep-qa/runs" / RUN
+        victim = self.root / "victim"
+        victim.mkdir()
+        os.chmod(str(victim), 0o755)
+        for label, made in (("a folder that is there", True), ("a folder that is made now", False)):
+            folder = runs / ("swap-" + label.split()[-1])
+            if made:
+                folder.mkdir()
+                os.chmod(str(folder), 0o755)
+            swapped: list = []
+
+            def swap(real):
+                def wrapper(*args, **kwargs):
+                    result = real(*args, **kwargs)
+                    if not swapped and _real_is_folder(folder):
+                        swapped.append(True)
+                        os.rename(str(folder), str(folder) + ".moved")
+                        os.symlink(str(victim), str(folder))
+                    return result
+                return wrapper
+            with mock.patch.object(os, "lstat", swap(os.lstat)), mock.patch.object(os, "stat", swap(os.stat)), mock.patch.object(os, "fstat", swap(os.fstat)):
+                try:
+                    target_run._private_dir(folder)
+                except ValueError:
+                    pass
+            self.assertEqual(stat.S_IMODE(victim.stat().st_mode), 0o755, label)               # the link's target is untouched
+            self.assertTrue(swapped, label)                                                    # the swap really happened between the check and the mode change
+            if os.path.exists(str(folder) + ".moved"):
+                self.assertEqual(stat.S_IMODE(os.stat(str(folder) + ".moved").st_mode), 0o700, label)   # the folder that was checked is the one that was narrowed
+
+    def test_private_dir_refuses_a_link_without_following_it_and_a_file(self):
+        runs = self.root / ".deep-qa/runs" / RUN
+        victim = self.root / "victim2"
+        victim.mkdir()
+        os.chmod(str(victim), 0o755)
+        link = runs / "to-victim"
+        os.symlink(str(victim), str(link))
+        with self.assertRaises(ValueError):
+            target_run._private_dir(link)
+        self.assertEqual(stat.S_IMODE(victim.stat().st_mode), 0o755)
+        plain = runs / "a-file"
+        plain.write_text("x")
+        with self.assertRaises(ValueError):
+            target_run._private_dir(plain)
 
     def test_the_normal_hand_over_still_works_through_the_descriptor(self):
         surface = self.root / ".deep-qa/runs" / RUN / "mcp"

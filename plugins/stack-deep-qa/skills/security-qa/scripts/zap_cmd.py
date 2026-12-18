@@ -418,7 +418,7 @@ def cmd_zap(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
     def build(env_file: Optional[Path], network: str) -> List[str]:
         command = provision.docker_argv(ZAP_TOOL, zap_args(rate, host), lock=lock, network=network, mounts=mounts,
                                         labels=_labels(args.run), env_file=env_file,
-                                        exec_tmpfs=[lock["tools"][ZAP_TOOL]["home"]] if args.ajax else ())
+                                        exec_tmpfs=[lock["tools"][ZAP_TOOL]["home"]] if args.ajax else (), dry_run=dry)
         return guarded(root, target, ACTION_CLASS, args.run, SURFACE, runner_timeout, command, flow)
 
     if dry:

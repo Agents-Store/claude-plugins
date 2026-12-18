@@ -49,6 +49,7 @@ from common import guard_argv, paths, read_json, write_json_atomic  # noqa: E402
 from masking import mask_text, plain_text  # noqa: E402
 import compose_read  # noqa: E402
 import egress  # noqa: E402
+import importkit  # noqa: E402
 from compose_read import REMOTE_CONTEXT_RE, outside_project, read_problem  # noqa: E402
 import provision  # noqa: E402
 import publish  # noqa: E402
@@ -683,7 +684,11 @@ def _probe_build(root: Path, run_id: str, probe: _Probe, rel: str) -> Optional[s
                 handle.write(text)
             argv += ["-f", os.path.join(folder, name)]
             specific = probe.dockerfile + ".dockerignore" if probe.dockerfile else None
-            if specific and os.path.lexists(specific):               # the Dockerfile-specific ignore file wins: it sits beside the probe Dockerfile
+            try:
+                has_specific = bool(specific) and importkit.present(Path(specific))
+            except importkit.Skip as exc:                           # a name that cannot be checked is not read as one that is not there: the probe is not built
+                return "the ignore file %s %s" % (plain_text(os.path.relpath(specific, str(root)), 80), plain_text(str(exc), 120))
+            if has_specific:                                         # the Dockerfile-specific ignore file wins: it sits beside the probe Dockerfile
                 problem = read_problem(root, specific, "file", "ignore file")
                 if problem:
                     return problem
@@ -727,8 +732,13 @@ def _ignore_problems(config: Mapping[str, Any], root: Path, run_id: str) -> List
                             "image: %s" % (probe.service, probe.label, shown, "; ".join(failures)))
         if lines:
             specific = probe.dockerfile + ".dockerignore" if probe.dockerfile else None
-            chosen = specific if specific and os.path.lexists(specific) else os.path.join(probe.directory, ".dockerignore")
-            exists = os.path.lexists(chosen)
+            try:
+                chosen = specific if specific and importkit.present(Path(specific)) else os.path.join(probe.directory, ".dockerignore")
+                exists = importkit.present(Path(chosen))
+            except importkit.Skip as exc:
+                problems.append("service %s: a real build of the %s %s would copy the guard's state folder into the image, and its ignore file %s: nothing can be said about where the line goes"
+                                % (probe.service, probe.label, shown, plain_text(str(exc), 120)))
+                continue
             problems.append("service %s: a real build of the %s %s would copy the guard's state folder into the image: %s the line%s %s as the last line "
                             "of %s%s (if a probe still finds it afterwards, a `!` line brings its files back: put `%s/**` after it, or narrow that line)" % (
                                 probe.service, probe.label, shown, "add" if exists else "create it and add", "" if len(lines) == 1 else "s",

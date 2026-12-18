@@ -616,13 +616,14 @@ def _prepare_canary(ctx: "mcp_cmd.Ctx") -> Path:
     return folder
 
 
-def canary_argv(ctx: "mcp_cmd.Ctx", folder: Path) -> List[str]:
+def canary_argv(ctx: "mcp_cmd.Ctx", folder: Path, dry_run: bool = False) -> List[str]:
     """The `docker run` command of the listener: `python-slim` under the name `qa-<run>-canary`, in the target's namespace (`container:qa-<run>-mcp`, or the forwarder's for an http target), never
-    root, read-only, the folder with its one script mounted read-only, labelled with the run and `canary`."""
+    root, read-only, the folder with its one script mounted read-only, labelled with the run and `canary`. A dry run makes no folder (`_prepare_canary` does, before a real start): `dry_run` plans it."""
     assert ctx.endpoint is not None
     return provision.docker_argv(provision.FORWARDER_TOOL, ["-B", "/canary/canary_listener.py", "--port", str(CANARY_PORT)], lock=ctx.lock, network=ctx.endpoint.netns,
                                  mounts=[Mount(folder.resolve(), "/canary", "ro")], entrypoint="python3", user=provision.unprivileged_user(), name=provision.canary_name(ctx.run_id),
-                                 labels={provision.RUN_LABEL: ctx.run_id, provision.TOOL_LABEL: target_run.CANARY_TOOL}, detach=True, memory="256m", cpus="1")
+                                 labels={provision.RUN_LABEL: ctx.run_id, provision.TOOL_LABEL: target_run.CANARY_TOOL}, detach=True, memory="256m", cpus="1",
+                                 dry_run=dry_run)
 
 
 def _start_canary(ctx: "mcp_cmd.Ctx") -> None:
@@ -974,7 +975,7 @@ def _dry_run(ctx: "mcp_cmd.Ctx", kind: str, tool: Mapping[str, Any], plans: Mapp
     """Print the guard command of every call a run would make (one JSON list per line), and the listener's start for `ssrf`; nothing starts and nothing is written."""
     assert ctx.endpoint is not None
     if kind == "ssrf":
-        mcp_cmd._show(guarded(ctx.root, ctx.target, CLASS, ctx.run_id, SURFACE, mcp_cmd.START_TIMEOUT, canary_argv(ctx, canary_folder(ctx)), ctx.flow))
+        mcp_cmd._show(guarded(ctx.root, ctx.target, CLASS, ctx.run_id, SURFACE, mcp_cmd.START_TIMEOUT, canary_argv(ctx, canary_folder(ctx), dry_run=True), ctx.flow))
     shown = 0
     for param, plan in plans.items():
         for payload in plan:

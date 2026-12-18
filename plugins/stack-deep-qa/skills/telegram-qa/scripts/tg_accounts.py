@@ -44,6 +44,7 @@ for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts", _HERE.parent / 
 
 from common import loads_bounded, paths  # noqa: E402
 import cmdkit  # noqa: E402
+import importkit  # noqa: E402
 from cmdkit import Stop, warn  # noqa: E402
 from masking import plain_text  # noqa: E402
 import provision  # noqa: E402
@@ -415,7 +416,11 @@ def _down(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> i
     if session is not None:
         if not isinstance(session, str) or not os.path.isabs(session):
             raise Stop(4, "accounts.json names a session folder that tg_accounts.py did not make: nothing is removed")
-        if os.path.lexists(session):                                       # a folder that is gone has nothing to remove
+        try:
+            session_there = importkit.present(Path(session))
+        except importkit.Skip:                                                # a folder that cannot be checked may be there: it is checked below, and refused when it cannot be
+            session_there = True
+        if session_there:                                                  # a folder that is gone has nothing to remove
             try:
                 folder = tg_user.check_session_dir(session, args.run)                  # a recursive removal only ever takes a folder this plugin made
             except ValueError as exc:

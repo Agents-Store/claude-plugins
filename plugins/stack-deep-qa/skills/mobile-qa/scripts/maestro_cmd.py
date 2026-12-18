@@ -58,6 +58,7 @@ import adbtool  # noqa: E402
 import app_model  # noqa: E402
 import build_app  # noqa: E402
 import cmdkit  # noqa: E402
+import importkit  # noqa: E402
 from cmdkit import Stop  # noqa: E402
 import common  # noqa: E402
 from common import paths, write_json_atomic  # noqa: E402
@@ -144,6 +145,14 @@ class Context:
     seen: Dict[str, bool] = field(default_factory=dict)       # real path of a file read -> whether it typed a role value
     commands: int = 0
     links: Tuple[Tuple[str, Optional[str]], ...] = ()          # the `(scheme, host)` deep links of the scope app that an imported manifest declares
+
+
+def _taken(path: Path) -> bool:
+    """Whether something stands at `path`; what cannot be checked counts as taken (the caller refuses to put a file there)."""
+    try:
+        return importkit.present(path)
+    except importkit.Skip:
+        return True
 
 
 @dataclass
@@ -960,7 +969,7 @@ def _mac_fetch(host, config, environ: Mapping[str, str], where: Mapping[str, str
         os.mkdir(str(side), 0o700)
         macssh.safe_untar(target, side)
         names = sorted(os.listdir(str(side)))
-        if any(os.path.lexists(str(out / name)) for name in names):
+        if any(_taken(out / name) for name in names):
             cmdkit.warn("what the Mac sent back names a file or folder the run's folder has already (the unpack check): nothing was kept")
             return False
         for name in names:

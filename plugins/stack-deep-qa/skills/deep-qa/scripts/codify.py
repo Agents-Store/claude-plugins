@@ -58,6 +58,7 @@ import build_app  # noqa: E402
 import cli_results  # noqa: E402
 import cmdkit  # noqa: E402
 import flows  # noqa: E402
+import importkit  # noqa: E402
 import maestro_cmd  # noqa: E402
 import mcp_codify  # noqa: E402
 import mobile_results  # noqa: E402
@@ -127,6 +128,15 @@ def _clean_rel(value: object) -> bool:
             and ":" not in value and not any(ord(c) < 32 or ord(c) == 127 for c in value)
             and all(part not in ("", ".", "..") for part in value.split("/"))
             and posixpath.normpath(value) == value)
+
+
+def _there(path: Path) -> bool:
+    """Whether something (a link included) stands at `path`. Exit 4 when that cannot be said (a folder on the way that cannot be searched, a name that is too long): `os.path.lexists` read
+    those as "not there", and a folder that cannot be searched is not one that holds nothing."""
+    try:
+        return importkit.present(path)
+    except importkit.Skip as exc:
+        raise Exit(4, "%s %s: nothing is written" % (plain_text(path.name, 60), exc))
 
 
 def _regular(base: Path, rel: str) -> Optional[Path]:
@@ -233,7 +243,12 @@ def _passed_maestro(run_dir: Path, names: Sequence[str]) -> Tuple[Dict[str, str]
     decided: Dict[str, Tuple[bool, str]] = {}
     for count, number in enumerate(numbered):
         rel = "%s/%s/%s" % (MAESTRO_RUNS, number, mobile_results.REPORT_FILE)
-        if not os.path.lexists(str(run_dir / rel)):
+        try:
+            there = importkit.present(run_dir / rel)
+        except importkit.Skip:                       # a report that cannot be checked might have named the flow: like one that cannot be read, it stops the search
+            skipped += 1
+            break
+        if not there:
             skipped += 1
             continue
         outcomes: Optional[Dict[str, bool]] = None
@@ -356,7 +371,7 @@ def _mcp_files(root: Path, run_dir: Path, run_id: str, add) -> Tuple[List[Dict[s
             raise Exit(4, "the MCP generator named a destination outside tests/deep_qa and tests/deep-qa: %s" % mask_text(repr(dst))[:100])
         name = dst.rsplit("/", 1)[-1]
         data = text.encode("utf-8")
-        if os.path.lexists(str(folder)) and (os.path.islink(str(folder)) or not os.path.isdir(str(folder))):
+        if _there(folder) and (os.path.islink(str(folder)) or not os.path.isdir(str(folder))):
             raise Exit(4, "%s is a link or not a folder" % MCP_GENERATED)
         folder.mkdir(parents=True, exist_ok=True)
         target = folder / name
@@ -654,7 +669,7 @@ def _stage_candidates(run_dir: Path, texts: Sequence[Tuple[str, str]]) -> None:
     folder = run_dir / BATS_STAGED
     for part in ("cli", "cli/bats", BATS_STAGED):
         here = run_dir / part
-        if os.path.islink(str(here)) or (os.path.lexists(str(here)) and not os.path.isdir(str(here))):
+        if os.path.islink(str(here)) or (_there(here) and not os.path.isdir(str(here))):
             raise Exit(4, "%s is a link or not a folder" % part)
     folder.mkdir(parents=True, exist_ok=True)
     keep = {name for name, _text in texts}
@@ -714,7 +729,7 @@ def _bats_files(root: Path, run_dir: Path, run_id: str, add) -> Tuple[Dict[str, 
         if text is not None:
             texts.append((case["name"] + ".bats", text))
             kinds[case["name"] + ".bats"] = case["kind"]
-    if texts or os.path.lexists(str(run_dir / BATS_STAGED)):
+    if texts or _there(run_dir / BATS_STAGED):
         _stage_candidates(run_dir, texts)
     wanted = {name: hashlib.sha256(text.encode("utf-8")).hexdigest() for name, text in texts}
     section["candidates"] = [{"name": name, "kind": kinds[name], "sha256": wanted[name]} for name, _text in texts]
@@ -758,7 +773,7 @@ def _stage_tg(run_dir: Path, texts: Sequence[Tuple[str, str]]) -> None:
     folder = run_dir / TG_STAGED
     for part in ("telegram", TG_STAGED):
         here = run_dir / part
-        if os.path.islink(str(here)) or (os.path.lexists(str(here)) and not os.path.isdir(str(here))):
+        if os.path.islink(str(here)) or (_there(here) and not os.path.isdir(str(here))):
             raise Exit(4, "%s is a link or not a folder" % part)
     folder.mkdir(parents=True, exist_ok=True)
     keep = {name for name, _text in texts}
@@ -830,7 +845,7 @@ def _tg_files(run_dir: Path, add) -> Tuple[Dict[str, Any], Dict[str, str]]:
         texts.append((name, text))
         section["passed"].append(name)
         deps.update(TG_DEV_DEPENDENCIES[tg_gen.LANGUAGE[framework]])
-    if texts or os.path.lexists(str(run_dir / TG_STAGED)):
+    if texts or _there(run_dir / TG_STAGED):
         _stage_tg(run_dir, texts)
     for name, text in texts:
         framework, case = _TG_NAMES[name]
@@ -936,7 +951,7 @@ def _check_repository(root: Path, branch: str, worktree: Path) -> None:
     code, _out, _err = _git(root, "rev-parse", "--verify", "--quiet", "refs/heads/" + branch)
     if code == 0:
         raise Exit(4, "the branch %s exists; remove it or use another run" % branch)
-    if os.path.lexists(str(worktree)):
+    if _there(worktree):
         raise Exit(4, "%s exists; remove it first" % STATE_FOLDER + "/" + worktree.name)
 
 

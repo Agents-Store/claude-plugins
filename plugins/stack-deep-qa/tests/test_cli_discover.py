@@ -1418,7 +1418,9 @@ class LiveRecordings(unittest.TestCase):
 
     def test_the_flag_rules_leave_out_vendored_code(self):
         ctx = mock.Mock(lock=provision.load_lock(), run_id=RUN)
-        command = cli_discover.ast_command(ctx, "cobra-flags", Path("/src"), Path("/tools/ast-grep"))
+        made = make_project(self, {"ast-grep": "x"})                                           # the folders and the binary a command mounts exist
+        (made / "src").mkdir()
+        command = cli_discover.ast_command(ctx, "cobra-flags", made / "src", made / "ast-grep")
         self.assertIn("!**/vendor/**", command)
         self.assertIn("!**/node_modules/**", command)
         self.assertLess(command.index("!**/vendor/**"), command.index("/src"))

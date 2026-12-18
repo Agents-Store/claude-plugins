@@ -65,6 +65,7 @@ if _HERE not in sys.path:
 from common import LockError, guard_argv, load_lock, paths, read_json, write_json_atomic  # noqa: E402
 import cmdkit  # noqa: E402
 from cmdkit import Stop  # noqa: E402
+import importkit  # noqa: E402
 import ledger  # noqa: E402
 from locking import LockTimeout, locked  # noqa: E402
 from masking import plain_text  # noqa: E402
@@ -735,7 +736,7 @@ def load_lease(root: Optional[Path], lease_id: str, environ: Mapping[str, str], 
     when the project is gone: then only the state home speaks."""
     if paths.ID_RE.fullmatch(lease_id) is None:
         raise Stop(2, "invalid lease id")
-    key_present = key_file is not None and os.path.lexists(str(key_file))
+    key_present = key_file is not None and importkit.is_present(key_file)
     facts: Optional[dict] = None
     if key_present:
         try:
@@ -1288,7 +1289,7 @@ def delete_lease(root: Optional[Path], rec: dict, environ: Mapping[str, str], cl
             warn_line("the delete of %s runs without its lock (%s)" % (lease_id, getattr(exc, "message", type(exc).__name__)))
     with guard:                                             # phase 2: the machine, and the state home's files; no project file is opened in here
         finished = None
-        if key_present and key_file is not None and not os.path.lexists(str(key_file)):
+        if key_present and key_file is not None and not importkit.is_present(key_file):
             finished = _read_marker(key_file, lease_id)     # another delete finished while this one waited for the lock: believed only on a valid marker
         if finished is not None:
             result, deletable_at, now = finished["state"], None, CLOCK()
@@ -1458,7 +1459,7 @@ def _settle_lost(key_file: Optional[Path], current: Mapping[str, Any], environ: 
     done marker, asked in that marker's kind and zone (never the record's). Stop 4 when it stays: nothing is said to be deleted and nothing is erased; a person who
     has checked the console clears it with `lease.py forget`."""
     lease_id = str(current.get("id"))
-    if key_file is None or not os.path.lexists(str(_lost_path(key_file, lease_id))):
+    if key_file is None or not importkit.is_present(_lost_path(key_file, lease_id)):
         return
     marker = _read_marker(key_file, lease_id)
     server_id = marker.get("server_id") if marker is not None else None
@@ -1494,7 +1495,7 @@ def _cleanup_files(root: Optional[Path], rec: Mapping[str, Any], environ: Mappin
         except Exception as exc:
             warn_line("the key file of %s could not be located for removal (%s)" % (lease_id, getattr(exc, "message", type(exc).__name__)))
     proven = outcome is not None and vouched
-    if outcome is not None and not vouched and key_file is not None and os.path.lexists(str(_lost_path(key_file, lease_id))):
+    if outcome is not None and not vouched and key_file is not None and importkit.is_present(_lost_path(key_file, lease_id)):
         warn_line("the facts of this delete came from leases.json alone: no done marker was written and the lost marker of %s stays; "
                   "check the Scaleway console, then `lease.py forget --lease %s --yes`" % (lease_id, lease_id))
     if key_file is not None:
@@ -1542,7 +1543,7 @@ def prune_finished(root: Path, environ: Mapping[str, str]) -> None:
                 age = (now - stamp) if stamp is not None else (real_now - entry.stat(follow_symlinks=False).st_mtime)
                 if age > MARKER_MAX_AGE_S:
                     _unlink(folder / name)
-            elif name.endswith(".delete.lock") and not os.path.lexists(str(folder / (name[:-12] + ".env"))):
+            elif name.endswith(".delete.lock") and not importkit.is_present(folder / (name[:-12] + ".env")):
                 fd = os.open(str(folder / name), os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
                 try:
                     if _nobody_holds(fd):
@@ -2843,7 +2844,7 @@ def _deadline_delete(args: argparse.Namespace, environ: Mapping[str, str]) -> in
     when there is no key file and nothing in its own environment describes the lease ends quietly (exit 0) only if a marker proves that the delete finished; without
     one it fails (exit 5) and says that the key file is lost, because the machine may still be running."""
     key_file = validated_key_file(args.env_file, args.lease, environ)
-    if not os.path.lexists(str(key_file)) and record_from_env(environ, args.lease) is None:
+    if not importkit.is_present(key_file) and record_from_env(environ, args.lease) is None:
         marker = _read_marker(key_file, args.lease)
         if marker is None:                                                      # neither a key file nor the proof that the delete finished: this is a failure, said as one
             warn_line(LOST_KEY_FILE)
@@ -2851,7 +2852,7 @@ def _deadline_delete(args: argparse.Namespace, environ: Mapping[str, str]) -> in
         sys.stdout.write(json.dumps({"lease": args.lease, "state": marker["state"]}) + "\n")
         return 0
     rec, _present, _closed, _vouched = load_lease(None, args.lease, environ, key_file)
-    client, project = need_credentials({**read_env_file(key_file), **environ} if os.path.lexists(str(key_file)) else environ)
+    client, project = need_credentials({**read_env_file(key_file), **environ} if importkit.is_present(key_file) else environ)
     result = delete_lease(None, rec, environ, client, project, key_file)
     sys.stdout.write(json.dumps({"lease": args.lease, "state": result}) + "\n")
     return 0
@@ -2953,7 +2954,7 @@ def cmd_forget(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
         raise Stop(3, "forgetting a lost marker needs --yes: the machine may still be running, so check the Scaleway console first")
     key_file = _env_path(root, args.lease, environ)
     marker = _lost_path(key_file, args.lease)
-    if not os.path.lexists(str(marker)):
+    if not importkit.is_present(marker):
         raise Stop(2, "no lost marker for lease %s" % args.lease)
     _unlink(marker)
     warn_line("the lost marker of %s is removed on your word: its machine may still be running, so check the Scaleway console" % args.lease)
@@ -3063,7 +3064,7 @@ def unproven_ids(root: Path, environ: Mapping[str, str]) -> List[str]:
                 deadline = None
         if deadline is None:
             deadline = parse_stamp(rec.get("deadline_at"))
-        key_lost = key_file is not None and not os.path.lexists(str(key_file))
+        key_lost = key_file is not None and not importkit.is_present(key_file)
         if not key_lost and (deadline is None or now <= deadline + PAST_DEADLINE_GRACE_S):
             continue                                      # (with no key file the open record is the project's word alone, a far deadline in it proves nothing: only a done marker does)
         proven = key_file is not None and _read_marker(key_file, ident) is not None
@@ -3273,14 +3274,14 @@ def cmd_deadline_sleeper(args: argparse.Namespace, root: Optional[Path], environ
     env_file = validated_key_file(args.env_file, args.lease, environ)
     vouched = _vouched(env_file, args.lease)                                # what the key file says, as the sleeper last read it: a lost marker keeps it
     while CLOCK() < args.at:
-        if not os.path.lexists(str(env_file)):
+        if not importkit.is_present(env_file):
             return _key_file_gone(env_file, args.lease, vouched)
         vouched = _vouched(env_file, args.lease) or vouched
         SLEEP(min(POLL_S, max(1.0, args.at - CLOCK())))
     first = CLOCK()
     refused = False
     while True:
-        if not os.path.lexists(str(env_file)):
+        if not importkit.is_present(env_file):
             return _key_file_gone(env_file, args.lease, vouched)
         vouched = _vouched(env_file, args.lease) or vouched
         try:

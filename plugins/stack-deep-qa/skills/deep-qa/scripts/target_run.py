@@ -30,6 +30,7 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 from common import paths  # noqa: E402
+import importkit  # noqa: E402
 from masking import plain_text  # noqa: E402
 import provision  # noqa: E402
 import sandbox  # noqa: E402
@@ -281,7 +282,11 @@ def _planned_folder(root: Path, run_id: str, scratch: Path) -> Path:
     here = base
     for part in relative:
         here = os.path.join(here, part)
-        if os.path.lexists(here) and (os.path.islink(here) or os.path.realpath(here) != here or not os.path.isdir(here)):
+        try:
+            there = importkit.present(Path(here))
+        except importkit.Skip:
+            raise ValueError("a run folder cannot be checked: it is not read as one that is not there") from None
+        if there and (os.path.islink(here) or os.path.realpath(here) != here or not os.path.isdir(here)):
             raise ValueError("a run folder is a real folder: no link on the way")
     return Path(given)
 
@@ -333,15 +338,29 @@ def _tool_mounts(mounts: Sequence[Mount], lock: dict, environ: Mapping[str, str]
 
 
 def _private_dir(path: Path) -> None:
-    """A folder of the run that only the caller may enter (0700): made if missing; one that is a link, not a folder or someone else's is ValueError."""
+    """A folder of the run that only the caller may enter (0700): made if missing; one that is a link, not a folder or someone else's is ValueError. The folder is opened once with
+    `O_NOFOLLOW | O_DIRECTORY`, and the owner check and the mode change are both made on that descriptor (`fstat`, `fchmod`): a path that is swapped for a link to somebody else's folder
+    after the check cannot be chmodded, because no path is looked up a second time."""
+    text = os.fspath(path)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     try:
-        info = os.lstat(os.fspath(path))
-    except FileNotFoundError:
-        os.mkdir(os.fspath(path), 0o700)
-        info = os.lstat(os.fspath(path))
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != EUID():
-        raise ValueError("%s is not a folder of this user" % plain_text(path.name, 64))
-    os.chmod(os.fspath(path), 0o700)
+        try:
+            fd = os.open(text, flags)
+        except FileNotFoundError:
+            try:
+                os.mkdir(text, 0o700)
+            except FileExistsError:
+                pass                                                    # made by someone between the two calls: it is opened, and judged, like any other
+            fd = os.open(text, flags)
+    except OSError:
+        raise ValueError("%s is not a folder of this user" % plain_text(path.name, 64)) from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != EUID():
+            raise ValueError("%s is not a folder of this user" % plain_text(path.name, 64))
+        os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
 
 
 def _open_inside(root: Path, binary: str) -> int:
@@ -575,7 +594,11 @@ def argv(launch: Launch, args: Sequence[str] = (), *, root: Path, run_id: str, l
         raise ValueError("two mounts at one path")
     mount_args: List[str] = []
     for mount in mounts:
-        mount_args += ["-v", provision._check_mount(mount)]
+        # the run's own copy of a binary is made below, once the whole command is accepted (a dry run makes nothing, and plans the scratch and tests folders too): its path is judged by its
+        # nearest folder that exists, and judged again, strictly, when it is there. Every other source exists, or the command is refused.
+        planned = mount.dst.startswith(BIN_DIR + "/") if copying else False
+        planned = planned or (dry_run and mount.dst in (SCRATCH_DIR, TESTS_DIR))
+        mount_args += ["-v", provision._check_mount(mount, planned=planned)]
 
     # environment, memory folders and labels
     env_args: List[str] = []
@@ -606,7 +629,8 @@ def argv(launch: Launch, args: Sequence[str] = (), *, root: Path, run_id: str, l
     command_line = out + ["--entrypoint=%s" % explicit, ref] + full
     # side effects, only once the whole command is accepted: the run's copy of the binary, and the scratch folder handed to the container user
     if copying and not dry_run:
-        copy_binary(root, run_id, launch)
+        made = copy_binary(root, run_id, launch)
+        provision._check_mount(Mount(made, "%s/%s" % (BIN_DIR, launch.binary.rsplit("/", 1)[-1]), "ro"))        # the copy is there now: the strict check of what is mounted
     if scratch_mount is not None and not dry_run:
         provision.hand_over(scratch_checked, user_text)
     return command_line
