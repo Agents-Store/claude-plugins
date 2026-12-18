@@ -10,11 +10,9 @@
 # The Docker daemon is left on its local socket. This script never gives it a network address, never writes its configuration file and never starts it by hand.
 #
 # Pins: the lines below and the `docker-engine` entry of tools.lock.json must say the same (tests/test_lease.py checks it). A pin changes in both places or in neither.
-# Every command that needs root is `sudo -n`: a machine that asks for a password fails here, it does not wait.
+# Every command that needs root is `sudo -n`: a machine that asks for a password fails here, it does not wait. apt-get goes through apt_get below.
 # The group the login joins is seen only by a session that starts later: lease.py opens a new ssh session and runs `docker version` there.
 set -euo pipefail
-
-export DEBIAN_FRONTEND=noninteractive
 
 ETC=/etc
 KEYRING_DIR="$ETC/apt/keyrings"
@@ -36,6 +34,20 @@ fail() {
   exit 1
 }
 
+# Every apt-get call goes through here. `sudo -n` resets the environment, so the variables that keep apt from asking (a debconf prompt, needrestart) are set with `env` after it, and the dpkg lock is
+# waited for: on a fresh image unattended-upgrades or cloud-init often holds it for minutes. The lock of the package lists is not covered by that option, so `update` is tried again.
+apt_get() {
+  sudo -n env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get -o DPkg::Lock::Timeout=300 "$@"
+}
+
+apt_update() {
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    apt_get update -qq && return 0
+    sleep 15
+  done
+  fail "apt-get update did not succeed in ten tries"
+}
+
 # ---- the machine is the one this script was written for (the path is a variable so that a test can point it at a fixture)
 os_release="${DEEP_QA_OS_RELEASE:-$ETC/os-release}"
 # shellcheck source=/dev/null
@@ -45,8 +57,8 @@ os_codename="$(. "$os_release" && printf '%s' "${VERSION_CODENAME:-}")"
 [ "$os_id" = ubuntu ] && [ "$os_codename" = "$SUITE" ] || fail "this script is for Ubuntu 24.04 ($SUITE); this machine is ${os_id:-unknown} ${os_codename:-unknown}"
 
 # ---- what the script itself needs, from the distribution
-sudo -n apt-get update -qq
-sudo -n apt-get install -y -qq --no-install-recommends ca-certificates curl gnupg git python3 ufw
+apt_update
+apt_get install -y -qq --no-install-recommends ca-certificates curl gnupg git python3 ufw
 python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' || fail "python3 is older than 3.10"
 
 # ---- the repository key: exactly one primary key, with exactly the pinned fingerprint, before anything trusts it
@@ -73,10 +85,10 @@ Components: $COMPONENT
 Architectures: $(dpkg --print-architecture)
 Signed-By: $KEYRING
 EOF
-sudo -n apt-get update -qq
+apt_update
 
 # ---- the pinned versions, held so that an upgrade of the machine cannot move them
-sudo -n apt-get install -y -qq --no-install-recommends \
+apt_get install -y -qq --no-install-recommends \
   "docker-ce=$ENGINE_VERSION" "docker-ce-cli=$ENGINE_VERSION" "containerd.io=$CONTAINERD_VERSION" \
   "docker-buildx-plugin=$BUILDX_VERSION" "docker-compose-plugin=$COMPOSE_VERSION"
 sudo -n apt-mark hold docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin >/dev/null
@@ -120,9 +132,14 @@ compose="${compose#v}"
 [ "$client" = "$want_engine" ] || fail "the Docker client is ${client:-unknown}, pinned $want_engine"
 [ "$compose" = "$want_compose" ] || fail "Docker Compose is ${compose:-unknown}, pinned $want_compose"
 
-# ---- no Docker process listens on a network address (the engine answers on its local socket only)
-if sudo -n ss -ltnp | grep -q '"docker'; then       # a listener whose process is named docker-anything
-  fail "the Docker daemon listens on a network port"
-fi
+# ---- nothing but sshd listens on a network address (the engine answers on its local socket only). A check that cannot run is a failure, not a pass.
+# Allowed besides sshd: the system resolver on its two loopback addresses (systemd-resolve, whose name ss cuts at 15 characters). Everything else is refused, whatever its name.
+listeners="$(sudo -n ss -ltnp)" || fail "the check of what listens could not run"
+unexpected="$(printf '%s\n' "$listeners" | awk '
+  $1 != "LISTEN" { next }
+  $6 ~ /"sshd"/ { next }
+  $6 ~ /"systemd-resolve"/ && $4 ~ /^127\.0\.0\.5[34]:53$/ { next }
+  { print $4, ($6 == "" ? "(no process)" : $6) }')"
+[ -z "$unexpected" ] || fail "something other than sshd listens on a network address: $unexpected"
 
 printf 'docker engine %s, compose %s, %s, ssh the only open port; docker is ready\n' "$server" "$compose" "$(python3 -V)"

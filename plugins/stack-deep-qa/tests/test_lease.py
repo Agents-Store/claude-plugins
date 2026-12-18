@@ -4156,10 +4156,12 @@ class DockerHostCreate(DockerHostBase):
         self.assertEqual(entry["surface"], "security")                                             # an existing ledger surface
         self.assertAlmostEqual(entry["eur"], 4 * 0.077)
         self.assertEqual(entry["detail"]["lease"], "lease-1a2b3c4d")
+        self.assertEqual(entry["detail"]["purpose"], "docker-host")                                 # the report's machine table tells a Docker host from an Android lease by this
 
     def test_an_android_lease_record_is_what_it_was(self):
         self.create()
         rec = self.record()
+        self.assertNotIn("purpose", self.ledger_entries("lease.created")[0]["detail"])              # and an Android entry carries none either
         self.assertNotIn("purpose", rec)                                                           # an absent purpose is the Android one
         self.assertNotIn("engine", rec)
         self.assertEqual(rec["surface"], "android")
@@ -4308,6 +4310,7 @@ class DockerHostLifecycle(DockerHostBase):
         self.assertIsNotNone(self.record()["deleted_at"])
         entry, = self.ledger_entries("lease.deleted")
         self.assertEqual(entry["surface"], "security")                                             # the record's own surface
+        self.assertEqual(entry["detail"]["purpose"], "docker-host")
 
     def test_the_deadline_timer_deletes_a_docker_host_by_itself(self):
         self.host()
@@ -4350,14 +4353,18 @@ class PrepareDockerScript(unittest.TestCase):
         engine_ver = pins["packages"]["docker-ce"]
         settings = {"STUB_FPR": self.FPR, "STUB_SERVER": engine_ver.split(":", 1)[1].split("-", 1)[0], "STUB_CLIENT": engine_ver.split(":", 1)[1].split("-", 1)[0],
                     "STUB_COMPOSE": pins["packages"]["docker-compose-plugin"].split("-", 1)[0], "STUB_PUB_COUNT": "1", "STUB_PORTS": "", "STUB_UFW_EXTRA": "",
-                    "STUB_CODENAME": "noble", "STUB_ID": "ubuntu"}
+                    "STUB_CODENAME": "noble", "STUB_ID": "ubuntu", "STUB_UPDATE_FAILS": "0", "STUB_SS_FAIL": ""}
         settings.update(overrides)
         for package, version in pins["packages"].items():
             (folder / ("pkg-" + package)).write_text(overrides.get("pkg:" + package, version))
+        (folder / "update-fails").write_text(settings["STUB_UPDATE_FAILS"])
         (folder / "os-release").write_text("ID=%s\nVERSION_CODENAME=%s\n" % (settings["STUB_ID"], settings["STUB_CODENAME"]))
         scripts = {
             "sudo": 'if [ "$1" != "-n" ]; then printf "%s\\n" "sudo-without-n $*" >> "$STUB_LOG"; exit 1; fi\nshift\nprintf "%s\\n" "sudo $*" >> "$STUB_LOG"\n'
-                    'case "$1" in\n  docker|ufw|ss) exec "$@" ;;\n  tee) cat > "$STUB_WRITTEN/$(basename "$2")" ;;\nesac\nexit 0\n',
+                    'case "$1" in\n  docker|ufw|ss) exec "$@" ;;\n  tee) cat > "$STUB_WRITTEN/$(basename "$2")" ;;\n'
+                    '  env) case "$*" in *"apt-get "*" update"*) n="$(cat "$STUB_DIR/update-fails")"\n'
+                    '    if [ "$n" -gt 0 ]; then echo $((n - 1)) > "$STUB_DIR/update-fails"; exit 100; fi ;; esac ;;\nesac\nexit 0\n',
+            "sleep": "exit 0\n",
             "curl": 'printf "%s\\n" "curl $*" >> "$STUB_LOG"\nwhile [ $# -gt 0 ]; do if [ "$1" = -o ]; then out="$2"; shift; fi; shift; done\nprintf "KEY\\n" > "$out"\n',
             "gpg": 'printf "%s\\n" "gpg $*" >> "$STUB_LOG"\ncase "$*" in\n  *--show-keys*)\n    n=0; while [ "$n" -lt "$STUB_PUB_COUNT" ]; do\n'
                    '      echo "pub:-:4096:1:8D81803C0EBFCD88:1487788586:::-:::escaESCA::::::23::0:"; echo "fpr:::::::::$STUB_FPR:"\n'
@@ -4369,7 +4376,7 @@ class PrepareDockerScript(unittest.TestCase):
                       '  "compose version --short") echo "$STUB_COMPOSE" ;;\nesac\nexit 0\n',
             "ufw": 'if [ "$1" = status ]; then printf "Status: active\\nDefault: deny (incoming), allow (outgoing), disabled (routed)\\n\\nTo   Action   From\\n--   ------   ----\\n'
                    '22/tcp                     ALLOW IN    Anywhere\\n22/tcp (v6)                ALLOW IN    Anywhere (v6)\\n%s" "$STUB_UFW_EXTRA"; fi\nexit 0\n',
-            "ss": 'printf "State  Recv-Q Send-Q Local Address:Port Peer Address:Port Process\\nLISTEN 0 128 ' + ANY_ADDRESS + ":22 " + ANY_ADDRESS + ':* users:((\\"sshd\\",pid=1,fd=3))\\n%s" "$STUB_PORTS"\n',
+            "ss": '[ -z "$STUB_SS_FAIL" ] || exit 1\nprintf "State  Recv-Q Send-Q Local Address:Port Peer Address:Port Process\\nLISTEN 0 128 ' + ANY_ADDRESS + ":22 " + ANY_ADDRESS + ':* users:((\\"sshd\\",pid=1,fd=3))\\n%s" "$STUB_PORTS"\n',
         }
         if overrides.get("old_python"):
             scripts["python3"] = "exit 1\n"
@@ -4419,17 +4426,24 @@ class PrepareDockerScript(unittest.TestCase):
         self.assertIn("URIs: https://download.docker.com/linux/ubuntu", written["docker.sources"])
         self.assertIn("Suites: noble", written["docker.sources"])
 
+    def test_the_pin_check_reads_each_assignment_so_a_swap_fails(self):
+        pins = self.pins()
+        text = DOCKER_SCRIPT.read_text()
+        engine, buildx = pins["packages"]["docker-ce"], pins["packages"]["docker-buildx-plugin"]
+        swapped = text.replace("ENGINE_VERSION='%s'" % engine, "ENGINE_VERSION='@'").replace("BUILDX_VERSION='%s'" % buildx, "BUILDX_VERSION='%s'" % engine).replace("ENGINE_VERSION='@'", "ENGINE_VERSION='%s'" % buildx)
+        self.assertNotEqual(swapped, text)
+        self.assertNotEqual(pin_assignment_problems(swapped, pins), [])                                     # the old check only looked for the strings somewhere in the file
+        self.assertNotEqual(pin_assignment_problems(text.replace("SUITE='noble'", "SUITE='jammy'"), pins), [])
+        self.assertNotEqual(pin_assignment_problems(text.replace("KEY_FINGERPRINT='", "KEY_FINGERPRINT='0"), pins), [])
+        self.assertNotEqual(pin_assignment_problems(text.replace("COMPOSE_VERSION='", "#COMPOSE_VERSION='"), pins), [])
+
     def test_prepare_docker_pins_and_checks_versions(self):
         pins = self.pins()
         text = DOCKER_SCRIPT.read_text()
-        for package, version in pins["packages"].items():
-            self.assertIn("'%s'" % version, text, package)                                               # every pinned version is written in the script, as the lock has it
-        self.assertIn("'%s'" % pins["key_fingerprint"], text)
-        self.assertIn(pins["repository"], text)
-        self.assertIn(pins["key_url"], text)
+        self.assertEqual(pin_assignment_problems(text, pins), [])                                           # every NAME='value' line says what the lock says for that package
         done, log, _folder = self.run_script()
         self.assertEqual(done.returncode, 0, done.stderr)
-        installs = [line for line in log if line.startswith("sudo apt-get install") and "docker-ce" in line]
+        installs = [line for line in log if " apt-get " in line and " install " in line and "docker-ce" in line]
         self.assertEqual(len(installs), 1, log)
         for package, version in pins["packages"].items():
             self.assertIn("%s=%s" % (package, version), installs[0], package)                            # exact versions, no range and no `latest`
@@ -4473,12 +4487,52 @@ class PrepareDockerScript(unittest.TestCase):
                 done, _log, _folder = self.run_script(**change)
                 self.assertNotEqual(done.returncode, 0, done.stdout)
 
+    def test_every_apt_call_waits_for_the_dpkg_lock_and_is_not_interactive(self):
+        done, log, _folder = self.run_script()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        apt = [line for line in log if "apt-get" in line]
+        self.assertGreaterEqual(len(apt), 4, log)                                                           # two updates and two installs
+        for line in apt:
+            self.assertTrue(line.startswith("sudo env DEBIAN_FRONTEND=noninteractive "), line)               # sudo drops the caller's environment: the variable is set after it
+            self.assertIn(" NEEDRESTART_MODE=a ", line)
+            self.assertIn(" apt-get -o DPkg::Lock::Timeout=300 ", line)                                      # a lock held by unattended-upgrades or cloud-init is waited for
+        self.assertNotRegex("\n".join(log), r"(?m)^sudo apt-get")
+        self.assertEqual(sum(" update" in line for line in apt), 2)
+        self.assertEqual(sum(" install " in line for line in apt), 2)
+        self.assertNotIn("DEBIAN_FRONTEND", DOCKER_SCRIPT.read_text().split("apt_get()")[0].split("set -euo pipefail")[1])      # no export that sudo would drop
+
+    def test_apt_update_is_tried_again_while_the_lists_lock_is_held_and_gives_up(self):
+        done, log, _folder = self.run_script(STUB_UPDATE_FAILS="2")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertGreaterEqual(sum(" update" in line for line in log if "apt-get" in line), 4)               # two refused tries, then both updates
+        done, log, folder = self.run_script(STUB_UPDATE_FAILS="1000")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertLess(sum(" update" in line for line in log if "apt-get" in line), 30)                      # bounded
+        self.assertFalse([line for line in log if "docker-ce" in line])
+        self.assertFalse((folder / "written" / "docker.sources").exists())
+
+    def test_the_listener_check_fails_closed_and_names_what_it_allows(self):
+        sshd = 'LISTEN 0 128 [::]:22 [::]:* users:(("sshd",pid=1,fd=4))\n'
+        resolver = "LISTEN 0 4096 " + LOOPBACK[:-1] + "53:53 0.0.0.0:* users:((\"systemd-resolve\",pid=2,fd=14))\n"
+        done, _log, _folder = self.run_script(STUB_PORTS=sshd + resolver)
+        self.assertEqual(done.returncode, 0, done.stderr)                                                    # sshd and the loopback resolver are the two allowed
+        for label, change in (("ss fails", {"STUB_SS_FAIL": "1"}),
+                              ("a web server", {"STUB_PORTS": 'LISTEN 0 511 *:80 *:* users:(("nginx",pid=3,fd=6))\n'}),
+                              ("an unnamed process", {"STUB_PORTS": "LISTEN 0 511 *:8080 *:*\n"}),
+                              ("the resolver on every address", {"STUB_PORTS": 'LISTEN 0 4096 *:53 *:* users:(("systemd-resolve",pid=2,fd=14))\n'}),
+                              ("a docker proxy", {"STUB_PORTS": 'LISTEN 0 4096 *:9000 *:* users:(("docker-proxy",pid=9,fd=7))\n'}),
+                              ("the engine", {"STUB_PORTS": 'LISTEN 0 4096 *:4444 *:* users:(("dockerd",pid=9,fd=7))\n'})):
+            with self.subTest(label):
+                done, _log, _folder = self.run_script(**change)
+                self.assertNotEqual(done.returncode, 0, done.stdout)
+                self.assertNotIn("docker is ready", done.stdout)
+
     def test_the_login_joins_the_docker_group_and_python_and_git_are_installed(self):
         done, log, _folder = self.run_script()
         self.assertEqual(done.returncode, 0, done.stderr)
         text = "\n".join(log)
         self.assertRegex(text, r"usermod -aG docker \S+")                                                    # the ssh user, whoever the image made it
-        prerequisites = next(line for line in log if line.startswith("sudo apt-get install") and "docker-ce" not in line)
+        prerequisites = next(line for line in log if " apt-get " in line and " install " in line and "docker-ce" not in line)
         for package in ("python3", "git", "ufw", "curl", "gnupg", "ca-certificates"):
             self.assertRegex(prerequisites, r"(?<![\w-])%s(?![\w-])" % package)
         done, _log, _folder = self.run_script(old_python=True)
@@ -4497,6 +4551,18 @@ class PrepareDockerScript(unittest.TestCase):
         self.assertNotRegex(text, r"\btar\b")
         self.assertNotRegex(text, r"sudo (?!-n\b)")                                                              # every privileged command is `sudo -n`: nothing waits for a password
         self.assertNotRegex(text, "cur" + r"l[^\n]*\|\s*(ba)?sh", "a download is never piped into a shell")
+
+
+def pin_assignment_problems(text, pins):
+    """The `NAME='value'` lines of the script that disagree with the lock entry: each variable is checked against its own package (a swap of two values is a problem),
+    and a line that is commented out or missing is one too."""
+    wanted = {"ENGINE_VERSION": pins["packages"]["docker-ce"], "CONTAINERD_VERSION": pins["packages"]["containerd.io"],
+              "BUILDX_VERSION": pins["packages"]["docker-buildx-plugin"], "COMPOSE_VERSION": pins["packages"]["docker-compose-plugin"],
+              "KEY_FINGERPRINT": pins["key_fingerprint"], "REPOSITORY": pins["repository"], "KEY_URL": pins["key_url"], "SUITE": pins["suite"], "COMPONENT": pins["component"]}
+    problems = [name for name, value in wanted.items() if re.search(r"(?m)^%s='%s'$" % (name, re.escape(value)), text) is None]
+    if pins["packages"]["docker-ce"] != pins["packages"]["docker-ce-cli"]:
+        problems.append("client and daemon differ")
+    return problems
 
 
 def LOCK_NOW():

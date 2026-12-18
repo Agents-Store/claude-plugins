@@ -792,7 +792,7 @@ def log(root: Path, run_id: str, event: str, record: Mapping[str, Any], eur: flo
     """One `lease.created` or `lease.deleted` ledger entry through the guard, on the lease record's own surface (`android` for a record that names none), with `eur` and a detail with no secret."""
     if event not in ("lease.created", "lease.deleted"):
         raise ValueError("a lease event is lease.created or lease.deleted")
-    detail = {k: record.get(k) for k in ("kind", "zone", "offer", "server_id", "deadline_at", "created_at", "deleted_at", "state")
+    detail = {k: record.get(k) for k in ("kind", "purpose", "zone", "offer", "server_id", "deadline_at", "created_at", "deleted_at", "state")
               if record.get(k) is not None}
     detail["lease"] = record.get("id")
     argv = guard_argv("--root", str(root), "ledger", "append", "--run", run_id, "--event", event, "--surface", record.get("surface") or "android",
