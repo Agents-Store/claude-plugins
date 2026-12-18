@@ -196,7 +196,7 @@ _NPX_CALL = _NPX_VALUE | frozenset(("-c", "--call"))      # `-c STRING` runs STR
 # (`tests/test_hook_guard.py` compares them). The options that take a value stand before the subcommand (`npm --prefix app exec nuclei`, `pnpm --filter web nuclei`).
 _NPM_VALUE = frozenset(("--prefix", "-C", "-w", "--workspace", "--userconfig", "--globalconfig", "--registry", "--cache", "--loglevel", "--otp", "--tag", "--before",
                        "--script-shell", "--scope", "--location"))
-_BUN_VALUE = frozenset(("--cwd", "--config", "-c", "--env-file", "--tsconfig-override", "--define", "-d", "--loader", "-l", "--preload", "-r", "--port"))
+_BUN_VALUE = frozenset(("--cwd", "--config", "-c", "--env-file", "--tsconfig-override", "--define", "-d", "--loader", "-l", "--preload", "-r", "--port", "--filter", "-F"))
 _DENO_VALUE = frozenset(("-c", "--config", "--import-map", "--lock", "--cert", "--location", "--seed", "--v8-flags", "-L", "--log-level", "--preload", "--require", "--ext"))
 _PM_VALUE = frozenset(("-C", "--dir", "-F", "--filter", "--filter-prod", "--reporter", "--workspace-concurrency", "--loglevel", "--registry", "--prefix", "--store-dir",
                        "--virtual-store-dir", "--network-concurrency", "--cwd", "--modules-folder", "--cache-folder", "--global-folder", "--link-folder", "--mutex",
@@ -215,6 +215,11 @@ _YARN_COMMANDS = frozenset((
     "prune", "publish", "rebuild", "remove", "run", "search", "set", "stage", "start", "tag", "team", "test", "unlink", "unplug", "up", "upgrade", "upgrade-interactive", "version",
     "versions", "why", "workspace", "workspaces"))
 _BIN_WORD_RE = re.compile(r"[\w.@+:/-]+")
+_BUN_COMMANDS = frozenset((
+    "x", "run", "install", "i", "add", "a", "remove", "rm", "update", "upgrade", "link", "unlink", "pm", "build", "test", "init", "create", "c", "repl", "outdated", "audit", "why",
+    "patch", "publish", "info", "exec", "dev", "start", "pack", "completions", "feedback", "help", "ci"))
+_YARN_FOREACH_VALUE = frozenset(("--from", "--include", "--exclude", "-j", "--jobs"))
+_SOURCE_SUFFIXES = (".js", ".mjs", ".cjs", ".ts", ".mts", ".py", ".sh")
 # `env -S` and every abbreviation GNU env accepts of `--split-string` (`--s` is the shortest: no other long option of env starts with an `s`), spaced or with `=`
 _ENV_SPLIT = frozenset(("-S",) + tuple("--split-string"[:n] for n in range(3, len("--split-string") + 1)))
 _COMMAND_VALUE = frozenset(("-c", "--command"))           # `su`, `script` and `flock` run STRING in a shell
@@ -437,6 +442,12 @@ def _package_tool(spec: str) -> str:
     return _base(_VERSION_SPLIT_RE.sub("", spec))
 
 
+def _reread_program(tool: str) -> bool:
+    """Whether the program a package runner starts is read again as if it were typed (a shell with its `-c` string, an interpreter with its module, a launcher, a container engine):
+    every program the reader looks through, but a scanner, which is already named."""
+    return _program_name(tool) and tool not in TOOL_MIN_CLASS and tool not in ZAP_IMAGE_ALIASES
+
+
 def _runner_options(words: List[str], i: int, name: str) -> Optional[Tuple[int, FrozenSet[str]]]:
     """For a package runner that reads like `npx` (`npx`, `bunx`, `npm exec`, `npm x`, `bun x`): the index of the first word after the runner's own words, and the options that
     take a value there; None when `words[i]` is no such runner (`npm install`, `bun run`, a bare `npm`)."""
@@ -454,27 +465,81 @@ def _runner_options(words: List[str], i: int, name: str) -> Optional[Tuple[int, 
 
 
 def _deno_specifier(words: List[str], i: int) -> Optional[int]:
-    """The index of the `npm:PACKAGE` or `jsr:PACKAGE` word that `deno [options] run [options] SPECIFIER` runs, or None."""
+    """The index of the word that `deno [options] run [options] npm:PACKAGE` (or `jsr:PACKAGE`) and `deno [options] x [options] PACKAGE` run, or None."""
     j = _skip_options(words, i + 1, _DENO_VALUE)
-    if j >= len(words) or words[j] != "run":
+    if j >= len(words) or words[j] not in ("run", "x"):
         return None
     k = _skip_options(words, j + 1, _DENO_VALUE)
-    if k < len(words) and words[k][:4].lower() in ("npm:", "jsr:") and words[k][4:].lstrip("/"):
-        return k
-    return None
+    if k >= len(words):
+        return None
+    if words[k][:4].lower() in ("npm:", "jsr:"):
+        return k if words[k][4:].lstrip("/") else None
+    return k if words[j] == "x" else None
 
 
-def _deno_package(specifier: str) -> str:
-    """The package a `npm:` or `jsr:` specifier runs, without scope, version or subpath: `npm:@scope/name@1/bin` gives `name`."""
-    spec = specifier[4:].lstrip("/")
-    return _package_tool("/".join(spec.split("/")[:2]) if spec.startswith("@") else spec.split("/", 1)[0])
+def _deno_package(word: str) -> str:
+    """The program a `deno run` or `deno x` word starts: `npm:@scope/name@1` gives `name`; with a subpath (`npm:name/bin`, `jsr:@std/x/tool.ts`) the package, unless the package is no
+    tool and a segment of the subpath is one (the bin the subpath names)."""
+    if word[:4].lower() not in ("npm:", "jsr:"):
+        return _package_tool(word)
+    parts = word[4:].lstrip("/").split("/")
+    cut = 2 if parts[0].startswith("@") else 1
+    package = _package_tool("/".join(parts[:cut]))
+    if package in TOOL_MIN_CLASS:
+        return package
+    for segment in parts[cut:]:
+        name = _base(segment)
+        for suffix in _SOURCE_SUFFIXES:
+            if name.endswith(suffix):
+                name = name[:-len(suffix)]
+        if name in TOOL_MIN_CLASS:
+            return name
+    return package
 
 
-def _bare_bin(words: List[str], i: int, name: str) -> Optional[int]:
-    """The index of the bin that `pnpm [options] BIN` or `yarn [options] BIN` runs: the first word after the options, when it is no subcommand of the package manager."""
-    j = _skip_options(words, i + 1, _PM_VALUE)
-    if j < len(words) and _BIN_WORD_RE.fullmatch(words[j]) and words[j] not in (_PNPM_COMMANDS if name == "pnpm" else _YARN_COMMANDS):
-        return j
+def _bun_bin(words: List[str], i: int) -> Optional[int]:
+    """The index of the word `bun [options] run [options] BIN` or `bun [options] BIN` starts (a script, a file or a bin of `node_modules/.bin`), or None: `x` and the subcommands are no bin."""
+    j = _skip_options(words, i + 1, _BUN_VALUE)
+    if j < len(words) and words[j] == "run":
+        j = _skip_options(words, j + 1, _BUN_VALUE)
+    elif j < len(words) and words[j] in _BUN_COMMANDS:
+        return None
+    return j if j < len(words) and _BIN_WORD_RE.fullmatch(words[j]) else None
+
+
+def _yarn_command(words: List[str], k: int) -> Optional[int]:
+    """The bin of a yarn command that stands at `words[k]` inside a workspace form: `run BIN`, `exec BIN`, or a bare bin that is no subcommand."""
+    if k >= len(words):
+        return None
+    if words[k] in ("run", "exec"):
+        j = _skip_options(words, k + 1, _PM_VALUE)
+        return j if j < len(words) else None
+    return k if _BIN_WORD_RE.fullmatch(words[k]) and words[k] not in _YARN_COMMANDS else None
+
+
+def _pm_bin(words: List[str], i: int, name: str) -> Optional[Tuple[int, bool]]:
+    """The index of the bin that `pnpm` or `yarn` runs: after `dlx` or `exec`, after `yarn run`, in the Berry forms (`yarn workspace W [run|exec] BIN`,
+    `yarn workspaces foreach [options] [run|exec] BIN`), or the first word after the options when it is no subcommand of the package manager. The flag says that the word is
+    a package spec (after `dlx` and `exec`: `@scope/name@1`), not the path or the name of a bin."""
+    sub = _skip_options(words, i + 1, _PM_VALUE)
+    if sub >= len(words):
+        return None
+    word = words[sub]
+    if word in ("dlx", "exec"):
+        j = _skip_options(words, sub + 1, _NPX_VALUE)
+        return (j, True) if j < len(words) else None
+    if name == "yarn":
+        if word == "run":
+            j = _skip_options(words, sub + 1, _PM_VALUE)
+            return (j, False) if j < len(words) else None
+        if word == "workspace":
+            k = _yarn_command(words, sub + 2)
+            return (k, False) if k is not None else None
+        if word == "workspaces" and sub + 1 < len(words) and words[sub + 1] == "foreach":
+            k = _yarn_command(words, _skip_options(words, sub + 2, _PM_VALUE | _YARN_FOREACH_VALUE))
+            return (k, False) if k is not None else None
+    if _BIN_WORD_RE.fullmatch(word) and word not in (_PNPM_COMMANDS if name == "pnpm" else _YARN_COMMANDS):
+        return sub, False
     return None
 
 
@@ -655,21 +720,39 @@ def _resolve(words: List[str]) -> Tuple[Optional[str], Optional[int], bool]:
             j, options = _scan_options(words, runner[0], runner[1])
             if any(o[0] in ("-c", "--call") for o in options):    # options of npx itself, not of the tool it runs
                 return _UNREADABLE, None, rewritten
+            if j < len(words) and _reread_program(_package_tool(words[j])):
+                words[j] = _package_tool(words[j])                # the program a runner starts is read as if it were typed
+                i = j
+                continue
             return (_package_tool(words[j]) if j < len(words) else name), None, rewritten
-        if name == "deno" and _deno_specifier(words, i) is not None:       # `deno run npm:PACKAGE`, `deno run jsr:PACKAGE`
-            return _deno_package(words[_deno_specifier(words, i)]), None, rewritten    # type: ignore[index]
+        target: Optional[int] = None
+        tool: Optional[str] = None
+        if name == "deno" and _deno_specifier(words, i) is not None:       # `deno run npm:PACKAGE`, `deno run jsr:PACKAGE`, `deno x PACKAGE`
+            target = _deno_specifier(words, i)
+            tool = _deno_package(words[target])                            # type: ignore[index]
+        elif name == "bun" and _bun_bin(words, i) is not None:             # `bun run BIN`, `bun BIN`: read when the bin is a program the reader knows
+            target = _bun_bin(words, i)
+            tool = _package_tool(words[target])                            # type: ignore[index]
+            if not _program_name(tool):
+                target = tool = None
+        elif name in ("pnpm", "yarn"):
+            found_bin = _pm_bin(words, i, name)                            # `pnpm BIN`, `yarn BIN`, `pnpm dlx BIN`, `yarn run BIN`, `yarn workspace W BIN`, ...
+            target = found_bin[0] if found_bin is not None else None
+            tool = (_package_tool(words[target]) if found_bin[1] else _base(words[target])) if found_bin is not None else None   # type: ignore[index]
+        if tool is not None and target is not None:
+            if _reread_program(tool):
+                words[target] = tool
+                i = target
+                continue
+            return tool, None, rewritten
         if name in ("pnpm", "yarn"):
-            sub = _skip_options(words, i + 1, _PM_VALUE)
-            if sub < len(words) and (words[sub] in ("dlx", "exec") or (name == "yarn" and words[sub] == "run")):
-                if words[sub] == "run":                           # `yarn run BIN`
-                    return (_base(words[sub + 1]) if sub + 1 < len(words) else name), None, rewritten
-                j = _skip_options(words, sub + 1, _NPX_VALUE)
-                return (_package_tool(words[j]) if j < len(words) else name), None, rewritten
-            if _bare_bin(words, i, name) is not None:             # `pnpm nuclei`, `yarn nuclei`: a bin, not a subcommand
-                return _base(words[_bare_bin(words, i, name)]), None, rewritten    # type: ignore[index]
             return name, i, rewritten
         if name == "pipx" and i + 1 < len(words) and words[i + 1] == "run":
             j = _skip_options(words, i + 2, _PIPX_VALUE)
+            if j < len(words) and _reread_program(_package_tool(words[j])):
+                words[j] = _package_tool(words[j])
+                i = j
+                continue
             return (_package_tool(words[j]) if j < len(words) else name), None, rewritten
         if name == "uv" and i + 1 < len(words):                  # `uv run [options] COMMAND ...` runs COMMAND
             j = _skip_options(words, i + 1, _UV_RUN_VALUE)
@@ -686,6 +769,10 @@ def _resolve(words: List[str]) -> Tuple[Optional[str], Optional[int], bool]:
                 continue
         if name == "uvx" or (name == "uv" and words[i + 1:i + 3] == ["tool", "run"]):
             j = _skip_options(words, i + (1 if name == "uvx" else 3), _UVX_VALUE)
+            if j < len(words) and _reread_program(_package_tool(words[j])):
+                words[j] = _package_tool(words[j])
+                i = j
+                continue
             return (_package_tool(words[j]) if j < len(words) else name), None, rewritten
         if _PYTHON_RE.fullmatch(name):
             program, script = _python_at(words, i)

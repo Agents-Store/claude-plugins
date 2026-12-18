@@ -77,7 +77,7 @@ class HookGuard(unittest.TestCase):
         self.assertEqual(guard.AMBIGUOUS_NAMES, tools.AMBIGUOUS_NAMES)
         for name in ("_NPX_VALUE", "_NPX_CALL", "_ENV_SPLIT", "_PIPX_VALUE", "_UVX_VALUE", "_PYTHON_VALUE",
                      "_DOCKER_VALUE", "_DOCKER_GLOBAL_VALUE", "_COMMAND_VALUE", "_UV_RUN_VALUE", "_POETRY_VALUE",
-                     "_NPM_VALUE", "_BUN_VALUE", "_DENO_VALUE", "_PM_VALUE", "_PNPM_COMMANDS", "_YARN_COMMANDS"):             # plan 6, task 1: the package-runner tables
+                     "_NPM_VALUE", "_BUN_VALUE", "_DENO_VALUE", "_PM_VALUE", "_PNPM_COMMANDS", "_YARN_COMMANDS", "_BUN_COMMANDS", "_YARN_FOREACH_VALUE", "_SOURCE_SUFFIXES"):             # plan 6, task 1: the package-runner tables
             self.assertEqual(getattr(guard, name), getattr(tools, name), name)
         self.assertEqual(guard._MAX_UNWRAP, tools._MAX_UNWRAP)
         self.assertEqual(guard._PYTHON_RE.pattern, tools._PYTHON_RE.pattern)
@@ -563,6 +563,44 @@ class HookGuard(unittest.TestCase):
             self.assertEqual(guard.direct_attack(shlex.join(argv)), tool, argv)
             self.assertEqual(tools.required_class(list(argv)), tools.TOOL_MIN_CLASS[tool], argv)
 
+    def test_a_program_a_package_runner_starts_is_read_as_if_typed_directly(self):        # plan 6, task 1, fix round 1 (H1 inherited from base)
+        from test_tools import Tools as ToolsTests
+        for prefix in ToolsTests.RUNNER_PREFIXES:
+            for direct in ToolsTests.DIRECT_PROGRAMS:
+                if prefix[0] in ("pnpm", "yarn", "bun") and prefix[-1] in ("pnpm", "yarn", "bun") and direct[0] in (guard._PNPM_COMMANDS | guard._YARN_COMMANDS):
+                    continue
+                self.assertEqual(decision(shlex.join(prefix + direct)), decision(shlex.join(direct)), prefix + direct)
+        for command in ("npm exec -- sh -c 'nuclei -u x'", "bun x sh -c 'nuclei -u x'", "pnpm sh -c 'nuclei -u x'", "yarn bash -c 'nuclei -u x'", "npm exec -- pypy3 -m schemathesis",
+                        "npx sh -c 'nuclei -u x'", "pnpm dlx sh -c 'nuclei -u x'", "uvx sh -c 'nuclei -u x'", "npx python3 -m schemathesis", "pipx run sh -c 'nuclei -u x'",
+                        "npx env nuclei", "npx timeout 5 nuclei", "npx docker run --rm img nuclei", "deno x sh -c 'nuclei -u x'", "bun run sh -c 'nuclei -u x'", "bun sh -c 'nuclei'",
+                        "npx -y bash -c 'echo hi; nuclei'", "npx sh <<< 'nuclei -u x'"):
+            self.assertEqual(decision(command), "deny", command)
+        for command in ("npm exec -- sh -c 'echo hi'", "npx python3 -c 'print(1)'", "pnpm sh -c 'echo hi'", "npx env A=1 prettier x", "yarn bash -c 'echo hi'", "bun x sh -c 'ls'"):
+            self.assertIsNone(decision(command), command)
+
+    def test_deno_x_bun_run_and_bun_bin_start_the_named_tool(self):
+        for command in ("deno x nuclei", "deno x npm:nuclei@1 -u x", "deno -q x -A sqlmap@1", "deno x cats", "bun run nuclei", "bun run --bun sqlmap", "bun --cwd app run ffuf", "bun nuclei -u x",
+                        "bun ./node_modules/.bin/nuclei", "bun run cats", "bun cats", "sudo -u qa bun run nuclei", "env A=1 deno x nuclei"):
+            self.assertEqual(decision(command), "deny", command)
+        for command in ("bun run build", "bun run dev --port 3000", "bun server.ts", "bun test", "bun run", "bun --version", "deno x", "deno x prettier --check .", "bun run lint",
+                        "bun install nuclei", "bun add nuclei", "bun run test"):
+            self.assertIsNone(decision(command), command)
+
+    def test_a_subpath_bin_of_a_deno_specifier_is_read(self):
+        for command in ("deno run npm:@scope/pkg/nuclei", "deno run npm:@scope/pkg/nuclei.js -u x", "deno run jsr:@std/x/sqlmap", "deno run npm:pkg/cats", "deno run -A npm:nuclei/bin"):
+            self.assertEqual(decision(command), "deny", command)
+        for command in ("deno run npm:@scope/pkg/lib/x.js", "deno run jsr:@std/http/file-server", "deno run npm:pkg/cats@1"):
+            self.assertIsNone(decision(command), command)
+
+    def test_yarn_run_skips_its_options_and_the_berry_workspace_forms_run_a_bin(self):
+        for command in ("yarn run --silent nuclei", "yarn workspace web nuclei", "yarn workspace web run sqlmap", "yarn workspace web exec nmap", "yarn workspaces foreach -A exec nuclei",
+                        "yarn workspaces foreach --include web -pt run sqlmap", "yarn workspaces foreach -A nuclei", "yarn --cwd app workspace web run nuclei",
+                        "yarn workspaces foreach -A --from web exec nuclei", "yarn workspace web run --silent nuclei"):
+            self.assertEqual(decision(command), "deny", command)
+        for command in ("yarn run --silent", "yarn run --silent build", "yarn workspace web add nuclei", "yarn workspace web", "yarn workspaces list", "yarn workspaces foreach -A run build",
+                        "yarn workspace web test", "yarn workspaces foreach -A exec prettier --check ."):
+            self.assertIsNone(decision(command), command)
+
     def test_npm_exec_and_npm_x_start_the_named_tool(self):
         for command in ("npm exec conformance -- server --url http://demo.example.test/mcp", "npm x nuclei", "npm exec --yes nuclei@1.2.3 -u x",
                         "npm exec -y @scope/dalfox@2", "npm exec --package foo -- sqlmap", "npm exec -- nuclei -u x", "npm --silent exec nuclei",
@@ -582,7 +620,7 @@ class HookGuard(unittest.TestCase):
                         "deno run -c deno.json --allow-read npm:ffuf@1 -w list", "deno -q run npm:nmap", "deno run npm:cats@1", "deno run jsr:@demo/cats@1",
                         "sudo deno run -A npm:nuclei", "env A=1 bun x nuclei"):
             self.assertEqual(decision(command), "deny", command)
-        for command in ("bun install", "bun x", "bun x prettier --check .", "bun run nuclei", "bun run build", "deno run script.ts", "deno run script.ts npm:nuclei",
+        for command in ("bun install", "bun x", "bun x prettier --check .", "bun run build", "deno run script.ts", "deno run script.ts npm:nuclei",
                         "deno test", "deno run npm:", "deno run npm:prettier", "deno run -A jsr:@std/http/file-server", "deno fmt"):
             self.assertIsNone(decision(command), command)
 

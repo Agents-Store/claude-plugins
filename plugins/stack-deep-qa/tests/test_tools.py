@@ -176,14 +176,51 @@ PACKAGE_RUNNER_FORMS = {
     ("pypy", "-m", "cats.cli", "run"): "cats",
     ("pypy3.10", "./bin/zap-baseline.py", "-t", "x"): "zap-baseline.py",
     ("pypy3", "-Im", "nuclei"): "nuclei",
+    # fix round 1: `deno x`, `bun run BIN`, `bun BIN`, a subpath bin, the options after `yarn run`, the Berry workspace forms
+    ("deno", "x", "nuclei"): "nuclei",
+    ("deno", "x", "npm:nuclei@1"): "nuclei",
+    ("deno", "-q", "x", "-A", "sqlmap@1"): "sqlmap",
+    ("bun", "run", "nuclei"): "nuclei",
+    ("bun", "run", "--bun", "sqlmap"): "sqlmap",
+    ("bun", "--cwd", "app", "run", "ffuf"): "ffuf",
+    ("bun", "nuclei", "-u", "x"): "nuclei",
+    ("bun", "./node_modules/.bin/nuclei"): "nuclei",
+    ("deno", "run", "npm:@scope/pkg/nuclei"): "nuclei",
+    ("deno", "run", "npm:@scope/pkg/nuclei.js"): "nuclei",
+    ("deno", "run", "jsr:@std/x/sqlmap"): "sqlmap",
+    ("deno", "run", "npm:pkg/cats@1"): "pkg",
+    ("deno", "run", "npm:pkg/cats"): "cats",
+    ("deno", "run", "npm:nuclei/bin"): "nuclei",
+    ("yarn", "run", "--silent", "nuclei"): "nuclei",
+    ("yarn", "workspace", "web", "nuclei"): "nuclei",
+    ("yarn", "workspace", "web", "run", "sqlmap"): "sqlmap",
+    ("yarn", "workspace", "web", "exec", "nmap"): "nmap",
+    ("yarn", "workspaces", "foreach", "-A", "exec", "nuclei"): "nuclei",
+    ("yarn", "workspaces", "foreach", "--include", "web", "-pt", "run", "sqlmap"): "sqlmap",
+    ("yarn", "workspaces", "foreach", "-A", "nuclei"): "nuclei",
+    # a program a runner starts is read as if it were typed: a shell with its string, an interpreter with its module
+    ("npm", "exec", "--", "sh", "-c", "nuclei -u x"): "sh",
+    ("bun", "x", "sh", "-c", "nuclei -u x"): "sh",
+    ("pnpm", "bash", "-c", "nuclei -u x"): "bash",
+    ("yarn", "bash", "-c", "nuclei -u x"): "bash",
+    ("npm", "exec", "--", "pypy3", "-m", "schemathesis"): "schemathesis",
+    ("npx", "python3", "-m", "schemathesis"): "schemathesis",
+    ("pnpm", "dlx", "sh", "-c", "nuclei -u x"): "sh",
+    ("uvx", "sh", "-c", "nuclei -u x"): "sh",
+    ("pipx", "run", "python3", "-m", "cats.cli"): "cats",
+    ("npx", "env", "A=1", "nuclei"): "nuclei",
+    ("npx", "timeout", "5", "cats"): "cats",
 }
 # the same runners with a command that is no tool: they stay the runner (nothing to start, or a subcommand of the package manager)
 PACKAGE_RUNNER_QUIET = {
     ("npm", "install"): "npm", ("npm", "run", "nuclei"): "npm", ("npm", "test"): "npm", ("npm", "exec"): "npm", ("npm", "x"): "npm", ("npm", "exec", "--yes"): "npm",
-    ("bun", "install"): "bun", ("bun", "x"): "bun", ("bun", "run", "nuclei"): "bun", ("bun", "x", "--bun"): "bun",
+    ("bun", "install"): "bun", ("bun", "x"): "bun", ("bun", "run", "build"): "bun", ("bun", "x", "--bun"): "bun", ("bun", "server.ts"): "bun", ("bun", "run"): "bun", ("bun", "test"): "bun",
+    ("bun", "--version"): "bun", ("bun", "run", "dev", "--port", "3000"): "bun",
     ("deno", "run", "script.ts", "npm:nuclei"): "deno", ("deno", "test"): "deno", ("deno", "run", "npm:"): "deno", ("deno", "run"): "deno",
     ("pnpm", "install"): "pnpm", ("pnpm", "add", "nuclei"): "pnpm", ("pnpm", "run", "nuclei"): "pnpm", ("pnpm", "test"): "pnpm", ("pnpm",): "pnpm",
     ("pnpm", "--filter", "web"): "pnpm", ("pnpm", "i"): "pnpm", ("pnpm", "exec"): "pnpm",
+    ("yarn", "workspace", "web", "add", "nuclei"): "yarn", ("yarn", "workspace", "web"): "yarn", ("yarn", "workspaces", "list"): "yarn", ("yarn", "workspaces", "foreach"): "yarn",
+    ("yarn", "run", "--silent"): "yarn", ("deno", "x"): "deno", ("deno", "run", "npm:@scope/pkg/lib/x.js"): "pkg",
     ("yarn", "add", "nuclei"): "yarn", ("yarn", "install"): "yarn", ("yarn",): "yarn", ("yarn", "--version"): "yarn", ("yarn", "workspaces", "list"): "yarn",
     ("pypy3", "-c", "print(1)"): "pypy3", ("pypy3",): "pypy3",
 }
@@ -196,6 +233,14 @@ PACKAGE_RUNNER_AMBIGUOUS = {
     ("deno", "run", "jsr:@demo/cats@1"): "cats",
     ("pypy3", "-m", "cats.cli", "run"): "cats",
     ("pypy", "-m", "conformance.cli"): "conformance",
+    ("npx", "python3", "-m", "cats.cli"): "cats",
+    ("npm", "exec", "--", "pypy3", "-m", "cats.cli"): "cats",
+    ("deno", "x", "cats@1"): "cats",
+    ("bun", "run", "cats"): "cats",
+    ("bun", "cats"): "cats",
+    ("deno", "run", "npm:pkg/cats"): "cats",
+    ("yarn", "run", "--silent", "cats"): "cats",
+    ("yarn", "workspace", "web", "cats"): "cats",
 }
 
 
@@ -285,6 +330,22 @@ class Tools(unittest.TestCase):
         for argv, tool in PACKAGE_RUNNER_QUIET.items():
             self.assertEqual(tool_of(list(argv)), tool, argv)
             self.assertEqual(tools.command_names(list(argv)), [tool], argv)
+
+    DIRECT_PROGRAMS = (["sh", "-c", "nuclei -u x"], ["bash", "-c", "echo hi"], ["python3", "-m", "cats.cli", "run"], ["python3", "-m", "schemathesis"], ["pypy3", "-m", "cats.cli"],
+                       ["python3", "-c", "print(1)"], ["python3", "script.py"], ["env", "nuclei"], ["env", "A=1", "cats"], ["timeout", "5", "cats"], ["nice", "-n", "5", "nmap"],
+                       ["docker", "run", "--rm", "img", "cats"], ["ssh", "host", "nuclei"], ["find", ".", "-exec", "cats", "{}", ";"], ["xargs", "cats"], ["docker", "run", "img", "sh", "-c", "nuclei"])
+    RUNNER_PREFIXES = (["npx"], ["npx", "-y"], ["bunx"], ["npm", "exec", "--"], ["npm", "x"], ["bun", "x"], ["deno", "x"], ["pnpm", "dlx"], ["pnpm", "exec"], ["pnpm"], ["yarn"],
+                       ["yarn", "dlx"], ["yarn", "run"], ["uvx"], ["pipx", "run"], ["bun", "run"], ["bun"], ["yarn", "workspace", "web"], ["yarn", "workspaces", "foreach", "-A", "exec"])
+
+    def test_a_program_a_package_runner_starts_is_read_as_if_typed_directly(self):       # plan 6, task 1, fix round 1: `npx sh -c 'nuclei'` is `sh -c 'nuclei'`
+        for prefix in self.RUNNER_PREFIXES:
+            for direct in self.DIRECT_PROGRAMS:
+                if prefix[0] in ("pnpm", "yarn", "bun") and prefix[-1] in ("pnpm", "yarn", "bun") and direct[0] in (tools._PNPM_COMMANDS | tools._YARN_COMMANDS):
+                    continue                                               # `pnpm env`, `yarn node`: a subcommand of the package manager, not a program
+                argv = prefix + direct
+                self.assertEqual(tool_of(argv), tool_of(direct), argv)
+                self.assertEqual(tools.command_names(argv), tools.command_names(direct), argv)
+                self.assertEqual(required_class(argv), required_class(direct), argv)
 
     def test_npm_exec_and_npm_x_start_the_named_tool(self):
         self.assertEqual(required_class(["npm", "exec", "conformance", "--", "server", "--url", DEMO_MCP_URL]), "active-scan")
