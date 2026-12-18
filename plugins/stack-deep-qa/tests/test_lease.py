@@ -4064,6 +4064,18 @@ DOCKER_SCRIPT = DEEPQA.parent / "assets/lease/prepare-docker.sh"
 ETC = "/etc"
 ANY_ADDRESS = "0.0.0." + "0"                       # written in pieces: the publication gate refuses a bound host port in a file, and these are test inputs
 LOOPBACK = "127.0.0." + "1"
+SS_HEADER = "State  Recv-Q Send-Q Local Address:Port Peer Address:Port Process\n"
+# What `ss -ltnp` prints as root on a stock Ubuntu 24.04 image (the stub resolver's first address carries `%lo`; sshd shares its sockets with systemd, which owns them first)
+STOCK_LISTENERS = (
+    'LISTEN 0 4096 ' + LOOPBACK[:-1] + '53%lo:53 ' + ANY_ADDRESS + ':* users:(("systemd-resolve",pid=612,fd=14))\n'
+    'LISTEN 0 4096 ' + LOOPBACK[:-1] + '54:53 ' + ANY_ADDRESS + ':* users:(("systemd-resolve",pid=612,fd=16))\n'
+    'LISTEN 0 4096 ' + ANY_ADDRESS + ':22 ' + ANY_ADDRESS + ':* users:(("sshd",pid=801,fd=3),("systemd",pid=1,fd=47))\n'
+    'LISTEN 0 4096 [::]:22 [::]:* users:(("sshd",pid=801,fd=4),("systemd",pid=1,fd=48))\n')
+# socket-activated ssh (ssh.socket) before any connection: only systemd holds the sockets
+SOCKET_ACTIVATED = (
+    'LISTEN 0 4096 ' + ANY_ADDRESS + ':22 ' + ANY_ADDRESS + ':* users:(("systemd",pid=1,fd=47))\n'
+    'LISTEN 0 4096 [::]:22 [::]:* users:(("systemd",pid=1,fd=48))\n')
+LOCK_MESSAGE = "E: Could not get lock (held by process 99 (apt-get))"
 
 
 def tcp_spellings(text):
@@ -4353,18 +4365,19 @@ class PrepareDockerScript(unittest.TestCase):
         engine_ver = pins["packages"]["docker-ce"]
         settings = {"STUB_FPR": self.FPR, "STUB_SERVER": engine_ver.split(":", 1)[1].split("-", 1)[0], "STUB_CLIENT": engine_ver.split(":", 1)[1].split("-", 1)[0],
                     "STUB_COMPOSE": pins["packages"]["docker-compose-plugin"].split("-", 1)[0], "STUB_PUB_COUNT": "1", "STUB_PORTS": "", "STUB_UFW_EXTRA": "",
-                    "STUB_CODENAME": "noble", "STUB_ID": "ubuntu", "STUB_UPDATE_FAILS": "0", "STUB_SS_FAIL": ""}
+                    "STUB_CODENAME": "noble", "STUB_ID": "ubuntu", "STUB_UPDATE_FAILS": "0", "STUB_SS_FAIL": "", "STUB_UPDATE_MESSAGE": LOCK_MESSAGE}
         settings.update(overrides)
         for package, version in pins["packages"].items():
             (folder / ("pkg-" + package)).write_text(overrides.get("pkg:" + package, version))
         (folder / "update-fails").write_text(settings["STUB_UPDATE_FAILS"])
+        (folder / "ss-output").write_text(SS_HEADER + overrides.get("ss_lines", STOCK_LISTENERS))
         (folder / "os-release").write_text("ID=%s\nVERSION_CODENAME=%s\n" % (settings["STUB_ID"], settings["STUB_CODENAME"]))
         scripts = {
             "sudo": 'if [ "$1" != "-n" ]; then printf "%s\\n" "sudo-without-n $*" >> "$STUB_LOG"; exit 1; fi\nshift\nprintf "%s\\n" "sudo $*" >> "$STUB_LOG"\n'
                     'case "$1" in\n  docker|ufw|ss) exec "$@" ;;\n  tee) cat > "$STUB_WRITTEN/$(basename "$2")" ;;\n'
                     '  env) case "$*" in *"apt-get "*" update"*) n="$(cat "$STUB_DIR/update-fails")"\n'
-                    '    if [ "$n" -gt 0 ]; then echo $((n - 1)) > "$STUB_DIR/update-fails"; exit 100; fi ;; esac ;;\nesac\nexit 0\n',
-            "sleep": "exit 0\n",
+                    '    if [ "$n" -gt 0 ]; then echo $((n - 1)) > "$STUB_DIR/update-fails"; echo "$STUB_UPDATE_MESSAGE" >&2; exit 100; fi ;; esac ;;\nesac\nexit 0\n',
+            "sleep": 'printf "%s\\n" "sleep $*" >> "$STUB_LOG"\n',
             "curl": 'printf "%s\\n" "curl $*" >> "$STUB_LOG"\nwhile [ $# -gt 0 ]; do if [ "$1" = -o ]; then out="$2"; shift; fi; shift; done\nprintf "KEY\\n" > "$out"\n',
             "gpg": 'printf "%s\\n" "gpg $*" >> "$STUB_LOG"\ncase "$*" in\n  *--show-keys*)\n    n=0; while [ "$n" -lt "$STUB_PUB_COUNT" ]; do\n'
                    '      echo "pub:-:4096:1:8D81803C0EBFCD88:1487788586:::-:::escaESCA::::::23::0:"; echo "fpr:::::::::$STUB_FPR:"\n'
@@ -4376,7 +4389,7 @@ class PrepareDockerScript(unittest.TestCase):
                       '  "compose version --short") echo "$STUB_COMPOSE" ;;\nesac\nexit 0\n',
             "ufw": 'if [ "$1" = status ]; then printf "Status: active\\nDefault: deny (incoming), allow (outgoing), disabled (routed)\\n\\nTo   Action   From\\n--   ------   ----\\n'
                    '22/tcp                     ALLOW IN    Anywhere\\n22/tcp (v6)                ALLOW IN    Anywhere (v6)\\n%s" "$STUB_UFW_EXTRA"; fi\nexit 0\n',
-            "ss": '[ -z "$STUB_SS_FAIL" ] || exit 1\nprintf "State  Recv-Q Send-Q Local Address:Port Peer Address:Port Process\\nLISTEN 0 128 ' + ANY_ADDRESS + ":22 " + ANY_ADDRESS + ':* users:((\\"sshd\\",pid=1,fd=3))\\n%s" "$STUB_PORTS"\n',
+            "ss": '[ -z "$STUB_SS_FAIL" ] || exit 1\ncat "$STUB_DIR/ss-output"\nprintf "%s" "$STUB_PORTS"\n',
         }
         if overrides.get("old_python"):
             scripts["python3"] = "exit 1\n"
@@ -4501,25 +4514,57 @@ class PrepareDockerScript(unittest.TestCase):
         self.assertEqual(sum(" install " in line for line in apt), 2)
         self.assertNotIn("DEBIAN_FRONTEND", DOCKER_SCRIPT.read_text().split("apt_get()")[0].split("set -euo pipefail")[1])      # no export that sudo would drop
 
-    def test_apt_update_is_tried_again_while_the_lists_lock_is_held_and_gives_up(self):
+    def test_apt_update_is_tried_again_only_while_a_lock_is_the_reason_and_gives_up(self):
+        def updates(log):
+            return [line for line in log if "apt-get" in line and " update" in line]
         done, log, _folder = self.run_script(STUB_UPDATE_FAILS="2")
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertGreaterEqual(sum(" update" in line for line in log if "apt-get" in line), 4)               # two refused tries, then both updates
+        self.assertEqual(len(updates(log)), 4)                                                              # two refused tries, then both updates
+        self.assertEqual(len([line for line in log if line.startswith("sleep")]), 2)
+        for line in updates(log):
+            self.assertIn(" --error-on=any", line)                                                            # a half-fetched index is an error, not a pass
+        for message in ("E: Unable to acquire the dpkg frontend lock (held by another process), is another process using it?", "E: Could not get lock (held by process 7)",
+                        "E: Unable to lock directory (held by another process)"):
+            done, log, _folder = self.run_script(STUB_UPDATE_FAILS="1", STUB_UPDATE_MESSAGE=message)
+            self.assertEqual(done.returncode, 0, (message, done.stderr))                                       # the three lock messages are tried again
         done, log, folder = self.run_script(STUB_UPDATE_FAILS="1000")
         self.assertNotEqual(done.returncode, 0)
-        self.assertLess(sum(" update" in line for line in log if "apt-get" in line), 30)                      # bounded
+        self.assertEqual(len(updates(log)), 10)                                                               # ten tries, no more
+        self.assertEqual(len([line for line in log if line.startswith("sleep")]), 9)                          # and no sleep after the last one
         self.assertFalse([line for line in log if "docker-ce" in line])
         self.assertFalse((folder / "written" / "docker.sources").exists())
+        for label, message in (("a signature error", "E: The repository 'https://download.example.test/ubuntu noble InRelease' is not signed."),
+                               ("a bad signature", "W: GPG error: At least one invalid signature was encountered."),
+                               ("no network", "E: Failed to fetch https://download.example.test/Packages  Could not resolve 'download.example.test'"),
+                               ("nothing printed", "")):
+            with self.subTest(label):
+                done, log, folder = self.run_script(STUB_UPDATE_FAILS="1000", STUB_UPDATE_MESSAGE=message)
+                self.assertNotEqual(done.returncode, 0)
+                self.assertEqual(len(updates(log)), 1, log)                                                   # not a lock: it fails at once
+                self.assertEqual([line for line in log if line.startswith("sleep")], [])
+                self.assertFalse((folder / "written" / "docker.sources").exists())
+
+    def test_a_stock_ubuntu_listener_table_passes(self):
+        done, _log, _folder = self.run_script()                                                              # the default table is the stock one: resolver on 127.0.0.53%lo and 127.0.0.54, sshd under systemd
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("%lo:53", STOCK_LISTENERS)
+        self.assertIn(LOOPBACK[:-1] + "54:53", STOCK_LISTENERS)
+        done, _log, _folder = self.run_script(ss_lines=SOCKET_ACTIVATED)                                     # ssh.socket holds port 22 until a first connection: systemd alone owns it
+        self.assertEqual(done.returncode, 0, done.stderr)
+        done, _log, _folder = self.run_script(ss_lines=STOCK_LISTENERS.replace("%lo", ""))                   # a table without the suffix is the same table
+        self.assertEqual(done.returncode, 0, done.stderr)
 
     def test_the_listener_check_fails_closed_and_names_what_it_allows(self):
-        sshd = 'LISTEN 0 128 [::]:22 [::]:* users:(("sshd",pid=1,fd=4))\n'
-        resolver = "LISTEN 0 4096 " + LOOPBACK[:-1] + "53:53 0.0.0.0:* users:((\"systemd-resolve\",pid=2,fd=14))\n"
-        done, _log, _folder = self.run_script(STUB_PORTS=sshd + resolver)
-        self.assertEqual(done.returncode, 0, done.stderr)                                                    # sshd and the loopback resolver are the two allowed
         for label, change in (("ss fails", {"STUB_SS_FAIL": "1"}),
                               ("a web server", {"STUB_PORTS": 'LISTEN 0 511 *:80 *:* users:(("nginx",pid=3,fd=6))\n'}),
                               ("an unnamed process", {"STUB_PORTS": "LISTEN 0 511 *:8080 *:*\n"}),
                               ("the resolver on every address", {"STUB_PORTS": 'LISTEN 0 4096 *:53 *:* users:(("systemd-resolve",pid=2,fd=14))\n'}),
+                              ("the resolver on a public address", {"STUB_PORTS": 'LISTEN 0 4096 ' + ANY_ADDRESS + ':53 *:* users:(("systemd-resolve",pid=2,fd=14))\n'}),
+                              ("the resolver on another loopback address", {"STUB_PORTS": 'LISTEN 0 4096 ' + LOOPBACK[:-1] + '55:53 *:* users:(("systemd-resolve",pid=2,fd=14))\n'}),
+                              ("the resolver on another interface", {"STUB_PORTS": 'LISTEN 0 4096 ' + LOOPBACK[:-1] + '53%eth0:53 *:* users:(("systemd-resolve",pid=2,fd=14))\n'}),
+                              ("the resolver's name on another port", {"STUB_PORTS": 'LISTEN 0 4096 ' + LOOPBACK[:-1] + '53%lo:8053 *:* users:(("systemd-resolve",pid=2,fd=14))\n'}),
+                              ("systemd holding another port", {"STUB_PORTS": 'LISTEN 0 4096 *:8080 *:* users:(("systemd",pid=1,fd=50))\n'}),
+                              ("systemd on port 2222", {"STUB_PORTS": 'LISTEN 0 4096 *:2222 *:* users:(("systemd",pid=1,fd=50))\n'}),
                               ("a docker proxy", {"STUB_PORTS": 'LISTEN 0 4096 *:9000 *:* users:(("docker-proxy",pid=9,fd=7))\n'}),
                               ("the engine", {"STUB_PORTS": 'LISTEN 0 4096 *:4444 *:* users:(("dockerd",pid=9,fd=7))\n'})):
             with self.subTest(label):

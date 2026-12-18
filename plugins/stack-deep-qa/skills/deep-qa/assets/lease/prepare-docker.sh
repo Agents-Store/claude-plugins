@@ -34,18 +34,29 @@ fail() {
   exit 1
 }
 
-# Every apt-get call goes through here. `sudo -n` resets the environment, so the variables that keep apt from asking (a debconf prompt, needrestart) are set with `env` after it, and the dpkg lock is
-# waited for: on a fresh image unattended-upgrades or cloud-init often holds it for minutes. The lock of the package lists is not covered by that option, so `update` is tried again.
+# Every apt-get call goes through here. `sudo -n` resets the environment, so the variables that keep apt from asking (a debconf prompt, needrestart) are set with `env` after it, and the
+# dpkg lock is waited for: on a fresh image unattended-upgrades or cloud-init often holds it for minutes.
 apt_get() {
   sudo -n env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get -o DPkg::Lock::Timeout=300 "$@"
 }
 
+# The package-lists lock is not covered by that option, so `update` is tried again, but only when its own output names a lock; any other failure (a signature, the network) fails at once.
+# --error-on=any makes a half-fetched index an error. There is no sleep after the last try.
 apt_update() {
-  for _ in 1 2 3 4 5 6 7 8 9 10; do
-    apt_get update -qq && return 0
+  local attempt output
+  for attempt in 1 2 3 4 5 6 7 8 9 10; do
+    if output="$(apt_get update -qq --error-on=any 2>&1)"; then
+      return 0
+    fi
+    printf '%s\n' "$output" >&2
+    case "$output" in
+      *"Could not get lock"* | *"Unable to acquire the dpkg frontend lock"* | *"Unable to lock directory"*) ;;
+      *) fail "apt-get update failed, and not because of a lock" ;;
+    esac
+    [ "$attempt" -lt 10 ] || break
     sleep 15
   done
-  fail "apt-get update did not succeed in ten tries"
+  fail "apt-get update still met a lock after ten tries"
 }
 
 # ---- the machine is the one this script was written for (the path is a variable so that a test can point it at a fixture)
@@ -133,12 +144,14 @@ compose="${compose#v}"
 [ "$compose" = "$want_compose" ] || fail "Docker Compose is ${compose:-unknown}, pinned $want_compose"
 
 # ---- nothing but sshd listens on a network address (the engine answers on its local socket only). A check that cannot run is a failure, not a pass.
-# Allowed besides sshd: the system resolver on its two loopback addresses (systemd-resolve, whose name ss cuts at 15 characters). Everything else is refused, whatever its name.
+# Allowed: sshd; systemd alone on port 22 (ssh.socket holds the sockets of a socket-activated sshd until the first connection); and the system resolver on its two loopback addresses
+# (systemd-resolve, the name ss cuts at 15 characters; a stock Ubuntu prints the first address with a `%lo` suffix). Everything else is refused, whatever its name.
 listeners="$(sudo -n ss -ltnp)" || fail "the check of what listens could not run"
 unexpected="$(printf '%s\n' "$listeners" | awk '
   $1 != "LISTEN" { next }
   $6 ~ /"sshd"/ { next }
-  $6 ~ /"systemd-resolve"/ && $4 ~ /^127\.0\.0\.5[34]:53$/ { next }
+  $6 ~ /"systemd"/ && $4 ~ /:22$/ { next }
+  $6 ~ /"systemd-resolve"/ && $4 ~ /^127\.0\.0\.5[34](%lo)?:53$/ { next }
   { print $4, ($6 == "" ? "(no process)" : $6) }')"
 [ -z "$unexpected" ] || fail "something other than sshd listens on a network address: $unexpected"
 
