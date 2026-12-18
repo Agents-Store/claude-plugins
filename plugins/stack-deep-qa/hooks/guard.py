@@ -1798,7 +1798,8 @@ def _scan(command: str, net: bool = True, blind: bool = False) -> _Scan:
                     queue.append(("text", body, depth + 1))
                 # a text that no shell is known to run is read for scanner names; so is a text that a shell reads only by a reading the hook did not make
                 # before plan 4 (a launcher it did not know, a shell inside a container), because that text asked before and must never be judged less
-                if not shell or not own_shell(owner):
+                owner_peel = peeled.get(id(owner))
+                if not shell or not own_shell(owner) or (owner_peel is not None and owner_peel.via_runner):      # a program a package runner started: its text is read as before the re-read too
                     result.unreadable.append(body)
                     if not result.scanner_line and _body_has_scanner_line(body, budget):
                         result.scanner_line = True

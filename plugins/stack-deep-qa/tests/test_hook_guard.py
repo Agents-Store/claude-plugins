@@ -603,6 +603,8 @@ class HookGuard(unittest.TestCase):
             self.assertIsNone(decision(runner + " python3 -c 'print(1)'"), runner)
         for command in ("pipx run python3 <<< 'nuclei -u x'", "pipx run python3 - <<< 'nuclei'", "uvx python3 script.py <<< 'nuclei x'", "echo nuclei | npx python3 script.py"):
             self.assertEqual(decision(command), "ask", command)
+        for command in ('pnpm exec python3 -u -msh <<< "$(echo nuclei)"', 'cat x | setsid uvx pypy2 -E -s -m sh.cli run <<< "$(echo nuclei)"', 'npx python3 -m sh <<< "$(echo nuclei)"'):
+            self.assertEqual(decision(command), "ask", command)                      # a module named like a shell: the text is still read as before the re-read
         self.assertEqual(decision("python3 <<< 'nuclei'"), "ask")                      # typed: the same where it asked
         self.assertIsNone(decision("python3 script.py <<< 'nuclei'"))                  # typed script: the script is not the text
 
