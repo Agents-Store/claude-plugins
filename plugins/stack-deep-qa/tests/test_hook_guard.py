@@ -51,6 +51,9 @@ def tearDownModule():
 SH = "s" + "h"        # joined here: the safety pass reads an HTTP client's text piped into a shell as a download that runs; these are texts for the hook to read, not downloads
 
 
+_PYTHONS = re.compile(r"python[0-9.]*|pypy[0-9.]*")
+
+
 def decision(command: str):
     out = guard.decide({"tool_name": "Bash", "tool_input": {"command": command}})
     return out and out["hookSpecificOutput"]["permissionDecision"]
@@ -565,11 +568,20 @@ class HookGuard(unittest.TestCase):
 
     def test_a_program_a_package_runner_starts_is_read_as_if_typed_directly(self):        # plan 6, task 1, fix round 1 (H1 inherited from base)
         from test_tools import Tools as ToolsTests
+        rank = {None: 0, "ask": 1, "deny": 2}
         for prefix in ToolsTests.RUNNER_PREFIXES:
             for direct in ToolsTests.DIRECT_PROGRAMS:
                 if prefix[0] in ("pnpm", "yarn", "bun") and prefix[-1] in ("pnpm", "yarn", "bun") and direct[0] in (guard._PNPM_COMMANDS | guard._YARN_COMMANDS):
                     continue
                 self.assertEqual(decision(shlex.join(prefix + direct)), decision(shlex.join(direct)), prefix + direct)
+                for head, tail in (("", " <<< 'nuclei -u x'"), ("echo nuclei | ", ""), ("echo nuclei | ", " 2>&1"), ("", " <<< nuclei")):         # text fed to the program (round 2)
+                    typed = decision(head + shlex.join(direct) + tail)
+                    started = decision(head + shlex.join(prefix + direct) + tail)
+                    self.assertGreaterEqual(rank[started], rank[typed], (head, prefix + direct, tail))
+                    if not _PYTHONS.fullmatch(direct[0]):
+                        self.assertEqual(started, typed, (head, prefix + direct, tail))
+                    elif not any(word.startswith("-c") for word in direct[1:]):
+                        self.assertGreaterEqual(rank[started], 1, (head, prefix + direct, tail))             # at least ask, the answer at 1ccacf14: a Python a runner starts, fed text
         for command in ("npm exec -- sh -c 'nuclei -u x'", "bun x sh -c 'nuclei -u x'", "pnpm sh -c 'nuclei -u x'", "yarn bash -c 'nuclei -u x'", "npm exec -- pypy3 -m schemathesis",
                         "npx sh -c 'nuclei -u x'", "pnpm dlx sh -c 'nuclei -u x'", "uvx sh -c 'nuclei -u x'", "npx python3 -m schemathesis", "pipx run sh -c 'nuclei -u x'",
                         "npx env nuclei", "npx timeout 5 nuclei", "npx docker run --rm img nuclei", "deno x sh -c 'nuclei -u x'", "bun run sh -c 'nuclei -u x'", "bun sh -c 'nuclei'",
@@ -577,6 +589,22 @@ class HookGuard(unittest.TestCase):
             self.assertEqual(decision(command), "deny", command)
         for command in ("npm exec -- sh -c 'echo hi'", "npx python3 -c 'print(1)'", "pnpm sh -c 'echo hi'", "npx env A=1 prettier x", "yarn bash -c 'echo hi'", "bun x sh -c 'ls'"):
             self.assertIsNone(decision(command), command)
+
+    def test_a_python_a_package_runner_starts_asks_when_text_is_fed_to_it(self):       # fix round 2: ask at 1ccacf14 and 495ecd08, silent at 82569faa
+        for runner in ("npx", "npx -y", "bunx", "pnpm dlx", "pnpm exec", "pnpm", "yarn dlx", "yarn", "uvx", "uv tool run", "pipx run", "npm exec --", "bun x", "deno x"):
+            for program in ("python3 script.py", "python3 -m json.tool", "python3 -m foo", "python3", "python3 -", "pypy3 script.py", "pypy3 -m json.tool", "python script.py x y"):
+                command = runner + " " + program
+                self.assertEqual(decision(command + " <<< 'nuclei -u x'"), "ask", command)
+                self.assertEqual(decision("echo nuclei | " + command), "ask", command)
+                self.assertEqual(decision("echo nuclei | " + command + " 2>&1"), "ask", command)
+                self.assertIsNone(decision("cat x | " + command + " 2>&1"), command)          # no scanner name in the text
+                self.assertIsNone(decision(command), command)                                # nothing is fed: silent
+            self.assertIsNone(decision(runner + " python3 -c 'print(1)' <<< 'nuclei -u x'"), runner)          # code is given: nothing is read from the text
+            self.assertIsNone(decision(runner + " python3 -c 'print(1)'"), runner)
+        for command in ("pipx run python3 <<< 'nuclei -u x'", "pipx run python3 - <<< 'nuclei'", "uvx python3 script.py <<< 'nuclei x'", "echo nuclei | npx python3 script.py"):
+            self.assertEqual(decision(command), "ask", command)
+        self.assertEqual(decision("python3 <<< 'nuclei'"), "ask")                      # typed: the same where it asked
+        self.assertIsNone(decision("python3 script.py <<< 'nuclei'"))                  # typed script: the script is not the text
 
     def test_deno_x_bun_run_and_bun_bin_start_the_named_tool(self):
         for command in ("deno x nuclei", "deno x npm:nuclei@1 -u x", "deno -q x -A sqlmap@1", "deno x cats", "bun run nuclei", "bun run --bun sqlmap", "bun --cwd app run ffuf", "bun nuclei -u x",

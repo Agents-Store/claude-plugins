@@ -831,7 +831,7 @@ def _drop_redirects(words: List[str]) -> List[str]:
 class _Peel:
     """What one segment really runs, after the wrappers."""
     __slots__ = ("name", "words", "image", "children", "strings", "unreadable", "guard_args", "script_args", "consent_name", "module", "suspect", "opaque",
-                 "forward", "dev_name", "script_tool")
+                 "forward", "dev_name", "script_tool", "via_runner")
 
     def __init__(self) -> None:
         self.name: Optional[str] = None            # lower-case basename of the program that runs
@@ -848,6 +848,7 @@ class _Peel:
         self.opaque: Optional[List[str]] = None    # the words the previous reading took for the arguments of the program (a launcher read since b6fd46c8): path words stay judged
         self.forward = False                       # an `ssh` command with a tunnel option or a local-command setting
         self.dev_name = False                      # `coproc adb ...`: the word read as the coprocess's NAME is a developer tool, and bash runs it as the program
+        self.via_runner = False                    # a package runner started the program (`npx python3 ...`, `pnpm sh ...`) and it was read again as if typed
         self.script_tool: Optional[str] = None     # `node .../node_modules/.bin/inspector ...`: the plan 5 tool that the script `node` runs stands for (`_node_script_tool`)
 
 
@@ -1108,6 +1109,8 @@ def _peel(words: List[str], budget: List[int]) -> _Peel:
                     p.forward = True
         if target is not None and p.name is not None and _reread_program(p.name):
             words = words[:target] + [p.name] + words[target + 1:]   # the program a runner starts is read as if it were typed: a shell with its string, an interpreter with its module
+            p.script_args = p.guard_args = p.module = None           # what the runner's own branch set (`pipx run`) is read again from the program
+            p.via_runner = True
             i = target
             continue
         return p
@@ -1658,6 +1661,10 @@ def _reads_stdin(words: List[str]) -> bool:
 
 def _reads_script_from_stdin(peel: _Peel) -> bool:
     """Whether a segment is a shell, or `python`, that takes its program from standard input."""
+    if peel.via_runner and peel.words and _PYTHON_RE.fullmatch(_base(peel.words[0])):
+        # a Python that a package runner starts (`npx python3 script.py <<< TEXT`) asks whenever text is fed to it and it has no `-c` code: the runner may start another program
+        # than the one that is read, and the reader has never judged such a script (the answer at 1ccacf14, kept)
+        return not any(word.startswith("-c") and not word.startswith("--") for word in peel.words[1:])
     if peel.module is not None:                      # `python -m MODULE` runs the module; `code`, `pdb`, `runpy` and the like execute standard input (a module named like a shell is no shell)
         return peel.module.lower() not in STDIN_SAFE_MODULES
     if peel.name in _SHELLS:
