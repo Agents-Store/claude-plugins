@@ -118,6 +118,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" status
    | Kind | For | Billed | Deadline that deletes it | Needs |
    |---|---|---|---|---|
    | `elastic-metal` | Android (KVM), the default | per started hour, EUR | a local timer, `--ttl-minutes` (30 to 720, default 240) | the Scaleway keys and `DEEP_QA_SSH_KEY` |
+   | `elastic-metal` with `--purpose docker-host` | a Docker engine reached over ssh (no emulator; ssh the only open port; `prepare --purpose docker-host`) | per started hour, EUR | the same local timer | the Scaleway keys and `DEEP_QA_SSH_KEY` |
    | `namespace-macos` | iOS | per minute, USD, by shape | the server's own `--duration` (`--minutes` 10 to 180) | `nsc` on `PATH`, and `nsc login` or a token file in `NSC_TOKEN_FILE` |
    | `apple-silicon` | iOS, a Scaleway Mac mini | Apple's 24 hour minimum, paid whatever is done | a local timer at `deletable_at` plus ten minutes | the Scaleway keys and `DEEP_QA_SSH_KEY`; check `lease.py stock` first |
 

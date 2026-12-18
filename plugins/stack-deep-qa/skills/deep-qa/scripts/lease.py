@@ -85,6 +85,9 @@ APPLE_ZONES = ("fr-par-1", "fr-par-3")
 TAG = "deep-qa"
 NAME_PREFIX = "deepqa-"
 SURFACES = ("android", "ios")
+PURPOSES = ("android", "docker-host")   # what an Elastic Metal machine is rented for: the Android emulator (the default), or a Docker engine reached over ssh
+DOCKER_HOST_SURFACE = "security"        # a Docker host serves no surface of its own: its money is booked under an existing ledger surface
+DOCKER_SCRIPT = "prepare-docker.sh"     # the one file `prepare --purpose docker-host` copies, from assets/lease
 CONSENT_SUBCOMMAND = "create"           # `create --yes` is the human's consent to the price and the licence; the hook's table says the same
 DEFAULT_TTL_MINUTES = 240
 TTL_RANGE = (30, 720)
@@ -293,6 +296,9 @@ class Minimums:
     disks: Tuple[str, ...] = ("ssd", "nvme")
 
 
+PURPOSE_MINIMUMS = {"android": Minimums(), "docker-host": Minimums(cpus=4, memory_gb=16)}   # Elastic Metal is bare metal: KVM is always there, so neither purpose asks for it
+
+
 @dataclass(frozen=True)
 class Offer:
     id: str
@@ -358,7 +364,7 @@ def pick_offer(offers: Sequence[Mapping[str, Any]], minimums: Minimums, *, os_by
         wanted = tuple(d.lower() for d in minimums.disks)
         if not isinstance(disks, list) or not disks or not all(isinstance(d, dict) and str(d.get("type", "")).lower() in wanted for d in disks):
             continue
-        if not _x86(raw) or raw.get("gpus"):                            # a GPU machine is never what an emulator needs
+        if not _x86(raw) or raw.get("gpus"):                            # a GPU machine is never what an emulator or a Docker host needs
             continue
         if os_by_zone is not None and os_by_zone.get(zone) in (raw.get("incompatible_os_ids") or []):
             continue
@@ -1599,7 +1605,7 @@ def _failure(exc: "Stop", deleted: bool) -> "Stop":
 
 # ---------------------------------------------------------------- create
 
-def _plan_text(offer: Offer, ttl: int, deadline_s: int, budget: float, already: float, licence_text: str) -> str:
+def _plan_text(offer: Offer, ttl: int, deadline_s: int, budget: float, already: float, licence_text: str, purpose: str = "android") -> str:
     reserve = reserve_eur(offer, ttl)
     lines = [
         "offer: %s in %s, EUR %.3f per hour plus EUR %.3f fee" % (offer.name, offer.zone, offer.price_per_hour, offer.fee),
@@ -1609,11 +1615,21 @@ def _plan_text(offer: Offer, ttl: int, deadline_s: int, budget: float, already: 
         "the machine is billed per started hour while it exists, even powered off; it is deleted right after the tests, and by a deadline in %d minutes at the latest"
         % (deadline_s // 60),
     ]
-    return "\n".join(lines) + "\n" + licence_text.rstrip("\n") + "\n"
+    if purpose == "docker-host":
+        lines.append("purpose: a Docker host (Docker Engine reached over ssh; ssh is the only open port)")
+    return "\n".join(lines) + "\n" + (licence_text.rstrip("\n") + "\n" if licence_text else "")
 
 
 def cmd_create(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
-    wanted = "android" if args.kind == KIND_METAL else "ios"                     # the surface a kind of machine serves
+    purpose = args.purpose or "android"
+    if args.purpose is not None and args.kind != KIND_METAL:
+        raise Stop(2, "--purpose (android or docker-host) is for elastic-metal only: a Docker host is bare metal, not %s" % args.kind)
+    if purpose == "docker-host":
+        if args.surface is not None:
+            raise Stop(2, "a docker-host lease serves no surface of its own (its ledger surface is %s): leave out --surface" % DOCKER_HOST_SURFACE)
+        wanted = DOCKER_HOST_SURFACE
+    else:
+        wanted = "android" if args.kind == KIND_METAL else "ios"                 # the surface a kind of machine serves
     if args.surface is not None and args.surface != wanted:
         raise Stop(2, "a %s lease serves the %s surface" % (args.kind, wanted))
     args.surface = wanted
@@ -1636,12 +1652,14 @@ def cmd_create(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
     except LockError as exc:
         raise Stop(5, "tools.lock.json: %s" % exc)
     secret_folder(root, environ)                                      # refused at once when there is no place for the key outside the project
-    code, plan = LICENCE_PLAN(lock, environ)
-    found = _SHA_LINE_RE.search(plan)
-    expected = (lock.get("tools", {}).get("android-sdk") or {}).get("licence_sha256")
-    if code != 3 or found is None or found.group(1) != expected:
-        raise Stop(5, "the Android SDK licence plan could not be read from provision.py, so it cannot be shown")
-    licence_sha = found.group(1)
+    plan, licence_sha = "", None
+    if purpose == "android":                                          # a Docker host has no licence to show: the Android SDK terms are not part of it
+        code, plan = LICENCE_PLAN(lock, environ)
+        found = _SHA_LINE_RE.search(plan)
+        expected = (lock.get("tools", {}).get("android-sdk") or {}).get("licence_sha256")
+        if code != 3 or found is None or found.group(1) != expected:
+            raise Stop(5, "the Android SDK licence plan could not be read from provision.py, so it cannot be shown")
+        licence_sha = found.group(1)
 
     offers, problems = list_offers(client, zones)
     if not offers:
@@ -1655,18 +1673,19 @@ def cmd_create(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
     offers = [o for o in offers if o["zone"] in os_by_zone]           # a zone that does not offer the OS is not a candidate
     if not os_by_zone:
         raise Stop(4, "Ubuntu 24.04 is not offered in any zone that has offers")
-    offer = pick_offer(offers, Minimums(), os_by_zone={z: v[0] for z, v in os_by_zone.items()})
+    offer = pick_offer(offers, PURPOSE_MINIMUMS[purpose], os_by_zone={z: v[0] for z, v in os_by_zone.items()})
     os_id, user = os_by_zone[offer.zone]
     reserve = reserve_eur(offer, ttl)
     deadline_s = deadline_seconds(ttl)
     budget = float(scope.lease_budget_eur)
     already = spent_eur(root, args.run)
-    sys.stdout.write(_plan_text(offer, ttl, deadline_s, budget, already, plan))
+    sys.stdout.write(_plan_text(offer, ttl, deadline_s, budget, already, plan, purpose))
     if reserve + already > budget + 1e-9:
         raise Stop(4, "refused: this lease would reserve EUR %.3f and the run has used EUR %.3f, over lease_budget_eur %.2f in scope.yml "
                       "(a budget of 0 refuses every create)" % (reserve, already, budget))
     if not args.yes:
-        sys.stdout.write("not created: run again with --yes once the human has agreed to this price and to the Android SDK terms\n")
+        sys.stdout.write("not created: run again with --yes once the human has agreed to this price%s\n"
+                         % (" and to the Android SDK terms" if purpose == "android" else ""))
         return 3
 
     ensure_secret_dir(root, environ)                                  # the key's place outside the project, made before anything is ordered
@@ -1682,9 +1701,12 @@ def cmd_create(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
         "id": lease_id, "provider": PROVIDER, "kind": KIND_METAL, "surface": args.surface, "zone": offer.zone, "run_id": args.run,
         "server_id": None, "name": name, "ip": None, "ssh_user": user, "offer": offer.name, "price_per_hour": offer.price_per_hour,
         "fee": offer.fee, "min_hours": 1, "ttl_minutes": ttl, "estimated_eur": round(reserve, 4), "created_at": iso(now),
-        "deadline_at": iso(at), "deadline_how": None, "deleted_at": None, "licence_plan_shown": True,
-        "licence_sha256": licence_sha, "known_hosts": str(_hosts_path(root, lease_id)),
+        "deadline_at": iso(at), "deadline_how": None, "deleted_at": None, "known_hosts": str(_hosts_path(root, lease_id)),
     }
+    if purpose == "android":
+        record.update(licence_plan_shown=True, licence_sha256=licence_sha)
+    else:
+        record.update(purpose=purpose, engine="ssh")                    # the Docker engine of this machine is reached over ssh, never over a network port of the daemon
     body = {"offer_id": offer.id, "project_id": project, "name": name, "description": "deep-qa lease %s" % lease_id,
             "tags": tags_for(args.run), "protected": False,
             "install": {"os_id": os_id, "hostname": name, "ssh_key_ids": [ssh_key_id]}}
@@ -1778,7 +1800,7 @@ def cmd_create(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
         raise
     sys.stdout.write(json.dumps({"schema": "deep-qa/lease-created@1", "lease": lease_id, "kind": KIND_METAL, "zone": offer.zone,
                                  "offer": offer.name, "deadline_at": record["deadline_at"], "estimated_eur": record["estimated_eur"],
-                                 "next": "lease.py prepare --run %s --lease %s --surface %s" % (args.run, lease_id, args.surface)},
+                                 "next": "lease.py prepare --run %s --lease %s %s" % (args.run, lease_id, "--purpose docker-host" if purpose == "docker-host" else "--surface " + args.surface)},
                                 indent=2) + "\n")
     return 0
 
@@ -2651,17 +2673,52 @@ def _remote(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str], comm
 
 
 def prepare_tools(lock: dict, surface: str) -> List[str]:
-    """The pinned tools a leased machine installs for `surface`: those the lock lists for it that are not containers (those run on the agent's machine)."""
+    """The pinned tools a leased machine installs for `surface`: those the lock lists for it that are not containers (those run on the agent's machine) and not apt packages
+    (the Docker host's own, installed by its script)."""
     return [name for name, entry in lock["tools"].items()
-            if surface in entry.get("surfaces", []) and entry.get("source") != "docker" and name not in PREPARE_SKIP]
+            if surface in entry.get("surfaces", []) and entry.get("source") not in ("docker", "apt") and name not in PREPARE_SKIP]
+
+
+def cmd_prepare_docker(args: argparse.Namespace, root: Path, rec: dict, environ: Mapping[str, str]) -> int:
+    """`prepare --purpose docker-host`: copy `prepare-docker.sh` (that one file, never the plugin) and run it, then prove from a new ssh session that the login can use Docker without sudo.
+    The machine is deleted when anything fails, as for the Android purpose."""
+    client, project = need_credentials(environ)
+    assets = Path(__file__).resolve().parents[1] / "assets" / "lease"
+    try:
+        tar = ["tar", "-C", str(assets), "-cf", "-", DOCKER_SCRIPT]
+        push = ssh_argv(rec, environ, "mkdir -p %s && tar -xf - -C %s" % (REMOTE_DIR, REMOTE_DIR), root)
+        code, message = PUSH(tar, push, 300.0, _ssh_env(environ))
+        if code != 0:
+            raise Stop(4, "copying the Docker host's setup script to the machine failed: %s" % message)
+        _remote(root, rec, environ, "bash %s/%s" % (REMOTE_DIR, DOCKER_SCRIPT), 1800.0, "the Docker host's setup script")
+        # a new login: the docker group a script adds is seen only by a session that starts after it
+        _remote(root, rec, environ, "docker version >/dev/null && docker compose version >/dev/null", 120.0, "the check that the login can use Docker and Compose")
+    except BaseException as exc:
+        deleted = delete_or_shout(root, rec, environ, client, project)          # the record in hand: a damaged leases.json must not stop the delete
+        if isinstance(exc, Stop):
+            raise _failure(exc, deleted)
+        raise
+    rec["prepared_at"] = iso(CLOCK())
+    _try_save(root, rec)
+    sys.stdout.write(json.dumps({"schema": "deep-qa/lease-prepared@1", "lease": args.lease, "purpose": "docker-host", "engine": "ssh", "tools": []}, indent=2) + "\n")
+    return 0
 
 
 def cmd_prepare(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
+    if (args.surface is None) == (args.purpose is None):
+        raise Stop(2, "prepare needs --surface android|ios, or --purpose docker-host for a Docker host, and not both")
     rec = get_record(root, args.lease, need_server=True)
     if rec.get("run_id") != args.run:
         raise Stop(2, "that lease belongs to another run")
     if rec.get("deleted_at"):
         raise Stop(4, "that lease is already deleted")
+    is_docker_host = rec.get("kind") == KIND_METAL and rec.get("purpose") == "docker-host"
+    if args.purpose == "docker-host":
+        if not is_docker_host:
+            raise Stop(2, "that lease is not a Docker host (create it with --purpose docker-host)")
+        return cmd_prepare_docker(args, root, rec, environ)
+    if rec.get("purpose") == "docker-host":
+        raise Stop(2, "that lease is a Docker host: prepare it with --purpose docker-host")
     if rec.get("kind") in (KIND_APPLE, KIND_NS):
         return cmd_prepare_mac(args, root, rec, environ)
     client, project = need_credentials(environ)
@@ -3227,7 +3284,7 @@ def cmd_offers(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
     offers, problems = list_offers(client, zones)
     chosen: Optional[Offer] = None
     try:
-        chosen = pick_offer(offers, Minimums())
+        chosen = pick_offer(offers, PURPOSE_MINIMUMS[args.purpose or "android"])
     except Stop:
         pass
     rows = []
@@ -3304,7 +3361,7 @@ def cmd_deadline_sleeper(args: argparse.Namespace, root: Optional[Path], environ
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="lease.py", allow_abbrev=False,
-                                     description="Rent a Scaleway Elastic Metal machine for the Android emulator, and delete it.")
+                                     description="Rent a Scaleway Elastic Metal machine (the Android emulator, or a Docker host), and delete it.")
     parser.add_argument("--root", help="project under test (default: the current directory)")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -3313,23 +3370,27 @@ def build_parser() -> argparse.ArgumentParser:
         p.set_defaults(func=func)
         return p
 
-    add("offers", cmd_offers, "list the hourly offers and the one create would pick (read only)").add_argument("--zone", help="one of %s" % ", ".join(ZONES))
+    p = add("offers", cmd_offers, "list the hourly offers and the one create would pick (read only)")
+    p.add_argument("--zone", help="one of %s" % ", ".join(ZONES))
+    p.add_argument("--purpose", choices=PURPOSES, default=None, help="the machine for this purpose (default android): docker-host needs 4 cores and 16 GB, not 6 and 32")
     p = add("create", cmd_create, "order a machine; exit 3 until --yes (the price and the SDK terms are shown first)")
     p.add_argument("--run", required=True)
     p.add_argument("--kind", choices=(KIND_METAL, KIND_APPLE, KIND_NS), default=KIND_METAL, help="elastic-metal (Android emulator), apple-silicon (Scaleway Mac) or namespace-macos (default %s)" % KIND_METAL)
     p.add_argument("--surface", choices=SURFACES, default=None)
+    p.add_argument("--purpose", choices=PURPOSES, default=None, help="elastic-metal only: android (default) or docker-host, a Docker engine reached over ssh with only ssh open; it replaces --surface")
     p.add_argument("--zone", help="one of %s (an Apple silicon zone: %s); default: the cheapest in stock" % (", ".join(ZONES), ", ".join(APPLE_ZONES)))
     p.add_argument("--ttl-minutes", type=int, default=DEFAULT_TTL_MINUTES, help="the deletion deadline, %d to %d (default %d)" % (*TTL_RANGE, DEFAULT_TTL_MINUTES))
     p.add_argument("--type", help="apple-silicon: the Mac mini type from `stock`, for example M2-M or M4-S")
     p.add_argument("--shape", help="namespace-macos: one of %s (default 6x14)" % ", ".join(NS_SHAPES))
     p.add_argument("--minutes", type=int, help="namespace-macos: the server-side deadline, %d to %d" % NS_MINUTES)
-    p.add_argument("--yes", action="store_true", help="the human agreed to the price (and to the Android SDK terms, or Apple's macOS licence for a Mac)")
+    p.add_argument("--yes", action="store_true", help="the human agreed to the price (and to the Android SDK terms, or Apple's macOS licence for a Mac; a docker-host lease has no terms)")
     p = add("status", cmd_status, "the lease records, without secrets")
     p.add_argument("--lease")
-    p = add("prepare", cmd_prepare, "copy the plugin to the machine and install the surface's tools; deletes the machine when it fails")
+    p = add("prepare", cmd_prepare, "copy the plugin to the machine and install the surface's tools (a Docker host: its setup script only); deletes the machine when it fails")
     p.add_argument("--run", required=True)
     p.add_argument("--lease", required=True)
-    p.add_argument("--surface", choices=SURFACES, required=True)
+    p.add_argument("--surface", choices=SURFACES, default=None, help="android or ios; exactly one of --surface and --purpose")
+    p.add_argument("--purpose", choices=("docker-host",), default=None, help="a Docker host: install pinned Docker and open only ssh; replaces --surface")
     p = add("delete", cmd_delete, "delete a lease's machine; --server ID --yes for a tagged machine no record names")
     p.add_argument("--lease")
     p.add_argument("--env-file", help=argparse.SUPPRESS)

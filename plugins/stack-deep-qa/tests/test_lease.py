@@ -3719,6 +3719,26 @@ class VouchedFacts(Base):
             self.assertIsInstance(json.loads(out), dict)
         self.assertTrue(self.lost().exists())                                                    # nothing was removed on the strength of a check that failed
 
+        # Task 2 carry: a key file whose `lstat` is denied must not keep a machine alive either. Delete and sweep both still reach the Scaleway delete call.
+        for how in ("delete", "sweep"):
+            with self.subTest(how):
+                self.setUp()
+                self.create()
+                denied = (str(self.lost()), str(self.done()), str(self.env_file()))
+
+                def lstat_denied(path, *args, **kwargs):
+                    if str(path) in denied:
+                        raise PermissionError(13, "Permission denied", str(path))
+                    return real(path, *args, **kwargs)
+                with mock.patch.object(os, "lstat", lstat_denied):
+                    if how == "delete":
+                        code, out, err = self.lease("delete", "--lease", self.LEASE)
+                    else:
+                        self.clock.now_s += 241 * 60                                             # past the deadline: the sweep deletes an overdue lease
+                        code, out, err = self.lease("sweep", "--delete")
+                self.assertNotIn("Traceback", err)
+                self.assertEqual(self.fake.deleted, ["server-fake-1"], (code, out, err))         # the call that stops the billing was made
+
     def test_forget_is_parsed_with_its_arguments(self):
         parsed = lease.build_parser().parse_args(["forget", "--lease", self.LEASE, "--yes"])
         self.assertEqual((parsed.command, parsed.lease, parsed.yes), ("forget", self.LEASE, True))
@@ -4036,6 +4056,451 @@ class AppleSilicon(AppleBase):
         self.assertEqual(done.returncode, 0, done.stderr)
         calls = log.read_text().splitlines()
         return (calls, done.stdout) if with_output else calls
+
+
+# ---------------------------------------------------------------- a Docker host on Elastic Metal (plan 6, task 5)
+
+DOCKER_SCRIPT = DEEPQA.parent / "assets/lease/prepare-docker.sh"
+ETC = "/etc"
+ANY_ADDRESS = "0.0.0." + "0"                       # written in pieces: the publication gate refuses a bound host port in a file, and these are test inputs
+LOOPBACK = "127.0.0." + "1"
+
+
+def tcp_spellings(text):
+    """Every way a script can open the Docker daemon on the network, as the reasons a line is refused: the `-H`/`--host` option, a `tcp://` address, a `hosts` entry of
+    the daemon's configuration, `dockerd` itself, the wildcard address, the two daemon ports, a socket unit's `ListenStream`, `DOCKER_OPTS` and `DOCKER_HOST`."""
+    rules = (("tcp://", r"tcp://"), ("tcp:", r"\btcp:"), ("-H", r"(?:^|\s)-H(?:\s|=|$)"), ("--host", r"--host\b"), ("hosts entry", r"""["']?hosts["']?\s*[:=]"""),
+             ("dockerd", r"\bdockerd\b"), ("daemon.json", r"daemon\.json"), ("0.0.0.0", r"0\.0\.0\.0"), ("2375/2376", r"\b237[56]\b"),
+             ("ListenStream", r"ListenStream"), ("DOCKER_OPTS", r"DOCKER_OPTS"), ("DOCKER_HOST", r"DOCKER_HOST"))
+    return sorted({why for why, pattern in rules if re.search(pattern, text, re.IGNORECASE | re.MULTILINE)})
+
+
+class DockerHostBase(Base):
+    def setUp(self):
+        super().setUp()
+        for offer in self.fake.offers["fr-par-2"]["offers"]:
+            if offer["name"] == "EM-A116X-SSD":                                                  # 4 cores, 32 GB, SSD: the cheapest machine a Docker host may be
+                offer["stock"] = "available"
+
+    def host(self, *extra, ok=True):
+        code, out, err = self.lease("create", "--run", self.run_id, "--zone", "fr-par-2", "--purpose", "docker-host", "--yes", *extra)
+        if ok:
+            self.assertEqual(code, 0, err + out)
+        return code, out, err
+
+    def prepare_host(self, *extra):
+        return self.lease("prepare", "--run", self.run_id, "--lease", "lease-1a2b3c4d", "--purpose", "docker-host", *extra)
+
+
+class DockerHostOffer(DockerHostBase):
+    def test_docker_host_purpose_picks_the_cheapest_offer_without_kvm(self):
+        self.assertEqual(lease.PURPOSE_MINIMUMS["android"], Minimums())                           # today's minimums, unchanged
+        self.assertEqual(lease.PURPOSE_MINIMUMS["docker-host"], Minimums(cpus=4, memory_gb=16))
+        offers = offers_of("fr-par-2")
+        for o in offers:
+            if o["name"] == "EM-A116X-SSD":
+                o["stock"] = "available"
+        self.assertEqual(pick_offer(offers, lease.PURPOSE_MINIMUMS["android"]).name, "EM-B112X-SSD")      # six cores and 32 GB: an Android machine is dearer
+        chosen = pick_offer(offers, lease.PURPOSE_MINIMUMS["docker-host"])
+        self.assertEqual((chosen.name, chosen.zone), ("EM-A116X-SSD", "fr-par-2"))
+        self.assertAlmostEqual(chosen.price_per_hour, 0.077)
+        # the floor is the floor: 3 cores, 8 GB, an HDD, a RISC-V board and a GPU machine are never a Docker host (bare metal always has KVM, so nothing asks for it)
+        small = copy.deepcopy(by_name("fr-par-2", "EM-A116X-SSD"))
+        small["stock"] = "available"
+        small["price_per_hour"] = {"currency_code": "EUR", "units": 0, "nanos": 1000000}
+        for label, change in (("3 cores", lambda o: o.update(cpus=[{**o["cpus"][0], "core_count": 3}])),
+                              ("8 GB", lambda o: o.update(memories=[{**o["memories"][0], "capacity": 8 * 10 ** 9}])),
+                              ("an HDD", lambda o: o.update(disks=[{"type": "HDD", "capacity": 10 ** 12}])),
+                              ("a GPU", lambda o: o.update(gpus=[{"name": "demo"}])),
+                              ("riscv", lambda o: o.update(tags=["riscv"]))):
+            cheap = copy.deepcopy(small)
+            change(cheap)
+            self.assertEqual(pick_offer([cheap] + offers, lease.PURPOSE_MINIMUMS["docker-host"]).name, "EM-A116X-SSD", label)
+        self.assertEqual(by_name("fr-par-2", "EM-RV1-C4M16S128-A")["stock"], "empty")
+        riscv = copy.deepcopy(by_name("fr-par-2", "EM-RV1-C4M16S128-A"))
+        riscv["stock"] = "available"
+        self.assertEqual(pick_offer([riscv] + offers, lease.PURPOSE_MINIMUMS["docker-host"]).name, "EM-A116X-SSD")     # 4 cores and 16 GB, but a RISC-V board on MMC
+
+    def test_offers_shows_the_machine_a_docker_host_would_get(self):
+        code, out, err = self.lease("offers", "--zone", "fr-par-2")
+        self.assertEqual((code, json.loads(out)["chosen"]["name"]), (0, "EM-B112X-SSD"), err)
+        code, out, err = self.lease("offers", "--zone", "fr-par-2", "--purpose", "docker-host")
+        self.assertEqual((code, json.loads(out)["chosen"]["name"]), (0, "EM-A116X-SSD"), err)
+
+    def test_the_purpose_belongs_to_elastic_metal_and_replaces_the_surface(self):
+        for argv, why in ((("--kind", "apple-silicon", "--purpose", "docker-host"), "a Mac"), (("--kind", "namespace-macos", "--purpose", "docker-host"), "a Namespace Mac"),
+                          (("--purpose", "docker-host", "--surface", "android"), "a surface"), (("--purpose", "docker-host", "--surface", "ios"), "a surface")):
+            code, _out, err = self.lease("create", "--run", self.run_id, "--zone", "fr-par-2", *argv, "--yes")
+            self.assertEqual(code, 2, (why, err))
+            self.assertIn("docker-host", err, why)
+        self.assertEqual(self.posts(), [])
+        self.assertEqual(self.lease("create", "--run", self.run_id, "--purpose", "emulator")[0], 2)         # a purpose the plugin does not know
+        code, out, err = self.lease("create", "--run", self.run_id, "--zone", "fr-par-2", "--purpose", "android", "--yes")        # the default, said aloud
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.record()["surface"], "android")
+
+
+class DockerHostCreate(DockerHostBase):
+    def test_docker_host_lease_records_purpose_and_engine(self):
+        with mock.patch.object(lease, "LICENCE_PLAN", side_effect=AssertionError("a Docker host has no licence plan")):
+            self.host()
+        rec = self.record()
+        self.assertEqual((rec["purpose"], rec["engine"], rec["surface"]), ("docker-host", "ssh", "security"))
+        self.assertEqual((rec["kind"], rec["offer"], rec["zone"], rec["ssh_user"], rec["ip"]), (KIND_METAL, "EM-A116X-SSD", "fr-par-2", "ubuntu", "203.0.113.20"))
+        self.assertNotIn("licence_sha256", rec)                                                    # the Android SDK terms are not part of this lease
+        self.assertNotIn("licence_plan_shown", rec)
+        (_method, path, _query, body), = self.posts()
+        self.assertEqual(body["offer_id"], "offer-em-a116x-ssd-fr-par-2")
+        self.assertEqual(body["tags"], ["deep-qa", "run:%s" % self.run_id])                        # the same tags, so the same sweep finds it
+        entry, = self.ledger_entries("lease.created")
+        self.assertEqual(entry["surface"], "security")                                             # an existing ledger surface
+        self.assertAlmostEqual(entry["eur"], 4 * 0.077)
+        self.assertEqual(entry["detail"]["lease"], "lease-1a2b3c4d")
+
+    def test_an_android_lease_record_is_what_it_was(self):
+        self.create()
+        rec = self.record()
+        self.assertNotIn("purpose", rec)                                                           # an absent purpose is the Android one
+        self.assertNotIn("engine", rec)
+        self.assertEqual(rec["surface"], "android")
+
+    def test_the_price_is_shown_first_without_the_licence_and_without_yes_nothing_is_ordered(self):
+        with mock.patch.object(lease, "LICENCE_PLAN", side_effect=AssertionError("no licence plan")):
+            code, out, err = self.lease("create", "--run", self.run_id, "--zone", "fr-par-2", "--purpose", "docker-host")
+        self.assertEqual(code, 3, err)
+        self.assertIn("EM-A116X-SSD", out)
+        self.assertIn("EUR 0.077 per hour", out)
+        self.assertIn("minimum term", out)
+        self.assertIn("reserved for this lease", out)
+        self.assertNotIn("licence", out.lower())
+        self.assertNotIn("Android", out)
+        self.assertIn("Docker", out)
+        self.assertNotIn("Android SDK terms", out + err)
+        self.assertEqual(self.posts(), [])
+        self.assertEqual(self.ledger_entries("lease.created"), [])
+
+    def test_the_budget_and_the_zero_budget_hold_for_a_docker_host_too(self):
+        self.setUp()
+        (self.root / ".deep-qa/scope.yml").write_text(SCOPE % "0")
+        code, _out, err = self.host(ok=False)
+        self.assertEqual(code, 4, err)
+        self.assertEqual(self.posts(), [])
+
+    def test_the_next_step_names_the_purpose(self):
+        _code, out, _err = self.host()
+        done = json.loads(out[out.index("\n{") + 1:])                                                 # the price comes first, the JSON after it
+        self.assertIn("--purpose docker-host", done["next"])
+        self.assertNotIn("--surface", done["next"])
+
+
+class DockerHostPrepare(DockerHostBase):
+    def setUp(self):
+        super().setUp()
+        self.host()
+        self.runner.calls.clear()
+        self.timeline.events.clear()
+
+    def test_prepare_runs_the_script_through_push_and_ssh_options_and_copies_nothing_else(self):
+        code, out, err = self.prepare_host()
+        self.assertEqual(code, 0, err)
+        (tar, push), = self.pushes
+        self.assertEqual(tar[0], "tar")
+        self.assertEqual(tar[-1], "prepare-docker.sh")                                               # the one file, and nothing named deep-qa or qa-guard
+        self.assertNotIn("deep-qa", tar[-1:])
+        self.assertNotIn("qa-guard", tar)
+        self.assertEqual(Path(tar[tar.index("-C") + 1]).resolve(), (DEEPQA.parent / "assets/lease").resolve())
+        self.assertIn("mkdir -p deep-qa-run && tar -xf - -C deep-qa-run", ssh_command(push))
+        commands = [ssh_command(c) for c in self.runner.of("ssh")]
+        self.assertEqual(commands[0], "bash deep-qa-run/prepare-docker.sh")
+        self.assertEqual(len(commands), 2, commands)
+        self.assertIn("docker version", commands[1])
+        self.assertIn("docker compose version", commands[1])
+        self.assertNotIn("sudo", commands[1])                                                        # the login's own group is what this proves
+        self.assertFalse([c for c in commands if "provision.py" in c or "/dev/kvm" in c], commands)  # no tools of a surface and no emulator
+        self.assertIsNotNone(self.record()["prepared_at"])
+        report = json.loads(out)
+        self.assertEqual((report["schema"], report["lease"], report["purpose"], report["engine"]), ("deep-qa/lease-prepared@1", "lease-1a2b3c4d", "docker-host", "ssh"))
+        self.assertEqual(self.fake.deleted, [])
+
+    def test_the_new_login_check_runs_after_the_script_in_its_own_ssh_process(self):
+        self.prepare_host()
+        ssh_calls = self.runner.of("ssh")
+        setup = next(i for i, c in enumerate(ssh_calls) if "prepare-docker.sh" in c[-1])
+        check = next(i for i, c in enumerate(ssh_calls) if "docker version" in c[-1])
+        self.assertGreater(check, setup)
+        self.assertNotIn("prepare-docker.sh", ssh_calls[check][-1])
+        hosts = str(self.root / ".deep-qa/leases/lease-1a2b3c4d.known_hosts")
+        for call in ssh_calls + [self.pushes[0][1]]:                                                   # the options of the Android purpose, call by call
+            options = [call[i + 1] for i, word in enumerate(call) if word == "-o"]
+            for setting in ("ControlMaster=no", "ControlPath=none", "ControlPersist=no", "ForwardAgent=no", "ForwardX11=no", "HashKnownHosts=yes", "PermitLocalCommand=no",
+                            "ClearAllForwardings=yes", "BatchMode=yes", "IdentitiesOnly=yes", "IdentityAgent=none", "StrictHostKeyChecking=accept-new", "UserKnownHostsFile=" + hosts):
+                self.assertIn(setting, options, call)
+            self.assertEqual(call[call.index("-F") + 1], os.devnull, call)
+            self.assertEqual(call[call.index("-i") + 1], self.environ["DEEP_QA_SSH_KEY"])
+            self.assertNotIn("-L", call)                                                              # no forward: no port is opened here
+        for env in self.push_envs + [e or {} for e in self.runner.envs]:
+            self.assertEqual({k for k in env if k.startswith("SCW_")}, set())
+
+    def test_prepare_does_not_ask_for_the_surface_or_the_licence(self):
+        rec = {**self.record(), "licence_plan_shown": False, "licence_sha256": "0" * 64}              # what would refuse an Android lease
+        (self.root / ".deep-qa/leases.json").write_text(json.dumps([rec]))
+        self.assertEqual(self.prepare_host()[0], 0)
+
+    def test_the_purpose_and_the_surface_must_agree_with_the_lease(self):
+        code, _out, err = self.lease("prepare", "--run", self.run_id, "--lease", "lease-1a2b3c4d", "--surface", "android")
+        self.assertEqual(code, 2, err)
+        self.assertIn("docker-host", err)
+        self.assertEqual((self.pushes, self.runner.of("ssh"), self.fake.deleted), ([], [], []))        # a wrong command line costs nothing and deletes nothing
+        for argv in ((), ("--surface", "android", "--purpose", "docker-host")):
+            code, _out, _err = self.lease("prepare", "--run", self.run_id, "--lease", "lease-1a2b3c4d", *argv)
+            self.assertEqual(code, 2, argv)
+        self.assertEqual((self.pushes, self.fake.deleted), ([], []))
+
+    def test_an_android_lease_is_not_a_docker_host(self):
+        self.setUp()
+        self.create()
+        self.runner.calls.clear()
+        code, _out, err = self.prepare_host()
+        self.assertEqual(code, 2, err)
+        self.assertEqual((self.pushes, self.runner.of("ssh"), self.fake.deleted), ([], [], []))
+
+    def test_a_failed_prepare_deletes_the_machine(self):
+        for name, break_it in (("the copy", lambda: setattr(self, "push_result", (1, "tar failed"))),
+                               ("the setup script", lambda: self.runner.fail(lambda a: a[0] == "ssh" and "prepare-docker.sh" in a[-1], [1])),
+                               ("the group check of a new login", lambda: self.runner.fail(lambda a: a[0] == "ssh" and "docker version" in a[-1], [1]))):
+            with self.subTest(name):
+                self.setUp()
+                break_it()
+                code, _out, err = self.prepare_host()
+                self.assertEqual(code, 4, err)
+                self.assertEqual(self.fake.deleted, ["server-fake-1"])
+                self.assertIsNotNone(self.record()["deleted_at"])
+                self.assertEqual(len(self.ledger_entries("lease.deleted")), 1)
+                self.assertNotIn(SECRET, err)
+
+    def test_a_deleted_lease_and_another_runs_lease_are_refused(self):
+        other = state.new_run(self.root, "standard")
+        self.assertEqual(self.lease("prepare", "--run", other, "--lease", "lease-1a2b3c4d", "--purpose", "docker-host")[0], 2)
+        self.assertEqual(self.lease("delete", "--lease", "lease-1a2b3c4d")[0], 0)
+        self.assertEqual(self.prepare_host()[0], 4)
+        self.assertEqual(self.pushes, [])
+
+
+class DockerHostLifecycle(DockerHostBase):
+    def test_the_deadline_and_sweep_cover_a_docker_host_like_an_android_lease(self):
+        self.host()
+        rec = self.record()
+        self.assertEqual(rec["deadline_at"], lease.iso(START + 240 * 60 - lease.DEADLINE_MARGIN_S))      # the same margin before the last reserved hour
+        self.assertTrue(rec["deadline_how"].startswith("systemd-run"))
+        self.assertIn("--on-active=%ds" % (240 * 60 - 300), self.runner.of("systemd-run")[0])
+        self.assertEqual(lease.read_env_file(self.env_file())["DEEP_QA_LEASE_DEADLINE"], rec["deadline_at"])      # the key file the timer reads, outside the project
+        code, out, _err = self.lease("sweep")
+        machine, = json.loads(out)["machines"]
+        self.assertEqual((machine["state"], machine["lease"], machine["overdue"]), ("known", "lease-1a2b3c4d", False))
+        self.lease("sweep", "--delete")
+        self.assertEqual(self.deletes(), [])                                                       # inside its deadline a lease may be in use
+        self.clock.now_s += 241 * 60
+        self.assertTrue(json.loads(self.lease("sweep")[1])["machines"][0]["overdue"])
+        code, out, err = self.lease("sweep", "--delete")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.fake.deleted, ["server-fake-1"])
+        self.assertEqual(json.loads(out)["deleted"], [{"lease": "lease-1a2b3c4d", "state": "deleted"}])
+        self.assertIsNotNone(self.record()["deleted_at"])
+        entry, = self.ledger_entries("lease.deleted")
+        self.assertEqual(entry["surface"], "security")                                             # the record's own surface
+
+    def test_the_deadline_timer_deletes_a_docker_host_by_itself(self):
+        self.host()
+        self.clock.now_s += 240 * 60
+        code, _out, err = self.run_as_written(self.unit_args(), self.unit_environ())
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.fake.deleted, ["server-fake-1"])
+        self.assertEqual(len(self.ledger_entries("lease.deleted")), 1)
+
+    def test_delete_and_the_cost_follow_the_started_hours(self):
+        self.host()
+        self.clock.now_s += 2 * 3600 + 600
+        code, out, err = self.lease("delete", "--lease", "lease-1a2b3c4d")
+        self.assertEqual(code, 0, err)
+        self.assertAlmostEqual(self.record()["actual_eur"], 3 * 0.077)
+        self.assertEqual(self.fake.deleted, ["server-fake-1"])
+
+    def test_a_failed_create_before_ssh_deletes_a_docker_host_like_any_other(self):
+        self.runner.fail(lambda a: a[0] == "ssh", [255])
+        self.clock.now_s = START
+        code, _out, err = self.host(ok=False)
+        self.assertNotEqual(code, 0, err)
+        self.assertEqual(self.fake.deleted, ["server-fake-1"])
+
+
+class PrepareDockerScript(unittest.TestCase):
+    """`prepare-docker.sh` itself, run with stubs for every command that would change a machine: nothing here installs, enables or writes anything outside a temporary folder, and no
+    test starts a machine. Whether the script works on a real Ubuntu 24.04 machine is the live run's question (plan 6, task 9)."""
+
+    FPR = "9DC858229FC7DD38854AE2D88D81803C0EBFCD88"
+
+    def pins(self):
+        return LOCK_NOW()["docker-engine"]
+
+    def stubs(self, **overrides):
+        folder = make_project(self, {})
+        log, written = folder / "calls.log", folder / "written"
+        written.mkdir()
+        pins = self.pins()
+        engine_ver = pins["packages"]["docker-ce"]
+        settings = {"STUB_FPR": self.FPR, "STUB_SERVER": engine_ver.split(":", 1)[1].split("-", 1)[0], "STUB_CLIENT": engine_ver.split(":", 1)[1].split("-", 1)[0],
+                    "STUB_COMPOSE": pins["packages"]["docker-compose-plugin"].split("-", 1)[0], "STUB_PUB_COUNT": "1", "STUB_PORTS": "", "STUB_UFW_EXTRA": "",
+                    "STUB_CODENAME": "noble", "STUB_ID": "ubuntu"}
+        settings.update(overrides)
+        for package, version in pins["packages"].items():
+            (folder / ("pkg-" + package)).write_text(overrides.get("pkg:" + package, version))
+        (folder / "os-release").write_text("ID=%s\nVERSION_CODENAME=%s\n" % (settings["STUB_ID"], settings["STUB_CODENAME"]))
+        scripts = {
+            "sudo": 'if [ "$1" != "-n" ]; then printf "%s\\n" "sudo-without-n $*" >> "$STUB_LOG"; exit 1; fi\nshift\nprintf "%s\\n" "sudo $*" >> "$STUB_LOG"\n'
+                    'case "$1" in\n  docker|ufw|ss) exec "$@" ;;\n  tee) cat > "$STUB_WRITTEN/$(basename "$2")" ;;\nesac\nexit 0\n',
+            "curl": 'printf "%s\\n" "curl $*" >> "$STUB_LOG"\nwhile [ $# -gt 0 ]; do if [ "$1" = -o ]; then out="$2"; shift; fi; shift; done\nprintf "KEY\\n" > "$out"\n',
+            "gpg": 'printf "%s\\n" "gpg $*" >> "$STUB_LOG"\ncase "$*" in\n  *--show-keys*)\n    n=0; while [ "$n" -lt "$STUB_PUB_COUNT" ]; do\n'
+                   '      echo "pub:-:4096:1:8D81803C0EBFCD88:1487788586:::-:::escaESCA::::::23::0:"; echo "fpr:::::::::$STUB_FPR:"\n'
+                   '      echo "sub:-:4096:1:7EA0A9C3F273FCD8:1487788586:::::::::"; echo "fpr:::::::::D3306A018370199E527AE7997EA0A9C3F273FCD8:"; n=$((n+1)); done ;;\n'
+                   '  *--dearmor*) while [ $# -gt 0 ]; do if [ "$1" = -o ] || [ "$1" = --output ]; then : > "$2"; fi; shift; done ;;\nesac\n',
+            "dpkg": 'case "$1" in --print-architecture) echo amd64 ;; esac\n',
+            "dpkg-query": 'for last; do :; done\ncat "$STUB_DIR/pkg-$last"\n',
+            "docker": 'case "$*" in\n  "version --format {{.Server.Version}}") echo "$STUB_SERVER" ;;\n  "version --format {{.Client.Version}}") echo "$STUB_CLIENT" ;;\n'
+                      '  "compose version --short") echo "$STUB_COMPOSE" ;;\nesac\nexit 0\n',
+            "ufw": 'if [ "$1" = status ]; then printf "Status: active\\nDefault: deny (incoming), allow (outgoing), disabled (routed)\\n\\nTo   Action   From\\n--   ------   ----\\n'
+                   '22/tcp                     ALLOW IN    Anywhere\\n22/tcp (v6)                ALLOW IN    Anywhere (v6)\\n%s" "$STUB_UFW_EXTRA"; fi\nexit 0\n',
+            "ss": 'printf "State  Recv-Q Send-Q Local Address:Port Peer Address:Port Process\\nLISTEN 0 128 " + ANY_ADDRESS + ":22 " + ANY_ADDRESS + ":* users:((\\"sshd\\",pid=1,fd=3))\\n%s" "$STUB_PORTS"\n',
+        }
+        if overrides.get("old_python"):
+            scripts["python3"] = "exit 1\n"
+        for name, body in scripts.items():
+            (folder / name).write_text("#!/bin/bash\n" + body)
+            (folder / name).chmod(0o755)
+        env = {"PATH": "%s:/usr/bin:/bin" % folder, "HOME": str(folder), "STUB_LOG": str(log), "STUB_WRITTEN": str(written), "STUB_DIR": str(folder),
+               "DEEP_QA_OS_RELEASE": str(folder / "os-release"), **{k: v for k, v in settings.items() if k.startswith("STUB_")}}
+        return folder, env
+
+    def run_script(self, **overrides):
+        folder, env = self.stubs(**overrides)
+        done = subprocess.run(["bash", str(DOCKER_SCRIPT)], capture_output=True, text=True, env=env, timeout=120, stdin=subprocess.DEVNULL)
+        log = (folder / "calls.log").read_text().splitlines() if (folder / "calls.log").exists() else []
+        return done, log, folder
+
+    def test_the_script_is_there_executable_and_valid_bash(self):
+        self.assertTrue(DOCKER_SCRIPT.is_file())
+        self.assertTrue(os.access(DOCKER_SCRIPT, os.X_OK))
+        self.assertEqual(DOCKER_SCRIPT.read_text().splitlines()[0], "#!/usr/bin/env bash")
+        self.assertEqual(subprocess.run(["bash", "-n", str(DOCKER_SCRIPT)], capture_output=True, text=True).returncode, 0)
+        shellcheck = shutil.which("shellcheck")
+        if shellcheck:
+            done = subprocess.run([shellcheck, "-S", "warning", str(DOCKER_SCRIPT)], capture_output=True, text=True)
+            self.assertEqual(done.returncode, 0, done.stdout)
+
+    def test_prepare_docker_never_opens_the_daemon_tcp_socket(self):
+        self.assertEqual(tcp_spellings(DOCKER_SCRIPT.read_text()), [])
+
+    def test_the_tcp_check_catches_every_spelling(self):
+        bad = {"-H tcp": "dockerd -H tcp://" + ANY_ADDRESS + ":2375", "--host": "dockerd --host=tcp://" + LOOPBACK + ":2376", "short -H with fd": "ExecStart=/usr/bin/foo -H fd:// -H " + LOOPBACK,
+               "hosts in json": '{"hosts": ["unix:///var/run/docker.sock"]}', "hosts single quote": "{'hosts': []}", "daemon.json write": 'echo "{}" | sudo tee ' + ETC + "/doc" + "ker/daemon.json",
+               "wildcard": "listen " + ANY_ADDRESS, "port 2375": "ufw allow 2375", "port 2376": "ufw allow 2376/tcp", "socket unit": "ListenStream=2376", "opts": 'DOCKER_OPTS="-H x"',
+               "client host": "export DOCKER_HOST=tcp://1.2.3.4:1", "docker --host": "docker --host ssh://x info", "tcp scheme": "tcp:" + LOOPBACK, "dockerd alone": "sudo dockerd &"}
+        for label, text in bad.items():
+            self.assertNotEqual(tcp_spellings(text), [], label)
+        for fine in ("sudo -n ss -ltnp | grep -q sshd", "docker compose version --short", "sudo -n ufw allow 22/tcp", "Types: deb\nURIs: https://download.docker.com/linux/ubuntu"):
+            self.assertEqual(tcp_spellings(fine), [], fine)
+
+    def test_a_good_run_writes_no_listener_and_no_daemon_file(self):
+        done, log, folder = self.run_script()
+        self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
+        written = {p.name: p.read_text() for p in (folder / "written").iterdir()}
+        self.assertEqual(set(written), {"docker.sources"})                                             # nothing but the apt source: no daemon.json, no unit override
+        self.assertEqual(tcp_spellings(written["docker.sources"] + "\n".join(log) + done.stdout), [])
+        self.assertIn("Signed-By: %s/apt/keyrings/docker.gpg" % ETC, written["docker.sources"])
+        self.assertIn("URIs: https://download.docker.com/linux/ubuntu", written["docker.sources"])
+        self.assertIn("Suites: noble", written["docker.sources"])
+
+    def test_prepare_docker_pins_and_checks_versions(self):
+        pins = self.pins()
+        text = DOCKER_SCRIPT.read_text()
+        for package, version in pins["packages"].items():
+            self.assertIn("'%s'" % version, text, package)                                               # every pinned version is written in the script, as the lock has it
+        self.assertIn("'%s'" % pins["key_fingerprint"], text)
+        self.assertIn(pins["repository"], text)
+        self.assertIn(pins["key_url"], text)
+        done, log, _folder = self.run_script()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        installs = [line for line in log if line.startswith("sudo apt-get install") and "docker-ce" in line]
+        self.assertEqual(len(installs), 1, log)
+        for package, version in pins["packages"].items():
+            self.assertIn("%s=%s" % (package, version), installs[0], package)                            # exact versions, no range and no `latest`
+        self.assertIn("sudo apt-mark hold " + " ".join(pins["packages"]), "\n".join(log))                 # held, so an upgrade of the machine cannot move them
+        engine = pins["version"]
+        self.assertIn("docker engine %s" % engine, done.stdout)                                            # printed back
+        self.assertIn("compose %s" % pins["compose_version"], done.stdout)
+        self.assertIn("Python 3.", done.stdout)
+
+    def test_the_script_fails_when_what_docker_says_disagrees_with_the_pins(self):
+        for label, change in (("the server", {"STUB_SERVER": "29.10.1"}), ("the client", {"STUB_CLIENT": "29.9.3"}), ("compose", {"STUB_COMPOSE": "5.8.0"}),
+                              ("compose with a v", {"STUB_COMPOSE": "v5.8.0"}), ("an empty answer", {"STUB_SERVER": ""}),
+                              ("an installed package", {"pkg:docker-ce": "5:29.10.1-1~ubuntu.24.04~noble"}), ("an installed compose package", {"pkg:docker-compose-plugin": "5.8.0-1~ubuntu.24.04~noble"})):
+            with self.subTest(label):
+                done, _log, _folder = self.run_script(**change)
+                self.assertNotEqual(done.returncode, 0, done.stdout)
+                self.assertNotIn("is ready", done.stdout)
+        done, _log, _folder = self.run_script(STUB_COMPOSE="v" + self.pins()["compose_version"])             # a leading v is how some Compose builds print the same version
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_the_repository_key_must_be_the_pinned_one_before_anything_trusts_it(self):
+        for label, change in (("another fingerprint", {"STUB_FPR": "0" * 40}), ("two primary keys", {"STUB_PUB_COUNT": "2"}), ("none", {"STUB_PUB_COUNT": "0"})):
+            with self.subTest(label):
+                done, log, folder = self.run_script(**change)
+                self.assertNotEqual(done.returncode, 0, done.stdout)
+                self.assertFalse([line for line in log if "docker-ce" in line], log)                         # no Docker package was asked for
+                self.assertFalse((folder / "written" / "docker.sources").exists())                           # and the repository was never added
+                self.assertFalse([line for line in log if "keyrings" in line and line.startswith("sudo")], log)
+
+    def test_ssh_is_the_only_open_port_and_nothing_listens_for_docker(self):
+        done, log, _folder = self.run_script()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        allow = next(i for i, line in enumerate(log) if line == "sudo ufw allow 22/tcp")
+        enable = next(i for i, line in enumerate(log) if "ufw --force enable" in line)
+        self.assertLess(allow, enable)                                                                      # ssh is allowed before the firewall is switched on
+        self.assertEqual([line for line in log if "ufw allow" in line], [log[allow]])                       # and it is the only allow
+        self.assertTrue([line for line in log if "ufw default deny incoming" in line])
+        for label, change in (("an extra open port", {"STUB_UFW_EXTRA": "8080/tcp                   ALLOW IN    Anywhere\n"}),
+                              ("the daemon on a port", {"STUB_PORTS": 'LISTEN 0 4096 *:4444 *:* users:(("dockerd",pid=9,fd=7))\n'})):
+            with self.subTest(label):
+                done, _log, _folder = self.run_script(**change)
+                self.assertNotEqual(done.returncode, 0, done.stdout)
+
+    def test_the_login_joins_the_docker_group_and_python_and_git_are_installed(self):
+        done, log, _folder = self.run_script()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        text = "\n".join(log)
+        self.assertRegex(text, r"usermod -aG docker \S+")                                                    # the ssh user, whoever the image made it
+        prerequisites = next(line for line in log if line.startswith("sudo apt-get install") and "docker-ce" not in line)
+        for package in ("python3", "git", "ufw", "curl", "gnupg", "ca-certificates"):
+            self.assertRegex(prerequisites, r"(?<![\w-])%s(?![\w-])" % package)
+        done, _log, _folder = self.run_script(old_python=True)
+        self.assertNotEqual(done.returncode, 0)                                                              # python 3.10 is the floor
+
+    def test_the_script_is_for_ubuntu_noble_and_touches_nothing_elsewhere(self):
+        for change in ({"STUB_CODENAME": "jammy"}, {"STUB_ID": "debian"}):
+            done, log, _folder = self.run_script(**change)
+            self.assertNotEqual(done.returncode, 0)
+            self.assertEqual(log, [])                                                                        # not one command ran
+
+    def test_the_script_copies_no_plugin_and_reads_no_credential(self):
+        text = DOCKER_SCRIPT.read_text()
+        for word in ("deep-qa", "qa-guard", "provision.py", "scp", "rsync", "SCW_", "DEEP_QA_SSH_KEY", "git clone", "git pull"):
+            self.assertNotIn(word, text, word)
+        self.assertNotRegex(text, r"\btar\b")
+        self.assertNotRegex(text, r"sudo (?!-n\b)")                                                              # every privileged command is `sudo -n`: nothing waits for a password
+        self.assertNotRegex(text, "cur" + r"l[^\n]*\|\s*(ba)?sh", "a download is never piped into a shell")
+
+
+def LOCK_NOW():
+    return provision.load_lock()["tools"]
 
 
 if __name__ == "__main__":

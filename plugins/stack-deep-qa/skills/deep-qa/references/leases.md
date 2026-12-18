@@ -1,4 +1,4 @@
-# Leases: renting a machine for the Android emulator or an iOS simulator
+# Leases: renting a machine for the Android emulator, an iOS simulator or a Docker host
 
 The Android emulator needs KVM and never runs on the machine of the agent. A run that tests an Android app rents a bare-metal Linux
 machine from Scaleway (Elastic Metal), tests there and deletes it. An iOS simulator needs a Mac: a run that tests an iOS app rents one (a Namespace macOS instance, or a Scaleway Mac mini,
@@ -13,6 +13,10 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" offers
 python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" create --run "$RUN"
 python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" create --run "$RUN" --zone fr-par-2 --ttl-minutes 240 --yes
 python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" prepare --run "$RUN" --lease "$LEASE" --surface android
+# a Docker host (Docker Engine reached over ssh; no Android terms)
+python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" offers --purpose docker-host
+python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" create --run "$RUN" --purpose docker-host --yes
+python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" prepare --run "$RUN" --lease "$LEASE" --purpose docker-host
 python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" delete --lease "$LEASE"
 python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" status
 python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" sweep
@@ -70,7 +74,21 @@ Values come from the environment only. No value is printed, written to `leases.j
    name until 90 seconds have passed by the clock (each look is one attempt with a 10-second timeout, so retries cannot stretch the bound), because a machine just ordered can be listed
    late. A machine found is deleted. When none is found, the deadline that looks for it by name deletes it if it appears late. The message of the command says which of these holds.
 
-`prepare` copies `deep-qa` and `qa-guard` to the machine (`tar | ssh`), runs `assets/lease/prepare-linux.sh` (the X11 and audio libraries the emulator needs, `unzip`, `python3-venv`, and
+## A Docker host (`--purpose docker-host`)
+
+An Elastic Metal machine can be rented as a Docker host instead of an Android machine: the engine runs there, and this machine reaches it over ssh. Nothing heavy runs on the agent's machine and no port opens on it.
+
+- **The machine.** `pick_offer` uses the minimums of the purpose (`PURPOSE_MINIMUMS`): the Android purpose keeps 6 cores, 32 GB and SSD or NVMe disks; a Docker host needs 4 cores and 16 GB, with the same disks, x86, no GPU, hourly billing and Ubuntu 24.04. Elastic Metal is bare metal, so KVM is there whichever purpose asks. `lease.py offers --purpose docker-host` shows the pick.
+- **Consent.** `create --purpose docker-host` prints the price and the deadline, then exits 3 until `--yes`. It shows no licence plan and does not mention the Android SDK terms: they are not part of this lease. `--yes` is the human's consent to the price. `--purpose` belongs to `--kind elastic-metal` and replaces `--surface`.
+- **The record.** The lease record carries `"purpose": "docker-host"` and `"engine": "ssh"` (an Android record has neither) and `"surface": "security"`, an existing ledger surface, which is where `lease.created` and `lease.deleted` are booked. It has no `licence_plan_shown` and no `licence_sha256`.
+- **Money, deadline, sweep and delete are the Android lease's, unchanged.** The same tags, the same reservation (`ceil(ttl / 60)` started hours plus the fee), the same independent deadline armed before anything waits, the same key file outside the project, the same `sweep` and `delete`. The tests run the deadline's unit and the sweep over a Docker host.
+- **`prepare --purpose docker-host`** replaces `--surface` (exactly one of the two; a lease takes the one that matches its purpose, else exit 2 with nothing copied and nothing deleted). It copies **one file**, `assets/lease/prepare-docker.sh`, with `tar | ssh` through the same `ssh_options` as the Android purpose, and runs it. It never copies the plugin: `remote.py push` is the only plugin copy. Then it opens a **new** ssh session and runs `docker version` and `docker compose version` without `sudo`, which proves the `docker` group. A failed `prepare` deletes the machine.
+- **What the script does**, as the login user with `sudo -n`: checks it runs on Ubuntu 24.04; installs `ca-certificates`, `curl`, `gnupg`, `git`, `python3` (3.10 at least, else it fails) and `ufw`; downloads Docker's repository key and refuses it unless it is exactly one primary key with the pinned fingerprint; adds Docker's apt repository for `noble` signed by that key; installs `docker-ce`, `docker-ce-cli`, `containerd.io`, `docker-buildx-plugin` and `docker-compose-plugin` at the exact versions pinned in the script and in the `docker-engine` entry of `tools.lock.json` (a test compares the two), and holds them; adds the login to the `docker` group; sets ufw to deny incoming, allow `22/tcp` and enable; then exits non-zero unless the installed packages, `docker version` (client and server) and `docker compose version --short` all agree with the pins, ufw allows ssh only, and no Docker process listens on a network address. It prints the versions it found.
+- **The daemon's network socket stays off.** The script writes no daemon configuration, passes the daemon no address, and checks that nothing of Docker listens on a port. A test fails on any spelling of it (`-H`, `--host`, `tcp://`, a `hosts` entry, `dockerd`, `0.0.0.0`, 2375, 2376). The engine is reached through `ssh`, as `docker system dial-stdio` on the machine.
+- **ufw does not filter what Docker publishes.** Docker inserts its own firewall rules, so a container started with `-p` on that machine can be reachable although ufw says deny. The plugin publishes only to the machine's loopback; the script's last check looks at what listens, and the machine is deleted after the run.
+- **Not covered here.** The script was run against stubs only; its first run on a real Ubuntu 24.04 machine is the live session of the plan. Pointing `docker` at the machine (`DOCKER_HOST=ssh://…`), copying the project and the tools, and the sandbox's refusal of a remote engine are `remote.py`'s and the next task's.
+
+`prepare --surface android` copies `deep-qa` and `qa-guard` to the machine (`tar | ssh`), runs `assets/lease/prepare-linux.sh` (the X11 and audio libraries the emulator needs, `unzip`, `python3-venv`, and
 the login in the `kvm` group), opens a **new** SSH session and tests `/dev/kvm`, then runs `provision.py install --tool NAME --yes` there for each pinned tool of the surface that is not a
 container. It refuses (and deletes the machine) when the lease record lacks the licence plan or carries a `licence_sha256` that differs from the lock's. A failed `prepare` deletes the machine too.
 

@@ -1182,6 +1182,31 @@
       "layout": "site",
       "requirements": "assets/pypi/hypothesis.txt",
       "note": "Property-based argv generation of the CLI fuzz layer. MPL-2.0: it runs only inside a container from a site folder mounted read-only, and nothing of it is copied into the plugin or the project. Its compiled wheels (Linux x86_64 and aarch64, no pure-Python wheel exists) are hash-locked with sortedcontainers."
+    },
+    "docker-engine": {
+      "version": "29.10.2",
+      "source": "apt",
+      "license": "Apache-2.0",
+      "surfaces": [
+        "docker-host"
+      ],
+      "class": null,
+      "prerelease": false,
+      "upstream": null,
+      "repository": "https://download.docker.com/linux/ubuntu",
+      "suite": "noble",
+      "component": "stable",
+      "key_url": "https://download.docker.com/linux/ubuntu/gpg",
+      "key_fingerprint": "9DC858229FC7DD38854AE2D88D81803C0EBFCD88",
+      "packages": {
+        "docker-ce": "5:29.10.2-1~ubuntu.24.04~noble",
+        "docker-ce-cli": "5:29.10.2-1~ubuntu.24.04~noble",
+        "containerd.io": "2.4.3-1~ubuntu.24.04~noble",
+        "docker-buildx-plugin": "0.39.1-1~ubuntu.24.04~noble",
+        "docker-compose-plugin": "5.8.1-1~ubuntu.24.04~noble"
+      },
+      "compose_version": "5.8.1",
+      "note": "Docker Engine and the Compose plugin of a leased Docker host (lease.py create --purpose docker-host), installed by assets/lease/prepare-docker.sh from Docker's apt repository for Ubuntu 24.04 (noble) and never on this machine. Versions and the key fingerprint were read from the signed noble index and the key file on download.docker.com on 2026-12-18 (the index's signature was checked with that key). The nightly refresh does not watch apt: see the manual checklist in LEARNINGS.md."
     }
   }
 }

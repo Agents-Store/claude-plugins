@@ -3151,3 +3151,81 @@ class TelegramRelayAdmission(unittest.TestCase):
         self.assertEqual(provision.connect_argv("qa-%s_tg_out" % RUN, relay, alias="tgrelay"), ["docker", "network", "connect", "--alias=tgrelay", "qa-%s_tg_out" % RUN, relay])
         with self.assertRaises(ValueError):                                                          # a publisher never joins the relay's networks
             provision.connect_argv("qa-%s_tg_out" % RUN, "qa-%s-pub" % RUN)
+
+
+class DockerEngineEntry(unittest.TestCase):
+    """Plan 6, task 5: the Docker Engine of a leased Docker host is a pinned `apt` entry. `prepare-docker.sh` installs it on the leased machine; this machine never does."""
+
+    def entry(self):
+        return copy.deepcopy(provision.load_lock()["tools"]["docker-engine"])
+
+    def lock_with(self, **changes):
+        lock = copy.deepcopy(provision.load_lock())
+        lock["tools"]["docker-engine"].update(changes)
+        return lock
+
+    def refused(self, lock):
+        path = make_project(self, {"lock.json": json.dumps(lock)}) / "lock.json"
+        with self.assertRaises(provision.IntegrityError):
+            provision.load_lock(path)
+
+    def test_the_entry_pins_the_apt_repository_the_key_and_every_package(self):
+        e = self.entry()
+        self.assertEqual((e["source"], e["surfaces"], e["class"], e["prerelease"], e["upstream"]), ("apt", ["docker-host"], None, False, None))
+        self.assertEqual(e["repository"], "https://download.docker.com/linux/ubuntu")
+        self.assertEqual((e["suite"], e["component"]), ("noble", "stable"))
+        self.assertEqual(e["key_url"], "https://download.docker.com/linux/ubuntu/gpg")
+        self.assertRegex(e["key_fingerprint"], r"^[0-9A-F]{40}$")
+        self.assertEqual(list(e["packages"]), ["docker-ce", "docker-ce-cli", "containerd.io", "docker-buildx-plugin", "docker-compose-plugin"])
+        for package, version in e["packages"].items():
+            self.assertRegex(version, r"^(?:[0-9]+:)?[0-9][0-9A-Za-z.+~-]*~ubuntu\.24\.04~noble$", package)       # an exact apt version of the noble build
+        self.assertEqual(e["packages"]["docker-ce"], e["packages"]["docker-ce-cli"])                           # the client and the daemon are one release
+        self.assertEqual(e["version"], e["packages"]["docker-ce"].split(":", 1)[1].split("-", 1)[0])           # `version` is what `docker version` prints
+        self.assertEqual(e["compose_version"], e["packages"]["docker-compose-plugin"].split("-", 1)[0])        # and what `docker compose version --short` prints
+
+    def test_a_damaged_apt_entry_is_refused(self):
+        e = self.entry()
+        bad = {"a fingerprint of 39 digits": {"key_fingerprint": e["key_fingerprint"][:-1]}, "a lower-case fingerprint": {"key_fingerprint": e["key_fingerprint"].lower()},
+               "no fingerprint": {"key_fingerprint": None}, "a short key id": {"key_fingerprint": e["key_fingerprint"][-16:]},
+               "a plain http repository": {"repository": "http://download.docker.com/linux/ubuntu"}, "another suite spelled badly": {"suite": "no ble"},
+               "a package without a version": {"packages": {**e["packages"], "docker-ce": ""}}, "a floating version": {"packages": {**e["packages"], "docker-ce": "latest"}},
+               "a package missing": {"packages": {k: v for k, v in e["packages"].items() if k != "docker-compose-plugin"}},
+               "an unknown package": {"packages": {**e["packages"], "docker-ce-rootless-extras": e["packages"]["docker-ce"]}},
+               "the client of another release": {"packages": {**e["packages"], "docker-ce-cli": "5:29.9.3-1~ubuntu.24.04~noble"}},
+               "a version that is not the engine's": {"version": "29.9.3"}, "a compose version that is not the plugin's": {"compose_version": "5.8.0"},
+               "a key address on another host": {"key_url": "https://example.test/gpg"}}
+        for label, change in bad.items():
+            with self.subTest(label):
+                self.refused(self.lock_with(**change))
+
+    def test_nothing_installs_it_on_this_machine(self):
+        lock = provision.load_lock()
+        calls = []
+
+        def runner(argv, **kw):
+            calls.append(list(argv))
+            return 0, "", ""
+        for yes in (False, True):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                code = provision.install("docker-engine", lock, {"HOME": at("nonexistent")}, runner, yes)
+            self.assertEqual(code, 2, yes)
+            self.assertIn("leased", err.getvalue())
+        self.assertEqual(calls, [])                                                                         # not one command, not apt and not docker
+        rows = {r["name"]: r for r in provision.status(lock, {"HOME": at("nonexistent")}, runner)}
+        self.assertFalse(rows["docker-engine"]["installed"])
+        self.assertEqual(rows["docker-engine"]["source"], "apt")
+        self.assertIn("leased", rows["docker-engine"]["detail"])
+
+    def test_a_leased_machine_never_installs_it_as_a_surface_tool_and_the_doctor_never_calls_it_missing(self):
+        import doctor
+        import lease
+        for surface in ("android", "ios", "web", "security", "docker-host"):
+            self.assertNotIn("docker-engine", lease.prepare_tools(provision.load_lock(), surface), surface)
+        self.assertIn("docker-engine", doctor.ON_DEMAND_TOOLS)
+
+    def test_the_manual_checklist_and_the_readme_carry_it(self):
+        learnings = (PLUGIN / "LEARNINGS.md").read_text(encoding="utf-8").split("manual checklist (tools the refresh does not watch)")[1].split("\n## ")[0]
+        self.assertIn("docker-engine", learnings)
+        self.assertIn("download.docker.com", learnings)
+        self.assertRegex((PLUGIN / "README.md").read_text(encoding="utf-8"), r"(?m)^\|\s*`docker-engine`[^|]*\|[^|]*\|\s*Apache-2\.0\s*\|")

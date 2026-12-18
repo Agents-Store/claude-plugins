@@ -98,7 +98,7 @@ EXEC_TMPFS_OPTIONS = "rw,exec,nosuid,size=512m"       # only for a folder the ca
 # https://docs.docker.com/engine/network/port-publishing/#gateway-modes
 GATEWAY_ISOLATION = {"com.docker.network.bridge.gateway_mode_ipv4": "isolated",
                      "com.docker.network.bridge.gateway_mode_ipv6": "isolated"}
-SOURCES = ("npm", "playwright-browser", "pypi", "docker", "release", "android-sdk", "git")
+SOURCES = ("npm", "playwright-browser", "pypi", "docker", "release", "android-sdk", "git", "apt")
 REQUIRED_KEYS = ("version", "source", "license", "surfaces", "class", "prerelease", "upstream")
 PLATFORM_KEYS = ("linux-x86_64", "linux-aarch64", "darwin-arm64")
 REQUIRED_PLATFORMS = PLATFORM_KEYS[:2]          # every release entry has these; `darwin-arm64` is optional, and only for an entry that serves `ios`
@@ -260,6 +260,8 @@ def load_lock(path: Path = LOCK_PATH) -> dict:
             _check_android_entry(name, entry, lock)
         elif entry["source"] == "git":
             _check_git_entry(name, entry)
+        elif entry["source"] == "apt":
+            _check_apt_entry(name, entry)
         elif entry["source"] == "pypi" and "layout" in entry:
             _check_site_entry(name, entry)
     return lock
@@ -293,6 +295,41 @@ def _check_git_entry(name: str, entry: dict) -> None:
             _safe_relative(relative)
         except IntegrityError:
             raise IntegrityError("tools.lock.json: %s: a bin is a path inside the install" % name) from None
+
+
+_APT_URL_RE = re.compile(r"https://download\.docker\.com/linux/ubuntu(/gpg)?", re.ASCII)       # Docker's own repository and its key, nothing else
+_APT_WORD_RE = re.compile(r"[a-z][a-z0-9.+-]{0,40}", re.ASCII)
+_APT_FINGERPRINT_RE = re.compile(r"[0-9A-F]{40}", re.ASCII)                                       # the whole fingerprint, never a 16-digit key id
+_APT_VERSION_RE = re.compile(r"(?:[0-9]+:)?[0-9][0-9A-Za-z.+]*(?:-[0-9A-Za-z.+~]+)?~ubuntu\.24\.04~noble", re.ASCII)   # an exact apt version of the noble build: no range, no `latest`
+APT_PACKAGES = ("docker-ce", "docker-ce-cli", "containerd.io", "docker-buildx-plugin", "docker-compose-plugin")
+
+
+def _check_apt_entry(name: str, entry: dict) -> None:
+    """An `apt` entry: packages of one apt repository over https, installed on a leased Ubuntu machine only. It pins the repository, the suite and component, the whole
+    fingerprint of the key the repository's signed index is checked with, and an exact version for each of `APT_PACKAGES`. `version` is the Engine release `docker version` prints and
+    `compose_version` the one `docker compose version --short` prints; both must be those of the pinned packages, so the lock cannot say one thing and the script another."""
+    for key in ("repository", "key_url"):
+        if not isinstance(entry.get(key), str) or _APT_URL_RE.fullmatch(entry[key]) is None:
+            raise IntegrityError("tools.lock.json: %s: %s is an https address of download.docker.com" % (name, key))
+    if entry["key_url"] != entry["repository"] + "/gpg":
+        raise IntegrityError("tools.lock.json: %s: key_url is the repository's own /gpg" % name)
+    for key in ("suite", "component"):
+        if not isinstance(entry.get(key), str) or _APT_WORD_RE.fullmatch(entry[key]) is None:
+            raise IntegrityError("tools.lock.json: %s: %s is one plain word" % (name, key))
+    if not isinstance(entry.get("key_fingerprint"), str) or _APT_FINGERPRINT_RE.fullmatch(entry["key_fingerprint"]) is None:
+        raise IntegrityError("tools.lock.json: %s: key_fingerprint is the 40 upper-case hexadecimal digits of the whole fingerprint" % name)
+    packages = entry.get("packages")
+    if not isinstance(packages, dict) or tuple(packages) != APT_PACKAGES:
+        raise IntegrityError("tools.lock.json: %s: packages names exactly %s" % (name, ", ".join(APT_PACKAGES)))
+    for package, version in packages.items():
+        if not isinstance(version, str) or _APT_VERSION_RE.fullmatch(version) is None:
+            raise IntegrityError("tools.lock.json: %s: %s needs an exact apt version" % (name, package))
+    if packages["docker-ce"] != packages["docker-ce-cli"]:
+        raise IntegrityError("tools.lock.json: %s: the client and the daemon are one release" % name)
+    if entry["version"] != packages["docker-ce"].split(":", 1)[-1].split("-", 1)[0]:
+        raise IntegrityError("tools.lock.json: %s: version is the release of docker-ce" % name)
+    if entry.get("compose_version") != packages["docker-compose-plugin"].split(":", 1)[-1].split("-", 1)[0]:
+        raise IntegrityError("tools.lock.json: %s: compose_version is the release of docker-compose-plugin" % name)
 
 
 def _check_site_entry(name: str, entry: dict) -> None:
@@ -656,6 +693,8 @@ def sdk_package_dir(name: str, package: str, lock: dict, environ: Mapping[str, s
 
 def _file_state(name: str, entry: dict, lock: dict, environ: Mapping[str, str]) -> Tuple[bool, str]:
     """Whether the marker-tracked install of `name` is present and at the pinned version."""
+    if entry["source"] == "apt":
+        return False, "installed only on a leased Docker host, by assets/lease/prepare-docker.sh (lease.py prepare --purpose docker-host); never on this machine"
     directory = install_dir(name, lock, environ)
     marker = _read_marker(directory)
     if marker is None:
@@ -2031,6 +2070,9 @@ def _plan(name: str, entry: dict, packages: Optional[Sequence[str]] = None) -> s
     source = entry["source"]
     if source == "docker":
         return "docker pull %s@%s" % (entry["image"], entry["digest"])
+    if source == "apt":
+        return "nothing on this machine: assets/lease/prepare-docker.sh installs %s from %s (%s %s) on a leased Docker host, after checking the key fingerprint %s" % (
+            ", ".join("%s=%s" % kv for kv in entry["packages"].items()), entry["repository"], entry["suite"], entry["component"], entry["key_fingerprint"])
     if source == "npm":
         return "npm ci from the committed lockfile %s/package-lock.json (registry packages: %s)" % (
             entry["lockfile"], ", ".join("%s@%s" % kv for kv in entry["packages"].items()))
@@ -2620,6 +2662,9 @@ def _cleanup_android(directory: Path, work: Path, placed: Sequence[Path], root: 
 
 def install(name: str, lock: dict, environ: Mapping[str, str], runner: Runner, yes: bool, packages: Optional[Sequence[str]] = None) -> int:
     entry = _entry(name, lock)
+    if entry["source"] == "apt":                    # a package of a leased machine: this command never runs apt, here or over ssh
+        _warn("%s is installed on a leased Docker host only, by lease.py prepare --purpose docker-host; this command installs nothing" % name)
+        return 2
     if packages is not None:
         if entry["source"] != "android-sdk":
             _warn("--packages is for an android-sdk entry; %s is not one" % name)
