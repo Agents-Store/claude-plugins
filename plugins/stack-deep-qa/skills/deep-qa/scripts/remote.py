@@ -56,6 +56,7 @@ import cmdkit  # noqa: E402
 from cmdkit import Stop  # noqa: E402
 import common  # noqa: E402
 from common import paths, write_json_atomic  # noqa: E402
+import importkit  # noqa: E402
 import lease  # noqa: E402
 import ledger  # noqa: E402
 from masking import plain_text  # noqa: E402
@@ -538,7 +539,11 @@ def cmd_pull(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
     folder = paths.state_dir(root) / "remote"
     parent = folder / args.lease / "runs"
     destination = parent / args.run
-    if os.path.lexists(str(destination)):
+    try:
+        taken = importkit.present(destination)
+    except importkit.Skip:                                    # a place that cannot be looked at is not one that is free
+        raise Stop(5, "cannot check whether %s exists" % os.path.relpath(str(destination), str(root))) from None
+    if taken:
         raise Stop(2, "%s already exists: a pulled run is never overwritten (move it away to pull it again)" % os.path.relpath(str(destination), str(root)))
     for level in (folder, folder / args.lease, parent):
         _ensure_private_dir(level)
