@@ -311,14 +311,18 @@ class Versions(Base):
 
     def test_tools_python_wants_311(self):
         self.assertEqual(self.status("tools_python", runner=make_runner(python="Python 3.12.1")), "ok")
-        r = self.run_doctor(runner=make_runner(python="Python 3.9.18"))["checks"]["tools_python"]
+        r = self.run_doctor(runner=make_runner(python="Python 3.10.12"))["checks"]["tools_python"]
         self.assertEqual(r["status"], "warn")
         self.assertIn("3.11+", r["detail"])
         self.assertEqual(self.run_doctor(which=make_which(()))["checks"]["tools_python"]["status"], "missing")
 
     def test_running_python_floor(self):
         c = self.run_doctor()["checks"]["python"]
-        self.assertEqual(c["status"], "ok" if sys.version_info >= (3, 9) else "fail")
+        self.assertEqual(c["status"], "ok" if sys.version_info >= (3, 10) else "fail")
+        for version, status, detail in (((3, 9, 18, "final", 0), "fail", "Python 3.9 (3.10+ needed)"), ((3, 10, 0, "final", 0), "ok", "Python 3.10"), ((3, 12, 1, "final", 0), "ok", "Python 3.12")):
+            with mock.patch.object(sys, "version_info", version):
+                c = doctor._python_check()
+            self.assertEqual((c["status"], c["detail"]), (status, detail), version)
 
     def test_a_tool_that_is_not_on_path_is_missing(self):
         checks = self.run_doctor(which=make_which(("python3",)))["checks"]
@@ -1003,7 +1007,7 @@ class Capabilities(Base):
     def test_web_api_mcp_follow_their_named_checks(self):
         caps = self.caps(True, True)
         self.assertEqual([caps[s]["status"] for s in ("web", "api", "mcp")], ["ok"] * 3)
-        caps = self.run_doctor(runner=make_runner(node="v22.1.0", python="Python 3.9.1"))["capabilities"]
+        caps = self.run_doctor(runner=make_runner(node="v22.1.0", python="Python 3.10.4"))["capabilities"]
         self.assertEqual([caps[s]["status"] for s in ("web", "api", "mcp")], ["limited"] * 3)
         self.assertIn("node", caps["web"]["reason"])
         caps = self.run_doctor(runner=make_runner(node="v22.1.0"))["capabilities"]

@@ -2816,6 +2816,8 @@ class RemovalNeverFollowsALink(unittest.TestCase):
                     patches.append(mock.patch.object(provision, "bin_path", lambda *a, **k: Path("/" "opt/x/playwright")))
                 if kind == "docker":
                     patches.append(mock.patch.object(provision, "_docker_state", lambda *a, **k: (True, "present")))
+                if kind == "venv":                        # with no uv, the stdlib venv route runs only on the pinned Python; the check under test comes after that choice, on any interpreter
+                    patches.append(mock.patch.object(provision, "running_python", lambda: LOCK["tools"][tool]["python"]))
                 with contextlib.ExitStack() as stack:
                     for patch in patches:
                         stack.enter_context(patch)

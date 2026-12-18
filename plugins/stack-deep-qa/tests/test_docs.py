@@ -1193,7 +1193,10 @@ class SurfaceSkillDocs(unittest.TestCase):                                  # pl
         runner = repo / "scripts/plugin_test.py"
         if shutil.which("claude") is None or not runner.is_file():
             self.skipTest("no claude CLI or no scripts/plugin_test.py: the always-on budget is read by `plugin_test.py --strict --check skill-budget`")
-        done = subprocess.run([sys.executable, "-B", str(runner), "--plugin", "stack-deep-qa", "--strict", "--check", "skill-budget", "--repo", str(repo)],
+        python = sys.executable if sys.version_info >= (3, 11) else next((found for found in map(shutil.which, ("python3.13", "python3.12", "python3.11")) if found), None)
+        if python is None:                                                                                    # the repository's runner reads `tomllib`, which is Python 3.11+ (the plugin's own floor is 3.10)
+            self.skipTest("no Python 3.11+ to run scripts/plugin_test.py with")
+        done = subprocess.run([python, "-B", str(runner), "--plugin", "stack-deep-qa", "--strict", "--check", "skill-budget", "--repo", str(repo)],
                               capture_output=True, text=True, timeout=300, cwd=str(repo))
         self.assertEqual(done.returncode, 0, done.stdout[-600:] + done.stderr[-300:])
         self.assertIn("0 fail, 0 warn", done.stdout)                                                          # a WARN fails under --strict

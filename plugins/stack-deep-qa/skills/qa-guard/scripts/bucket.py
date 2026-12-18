@@ -167,7 +167,7 @@ def parse_retry_after(value: str, *, now: float) -> float:
     else:
         try:
             when = email.utils.parsedate_to_datetime(text)
-        except (TypeError, ValueError, IndexError):    # Python 3.9 raises TypeError on garbage
+        except (TypeError, ValueError, IndexError):    # an older Python raises TypeError on garbage
             raise ValueError("not a Retry-After value")
         if when is None:
             raise ValueError("not a Retry-After value")

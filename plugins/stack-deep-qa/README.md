@@ -271,7 +271,7 @@ None are required. Set them in the environment the agent runs in, next to the pr
 
 ## Requirements
 
-Python 3.9 or later; the scripts use the standard library only. The pinned tools need more, and each is installed only on the human's yes:
+Python 3.10 or later; the scripts use the standard library only. The pinned tools need more, and each is installed only on the human's yes:
 
 - Docker with Compose 2.24.4 or newer for the sandbox, the static scanners, Schemathesis, Hurl and CATS (CATS runs as a release binary inside a `debian-slim` container);
 - Node 22.12 or newer (24 recommended) for the browser tools;

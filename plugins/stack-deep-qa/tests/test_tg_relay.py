@@ -609,6 +609,9 @@ class HttpSide(QuietMixin, unittest.TestCase):
         wrapped = []
 
         class Context:
+            verify_mode = ssl.CERT_REQUIRED               # what a real ssl.SSLContext carries: http.client reads both when it builds the connection (Python 3.10)
+            check_hostname = True
+
             def wrap_socket(self, sock, server_hostname=None):
                 wrapped.append(server_hostname)
                 return sock

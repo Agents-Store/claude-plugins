@@ -151,7 +151,7 @@ def _version(text: str, pattern: str) -> Optional[Tuple[int, int]]:
 
 def _python_check() -> Check:
     v = sys.version_info
-    return _check("ok" if v >= (3, 9) else "fail", "Python %d.%d%s" % (v[0], v[1], "" if v >= (3, 9) else " (3.9+ needed)"))
+    return _check("ok" if v >= (3, 10) else "fail", "Python %d.%d%s" % (v[0], v[1], "" if v >= (3, 10) else " (3.10+ needed)"))
 
 
 def _tools_python_check(which: Callable[[str], Optional[str]], runner: Runner) -> Check:

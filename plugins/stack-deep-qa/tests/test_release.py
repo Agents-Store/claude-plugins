@@ -23,6 +23,34 @@ class Release(unittest.TestCase):
                   if p["name"] == "stack-deep-qa"][0]["version"]
         self.assertEqual({plugin, market, report.TOOL_VERSION}, {"0.5.0"})
 
+    def test_python_floor_is_3_10_everywhere(self):                             # plan 6, task 3: an author decision (the owner's answers and the spec name no floor)
+        import doctor
+        from unittest import mock
+        for version, status in (((3, 9, 18, "final", 0), "fail"), ((3, 10, 0, "final", 0), "ok"), ((3, 12, 1, "final", 0), "ok")):
+            with mock.patch.object(sys, "version_info", version):
+                self.assertEqual(doctor._python_check()["status"], status, version)      # the doctor fails below 3.10 and passes from it
+        with mock.patch.object(sys, "version_info", (3, 9, 18, "final", 0)):
+            self.assertIn("3.10+ needed", doctor._python_check()["detail"])
+        self.assertIn("Python 3.10 or later", README)
+        self.assertEqual(len(re.findall(r"(?m)^Python 3\.\d+ or later", README)), 1)      # one statement of the floor
+        claim = re.compile(r"Python 3\.[0-9] or later|[Pp]ython ?3\.[0-9]\+|\(3, ?[0-9]\)|3\.[0-9]\+ needed|requires-python|python_requires")
+        seen: dict = {}
+        skipped = {"test_release.py", "test_doctor.py"}                                  # these two spell the numbers below the floor on purpose, to test the refusal
+        files = [PLUGIN / "README.md", PLUGIN / "CONNECTORS.md"] + [f for d in ("skills", "hooks", "agents", "tests") for f in sorted((PLUGIN / d).rglob("*"))
+                                                                    if f.suffix in (".py", ".md", ".json", ".toml", ".yml", ".yaml", ".sh") and f.name not in skipped
+                                                                    and "fixtures" not in f.parts and "__pycache__" not in f.parts]
+        for f in files:
+            for number, line in enumerate(f.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+                for found in claim.finditer(line):
+                    if "3.9" in found.group(0) or "3, 9" in found.group(0) or "3,9" in found.group(0):
+                        seen.setdefault("3.9", []).append("%s:%d" % (f.relative_to(PLUGIN), number))
+        self.assertEqual(seen, {}, "a Python 3.9 claim is left: the floor is 3.10")
+        # the documented 3.11+ statements are the tools' Python (the scanners), not the floor: the doctor's two lines, and nothing else in the scripts
+        doctor_lines = (PLUGIN / "skills/deep-qa/scripts/doctor.py").read_text(encoding="utf-8").splitlines()
+        eleven = [n for n, line in enumerate(doctor_lines, 1) if re.search(r"3\.11\+|\(3, 11\)", line)]
+        self.assertEqual(len(eleven), 3, eleven)                                           # `_tools_python_check` (one line) and the offline Telegram capability (its docstring and its reason)
+        self.assertIn("(3, 10)", (PLUGIN / "skills/deep-qa/scripts/doctor.py").read_text(encoding="utf-8"))
+
     def test_readme_names_the_ip_literal_redirect(self):                        # Review Focus 1
         text = (PLUGIN / "README.md").read_text(encoding="utf-8")
         for needle in ("IP-literal redirect", "Trivy is held at 0.69.3", "DEEP_QA_TOOLS_DIR", "AGPL-3.0"):
