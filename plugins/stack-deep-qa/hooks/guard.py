@@ -113,7 +113,7 @@ _DRIVER_FILE_RE = re.compile(r"playwright-cli\.[cm]?[jt]s", re.IGNORECASE)    # 
 # Modules that never execute what they read from standard input (`json.tool` only parses JSON); any other `python -m MODULE` may.
 STDIN_SAFE_MODULES: FrozenSet[str] = frozenset(("json.tool",))
 _SCRIPT_RUNNERS = frozenset(("node", "nodejs", "bun", "deno", "tsx", "ts-node"))
-_INTERPRETER_RE = re.compile(r"python[0-9.]*|perl|ruby|php|lua|pwsh|powershell")
+_INTERPRETER_RE = re.compile(r"python[0-9.]*|pypy[0-9.]*|perl|ruby|php|lua|pwsh|powershell")
 
 # One backslash escape as `$'...'`, `printf`, `printf %b` and `echo -e` read it: `\xH`/`\xHH`, `\uH`..`\uHHHH`, `\UH`..`\UHHHHHHHH`, an octal number, or any other
 # single character. The octal forms differ: `printf` and `$'...'` take `\nnn` (1 to 3 digits); `echo -e` takes `\0` and up to 3 more digits; `printf %b` (and
@@ -272,6 +272,29 @@ _LAUNCH_SUBCOMMANDS: Dict[str, FrozenSet[str]] = {
 }
 _NPX_VALUE = frozenset(("-p", "--package"))
 _NPX_CALL = _NPX_VALUE | frozenset(("-c", "--call"))
+# plan 6, task 1: the package runners that read like `npx` (`npm exec`, `npm x`, `bun x`), `deno run npm:PACKAGE`, and a bare bin after `pnpm` or `yarn`. The options that take a value stand
+# before the subcommand (`npm --prefix app exec nuclei`, `bun --cwd app x nuclei`, `deno -L debug run npm:nuclei`, `pnpm --filter web nuclei`, `yarn --cwd app nuclei`).
+_NPM_VALUE = frozenset(("--prefix", "-C", "-w", "--workspace", "--userconfig", "--globalconfig", "--registry", "--cache", "--loglevel", "--otp", "--tag", "--before",
+                       "--script-shell", "--scope", "--location"))
+_BUN_VALUE = frozenset(("--cwd", "--config", "-c", "--env-file", "--tsconfig-override", "--define", "-d", "--loader", "-l", "--preload", "-r", "--port"))
+_DENO_VALUE = frozenset(("-c", "--config", "--import-map", "--lock", "--cert", "--location", "--seed", "--v8-flags", "-L", "--log-level", "--preload", "--require", "--ext"))
+_PM_VALUE = frozenset(("-C", "--dir", "-F", "--filter", "--filter-prod", "--reporter", "--workspace-concurrency", "--loglevel", "--registry", "--prefix", "--store-dir",
+                       "--virtual-store-dir", "--network-concurrency", "--cwd", "--modules-folder", "--cache-folder", "--global-folder", "--link-folder", "--mutex",
+                       "--network-timeout", "--proxy", "--https-proxy"))
+# the subcommands of pnpm and yarn (v1 and Berry): any other word right after the options is the name of a bin the package manager runs
+_PNPM_COMMANDS = frozenset((
+    "add", "approve-builds", "audit", "bin", "bugs", "cache", "cat-file", "cat-index", "completion", "config", "c", "create", "dedupe", "deploy", "deprecate", "dist-tag",
+    "dlx", "docs", "doctor", "env", "exec", "fetch", "find-hash", "get", "help", "i", "ignored-builds", "import", "info", "init", "install", "install-test", "it", "licenses",
+    "link", "ln", "list", "ls", "ll", "la", "login", "logout", "m", "multi", "outdated", "owner", "pack", "patch", "patch-commit", "patch-remove", "peers", "ping", "prune",
+    "publish", "query", "rb", "rebuild", "recursive", "remove", "restart", "rm", "root", "run", "run-script", "sbom", "search", "self-update", "server", "set", "setup", "show",
+    "star", "stars", "start", "stop", "store", "t", "team", "test", "token", "tst", "un", "undeprecate", "uninstall", "unlink", "unpublish", "unset", "up", "update", "upgrade",
+    "v", "view", "whoami", "why", "with", "dislink"))
+_YARN_COMMANDS = frozenset((
+    "access", "add", "audit", "autoclean", "bin", "cache", "check", "config", "constraints", "create", "dedupe", "dlx", "exec", "explain", "generate-lock-entry", "global", "help",
+    "import", "info", "init", "install", "licenses", "link", "list", "login", "logout", "node", "npm", "outdated", "owner", "pack", "patch", "patch-commit", "plugin", "policies",
+    "prune", "publish", "rebuild", "remove", "run", "search", "set", "stage", "start", "tag", "team", "test", "unlink", "unplug", "up", "upgrade", "upgrade-interactive", "version",
+    "versions", "why", "workspace", "workspaces"))
+_BIN_WORD_RE = re.compile(r"[\w.@+:/-]+")
 # `env -S` and every abbreviation GNU env accepts of `--split-string` (`--s` is the shortest: no other long option of env starts with an `s`), spaced or with `=`
 _ENV_SPLIT = frozenset(("-S",) + tuple("--split-string"[:n] for n in range(3, len("--split-string") + 1)))
 _COMMAND_VALUE = frozenset(("-c", "--command"))           # `su`, `script` and `flock` run STRING in a shell
@@ -467,7 +490,7 @@ def _ssh_forwards(options: List[Tuple[str, Optional[str], int, int]]) -> bool:
     return False
 
 _NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-_PYTHON_RE = re.compile(r"(python[0-9.]*|pythonw|py)")
+_PYTHON_RE = re.compile(r"(python[0-9.]*|pypy[0-9.]*|pythonw|py)")
 _VERSION_CUT_RE = re.compile(r"[=<>!~\[;@ ]")
 _NAMES_SPLIT_RE = re.compile(r"[\s;&|()<>`'\"$=\\,:{}\[\]]+")
 _EMBEDDED_RE = re.compile(r"(?<![\w.-])\.deep-qa(?=/)")      # matched on lower-cased text
@@ -543,7 +566,7 @@ def _scan_options(words: List[str], i: int, value_opts: FrozenSet[str]
 _KIND_B: FrozenSet[str] = frozenset(("perf", "pkexec", "lxc-attach", "systemd-nspawn", "ctr", "crictl", "lxc", "incus", "machinectl"))
 _WRAPPERS_AT_B6FD: FrozenSet[str] = frozenset(("perf",))                 # the kind B launchers b6fd46c8 already read: their previous reading is kept
 _INTERPRETERS: FrozenSet[str] = frozenset(("node", "nodejs", "ruby", "perl", "php", "bun", "deno", "tsx", "ts-node", "lua", "awk", "gawk", "tclsh"))
-_COPROC_PROGRAMS: FrozenSet[str] = frozenset(("find", "ssh", "su", "script", "sg", "npx", "bunx", "pnpm", "yarn", "pipx", "uv", "uvx", "poetry", "kubectl", "oc",
+_COPROC_PROGRAMS: FrozenSet[str] = frozenset(("find", "ssh", "su", "script", "sg", "npx", "bunx", "npm", "bun", "deno", "pnpm", "yarn", "pipx", "uv", "uvx", "poetry", "kubectl", "oc",
                                               "docker-compose", "podman-compose"))
 # every name the reader looks through, or reads as a scanner: a dash-leading word that ends in one of them may be that program
 _PROGRAM_NAMES: FrozenSet[str] = (ATTACK_TOOLS | ZAP_IMAGES | _SHELLS | _ENGINES | _INTERPRETERS | _COPROC_PROGRAMS | frozenset(_WRAPPERS)
@@ -599,6 +622,47 @@ def _package_tool(spec: str) -> str:
         spec = spec.split("/", 1)[1]
     cut = _VERSION_CUT_RE.search(spec)
     return _base(spec[:cut.start()] if cut else spec)
+
+
+def _runner_options(words: List[str], i: int, name: str) -> Optional[Tuple[int, FrozenSet[str]]]:
+    """For a package runner that reads like `npx` (`npx`, `bunx`, `npm exec`, `npm x`, `bun x`): the index of the first word after the runner's own words, and the options that
+    take a value there; None when `words[i]` is no such runner (`npm install`, `bun run`, a bare `npm`)."""
+    if name in ("npx", "bunx"):
+        return i + 1, _NPX_CALL
+    if name == "npm":
+        j = _scan_options(words, i + 1, _NPM_VALUE)[0]
+        if j < len(words) and words[j] in ("exec", "x"):
+            return j + 1, _NPX_CALL | _NPM_VALUE
+    elif name == "bun":
+        j = _scan_options(words, i + 1, _BUN_VALUE)[0]
+        if j < len(words) and words[j] == "x":
+            return j + 1, _NPX_CALL
+    return None
+
+
+def _deno_specifier(words: List[str], i: int) -> Optional[int]:
+    """The index of the `npm:PACKAGE` or `jsr:PACKAGE` word that `deno [options] run [options] SPECIFIER` runs, or None."""
+    j = _scan_options(words, i + 1, _DENO_VALUE)[0]
+    if j >= len(words) or words[j] != "run":
+        return None
+    k = _scan_options(words, j + 1, _DENO_VALUE)[0]
+    if k < len(words) and words[k][:4].lower() in ("npm:", "jsr:") and words[k][4:].lstrip("/"):
+        return k
+    return None
+
+
+def _deno_package(specifier: str) -> str:
+    """The package a `npm:` or `jsr:` specifier runs, without scope, version or subpath: `npm:@scope/name@1/bin` gives `name`."""
+    spec = specifier[4:].lstrip("/")
+    return _package_tool("/".join(spec.split("/")[:2]) if spec.startswith("@") else spec.split("/", 1)[0])
+
+
+def _bare_bin(words: List[str], i: int, name: str) -> Optional[int]:
+    """The index of the bin that `pnpm [options] BIN` or `yarn [options] BIN` runs: the first word after the options, when it is no subcommand of the package manager."""
+    j = _scan_options(words, i + 1, _PM_VALUE)[0]
+    if j < len(words) and _BIN_WORD_RE.fullmatch(words[j]) and words[j] not in (_PNPM_COMMANDS if name == "pnpm" else _YARN_COMMANDS):
+        return j
+    return None
 
 
 def _python(words: List[str], i: int) -> Tuple[str, Optional[int], Optional[str]]:
@@ -874,18 +938,29 @@ def _peel(words: List[str], budget: List[int]) -> _Peel:
             p.script_args = words[i + 1:]
         elif name == "qa_guard.py":                             # the guard run as a program: `./qa_guard.py run ... -- COMMAND`
             p.guard_args = words[i + 1:]
-        if name in ("npx", "bunx"):
-            j, options = _scan_options(words, i + 1, _NPX_CALL)
+        runner = _runner_options(words, i, name) if name in ("npx", "bunx", "npm", "bun") else None
+        if runner is not None:
+            j, options = _scan_options(words, runner[0], runner[1])
             calls = [o[1] for o in options if o[0] in ("-c", "--call") and o[1] is not None]
             if calls:
                 p.strings.extend(calls)
             elif j < len(words):
                 p.name, p.words = _package_tool(words[j]), words[j:]
+        elif name == "deno" and _deno_specifier(words, i) is not None:                 # `deno run npm:PACKAGE` and `deno run jsr:PACKAGE` run the package
+            k = _deno_specifier(words, i)
+            p.name, p.words = _deno_package(words[k]), words[k:]                        # type: ignore[index]
         elif name in ("pnpm", "yarn"):
-            if i + 1 < len(words) and (words[i + 1] == "dlx" or (name == "pnpm" and words[i + 1] == "exec")):
-                j, _options = _scan_options(words, i + 2, _NPX_VALUE)
+            sub = _scan_options(words, i + 1, _PM_VALUE)[0]
+            if sub < len(words) and (words[sub] in ("dlx", "exec") or (name == "yarn" and words[sub] == "run")):
+                if words[sub] == "run":                                                 # `yarn run BIN`: the bin that follows
+                    j = sub + 1
+                else:
+                    j, _options = _scan_options(words, sub + 1, _NPX_VALUE)
                 if j < len(words):
-                    p.name, p.words = _package_tool(words[j]), words[j:]
+                    p.name, p.words = _package_tool(words[j]) if words[sub] != "run" else _base(words[j]), words[j:]
+            elif _bare_bin(words, i, name) is not None:                                 # `pnpm nuclei`, `yarn nuclei`: a bin, not a subcommand
+                j = _bare_bin(words, i, name)
+                p.name, p.words = _base(words[j]), words[j:]                            # type: ignore[index]
         elif name == "pipx" and i + 1 < len(words) and words[i + 1] == "run":
             j, _options = _scan_options(words, i + 2, _PIPX_VALUE)
             if j < len(words):

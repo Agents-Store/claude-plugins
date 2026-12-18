@@ -15,7 +15,7 @@ import time
 from helpers import *  # noqa: F401,F403  (puts the guard scripts and the hook on sys.path)
 import guard
 import tools
-from test_tools import CLUSTER_FORMS, DOCKER_FORMS, MORE_WRAPPERS, NEW_WRAPPERS
+from test_tools import (CLUSTER_FORMS, DOCKER_FORMS, MORE_WRAPPERS, NEW_WRAPPERS, PACKAGE_RUNNER_AMBIGUOUS, PACKAGE_RUNNER_FORMS, PACKAGE_RUNNER_QUIET)
 
 FIXTURES = REPO / "tests/plugins/stack-deep-qa/hooks"
 DENY_MESSAGE = "stack-deep-qa: run {} through qa_guard.py run, so scope, rate limit and ledger apply."
@@ -76,7 +76,8 @@ class HookGuard(unittest.TestCase):
         self.assertEqual(guard.ZAP_IMAGES, frozenset(tools.ZAP_IMAGE_ALIASES))
         self.assertEqual(guard.AMBIGUOUS_NAMES, tools.AMBIGUOUS_NAMES)
         for name in ("_NPX_VALUE", "_NPX_CALL", "_ENV_SPLIT", "_PIPX_VALUE", "_UVX_VALUE", "_PYTHON_VALUE",
-                     "_DOCKER_VALUE", "_DOCKER_GLOBAL_VALUE", "_COMMAND_VALUE", "_UV_RUN_VALUE", "_POETRY_VALUE"):
+                     "_DOCKER_VALUE", "_DOCKER_GLOBAL_VALUE", "_COMMAND_VALUE", "_UV_RUN_VALUE", "_POETRY_VALUE",
+                     "_NPM_VALUE", "_BUN_VALUE", "_DENO_VALUE", "_PM_VALUE", "_PNPM_COMMANDS", "_YARN_COMMANDS"):             # plan 6, task 1: the package-runner tables
             self.assertEqual(getattr(guard, name), getattr(tools, name), name)
         self.assertEqual(guard._MAX_UNWRAP, tools._MAX_UNWRAP)
         self.assertEqual(guard._PYTHON_RE.pattern, tools._PYTHON_RE.pattern)
@@ -230,7 +231,7 @@ class HookGuard(unittest.TestCase):
             self.assertEqual(decision(command), "ask", command)
 
     def test_the_fixture_count_is_pinned(self):
-        self.assertEqual(len(list(FIXTURES.glob("*.json"))), 129)
+        self.assertEqual(len(list(FIXTURES.glob("*.json"))), 140)
 
     def test_every_fixture_decision_also_holds_in_process(self):
         for path in sorted(FIXTURES.glob("*.json")):
@@ -538,6 +539,71 @@ class HookGuard(unittest.TestCase):
                 self.assertIsNone(found, (argv, tool, found))
             if tool in tools.TOOL_MIN_CLASS:
                 self.assertIsNotNone(found, argv)
+
+    # --- plan 6, task 1 (H1): the package-runner forms that start a tool ------------------------
+
+    def test_the_hook_and_the_guard_read_the_same_tool_after_every_package_runner_form(self):
+        forms = {}
+        for data in (PACKAGE_RUNNER_FORMS, PACKAGE_RUNNER_AMBIGUOUS, PACKAGE_RUNNER_QUIET):
+            forms.update(data)
+        self.assertGreater(len(forms), 50)
+        for argv in forms:
+            argv = list(argv)
+            command = shlex.join(argv)
+            tool = tools.tool_of(argv)
+            found = guard.direct_attack(command)
+            if tool in tools.TOOL_MIN_CLASS:
+                self.assertEqual(found, tool, argv)
+                self.assertEqual(decision(command), "deny", argv)
+            elif tool not in tools.SHELLS:
+                self.assertIsNone(found, (argv, tool, found))
+                self.assertIsNone(decision(command), argv)
+        for argv in PACKAGE_RUNNER_AMBIGUOUS:          # parity: the same tool name at the command position, in the hook and in `required_class`
+            tool = PACKAGE_RUNNER_AMBIGUOUS[argv]
+            self.assertEqual(guard.direct_attack(shlex.join(argv)), tool, argv)
+            self.assertEqual(tools.required_class(list(argv)), tools.TOOL_MIN_CLASS[tool], argv)
+
+    def test_npm_exec_and_npm_x_start_the_named_tool(self):
+        for command in ("npm exec conformance -- server --url http://demo.example.test/mcp", "npm x nuclei", "npm exec --yes nuclei@1.2.3 -u x",
+                        "npm exec -y @scope/dalfox@2", "npm exec --package foo -- sqlmap", "npm exec -- nuclei -u x", "npm --silent exec nuclei",
+                        "npm --prefix app x nmap", "npm exec cats@1.2.3", "npm exec -c 'nuclei -u x'", "npm x --call='nuclei -u x'",
+                        "sudo -u qa npm exec nuclei", "timeout 60 npm exec nuclei", "env CI=1 npm x nuclei", "bash -c 'npm exec nuclei'"):
+            self.assertEqual(decision(command), "deny", command)
+        for command in ("npm install", "npm install nuclei", "npm run nuclei", "npm test", "npm exec", "npm x", "npm exec -- echo hi", "npm exec --yes cowsay hi",
+                        "npm exec -c 'echo hi'", "npm ls nuclei", "npm exec prettier -- --check ."):
+            self.assertIsNone(decision(command), command)
+        self.assertEqual(decision("npm exec conformance -- server --url x"), "deny")
+        self.assertEqual(guard.direct_attack("npm x nuclei"), "nuclei")
+        self.assertEqual(tools.required_class(shlex.split("npm x nuclei")), "active-scan")
+
+    def test_bun_x_and_deno_npm_specifiers_start_the_named_tool(self):
+        for command in ("bun x nuclei", "bun x --bun nuclei@1.2.3", "bun --cwd app x ffuf -u x", "bun x -c 'nuclei -u x'", "bun x cats@1",
+                        "deno run npm:nuclei", "deno run -A npm:@scope/dalfox@2", "deno run --allow-net=x jsr:@demo/sqlmap@1",
+                        "deno run -c deno.json --allow-read npm:ffuf@1 -w list", "deno -q run npm:nmap", "deno run npm:cats@1", "deno run jsr:@demo/cats@1",
+                        "sudo deno run -A npm:nuclei", "env A=1 bun x nuclei"):
+            self.assertEqual(decision(command), "deny", command)
+        for command in ("bun install", "bun x", "bun x prettier --check .", "bun run nuclei", "bun run build", "deno run script.ts", "deno run script.ts npm:nuclei",
+                        "deno test", "deno run npm:", "deno run npm:prettier", "deno run -A jsr:@std/http/file-server", "deno fmt"):
+            self.assertIsNone(decision(command), command)
+
+    def test_pnpm_and_yarn_run_a_bare_bin_name(self):
+        for command in ("pnpm nuclei", "yarn nuclei", "pnpm nuclei -u x", "pnpm --filter web sqlmap -u x", "pnpm -C app nmap x", "yarn --cwd app nmap x",
+                        "pnpm -r exec nuclei", "yarn exec nuclei", "yarn run sqlmap -u x", "pnpm cats", "yarn cats", "sudo -u qa pnpm nuclei",
+                        "timeout 60 yarn nuclei", "pnpm dlx nuclei", "yarn dlx ffuf", "pnpm exec nuclei", "pnpm --filter web dlx nuclei"):
+            self.assertEqual(decision(command), "deny", command)
+        for command in ("pnpm install", "yarn add", "yarn add nuclei", "pnpm add nuclei", "pnpm i", "pnpm run build", "pnpm test", "yarn test", "pnpm lint", "yarn build",
+                        "pnpm", "yarn", "pnpm --filter web", "yarn --version", "pnpm run nuclei", "yarn workspaces list", "pnpm exec prettier --check .",
+                        "pnpm dlx prettier --check ."):
+            self.assertIsNone(decision(command), command)
+
+    def test_pypy_runs_a_module_like_python(self):
+        for command in ("pypy3 -m schemathesis run x", "pypy -m cats.cli run", "pypy3.10 ./bin/zap-baseline.py -t x", "pypy3 -Im nuclei", "pypy3 -m nuclei",
+                        "sudo pypy3 -m schemathesis run x", "pypy3 -X dev -m schemathesis run x"):
+            self.assertEqual(decision(command), "deny", command)
+        for command in ("pypy3 -c 'print(1)'", "pypy3 script.py", "pypy3", "pypy3 -m pip install x", "pypy -m json.tool x.json"):
+            self.assertIsNone(decision(command), command)
+        self.assertEqual(decision("pypy3 provision.py install --yes"), "ask")             # a consent script run by the interpreter is the human's, as with python3
+        self.assertEqual(decision("pypy3 -m provision install --yes"), "ask")
 
     # --- linear time on hostile input (R76) -------------------------------------------------------
 

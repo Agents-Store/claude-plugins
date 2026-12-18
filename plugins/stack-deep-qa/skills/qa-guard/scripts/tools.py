@@ -78,7 +78,7 @@ SHELLS: FrozenSet[str] = frozenset(("bash", "sh", "zsh", "dash", "ksh", "csh", "
                                     "mksh", "tcsh", "ash", "yash", "rbash"))
 
 _ENV_ASSIGN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.DOTALL)
-_PYTHON_RE = re.compile(r"(python[0-9.]*|pythonw|py)")
+_PYTHON_RE = re.compile(r"(python[0-9.]*|pypy[0-9.]*|pythonw|py)")
 _VERSION_SPLIT_RE = re.compile(r"[=<>!~\[;@ ].*", re.DOTALL)
 _MAX_UNWRAP = 32
 _UNREADABLE = "sh"     # reported when the real command is hidden in a string we cannot read
@@ -192,6 +192,29 @@ _LAUNCH_SUBCOMMANDS: Dict[str, FrozenSet[str]] = {
 # package runners -> options that take a value
 _NPX_VALUE = frozenset(("-p", "--package"))
 _NPX_CALL = _NPX_VALUE | frozenset(("-c", "--call"))      # `-c STRING` runs STRING in a shell
+# plan 6, task 1: the package runners that read like `npx` (`npm exec`, `npm x`, `bun x`), `deno run npm:PACKAGE`, and a bare bin after `pnpm` or `yarn`; the same tables as the hook's
+# (`tests/test_hook_guard.py` compares them). The options that take a value stand before the subcommand (`npm --prefix app exec nuclei`, `pnpm --filter web nuclei`).
+_NPM_VALUE = frozenset(("--prefix", "-C", "-w", "--workspace", "--userconfig", "--globalconfig", "--registry", "--cache", "--loglevel", "--otp", "--tag", "--before",
+                       "--script-shell", "--scope", "--location"))
+_BUN_VALUE = frozenset(("--cwd", "--config", "-c", "--env-file", "--tsconfig-override", "--define", "-d", "--loader", "-l", "--preload", "-r", "--port"))
+_DENO_VALUE = frozenset(("-c", "--config", "--import-map", "--lock", "--cert", "--location", "--seed", "--v8-flags", "-L", "--log-level", "--preload", "--require", "--ext"))
+_PM_VALUE = frozenset(("-C", "--dir", "-F", "--filter", "--filter-prod", "--reporter", "--workspace-concurrency", "--loglevel", "--registry", "--prefix", "--store-dir",
+                       "--virtual-store-dir", "--network-concurrency", "--cwd", "--modules-folder", "--cache-folder", "--global-folder", "--link-folder", "--mutex",
+                       "--network-timeout", "--proxy", "--https-proxy"))
+# the subcommands of pnpm and yarn (v1 and Berry): any other word right after the options is the name of a bin the package manager runs
+_PNPM_COMMANDS = frozenset((
+    "add", "approve-builds", "audit", "bin", "bugs", "cache", "cat-file", "cat-index", "completion", "config", "c", "create", "dedupe", "deploy", "deprecate", "dist-tag",
+    "dlx", "docs", "doctor", "env", "exec", "fetch", "find-hash", "get", "help", "i", "ignored-builds", "import", "info", "init", "install", "install-test", "it", "licenses",
+    "link", "ln", "list", "ls", "ll", "la", "login", "logout", "m", "multi", "outdated", "owner", "pack", "patch", "patch-commit", "patch-remove", "peers", "ping", "prune",
+    "publish", "query", "rb", "rebuild", "recursive", "remove", "restart", "rm", "root", "run", "run-script", "sbom", "search", "self-update", "server", "set", "setup", "show",
+    "star", "stars", "start", "stop", "store", "t", "team", "test", "token", "tst", "un", "undeprecate", "uninstall", "unlink", "unpublish", "unset", "up", "update", "upgrade",
+    "v", "view", "whoami", "why", "with", "dislink"))
+_YARN_COMMANDS = frozenset((
+    "access", "add", "audit", "autoclean", "bin", "cache", "check", "config", "constraints", "create", "dedupe", "dlx", "exec", "explain", "generate-lock-entry", "global", "help",
+    "import", "info", "init", "install", "licenses", "link", "list", "login", "logout", "node", "npm", "outdated", "owner", "pack", "patch", "patch-commit", "plugin", "policies",
+    "prune", "publish", "rebuild", "remove", "run", "search", "set", "stage", "start", "tag", "team", "test", "unlink", "unplug", "up", "upgrade", "upgrade-interactive", "version",
+    "versions", "why", "workspace", "workspaces"))
+_BIN_WORD_RE = re.compile(r"[\w.@+:/-]+")
 # `env -S` and every abbreviation GNU env accepts of `--split-string` (`--s` is the shortest: no other long option of env starts with an `s`), spaced or with `=`
 _ENV_SPLIT = frozenset(("-S",) + tuple("--split-string"[:n] for n in range(3, len("--split-string") + 1)))
 _COMMAND_VALUE = frozenset(("-c", "--command"))           # `su`, `script` and `flock` run STRING in a shell
@@ -302,7 +325,7 @@ def _skip_options(words: List[str], i: int, value_opts: FrozenSet[str]) -> int:
 _KIND_B: FrozenSet[str] = frozenset(("perf", "pkexec", "lxc-attach", "systemd-nspawn", "ctr", "crictl", "lxc", "incus", "machinectl"))
 _WRAPPERS_AT_B6FD: FrozenSet[str] = frozenset(("perf",))                 # the kind B launchers b6fd46c8 already read: their previous reading is kept
 _INTERPRETERS: FrozenSet[str] = frozenset(("node", "nodejs", "ruby", "perl", "php", "bun", "deno", "tsx", "ts-node", "lua", "awk", "gawk", "tclsh"))
-_COPROC_PROGRAMS: FrozenSet[str] = frozenset(("find", "ssh", "su", "script", "sg", "npx", "bunx", "pnpm", "yarn", "pipx", "uv", "uvx", "poetry", "kubectl", "oc",
+_COPROC_PROGRAMS: FrozenSet[str] = frozenset(("find", "ssh", "su", "script", "sg", "npx", "bunx", "npm", "bun", "deno", "pnpm", "yarn", "pipx", "uv", "uvx", "poetry", "kubectl", "oc",
                                               "docker-compose", "podman-compose", "docker", "podman", "nerdctl"))
 _IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
@@ -412,6 +435,47 @@ def _package_tool(spec: str) -> str:
     if spec.startswith("@") and "/" in spec:
         spec = spec.split("/", 1)[1]
     return _base(_VERSION_SPLIT_RE.sub("", spec))
+
+
+def _runner_options(words: List[str], i: int, name: str) -> Optional[Tuple[int, FrozenSet[str]]]:
+    """For a package runner that reads like `npx` (`npx`, `bunx`, `npm exec`, `npm x`, `bun x`): the index of the first word after the runner's own words, and the options that
+    take a value there; None when `words[i]` is no such runner (`npm install`, `bun run`, a bare `npm`)."""
+    if name in ("npx", "bunx"):
+        return i + 1, _NPX_CALL
+    if name == "npm":
+        j = _skip_options(words, i + 1, _NPM_VALUE)
+        if j < len(words) and words[j] in ("exec", "x"):
+            return j + 1, _NPX_CALL | _NPM_VALUE
+    elif name == "bun":
+        j = _skip_options(words, i + 1, _BUN_VALUE)
+        if j < len(words) and words[j] == "x":
+            return j + 1, _NPX_CALL
+    return None
+
+
+def _deno_specifier(words: List[str], i: int) -> Optional[int]:
+    """The index of the `npm:PACKAGE` or `jsr:PACKAGE` word that `deno [options] run [options] SPECIFIER` runs, or None."""
+    j = _skip_options(words, i + 1, _DENO_VALUE)
+    if j >= len(words) or words[j] != "run":
+        return None
+    k = _skip_options(words, j + 1, _DENO_VALUE)
+    if k < len(words) and words[k][:4].lower() in ("npm:", "jsr:") and words[k][4:].lstrip("/"):
+        return k
+    return None
+
+
+def _deno_package(specifier: str) -> str:
+    """The package a `npm:` or `jsr:` specifier runs, without scope, version or subpath: `npm:@scope/name@1/bin` gives `name`."""
+    spec = specifier[4:].lstrip("/")
+    return _package_tool("/".join(spec.split("/")[:2]) if spec.startswith("@") else spec.split("/", 1)[0])
+
+
+def _bare_bin(words: List[str], i: int, name: str) -> Optional[int]:
+    """The index of the bin that `pnpm [options] BIN` or `yarn [options] BIN` runs: the first word after the options, when it is no subcommand of the package manager."""
+    j = _skip_options(words, i + 1, _PM_VALUE)
+    if j < len(words) and _BIN_WORD_RE.fullmatch(words[j]) and words[j] not in (_PNPM_COMMANDS if name == "pnpm" else _YARN_COMMANDS):
+        return j
+    return None
 
 
 def _python_at(words: List[str], i: int) -> Tuple[str, Optional[int]]:
@@ -586,15 +650,23 @@ def _resolve(words: List[str]) -> Tuple[Optional[str], Optional[int], bool]:
             continue
         if name in ("su", "script") and _has_command_option(words, i + 1, len(words)):
             return _UNREADABLE, None, rewritten
-        if name in ("npx", "bunx"):
-            j, options = _scan_options(words, i + 1, _NPX_CALL)
+        runner = _runner_options(words, i, name) if name in ("npx", "bunx", "npm", "bun") else None
+        if runner is not None:
+            j, options = _scan_options(words, runner[0], runner[1])
             if any(o[0] in ("-c", "--call") for o in options):    # options of npx itself, not of the tool it runs
                 return _UNREADABLE, None, rewritten
             return (_package_tool(words[j]) if j < len(words) else name), None, rewritten
+        if name == "deno" and _deno_specifier(words, i) is not None:       # `deno run npm:PACKAGE`, `deno run jsr:PACKAGE`
+            return _deno_package(words[_deno_specifier(words, i)]), None, rewritten    # type: ignore[index]
         if name in ("pnpm", "yarn"):
-            if i + 1 < len(words) and (words[i + 1] == "dlx" or (name == "pnpm" and words[i + 1] == "exec")):
-                j = _skip_options(words, i + 2, _NPX_VALUE)
+            sub = _skip_options(words, i + 1, _PM_VALUE)
+            if sub < len(words) and (words[sub] in ("dlx", "exec") or (name == "yarn" and words[sub] == "run")):
+                if words[sub] == "run":                           # `yarn run BIN`
+                    return (_base(words[sub + 1]) if sub + 1 < len(words) else name), None, rewritten
+                j = _skip_options(words, sub + 1, _NPX_VALUE)
                 return (_package_tool(words[j]) if j < len(words) else name), None, rewritten
+            if _bare_bin(words, i, name) is not None:             # `pnpm nuclei`, `yarn nuclei`: a bin, not a subcommand
+                return _base(words[_bare_bin(words, i, name)]), None, rewritten    # type: ignore[index]
             return name, i, rewritten
         if name == "pipx" and i + 1 < len(words) and words[i + 1] == "run":
             j = _skip_options(words, i + 2, _PIPX_VALUE)

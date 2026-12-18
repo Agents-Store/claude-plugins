@@ -140,6 +140,63 @@ NEW_WRAPPERS = {
     ("find", ".", "-name", "x", "-exec", "nuclei", "-u", "{}", ";"): "nuclei",
 }
 
+# plan 6, task 1: the package-runner forms that start a tool the reader did not see (`npm exec`, `npm x`, `bun x`, `deno run npm:`/`jsr:`, a bare bin after `pnpm` or `yarn`,
+# `pypy`); the tool every form runs, as `tool_of` and the hook's `direct_attack` read it
+PACKAGE_RUNNER_FORMS = {
+    ("npm", "exec", "conformance", "--", "server", "--url", "http://demo.example.test/mcp"): "conformance",
+    ("npm", "x", "nuclei"): "nuclei",
+    ("npm", "exec", "--yes", "nuclei@1.2.3", "-u", "x"): "nuclei",
+    ("npm", "exec", "-y", "@scope/dalfox@2"): "dalfox",
+    ("npm", "exec", "--package", "foo", "--", "sqlmap"): "sqlmap",
+    ("npm", "exec", "--package=foo", "--", "sqlmap"): "sqlmap",
+    ("npm", "exec", "-pfoo", "--", "sqlmap"): "sqlmap",
+    ("npm", "exec", "--", "nuclei", "-u", "x"): "nuclei",
+    ("npm", "--silent", "exec", "nuclei"): "nuclei",
+    ("npm", "--prefix", "app", "x", "nmap"): "nmap",
+    ("npm", "exec", "-c", "nuclei -u x"): "sh",
+    ("npm", "x", "--call=nuclei -u x"): "sh",
+    ("bun", "x", "nuclei"): "nuclei",
+    ("bun", "x", "--bun", "nuclei@1.2.3"): "nuclei",
+    ("bun", "--cwd", "app", "x", "ffuf", "-u", "x"): "ffuf",
+    ("bun", "x", "-c", "nuclei -u x"): "sh",
+    ("deno", "run", "npm:nuclei"): "nuclei",
+    ("deno", "run", "-A", "npm:@scope/dalfox@2"): "dalfox",
+    ("deno", "run", "--allow-net=x", "jsr:@demo/sqlmap@1"): "sqlmap",
+    ("deno", "run", "-c", "deno.json", "--allow-read", "npm:ffuf@1", "-w", "list"): "ffuf",
+    ("deno", "-q", "run", "npm:nmap"): "nmap",
+    ("pnpm", "nuclei", "-u", "x"): "nuclei",
+    ("pnpm", "--filter", "web", "sqlmap"): "sqlmap",
+    ("pnpm", "-C", "app", "nmap"): "nmap",
+    ("pnpm", "-r", "exec", "nuclei"): "nuclei",
+    ("yarn", "nuclei"): "nuclei",
+    ("yarn", "--cwd", "app", "nmap", "x"): "nmap",
+    ("yarn", "exec", "nuclei"): "nuclei",
+    ("yarn", "run", "sqlmap"): "sqlmap",
+    ("pypy3", "-m", "schemathesis", "run", "x"): "schemathesis",
+    ("pypy", "-m", "cats.cli", "run"): "cats",
+    ("pypy3.10", "./bin/zap-baseline.py", "-t", "x"): "zap-baseline.py",
+    ("pypy3", "-Im", "nuclei"): "nuclei",
+}
+# the same runners with a command that is no tool: they stay the runner (nothing to start, or a subcommand of the package manager)
+PACKAGE_RUNNER_QUIET = {
+    ("npm", "install"): "npm", ("npm", "run", "nuclei"): "npm", ("npm", "test"): "npm", ("npm", "exec"): "npm", ("npm", "x"): "npm", ("npm", "exec", "--yes"): "npm",
+    ("bun", "install"): "bun", ("bun", "x"): "bun", ("bun", "run", "nuclei"): "bun", ("bun", "x", "--bun"): "bun",
+    ("deno", "run", "script.ts", "npm:nuclei"): "deno", ("deno", "test"): "deno", ("deno", "run", "npm:"): "deno", ("deno", "run"): "deno",
+    ("pnpm", "install"): "pnpm", ("pnpm", "add", "nuclei"): "pnpm", ("pnpm", "run", "nuclei"): "pnpm", ("pnpm", "test"): "pnpm", ("pnpm",): "pnpm",
+    ("pnpm", "--filter", "web"): "pnpm", ("pnpm", "i"): "pnpm", ("pnpm", "exec"): "pnpm",
+    ("yarn", "add", "nuclei"): "yarn", ("yarn", "install"): "yarn", ("yarn",): "yarn", ("yarn", "--version"): "yarn", ("yarn", "workspaces", "list"): "yarn",
+    ("pypy3", "-c", "print(1)"): "pypy3", ("pypy3",): "pypy3",
+}
+# names that are also words (`cats`, `conformance`), in forms where the name stands in no whole argv word of its own: only a reader that sees the command position names the tool
+PACKAGE_RUNNER_AMBIGUOUS = {
+    ("npm", "exec", "cats@1.2.3"): "cats",
+    ("npm", "x", "conformance@1", "--", "server"): "conformance",
+    ("bun", "x", "cats@1"): "cats",
+    ("deno", "run", "npm:cats@1"): "cats",
+    ("deno", "run", "jsr:@demo/cats@1"): "cats",
+    ("pypy3", "-m", "cats.cli", "run"): "cats",
+    ("pypy", "-m", "conformance.cli"): "conformance",
+}
 
 
 class Tools(unittest.TestCase):
@@ -219,6 +276,55 @@ class Tools(unittest.TestCase):
     def test_tool_of_has_nothing_for_an_empty_command(self):
         self.assertIsNone(tool_of([]))
         self.assertIsNone(tool_of(["A=1"]))
+
+    def test_package_runner_forms_start_the_named_tool(self):                    # plan 6, task 1 (H1)
+        for argv, tool in PACKAGE_RUNNER_FORMS.items():
+            self.assertEqual(tool_of(list(argv)), tool, argv)
+            self.assertEqual(tools.command_names(list(argv)), [tool], argv)
+            self.assertEqual(tool_of(["env", "A=1", "timeout", "5"] + list(argv)), tool, argv)           # behind wrappers too
+        for argv, tool in PACKAGE_RUNNER_QUIET.items():
+            self.assertEqual(tool_of(list(argv)), tool, argv)
+            self.assertEqual(tools.command_names(list(argv)), [tool], argv)
+
+    def test_npm_exec_and_npm_x_start_the_named_tool(self):
+        self.assertEqual(required_class(["npm", "exec", "conformance", "--", "server", "--url", DEMO_MCP_URL]), "active-scan")
+        self.assertEqual(required_class(["npm", "x", "nuclei"]), "active-scan")
+        for argv, tool in PACKAGE_RUNNER_AMBIGUOUS.items():          # an ordinary word counts at the command position only: the name stands in no whole argv word here
+            self.assertEqual(tools.command_names(list(argv)), [tool], argv)
+            self.assertEqual(required_class(list(argv)), TOOL_MIN_CLASS[tool], argv)
+        self.assertEqual(required_class(["npm", "exec", "sqlmap@1", "--", "-u", "x"]), "exploit")
+        self.assertEqual(required_class(["npm", "exec", "--package", "foo", "--", "cats"]), "active-scan")
+
+    def test_bun_x_and_deno_npm_specifiers_start_the_named_tool(self):
+        for argv, cls in ((["bun", "x", "nuclei"], "active-scan"), (["bun", "x", "sqlmap@1"], "exploit"), (["deno", "run", "npm:nuclei"], "active-scan"),
+                          (["deno", "run", "-A", "npm:@scope/dalfox@2"], "exploit"), (["deno", "run", "jsr:@demo/ffuf"], "active-scan"),
+                          (["deno", "run", "npm:k6"], "load")):
+            self.assertEqual(required_class(argv), cls, argv)
+        for argv, tool in PACKAGE_RUNNER_AMBIGUOUS.items():
+            if argv[0] in ("bun", "deno"):
+                self.assertEqual(required_class(list(argv)), TOOL_MIN_CLASS[tool], argv)
+
+    def test_pnpm_and_yarn_run_a_bare_bin_name(self):
+        for runner in ("pnpm", "yarn"):
+            self.assertEqual(tools.command_names([runner, "cats"]), ["cats"])
+            self.assertEqual(tools.command_names([runner, "nuclei", "-u", "x"]), ["nuclei"])
+            self.assertEqual(required_class([runner, "nuclei", "-u", "x"]), "active-scan")
+            for subcommand in ("install", "add", "run", "test", "dlx", "exec", "remove", "upgrade", "init"):
+                self.assertEqual(tools.command_names([runner, subcommand]), [runner], (runner, subcommand))
+        self.assertEqual(tools.command_names(["pnpm", "--filter", "web", "cats"]), ["cats"])
+        self.assertEqual(tools.command_names(["yarn", "--cwd", "app", "cats"]), ["cats"])
+        for name in tools.TOOL_MIN_CLASS:                             # no scanner is a subcommand: a name in the tables would hide it
+            self.assertNotIn(name, tools._PNPM_COMMANDS)
+            self.assertNotIn(name, tools._YARN_COMMANDS)
+
+    def test_pypy_runs_a_module_like_python(self):
+        self.assertEqual(tools.command_names(["pypy3", "-m", "cats.cli", "run"]), ["cats"])
+        self.assertEqual(tools.command_names(["pypy", "-m", "schemathesis", "run"]), ["schemathesis"])
+        self.assertEqual(tools.command_names(["pypy3.10", "-m", "nuclei"]), ["nuclei"])
+        self.assertEqual(required_class(["pypy3", "-m", "cats.cli", "run"]), "active-scan")
+        self.assertEqual(required_class(["pypy3", "-c", "print(1)"]), None)
+        self.assertEqual(required_class(["pypy3", "script.py"]), None)
+        self.assertEqual(required_class(["pypy3", "./bin/sstimap.py", "-u", "x"]), "exploit")
 
     def test_docker_forms(self):
         for argv, tool in DOCKER_FORMS.items():
