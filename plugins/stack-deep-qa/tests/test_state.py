@@ -114,6 +114,45 @@ class Runs(unittest.TestCase):
         self.assertEqual(r.returncode, 2)
         self.assertFalse((root / ".deep-qa/runs").exists())
 
+    def test_a_run_on_a_leased_docker_host_records_its_lease_and_engine(self):
+        root = make_project(self, {})
+        rid = new_run(root, "quick", lease="lease-1a2b3c4d")
+        run = root / ".deep-qa/runs" / rid
+        plan = load_plan(run)
+        self.assertEqual((plan["lease"], plan["engine"]), ("lease-1a2b3c4d", "ssh"))
+        self.assertEqual(ledger.read(run / "ledger.jsonl")[0]["detail"], {"mode": "quick", "token_budget": 2_000_000, "lease": "lease-1a2b3c4d", "engine": "ssh"})
+        local = load_plan(root / ".deep-qa/runs" / new_run(root, "quick"))
+        self.assertNotIn("lease", local)                                              # a run on this machine's own engine names neither
+        self.assertNotIn("engine", local)
+
+    def test_a_lease_or_engine_that_is_not_valid_is_refused_before_a_run_exists(self):
+        root = make_project(self, {})
+        for kwargs in ({"lease": "Bad Lease"}, {"lease": "../x"}, {"lease": "lease-1", "engine": "tcp"}, {"engine": "ssh"}):
+            with self.assertRaises(ValueError, msg=kwargs):
+                new_run(root, "quick", **kwargs)
+        self.assertFalse((root / ".deep-qa/runs").exists())
+
+    def test_bind_records_the_lease_once_and_refuses_another(self):
+        root = make_project(self, {})
+        run = root / ".deep-qa/runs" / new_run(root, "quick")
+        self.assertEqual(state.bind_engine(run, "lease-1a2b3c4d"), {"lease": "lease-1a2b3c4d", "engine": "ssh"})
+        self.assertEqual(state.bind_engine(run, "lease-1a2b3c4d"), {"lease": "lease-1a2b3c4d", "engine": "ssh"})      # the same lease again changes nothing
+        with self.assertRaises(ValueError):
+            state.bind_engine(run, "lease-other")
+        self.assertEqual(load_plan(run)["lease"], "lease-1a2b3c4d")
+        self.assertEqual(plan_add(run, "web", "still works"), "t01")
+
+    def test_cli_new_run_and_bind_take_the_lease(self):
+        root = make_project(self, {})
+        made = sp(root, "new-run", "--mode", "quick", "--lease", "lease-1a2b3c4d")
+        self.assertEqual(made.returncode, 0, made.stderr)
+        self.assertEqual(load_plan(Path(json.loads(made.stdout)["dir"]))["engine"], "ssh")
+        other = new_run(root, "quick")
+        self.assertEqual(sp(root, "bind", "--run", other, "--lease", "lease-1a2b3c4d").returncode, 0)
+        self.assertEqual(json.loads(sp(root, "plan", "show", "--run", other).stdout)["lease"], "lease-1a2b3c4d")
+        self.assertEqual(sp(root, "bind", "--run", other, "--lease", "lease-zzz").returncode, 2)
+        self.assertEqual(sp(root, "new-run", "--mode", "quick", "--engine", "ssh").returncode, 2)
+
     def test_cli_new_run_prints_id_and_dir(self):
         root = make_project(self, {})
         r = sp(root, "new-run", "--mode", "deep")

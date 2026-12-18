@@ -112,6 +112,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" status
 
    `sweep` lists the Elastic Metal machines and Mac minis of this plugin at Scaleway, whatever the run. It does **not** see a Namespace instance: `sweep --kind namespace-macos` without `--run` lists every instance labelled
    `app=deep-qa` (a count and a count per run label, never an id or a cluster) and deletes nothing, and with `--run` of a run whose folder exists it lists that run's instances; `--delete` destroys them and needs `--run`.
+   A Docker host (`--purpose docker-host`) runs the plugin itself: `remote.py` copies the project and the plugin to it, runs commands there and pulls the run back ([remote](references/remote.md)); this machine opens no port.
    `status` prints every lease record with its `run_id` and `kind` (whether it is closed is in the record), so a Namespace lease an earlier run left open shows there. Run all three
    before a Mac is rented, and sweep an earlier run's instances with `sweep --kind namespace-macos --run "$OLD_RUN" --delete` (after the human's yes). A machine that is listed and that this run did not make is shown to the human; it is never deleted without their yes. A Namespace instance that is listed under a run whose folder is gone cannot be swept (`--delete` needs the run's folder): show it to the human, who destroys it with their own `nsc` (`nsc destroy ID --force`, after they have looked at `nsc list`); the plugin never destroys an instance it cannot match to a run. Then pick the kind the surface needs:
 

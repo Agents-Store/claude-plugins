@@ -52,6 +52,7 @@ import mobsec_cmd
 import monkey_cmd
 import origins
 import provision
+import remote
 import pw_project
 import pw_results
 import qa_guard
@@ -87,6 +88,7 @@ PARSERS = {
     "heal_check.py": heal_check.build_parser,
     "provision.py": provision.build_parser,
     "lease.py": lease.build_parser,
+    "remote.py": remote.build_parser,
     "sandbox.py": sandbox.build_parser,
     "totp.py": totp.build_parser,
     "forwarder.py": forwarder.build_parser,

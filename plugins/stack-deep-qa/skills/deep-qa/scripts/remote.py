@@ -1,0 +1,661 @@
+"""Run the plugin's own commands on a leased Docker host, and bring the run back.
+
+A Docker host (`lease.py create --purpose docker-host`) is a rented machine whose Docker engine is never reached from here: no `DOCKER_HOST=ssh://`, no tunnel, no port on this server. The
+work runs ON the lease. This script moves the project and the plugin there, runs the plugin's commands there over ssh, and fetches the run folder when it is done. The guard, its ledger
+and the sandbox all run on the lease, so every port stays there.
+
+    remote.py push    --lease ID --project DIR [--state]     the project's and the plugin's `git archive HEAD`, through `tar | ssh`
+    remote.py secrets --lease ID --names A,B [--yes]          the named variables of THIS command's environment, into `secrets.env` (mode 0600) over ssh stdin
+    remote.py exec    --lease ID [--with-secrets] -- CMD...   CMD in the remote project, stdin closed, every output line cleaned, the exit code passed through
+    remote.py pull    --lease ID --run RUN                    the run folder, into a new folder of the project's `.deep-qa/remote/<lease>`, safely unpacked, its ledger verified
+    remote.py status  --lease ID                              the lease record, the remote disk and the count of labelled containers
+
+The remote layout is `~/deep-qa-run/<lease>/{project,plugin,secrets.env}` under the login user.
+
+- Every subcommand refuses a lease that is not in the local lease records, is not a Docker host, is deleted (exit 4) or is past its deadline (exit 4).
+- ssh is built only by `lease.ssh_argv` (and the tar copy by `lease.PUSH`): the same options as every other lease call, the lease's private known-hosts file, one key, no agent, no forward.
+- `push` sends only what `git archive HEAD` holds, and refuses a project with untracked files. `.deep-qa/` never travels with the project; `--state` sends exactly `.deep-qa/scope.yml`
+  (mode 0600) and nothing else from it, so the run and its confirmation are made on the lease (`exec -- ... state.py new-run`, `qa_guard.py scope confirm`) in the controller's own session.
+- `secrets` is a consent step: without `--yes` it prints the names it would send and exits 3. A value that has the shape of a live credential (`secrets_scrub.production_shaped`) is
+  refused, and so are the names of this plugin's own credentials (`SCW_*`, `DEEP_QA_SSH_KEY`). Values travel on ssh's standard input only, never in an argument, a log or the ledger.
+- `exec` takes an argument list and quotes every word with `shlex.quote`; it never hands a raw string to the remote shell. The word `{PLUGIN}` inside an argument is replaced by the
+  remote plugin's path first (`DEEP_QA_PLUGIN` holds it too). All that the target and the remote machine print is untrusted: each line goes through `termtext.clean`.
+- `pull` unpacks with explicit member checks (regular files and folders only: no link, device, absolute or `..` path; a size cap per file and in total), into a new folder that must not
+  exist, and verifies the pulled ledger with the guard's own `ledger.verify`. A chain that does not verify writes `incomplete.json` beside the run and exits 5.
+
+Exit codes: 0 ok; 2 bad input or a lease that is refused; 3 `secrets` without `--yes`; 4 a refusal (deleted or expired lease, an unsafe archive) or a failed remote step; 5 unreadable state or a
+ledger that does not verify. `exec` returns the remote command's own code instead (255 is ssh's own failure; 97 and 98 are this script's: no project folder, no `secrets.env`).
+"""
+from __future__ import annotations
+
+import sys
+
+sys.dont_write_bytecode = True
+
+import argparse
+import io
+import json
+import os
+import re
+import shlex
+import shutil
+import stat
+import subprocess
+import tarfile
+import tempfile
+import threading
+import unicodedata
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+import cmdkit  # noqa: E402
+from cmdkit import Stop  # noqa: E402
+import common  # noqa: E402
+from common import paths, write_json_atomic  # noqa: E402
+import lease  # noqa: E402
+import ledger  # noqa: E402
+from masking import plain_text  # noqa: E402
+import secrets_scrub  # noqa: E402
+import state as state_mod  # noqa: E402
+import termtext  # noqa: E402
+
+PLACEHOLDER = "{PLUGIN}"                       # inside an `exec` argument: the remote plugin's absolute path, put in before the word is quoted
+PLUGIN_VAR = "DEEP_QA_PLUGIN"
+PROJECT = "project"
+PLUGIN = "plugin"
+SECRETS_FILE = "secrets.env"
+INCOMPLETE = "incomplete.json"
+SCHEMA_INCOMPLETE = "deep-qa/remote-incomplete@1"
+SCHEMA_PULL = "deep-qa/remote-pull@1"
+PLUGIN_ROOT = Path(__file__).resolve().parents[3]       # the plugin that is sent: `skills/deep-qa/scripts/remote.py` is three folders below it
+
+MAX_ARCHIVE_BYTES = 512 * 1024 ** 2            # push: the most one `git archive` may hold
+MAX_SCOPE_BYTES = 1024 * 1024
+MAX_PULL_FILE_BYTES = 256 * 1024 ** 2          # pull: the most one file of the run may hold,
+MAX_PULL_TOTAL_BYTES = 2 * 1024 ** 3           # the most all of them may hold,
+MAX_PULL_MEMBERS = 50_000                      # the most entries the archive may have,
+MAX_NAME_CHARS = 1024
+MAX_DEPTH = 40
+PUSH_TIMEOUT_S = 900.0
+PULL_TIMEOUT_S = 1800.0
+SMALL_TIMEOUT_S = 120.0
+LINE_CAP = 64 * 1024                           # `exec` reads its output in lines of at most this many bytes
+CHUNK = 1024 * 1024
+ERROR_CAP = 64 * 1024                          # of a failed step's standard error, this much is kept
+
+_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}", re.ASCII)
+_HOME_RE = re.compile(r"/[A-Za-z0-9._/+@=-]{1,300}", re.ASCII)
+_SHA_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", re.ASCII)
+MAX_NAMES = 50
+REFUSED_NAME_PREFIXES = ("SCW_",)              # the machine renter's credentials never go to a machine it rented
+REFUSED_NAMES = (lease.SSH_KEY_VAR,)
+
+# ---------------------------------------------------------------- patchable seams (a test never starts ssh)
+
+SPAWN: Callable[..., Any] = subprocess.Popen   # starts every ssh process of this script, `argv` being what `lease.ssh_argv` built; the copy of `push` goes through `lease.PUSH`
+
+
+# ---------------------------------------------------------------- the lease
+
+def _lease(root: Path, lease_id: str) -> dict:
+    """The record of a Docker host that may be used now. Exit 2 for an id that is not in the local records or a lease that is not a Docker host; exit 4 for one that is deleted or past its deadline."""
+    rec = lease.get_record(root, lease_id, need_server=True)
+    if rec.get("kind") != lease.KIND_METAL or rec.get("purpose") != "docker-host" or rec.get("engine") != "ssh":
+        raise Stop(2, "lease %s is not a Docker host (create it with `lease.py create --purpose docker-host`)" % plain_text(lease_id, 40))
+    if rec.get("deleted_at"):
+        raise Stop(4, "lease %s is deleted" % plain_text(lease_id, 40))
+    deadline = lease.parse_stamp(rec.get("deadline_at"))
+    if deadline is None:
+        raise Stop(4, "lease %s has no readable deadline: it is refused" % plain_text(lease_id, 40))
+    if lease.CLOCK() >= deadline:
+        raise Stop(4, "lease %s is past its deadline: its machine is being deleted" % plain_text(lease_id, 40))
+    return rec
+
+
+def _base(lease_id: str) -> str:
+    """The lease's folder on the machine, relative to the login's home (where an ssh command starts)."""
+    return "%s/%s" % (lease.REMOTE_DIR, lease_id)
+
+
+def _ssh_env(environ: Mapping[str, str]) -> Dict[str, str]:
+    return {k: environ[k] for k in ("PATH", "HOME", "LANG", "LC_ALL") if k in environ}
+
+
+def _argv(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str], command: str) -> List[str]:
+    return lease.ssh_argv(rec, environ, command, root)
+
+
+def _remote_text(data: bytes, limit: int = 200) -> str:
+    """What the machine printed, as one line a reader can trust: cleaned of escape sequences, cut, and with the project's secret values hidden."""
+    text = termtext.clean(data[-ERROR_CAP:]).text
+    return secrets_scrub.scrub(plain_text(text.strip()[-limit:], limit))
+
+
+def _ssh(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str], command: str, *, data: Optional[bytes] = None,
+         timeout: float = SMALL_TIMEOUT_S) -> Tuple[int, bytes, bytes]:
+    """One ssh call with `command` as the remote command line: `(code, standard output, standard error)`. `data` goes to the remote standard input (a value never goes in an argument); with none the
+    remote standard input is closed. A call that outlasts `timeout` is killed (code 124)."""
+    argv = _argv(root, rec, environ, command)
+    proc = SPAWN(argv, stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_ssh_env(environ))
+    try:
+        out, err = proc.communicate(data, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+        return 124, b"", b"the call timed out"
+    except BaseException:
+        proc.kill()
+        proc.wait()
+        raise
+    return proc.returncode, out or b"", err or b""
+
+
+def _step(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str], command: str, what: str, *, data: Optional[bytes] = None, timeout: float = SMALL_TIMEOUT_S) -> bytes:
+    """`_ssh` that must succeed: its standard output, or Stop 4 naming `what` and the cleaned end of its standard error."""
+    code, out, err = _ssh(root, rec, environ, command, data=data, timeout=timeout)
+    if code != 0:
+        shown = _remote_text(err)
+        raise Stop(4, "%s failed (exit %d)%s" % (what, code, ": " + shown if shown else ""))
+    return out
+
+
+def _note(root: Path, rec: Mapping[str, Any], detail: Mapping[str, Any]) -> None:
+    """The ledger note of one step, on the lease's run and on no surface (infrastructure, like the sandbox's). A note the guard cannot write is a warning: the step has happened either way."""
+    try:
+        common.note(root, str(rec["run_id"]), dict(detail), surface=None)
+    except common.LedgerNoteError:
+        cmdkit.warn("the ledger note could not be written")
+
+
+def _emit(obj: Any) -> None:
+    sys.stdout.write(json.dumps(obj, indent=2) + "\n")
+
+
+# ---------------------------------------------------------------- git
+
+def _git_env() -> Dict[str, str]:
+    env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "LC_ALL") if k in os.environ}
+    env.update(GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")
+    return env
+
+
+def _git(folder: Path, *args: str, timeout: float = 300.0) -> Tuple[int, bytes, bytes]:
+    argv = ["git", "-c", "core.fsmonitor=false", "-c", "core.quotepath=off", *args]
+    try:
+        done = subprocess.run(argv, cwd=str(folder), stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, env=_git_env())
+    except FileNotFoundError:
+        raise Stop(2, "git is not installed: the project and the plugin are sent as `git archive HEAD`") from None
+    except subprocess.TimeoutExpired:
+        raise Stop(4, "git did not finish in time") from None
+    return done.returncode, done.stdout, done.stderr
+
+
+def _head(folder: Path, what: str) -> str:
+    code, out, _err = _git(folder, "rev-parse", "--verify", "HEAD")
+    sha = out.decode("ascii", "replace").strip()
+    if code != 0 or _SHA_RE.fullmatch(sha) is None:
+        raise Stop(2, "%s is not a git work tree with a commit: only a commit is sent" % what)
+    return sha
+
+
+def _untracked(project: Path) -> List[str]:
+    """The files of the project that git does not track and does not ignore (the state folder is not counted: it never travels with the project)."""
+    code, out, err = _git(project, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--", ".", ":(exclude).deep-qa")
+    if code != 0:
+        raise Stop(2, "git status failed in the project: %s" % plain_text(err.decode("utf-8", "replace").strip()[-200:], 200))
+    found = []
+    for entry in out.split(b"\0"):
+        if entry.startswith(b"?? "):
+            found.append(plain_text(entry[3:].decode("utf-8", "replace"), 120))
+    return found
+
+
+def _archive(folder: Path, target: Path, *pathspec: str) -> int:
+    code, _out, err = _git(folder, "archive", "--format=tar", "-o", str(target), "HEAD", *(("--",) + pathspec if pathspec else ()))
+    if code != 0:
+        raise Stop(4, "git archive failed: %s" % plain_text(err.decode("utf-8", "replace").strip()[-200:], 200))
+    size = os.stat(str(target)).st_size
+    if size > MAX_ARCHIVE_BYTES:
+        raise Stop(2, "the archive is larger than %d MiB: a project and a plugin that big are not copied" % (MAX_ARCHIVE_BYTES >> 20))
+    return size
+
+
+# ---------------------------------------------------------------- push
+
+def _read_scope(project: Path) -> bytes:
+    """`.deep-qa/scope.yml` of the project: a plain file (never a link), at most `MAX_SCOPE_BYTES`."""
+    paths.check_state_dir(project)
+    path = paths.scope_file(project)
+    try:
+        fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        raise Stop(2, "--state: the project has no .deep-qa/scope.yml (a link or a missing file does not count)") from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_SCOPE_BYTES:
+            raise Stop(2, "--state: .deep-qa/scope.yml is not a plain file of at most %d bytes" % MAX_SCOPE_BYTES)
+        chunks = []
+        while True:
+            block = os.read(fd, CHUNK)
+            if not block:
+                break
+            chunks.append(block)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _scope_tar(target: Path, data: bytes) -> int:
+    """A tar archive of the one file `scope.yml`, mode 0600, owned by nobody in particular."""
+    with tarfile.open(str(target), "w") as archive:
+        member = tarfile.TarInfo("scope.yml")
+        member.size, member.mode, member.mtime, member.uid, member.gid, member.uname, member.gname = len(data), 0o600, 0, 0, 0, "", ""
+        archive.addfile(member, io.BytesIO(data))
+    return os.stat(str(target)).st_size
+
+
+def _send(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str], tar_file: Path, command: str, what: str) -> None:
+    code, message = lease.PUSH(["cat", str(tar_file)], _argv(root, rec, environ, command), PUSH_TIMEOUT_S, _ssh_env(environ))
+    if code != 0:
+        raise Stop(4, "sending %s to the machine failed: %s" % (what, plain_text(message, 200)))
+
+
+def cmd_push(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
+    rec = _lease(root, args.lease)
+    project = Path(os.path.abspath(args.project))
+    if not project.is_dir():
+        raise Stop(2, "--project is not a directory")
+    project_sha = _head(project, "the project")
+    plugin_sha = _head(PLUGIN_ROOT, "the plugin")
+    loose = _untracked(project)
+    if loose:
+        raise Stop(2, "refused: %d file(s) of the project are neither tracked nor ignored, and only `git archive HEAD` is sent: commit them or ignore them (%s%s)"
+                   % (len(loose), ", ".join(loose[:5]), ", ..." if len(loose) > 5 else ""))
+    scope = _read_scope(project) if args.state else None
+    base = _base(args.lease)
+    try:
+        state_mod.bind_engine(paths.run_dir(root, str(rec["run_id"])), args.lease, "ssh")         # before anything leaves: a run bound to another engine is refused here
+    except state_mod.InputError as exc:
+        raise Stop(2, str(exc))
+    sent = 0
+    with tempfile.TemporaryDirectory(prefix="deepqa-push-") as scratch:
+        folder = Path(scratch)
+        project_tar, plugin_tar, scope_tar = folder / "project.tar", folder / "plugin.tar", folder / "scope.tar"
+        sent += _archive(project, project_tar, ".", ":(exclude).deep-qa")
+        sent += _archive(PLUGIN_ROOT, plugin_tar)
+        _send(root, rec, environ, project_tar,
+              "mkdir -p {b}/{p} && find {b}/{p} -mindepth 1 -maxdepth 1 ! -name .deep-qa -exec rm -rf {{}} + && tar -xf - -C {b}/{p}".format(b=base, p=PROJECT), "the project")
+        _send(root, rec, environ, plugin_tar, "rm -rf {b}/{g} && mkdir -p {b}/{g} && tar -xf - -C {b}/{g}".format(b=base, g=PLUGIN), "the plugin")
+        if scope is not None:
+            sent += _scope_tar(scope_tar, scope)
+            folder_state = "{b}/{p}/.deep-qa".format(b=base, p=PROJECT)
+            _send(root, rec, environ, scope_tar,
+                  "umask 077 && mkdir -p {d} && chmod 700 {d} && tar -xf - -C {d} --no-same-permissions && chmod 600 {d}/scope.yml".format(d=folder_state), "the scope")
+    detail = {"remote": "push", "lease": args.lease, "project_sha": project_sha, "plugin_sha": plugin_sha, "bytes": sent, "state": scope is not None}
+    _note(root, rec, detail)
+    shown: Dict[str, Any] = {"lease": args.lease, "project_sha": project_sha, "plugin_sha": plugin_sha, "bytes": sent}
+    if scope is not None:
+        shown["state"] = ["scope.yml"]
+    _emit(shown)
+    return 0
+
+
+# ---------------------------------------------------------------- secrets
+
+def cmd_secrets(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
+    rec = _lease(root, args.lease)
+    names = args.names.split(",") if args.names else []
+    if not names or len(names) > MAX_NAMES or len(set(names)) != len(names) or any(_NAME_RE.fullmatch(n) is None for n in names):
+        raise Stop(2, "--names is a comma-separated list of 1 to %d distinct variable names" % MAX_NAMES)
+    for name in names:
+        if name in REFUSED_NAMES or name.startswith(REFUSED_NAME_PREFIXES):
+            raise Stop(2, "refused: %s is a credential of this plugin's own and never goes to a rented machine" % name)
+    missing = [n for n in names if not environ.get(n)]
+    if missing:
+        raise Stop(2, "not set in this command's environment: %s" % ", ".join(missing))
+    shaped = [(n, secrets_scrub.production_shape(environ[n])) for n in names]
+    shaped = [(n, label) for n, label in shaped if label is not None]
+    if shaped:
+        raise Stop(2, "refused: %s ha%s the shape of a live credential (%s): no production secret goes to a rented machine"
+                   % (", ".join(n for n, _l in shaped), "s" if len(shaped) == 1 else "ve", ", ".join(sorted({label for _n, label in shaped}))))
+    if not args.yes:
+        _emit({"lease": args.lease, "would_send": names, "consent": "needed: run it again with --yes to send these to the machine"})
+        cmdkit.warn("nothing was sent: --yes is the consent to put these %d value(s) on the rented machine" % len(names))
+        return 3
+    text = "".join("%s=%s\n" % (name, shlex.quote(environ[name])) for name in names)
+    target = "%s/%s" % (_base(args.lease), SECRETS_FILE)
+    _step(root, rec, environ, "umask 077 && mkdir -p {b} && cat > {t}.new && chmod 600 {t}.new && mv -f {t}.new {t}".format(b=_base(args.lease), t=target),
+          "writing secrets.env", data=text.encode("utf-8"))
+    _note(root, rec, {"remote": "secrets", "lease": args.lease, "names": names})
+    _emit({"lease": args.lease, "sent": names})
+    return 0
+
+
+# ---------------------------------------------------------------- exec
+
+def _word(text: str, plugin: str) -> str:
+    return shlex.quote(text.replace(PLACEHOLDER, plugin))
+
+
+def exec_command(lease_id: str, home: str, argv: Sequence[str], with_secrets: bool) -> str:
+    """The one command line the remote shell gets for `exec`: the plugin's path put into the words that name it, then every word quoted. Nothing of `argv` is ever left for the shell to read."""
+    base = "%s/%s" % (home, _base(lease_id))
+    plugin = "%s/%s" % (base, PLUGIN)
+    parts = ["%s=%s; export %s" % (PLUGIN_VAR, shlex.quote(plugin), PLUGIN_VAR), "cd %s || exit 97" % shlex.quote("%s/%s" % (base, PROJECT))]
+    if with_secrets:
+        secrets = shlex.quote("%s/%s" % (base, SECRETS_FILE))
+        parts.append("[ -r %s ] || exit 98; set -a; . %s; set +a" % (secrets, secrets))
+    parts.append("exec " + " ".join(_word(w, plugin) for w in argv))
+    return "; ".join(parts)
+
+
+def _remote_home(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str]) -> str:
+    out = _step(root, rec, environ, 'printf %s "$HOME"', "reading the login's home folder")
+    home = out.decode("utf-8", "replace")
+    if _HOME_RE.fullmatch(home) is None:
+        raise Stop(4, "the machine's home folder is not a plain absolute path")
+    return home
+
+
+def _pump(pipe: Any, sink: Any, lock: threading.Lock, root: Path) -> None:
+    """Copy `pipe` to `sink` line by line: each line cleaned of escape sequences and with the project's secret values hidden."""
+    while True:
+        chunk = pipe.readline(LINE_CAP)
+        if not chunk:
+            return
+        text = secrets_scrub.scrub(termtext.clean(chunk).text, root)
+        if not text.endswith("\n"):
+            text += "\n"
+        with lock:
+            sink.write(text)
+            sink.flush()
+
+
+def cmd_exec(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
+    rec = _lease(root, args.lease)
+    words = list(args.command)
+    if words and words[0] == "--":
+        words = words[1:]
+    if not words:
+        raise Stop(2, "exec needs a command after --")
+    home = _remote_home(root, rec, environ)
+    command = exec_command(args.lease, home, words, args.with_secrets)
+    proc = SPAWN(_argv(root, rec, environ, command), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_ssh_env(environ))
+    lock = threading.Lock()
+    pumps = [threading.Thread(target=_pump, args=(proc.stdout, sys.stdout, lock, root), daemon=True),
+             threading.Thread(target=_pump, args=(proc.stderr, sys.stderr, lock, root), daemon=True)]
+    try:
+        for thread in pumps:
+            thread.start()
+        code = proc.wait()
+        for thread in pumps:
+            thread.join()
+    except BaseException:
+        proc.kill()
+        proc.wait()
+        raise
+    finally:
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                pipe.close()
+    code = code if code >= 0 else 128 - code
+    _note(root, rec, {"remote": "exec", "lease": args.lease, "command": plain_text(os.path.basename(words[0].replace(PLACEHOLDER, "")), 60), "words": len(words), "secrets": bool(args.with_secrets), "exit": code})
+    return code
+
+
+# ---------------------------------------------------------------- pull
+
+def _ensure_private_dir(path: Path) -> None:
+    """A real folder (never a link) of mode 0700, created when it is not there."""
+    try:
+        info = os.lstat(str(path))
+    except FileNotFoundError:
+        os.mkdir(str(path), 0o700)
+        return
+    if not stat.S_ISDIR(info.st_mode):
+        raise Stop(5, "%s is a link or not a folder" % plain_text(path.name, 60))
+
+
+def _download(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str], command: str, target: Path) -> int:
+    """The standard output of `command` into `target`, at most `MAX_PULL_TOTAL_BYTES` + the archive's own overhead; the size, or Stop 4."""
+    limit = MAX_PULL_TOTAL_BYTES + MAX_PULL_MEMBERS * 1024
+    proc = SPAWN(_argv(root, rec, environ, command), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_ssh_env(environ))
+    errors: List[bytes] = []
+
+    def drain() -> None:
+        errors.append(proc.stderr.read(ERROR_CAP) or b"")
+        while proc.stderr.read(CHUNK):
+            pass
+
+    reader = threading.Thread(target=drain, daemon=True)
+    timer = threading.Timer(PULL_TIMEOUT_S, proc.kill)
+    total = 0
+    try:
+        reader.start()
+        timer.start()
+        with open(str(target), "wb") as handle:
+            while True:
+                block = proc.stdout.read(CHUNK)
+                if not block:
+                    break
+                total += len(block)
+                if total > limit:
+                    proc.kill()
+                    raise Stop(4, "refused: the run folder on the machine is larger than %d MiB" % (MAX_PULL_TOTAL_BYTES >> 20))
+                handle.write(block)
+        code = proc.wait()
+        reader.join()
+    except BaseException:
+        proc.kill()
+        proc.wait()
+        raise
+    finally:
+        timer.cancel()
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                pipe.close()
+    if code != 0:
+        shown = _remote_text(errors[0] if errors else b"")
+        raise Stop(4, "fetching the run folder failed (exit %d)%s" % (code, ": " + shown if shown else ""))
+    return total
+
+
+def _member_parts(name: str, run_id: str) -> Tuple[str, ...]:
+    """The path of an archive member below the run folder, as a tuple of names; Stop 4 for anything that is not a plain relative path inside `<run id>/`."""
+    if not name or len(name) > MAX_NAME_CHARS or name.startswith("/") or "\\" in name:
+        raise Stop(4, "refused: the archive holds an absolute path or an unusable name")
+    parts = [p for p in name.split("/") if p not in ("", ".")]
+    if not parts or parts[0] != run_id or len(parts) > MAX_DEPTH:
+        raise Stop(4, "refused: the archive holds a path outside the run folder")
+    for part in parts:
+        if part == ".." or any(unicodedata.category(c) in ("Cc", "Cf", "Cs", "Zl", "Zp") for c in part):
+            raise Stop(4, "refused: the archive holds a path with .. or a control character")
+    return tuple(parts[1:])
+
+
+def _check_archive(archive: "tarfile.TarFile", run_id: str) -> List[Tuple["tarfile.TarInfo", Tuple[str, ...]]]:
+    """Every member, checked before anything is written: regular files and folders only, plain paths below the run folder, no name twice, the size caps."""
+    found: List[Tuple["tarfile.TarInfo", Tuple[str, ...]]] = []
+    seen = set()
+    total = 0
+    for member in archive:
+        if len(found) >= MAX_PULL_MEMBERS:
+            raise Stop(4, "refused: the archive holds more than %d entries" % MAX_PULL_MEMBERS)
+        parts = _member_parts(member.name, run_id)
+        if member.type not in (tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.DIRTYPE):
+            raise Stop(4, "refused: the archive holds a link, a device or another entry that is not a plain file or folder (%s)" % plain_text("/".join(parts) or run_id, 80))
+        if member.isreg():
+            if parts == (INCOMPLETE,):
+                raise Stop(4, "refused: %s is this script's own marker, not a name a run may have" % INCOMPLETE)
+            if member.size > MAX_PULL_FILE_BYTES:
+                raise Stop(4, "refused: a file of the run is larger than %d MiB (%s)" % (MAX_PULL_FILE_BYTES >> 20, plain_text("/".join(parts), 80)))
+            total += member.size
+            if total > MAX_PULL_TOTAL_BYTES:
+                raise Stop(4, "refused: the run folder holds more than %d MiB" % (MAX_PULL_TOTAL_BYTES >> 20))
+        if parts in seen:
+            raise Stop(4, "refused: the archive holds one name twice (%s)" % plain_text("/".join(parts), 80))
+        seen.add(parts)
+        found.append((member, parts))
+    if not found:
+        raise Stop(4, "the machine sent no run folder")
+    return found
+
+
+def _unpack(archive: "tarfile.TarFile", members: Sequence[Tuple["tarfile.TarInfo", Tuple[str, ...]]], stage: Path) -> Tuple[int, int]:
+    """Write the checked members below `stage`: new files only (`O_EXCL`, never through a link), mode 0600 for files and 0700 for folders, whatever the archive says. `(files, bytes)`."""
+    files = written = 0
+    for member, parts in members:
+        target = stage.joinpath(*parts)
+        if member.isdir():
+            os.makedirs(str(target), mode=0o700, exist_ok=True)
+            continue
+        os.makedirs(str(target.parent), mode=0o700, exist_ok=True)
+        source = archive.extractfile(member)
+        if source is None:
+            raise Stop(4, "refused: an entry of the archive has no content")
+        fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            left = member.size
+            while left > 0:
+                block = source.read(min(CHUNK, left))
+                if not block:
+                    raise Stop(4, "refused: the archive is cut short")
+                handle.write(block)
+                left -= len(block)
+                written += len(block)
+        files += 1
+    return files, written
+
+
+def cmd_pull(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
+    rec = _lease(root, args.lease)
+    if paths.RUN_ID_RE.fullmatch(args.run) is None:
+        raise Stop(2, "invalid run id")
+    folder = paths.state_dir(root) / "remote"
+    parent = folder / args.lease / "runs"
+    destination = parent / args.run
+    if os.path.lexists(str(destination)):
+        raise Stop(2, "%s already exists: a pulled run is never overwritten (move it away to pull it again)" % os.path.relpath(str(destination), str(root)))
+    for level in (folder, folder / args.lease, parent):
+        _ensure_private_dir(level)
+    stage = Path(tempfile.mkdtemp(prefix=".pull-%s-" % args.run, dir=str(parent)))              # a dot name: no run lookup sees it, and it is renamed into place only when complete
+    try:
+        archive_file = stage / ".archive.tar"
+        _download(root, rec, environ, "cd {b}/{p}/.deep-qa/runs && tar -cf - -- {r}".format(b=_base(args.lease), p=PROJECT, r=args.run), archive_file)
+        content = stage / "run"
+        os.mkdir(str(content), 0o700)
+        try:
+            archive = tarfile.open(str(archive_file), "r:")
+        except (tarfile.TarError, OSError):
+            raise Stop(4, "refused: what the machine sent is not a tar archive") from None
+        with archive:
+            try:
+                members = _check_archive(archive, args.run)
+                files, size = _unpack(archive, members, content)
+            except (tarfile.TarError, OSError) as exc:
+                raise Stop(4, "refused: the archive does not unpack safely (%s)" % type(exc).__name__) from None
+        os.unlink(str(archive_file))
+        chain = _verify(content)
+        complete = chain["ok"]
+        if not complete:
+            write_json_atomic(content / INCOMPLETE, {"schema": SCHEMA_INCOMPLETE, "lease": args.lease, "run": args.run, "reason": chain["message"], "entries": chain["entries"],
+                                                      "bad_seq": chain["bad_seq"]})
+        try:
+            os.rename(str(content), str(destination))
+        except OSError:
+            raise Stop(4, "could not put the pulled run in place: %s" % os.path.relpath(str(destination), str(root))) from None
+    finally:
+        shutil.rmtree(str(stage), ignore_errors=True)
+    shown = {"schema": SCHEMA_PULL, "lease": args.lease, "run": args.run, "dir": os.path.relpath(str(destination), str(root)), "files": files, "bytes": size,
+             "ledger": {"ok": chain["ok"], "entries": chain["entries"], "message": chain["message"]}, "complete": complete}
+    _note(root, rec, {"remote": "pull", "lease": args.lease, "run": args.run, "files": files, "bytes": size, "complete": complete})
+    _emit(shown)
+    if not complete:
+        cmdkit.warn("the pulled ledger of run %s does not verify (%s): %s/%s marks the run incomplete; its findings are not to be trusted"
+                    % (args.run, plain_text(chain["message"], 120), shown["dir"], INCOMPLETE))
+        return 5
+    return 0
+
+
+def _verify(content: Path) -> Dict[str, Any]:
+    """The guard's own `ledger.verify` on the pulled ledger. A run always has at least its `run.start`, so a missing or empty ledger is not a clean one."""
+    path = content / "ledger.jsonl"
+    try:
+        result = ledger.verify(path)
+        message, entries, ok, bad = result.message, result.entries, result.ok, result.bad_seq
+    except Exception as exc:                  # a ledger that cannot even be read is a ledger that does not verify
+        message, entries, ok, bad = "the ledger could not be read (%s)" % type(exc).__name__, 0, False, None
+    if ok and entries == 0:
+        ok, message = False, "the run has no ledger entries"
+    try:
+        os.unlink(str(content / "ledger.jsonl.lock"))                  # the lock `verify` took; the pulled run is a copy to read, not a ledger to append to
+    except OSError:
+        pass
+    return {"ok": ok, "entries": entries, "message": message, "bad_seq": bad}
+
+
+# ---------------------------------------------------------------- status
+
+_STATUS_COMMAND = (
+    "df -Pk {d} 2>/dev/null | awk 'NR==2 {{print \"disk_total_kb=\" $2; print \"disk_free_kb=\" $4}}'; "
+    "for k in run tool; do if o=$(docker ps -q --filter \"label=deep-qa.$k\" 2>/dev/null); then n=$(printf %s \"$o\" | grep -c .); else n=unknown; fi; echo \"containers_$k=$n\"; done"
+)
+_STATUS_LINE_RE = re.compile(r"(disk_total_kb|disk_free_kb|containers_run|containers_tool)=([0-9]{1,15}|unknown)")
+
+
+def cmd_status(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
+    rec = _lease(root, args.lease)
+    out = _step(root, rec, environ, _STATUS_COMMAND.format(d=lease.REMOTE_DIR), "reading the machine's state")
+    found: Dict[str, Optional[int]] = {}
+    for line in out.decode("utf-8", "replace").splitlines():
+        match = _STATUS_LINE_RE.fullmatch(line.strip())
+        if match is not None:
+            found[match.group(1)] = None if match.group(2) == "unknown" else int(match.group(2))
+    deadline = lease.parse_stamp(rec.get("deadline_at"))
+    record = {k: rec.get(k) for k in ("id", "kind", "zone", "run_id", "offer", "purpose", "engine", "surface", "created_at", "deadline_at", "prepared_at") if rec.get(k) is not None}
+    if deadline is not None:
+        record["minutes_left"] = max(0, int((deadline - lease.CLOCK()) // 60))
+    _emit({"lease": record,
+           "disk": {"total_kb": found.get("disk_total_kb"), "free_kb": found.get("disk_free_kb")},
+           "containers": {"run": found.get("containers_run"), "tool": found.get("containers_tool")}})
+    return 0
+
+
+# ---------------------------------------------------------------- the command line
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="remote.py", description="run the plugin's commands on a leased Docker host over ssh, and bring the run back", allow_abbrev=False)
+    parser.add_argument("--root", help="project that holds the lease records (default: the current directory)")
+    sub = parser.add_subparsers(dest="command_name", required=True)
+
+    def add(name: str, func: Callable[..., int], help_: str) -> argparse.ArgumentParser:
+        p = sub.add_parser(name, help=help_, allow_abbrev=False)
+        p.add_argument("--lease", required=True, help="the Docker host's lease id (a record of this project, not deleted, before its deadline)")
+        p.set_defaults(func=func)
+        return p
+
+    p = add("push", cmd_push, "send the project's and the plugin's `git archive HEAD` to the machine")
+    p.add_argument("--project", required=True, help="the project to send (a git work tree; untracked files are refused)")
+    p.add_argument("--state", action="store_true", help="also send .deep-qa/scope.yml (mode 0600) and nothing else from .deep-qa/")
+    p = add("secrets", cmd_secrets, "write the named variables of this environment to the machine's secrets.env (needs --yes)")
+    p.add_argument("--names", required=True, help="comma-separated variable names")
+    p.add_argument("--yes", action="store_true", help="the human's consent to put these values on the rented machine")
+    p = add("exec", cmd_exec, "run a command in the remote project (the word {PLUGIN} is the remote plugin's path)")
+    p.add_argument("--with-secrets", action="store_true", help="load the machine's secrets.env into the command's environment")
+    p.add_argument("command", nargs=argparse.REMAINDER, help="-- COMMAND [ARGS...]")
+    p = add("pull", cmd_pull, "fetch a run folder into a new folder of .deep-qa/remote/<lease> and verify its ledger")
+    p.add_argument("--run", required=True)
+    add("status", cmd_status, "the lease record, the machine's disk and its labelled containers")
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    return cmdkit.run_main(build_parser, argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

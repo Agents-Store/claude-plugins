@@ -26,6 +26,8 @@ scope's roles and of a target's `ownership.token`, each in its URL-encoded, base
   behind: a file that can be neither rewritten nor removed is listed as failed and the caller must stop.
 - `file_holds_value(path, root)` reads a file in blocks and says whether it holds a value (for files that are copied as they are,
   such as screenshots).
+- `production_shaped(value)` says whether a value has the shape of a live credential (`production_shape` names which); `remote.py secrets` refuses to send such a value to a rented
+  machine, and `pilot.py env` refuses one in a pilot's environment. It reads the SHAPE only, never a project's scope: a value that merely looks like a credential is refused too.
 
 Standard library only.
 """
@@ -485,6 +487,48 @@ def file_holds_value(path: Path, root: Optional[Path] = None) -> bool:
                 carry = data[-keep:] if keep > 0 else b""
     except OSError:
         return True
+
+
+# ---------------------------------------------------------------- production-shaped values
+
+# What a live credential looks like, by vendor prefix: the `secret-material` table of the repository's own scrub (`scripts/scrub_check.py`, `SECRET_PATTERNS`), plus the live Stripe key formats and a
+# Telegram bot token of any age (`<digits>:<35 characters>`; the scrub's own line only knows the `AA` ones). A test-mode Stripe key (`sk_test_...`) is not here: it opens no live account.
+PRODUCTION_SHAPES: Tuple[Tuple["re.Pattern[str]", str], ...] = tuple((re.compile(pattern), label) for pattern, label in (
+    (r"\bsk-ant-(?:api|oat|sid)[A-Za-z0-9_-]{2,}-[A-Za-z0-9_-]{24,}", "Anthropic key"),
+    (r"\bsk-proj-[A-Za-z0-9_-]{24,}", "OpenAI project key"),
+    (r"\bsk-[A-Za-z0-9]{32,}", "OpenAI-style key"),
+    (r"\b(?:sk|rk|pk)_live_[A-Za-z0-9]{10,}", "live Stripe key"),
+    (r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}", "GitHub token"),
+    (r"\bgithub_pat_[A-Za-z0-9_]{40,}", "GitHub fine-grained token"),
+    (r"\bglpat-[A-Za-z0-9_-]{18,}", "GitLab token"),
+    (r"\bxox[baprs]-[A-Za-z0-9-]{10,}", "Slack token"),
+    (r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", "AWS access key id"),
+    (r"\bAIza[0-9A-Za-z_-]{35}\b", "Google API key"),
+    (r"\bdckr_pat_[A-Za-z0-9_-]{20,}", "Docker Hub token"),
+    (r"\bst\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}", "Infisical service token"),
+    (r"\bhf_[A-Za-z0-9]{30,}", "HuggingFace token"),
+    (r"(?<![A-Za-z0-9])\d{6,12}:[A-Za-z0-9_-]{30,}(?![A-Za-z0-9_-])", "Telegram bot token"),
+    (r"\bnpm_[A-Za-z0-9]{30,}", "npm token"),
+    (r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}", "JWT"),
+    (r"-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----", "private key"),
+))
+_PLACEHOLDER_TAIL = 2                  # a match whose last 12 characters are this few distinct ones or fewer (`..._xxxxxxxxxxxx`) is a written-out placeholder, not a credential
+
+
+def production_shape(value: object) -> Optional[str]:
+    """The kind of live credential `value` has the shape of (`"live Stripe key"`, `"Telegram bot token"`, ...), or None. The label never holds any of the value."""
+    if not isinstance(value, str):
+        return None
+    for pattern, label in PRODUCTION_SHAPES:
+        for found in pattern.finditer(value):
+            if len(set(found.group(0)[-12:])) > _PLACEHOLDER_TAIL or label in ("private key", "JWT"):
+                return label
+    return None
+
+
+def production_shaped(value: object) -> bool:
+    """True when `value` has the shape of a live credential (`production_shape`). The one test that `remote.py secrets` and `pilot.py env` share: no production secret reaches a lease or a pilot."""
+    return production_shape(value) is not None
 
 
 # ---------------------------------------------------------------- the ledger note

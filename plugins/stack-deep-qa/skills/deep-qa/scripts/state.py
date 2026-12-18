@@ -18,7 +18,7 @@ import subprocess
 import time
 import unicodedata
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional, Sequence
+from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 
 _HERE = str(Path(__file__).resolve().parent)
 if _HERE not in sys.path:
@@ -46,6 +46,7 @@ GITIGNORE = "*\n!.gitignore\n!scope.yml\n"
 MAX_TITLE = 200
 MAX_REASON = 500
 GUARD_TIMEOUT_S = 60
+ENGINES = ("ssh",)                      # the engine a run can be bound to besides this machine's own: the Docker host of a lease, reached over ssh (`remote.py`)
 
 
 class InputError(ValueError):
@@ -120,10 +121,25 @@ def load_plan(run_dir: Path) -> dict:
     return _check_plan(plan)
 
 
-def new_run(root: Path, mode: str, *, clock: Callable[[], float] = time.time) -> str:
-    """Create a run folder, its plan and the ledger's `run.start`; returns the run id."""
+def _check_binding(lease: object, engine: object) -> Tuple[str, str]:
+    """`(lease id, engine)` of a run that works on a leased Docker host; InputError for anything else. A lease id has the shape `lease.py` gives it, the engine is one of `ENGINES`."""
+    if not isinstance(lease, str) or paths.ID_RE.fullmatch(lease) is None:
+        raise InputError("invalid lease id")
+    if engine not in ENGINES:
+        raise InputError("engine must be one of %s" % ", ".join(ENGINES))
+    return lease, str(engine)
+
+
+def new_run(root: Path, mode: str, *, clock: Callable[[], float] = time.time, lease: Optional[str] = None, engine: Optional[str] = None) -> str:
+    """Create a run folder, its plan and the ledger's `run.start`; returns the run id. A run that works on a leased Docker host names it: `lease` (and `engine`, `ssh` by default) go into the
+    plan and into the `run.start` entry, so the report and a later `down` or `reset` can see which engine the run's containers are on."""
     if mode not in MODES:
         raise InputError("mode must be one of %s" % ", ".join(MODES))
+    binding: Dict[str, str] = {}
+    if lease is not None or engine is not None:
+        if lease is None:
+            raise InputError("an engine needs the lease it belongs to")
+        binding = dict(zip(("lease", "engine"), _check_binding(lease, "ssh" if engine is None else engine)))
     init_state(root)
     now = clock()
     run: Optional[Path] = None
@@ -144,13 +160,31 @@ def new_run(root: Path, mode: str, *, clock: Callable[[], float] = time.time) ->
         (run / "junit").mkdir()
         write_json_atomic(_plan_path(run), {
             "schema": SCHEMA, "run_id": run_id, "mode": mode, "created_at": now_iso(lambda: now),
-            "token_budget": MODES[mode], "tasks": [],
+            "token_budget": MODES[mode], "tasks": [], **binding,
         })
-        _guard_append(Path(root), run_id, "run.start", {"mode": mode, "token_budget": MODES[mode]})
+        _guard_append(Path(root), run_id, "run.start", {"mode": mode, "token_budget": MODES[mode], **binding})
     except BaseException:
         shutil.rmtree(str(run), ignore_errors=True)
         raise
     return run_id
+
+
+def bind_engine(run_dir: Path, lease: str, engine: str = "ssh") -> dict:
+    """Record on a run's plan that it works on the Docker host of `lease` (`remote.py push` does this before anything is sent). Binding the same lease again changes nothing; a run that is already
+    bound to another lease or engine is InputError: its containers are labelled in one engine only, and a `down` or `reset` that looked at the other one would find nothing and report a clean
+    state. Returns `{"lease", "engine"}`."""
+    lease, engine = _check_binding(lease, engine)
+    path = _plan_path(run_dir)
+    with locked(path):
+        plan = load_plan(run_dir)
+        held = (plan.get("lease"), plan.get("engine"))
+        if held != (None, None):
+            if held != (lease, engine):
+                raise InputError("the run is already bound to another lease or engine")
+            return {"lease": lease, "engine": engine}
+        plan["lease"], plan["engine"] = lease, engine
+        write_json_atomic(path, plan)
+    return {"lease": lease, "engine": engine}
 
 
 def plan_add(run_dir: Path, surface: str, title: str) -> str:
@@ -325,8 +359,13 @@ def cmd_init(args: argparse.Namespace) -> int:
 
 def cmd_new_run(args: argparse.Namespace) -> int:
     root = _root(args)
-    run_id = new_run(root, args.mode)
+    run_id = new_run(root, args.mode, lease=args.lease, engine=args.engine)
     emit({"run_id": run_id, "dir": str(paths.run_dir(root, run_id))})
+    return 0
+
+
+def cmd_bind(args: argparse.Namespace) -> int:
+    emit(bind_engine(_run(args), args.lease, args.engine))
     return 0
 
 
@@ -407,7 +446,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("new-run", help="start a run; prints its id and folder")
     p.add_argument("--mode", required=True, choices=sorted(MODES, key=MODES.get))
+    p.add_argument("--lease", help="the leased Docker host this run works on (a run made on the lease by `remote.py exec`)")
+    p.add_argument("--engine", choices=ENGINES, help="the engine the lease's Docker is reached by (default with --lease: ssh)")
     p.set_defaults(func=cmd_new_run)
+
+    p = sub.add_parser("bind", help="record that a run works on a leased Docker host")
+    p.add_argument("--run", required=True)
+    p.add_argument("--lease", required=True)
+    p.add_argument("--engine", choices=ENGINES, default="ssh")
+    p.set_defaults(func=cmd_bind)
 
     plan = sub.add_parser("plan", help="the run's plan").add_subparsers(dest="plan_command", required=True)
     p = plan.add_parser("add", help="add a pending task; prints its id")

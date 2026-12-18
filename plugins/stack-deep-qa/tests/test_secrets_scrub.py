@@ -797,5 +797,35 @@ class TelegramTestSecrets(unittest.TestCase):
         self.assertNotIn(self.HASH, json.dumps(item))
 
 
+class ProductionShaped(unittest.TestCase):
+    """`production_shaped`: the one test of `remote.py secrets` and `pilot.py env`. Every input is built from fragments at run time, so no file of the tests holds a whole credential shape."""
+
+    def values(self):
+        return {
+            "live Stripe key": "".join(("sk_", "live_", "A1b2C3d4E5f6G7h8I9j0K1l2")),
+            "live Stripe key (restricted)": "".join(("rk_", "live_", "A1b2C3d4E5f6G7h8I9j0K1l2")),
+            "Telegram bot token": "".join(("123456789", ":", "AAH", "x1y2z3" * 6)),
+            "Telegram bot token (old prefix)": "".join(("98765432", ":", "BBg", "q9w8e7" * 6)),
+            "GitHub token": "".join(("ghp", "_", "a1B2c3D4e5" * 4)),
+            "AWS access key id": "".join(("AKIA", "ABCDEFGHIJKLMNOP")),
+            "Slack token": "".join(("xoxb", "-", "1234567890-abcdefghij")),
+            "Anthropic key": "".join(("sk-ant-", "api03-", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4")),
+            "JWT": ".".join(("eyJ" + "hbGciOiJIUzI1NiJ9", "eyJ" + "zdWIiOiIxMjM0NTY3ODkwIn0", "dozjgNryP4J3jVmNHl0w5N")),
+            "private key": "".join(("-----BEGIN ", "RSA ", "PRIVATE KEY-----")),
+        }
+
+    def test_every_live_credential_shape_is_production_shaped_and_named(self):
+        for label, value in self.values().items():
+            self.assertTrue(secrets_scrub.production_shaped(value), label)
+            self.assertEqual(secrets_scrub.production_shape(value), label.split(" (")[0], label)
+            self.assertTrue(secrets_scrub.production_shaped("prefix " + value + " suffix"), label)             # inside a longer value too
+            self.assertNotIn(value, secrets_scrub.production_shape(value))                                    # the label never holds the value
+
+    def test_test_mode_keys_placeholders_and_plain_values_are_not(self):
+        for value in ("".join(("sk_", "test_", "A1b2C3d4E5f6G7h8I9j0K1l2")), "".join(("sk_", "live_", "x" * 24)), "".join(("sk_", "live_", "...")),
+                      "a plain password", "", "12345:short", "https://shop.example.test/api", "20261218-101500-abcd", "0" * 64, 5, None):
+            self.assertFalse(secrets_scrub.production_shaped(value), repr(value))
+
+
 if __name__ == "__main__":
     unittest.main()
