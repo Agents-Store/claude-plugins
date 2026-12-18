@@ -4369,7 +4369,7 @@ class PrepareDockerScript(unittest.TestCase):
                       '  "compose version --short") echo "$STUB_COMPOSE" ;;\nesac\nexit 0\n',
             "ufw": 'if [ "$1" = status ]; then printf "Status: active\\nDefault: deny (incoming), allow (outgoing), disabled (routed)\\n\\nTo   Action   From\\n--   ------   ----\\n'
                    '22/tcp                     ALLOW IN    Anywhere\\n22/tcp (v6)                ALLOW IN    Anywhere (v6)\\n%s" "$STUB_UFW_EXTRA"; fi\nexit 0\n',
-            "ss": 'printf "State  Recv-Q Send-Q Local Address:Port Peer Address:Port Process\\nLISTEN 0 128 " + ANY_ADDRESS + ":22 " + ANY_ADDRESS + ":* users:((\\"sshd\\",pid=1,fd=3))\\n%s" "$STUB_PORTS"\n',
+            "ss": 'printf "State  Recv-Q Send-Q Local Address:Port Peer Address:Port Process\\nLISTEN 0 128 ' + ANY_ADDRESS + ":22 " + ANY_ADDRESS + ':* users:((\\"sshd\\",pid=1,fd=3))\\n%s" "$STUB_PORTS"\n',
         }
         if overrides.get("old_python"):
             scripts["python3"] = "exit 1\n"
