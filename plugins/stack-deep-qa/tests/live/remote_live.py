@@ -1,0 +1,758 @@
+"""Helpers of the live remote-session test (`test_live_remote.py`): the cost gate, the step recorder, the port check of this machine, the fixture project, the command lines that run on
+the leased machine, and a fake ssh seam that lets the same steps run with no machine at all.
+
+Nothing here orders a machine, calls a cloud API or opens a port; the live test does that through `lease_harness.py`. Every function is unit-tested without a machine
+(`test_remote_live_helpers.py`), and every command line of the live run is checked against the parser of the script it calls (`validate_all`) before a machine is ordered.
+
+The pieces:
+
+- `cap_eur`, `planned_minutes`, `cost_gate`, `estimate_eur`: the price rule. The test refuses to order unless hourly price x planned minutes (and the lease reserve, and the first started
+  hour) stay at or under the cap, which defaults to EUR 2 and is never raised above it. The planned minutes are also the lease's deletion deadline, so the worst case is the plan.
+- `Steps`: each step of the run is named, and a failure says which step failed.
+- `process_tree`, `parse_listeners`, `Snapshot`: this machine's own sockets and containers labelled `deep-qa.*`, taken before and after; the run may add none.
+- `build_project`, `scope_text`: the fixture project (`fixtures/remote_project`), with its Compose file made from the lock's pinned image, committed in its own git repository.
+- `Commands`: every command line that runs on the leased machine (through `remote.py exec`), as lists of words.
+- `FakeRemote`, `RemoteCli`: `remote.py` against a local shell standing in for the machine (the same seam `tests/test_remote.py` uses).
+"""
+from __future__ import annotations
+
+import contextlib
+import importlib
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+TESTS = HERE.parent
+PLUGIN = TESTS.parent
+for _folder in (str(TESTS), str(HERE)):
+    if _folder not in sys.path:
+        sys.path.insert(0, _folder)
+
+from helpers import DEEPQA, WEBQA, APIQA, MCPQA, TGQA, GUARD, run_main  # noqa: E402  (puts every script folder on sys.path)
+
+import lease  # noqa: E402
+import paths  # noqa: E402
+import provision  # noqa: E402
+import remote  # noqa: E402
+
+FIXTURE = HERE / "fixtures" / "remote_project"
+CAP_VAR = "DEEP_QA_LIVE_REMOTE_CAP_EUR"
+MINUTES_VAR = "DEEP_QA_LIVE_REMOTE_MINUTES"
+LOCAL_ONLY_VAR = "DEEP_QA_LIVE_LOCAL_ONLY"
+CAP_MAX_EUR = 2.0                  # the owner's ceiling for this test: the variable may lower it, never raise it
+DEFAULT_MINUTES = 90               # install of Docker, the pinned tools and Chromium, six checks, the pull, the delete: with room to spare
+PURPOSE = "docker-host"
+LABEL_KEYS = (provision.RUN_LABEL, provision.TOOL_LABEL)
+TOOLS = ("python-slim", "yq", "debian-slim", "hurl", "node", "inspector", "web-node", "playwright-chromium")
+CHROMIUM_LIBS = ("libnss3", "libatk1.0-0t64", "libatk-bridge2.0-0t64", "libcups2t64", "libdrm2", "libxkbcommon0", "libxcomposite1", "libxdamage1", "libxfixes3", "libxrandr2",
+                 "libgbm1", "libpango-1.0-0", "libcairo2", "libasound2t64", "libx11-6", "libxcb1", "libxext6", "fonts-liberation")
+LOOPBACK = ".".join(("127", "0", "0", "1"))
+SERVICES = ("web", "api", "mcp", "miniapp")
+MCP_NAME = "demo-http"
+GIT_ENV = {"GIT_AUTHOR_NAME": "Demo", "GIT_AUTHOR_EMAIL": "demo@example.test", "GIT_COMMITTER_NAME": "Demo", "GIT_COMMITTER_EMAIL": "demo@example.test",
+           "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0"}
+
+
+class CostRefused(Exception):
+    """The plan costs more than the cap: nothing is ordered."""
+
+
+class StepFailed(AssertionError):
+    """A step of the run failed; the message names it."""
+
+
+# ---------------------------------------------------------------- the price rule
+
+def cap_eur(environ: Mapping[str, str]) -> float:
+    """The cap for this run in euro: EUR 2, lowered (never raised) by `DEEP_QA_LIVE_REMOTE_CAP_EUR`. A value that is not a positive number is refused, not ignored."""
+    raw = (environ.get(CAP_VAR) or "").strip()
+    if not raw:
+        return CAP_MAX_EUR
+    try:
+        value = float(raw)
+    except ValueError:
+        raise CostRefused("%s is not a number" % CAP_VAR) from None
+    if not math.isfinite(value) or value <= 0:
+        raise CostRefused("%s must be a positive number" % CAP_VAR)
+    return min(value, CAP_MAX_EUR)
+
+
+def planned_minutes(environ: Mapping[str, str]) -> int:
+    """The planned minutes of the lease (also its deletion deadline): `DEEP_QA_LIVE_REMOTE_MINUTES`, default 90, inside the lease's own range."""
+    raw = (environ.get(MINUTES_VAR) or "").strip()
+    if not raw:
+        return DEFAULT_MINUTES
+    if not raw.isdigit():
+        raise CostRefused("%s is not a whole number of minutes" % MINUTES_VAR)
+    low, high = lease.TTL_RANGE
+    value = int(raw)
+    if not low <= value <= high:
+        raise CostRefused("%s must be %d to %d minutes" % (MINUTES_VAR, low, high))
+    return value
+
+
+def cost_gate(offer: Mapping[str, Any], minutes: int, cap: float) -> List[str]:
+    """The lines the test prints before it orders, or `CostRefused`. Refused when any of these exceeds the cap: hourly price x planned minutes, the first started hour (and the fee)
+    that is paid whatever the minutes, or the lease's own reserve (`ceil(minutes / 60)` started hours and the fee), which is what `lease.py` budgets."""
+    try:
+        price = float(offer["eur_per_hour"])
+        fee = float(offer.get("fee") or 0.0)
+    except (KeyError, TypeError, ValueError):
+        raise CostRefused("the offer has no readable hourly price") from None
+    if not math.isfinite(price) or price <= 0 or minutes <= 0:
+        raise CostRefused("the offer or the plan has no usable price or minutes")
+    planned = price * minutes / 60.0
+    first_hour = price + fee
+    reserve = lease.reserve_eur(lease.Offer("x", str(offer.get("name")), str(offer.get("zone")), price, fee), minutes)
+    lines = ["offer: %s in %s at EUR %.3f per hour (fee EUR %.2f)" % (offer.get("name"), offer.get("zone"), price, fee),
+             "plan: %d minutes: price x minutes = EUR %.3f, lease reserve EUR %.3f, first started hour EUR %.3f" % (minutes, planned, reserve, first_hour),
+             "cap: EUR %.2f" % cap]
+    worst = max(planned, first_hour, reserve)
+    if worst > cap + 1e-9:
+        raise CostRefused("refused: the plan can cost EUR %.3f, over the cap of EUR %.2f (%s)" % (worst, cap, "; ".join(lines[:2])))
+    return lines
+
+
+def estimate_eur(offer: Mapping[str, Any], elapsed_s: float) -> float:
+    """What the machine cost for `elapsed_s` seconds of life: every started hour at the hourly price, plus the fee. An estimate: Scaleway's invoice is the figure."""
+    price, fee = float(offer.get("eur_per_hour") or 0.0), float(offer.get("fee") or 0.0)
+    return max(1, math.ceil(max(elapsed_s, 0.0) / 3600.0)) * price + fee
+
+
+# ---------------------------------------------------------------- the steps
+
+class Steps:
+    """The named steps of one run. `with steps("create"):` prints the step, and any error inside it becomes a `StepFailed` that names it (with a short, cleaned tail)."""
+
+    def __init__(self, hide: Sequence[str] = (), out: Callable[[str], None] = lambda text: sys.stderr.write(text + "\n"), clock: Callable[[], float] = time.monotonic) -> None:
+        self.hide = [h for h in hide if h]
+        self.out, self.clock = out, clock
+        self.done: List[Tuple[str, bool, float]] = []
+
+    def say(self, text: str) -> None:
+        self.out("[remote-live] %s" % hide_values(text, self.hide))
+
+    @contextlib.contextmanager
+    def __call__(self, name: str) -> Iterator[None]:
+        started = self.clock()
+        self.say("step %s ..." % name)
+        try:
+            yield
+        except StepFailed as exc:
+            self._finish(name, False, started)
+            raise StepFailed(hide_values(str(exc), self.hide)) from None
+        except BaseException as exc:
+            self._finish(name, False, started)
+            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                raise
+            raise StepFailed("step '%s' failed: %s: %s" % (name, type(exc).__name__, tail(hide_values(str(exc), self.hide)))) from None
+        self._finish(name, True, started)
+
+    def _finish(self, name: str, ok: bool, started: float) -> None:
+        took = self.clock() - started
+        self.done.append((name, ok, took))
+        self.say("step %s %s in %.0f s" % (name, "ok" if ok else "FAILED", took))
+
+    def names(self) -> List[str]:
+        return [name for name, _ok, _t in self.done]
+
+
+def tail(text: str, limit: int = 500) -> str:
+    text = (text or "").strip()
+    return text[-limit:]
+
+
+def hide_values(text: str, values: Sequence[str]) -> str:
+    """`text` with each of `values` (the machine's address and login) replaced; the machine's own text never reaches a message unrewritten."""
+    for value in values:
+        if value:
+            text = re.sub(r"(?<![A-Za-z0-9_.-])%s(?![A-Za-z0-9_-])" % re.escape(value), "<lease-host>" if re.fullmatch(r"[0-9.]+", value) else "<lease-user>", text)
+    return text
+
+
+def need(done: "subprocess.CompletedProcess[str]", step: str, *, ok: Sequence[int] = (0,)) -> "subprocess.CompletedProcess[str]":
+    """`done` when its exit code is one of `ok`, else a `StepFailed` that names the step and the command's own error text."""
+    if done.returncode not in ok:
+        raise StepFailed("step '%s' failed: exit %s: %s" % (step, done.returncode, tail((done.stderr or "") + "\n" + (done.stdout or ""))))
+    return done
+
+
+def last_json(text: str) -> Dict[str, Any]:
+    decoder = json.JSONDecoder()
+    for found in reversed(list(re.finditer(r"^\{", text or "", re.M))):
+        try:
+            value, _end = decoder.raw_decode(text[found.start():])
+        except ValueError:
+            continue
+        if isinstance(value, dict):
+            return value
+    return {}
+
+
+# ---------------------------------------------------------------- this machine's ports and containers
+
+def process_tree(ps_text: str, root_pid: int) -> Set[int]:
+    """The pids of `root_pid` and all its descendants, from `ps -eo pid=,ppid=` text."""
+    children: Dict[int, List[int]] = {}
+    for line in (ps_text or "").splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+            children.setdefault(int(parts[1]), []).append(int(parts[0]))
+    found, queue = {root_pid}, [root_pid]
+    while queue:
+        for child in children.get(queue.pop(), []):
+            if child not in found:
+                found.add(child)
+                queue.append(child)
+    return found
+
+
+def parse_listeners(ss_text: str) -> List[Tuple[str, Set[int]]]:
+    """`(local address, owner pids)` of every listening socket in `ss -ltnp` text. A socket whose owner `ss` could not show has an empty set."""
+    found: List[Tuple[str, Set[int]]] = []
+    for line in (ss_text or "").splitlines():
+        parts = line.split()
+        if len(parts) < 5 or parts[0] != "LISTEN":
+            continue
+        found.append((parts[3], {int(p) for p in re.findall(r"pid=(\d+)", line)}))
+    return found
+
+
+def own_listeners(ss_text: str, pids: Set[int]) -> List[str]:
+    """The listening sockets owned by a process of `pids`, sorted."""
+    return sorted(address for address, owners in parse_listeners(ss_text) if owners & pids)
+
+
+def labelled_ports(ps_json: str) -> List[str]:
+    """Names of the containers labelled `deep-qa.*` that publish a port, from `docker ps --format '{{json .}}'` text (one JSON object a line)."""
+    found: List[str] = []
+    for line in (ps_json or "").splitlines():
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            raise StepFailed("the container list of this machine could not be read") from None
+        labels = str(row.get("Labels") or "")
+        ours = any(label.split("=", 1)[0].startswith("deep-qa" + ".") for label in labels.split(","))
+        if ours and "->" in str(row.get("Ports") or ""):
+            found.append(str(row.get("Names") or "(unnamed)"))
+    return sorted(found)
+
+
+class Snapshot:
+    """What this machine holds of ours: sockets owned by this process tree, containers labelled `deep-qa.*` that publish a port, the labelled objects, and the doctor's row."""
+
+    def __init__(self, sockets: Sequence[str], publishing: Sequence[str], objects: Mapping[str, Sequence[str]], doctor: str) -> None:
+        self.sockets, self.publishing, self.objects, self.doctor = sorted(sockets), sorted(publishing), {k: sorted(v) for k, v in objects.items()}, doctor
+
+    def new_since(self, before: "Snapshot") -> List[str]:
+        """What this snapshot holds that `before` did not: a socket or a publishing container is a port this run opened; a labelled object is one it left."""
+        problems = ["socket %s" % s for s in self.sockets if s not in before.sockets]
+        problems += ["container %s publishes a port" % c for c in self.publishing if c not in before.publishing]
+        for kind, names in self.objects.items():
+            problems += ["%s %s is left" % (kind, n) for n in names if n not in before.objects.get(kind, [])]
+        if before.doctor == "ok" and self.doctor != "ok":          # a row that was not `ok` before (no engine to ask, say) is the preflight's to refuse, never a change this run made
+            problems.append("the doctor's no_open_port row is %r, not 'ok'" % self.doctor)
+        return problems
+
+
+Ask = Callable[[Sequence[str]], Tuple[int, str]]
+
+
+def ask_local(argv: Sequence[str]) -> Tuple[int, str]:
+    try:
+        done = subprocess.run(list(argv), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return 127, ""
+    return done.returncode, done.stdout
+
+
+def take_snapshot(root: Path, ask: Ask = ask_local, pid: Optional[int] = None) -> Snapshot:
+    """Read this machine: the process tree of `pid` (default this process), `ss -ltnp`, `docker ps` and the labelled objects. Reads only."""
+    me = os.getpid() if pid is None else pid
+    _c, ps_text = ask(["ps", "-eo", "pid=,ppid="])
+    tree = process_tree(ps_text, me)
+    tree |= {me}
+    code, ss_text = ask(["ss", "-ltnp"])
+    sockets = own_listeners(ss_text, tree) if code == 0 else []
+    code, ps_json = ask(["docker", "ps", "--format", "{{json .}}"])
+    publishing = labelled_ports(ps_json) if code == 0 else []
+    objects: Dict[str, List[str]] = {}
+    for kind, args in (("container", ["docker", "ps", "-a", "--format", "{{.Names}}"]), ("network", ["docker", "network", "ls", "--format", "{{.Name}}"]),
+                       ("volume", ["docker", "volume", "ls", "--format", "{{.Name}}"])):
+        names: Set[str] = set()
+        for key in LABEL_KEYS:
+            c, out = ask(args + ["--filter", "label=%s" % key])
+            if c == 0:
+                names |= {n for n in out.split() if n}
+        objects[kind] = sorted(names)
+    import doctor
+    row = doctor._no_open_port_check(root, shutil.which, lambda argv: ask(argv), os.environ)
+    return Snapshot(sockets, publishing, objects, row["status"])
+
+
+# ---------------------------------------------------------------- the fixture project
+
+def scope_text(budget: float) -> str:
+    """The scope of the run: the leased machine's loopback (the sandbox's published ports) and the http MCP server of the fixture. Demo names only."""
+    return "\n".join(["version: 1", "project: live-remote", "capability_level: L0", "lease_budget_eur: %s" % ("%g" % budget), "targets:",
+                      "  - id: sandbox", "    kind: host", "    match: %s" % LOOPBACK, "    env: local", "    classes: [observe, mutate, active-scan]", "    rate: {rps: 50, burst: 100}",
+                      "  - id: mcp-web", "    kind: mcp", "    match: %s" % MCP_NAME, "    env: local", "    classes: [observe, mutate, active-scan]", "    rate: {rps: 50, burst: 100}",
+                      "    transport: http", "    service: mcp", "    port: 8080", "    path: /mcp", ""])
+
+
+def compose_text(image: str) -> str:
+    template = (FIXTURE / "compose.yml.tmpl").read_text(encoding="utf-8")
+    if "{{PYTHON_IMAGE}}" not in template:
+        raise StepFailed("the Compose template has no image placeholder")
+    return template.replace("{{PYTHON_IMAGE}}", image)
+
+
+def git(folder: Path, *args: str) -> str:
+    env = dict(os.environ)
+    env.update(GIT_ENV)
+    done = subprocess.run(["git", "-c", "commit.gpgsign=false", "-c", "init.defaultBranch=main", *args], cwd=str(folder), env=env, capture_output=True, text=True, timeout=120)
+    if done.returncode != 0:
+        raise StepFailed("git %s failed: %s" % (args[0], tail(done.stderr)))
+    return done.stdout.strip()
+
+
+def build_project(dest: Path, image: Optional[str] = None) -> str:
+    """Copy the fixture project into `dest` (an existing folder), write its Compose file from the lock's pinned `python-slim`, `git init` and commit; the commit id.
+    Nothing travels as a template: `compose.yml.tmpl` stays behind."""
+    image = image or provision.image_ref("python-slim", provision.load_lock())
+    for item in sorted(FIXTURE.rglob("*")):
+        rel = item.relative_to(FIXTURE)
+        if item.is_dir() or item.name == "compose.yml.tmpl" or "__pycache__" in rel.parts:
+            continue
+        target = dest / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(str(item), str(target))
+    (dest / "compose.yml").write_text(compose_text(image), encoding="utf-8")
+    (dest / "flows").mkdir(exist_ok=True)
+    for flow in (FLOW_WEB, FLOW_MINIAPP):
+        (dest / "flows" / ("%s.json" % flow["id"])).write_text(json.dumps(flow, indent=2) + "\n", encoding="utf-8")
+    (dest / ".gitignore").write_text(".deep-qa/\n", encoding="utf-8")
+    git(dest, "init", "-q")
+    git(dest, "add", "-A")
+    git(dest, "commit", "-q", "-m", "fixture project")
+    return git(dest, "rev-parse", "HEAD")
+
+
+# ---------------------------------------------------------------- the command lines that run on the machine
+
+def _script(skill: str, name: str) -> str:
+    return "{PLUGIN}/skills/%s/scripts/%s" % (skill, name)
+
+
+def _py(skill: str, name: str, *args: str) -> List[str]:
+    return ["python3", _script(skill, name), *args]
+
+
+FLOW_WEB = {"id": "web-fixture", "surface": "web", "role": "guest", "risk": [], "class": "observe", "title": "the fixture shop opens",
+            "steps": [{"node": "web:/", "action": "open", "data": None}]}
+FLOW_MINIAPP = {"id": "tg-miniapp-direct-link", "surface": "web", "role": "guest", "risk": [], "class": "mutate", "title": "the Mini App opens by direct link",
+                "steps": [{"node": "web:/", "action": "open", "data": None}]}
+NODE_ROOT = {"kind": "page", "surface": "web", "path": "/", "source": "dynamic"}
+
+
+class Commands:
+    """Every command line the live run sends through `remote.py exec`, as a list of words. `{PLUGIN}` is the plugin's folder on the machine (`remote.py` puts it in).
+    Built from the remote run id; the ports of the sandbox are known only after `sandbox.py up`, so the builders that need one take it."""
+
+    def __init__(self, run: str) -> None:
+        self.run = run
+
+    def install(self, tool: str) -> List[str]:
+        return _py("deep-qa", "provision.py", "install", "--tool", tool, "--yes")
+
+    def which(self, tool: str) -> List[str]:
+        return _py("deep-qa", "provision.py", "which", "--tool", tool)
+
+    def up(self) -> List[str]:
+        return _py("deep-qa", "sandbox.py", "up", "--run", self.run, "--compose", "compose.yml")
+
+    def ports(self) -> List[str]:
+        return _py("deep-qa", "sandbox.py", "ports", "--run", self.run, "--json")
+
+    def down(self) -> List[str]:
+        return _py("deep-qa", "sandbox.py", "down", "--run", self.run)
+
+    def add_node(self) -> List[str]:
+        return _py("deep-qa", "app_model.py", "add", "--node", json.dumps(NODE_ROOT))
+
+    def add_flow(self, name: str) -> List[str]:
+        return _py("deep-qa", "flows.py", "add", "--run", self.run, "--file", "flows/%s.json" % name)
+
+    def pw_init(self, base: str) -> List[str]:
+        return _py("web-qa", "pw_project.py", "init", "--run", self.run, "--base", base)
+
+    def pw_test(self, flow: str) -> List[str]:
+        return _py("web-qa", "pw_project.py", "test", "--run", self.run, "--flow", flow, "--attempts", "1")
+
+    def copy_spec(self, name: str) -> List[str]:
+        return ["cp", "specs/%s" % name, ".deep-qa/runs/%s/web/project/specs/%s" % (self.run, name)]
+
+    def hurl(self, base: str) -> List[str]:
+        return _py("api-qa", "api_cmd.py", "hurl", "--run", self.run, "--target", base, "--file", "hurl/items.hurl")
+
+    def mcp_up(self) -> List[str]:
+        return _py("mcp-qa", "mcp_cmd.py", "up", "--run", self.run, "--target", "mcp:" + MCP_NAME)
+
+    def mcp_inventory(self) -> List[str]:
+        return _py("mcp-qa", "mcp_cmd.py", "inventory", "--run", self.run, "--target", "mcp:" + MCP_NAME)
+
+    def mcp_probe(self, klass: str) -> List[str]:
+        return _py("mcp-qa", "mcp_probe.py", "run", "--run", self.run, "--class", klass, "--target", "mcp:" + MCP_NAME)
+
+    def mcp_down(self) -> List[str]:
+        return _py("mcp-qa", "mcp_cmd.py", "down", "--run", self.run)
+
+    def miniapp_write(self, url: str, dry_run: bool = False) -> List[str]:
+        return _py("telegram-qa", "tg_miniapp.py", "write-project", "--run", self.run, "--url", url, "--mode", "direct-link", "--out", "web/project", *(("--dry-run",) if dry_run else ()))
+
+    def miniapp_collect(self) -> List[str]:
+        return _py("telegram-qa", "tg_miniapp.py", "collect", "--run", self.run, "--flow", FLOW_MINIAPP["id"])
+
+    def report(self) -> List[str]:
+        return _py("deep-qa", "report.py", "build", "--run", self.run)
+
+    def new_run(self, lease_id: str) -> List[str]:
+        return _py("deep-qa", "state.py", "new-run", "--mode", "standard", "--lease", lease_id)
+
+    def confirm(self) -> List[str]:
+        return _py("qa-guard", "qa_guard.py", "scope", "confirm", "--run", self.run, "--answer", "yes, this scope is right (the live test plays the human)")
+
+    def shell_check(self) -> List[str]:
+        return ["bash", "-c", 'basename "$(getent passwd "$(id -un)" | cut -d: -f7)"']
+
+    def chromium_libs(self) -> List[str]:
+        return ["bash", "-c", 'dpkg-query -W -f="${Package}\\n" ' + " ".join(CHROMIUM_LIBS) + " 2>/dev/null; true"]
+
+    def lib_check(self) -> List[str]:
+        return ["bash", "-c", "missing=$(for f in ~/.cache/ms-playwright/chromium-*/chrome-linux*/chrome; do ldd \"$f\" 2>/dev/null | grep 'not found'; done); printf '%s' \"$missing\""]
+
+    def apt_libs(self) -> List[str]:
+        """Install the system libraries Chromium needs, those the machine's package index knows (the names differ between Ubuntu releases). The login can sudo: the plugin's own setup does."""
+        apt = "sudo -n env DEBIAN_FRONTEND=noninteractive apt-get"
+        script = ("%s update -qq && pkgs=$(for p in %s; do apt-cache show \"$p\" >/dev/null 2>&1 && printf '%%s ' \"$p\"; done) && %s install -y -qq --no-install-recommends $pkgs"
+                  % (apt, " ".join(CHROMIUM_LIBS), apt))
+        return ["bash", "-c", script]
+
+    def objects(self, kind: str) -> List[str]:
+        """The Docker objects of the machine that carry a label of the plugin (names only; both labels, by key), as one bash line."""
+        verb = {"container": "ps -a", "network": "network ls", "volume": "volume ls"}[kind]
+        field = "{{.Names}}" if kind == "container" else "{{.Name}}"
+        return ["bash", "-c", "; ".join("docker %s --format '%s' --filter label=%s" % (verb, field, key) for key in LABEL_KEYS)]
+
+    def validated(self, base: str = "http://%s:40001" % LOOPBACK) -> List[Tuple[str, List[str]]]:
+        """Every command line that goes through a plugin script, with a stand-in URL, in the order the run uses them (named for the failure message)."""
+        flows = [("add-flow-web", self.add_flow("web-fixture")), ("add-flow-miniapp", self.add_flow("tg-miniapp-direct-link"))]
+        return ([("install-" + t, self.install(t)) for t in TOOLS] + [("which-playwright", self.which("playwright-chromium")), ("new-run", self.new_run("lease-1a2b3c4d")), ("confirm", self.confirm()),
+                ("up", self.up()), ("ports", self.ports()), ("add-node", self.add_node()), ("pw-init", self.pw_init(base))] + flows
+                + [("pw-test-web", self.pw_test("web-fixture")), ("hurl", self.hurl(base)), ("mcp-up", self.mcp_up()), ("mcp-inventory", self.mcp_inventory()),
+                   ("probe-auth", self.mcp_probe("auth-boundary")), ("probe-dns", self.mcp_probe("dns-rebinding")), ("mcp-down", self.mcp_down()), ("report", self.report()),
+                   ("miniapp-write", self.miniapp_write(base)), ("miniapp-collect", self.miniapp_collect()), ("pw-test-miniapp", self.pw_test("tg-miniapp-direct-link")), ("down", self.down())])
+
+
+def _script_path(word: str) -> Optional[Path]:
+    match = re.fullmatch(r"\{PLUGIN\}/skills/([a-z-]+)/scripts/([a-z_]+\.py)", word)
+    return PLUGIN / "skills" / match.group(1) / "scripts" / match.group(2) if match else None
+
+
+def validate_argv(argv: Sequence[str]) -> None:
+    """The command line `argv` (`python3 {PLUGIN}/skills/X/scripts/Y.py ...`) parsed by that script's own parser, never run: a wrong flag or a missing one raises `StepFailed`."""
+    if len(argv) < 2 or argv[0] != "python3":
+        raise StepFailed("not a plugin script command: %r" % (list(argv)[:2],))
+    path = _script_path(argv[1])
+    if path is None or not path.is_file():
+        raise StepFailed("no such script: %s" % argv[1])
+    module = importlib.import_module(path.stem)
+    if Path(module.__file__ or "").resolve() != path.resolve():
+        raise StepFailed("the module %s is not the script of that path" % path.stem)
+    try:
+        with open(os.devnull, "w") as sink, contextlib.redirect_stderr(sink):
+            module.build_parser().parse_args(list(argv[2:]))
+    except SystemExit as exc:
+        raise StepFailed("%s refuses its arguments (usage error %s): %s" % (path.name, exc.code, " ".join(argv[2:])[:200])) from None
+
+
+def validate_all(commands: Commands) -> List[str]:
+    """Check every plugin-script command line of the live run against its parser; the names of the lines checked."""
+    names: List[str] = []
+    for name, argv in commands.validated():
+        try:
+            validate_argv(argv)
+        except StepFailed as exc:
+            raise StepFailed("step '%s': %s" % (name, exc)) from None
+        names.append(name)
+    return names
+
+
+# ---------------------------------------------------------------- remote.py, with or without a machine
+
+def parse_ports(text: str) -> Dict[str, int]:
+    """`{service: host port}` for each of the four fixture services from the text `sandbox.py ports --json` printed (the container port 8080's published port)."""
+    data = last_json(text)
+    services = data.get("services") if isinstance(data.get("services"), dict) else {}
+    found: Dict[str, int] = {}
+    for name in SERVICES:
+        mapping = services.get(name)
+        port = mapping.get("8080") if isinstance(mapping, dict) else None
+        if not isinstance(port, int) or not 1 <= port <= 65535:
+            raise StepFailed("step 'ports': the sandbox published no port for service %s" % name)
+        found[name] = port
+    return found
+
+
+class RemoteCli:
+    """`remote.py` for one project. With a machine: one real process per command, as the agent runs it. Without: the same code in this process (`in_process=True`), against the fake seam."""
+
+    def __init__(self, root: Path, environ: Mapping[str, str], lease_id: str, *, in_process: bool = False) -> None:
+        self.root, self.environ, self.lease_id, self.in_process = root, dict(environ), lease_id, in_process
+
+    def run(self, *args: str, timeout: float = 1800.0) -> "subprocess.CompletedProcess[str]":
+        env = dict(self.environ)
+        env.update(GIT_ENV)
+        if self.in_process:
+            return run_main(remote, "--root", str(self.root), *args, cwd=self.root, env=env)
+        return subprocess.run([sys.executable, "-B", str(DEEPQA / "remote.py"), "--root", str(self.root), *args], cwd=str(self.root), env=env,
+                              capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+
+    def push(self, project: Path) -> "subprocess.CompletedProcess[str]":
+        return self.run("push", "--lease", self.lease_id, "--project", str(project), "--state", timeout=1200.0)
+
+    def exec(self, argv: Sequence[str], timeout: float = 1800.0) -> "subprocess.CompletedProcess[str]":
+        return self.run("exec", "--lease", self.lease_id, "--", *argv, timeout=timeout)
+
+    def status(self) -> "subprocess.CompletedProcess[str]":
+        return self.run("status", "--lease", self.lease_id, timeout=300.0)
+
+    def pull(self, run: str) -> "subprocess.CompletedProcess[str]":
+        return self.run("pull", "--lease", self.lease_id, "--run", run, timeout=1200.0)
+
+
+class FakeRemote:
+    """A local shell standing in for the leased machine (the seam of `tests/test_remote.py`): `remote.SPAWN` and `lease.PUSH` run the remote command line in `/bin/bash -c` in a temp
+    home, and the plugin is a git copy there. Writes a lease record for the project. Use as a context manager. It opens no port and starts no ssh."""
+
+    LEASE = "lease-1a2b3c4d"
+
+    def __init__(self, root: Path, run_id: str, environ: Optional[Mapping[str, str]] = None) -> None:
+        self.root, self.run_id = root, run_id
+        self.environ = {"DEEP_QA_SSH_KEY": str(root / "id_demo"), "PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+        self.environ.update(environ or {})
+        self.spawns: List[List[str]] = []
+        self._stack = contextlib.ExitStack()
+        self.home: Path = Path()
+
+    def __enter__(self) -> "FakeRemote":
+        tmp = tempfile.TemporaryDirectory()
+        self._stack.callback(tmp.cleanup)
+        base = Path(tmp.name)
+        self.home = base / "home"
+        self.home.mkdir()
+        plugin = base / "plugin"
+        for sub in ("skills/qa-guard", "skills/deep-qa/scripts"):
+            shutil.copytree(str(PLUGIN / sub), str(plugin / sub), ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "evals"))
+        (plugin / "README.md").write_text("demo plugin\n")
+        git(plugin, "init", "-q")
+        git(plugin, "add", "-A")
+        git(plugin, "commit", "-q", "-m", "plugin")
+        rec = {"id": self.LEASE, "provider": "scaleway", "kind": lease.KIND_METAL, "zone": "fr-par-2", "run_id": self.run_id, "server_id": "srv-1", "name": "deepqa-%s-abcd" % self.run_id,
+               "ip": "203.0.113.9", "ssh_user": "ubuntu", "purpose": PURPOSE, "engine": "ssh", "surface": "security", "created_at": "2026-12-18T10:00:00Z",
+               "deadline_at": lease.iso(time.time() + 3600), "deleted_at": None, "prepared_at": "2026-12-18T10:20:00Z"}
+        lease.save_record(self.root, rec)
+        for patcher in (mock.patch.object(remote, "SPAWN", self.spawn), mock.patch.object(lease, "PUSH", self.push), mock.patch.object(remote, "PLUGIN_ROOT", plugin)):
+            patcher.start()
+            self._stack.callback(patcher.stop)
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self._stack.close()
+
+    def _env(self) -> Dict[str, str]:
+        return {"HOME": str(self.home), "PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LANG": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1"}
+
+    def spawn(self, argv: Sequence[str], **kwargs: Any) -> "subprocess.Popen[bytes]":
+        self.spawns.append(list(argv))
+        assert argv[0] == "ssh", argv
+        return subprocess.Popen(["/bin/bash", "-c", argv[-1]], cwd=str(self.home), env=self._env(), stdin=kwargs.get("stdin"), stdout=kwargs.get("stdout"), stderr=kwargs.get("stderr"))
+
+    def push(self, tar_argv: Sequence[str], ssh_argv: Sequence[str], timeout: float, env: Mapping[str, str]) -> Tuple[int, str]:
+        self.spawns.append(list(ssh_argv))
+        producer = subprocess.Popen(list(tar_argv), stdout=subprocess.PIPE)
+        try:
+            done = subprocess.run(["/bin/sh", "-c", ssh_argv[-1]], stdin=producer.stdout, cwd=str(self.home), env=self._env(), capture_output=True)
+        finally:
+            producer.stdout.close()
+            producer.wait()
+        return (done.returncode, done.stderr.decode()[-200:]) if done.returncode else (0, "")
+
+    def cli(self) -> RemoteCli:
+        return RemoteCli(self.root, self.environ, self.LEASE, in_process=True)
+
+    def core(self, steps: Steps, root: Path) -> Session:
+        """`core_session` against this fake, without the login-shell step (see `core_session`)."""
+        return core_session(self.cli(), steps, root, self.LEASE, shell_check=False)
+
+
+# ---------------------------------------------------------------- the deadline of a lease (a session that is killed after create ends deleted by it)
+
+def check_deadline(rec: Mapping[str, Any], ttl_minutes: int, timer_active: Callable[[str], bool]) -> str:
+    """The deadline armed at create: the record names how (`systemd-run:` or `sleeper:`), the deadline is exactly `lease.deadline_seconds(ttl)` after the order, and a systemd timer is active.
+    What it returns names the way; a failure is a `StepFailed`. That the timer then deletes the machine is proven by `test_live_deadline.py` (the shortest lease, about 35 minutes, its own
+    process); this test does not wait for it a second time."""
+    how = str(rec.get("deadline_how") or "")
+    if not how.startswith(("systemd-run:", "sleeper:")):
+        raise StepFailed("step 'deadline': the lease has no deadline armed (deadline_how=%r)" % how.split(":")[0])
+    created, deadline = lease.parse_stamp(rec.get("created_at")), lease.parse_stamp(rec.get("deadline_at"))
+    if created is None or deadline is None or round(deadline - created) != lease.deadline_seconds(ttl_minutes):
+        raise StepFailed("step 'deadline': the deadline is not %d s after the order" % lease.deadline_seconds(ttl_minutes))
+    if how.startswith("systemd-run:") and not timer_active(lease.unit_name(str(rec.get("id")))):
+        raise StepFailed("step 'deadline': the deadline timer of the lease is not active")
+    return how.split(":")[0]
+
+
+def survivors(machines: Sequence[Mapping[str, Any]], run_id: str) -> List[Mapping[str, Any]]:
+    """What a sweep lists for this run. A killed session leaves exactly these behind; the next process finds them by the run's tags and deletes them (`LeaseSession.cleanup`)."""
+    return [m for m in machines if isinstance(m, dict) and m.get("run_id") == run_id]
+
+
+# ---------------------------------------------------------------- the steps that need only a shell and the plugin: the same code with a machine and with the fake seam
+
+class Session:
+    """What `core_session` returns."""
+
+    def __init__(self) -> None:
+        self.remote_run = ""
+        self.pull: Dict[str, Any] = {}
+        self.status: Dict[str, Any] = {}
+        self.shell = ""
+
+
+def core_session(cli: RemoteCli, steps: Steps, root: Path, lease_id: str, *, work: Optional[Callable[[Session, Commands], None]] = None, shell_check: bool = True) -> Session:
+    """push, the login shell, the remote run and its confirmation, status, `work`, the report, pull: the part of RS2 to RS5 that needs no Docker. `work(session, commands)` is the
+    engine part (the live run's fixtures); the fake seam passes none. `shell_check=False` leaves out the login-shell step: the fake seam's "machine" is this machine, whose account entry
+    says nothing about a leased one (the fake runs `/bin/bash` itself), so only the live run checks it."""
+    out = Session()
+    base = Commands("")
+    with steps("push"):
+        need(cli.push(root), "push")
+    if shell_check:
+        with steps("login-shell"):
+            lines = need(cli.exec(base.shell_check()), "login-shell").stdout.strip().splitlines()
+            out.shell = lines[-1] if lines else ""
+            if out.shell != "bash":
+                raise StepFailed("step 'login-shell': the machine's login shell is %r, not bash (remote.py exec sends `exec -- WORDS`)" % out.shell)
+    with steps("remote-run"):
+        out.remote_run = str(last_json(need(cli.exec(base.new_run(lease_id)), "remote-run").stdout).get("run_id") or "")
+        if paths.RUN_ID_RE.fullmatch(out.remote_run) is None:
+            raise StepFailed("step 'remote-run': no run id came back")
+    commands = Commands(out.remote_run)
+    with steps("confirm-scope"):
+        need(cli.exec(commands.confirm()), "confirm-scope")
+    with steps("status"):
+        out.status = last_json(need(cli.status(), "status").stdout)
+    if work is not None:
+        work(out, commands)
+    with steps("report"):
+        need(cli.exec(commands.report()), "report")
+    with steps("pull"):
+        done = need(cli.pull(out.remote_run), "pull")
+        out.pull = last_json(done.stdout)
+        ledger_ok = bool(isinstance(out.pull.get("ledger"), dict) and out.pull["ledger"].get("ok"))
+        if not (out.pull.get("complete") and ledger_ok):
+            raise StepFailed("step 'pull': the pulled run is not complete or its ledger does not verify")
+        folder = root / str(out.pull.get("dir") or "x")
+        if not folder.is_dir() or not any(folder.rglob("report.md")):
+            raise StepFailed("step 'pull': the pulled run has no report.md")
+    return out
+
+
+# ---------------------------------------------------------------- the engine part of the live run: the fixtures, on the machine's loopback
+
+def make_work(cli: RemoteCli, steps: Steps) -> Callable[[Session, Commands], None]:
+    """The part of the run that needs the machine's Docker: install the pinned tools, bring the sandbox up (its publisher opens ports on the machine's loopback only), the plugin's own web
+    fixture (Playwright), the API fixture (Hurl), the http MCP fixture target and the Mini App page (a browser), then the sandbox down and a check that no Docker object of ours is left
+    there. The sandbox goes down in a `finally`, whatever failed."""
+
+    def ex(step: str, argv: Sequence[str], timeout: float = 1800.0, ok: Sequence[int] = (0,)) -> "subprocess.CompletedProcess[str]":
+        return need(cli.exec(argv, timeout=timeout), step, ok=ok)
+
+    def work(session: Session, cmds: Commands) -> None:
+        with steps("install-tools"):
+            for tool in TOOLS:
+                ex("install-" + tool, cmds.install(tool), timeout=3600.0)
+        with steps("chromium-libraries"):
+            if ex("chromium-libraries", cmds.lib_check()).stdout.strip():
+                ex("chromium-libraries-apt", cmds.apt_libs(), timeout=1800.0)
+                left = ex("chromium-libraries", cmds.lib_check()).stdout.strip()
+                if left:
+                    raise StepFailed("step 'chromium-libraries': libraries are still missing: %s" % left[:300].replace("\n", "; "))
+        up, failure = False, None
+        try:
+            with steps("sandbox-up"):
+                ex("sandbox-up", cmds.up(), timeout=3600.0)
+                up = True
+            with steps("ports"):
+                ports = parse_ports(ex("ports", cmds.ports()).stdout)
+            base = {name: "http://%s:%d" % (LOOPBACK, port) for name, port in ports.items()}
+            with steps("web-fixture"):
+                ex("web-fixture-init", cmds.pw_init(base["web"]))
+                ex("web-fixture-spec", cmds.copy_spec("web-fixture.spec.ts"))
+                ex("web-fixture-node", cmds.add_node())
+                ex("web-fixture-flow", cmds.add_flow("web-fixture"))
+                attempt = (last_json(ex("web-fixture-test", cmds.pw_test("web-fixture"), timeout=900.0).stdout).get("attempts") or [{}])[0]
+                if attempt.get("exit") != 0:
+                    raise StepFailed("step 'web-fixture': the Playwright run exited %s" % attempt.get("exit"))
+            with steps("api-fixture"):
+                reply = last_json(ex("api-fixture", cmds.hurl(base["api"]), timeout=900.0).stdout)
+                if reply.get("exit") != 0:
+                    raise StepFailed("step 'api-fixture': Hurl exited %s" % reply.get("exit"))
+            with steps("mcp-http-target"):
+                try:
+                    ex("mcp-up", cmds.mcp_up(), timeout=900.0)
+                    if "echo" not in ex("mcp-inventory", cmds.mcp_inventory(), timeout=900.0).stdout:
+                        raise StepFailed("step 'mcp-inventory': the inventory does not name the fixture's tools")
+                    for klass in ("auth-boundary", "dns-rebinding"):
+                        ex("mcp-probe-" + klass, cmds.mcp_probe(klass), timeout=900.0)
+                finally:
+                    ex("mcp-down", cmds.mcp_down(), timeout=600.0)
+            with steps("mini-app"):
+                ex("mini-app-write", cmds.miniapp_write(base["miniapp"]), timeout=600.0)
+                ex("mini-app-flow", cmds.add_flow("tg-miniapp-direct-link"))
+                attempt = (last_json(ex("mini-app-test", cmds.pw_test("tg-miniapp-direct-link"), timeout=900.0).stdout).get("attempts") or [{}])[0]
+                if attempt.get("exit") != 0:
+                    raise StepFailed("step 'mini-app': the browser run exited %s" % attempt.get("exit"))
+                ex("mini-app-collect", cmds.miniapp_collect(), timeout=600.0)
+        except BaseException as exc:
+            failure = exc
+            raise
+        finally:
+            if up:
+                try:
+                    with steps("sandbox-down"):
+                        ex("sandbox-down", cmds.down(), timeout=900.0)
+                        left = {kind: ex("objects-" + kind, cmds.objects(kind)).stdout.split() for kind in ("container", "network", "volume")}
+                        found = ["%s %s" % (kind, name) for kind, names in left.items() for name in names]
+                        counts = last_json(need(cli.status(), "status-after-down").stdout).get("containers") or {}
+                        if found or counts.get("run") or counts.get("tool"):
+                            raise StepFailed("step 'sandbox-down': Docker objects of ours are left on the machine: %s" % ", ".join(found[:8] or ["%s" % counts]))
+                except StepFailed as exc:
+                    if failure is None:
+                        raise
+                    steps.say("the sandbox cleanup also failed: %s" % exc)
+
+    return work

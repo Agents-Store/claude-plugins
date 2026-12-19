@@ -103,6 +103,29 @@ machine are installed first, each with the human's yes: `provision.py install --
 Everything free is done before the order (so a failure there costs nothing), the machine lives only as long as the class, and `docker ps -a --filter label=deep-qa.run` must print nothing afterwards.
 No host, address or login of the machine is ever written: the recordings go through `record.rewrite` and are refused when they still hold either.
 
+## One remote session on a Docker host (plan 6, task 9)
+
+`test_live_remote.py` runs RS1 to RS6 of the remote session on one rented Docker host and settles the checks that waited for a port since plan 5: create, `prepare --purpose docker-host`,
+`remote.py push`, `exec`, `status` and `pull`; the plugin's own web fixture (Playwright against the demo shop of `fixtures/remote_project`), an API fixture (Hurl), the http MCP fixture
+target (`mcp_cmd.py up`, `inventory`, the `auth-boundary` and `dns-rebinding` probes) and the Mini App page in a browser, all on the machine's loopback; then the report, the pull, the
+delete and a sweep. It checks this machine before and after: no socket of the test's process tree, no container labelled `deep-qa.*` that publishes a port, no Docker object of ours left
+here or on the machine, and the doctor's `no_open_port` row `ok`. The exact command line is in the file's docstring; the price rule is its own:
+
+```bash
+DEEP_QA_LIVE=1 DEEP_QA_LIVE_LEASE=1 SCW_ACCESS_KEY=... SCW_SECRET_KEY=... SCW_DEFAULT_PROJECT_ID=... DEEP_QA_SSH_KEY=<a private key whose .pub is registered in the Scaleway project> \
+  python3 -B -m unittest discover -s tests/live -p test_live_remote.py -v      # from the plugin folder; orders one machine
+DEEP_QA_LIVE=1 DEEP_QA_LIVE_LOCAL_ONLY=1 python3 -B -m unittest discover -s tests/live -p test_live_remote.py -v    # free: every step that needs no machine, against a local shell
+```
+
+| Variable | Meaning |
+|---|---|
+| `DEEP_QA_LIVE_REMOTE_MINUTES` | the planned minutes and the lease's deletion deadline, 30 to 720, default 90 |
+| `DEEP_QA_LIVE_REMOTE_CAP_EUR` | lowers the cap of EUR 2; a larger value is ignored. The test prints the hourly price, the planned minutes and the cap, and refuses to order when price x minutes, the first started hour or the lease's reserve (started hours) is over the cap |
+| `DEEP_QA_LIVE_LOCAL_ONLY=1` | development: the cost gate on a stand-in offer, every command line of the run checked against the parser of its script, the project, scope and flows, and push, remote run, confirmation, status, report and pull through `remote_live.FakeRemote` (a local shell stands in for the machine; no ssh, no port) |
+
+A session killed after create still ends deleted: the cleanup is registered before the order, the deadline timer is armed (checked, and its firing is `test_live_deadline.py`), and a new
+process finds the machine by the run's tags with `lease.py sweep` and deletes it. The helpers have their own tests (`test_remote_live_helpers.py`, always run).
+
 ## The MCP, CLI and TUI fixtures (plan 5, task 19)
 
 `test_live_mcp_cli.py` runs the plan 5 surfaces on seeded pairs (a clean and a buggy one), each its own image built from the plugin's pinned `python-slim` by `mcp_cli_live.build_image` and tagged `dq-live-<fixture>:<tag>`:

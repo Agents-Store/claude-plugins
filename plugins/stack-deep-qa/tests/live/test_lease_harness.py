@@ -239,6 +239,75 @@ class Cleanup(unittest.TestCase):
         self.assertEqual(self.cli.machines, [])
 
 
+class PreparingFake(FakeCli):
+    """A `FakeCli` that also answers `prepare`."""
+
+    def __call__(self, argv, env, timeout):
+        words = list(argv)
+        if "prepare" in words[3:]:
+            self.calls.append(words)
+            return 0, json.dumps({"lease": "lease-1a2b3c4d", "prepared": True}), ""
+        return super().__call__(argv, env, timeout)
+
+
+class DockerHost(unittest.TestCase):
+    """The Docker host's variants of the harness (plan 6, task 9): the offer, the order and the setup name `--purpose docker-host`; the Android calls are unchanged."""
+
+    def setUp(self):
+        self.cli = PreparingFake({})
+
+    def test_the_offer_question_names_the_purpose_only_when_one_is_given(self):
+        import tempfile
+        seen = []
+        with tempfile.TemporaryDirectory() as tmp:
+            key = Path(tmp) / "k"
+            key.write_text("x")
+            (Path(tmp) / "k.pub").write_text("y")
+            env = {**ENV, "DEEP_QA_SSH_KEY": str(key)}
+            run = lambda a, e, t: seen.append(list(a)) or (0, OFFER_JSON, "")          # noqa: E731
+            lh.require_lease(Owner(), env, run, "docker-host")
+            lh.require_lease(Owner(), env, run)
+        self.assertEqual(seen[0][-3:], ["offers", "--purpose", "docker-host"])
+        self.assertEqual(seen[1][-1], "offers")
+        self.assertNotIn("--purpose", seen[1])
+
+    def test_create_and_prepare_carry_the_purpose_and_the_android_calls_do_not(self):
+        session, owner = build(self, self.cli)
+        session.create(30)
+        session.prepare()
+        session.create(30, purpose="docker-host")
+        session.prepare("docker-host")
+        creates = [c for c in self.cli.calls if "create" in c[3:]]
+        prepares = [c for c in self.cli.calls if "prepare" in c[3:]]
+        self.assertNotIn("--purpose", creates[0])
+        self.assertEqual(creates[1][-2:], ["--purpose", "docker-host"])
+        self.assertIn("--surface", prepares[0])
+        self.assertNotIn("--purpose", prepares[0])
+        self.assertEqual(prepares[1][-2:], ["--purpose", "docker-host"])
+        self.assertNotIn("--surface", prepares[1])
+
+    def test_a_given_scope_and_a_project_hook_replace_the_android_scope(self):
+        seen = {}
+
+        def project(root):
+            seen["root"], seen["state_before"] = root, (root / ".deep-qa").exists()
+            (root / "marker.txt").write_text("demo")
+        text = "version: 1\nproject: demo-remote\ncapability_level: L0\nlease_budget_eur: 2\ntargets:\n  - id: sandbox\n    kind: host\n    match: 127.0.0.1\n    env: local\n    classes: [observe]\n"
+        session, owner = build(self, self.cli, scope=text, project=project)
+        self.assertFalse(seen["state_before"])                              # the hook runs before the state folder is made
+        self.assertTrue((session.root / "marker.txt").is_file())
+        self.assertIn("project: demo-remote", (session.root / ".deep-qa" / "scope.yml").read_text())
+        self.assertNotIn("kind: app", (session.root / ".deep-qa" / "scope.yml").read_text())
+
+    def test_a_session_killed_right_after_the_order_still_ends_deleted_for_a_docker_host(self):
+        session, owner = build(self, self.cli)
+        self.cli.create_hook = lambda words: (self.cli.machines.append(machine(session.run_id)) or (0, json.dumps({"lease": "lease-1a2b3c4d"}), ""))
+        session.create(30, purpose="docker-host")
+        owner.doClassCleanups()                                            # the process that ordered it is gone: only the registered cleanup remains
+        self.assertEqual(self.cli.machines, [])
+        self.assertEqual(self.cli.verbs()[-1], "sweep")
+
+
 class Parsing(unittest.TestCase):
     PLAN = ("offer: EM-DEMO in fr-par-2, EUR 0.263 per hour plus EUR 0.000 fee\nminimum term: EUR 0.263\n  licence: android-sdk-license\n"
             "run again with --yes once the human has agreed\n{\n  \"schema\": \"deep-qa/lease-created@1\",\n  \"lease\": \"lease-1a2b3c4d\"\n}\n")

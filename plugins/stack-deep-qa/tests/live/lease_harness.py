@@ -126,17 +126,18 @@ def tool_environment(environ: Mapping[str, str]) -> Dict[str, str]:
 _OFFER: Dict[str, Optional[dict]] = {}
 
 
-def require_lease(test: Union[unittest.TestCase, type], environ: Optional[Mapping[str, str]] = None, runner: Optional[Runner] = None) -> dict:
-    """Skip `test` (raise `unittest.SkipTest`) unless a live lease run may start; returns the chosen offer (`lease.py offers`, read only) otherwise."""
+def require_lease(test: Union[unittest.TestCase, type], environ: Optional[Mapping[str, str]] = None, runner: Optional[Runner] = None, purpose: Optional[str] = None) -> dict:
+    """Skip `test` (raise `unittest.SkipTest`) unless a live lease run may start; returns the chosen offer (`lease.py offers`, read only) otherwise.
+    `purpose` is `docker-host` for a Docker host (the offer that meets its minimums); the default is the Android machine."""
     env = os.environ if environ is None else environ
     gaps = missing_environment(env)
     if gaps:
         raise unittest.SkipTest("a live lease run needs: %s" % ", ".join(gaps))
-    cache_key = "offer"
+    cache_key = "offer" if purpose is None else "offer:" + purpose
     if runner is None and cache_key in _OFFER and _OFFER[cache_key] is not None:
         return dict(_OFFER[cache_key])                              # one question per process
     run = runner or _run
-    code, out, _err = run([sys.executable, "-B", str(LEASE_PY), "offers"], lease_environment(env), 180.0)
+    code, out, _err = run([sys.executable, "-B", str(LEASE_PY), "offers", *(("--purpose", purpose) if purpose else ())], lease_environment(env), 180.0)
     data = last_json(out)
     chosen = data.get("chosen")
     if code != 0 or not isinstance(chosen, dict):
@@ -252,10 +253,10 @@ class LeaseSession:
         return {}
 
     # ---- create, with the watcher
-    def create(self, ttl_minutes: int, zone: Optional[str] = None) -> dict:
+    def create(self, ttl_minutes: int, zone: Optional[str] = None, purpose: Optional[str] = None) -> dict:
         """`lease.py create --yes` (the human's consent to the price and the licence plan, played by the harness; the owner's task is the consent), watched from outside:
         the first moment the record names the machine, whether its deadline timer answers `active`, and when the API says `ready`. Returns the JSON `create` printed."""
-        args = ["create", "--run", self.run_id, "--ttl-minutes", str(ttl_minutes), "--yes"] + (["--zone", zone] if zone else [])
+        args = ["create", "--run", self.run_id, "--ttl-minutes", str(ttl_minutes), "--yes"] + (["--zone", zone] if zone else []) + (["--purpose", purpose] if purpose else [])
         stop = threading.Event()
         watcher = threading.Thread(target=self._watch, args=(stop,), daemon=True)
         self.timings.started = self.clock()
@@ -321,8 +322,10 @@ class LeaseSession:
         return {"tags": list(server.get("tags") or []), "name_prefix": str(server.get("name", ""))[:7], "zone": rec["zone"], "offer": rec.get("offer"),
                 "status": server.get("status"), "found_by_name": True}
 
-    def prepare(self) -> dict:
-        code, out, err = self.lease_cmd("prepare", "--run", self.run_id, "--lease", str(self.lease_id), "--surface", "android", timeout=PREPARE_TIMEOUT_S)
+    def prepare(self, purpose: Optional[str] = None) -> dict:
+        """`lease.py prepare` for the Android surface, or for a Docker host (`purpose="docker-host"`, which replaces `--surface`)."""
+        which = ["--purpose", purpose] if purpose else ["--surface", "android"]
+        code, out, err = self.lease_cmd("prepare", "--run", self.run_id, "--lease", str(self.lease_id), *which, timeout=PREPARE_TIMEOUT_S)
         if code != 0:
             raise AssertionError("lease.py prepare failed (exit %d): %s" % (code, _tail(err or out)))
         return last_json(out)
@@ -428,22 +431,28 @@ def _build_project(root: Path, scope: str) -> str:
     return run_id
 
 
-def leased(owner: Union[unittest.TestCase, type], *, apps: Sequence[Tuple[str, str]], ttl_minutes: Optional[int] = None, environ: Optional[Mapping[str, str]] = None,
+def leased(owner: Union[unittest.TestCase, type], *, apps: Sequence[Tuple[str, str]] = (), ttl_minutes: Optional[int] = None, environ: Optional[Mapping[str, str]] = None,
            runner: Optional[Runner] = None, client: Optional[Callable[[], Tuple[Any, str]]] = None, offers: Optional[Runner] = None,
-           budget: Optional[float] = None, third_party: Sequence[str] = ()) -> LeaseSession:
+           budget: Optional[float] = None, third_party: Sequence[str] = (), purpose: Optional[str] = None, scope: Optional[str] = None,
+           project: Optional[Callable[[Path], None]] = None) -> LeaseSession:
     """`require_lease`, the project and the run, and the cleanup registered BEFORE the order. The caller then runs `session.create(ttl)` and `session.prepare()`.
 
     `owner` is a test class (in `setUpClass`: `addClassCleanup`) or a test (`addCleanup`). Cleanups run last in, first out: the folder's removal is registered first so
-    it runs after the delete and the sweep."""
+    it runs after the delete and the sweep.
+
+    `purpose="docker-host"` asks for the Docker host's offer. `scope` is the whole text of the project's scope (the default is the Android scope of `apps`; its `lease_budget_eur` must
+    then be right: the caller's own). `project(root)` runs after the folder is made and before the scope is confirmed (it may put files in the folder, the project's git repository included)."""
     env = dict(os.environ if environ is None else environ)
-    offer = require_lease(owner, env, offers)
+    offer = require_lease(owner, env, offers, purpose)
     add = owner.addClassCleanup if isinstance(owner, type) else owner.addCleanup
     root = Path(tempfile.mkdtemp(prefix="deep-qa-lease-"))
     add(shutil.rmtree, str(root), True)                          # first registered, last run: the project outlives the delete
     ttl = int(ttl_minutes or int(env.get(TTL_VAR) or DEFAULT_TTL_MINUTES))
     reserve = lease.reserve_eur(lease.Offer("x", str(offer.get("name")), str(offer.get("zone")), float(offer.get("eur_per_hour") or 1.0), float(offer.get("fee") or 0.0)), ttl)
     cap = budget if budget is not None else round(reserve + BUDGET_MARGIN_EUR, 2)
-    run_id = _build_project(root, scope_text(budget=cap, apps=apps, third_party=third_party))
+    if project is not None:
+        project(root)
+    run_id = _build_project(root, scope if scope is not None else scope_text(budget=cap, apps=apps, third_party=third_party))
     session = LeaseSession(root, run_id, env, runner=runner, client=client)
     add(session.cleanup)                                          # BEFORE the order: a failed set-up that already ordered a machine still deletes it
     return session

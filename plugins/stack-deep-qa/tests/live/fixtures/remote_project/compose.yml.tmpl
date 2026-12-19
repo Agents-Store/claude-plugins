@@ -1,0 +1,35 @@
+# The four demo servers of the remote live test, one Compose service each, run from the one file `srv/fixture.py` (mounted read-only). Nothing here publishes a host port: the sandbox on the leased machine does,
+# on that machine's loopback, through its publisher. The image is the lock's pinned `python-slim`, never pulled by Compose itself.
+services:
+  web:
+    image: {{PYTHON_IMAGE}}
+    pull_policy: never
+    user: "65534:65534"
+    command: ["python3", "/fixture/fixture.py", "web"]
+    volumes: ["./srv:/fixture:ro"]
+    ports:
+      - "8080"
+  api:
+    image: {{PYTHON_IMAGE}}
+    pull_policy: never
+    user: "65534:65534"
+    command: ["python3", "/fixture/fixture.py", "api"]
+    volumes: ["./srv:/fixture:ro"]
+    ports:
+      - "8080"
+  mcp:
+    image: {{PYTHON_IMAGE}}
+    pull_policy: never
+    user: "65534:65534"
+    command: ["python3", "/fixture/fixture.py", "mcp"]
+    volumes: ["./srv:/fixture:ro"]
+    ports:
+      - "8080"
+  miniapp:
+    image: {{PYTHON_IMAGE}}
+    pull_policy: never
+    user: "65534:65534"
+    command: ["python3", "/fixture/fixture.py", "miniapp"]
+    volumes: ["./srv:/fixture:ro"]
+    ports:
+      - "8080"
