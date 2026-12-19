@@ -244,6 +244,40 @@ PACKAGE_RUNNER_AMBIGUOUS = {
 }
 
 
+# plan 6, task 7: `remote.py exec ... -- CMD` runs CMD on a leased Docker host. Each entry is the words that stand before CMD, in the forms the controller and an agent can type
+REMOTE_EXEC_PREFIXES = (
+    ["python3", "remote.py", "exec", "--lease", "L1", "--"],
+    ["python3", "/p/skills/deep-qa/scripts/remote.py", "exec", "--lease", "L1", "--with-secrets", "--"],
+    ["python3", "-B", "remote.py", "--root", ".", "exec", "--lease", "L1", "--"],
+    ["python3", "remote.py", "--root=.", "exec", "--lease=L1", "--"],
+    ["python3", "-m", "remote", "exec", "--lease", "L1", "--"],
+    ["python3", "-m", "scripts.remote", "exec", "--with-secrets", "--lease", "L1", "--"],
+    ["python3", "-mremote", "exec", "--lease", "L1", "--"],
+    ["./remote.py", "exec", "--lease", "L1", "--"],
+    ["uv", "run", "remote.py", "exec", "--lease", "L1", "--"],
+    ["env", "A=1", "python3", "remote.py", "exec", "--lease", "L1", "--"],
+    ["timeout", "600", "python3", "remote.py", "exec", "--lease", "L1", "--"],
+    ["pypy3", "remote.py", "exec", "--lease", "L1", "--"],
+    ["python3", "remote.py", "exec", "--lease", "L1"],                 # argparse takes the first word that is no option as the start of CMD: `--` is optional
+    ["python3", "remote.py", "exec", "--with-secrets", "--lease", "L1"],
+)
+# the arguments of remote.py (after the script) and the index of the first word of CMD in them; each line parses with the real `remote.build_parser()`
+REMOTE_EXEC_ARGS = (
+    (["exec", "--lease", "L1", "--", "nuclei", "-u", "x"], 4),
+    (["exec", "--lease", "L1", "nuclei", "-u", "x"], 3),
+    (["exec", "--lease=L1", "--", "nuclei"], 3),
+    (["exec", "--lease=L1", "nuclei"], 2),
+    (["exec", "--lease", "L1", "--with-secrets", "--", "nuclei"], 5),
+    (["exec", "--with-secrets", "--lease", "L1", "--", "nuclei"], 5),
+    (["exec", "--with-secrets", "--lease", "L1", "nuclei"], 4),
+    (["--root", ".", "exec", "--lease", "L1", "--", "nuclei"], 6),
+    (["--root=.", "exec", "--lease", "L1", "--", "nuclei"], 5),
+    (["--root", ".", "exec", "--lease=L1", "nuclei"], 4),
+)
+REMOTE_NOT_EXEC_ARGS = (["push", "--lease", "L1", "--project", "."], ["push", "--lease", "L1", "--project", ".", "--state"], ["secrets", "--lease", "L1", "--names", "A,B"],
+                        ["secrets", "--lease", "L1", "--names", "A,B", "--yes"], ["pull", "--lease", "L1", "--run", "R"], ["status", "--lease", "L1"], ["--root", ".", "status", "--lease", "L1"])
+
+
 class Tools(unittest.TestCase):
     def test_the_table_is_exactly_the_decided_rows(self):
         self.assertEqual(TOOL_MIN_CLASS, BRIEF_TABLE)
@@ -346,6 +380,46 @@ class Tools(unittest.TestCase):
                 self.assertEqual(tool_of(argv), tool_of(direct), argv)
                 self.assertEqual(tools.command_names(argv), tools.command_names(direct), argv)
                 self.assertEqual(required_class(argv), required_class(direct), argv)
+
+    REMOTE_DIRECT = DIRECT_PROGRAMS + (["python3", "{PLUGIN}/skills/deep-qa/scripts/state.py", "new-run"], ["cats"], ["cats", "-u", "x"], ["nuclei", "-u", "x"], ["k6", "run", "x.js"],
+                                       ["python3", "{PLUGIN}/skills/qa-guard/scripts/qa_guard.py", "--root", ".", "run", "--class", "observe", "--target", "t", "--", "cats", "x"],
+                                       ["npx", "python3", "-m", "cats.cli"], ["bash", "-c", "cats -u x"], ["printf", "%s", "x"], ["ls"])
+
+    def test_remote_exec_is_read_as_if_its_command_were_typed_here(self):                # plan 6, task 7: the guard's side of the launcher
+        for prefix in REMOTE_EXEC_PREFIXES:
+            for direct in self.REMOTE_DIRECT:
+                argv = prefix + direct
+                self.assertEqual(tool_of(argv), tool_of(direct), argv)
+                self.assertEqual(tools.command_names(argv), tools.command_names(direct), argv)
+                self.assertEqual(required_class(argv), required_class(direct), argv)
+                self.assertEqual(tool_of(["env", "A=1", "timeout", "5"] + argv), tool_of(direct), argv)           # behind wrappers too
+        self.assertEqual(tool_of(["python3", "remote.py", "exec", "--lease", "L1", "--", "python3", "-m", "cats.cli", "run"]), "cats")
+        self.assertEqual(required_class(["python3", "remote.py", "exec", "--lease", "L1", "--", "python3", "-m", "cats.cli", "run"]), "active-scan")      # no whole word names the tool
+        self.assertEqual(required_class(["python3", "remote.py", "exec", "--lease", "L1", "--", "bash", "-c", "ls"]), None)
+        self.assertEqual(tool_of(["python3", "remote.py", "exec", "--lease", "L1", "--", "bash", "-c", "ls"]), "bash")      # a shell the guard's `run` refuses (`shell-wrapper`)
+
+    def test_remote_exec_names_its_command_where_remote_py_parses_it(self):             # the reader and the script cut CMD at the same word
+        import remote as remote_module
+        for args, start in REMOTE_EXEC_ARGS:
+            parsed = remote_module.build_parser().parse_args(args)
+            words = list(parsed.command)
+            if words[:1] == ["--"]:
+                words = words[1:]                                                        # `cmd_exec` drops one leading `--`
+            self.assertEqual(args[start:], words, args)
+            self.assertEqual(tools._remote_exec_start(args), start, args)
+        for args in REMOTE_NOT_EXEC_ARGS:
+            remote_module.build_parser().parse_args(args)
+            self.assertIsNone(tools._remote_exec_start(args), args)
+        for args in ([], ["exec"], ["exec", "--lease", "L1"], ["exec", "--lease", "L1", "--"], ["--root", "exec"], ["status", "exec", "x"], ["execute", "nuclei"], ["EXEC", "nuclei"]):
+            self.assertIsNone(tools._remote_exec_start(args), args)
+
+    def test_the_other_subcommands_of_remote_py_are_the_script_itself(self):
+        for args in REMOTE_NOT_EXEC_ARGS:
+            for prefix in (["python3", "remote.py"], ["python3", "-m", "remote"], ["./remote.py"], ["uv", "run", "remote.py"]):
+                argv = prefix + args
+                self.assertEqual(tool_of(argv), "remote" if "-m" in prefix else "remote.py", argv)
+                self.assertIsNone(required_class(argv), argv)
+        self.assertEqual(tool_of(["python3", "remote.py", "status", "--lease", "L1", "--", "nuclei"]), "remote.py")        # `status` takes no command: nothing follows `exec`
 
     def test_npm_exec_and_npm_x_start_the_named_tool(self):
         self.assertEqual(required_class(["npm", "exec", "conformance", "--", "server", "--url", DEMO_MCP_URL]), "active-scan")

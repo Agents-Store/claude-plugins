@@ -104,9 +104,10 @@ MAX_COMMAND_CHARS = 1 << 18                  # 256 KiB: a longer command text as
 PAID_MESSAGE = ("stack-deep-qa: this command rents a paid machine or calls a cloud provider's API with a write; only lease.py creates machines, "
                 "and the human confirms anything else.")
 # script basename -> the subcommands whose `--yes` is the human's consent (the four commands the skills document, and `lease.py forget`: it marks a lease closed without a delete,
-# so it edits the record of money; and `mcp_baseline.py accept` of plan 5: it writes the tool-listing baseline that later runs compare against, so it is not an importer)
+# so it edits the record of money; and `mcp_baseline.py accept` of plan 5: it writes the tool-listing baseline that later runs compare against, so it is not an importer;
+# and `remote.py secrets` of plan 6: it puts the values of the named variables on a rented machine)
 CONSENT: Dict[str, FrozenSet[str]] = {"provision.py": frozenset(("install",)), "static_scan.py": frozenset(("update-db",)), "codify.py": frozenset(("write",)),
-                                      "lease.py": frozenset(("create", "forget")), "mcp_baseline.py": frozenset(("accept",))}
+                                      "lease.py": frozenset(("create", "forget")), "mcp_baseline.py": frozenset(("accept",)), "remote.py": frozenset(("secrets",))}
 _DRIVER_PROGRAM = "playwright-cli"
 _DRIVER_PACKAGE_RE = re.compile(r"@playwright/cli(@[^/]*)?", re.IGNORECASE)
 _DRIVER_FILE_RE = re.compile(r"playwright-cli\.[cm]?[jt]s", re.IGNORECASE)    # the package's entry file, run as `node .../playwright-cli.js`
@@ -735,6 +736,29 @@ def _pm_bin(words: List[str], i: int, name: str) -> Optional[Tuple[int, bool]]:
     return None
 
 
+def _remote_exec_start(args: Sequence[str]) -> Optional[int]:
+    """For the words after `remote.py` (`[--root DIR] exec --lease ID [--with-secrets] [--] COMMAND...`): the index of the first word of COMMAND, or None when the subcommand is not `exec` or
+    no command follows. The word after `--lease` is its value, `--lease=ID` and `--with-secrets` are options, and `--` ends them; without `--` the first word that is no option starts COMMAND, as
+    `argparse` takes it for `remote.py`. Any other word that starts with `-` is no option of the script (it refuses it), and is skipped so that what follows is still read. Mirrors `tools._remote_exec_start`."""
+    k = 0
+    while k < len(args) and (args[k] == "--root" or args[k].startswith("--root=")):
+        k += 2 if args[k] == "--root" else 1
+    if k >= len(args) or args[k] != "exec":
+        return None
+    k += 1
+    while k < len(args):
+        word = args[k]
+        if word == "--":
+            return k + 1 if k + 1 < len(args) else None
+        if word == "--lease":
+            k += 2
+        elif word.startswith("-") and len(word) > 1:
+            k += 1
+        else:
+            return k
+    return None
+
+
 def _python(words: List[str], i: int) -> Tuple[str, Optional[int], Optional[str]]:
     """What `python ...` runs (module, script or itself), the index of the word that names the script or the module, and the
     module's full dotted name (None for a script, `-c` or standard input).
@@ -831,7 +855,7 @@ def _drop_redirects(words: List[str]) -> List[str]:
 class _Peel:
     """What one segment really runs, after the wrappers."""
     __slots__ = ("name", "words", "image", "children", "strings", "unreadable", "guard_args", "script_args", "consent_name", "module", "suspect", "opaque",
-                 "forward", "dev_name", "script_tool", "via_runner")
+                 "forward", "dev_name", "script_tool", "via_runner", "via_remote", "remote_stdin")
 
     def __init__(self) -> None:
         self.name: Optional[str] = None            # lower-case basename of the program that runs
@@ -849,6 +873,8 @@ class _Peel:
         self.forward = False                       # an `ssh` command with a tunnel option or a local-command setting
         self.dev_name = False                      # `coproc adb ...`: the word read as the coprocess's NAME is a developer tool, and bash runs it as the program
         self.via_runner = False                    # a package runner started the program (`npx python3 ...`, `pnpm sh ...`) and it was read again as if typed
+        self.via_remote = False                    # `remote.py exec ... -- COMMAND` started the program and it was read again as if typed: text fed to it is also read as it was when `remote.py` was the program
+        self.remote_stdin = False                  # ... and the segment, with `remote.py` as its program, took its program from standard input (`python -m remote`, `npx python3 remote.py`): it still does, as before the re-read
         self.script_tool: Optional[str] = None     # `node .../node_modules/.bin/inspector ...`: the plan 5 tool that the script `node` runs stands for (`_node_script_tool`)
 
 
@@ -1107,6 +1133,16 @@ def _peel(words: List[str], budget: List[int]) -> _Peel:
                 if overflow:                                    # more candidates than are read: the whole text is unreadable (a scanner named in it asks), and the human is asked in a project
                     p.unreadable = " ".join(words[i:])
                     p.forward = True
+        if p.script_args is not None and (p.consent_name or p.name) == "remote.py":      # `remote.py exec --lease ID -- COMMAND` runs COMMAND on a leased machine: it is read as if it were typed here
+            start = _remote_exec_start(p.script_args)
+            if start is not None:
+                p.via_remote = True
+                p.remote_stdin = _reads_script_from_stdin(p)         # what the segment answered with `remote.py` as its program (`python -m remote`, `npx python3 remote.py`): text fed to it is still read as a script
+                if p.opaque is None:
+                    p.opaque = words[i:]                             # the words `remote.py` took for its arguments: path words among them stay judged (never weaker than reading them as the script's)
+                i = len(words) - len(p.script_args) + start
+                p.script_args = p.guard_args = p.module = p.consent_name = None
+                continue
         if target is not None and p.name is not None and _reread_program(p.name):
             words = words[:target] + [p.name] + words[target + 1:]   # the program a runner starts is read as if it were typed: a shell with its string, an interpreter with its module
             p.script_args = p.guard_args = p.module = None           # what the runner's own branch set (`pipx run`) is read again from the program
@@ -1661,6 +1697,8 @@ def _reads_stdin(words: List[str]) -> bool:
 
 def _reads_script_from_stdin(peel: _Peel) -> bool:
     """Whether a segment is a shell, or `python`, that takes its program from standard input."""
+    if peel.remote_stdin:                            # `python -m remote exec ...`: the module read standard input as a script before `remote.py exec` was read through
+        return True
     if peel.via_runner and peel.words and _PYTHON_RE.fullmatch(_base(peel.words[0])):
         # a Python that a package runner starts (`npx python3 script.py <<< TEXT`) asks whenever text is fed to it and it has no `-c` code: the runner may start another program
         # than the one that is read, and the reader has never judged such a script (the answer at 1ccacf14, kept)
@@ -1799,14 +1837,14 @@ def _scan(command: str, net: bool = True, blind: bool = False) -> _Scan:
                 # a text that no shell is known to run is read for scanner names; so is a text that a shell reads only by a reading the hook did not make
                 # before plan 4 (a launcher it did not know, a shell inside a container), because that text asked before and must never be judged less
                 owner_peel = peeled.get(id(owner))
-                if not shell or not own_shell(owner) or (owner_peel is not None and owner_peel.via_runner):      # a program a package runner started: its text is read as before the re-read too
+                if not shell or not own_shell(owner) or (owner_peel is not None and (owner_peel.via_runner or owner_peel.via_remote)):      # a program a package runner or `remote.py exec` started: its text is read as before the re-read too
                     result.unreadable.append(body)
                     if not result.scanner_line and _body_has_scanner_line(body, budget):
                         result.scanner_line = True
                     if not result.consent_line and _body_has_consent_line(body, budget):
                         result.consent_line = True
                     peel = peeled.get(id(owner))
-                    candidates.append((body, peel.name if peel is not None else None))
+                    candidates.append((body, None if peel is None or peel.via_remote else peel.name))        # `remote.py` is no literal owner: a paid line in the text it was fed is read, as before the re-read
         if candidates and not result.paid_line:
             for body, owner in candidates:
                 if (runs_text or _base(owner or "") not in _LITERAL_OWNERS) and _body_has_paid_line(body, budget):
@@ -1930,7 +1968,7 @@ def _segment_runs_scan_script(words: Sequence[str], guarded: bool) -> bool:
 
 def _direct_attack(scan: _Scan) -> Optional[str]:
     for words, peel in zip(scan.segments, scan.peels):
-        if _segment_runs_scan_script(words, _guard_run(peel)):
+        if _segment_runs_scan_script(words, _guard_run(peel) and not peel.via_remote):      # behind `remote.py exec` the raw words keep the answer they had: a guard-wrapped `tg_http.py exec` there is still denied
             return _SCAN_SCRIPT_MESSAGE
     for peel in scan.peels:
         if _guard_run(peel):

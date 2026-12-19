@@ -15,7 +15,8 @@ import time
 from helpers import *  # noqa: F401,F403  (puts the guard scripts and the hook on sys.path)
 import guard
 import tools
-from test_tools import (CLUSTER_FORMS, DOCKER_FORMS, MORE_WRAPPERS, NEW_WRAPPERS, PACKAGE_RUNNER_AMBIGUOUS, PACKAGE_RUNNER_FORMS, PACKAGE_RUNNER_QUIET)
+from test_tools import (CLUSTER_FORMS, DOCKER_FORMS, MORE_WRAPPERS, NEW_WRAPPERS, PACKAGE_RUNNER_AMBIGUOUS, PACKAGE_RUNNER_FORMS, PACKAGE_RUNNER_QUIET, REMOTE_EXEC_ARGS, REMOTE_EXEC_PREFIXES,
+                        REMOTE_NOT_EXEC_ARGS)
 
 FIXTURES = REPO / "tests/plugins/stack-deep-qa/hooks"
 DENY_MESSAGE = "stack-deep-qa: run {} through qa_guard.py run, so scope, rate limit and ledger apply."
@@ -234,7 +235,7 @@ class HookGuard(unittest.TestCase):
             self.assertEqual(decision(command), "ask", command)
 
     def test_the_fixture_count_is_pinned(self):
-        self.assertEqual(len(list(FIXTURES.glob("*.json"))), 140)
+        self.assertEqual(len(list(FIXTURES.glob("*.json"))), 148)
 
     def test_every_fixture_decision_also_holds_in_process(self):
         for path in sorted(FIXTURES.glob("*.json")):
@@ -1612,7 +1613,7 @@ class Consent(unittest.TestCase):
         self.assertEqual(guard.CONSENT_MESSAGE, CONSENT_MESSAGE)
         self.assertEqual(guard.DRIVER_MESSAGE, DRIVER_MESSAGE)
         self.assertEqual(guard.CONSENT, {"provision.py": {"install"}, "static_scan.py": {"update-db"}, "codify.py": {"write"}, "lease.py": {"create", "forget"},
-                                       "mcp_baseline.py": {"accept"}})      # a set of subcommands per script; plan 5 task 6 (PF-24) adds the baseline writer
+                                       "mcp_baseline.py": {"accept"}, "remote.py": {"secrets"}})      # a set of subcommands per script; plan 5 task 6 (PF-24) adds the baseline writer, plan 6 task 7 `remote.py secrets`
 
     def test_yes_on_a_consent_command_asks(self):
         for cmd in ('python3 "$D/provision.py" install --tool opengrep --yes',
@@ -3343,6 +3344,152 @@ class TgUserExec(TgHttpExec):
             out = decide_bash(command)
             self.assertTrue(out is None or permission(out) in ("ask", "deny"), command[:40])
         assert_linear(self, shapes, run, small=LINEAR_SMALL, bound=4.0, floor=LINEAR_FLOOR)
+
+
+class RemoteExec(unittest.TestCase):                                                 # plan 6, task 7: `remote.py exec ... -- CMD` is a launcher; `remote.py secrets --yes` is a consent step
+    ENTRIES = ("python3 remote.py", 'python3 "${CLAUDE_PLUGIN_ROOT}/skills/deep-qa/scripts/remote.py"', "python3 -B /p/skills/deep-qa/scripts/remote.py", "python3 -m remote", "python3 -mremote",
+               "env A=1 python3 remote.py", "uv run remote.py", "./remote.py", "cd scripts && python3 remote.py", "timeout 600 python3 remote.py", "sudo -n python3.12 remote.py",
+               "echo x | python3 remote.py", "pypy3 remote.py", "python3 -m scripts.remote")
+    GUARD = "python3 {PLUGIN}/skills/qa-guard/scripts/qa_guard.py"
+    QUIET_ARGS = ("push --lease L1 --project .", "push --lease L1 --project . --state", "pull --lease L1 --run R", "status --lease L1", "--root . status --lease L1",
+                  "secrets --lease L1 --names A,B", "--root . secrets --lease L1 --names A,B")
+
+    @staticmethod
+    def parses(args):
+        import remote
+        with contextlib.redirect_stderr(io.StringIO()):
+            return remote.build_parser().parse_args(args)
+
+    def test_remote_exec_of_a_bare_scanner_is_denied(self):                          # RED at 5df24974: the segment is `remote.py`, and nothing of CMD was read
+        for entry in self.ENTRIES:
+            for args, tool in (("exec --lease L1 -- nuclei -u https://staging.example.test", "nuclei"), ("exec --lease L1 --with-secrets -- sqlmap -u x", "sqlmap"),
+                               ("--root . exec --lease L1 -- k6 run x.js", "k6"), ("exec --lease L1 nmap -sV x", "nmap"), ("exec --lease=L1 -- cats -u x", "cats"),
+                               ("exec --lease L1 -- env A=1 timeout 5 nuclei -u x", "nuclei"), ("exec --lease L1 -- npx nuclei -u x", "nuclei"),
+                               ("exec --lease L1 -- docker run --rm img nuclei -u x", "nuclei"), ("exec --lease L1 -- sh -c 'echo hi; nuclei -u x'", "nuclei"),
+                               ("exec --lease L1 -- python3 -m schemathesis run x", "schemathesis"), ("exec --lease L1 -- python3 -m cats.cli run", "cats")):
+                command = entry + " " + args
+                self.parses(shlex.split(args))
+                out = decide_bash(command)
+                self.assertEqual(permission(out), "deny", command)
+                self.assertEqual(reason(out), DENY_MESSAGE.format(tool), command)
+
+    def test_remote_exec_of_a_guard_run_is_allowed(self):         # a regression guard, green at 5df24974 too: the guard's own wrapper stays silent through the launcher
+        for entry in self.ENTRIES:
+            for inner in (self.GUARD + " --root . run --class active-scan --target t --run R -- nuclei -u https://staging.example.test",
+                          "{PLUGIN}/skills/qa-guard/scripts/qa_guard.py --root . run --class load --target t --run R -- k6 run x.js",
+                          "env A=1 " + self.GUARD + " run --class exploit --target t --run R --surface web -- sqlmap -u x",
+                          "python3 {PLUGIN}/skills/deep-qa/scripts/state.py new-run --mode standard --lease L1", "ls -la", "python3 -m pytest -q"):
+                for args in ("exec --lease L1 -- ", "exec --lease L1 --with-secrets -- ", "--root . exec --lease L1 -- "):
+                    command = entry + " " + args + inner
+                    self.assertIsNone(decide_bash(command), command)
+
+    def test_remote_secrets_asks(self):                                              # the fixture form: `secrets --yes`; every line parses with the real parser
+        self.assertEqual(guard.CONSENT["remote.py"], {"secrets"})
+        for entry in self.ENTRIES:
+            for args in ("secrets --lease L1 --names DEMO_A,DEMO_B --yes", "--root . secrets --lease L1 --names DEMO_A --yes", "--root=. secrets --yes --lease L1 --names DEMO_A",
+                         "secrets --lease=L1 --yes --names DEMO_A"):
+                parsed = self.parses(shlex.split(args))
+                self.assertTrue(parsed.yes, args)
+                command = entry + " " + args
+                out = decide_bash(command)
+                self.assertEqual(permission(out), "ask", command)
+                self.assertEqual(reason(out), CONSENT_MESSAGE, command)
+            for args in ("secrets --lease L1 --names DEMO_A,DEMO_B", "--root . secrets --lease L1 --names DEMO_A"):                      # without `--yes` it prints the names and exits 3
+                self.assertFalse(self.parses(shlex.split(args)).yes, args)
+                self.assertIsNone(decide_bash(entry + " " + args), entry + " " + args)
+        for command in ("bash -c 'python3 remote.py secrets --lease L1 --names A --yes'", "printf %s 'python3 remote.py secrets --lease L1 --names A --yes' | sh",
+                        "python3 qa_guard.py run --target http://localhost/ --class observe --run R --surface web -- python3 remote.py secrets --lease L1 --names A --yes",
+                        "python3 remote.py exec --lease L1 -- python3 remote.py secrets --lease L2 --names A --yes", "python3 remote.py exec --lease L1 -- python3 lease.py create --run R --yes"):
+            self.assertEqual(permission(decide_bash(command)), "ask", command)
+        for command in ("echo remote.py secrets --yes", "python3 -m remoting secrets --yes", "python3 remote.py secrets --lease L1 --names A --y", "python3 remote.py status --lease L1 --yes"):
+            self.assertIsNone(decide_bash(command), command)
+
+    def test_remote_push_pull_and_status_are_infrastructure_and_silent(self):
+        for entry in self.ENTRIES:
+            for args in self.QUIET_ARGS:
+                self.parses(shlex.split(args))
+                self.assertIsNone(decide_bash(entry + " " + args), entry + " " + args)
+        self.assertIsNone(decide_bash("python3 remote.py status --lease L1 -- nuclei"), "status takes no command")
+
+    def test_remote_exec_is_read_as_if_its_command_were_typed_here(self):
+        from test_tools import Tools as ToolsTests
+        rank = {None: 0, "ask": 1, "deny": 2}
+        for entry in ("python3 remote.py", "python3 -m remote", "./remote.py", "env A=1 python3 remote.py", "uv run remote.py"):
+            for args in ("exec --lease L1 -- ", "exec --lease L1 ", "exec --with-secrets --lease L1 -- ", "--root . exec --lease L1 -- "):
+                for direct in ToolsTests.REMOTE_DIRECT:
+                    typed = shlex.join(direct)
+                    command = entry + " " + args + typed
+                    self.assertEqual(decision(command), decision(typed), command)
+                    for head, tail in (("", " <<< 'nuclei -u x'"), ("echo nuclei | ", ""), ("", " <<< nuclei"), ("echo nuclei | ", " 2>&1")):
+                        self.assertGreaterEqual(rank[decision(head + command + tail)], rank[decision(head + typed + tail)], (head, command, tail))
+        for command in ("python3 remote.py exec --lease L1 -- sh -c 'nuclei -u x'", "python3 remote.py exec --lease L1 -- bash <<< 'nuclei -u x'",
+                        "python3 remote.py exec --lease L1 -- ssh host nuclei", "python3 remote.py exec --lease L1 -- python3 remote.py exec --lease L2 -- nuclei -u x",
+                        "python3 remote.py exec --lease L1 -- find . -exec nuclei {} ';'", "python3 remote.py exec --lease L1 -- xargs nuclei"):
+            self.assertIn(decision(command), ("deny", "ask"), command)
+        for command in ("python3 remote.py exec --lease L1 -- sh -c 'echo hi'", "python3 remote.py exec --lease L1 -- docker ps", "python3 remote.py exec --lease L1 -- ls",
+                        "python3 remote.py exec --lease L1 -- cat nuclei.log", "python3 remote.py exec --lease L1 -- grep nuclei out.txt", "python3 remote.py exec --lease L1 -- echo nuclei"):
+            self.assertIsNone(decision(command), command)
+
+    def test_what_the_hook_said_of_remote_py_as_a_program_is_kept(self):                # regression guards, green at 5df24974 too: re-reading CMD never weakens an answer
+        for command in ("python3 -m remote exec --lease L1 -- ls <<< 'nuclei -u x'", "echo nuclei | python3 -m remote exec --lease L1 -- ls", "echo nuclei | npx python3 remote.py exec --lease L1 -- ls",
+                        "python3 -mremote exec --lease L1 -- env <<< 'nuclei -u x'", "python3 remote.py exec --lease L1 -- cat .deep-qa/scope.yml", "python3 remote.py exec --lease L1 -- cat .deep-qa/runs/R/ledger.jsonl",
+                        "python3 remote.py exec --lease L1 -- cat <<EOF\nnsc create\nEOF", "python3 remote.py exec --lease L1 -- python3 {PLUGIN}/skills/qa-guard/scripts/qa_guard.py scope confirm --run R"):
+            self.assertEqual(decision(command), "ask", command)
+        for command in ("python3 remote.py exec --lease L1 -- python3 {PLUGIN}/skills/qa-guard/scripts/qa_guard.py run --class mutate --run R -- python3 tg_http.py exec --run R",
+                        "python3 remote.py exec --lease L1 -- python3 tg_http.py exec --run R", "python3 remote.py exec --lease L1 -- python3 -m tg_user exec --run R"):
+            self.assertEqual(decision(command), "deny", command)
+        for command in ("python3 remote.py exec --lease L1 -- cat <<EOF\nhello\nEOF", "python3 remote.py exec --lease L1 -- ls <<< 'hello'", "python3 remote.py exec --lease L1 -- git status"):
+            self.assertIsNone(decision(command), command)
+
+    def test_the_hook_cuts_the_remote_command_where_remote_py_does(self):
+        import remote as remote_module
+        for args, start in REMOTE_EXEC_ARGS:
+            parsed = self.parses(args)
+            words = list(parsed.command)
+            if words[:1] == ["--"]:
+                words = words[1:]
+            self.assertEqual(args[start:], words, args)
+            self.assertEqual(guard._remote_exec_start(args), start, args)
+        for args in REMOTE_NOT_EXEC_ARGS:
+            self.assertIsNone(guard._remote_exec_start(args), args)
+        for args in ([], ["exec"], ["exec", "--lease", "L1"], ["exec", "--lease", "L1", "--"], ["--root", "exec"], ["status", "exec", "x"], ["execute", "nuclei"], ["EXEC", "nuclei"]):
+            self.assertIsNone(guard._remote_exec_start(args), args)
+        self.assertTrue(callable(remote_module.build_parser))
+
+    def test_the_hook_and_the_guard_cut_the_remote_command_alike(self):
+        for args, _start in REMOTE_EXEC_ARGS:
+            self.assertEqual(guard._remote_exec_start(args), tools._remote_exec_start(args), args)
+        for args in REMOTE_NOT_EXEC_ARGS + ([], ["exec"], ["exec", "--lease", "L1"], ["--root", "exec"], ["exec", "--bogus", "nuclei"], ["exec", "--lease", "--", "nuclei"], ["exec", "-x", "nuclei"]):
+            self.assertEqual(guard._remote_exec_start(args), tools._remote_exec_start(args), args)
+
+    def test_the_hook_and_the_guard_read_the_same_tool_after_remote_exec(self):
+        from test_tools import Tools as ToolsTests
+        for prefix in REMOTE_EXEC_PREFIXES:
+            for direct in ToolsTests.REMOTE_DIRECT:
+                argv = prefix + direct
+                tool = tools.tool_of(argv)
+                self.assertEqual(tool, tools.tool_of(direct), argv)
+                found = guard.direct_attack(shlex.join(argv))
+                if tool in tools.TOOL_MIN_CLASS:
+                    self.assertEqual(found, tool, argv)
+                    self.assertIsNotNone(tools.required_class(argv), argv)
+                elif tool not in tools.SHELLS and tool != "ssh":                         # the hook alone reads the command after an ssh host
+                    self.assertIsNone(found, (argv, tool, found))
+
+    def test_a_hand_written_ssh_to_a_lease_host_is_judged_on_its_inner_command(self):         # as before this task
+        self.assertEqual(decision("ssh lease-L1 nuclei -u x"), "deny")
+        self.assertEqual(decision("ssh -o BatchMode=yes lease-L1 'cd deep-qa-run/L1/project && nuclei -u x'"), "deny")
+        self.assertIsNone(decision("ssh lease-L1 'docker ps'"))
+        self.assertIsNone(decision("ssh lease-L1 ls"))
+
+    def test_every_remote_command_line_of_a_fixture_parses_with_the_real_parser(self):         # a line that remote.py refuses proves nothing about the hook
+        found = 0
+        for path in sorted(FIXTURES.glob("*.json")):
+            command = json.loads(path.read_text())["stdin"]["tool_input"].get("command", "")
+            if "remote.py" in command:
+                found += 1
+                self.parses(shlex.split(command.split("remote.py", 1)[1].strip('"')))
+        self.assertGreaterEqual(found, 6)
 
 
 if __name__ == "__main__":

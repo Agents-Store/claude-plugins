@@ -543,27 +543,57 @@ def _pm_bin(words: List[str], i: int, name: str) -> Optional[Tuple[int, bool]]:
     return None
 
 
-def _python_at(words: List[str], i: int) -> Tuple[str, Optional[int]]:
-    """What `python ...` at `words[i]` runs (its basename), and the index of the script word when it runs a script (None for a module,
-    `-c` code, standard input and the interpreter itself)."""
+def _remote_exec_start(args: Sequence[str]) -> Optional[int]:
+    """For the words after `remote.py` (`[--root DIR] exec --lease ID [--with-secrets] [--] COMMAND...`): the index of the first word of COMMAND, or None when the subcommand is not `exec` or
+    no command follows. The word after `--lease` is its value, `--lease=ID` and `--with-secrets` are options, and `--` ends them; without `--` the first word that is no option starts COMMAND, as
+    `argparse` takes it for `remote.py`. Any other word that starts with `-` is no option of the script (it refuses it), and is skipped so that what follows is still read. Mirrors
+    `hooks/guard.py::_remote_exec_start`, which a test holds equal."""
+    k = 0
+    while k < len(args) and (args[k] == "--root" or args[k].startswith("--root=")):
+        k += 2 if args[k] == "--root" else 1
+    if k >= len(args) or args[k] != "exec":
+        return None
+    k += 1
+    while k < len(args):
+        word = args[k]
+        if word == "--":
+            return k + 1 if k + 1 < len(args) else None
+        if word == "--lease":
+            k += 2
+        elif word.startswith("-") and len(word) > 1:
+            k += 1
+        else:
+            return k
+    return None
+
+
+def _python_walk(words: List[str], i: int) -> Tuple[str, Optional[int], Optional[str], Optional[int]]:
+    """What `python ...` at `words[i]` runs (its basename), the index of the script word when it runs a script (None for a module, `-c` code, standard input and the interpreter itself),
+    the module's full dotted name (None for anything else), and the index of the first word after the script or the module (None when there is none)."""
     name = _base(words[i])
     j = i + 1
     while j < len(words):
         word = words[j]
         if word == "-m" and j + 1 < len(words):
-            return _base(words[j + 1].split(".", 1)[0]), None
+            return _base(words[j + 1].split(".", 1)[0]), None, words[j + 1], j + 2
         if word.startswith("-m") and not word.startswith("--") and len(word) > 2:
-            return _base(word[2:].split(".", 1)[0]), None
+            return _base(word[2:].split(".", 1)[0]), None, word[2:], j + 1
         if word.startswith("-c") and not word.startswith("--"):
-            return name, None
+            return name, None, None, None
         if word == "--":
-            return (_base(words[j + 1]), j + 1) if j + 1 < len(words) else (name, None)
+            return (_base(words[j + 1]), j + 1, None, j + 2) if j + 1 < len(words) else (name, None, None, None)
         if word == "-":
-            return name, None                # the script comes from standard input
+            return name, None, None, None    # the script comes from standard input
         if not word.startswith("-"):
-            return _base(word), j            # a script: `python3 ./bin/zap-baseline.py`
+            return _base(word), j, None, j + 1            # a script: `python3 ./bin/zap-baseline.py`
         j += 2 if word in _PYTHON_VALUE else 1
-    return name, None
+    return name, None, None, None
+
+
+def _python_at(words: List[str], i: int) -> Tuple[str, Optional[int]]:
+    """What `python ...` at `words[i]` runs (its basename), and the index of the script word when it runs a script (None for a module,
+    `-c` code, standard input and the interpreter itself)."""
+    return _python_walk(words, i)[:2]
 
 
 def _python(words: List[str], i: int) -> str:
@@ -774,8 +804,18 @@ def _resolve(words: List[str]) -> Tuple[Optional[str], Optional[int], bool]:
                 i = j
                 continue
             return (_package_tool(words[j]) if j < len(words) else name), None, rewritten
+        if name == "remote.py":                                  # `remote.py exec --lease ID -- COMMAND` runs COMMAND on a leased machine (plan 6): read as if it were typed here
+            start = _remote_exec_start(words[i + 1:])
+            if start is not None:
+                i += 1 + start
+                continue
         if _PYTHON_RE.fullmatch(name):
-            program, script = _python_at(words, i)
+            program, script, module, rest = _python_walk(words, i)
+            if rest is not None and ((script is not None and program == "remote.py") or (module is not None and module.rsplit(".", 1)[-1].lower() == "remote")):
+                start = _remote_exec_start(words[rest:])
+                if start is not None:
+                    i = rest + start
+                    continue
             return program, script, rewritten
         if name in ("docker", "podman"):
             return _docker(words, i), None, rewritten
