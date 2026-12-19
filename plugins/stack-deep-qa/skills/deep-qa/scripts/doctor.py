@@ -579,13 +579,10 @@ def _plan5_check(name: str, lock: Optional[dict], rows: Optional[List[dict]]) ->
 
 
 def _telegram_creds_check(environ: Mapping[str, str]) -> Check:
-    """Whether each credential of the Telegram test layer is set, by name only: a value never reaches the report. Nothing set is `missing`, some set is `warn`."""
-    state = ["%s %s" % (name, "set" if _value(environ, name) else "unset") for name in TELEGRAM_CREDENTIALS]
-    detail = ", ".join(state)
-    present = sum(1 for name in TELEGRAM_CREDENTIALS if _value(environ, name))
-    if present == len(TELEGRAM_CREDENTIALS):
-        return _check("ok", detail)
-    return _check("missing" if present == 0 else "warn", detail)
+    """Whether each of the three names that a live Telegram driver may read is set, by name only: a value never reaches the report. For information only, so the status is always `ok`: the public Telegram layers need
+    no credential, the test-DC layer is parked, and live Telegram runs through the private add-on."""
+    state = ", ".join("%s %s" % (name, "set" if _value(environ, name) else "unset") for name in TELEGRAM_CREDENTIALS)
+    return _check("ok", state + "; for information only: the public test-DC layer is parked, and live Telegram runs through the private add-on")
 
 
 def _kvm_check(host: Host) -> Check:
@@ -848,30 +845,37 @@ _SSH_FORWARD_RE = re.compile(r"-L\S*", re.ASCII)
 
 
 def _plugin_container_ports(runner: Runner) -> Tuple[Optional[List[str]], str]:
-    """The containers that carry a label of this plugin (`deep-qa.*`) and publish a port: `(names, "")`, or `(None, why)` when the engine did not answer. `docker ps` is one read; its text is parsed,
-    never shown (a name is shown only when it is a plain container name)."""
+    """The containers that carry a label of this plugin (`deep-qa.*`) and publish a port: `(names, "")`, or `(None, why)` when the engine did not answer or its text could not be read whole. `docker ps` is one read; its text is
+    parsed, never shown (a name is shown only when it is a plain container name). A line that is not JSON, or lacks `Labels` or `Ports`, is counted: garbage is never read as "none"."""
     code, out = runner(["docker", "ps", "--format", "{{json .}}"])
     if code != 0:
         return None, "the engine did not answer, so its containers were not checked"
     found: List[str] = []
+    skipped = 0
     for line in out.splitlines():
+        if not line.strip():
+            continue
         try:
             row = json.loads(line)
         except ValueError:
+            skipped += 1
             continue
         if not isinstance(row, dict) or not isinstance(row.get("Labels"), str) or not isinstance(row.get("Ports"), str):
+            skipped += 1
             continue
         ours = any(label.split("=", 1)[0].startswith(_PLUGIN_LABEL_PREFIX) for label in row["Labels"].split(","))
         if ours and "->" in row["Ports"]:
             name = row.get("Names")
             found.append(name if isinstance(name, str) and _CONTAINER_NAME_RE.fullmatch(name) else "(unnamed)")
+    if skipped:
+        return None, "%d line(s) of the container list could not be read, so its containers were not checked" % skipped
     return found, ""
 
 
 def _our_ssh_forwards(runner: Runner) -> Tuple[Optional[int], str]:
     """How many `ssh -L` processes of this plugin run now: an `ssh` whose command line has a `-L` forward and the shared option set of `sshopts` (`PermitLocalCommand=no`, which only the plugin's own
     calls carry). The count only: nothing of such a line (a host, a user, a forward) is kept."""
-    code, out = runner(["ps", "-eo", "args="])
+    code, out = runner(["ps", "-ww", "-eo", "args="])         # `-ww`: no cut at $COLUMNS (procps cuts every line there otherwise, and the `-L` could be cut off); `-ww` and `-e` are BSD and macOS `ps` too
     if code != 0:
         return None, "the process list could not be read, so ssh forwards were not checked"
     count = 0
@@ -889,13 +893,19 @@ def _our_ssh_forwards(runner: Runner) -> Tuple[Optional[int], str]:
 
 def _open_publisher_records(root: Path) -> Tuple[List[str], bool]:
     """The runs of this project whose `env.json` holds a publisher that is not stopped (`runs/<run>/env.json`, the sandbox's own record; a run pulled from a lease sits under `remote/` and is not
-    one), and whether some record could not be read: an unreadable record is said, never read as "none"."""
+    one), and whether a record could not be read: a redirected state folder, an unreadable `runs/` (any error but a missing one), an unreadable record or one that is not an object is said, never read as
+    "none". A missing `runs/` is "none"."""
     try:
         paths.check_state_dir(root)
-        folder = paths.runs_dir(root)
+    except paths.StateDirError:
+        return [], True
+    folder = paths.runs_dir(root)
+    try:
         names = sorted(entry.name for entry in os.scandir(str(folder)) if entry.is_dir(follow_symlinks=False))
-    except (paths.StateDirError, OSError):
+    except FileNotFoundError:
         return [], False
+    except OSError:
+        return [], True
     opened: List[str] = []
     unreadable = False
     for name in names:
@@ -906,7 +916,12 @@ def _open_publisher_records(root: Path) -> Tuple[List[str], bool]:
         except (ValueError, OSError):
             unreadable = True
             continue
-        if isinstance(record, dict) and record.get("publisher") and not record.get("stopped_at"):
+        if record is None:
+            continue                                                       # a run with no sandbox has no record
+        if not isinstance(record, dict):
+            unreadable = True
+            continue
+        if record.get("publisher") and not record.get("stopped_at"):
             opened.append(name)
     return opened, unreadable
 
@@ -936,7 +951,7 @@ def _no_open_port_check(root: Path, which: Callable[[str], Optional[str]], runne
     if opened:
         problems.append("publisher record open for run %s%s" % (", ".join(opened[:MAX_LEASE_IDS]), " and %d more" % (len(opened) - MAX_LEASE_IDS) if len(opened) > MAX_LEASE_IDS else ""))
     if unreadable:
-        problems.append("a run's env.json could not be read, so its publisher record was not checked")
+        problems.append("the publisher records could not be read (a redirected or unreadable state folder, or a run's env.json that is not a record), so none was checked")
     if problems:
         return _check("warn", "; ".join(problems))
     return _check("ok", "this server opens no port: no container labelled %s* publishes one, no ssh forward of this plugin runs, no publisher record is open" % _PLUGIN_LABEL_PREFIX)

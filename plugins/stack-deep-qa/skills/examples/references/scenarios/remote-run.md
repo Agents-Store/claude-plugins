@@ -2,7 +2,7 @@
 
 Acme Corp's shop has a Compose app that this machine cannot run (no Docker engine here, or one the human does not want scanners started on). The plugin rents a Docker host, runs the shop's sandbox and its scanners ON that host, pulls the run back and deletes the machine.
 The agent works from the project root. Demo data only; outputs are abbreviated, `...` marks what is left out, and a machine is described by its lease id, never by a host or an address. The run `20261217-100000-abcd` is created and the
-scope is saved on this machine. Throughout, no port is opened on this server: nothing here uses `-p`, a host network, a wildcard address or a tunnel, and the doctor says so.
+scope is saved on this machine. Throughout, no port is opened on this server: no `-p`, no host network, no wildcard address and no tunnel is used here, and the doctor says so.
 
 ## 1. The scope names the budget
 

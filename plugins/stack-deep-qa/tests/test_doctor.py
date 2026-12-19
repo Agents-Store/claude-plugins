@@ -1097,17 +1097,20 @@ class Capabilities(Base):
 
     def test_doctor_names_credentials_by_name_and_never_prints_a_value(self):
         secret = {"TG_TEST_API_ID": "918273645", "TG_TEST_API_HASH": "d3m0-hash-0123456789abcdef", "TG_TEST_BOT_TOKEN": "111111:fake-demo-token-value"}
-        for given, status in (({}, "missing"), ({"TG_TEST_API_ID": secret["TG_TEST_API_ID"]}, "warn"), (secret, "ok")):
+        for given in ({}, {"TG_TEST_API_ID": secret["TG_TEST_API_ID"]}, secret):
             result = self.run_doctor(given)
             check = result["checks"]["telegram_creds"]
-            self.assertEqual(check["status"], status, given)
+            self.assertEqual(check["status"], "ok", given)                                                    # information only: the public Telegram layers need no credential
             for name in TG_NAMES:
                 self.assertIn("%s %s" % (name, "set" if name in given else "unset"), check["detail"])
+            self.assertIn("the public test-DC layer is parked", check["detail"])
+            self.assertIn("live Telegram runs through the private add-on", check["detail"])
             everything = json.dumps(result) + render_text(result)
             for value in secret.values():
                 self.assertNotIn(value, everything, given)                                                    # the report, as JSON and as text
         blank = self.run_doctor({name: "  " for name in TG_NAMES})["checks"]["telegram_creds"]
-        self.assertEqual(blank["status"], "missing")
+        self.assertEqual(blank["status"], "ok")
+        self.assertTrue(all("%s unset" % name in blank["detail"] for name in TG_NAMES))
         self.assertEqual(doctor.TELEGRAM_CREDENTIALS, TG_NAMES)
 
     def test_tools_row_filters_the_new_entries_by_surface(self):
@@ -1396,6 +1399,64 @@ class RemoteSession(Base):
         self.assertEqual(remote["status"], "warn")                                              # a remote engine is not asked, and the row says so
         self.assertNotIn("sentinel", json.dumps(remote))
         self.assertEqual([c for c in calls if c[:2] == ["docker", "ps"]], [])
+
+    def test_a_publisher_record_that_cannot_be_read_is_a_warning_never_none(self):                         # fix round 1, finding 1
+        outside = make_project(self, {})
+        (outside / "elsewhere").mkdir()
+        (self.root / ".deep-qa").symlink_to(outside / "elsewhere")                                           # a redirected state folder: StateDirError
+        row = self.port_row()
+        self.assertEqual(row["status"], "warn")
+        self.assertIn("publisher records could not be read", row["detail"])
+        (self.root / ".deep-qa").unlink()
+        (self.root / ".deep-qa").mkdir()
+        (self.root / ".deep-qa" / "runs").write_text("not a folder")                                          # `runs` is a file
+        self.assertEqual(self.port_row()["status"], "warn")
+        (self.root / ".deep-qa" / "runs").unlink()
+        self.assertEqual(self.port_row()["status"], "ok")                                                    # a missing `runs` is "none"
+        (self.root / ".deep-qa" / "runs").mkdir()
+        real = os.scandir
+
+        def denied(path, *a, **k):
+            if str(path).endswith("runs"):
+                raise PermissionError(13, "Permission denied")
+            return real(path, *a, **k)
+        with mock.patch.object(doctor.os, "scandir", denied):
+            self.assertEqual(self.port_row()["status"], "warn")                                              # PermissionError on `runs/`
+        run = self.root / ".deep-qa" / "runs" / "20261217-100000-aaaa"
+        run.mkdir()
+        (run / "env.json").write_text(json.dumps(["not", "a", "record"]))                                     # a record that is not an object
+        self.assertEqual(self.port_row()["status"], "warn")
+        (run / "env.json").write_text(json.dumps({"schema": "deep-qa/env@1", "publisher": None, "stopped_at": None}))
+        self.assertEqual(self.port_row()["status"], "ok")
+
+    def test_ps_is_asked_wide_and_a_truncated_or_failing_list_never_reads_as_none(self):                    # fix round 1, finding 2
+        long_line = " ".join(["ssh"] + sshopts.safe_options(forwards=True) + ["-L", "127.0.0.1:%d:127.0.0.1:%d" % (5037, 5037), "-N", "user@host.example.test"])
+        self.assertGreater(len(long_line), 200)
+        calls = []
+        base = make_runner(processes=[long_line], calls=calls)
+
+        def columns_set(argv):                                       # procps cuts every line to $COLUMNS unless it is asked for `-ww`
+            code, out = base(argv)
+            if argv[0] == "ps" and "-ww" not in argv:
+                out = "".join(line[:80] + "\n" for line in out.splitlines())
+            return code, out
+        row = self.run_doctor(runner=columns_set)["checks"]["no_open_port"]
+        self.assertEqual(row["status"], "warn")
+        self.assertIn("ssh forward", row["detail"])
+        ps_calls = [c for c in calls if c[0] == "ps"]
+        self.assertEqual(ps_calls, [["ps", "-ww", "-eo", "args="]])
+        broken = lambda argv: (1, "") if argv[0] == "ps" else make_runner()(argv)
+        self.assertEqual(self.run_doctor(runner=broken)["checks"]["no_open_port"]["status"], "warn")
+
+    def test_docker_ps_text_that_is_not_json_is_a_warning_even_when_docker_exits_zero(self):                # fix round 1, finding 6
+        def garbage(argv):
+            if argv[:2] == ["docker", "ps"]:
+                return 0, "this is not json\n" + json.dumps({"Names": "x"}) + "\n" + json.dumps({"Names": "y", "Labels": "a=b", "Ports": ""}) + "\n"
+            return make_runner()(argv)
+        row = self.run_doctor(runner=garbage)["checks"]["no_open_port"]
+        self.assertEqual(row["status"], "warn")
+        self.assertIn("2 line(s) of the container list could not be read", row["detail"])
+        self.assertEqual(self.port_row(containers=[("a", "k=v", "")])["status"], "ok")                      # well formed lines stay "none"
 
     def test_the_gateway_row_points_a_remote_engine_to_the_lease(self):
         row = self.run_doctor({"DOCKER_HOST": "ssh://sentinel-engine.example.test"}, runner=make_runner())["checks"]["gateway_isolation"]

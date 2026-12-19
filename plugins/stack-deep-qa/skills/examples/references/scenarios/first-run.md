@@ -110,7 +110,7 @@ Checks
   telethon          missing  not installed: telethon 1.46.0, python-slim 3.12-slim (provision.py install --tool NAME for each; the human agrees)
   hypothesis        missing  not installed: hypothesis 6.173.2, python-slim 3.12-slim (provision.py install --tool NAME for each; the human agrees)
   tma_node          missing  not installed: tma-node 3.3.0, node 24.24.0, debian-slim trixie-slim (provision.py install --tool NAME for each; the human agrees)
-  telegram_creds    missing  TG_TEST_API_ID unset, TG_TEST_API_HASH unset, TG_TEST_BOT_TOKEN unset
+  telegram_creds    ok       TG_TEST_API_ID unset, TG_TEST_API_HASH unset, TG_TEST_BOT_TOKEN unset; for information only: the public test-DC layer is parked, and live Telegram runs through the private add-on
   kvm               missing  KVM not present
   disk              ok       245 GB free
   memory            ok       24.1 GB available

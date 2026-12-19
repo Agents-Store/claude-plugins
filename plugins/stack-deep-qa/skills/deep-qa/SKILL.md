@@ -339,15 +339,17 @@ python3 "${CLAUDE_SKILL_DIR}/../qa-guard/scripts/qa_guard.py" ledger append --ru
 
 ## Remote session
 
-Use it when the sandbox, the scanners or the tool containers need a Docker engine that this machine does not have or should not run. The plugin never reaches a remote engine from here: the work runs **on a leased Docker host**, and this machine opens no port. `remote.py` copies the project and the plugin to the host, runs the plugin's own commands there over ssh, and fetches the run folder back ([remote](references/remote.md), [leases](references/leases.md)). RS1 to RS6 do not renumber the Run steps: run RS1 to RS3 once, then the Run steps by RS4's rule, then RS5 and RS6.
+Use it when the sandbox, the scanners or the tool containers need a Docker engine that this machine does not have or should not run. The plugin never reaches a remote engine from here: the work runs **on a leased Docker host**, and this machine opens no port. `remote.py` copies the project and the plugin to the host, runs the plugin's own commands there over ssh, and fetches the run folder back ([remote](references/remote.md), [leases](references/leases.md)). RS1 to RS6 do not renumber the Run steps: run RS1 to RS3 once, then the Run steps by RS4's rule, then RS5 and RS6. RS6 runs whatever happened in RS3 to RS5, including a refusal, an exit 5 from `pull`, or the human stopping the session.
 
-`publish.refuse_remote_engine` stays: a `DOCKER_HOST` set on this server, or a current context that points elsewhere, still exits 4 (`remote Docker engine: run the work on a leased Docker host (remote.py)`), because an engine reached from here would need a tunnel, which this plugin never opens on this server. No `-p`, no host network, no `0.0.0.0`, no `ssh -L` and no `DOCKER_HOST=ssh://` is used or suggested on this server; the older backends (`remote-kvm`, `mac-ssh`) keep their forwards only with the owner's yes, as before. The doctor reads this back: `docker_host` says whether a Docker host can be rented and which are open, and `no_open_port` says that no container labelled for this plugin publishes a port, no `ssh -L` of this plugin runs and no publisher record is open.
+`publish.refuse_remote_engine` stays: a `DOCKER_HOST` set on this server, or a current context that points elsewhere, still exits 4 (`remote Docker engine: run the work on a leased Docker host (remote.py)`), because an engine reached from here would need a tunnel that this plugin never opens on this server. No `-p`, no host network, no `0.0.0.0`, no `ssh -L` and no `DOCKER_HOST=ssh://` is used or suggested on this server; the older backends (`remote-kvm`, `mac-ssh`) keep their forwards only with the owner's yes, as before. The doctor reads this back: `docker_host` says whether a Docker host can be rented and which are open, and `no_open_port` says that no container labelled for this plugin publishes a port, no `ssh -L` of this plugin runs and no publisher record is open.
 
 ### RS1. Rent the host
 
-`create --purpose docker-host` without `--yes` prints the price and exits 3. Show the human the price menu (the hourly price, the lifetime in `--ttl-minutes`, the deadline that deletes the machine and the remaining `lease_budget_eur` of `scope.yml`; the draft's `0` refuses every create), and pass `--yes` only after the human's yes in this conversation. The JSON that `create --yes` prints holds the lease id: keep it as `$LEASE`.
+Look before it rents anything: `sweep` lists the machines of this plugin at the provider, whatever the run, and `status` the lease records of this project, so an earlier run's machine is shown to the human, never deleted without their yes, and not rented again beside. Then `create --purpose docker-host` without `--yes` prints the price and exits 3. Show the human the price menu (the hourly price, the lifetime in `--ttl-minutes`, the deadline that deletes the machine and the remaining `lease_budget_eur` of `scope.yml`; the draft's `0` refuses every create), and pass `--yes` only after the human's yes in this conversation. The JSON that `create --yes` prints holds the lease id: keep it as `$LEASE`.
 
 ```bash
+python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" sweep
+python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" status
 python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" create --run "$RUN" --purpose docker-host
 python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" create --run "$RUN" --purpose docker-host --yes
 ```
@@ -392,13 +394,14 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/remote.py" pull --lease "$LEASE" --run "$RE
 
 ### RS6. Delete the host and check that nothing is left
 
-Check the machine first (`status` shows `0` containers of ours after `sandbox.py down`), then `lease.py delete` it: that closes the record and stops its deadline. `sweep` lists what of ours is still at the provider, whatever the run. Check both machines: on the lease, `status` showed no container; here, `sweep` lists nothing, `lease.py status` shows the record closed and the doctor's `no_open_port` is `ok`, and only then nothing of ours is left. A machine that is listed and that this run did not make is shown to the human; it is never deleted without their yes.
+RS6 runs whatever happened in RS3 to RS5, including a refusal, an exit 5 from `pull`, or the human stopping the session. Check the machine first (`status` shows `0` containers of ours after `sandbox.py down`), then `lease.py delete` it: that closes the record and stops its deadline. `sweep` lists what of ours is still at the provider, whatever the run. Check both machines: on the lease, `status` showed no container; here, `sweep` lists nothing, `lease.py status` shows the record closed and the doctor's `no_open_port` is `ok`, and only then nothing of ours is left. A machine that is listed and that this run did not make is shown to the human; it is never deleted without their yes.
 
 ```bash
 python3 "${CLAUDE_SKILL_DIR}/scripts/remote.py" status --lease "$LEASE"
 python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" delete --lease "$LEASE"
 python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" sweep
 python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" status
+python3 "${CLAUDE_SKILL_DIR}/scripts/doctor.py"
 ```
 
 ## Surfaces

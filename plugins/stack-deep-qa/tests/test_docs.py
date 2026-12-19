@@ -1431,10 +1431,20 @@ class RemoteSessionDocs(unittest.TestCase):                                  # p
     SCENARIO = PLUGIN / "skills/examples/references/scenarios/remote-run.md"
     FORBIDDEN = (r"ssh\s+(-\w*\s+)*-L", r"\bssh\s+-\w*L", r"0\.0\.0\.0", r"--network[ =]host", r"network_mode:\s*host", r"host network", r"host-network",
                  r"docker\s+run\b[^\n]*\s-p\b", r"\s-p\s+\d", r"DOCKER_HOST=(ssh|tcp)://", r"port[- ]forward", r"\btunnel", r"\bpublishes? a port", r"\bopen(s|ed)? a port")
+    RS6_CLAUSE = "RS6 runs whatever happened in RS3 to RS5, including a refusal, an exit 5 from `pull`, or the human stopping the session."
     NEGATION = re.compile(r"\b(no|never|not|without|refus\w*|denied|forbid\w*|neither|nor|none|nothing|opens? no|only with the owner's yes)\b|n't", re.I)
 
     def has(self, text, needle):
         self.assertIn(needle, text)
+
+    def offending_clauses(self, prose, pattern):
+        """The clauses (cut at a sentence end, a comma, a bracket or a dash) that hold a forbidden word and no word of refusal of their own: a "not" in a neighbouring sentence or clause does not count."""
+        found = []
+        for sentence in re.split(r"(?<=[.;:!?])\s+|\n\s*\n|\n[ \t]*[-*|] ", prose):
+            for clause in re.split(r"[,()\u2014]|\s-\s", sentence):
+                if pattern.search(clause) and not self.NEGATION.search(clause):
+                    found.append(clause)
+        return found
 
     def section(self):
         skill = (self.DEEP / "SKILL.md").read_text(encoding="utf-8")
@@ -1463,12 +1473,12 @@ class RemoteSessionDocs(unittest.TestCase):                                  # p
         run = skill.split("## Run")[1].split("## Plan and budget")[0]
         self.assertNotRegex(run, r"(?m)^RS\d")                                                                  # the Run steps keep their own numbers
         for name, needles in {
-                "RS1": ("lease.py\" create --run \"$RUN\" --purpose docker-host", "exits 3", "--yes", "lease_budget_eur", "the human"),
+                "RS1": ("lease.py\" sweep", "lease.py\" status", "lease.py\" create --run \"$RUN\" --purpose docker-host", "exits 3", "--yes", "lease_budget_eur", "the human", "before it rents"),
                 "RS2": ("lease.py\" prepare --run \"$RUN\" --lease \"$LEASE\" --purpose docker-host",),
                 "RS3": ("remote.py\" push --lease \"$LEASE\" --project \"$PROJECT\" --state", "remote.py\" secrets --lease \"$LEASE\" --names", "state.py new-run", "scope confirm", "production"),
                 "RS4": ("remote.py\" exec --lease \"$LEASE\"", "sandbox.py", "never run locally", "qa_guard.py"),
                 "RS5": ("remote.py\" pull --lease \"$LEASE\" --run \"$REMOTE_RUN\"", "incomplete.json", "exits 5"),
-                "RS6": ("lease.py\" delete --lease \"$LEASE\"", "lease.py\" sweep", "remote.py\" status --lease \"$LEASE\"", "nothing of ours is left", "both machines")}.items():
+                "RS6": ("lease.py\" delete --lease \"$LEASE\"", "lease.py\" sweep", "remote.py\" status --lease \"$LEASE\"", "nothing of ours is left", "both machines", "doctor.py\"", self.RS6_CLAUSE)}.items():
             text = " ".join(steps[name].split())
             for needle in needles:
                 self.assertIn(needle, text, "%s: %s" % (name, needle))
@@ -1477,6 +1487,10 @@ class RemoteSessionDocs(unittest.TestCase):                                  # p
                 self.assertTrue(parses(line), "%s: %s" % (name, line))                                           # the real parsers of lease.py and remote.py accept every documented line
         self.assertGreaterEqual(sum(1 for name in steps for _ in self.commands(steps[name])), 10)
         flat_part = " ".join(part.split())
+        self.assertIn(self.RS6_CLAUSE, " ".join(intro.split()))                                                  # the failure path is written in the intro too
+        rs1 = steps["RS1"]
+        self.assertLess(rs1.index("lease.py\" sweep"), rs1.index("lease.py\" create"))                       # look first, then ask, then rent
+        self.assertLess(rs1.index("lease.py\" status"), rs1.index("lease.py\" create"))
         for needle in ("the remote login shell must be bash", "`publish.refuse_remote_engine` stays", "a `DOCKER_HOST` set on this server", "(`remote-kvm`, `mac-ssh`) keep their forwards only with the owner's yes",
                        "[remote](references/remote.md)", "`docker_host`", "`no_open_port`", "`lease.py delete`", "sandbox up, down and reset"):
             self.assertIn(needle, flat_part)
@@ -1497,17 +1511,21 @@ class RemoteSessionDocs(unittest.TestCase):                                  # p
             for fence in re.finditer(r"^[ \t]*```\w*[ \t]*\n(.*?)^[ \t]*```", text, re.S | re.M):
                 self.assertIsNone(pattern.search(fence.group(1)), "%s: a code fence suggests a port or a tunnel: %s" % (name, fence.group(1)[:120]))
             prose = re.sub(r"^[ \t]*```\w*[ \t]*\n.*?^[ \t]*```", "", text, flags=re.S | re.M)
-            for sentence in re.split(r"(?<=[.;:])\s+|\n\s*\n|\n[ \t]*[-*|] ", prose):
-                for hit in pattern.finditer(sentence):
-                    window = sentence[max(0, hit.start() - 160):hit.end() + 160]
-                    self.assertRegex(window, self.NEGATION, "%s: %s" % (name, sentence.strip()[:160]))             # a mention is a refusal, never an instruction
+            for clause in self.offending_clauses(prose, pattern):
+                self.fail("%s: a mention that is not a refusal: %s" % (name, clause.strip()[:160]))             # a mention is a refusal, never an instruction
         remote = flat(self.DEEP / "references/remote.md")
         self.has(remote, "(`remote-kvm`, `mac-ssh`) keep their forwards only with the owner's yes")
         self.has(remote, "no `ssh -L`")
         planted = "Open a tunnel with `ssh -L 8080:localhost:80 host` and publish the port."                  # the detector sees an instruction
         self.assertTrue(pattern.search(planted))
-        self.assertIsNone(self.NEGATION.search(planted))
-        self.assertIsNotNone(self.NEGATION.search("There is no tunnel."))
+        self.assertEqual(len(self.offending_clauses(planted, pattern)), 1)
+        for neighbour in ("Do not worry. Open a tunnel with `ssh -L 8080:localhost:80 host`.",                 # a "not" in the next sentence, the one before, or the next clause is no refusal
+                          "Open a tunnel with `ssh -L 8080:localhost:80 host`. Never mind the price.",
+                          "Open a tunnel with `ssh -L 8080:localhost:80 host`, do not wait.",
+                          "Without delay, open a tunnel with `ssh -L 8080:localhost:80 host`.\n\nIt is not far."):
+            self.assertEqual(len(self.offending_clauses(neighbour, pattern)), 1, neighbour)
+        for refusal in ("There is no tunnel.", "Never use `ssh -L` here.", "**no `DOCKER_HOST=ssh://`, no tunnel, no `ssh -L`, no port on this server**", "A `-p` is refused."):
+            self.assertEqual(self.offending_clauses(refusal, pattern), [], refusal)
 
     def test_the_remote_engine_message_points_to_the_leased_docker_host(self):
         env = flat(self.DEEP / "references/environment.md")
@@ -1530,7 +1548,9 @@ class RemoteSessionDocs(unittest.TestCase):                                  # p
 
     def test_the_listener_check_accepts_systemd_when_its_process_list_includes_it(self):
         leases = flat(self.DEEP / "references/leases.md")
-        self.has(leases, "a listener on a port ending in `:22` whose process list includes `systemd`")
+        self.has(leases, "a process named `sshd`; a listener on a port ending in `:22` whose process list includes `systemd`")
+        self.assertNotIn("`a listener", leases)
+        self.assertEqual((self.DEEP / "references/leases.md").read_text(encoding="utf-8").count("`") % 2, 0)       # no stray backtick anywhere in the file
         self.assertNotIn("`systemd` alone", leases)
         self.has(leases, "LC_ALL=C")
         script = (self.DEEP / "assets/lease/prepare-docker.sh").read_text(encoding="utf-8")
@@ -1540,8 +1560,8 @@ class RemoteSessionDocs(unittest.TestCase):                                  # p
         import doctor
         first = flat(PLUGIN / "skills/examples/references/scenarios/first-run.md")
         self.has(first, "telegram limited [-] " + doctor.TELEGRAM_OFFLINE + " (skill installed)")
-        self.assertNotIn("test-DC layer", first)
-        self.assertNotIn("the test-DC layer needs", first)
+        self.assertNotIn("the test-DC layer needs", first)                                                # the capability row names no layer that needs credentials
+        self.has(first, "telegram_creds ok TG_TEST_API_ID unset, TG_TEST_API_HASH unset, TG_TEST_BOT_TOKEN unset; for information only: the public test-DC layer is parked, and live Telegram runs through the private add-on")
         for row in ("docker_host", "no_open_port"):
             self.has(first, row)
         self.has(first, "this server opens no port")
