@@ -52,7 +52,7 @@ _SERVICE_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,252}", re.ASCII)
 _PORT_LINE_RE = re.compile(r"(\d{1,5})/tcp\s*->\s*(\S+):(\d{1,5})\s*", re.ASCII)
 
 
-REMOTE_ENGINE = "remote Docker engine: needs plan 6"
+REMOTE_ENGINE = "remote Docker engine: run the work on a leased Docker host (remote.py)"      # the plugin never drives an engine from here: `remote.py` runs the plugin ON the lease, where the engine is local
 UNKNOWN_ENGINE = ("cannot tell whether the Docker engine is on this machine (`docker context inspect` failed or gave an unreadable answer): "
                   "say so with DOCKER_HOST=unix://<socket path>")
 COMPOSE_PROJECT_LABEL = "com.docker.compose.project"
@@ -109,7 +109,7 @@ def _ask(runner: Any, root: Path, argv: Sequence[str], timeout: float = 60.0):
 
 
 def refuse_remote_engine(root: Path, runner: Any = None) -> None:
-    """PublishError ("remote Docker engine: needs plan 6") unless the engine is on this machine: a `DOCKER_HOST` that is not `unix://`, or a
+    """PublishError (`REMOTE_ENGINE`: run the work on a leased Docker host, `remote.py`) unless the engine is on this machine: a `DOCKER_HOST` that is not `unix://`, or a
     current context whose endpoint is neither `unix://` nor `npipe://`. A context that cannot be read is refused too (the message names
     `DOCKER_HOST=unix://<socket path>` as the explicit way through). `start` runs it first, so no caller can open ports on a remote engine."""
     host = os.environ.get("DOCKER_HOST")

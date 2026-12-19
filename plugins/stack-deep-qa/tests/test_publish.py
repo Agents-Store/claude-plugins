@@ -325,7 +325,9 @@ class Publisher(unittest.TestCase):
         with mock.patch.dict("os.environ", {"DOCKER_HOST": "tcp://engine.example.test:2375"}):
             with self.assertRaises(publish.PublishError) as caught:
                 self.start()
-        self.assertEqual(str(caught.exception), "remote Docker engine: needs plan 6")
+        self.assertEqual(str(caught.exception), publish.REMOTE_ENGINE)
+        self.assertEqual(publish.REMOTE_ENGINE, "remote Docker engine: run the work on a leased Docker host (remote.py)")
+        self.assertNotIn("plan 6", publish.REMOTE_ENGINE)
         self.assertEqual(self.engine.calls, [])
         remote = json.dumps([{"Endpoints": {"docker": {"Host": "ssh://user@engine.example.test"}}}])
         engine = Engine()

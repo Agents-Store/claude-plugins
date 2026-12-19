@@ -53,7 +53,7 @@ def network_answers(kind):
 
 def make_runner(node="v24.1.0", java='openjdk version "17.0.2" 2022-01-18', python="Python 3.12.0", docker=(0, "27.0.1\n"),
                 ssh=(0, ""), guard=(0, GUARD_JSON), compose="2.30.0", calls=None, images=(), network="ok", firefox=FIREFOX,
-                **_ignored):
+                containers=(), processes=(), **_ignored):
     """A runner that answers by command name; every call is recorded in `calls`. `images` are the `repository@digest` lines of
     `docker image ls`; `network` is a `network_answers` kind; `firefox` is what the no-network `firefox-esr --version` run answers."""
     answer_network = network_answers(network)
@@ -71,6 +71,10 @@ def make_runner(node="v24.1.0", java='openjdk version "17.0.2" 2022-01-18', pyth
             return answer_network(argv)
         if argv[:2] == ["docker", "run"]:
             return firefox
+        if argv[:2] == ["docker", "ps"] and docker[0] == 0:                  # `containers`: `(name, labels, ports)` rows, as `docker ps --format '{{json .}}'` prints them
+            return 0, "".join(json.dumps({"Names": n, "Labels": l, "Ports": p}) + "\n" for n, l, p in containers)
+        if argv[0] == "ps":                                                  # `processes`: the argument lines of `ps -eo args=`
+            return 0, "".join(line + "\n" for line in processes)
         return {"node": (0, node + "\n"), "java": (0, java + "\n"), "python3": (0, python + "\n"),
                 "docker": docker, "ssh": ssh}.get(argv[0], (127, ""))
     return runner
@@ -1019,7 +1023,8 @@ class Capabilities(Base):
     def test_cli_security_telegram(self):
         caps = self.caps(True, True)
         self.assertEqual((caps["cli"]["status"], caps["security-static"]["status"], caps["telegram"]["status"]), ("ok", "ok", "limited"))
-        self.assertEqual(caps["telegram"]["reason"], "offline layers; the test-DC layer needs TG_TEST_API_ID and TG_TEST_API_HASH")        # PF-4: the plan 5 sentence is gone
+        self.assertEqual(caps["telegram"]["reason"], doctor.TELEGRAM_OFFLINE)        # PF-4: the plan 5 sentence is gone
+        self.assertEqual(doctor.TELEGRAM_OFFLINE, "offline layers (code rules, handlers, HTTP and seam cases, Mini App initData); a live account check goes through a driver bound to ~~tg-user")
         self.assertNotIn("plan 5", " ".join(c["reason"] for c in caps.values()))
         self.assertEqual((caps["cli"]["reason"], caps["security-static"]["reason"]), ("docker available", "docker available"))
         self.assertNotIn("security", caps)                                            # split into the two below
@@ -1048,24 +1053,23 @@ class Capabilities(Base):
         self.plan5_installed = PLAN5_PINS
         # no node and no python: nothing to lint with
         self.assertEqual(self.caps(False, False)["mcp"]["status"], "unavailable")
-        # telegram: offline layers without the credentials, ok with both and the pinned Telethon, limited when one piece is missing
+        # telegram: Telegram's test DCs no longer make accounts, so the capability is the offline layers whatever is set; only a missing python takes it away
         offline = self.caps(True, True)["telegram"]
-        self.assertEqual((offline["status"], offline["reason"]), ("limited", "offline layers; the test-DC layer needs TG_TEST_API_ID and TG_TEST_API_HASH"))
-        for env in ({"TG_TEST_API_ID": "1"}, {"TG_TEST_API_HASH": "x"}, {"TG_TEST_BOT_TOKEN": "t"}):
-            self.assertEqual(self.caps(True, True, env)["telegram"]["reason"], offline["reason"], env)
+        self.assertEqual((offline["status"], offline["reason"]), ("limited", doctor.TELEGRAM_OFFLINE))
         both = {"TG_TEST_API_ID": "12345", "TG_TEST_API_HASH": "demo-hash-value"}
-        self.assertEqual(self.caps(True, True, both)["telegram"]["status"], "ok")
-        self.assertEqual(self.caps(True, True, {"TG_TEST_API_ID": " ", "TG_TEST_API_HASH": "x"})["telegram"]["status"], "limited")          # blank is unset
+        for env in ({"TG_TEST_API_ID": "1"}, {"TG_TEST_API_HASH": "x"}, {"TG_TEST_BOT_TOKEN": "t"}, both):
+            self.assertEqual(self.caps(True, True, env)["telegram"], offline, env)                 # setting the test-DC credentials changes nothing, as the skill says
         self.plan5_installed = tuple(n for n in PLAN5_PINS if n != "telethon")
         no_telethon = self.caps(True, True, both)["telegram"]
-        self.assertEqual(no_telethon["status"], "limited")
-        self.assertIn("telethon 1.46.0", no_telethon["reason"])
+        self.assertEqual(no_telethon, offline)                                                        # the pinned Telethon belonged to the parked layer
         self.plan5_installed = PLAN5_PINS
         no_docker_tg = self.run_doctor(both, which=make_which(tuple(t for t in ALL_TOOLS if t != "docker")))["capabilities"]["telegram"]
-        self.assertEqual(no_docker_tg["status"], "limited")
-        self.assertIn("docker", no_docker_tg["reason"])
+        self.assertEqual((no_docker_tg["status"], no_docker_tg["reason"]), ("limited", doctor.TELEGRAM_OFFLINE))
         gone = self.caps(False, False, both)["telegram"]
         self.assertEqual(gone["status"], "unavailable")
+        for caps in (offline, no_telethon, no_docker_tg, gone):
+            for name in ("TG_TEST_API_ID", "TG_TEST_API_HASH", "test-DC"):
+                self.assertNotIn(name, caps["reason"], name)                                        # no row names a layer that needs the test-DC credentials
         for caps in (offline, no_telethon, no_docker_tg, gone, ready["mcp"], no_docker["mcp"]):
             self.assertNotIn("plan 5", caps["reason"])
 
@@ -1267,6 +1271,143 @@ class Cli(unittest.TestCase):
         for word in ("python", "tools_python", "node", "java", "docker", "compose", "uv", "tools", "adb", "android_sdk", "maestro", "kvm", "disk", "memory",
                      "mac_ssh", "kvm_ssh", "kvm_adb", "scaleway", "lease_ssh_key", "git", "state", "guard", "leases", "leases_remote", "gateway_isolation", "zap", "nuclei", "dalfox",
                      "egress", "web", "android", "ios", "api", "mcp", "cli", "telegram", "security-static", "security-dynamic"):
+            self.assertIn(word, text)
+
+
+class RemoteSession(Base):
+    """Plan 6, task 8: the doctor says whether a Docker host can be rented and which are open (`docker_host`), and that this server opens no port (`no_open_port`)."""
+
+    KEYS = {"SCW_ACCESS_KEY": "SCWACCESSDEMO12345678", "SCW_SECRET_KEY": SECRET, "SCW_DEFAULT_PROJECT_ID": PROJECT, "DEEP_QA_SSH_KEY": "/nonexistent/demo-key"}
+    RUN_LABEL = provision.RUN_LABEL
+    TOOL_LABEL = provision.TOOL_LABEL
+
+    def setUp(self):
+        super().setUp()
+        patcher = mock.patch.object(lease, "OPENER", FakeScaleway())                           # the `leases_remote` row reads the API whenever the keys are set
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def leases(self, *records):
+        folder = self.root / ".deep-qa"
+        folder.mkdir(exist_ok=True)
+        (folder / "leases.json").write_text(json.dumps(list(records)))
+
+    def labels(self, run="20261217-100000-abcd"):
+        return "%s=%s,%s=forwarder" % (self.RUN_LABEL, run, self.TOOL_LABEL)
+
+    def port_row(self, **kw):
+        return self.run_doctor(runner=make_runner(**kw))["checks"]["no_open_port"]
+
+    def test_doctor_reports_leases_and_no_open_ports(self):
+        ids = doctor.CHECK_IDS
+        self.assertEqual(ids[ids.index("lease_ssh_key") + 1:ids.index("lease_ssh_key") + 3], ("docker_host", "no_open_port"))
+        checks = self.run_doctor(self.KEYS)["checks"]
+        self.assertEqual(tuple(checks), doctor.CHECK_IDS)
+        # the lease row: a Docker host can be rented when the keys are set, and an open one is named
+        self.assertEqual(checks["docker_host"]["status"], "ok")
+        self.assertIn("lease.py create --purpose docker-host", checks["docker_host"]["detail"])
+        self.assertIn("no Docker host is open", checks["docker_host"]["detail"])
+        missing = self.run_doctor({})["checks"]["docker_host"]
+        self.assertEqual(missing["status"], "missing")
+        for name in ("SCW_ACCESS_KEY", "SCW_SECRET_KEY", "DEEP_QA_SSH_KEY"):
+            self.assertIn(name, missing["detail"])
+        self.leases({"id": "lease-dock0001", "purpose": "docker-host", "engine": "ssh", "deleted_at": None},
+                    {"id": "lease-andr0001", "surface": "android", "deleted_at": None},
+                    {"id": "lease-dock0002", "purpose": "docker-host", "deleted_at": "2026-12-01T00:00:00Z"})
+        row = self.run_doctor(self.KEYS)["checks"]["docker_host"]
+        self.assertEqual(row["status"], "warn")
+        self.assertIn("lease-dock0001", row["detail"])
+        for other in ("lease-andr0001", "lease-dock0002"):
+            self.assertNotIn(other, row["detail"])                                           # an Android lease and a deleted one are not an open Docker host
+        self.assertIn("lease.py delete", row["detail"])
+        self.leases({"id": "../../sentinel x\nline", "purpose": "docker-host", "deleted_at": None})
+        hostile = self.run_doctor(self.KEYS)["checks"]["docker_host"]
+        self.assertEqual(hostile["status"], "warn")
+        self.assertNotIn("sentinel", hostile["detail"])
+        self.leases()
+        # the port row: nothing of ours publishes a port, runs an `ssh -L` or holds an open publisher record
+        clean = self.port_row()
+        self.assertEqual(clean["status"], "ok")
+        self.assertIn("this server opens no port", clean["detail"])
+        self.assertEqual(self.port_row(containers=[("web", "app=shop", "0.0.0.0:80->80/tcp")])["status"], "ok")        # a container that is not ours is not this row's business
+        self.assertEqual(self.port_row(containers=[("qa-x-pub", self.labels(), "18000/tcp")])["status"], "ok")          # ours, but nothing published
+
+    def test_a_labelled_container_with_a_published_port_is_named(self):
+        row = self.port_row(containers=[("qa-20261217-100000-abcd-pub", self.labels(), "127.0.0.1:%d->18000/tcp" % 32768), ("qa-other", "app=x", "0.0.0.0:1->1/tcp")])
+        self.assertEqual(row["status"], "warn")
+        self.assertIn("qa-20261217-100000-abcd-pub", row["detail"])
+        self.assertNotIn("qa-other", row["detail"])
+        self.assertIn("publish", row["detail"])
+        tool_only = self.port_row(containers=[("qa-t", "%s=tool" % self.TOOL_LABEL, "0.0.0.0:9->9/tcp")])               # either label of the plugin counts
+        self.assertEqual(tool_only["status"], "warn")
+        hostile = self.port_row(containers=[("../../sentinel x\nline", self.labels(), "0.0.0.0:9->9/tcp")])
+        self.assertEqual(hostile["status"], "warn")
+        self.assertNotIn("sentinel", hostile["detail"])
+
+    def test_an_ssh_forward_of_ours_is_found_and_any_other_ssh_is_not(self):
+        ours = " ".join(["ssh"] + sshopts.safe_options(forwards=True) + ["-L", "127.0.0.1:%d:127.0.0.1:%d" % (5037, 5037), "-N", "user@host.example.test"])
+        row = self.port_row(processes=["/sbin/init", ours])
+        self.assertEqual(row["status"], "warn")
+        self.assertIn("ssh forward", row["detail"])
+        self.assertNotIn("host.example.test", row["detail"])                                  # no host, user or forward spec reaches the row
+        self.assertNotIn("5037", row["detail"])
+        joined = " ".join(["/usr/bin/ssh"] + sshopts.safe_options(forwards=True) + ["-L127.0.0.1:1:127.0.0.1:2", "user@host.example.test"])
+        self.assertEqual(self.port_row(processes=[joined])["status"], "warn")                  # `-Lspec` and a full path are the same thing
+        for line in ("ssh -L 8080:localhost:80 user@host.example.test",                      # the user's own forward, not built by this plugin
+                     " ".join(["ssh"] + sshopts.safe_options() + ["user@host.example.test", "true"]),      # ours, but no forward
+                     "sshd: demo [priv]", "python3 -L x"):
+            self.assertEqual(self.port_row(processes=[line])["status"], "ok", line)
+
+    def test_an_open_publisher_record_is_found_and_a_stopped_one_is_not(self):
+        runs = self.root / ".deep-qa" / "runs"
+        for run, record in (("20261217-100000-aaaa", {"publisher": "qa-20261217-100000-aaaa-pub", "stopped_at": None}),
+                            ("20261217-100000-bbbb", {"publisher": "qa-20261217-100000-bbbb-pub", "stopped_at": "2026-12-17T10:30:00Z"}),
+                            ("20261217-100000-cccc", {"publisher": None, "stopped_at": None})):
+            (runs / run).mkdir(parents=True)
+            (runs / run / "env.json").write_text(json.dumps({"schema": "deep-qa/env@1", "services": {}, "seeds": [], "compose_files": [], **record}))
+        row = self.port_row()
+        self.assertEqual(row["status"], "warn")
+        self.assertIn("20261217-100000-aaaa", row["detail"])
+        for other in ("20261217-100000-bbbb", "20261217-100000-cccc"):
+            self.assertNotIn(other, row["detail"])
+        (runs / "20261217-100000-dddd").mkdir()
+        (runs / "20261217-100000-dddd" / "env.json").write_text("{not json")
+        self.assertEqual(self.port_row()["status"], "warn")                                    # an unreadable record is still said, never read as "none"
+
+    def test_a_pulled_run_is_not_a_record_of_this_server(self):
+        pulled = self.root / ".deep-qa" / "remote" / "lease-dock0001" / "runs" / "20261217-100000-eeee"
+        pulled.mkdir(parents=True)
+        (pulled / "env.json").write_text(json.dumps({"publisher": "qa-x-pub", "stopped_at": None}))
+        self.assertEqual(self.port_row()["status"], "ok")                                      # that publisher was on the lease
+
+    def test_what_could_not_be_asked_is_said_and_never_read_as_none(self):
+        no_ps = lambda argv: (127, "") if argv[0] == "ps" else make_runner()(argv)
+        row = self.run_doctor(runner=no_ps)["checks"]["no_open_port"]
+        self.assertEqual(row["status"], "warn")
+        self.assertIn("could not be read", row["detail"])
+        no_engine = self.run_doctor(runner=make_runner(docker=(1, "Cannot connect to the Docker daemon")))["checks"]["no_open_port"]
+        self.assertEqual(no_engine["status"], "warn")
+        self.assertIn("did not answer", no_engine["detail"])
+        calls = []
+        none = self.run_doctor(which=make_which(("python3",)), runner=make_runner(calls=calls))["checks"]["no_open_port"]
+        self.assertEqual(none["status"], "ok")                                                  # no Docker here: there is no container to publish a port
+        self.assertEqual([c for c in calls if c[0] == "docker"], [])
+        remote = self.run_doctor({"DOCKER_HOST": "ssh://sentinel-engine.example.test"}, runner=make_runner(calls=calls))["checks"]["no_open_port"]
+        self.assertEqual(remote["status"], "warn")                                              # a remote engine is not asked, and the row says so
+        self.assertNotIn("sentinel", json.dumps(remote))
+        self.assertEqual([c for c in calls if c[:2] == ["docker", "ps"]], [])
+
+    def test_the_gateway_row_points_a_remote_engine_to_the_lease(self):
+        row = self.run_doctor({"DOCKER_HOST": "ssh://sentinel-engine.example.test"}, runner=make_runner())["checks"]["gateway_isolation"]
+        self.assertEqual(row["status"], "warn")
+        self.assertIn("leased Docker host", row["detail"])
+        self.assertIn("remote.py", row["detail"])
+        self.assertNotIn("plan 6", row["detail"])
+        self.assertNotIn("sentinel", row["detail"])
+
+    def test_the_text_report_names_both_rows(self):
+        text = render_text(self.run_doctor(self.KEYS))
+        for word in ("docker_host", "no_open_port"):
             self.assertIn(word, text)
 
 

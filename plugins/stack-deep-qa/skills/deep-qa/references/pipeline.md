@@ -57,6 +57,8 @@ service answers, `reset` rebuilds it between attempts and `down` removes it), or
 shared dev database or a production database. Sessions and databases are reset between flows. Ports are
 published as `127.0.0.1::PORT` and the run removes only what it created.
 
+When the engine is not on this machine, the whole run moves to a leased Docker host: the environment, the execution and the verification run there through `remote.py exec` (the steps RS1 to RS6 of the orchestrator), the run is pulled back before the report, and this server opens no port ([remote](remote.md)).
+
 ## 4. App model
 
 A static skeleton (routes and endpoints, roles and permissions, entities from schemas and migrations,

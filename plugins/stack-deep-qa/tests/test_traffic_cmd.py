@@ -1648,6 +1648,7 @@ class SessionFolderIsNeverWalked(unittest.TestCase):
         ('deep-qa/scripts/detect.py', 'with os.scandir(base) as it:'): (1, "the project's source tree"),
         ('deep-qa/scripts/doctor.py', 'found = any((Path(own) / "build-tools" / name / "aapt2").is_file() for name in os.listdir(str(Path(own) / "build-tools")))'): (1, 'the Android SDK folders / the lease key folder of the state home'),
         ('deep-qa/scripts/doctor.py', 'for entry in os.scandir(str(folder)):'): (1, 'the Android SDK folders / the lease key folder of the state home'),
+        ('deep-qa/scripts/doctor.py', 'names = sorted(entry.name for entry in os.scandir(str(folder)) if entry.is_dir(follow_symlinks=False))'): (1, 'the names of `runs/` (run ids; each run folder is then read for its one `env.json`, never walked)'),
         ('deep-qa/scripts/doctor.py', 'for entry in os.scandir(str(folder.parent)):'): (1, 'the Android SDK folders / the lease key folder of the state home'),
         ('deep-qa/scripts/doctor.py', 'with os.scandir(entry.path) as inner:'): (1, 'the Android SDK folders / the lease key folder of the state home'),
         ('deep-qa/scripts/findings.py', 'with os.scandir(str(folder)) as entries:'): (1, '`<run>/candidates`'),

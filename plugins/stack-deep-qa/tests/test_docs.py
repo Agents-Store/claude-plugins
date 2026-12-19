@@ -499,7 +499,7 @@ class DynamicSecurityDocs(unittest.TestCase):                            # plan 
         self.assertIn("leases.json rented machines (lease.py)", state)                  # plan 4 moved the leases to `lease.py`; the remote engine stays plan 6
         self.assertIn("`lease.created`, `lease.deleted` | `lease.py`", state)
         env = flat(self.DEEP / "references/environment.md")
-        self.assertIn("`remote Docker engine: needs plan 6`", env)
+        self.assertIn("`remote Docker engine: run the work on a leased Docker host (remote.py)`", env)
         self.assertNotIn("plan 3", env)
         pipeline = (self.DEEP / "references/pipeline.md").read_text(encoding="utf-8")
         environment_row = next(r for r in pipeline.splitlines() if r.startswith("| 3. Environment"))
@@ -510,9 +510,9 @@ class DynamicSecurityDocs(unittest.TestCase):                            # plan 
             self.assertIn("plan 3", row)                                         # dynamic security is delivered by plan 3
         self.assertIn("ZAP", pipeline)
         readme = flat(PLUGIN / "README.md")
-        self.assertIn("refuses a non-local engine until plan 6", readme)
+        self.assertIn("the sandbox refuses a non-local engine and points to a leased Docker host (`remote.py`)", readme)
         self.assertIn("used only for rented machines (`lease.py`)", readme)
-        self.assertIn("A remote Docker engine is refused until plan 6.", readme)
+        self.assertIn("A remote Docker engine is refused: the work runs on a leased Docker host (`remote.py`).", readme)
 
     def test_the_security_skill_covers_the_dynamic_half(self):
         text = flat(self.SEC / "SKILL.md")
@@ -724,7 +724,7 @@ class MobileDocs(unittest.TestCase):                                     # plan 
         for needle in ("`local-kvm`", "`remote-kvm`", "`mac-ssh`", "Namespace", "Scaleway Mac mini", "Cloud device farms are not part of it"):
             self.has(readme_rows[4], needle)
         self.assertNotIn("cloud device backends", readme_rows[4])
-        self.has(flat(self.DEEP / "references/environment.md"), "`remote Docker engine: needs plan 6`")
+        self.has(flat(self.DEEP / "references/environment.md"), "`remote Docker engine: run the work on a leased Docker host (remote.py)`")
         self.has(flat(PLUGIN / "README.md"), "the remote Docker host and the separate scan server are plan 6")
         self.has(flat(PLUGIN / "README.md"), "rented machines for the mobile devices came with plan 4, in 0.4.0")
         self.has(flat(self.DEEP / "references/environment.md"), "A rented machine (`lease.py`, plan 4) is not a remote engine")
@@ -866,7 +866,7 @@ class MobileDocs(unittest.TestCase):                                     # plan 
                     if re.search(r"remote (Docker )?(engine|host)|scan server|separate scan", clause, re.I) and re.search(r"plan 5", clause, re.I):
                         offences.append("%s:%d %s" % (path.relative_to(PLUGIN), number, clause.strip()[:100]))
         self.assertEqual(offences, [])
-        self.has(flat(self.DEEP / "references/environment.md"), "`remote Docker engine: needs plan 6`")
+        self.has(flat(self.DEEP / "references/environment.md"), "`remote Docker engine: run the work on a leased Docker host (remote.py)`")
         self.has(flat(PLUGIN / "README.md"), "the remote Docker host and the separate scan server are plan 6")
         self.has(flat(self.DEEP / "references/pipeline.md"), "plan 6 adds remote Docker hosts")
         planted = "The separate scan server arrives in plan 5."                                          # the scan can fail
@@ -878,7 +878,7 @@ class MobileDocs(unittest.TestCase):                                     # plan 
                       "the bot has no skill", "no surface skill in this version"):
             self.assertNotIn(stale, first, stale)
         for needle in ("mcp limited [-] docker: lint and probes only", "(skill installed)", "Every surface skill is part of this version",
-                       "offline layers; the test-DC layer needs TG_TEST_API_ID and TG_TEST_API_HASH (skill installed)", "`t04`, the bot, with the reason `no Docker engine: the bot's runner and the relay need one`"):
+                       "limited [-] offline layers (code rules, handlers, HTTP and seam cases, Mini App initData); a live account check goes through a driver bound to ~~tg-user (skill installed)", "`t04`, the bot, with the reason `no Docker engine: the bot's runner and the relay need one`"):
             self.has(first, needle)
         text = (PLUGIN / "skills/examples/references/scenarios/first-run.md").read_text(encoding="utf-8")
         rows = [line for line in text.split("\n") if re.match(r"  (mcp|cli|telegram)\s+(ok|limited|unavailable)", line)]
@@ -948,7 +948,7 @@ class MobileDocs(unittest.TestCase):                                     # plan 
 
     def test_the_examples_skill_lists_the_mobile_scenario(self):
         skill = flat(PLUGIN / "skills/examples/SKILL.md")
-        self.has(skill, "Seven scenarios")
+        self.has(skill, "Eight scenarios")
         for name in ("mobile-run", "mcp-run", "cli-run", "telegram-run"):
             self.has(skill, "references/scenarios/%s.md" % name)
             self.assertTrue((PLUGIN / "skills/examples/references/scenarios" / (name + ".md")).is_file(), name)
@@ -1423,6 +1423,137 @@ class SurfaceSkillDocs(unittest.TestCase):                                  # pl
         import tools
         self.assertEqual(tools.required_class(["python3", "tg_http.py", "exec", "--run", "R"]), "active-scan")        # the sentence is the table's own reading
         self.assertEqual(tools.required_class(["python3", "tg_user.py", "exec", "--run", "R"]), "mutate")
+
+
+class RemoteSessionDocs(unittest.TestCase):                                  # plan 6, task 8
+    """The remote session (RS1 to RS6) is written into the orchestrator, the references, one scenario and the README, and no new text suggests a port or a tunnel on this server."""
+    DEEP = PLUGIN / "skills/deep-qa"
+    SCENARIO = PLUGIN / "skills/examples/references/scenarios/remote-run.md"
+    FORBIDDEN = (r"ssh\s+(-\w*\s+)*-L", r"\bssh\s+-\w*L", r"0\.0\.0\.0", r"--network[ =]host", r"network_mode:\s*host", r"host network", r"host-network",
+                 r"docker\s+run\b[^\n]*\s-p\b", r"\s-p\s+\d", r"DOCKER_HOST=(ssh|tcp)://", r"port[- ]forward", r"\btunnel", r"\bpublishes? a port", r"\bopen(s|ed)? a port")
+    NEGATION = re.compile(r"\b(no|never|not|without|refus\w*|denied|forbid\w*|neither|nor|none|nothing|opens? no|only with the owner's yes)\b|n't", re.I)
+
+    def has(self, text, needle):
+        self.assertIn(needle, text)
+
+    def section(self):
+        skill = (self.DEEP / "SKILL.md").read_text(encoding="utf-8")
+        self.assertEqual(len(re.findall(r"^## Remote session$", skill, re.M)), 1)
+        part = skill.split("\n## Remote session\n")[1].split("\n## ")[0]
+        return skill, part
+
+    def steps(self):
+        _skill, part = self.section()
+        pieces = re.split(r"^### (RS\d)\. ", part, flags=re.M)
+        return pieces[0], {pieces[i]: pieces[i + 1] for i in range(1, len(pieces) - 1, 2)}, [pieces[i] for i in range(1, len(pieces) - 1, 2)]
+
+    def commands(self, text):
+        for fence in RE_FENCE.finditer(text):
+            for line in logical_lines(fence.group(1)):
+                if RE_SCRIPT.search(line):
+                    yield line
+
+    def test_remote_session_steps_exist_and_parse(self):
+        skill, part = self.section()
+        self.assertLess(skill.index("\n## Plan and budget\n"), skill.index("\n## Remote session\n"))
+        self.assertLess(skill.index("\n## Remote session\n"), skill.index("\n## Surfaces\n"))               # after the Run steps: they are not renumbered
+        self.assertLess(skill.count("\n"), 500)
+        intro, steps, order = self.steps()
+        self.assertEqual(order, ["RS1", "RS2", "RS3", "RS4", "RS5", "RS6"])
+        run = skill.split("## Run")[1].split("## Plan and budget")[0]
+        self.assertNotRegex(run, r"(?m)^RS\d")                                                                  # the Run steps keep their own numbers
+        for name, needles in {
+                "RS1": ("lease.py\" create --run \"$RUN\" --purpose docker-host", "exits 3", "--yes", "lease_budget_eur", "the human"),
+                "RS2": ("lease.py\" prepare --run \"$RUN\" --lease \"$LEASE\" --purpose docker-host",),
+                "RS3": ("remote.py\" push --lease \"$LEASE\" --project \"$PROJECT\" --state", "remote.py\" secrets --lease \"$LEASE\" --names", "state.py new-run", "scope confirm", "production"),
+                "RS4": ("remote.py\" exec --lease \"$LEASE\"", "sandbox.py", "never run locally", "qa_guard.py"),
+                "RS5": ("remote.py\" pull --lease \"$LEASE\" --run \"$REMOTE_RUN\"", "incomplete.json", "exits 5"),
+                "RS6": ("lease.py\" delete --lease \"$LEASE\"", "lease.py\" sweep", "remote.py\" status --lease \"$LEASE\"", "nothing of ours is left", "both machines")}.items():
+            text = " ".join(steps[name].split())
+            for needle in needles:
+                self.assertIn(needle, text, "%s: %s" % (name, needle))
+        for name in ("RS1", "RS2", "RS3", "RS4", "RS5", "RS6"):
+            for line in self.commands(steps[name]):
+                self.assertTrue(parses(line), "%s: %s" % (name, line))                                           # the real parsers of lease.py and remote.py accept every documented line
+        self.assertGreaterEqual(sum(1 for name in steps for _ in self.commands(steps[name])), 10)
+        flat_part = " ".join(part.split())
+        for needle in ("the remote login shell must be bash", "`publish.refuse_remote_engine` stays", "a `DOCKER_HOST` set on this server", "(`remote-kvm`, `mac-ssh`) keep their forwards only with the owner's yes",
+                       "[remote](references/remote.md)", "`docker_host`", "`no_open_port`", "`lease.py delete`", "sandbox up, down and reset"):
+            self.assertIn(needle, flat_part)
+        pipeline = flat(self.DEEP / "references/pipeline.md")
+        self.has(pipeline, "[remote](remote.md)")
+        self.assertIn("**Remote session**", flat(PLUGIN / "README.md"))
+        for line in self.commands(steps["RS4"]):
+            if "sandbox.py" in line:
+                self.assertIn("remote.py", line.split("sandbox.py")[0])                                         # a sandbox command of a remote run goes through exec, never locally
+
+    def test_docs_never_suggest_a_port_or_tunnel_on_this_server(self):
+        _skill, part = self.section()
+        texts = {"SKILL.md (Remote session)": part, "references/remote.md": (self.DEEP / "references/remote.md").read_text(encoding="utf-8")}
+        self.assertTrue(self.SCENARIO.is_file())
+        texts["remote-run.md"] = self.SCENARIO.read_text(encoding="utf-8")
+        pattern = re.compile("|".join("(?:%s)" % item for item in self.FORBIDDEN), re.I)
+        for name, text in texts.items():
+            for fence in re.finditer(r"^[ \t]*```\w*[ \t]*\n(.*?)^[ \t]*```", text, re.S | re.M):
+                self.assertIsNone(pattern.search(fence.group(1)), "%s: a code fence suggests a port or a tunnel: %s" % (name, fence.group(1)[:120]))
+            prose = re.sub(r"^[ \t]*```\w*[ \t]*\n.*?^[ \t]*```", "", text, flags=re.S | re.M)
+            for sentence in re.split(r"(?<=[.;:])\s+|\n\s*\n|\n[ \t]*[-*|] ", prose):
+                for hit in pattern.finditer(sentence):
+                    window = sentence[max(0, hit.start() - 160):hit.end() + 160]
+                    self.assertRegex(window, self.NEGATION, "%s: %s" % (name, sentence.strip()[:160]))             # a mention is a refusal, never an instruction
+        remote = flat(self.DEEP / "references/remote.md")
+        self.has(remote, "(`remote-kvm`, `mac-ssh`) keep their forwards only with the owner's yes")
+        self.has(remote, "no `ssh -L`")
+        planted = "Open a tunnel with `ssh -L 8080:localhost:80 host` and publish the port."                  # the detector sees an instruction
+        self.assertTrue(pattern.search(planted))
+        self.assertIsNone(self.NEGATION.search(planted))
+        self.assertIsNotNone(self.NEGATION.search("There is no tunnel."))
+
+    def test_the_remote_engine_message_points_to_the_leased_docker_host(self):
+        env = flat(self.DEEP / "references/environment.md")
+        self.has(env, "`remote Docker engine: run the work on a leased Docker host (remote.py)`")
+        self.assertNotIn("needs plan 6", env)
+        self.has(env, "A rented machine (`lease.py`, plan 4) is not a remote engine")
+        self.has(env, "the work of a remote session runs ON the leased machine")
+        readme = flat(PLUGIN / "README.md")
+        self.assertNotIn("A remote Docker engine is refused until plan 6.", readme)
+        self.assertNotIn("refuses a non-local engine until plan 6", readme)
+        self.has(readme, "the sandbox refuses a non-local engine and points to a leased Docker host (`remote.py`)")
+
+    def test_the_login_shell_of_a_lease_must_be_bash_is_said_where_the_remote_line_is(self):
+        for path in (PLUGIN / "README.md", PLUGIN / "skills/qa-guard/SKILL.md", PLUGIN / "skills/qa-guard/references/guard-contract.md",
+                     self.DEEP / "references/remote.md", self.DEEP / "references/leases.md"):
+            self.has(flat(path), "the remote login shell must be bash")
+        remote = flat(self.DEEP / "references/remote.md")
+        self.has(remote, "`exec --` is not a form dash knows")
+        self.has(flat(self.DEEP / "references/leases.md"), "fails unless the login shell is bash")
+
+    def test_the_listener_check_accepts_systemd_when_its_process_list_includes_it(self):
+        leases = flat(self.DEEP / "references/leases.md")
+        self.has(leases, "a listener on a port ending in `:22` whose process list includes `systemd`")
+        self.assertNotIn("`systemd` alone", leases)
+        self.has(leases, "LC_ALL=C")
+        script = (self.DEEP / "assets/lease/prepare-docker.sh").read_text(encoding="utf-8")
+        self.assertNotIn("systemd alone", script)
+
+    def test_the_first_run_scenario_does_not_name_a_test_dc_layer(self):
+        import doctor
+        first = flat(PLUGIN / "skills/examples/references/scenarios/first-run.md")
+        self.has(first, "telegram limited [-] " + doctor.TELEGRAM_OFFLINE + " (skill installed)")
+        self.assertNotIn("test-DC layer", first)
+        self.assertNotIn("the test-DC layer needs", first)
+        for row in ("docker_host", "no_open_port"):
+            self.has(first, row)
+        self.has(first, "this server opens no port")
+
+    def test_the_example_scenario_is_listed_and_uses_demo_data_only(self):
+        skill = flat(PLUGIN / "skills/examples/SKILL.md")
+        self.has(skill, "Eight scenarios")
+        self.has(skill, "references/scenarios/remote-run.md")
+        text = self.SCENARIO.read_text(encoding="utf-8")
+        for needle in ("lease.py\" create", "exit 3", "remote.py\" push", "remote.py\" pull", "lease.py\" delete", "no port is opened on this server", "the human"):
+            self.has(" ".join(text.split()), needle)
+        self.assertNotRegex(text, r"\b(?!127\.0\.0\.1|192\.0\.2\.|198\.51\.100\.|203\.0\.113\.)\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b")
 
 
 if __name__ == "__main__":

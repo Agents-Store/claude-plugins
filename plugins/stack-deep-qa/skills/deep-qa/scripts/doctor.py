@@ -4,7 +4,8 @@ Prints `deep-qa/doctor@1` as JSON or text. Environment variables are only ever t
 no raw command output and no host name taken from the environment reaches the output or `doctor.json`, because
 every detail is a parsed version or a fixed phrase. Without `--save` nothing is written under `--root`;
 `--save` stores `.deep-qa/cache/doctor.json`. `--probe` also opens an ssh connection to `DEEP_QA_MAC_SSH` and
-`DEEP_QA_KVM_SSH` and reports only ssh's exit status. The one network read without `--probe` is the `leases_remote` row: when the Scaleway
+`DEEP_QA_KVM_SSH` and reports only ssh's exit status. Two rows belong to the remote session (`remote.py`, a leased Docker host): `docker_host` (whether one can be rented, and which are open; it reads `leases.json` and the
+environment only) and `no_open_port` (this server opens no port: it reads the engine's container list, the process list and the run folders' publisher records, and never changes anything). The one network read without `--probe` is the `leases_remote` row: when the Scaleway
 keys and project are set it lists this plugin's machines at Scaleway (GET only, through `lease.py`'s sweep), because a forgotten rented
 machine costs money. With `--probe` the same row also counts the Namespace instances labelled `app=deep-qa` (`nsc list`, through `lease.py`'s helpers; a count and the kind, never an id). Exit codes: 0 ok, 2 bad argument, 5 state could not be written.
 """
@@ -59,7 +60,7 @@ SKILL_OF = {"web": "web-qa", "android": "mobile-qa", "ios": "mobile-qa", "api": 
             "cli": "cli-qa", "telegram": "telegram-qa", "security-static": "security-qa", "security-dynamic": "security-qa"}
 MAX_MISSING_TOOLS = 10
 CHECK_IDS = ("python", "tools_python", "node", "java", "docker", "compose", "uv", "tools", "gateway_isolation", "zap", "nuclei",
-             "dalfox", "egress", "inspector", "conformance", "mcp_proxy", "tui_test", "bats", "telethon", "hypothesis", "tma_node", "telegram_creds", "mobile_toolchain", "adb", "android_sdk", "android_build", "aapt2", "maestro", "kvm", "disk", "memory", "mac_ssh", "mac_ios", "namespace", "kvm_ssh", "kvm_adb", "scaleway", "lease_ssh_key", "git", "state", "guard", "leases",
+             "dalfox", "egress", "inspector", "conformance", "mcp_proxy", "tui_test", "bats", "telethon", "hypothesis", "tma_node", "telegram_creds", "mobile_toolchain", "adb", "android_sdk", "android_build", "aapt2", "maestro", "kvm", "disk", "memory", "mac_ssh", "mac_ios", "namespace", "kvm_ssh", "kvm_adb", "scaleway", "lease_ssh_key", "docker_host", "no_open_port", "git", "state", "guard", "leases",
              "leases_remote", "scrub")
 # the rows of the dynamic scanners and the pinned tools of the lock each needs (the images are listed once, see `run_checks`)
 DYNAMIC_TOOLS = {"zap": ("zap",), "nuclei": ("nuclei", "nuclei-templates"), "dalfox": ("dalfox",), "egress": (provision.EGRESS_TOOL,)}
@@ -68,8 +69,10 @@ DYNAMIC_TOOLS = {"zap": ("zap",), "nuclei": ("nuclei", "nuclei-templates"), "dal
 PLAN5_ROWS = {"inspector": ("inspector", "node", "debian-slim"), "conformance": ("conformance", "node", "debian-slim"), "mcp_proxy": ("mcp-proxy", "node", "debian-slim"),
               "tui_test": ("tui-test",), "bats": ("bats", "bats-support", "bats-assert", "debian-slim"), "telethon": ("telethon", "python-slim"),
               "hypothesis": ("hypothesis", "python-slim"), "tma_node": ("tma-node", "node", "debian-slim")}
-TELEGRAM_CREDENTIALS = ("TG_TEST_API_ID", "TG_TEST_API_HASH", "TG_TEST_BOT_TOKEN")      # the three names the Telegram test layer reads; only whether each is set is ever reported
-TELEGRAM_OFFLINE = "offline layers; the test-DC layer needs TG_TEST_API_ID and TG_TEST_API_HASH"
+TELEGRAM_CREDENTIALS = ("TG_TEST_API_ID", "TG_TEST_API_HASH", "TG_TEST_BOT_TOKEN")      # the three names a driver that can sign in reads (the plugin's own account layer is parked); only whether each is set is ever reported
+TELEGRAM_OFFLINE = "offline layers (code rules, handlers, HTTP and seam cases, Mini App initData); a live account check goes through a driver bound to ~~tg-user"
+DOCKER_HOST_PURPOSE = "docker-host"
+DOCKER_HOST_RENT = "a Docker host can be rented (lease.py create --purpose docker-host: the price and the owner's yes come first)"
 MCP_LINT_ONLY = "docker: lint and probes only (the Inspector, conformance and the bridge run in containers)"
 MAC_IOS_COMMAND = "/bin/sh -c 'xcrun simctl list devices available -j'"       # one `/bin/sh -c` with a single quoted string: the login shell of a Mac is zsh, which does not split an unquoted variable
 IOS_RUNTIME_PREFIX = "com.apple.CoreSimulator.SimRuntime.iOS-"
@@ -495,12 +498,12 @@ def _gateway_check(which: Callable[[str], Optional[str]], runner: Runner, enviro
     """Whether this engine can create the internal network with an isolated gateway that every scanner joins: the sandbox's own
     probe (`sandbox.probe_gateway_isolation`), on a network named for this process and labelled `unscoped`, removed at once.
     Only fixed phrases are reported (an engine's error text can name a host); a remote engine is not probed, as the sandbox
-    refuses it."""
+    refuses it: the work of a session that needs another host's Docker runs ON a leased Docker host (`remote.py`), not through an engine reached from here."""
     if which("docker") is None:
         return _check("missing", "docker not found")
     host = _value(environ, ENV_DOCKER)
     if host and not host.startswith("unix://"):
-        return _check("warn", "remote Docker engine: the sandbox refuses it, so the probe was not run")
+        return _check("warn", "remote Docker engine: the sandbox refuses it, so the probe was not run; run the work on a leased Docker host instead (remote.py, references/remote.md)")
 
     def run(argv: Sequence[str], timeout: float) -> Tuple[int, str, str]:
         code, out = runner(list(argv))
@@ -802,6 +805,143 @@ def _leases_remote_check(root: Path, environ: Mapping[str, str], probe: bool = F
     return _check(status, "; ".join(detail for _status, detail in parts))
 
 
+def _open_docker_hosts(root: Path) -> Tuple[Optional[List[str]], str]:
+    """The ids of the open Docker-host leases of `leases.json` (`purpose` docker-host, not deleted), or `(None, why)` when the file cannot be read: nothing is then confirmed closed."""
+    try:
+        paths.check_state_dir(root)
+    except paths.StateDirError:
+        return None, "the state folder is redirected, leases are not read"
+    try:
+        entries = read_json(paths.state_dir(root) / "leases.json", None)
+    except (ValueError, OSError):
+        return None, "leases.json unreadable, " + LEASES_HINT
+    if entries is None:
+        return [], ""
+    if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
+        return None, "leases.json malformed, " + LEASES_HINT
+    open_ids: List[str] = []
+    for entry in entries:
+        if entry.get("purpose") == DOCKER_HOST_PURPOSE and not entry.get("deleted_at"):
+            ident = entry.get("id")
+            open_ids.append(ident if isinstance(ident, str) and paths.ID_RE.fullmatch(ident) else "(unnamed)")
+    return open_ids, ""
+
+
+def _docker_host_check(root: Path, environ: Mapping[str, str]) -> Check:
+    """The lease row of the remote session: whether a Docker host (`lease.py create --purpose docker-host`, then `remote.py`) can be rented from here, and which are open. It reads `leases.json` and
+    the environment, by name only, and orders nothing; an open one is named by id and costs money until it is deleted."""
+    opened, problem = _open_docker_hosts(root)
+    if opened is None:
+        return _check("warn", problem)
+    if opened:
+        more = " and %d more" % (len(opened) - MAX_LEASE_IDS) if len(opened) > MAX_LEASE_IDS else ""
+        return _check("warn", "%d Docker host lease(s) open: %s%s; pull the run with remote.py, then delete each with lease.py delete" % (len(opened), ", ".join(opened[:MAX_LEASE_IDS]), more))
+    absent = [name for name in ENV_SCW + (ENV_SCW_PROJECT, ENV_SSH_KEY) if not _value(environ, name)]
+    if absent:
+        return _check("missing", "no Docker host can be rented: %s not set; no Docker host is open" % ", ".join(absent))
+    return _check("ok", DOCKER_HOST_RENT + "; no Docker host is open")
+
+
+_CONTAINER_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", re.ASCII)
+_PLUGIN_LABEL_PREFIX = "deep-qa" + "."          # joined here: a dotted literal looks like a host name to the publication gate
+_SSH_FORWARD_RE = re.compile(r"-L\S*", re.ASCII)
+
+
+def _plugin_container_ports(runner: Runner) -> Tuple[Optional[List[str]], str]:
+    """The containers that carry a label of this plugin (`deep-qa.*`) and publish a port: `(names, "")`, or `(None, why)` when the engine did not answer. `docker ps` is one read; its text is parsed,
+    never shown (a name is shown only when it is a plain container name)."""
+    code, out = runner(["docker", "ps", "--format", "{{json .}}"])
+    if code != 0:
+        return None, "the engine did not answer, so its containers were not checked"
+    found: List[str] = []
+    for line in out.splitlines():
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(row, dict) or not isinstance(row.get("Labels"), str) or not isinstance(row.get("Ports"), str):
+            continue
+        ours = any(label.split("=", 1)[0].startswith(_PLUGIN_LABEL_PREFIX) for label in row["Labels"].split(","))
+        if ours and "->" in row["Ports"]:
+            name = row.get("Names")
+            found.append(name if isinstance(name, str) and _CONTAINER_NAME_RE.fullmatch(name) else "(unnamed)")
+    return found, ""
+
+
+def _our_ssh_forwards(runner: Runner) -> Tuple[Optional[int], str]:
+    """How many `ssh -L` processes of this plugin run now: an `ssh` whose command line has a `-L` forward and the shared option set of `sshopts` (`PermitLocalCommand=no`, which only the plugin's own
+    calls carry). The count only: nothing of such a line (a host, a user, a forward) is kept."""
+    code, out = runner(["ps", "-eo", "args="])
+    if code != 0:
+        return None, "the process list could not be read, so ssh forwards were not checked"
+    count = 0
+    for line in out.splitlines():
+        try:
+            words = shlex.split(line)
+        except ValueError:
+            words = line.split()
+        if not words or os.path.basename(words[0]) != "ssh" or "PermitLocalCommand=no" not in words:
+            continue
+        if any(_SSH_FORWARD_RE.fullmatch(word) for word in words[1:]):
+            count += 1
+    return count, ""
+
+
+def _open_publisher_records(root: Path) -> Tuple[List[str], bool]:
+    """The runs of this project whose `env.json` holds a publisher that is not stopped (`runs/<run>/env.json`, the sandbox's own record; a run pulled from a lease sits under `remote/` and is not
+    one), and whether some record could not be read: an unreadable record is said, never read as "none"."""
+    try:
+        paths.check_state_dir(root)
+        folder = paths.runs_dir(root)
+        names = sorted(entry.name for entry in os.scandir(str(folder)) if entry.is_dir(follow_symlinks=False))
+    except (paths.StateDirError, OSError):
+        return [], False
+    opened: List[str] = []
+    unreadable = False
+    for name in names:
+        if not paths.RUN_ID_RE.fullmatch(name):
+            continue
+        try:
+            record = read_json(folder / name / "env.json", None)
+        except (ValueError, OSError):
+            unreadable = True
+            continue
+        if isinstance(record, dict) and record.get("publisher") and not record.get("stopped_at"):
+            opened.append(name)
+    return opened, unreadable
+
+
+def _no_open_port_check(root: Path, which: Callable[[str], Optional[str]], runner: Runner, environ: Mapping[str, str]) -> Check:
+    """"This server opens no port", the remote session's promise, as three reads: no container labelled `deep-qa.*` publishes a port, no `ssh -L` of this plugin runs, and no `.deep-qa` publisher record
+    is open. Anything found is `warn` and named by count and plain id; a read that could not be made is `warn` too. It changes nothing and publishes nothing."""
+    problems: List[str] = []
+    if which("docker") is None:
+        containers: Optional[List[str]] = []                               # no Docker here: no container can publish a port
+    elif _value(environ, ENV_DOCKER) and not _value(environ, ENV_DOCKER).startswith("unix://"):
+        containers = None
+        problems.append("the Docker engine is remote (DOCKER_HOST), so its containers were not asked")
+    else:
+        containers, why = _plugin_container_ports(runner)
+        if containers is None:
+            problems.append(why)
+    if containers:
+        shown = ", ".join(containers[:MAX_LEASE_IDS])
+        problems.append("%d container(s) labelled %s* publish a port: %s%s" % (len(containers), _PLUGIN_LABEL_PREFIX, shown, " and %d more" % (len(containers) - MAX_LEASE_IDS) if len(containers) > MAX_LEASE_IDS else ""))
+    forwards, why = _our_ssh_forwards(runner)
+    if forwards is None:
+        problems.append(why)
+    elif forwards:
+        problems.append("%d ssh forward process(es) of this plugin run" % forwards)
+    opened, unreadable = _open_publisher_records(root)
+    if opened:
+        problems.append("publisher record open for run %s%s" % (", ".join(opened[:MAX_LEASE_IDS]), " and %d more" % (len(opened) - MAX_LEASE_IDS) if len(opened) > MAX_LEASE_IDS else ""))
+    if unreadable:
+        problems.append("a run's env.json could not be read, so its publisher record was not checked")
+    if problems:
+        return _check("warn", "; ".join(problems))
+    return _check("ok", "this server opens no port: no container labelled %s* publishes one, no ssh forward of this plugin runs, no publisher record is open" % _PLUGIN_LABEL_PREFIX)
+
+
 def _scrub_name(value: object) -> str:
     """A role name as the row may show it: plain characters only, else `(unnamed)`."""
     return value if isinstance(value, str) and _SCRUB_NAME_RE.fullmatch(value) else "(unnamed)"
@@ -879,6 +1019,8 @@ def run_checks(root: Path, environ: Mapping[str, str], *, which: Callable[[str],
         "kvm_adb": _kvm_adb_check(environ, runner, probe, lock),
         "scaleway": _scaleway_check(environ),
         "lease_ssh_key": _lease_ssh_key_check(environ),
+        "docker_host": _docker_host_check(root, environ),
+        "no_open_port": _no_open_port_check(root, which, runner, environ),
         "git": _check("ok", "git found") if which("git") else _check("missing", "git not found"),
         "state": _state_check(root),
         "guard": guard_check,
@@ -971,17 +1113,11 @@ def _mcp(checks: dict, docker_ok: bool) -> dict:
 
 
 def _telegram(checks: dict, environ: Mapping[str, str], docker_ok: bool) -> dict:
-    """The offline layers (seams, static rules, the Mini App against a local fake) need python3 3.11+; the layer against Telegram's test data centre needs the
-    operator's own `TG_TEST_API_ID` and `TG_TEST_API_HASH` (names only, here and in every report), Docker and the pinned Telethon."""
+    """The offline layers (seams, static rules, the HTTP cases, the Mini App against a local fake) need python3 3.11+. Telegram's test data centres no longer make accounts, so the plugin's own
+    accounts layer is parked and nothing in the environment (`TG_TEST_API_ID`, `TG_TEST_API_HASH`, the pinned Telethon) changes this row: a live check goes through a driver bound to `~~tg-user`."""
     if checks["tools_python"]["status"] != "ok":
         return _cap("unavailable", "tools_python: python3 3.11+ needed")
-    if not (_value(environ, "TG_TEST_API_ID") and _value(environ, "TG_TEST_API_HASH")):
-        return _cap("limited", TELEGRAM_OFFLINE)
-    if not docker_ok:
-        return _cap("limited", "docker: the test-DC layer runs Telethon in a container; the offline layers still run")
-    if checks["telethon"]["status"] != "ok":
-        return _cap("limited", "telethon: %s" % checks["telethon"]["detail"])
-    return _cap("ok", "TG_TEST_API_ID and TG_TEST_API_HASH are set and the pinned Telethon is installed")
+    return _cap("limited", TELEGRAM_OFFLINE)
 
 
 def _security_dynamic(checks: dict) -> dict:

@@ -4365,7 +4365,8 @@ class PrepareDockerScript(unittest.TestCase):
         engine_ver = pins["packages"]["docker-ce"]
         settings = {"STUB_FPR": self.FPR, "STUB_SERVER": engine_ver.split(":", 1)[1].split("-", 1)[0], "STUB_CLIENT": engine_ver.split(":", 1)[1].split("-", 1)[0],
                     "STUB_COMPOSE": pins["packages"]["docker-compose-plugin"].split("-", 1)[0], "STUB_PUB_COUNT": "1", "STUB_PORTS": "", "STUB_UFW_EXTRA": "",
-                    "STUB_CODENAME": "noble", "STUB_ID": "ubuntu", "STUB_UPDATE_FAILS": "0", "STUB_SS_FAIL": "", "STUB_UPDATE_MESSAGE": LOCK_MESSAGE}
+                    "STUB_CODENAME": "noble", "STUB_ID": "ubuntu", "STUB_UPDATE_FAILS": "0", "STUB_SS_FAIL": "", "STUB_UPDATE_MESSAGE": LOCK_MESSAGE,
+                    "STUB_SHELL": "/bin/bash", "STUB_GETENT_FAILS": "", "STUB_LOCALIZED": ""}
         settings.update(overrides)
         for package, version in pins["packages"].items():
             (folder / ("pkg-" + package)).write_text(overrides.get("pkg:" + package, version))
@@ -4376,7 +4377,7 @@ class PrepareDockerScript(unittest.TestCase):
             "sudo": 'if [ "$1" != "-n" ]; then printf "%s\\n" "sudo-without-n $*" >> "$STUB_LOG"; exit 1; fi\nshift\nprintf "%s\\n" "sudo $*" >> "$STUB_LOG"\n'
                     'case "$1" in\n  docker|ufw|ss) exec "$@" ;;\n  tee) cat > "$STUB_WRITTEN/$(basename "$2")" ;;\n'
                     '  env) case "$*" in *"apt-get "*" update"*) n="$(cat "$STUB_DIR/update-fails")"\n'
-                    '    if [ "$n" -gt 0 ]; then echo $((n - 1)) > "$STUB_DIR/update-fails"; echo "$STUB_UPDATE_MESSAGE" >&2; exit 100; fi ;; esac ;;\nesac\nexit 0\n',
+                    '    if [ "$n" -gt 0 ]; then echo $((n - 1)) > "$STUB_DIR/update-fails"; case "$*" in *" LC_ALL=C "*) echo "$STUB_UPDATE_MESSAGE" >&2 ;; *) if [ -n "$STUB_LOCALIZED" ]; then echo "E: Konnte Sperre nicht bekommen (translated)" >&2; else echo "$STUB_UPDATE_MESSAGE" >&2; fi ;; esac; exit 100; fi ;; esac ;;\nesac\nexit 0\n',
             "sleep": 'printf "%s\\n" "sleep $*" >> "$STUB_LOG"\n',
             "curl": 'printf "%s\\n" "curl $*" >> "$STUB_LOG"\nwhile [ $# -gt 0 ]; do if [ "$1" = -o ]; then out="$2"; shift; fi; shift; done\nprintf "KEY\\n" > "$out"\n',
             "gpg": 'printf "%s\\n" "gpg $*" >> "$STUB_LOG"\ncase "$*" in\n  *--show-keys*)\n    n=0; while [ "$n" -lt "$STUB_PUB_COUNT" ]; do\n'
@@ -4390,6 +4391,7 @@ class PrepareDockerScript(unittest.TestCase):
             "ufw": 'if [ "$1" = status ]; then printf "Status: active\\nDefault: deny (incoming), allow (outgoing), disabled (routed)\\n\\nTo   Action   From\\n--   ------   ----\\n'
                    '22/tcp                     ALLOW IN    Anywhere\\n22/tcp (v6)                ALLOW IN    Anywhere (v6)\\n%s" "$STUB_UFW_EXTRA"; fi\nexit 0\n',
             "ss": '[ -z "$STUB_SS_FAIL" ] || exit 1\ncat "$STUB_DIR/ss-output"\nprintf "%s" "$STUB_PORTS"\n',
+            "getent": 'printf "%s\\n" "getent $*" >> "$STUB_LOG"\n[ -z "$STUB_GETENT_FAILS" ] || exit 2\nprintf "login:x:1000:1000:::%s\\n" "$STUB_SHELL"\n',
         }
         if overrides.get("old_python"):
             scripts["python3"] = "exit 1\n"
@@ -4513,6 +4515,39 @@ class PrepareDockerScript(unittest.TestCase):
         self.assertEqual(sum(" update" in line for line in apt), 2)
         self.assertEqual(sum(" install " in line for line in apt), 2)
         self.assertNotIn("DEBIAN_FRONTEND", DOCKER_SCRIPT.read_text().split("apt_get()")[0].split("set -euo pipefail")[1])      # no export that sudo would drop
+
+    def test_every_apt_call_runs_in_the_c_locale_so_a_translated_lock_message_is_still_a_lock(self):         # plan 6, task 8 (carried): the lock patterns are English
+        done, log, _folder = self.run_script()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        apt = [line for line in log if "apt-get" in line]
+        self.assertGreaterEqual(len(apt), 4, log)
+        for line in apt:
+            self.assertRegex(line, r"^sudo env (\S+=\S+ )*LC_ALL=C (\S+=\S+ )*apt-get ", line)                 # in the `env` list, after `sudo` (which drops the caller's environment)
+        text = DOCKER_SCRIPT.read_text()
+        self.assertIn("LC_ALL=C", text.split("apt_get() {")[1].split("}")[0])                             # set by the helper itself, not by a caller
+        done, log, _folder = self.run_script(STUB_UPDATE_FAILS="1", STUB_LOCALIZED="1")                      # the stub speaks German unless LC_ALL=C is in the env list
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(len([line for line in log if line.startswith("sleep")]), 1)                         # the lock was recognised and tried again
+
+    def test_the_script_fails_before_it_installs_anything_unless_the_login_shell_is_bash(self):             # plan 6, task 8 (carried): `remote.py exec` sends `exec -- WORDS`, which dash does not know
+        done, log, _folder = self.run_script()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue([line for line in log if line.startswith("getent passwd")], log)                    # the shell is asked of the account database, not guessed
+        for shell in ("/usr/bin/bash", "/bin/bash", "/usr/local/bin/bash"):
+            done, _log, _folder = self.run_script(STUB_SHELL=shell)
+            self.assertEqual(done.returncode, 0, (shell, done.stderr))
+        for shell in ("/bin/sh", "/bin/dash", "/usr/bin/zsh", "/usr/%s/nologin" % "sbin", "/usr/bin/fish", "", "/bin/bash-evil"):
+            with self.subTest(shell):
+                done, log, folder = self.run_script(STUB_SHELL=shell)
+                self.assertNotEqual(done.returncode, 0, done.stdout)
+                self.assertIn("login shell", done.stderr)
+                self.assertIn("bash", done.stderr)
+                self.assertFalse([line for line in log if "apt-get" in line or "apt-mark" in line or line.startswith("curl")], log)      # nothing was installed or downloaded
+                self.assertEqual(list((folder / "written").iterdir()), [])
+        done, log, _folder = self.run_script(STUB_GETENT_FAILS="1")
+        self.assertNotEqual(done.returncode, 0)                                                                 # a shell that cannot be read is a failure, not a pass
+        self.assertIn("login shell", done.stderr)
+        self.assertFalse([line for line in log if "apt-get" in line], log)
 
     def test_apt_update_is_tried_again_only_while_a_lock_is_the_reason_and_gives_up(self):
         def updates(log):

@@ -696,3 +696,22 @@ class PlanFiveRelease(unittest.TestCase):                                       
         paragraph = FLAT_README.split("## Where each part runs")[1].split("| Part |")[0]
         for needle in ("2026-12-16", "`mobile-qa`", "`mcp-qa`", "`cli-qa`", "`telegram-qa`", "arrived in all eleven"):
             self.assertIn(needle, paragraph, needle)
+
+
+class PlanSixRemoteSessionRelease(unittest.TestCase):                           # plan 6, task 8
+    def test_the_readme_describes_the_remote_session_and_counts_eleven_sections(self):
+        self.assertIn("The `deep-qa` skill has eleven sections:", README)
+        self.assertEqual(len(re.findall(r"(?m)^## ", (PLUGIN / "skills/deep-qa/SKILL.md").read_text(encoding="utf-8"))), 11)         # the README counts what the skill has
+        self.assertRegex(README, r"(?m)^6\. \*\*Remote session\*\*")
+        for needle in ("`lease.py create --purpose docker-host`", "`remote.py`", "this server opens no port", "`docker_host`", "`no_open_port`",
+                       "the remote login shell must be bash", "nothing of ours is left on either machine", "`publish.refuse_remote_engine`"):
+            self.assertIn(needle, FLAT_README)
+        self.assertIn("thirteen ordered steps", FLAT_README)                    # the Run steps are not renumbered
+
+    def test_the_doctor_rows_of_the_remote_session_are_documented(self):
+        import doctor
+        for row in ("docker_host", "no_open_port"):
+            self.assertIn(row, doctor.CHECK_IDS)
+            self.assertIn("`%s`" % row, FLAT_README)
+        self.assertIn(doctor.TELEGRAM_OFFLINE, " ".join((PLUGIN / "skills/examples/references/scenarios/first-run.md").read_text(encoding="utf-8").split()))
+        self.assertNotIn("test-DC layer needs", FLAT_README)

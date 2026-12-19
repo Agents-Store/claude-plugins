@@ -1465,12 +1465,13 @@ class Sandbox(unittest.TestCase):
     def test_refuses_a_remote_engine(self):
         self.assertEqual(self.up(FakeDocker(), env={"DOCKER_HOST": "tcp://192.0.2.10:2376"}), 4)
 
-    def test_a_remote_engine_is_refused_with_the_plan_that_adds_it(self):         # rented machines and the remote engine are plan 6
+    def test_a_remote_engine_is_refused_and_the_message_points_to_the_leased_docker_host(self):         # plan 6: the work runs ON the lease (remote.py), never through an engine reached from here
         with mock.patch.dict(os.environ, {"DOCKER_HOST": "tcp://192.0.2.10:2376"}):
             rc, _out, err = self.run_cmd(FakeDocker(), "up", "--run", RUN, "--compose", "compose.yml")
         self.assertEqual(rc, 4)
-        self.assertIn("remote Docker engine: needs plan 6", err)
+        self.assertIn("run the work on a leased Docker host (remote.py)", err)
         self.assertNotIn("plan 3", err)
+        self.assertNotIn("needs plan 6", err)
 
     def test_refuses_a_remote_context(self):
         class Remote(FakeDocker):
@@ -1494,7 +1495,7 @@ class Sandbox(unittest.TestCase):
         with mock.patch.dict(os.environ, env, clear=True):
             rc, _out, err = self.run_cmd(Remote(), "up", "--run", RUN, "--compose", "compose.yml")
         self.assertEqual(rc, 4)
-        self.assertIn("remote Docker engine: needs plan 6", err)
+        self.assertIn("run the work on a leased Docker host (remote.py)", err)
 
     def test_an_engine_whose_context_cannot_be_read_is_refused_unless_docker_host_says_so(self):
         env = {k: v for k, v in os.environ.items() if k != "DOCKER_HOST"}

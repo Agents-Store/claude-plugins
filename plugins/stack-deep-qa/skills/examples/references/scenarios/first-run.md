@@ -117,6 +117,9 @@ Checks
   mac_ssh           missing  DEEP_QA_MAC_SSH not set
   kvm_ssh           missing  DEEP_QA_KVM_SSH not set
   scaleway          missing  keys not set
+  lease_ssh_key     missing  DEEP_QA_SSH_KEY not set: a leased machine cannot be reached
+  docker_host       missing  no Docker host can be rented: SCW_ACCESS_KEY, SCW_SECRET_KEY, SCW_DEFAULT_PROJECT_ID, DEEP_QA_SSH_KEY not set; no Docker host is open
+  no_open_port      ok       this server opens no port: no container labelled deep-qa.* publishes one, no ssh forward of this plugin runs, no publisher record is open
   git               ok       git found
   state             ok       state folder writable
   guard             ok       guard doctor ok
@@ -129,7 +132,7 @@ Capabilities
   api              unavailable  [-] docker: an engine is needed, Schemathesis, CATS and Hurl run in containers (skill installed)
   mcp              limited      [-] docker: lint and probes only (the Inspector, conformance and the bridge run in containers) (skill installed)
   cli              limited      [-] no Docker (skill installed)
-  telegram         limited      [-] offline layers; the test-DC layer needs TG_TEST_API_ID and TG_TEST_API_HASH (skill installed)
+  telegram         limited      [-] offline layers (code rules, handlers, HTTP and seam cases, Mini App initData); a live account check goes through a driver bound to ~~tg-user (skill installed)
   security-static  unavailable  [-] docker: engine needed for the scanners (skill installed)
   security-dynamic unavailable  [-] docker: an engine is needed, every dynamic scanner runs in a container (skill installed)
 ```

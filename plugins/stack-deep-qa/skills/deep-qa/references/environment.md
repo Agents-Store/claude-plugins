@@ -29,9 +29,10 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" down --run "$RUN"
 1. Docker Compose 2.24.4 or newer. The override below uses the `!override` and `!reset` tags, which older
    versions do not know.
 2. A Docker engine on this machine. A `DOCKER_HOST` that is not `unix://`, or a current context whose endpoint is
-   neither `unix://` nor `npipe://`, exits 4 with `remote Docker engine: needs plan 6`. Until plan 6 the sandbox
-   never drives an engine on another host. A rented machine (`lease.py`, plan 4) is not a remote engine: it runs a device (an Android emulator or an iOS simulator) and its tools over ssh, and the
-   sandbox stays on this machine ([leases](leases.md)).
+   neither `unix://` nor `npipe://`, exits 4 with `remote Docker engine: run the work on a leased Docker host (remote.py)`. The sandbox
+   never drives an engine on another host: the work of a remote session runs ON the leased machine, through `remote.py exec` (`sandbox.py up`, `down` and `reset` included), and this machine opens no port
+   ([remote](remote.md)). A rented machine (`lease.py`, plan 4) is not a remote engine: it runs a device (an Android emulator or an iOS simulator) and its tools over ssh, and the
+   sandbox stays on this machine unless the session is a remote one on a Docker host ([leases](leases.md)).
 3. The pinned `python-slim` image, which runs the forwarder. When it is missing, `up` exits 4 and names
    `provision.py install --tool python-slim`; installing it needs the human's yes.
 4. The project's merged configuration, read twice: `docker compose config --format json` and `docker compose config

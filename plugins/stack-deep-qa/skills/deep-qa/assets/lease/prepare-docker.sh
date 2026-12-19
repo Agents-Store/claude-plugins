@@ -35,9 +35,10 @@ fail() {
 }
 
 # Every apt-get call goes through here. `sudo -n` resets the environment, so the variables that keep apt from asking (a debconf prompt, needrestart) are set with `env` after it, and the
-# dpkg lock is waited for: on a fresh image unattended-upgrades or cloud-init often holds it for minutes.
+# dpkg lock is waited for: on a fresh image unattended-upgrades or cloud-init often holds it for minutes. LC_ALL=C keeps apt's messages in English whatever locale the login has, because
+# apt_update below recognises a lock by its English text.
 apt_get() {
-  sudo -n env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get -o DPkg::Lock::Timeout=300 "$@"
+  sudo -n env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a LC_ALL=C apt-get -o DPkg::Lock::Timeout=300 "$@"
 }
 
 # The package-lists lock is not covered by that option, so `update` is tried again, but only when its own output names a lock; any other failure (a signature, the network) fails at once.
@@ -66,6 +67,13 @@ os_id="$(. "$os_release" && printf '%s' "${ID:-}")"
 # shellcheck source=/dev/null
 os_codename="$(. "$os_release" && printf '%s' "${VERSION_CODENAME:-}")"
 [ "$os_id" = ubuntu ] && [ "$os_codename" = "$SUITE" ] || fail "this script is for Ubuntu 24.04 ($SUITE); this machine is ${os_id:-unknown} ${os_codename:-unknown}"
+
+# ---- the login shell is bash: `remote.py exec` sends `exec -- WORDS` over ssh, and that form is bash's (dash has no `exec --`), so a login on another shell would fail on its first command, long after the rent
+login_shell="$(getent passwd "$(id -un)" | cut -d: -f7)" || login_shell=""
+case "${login_shell##*/}" in
+  bash) ;;
+  *) fail "the login shell of $(id -un) is ${login_shell:-unknown}, not bash: remote.py runs its commands through the login shell and needs bash" ;;
+esac
 
 # ---- what the script itself needs, from the distribution
 apt_update
@@ -144,7 +152,7 @@ compose="${compose#v}"
 [ "$compose" = "$want_compose" ] || fail "Docker Compose is ${compose:-unknown}, pinned $want_compose"
 
 # ---- nothing but sshd listens on a network address (the engine answers on its local socket only). A check that cannot run is a failure, not a pass.
-# Allowed: sshd; systemd alone on port 22 (ssh.socket holds the sockets of a socket-activated sshd until the first connection); and the system resolver on its two loopback addresses
+# Allowed: sshd; systemd on a port that ends in :22, even when sshd is listed beside it (ssh.socket holds the sockets of a socket-activated sshd until the first connection); and the system resolver on its two loopback addresses
 # (systemd-resolve, the name ss cuts at 15 characters; a stock Ubuntu prints the first address with a `%lo` suffix). Everything else is refused, whatever its name.
 listeners="$(sudo -n ss -ltnp)" || fail "the check of what listens could not run"
 unexpected="$(printf '%s\n' "$listeners" | awk '
