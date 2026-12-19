@@ -142,6 +142,22 @@ class Runs(unittest.TestCase):
         self.assertEqual(load_plan(run)["lease"], "lease-1a2b3c4d")
         self.assertEqual(plan_add(run, "web", "still works"), "t01")
 
+    def test_check_engine_judges_a_binding_without_writing_it(self):
+        root = make_project(self, {})
+        run = root / ".deep-qa/runs" / new_run(root, "quick")
+        before = (run / "plan.json").read_bytes()
+        state.check_engine(run, "lease-1a2b3c4d")
+        self.assertEqual((run / "plan.json").read_bytes(), before)                            # nothing was bound
+        state.bind_engine(run, "lease-1a2b3c4d")
+        state.check_engine(run, "lease-1a2b3c4d")
+        with self.assertRaises(ValueError):
+            state.check_engine(run, "lease-other")
+        with self.assertRaises(ValueError):
+            state.check_engine(run, "Bad Lease")
+        (run / "plan.json").unlink()
+        with self.assertRaises(ValueError):
+            state.check_engine(run, "lease-1a2b3c4d")
+
     def test_cli_new_run_and_bind_take_the_lease(self):
         root = make_project(self, {})
         made = sp(root, "new-run", "--mode", "quick", "--lease", "lease-1a2b3c4d")

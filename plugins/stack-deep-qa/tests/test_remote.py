@@ -240,6 +240,101 @@ class Push(RemoteBase):
         self.assertIn("scope-unconfirmed", scan.stdout + scan.stderr)
 
 
+    def test_push_without_a_plan_is_an_input_error_and_sends_nothing(self):
+        (self.root / ".deep-qa/runs" / self.run_id / "plan.json").unlink()
+        done = self.remote("push", "--lease", LEASE, "--project", str(self.root))
+        self.assertEqual(done.returncode, 2, done.stderr)
+        self.assertNotIn("Traceback", done.stderr)
+        self.assertIn("plan.json", done.stderr)
+        self.assertIn(self.run_id, done.stderr)                                              # it says which run has no plan, in the push's own words
+        self.assertEqual((self.pushes, self.spawns), ([], []))
+
+    def test_a_push_that_fails_part_way_leaves_the_run_unbound(self):
+        calls = []
+
+        def failing(tar_argv, ssh_argv, timeout, env):
+            calls.append(1)
+            return (0, "") if len(calls) == 1 else (1, "connection reset")
+
+        with mock.patch.object(lease, "PUSH", failing):
+            done = self.remote("push", "--lease", LEASE, "--project", str(self.root))
+        self.assertEqual(done.returncode, 4, done.stderr)
+        self.assertEqual(len(calls), 2)                                                      # the project went, the plugin did not
+        plan = json.loads((self.root / ".deep-qa/runs" / self.run_id / "plan.json").read_text())
+        self.assertNotIn("lease", plan)
+        self.assertNotIn("engine", plan)
+        self.push_ok()                                                                       # and the run can still be pushed, bound once everything was sent
+        plan = json.loads((self.root / ".deep-qa/runs" / self.run_id / "plan.json").read_text())
+        self.assertEqual((plan["lease"], plan["engine"]), (LEASE, "ssh"))
+
+    def test_a_run_bound_to_another_lease_is_refused_before_anything_is_sent(self):
+        state.bind_engine(self.root / ".deep-qa/runs" / self.run_id, "lease-99999999")
+        done = self.remote("push", "--lease", LEASE, "--project", str(self.root))
+        self.assertEqual(done.returncode, 2, done.stderr)
+        self.assertEqual((self.pushes, self.spawns), ([], []))
+
+
+class PushWithoutGit(RemoteBase):
+    """A marketplace install copies the plugin without its `.git`."""
+
+    def setUp(self):
+        super().setUp()
+        self.installed = Path(tempfile.mkdtemp(prefix="deepqa-installed-"))
+        self.addCleanup(shutil.rmtree, str(self.installed), True)
+        self.plugin = self.installed / "plugin"
+        shutil.copytree(str(self.plugin_repo), str(self.plugin), ignore=shutil.ignore_patterns(".git"))
+        (self.plugin / "skills/deep-qa/scripts/__pycache__").mkdir()
+        (self.plugin / "skills/deep-qa/scripts/__pycache__/x.cpython-310.pyc").write_bytes(b"\0compiled")
+        (self.plugin / "skills/deep-qa/scripts/stray.pyc").write_bytes(b"\0compiled")
+        (self.plugin / ".git").mkdir()
+        (self.plugin / ".git/HEAD").write_text("not a repository\n")
+        patcher = mock.patch.object(remote, "PLUGIN_ROOT", self.plugin)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def identity(self):
+        """The documented identity, worked out here from the definition: sorted paths, each with its mode and the sha256 of its content."""
+        import hashlib
+        entries = []
+        for path in sorted(p for p in self.plugin.rglob("*") if p.is_file()):
+            rel = path.relative_to(self.plugin).as_posix()
+            if ".git" in rel.split("/") or "__pycache__" in rel.split("/") or rel.endswith(".pyc"):
+                continue
+            mode = 0o755 if os.stat(str(path)).st_mode & 0o111 else 0o644
+            entries.append([rel, "%04o" % mode, hashlib.sha256(path.read_bytes()).hexdigest()])
+        return "sha256:" + hashlib.sha256(json.dumps(entries, separators=(",", ":"), ensure_ascii=True).encode("ascii")).hexdigest()
+
+    def test_a_plugin_without_git_is_sent_and_gets_a_content_identity(self):
+        first = self.push_ok()
+        self.assertRegex(first["plugin_sha"], r"^sha256:[0-9a-f]{64}$")
+        self.assertEqual(first["plugin_sha"], self.identity())
+        self.assertEqual(self.push_ok()["plugin_sha"], first["plugin_sha"])                  # stable across two pushes
+        sent = self.base / "plugin"
+        self.assertTrue((sent / "skills/deep-qa/scripts/remote.py").is_file())
+        self.assertTrue((sent / "README.md").is_file())
+        names = self.tree(sent)
+        self.assertFalse([n for n in names if ".git" in n.split("/") or "__pycache__" in n.split("/") or n.endswith(".pyc")], names)
+        notes = [e for e in ledger.read(self.root / ".deep-qa/runs" / self.run_id / "ledger.jsonl") if e["event"] == "note"]
+        self.assertEqual(notes[0]["detail"]["plugin_sha"], first["plugin_sha"])
+        (self.plugin / "README.md").write_text("changed\n")
+        self.assertNotEqual(self.push_ok()["plugin_sha"], first["plugin_sha"])               # the identity follows the content
+
+    def test_a_link_in_a_plugin_without_git_is_refused_and_nothing_is_sent(self):
+        os.symlink("README.md", str(self.plugin / "skills/link.md"))
+        done = self.remote("push", "--lease", LEASE, "--project", str(self.root))
+        self.assertEqual(done.returncode, 2, done.stderr)
+        self.assertIn("link.md", done.stderr)
+        self.assertEqual((self.pushes, self.spawns), ([], []))
+        plan = json.loads((self.root / ".deep-qa/runs" / self.run_id / "plan.json").read_text())
+        self.assertNotIn("lease", plan)
+
+    def test_a_fifo_in_a_plugin_without_git_is_refused(self):
+        os.mkfifo(str(self.plugin / "skills/pipe"))
+        done = self.remote("push", "--lease", LEASE, "--project", str(self.root))
+        self.assertEqual(done.returncode, 2, done.stderr)
+        self.assertEqual(self.pushes, [])
+
+
 class Secrets(RemoteBase):
     VALUE = "demo token with 'quotes', $dollar and `ticks`\nsecond line"
 
@@ -299,6 +394,31 @@ class Secrets(RemoteBase):
             self.assertEqual(done.returncode, 2, (names, done.stderr))
         self.assertEqual((self.spawns, self.pushes), ([], []))
 
+    def test_secrets_refuse_a_name_that_changes_how_the_remote_command_runs(self):
+        value = "demo-value-that-must-not-be-echoed"
+        classes = {"shell": ("PATH", "path", "HOME", "SHELL", "IFS", "ENV", "BASH_ENV", "PS4", "PROMPT_COMMAND", "SHELLOPTS", "BASHOPTS", "CDPATH", "GLOBIGNORE", "TMPDIR", "bash_func_x"),
+                   "loader": ("LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "ld_audit"),
+                   "interpreter": ("PYTHONPATH", "PYTHONSTARTUP", "NODE_OPTIONS", "NODE_PATH", "PERL5LIB", "PERL5OPT", "RUBYOPT", "RUBYLIB", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS"),
+                   "git": ("GIT_SSH_COMMAND", "GIT_DIR", "git_config_global"),
+                   "docker": ("DOCKER_HOST", "DOCKER_CONFIG"),
+                   "ssh": ("SSH_AUTH_SOCK", "SSH_ASKPASS"),
+                   "plugin": ("DEEP_QA_PLUGIN", "DEEP_QA_ANYTHING", "deep_qa_plugin"),
+                   "renter": ("SCW_SECRET_KEY", "scw_access_key")}
+        for kind, names in classes.items():
+            for name in names:
+                done = self.remote("secrets", "--lease", LEASE, "--names", name, "--yes", env={name: value})
+                self.assertEqual(done.returncode, 2, (kind, name, done.stderr))
+                self.assertIn(name, done.stderr)                                             # the refusal names the variable,
+                self.assertNotIn(value, done.stdout + done.stderr)                           # never its value
+        self.assertEqual((self.spawns, self.pushes), ([], []))
+        self.assertFalse((self.base / "secrets.env").exists())
+
+    def test_secrets_still_send_the_names_an_application_uses(self):
+        names = ("NODE_ENV", "DATABASE_URL", "DEMO_ADMIN_PASSWORD", "LDAP_URL", "APP_PATH", "SSHD_PORT_LABEL")
+        done = self.remote("secrets", "--lease", LEASE, "--names", ",".join(names), "--yes", env={n: "demo-%s" % n.lower() for n in names})
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads(done.stdout)["sent"], list(names))
+
     def test_a_placeholder_that_only_looks_like_a_key_is_not_production_shaped(self):
         self.assertFalse(secrets_scrub.production_shaped(fragments("sk_", "live_", "x" * 24)))
         self.assertFalse(secrets_scrub.production_shaped(fragments("sk_", "test_", "A1b2C3d4E5f6G7h8I9j0K1l2")))
@@ -329,7 +449,7 @@ class Exec(RemoteBase):
         nasty = ["a b", "x; touch pwned", "$(touch pwned2)", "`touch pwned3`", "it's", 'say "hi"', "*", "a\nb", "&& echo no", ""]
         done = self.exec_("printf", "<%s>", *nasty)
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(done.stdout, "".join("<%s>" % w for w in nasty).replace("\n", "\n") + "\n")
+        self.assertEqual(done.stdout, "".join("<%s>" % w for w in nasty) + "\n")
         self.assertEqual([p for p in self.home.rglob("pwned*")], [])
         command = self.spawns[-1][-1]
         for word in nasty[1:4]:
@@ -344,7 +464,6 @@ class Exec(RemoteBase):
         self.assertEqual(shown.stdout.strip(), expected)
 
     def test_exec_runs_in_the_remote_project_with_stdin_closed(self):
-        self.push_ok()
         self.assertEqual(self.exec_("pwd").stdout.strip(), str(self.base / "project"))
         self.assertEqual(self.exec_("cat").returncode, 0)                                    # standard input is closed, so `cat` ends at once instead of waiting
         self.assertEqual(self.exec_("sh", "-c", "test -f app.py").returncode, 0)
@@ -367,6 +486,54 @@ class Exec(RemoteBase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertNotIn(value, done.stdout + done.stderr)
         self.assertIn("token is", done.stdout)
+
+    ROLE_SCOPE = SCOPE + "roles:\n  - name: admin\n    username: ${DEMO_ROLE_USER}\n    secret: ${DEMO_ROLE_SECRET}\n"
+
+    def long_line(self, text):
+        """`text` as the one line a remote command prints, written to a file on the machine so that no argument limit gets in the way."""
+        (self.home / "long.txt").write_bytes(text.encode("utf-8"))
+        return self.exec_("cat", str(self.home / "long.txt"), env={"DEMO_ROLE_USER": "demo-user-name", "DEMO_ROLE_SECRET": self.SECRET})
+
+    SECRET = "demo-role-secret-value-1234"
+
+    def role_scope(self):
+        state.init_state(self.root)
+        (self.root / ".deep-qa/scope.yml").write_text(self.ROLE_SCOPE)
+
+    def test_a_secret_across_the_old_line_boundary_never_appears(self):
+        self.role_scope()
+        cut = remote.LINE_CAP - 10
+        done = self.long_line("x" * cut + self.SECRET + "y" * 200 + "\nnext line\n")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        output = done.stdout + done.stderr
+        self.assertNotIn(self.SECRET[:10], output)                                           # neither half of the value is printed
+        self.assertNotIn(self.SECRET[10:], output)
+        self.assertNotIn("xxxxxxxx", output)                                                 # an over-long line is not printed in pieces at all
+        self.assertEqual(done.stdout.count("\n"), 2, done.stdout)                           # one marker line, then the line after it
+        self.assertIn("stdout", done.stdout.splitlines()[0])
+        self.assertIn(str(cut + len(self.SECRET) + 200), done.stdout.splitlines()[0])        # the marker says how many bytes were dropped (the newline is not one)
+        self.assertEqual(done.stdout.splitlines()[1], "next line")
+
+    def test_an_escape_sequence_across_the_old_line_boundary_never_appears(self):
+        self.role_scope()
+        cut = remote.LINE_CAP - 3
+        done = self.long_line("x" * cut + "\x1b]52;c;QUFBQUFBQQ==\x07" + "tail\n")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertNotIn("QUFBQUFBQQ", done.stdout + done.stderr)
+        self.assertNotRegex(done.stdout, "[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+        self.assertEqual(done.stdout.count("\n"), 1, done.stdout)
+
+    def test_an_over_long_line_on_standard_error_is_named_as_such(self):
+        done = self.exec_("sh", "-c", "head -c %d /dev/zero | tr '\\0' z >&2; echo >&2; echo fine" % (remote.LINE_CAP * 3))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("stderr", done.stderr)
+        self.assertNotIn("zzzz", done.stderr)
+        self.assertEqual(done.stdout, "fine\n")
+
+    def test_lines_up_to_the_cap_are_printed_whole(self):
+        edge = "e" * (remote.LINE_CAP - 1)
+        done = self.long_line(edge + "\nshort\nno newline at the end")
+        self.assertEqual(done.stdout, edge + "\nshort\nno newline at the end\n")
 
     def test_exec_logs_the_command_name_and_the_exit_code_only(self):
         self.exec_("sh", "-c", "echo hidden-argument-text; exit 3")
@@ -447,6 +614,12 @@ class Status(RemoteBase):
         self.assertGreater(shown["disk"]["total_kb"], 0)
         self.assertEqual(set(shown["containers"]), {"run", "tool"})
         self.assertNotIn("ip", shown["lease"])
+
+    def test_status_of_a_fresh_lease_still_reports_the_disk(self):
+        self.assertFalse(self.base.exists())                                                 # nothing was pushed: there is no deep-qa-run folder yet
+        shown = json.loads(self.remote("status", "--lease", LEASE).stdout)
+        self.assertIsInstance(shown["disk"]["free_kb"], int)
+        self.assertGreater(shown["disk"]["total_kb"], 0)
 
     def test_status_counts_the_labelled_containers_a_docker_answers_with(self):
         fake = self.home / "bin"
@@ -549,6 +722,43 @@ class Pull(RemoteBase):
         self.assertIn("link", done.stderr)
         self.assertFalse(self.pulled(run).exists())
         self.assertEqual(os.listdir(str(self.pulled(run).parent)), [])                       # the staging folder is gone too
+
+    def crafted(self, members):
+        path = self.home / "crafted.tar"
+        path.write_bytes(self.archive_of(members))
+        self.spawn_hook = lambda command: "cat %s" % path if "tar -cf -" in command else None
+
+    def test_pull_refuses_links_absolute_paths_and_overwrites(self):
+        remote_root = self.root / ".deep-qa/remote"
+        parent = self.pulled("x").parent
+        # a link in the run folder, on the machine
+        run, folder = self.make_remote_run()
+        os.symlink("report.md", str(folder / "evidence/link"))
+        done = self.pull(run)
+        self.assertEqual(done.returncode, 4, done.stderr)
+        self.assertIn("link", done.stderr)
+        self.assertFalse(self.pulled(run).exists())
+        self.assertEqual(os.listdir(str(parent)), [])
+        # a member with an absolute path, sent by a hostile machine
+        target = remote_root / "absolute-escape.txt"
+        self.crafted([(self.run_id + "/", tarfile.DIRTYPE, None), (self.run_id + "/fine.txt", tarfile.REGTYPE, b"fine"), (str(target), tarfile.REGTYPE, b"bad")])
+        done = self.pull(self.run_id)
+        self.assertEqual(done.returncode, 4, done.stderr)
+        self.assertFalse(target.exists())
+        self.assertFalse(self.pulled(self.run_id).exists())
+        self.assertEqual(os.listdir(str(parent)), [])
+        # a pull into a run that is already here
+        self.spawn_hook = None
+        kept = self.pulled(run)
+        kept.mkdir(parents=True)
+        (kept / "mine.txt").write_text("keep me\n")
+        count = len(self.spawns)
+        done = self.pull(run)
+        self.assertEqual(done.returncode, 2, done.stderr)
+        self.assertEqual(self.tree(kept), ["mine.txt"])
+        self.assertEqual((kept / "mine.txt").read_text(), "keep me\n")
+        self.assertEqual(len(self.spawns), count)
+        self.assertEqual(os.listdir(str(parent)), [run])
 
     def test_pull_refuses_an_invalid_run_id_before_asking_the_machine(self):
         for run in ("../x", "20261218-101500", "x", "20261218-101500-ABCD"):

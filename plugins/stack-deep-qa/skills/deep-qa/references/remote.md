@@ -26,30 +26,34 @@ Every subcommand takes `--lease ID` and refuses a lease that is not in this proj
 | Path | What |
 |---|---|
 | `project/` | the project, as `git archive HEAD` made it |
-| `plugin/` | the plugin, as `git archive HEAD` of its checkout made it |
+| `plugin/` | the plugin: `git archive HEAD` of its checkout, or, for an install without git, its regular files |
 | `secrets.env` | the values `secrets` wrote, mode 0600 |
 | `project/.deep-qa/` | the guard's state on the machine: the run, its ledger and its confirmation are made there |
 
 ## `push`
 
-- Sends `git archive HEAD` of the project and of the plugin through `tar | ssh`, and prints `{"lease", "project_sha", "plugin_sha", "bytes"}`. Both need a git work tree with a commit; the plugin is sent at the commit of its checkout.
+- Sends the project and the plugin through `tar | ssh`, and prints `{"lease", "project_sha", "plugin_sha", "bytes"}`. The project needs a git work tree with a commit and is sent as `git archive HEAD`.
+- **The plugin.** When the plugin's folder is its own git checkout, it is sent as `git archive HEAD` and `plugin_sha` is that commit. A plugin installed from a marketplace has no `.git`: then the plugin folder's regular files are sent (`.git`, `__pycache__` and `*.pyc` are skipped; a link, a device or a fifo anywhere in it is refused, exit 2, and nothing is sent) and `plugin_sha` is `sha256:<hex>` of a canonical listing: the JSON array of `[path, mode, sha256 of the content]` of every file, sorted by path, the mode being `0755` for an executable file and `0644` otherwise. The same content gives the same identity on every push.
 - **Only what git archives leaves.** A project with a file that is neither tracked nor ignored is refused (exit 2) and nothing is sent: commit it or ignore it. A tracked file that differs from `HEAD` is not sent in its edited form; the commit is what runs.
 - `.deep-qa/` never travels with the project. `--state` sends exactly `.deep-qa/scope.yml`, mode 0600, and nothing else from it: no `cache/`, `leases/`, `approvals/` or `runs/`. A second `push` replaces the project's files and keeps the runs already made on the machine.
 - A push without the confirmed scope is safe by construction: the run and its confirmation are made ON the machine, so its guard asks for anything above `observe` until a human confirms there. The controller runs `state.py new-run` and `qa_guard.py scope confirm` through `exec`, in its own session, so the hook's ask reaches the owner.
-- It records the lease and the engine (`ssh`) on the local run (`state.py bind`), and refuses a run that is bound to another lease.
+- It records the lease and the engine (`ssh`) on the local run (`state.py bind`) **after every archive was sent**: a push that failed part way leaves the run unbound. A run that is bound to another lease, or that has no readable `plan.json`, is refused (exit 2) before anything is sent.
 
 ## `secrets`
 
 - Reads the named variables from **this command's environment** and writes them to `secrets.env` on the machine, over ssh standard input. A value is never an argument, never printed, never in the ledger (which holds the names only).
 - **Consent.** Without `--yes` it prints the names it would send and exits 3. `--yes` is the human's consent to put those values on a rented machine.
 - **No production secret reaches a lease.** A value with the shape of a live credential (`secrets_scrub.production_shaped`: a live Stripe key, a Telegram bot token, the table of vendor formats of the repository's scrub, a JWT, a private key) is refused, and so are this plugin's own credentials (`SCW_*`, `DEEP_QA_SSH_KEY`). The refusal names the variable, never the value.
+- **A name that changes how a command runs is refused** (compared without regard to case): `PATH`, `HOME`, `SHELL`, `IFS`, `ENV`, `BASH_ENV`, `PS4`, `PROMPT_COMMAND`, `SHELLOPTS`, `BASHOPTS`, `CDPATH`, `GLOBIGNORE`, `TMPDIR`, `NODE_OPTIONS`, `NODE_PATH`, `PERL5LIB`, `PERL5OPT`, `RUBYOPT`, `RUBYLIB`, `JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS`, and every name that starts with `LD_`, `DYLD_`, `PYTHON`, `GIT_`, `DOCKER_`, `SSH_`, `DEEP_QA_`, `SCW_` or `BASH_FUNC_`. Names an application uses (`NODE_ENV`, `DATABASE_URL`) pass.
 - `exec --with-secrets` loads the file into that one command's environment.
+- **Only generated or demo values go to a lease.** No production secret reaches a lease: that is the plan's rule, and the shape check above catches only the formats it knows. Use a demo account's password or a key made for this run.
+- **The values loaded by `--with-secrets` are not scrubbed from `exec` output.** What `exec` hides are the secret values that the project's scope names (`${VAR}` of a role) in this machine's environment; a value that only `secrets.env` holds can appear in what a command prints, so a command that prints its environment must not be run with `--with-secrets`.
 
 ## `exec`
 
 - Runs the command in `project/` with `DEEP_QA_PLUGIN` set to the remote plugin's path and standard input closed. The exit code is the command's own (255 is ssh's; 97 means the project folder is missing, 98 that `--with-secrets` found no `secrets.env`).
 - **It takes an argument list.** Every word is quoted with `shlex.quote`; a raw string never reaches the remote shell, so `;`, `$(...)` and quotes in a word stay data. The word `{PLUGIN}`, anywhere in an argument, is replaced by the remote plugin's absolute path before the word is quoted (`{PLUGIN}/skills/deep-qa/scripts/state.py`). Type it as it is: a `$DEEP_QA_PLUGIN` typed here would be expanded by this machine's shell, not the remote one.
-- **Everything it prints is untrusted.** Every line of the remote output, standard error included, passes `termtext.clean` (escape sequences, OSC 52 and OSC 8 links, controls and invisible characters become visible tokens) and has the scope's secret values hidden.
+- **Everything it prints is untrusted.** Every line of the remote output, standard error included, passes `termtext.clean` (escape sequences, OSC 52 and OSC 8 links, controls and invisible characters become visible tokens) and has the scope's secret values hidden. A line is cleaned whole: one longer than 64 KiB is never printed in pieces (a value or an escape sequence could straddle the cut), it is read to its end and replaced by one marker line that names the stream and says how many bytes were dropped.
 - The run's ledger on this machine gets one note: the command's name (not its arguments), the number of words, whether secrets were loaded and the exit code.
 
 ## `pull`
@@ -60,7 +64,7 @@ Every subcommand takes `--lease ID` and refuses a lease that is not in this proj
 
 ## `status`
 
-Prints the lease record (without its address), the machine's free and total disk, and the count of containers labelled `deep-qa.run` and `deep-qa.tool` (`null` when Docker did not answer). Run it before and after a session; the machine is deleted with `lease.py delete` when the session ends.
+Prints the lease record (without its address), the machine's free and total disk (of `~/deep-qa-run` once it exists, of the home folder before the first push), and the count of containers labelled `deep-qa.run` and `deep-qa.tool` (`null` when Docker did not answer). Run it before and after a session; the machine is deleted with `lease.py delete` when the session ends.
 
 ## Exit codes
 

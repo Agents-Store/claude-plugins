@@ -169,6 +169,15 @@ def new_run(root: Path, mode: str, *, clock: Callable[[], float] = time.time, le
     return run_id
 
 
+def check_engine(run_dir: Path, lease: str, engine: str = "ssh") -> None:
+    """What `bind_engine` would refuse, without writing: ValueError when the run has no readable plan, InputError when it is bound to another lease or engine. `remote.py push` asks this before it
+    sends anything and binds only when everything was sent."""
+    lease, engine = _check_binding(lease, engine)
+    held = load_plan(run_dir)
+    if (held.get("lease"), held.get("engine")) not in ((None, None), (lease, engine)):
+        raise InputError("the run is already bound to another lease or engine")
+
+
 def bind_engine(run_dir: Path, lease: str, engine: str = "ssh") -> dict:
     """Record on a run's plan that it works on the Docker host of `lease` (`remote.py push` does this before anything is sent). Binding the same lease again changes nothing; a run that is already
     bound to another lease or engine is InputError: its containers are labelled in one engine only, and a `down` or `reset` that looked at the other one would find nothing and report a clean

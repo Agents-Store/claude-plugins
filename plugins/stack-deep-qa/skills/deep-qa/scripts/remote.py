@@ -4,7 +4,7 @@ A Docker host (`lease.py create --purpose docker-host`) is a rented machine whos
 work runs ON the lease. This script moves the project and the plugin there, runs the plugin's commands there over ssh, and fetches the run folder when it is done. The guard, its ledger
 and the sandbox all run on the lease, so every port stays there.
 
-    remote.py push    --lease ID --project DIR [--state]     the project's and the plugin's `git archive HEAD`, through `tar | ssh`
+    remote.py push    --lease ID --project DIR [--state]     the project's `git archive HEAD` and the plugin (`git archive HEAD`, or its regular files when installed without git), through `tar | ssh`
     remote.py secrets --lease ID --names A,B [--yes]          the named variables of THIS command's environment, into `secrets.env` (mode 0600) over ssh stdin
     remote.py exec    --lease ID [--with-secrets] -- CMD...   CMD in the remote project, stdin closed, every output line cleaned, the exit code passed through
     remote.py pull    --lease ID --run RUN                    the run folder, into a new folder of the project's `.deep-qa/remote/<lease>`, safely unpacked, its ledger verified
@@ -17,9 +17,9 @@ The remote layout is `~/deep-qa-run/<lease>/{project,plugin,secrets.env}` under 
 - `push` sends only what `git archive HEAD` holds, and refuses a project with untracked files. `.deep-qa/` never travels with the project; `--state` sends exactly `.deep-qa/scope.yml`
   (mode 0600) and nothing else from it, so the run and its confirmation are made on the lease (`exec -- ... state.py new-run`, `qa_guard.py scope confirm`) in the controller's own session.
 - `secrets` is a consent step: without `--yes` it prints the names it would send and exits 3. A value that has the shape of a live credential (`secrets_scrub.production_shaped`) is
-  refused, and so are the names of this plugin's own credentials (`SCW_*`, `DEEP_QA_SSH_KEY`). Values travel on ssh's standard input only, never in an argument, a log or the ledger.
+  refused, and so is a name that changes how a command runs (`PATH`, `LD_*`, `GIT_*`, `DOCKER_*`, `SSH_*`, `DEEP_QA_*`, `SCW_*`, ...). Values travel on ssh's standard input only, never in an argument, a log or the ledger.
 - `exec` takes an argument list and quotes every word with `shlex.quote`; it never hands a raw string to the remote shell. The word `{PLUGIN}` inside an argument is replaced by the
-  remote plugin's path first (`DEEP_QA_PLUGIN` holds it too). All that the target and the remote machine print is untrusted: each line goes through `termtext.clean`.
+  remote plugin's path first (`DEEP_QA_PLUGIN` holds it too). All that the target and the remote machine print is untrusted: each line goes through `termtext.clean`, and one longer than 64 KiB is replaced by a marker line.
 - `pull` unpacks with explicit member checks (regular files and folders only: no link, device, absolute or `..` path; a size cap per file and in total), into a new folder that must not
   exist, and verifies the pulled ledger with the guard's own `ledger.verify`. A chain that does not verify writes `incomplete.json` beside the run and exits 5.
 
@@ -33,6 +33,7 @@ import sys
 sys.dont_write_bytecode = True
 
 import argparse
+import hashlib
 import io
 import json
 import os
@@ -92,8 +93,15 @@ _NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}", re.ASCII)
 _HOME_RE = re.compile(r"/[A-Za-z0-9._/+@=-]{1,300}", re.ASCII)
 _SHA_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", re.ASCII)
 MAX_NAMES = 50
-REFUSED_NAME_PREFIXES = ("SCW_",)              # the machine renter's credentials never go to a machine it rented
-REFUSED_NAMES = (lease.SSH_KEY_VAR,)
+# A secret is sourced with `set -a` into the one command that asks for it, so a name that changes how that command runs is a way to run something else. Compared in upper case.
+REFUSED_NAME_PREFIXES = ("SCW_",                # the machine renter's credentials never go to a machine it rented
+                         "LD_", "DYLD_",        # the dynamic loader
+                         "PYTHON",              # the interpreters' own switches (PYTHONPATH, PYTHONSTARTUP, ...)
+                         "GIT_", "DOCKER_", "SSH_",
+                         "DEEP_QA_",            # this plugin's own settings
+                         "BASH_FUNC_")          # exported shell functions
+REFUSED_NAMES = frozenset((lease.SSH_KEY_VAR.upper(), "PATH", "HOME", "SHELL", "IFS", "ENV", "BASH_ENV", "PS4", "PROMPT_COMMAND", "SHELLOPTS", "BASHOPTS", "CDPATH", "GLOBIGNORE", "TMPDIR",
+                           "NODE_OPTIONS", "NODE_PATH", "PERL5LIB", "PERL5OPT", "RUBYOPT", "RUBYLIB", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS"))
 
 # ---------------------------------------------------------------- patchable seams (a test never starts ssh)
 
@@ -225,6 +233,75 @@ def _archive(folder: Path, target: Path, *pathspec: str) -> int:
     return size
 
 
+# ---------------------------------------------------------------- the plugin without git
+
+PLUGIN_SKIP_DIRS = frozenset((".git", "__pycache__"))
+PLUGIN_SKIP_SUFFIX = (".pyc",)
+PLUGIN_TRACKED_FILE = "skills/deep-qa/scripts/remote.py"     # the plugin's own checkout tracks this file; an install copied out of a marketplace has no `.git`, or sits in somebody else's repository
+
+
+def _plugin_is_checkout(folder: Path) -> bool:
+    code, _out, _err = _git(folder, "ls-files", "--error-unmatch", "--", PLUGIN_TRACKED_FILE)
+    return code == 0
+
+
+def _plugin_files(folder: Path) -> List[Tuple[str, str]]:
+    """`(relative path, absolute path)` of every regular file of an installed plugin, sorted; `.git`, `__pycache__` and `*.pyc` are skipped. A link, a device or any other kind of entry is refused."""
+    found: List[Tuple[str, str]] = []
+    for here, dirs, files in os.walk(str(folder), followlinks=False):
+        kept = []
+        for name in sorted(dirs):
+            full = os.path.join(here, name)
+            if name in PLUGIN_SKIP_DIRS:
+                continue
+            if os.path.islink(full):
+                raise Stop(2, "refused: the plugin folder holds a link (%s): only regular files are sent" % plain_text(os.path.relpath(full, str(folder)), 120))
+            kept.append(name)
+        dirs[:] = kept
+        for name in sorted(files):
+            full = os.path.join(here, name)
+            rel = os.path.relpath(full, str(folder)).replace(os.sep, "/")
+            if name.endswith(PLUGIN_SKIP_SUFFIX):
+                continue
+            info = os.lstat(full)
+            if not stat.S_ISREG(info.st_mode):
+                raise Stop(2, "refused: the plugin folder holds %s that is not a regular file: only regular files are sent" % plain_text(rel, 120))
+            found.append((rel, full))
+    found.sort()
+    return found
+
+
+def _pack_plugin(folder: Path, target: Path) -> Tuple[str, int]:
+    """A tar archive of an installed plugin without `.git`, and its identity: `sha256:` plus the sha256 of the canonical listing, which is the JSON array of `[path, mode, sha256 of the content]`
+    of every file, sorted by path, the mode being 0755 for a file that anyone can execute and 0644 otherwise. Two installs of the same content have the same identity."""
+    listing: List[List[str]] = []
+    total = 0
+    with tarfile.open(str(target), "w", format=tarfile.PAX_FORMAT) as archive:
+        for rel, full in _plugin_files(folder):
+            try:
+                fd = os.open(full, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+            except OSError:
+                raise Stop(2, "refused: %s of the plugin folder cannot be read as a plain file" % plain_text(rel, 120)) from None
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode):
+                    raise Stop(2, "refused: %s of the plugin folder is not a regular file" % plain_text(rel, 120))
+                total += info.st_size
+                if total > MAX_ARCHIVE_BYTES:
+                    raise Stop(2, "the plugin is larger than %d MiB: it is not copied" % (MAX_ARCHIVE_BYTES >> 20))
+                with os.fdopen(os.dup(fd), "rb") as handle:
+                    data = handle.read()
+            finally:
+                os.close(fd)
+            mode = 0o755 if info.st_mode & 0o111 else 0o644
+            listing.append([rel, "%04o" % mode, hashlib.sha256(data).hexdigest()])
+            member = tarfile.TarInfo(rel)
+            member.size, member.mode, member.mtime, member.uid, member.gid, member.uname, member.gname = len(data), mode, 0, 0, 0, "", ""
+            archive.addfile(member, io.BytesIO(data))
+    identity = "sha256:" + hashlib.sha256(json.dumps(listing, separators=(",", ":"), ensure_ascii=True).encode("ascii")).hexdigest()
+    return identity, os.stat(str(target)).st_size
+
+
 # ---------------------------------------------------------------- push
 
 def _read_scope(project: Path) -> bytes:
@@ -271,23 +348,31 @@ def cmd_push(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
     if not project.is_dir():
         raise Stop(2, "--project is not a directory")
     project_sha = _head(project, "the project")
-    plugin_sha = _head(PLUGIN_ROOT, "the plugin")
+    checkout = _plugin_is_checkout(PLUGIN_ROOT)
+    plugin_sha = _head(PLUGIN_ROOT, "the plugin") if checkout else None
     loose = _untracked(project)
     if loose:
         raise Stop(2, "refused: %d file(s) of the project are neither tracked nor ignored, and only `git archive HEAD` is sent: commit them or ignore them (%s%s)"
                    % (len(loose), ", ".join(loose[:5]), ", ..." if len(loose) > 5 else ""))
     scope = _read_scope(project) if args.state else None
     base = _base(args.lease)
+    run_dir = paths.run_dir(root, str(rec["run_id"]))
     try:
-        state_mod.bind_engine(paths.run_dir(root, str(rec["run_id"])), args.lease, "ssh")         # before anything leaves: a run bound to another engine is refused here
+        state_mod.check_engine(run_dir, args.lease, "ssh")                    # before anything leaves: a run bound to another engine is refused here, a run without a plan too
     except state_mod.InputError as exc:
         raise Stop(2, str(exc))
+    except ValueError:
+        raise Stop(2, "the run %s has no readable plan.json: make the run again with state.py new-run" % plain_text(str(rec["run_id"]), 40)) from None
     sent = 0
     with tempfile.TemporaryDirectory(prefix="deepqa-push-") as scratch:
         folder = Path(scratch)
         project_tar, plugin_tar, scope_tar = folder / "project.tar", folder / "plugin.tar", folder / "scope.tar"
         sent += _archive(project, project_tar, ".", ":(exclude).deep-qa")
-        sent += _archive(PLUGIN_ROOT, plugin_tar)
+        if checkout:
+            sent += _archive(PLUGIN_ROOT, plugin_tar)
+        else:
+            plugin_sha, plugin_size = _pack_plugin(PLUGIN_ROOT, plugin_tar)
+            sent += plugin_size
         _send(root, rec, environ, project_tar,
               "mkdir -p {b}/{p} && find {b}/{p} -mindepth 1 -maxdepth 1 ! -name .deep-qa -exec rm -rf {{}} + && tar -xf - -C {b}/{p}".format(b=base, p=PROJECT), "the project")
         _send(root, rec, environ, plugin_tar, "rm -rf {b}/{g} && mkdir -p {b}/{g} && tar -xf - -C {b}/{g}".format(b=base, g=PLUGIN), "the plugin")
@@ -296,6 +381,12 @@ def cmd_push(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
             folder_state = "{b}/{p}/.deep-qa".format(b=base, p=PROJECT)
             _send(root, rec, environ, scope_tar,
                   "umask 077 && mkdir -p {d} && chmod 700 {d} && tar -xf - -C {d} --no-same-permissions && chmod 600 {d}/scope.yml".format(d=folder_state), "the scope")
+    try:
+        state_mod.bind_engine(run_dir, args.lease, "ssh")                      # only now: every archive was sent
+    except state_mod.InputError as exc:
+        raise Stop(2, str(exc))
+    except ValueError:
+        raise Stop(2, "the run %s has no readable plan.json: make the run again with state.py new-run" % plain_text(str(rec["run_id"]), 40)) from None
     detail = {"remote": "push", "lease": args.lease, "project_sha": project_sha, "plugin_sha": plugin_sha, "bytes": sent, "state": scope is not None}
     _note(root, rec, detail)
     shown: Dict[str, Any] = {"lease": args.lease, "project_sha": project_sha, "plugin_sha": plugin_sha, "bytes": sent}
@@ -313,8 +404,8 @@ def cmd_secrets(args: argparse.Namespace, root: Path, environ: Mapping[str, str]
     if not names or len(names) > MAX_NAMES or len(set(names)) != len(names) or any(_NAME_RE.fullmatch(n) is None for n in names):
         raise Stop(2, "--names is a comma-separated list of 1 to %d distinct variable names" % MAX_NAMES)
     for name in names:
-        if name in REFUSED_NAMES or name.startswith(REFUSED_NAME_PREFIXES):
-            raise Stop(2, "refused: %s is a credential of this plugin's own and never goes to a rented machine" % name)
+        if name.upper() in REFUSED_NAMES or name.upper().startswith(REFUSED_NAME_PREFIXES):
+            raise Stop(2, "refused: %s is a credential of this plugin's own or a setting that changes how a command runs (shell, loader, interpreter, git, docker, ssh): it never goes to a rented machine" % name)
     missing = [n for n in names if not environ.get(n)]
     if missing:
         raise Stop(2, "not set in this command's environment: %s" % ", ".join(missing))
@@ -362,15 +453,27 @@ def _remote_home(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str])
     return home
 
 
-def _pump(pipe: Any, sink: Any, lock: threading.Lock, root: Path) -> None:
-    """Copy `pipe` to `sink` line by line: each line cleaned of escape sequences and with the project's secret values hidden."""
+def _pump(pipe: Any, sink: Any, lock: threading.Lock, root: Path, stream: str = "stdout") -> None:
+    """Copy `pipe` to `sink` line by line: each line cleaned of escape sequences and with the project's secret values hidden. A line is cleaned and scrubbed whole: one longer than `LINE_CAP`
+    is never printed in pieces (a value or an escape sequence could straddle the cut), it is read to its end and replaced by one marker line that says how much was dropped."""
     while True:
         chunk = pipe.readline(LINE_CAP)
         if not chunk:
             return
-        text = secrets_scrub.scrub(termtext.clean(chunk).text, root)
-        if not text.endswith("\n"):
-            text += "\n"
+        if len(chunk) >= LINE_CAP and not chunk.endswith(b"\n"):
+            dropped = len(chunk)
+            while True:
+                more = pipe.readline(LINE_CAP)
+                if not more:
+                    break
+                dropped += len(more) - (1 if more.endswith(b"\n") else 0)
+                if more.endswith(b"\n"):
+                    break
+            text = "[deep-qa: a line of %s longer than %d bytes was dropped: %d bytes]\n" % (stream, LINE_CAP, dropped)
+        else:
+            text = secrets_scrub.scrub(termtext.clean(chunk).text, root)
+            if not text.endswith("\n"):
+                text += "\n"
         with lock:
             sink.write(text)
             sink.flush()
@@ -387,8 +490,8 @@ def cmd_exec(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
     command = exec_command(args.lease, home, words, args.with_secrets)
     proc = SPAWN(_argv(root, rec, environ, command), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_ssh_env(environ))
     lock = threading.Lock()
-    pumps = [threading.Thread(target=_pump, args=(proc.stdout, sys.stdout, lock, root), daemon=True),
-             threading.Thread(target=_pump, args=(proc.stderr, sys.stderr, lock, root), daemon=True)]
+    pumps = [threading.Thread(target=_pump, args=(proc.stdout, sys.stdout, lock, root, "stdout"), daemon=True),
+             threading.Thread(target=_pump, args=(proc.stderr, sys.stderr, lock, root, "stderr"), daemon=True)]
     try:
         for thread in pumps:
             thread.start()
@@ -606,7 +709,7 @@ def _verify(content: Path) -> Dict[str, Any]:
 # ---------------------------------------------------------------- status
 
 _STATUS_COMMAND = (
-    "df -Pk {d} 2>/dev/null | awk 'NR==2 {{print \"disk_total_kb=\" $2; print \"disk_free_kb=\" $4}}'; "
+    "d={d}; [ -d \"$d\" ] || d=.; df -Pk \"$d\" 2>/dev/null | awk 'NR==2 {{print \"disk_total_kb=\" $2; print \"disk_free_kb=\" $4}}'; "
     "for k in run tool; do if o=$(docker ps -q --filter \"label=deep-qa.$k\" 2>/dev/null); then n=$(printf %s \"$o\" | grep -c .); else n=unknown; fi; echo \"containers_$k=$n\"; done"
 )
 _STATUS_LINE_RE = re.compile(r"(disk_total_kb|disk_free_kb|containers_run|containers_tool)=([0-9]{1,15}|unknown)")
