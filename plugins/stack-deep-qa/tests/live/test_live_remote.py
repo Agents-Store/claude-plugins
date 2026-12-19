@@ -4,8 +4,10 @@ It proves, in one lease of at most EUR 2: create, prepare (the Docker host's own
 Playwright fixture of web-qa against a demo shop) and API fixture (Hurl against a demo API); the http MCP fixture target (`mcp_cmd.py up`, `inventory` and the `auth-boundary`
 and `dns-rebinding` probes: the checks that waited for a publisher since plan 5); the Mini App page in a browser (`tg_miniapp.py`, the stubbed Telegram client: the `@tma.js/sdk`
 boot path stays pending, it is not run here); the report, the pull and the delete and sweep. Every server listens on the machine's loopback or on gateway-less networks there,
-never on this machine. Before and after the run it checks that this machine opened no socket in this process tree, that no container labelled `deep-qa.*` publishes a port here, that
-no Docker object of ours is left here or on the machine, and that the doctor's `no_open_port` row is `ok`.
+never on this machine. Before and after the run it checks that this machine opened no socket in this process tree, that no container of this run (label `deep-qa.run=<run id>`) publishes
+a port here, that no Docker object of this run is left here (the server is shared: another session's objects are not compared) or any of ours on the machine, and that the doctor's
+`no_open_port` row, the one overall check, is `ok` before and after. The after-check, the delete and the final sweep run whatever failed (the original error propagates, the after-check
+problems are printed beside it), and SIGTERM and SIGHUP (a background run that is killed or loses its terminal) become `KeyboardInterrupt`, so a kill still runs them.
 
 The live command, from `plugins/stack-deep-qa` (it orders a machine and spends money; the owner's yes comes first, and this is never part of a default run):
 
@@ -34,7 +36,6 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
 import sys
 import tempfile
 import time
@@ -89,34 +90,34 @@ class RemoteLocalOnly(unittest.TestCase):
         offer = {"name": "EM-DEMO-1", "zone": "fr-par-2", "eur_per_hour": 0.4, "fee": 0.0}
         for line in rl.cost_gate(offer, rl.DEFAULT_MINUTES, rl.CAP_MAX_EUR):
             sys.stderr.write("[remote-live] %s\n" % line)
-        before = rl.take_snapshot(root)
+        before = rl.take_snapshot(root, run_id=run_id)
         local_checks(self, root, run_id)
         steps = rl.Steps()
         with rl.FakeRemote(root, run_id) as fake:
             session = fake.core(steps, root)
         self.assertEqual(steps.names(), ["push", "remote-run", "confirm-scope", "status", "report", "pull"])
-        after = rl.take_snapshot(root)
+        after = rl.take_snapshot(root, run_id=run_id)
         self.assertEqual(after.new_since(before), [])
         sys.stderr.write("[remote-live] local-only run ok: %s\n" % ", ".join(steps.names()))
 
 
-class RemoteLive(unittest.TestCase):
-    def test_one_remote_session_end_to_end(self):
-        env = os.environ
-        offer = lh.require_lease(self, env, purpose=rl.PURPOSE)             # skips without the environment or when nothing is in stock; reads only
-        try:
-            minutes, cap = rl.planned_minutes(env), rl.cap_eur(env)
-            for line in rl.cost_gate(offer, minutes, cap):
-                sys.stderr.write("[remote-live] %s\n" % line)
-        except rl.CostRefused as exc:
-            self.fail(str(exc))
-        names = rl.validate_all(rl.Commands("20261219-000000-aaaa"))          # every command line parses, before anything is ordered
-        sys.stderr.write("[remote-live] %d command lines checked against their parsers\n" % len(names))
-        session = lh.leased(self, ttl_minutes=minutes, environ=env, purpose=rl.PURPOSE, budget=cap, scope=rl.scope_text(cap), project=lambda folder: rl.build_project(folder))
-        steps = rl.Steps()
-        started = time.monotonic()
-        before = rl.take_snapshot(session.root)
-        left = []
+def run_remote(session, steps: "rl.Steps", env) -> "rl.Session":
+    """push, the remote run, the engine part and the pull, through `remote.py` against the leased machine."""
+    cli = rl.RemoteCli(session.root, lh.tool_environment(env), str(session.lease_id))
+    return rl.core_session(cli, steps, session.root, str(session.lease_id), work=rl.make_work(cli, steps))
+
+
+def run_live(case: unittest.TestCase, session, env, offer, minutes: int, *, take=rl.take_snapshot, fresh=lh.LeaseSession, remote=run_remote) -> None:
+    """The ordered run, given a session whose cleanup is already registered. Order: preflight, create, verify, deadline, prepare, remote; then, whatever happened, delete, the final sweep and
+    the check of this machine (`take` is `rl.take_snapshot`; a test passes a fake). SIGTERM and SIGHUP become `KeyboardInterrupt` for the duration, so a kill still runs the cleanup, and the
+    cleanup itself ignores them. After a failure the after-check problems go to stderr and the original error propagates; after a clean run they fail the test."""
+    steps = rl.Steps()
+    started = time.monotonic()
+    ok = False
+    outcome = {"left": []}
+    problems = []
+    with rl.signals_as_interrupts():
+        before = take(session.root, run_id=session.run_id)
         try:
             with steps("preflight"):
                 if before.doctor != "ok":
@@ -132,29 +133,62 @@ class RemoteLive(unittest.TestCase):
                 session.verify_ours()
             with steps("deadline-armed"):
                 way = rl.check_deadline(session.record(), minutes, session.timer_active)
-                fresh = lh.LeaseSession(session.root, session.run_id, env)                        # what a new process after a kill sees: only the records and the provider
-                found = rl.survivors(fresh.sweep().get("machines", []), session.run_id)
+                other = fresh(session.root, session.run_id, env)                                  # what a new process after a kill sees: only the records and the provider
+                found = rl.survivors(other.sweep().get("machines", []), session.run_id)
                 if len(found) != 1 or found[0].get("overdue"):
                     raise rl.StepFailed("step 'deadline-armed': a fresh sweep does not list the machine once, before its deadline")
                 sys.stderr.write("[remote-live] deadline armed by %s; a fresh process finds the machine by the run's tags\n" % way)
             with steps("prepare"):
                 session.prepare(rl.PURPOSE)
-            cli = rl.RemoteCli(session.root, lh.tool_environment(env), str(session.lease_id))
-            result = rl.core_session(cli, steps, session.root, str(session.lease_id), work=rl.make_work(cli, steps))
+            result = remote(session, steps, env)
             sys.stderr.write("[remote-live] remote run %s pulled to %s\n" % (result.remote_run, result.pull.get("dir")))
+            ok = True
         finally:
-            try:
-                with steps("delete"):
-                    session.delete()
-                with steps("final-sweep"):
-                    left = session.sweep_until_clear()
-            finally:
+            with rl.signals_held():
+                def deleted() -> None:
+                    if session.delete() == "failed":
+                        raise rl.StepFailed("step 'delete': the lease's delete failed (the final sweep still looks)")
+
+                def swept() -> None:
+                    outcome["left"] = session.sweep_until_clear()
+                for name, action in (("delete", deleted), ("final-sweep", swept)):            # the final sweep runs whatever the delete did
+                    try:
+                        with steps(name):
+                            action()
+                    except Exception as exc:
+                        problems.append(str(exc))
+                if outcome["left"]:
+                    problems.append("a machine of this run is still listed after the delete")
+                try:
+                    problems += take(session.root, run_id=session.run_id).new_since(before)       # also after a failure: this machine must be as it was
+                except Exception as exc:
+                    problems.append("the check of this machine after the run failed: %s" % exc)
                 elapsed = time.monotonic() - started
                 sys.stderr.write("[remote-live] elapsed %.1f minutes, cost estimate EUR %.2f (an estimate; the invoice is the figure)\n" % (elapsed / 60.0, rl.estimate_eur(offer, elapsed)))
-        self.assertEqual(left, [], "a machine of this run is still listed after the delete")
-        after = rl.take_snapshot(session.root)
-        self.assertEqual(after.new_since(before), [], "this machine holds something new after the run")
-        sys.stderr.write("[remote-live] this machine after the run: no new socket, no publishing container, no object of ours, doctor no_open_port ok\n")
+                if not ok:                                                                    # an error is in flight: report beside it, never instead of it
+                    for line in problems:
+                        sys.stderr.write("[remote-live] after the failed run: %s\n" % line)
+    if problems:
+        case.fail("; ".join(problems))
+    sys.stderr.write("[remote-live] this machine after the run: no new socket, no publishing container, no object of ours, doctor no_open_port ok\n")
+
+
+class RemoteLive(unittest.TestCase):
+    def test_one_remote_session_end_to_end(self):
+        if local_only():
+            self.skipTest("local-only mode orders nothing: the paid test is not run beside the fake-seam test")
+        env = os.environ
+        offer = lh.require_lease(self, env, purpose=rl.PURPOSE)             # skips without the environment or when nothing is in stock; reads only
+        try:
+            minutes, cap = rl.planned_minutes(env), rl.cap_eur(env)
+            for line in rl.cost_gate(offer, minutes, cap):
+                sys.stderr.write("[remote-live] %s\n" % line)
+        except rl.CostRefused as exc:
+            self.fail(str(exc))
+        names = rl.validate_all(rl.Commands("20261219-000000-aaaa"))          # every command line parses, before anything is ordered
+        sys.stderr.write("[remote-live] %d command lines checked against their parsers\n" % len(names))
+        session = lh.leased(self, ttl_minutes=minutes, environ=env, purpose=rl.PURPOSE, budget=cap, scope=rl.scope_text(cap), project=lambda folder: rl.build_project(folder))
+        run_live(self, session, env, offer, minutes)
 
 
 if __name__ == "__main__":

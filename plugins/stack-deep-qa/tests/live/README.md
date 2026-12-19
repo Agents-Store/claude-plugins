@@ -123,6 +123,8 @@ DEEP_QA_LIVE=1 DEEP_QA_LIVE_LOCAL_ONLY=1 python3 -B -m unittest discover -s test
 | `DEEP_QA_LIVE_REMOTE_CAP_EUR` | lowers the cap of EUR 2; a larger value is ignored. The test prints the hourly price, the planned minutes and the cap, and refuses to order when price x minutes, the first started hour or the lease's reserve (started hours) is over the cap |
 | `DEEP_QA_LIVE_LOCAL_ONLY=1` | development: the cost gate on a stand-in offer, every command line of the run checked against the parser of its script, the project, scope and flows, and push, remote run, confirmation, status, report and pull through `remote_live.FakeRemote` (a local shell stands in for the machine; no ssh, no port) |
 
+The delete, the final sweep and the check of this machine run whatever failed (the original error propagates; the after-check problems are printed beside it), SIGTERM and SIGHUP are turned into an interrupt for the run (a background kill still deletes), and the check of this machine covers this run's own objects only (the server is shared).
+
 A session killed after create still ends deleted: the cleanup is registered before the order, the deadline timer is armed (checked, and its firing is `test_live_deadline.py`), and a new
 process finds the machine by the run's tags with `lease.py sweep` and deletes it. The helpers have their own tests (`test_remote_live_helpers.py`, always run).
 

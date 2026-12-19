@@ -23,6 +23,7 @@ import math
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -233,8 +234,9 @@ def own_listeners(ss_text: str, pids: Set[int]) -> List[str]:
     return sorted(address for address, owners in parse_listeners(ss_text) if owners & pids)
 
 
-def labelled_ports(ps_json: str) -> List[str]:
-    """Names of the containers labelled `deep-qa.*` that publish a port, from `docker ps --format '{{json .}}'` text (one JSON object a line)."""
+def labelled_ports(ps_json: str, run_id: Optional[str] = None) -> List[str]:
+    """Names of the containers labelled `deep-qa.*` that publish a port, from `docker ps --format '{{json .}}'` text (one JSON object a line). With `run_id`, only those that carry
+    this run's label (`deep-qa.run=<run_id>`): another session's sandbox on a shared server is not this run's."""
     found: List[str] = []
     for line in (ps_json or "").splitlines():
         if not line.strip():
@@ -244,14 +246,21 @@ def labelled_ports(ps_json: str) -> List[str]:
         except ValueError:
             raise StepFailed("the container list of this machine could not be read") from None
         labels = str(row.get("Labels") or "")
-        ours = any(label.split("=", 1)[0].startswith("deep-qa" + ".") for label in labels.split(","))
+        if run_id is not None:
+            ours = ("%s=%s" % (provision.RUN_LABEL, run_id)) in labels.split(",")
+        else:
+            ours = any(label.split("=", 1)[0].startswith("deep-qa" + ".") for label in labels.split(","))
         if ours and "->" in str(row.get("Ports") or ""):
             found.append(str(row.get("Names") or "(unnamed)"))
     return sorted(found)
 
 
 class Snapshot:
-    """What this machine holds of ours: sockets owned by this process tree, containers labelled `deep-qa.*` that publish a port, the labelled objects, and the doctor's row."""
+    """What this machine holds of ours: sockets owned by this process tree, containers labelled `deep-qa.*` that publish a port, the labelled objects, and the doctor's row.
+
+    Scope (the server is shared with other sessions): the sockets are those of this test's own process tree; the containers and Docker objects are those that carry THIS run's label
+    (`deep-qa.run=<run_id>`, which a tool container carries too), so another session's sandbox that starts or stops meanwhile changes nothing here (this test creates nothing
+    on this machine, so any such object of this run is a leak). The doctor's `no_open_port` row is the one overall check: it must be `ok` before and still `ok` after."""
 
     def __init__(self, sockets: Sequence[str], publishing: Sequence[str], objects: Mapping[str, Sequence[str]], doctor: str) -> None:
         self.sockets, self.publishing, self.objects, self.doctor = sorted(sockets), sorted(publishing), {k: sorted(v) for k, v in objects.items()}, doctor
@@ -278,8 +287,9 @@ def ask_local(argv: Sequence[str]) -> Tuple[int, str]:
     return done.returncode, done.stdout
 
 
-def take_snapshot(root: Path, ask: Ask = ask_local, pid: Optional[int] = None) -> Snapshot:
-    """Read this machine: the process tree of `pid` (default this process), `ss -ltnp`, `docker ps` and the labelled objects. Reads only."""
+def take_snapshot(root: Path, ask: Ask = ask_local, pid: Optional[int] = None, which: Callable[[str], Optional[str]] = shutil.which, run_id: Optional[str] = None) -> Snapshot:
+    """Read this machine: the process tree of `pid` (default this process), `ss -ltnp`, `docker ps` and the labelled objects (of `run_id` when given: see `Snapshot`). Reads only.
+    `which` is how the doctor row finds `docker` (a test passes its own)."""
     me = os.getpid() if pid is None else pid
     _c, ps_text = ask(["ps", "-eo", "pid=,ppid="])
     tree = process_tree(ps_text, me)
@@ -287,19 +297,59 @@ def take_snapshot(root: Path, ask: Ask = ask_local, pid: Optional[int] = None) -
     code, ss_text = ask(["ss", "-ltnp"])
     sockets = own_listeners(ss_text, tree) if code == 0 else []
     code, ps_json = ask(["docker", "ps", "--format", "{{json .}}"])
-    publishing = labelled_ports(ps_json) if code == 0 else []
+    publishing = labelled_ports(ps_json, run_id) if code == 0 else []
     objects: Dict[str, List[str]] = {}
     for kind, args in (("container", ["docker", "ps", "-a", "--format", "{{.Names}}"]), ("network", ["docker", "network", "ls", "--format", "{{.Name}}"]),
                        ("volume", ["docker", "volume", "ls", "--format", "{{.Name}}"])):
         names: Set[str] = set()
-        for key in LABEL_KEYS:
+        for key in (LABEL_KEYS if run_id is None else ("%s=%s" % (provision.RUN_LABEL, run_id),)):
             c, out = ask(args + ["--filter", "label=%s" % key])
             if c == 0:
                 names |= {n for n in out.split() if n}
         objects[kind] = sorted(names)
     import doctor
-    row = doctor._no_open_port_check(root, shutil.which, lambda argv: ask(argv), os.environ)
+    row = doctor._no_open_port_check(root, which, lambda argv: ask(argv), os.environ)
     return Snapshot(sockets, publishing, objects, row["status"])
+
+
+# ---------------------------------------------------------------- signals
+
+INTERRUPT_SIGNALS = tuple(getattr(signal, name) for name in ("SIGTERM", "SIGHUP") if hasattr(signal, name))
+
+
+@contextlib.contextmanager
+def signals_as_interrupts(signums: Sequence[int] = INTERRUPT_SIGNALS) -> Iterator[None]:
+    """For the duration: SIGTERM and SIGHUP (a background run that is killed, or loses its terminal) become `KeyboardInterrupt`, so the `finally` of the live run still deletes the
+    machine and sweeps. The previous handlers come back afterwards. Outside the main thread signals cannot be set: then nothing changes."""
+    def raise_interrupt(_signum: int, _frame: Any) -> None:
+        raise KeyboardInterrupt()
+    previous: Dict[int, Any] = {}
+    try:
+        for signum in signums:
+            previous[signum] = signal.signal(signum, raise_interrupt)
+    except ValueError:                                          # not the main thread
+        pass
+    try:
+        yield
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+
+
+@contextlib.contextmanager
+def signals_held(signums: Sequence[int] = INTERRUPT_SIGNALS) -> Iterator[None]:
+    """For the duration of the cleanup: the same signals are ignored, so a second kill cannot cut the delete short. The previous handlers come back afterwards."""
+    previous: Dict[int, Any] = {}
+    try:
+        for signum in signums:
+            previous[signum] = signal.signal(signum, signal.SIG_IGN)
+    except ValueError:
+        pass
+    try:
+        yield
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
 
 
 # ---------------------------------------------------------------- the fixture project
@@ -451,10 +501,11 @@ class Commands:
         return ["bash", "-c", script]
 
     def objects(self, kind: str) -> List[str]:
-        """The Docker objects of the machine that carry a label of the plugin (names only; both labels, by key), as one bash line."""
+        """The Docker objects of the machine that carry a label of the plugin (names only; both labels, by key), as one bash line. `set -e`: a listing that fails fails the line
+        (with `;` alone only the last call's exit code counted, and a failed first listing let the leftover check pass)."""
         verb = {"container": "ps -a", "network": "network ls", "volume": "volume ls"}[kind]
         field = "{{.Names}}" if kind == "container" else "{{.Name}}"
-        return ["bash", "-c", "; ".join("docker %s --format '%s' --filter label=%s" % (verb, field, key) for key in LABEL_KEYS)]
+        return ["bash", "-c", "set -e; " + "; ".join("docker %s --format '%s' --filter label=%s" % (verb, field, key) for key in LABEL_KEYS)]
 
     def validated(self, base: str = "http://%s:40001" % LOOPBACK) -> List[Tuple[str, List[str]]]:
         """Every command line that goes through a plugin script, with a stand-in URL, in the order the run uses them (named for the failure message)."""

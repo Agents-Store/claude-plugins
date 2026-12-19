@@ -2,14 +2,20 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import importlib.util
 import json
 import math
 import os
+import io
 import re
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import time
+import types
 import unittest
 from pathlib import Path
 from typing import Any, Dict, List
@@ -215,9 +221,9 @@ class Ports(unittest.TestCase):
         with self.assertRaises(rl.StepFailed):
             rl.labelled_ports("not json")
 
-    def snapshot(self, ask):
+    def snapshot(self, ask, which=lambda name: "/usr/bin/" + name, run_id=None):
         with tempfile.TemporaryDirectory() as tmp:
-            return rl.take_snapshot(Path(tmp), ask, pid=10)
+            return rl.take_snapshot(Path(tmp), ask, pid=10, which=which, run_id=run_id)
 
     def fake_ask(self, ss=SS, docker_ps="", objects=None):
         objects = objects or {}
@@ -266,13 +272,44 @@ class Ports(unittest.TestCase):
         self.assertIn("'warn'", warn.new_since(ok)[0])
 
     def test_the_doctors_no_open_port_row_of_a_publishing_container_is_not_ok(self):
-        snap = self.snapshot(self.fake_ask(ss="State\n", docker_ps=DOCKER_PS))
-        self.assertEqual(snap.doctor, "warn") if shutil_has_docker() else None
+        # `which` is injected, so the test asserts the same on a machine with Docker and on one without
+        snap = self.snapshot(self.fake_ask(ss="State\n", docker_ps=DOCKER_PS), which=lambda name: "/usr/bin/docker" if name == "docker" else None)
+        self.assertEqual(snap.doctor, "warn")
+        snap = self.snapshot(self.fake_ask(ss="State\n", docker_ps=DOCKER_PS), which=lambda name: None)
+        self.assertEqual(snap.doctor, "ok")                                      # no Docker here: no container can publish a port
 
+    def test_the_snapshot_asks_the_injected_which_and_not_the_machines(self):
+        asked = []
+        self.snapshot(self.fake_ask(ss="State\n"), which=lambda name: asked.append(name))
+        self.assertEqual(asked, ["docker"])
 
-def shutil_has_docker() -> bool:
-    import shutil
-    return shutil.which("docker") is not None
+    def test_the_containers_and_objects_are_those_of_this_run_when_a_run_is_given(self):
+        other = json.dumps({"Names": "other-sandbox", "Labels": "deep-qa.run=r9", "Ports": S("@L@:41050->18000/tcp")})
+        mine = json.dumps({"Names": "qa-r1-web", "Labels": "deep-qa.run=r1,x=y", "Ports": S("@L@:41051->18000/tcp")})
+        seen = []
+
+        def ask(argv):
+            seen.append(list(argv))
+            return self.fake_ask(ss="State\n", docker_ps=other + "\n" + mine,
+                                 objects={("container", "label=deep-qa.run=r1"): "qa-r1-web\n", ("container", "label=deep-qa.run"): "qa-r1-web\nother-sandbox\n",
+                                          ("network", "label=deep-qa.run=r9"): "other-net\n"})(argv)
+        scoped = self.snapshot(ask, run_id="r1")
+        self.assertEqual(scoped.publishing, ["qa-r1-web"])                       # another session's sandbox is not this run's
+        self.assertEqual(scoped.objects["container"], ["qa-r1-web"])
+        self.assertEqual(scoped.objects["network"], [])
+        filters = {a for argv in seen if argv[:1] == ["docker"] and "--filter" in argv for a in argv if a.startswith("label=")}
+        self.assertEqual(filters, {"label=deep-qa.run=r1"})                      # one run label, with the run id: never the bare keys
+        everything = self.snapshot(self.fake_ask(ss="State\n", docker_ps=other + "\n" + mine, objects={("container", "label=deep-qa.run"): "qa-r1-web\nother-sandbox\n"}))
+        self.assertEqual(everything.publishing, ["other-sandbox", "qa-r1-web"])      # without a run: everything of the plugin, as before
+        self.assertEqual(everything.objects["container"], ["other-sandbox", "qa-r1-web"])
+
+    def test_another_sessions_object_that_appears_meanwhile_is_not_a_difference_of_this_run(self):
+        before = self.snapshot(self.fake_ask(ss="State\n", docker_ps=QUIET_PS), run_id="r1")
+        other = json.dumps({"Names": "other-sandbox", "Labels": "deep-qa.run=r9", "Ports": ""})
+        after = self.snapshot(self.fake_ask(ss="State\n", docker_ps=QUIET_PS + "\n" + other, objects={("container", "label=deep-qa.run=r9"): "other-sandbox\n"}), run_id="r1")
+        self.assertEqual(after.new_since(before), [])
+        leaked = self.snapshot(self.fake_ask(ss="State\n", docker_ps=QUIET_PS, objects={("container", "label=deep-qa.run=r1"): "qa-r1-web\n"}), run_id="r1")
+        self.assertEqual(leaked.new_since(before), ["container qa-r1-web is left"])
 
 
 class Project(unittest.TestCase):
@@ -380,6 +417,23 @@ class Commands(unittest.TestCase):
             self.assertIn("label=deep-qa.run", line)
             self.assertIn("label=deep-qa.tool", line)
             self.assertNotRegex(line, r"\b(rm|prune|kill|stop)\b")
+
+    def test_a_listing_that_fails_fails_the_whole_objects_line_whichever_call_it_is(self):
+        # a stand-in `docker` that fails for one label key and prints a name for the others: with `;` alone only the last call's exit code counted
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp) / "docker"
+            fake.write_text("#!/bin/sh\ncase \"$*\" in *\"label=$FAIL_KEY\"*) echo 'daemon down' >&2; exit 3;; esac\necho \"leftover-$1\"\n", encoding="utf-8")
+            fake.chmod(0o755)
+            for kind in ("container", "network", "volume"):
+                argv = rl.Commands(RUN).objects(kind)
+                for key in rl.LABEL_KEYS:
+                    done = subprocess.run(argv, capture_output=True, text=True, timeout=30, env={"PATH": "%s:/usr/bin:/bin" % tmp, "FAIL_KEY": key})
+                    self.assertNotEqual(done.returncode, 0, (kind, key, done.stdout))
+                    self.assertIn("daemon down", done.stderr)
+                done = subprocess.run(argv, capture_output=True, text=True, timeout=30, env={"PATH": "%s:/usr/bin:/bin" % tmp, "FAIL_KEY": "none"})
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual(done.stdout.split(), ["leftover-" + ("ps" if kind == "container" else kind)] * 2)
+        self.assertTrue(rl.Commands(RUN).objects("container")[2].startswith("set -e;"))
 
     def test_the_login_shell_check_reads_the_account_entry_not_the_environment(self):
         line = rl.Commands(RUN).shell_check()
@@ -680,9 +734,267 @@ class FixtureServers(unittest.TestCase):
     def test_the_file_binds_inside_its_container_only_and_the_usage_is_checked(self):
         source = (HERE / "fixtures" / "remote_project" / "srv" / "fixture.py").read_text()
         ast.parse(source)
-        self.assertEqual(self.fx.main(["fixture.py"]), 2)
-        self.assertEqual(self.fx.main(["fixture.py", "other"]), 2)
+        captured = io.StringIO()
+        with contextlib.redirect_stderr(captured):                            # the usage line is what is asserted, not left in the suite's output
+            self.assertEqual(self.fx.main(["fixture.py"]), 2)
+            self.assertEqual(self.fx.main(["fixture.py", "other"]), 2)
+        self.assertEqual(captured.getvalue().count("usage: fixture.py web|api|mcp|miniapp"), 2)
         self.assertEqual(self.fx.PORT, 8080)                                  # the port the Compose file and the scope name
+
+
+class Signals(unittest.TestCase):
+    def setUp(self):
+        if threading.current_thread() is not threading.main_thread():
+            self.skipTest("signal handlers are set from the main thread only")
+        self.signums = list(rl.INTERRUPT_SIGNALS)
+        self.before = {n: signal.getsignal(n) for n in self.signums}
+        self.addCleanup(lambda: [signal.signal(n, h) for n, h in self.before.items()])
+
+    def test_sigterm_and_sighup_are_both_covered(self):
+        self.assertIn(signal.SIGTERM, self.signums)
+        if hasattr(signal, "SIGHUP"):
+            self.assertIn(signal.SIGHUP, self.signums)
+
+    def test_a_signal_becomes_an_interrupt_for_the_duration_and_the_handlers_come_back(self):
+        for signum in self.signums:
+            with self.assertRaises(KeyboardInterrupt, msg=str(signum)):
+                with rl.signals_as_interrupts():
+                    os.kill(os.getpid(), signum)
+                    time.sleep(5)                                              # never reached: the handler raises first
+            self.assertEqual({n: signal.getsignal(n) for n in self.signums}, self.before)
+
+    def test_the_handlers_come_back_after_a_clean_run_too(self):
+        with rl.signals_as_interrupts():
+            self.assertNotEqual(signal.getsignal(signal.SIGTERM), self.before[signal.SIGTERM])
+        self.assertEqual({n: signal.getsignal(n) for n in self.signums}, self.before)
+
+    def test_the_cleanup_holds_the_signals_so_a_second_kill_cannot_cut_it_short(self):
+        with rl.signals_as_interrupts():
+            with rl.signals_held():
+                for signum in self.signums:
+                    os.kill(os.getpid(), signum)                              # ignored
+                time.sleep(0.05)
+            with self.assertRaises(KeyboardInterrupt):                         # held only inside
+                os.kill(os.getpid(), signal.SIGTERM)
+                time.sleep(5)
+        self.assertEqual({n: signal.getsignal(n) for n in self.signums}, self.before)
+
+    def test_from_another_thread_nothing_changes_and_nothing_fails(self):
+        seen = {}
+
+        def work():
+            try:
+                with rl.signals_as_interrupts():
+                    with rl.signals_held():
+                        seen["inside"] = {n: signal.getsignal(n) for n in self.signums}
+                seen["ok"] = True
+            except BaseException as exc:                                       # pragma: no cover - the failure being tested for
+                seen["error"] = repr(exc)
+        thread = threading.Thread(target=work)
+        thread.start()
+        thread.join(10)
+        self.assertEqual(seen.get("ok"), True, seen)
+        self.assertEqual(seen["inside"], self.before)
+
+
+class FakeLeased:
+    """The part of `lease_harness.LeaseSession` that `run_live` uses, with every call recorded."""
+    LEASE = "lease-1a2b3c4d"
+
+    def __init__(self, root, delete="deleted", delete_error=None, left=(), on_delete=None):
+        self.root, self.run_id, self.lease_id, self.calls = Path(root), RUN, self.LEASE, []
+        self.delete_result, self.delete_error, self.left, self.on_delete, self.minutes = delete, delete_error, list(left), on_delete, 90
+
+    def sweep(self):
+        self.calls.append("sweep")
+        return {"machines": [], "_exit": 0}
+
+    def create(self, minutes, zone, purpose=None):
+        self.calls.append("create")
+        self.minutes = minutes
+
+    def forbidden_values(self):
+        return []
+
+    def verify_ours(self):
+        self.calls.append("verify-ours")
+
+    def record(self):
+        created = 1_800_000_000.0
+        return {"id": self.LEASE, "deadline_how": "sleeper:1", "created_at": lease.iso(created), "deadline_at": lease.iso(created + lease.deadline_seconds(self.minutes))}
+
+    def timer_active(self, unit):
+        return True
+
+    def prepare(self, purpose=None):
+        self.calls.append("prepare")
+
+    def delete(self):
+        self.calls.append("delete")
+        if self.on_delete:
+            self.on_delete()
+        if self.delete_error:
+            raise self.delete_error
+        return self.delete_result
+
+    def sweep_until_clear(self):
+        self.calls.append("final-sweep")
+        return list(self.left)
+
+
+class OtherProcess:
+    def __init__(self, root, run_id, env):
+        pass
+
+    def sweep(self):
+        return {"machines": [{"run_id": RUN, "overdue": False}]}
+
+
+CLEAN = rl.Snapshot([], [], {}, "ok")
+DIRTY = rl.Snapshot([S("@L@:41999")], [], {}, "ok")
+
+
+def remote_ok(session, steps, env):
+    session.calls.append("remote")
+    return types.SimpleNamespace(remote_run="r1", pull={"dir": "pulled"})
+
+
+class RunLive(unittest.TestCase):
+    """`test_live_remote.run_live`, the ordered run and its cleanup, on fakes: no machine, no ssh."""
+
+    def setUp(self):
+        import test_live_remote as t
+        self.t = t
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = tmp.name
+
+    def go(self, session, snaps=(CLEAN, CLEAN), remote=remote_ok, minutes=90):
+        taken = []
+        queue = list(snaps)
+
+        def take(root, run_id=None):
+            taken.append(run_id)
+            item = queue.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+        err = io.StringIO()
+        outcome = {}
+        try:
+            with contextlib.redirect_stderr(err):
+                self.t.run_live(self, session, {}, OFFER, minutes, take=take, fresh=OtherProcess, remote=remote)
+        except BaseException as exc:
+            outcome["error"] = exc
+        return outcome.get("error"), taken, err.getvalue()
+
+    def test_a_clean_run_goes_in_order_and_checks_this_machine_for_this_run_before_and_after(self):
+        session = FakeLeased(self.tmp)
+        error, taken, err = self.go(session)
+        self.assertIsNone(error)
+        self.assertEqual(session.calls, ["sweep", "create", "verify-ours", "prepare", "remote", "delete", "final-sweep"])
+        self.assertEqual(taken, [RUN, RUN])
+        self.assertIn("no new socket", err)
+
+    def test_a_new_socket_after_a_clean_run_fails_the_test(self):
+        error, _taken, _err = self.go(FakeLeased(self.tmp), snaps=(CLEAN, DIRTY))
+        self.assertIsInstance(error, AssertionError)
+        self.assertIn(S("socket @L@:41999"), str(error))
+
+    def test_after_a_failure_the_machine_is_checked_again_and_the_problem_is_printed_beside_the_error(self):
+        def remote(session, steps, env):
+            raise rl.StepFailed("step 'pull' failed: ledger does not verify")
+        session = FakeLeased(self.tmp)
+        error, taken, err = self.go(session, snaps=(CLEAN, DIRTY), remote=remote)
+        self.assertIsInstance(error, rl.StepFailed)
+        self.assertEqual(str(error), "step 'pull' failed: ledger does not verify")        # the original error, not masked
+        self.assertEqual(taken, [RUN, RUN])
+        self.assertEqual(session.calls[-2:], ["delete", "final-sweep"])
+        self.assertIn(S("after the failed run: socket @L@:41999"), err)
+
+    def test_a_failure_in_preflight_still_deletes_sweeps_and_checks_again(self):
+        warn = rl.Snapshot([], [], {}, "warn")
+        session = FakeLeased(self.tmp)
+        error, taken, err = self.go(session, snaps=(warn, warn))
+        self.assertIn("step 'preflight'", str(error))
+        self.assertEqual(session.calls, ["delete", "final-sweep"])
+        self.assertEqual(len(taken), 2)
+
+    def test_a_check_after_the_failure_that_itself_fails_never_hides_the_first_error(self):
+        def remote(session, steps, env):
+            raise rl.StepFailed("step 'exec' failed: boom")
+        error, _taken, err = self.go(FakeLeased(self.tmp), snaps=(CLEAN, RuntimeError("docker is gone")), remote=remote)
+        self.assertEqual(str(error), "step 'exec' failed: boom")
+        self.assertIn("the check of this machine after the run failed: docker is gone", err)
+
+    def test_a_delete_that_says_failed_fails_the_step_and_the_final_sweep_still_runs(self):
+        session = FakeLeased(self.tmp, delete="failed")
+        error, _taken, _err = self.go(session)
+        self.assertIsInstance(error, AssertionError)                          # the test fails
+        self.assertIn("step 'delete'", str(error))
+        self.assertEqual(session.calls[-2:], ["delete", "final-sweep"])
+
+    def test_a_delete_that_raises_does_not_skip_the_final_sweep(self):
+        session = FakeLeased(self.tmp, delete_error=RuntimeError("API down"))
+        error, _taken, _err = self.go(session)
+        self.assertIn("step 'delete' failed: RuntimeError: API down", str(error))
+        self.assertEqual(session.calls[-2:], ["delete", "final-sweep"])
+
+    def test_a_machine_still_listed_after_the_delete_fails_the_test(self):
+        error, _taken, _err = self.go(FakeLeased(self.tmp, left=[{"server_id": "s"}]))
+        self.assertIn("still listed after the delete", str(error))
+
+    @unittest.skipUnless(hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread(), "needs the main thread")
+    def test_a_sigterm_in_the_middle_of_the_run_still_deletes_and_sweeps_and_the_handlers_come_back(self):
+        before = {n: signal.getsignal(n) for n in rl.INTERRUPT_SIGNALS}
+        self.addCleanup(lambda: [signal.signal(n, h) for n, h in before.items()])
+        for signum in rl.INTERRUPT_SIGNALS:
+            def remote(session, steps, env):
+                os.kill(os.getpid(), signum)
+                time.sleep(5)
+            session = FakeLeased(self.tmp)
+            error, taken, _err = self.go(session, remote=remote)
+            self.assertIsInstance(error, KeyboardInterrupt, signum)
+            self.assertEqual(session.calls[-2:], ["delete", "final-sweep"], signum)
+            self.assertEqual(len(taken), 2)
+            self.assertEqual({n: signal.getsignal(n) for n in rl.INTERRUPT_SIGNALS}, before)
+
+    @unittest.skipUnless(hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread(), "needs the main thread")
+    def test_a_second_kill_during_the_cleanup_does_not_cut_it_short(self):
+        before = {n: signal.getsignal(n) for n in rl.INTERRUPT_SIGNALS}
+        self.addCleanup(lambda: [signal.signal(n, h) for n, h in before.items()])
+
+        def remote(session, steps, env):
+            os.kill(os.getpid(), signal.SIGTERM)
+            time.sleep(5)
+        session = FakeLeased(self.tmp, on_delete=lambda: os.kill(os.getpid(), signal.SIGTERM))
+        error, _taken, _err = self.go(session, remote=remote)
+        self.assertIsInstance(error, KeyboardInterrupt)
+        self.assertEqual(session.calls[-2:], ["delete", "final-sweep"])
+
+
+class LocalOnlyOrdersNothing(unittest.TestCase):
+    def test_with_every_credential_set_local_only_mode_never_reaches_the_ordering_path(self):
+        import test_live_remote as t
+        env = {"DEEP_QA_LIVE": "1", "DEEP_QA_LIVE_LEASE": "1", rl.LOCAL_ONLY_VAR: "1", "SCW_ACCESS_KEY": "SCWACCESSDEMO12345678", "SCW_SECRET_KEY": "demo-secret-key-0001",
+               "SCW_DEFAULT_PROJECT_ID": "project-demo"}
+        called = []
+
+        def sentinel(*args, **kwargs):
+            called.append(1)
+            raise AssertionError("a machine would have been ordered")
+        with tempfile.TemporaryDirectory() as tmp:
+            key = Path(tmp) / "k"
+            key.write_text("x")
+            (Path(tmp) / "k.pub").write_text("y")
+            env["DEEP_QA_SSH_KEY"] = str(key)
+            result = unittest.TestResult()
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(lh, "require_lease", sentinel), mock.patch.object(lh, "leased", sentinel):
+                unittest.defaultTestLoader.loadTestsFromTestCase(t.RemoteLive).run(result)
+        self.assertEqual(called, [])
+        self.assertEqual((result.errors, result.failures), ([], []))
+        self.assertEqual(len(result.skipped), 1)
+        self.assertIn("orders nothing", result.skipped[0][1])
 
 
 class Source(unittest.TestCase):
@@ -708,7 +1020,7 @@ class Source(unittest.TestCase):
         self.assertNotIn("scw_api", code)
         self.assertNotIn("lease.py", code.split('"""', 2)[2])                  # outside the docstring the machine is reached only through lease_harness
         self.assertIn("lh.leased(", code)
-        self.assertLess(code.index("lh.leased("), code.index('session.create('))
+        self.assertLess(code.index("lh.leased(self"), code.index("run_live(self, session"))          # the cleanup is registered before the run that orders
         self.assertIn("final-sweep", code)
         self.assertIn("finally:", code)
 
