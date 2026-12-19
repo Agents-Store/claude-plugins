@@ -118,7 +118,8 @@ class RemoteBase(unittest.TestCase):
             replaced = self.spawn_hook(command)
             if replaced is not None:
                 command = replaced
-        return subprocess.Popen(["/bin/sh", "-c", command], cwd=str(self.home), env=self.remote_env(), stdin=kwargs.get("stdin"), stdout=kwargs.get("stdout"), stderr=kwargs.get("stderr"))
+        # the login shell of a leased machine is bash (its own setup scripts run with `bash`), and `exec --` is a bash form: dash has no such option end
+        return subprocess.Popen(["/bin/bash", "-c", command], cwd=str(self.home), env=self.remote_env(), stdin=kwargs.get("stdin"), stdout=kwargs.get("stdout"), stderr=kwargs.get("stderr"))
 
     def push(self, tar_argv, ssh_argv, timeout, env):
         self.pushes.append((list(tar_argv), list(ssh_argv)))
@@ -539,6 +540,59 @@ class Exec(RemoteBase):
         self.exec_("sh", "-c", "echo hidden-argument-text; exit 3")
         notes = [e for e in ledger.read(self.root / ".deep-qa/runs" / self.run_id / "ledger.jsonl") if e["event"] == "note"]
         self.assertEqual(notes[-1]["detail"], {"remote": "exec", "lease": LEASE, "command": "sh", "words": 3, "secrets": False, "exit": 3})
+
+
+class ExecOptions(unittest.TestCase):
+    """What the remote login shell does with the command line `exec_command` builds. The fake machine of the other tests is `/bin/sh` (dash), which has no options for `exec`; bash has them
+    (`exec -c nuclei` runs `nuclei` with an empty environment, `exec -l`, `exec -a NAME`, and a leading `--` ends them), and a leased machine's login shell is bash. So this runs the real line under bash."""
+    BASH = "/bin/bash"
+
+    def setUp(self):
+        if not os.path.exists(self.BASH):
+            self.skipTest("no bash")
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name) / "home"
+        (self.home / "deep-qa-run" / LEASE / "project").mkdir(parents=True)
+        self.bin = Path(self.tmp.name) / "stub"
+        self.bin.mkdir()
+        self.marker = Path(self.tmp.name) / "ran"
+        for name in ("nuclei", "sqlmap"):
+            stub = self.bin / name
+            stub.write_text("#!/bin/sh\necho %s >> %s\n" % (name, self.marker))
+            stub.chmod(0o755)
+
+    def run_line(self, line):
+        env = {"HOME": str(self.home), "PATH": "%s:/usr/bin:/bin" % self.bin, "LANG": "C.UTF-8"}
+        return subprocess.run([self.BASH, "-c", line], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+
+    def run_words(self, words):
+        return self.run_line(remote.exec_command(LEASE, str(self.home), words, False))
+
+    def test_the_stub_is_found_by_an_exec_that_has_no_double_dash(self):                       # the control: the harness would see a scanner that ran
+        for words in (["-c", "nuclei"], ["-l", "nuclei"], ["-a", "x", "nuclei"]):
+            self.marker.unlink() if self.marker.exists() else None
+            done = self.run_line("cd %s/deep-qa-run/%s/project && exec %s" % (self.home, LEASE, " ".join(words)))
+            self.assertEqual(done.returncode, 0, (words, done.stderr))
+            self.assertEqual(self.marker.read_text().split(), ["nuclei"], words)
+
+    def test_no_word_of_the_command_is_read_as_an_option_of_exec(self):                         # RED at 6bd7fa0a: `exec -c nuclei` ran the scanner
+        for words in (["--", "nuclei"], ["-c", "nuclei"], ["-a", "x", "nuclei"], ["-l", "nuclei"], ["-cl", "nuclei"], ["-lc", "sqlmap"], ["-c", "-l", "-a", "x", "nuclei"], ["--", "-c", "nuclei"]):
+            self.marker.unlink() if self.marker.exists() else None
+            done = self.run_words(words)
+            self.assertFalse(self.marker.exists(), (words, done.stdout, done.stderr))           # the stub never ran
+            self.assertNotEqual(done.returncode, 0, words)                                      # the program is the first word, `-c` or `--`, and it does not exist
+
+    def test_a_plain_command_still_runs_exactly_as_given(self):
+        done = self.run_words(["printf", "%s|", "a b", "-c", "--", "$HOME"])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout, "a b|-c|--|$HOME|")
+        done = self.run_words(["sh", "-c", "echo hi; exit 3"])
+        self.assertEqual((done.returncode, done.stdout), (3, "hi\n"))
+        done = self.run_words(["nuclei", "-u", "x"])                                            # a scanner as the program word still runs on the machine: the guard on the machine judges it
+        self.assertEqual(done.returncode, 0)
+        self.assertEqual(self.marker.read_text().split(), ["nuclei"])
+        self.assertTrue(remote.exec_command(LEASE, str(self.home), ["ls"], False).endswith("; exec -- ls"))
 
 
 class Lease(RemoteBase):

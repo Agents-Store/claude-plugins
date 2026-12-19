@@ -253,6 +253,10 @@ REMOTE_EXEC_PREFIXES = (
     ["python3", "-m", "remote", "exec", "--lease", "L1", "--"],
     ["python3", "-m", "scripts.remote", "exec", "--with-secrets", "--lease", "L1", "--"],
     ["python3", "-mremote", "exec", "--lease", "L1", "--"],
+    ["python3", "-Im", "remote", "exec", "--lease", "L1", "--"],                   # a clustered flag: `m` starts the module, as for the hook
+    ["python3", "-IBm", "remote", "exec", "--lease", "L1", "--"],
+    ["python3", "-Imremote", "exec", "--lease", "L1", "--"],
+    ["python3", "-uWignore", "-Im", "scripts.remote", "exec", "--lease", "L1", "--"],
     ["./remote.py", "exec", "--lease", "L1", "--"],
     ["uv", "run", "remote.py", "exec", "--lease", "L1", "--"],
     ["env", "A=1", "python3", "remote.py", "exec", "--lease", "L1", "--"],
@@ -274,6 +278,15 @@ REMOTE_EXEC_ARGS = (
     (["--root=.", "exec", "--lease", "L1", "--", "nuclei"], 5),
     (["--root", ".", "exec", "--lease=L1", "nuclei"], 4),
 )
+# what bash's `exec` can take before the program (`exec [-cl] [-a NAME] [--] COMMAND`): the words `cmd_exec` hands over after the one `--` it drops, and the index of the program in them.
+# remote.py once built `exec <words>`, so `-c nuclei` ran nuclei with an empty environment; it builds `exec -- <words>` now, and the readers read past the options all the same
+REMOTE_EXEC_OPTION_WORDS = (
+    (["--", "nuclei", "-u", "x"], 1), (["-c", "nuclei", "-u", "x"], 1), (["-l", "nuclei"], 1), (["-cl", "nuclei"], 1), (["-lc", "nuclei"], 1), (["-a", "x", "nuclei", "-u", "y"], 2),
+    (["-ca", "x", "nuclei"], 2), (["-aNAME", "nuclei"], 1), (["-c", "-l", "-a", "x", "nuclei"], 4), (["--", "-c", "nuclei"], 2), (["-c", "--", "nuclei"], 2), (["--", "--", "nuclei"], 2),
+    (["-c", "sh", "-c", "nuclei -u x"], 1), (["-l", "sqlmap", "-u", "x"], 1), (["nuclei"], 0), (["echo", "-c", "nuclei"], 0),
+)
+# a leading word that is no option of `exec` the readers know: it is the program for them, the hook denies it (fail closed), and `tool_of` names it
+REMOTE_EXEC_UNKNOWN_OPTION_WORDS = (["-x", "nuclei"], ["-i", "ls"], ["-c", "-x", "nuclei"], ["--", "-p", "nuclei"], ["-a", "x", "-z", "nuclei"], ["-Z"])
 REMOTE_NOT_EXEC_ARGS = (["push", "--lease", "L1", "--project", "."], ["push", "--lease", "L1", "--project", ".", "--state"], ["secrets", "--lease", "L1", "--names", "A,B"],
                         ["secrets", "--lease", "L1", "--names", "A,B", "--yes"], ["pull", "--lease", "L1", "--run", "R"], ["status", "--lease", "L1"], ["--root", ".", "status", "--lease", "L1"])
 
@@ -398,6 +411,21 @@ class Tools(unittest.TestCase):
         self.assertEqual(required_class(["python3", "remote.py", "exec", "--lease", "L1", "--", "bash", "-c", "ls"]), None)
         self.assertEqual(tool_of(["python3", "remote.py", "exec", "--lease", "L1", "--", "bash", "-c", "ls"]), "bash")      # a shell the guard's `run` refuses (`shell-wrapper`)
 
+    def test_a_clustered_python_flag_reads_the_module_as_the_hook_does(self):             # RED before: `-Im remote` was no `-m` for `_python_walk`, and `tool_of` named `remote`
+        import guard as guard_module
+        for flags in (["-Im"], ["-IBm"], ["-uBm"], ["-OOm"], ["-Wignore", "-m"], ["-W", "ignore", "-m"], ["-X", "dev", "-Im"], ["-Imremote"], ["-Wignore", "-Imremote"]):
+            module = [] if flags[-1].endswith("remote") else ["remote"]
+            argv = ["python3"] + flags + module + ["exec", "--lease", "L1", "--", "nuclei", "-u", "x"]
+            self.assertEqual(tool_of(argv), "nuclei", argv)
+            self.assertEqual(tools.command_names(argv), ["nuclei"], argv)
+            self.assertEqual(required_class(argv), "active-scan", argv)
+            self.assertEqual(guard_module.direct_attack(shlex.join(argv)), "nuclei", argv)
+            argv = ["python3"] + flags + module + ["status", "--lease", "L1"]
+            self.assertEqual(tool_of(argv), "remote", argv)
+        self.assertEqual(tool_of(["python3", "-Im", "cats.cli", "run"]), "cats")
+        self.assertEqual(tool_of(["python3", "-Imcats.cli", "run"]), "cats")
+        self.assertEqual(tool_of(["python3", "-uBm", "schemathesis", "run"]), "schemathesis")
+
     def test_remote_exec_names_its_command_where_remote_py_parses_it(self):             # the reader and the script cut CMD at the same word
         import remote as remote_module
         for args, start in REMOTE_EXEC_ARGS:
@@ -412,6 +440,37 @@ class Tools(unittest.TestCase):
             self.assertIsNone(tools._remote_exec_start(args), args)
         for args in ([], ["exec"], ["exec", "--lease", "L1"], ["exec", "--lease", "L1", "--"], ["--root", "exec"], ["status", "exec", "x"], ["execute", "nuclei"], ["EXEC", "nuclei"]):
             self.assertIsNone(tools._remote_exec_start(args), args)
+
+    def test_remote_exec_reads_past_the_options_of_exec_to_the_program(self):           # RED at 5df24974/6bd7fa0a: `-c nuclei` named `-c`, and nothing denied the scanner the remote shell runs
+        for lead in (["exec", "--lease", "L1", "--"], ["--root", ".", "exec", "--lease", "L1", "--with-secrets", "--"]):
+            for words, program in REMOTE_EXEC_OPTION_WORDS:
+                args = lead + words
+                start = tools._remote_exec_start(args)
+                self.assertEqual(start, len(lead), args)
+                self.assertEqual(tools._exec_program_start(args, start), len(lead) + program, args)
+                for prefix in (["python3", "remote.py"], ["python3", "-m", "remote"], ["python3", "-Im", "remote"], ["./remote.py"], ["env", "A=1", "timeout", "5", "python3", "-B", "remote.py"]):
+                    argv = prefix + args
+                    self.assertEqual(tool_of(argv), tool_of(words[program:]), argv)
+                    self.assertEqual(tools.command_names(argv), tools.command_names(words[program:]), argv)
+                    self.assertEqual(required_class(argv), required_class(words[program:]), argv)
+        self.assertIsNone(tools._exec_program_start(["-c", "-l"], 0))
+        self.assertIsNone(tools._exec_program_start(["--"], 0))
+        self.assertIsNone(tools._exec_program_start([], 0))
+        for words in REMOTE_EXEC_UNKNOWN_OPTION_WORDS:
+            argv = ["python3", "remote.py", "exec", "--lease", "L1", "--"] + words
+            self.assertEqual(tool_of(argv), tool_of(words[tools._exec_program_start(words, 0):]), argv)
+            self.assertTrue(tool_of(argv).startswith("-"), argv)
+
+    def test_every_option_row_is_a_command_the_real_parser_hands_to_exec(self):
+        import io as io_module
+        import contextlib as contextlib_module
+        import remote as remote_module
+        for words, _program in REMOTE_EXEC_OPTION_WORDS + tuple((w, 0) for w in REMOTE_EXEC_UNKNOWN_OPTION_WORDS):
+            with contextlib_module.redirect_stderr(io_module.StringIO()):
+                parsed = remote_module.build_parser().parse_args(["exec", "--lease", "L1", "--"] + words)
+            got = list(parsed.command)
+            self.assertEqual(got[:1], ["--"], words)                                   # argparse keeps the `--`; `cmd_exec` drops that one
+            self.assertEqual(got[1:], words, words)
 
     def test_the_other_subcommands_of_remote_py_are_the_script_itself(self):
         for args in REMOTE_NOT_EXEC_ARGS:

@@ -759,6 +759,23 @@ def _remote_exec_start(args: Sequence[str]) -> Optional[int]:
     return None
 
 
+def _exec_program_start(words: Sequence[str], k: int) -> Optional[int]:
+    """The index of the program in `words[k:]`, the command of `remote.py exec`, past a leading run of the options of bash's `exec` (`--`, `-c`, `-l`, `-cl`, `-lc`, `-a NAME`, `-aNAME`): a remote
+    shell that was given `exec -c nuclei` runs `nuclei`, so a reader that took `-c` for the program would let a scanner through. None when only options follow. A word after the run that still
+    starts with `-` is no option that is known: it is the program for the reader (the hook denies it, fail closed). Mirrors `tools._exec_program_start`, which a test holds equal."""
+    while k < len(words):
+        word = words[k]
+        if word == "--" or (len(word) > 1 and word[0] == "-" and set(word[1:]) <= set("cl")):
+            k += 1
+        elif re.fullmatch(r"-[cl]*a", word):
+            k += 2
+        elif re.fullmatch(r"-[cl]*a.+", word):
+            k += 1
+        else:
+            return k
+    return None
+
+
 def _python(words: List[str], i: int) -> Tuple[str, Optional[int], Optional[str]]:
     """What `python ...` runs (module, script or itself), the index of the word that names the script or the module, and the
     module's full dotted name (None for a script, `-c` or standard input).
@@ -855,7 +872,7 @@ def _drop_redirects(words: List[str]) -> List[str]:
 class _Peel:
     """What one segment really runs, after the wrappers."""
     __slots__ = ("name", "words", "image", "children", "strings", "unreadable", "guard_args", "script_args", "consent_name", "module", "suspect", "opaque",
-                 "forward", "dev_name", "script_tool", "via_runner", "via_remote", "remote_stdin")
+                 "forward", "dev_name", "script_tool", "via_runner", "via_remote", "remote_stdin", "remote_option")
 
     def __init__(self) -> None:
         self.name: Optional[str] = None            # lower-case basename of the program that runs
@@ -874,6 +891,7 @@ class _Peel:
         self.dev_name = False                      # `coproc adb ...`: the word read as the coprocess's NAME is a developer tool, and bash runs it as the program
         self.via_runner = False                    # a package runner started the program (`npx python3 ...`, `pnpm sh ...`) and it was read again as if typed
         self.via_remote = False                    # `remote.py exec ... -- COMMAND` started the program and it was read again as if typed: text fed to it is also read as it was when `remote.py` was the program
+        self.remote_option: Optional[str] = None   # ... and the word at the program's place still starts with `-` (`-x`): not an option of bash's `exec` the reader knows, so the segment is denied, fail closed
         self.remote_stdin = False                  # ... and the segment, with `remote.py` as its program, took its program from standard input (`python -m remote`, `npx python3 remote.py`): it still does, as before the re-read
         self.script_tool: Optional[str] = None     # `node .../node_modules/.bin/inspector ...`: the plan 5 tool that the script `node` runs stands for (`_node_script_tool`)
 
@@ -1135,8 +1153,10 @@ def _peel(words: List[str], budget: List[int]) -> _Peel:
                     p.forward = True
         if p.script_args is not None and (p.consent_name or p.name) == "remote.py":      # `remote.py exec --lease ID -- COMMAND` runs COMMAND on a leased machine: it is read as if it were typed here
             start = _remote_exec_start(p.script_args)
+            start = None if start is None else _exec_program_start(p.script_args, start)
             if start is not None:
                 p.via_remote = True
+                p.remote_option = p.remote_option or (p.script_args[start] if len(p.script_args[start]) > 1 and p.script_args[start][0] == "-" else None)      # an option of `exec` the reader does not know: it is denied below, fail closed
                 p.remote_stdin = _reads_script_from_stdin(p)         # what the segment answered with `remote.py` as its program (`python -m remote`, `npx python3 remote.py`): text fed to it is still read as a script
                 if p.opaque is None:
                     p.opaque = words[i:]                             # the words `remote.py` took for its arguments: path words among them stay judged (never weaker than reading them as the script's)
@@ -1878,6 +1898,7 @@ def _guard_run(peel: _Peel) -> bool:
 # test user. A hand start is denied as a scanner is. Their `run`, `judge` and `op` are not.
 _SCAN_SCRIPT_NAMES: FrozenSet[str] = frozenset(("tg_http.py", "tg_http", "tg_user.py", "tg_user"))
 _SCAN_SCRIPT_MESSAGE = "tg_http.py exec or tg_user.py exec"
+_REMOTE_OPTION = "a command that starts with an option behind `remote.py exec` (the machine's `exec` would read it as one)"
 
 
 def _module_places(words: Sequence[str]) -> List[int]:
@@ -1971,6 +1992,8 @@ def _direct_attack(scan: _Scan) -> Optional[str]:
         if _segment_runs_scan_script(words, _guard_run(peel) and not peel.via_remote):      # behind `remote.py exec` the raw words keep the answer they had: a guard-wrapped `tg_http.py exec` there is still denied
             return _SCAN_SCRIPT_MESSAGE
     for peel in scan.peels:
+        if peel.remote_option is not None:
+            return _REMOTE_OPTION
         if _guard_run(peel):
             continue
         if _scan_script_exec(peel):

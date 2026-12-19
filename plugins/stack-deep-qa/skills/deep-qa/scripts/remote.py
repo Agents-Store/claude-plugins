@@ -434,14 +434,14 @@ def _word(text: str, plugin: str) -> str:
 
 
 def exec_command(lease_id: str, home: str, argv: Sequence[str], with_secrets: bool) -> str:
-    """The one command line the remote shell gets for `exec`: the plugin's path put into the words that name it, then every word quoted. Nothing of `argv` is ever left for the shell to read."""
+    """The one command line the remote shell gets for `exec`: the plugin's path put into the words that name it, then every word quoted, behind `exec --` so that no word of `argv` is read as an option of `exec`. Nothing of `argv` is ever left for the shell to read."""
     base = "%s/%s" % (home, _base(lease_id))
     plugin = "%s/%s" % (base, PLUGIN)
     parts = ["%s=%s; export %s" % (PLUGIN_VAR, shlex.quote(plugin), PLUGIN_VAR), "cd %s || exit 97" % shlex.quote("%s/%s" % (base, PROJECT))]
     if with_secrets:
         secrets = shlex.quote("%s/%s" % (base, SECRETS_FILE))
         parts.append("[ -r %s ] || exit 98; set -a; . %s; set +a" % (secrets, secrets))
-    parts.append("exec " + " ".join(_word(w, plugin) for w in argv))
+    parts.append("exec -- " + " ".join(_word(w, plugin) for w in argv))      # `--` first: bash's `exec` takes options (`-c`, `-l`, `-a NAME`), and a command word that starts with `-` must never be read as one
     return "; ".join(parts)
 
 

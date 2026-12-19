@@ -567,26 +567,57 @@ def _remote_exec_start(args: Sequence[str]) -> Optional[int]:
     return None
 
 
+def _exec_program_start(words: Sequence[str], k: int) -> Optional[int]:
+    """The index of the program in `words[k:]`, the command of `remote.py exec`, past a leading run of the options of bash's `exec` (`--`, `-c`, `-l`, `-cl`, `-lc`, `-a NAME`, `-aNAME`): a remote
+    shell that was given `exec -c nuclei` runs `nuclei`, so a reader that took `-c` for the program would let a scanner through. None when only options follow. A word after the run that still
+    starts with `-` is no option that is known: it is the program for the reader (the hook denies it, fail closed). Mirrors `hooks/guard.py::_exec_program_start`, which a test holds equal."""
+    while k < len(words):
+        word = words[k]
+        if word == "--" or (len(word) > 1 and word[0] == "-" and set(word[1:]) <= set("cl")):
+            k += 1
+        elif re.fullmatch(r"-[cl]*a", word):
+            k += 2
+        elif re.fullmatch(r"-[cl]*a.+", word):
+            k += 1
+        else:
+            return k
+    return None
+
+
 def _python_walk(words: List[str], i: int) -> Tuple[str, Optional[int], Optional[str], Optional[int]]:
     """What `python ...` at `words[i]` runs (its basename), the index of the script word when it runs a script (None for a module, `-c` code, standard input and the interpreter itself),
-    the module's full dotted name (None for anything else), and the index of the first word after the script or the module (None when there is none)."""
+    the module's full dotted name (None for anything else), and the index of the first word after the script or the module (None when there is none).
+
+    A short flag may be grouped (`-Im`, `-uBm`, `-OOm`, `-Wignore`): the letters are read left to right, `m` starts a module (its name is the rest of the word or the next word), `c` starts
+    code, and `W` and `X` take the rest of the word or the next word as a value. The same walk as `hooks/guard.py::_python`, which a test holds equal."""
     name = _base(words[i])
     j = i + 1
     while j < len(words):
         word = words[j]
-        if word == "-m" and j + 1 < len(words):
-            return _base(words[j + 1].split(".", 1)[0]), None, words[j + 1], j + 2
-        if word.startswith("-m") and not word.startswith("--") and len(word) > 2:
-            return _base(word[2:].split(".", 1)[0]), None, word[2:], j + 1
-        if word.startswith("-c") and not word.startswith("--"):
-            return name, None, None, None
         if word == "--":
             return (_base(words[j + 1]), j + 1, None, j + 2) if j + 1 < len(words) else (name, None, None, None)
         if word == "-":
             return name, None, None, None    # the script comes from standard input
         if not word.startswith("-"):
             return _base(word), j, None, j + 1            # a script: `python3 ./bin/zap-baseline.py`
-        j += 2 if word in _PYTHON_VALUE else 1
+        if word.startswith("--"):
+            j += 2 if word in _PYTHON_VALUE else 1
+            continue
+        for k in range(1, len(word)):
+            letter = word[k]
+            if letter == "m":
+                if k + 1 < len(word):
+                    return _base(word[k + 1:].split(".", 1)[0]), None, word[k + 1:], j + 1
+                if j + 1 < len(words):
+                    return _base(words[j + 1].split(".", 1)[0]), None, words[j + 1], j + 2
+                return name, None, None, None
+            if letter == "c":
+                return name, None, None, None
+            if letter in "WX":                           # a value: the rest of the word, or the next word
+                j += 1 if k + 1 < len(word) else 2
+                break
+        else:
+            j += 1
     return name, None, None, None
 
 
@@ -806,6 +837,7 @@ def _resolve(words: List[str]) -> Tuple[Optional[str], Optional[int], bool]:
             return (_package_tool(words[j]) if j < len(words) else name), None, rewritten
         if name == "remote.py":                                  # `remote.py exec --lease ID -- COMMAND` runs COMMAND on a leased machine (plan 6): read as if it were typed here
             start = _remote_exec_start(words[i + 1:])
+            start = None if start is None else _exec_program_start(words[i + 1:], start)
             if start is not None:
                 i += 1 + start
                 continue
@@ -813,6 +845,7 @@ def _resolve(words: List[str]) -> Tuple[Optional[str], Optional[int], bool]:
             program, script, module, rest = _python_walk(words, i)
             if rest is not None and ((script is not None and program == "remote.py") or (module is not None and module.rsplit(".", 1)[-1].lower() == "remote")):
                 start = _remote_exec_start(words[rest:])
+                start = None if start is None else _exec_program_start(words[rest:], start)
                 if start is not None:
                     i = rest + start
                     continue

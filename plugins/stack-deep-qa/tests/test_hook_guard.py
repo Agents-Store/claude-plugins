@@ -15,8 +15,8 @@ import time
 from helpers import *  # noqa: F401,F403  (puts the guard scripts and the hook on sys.path)
 import guard
 import tools
-from test_tools import (CLUSTER_FORMS, DOCKER_FORMS, MORE_WRAPPERS, NEW_WRAPPERS, PACKAGE_RUNNER_AMBIGUOUS, PACKAGE_RUNNER_FORMS, PACKAGE_RUNNER_QUIET, REMOTE_EXEC_ARGS, REMOTE_EXEC_PREFIXES,
-                        REMOTE_NOT_EXEC_ARGS)
+from test_tools import (CLUSTER_FORMS, DOCKER_FORMS, MORE_WRAPPERS, NEW_WRAPPERS, PACKAGE_RUNNER_AMBIGUOUS, PACKAGE_RUNNER_FORMS, PACKAGE_RUNNER_QUIET, REMOTE_EXEC_ARGS, REMOTE_EXEC_OPTION_WORDS,
+                        REMOTE_EXEC_PREFIXES, REMOTE_EXEC_UNKNOWN_OPTION_WORDS, REMOTE_NOT_EXEC_ARGS)
 
 FIXTURES = REPO / "tests/plugins/stack-deep-qa/hooks"
 DENY_MESSAGE = "stack-deep-qa: run {} through qa_guard.py run, so scope, rate limit and ledger apply."
@@ -235,7 +235,7 @@ class HookGuard(unittest.TestCase):
             self.assertEqual(decision(command), "ask", command)
 
     def test_the_fixture_count_is_pinned(self):
-        self.assertEqual(len(list(FIXTURES.glob("*.json"))), 148)
+        self.assertEqual(len(list(FIXTURES.glob("*.json"))), 150)
 
     def test_every_fixture_decision_also_holds_in_process(self):
         for path in sorted(FIXTURES.glob("*.json")):
@@ -3440,6 +3440,45 @@ class RemoteExec(unittest.TestCase):                                            
             self.assertEqual(decision(command), "deny", command)
         for command in ("python3 remote.py exec --lease L1 -- cat <<EOF\nhello\nEOF", "python3 remote.py exec --lease L1 -- ls <<< 'hello'", "python3 remote.py exec --lease L1 -- git status"):
             self.assertIsNone(decision(command), command)
+
+    def test_remote_exec_options_before_the_program_are_read_through(self):           # RED at 6bd7fa0a: `-c nuclei` named `-c`, silent; bash's `exec -c nuclei` runs the scanner
+        for entry in self.ENTRIES:
+            for words, program in REMOTE_EXEC_OPTION_WORDS:
+                for lead in ("exec --lease L1 -- ", "--root . exec --lease L1 --with-secrets -- "):
+                    self.parses(shlex.split(lead) + words)
+                    command = entry + " " + lead + shlex.join(words)
+                    typed = shlex.join(words[program:])
+                    self.assertEqual(decision(command), decision(typed), command)
+                    if guard.direct_attack(typed):
+                        out = decide_bash(command)
+                        self.assertEqual(permission(out), "deny", command)
+                        self.assertEqual(reason(out), DENY_MESSAGE.format(guard.direct_attack(typed)), command)
+        for command in ("python3 remote.py exec --lease L1 -- -- nuclei -u x", "python3 remote.py exec --lease L1 -- -c nuclei -u x", "python3 remote.py exec --lease L1 -- -a x nuclei -u x",
+                        "python3 remote.py exec --lease L1 -- -l sqlmap -u x", "python3 remote.py exec --lease L1 -- -c sh -c 'nuclei -u x'"):        # the five forms of the review
+            self.assertEqual(permission(decide_bash(command)), "deny", command)
+        for command in ("python3 remote.py exec --lease L1 -- -c ls", "python3 remote.py exec --lease L1 -- -l echo hi", "python3 remote.py exec --lease L1 -- -- git status"):
+            self.assertIsNone(decision(command), command)
+
+    def test_an_option_of_exec_that_the_reader_does_not_know_is_denied(self):               # fail closed: the remote shell would read it as an option, and the reader cannot say which program follows
+        for entry in self.ENTRIES:
+            for words in REMOTE_EXEC_UNKNOWN_OPTION_WORDS:
+                for lead in ("exec --lease L1 -- ", "exec --lease L1 --with-secrets -- "):
+                    self.parses(shlex.split(lead) + words)
+                    command = entry + " " + lead + shlex.join(words)
+                    out = decide_bash(command)
+                    self.assertEqual(permission(out), "deny", command)
+                    self.assertEqual(reason(out), DENY_MESSAGE.format(guard._REMOTE_OPTION), command)
+        self.assertIsNone(decision("python3 remote.py exec --lease L1 -- echo -x"), "an option AFTER the program is the program's own")
+        self.assertIsNone(decision("python3 remote.py exec --lease L1 -- ls -l -a"))
+
+    def test_the_hook_and_the_guard_read_past_the_options_of_exec_alike(self):
+        rows = [words for words, _program in REMOTE_EXEC_OPTION_WORDS] + list(REMOTE_EXEC_UNKNOWN_OPTION_WORDS) + [["-c"], ["--"], [], ["-aa", "x"], ["-clcl", "a"], ["-cx", "a"], ["-", "a"], ["-a"], ["-ca"], ["-a", "-c", "nuclei"]]
+        for words in rows:
+            self.assertEqual(guard._exec_program_start(words, 0), tools._exec_program_start(words, 0), words)
+            for k in range(len(words) + 1):
+                self.assertEqual(guard._exec_program_start(words, k), tools._exec_program_start(words, k), (words, k))
+        for words, program in REMOTE_EXEC_OPTION_WORDS:
+            self.assertEqual(guard._exec_program_start(words, 0), program, words)
 
     def test_the_hook_cuts_the_remote_command_where_remote_py_does(self):
         import remote as remote_module
