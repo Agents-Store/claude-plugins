@@ -1661,6 +1661,7 @@ class SessionFolderIsNeverWalked(unittest.TestCase):
         ('deep-qa/scripts/provision.py', 'for current, folders, files in os.walk(str(source)):'): (1, "the package folder of a pure-Python source archive that the installer unpacked into its own `.download` staging folder"),
         ('deep-qa/scripts/provision.py', 'for current, folders, files in os.walk(str(directory)):'): (1, "the install folder of one git tool, which the installer made itself (the link check)"),
         ('deep-qa/scripts/provision.py', 'for current, folders, files in os.walk(str(directory), followlinks=False):'): (1, "the install folder of one tool, which the installer made itself (the mode pass)"),
+        ('deep-qa/scripts/remote.py', 'for here, dirs, files in os.walk(str(folder), followlinks=False):'): (1, "the plugin's own folder, when it was installed without git (`_plugin_files`: regular files only, a link is refused)"),
         ('deep-qa/scripts/report.py', 'for path in sorted(folder.glob("web-*.json"))[:MAX_CANDIDATE_FILES]:'): (1, '`<run>/candidates`'),
         ('deep-qa/scripts/secrets_scrub.py', 'for here, dirs, files in os.walk(str(base), followlinks=False):'): (1, "the folder a caller names to `scrub_tree` (a tool's own output folder)"),
         ('deep-qa/scripts/state.py', 'ids = sorted((p.name for p in runs.iterdir() if p.is_dir() and paths.RUN_ID_RE.fullmatch(p.name)), reverse=True)'): (1, 'the names of `runs/` (run ids)'),
