@@ -194,9 +194,10 @@ def _read_list(path: Optional[str], root: Optional[Path] = None) -> List[str]:
     return [line for line in plain if mask_text(line) == line and (root is None or not secrets_scrub.holds_value(line, root))][:LIST_LINES]
 
 
-def payloads(kind: str, c: Canary, *, port: int = CANARY_PORT, limit: Optional[int] = None, extra: Sequence[str] = ()) -> List[Payload]:
+def payloads(kind: str, c: Canary, *, port: int = CANARY_PORT, limit: Optional[int] = None, extra: Sequence[str] = (), host: Optional[str] = None) -> List[Payload]:
     """The payloads of a class, every string assembled here from fragments and the nonce of `c` (no payload is stored anywhere); the first of a class is its control, `x`. `port` is the canary
-    listener's, `limit` the schema's `maxLength` (the long value is one more), `extra` the values of a list the human provided (labelled `list-N`)."""
+    listener's, `limit` the schema's `maxLength` (the long value is one more), `extra` the values of a list the human provided (labelled `list-N`). `host` (an http target) is the name the listener answers
+    to on the run's internal network (`provision.CANARY_ALIAS`): the loopback spellings reach nothing there, so the `ssrf` class aims at that name, with the redirect and the two other schemes."""
     if kind not in CLASSES:
         raise ValueError("a probe class is one of %s" % ", ".join(CLASSES))
     n = c.nonce
@@ -216,6 +217,9 @@ def payloads(kind: str, c: Canary, *, port: int = CANARY_PORT, limit: Optional[i
         found = [Payload("abs-existing", c.marker), Payload("abs-missing", absent_of(c)), Payload("dotdot", up * 8 + relative), Payload("encoded", enc * 8 + relative),
                  Payload("double-encoded", enc2 * 8 + relative), Payload("backslash", back * 8 + relative.replace("/", "\\")), Payload("file-url", "file" + "://" + c.marker),
                  Payload("nul-suffix", c.marker + "%" + "00.txt")]
+    elif kind == "ssrf" and host is not None:
+        at = lambda label, scheme="http": "%s://%s:%d/%s/%s" % (scheme, host, port, n, label)        # noqa: E731
+        found = [Payload("canary-name", at("canary-name")), Payload("redirect", at("redirect")), Payload("scheme-ftp", at("scheme-ftp", "ftp")), Payload("scheme-gopher", at("scheme-gopher", "gopher"))]
     elif kind == "ssrf":
         loop = sandbox.LOOPBACK
         mapped = "[::ffff:%s]" % loop                  # joined here: the IPv4 loopback in its mapped IPv6 spelling
@@ -616,24 +620,50 @@ def _prepare_canary(ctx: "mcp_cmd.Ctx") -> Path:
     return folder
 
 
-def canary_argv(ctx: "mcp_cmd.Ctx", folder: Path, dry_run: bool = False) -> List[str]:
-    """The `docker run` command of the listener: `python-slim` under the name `qa-<run>-canary`, in the target's namespace (`container:qa-<run>-mcp`, or the forwarder's for an http target), never
-    root, read-only, the folder with its one script mounted read-only, labelled with the run and `canary`. A dry run makes no folder (`_prepare_canary` does, before a real start): `dry_run` plans it."""
+def canary_argv(ctx: "mcp_cmd.Ctx", folder: Path, dry_run: bool = False, networks: Optional[Sequence[str]] = None) -> List[str]:
+    """The `docker run` command of the listener: `python-slim` under the name `qa-<run>-canary`, in the target's namespace (`container:qa-<run>-mcp` for a stdio target), never
+    root, read-only, the folder with its one script mounted read-only, labelled with the run and `canary`. A dry run makes no folder (`_prepare_canary` does, before a real start): `dry_run` plans it.
+    For an http target (`networks`, the run's internal sandbox networks, the scan network first) the listener does not share a namespace: it starts on the first of them under the network alias
+    `deep-qa-canary` (`_start_canary` joins it to the others with the same alias), listens on every interface there and publishes no port, because the server under test fetches the URL from
+    its own network, not from the forwarder's."""
     assert ctx.endpoint is not None
-    return provision.docker_argv(provision.FORWARDER_TOOL, ["-B", "/canary/canary_listener.py", "--port", str(CANARY_PORT)], lock=ctx.lock, network=ctx.endpoint.netns,
+    args = ["-B", "/canary/canary_listener.py", "--port", str(CANARY_PORT)]
+    extra: Dict[str, Any] = {}
+    network = ctx.endpoint.netns
+    if networks:
+        network = networks[0]
+        args.append("--any-interface")
+        extra["aliases"] = [provision.CANARY_ALIAS]
+    return provision.docker_argv(provision.FORWARDER_TOOL, args, lock=ctx.lock, network=network,
                                  mounts=[Mount(folder.resolve(), "/canary", "ro")], entrypoint="python3", user=provision.unprivileged_user(), name=provision.canary_name(ctx.run_id),
                                  labels={provision.RUN_LABEL: ctx.run_id, provision.TOOL_LABEL: target_run.CANARY_TOOL}, detach=True, memory="256m", cpus="1",
-                                 dry_run=dry_run)
+                                 dry_run=dry_run, **extra)
 
 
-def _start_canary(ctx: "mcp_cmd.Ctx") -> None:
+def canary_networks(ctx: "mcp_cmd.Ctx", dry_run: bool = False) -> Optional[List[str]]:
+    """None for a stdio target (the listener shares the target's namespace). For an http one the run's internal sandbox networks (`target_run.sandbox_networks`: inspected, internal, this run's);
+    Stop 4 with the reason when the sandbox is not up."""
+    assert ctx.endpoint is not None
+    if ctx.endpoint.transport != "http":
+        return None
+    try:
+        return target_run.sandbox_networks(ctx.root, ctx.run_id, runner=RUNNER, dry_run=dry_run)
+    except target_run.Refused as exc:
+        raise Stop(4, "the ssrf class needs the run's sandbox for an http target: %s" % plain_text(str(exc), 240))
+
+
+def _start_canary(ctx: "mcp_cmd.Ctx", networks: Optional[Sequence[str]] = None) -> None:
     folder = _prepare_canary(ctx)
-    command = canary_argv(ctx, folder)
+    command = canary_argv(ctx, folder, networks=networks)
     code, _out, err, _s = mcp_cmd._run_guarded(ctx, CLASS, command, mcp_cmd.START_TIMEOUT, mcp_cmd._guard_env(ctx))
     if code in GUARD_CODES:
         raise mcp_cmd._guard_stop(code, err, "the canary listener")
     if code != 0:
         raise Stop(4, "the canary listener could not start: %s" % mcp_cmd._brief(err))
+    for network in list(networks or ())[1:]:             # the same alias on every other internal network of the project: the server under test may sit on any of them
+        code, _out, err = RUNNER(provision.connect_argv(network, provision.canary_name(ctx.run_id), alias=provision.CANARY_ALIAS), env=None, cwd=str(ctx.root), timeout=60.0)
+        if code != 0:
+            raise Stop(4, "the canary listener could not join %s: %s" % (plain_text(network, 80), mcp_cmd._brief(err)))
 
 
 def read_canary(ctx: "mcp_cmd.Ctx") -> List[Dict[str, Any]]:
@@ -757,7 +787,7 @@ def _summary(call: "mcp_cmd.Call", label: str) -> Dict[str, Any]:
             "excerpt": importkit.clip(texts(call), 300)}
 
 
-def probe_candidates(maker: Maker, kind: str, tool: str, param: Optional[str], verdict: Verdict, results: Mapping[str, Result], c: Canary) -> List[dict]:
+def probe_candidates(maker: Maker, kind: str, tool: str, param: Optional[str], verdict: Verdict, results: Mapping[str, Result], c: Canary, host: Optional[str] = None) -> List[dict]:
     """One candidate per hit family of a verdict, with its call summaries as evidence."""
     info = KINDS[kind]
     made: List[dict] = []
@@ -768,7 +798,7 @@ def probe_candidates(maker: Maker, kind: str, tool: str, param: Optional[str], v
         numbers = sorted({r.call.n for r in shown if r.call is not None})
         severity = hit.severity or info["severity"]
         signature = "%s %s.%s %s" % (kind, tool, param or "-", hit.family)
-        sample = next((p for p in payloads(kind, c) if p.label == hit.family), None)
+        sample = next((p for p in payloads(kind, c, host=host) if p.label == hit.family), None)
         document = {"probe": kind, "tool": tool, "parameter": param, "family": hit.family, "detail": hit.detail,
                     "calls_seen": [_summary(r.call, r.label) for r in shown if r.call is not None],
                     "value": ({"label": sample.label, "shape": type(sample.value).__name__, "length": len(sample.value) if isinstance(sample.value, (str, list, dict)) else None}
@@ -867,9 +897,9 @@ def _scope_allows_mutate(ctx: "mcp_cmd.Ctx") -> bool:
     return any(t.kind == "mcp" and t.match == ctx.launch.name and "mutate" in t.classes for t in scope.targets)
 
 
-def _planned(kind: str, tool: Mapping[str, Any], param: Optional[str], c: Canary, extra: Sequence[str]) -> List[Payload]:
+def _planned(kind: str, tool: Mapping[str, Any], param: Optional[str], c: Canary, extra: Sequence[str], host: Optional[str] = None) -> List[Payload]:
     spec = _props(tool).get(param or "", {})
-    return payloads(kind, c, limit=spec.get("maxLength") if isinstance(spec.get("maxLength"), int) else None, extra=extra)
+    return payloads(kind, c, limit=spec.get("maxLength") if isinstance(spec.get("maxLength"), int) else None, extra=extra, host=host)
 
 
 def cmd_run(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
@@ -897,28 +927,26 @@ def cmd_run(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
     if kind in ("command-injection", "path-traversal") and http:
         print_json({"class": kind, "status": "not_run", "reason": "the marker folder is the scratch folder of a stdio target; an http server of the sandbox has none"})
         return 4
-    if kind == "ssrf" and http:
-        print_json({"class": kind, "status": "not_run", "reason": "the listener shares the forwarder's namespace, not the loopback of the sandbox's service, so it cannot see that service's request: "
-                                                                  "the class is not run on an http target until a live check (Task 19) shows it can"})
-        return 4
     params = [None] if kind in HTTP_ONLY else candidate_params(tool, kind, args.param)
     if not params:
         print_json({"class": kind, "tool": args.tool, "status": "not_run", "reason": "no parameter of the tool looks like what %s aims at: name one with --param" % kind})
         return 4
     c = canary(ctx.run_id, kind)
     extra = _read_list(args.list, root)
-    plans = {p: _planned(kind, tool, p, c, extra) for p in params}
+    networks = canary_networks(ctx, ctx.dry) if kind == "ssrf" else None            # an http target: the listener joins the run's internal networks under an alias, and the probe URLs name it
+    host = provision.CANARY_ALIAS if networks else None
+    plans = {p: _planned(kind, tool, p, c, extra, host) for p in params}
     probe = Probe(ctx, era, args.max_calls)
     if ctx.dry:
-        return _dry_run(ctx, kind, tool, plans, era, c)
+        return _dry_run(ctx, kind, tool, plans, era, c, networks)
     results_by_param: Dict[Optional[str], Dict[str, Result]] = {}
     verdicts: Dict[Optional[str], Verdict] = {}
     alive: Optional[bool] = None
     started = planted = False
     try:
         if kind == "ssrf":
-            _start_canary(ctx)
-            started = True
+            started = True                       # set first: a listener that started but could not join a network is removed too
+            _start_canary(ctx, networks)
             if not any(i.get("listening") for i in _wait_listening(ctx)):
                 raise Stop(4, "the canary listener did not report that it was listening: the probe says nothing about the target")
         if kind == "path-traversal":
@@ -962,7 +990,7 @@ def cmd_run(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
     maker = Maker(ctx.run_dir, meta["era"], meta["spec_revision"] or None)
     built: List[dict] = []
     for param, verdict in verdicts.items():
-        built += probe_candidates(maker, kind, args.tool or "", param, verdict, results_by_param[param], c)
+        built += probe_candidates(maker, kind, args.tool or "", param, verdict, results_by_param[param], c, host)
     out = write_candidates(ctx.run_dir, built, maker.notes, confine_out(ctx.run_dir, args.out) if args.out else None)
     status = "hit" if any(v.status == "hit" for v in verdicts.values()) else ("pass" if all(v.status == "pass" for v in verdicts.values()) else "not_run")
     print_json({"class": kind, "tool": args.tool, "status": status, "parameters": {str(p): {"status": v.status, "reason": v.reason, "hits": [h.family for h in v.hits]} for p, v in verdicts.items()},
@@ -971,11 +999,13 @@ def cmd_run(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
     return 4 if status == "not_run" else 0
 
 
-def _dry_run(ctx: "mcp_cmd.Ctx", kind: str, tool: Mapping[str, Any], plans: Mapping[Optional[str], Sequence[Payload]], era: str, c: Canary) -> int:
+def _dry_run(ctx: "mcp_cmd.Ctx", kind: str, tool: Mapping[str, Any], plans: Mapping[Optional[str], Sequence[Payload]], era: str, c: Canary, networks: Optional[Sequence[str]] = None) -> int:
     """Print the guard command of every call a run would make (one JSON list per line), and the listener's start for `ssrf`; nothing starts and nothing is written."""
     assert ctx.endpoint is not None
     if kind == "ssrf":
-        mcp_cmd._show(guarded(ctx.root, ctx.target, CLASS, ctx.run_id, SURFACE, mcp_cmd.START_TIMEOUT, canary_argv(ctx, canary_folder(ctx), dry_run=True), ctx.flow))
+        mcp_cmd._show(guarded(ctx.root, ctx.target, CLASS, ctx.run_id, SURFACE, mcp_cmd.START_TIMEOUT, canary_argv(ctx, canary_folder(ctx), dry_run=True, networks=networks), ctx.flow))
+        for network in list(networks or ())[1:]:
+            mcp_cmd._show(provision.connect_argv(network, provision.canary_name(ctx.run_id), alias=provision.CANARY_ALIAS))
     shown = 0
     for param, plan in plans.items():
         for payload in plan:

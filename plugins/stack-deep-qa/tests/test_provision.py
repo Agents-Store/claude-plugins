@@ -3164,6 +3164,52 @@ class TelegramRelayAdmission(unittest.TestCase):
             provision.connect_argv("qa-%s_tg_out" % RUN, "qa-%s-pub" % RUN)
 
 
+class CanaryOnTheProjectNetworks(unittest.TestCase):
+    """Plan 6, A2-4: the MCP probes' listener `qa-<run>-canary` starts on the run's scan network under the alias `deep-qa-canary`, joins the project's internal networks with the same alias
+    and never a route out; no other container takes that alias."""
+
+    def setUp(self):
+        self.lock = provision.load_lock()
+        self.canary = "qa-%s-canary" % RUN
+        self.scan, self.default = "qa-%s_qa_scan" % RUN, "qa-%s_default" % RUN
+
+    def run_argv(self, **kw):
+        kw.setdefault("name", self.canary)
+        kw.setdefault("network", self.scan)
+        return provision.docker_argv("python-slim", ["-B", "/canary/canary_listener.py", "--port", "6281", "--any-interface"], lock=self.lock, detach=True, labels={"deep-qa.run": RUN},
+                                     user=provision.FALLBACK_USER, aliases=(provision.CANARY_ALIAS,), **kw)
+
+    def test_the_listener_starts_on_the_scan_network_with_the_alias_and_no_published_port(self):
+        argv = self.run_argv()
+        self.assertEqual(argv[argv.index("--network") + 1], self.scan)
+        self.assertIn("--network-alias=deep-qa-canary", argv)
+        for word in ("-p", "--publish", "-P", "--net=host", "--network=host", "--privileged", "--add-host"):
+            self.assertNotIn(word, argv)
+        self.assertEqual(argv.count("--network"), 1)
+
+    def test_the_alias_belongs_to_the_listener_alone(self):
+        for name, tool in (("qa-%s-fwd" % RUN, "python-slim"), ("qa-%s-pub" % RUN, "python-slim"), ("qa-%s-tgrelay" % RUN, "python-slim"), ("qa-20261204-101500-ffff-canary-x", "python-slim"), (None, "python-slim")):
+            with self.assertRaises(ValueError, msg=name):
+                provision.docker_argv(tool, ["-B", "x.py"], lock=self.lock, network="none", name=name, aliases=(provision.CANARY_ALIAS,), user=provision.FALLBACK_USER)
+        with self.assertRaises(ValueError):                                                          # and the listener takes no other alias
+            provision.docker_argv("python-slim", ["-B", "x.py"], lock=self.lock, network=self.scan, name=self.canary, aliases=("tgrelay",),
+                                                                            user=provision.FALLBACK_USER)
+
+    def test_only_its_own_runs_internal_networks_are_joined(self):
+        for network in (self.scan, self.default, "shared-name-net"):
+            self.assertEqual(provision.connect_argv(network, self.canary, alias=provision.CANARY_ALIAS), ["docker", "network", "connect", "--alias=deep-qa-canary", network, self.canary])
+        for network in ("qa-%s_publish" % RUN, "qa-%s_egress_out" % RUN, "qa-%s_egress_in" % RUN, "qa-%s_mobsf" % RUN, "qa-%s_tg_out" % RUN, "qa-%s_tg_in" % RUN, "qa-20261204-101500-ffff_default",
+                        "bridge", "host", "none", "qa-other", "container:qa-%s-fwd" % RUN, ""):
+            with self.assertRaises(ValueError, msg=network):
+                provision.connect_argv(network, self.canary, alias=provision.CANARY_ALIAS)
+        with self.assertRaises(ValueError):
+            provision.connect_argv(self.default, "qa-20261204-101500-ffff-canary")                   # another run's listener is not this run's network's guest
+        with self.assertRaises(ValueError):
+            provision.docker_argv("python-slim", ["-B", "x.py"], lock=self.lock, network="qa-%s_publish" % RUN, name=self.canary, user=provision.FALLBACK_USER)
+        with self.assertRaises(ValueError):
+            provision.docker_argv("python-slim", ["-B", "x.py"], lock=self.lock, network="qa-20261204-101500-ffff_qa_scan", name=self.canary, user=provision.FALLBACK_USER)
+
+
 class DockerEngineEntry(unittest.TestCase):
     """Plan 6, task 5: the Docker Engine of a leased Docker host is a pinned `apt` entry. `prepare-docker.sh` installs it on the leased machine; this machine never does."""
 

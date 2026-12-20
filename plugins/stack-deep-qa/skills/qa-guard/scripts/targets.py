@@ -79,6 +79,7 @@ LOCAL_NETWORKS = tuple(ipaddress.ip_network(n) for n in (
 # that lists one needs ownership proof like any other host, and a CIDR that contains one is not local either
 NEVER_LOCAL = tuple(ipaddress.ip_network(n) for n in ("169.254.169.254/32", "fd00:ec2::254/128"))
 LOCAL_SUFFIXES = (".test", ".example", ".invalid", ".localhost", ".local", ".internal", ".home.arpa")
+CANARY_HOST = "deep-qa-canary"        # the one single-label name that is local: the network alias of the MCP probes' canary listener on the run's internal networks (provision.CANARY_ALIAS)
 
 DEFAULT_RATE = Rate(2.0, 5)
 MAX_RPS = 1000.0
@@ -256,7 +257,7 @@ def _ip_is_local(ip: Any) -> bool:
 
 def _name_is_local(name: str) -> bool:
     name = name.lower()
-    return name == "localhost" or any(name.endswith(suffix) for suffix in LOCAL_SUFFIXES)
+    return name in ("localhost", CANARY_HOST) or any(name.endswith(suffix) for suffix in LOCAL_SUFFIXES)
 
 
 def is_local_match(kind: str, match: str) -> bool:

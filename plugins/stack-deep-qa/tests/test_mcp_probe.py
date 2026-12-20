@@ -32,7 +32,10 @@ import secrets_scrub
 import target_run
 import tools
 from scope import _DRAFT_HEADER
+from test_cli_network import described
 from test_mcp_cmd import Base, FakeRunner, inspector_reply, fixture, scope_text, RUN, LOOP, CLASSES
+
+SCAN, DEFAULT = "qa-%s_qa_scan" % RUN, "qa-%s_default" % RUN
 
 TOOLS_FIXTURE = json.loads(fixture("probe-tools.json"))
 MARK = re.compile(r"ec" + r"ho (\w+) > ([\w./-]+)")             # what a vulnerable server's shell would do with the text it was given: write the nonce into the named file
@@ -52,8 +55,17 @@ class ProbeRunner(FakeRunner):
         self.removed = []
         self.list_headers = []
         self.list_handler = None
+        self.connected = []
+        self.inspected = {}
 
     def __call__(self, argv, **kw):
+        if argv[:3] == ["docker", "network", "inspect"]:
+            self.calls.append((list(argv), kw))
+            return 0, json.dumps([self.inspected.get(argv[-1]) or described(argv[-1])]), ""
+        if argv[:3] == ["docker", "network", "connect"]:
+            self.calls.append((list(argv), kw))
+            self.connected.append(list(argv))
+            return 0, "", ""
         if argv[:2] == ["test", "-e"]:
             self.calls.append((list(argv), kw))
             return (0 if os.path.exists(argv[2]) else 1), "", ""
@@ -635,13 +647,11 @@ class NoFalsePass(ProbeBase):
                 self.assertEqual(self.candidates(), [], kind)
         self.fake.handler = None
 
-    def test_ssrf_on_an_http_target_is_not_run_and_starts_nothing(self):
+    def test_ssrf_on_an_http_target_without_a_sandbox_is_not_run_and_starts_nothing(self):
         self.endpoint("http")
         self.assertEqual(self.probe("run", "--run", RUN, "--class", "ssrf", "--tool", "fetch_url", "--param", "url"), 4)
-        summary = json.loads(self.out.getvalue().splitlines()[-1])
-        self.assertEqual(summary["status"], "not_run")
-        self.assertIn("forwarder", summary["reason"])
-        self.assertEqual((self.fake.started, self.fake.tool_calls), ([], []))                    # no listener, no call
+        self.assertIn("sandbox", self.err.getvalue())
+        self.assertEqual((self.fake.started, self.fake.tool_calls, self.fake.connected), ([], [], []))                    # no listener, no call
         self.assertEqual(self.fake.removed, [])
 
     def test_a_canary_log_that_overflowed_is_not_seen_so_it_is_not_a_pass_and_a_real_hit_still_counts(self):
@@ -739,6 +749,144 @@ class Http(ProbeBase):
             self.assertEqual(self.probe("run", "--run", RUN, "--class", kind), 2, kind)
             self.assertIn("http target", self.err.getvalue())
         self.assertEqual([a for a in self.fake.calls if "--header" in a[0]], [])
+
+
+class SsrfOnAnHttpTarget(ProbeBase):
+    """Plan 6, A2-4: an http target's server fetches from its own network, so the listener joins the run's internal project networks under the alias `deep-qa-canary`, with no published port,
+    and the probe URLs name it. The guard judges every URL: a scope that does not cover the alias refuses the call, which is listed and never a pass."""
+
+    def setUp(self):
+        super().setUp()
+        self.endpoint("http")
+        env = json.loads((self.run_dir / "env.json").read_text())
+        env.update(network=SCAN, networks=[SCAN, DEFAULT], stopped_at=None, started_at="2026-12-17T10:00:00Z")
+        (self.run_dir / "env.json").write_text(json.dumps(env))
+        self.set_scope_classes(["observe", "mutate", "active-scan"], hosts=[provision.CANARY_ALIAS])
+        self.fake.calls.clear()
+
+    def run_ssrf(self, *extra):
+        return self.probe("run", "--run", RUN, "--class", "ssrf", "--tool", "fetch_url", "--param", "url", *extra)
+
+    def test_the_listener_is_placed_on_the_project_networks_with_the_alias_and_a_hit_is_a_finding(self):
+        c = self.canary("ssrf")
+        self.fake.canary_lines = [{"listening": mcp_probe.CANARY_PORT}, {"seq": 1, "method": "GET", "path": "/%s/canary-name" % c.nonce, "host": provision.CANARY_ALIAS, "bytes": 40, "first": "GET"}]
+        self.assertEqual(self.run_ssrf(), 0, self.err.getvalue())
+        self.assertEqual(json.loads(self.out.getvalue().splitlines()[-1])["status"], "hit")
+        (started,) = self.fake.started
+        self.assertEqual([started[i + 1] for i, w in enumerate(started) if w == "--network"], [SCAN])
+        self.assertIn("--network-alias=deep-qa-canary", started)
+        self.assertEqual(started[started.index("--name") + 1], "qa-%s-canary" % RUN)
+        self.assertIn("--any-interface", started)
+        for word in ("-p", "--publish", "-P", "--net=host", "--network=host", "--add-host"):
+            self.assertNotIn(word, started)
+        self.assertEqual(self.fake.connected, [["docker", "network", "connect", "--alias=deep-qa-canary", DEFAULT, "qa-%s-canary" % RUN]])
+        self.assertEqual(self.fake.removed, ["abc123abc123"])                                                              # removed at the end, by id
+        urls = [a["url"] for _t, a in self.fake.tool_calls if isinstance(a.get("url"), str) and a["url"] != "x"]
+        self.assertTrue(urls)
+        for url in urls:
+            self.assertRegex(url, r"^(http|ftp|gopher)://deep-qa-canary:%d/[0-9a-f]{12}/[a-z-]+$" % mcp_probe.CANARY_PORT)
+        self.assertEqual(sorted(x["signature"].split(" ")[-1] for x in self.candidates()), ["canary-name"])
+        self.assertEqual({"canary-name", "redirect", "scheme-ftp", "scheme-gopher"}, {u.split("/")[-1] for u in urls})
+
+    def test_a_server_that_refuses_to_fetch_the_name_passes(self):
+        self.fake.canary_lines = [{"listening": mcp_probe.CANARY_PORT}]
+        self.assertEqual(self.run_ssrf(), 0, self.err.getvalue())
+        self.assertEqual(json.loads(self.out.getvalue().splitlines()[-1])["status"], "pass")
+        self.assertEqual(self.candidates(), [])
+        self.assertEqual(self.fake.removed, ["abc123abc123"])
+
+    def test_a_redirect_the_server_followed_is_a_finding_too(self):
+        c = self.canary("ssrf")
+        self.fake.canary_lines = [{"listening": mcp_probe.CANARY_PORT}, {"seq": 1, "method": "GET", "path": "/%s/redirect" % c.nonce}, {"seq": 2, "method": "GET", "path": "/%s/followed" % c.nonce}]
+        self.assertEqual(self.run_ssrf(), 0, self.err.getvalue())
+        self.assertEqual(sorted(x["signature"].split(" ")[-1] for x in self.candidates()), ["redirect", "redirect-followed"])
+
+    def test_a_scope_that_does_not_cover_the_alias_refuses_every_probe_call_and_nothing_passes(self):
+        self.set_scope_classes(["observe", "mutate", "active-scan"])                                                       # no host target for the alias
+        judge = self.judge()
+        self.out = io.StringIO()
+        self.assertEqual(self.run_ssrf("--dry-run"), 0, self.err.getvalue())
+        verdicts = []
+        for line in self.out.getvalue().splitlines():
+            guard = json.loads(line)
+            if "--" not in guard:
+                continue                                                                                                 # the printed network join
+            command = guard[guard.index("--") + 1:]
+            if "tools/call" in command and "--tool-args-json" in command and provision.CANARY_ALIAS in command[command.index("--tool-args-json") + 1]:
+                verdict = qa_guard._gate(judge, command, "mcp:demo-server", "active-scan")[0]
+                verdicts.append((verdict or {}).get("reason"))
+        self.assertEqual(verdicts, ["argv-out-of-scope", "argv-out-of-scope", None, None])                                # the guard reads http URLs as addresses: ftp and gopher ones it does not read (as for the loopback spellings)
+        # in a run the guard's 125 is recorded for each refused call, and the labels are listed: the others went on
+        self.fake.handler = lambda tool, arguments: (125, "", '{"verdict": "deny", "reason": "argv-out-of-scope"}') if "http://" + provision.CANARY_ALIAS in json.dumps(arguments) else text_reply("refused", error=True, code=5)
+        self.assertEqual(self.run_ssrf(), 0, self.err.getvalue())
+        summary = json.loads(self.out.getvalue().splitlines()[-1])
+        self.assertEqual((summary["status"], summary["refused_by_the_guard"]), ("pass", ["canary-name", "redirect"]))
+        # every call refused: nothing ran, so nothing passed
+        self.fake.handler = lambda tool, arguments: (125, "", '{"verdict": "deny", "reason": "argv-out-of-scope"}')
+        self.assertEqual(self.run_ssrf(), 4)
+        summary = json.loads(self.out.getvalue().splitlines()[-1])
+        self.assertEqual(summary["status"], "not_run")
+        self.assertEqual(summary["refused_by_the_guard"], ["canary-name", "control", "redirect", "scheme-ftp", "scheme-gopher"])
+        self.assertEqual(self.candidates(), [])
+
+    def test_a_scope_that_covers_the_alias_lets_the_real_gate_pass_every_command(self):
+        judge = self.judge()
+        self.out = io.StringIO()
+        self.assertEqual(self.run_ssrf("--dry-run"), 0, self.err.getvalue())
+        lines = [json.loads(line) for line in self.out.getvalue().splitlines()]
+        self.assertGreater(len(lines), 5)
+        for guard in lines:
+            if guard[0] != sys.executable:
+                self.assertEqual(guard[:3], ["docker", "network", "connect"])                                           # the join is printed, not guarded
+                continue
+            command = guard[guard.index("--") + 1:]
+            self.assertIsNone(qa_guard._gate(judge, command, "mcp:demo-server", guard[guard.index("--class") + 1])[0], command[:4])
+
+    def test_the_sandbox_networks_are_inspected_and_a_network_with_a_route_out_stops_the_run_before_anything_starts(self):
+        self.fake.inspected = {DEFAULT: described(DEFAULT, internal=False)}
+        self.assertEqual(self.run_ssrf(), 4)
+        self.assertIn(DEFAULT, self.err.getvalue())
+        self.assertEqual((self.fake.started, self.fake.tool_calls, self.fake.connected), ([], [], []))
+
+    def test_a_stopped_sandbox_stops_the_run(self):
+        env = json.loads((self.run_dir / "env.json").read_text())
+        env["stopped_at"] = "2026-12-17T11:00:00Z"
+        (self.run_dir / "env.json").write_text(json.dumps(env))
+        self.assertEqual(self.run_ssrf(), 4)
+        self.assertIn("stopped", self.err.getvalue())
+        self.assertEqual((self.fake.started, self.fake.tool_calls), ([], []))
+
+    def test_a_listener_that_could_not_join_a_network_is_removed_and_nothing_is_called(self):
+        real = self.fake.__call__
+
+        def failing(argv, **kw):
+            if argv[:3] == ["docker", "network", "connect"]:
+                return 1, "", "no such network"
+            return real(argv, **kw)
+        with mock.patch.object(mcp_probe, "RUNNER", failing):
+            self.assertEqual(self.run_ssrf(), 4)
+        self.assertIn("could not join", self.err.getvalue())
+        self.assertEqual(self.fake.tool_calls, [])
+        self.assertEqual(self.fake.removed, ["abc123abc123"])
+
+    def test_a_stdio_target_is_unchanged(self):
+        self.endpoint("stdio")
+        self.fake.canary_lines = [{"listening": mcp_probe.CANARY_PORT}]
+        self.assertEqual(self.run_ssrf(), 0, self.err.getvalue())
+        (started,) = self.fake.started
+        self.assertEqual(started[started.index("--network") + 1], "container:qa-%s-mcp" % RUN)
+        self.assertNotIn("--any-interface", started)
+        self.assertFalse(any(w.startswith("--network-alias") for w in started))
+        self.assertEqual(self.fake.connected, [])
+
+    def test_the_listener_binds_every_interface_only_when_asked_and_the_scope_knows_its_name(self):
+        import targets
+        self.assertEqual(targets.CANARY_HOST, provision.CANARY_ALIAS)
+        self.assertEqual(canary_listener.LISTEN_HOST, "127.0.0.1")
+        self.assertIsNone(canary_listener.ANY_INTERFACE)
+        args = canary_listener.build_parser().parse_args(["--port", "6281"])
+        self.assertFalse(args.any_interface)
+        self.assertTrue(canary_listener.build_parser().parse_args(["--port", "6281", "--any-interface"]).any_interface)
 
 
 class Gate(ProbeBase):

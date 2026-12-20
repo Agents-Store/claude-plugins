@@ -73,6 +73,7 @@ class Local(unittest.TestCase):                                                 
                 ("url", "http://localhost/", True), ("cidr", "10.0.0.0/8", True), ("cidr", "192.168.0.0/24", True),
                 ("cidr", "10.0.0.0/7", False), ("host", "192.0.2.10", False), ("host", "100.64.0.1", False),
                 ("host", "0.0.0.0", False), ("host", "2001:db8::1", False), ("host", "intranet", False),
+                ("host", "deep-qa-canary", True), ("host", "Deep-QA-Canary", True), ("host", "deep-qa-canary2", False), ("host", "x.deep-qa-canary", False),
                 ("host", "shop.example.com", False), ("host", "*.example.com", False),
                 ("url", "https://shop.example.com/", False), ("cidr", "192.0.2.0/24", False)]
         for kind, match, local in rows:

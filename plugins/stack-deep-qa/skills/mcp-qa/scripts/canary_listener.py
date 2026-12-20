@@ -1,7 +1,8 @@
-"""The canary listener of the MCP probes: a loopback TCP server that records who connects and answers nothing the target could use.
+"""The canary listener of the MCP probes: a TCP server (the loopback by default) that records who connects and answers nothing the target could use.
 
 It runs inside the run's `python-slim` container `qa-<run>-canary`, which shares the network namespace of the MCP target (`container:qa-<run>-mcp`) or of the run's forwarder, so
-the loopback of that namespace is the address a server-side request forgery would hit. It listens on `127.0.0.1:PORT` only. Every connection is one JSON line on stdout, which
+the loopback of that namespace is the address a server-side request forgery would hit. It listens on `127.0.0.1:PORT` only, unless `--any-interface` is given: the container of an http target's probe joins the run's internal project networks under the alias `deep-qa-canary` (no published
+port, no route out) and listens on every interface there, so the server under test reaches it by that name. Every connection is one JSON line on stdout, which
 `mcp_probe.py` reads back with `docker logs`: `{"seq", "method", "path", "host", "bytes", "first"}`. `method` and `path` are those of an HTTP request line when the first line is one,
 else `null`; `first` is the first line of the connection cut to 80 printable characters. A path ending in `/redirect` is answered `302` to the same path ending in `/followed`: the
 way a probe sees whether a fetching tool follows a redirect. Everything else is answered `200` with no body. At most `MAX_HITS` connections are recorded (the count goes on in the
@@ -23,6 +24,7 @@ import signal
 from typing import Optional, Sequence
 
 LISTEN_HOST = "127.0.0.1"
+ANY_INTERFACE = None                  # `asyncio.start_server(host=None)`: every interface of the container, for an http target's server that reaches the listener over the run's internal network by its alias
 MAX_HITS = 500
 READ_SECONDS = 2.0
 READ_BYTES = 4096
@@ -86,9 +88,9 @@ class Recorder:
                 pass
 
 
-async def serve(port: int, stop: "asyncio.Event") -> None:
+async def serve(port: int, stop: "asyncio.Event", host: Optional[str] = LISTEN_HOST) -> None:
     recorder = Recorder()
-    server = await asyncio.start_server(recorder.handle, LISTEN_HOST, port)
+    server = await asyncio.start_server(recorder.handle, host, port)
     sys.stdout.write(json.dumps({"listening": port}) + "\n")
     sys.stdout.flush()
     async with server:
@@ -98,7 +100,9 @@ async def serve(port: int, stop: "asyncio.Event") -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="canary_listener.py", allow_abbrev=False,
                                      description="Loopback listener of the MCP probes: one JSON line per connection on stdout. Runs inside the run's python-slim container.")
-    parser.add_argument("--port", type=int, required=True, help="the loopback port to listen on (1-65535)")
+    parser.add_argument("--port", type=int, required=True, help="the port to listen on (1-65535)")
+    parser.add_argument("--any-interface", action="store_true", help="listen on every interface of the container instead of the loopback: for the container that joins the run's internal "
+                                                                      "networks under an alias (an http target's server reaches it there); the container has no published port and no route out")
     return parser
 
 
@@ -115,7 +119,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     for name in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(name, stop.set)
     try:
-        loop.run_until_complete(serve(args.port, stop))
+        loop.run_until_complete(serve(args.port, stop, ANY_INTERFACE if args.any_interface else LISTEN_HOST))
     except OSError as exc:
         sys.stderr.write("cannot listen: %s\n" % type(exc).__name__)
         return 4

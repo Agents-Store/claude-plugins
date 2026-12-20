@@ -177,6 +177,7 @@ _TG_IN_RE = re.compile(r"qa-(%s)_%s" % (_RUN_PART, NETWORK_SUFFIXES["tg_in"]), r
 _TG_OUT_RE = re.compile(r"qa-(%s)_%s" % (_RUN_PART, NETWORK_SUFFIXES["tg_out"]), re.ASCII)            # its outbound side: the relay alone joins it
 _TGRELAY_NAME_RE = re.compile(r"qa-(%s)-tgrelay" % _RUN_PART, re.ASCII)
 _TGUSER_NAME_RE = re.compile(r"qa-(%s)-tguser" % _RUN_PART, re.ASCII)
+CANARY_ALIAS = "deep-qa-canary"        # the name the MCP probes' canary listener answers to on the run's internal project networks (an http target's server is told to fetch `http://deep-qa-canary:<port>/...`)
 RELAY_ALIAS = "tgrelay"                 # the name the relay answers to on every network it joins (the bot's API root is `http://tgrelay:<port>`)
 RELAY_TOOL = "tg-relay"                 # the `deep-qa.tool` label value of the relay container (`sandbox.tool_containers` leaves it to `tg_relay.py`)
 _RUN_NET_RE = re.compile(r"qa-(%s)_[A-Za-z0-9_][A-Za-z0-9._-]{0,127}" % _RUN_PART, re.ASCII)  # any network that belongs to a run
@@ -1035,7 +1036,7 @@ def _check_network(tool: str, network: str, name: Optional[str] = None) -> None:
                             return
         listener = _CANARY_NAME_RE.fullmatch(name) if isinstance(name, str) and tool == FORWARDER_TOOL else None
         if listener:                           # the canary listener of the MCP probes: the target's namespace (stdio) or the forwarder's (http) of its own run, by its exact name
-            for pattern in (_MCP_NET_RE, _SHARED_NET_RE):
+            for pattern in (_MCP_NET_RE, _SHARED_NET_RE, _SCAN_NET_RE):       # the run's scan network is where an http target's listener starts, before it joins the project's own (`connect_argv`)
                 same = pattern.fullmatch(network)
                 if same and same.group(1) == listener.group(1):
                     return
@@ -1216,8 +1217,10 @@ def docker_argv(tool: str, args: Sequence[str], *, lock: dict, network: str = "n
         raise ValueError("a publisher runs the forwarder's image on the run's own publish network")
     alias_args: List[str] = []
     for alias in aliases:
-        if alias != RELAY_ALIAS or tool != FORWARDER_TOOL or not isinstance(name, str) or _TGRELAY_NAME_RE.fullmatch(name) is None:
-            raise ValueError("only the Telegram relay, under its own name, takes the network alias %s" % RELAY_ALIAS)
+        relay_ok = alias == RELAY_ALIAS and isinstance(name, str) and _TGRELAY_NAME_RE.fullmatch(name) is not None
+        canary_ok = alias == CANARY_ALIAS and isinstance(name, str) and _CANARY_NAME_RE.fullmatch(name) is not None
+        if tool != FORWARDER_TOOL or not (relay_ok or canary_ok):
+            raise ValueError("only the Telegram relay (%s) and the MCP probes' canary listener (%s), each under its own name, take a network alias" % (RELAY_ALIAS, CANARY_ALIAS))
         alias_args.append("--network-alias=%s" % alias)
     if name is not None and not (_FWD_NAME_RE.fullmatch(name) or publisher
                                  or (tool == EGRESS_TOOL and _EGRESS_NAME_RE.fullmatch(name))
@@ -1320,7 +1323,7 @@ _CUSTOM_NET_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", re.ASCII)
 
 
 def _check_connect(network: object, container: object) -> None:
-    """A publisher (and, plan 5 Task 13, the run's Telegram relay `qa-<run>-tgrelay`) may join or leave a network of the run it belongs to. The relay may also join its own `qa-<run>_tg_in` and
+    """A publisher (and, plan 5 Task 13, the run's Telegram relay `qa-<run>-tgrelay`; plan 6, the MCP probes' canary listener `qa-<run>-canary`, which joins the internal networks only) may join or leave a network of the run it belongs to. The relay may also join its own `qa-<run>_tg_in` and
     `qa-<run>_tg_out`, which a publisher never does (the outbound side is the relay's alone), and no network of the run's scan, egress, publish or MobSF routes. A network named `qa-<run>_<name>` must carry the publisher's own run
     id and may never be the egress proxy's outbound network; a project network with an explicit `name:` (any other plain Docker name) is
     accepted too, because Compose still creates it for the run's project and the sandbox joins a publisher only to the networks it has
@@ -1342,7 +1345,15 @@ def _check_connect(network: object, container: object) -> None:
                 return                       # its own `tg_in` and `tg_out`, or a project network of the run named `qa-<run>_...`
         elif network not in ("bridge", "host", "none") and not network.startswith("qa-"):
             return
-    raise ValueError("only a publisher or the Telegram relay of the run joins or leaves a network of the run's own project: %r %r" % (network, container))
+    canary = _CANARY_NAME_RE.fullmatch(container) if isinstance(container, str) else None
+    if canary is not None and isinstance(network, str) and _CUSTOM_NET_RE.fullmatch(network) is not None:       # the MCP probes' listener joins the project's internal networks, never a route out
+        run_net = _RUN_NET_RE.fullmatch(network)
+        if run_net is not None:
+            if run_net.group(1) == canary.group(1) and not any(p.fullmatch(network) for p in (_EGRESS_NET_RE, _EGRESS_OUT_RE, _PUBLISH_NET_RE, _MOBSF_NET_RE, _TG_IN_RE, _TG_OUT_RE)):
+                return                       # the run's scan network, or a project network of the run named `qa-<run>_...`
+        elif network not in ("bridge", "host", "none") and not network.startswith("qa-"):
+            return
+    raise ValueError("only a publisher, the Telegram relay or the canary listener of the run joins or leaves a network of the run's own project: %r %r" % (network, container))
 
 
 _ALIAS_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}", re.ASCII)

@@ -101,7 +101,7 @@ A target has these keys, and no others:
 | `id` | lower-case letters, digits and `-`, at most 63 characters, starting with a letter or digit |
 | `kind` | `url`, `host`, `cidr`, `app`, `bot`, `mcp` or `cli` |
 | `match` | what the target covers; may contain `${VAR}`, resolved from the environment (an unset variable drops the target) |
-| `env` | `local`, `staging` or `production`; `local` is read from the address: a loopback, private (RFC 1918, link-local, unique-local) or reserved-name (`.test`, `.example`, `.invalid`, `.localhost`, `.local`, `.internal`, `.home.arpa`) match, or a prefix kind, otherwise the target is dropped and the scope is invalid; the cloud metadata addresses `169.254.169.254` and `fd00:ec2::254`, and a CIDR that contains one, are never local |
+| `env` | `local`, `staging` or `production`; `local` is read from the address: a loopback, private (RFC 1918, link-local, unique-local) or reserved-name (`.test`, `.example`, `.invalid`, `.localhost`, `.local`, `.internal`, `.home.arpa`, and the one bare name `deep-qa-canary`, below) match, or a prefix kind, otherwise the target is dropped and the scope is invalid; the cloud metadata addresses `169.254.169.254` and `fd00:ec2::254`, and a CIDR that contains one, are never local |
 | `classes` | non-empty list of the classes the target allows |
 | `rate` | optional `{rps, burst}`: tokens per second and bucket size; default `2` and `5` |
 | `ownership` | optional `{method, token}`; method `well-known` or `dns`, token at least 8 characters |
@@ -204,6 +204,21 @@ so a drafted scope stays unconfirmed until the human replaces every one.
 python3 "${CLAUDE_SKILL_DIR}/scripts/qa_guard.py" scope draft --surfaces "$SURFACES"
 python3 "${CLAUDE_SKILL_DIR}/scripts/qa_guard.py" scope validate
 python3 "${CLAUDE_SKILL_DIR}/scripts/qa_guard.py" --root "$PROJECT" scope show
+```
+
+### Covering the SSRF canary of an http MCP target
+
+The `ssrf` probe of `mcp-qa` on an `http` MCP target starts a listener container on the run's internal sandbox networks under the fixed network alias `deep-qa-canary` (no published port, no route
+out, labelled, removed at the end) and sends the server URLs such as `http://deep-qa-canary:6281/<nonce>/canary-name`. The guard judges every one of those calls like any other address, so the scope must
+cover the alias, or each call is refused (exit 125 for that call, listed under `refused_by_the_guard`, never counted as a pass). Add a local `host` target for it; the name `deep-qa-canary` is the one
+bare name that `env: local` accepts:
+
+```yaml
+  - id: canary
+    kind: host
+    match: deep-qa-canary
+    env: local
+    classes: [observe, active-scan]
 ```
 
 A draft lists local targets only, at level `L0`, never `exploit` and never `production`. The human
