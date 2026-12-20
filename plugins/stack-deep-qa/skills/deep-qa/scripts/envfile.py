@@ -72,6 +72,20 @@ def parse(text: str, *, strict_quotes: bool = False, max_names: int = MAX_NAMES)
     return values
 
 
+def line_for(name: str, value: str) -> str:
+    """The `NAME=value` line (no newline) that `parse(..., strict_quotes=True)` reads back to exactly `value`: the value shell-quoted when it needs it. EnvFileError (naming the variable, never the value)
+    for a value the strict form cannot hold: one with a single quote, a line break or a NUL. `remote.py secrets` writes its file with this, so `sandbox.py up --env-file` never refuses what it wrote."""
+    import shlex
+    line = "%s=%s" % (name, shlex.quote(value))
+    try:
+        held = parse(line, strict_quotes=True)
+    except EnvFileError:
+        held = None
+    if held != {name: value} or "\n" in value or "\r" in value or "\0" in value:
+        raise EnvFileError("the value of %s holds a single quote, a line break or a NUL character that the env file form cannot carry" % name)
+    return line
+
+
 def read_private(path: str, *, max_bytes: int = MAX_BYTES, max_names: int = MAX_NAMES) -> Dict[str, str]:
     """The values of the file at `path` (an absolute or a relative path), which must be a regular file opened without following a link at its last component, owned by the current user, with no
     group or other permission bit, of at most `max_bytes` bytes and UTF-8 text. EnvFileError (naming the reason, never a value) otherwise; the parse is `parse(..., strict_quotes=True)`."""

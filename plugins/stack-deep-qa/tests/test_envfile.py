@@ -38,6 +38,19 @@ class Parse(unittest.TestCase):
         self.assertEqual(envfile.parse("QA_A='ab'\n", strict_quotes=True), {"QA_A": "ab"})
 
 
+class LineFor(unittest.TestCase):
+    def test_a_line_the_strict_reader_reads_back_to_the_same_value(self):
+        for value in ("", "plain", "two words", "$a `b` \\ ; & | <> * ? ( ) #", "x=y", '"d"', "http://db:5432/demo?a=1&b=2", "tab\tinside", "ünïcode"):
+            self.assertEqual(envfile.parse(envfile.line_for("QA_V", value) + "\n", strict_quotes=True), {"QA_V": value}, value)
+
+    def test_a_value_it_cannot_hold_is_refused_by_name_without_the_value(self):
+        for value in ("a'b", "'", "'wrapped'", "a\nb", "a\rb", "a\0b", "\n"):
+            with self.assertRaises(envfile.EnvFileError) as caught:
+                envfile.line_for("QA_V", value)
+            self.assertIn("QA_V", str(caught.exception))
+            self.assertNotIn("wrapped", str(caught.exception))
+
+
 class Refused(unittest.TestCase):
     def test_the_names_that_change_how_a_command_runs(self):
         for name in ("PATH", "path", "LD_PRELOAD", "PYTHONPATH", "DOCKER_HOST", "GIT_SSH_COMMAND", "SSH_AUTH_SOCK", "DEEP_QA_PLUGIN", "SCW_SECRET_KEY", "BASH_ENV", "NODE_OPTIONS", "BASH_FUNC_x%%"):

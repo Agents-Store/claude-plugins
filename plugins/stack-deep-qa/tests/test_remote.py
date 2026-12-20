@@ -16,6 +16,7 @@ import time
 from unittest import mock
 
 from helpers import *  # noqa: F401,F403  (puts the guard, the deep-qa and the mobile-qa scripts on sys.path)
+import envfile
 import lease
 import ledger
 import remote
@@ -537,7 +538,7 @@ class PushWithoutGit(RemoteBase):
 
 
 class Secrets(RemoteBase):
-    VALUE = "demo token with 'quotes', $dollar and `ticks`\nsecond line"
+    VALUE = "demo token with a $dollar, `ticks`, a ; semicolon and \\ backslash"                  # no single quote and no line break: the strict form of an env file holds it
 
     def everything_local(self):
         """All the bytes this project's state holds, the ledger included."""
@@ -576,6 +577,25 @@ class Secrets(RemoteBase):
         script = 'printf "%s" "${DEMO_TOKEN:-unset}"'
         self.assertEqual(self.exec_("sh", "-c", script).stdout.strip(), "unset")
         self.assertEqual(self.exec_("sh", "-c", script, with_secrets=True).stdout.strip(), "abc")
+
+    def test_secrets_refuse_a_value_the_strict_env_file_form_cannot_hold_before_anything_is_sent(self):
+        for label, value in (("single quote", "demo with 'quote'"), ("only quotes", "'"), ("line break", "first\nsecond"), ("carriage return", "first\rsecond"), ("quoted pair", "'wrapped'")):
+            for extra in ((), ("--yes",)):
+                done = self.remote("secrets", "--lease", LEASE, "--names", "DEMO_TOKEN", *extra, env={"DEMO_TOKEN": value})
+                self.assertEqual(done.returncode, 2, (label, extra, done.stderr))
+                self.assertIn("DEMO_TOKEN", done.stderr)
+                self.assertNotIn(value, done.stdout + done.stderr)
+                self.assertEqual((self.spawns, self.pushes), ([], []), label)
+        done = self.remote("secrets", "--lease", LEASE, "--names", "DEMO_TOKEN,DEMO_OTHER", "--yes", env={"DEMO_TOKEN": "fine value", "DEMO_OTHER": "no ' good"})
+        self.assertEqual(done.returncode, 2, done.stderr)
+        self.assertEqual((self.spawns, self.pushes), ([], []))                                              # one bad value: nothing of the others goes either
+
+    def test_what_secrets_writes_the_strict_reader_reads_back(self):
+        values = {"DEMO_A": "plain", "DEMO_B": "two words", "DEMO_C": "$dollar `ticks` \\ ; & | <>", "DEMO_E": "http://db:5432/demo?x=1&y=2", "DEMO_F": "a=b=c", "DEMO_G": '"double"'}
+        done = self.remote("secrets", "--lease", LEASE, "--names", ",".join(values), "--yes", env=values)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        text = (self.base / "secrets.env").read_text()
+        self.assertEqual(envfile.parse(text, strict_quotes=True), values)
 
     def test_secrets_refuse_a_production_shaped_value(self):
         for label, value in production_values().items():

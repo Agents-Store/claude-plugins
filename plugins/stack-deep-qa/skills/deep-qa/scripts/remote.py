@@ -19,9 +19,9 @@ The remote layout is `~/deep-qa-run/<lease>/{project,plugin,secrets.env}` under 
 - `push` sends only what `git archive HEAD` holds, and refuses a project with untracked files. `.deep-qa/` never travels with the project; `--state` sends `.deep-qa/scope.yml` and the
   plain files of `.deep-qa/env/` except `pilot.env` (the Compose file and the seed of a pilot), all mode 0600 in a 0700 folder, and nothing else from `.deep-qa/`, so the run and its confirmation are made
   on the lease (`exec -- ... state.py new-run`, `qa_guard.py scope confirm`) in the controller's own session. The files of `env/` are plain files of a safe name and at most `MAX_SCOPE_BYTES` each, at most
-  `MAX_ENV_FILES` of them, never a link or a folder; a name that starts with a dot (a leftover of `pilot_env.py`) is never sent.
+  `MAX_ENV_FILES` of them, never a link or a folder; any other dot-name is skipped, but an env-like name (it ends in `.env` or holds `.env.`: `pilot.env.bak`, `local.env`, `.env`, a leftover `.pilot.env.<hex>.tmp` of an interrupted `pilot_env.py`) is refused (exit 2) before anything is sent: remove it by hand.
 - `secrets` is a consent step: without `--yes` it prints the names it would send and exits 3. A value that has the shape of a live credential (`secrets_scrub.production_shaped`) is
-  refused, and so is a name that changes how a command runs (`PATH`, `LD_*`, `GIT_*`, `DOCKER_*`, `SSH_*`, `DEEP_QA_*`, `SCW_*`, ...). Values travel on ssh's standard input only, never in an argument, a log or the ledger.
+  refused, and so is a name that changes how a command runs (`PATH`, `LD_*`, `GIT_*`, `DOCKER_*`, `SSH_*`, `DEEP_QA_*`, `SCW_*`, ...). Values travel on ssh's standard input only, never in an argument, a log or the ledger. A value that the strict env file form of `sandbox.py up --env-file` cannot hold (a single quote, a line break, a NUL) is refused with exit 2 before anything is sent, so the file `secrets` writes is always one that `up --env-file` accepts.
   `--env-file F` reads names and values from one plain file directly inside the project's `.deep-qa/env/` (no link on the path, at most `MAX_ENV_FILE_BYTES`, at most `MAX_ENV_FILE_NAMES` names; the lines are
   `NAME=value` or `NAME='value'`, `#` starts a comment) instead of the environment; the same refusals and the same `--yes` apply, and `--names` and `--env-file` exclude each other.
 - `exec` takes an argument list and quotes every word with `shlex.quote`; it never hands a raw string to the remote shell. The word `{PLUGIN}` inside an argument is replaced by the
@@ -578,11 +578,15 @@ def cmd_secrets(args: argparse.Namespace, root: Path, environ: Mapping[str, str]
     if shaped:
         raise Stop(2, "refused: %s ha%s the shape of a live credential (%s): no production secret goes to a rented machine"
                    % (", ".join(n for n, _l in shaped), "s" if len(shaped) == 1 else "ve", ", ".join(sorted({label for _n, label in shaped}))))
+    try:
+        lines = [envfile.line_for(name, values[name]) for name in names]                   # a value that the strict form cannot hold is refused here, before anything is sent
+    except envfile.EnvFileError as exc:
+        raise Stop(2, "refused: %s" % exc) from None
+    text = "".join(line + "\n" for line in lines)
     if not args.yes:
         _emit({"lease": args.lease, "would_send": names, "consent": "needed: run it again with --yes to send these to the machine"})
         cmdkit.warn("nothing was sent: --yes is the consent to put these %d value(s) on the rented machine" % len(names))
         return 3
-    text = "".join("%s=%s\n" % (name, shlex.quote(values[name])) for name in names)
     target = "%s/%s" % (_base(args.lease), SECRETS_FILE)
     _step(root, rec, environ, "umask 077 && mkdir -p {b} && cat > {t}.new && chmod 600 {t}.new && mv -f {t}.new {t}".format(b=_base(args.lease), t=target),
           "writing secrets.env", data=text.encode("utf-8"))
@@ -957,7 +961,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = add("push", cmd_push, "send the project's and the plugin's `git archive HEAD` to the machine")
     p.add_argument("--project", required=True, help="the project to send (a git work tree; untracked files are refused)")
-    p.add_argument("--state", action="store_true", help="also send .deep-qa/scope.yml and the plain files of .deep-qa/env/ except pilot.env (mode 0600), and nothing else from .deep-qa/")
+    p.add_argument("--state", action="store_true", help="also send .deep-qa/scope.yml and the plain files of .deep-qa/env/ except pilot.env (mode 0600), and nothing else from .deep-qa/; a file there whose name ends in .env or holds .env. (a backup, a leftover tmp of pilot_env.py, even a dot-name) is refused with exit 2 before anything is sent: remove it by hand")
     p = add("secrets", cmd_secrets, "write the named variables of this environment to the machine's secrets.env (needs --yes)")
     which = p.add_mutually_exclusive_group(required=True)
     which.add_argument("--names", help="comma-separated variable names, read from this command's environment (at most %d)" % MAX_NAMES)
