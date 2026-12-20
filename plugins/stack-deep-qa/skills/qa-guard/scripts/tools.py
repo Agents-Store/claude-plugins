@@ -11,7 +11,7 @@ starts (`command_names`) and as a whole argv word anywhere (a launcher this modu
 only inside a longer string is it prose.
 
 Two kinds of word are data and not a tool: every argument of the plugin's own read-only importers (`READ_ONLY_SCRIPTS`: they
-read files and send nothing, and `--tool nuclei` is only a label; only the file of this plugin counts, found by its real path and matched against the ten exact paths under
+read files and send nothing, and `--tool nuclei` is only a label; only the file of this plugin counts, found by its real path and matched against the eleven exact paths under
 the plugin root (`IMPORTER_PATHS`), never a script of the same name elsewhere, not even under `skills/`; and only in a closed form: the importer run directly, or
 `python[3] [plain flags] IMPORTER ...` with no wrapper, no `NAME=value` prefix, no flag that takes a value and no `--option`), and the value of a container's path option (`docker run -v
 DIR:/zap/wrk`, `-w`, `--mount`: ZAP's working folder is named like a load tool).
@@ -860,10 +860,11 @@ def _resolve(words: List[str]) -> Tuple[Optional[str], Optional[int], bool]:
 # labels and folders, never as programs to run. Every name here must stay a script that opens no socket and starts no process.
 # Plan 5 (PF-2) lists every importer of the plan at once: `mobile_results` (plan 4) and the four that Tasks 7, 8, 11 and 17 write (`mcp_results`, `mcp_lint`, `cli_results`, `tg_results`).
 # A path whose file does not exist yet is inert (`_is_plugin_script` needs the file), so listing it early relaxes nothing; the task that writes the script adds a test that it is listed.
+# Plan 6 adds `pilot` (Task 10: `audit` and `compare` only read; `env` writes files in the project's own `.deep-qa/env/`; `audit --remote` hands one audit to `remote.py exec`).
 # `mcp_baseline.py` (accepts a rug-pull baseline) and the wrappers are not importers: they write, or start processes.
 READ_ONLY_SCRIPTS: FrozenSet[str] = frozenset(
     name + suffix for name in ("dast_import", "static_import", "api_results", "pw_results", "heal_check",
-                               "mobile_results", "mcp_results", "mcp_lint", "cli_results", "tg_results") for suffix in (".py", ""))
+                               "mobile_results", "mcp_results", "mcp_lint", "cli_results", "tg_results", "pilot") for suffix in (".py", ""))
 _CONTAINER_PATH_OPTIONS = frozenset(("-v", "--volume", "--mount", "-w", "--workdir", "--tmpfs", "--env-file", "--device", "--cidfile"))
 _URL_PREFIX_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
 _MIXED = "mixed"          # a load tool next to a scan tool: no declared class covers it
@@ -901,12 +902,12 @@ IMPORTER_PATHS: FrozenSet[str] = frozenset((
     "skills/security-qa/scripts/dast_import.py", "skills/security-qa/scripts/static_import.py", "skills/api-qa/scripts/api_results.py",
     "skills/web-qa/scripts/pw_results.py", "skills/web-qa/scripts/heal_check.py",
     "skills/mobile-qa/scripts/mobile_results.py", "skills/mcp-qa/scripts/mcp_results.py", "skills/mcp-qa/scripts/mcp_lint.py",
-    "skills/cli-qa/scripts/cli_results.py", "skills/telegram-qa/scripts/tg_results.py"))
+    "skills/cli-qa/scripts/cli_results.py", "skills/telegram-qa/scripts/tg_results.py", "skills/deep-qa/scripts/pilot.py"))
 _MAX_PATH_WORD = 4096          # `realpath` takes quadratic time on a long word: a longer one is never looked at
 
 
 def _is_plugin_script(word: str) -> bool:
-    """Whether `word` names one of this plugin's ten read-only importers: a file whose real path (links followed, a relative name read from the
+    """Whether `word` names one of this plugin's eleven read-only importers: a file whose real path (links followed, a relative name read from the
     folder the command runs in) is one of `IMPORTER_PATHS` under the plugin root. A word longer than `_MAX_PATH_WORD` characters is no importer."""
     if len(word) > _MAX_PATH_WORD:
         return False

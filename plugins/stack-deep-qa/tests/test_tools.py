@@ -641,7 +641,7 @@ class Names(unittest.TestCase):                                                 
     def test_a_script_of_the_same_name_elsewhere_is_not_an_importer(self):          # task 14 review item 4
         with tempfile.TemporaryDirectory() as folder:
             for name in ("dast_import.py", "static_import.py", "api_results.py", "pw_results.py", "heal_check.py", "mobile_results.py", "mcp_results.py", "mcp_lint.py",
-                         "cli_results.py", "tg_results.py"):
+                         "cli_results.py", "tg_results.py", "pilot.py"):
                 other = os.path.join(folder, name)
                 open(other, "w").close()
                 for argv in (["python3", other, "nuclei", "-u", "http://x.example.test/"], ["python3", other, "--tool", "nuclei"],
@@ -665,12 +665,13 @@ class Names(unittest.TestCase):                                                 
     # the importers of plan 5 whose script a later task writes (ruling PF-2: every importer is listed at once, and a listed path with no file is inert)
     PENDING_IMPORTERS = frozenset(("skills/telegram-qa/scripts/tg_results.py",))
 
-    def test_only_the_importers_at_their_exact_paths_are_trusted(self):             # fix round 4, Important 3b; plan 5 (PF-2): ten paths
+    def test_only_the_importers_at_their_exact_paths_are_trusted(self):             # fix round 4, Important 3b; plan 5 (PF-2) and plan 6 (Task 10): eleven paths
         import unittest.mock
         self.assertEqual(tools.IMPORTER_PATHS, frozenset((
             "skills/security-qa/scripts/dast_import.py", "skills/security-qa/scripts/static_import.py", "skills/api-qa/scripts/api_results.py",
             "skills/web-qa/scripts/pw_results.py", "skills/web-qa/scripts/heal_check.py", "skills/mobile-qa/scripts/mobile_results.py",
-            "skills/mcp-qa/scripts/mcp_results.py", "skills/mcp-qa/scripts/mcp_lint.py", "skills/cli-qa/scripts/cli_results.py", "skills/telegram-qa/scripts/tg_results.py")))
+            "skills/mcp-qa/scripts/mcp_results.py", "skills/mcp-qa/scripts/mcp_lint.py", "skills/cli-qa/scripts/cli_results.py", "skills/telegram-qa/scripts/tg_results.py",
+            "skills/deep-qa/scripts/pilot.py")))
         self.assertLessEqual(self.PENDING_IMPORTERS, tools.IMPORTER_PATHS)
         for path in sorted(tools.IMPORTER_PATHS):                                   # every listed path is a file of this plugin, or a plan 5 script that is not written yet
             if path in self.PENDING_IMPORTERS and not (PLUGIN / path).exists():
@@ -860,7 +861,7 @@ class Names(unittest.TestCase):                                                 
                       "skills/api-qa/scripts/api_results.py": "test_api_results", "skills/web-qa/scripts/pw_results.py": "test_pw_results",
                       "skills/web-qa/scripts/heal_check.py": "test_heal_check", "skills/mobile-qa/scripts/mobile_results.py": "test_mobile_results",
                       "skills/mcp-qa/scripts/mcp_results.py": "test_mcp_results", "skills/mcp-qa/scripts/mcp_lint.py": "test_mcp_lint",
-                      "skills/cli-qa/scripts/cli_results.py": "test_cli_results", "skills/telegram-qa/scripts/tg_results.py": "test_tg_results"}
+                      "skills/cli-qa/scripts/cli_results.py": "test_cli_results", "skills/telegram-qa/scripts/tg_results.py": "test_tg_results", "skills/deep-qa/scripts/pilot.py": "test_pilot"}
     TRAP = r"""
 import json, os, sys, unittest
 listed = set(os.path.realpath(p) for p in json.loads(sys.argv[1]))
@@ -2198,7 +2199,7 @@ class Plan5Classes(unittest.TestCase):
             self.assertEqual(required_class(argv), "mutate", argv)
 
     def test_the_importer_names_of_plan_5_are_read_only_scripts_only_at_their_exact_paths(self):    # PF-2: `mcp_baseline.py` and the wrappers are not importers
-        for name in ("mobile_results", "mcp_results", "mcp_lint", "cli_results", "tg_results"):
+        for name in ("mobile_results", "mcp_results", "mcp_lint", "cli_results", "tg_results", "pilot"):
             self.assertIn(name + ".py", tools.READ_ONLY_SCRIPTS)
             self.assertIn(name, tools.READ_ONLY_SCRIPTS)
         for name in ("mcp_baseline", "mcp_cmd", "mcp_probe", "cli_cmd", "cli_discover", "tui_cmd", "cli_fuzz", "tg_relay", "tg_cmd", "tg_http", "tg_user", "tg_accounts", "tg_purge", "maestro_cmd", "traffic_cmd"):

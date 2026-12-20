@@ -1655,6 +1655,7 @@ class SessionFolderIsNeverWalked(unittest.TestCase):
         ('deep-qa/scripts/lease.py', 'entries = list(os.scandir(str(folder)))'): (1, 'the lease key folder of the state home'),
         ('deep-qa/scripts/lease.py', 'entries = [e.name for e in os.scandir(str(secret_folder(root, environ))) if e.name.endswith(".env") and paths.ID_RE.fullmatch(e.name[:-4])]'): (1, 'the lease key folder of the state home'),
         ('deep-qa/scripts/lease.py', 'return sorted(e.name[:-5] for e in os.scandir(str(secret_folder(root, environ)))'): (1, 'the lease key folder of the state home'),
+        ('deep-qa/scripts/pilot.py', 'with os.scandir(str(path)) as scan:'): (1, "the owner's own folder of Markdown notes (`compare --baseline`), read down to four levels without a link, never a run or the traffic folder"),
         ('deep-qa/scripts/provision.py', 'if not directory.is_dir() or not any(directory.glob("chromium*")):'): (1, 'the browser install folder / its own staging folder'),
         ('deep-qa/scripts/provision.py', 'if not any(directory.glob("%s*" % entry["browser"])):'): (1, 'the browser install folder / its own staging folder'),
         ('deep-qa/scripts/provision.py', 'children = list(stage.iterdir())'): (1, 'the browser install folder / its own staging folder'),

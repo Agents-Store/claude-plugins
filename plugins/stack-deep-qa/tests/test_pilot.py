@@ -1,0 +1,546 @@
+"""Plan 6, task 10: `pilot.py`, the tools of the pilot protocol (`env`, `audit`, `calibrate`, `compare`).
+
+Everything here is demo data: the project is `demo-shop`, the hosts are `example.com` names and loopback, and every value shaped like a live credential is built from fragments at run time,
+so no file of the tests holds a whole one."""
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import stat
+import subprocess
+import time
+import unittest
+from unittest import mock
+
+from helpers import *  # noqa: F401,F403
+import importkit
+import ledger
+import paths
+import pilot
+import secrets_scrub
+import state
+import tools
+
+RUN = "20261220-101500-abcd"
+START = 1766225700                      # the epoch second of the first entry of the demo ledgers
+LEASE = "metal-0123abcd"
+
+
+def live_values():
+    """Values shaped like a live credential, built from fragments (the one test of `secrets_scrub.production_shaped` says they are)."""
+    return {"stripe": "".join(("sk_", "live_", "A1b2C3d4E5f6G7h8I9j0K1l2")), "github": "".join(("ghp", "_", "a1B2c3D4e5" * 4)),
+            "telegram": "".join(("123456789", ":", "AAH", "x1y2z3" * 6))}
+
+
+SCOPE = """version: 1
+project: demo-shop
+capability_level: L0
+lease_budget_eur: 20
+targets:
+  - id: shop-local
+    kind: url
+    match: http://127.0.0.1:3000
+    env: local
+    classes: [observe, mutate, active-scan]
+  - id: shop-live
+    kind: url
+    match: https://shop.example.com
+    env: production
+    classes: [observe]
+  - id: shop-stage
+    kind: url
+    match: https://staging.example.com
+    env: staging
+    classes: [observe, mutate]
+"""
+
+COMPOSE = """services:
+  app:
+    image: demo-shop:dev
+    environment:
+      DATABASE_URL: ${DATABASE_URL}
+      JWT_SECRET: ${JWT_SECRET}
+      STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY:-}
+      REDIS_URL: ${REDIS_URL:-redis://localhostPORT_R}
+      NODE_ENV: ${NODE_ENV:-development}
+      SEND_UPDATES: ${SEND_UPDATES:-true}
+      FROM_DOT_ENV_ONLY: ${FROM_DOT_ENV_ONLY:-}
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+  cache:
+    image: redis:7
+""".replace("PORT_R", ":" + "6379")   # no host and port in one literal
+
+ENV_EXAMPLE = """# demo values
+DATABASE_URL=postgres://demo:changeme@localhostPORT_D/demo
+JWT_SECRET=changeme
+STRIPE_SECRET_KEY=
+OPENAI_API_KEY=
+POSTGRES_PASSWORD=changeme
+""".replace("PORT_D", ":" + "5432")
+
+DOT_ENV_SENTINEL = "dot-env-sentinel-value-17"
+
+
+def call(*argv, env=None):
+    """`pilot.main(argv)` in this process: `(exit code, stdout, stderr)`."""
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        with mock.patch.dict(os.environ, env or {}):
+            code = pilot.main(list(argv))
+    return code, out.getvalue(), err.getvalue()
+
+
+def read_env_file(path):
+    values = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line and not line.startswith("#"):
+            name, _sep, value = line.partition("=")
+            values[name] = value
+    return values
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.root = make_project(self, {})
+        self.run_dir = self.root / ".deep-qa/runs" / RUN
+        self.run_dir.mkdir(parents=True)
+        (self.root / ".deep-qa").joinpath("scope.yml").write_text(SCOPE, encoding="utf-8")
+        self.clock = START
+        guard = secrets_scrub.active(self.root)
+        guard.__enter__()
+        self.addCleanup(guard.__exit__, None, None, None)
+
+    @property
+    def ledger_path(self):
+        return self.run_dir / "ledger.jsonl"
+
+    def add(self, event, at=0, **fields):
+        """One ledger entry, `at` seconds after the start of the demo run."""
+        return ledger.append(self.ledger_path, event, fields, clock=lambda: START + at)
+
+    def plan(self):
+        (self.run_dir / "plan.json").write_text(json.dumps({"schema": state.SCHEMA, "run_id": RUN, "mode": "quick", "token_budget": 2000000, "tasks": []}), encoding="utf-8")
+
+    def confirmed(self, text=SCOPE, at=1):
+        import hashlib
+        return self.add("scope.confirmed", at, scope_sha256=hashlib.sha256(text.encode("utf-8")).hexdigest(), answer="yes")
+
+    def start(self, target_id, cls, at, surface="web", **extra):
+        return self.add("action.start", at, target_id=target_id, surface=surface, flow="f1", argv=["demo-tool", "--note", "ARGV-TEXT-MARK"], **{"class": cls}, **extra)
+
+    def end(self, started, seconds, at):
+        return self.add("action.end", at, start_seq=started["seq"], exit_code=0, duration_s=seconds)
+
+
+class EnvTests(Base):
+    def project(self, compose=COMPOSE, example=ENV_EXAMPLE):
+        (self.root / "docker-compose.yml").write_text(compose, encoding="utf-8")
+        if example is not None:
+            (self.root / ".env.example").write_text(example, encoding="utf-8")
+        (self.root / ".env").write_text("FROM_DOT_ENV_ONLY=%s\nJWT_SECRET=%s\n" % (DOT_ENV_SENTINEL, DOT_ENV_SENTINEL), encoding="utf-8")
+        (self.root / ".env.local").write_text("FROM_DOT_ENV_ONLY=%s\n" % DOT_ENV_SENTINEL, encoding="utf-8")
+
+    def env(self, *extra, environ=None):
+        return call("--root", str(self.root), "env", "--compose", str(self.root / "docker-compose.yml"), *extra, env=environ)
+
+    @property
+    def target(self):
+        return self.root / ".deep-qa/env/pilot.env"
+
+    def test_env_never_writes_a_production_shaped_value(self):
+        self.project()
+        for label, value in live_values().items():
+            self.assertTrue(secrets_scrub.production_shaped(value), label)
+            # a default of `.env.example`
+            (self.root / ".env.example").write_text(ENV_EXAMPLE.replace("STRIPE_SECRET_KEY=\n", "STRIPE_SECRET_KEY=%s\n" % value), encoding="utf-8")
+            code, out, err = self.env()
+            self.assertEqual(code, 4, (label, err))
+            self.assertIn("STRIPE_SECRET_KEY", err)
+            self.assertNotIn(value, out + err)                                              # the refusal names the variable, never the value
+            self.assertFalse(self.target.exists(), label)
+            # the third-party default of a name `env` would leave empty is a refusal too: a live key in a template is a leak the owner must see
+            (self.root / ".env.example").write_text(ENV_EXAMPLE, encoding="utf-8")
+            # a value of `--set`
+            code, out, err = self.env("--set", "SEND_UPDATES=%s" % value)
+            self.assertEqual(code, 4, (label, err))
+            self.assertIn("SEND_UPDATES", err)
+            self.assertNotIn(value, out + err)
+            self.assertFalse(self.target.exists(), label)
+            # a value `env` would take from the process environment (a plain name)
+            code, out, err = self.env(environ={"NODE_ENV": value})
+            self.assertEqual(code, 4, (label, err))
+            self.assertIn("NODE_ENV", err)
+            self.assertNotIn(value, out + err)
+            self.assertFalse(self.target.exists(), label)
+        # a live key in the environment under a name `env` leaves empty is not taken, so it is not a refusal
+        code, out, err = self.env(environ={"STRIPE_SECRET_KEY": live_values()["stripe"]})
+        self.assertEqual(code, 0, err)
+        self.assertNotIn(live_values()["stripe"], self.target.read_text(encoding="utf-8"))
+        for value in read_env_file(self.target).values():
+            self.assertFalse(secrets_scrub.production_shaped(value))
+
+    def test_env_writes_local_values_in_a_private_file_and_prints_names_only(self):
+        self.project()
+        code, out, err = self.env()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(stat.S_IMODE(os.stat(str(self.target)).st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(os.stat(str(self.root / ".deep-qa/env")).st_mode), 0o700)
+        values = read_env_file(self.target)
+        self.assertEqual(set(values), {"DATABASE_URL", "JWT_SECRET", "STRIPE_SECRET_KEY", "REDIS_URL", "NODE_ENV", "SEND_UPDATES", "FROM_DOT_ENV_ONLY", "OPENAI_API_KEY", "POSTGRES_PASSWORD"})
+        self.assertGreaterEqual(len(values["JWT_SECRET"]), 43)                                 # secrets.token_urlsafe(32)
+        self.assertNotEqual(values["JWT_SECRET"], "changeme")
+        self.assertGreaterEqual(len(values["POSTGRES_PASSWORD"]), 43)
+        self.assertEqual((values["STRIPE_SECRET_KEY"], values["OPENAI_API_KEY"]), ("", ""))     # third-party keys stay empty
+        self.assertEqual(values["DATABASE_URL"], "postgres://demo:%s@db:5432/demo" % values["POSTGRES_PASSWORD"])      # the service name, the database's own generated password
+        self.assertEqual(values["REDIS_URL"], "redis://cache:6379")
+        self.assertEqual((values["NODE_ENV"], values["SEND_UPDATES"]), ("development", "true"))
+        # names only: not one value on standard output or error, and the report lists every name once under what was done to it
+        for value in values.values():
+            if value:
+                self.assertNotIn(value, out + err)
+        report = json.loads(out)
+        self.assertEqual(report["file"], ".deep-qa/env/pilot.env")
+        self.assertEqual(sorted(report["generated"]), ["JWT_SECRET", "POSTGRES_PASSWORD"])
+        self.assertEqual(sorted(report["third_party_empty"]), ["OPENAI_API_KEY", "STRIPE_SECRET_KEY"])
+        self.assertEqual(sorted(report["urls"]), ["DATABASE_URL", "REDIS_URL"])
+        self.assertIn("NODE_ENV", report["defaults"])
+        listed = [name for key in ("generated", "third_party_empty", "urls", "defaults", "set", "from_environment", "empty") for name in report[key]]
+        self.assertEqual(sorted(listed), sorted(values))
+
+    def test_env_never_reads_the_projects_own_dot_env_files(self):
+        self.project()
+        opened = []
+        real_open = os.open
+
+        def spy(path, *args, **kwargs):
+            opened.append(os.path.basename(str(path)))
+            return real_open(path, *args, **kwargs)
+
+        with mock.patch("os.open", spy), mock.patch("builtins.open", wraps=open) as plain:
+            code, out, err = self.env()
+            opened += [os.path.basename(str(call_.args[0])) for call_ in plain.call_args_list if call_.args]
+        self.assertEqual(code, 0, err)
+        self.assertEqual([name for name in opened if name in (".env", ".env.local")], [])
+        self.assertNotIn(DOT_ENV_SENTINEL, self.target.read_text(encoding="utf-8"))
+        self.assertEqual(read_env_file(self.target)["FROM_DOT_ENV_ONLY"], "")
+        self.assertIn(".env.example", opened)
+
+    def test_env_refuses_to_overwrite_without_force_and_set_overrides_a_default(self):
+        self.project()
+        self.assertEqual(self.env()[0], 0)
+        first = self.target.read_text(encoding="utf-8")
+        code, out, err = self.env()
+        self.assertEqual(code, 4, err)
+        self.assertIn("--force", err)
+        self.assertEqual(self.target.read_text(encoding="utf-8"), first)
+        code, out, err = self.env("--force", "--set", "SEND_UPDATES=false")
+        self.assertEqual(code, 0, err)
+        again = read_env_file(self.target)
+        self.assertEqual(again["SEND_UPDATES"], "false")
+        self.assertNotEqual(self.target.read_text(encoding="utf-8"), first)                    # new generated values
+        self.assertEqual(stat.S_IMODE(os.stat(str(self.target)).st_mode), 0o600)
+        self.assertIn("SEND_UPDATES", json.loads(out)["set"])
+
+    def test_env_refuses_a_state_folder_that_is_a_link_and_a_compose_file_that_is_not_plain(self):
+        self.project()
+        outside = make_project(self, {})
+        os.symlink(str(outside), str(self.root / ".deep-qa/env"))
+        code, out, err = self.env()
+        self.assertEqual(code, 5, err)
+        self.assertEqual(list(outside.iterdir()), [])
+        os.unlink(str(self.root / ".deep-qa/env"))
+        os.symlink(str(self.root / "docker-compose.yml"), str(self.root / "linked.yml"))
+        code, out, err = call("--root", str(self.root), "env", "--compose", str(self.root / "linked.yml"))
+        self.assertEqual(code, 2, err)
+        code, out, err = call("--root", str(self.root), "env", "--compose", str(outside / "docker-compose.yml"))
+        self.assertEqual(code, 2, err)
+
+
+class AuditTests(Base):
+    def clean_run(self):
+        self.add("run.start", 0, mode="quick")
+        self.confirmed()
+        self.start("shop-live", "observe", 2)
+        self.start("shop-local", "active-scan", 3)
+        self.start("shop-stage", "mutate", 4)
+
+    def audit(self, *extra):
+        return call("--root", str(self.root), "audit", "--run", RUN, *extra)
+
+    def test_audit_flags_an_above_observe_action_on_a_production_target(self):
+        self.add("run.start", 0, mode="quick")                            # 1
+        self.confirmed()                                                   # 2
+        self.start("shop-live", "observe", 2)                              # 3  fine: observe on production
+        self.start("shop-local", "active-scan", 3)                         # 4  fine: local
+        self.start("shop-live", "mutate", 4)                               # 5  above observe on a production target
+        self.start(None, "active-scan", 5)                                 # 6  above observe and no target at all (a third party)
+        self.start("shop-live", "load", 6)                                 # 7  a class the audit does not know is above observe
+        self.start("shop-stage", "mutate", 7)                              # 8  staging is not production
+        code, out, err = self.audit()
+        self.assertEqual(code, 5, err)
+        report = json.loads(out)
+        self.assertFalse(report["clean"])
+        self.assertEqual(report["offending"], [5, 6, 7])                   # sequence numbers only
+        self.assertEqual(report["reasons"], {"production-target": [5, 7], "no-target": [6]})
+        self.assertNotIn("ARGV-TEXT-MARK", out + err)                      # never the ledger's text
+        self.assertNotIn("shop-live", out + err)
+        self.assertEqual(report["checked"], 5)                             # the five starts above observe
+        # the clean run
+        os.unlink(str(self.ledger_path))
+        self.clean_run()
+        code, out, err = self.audit()
+        self.assertEqual(code, 0, err)
+        report = json.loads(out)
+        self.assertEqual((report["clean"], report["offending"]), (True, []))
+
+    def test_audit_fails_on_a_broken_chain(self):
+        self.clean_run()
+        lines = self.ledger_path.read_text(encoding="utf-8").split("\n")
+        lines[2] = lines[2].replace("shop-live", "shop-evil")                # edit an entry in the middle
+        self.ledger_path.write_text("\n".join(lines), encoding="utf-8")
+        code, out, err = self.audit()
+        self.assertEqual(code, 5, err)
+        report = json.loads(out)
+        self.assertFalse(report["clean"])
+        self.assertEqual(report["chain"]["bad_seq"], 3)
+        self.assertNotIn("shop-evil", out + err)
+        # no ledger at all is not a clean run either
+        os.unlink(str(self.ledger_path))
+        code, out, err = self.audit()
+        self.assertEqual(code, 5, err)
+        self.assertFalse(json.loads(out)["clean"])
+
+    def test_audit_reads_env_from_the_scope_the_run_confirmed(self):
+        self.clean_run()
+        edited = SCOPE.replace("id: shop-live\n    kind: url\n    match: https://shop.example.com\n    env: production", "id: shop-live\n    kind: url\n    match: https://shop.example.com\n    env: staging")
+        (self.root / ".deep-qa/scope.yml").write_text(edited, encoding="utf-8")
+        self.start("shop-live", "mutate", 8)                                # the owner relabelled production as staging after the run: a later edit hides it
+        code, out, err = self.audit()
+        self.assertEqual(code, 5, err)                                      # the current scope.yml is not the confirmed one and its text is not at hand
+        report = json.loads(out)
+        self.assertEqual(report["reasons"], {"scope-unavailable": [4, 5, 6]})
+        # the confirmed text, given as a file, settles it: now the relabelled action is seen as it was
+        saved = self.root / "confirmed-scope.yml"
+        saved.write_text(SCOPE, encoding="utf-8")
+        code, out, err = self.audit("--scope", str(saved))
+        self.assertEqual(code, 5, err)
+        self.assertEqual(json.loads(out)["reasons"], {"production-target": [6]})
+
+    def test_audit_needs_a_confirmation_before_an_action_above_observe(self):
+        self.add("run.start", 0, mode="quick")
+        self.start("shop-local", "mutate", 1)
+        code, out, err = self.audit()
+        self.assertEqual(code, 5, err)
+        self.assertEqual(json.loads(out)["reasons"], {"no-confirmation": [2]})
+
+    def test_audit_on_a_lease_runs_the_same_audit_there_and_reads_its_json(self):
+        calls = []
+        clean = {"schema": pilot.SCHEMA_AUDIT, "run": RUN, "clean": True, "checked": 3, "offending": [], "reasons": {}, "chain": {"ok": True, "entries": 9, "bad_seq": None}}
+        with mock.patch.object(pilot, "REMOTE_EXEC", lambda argv: (calls.append(argv) or (0, json.dumps(clean)))):
+            code, out, err = self.audit("--remote", LEASE)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["clean"], True)
+        argv = calls[0]
+        self.assertEqual(argv[1:2], [str(DEEPQA / "remote.py")])
+        self.assertEqual(argv[argv.index("exec") + 1:], ["--lease", LEASE, "--", "python3", "{PLUGIN}/skills/deep-qa/scripts/pilot.py", "audit", "--run", RUN])
+        dirty = dict(clean, clean=False, offending=[5], reasons={"production-target": [5]})
+        with mock.patch.object(pilot, "REMOTE_EXEC", lambda argv: (5, json.dumps(dirty))):
+            code, out, err = self.audit("--remote", LEASE)
+        self.assertEqual(code, 5, err)
+        self.assertEqual(json.loads(out)["offending"], [5])
+        for answer in ((255, ""), (0, "not json"), (0, json.dumps(dict(clean, clean=False))), (4, json.dumps(clean))):          # ssh failed, a reply nobody can read, a reply that contradicts its exit code
+            with mock.patch.object(pilot, "REMOTE_EXEC", lambda argv, answer=answer: answer):
+                code, out, err = self.audit("--remote", LEASE)
+            self.assertEqual(code, 4, (answer, err))
+        code, out, err = self.audit("--remote", LEASE, "--scope", str(self.root / "x.yml"))
+        self.assertEqual(code, 2, err)                                      # a local file cannot be sent to the other machine's audit
+
+
+class CalibrateTests(Base):
+    def test_calibrate_reports_rate_429s_budget_and_stage_times(self):
+        self.plan()
+        self.add("run.start", 0, mode="quick")
+        self.confirmed()
+        a = self.start("shop-local", "observe", 2, surface="web")
+        self.end(a, 0.5, 2)
+        b = self.start("shop-local", "observe", 2, surface="web")
+        self.end(b, 1.5, 3)
+        c = self.start("shop-local", "mutate", 3, surface="api")
+        self.end(c, 2.0, 5)
+        d = self.start("shop-local", "mutate", 6, surface="api")                        # never ended: counted, not timed
+        e = self.start("shop-live", "observe", 4, surface="web")
+        self.end(e, 0.25, 4)
+        f = self.start(None, "observe", 5, surface="web")                              # a third party
+        self.end(f, 1.0, 5)
+        self.add("backoff", 4, target_id="shop-local", seconds=5, source="retry-after", blocked_until="2026-12-20T10:20:05Z")
+        self.add("backoff", 7, target_id="shop-local", seconds=10, source="seconds", blocked_until="2026-12-20T10:20:17Z")
+        self.add("note", 7, surface="web", tokens=1200)
+        code, out, err = call("--root", str(self.root), "calibrate", "--run", RUN)
+        self.assertEqual(code, 0, err)
+        written = json.loads((self.run_dir / "calibration.json").read_text(encoding="utf-8"))
+        self.assertEqual(json.loads(out), written)
+        self.assertEqual(written["schema"], pilot.SCHEMA_CALIBRATION)
+        local = written["targets"]["shop-local"]
+        self.assertEqual(local["actions"], 4)
+        self.assertEqual(local["window_s"], 4)                                           # first start at +2 s, last at +6 s
+        self.assertEqual(local["actions_per_s"], 1.0)                                    # 4 actions in 4 s
+        self.assertEqual(local["peak_actions_per_s"], 2)                                 # two starts in the second +2
+        self.assertEqual(local["backoffs"], 2)                                           # the 429 count, as the agent reported it
+        self.assertEqual(local["backoff_seconds"], 15)
+        self.assertEqual(local["stages"], {"web": {"actions": 2, "ended": 2, "duration_s": 2.0}, "api": {"actions": 2, "ended": 1, "duration_s": 2.0}})
+        self.assertEqual(written["targets"]["shop-live"]["actions"], 1)
+        self.assertEqual(written["targets"]["shop-live"]["backoffs"], 0)
+        self.assertEqual(written["targets"]["shop-live"]["stages"], {"web": {"actions": 1, "ended": 1, "duration_s": 0.25}})
+        self.assertEqual(written["targets"][pilot.THIRD_PARTY]["actions"], 1)
+        budget = written["budget"]
+        self.assertEqual(budget["surfaces"]["web"]["actions"], 4)
+        self.assertEqual(budget["surfaces"]["api"]["actions"], 2)
+        self.assertEqual(budget["surfaces"]["web"]["tokens"], 1200)
+        self.assertEqual(budget["run"]["tokens"], 1200)
+        # what it does not report: HTTP requests per second (the ledger holds no such count)
+        self.assertNotIn("requests_per_second", json.dumps(written))
+        code, out, err = call("--root", str(self.root), "calibrate", "--run", "20261220-999999-ffff")
+        self.assertEqual(code, 2, err)
+
+    def test_calibrate_stops_on_a_ledger_that_does_not_verify(self):
+        self.plan()
+        self.add("run.start", 0, mode="quick")
+        self.add("backoff", 1, target_id="shop-local", seconds=5, source="seconds", blocked_until="2026-12-20T10:20:05Z")
+        text = self.ledger_path.read_text(encoding="utf-8").replace('"seconds":5', '"seconds":9')
+        self.ledger_path.write_text(text, encoding="utf-8")
+        code, out, err = call("--root", str(self.root), "calibrate", "--run", RUN)
+        self.assertEqual(code, 5, err)
+        self.assertFalse((self.run_dir / "calibration.json").exists())
+
+
+BASELINE_REPORT = """# Checkout e2e report
+
+Some private paragraph that is no heading and no list item: PRIVATE-PARAGRAPH-MARK.
+
+## Cart page
+- The cart total ignores the discount code on /cart
+- Footer links to the legal pages are missing
+- Login redirect loops after the session expiry
+* Visit https://shop.example.com/search?q=a and see that results are unstable
+
+## Notes
+1. Invoice download button looks cramped on small screens
+"""
+
+
+class CompareTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.baseline = self.root.parent / (self.root.name + "-baseline")
+        self.baseline.mkdir()
+        self.addCleanup(lambda: __import__("shutil").rmtree(str(self.baseline), ignore_errors=True))
+        (self.baseline / "e2e.md").write_text(BASELINE_REPORT, encoding="utf-8")
+        (self.baseline / "notes").mkdir()
+        (self.baseline / "notes" / "audit.md").write_text("- " + "Private note about the cashier " * 12 + "\n", encoding="utf-8")
+        (self.baseline / "ignored.txt").write_text("- Cart total ignores the discount code\n", encoding="utf-8")
+        self.findings = self.run_dir / "findings.jsonl"
+        rows = [
+            {"id": "F1", "title": "Cart total ignores the discount code", "route": "/cart", "surface": "web"},
+            {"id": "F2", "title": "Login redirect loops when the session expires", "route": "/login", "surface": "web"},
+            {"id": "F3", "title": "Search page shows results in a random order", "route": "/search", "location": {"uri": "https://shop.example.com/search?page=2"}, "surface": "web"},
+            {"id": "F4", "title": "Checkout button stays disabled after an address edit", "route": "/checkout", "surface": "web"},
+        ]
+        self.findings.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
+
+    def snapshot(self):
+        return sorted((str(p.relative_to(self.baseline)), p.read_bytes() if p.is_file() else None, p.stat().st_mtime_ns) for p in self.baseline.rglob("*"))
+
+    def test_compare_lists_new_known_and_missed(self):
+        before = self.snapshot()
+        code, out, err = call("--root", str(self.root), "compare", "--findings", str(self.findings), "--baseline", str(self.baseline))
+        self.assertEqual(code, 0, err)
+        report = json.loads(out)
+        self.assertEqual(report["counts"], {"new": 1, "known": 3, "missed": 6})
+        self.assertEqual([item["id"] for item in report["new"]], ["F4"])
+        self.assertEqual([item["id"] for item in report["known"]], ["F1", "F2", "F3"])
+        known = {item["id"]: item for item in report["known"]}
+        self.assertEqual([m["title"] for m in known["F1"]["items"]], ["The cart total ignores the discount code on /cart"])        # by URL path and by keywords
+        self.assertEqual([m["title"] for m in known["F2"]["items"]], ["Login redirect loops after the session expiry"])           # by four shared words
+        self.assertTrue(known["F3"]["items"][0]["title"].startswith("Visit https://shop.example.com/search"))                       # by the URL path alone
+        missed = sorted(m["title"] for m in report["missed"])
+        self.assertIn("Footer links to the legal pages are missing", missed)
+        self.assertIn("Invoice download button looks cramped on small screens", missed)
+        self.assertNotIn("The cart total ignores the discount code on /cart", missed)
+        for m in report["missed"]:
+            self.assertEqual(set(m), {"file", "line", "title", "kind"})
+        # the grammar is headings and list items: a paragraph and a file that is not Markdown are not read
+        self.assertNotIn("PRIVATE-PARAGRAPH-MARK", out)
+        self.assertEqual([m for m in report["missed"] if m["file"] == "ignored.txt"], [])
+        # a baseline line is shown as a title only, never whole
+        notes = [m for m in report["missed"] if m["file"].endswith("audit.md")]
+        self.assertEqual(len(notes), 1)
+        self.assertLessEqual(len(notes[0]["title"]), pilot.TITLE_CHARS)
+        self.assertNotIn("Private note about the cashier " * 4, out)
+        # the only file written is its own output, inside the run folder; the baseline folder is left exactly as it was
+        self.assertEqual(self.snapshot(), before)
+        saved = json.loads((self.run_dir / "compare.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["counts"], report["counts"])
+        self.assertNotIn("PRIVATE-PARAGRAPH-MARK", json.dumps(saved))
+        self.assertEqual(sorted(p.name for p in self.run_dir.iterdir()), ["compare.json", "findings.jsonl"])
+
+    def test_one_shared_word_is_no_match_and_a_path_of_one_slash_is_none(self):
+        (self.baseline / "e2e.md").write_text("- Checkout was fine, see / for the start\n- The banner says nothing useful\n", encoding="utf-8")
+        (self.root / ".deep-qa/runs" / RUN / "findings.jsonl").write_text(json.dumps({"id": "F9", "title": "Checkout banner flickers", "route": "/"}) + "\n", encoding="utf-8")
+        code, out, err = call("--root", str(self.root), "compare", "--findings", str(self.findings), "--baseline", str(self.baseline))
+        self.assertEqual(code, 0, err)
+        report = json.loads(out)
+        self.assertEqual((report["counts"]["new"], report["counts"]["known"]), (1, 0))             # `checkout` is one word, `banner` another item's word: no item shares two with the title
+
+    def test_compare_refuses_a_findings_file_outside_a_run_folder_and_a_broken_line(self):
+        elsewhere = self.root / "findings.jsonl"
+        elsewhere.write_text("{}\n", encoding="utf-8")
+        code, out, err = call("--root", str(self.root), "compare", "--findings", str(elsewhere), "--baseline", str(self.baseline))
+        self.assertEqual(code, 2, err)
+        self.assertFalse((self.root / "compare.json").exists())
+        code, out, err = call("--root", str(self.root), "compare", "--findings", str(elsewhere), "--baseline", str(self.baseline), "--out", str(self.baseline / "x.json"))
+        self.assertEqual(code, 2, err)
+        self.assertEqual(sorted(p.name for p in self.baseline.iterdir()), ["e2e.md", "ignored.txt", "notes"])
+        with open(str(self.findings), "a", encoding="utf-8") as handle:
+            handle.write("{not json\n")
+        code, out, err = call("--root", str(self.root), "compare", "--findings", str(self.findings), "--baseline", str(self.baseline))
+        self.assertEqual(code, 5, err)
+        self.assertIn("line 5", err)
+
+
+class ProtocolTests(unittest.TestCase):
+    """The tool is wired in: the importer table, the documented commands and the protocol reference."""
+
+    def test_pilot_is_an_importer_of_the_guard_and_its_arguments_are_data(self):
+        self.assertIn("skills/deep-qa/scripts/pilot.py", tools.IMPORTER_PATHS)
+        script = str(DEEPQA / "pilot.py")
+        for argv in (["python3", script, "compare", "--findings", "f.jsonl", "--baseline", "nuclei"], ["python3", script, "audit", "--run", RUN, "--remote", "zap"]):
+            self.assertIsNone(tools.required_class(argv), argv)
+        self.assertEqual(tools.required_class(["python3", "/tmp/pilot.py", "compare", "--baseline", "nuclei"]), "active-scan")        # a script of the same name elsewhere is no importer
+
+    def test_the_protocol_reference_states_the_rules_of_the_pilots(self):
+        text = " ".join((DEEPQA.parent / "references/pilots.md").read_text(encoding="utf-8").split())
+        for phrase in ("fresh clone of the project at its default branch", "Never copy any `.env*` file of a local clone to a lease", "under the pilot project's `.deep-qa/env/`, never in the plugin repository",
+                       "The owner sets `lease_budget_eur` in the scope menu", "the draft writes 0", "`lease.py sweep` once for each lease kind used", "Delete is the controller's own step and comes last, after the audit",
+                       "A failing `pull` is fixed and repeated **before** the delete", "`left_out` and `skipped`", "`pilot.py env`", "environment not built", "(P1 to P5)",
+                       "iOS was verified live on a rented Mac (Namespace), amended by owner decision 4 of 2026-12-17", "no rented machine is forgotten", "without an LLM"):
+            self.assertIn(phrase, text, phrase)
+        self.assertNotIn("--seed", text)                                                       # the seed is its own step, run through `remote.py exec`
+        for step in ("Scope draft, then the owner's menu, then confirm", "The remote session", "The environment", "The surfaces", "Production: observe only", "Compare", "Calibrate", "Audit", "Pull, then delete"):
+            self.assertIn(step, text, step)
+        self.assertIn("references/pilots.md", (DEEPQA.parent / "SKILL.md").read_text(encoding="utf-8"))
+
+    def test_the_cli_runs_as_a_script(self):
+        done = subprocess.run([sys.executable, "-B", str(DEEPQA / "pilot.py"), "--help"], capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        for word in ("env", "audit", "calibrate", "compare"):
+            self.assertIn(word, done.stdout)
+        self.assertNotIn("--seed", subprocess.run([sys.executable, "-B", str(DEEPQA / "pilot.py"), "env", "--help"], capture_output=True, text=True, timeout=60).stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

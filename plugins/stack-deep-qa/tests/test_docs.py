@@ -51,6 +51,7 @@ import mcp_results
 import mobsec_cmd
 import monkey_cmd
 import origins
+import pilot
 import provision
 import remote
 import pw_project
@@ -89,6 +90,7 @@ PARSERS = {
     "provision.py": provision.build_parser,
     "lease.py": lease.build_parser,
     "remote.py": remote.build_parser,
+    "pilot.py": pilot.build_parser,
     "sandbox.py": sandbox.build_parser,
     "totp.py": totp.build_parser,
     "forwarder.py": forwarder.build_parser,
