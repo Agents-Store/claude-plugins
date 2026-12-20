@@ -1,0 +1,256 @@
+"""`sandbox.py up --env-file`, `seed --file`, `up --pin`, the `expose` key: environment fixes a pilot needs (plan 6, task 11, batch A1)."""
+from __future__ import annotations
+
+import io
+import json
+import shutil
+import stat
+import subprocess
+import unittest
+from unittest import mock
+
+from helpers import *  # noqa: F401,F403
+import compose_read
+import envfile
+import provision
+import sandbox
+from test_sandbox import CONFIG_OK, RUN, FakeDocker, with_yq
+
+VALUE_A = "demo-" + "pw-" + "7f3a9c"
+VALUE_B = "demo-" + "key-" + "b81d52"
+OTHER = "demo-" + "new-" + "0e4c77"
+
+
+class LeakingDocker(FakeDocker):
+    """A Docker whose failed `up` quotes the environment's values in its error text, as a container's output could."""
+
+    def __init__(self, *args, leak="", **kw):
+        super().__init__(*args, **kw)
+        self.leak = leak
+
+    def __call__(self, argv, **kw):
+        if argv[:2] == ["docker", "compose"] and " up " in " ".join(argv) and self.leak:
+            self.calls.append(list(argv))
+            self.envs.append((list(argv), kw.get("env")))
+            return 1, "", "starting web\nError: bad login for user with password %s on the database" % self.leak
+        return super().__call__(argv, **kw)
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.root = make_project(self, {"compose.yml": "services:\n  s:\n    image: example/s\n"})
+        (self.root / ".deep-qa/runs" / RUN).mkdir(parents=True)
+        self.folder = make_project(self, {})
+
+    def env_file(self, text="QA_ADMIN_PASSWORD=%s\nQA_API_KEY='%s'\n" % (VALUE_A, VALUE_B), mode=0o600, name="secrets.env"):
+        path = self.folder / name
+        path.write_text(text)
+        path.chmod(mode)
+        return str(path)
+
+    def call(self, fake, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(sandbox, "RUNNER", fake), mock.patch.object(compose_read, "RUNNER", with_yq(fake)), mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+            code = sandbox.main(["--root", str(self.root), *args])
+        return code, out.getvalue(), err.getvalue()
+
+    def up(self, fake, *extra):
+        return self.call(fake, "up", "--run", RUN, "--compose", "compose.yml", *extra)
+
+    def env_json(self):
+        return json.loads((self.root / ".deep-qa/runs" / RUN / "env.json").read_text())
+
+    @staticmethod
+    def compose_calls(fake):
+        return [(argv, env) for argv, env in fake.envs if argv[:2] == ["docker", "compose"]]
+
+
+class EnvFileUp(Base):
+    def test_the_values_reach_every_compose_command_and_nothing_else(self):
+        path = self.env_file()
+        fake = FakeDocker()
+        code, out, err = self.up(fake, "--env-file", path)
+        self.assertEqual(code, 0, err)
+        compose = self.compose_calls(fake)
+        self.assertTrue(any(" up " in " ".join(argv) for argv, _ in compose) and any("config" in argv for argv, _ in compose))
+        for argv, env in compose:
+            self.assertEqual((env["QA_ADMIN_PASSWORD"], env["QA_API_KEY"]), (VALUE_A, VALUE_B), argv)
+            self.assertEqual(env["DO_NOT_TRACK"], "1")                                      # the allow-listed environment is still the base
+        for argv, env in fake.envs:
+            if argv[:2] != ["docker", "compose"]:
+                self.assertNotIn("QA_ADMIN_PASSWORD", env or {}, argv)
+
+    def test_no_value_is_on_a_command_line_in_a_stream_a_note_a_state_file_or_the_project(self):
+        fake = FakeDocker()
+        code, out, err = self.up(fake, "--env-file", self.env_file())
+        self.assertEqual(code, 0, err)
+        for value in (VALUE_A, VALUE_B):
+            self.assertFalse(any(value in word for argv in fake.calls for word in argv))
+            self.assertNotIn(value, out + err)
+            for path in self.root.rglob("*"):
+                if path.is_file():
+                    self.assertNotIn(value, path.read_text(errors="replace"), str(path))
+
+    def test_env_json_records_the_path_and_only_when_the_option_is_used(self):
+        path = self.env_file()
+        self.assertEqual(self.up(FakeDocker(), "--env-file", path)[0], 0)
+        self.assertEqual(self.env_json()["env_file"], path)
+        self.assertEqual(self.call(FakeDocker(), "down", "--run", RUN)[0], 0)
+        self.assertEqual(self.up(FakeDocker())[0], 0)
+        self.assertNotIn("env_file", self.env_json())                                       # behaviour without the option is unchanged
+
+    def test_without_the_option_no_compose_command_gets_a_project_value(self):
+        fake = FakeDocker()
+        self.assertEqual(self.up(fake)[0], 0)
+        for argv, env in self.compose_calls(fake):
+            self.assertNotIn("QA_ADMIN_PASSWORD", env, argv)
+
+    def test_compose_error_text_that_quotes_a_value_is_hidden_by_value(self):
+        fake = LeakingDocker(leak=VALUE_A)
+        code, out, err = self.up(fake, "--env-file", self.env_file())
+        self.assertEqual(code, 4)
+        self.assertIn("docker compose up failed", err)
+        self.assertNotIn(VALUE_A, out + err)
+        self.assertIn("***", err)
+        self.assertEqual(self.call(fake, "down", "--run", RUN)[0], 0)
+
+    def test_a_refused_file_exits_2_before_anything_starts_and_names_the_file_not_the_value(self):
+        cases = {"group bit": dict(mode=0o640), "other bit": dict(mode=0o604), "no names": dict(text="# nothing\n"), "bad line": dict(text="QA_A=%s\nnot an assignment\n" % VALUE_A),
+                 "name twice": dict(text="QA_A=%s\nQA_A=%s\n" % (VALUE_A, VALUE_B)), "a quote that cannot be carried": dict(text="QA_A='a'\"'\"'%s'\n" % VALUE_A),
+                 "too big": dict(text="QA_A=" + "x" * envfile.MAX_BYTES + "\n"), "too many names": dict(text="".join("QA_V%03d=x\n" % i for i in range(envfile.MAX_NAMES + 1)))}
+        for label, kwargs in cases.items():
+            with self.subTest(label):
+                fake = FakeDocker()
+                path = self.env_file(**kwargs)
+                code, out, err = self.up(fake, "--env-file", path)
+                self.assertEqual(code, 2, (label, err))
+                self.assertIn(path, err)
+                self.assertNotIn(VALUE_A, out + err)
+                self.assertEqual(fake.calls, [], label)                                       # nothing ran: not even the version check
+                self.assertFalse((self.root / ".deep-qa/runs" / RUN / "env.json").exists())
+
+    def test_a_link_a_folder_and_a_missing_file_exit_2(self):
+        real = self.env_file()
+        link = self.folder / "link.env"
+        link.symlink_to(real)
+        for target in (str(link), str(self.folder), str(self.folder / "absent.env")):
+            with self.subTest(target):
+                fake = FakeDocker()
+                self.assertEqual(self.up(fake, "--env-file", target)[0], 2)
+                self.assertEqual(fake.calls, [])
+
+    @unittest.skipUnless(hasattr(os, "chown") and os.geteuid() == 0, "needs root to make a file of another user")
+    def test_a_file_of_another_user_exits_2(self):
+        path = self.env_file()
+        os.chown(path, 12345, 12345)
+        fake = FakeDocker()
+        code, _out, err = self.up(fake, "--env-file", path)
+        self.assertEqual(code, 2)
+        self.assertIn("owned", err)
+        self.assertEqual(fake.calls, [])
+
+    def test_the_names_that_change_how_a_command_runs_or_that_the_compose_environment_sets_are_refused(self):
+        for name in ("PATH", "DOCKER_HOST", "LD_PRELOAD", "PYTHONPATH", "GIT_DIR", "COMPOSE_FILE", "COMPOSE_PROJECT_NAME", "HOME", "LANG", "HTTP_PROXY", "https_proxy", "XDG_CONFIG_HOME",
+                     "BUILDX_BUILDER", "DO_NOT_TRACK", "no_proxy", "SSL_CERT_FILE", "npm_config_cache", "UV_CACHE_DIR", "PLAYWRIGHT_BROWSERS_PATH"):
+            with self.subTest(name):
+                fake = FakeDocker()
+                code, _out, err = self.up(fake, "--env-file", self.env_file("%s=%s\n" % (name, VALUE_A)))
+                self.assertEqual(code, 2, name)
+                self.assertIn(name, err)
+                self.assertNotIn(VALUE_A, err)
+                self.assertEqual(fake.calls, [])
+        self.assertEqual(self.up(FakeDocker(), "--env-file", self.env_file("QA_DATABASE_URL=%s\n" % VALUE_A))[0], 0)
+
+    def test_the_lease_secrets_file_form_is_read(self):
+        text = "QA_ADMIN_PASSWORD=%s\nQA_NOTE='two words'\nQA_EMPTY=''\n" % VALUE_A                 # `shlex.quote` output of `remote.py secrets`
+        fake = FakeDocker()
+        self.assertEqual(self.up(fake, "--env-file", self.env_file(text))[0], 0)
+        env = self.compose_calls(fake)[0][1]
+        self.assertEqual((env["QA_ADMIN_PASSWORD"], env["QA_NOTE"], env["QA_EMPTY"]), (VALUE_A, "two words", ""))
+
+
+class EnvFileLater(Base):
+    def up_with(self, text=None):
+        path = self.env_file() if text is None else self.env_file(text)
+        self.assertEqual(self.up(FakeDocker(), "--env-file", path)[0], 0)
+        return path
+
+    def test_seed_reset_and_mail_read_the_file_again(self):
+        path = self.up_with()
+        with open(path, "w") as handle:
+            handle.write("QA_ADMIN_PASSWORD=%s\n" % OTHER)
+        for args in (("seed", "--run", RUN, "--service", "s", "--", "./seed.sh"), ("reset", "--run", RUN)):
+            fake = FakeDocker()
+            code, _out, err = self.call(fake, *args)
+            self.assertEqual(code, 0, (args, err))
+            compose = [env for argv, env in self.compose_calls(fake) if " exec " in " ".join(argv) or " up " in " ".join(argv)]
+            self.assertTrue(compose)
+            for env in compose:
+                self.assertEqual(env["QA_ADMIN_PASSWORD"], OTHER)
+                self.assertNotIn("QA_API_KEY", env)                                            # what the file holds now, not what it held
+
+    def test_a_missing_or_unsafe_file_exits_2_naming_it_for_every_command_but_down(self):
+        path = self.up_with()
+        for how in ("missing", "mode"):
+            if how == "missing":
+                os.rename(path, path + ".gone")
+            else:
+                os.rename(path + ".gone", path)
+                os.chmod(path, 0o644)
+            for args in (("seed", "--run", RUN, "--service", "s", "--", "./seed.sh"), ("reset", "--run", RUN), ("mail", "--run", RUN, "--to", "jane@example.test")):
+                with self.subTest((how, args[0])):
+                    fake = FakeDocker()
+                    code, _out, err = self.call(fake, *args)
+                    self.assertEqual(code, 2)
+                    self.assertIn(path, err)
+                    self.assertEqual([c for c in fake.calls if c[:2] == ["docker", "compose"] and ("down" in c or "up" in c or "exec" in c)], [], "nothing was changed")
+                    self.assertFalse(self.env_json().get("stopped_at"))
+
+    def test_down_without_the_file_says_so_and_tears_the_run_down_without_the_values(self):
+        path = self.up_with()
+        os.remove(path)
+        fake = FakeDocker()
+        code, _out, err = self.call(fake, "down", "--run", RUN)
+        self.assertEqual(code, 0, err)
+        self.assertIn(path, err)
+        self.assertIn("without its values", err)
+        down = [(argv, env) for argv, env in self.compose_calls(fake) if "down" in argv]
+        self.assertEqual(len(down), 1)
+        self.assertNotIn("QA_ADMIN_PASSWORD", down[0][1])
+        self.assertTrue(self.env_json()["stopped_at"])
+
+    def test_the_hidden_values_do_not_outlive_the_command(self):
+        self.up_with()
+        self.call(FakeDocker(), "down", "--run", RUN)
+        self.assertEqual((sandbox._Active.values, sandbox._Active.stack), ({}, None))
+        self.assertEqual(sandbox._relay("password " + VALUE_A), "password " + VALUE_A)
+
+
+@unittest.skipUnless(shutil.which("docker"), "needs the docker CLI (and its compose plugin) for the real interpolation")
+class RealCompose(Base):
+    """`docker compose config` interpolates `${NAME}` from the environment the sandbox gives it: the values of the env file, nothing else. No daemon is needed and no container starts."""
+
+    def setUp(self):
+        super().setUp()
+        done = subprocess.run(["docker", "compose", "version", "--short"], capture_output=True, text=True, timeout=60)
+        if done.returncode != 0:
+            self.skipTest("no docker compose")
+        (self.root / "compose.yml").write_text('services:\n  web:\n    image: example/web\n    environment:\n      ADMIN_PASSWORD: "${QA_ADMIN_PASSWORD:?set in the env file}"\n')
+
+    def config(self):
+        with mock.patch.object(sandbox, "RUNNER", provision.RUNNER):
+            return sandbox._run(self.root, ["docker", "compose", "-f", "compose.yml", "config", "--format", "json"])
+
+    def test_the_value_of_the_file_is_what_compose_interpolates(self):
+        code, _out, err = self.config()
+        self.assertNotEqual(code, 0)                                                          # required and not set
+        self.assertIn("QA_ADMIN_PASSWORD", err)
+        sandbox._activate(self.root, sandbox.read_env_file(self.env_file()))
+        self.addCleanup(lambda: sandbox._Active.values.clear())
+        code, out, err = self.config()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["services"]["web"]["environment"]["ADMIN_PASSWORD"], VALUE_A)
+
+
+if __name__ == "__main__":
+    unittest.main()

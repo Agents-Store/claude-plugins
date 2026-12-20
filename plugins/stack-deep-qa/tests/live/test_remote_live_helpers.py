@@ -399,6 +399,12 @@ class Commands(unittest.TestCase):
             rl.validate_all(bad)
         self.assertIn("step 'up'", str(caught.exception))
 
+    def test_the_secrets_word_is_an_argument_the_parser_takes_and_the_plugin_word_stays_the_only_script_path(self):
+        base = "{PLUGIN}/skills/deep-qa/scripts/sandbox.py"
+        rl.validate_argv(["python3", base, "up", "--run", RUN, "--compose", "compose.yml", "--env-file", "{SECRETS}"])
+        with self.assertRaises(rl.StepFailed):
+            rl.validate_argv(["python3", "{SECRETS}/skills/deep-qa/scripts/sandbox.py", "up", "--run", RUN])
+
     def test_the_command_lines_open_no_port_and_reach_only_the_machines_loopback(self):
         commands = rl.Commands(RUN)
         words = [w for _n, argv in commands.validated() for w in argv] + commands.shell_check() + commands.lib_check() + commands.apt_libs() + commands.chromium_libs()

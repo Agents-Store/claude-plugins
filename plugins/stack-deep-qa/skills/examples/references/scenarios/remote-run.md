@@ -75,7 +75,7 @@ The run on the machine is `20261217-103000-ef01`. Its scope confirmation is made
 ## 4. RS4: the steps run there
 
 ```console
-$ python3 "${CLAUDE_SKILL_DIR}/scripts/remote.py" exec --lease lease-7d21b0e4 --with-secrets -- python3 {PLUGIN}/skills/deep-qa/scripts/sandbox.py up --run 20261217-103000-ef01 --compose compose.yml
+$ python3 "${CLAUDE_SKILL_DIR}/scripts/remote.py" exec --lease lease-7d21b0e4 -- python3 {PLUGIN}/skills/deep-qa/scripts/sandbox.py up --run 20261217-103000-ef01 --compose compose.yml --env-file {SECRETS}
 ...
 $ python3 "${CLAUDE_SKILL_DIR}/scripts/remote.py" exec --lease lease-7d21b0e4 -- python3 {PLUGIN}/skills/qa-guard/scripts/qa_guard.py --root . run --target http://127.0.0.1:3000 --class active-scan --run 20261217-103000-ef01 --surface security --timeout 600 -- nuclei -u http://127.0.0.1:3000
 ...

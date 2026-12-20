@@ -6,7 +6,7 @@ and the sandbox all run on the lease, so every port stays there.
 
     remote.py push    --lease ID --project DIR [--state]     the project's `git archive HEAD` and the plugin (`git archive HEAD`, or its regular files when installed without git), through `tar | ssh`
     remote.py secrets --lease ID (--names A,B | --env-file F) [--yes]   the named variables of THIS command's environment, or the values of a file in `.deep-qa/env/`, into `secrets.env` (mode 0600) over ssh stdin
-    remote.py exec    --lease ID [--with-secrets] -- CMD...   CMD in the remote project, stdin closed, every output line cleaned, the exit code passed through
+    remote.py exec    --lease ID [--with-secrets] -- CMD...   CMD ({PLUGIN}, {SECRETS} words replaced) in the remote project, stdin closed, every output line cleaned, the exit code passed through
     remote.py pull    --lease ID --run RUN                    the run folder, into a new folder of the project's `.deep-qa/remote/<lease>`, safely unpacked, its ledger verified
     remote.py status  --lease ID                              the lease record, the remote disk and the count of labelled containers
 
@@ -23,7 +23,8 @@ The remote layout is `~/deep-qa-run/<lease>/{project,plugin,secrets.env}` under 
   `--env-file F` reads names and values from one plain file directly inside the project's `.deep-qa/env/` (no link on the path, at most `MAX_ENV_FILE_BYTES`, at most `MAX_ENV_FILE_NAMES` names; the lines are
   `NAME=value` or `NAME='value'`, `#` starts a comment) instead of the environment; the same refusals and the same `--yes` apply, and `--names` and `--env-file` exclude each other.
 - `exec` takes an argument list and quotes every word with `shlex.quote`; it never hands a raw string to the remote shell. The word `{PLUGIN}` inside an argument is replaced by the
-  remote plugin's path first (`DEEP_QA_PLUGIN` holds it too). All that the target and the remote machine print is untrusted: each line goes through `termtext.clean`, and one longer than 64 KiB is replaced by a marker line.
+  remote plugin's path first (`DEEP_QA_PLUGIN` holds it too); the word `{SECRETS}` is replaced by the absolute path of the lease's `secrets.env` (a path, never a value: for `sandbox.py up --env-file {SECRETS}`,
+  which reads the file itself), and the command is not run (exit 98) when that file is missing. All that the target and the remote machine print is untrusted: each line goes through `termtext.clean`, and one longer than 64 KiB is replaced by a marker line.
 - `pull` leaves the derived folders of the run out at the source (`DERIVED_FOLDERS`: the web project's `node_modules` is a link to the provisioned install, made by `pw_project.py init`),
   unpacks with explicit member checks (absolute and `..` paths, names twice and the size caps are refused; a link, a device or another entry that is not a plain file or folder is skipped, never
   created), into a new folder that must not exist, and verifies the pulled ledger with the guard's own `ledger.verify`. Its summary names what was left out and what was skipped. A chain that does not verify writes `incomplete.json`
@@ -60,6 +61,7 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 import cmdkit  # noqa: E402
+import envfile  # noqa: E402
 from cmdkit import Stop  # noqa: E402
 import common  # noqa: E402
 from common import paths, write_json_atomic  # noqa: E402
@@ -72,6 +74,7 @@ import state as state_mod  # noqa: E402
 import termtext  # noqa: E402
 
 PLACEHOLDER = "{PLUGIN}"                       # inside an `exec` argument: the remote plugin's absolute path, put in before the word is quoted
+SECRETS_PLACEHOLDER = "{SECRETS}"              # inside an `exec` argument: the absolute path of the lease's `secrets.env`, for a command that reads the file itself (`sandbox.py up --env-file`)
 PLUGIN_VAR = "DEEP_QA_PLUGIN"
 PROJECT = "project"
 PLUGIN = "plugin"
@@ -103,21 +106,16 @@ _NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}", re.ASCII)
 _HOME_RE = re.compile(r"/[A-Za-z0-9._/+@=-]{1,300}", re.ASCII)
 _SHA_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", re.ASCII)
 MAX_NAMES = 50
-MAX_ENV_FILE_NAMES = 500                       # `secrets --env-file`: a Compose stack names more variables than `--names` is meant for
-MAX_ENV_FILE_BYTES = 256 * 1024
+MAX_ENV_FILE_NAMES = envfile.MAX_NAMES                       # `secrets --env-file`: a Compose stack names more variables than `--names` is meant for
+MAX_ENV_FILE_BYTES = envfile.MAX_BYTES
 MAX_ENV_FILES = 50                             # `push --state`: the most files of `.deep-qa/env/` that travel
 ENV_FOLDER = "env"
 PILOT_ENV = "pilot.env"                        # written by pilot_env.py; reaches the machine only through `secrets --env-file`
 _ENV_FILE_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}", re.ASCII)
-# A secret is sourced with `set -a` into the one command that asks for it, so a name that changes how that command runs is a way to run something else. Compared in upper case.
-REFUSED_NAME_PREFIXES = ("SCW_",                # the machine renter's credentials never go to a machine it rented
-                         "LD_", "DYLD_",        # the dynamic loader
-                         "PYTHON",              # the interpreters' own switches (PYTHONPATH, PYTHONSTARTUP, ...)
-                         "GIT_", "DOCKER_", "SSH_",
-                         "DEEP_QA_",            # this plugin's own settings
-                         "BASH_FUNC_")          # exported shell functions
-REFUSED_NAMES = frozenset((lease.SSH_KEY_VAR.upper(), "PATH", "HOME", "SHELL", "IFS", "ENV", "BASH_ENV", "PS4", "PROMPT_COMMAND", "SHELLOPTS", "BASHOPTS", "CDPATH", "GLOBIGNORE", "TMPDIR",
-                           "NODE_OPTIONS", "NODE_PATH", "PERL5LIB", "PERL5OPT", "RUBYOPT", "RUBYLIB", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS"))
+# A secret is sourced with `set -a` into the one command that asks for it, so a name that changes how that command runs is a way to run something else (the list is `envfile`'s, shared with
+# `sandbox.py up --env-file`); the key of the lease's own ssh login is refused here too.
+REFUSED_NAME_PREFIXES = envfile.REFUSED_NAME_PREFIXES
+REFUSED_NAMES = envfile.REFUSED_NAMES | frozenset((lease.SSH_KEY_VAR.upper(),))
 
 # ---------------------------------------------------------------- patchable seams (a test never starts ssh)
 
@@ -473,24 +471,10 @@ def _env_file_values(root: Path, given: str) -> Dict[str, str]:
         raise Stop(2, "--env-file is not a plain file of at most %d bytes (a link on the path does not count)" % MAX_ENV_FILE_BYTES) from None
     except UnicodeDecodeError:
         raise Stop(2, "--env-file is not UTF-8 text") from None
-    values: Dict[str, str] = {}
-    for number, line in enumerate(text.split("\n"), 1):
-        line = line.rstrip("\r")
-        if not line.strip() or line.lstrip().startswith("#"):
-            continue
-        name, sep, value = line.partition("=")
-        if not sep or _NAME_RE.fullmatch(name) is None:
-            raise Stop(2, "--env-file line %d is not NAME=value" % number)
-        if len(value) >= 2 and value[0] == value[-1] == "'" and "'" not in value[1:-1]:
-            value = value[1:-1]
-        if name in values:
-            raise Stop(2, "--env-file names %s twice" % name)
-        if len(values) >= MAX_ENV_FILE_NAMES:
-            raise Stop(2, "--env-file names more than %d variables" % MAX_ENV_FILE_NAMES)
-        values[name] = value
-    if not values:
-        raise Stop(2, "--env-file names no variable")
-    return values
+    try:
+        return envfile.parse(text, max_names=MAX_ENV_FILE_NAMES)
+    except envfile.EnvFileError as exc:
+        raise Stop(2, "--env-file %s" % exc) from None
 
 
 def cmd_secrets(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
@@ -531,8 +515,8 @@ def cmd_secrets(args: argparse.Namespace, root: Path, environ: Mapping[str, str]
 
 # ---------------------------------------------------------------- exec
 
-def _word(text: str, plugin: str) -> str:
-    return shlex.quote(text.replace(PLACEHOLDER, plugin))
+def _word(text: str, plugin: str, secrets: str = "") -> str:
+    return shlex.quote(text.replace(PLACEHOLDER, plugin).replace(SECRETS_PLACEHOLDER, secrets))
 
 
 def exec_command(lease_id: str, home: str, argv: Sequence[str], with_secrets: bool) -> str:
@@ -540,10 +524,13 @@ def exec_command(lease_id: str, home: str, argv: Sequence[str], with_secrets: bo
     base = "%s/%s" % (home, _base(lease_id))
     plugin = "%s/%s" % (base, PLUGIN)
     parts = ["%s=%s; export %s" % (PLUGIN_VAR, shlex.quote(plugin), PLUGIN_VAR), "cd %s || exit 97" % shlex.quote("%s/%s" % (base, PROJECT))]
+    secrets_path = "%s/%s" % (base, SECRETS_FILE)
+    secrets = shlex.quote(secrets_path)
     if with_secrets:
-        secrets = shlex.quote("%s/%s" % (base, SECRETS_FILE))
         parts.append("[ -r %s ] || exit 98; set -a; . %s; set +a" % (secrets, secrets))
-    parts.append("exec -- " + " ".join(_word(w, plugin) for w in argv))      # `--` first: bash's `exec` takes options (`-c`, `-l`, `-a NAME`), and a command word that starts with `-` must never be read as one
+    elif any(SECRETS_PLACEHOLDER in w for w in argv):
+        parts.append("[ -r %s ] || exit 98" % secrets)                    # a command that is given the file's path needs the file; its own error would not say which one is missing
+    parts.append("exec -- " + " ".join(_word(w, plugin, secrets_path) for w in argv))      # `--` first: bash's `exec` takes options (`-c`, `-l`, `-a NAME`), and a command word that starts with `-` must never be read as one
     return "; ".join(parts)
 
 
@@ -899,7 +886,7 @@ def build_parser() -> argparse.ArgumentParser:
     which.add_argument("--env-file", metavar="FILE", help="a plain file directly inside the project's .deep-qa/env/ (NAME=value lines, at most %d names): the names and values are read from it, never from "
                                                           "the command line or the environment" % MAX_ENV_FILE_NAMES)
     p.add_argument("--yes", action="store_true", help="the human's consent to put these values on the rented machine")
-    p = add("exec", cmd_exec, "run a command in the remote project (the word {PLUGIN} is the remote plugin's path)")
+    p = add("exec", cmd_exec, "run a command in the remote project (the word {PLUGIN} is the remote plugin's path, {SECRETS} the path of the lease's secrets.env)")
     p.add_argument("--with-secrets", action="store_true", help="load the machine's secrets.env into the command's environment")
     p.add_argument("command", nargs=argparse.REMAINDER, help="-- COMMAND [ARGS...]")
     p = add("pull", cmd_pull, "fetch a run folder into a new folder of .deep-qa/remote/<lease> and verify its ledger")

@@ -14,7 +14,9 @@ outside host gets none (mock it, spec section 9). The publishers (`qa-<run>-pub`
 `qa-<run>_publish` bridge (on this engine a container on an internal network gets no port mapping); it relays the mapped service
 ports to the host's loopback and nothing else. The forwarder stays on the internal network, because scanner containers join its network
 namespace, so they use the same loopback URL as the host browser. `reset` rebuilds the environment on the same ports (the publisher
-keeps them) and replays the recorded seeds; `down` removes only what this run created. State is `runs/<run>/env.json`
+keeps them) and replays the recorded seeds; `down` removes only what this run created. `up --env-file FILE` gives the Compose app the values its file reads: a private file of `NAME=value` lines
+(`envfile.py`: a regular file of this user, mode 0600, no link at its last component) whose values go into the environment of every `docker compose` command of the run and nowhere else (no command line, note,
+`env.json` or stream: its path is recorded, and what the sandbox relays is scrubbed of the values by value; later commands read the file again). State is `runs/<run>/env.json`
 (`deep-qa/env@1`) and the override under `runs/<run>/sandbox/`. The Compose `config` output holds environment
 values: it is parsed in memory and never printed, logged or saved. Exit codes: 0 ok, 2 usage, 4 refused or
 unavailable, 5 integrity (bad state, bad lock).
@@ -26,6 +28,7 @@ import sys
 sys.dont_write_bytecode = True
 
 import argparse
+import contextlib
 import json
 import hashlib
 import os
@@ -49,10 +52,12 @@ from common import guard_argv, paths, read_json, write_json_atomic  # noqa: E402
 from masking import mask_text, plain_text  # noqa: E402
 import compose_read  # noqa: E402
 import egress  # noqa: E402
+import envfile  # noqa: E402
 import importkit  # noqa: E402
 from compose_read import REMOTE_CONTEXT_RE, outside_project, read_problem  # noqa: E402
 import provision  # noqa: E402
 import publish  # noqa: E402
+import secrets_scrub  # noqa: E402
 from provision import Mount  # noqa: E402
 
 MIN_COMPOSE = (2, 24, 4)
@@ -93,6 +98,75 @@ class SandboxError(Exception):
     def __init__(self, message: str, code: int = 2) -> None:
         super().__init__(message)
         self.code = code
+
+
+# ---------------------------------------------------------------- the env file of `up --env-file`
+
+# Names that an env file may not set, besides `envfile.refused` (`PATH`, `LD_*`, `DOCKER_*`, `GIT_*`, ...): the ones the Compose environment above is built from (`provision._ENV_KEEP` and its prefixes, which also covers
+# the proxy and `HOME` names), and the ones Compose, BuildKit and the XDG folders read themselves (`COMPOSE_FILE` would name a Compose file `compose_read` never judged).
+_ENV_FILE_OWN_PREFIXES = ("COMPOSE_", "BUILDX_", "BUILDKIT_", "XDG_")
+_ENV_FILE_OWN_NAMES = frozenset(name.upper() for name in provision._ENV_KEEP) | frozenset(("DO_NOT_TRACK",))
+
+
+class _Active:
+    """The values of the env file of the command that is running: put into the environment of every `docker compose` command (`_run`), hidden by value from everything the sandbox relays (`_relay`)."""
+    values: Dict[str, str] = {}
+    root: Optional[Path] = None
+    stack: Optional["contextlib.ExitStack"] = None
+
+
+def _env_file_refusal(name: str) -> Optional[str]:
+    upper = name.upper()
+    if envfile.refused(name):
+        return "%s is a setting that changes how a command runs (shell, loader, interpreter, git, docker, ssh) and never comes from an env file" % name
+    if upper in _ENV_FILE_OWN_NAMES or upper.startswith(provision._ENV_PREFIXES + _ENV_FILE_OWN_PREFIXES) or upper.endswith("_PROXY"):
+        return "%s is a name that the Compose environment sets or Compose itself reads; an env file does not set it" % name
+    return None
+
+
+def read_env_file(given: str) -> Dict[str, str]:
+    """The values of the env file `given` (a path): a regular file opened without following a link at its last component, owned by the current user, with no group or other permission bit, at most
+    `envfile.MAX_BYTES` bytes and `envfile.MAX_NAMES` names, in the `NAME=value` form `pilot_env.py` and `remote.py secrets` write. Exit 2, naming the file and the reason and never a value or a line."""
+    absolute = os.path.abspath(given)
+    try:
+        values = envfile.read_private(absolute)
+    except envfile.EnvFileError as exc:
+        raise Exit(2, "the env file %s %s" % (plain_text(absolute, 200), exc))
+    for name in values:
+        problem = _env_file_refusal(name)
+        if problem:
+            raise Exit(2, "the env file %s holds a name it may not: %s" % (plain_text(absolute, 200), problem))
+    return values
+
+
+def _activate(root: Path, values: Mapping[str, str]) -> None:
+    _Active.values, _Active.root = dict(values), root
+    if _Active.stack is not None:
+        for value in values.values():
+            _Active.stack.enter_context(secrets_scrub.hide(value))
+
+
+def _use_recorded_env_file(root: Path, env: Mapping[str, Any], *, tolerant: bool = False) -> None:
+    """Read again the env file that `up` recorded in `env.json` (a command that runs Compose needs its values again). A file that cannot be read now is Exit 2 naming it; `down` (`tolerant`) says so and goes on
+    without the values."""
+    given = env.get("env_file")
+    if not given:
+        return
+    try:
+        if not isinstance(given, str) or not os.path.isabs(given):
+            raise Exit(2, "env.json names no usable env file")
+        _activate(root, read_env_file(given))
+    except Exit as exc:
+        if not tolerant:
+            raise Exit(2, "%s (this run's sandbox was brought up with it: put the file back, or run down)" % exc.message)
+        _warn("%s (going on without its values)" % exc.message)
+
+
+def _relay(text: str) -> str:
+    """`text` with the values of the active env file hidden (the value pass of `secrets_scrub`, which also hides each value's URL-encoded, base64 and JSON-escaped forms). A no-op with no env file."""
+    if not _Active.values or not text:
+        return text
+    return secrets_scrub.scrub_values(text, _Active.root)
 
 
 # ---------------------------------------------------------------- names and state
@@ -162,11 +236,11 @@ def _say(text: str) -> None:
 
 
 def _warn(text: str) -> None:
-    sys.stderr.write("sandbox: %s\n" % mask_text(text)[:500])
+    sys.stderr.write("sandbox: %s\n" % mask_text(_relay(text))[:500])
 
 
 def _brief(err: str) -> str:
-    first = next((line.strip() for line in err.splitlines() if line.strip()), "")
+    first = next((line.strip() for line in _relay(err).splitlines() if line.strip()), "")
     return mask_text(first)[:300]
 
 
@@ -182,14 +256,17 @@ def _compose_env() -> Dict[str, str]:
 
 def _run(root: Path, argv: Sequence[str], timeout: float = 120.0) -> Tuple[int, str, str]:
     if list(argv[:2]) == ["docker", "compose"]:
-        return RUNNER(list(argv), env=_compose_env(), cwd=str(root), timeout=timeout)
+        env = _compose_env()
+        env.update(_Active.values)            # the values of `up --env-file`, in the environment of Compose and nowhere else; the names were checked against this environment's own
+        code, out, err = RUNNER(list(argv), env=env, cwd=str(root), timeout=timeout)
+        return code, out, _relay(err)
     return RUNNER(list(argv), cwd=str(root), timeout=timeout)
 
 
 def _why(err: str) -> str:
     """The reason in a failed `docker compose` run's stderr: the last line that reads as an error (Compose prints its progress first and the
     cause last), else the first line (`_brief`)."""
-    lines = [line.strip() for line in (err or "").splitlines() if line.strip()]
+    lines = [line.strip() for line in _relay(err or "").splitlines() if line.strip()]
     cause = next((line for line in reversed(lines) if re.search(r"error|failed|refused|denied|conflict", line, re.IGNORECASE)), None)
     return mask_text(cause)[:300] if cause else _brief(err)
 
@@ -1401,6 +1478,9 @@ def cmd_up(args: argparse.Namespace) -> int:
         existing = None
     if existing is not None and not existing.get("stopped_at"):
         raise Exit(2, "this run's sandbox is already up: use reset or down")
+    env_file = os.path.abspath(args.env_file) if args.env_file else None
+    if env_file:
+        _activate(root, read_env_file(env_file))          # before anything starts: a bad file is exit 2
     files = _compose_files(root, args.compose)
     _preflight(root)
     _need_forwarder_image(root)
@@ -1410,7 +1490,7 @@ def cmd_up(args: argparse.Namespace) -> int:
     _write_env(root, args.run, {
         "schema": ENV_SCHEMA, "project": project_name(args.run), "compose_files": files, "services": ports,
         "forwarder": forwarder, "publisher": publisher_name(args.run) if ports else None, "network": _scan_network(args.run),
-        "seeds": [], "started_at": _now(), "stopped_at": None})
+        "seeds": [], "started_at": _now(), "stopped_at": None, **({"env_file": env_file} if env_file else {})})        # the path only, never a value
     _note(root, args.run, {"sandbox": "up", "project": project_name(args.run), "services": len(ports)})
     _say("sandbox up: %s" % project_name(args.run))
     return 0
@@ -1427,6 +1507,7 @@ def cmd_reset(args: argparse.Namespace) -> int:
     root = args.root_path
     _need_run(root, args.run)
     env = load_env(root, args.run)
+    _use_recorded_env_file(root, env)
     _preflight(root)
     _need_forwarder_image(root)
     _need_image(root, "yq")
@@ -1457,6 +1538,12 @@ def cmd_reset(args: argparse.Namespace) -> int:
 def cmd_down(args: argparse.Namespace) -> int:
     root = args.root_path
     _need_run(root, args.run)
+    try:
+        recorded = load_env(root, args.run)
+    except SandboxError:
+        recorded = None
+    if recorded is not None:
+        _use_recorded_env_file(root, recorded, tolerant=True)          # `down` still removes everything it can when the file is gone
     remove_tool_containers(root, args.run)
     _remove_forwarder(root, args.run)
     _remove_publishers(root, args.run)
@@ -1497,6 +1584,7 @@ def cmd_seed(args: argparse.Namespace) -> int:
     env = load_env(root, args.run)
     if env.get("stopped_at"):
         raise Exit(2, "this run's sandbox is stopped")
+    _use_recorded_env_file(root, env)
     code, _out, err = _run(root, _compose(project_name(args.run), "exec", "-T", args.service, *command), 600.0)
     if code != 0:
         raise Exit(4, "the seed failed (exit %d): %s" % (code, _brief(err)))
@@ -1640,13 +1728,14 @@ def cmd_mail(args: argparse.Namespace) -> int:
     if _ADDRESS_RE.fullmatch(args.to) is None:
         raise Exit(2, "--to is an e-mail address")
     env = load_env(root, args.run)
+    _use_recorded_env_file(root, env)
     base = "http://%s:%d/" % (LOOPBACK, _mail_port(root, args.run, env))
     command = guard_argv("--root", str(root), "run", "--class", "observe", "--target", base, "--run", args.run,
                          "--surface", "web", "--", sys.executable, "-B", str(Path(__file__).resolve()),
                          "_mail-fetch", base, "--to", args.to)
     code, out, err = _run(root, command, 120.0)
     if out:
-        sys.stdout.write(out)
+        sys.stdout.write(_relay(out))
         sys.stdout.flush()
     if code != 0 and err:
         _warn(_brief(err))
@@ -1715,6 +1804,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--run", required=True)
     p.add_argument("--compose", action="append", default=[], metavar="FILE",
                    help="a Compose file inside the project; repeat for several (default: the project's own)")
+    p.add_argument("--env-file", metavar="FILE", help="a private file of NAME=value lines (a regular file of this user, mode 0600, no link at its last component, at most %d KiB and %d names) whose values "
+                                                     "are put into the environment of every docker compose command of this run, never on a command line, in a note or in env.json (its path is kept there); "
+                                                     "the lease's secrets.env is one" % (envfile.MAX_BYTES // 1024, envfile.MAX_NAMES))
     p.set_defaults(func=cmd_up)
 
     p = sub.add_parser("ports", help="the published ports of the run's sandbox")
@@ -1760,6 +1852,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 2)
     root = Path(args.root or ".").resolve()
     args.root_path = root
+    with contextlib.ExitStack() as hidden:
+        _Active.values, _Active.root, _Active.stack = {}, None, hidden
+        try:
+            return _dispatch(args, root)
+        finally:
+            _Active.values, _Active.root, _Active.stack = {}, None, None
+
+
+def _dispatch(args: argparse.Namespace, root: Path) -> int:
     try:
         if not root.is_dir():
             raise Exit(2, "--root is not a directory")

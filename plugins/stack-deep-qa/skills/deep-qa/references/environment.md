@@ -20,6 +20,12 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" down --run "$RUN"
 
 - `up` without `--compose` uses the first of `compose.yaml`, `compose.yml`, `docker-compose.yaml`,
   `docker-compose.yml` in the project. A Compose file must lie inside the project.
+- `up --env-file FILE` gives the app the values its Compose file reads (`${QA_ADMIN_PASSWORD}`, a `:?` required one): the file is a regular file of the current user, opened without following a link at its last component, with no group or other
+  permission bit (mode 0600), at most 256 KiB and 500 names, in the `NAME=value` form `pilot_env.py` and `remote.py secrets` write (a plain value, or one pair of single quotes). The values go into the environment of every `docker compose`
+  command of the run (`up`, `config`, `exec`, `down`, `ps`, `reset` and its seed replay) and nowhere else: not a command line, not a note of the ledger, not `env.json` (which keeps the file's absolute path only, and only when the option was used),
+  and what the sandbox relays of Compose's output has them hidden by value (`secrets_scrub.hide`). A name that changes how a command runs (`PATH`, `LD_*`, `PYTHON*`, `GIT_*`, `DOCKER_*`, `SSH_*`, `DEEP_QA_*`, ...), one the Compose environment
+  sets already (`HOME`, `LANG`, the proxy names, `XDG_*`) and one Compose itself reads (`COMPOSE_*`, `BUILDX_*`, `BUILDKIT_*`) is refused, so the file cannot name a Compose file the checks did not read. Every later command of the run (`seed`, `reset`, `mail`) reads the file again; a file that is
+  gone or has become unsafe is exit 2 naming it, and `down` says so and removes the run without the values. A leased machine's `secrets.env` is such a file (`remote.py exec ... sandbox.py up --env-file {SECRETS}`, [remote](remote.md)).
 - Exit codes are the plugin-wide ones: 2 usage, 4 refused or unavailable, 5 a bad state file or lock.
 - The state is `.deep-qa/runs/<run>/env.json` (`deep-qa/env@1`): the project name, the Compose files, the published
   ports of every service, the forwarder, the seeds, and `started_at` / `stopped_at`.

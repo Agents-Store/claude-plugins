@@ -828,6 +828,37 @@ class ExecOptions(unittest.TestCase):
         self.assertTrue(remote.exec_command(LEASE, str(self.home), ["ls"], False).endswith("; exec -- ls"))
 
 
+class SecretsPlaceholder(ExecOptions):
+    """`{SECRETS}` in an `exec` word is the absolute path of the lease's `secrets.env`: a path, never a value; a missing file is exit 98 before the command starts."""
+
+    def secrets_path(self):
+        return self.home / "deep-qa-run" / LEASE / "secrets.env"
+
+    def test_the_word_becomes_the_path_of_the_secrets_file_and_only_the_path(self):
+        self.secrets_path().write_text("QA_DEMO_TOKEN='demo value'\n")
+        line = remote.exec_command(LEASE, str(self.home), ["printf", "%s|", "--env-file={SECRETS}", "{SECRETS}"], False)
+        self.assertNotIn("demo value", line)
+        self.assertNotIn("set -a", line)                                                       # the file is not sourced: the command reads it itself
+        done = self.run_line(line)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout, "--env-file=%s|%s|" % (self.secrets_path(), self.secrets_path()))
+
+    def test_a_missing_secrets_file_is_exit_98_and_the_command_does_not_start(self):
+        done = self.run_line(remote.exec_command(LEASE, str(self.home), ["nuclei", "{SECRETS}"], False))
+        self.assertEqual(done.returncode, 98)
+        self.assertFalse(self.marker.exists())
+
+    def test_a_command_without_the_word_does_not_need_the_file(self):
+        done = self.run_line(remote.exec_command(LEASE, str(self.home), ["printf", "ok"], False))
+        self.assertEqual((done.returncode, done.stdout), (0, "ok"))
+
+    def test_the_word_in_a_hostile_argument_is_still_one_quoted_word(self):
+        self.secrets_path().write_text("A=b\n")
+        done = self.run_line(remote.exec_command(LEASE, str(self.home), ["printf", "%s|", "{SECRETS};touch %s" % self.marker], False))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertFalse(self.marker.exists())
+
+
 class Lease(RemoteBase):
     COMMANDS = (("push", "--project"), ("secrets", "--names"), ("exec", None), ("pull", "--run"), ("status", None))
 
