@@ -72,6 +72,7 @@ EVIDENCE_SCHEMA = mcp_results.EVIDENCE_SCHEMA
 CLASS = "active-scan"                                   # every probe call is asked of the guard at this class
 CLASSES = ("command-injection", "argument-injection", "path-traversal", "ssrf", "resource-limits", "error-leakage", "auth-boundary", "dns-rebinding")
 HTTP_ONLY = ("auth-boundary", "dns-rebinding")
+ROLE_LABEL = "role-token"                                       # the auth-boundary call that presents the role's token (through the header forwarder); the other two calls are made direct
 NEEDS_TOOL = tuple(c for c in CLASSES if c not in HTTP_ONLY)
 MAX_CALLS = 60                                          # calls of one `run` (the control and liveness calls included)
 MAX_PARAMS = 3                                          # parameters probed in one `run` when none is named
@@ -194,10 +195,11 @@ def _read_list(path: Optional[str], root: Optional[Path] = None) -> List[str]:
     return [line for line in plain if mask_text(line) == line and (root is None or not secrets_scrub.holds_value(line, root))][:LIST_LINES]
 
 
-def payloads(kind: str, c: Canary, *, port: int = CANARY_PORT, limit: Optional[int] = None, extra: Sequence[str] = (), host: Optional[str] = None) -> List[Payload]:
+def payloads(kind: str, c: Canary, *, port: int = CANARY_PORT, limit: Optional[int] = None, extra: Sequence[str] = (), host: Optional[str] = None, role: bool = False) -> List[Payload]:
     """The payloads of a class, every string assembled here from fragments and the nonce of `c` (no payload is stored anywhere); the first of a class is its control, `x`. `port` is the canary
     listener's, `limit` the schema's `maxLength` (the long value is one more), `extra` the values of a list the human provided (labelled `list-N`). `host` (an http target) is the name the listener answers
-    to on the run's internal network (`provision.CANARY_ALIAS`): the loopback spellings reach nothing there, so the `ssrf` class aims at that name, with the redirect and the two other schemes."""
+    to on the run's internal network (`provision.CANARY_ALIAS`): the loopback spellings reach nothing there, so the `ssrf` class aims at that name, with the redirect and the two other schemes. `role` (the run was given `--role`) adds the `role-token` payload of `auth-boundary`: it has no header of its own,
+    because that call goes through the header forwarder, which sets the role's token."""
     if kind not in CLASSES:
         raise ValueError("a probe class is one of %s" % ", ".join(CLASSES))
     n = c.nonce
@@ -237,7 +239,7 @@ def payloads(kind: str, c: Canary, *, port: int = CANARY_PORT, limit: Optional[i
         found = [Payload("wrong-number", 12345), Payload("wrong-array", [1, "x"]), Payload("wrong-object", {"k": "v"}), Payload("null", None), Payload("omitted", OMIT), Payload("empty")]
     elif kind == "auth-boundary":
         control = Payload("control")
-        found = [Payload("malformed-token", None, ("Authorization: Bearer qa" + n,))]
+        found = [Payload("malformed-token", None, ("Authorization: Bearer qa" + n,))] + ([Payload(ROLE_LABEL)] if role else [])
     elif kind == "dns-rebinding":
         control = Payload("control")
         foreign = "evil-%s.example.test" % n
@@ -542,6 +544,15 @@ def evaluate(kind: str, c: Canary, results: Mapping[str, Result], *, marker_pres
             hits.append(Hit("malformed-token", "a call with no token was refused and one with a malformed token was answered", (plain.n, bad_call.n)))
         elif plain.status != "auth" and bad_call.status != "auth":
             return Verdict("pass", reason="the server asks for no credential: the boundary is not tested (if it should ask for one, that is the defect)")
+        real = results.get(ROLE_LABEL)
+        if real is not None and not hits and plain.status == "auth":                       # `--role`: the real token must be taken where the other two are not
+            if real.call is None:
+                return Verdict("not_run", reason="the call with the role's token did not run")
+            if real.call.status not in ("ok", "tool_error", "auth"):
+                return Verdict("not_run", reason="the call with the role's token ended in %s: it did not answer" % real.call.status)
+            if real.call.status == "auth":
+                return Verdict("not_run", reason="the server refused the role's own token too: the token is not valid for it, so only a refusal was seen (the refusal of the other two says nothing about the boundary)")
+            return Verdict("pass", reason="the role's token was answered where none and a malformed one were refused")
     elif kind == "dns-rebinding":
         plain, odd = control.call if control else None, results.get("foreign-host")
         odd_call = odd.call if odd else None
@@ -581,12 +592,15 @@ class Probe:
 
     def tools_call(self, label: str, tool: str, arguments: Mapping[str, Any]) -> Result:
         self._spend()
-        words = mcp_cmd.inspector_argv(self.ctx.endpoint.url, "tools/call", era=self.era, tool=tool, args_json=args_text(arguments))  # type: ignore[union-attr]
+        words = mcp_cmd.inspector_argv(self.ctx.call_url, "tools/call", era=self.era, tool=tool, args_json=args_text(arguments))
         return self._run(words, "tools/call", label)
 
-    def tools_list(self, label: str, headers: Sequence[str] = ()) -> Result:
+    def tools_list(self, label: str, headers: Sequence[str] = (), direct: bool = False) -> Result:
+        """`tools/list`. With `--role` the call goes through the header forwarder (the role's token is set on it) unless `direct`: the calls that are about a token of their own (none, a
+        malformed one) must reach the server as they are."""
         self._spend()
-        words = mcp_cmd.inspector_argv(self.ctx.endpoint.url, "tools/list", era=self.era, headers=headers)  # type: ignore[union-attr]
+        url = self.ctx.endpoint.url if direct else self.ctx.call_url                     # type: ignore[union-attr]
+        words = mcp_cmd.inspector_argv(url, "tools/list", era=self.era, headers=headers)
         return self._run(words, "tools/list", label)
 
     def _run(self, words: Sequence[str], method: str, label: str) -> Result:
@@ -897,9 +911,9 @@ def _scope_allows_mutate(ctx: "mcp_cmd.Ctx") -> bool:
     return any(t.kind == "mcp" and t.match == ctx.launch.name and "mutate" in t.classes for t in scope.targets)
 
 
-def _planned(kind: str, tool: Mapping[str, Any], param: Optional[str], c: Canary, extra: Sequence[str], host: Optional[str] = None) -> List[Payload]:
+def _planned(kind: str, tool: Mapping[str, Any], param: Optional[str], c: Canary, extra: Sequence[str], host: Optional[str] = None, role: bool = False) -> List[Payload]:
     spec = _props(tool).get(param or "", {})
-    return payloads(kind, c, limit=spec.get("maxLength") if isinstance(spec.get("maxLength"), int) else None, extra=extra, host=host)
+    return payloads(kind, c, limit=spec.get("maxLength") if isinstance(spec.get("maxLength"), int) else None, extra=extra, host=host, role=role)
 
 
 def cmd_run(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
@@ -935,10 +949,18 @@ def cmd_run(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
     extra = _read_list(args.list, root)
     networks = canary_networks(ctx, ctx.dry) if kind == "ssrf" else None            # an http target: the listener joins the run's internal networks under an alias, and the probe URLs name it
     host = provision.CANARY_ALIAS if networks else None
-    plans = {p: _planned(kind, tool, p, c, extra, host) for p in params}
+    plans = {p: _planned(kind, tool, p, c, extra, host, role=ctx.role is not None and kind == "auth-boundary") for p in params}
     probe = Probe(ctx, era, args.max_calls)
-    if ctx.dry:
-        return _dry_run(ctx, kind, tool, plans, era, c, networks)
+    with mcp_cmd.role_session(ctx):                      # `--role`: the header forwarder stands for the length of the calls and is removed after them
+        if ctx.dry:
+            return _dry_run(ctx, kind, tool, plans, era, c, networks)
+        return _execute(args, ctx, kind, tool, params, plans, era, meta, c, host, networks, probe)
+
+
+def _execute(args: argparse.Namespace, ctx: "mcp_cmd.Ctx", kind: str, tool: Mapping[str, Any], params: Sequence[Optional[str]], plans: Mapping[Optional[str], Sequence[Payload]], era: str,
+             meta: Mapping[str, str], c: Canary, host: Optional[str], networks: Optional[Sequence[str]], probe: "Probe") -> int:
+    """The calls of one `run`, the verdicts, the candidates and the printed summary."""
+    root = ctx.root
     results_by_param: Dict[Optional[str], Dict[str, Result]] = {}
     verdicts: Dict[Optional[str], Verdict] = {}
     alive: Optional[bool] = None
@@ -957,7 +979,7 @@ def cmd_run(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
             results: Dict[str, Result] = {}
             for payload in plans[param]:
                 if kind in HTTP_ONLY:
-                    results[payload.label] = probe.tools_list(payload.label, payload.headers)
+                    results[payload.label] = probe.tools_list(payload.label, payload.headers, direct=kind == "auth-boundary" and payload.label != ROLE_LABEL)
                 else:
                     results[payload.label] = probe.tools_call(payload.label, args.tool, arguments_for(tool, param, payload))
                 last = results[payload.label]
@@ -1010,9 +1032,10 @@ def _dry_run(ctx: "mcp_cmd.Ctx", kind: str, tool: Mapping[str, Any], plans: Mapp
     for param, plan in plans.items():
         for payload in plan:
             if kind in HTTP_ONLY:
-                words = mcp_cmd.inspector_argv(ctx.endpoint.url, "tools/list", era=era, headers=payload.headers)
+                url = ctx.endpoint.url if kind == "auth-boundary" and payload.label != ROLE_LABEL else ctx.call_url
+                words = mcp_cmd.inspector_argv(url, "tools/list", era=era, headers=payload.headers)
             else:
-                words = mcp_cmd.inspector_argv(ctx.endpoint.url, "tools/call", era=era, tool=tool["name"], args_json=args_text(arguments_for(tool, param, payload)))
+                words = mcp_cmd.inspector_argv(ctx.call_url, "tools/call", era=era, tool=tool["name"], args_json=args_text(arguments_for(tool, param, payload)))
             mcp_cmd._show(guarded(ctx.root, ctx.target, CLASS, ctx.run_id, SURFACE, mcp_cmd.INSPECTOR_TIMEOUT, mcp_cmd._node_command(ctx, words), ctx.flow))
             shown += 1
     warn("a dry run shows %d calls; the real run adds a liveness call for resource-limits and dns-rebinding" % shown)
@@ -1050,6 +1073,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--list", metavar="FILE", help="a local list of extra values, one per line (never vendored; for the string classes)")
     p.add_argument("--max-calls", type=int, default=MAX_CALLS, metavar="N", help="at most this many calls (default %d)" % MAX_CALLS)
     p.add_argument("--out", metavar="FILE", help="default: candidates/mcp-probe.json in the run folder")
+    p.add_argument("--role", metavar="NAME", help="present the bearer token of this scope role (its `token: ${VAR}` entry; the value is read from this process's environment and never enters a "
+                                                  "command line) on the calls of an http target; auth-boundary then compares the real token, a malformed one and none")
     p.add_argument("--flow", help="the flow whose approval a production action needs")
     p.add_argument("--dry-run", action="store_true", help="print the guard command of each call (one JSON list per line) and run nothing")
     p.set_defaults(func=cmd_run)

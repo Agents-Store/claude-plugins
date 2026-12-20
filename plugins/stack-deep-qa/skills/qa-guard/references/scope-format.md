@@ -77,6 +77,8 @@ roles:
   - name: admin
     username: ${QA_ADMIN_USER}
     secret: ${QA_ADMIN_PASSWORD}
+  - name: api-user
+    token: ${QA_USER_TOKEN}
 ```
 
 ## Keys
@@ -90,6 +92,9 @@ roles:
 | `targets` | non-empty list; every `id` is unique |
 | `third_party` | origins (scheme, host, optional port) that may be observed but never touched |
 | `roles` | test accounts; every value except `name` is a `${VAR}` reference (name it without the `DEEP_QA_` prefix, which `remote.py secrets` never sends to a rented machine) |
+
+A role may carry `token: ${VAR}`, a bearer token that `mcp_cmd.py` and `mcp_probe.py` present to an http MCP target with `--role NAME` (the value is read from the environment of the process that runs the
+command and is never a word of a command line, host or container; [mcp-qa](../../mcp-qa/SKILL.md)). The server's own OAuth flow is not reached: the token is one the human obtained.
 
 Credentials are never literal values: a role value that is not `${NAME}` makes the scope invalid.
 `scope show` prints the references, never the values they resolve to.

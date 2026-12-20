@@ -639,7 +639,9 @@ class Bridge(Fixtures):
             argv = provision.docker_argv("python-slim", ["-B", "/canary/canary_listener.py"], lock=self.lock, network=network, name=canary, entrypoint="python3")
             self.assertEqual(flag(argv, "--network"), network)
             self.assertEqual(flag(argv, "--name"), canary)
-        for network in ("container:qa-%s-mcp" % RUN2, "container:qa-%s-fwd" % RUN2, "bridge", "host", "container:qa-%s-canary" % RUN, "qa-%s_qa_scan" % RUN,
+        scan = provision.docker_argv("python-slim", ["-B", "/canary/canary_listener.py"], lock=self.lock, network="qa-%s_qa_scan" % RUN, name=canary, entrypoint="python3")      # A2-4: its own run's scan network
+        self.assertEqual(flag(scan, "--network"), "qa-%s_qa_scan" % RUN)
+        for network in ("container:qa-%s-mcp" % RUN2, "container:qa-%s-fwd" % RUN2, "bridge", "host", "container:qa-%s-canary" % RUN, "qa-%s_qa_scan" % RUN2,
                         "qa-%s_publish" % RUN, "container:qa-%s-mcp\n" % RUN):
             with self.assertRaises(ValueError, msg=network):
                 provision.docker_argv("python-slim", ["x"], lock=self.lock, network=network, name=canary)

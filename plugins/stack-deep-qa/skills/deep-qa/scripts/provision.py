@@ -166,6 +166,7 @@ _SHARED_NET_RE = re.compile(r"container:qa-(%s)-fwd" % _RUN_PART, re.ASCII)
 _MCP_NET_RE = re.compile(r"container:qa-(%s)-mcp" % _RUN_PART, re.ASCII)         # the namespace of the run's MCP target: a Node tool joins it, by its name
 _NODE_NAME_RE = re.compile(r"qa-(%s)-node-(%s)" % (_RUN_PART, "|".join(sorted(NODE_TOOLS))), re.ASCII)
 _CANARY_NAME_RE = re.compile(r"qa-(%s)-canary" % _RUN_PART, re.ASCII)         # the MCP probes' listener (plan 5, Task 9): `python-slim` under this name joins the target's or the forwarder's namespace
+_AUTHPROXY_NAME_RE = re.compile(r"qa-(%s)-authproxy" % _RUN_PART, re.ASCII)   # plan 6, A2-5: the header-injecting forwarder of an MCP call that presents a role's bearer token; it joins the endpoint's namespace like the canary listener
 _EGRESS_NET_RE = re.compile(r"qa-(%s)_%s" % (_RUN_PART, NETWORK_SUFFIXES["egress_in"]), re.ASCII)       # the internal side: scanners join it
 _EGRESS_OUT_RE = re.compile(r"qa-(%s)_%s" % (_RUN_PART, NETWORK_SUFFIXES["egress_out"]), re.ASCII)      # the outbound side: the proxy alone joins it
 _EGRESS_NAME_RE = re.compile(r"qa-(%s)-egress" % _RUN_PART, re.ASCII)
@@ -1040,6 +1041,12 @@ def _check_network(tool: str, network: str, name: Optional[str] = None) -> None:
                 same = pattern.fullmatch(network)
                 if same and same.group(1) == listener.group(1):
                     return
+        header_proxy = _AUTHPROXY_NAME_RE.fullmatch(name) if isinstance(name, str) and tool == FORWARDER_TOOL else None
+        if header_proxy:                       # the header-injecting forwarder of a role's call: the forwarder's namespace (an http target) of its own run, by its exact name
+            for pattern in (_MCP_NET_RE, _SHARED_NET_RE):
+                same = pattern.fullmatch(network)
+                if same and same.group(1) == header_proxy.group(1):
+                    return
         joined = _MCP_NET_RE.fullmatch(network)
         if joined and tool == NODE_IMAGE:       # keyed on the container's name, not on the image: a CATS scanner runs in the same image and may not join
             named = _NODE_NAME_RE.fullmatch(name) if isinstance(name, str) else None
@@ -1227,10 +1234,11 @@ def docker_argv(tool: str, args: Sequence[str], *, lock: dict, network: str = "n
                                  or (tool == MOBSF_TOOL and _MOBSF_NAME_RE.fullmatch(name))
                                  or (tool == NODE_IMAGE and _NODE_NAME_RE.fullmatch(name))
                                  or (tool == FORWARDER_TOOL and _CANARY_NAME_RE.fullmatch(name))
+                                 or (tool == FORWARDER_TOOL and _AUTHPROXY_NAME_RE.fullmatch(name))
                                  or (tool == FORWARDER_TOOL and _TGRELAY_NAME_RE.fullmatch(name))
                                  or (tool == FORWARDER_TOOL and _TGUSER_NAME_RE.fullmatch(name))):
         raise ValueError("a container name is qa-<run id>-fwd, qa-<run id>-pub[-<purpose>], qa-<run id>-egress for the egress proxy, "
-                         "qa-<run id>-mobsf for MobSF, qa-<run id>-node-<tool> for a Node tool, qa-<run id>-canary for the MCP probes' listener, "
+                         "qa-<run id>-mobsf for MobSF, qa-<run id>-node-<tool> for a Node tool, qa-<run id>-canary for the MCP probes' listener, qa-<run id>-authproxy for a role's header forwarder, "
                          "qa-<run id>-tgrelay for the Telegram relay or qa-<run id>-tguser for the Telegram test user's driver")
     publish_args: List[str] = []
     if publish:
@@ -1387,6 +1395,13 @@ def canary_name(run_id: str) -> str:
     if not isinstance(run_id, str) or paths.RUN_ID_RE.fullmatch(run_id) is None:
         raise ValueError("invalid run id")
     return "qa-%s-canary" % run_id
+
+
+def authproxy_name(run_id: str) -> str:
+    """The container name of the header-injecting forwarder of an MCP call that presents a role's bearer token: `qa-<run>-authproxy`; ValueError unless `run_id` is a generated run id."""
+    if not isinstance(run_id, str) or paths.RUN_ID_RE.fullmatch(run_id) is None:
+        raise ValueError("invalid run id")
+    return "qa-%s-authproxy" % run_id
 
 
 def tgrelay_name(run_id: str) -> str:

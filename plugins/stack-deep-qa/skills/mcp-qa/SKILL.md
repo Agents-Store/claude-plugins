@@ -73,6 +73,8 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/mcp_cmd.py" inventory --run "$RUN"
 python3 "${CLAUDE_SKILL_DIR}/scripts/mcp_cmd.py" inventory --run "$RUN" --era legacy --dry-run
 python3 "${CLAUDE_SKILL_DIR}/scripts/mcp_cmd.py" call --run "$RUN" --method tools/call --tool-name echo --args-json '{"text":"hello"}'
 python3 "${CLAUDE_SKILL_DIR}/scripts/mcp_cmd.py" call --run "$RUN" --method prompts/get --prompt-name greeting --prompt-arg name=Alex --flow checkout
+python3 "${CLAUDE_SKILL_DIR}/scripts/mcp_cmd.py" inventory --run "$RUN" --role qa-user
+python3 "${CLAUDE_SKILL_DIR}/scripts/mcp_cmd.py" call --run "$RUN" --role qa-user --method tools/list
 python3 "${CLAUDE_SKILL_DIR}/scripts/mcp_cmd.py" down --run "$RUN"
 ```
 
@@ -80,6 +82,13 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/mcp_cmd.py" down --run "$RUN"
 - **Two eras.** A server speaks the legacy wire (every revision up to 2025-11-25), the modern one (2026-07-28), or both. `inventory` asks `initialize` once with `auto`, reads the version of the answer and pins that era
   for every later call. A modern client against a legacy server fails and that is not a defect: the run is `failed` with an `era_mismatch` hint, nothing is written as the server's inventory, and the next step is
   `mcp_cmd.py down`, then `up --upstream modern` (or `legacy`), then the inventory again. Nothing restarts by itself. [eras](references/eras.md) has the rules.
+- **`--role NAME` presents a role's bearer token to an http target** (`inventory`, `call` and `mcp_probe.py run`). The role is an entry of the scope's `roles` with `token: ${VAR}`; the value is read from the environment of
+  the process that runs the command and never enters a command line: the Inspector's `--header` is a word of its argv, which every process of the machine can read, a container's included. Instead a small forwarder
+  (`header_proxy.py`, in `python-slim` as `qa-<run>-authproxy`, no published port) joins the endpoint's namespace, takes the token from its own environment (`docker run -e VAR`, the name only) and sets
+  `Authorization: Bearer <value>` on every request; the Inspector is pointed at it, and the container is removed when the command ends. A role the scope does not hold, a role with no `token`, a variable that is not set, a value
+  that cannot be a bearer token (printable ASCII without a space) and a stdio target are all exit 2, before anything starts; the message names the role and the variable, never the value. Anything the server echoes back is scrubbed
+  by value before it is printed, quarantined or written. `conformance` takes no role. **The server's own OAuth flow is not reached**: a token the human obtained and put in the variable is what is presented; a run that needs the plugin
+  to sign in is reported as "not reached".
 - `prompts/get` takes `--prompt-name` and each argument as `--prompt-arg K=V`; `resources/read` takes `--uri`.
 - `call` exits 0 when a call file was written, which is not the same as the call having worked: read `status` in `calls/<n>.json`. A `tools/call` is `mutate`, so a tool that looks destructive is called only when
   the scope's classes for the target hold `mutate`.
@@ -109,6 +118,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/mcp_probe.py" permissions --run "$RUN"
 python3 "${CLAUDE_SKILL_DIR}/scripts/mcp_probe.py" run --run "$RUN" --class command-injection --tool run_command --param command
 python3 "${CLAUDE_SKILL_DIR}/scripts/mcp_probe.py" run --run "$RUN" --class ssrf --tool fetch_url --param url --dry-run
 python3 "${CLAUDE_SKILL_DIR}/scripts/mcp_probe.py" run --run "$RUN" --class dns-rebinding
+python3 "${CLAUDE_SKILL_DIR}/scripts/mcp_probe.py" run --run "$RUN" --class auth-boundary --role qa-user
 ```
 
 - A probe sends a bounded set of calls to **one** tool of the server `up` started, after a control call with a plain value; every call is `active-scan` through the guard and writes a call file. It reads the tool and its
@@ -155,7 +165,7 @@ python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/codify.py" --root . plan --run "
 ## What this does not do
 
 No payload corpus, no tape, no LLM judge: the lint is word classes and hashes, the probes are assembled from fragments, and nothing here asks a model whether a description is hostile. It does not run the server on
-the host, does not call a tool the scope's classes forbid, and does not test an OAuth flow of the server. A tool the plugin does not wrap is not tested.
+the host, does not call a tool the scope's classes forbid, and does not test an OAuth flow of the server (a bearer token the human supplies is presented with `--role`; signing in is not). A tool the plugin does not wrap is not tested.
 
 ## What the live runs settled, and what is still UNVERIFIED
 
@@ -168,7 +178,7 @@ Settled on a seeded pair of FastMCP 4.2.9 servers (2026-12-16, [bridge](referenc
 
 **UNVERIFIED, pending a live check, never to be reported as passed:**
 
-- every `http` target: the probes `auth-boundary`, `dns-rebinding` and `ssrf` (the Inspector's `Host` header and `WWW-Authenticate` handling, and whether the canary, which joins the run's internal networks under the alias `deep-qa-canary`, sees an http service's own request). An http target
+- `--role` against a live http server (the forwarder was exercised with real sockets and the Inspector's argv was read, not an Inspector run: whether the pinned Inspector sends a request through a forwarder that closes each connection, and streams a long answer through it, is not yet seen), and every `http` target: the probes `auth-boundary`, `dns-rebinding` and `ssrf` (the Inspector's `Host` header and `WWW-Authenticate` handling, and whether the canary, which joins the run's internal networks under the alias `deep-qa-canary`, sees an http service's own request). An http target
   needs the plugin's publisher to open a port, which the owner's rule for that run forbids; the `ssrf` class also needs a local `host` target for `deep-qa-canary` in the scope;
 - a TypeScript server behind the bridge (conformance and the generated TypeScript tests), the Python proxy in place of `mcp-proxy`, and the exact failure text of a musl image;
 - the generated Python tests under real pytest-asyncio (the generated file ran against fastmcp 4.2.9 with a stand-in for pytest);

@@ -11,6 +11,11 @@
 
 `runs/<run>/mcp/endpoint.json` is `{url, transport, container}`: the URL the tools are given and the container whose namespace they join.
 
+`--role NAME` (`inventory`, `call`, and `mcp_probe.py run`; an http target only) presents the bearer token of the scope role NAME (`token: ${VAR}`). The Inspector's own `--header` is a word of its
+command line, which every process of the machine can read, so the token never goes there: `role_session` starts `header_proxy.py` in `python-slim` as `qa-<run>-authproxy` in the endpoint's namespace
+(`docker run -e VAR`, the name only; Docker takes the value from the environment of the guard child), points the Inspector at its loopback port (`Ctx.call_url`) and removes it when the command ends.
+Exit 2 for a stdio target, a role the scope lacks, a role with no `token`, a variable that is not set and a value that cannot be a bearer token (the message names the role and the variable, never the value).
+
 `inventory` asks the Inspector `initialize` once with `--protocol-era auto`, reads the protocol version that came back (`era_of`), and pins that era for every call after it, never `auto`
 again (on a stdio server `auto` spawns the target a second time): `tools/list`, `resources/list`, `resources/templates/list` and `prompts/list`, each with `--format json`, following
 `nextCursor`. `call` is one Inspector call (`tools/call` is `mutate`, a list or read method `observe`: the class is read from the real guard reader, `tools.inspector_class`). Every call
@@ -35,13 +40,16 @@ import sys
 sys.dont_write_bytecode = True
 
 import argparse
+import contextlib
 import json
 import os
 import re
+import shutil
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
+from urllib.parse import urlsplit
 
 _HERE = Path(__file__).resolve().parent
 for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
@@ -50,6 +58,7 @@ for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
 
 from common import GUARD_CODES, guarded, image_present, loads_bounded, paths, write_json_atomic  # noqa: E402
 import cmdkit  # noqa: E402
+import header_proxy  # noqa: E402
 from cmdkit import Stop, warn  # noqa: E402
 import importkit  # noqa: E402
 import mcp_results  # noqa: E402
@@ -70,6 +79,10 @@ SLEEP = time.sleep                   # patchable: the waits of the bridge's star
 SURFACE = "mcp"
 BRIDGE_PORT = 6280                   # the port `mcp-proxy` listens on, on the loopback of the target's own network namespace
 BRIDGE_PATH = "/mcp"
+AUTHPROXY_PORT = 6282                # the header forwarder's loopback port in the endpoint's namespace (the bridge is BRIDGE_PORT, the canary listener 6281)
+AUTHPROXY_POLLS = 3
+AUTHPROXY_SCRIPT = "header_proxy.py"
+_VAR_REF_RE = re.compile(r"\$\{([A-Z_][A-Z0-9_]*)\}")
 TARGET_ROLE = "mcp"                  # the target's container is `qa-<run>-mcp` (`target_run.name`)
 FORWARDER_ROLE = "fwd"
 INSPECTOR, CONFORMANCE, PROXY = "inspector", "conformance", "mcp-proxy"
@@ -113,6 +126,8 @@ _PROMPT_ARG_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}=[^\s;|&<>$`()]{0,512}")
 _URI_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]{0,30}:[^\s;|&<>$`()\"'\\]{0,1000}")
 _CONTAINER_RE = re.compile(r"qa-(%s)-(mcp|fwd)" % paths.RUN_ID_RE.pattern.strip("^$"), re.ASCII)
 _BRIEF_RE = re.compile(r"\s+")
+_ROLE_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", re.ASCII)
+AUTHPROXY_CLASS = "active-scan"                              # the class the guard reads for a detached `docker run` of the forwarder image in another container's namespace (as the canary listener's)
 _HEADER_RE = re.compile(r"[A-Za-z][A-Za-z0-9-]{0,63}: [A-Za-z0-9._~:/+=-]{1,300}(?: [A-Za-z0-9._~:/+=-]{1,300})?", re.ASCII)       # one `--header` word: `Name: value` (a value of one or two words: `Bearer abc`), none of `; | & < > $ ( )`
 MAX_HEADERS = 4
 _MISSPELLED = "was passed to the server; did you mean"
@@ -349,10 +364,21 @@ class Ctx:
     flow: Optional[str] = None
     dry: bool = False
     endpoint: Optional[Endpoint] = None
+    role: Optional[str] = None            # `--role NAME`: the scope role whose bearer token the calls present (`bind_role`)
+    role_var: Optional[str] = None        # the NAME of the variable that holds that token, never its value
 
     @property
     def target(self) -> str:
         return "mcp:%s" % self.launch.name
+
+    @property
+    def call_url(self) -> str:
+        """The URL the Inspector is given: the endpoint's own, or the header forwarder's when a role is bound (same path, the forwarder's loopback port)."""
+        assert self.endpoint is not None
+        if self.role is None:
+            return self.endpoint.url
+        parts = urlsplit(self.endpoint.url)
+        return "http://%s:%d%s%s" % (header_proxy.LISTEN_HOST, AUTHPROXY_PORT, parts.path or "/", ("?" + parts.query) if parts.query else "")
 
     @property
     def surface_dir(self) -> Path:
@@ -370,7 +396,101 @@ def _prepare(args: argparse.Namespace, root: Path, environ: Mapping[str, str], *
     ctx = Ctx(root, args.run, run_dir, _launch(scope, value or (endpoint.target if endpoint else None), root), lock, environ, cmdkit.flow_arg(getattr(args, "flow", None)),
               bool(getattr(args, "dry_run", False)))
     ctx.endpoint = endpoint
+    role = getattr(args, "role", None)
+    if isinstance(role, str):
+        bind_role(ctx, scope, role)
     return ctx
+
+
+def bind_role(ctx: Ctx, scope: Any, role: str) -> None:
+    """`--role NAME`: the calls of this command present the bearer token of the scope role NAME. Stop 2 (a refusal of the input, before anything starts) for a stdio target (it is
+    bridged: there is no HTTP request of ours to carry a header), a role the scope does not hold, a role with no `token` entry, a variable that is not set in this process's environment
+    and a value that cannot be a bearer token. The messages name the role and the variable, never the value. Sets `ctx.role` and `ctx.role_var`."""
+    assert ctx.endpoint is not None
+    if not isinstance(role, str) or _ROLE_NAME_RE.fullmatch(role) is None:
+        raise Stop(2, "--role names a role of the scope (letters, digits, `.`, `_` and `-`)")
+    if ctx.endpoint.transport != "http":
+        raise Stop(2, "--role presents a bearer token to an http target: the run's server is a stdio one behind the bridge")
+    entry = next((r for r in getattr(scope, "roles", ()) if isinstance(r, Mapping) and r.get("name") == role), None)
+    if entry is None:
+        raise Stop(2, "the scope has no role named %s" % plain_text(role, 64))
+    ref = entry.get("token")
+    found = _VAR_REF_RE.fullmatch(ref) if isinstance(ref, str) else None
+    if found is None:
+        raise Stop(2, "the role %s has no `token` entry: add `token: ${VAR}` to it in the scope (the variable holds the bearer token)" % plain_text(role, 64))
+    var = found.group(1)
+    try:
+        header_proxy.token_from(ctx.environ, var)
+    except ValueError as exc:                                  # the message names the variable, never the value
+        raise Stop(2, "the token of the role %s: %s" % (plain_text(role, 64), plain_text(str(exc), 200)))
+    ctx.role, ctx.role_var = role, var
+
+
+def authproxy_folder(ctx: Ctx) -> Path:
+    return ctx.surface_dir / "authproxy"
+
+
+def _prepare_authproxy(ctx: Ctx) -> Path:
+    """`runs/<run>/mcp/authproxy/` with a copy of `header_proxy.py` (mode 0644, folder 0755): what the forwarder container mounts read-only. It holds no token."""
+    folder = authproxy_folder(ctx)
+    folder.mkdir(mode=0o755, parents=True, exist_ok=True)
+    script = folder / AUTHPROXY_SCRIPT
+    shutil.copyfile(str(_HERE / AUTHPROXY_SCRIPT), str(script))
+    os.chmod(str(script), 0o644)
+    return folder
+
+
+def authproxy_argv(ctx: Ctx, folder: Path, dry_run: bool = False) -> List[str]:
+    """The `docker run` command of the header forwarder: `python-slim` as `qa-<run>-authproxy` in the endpoint's namespace (the run's forwarder), never root, read-only, with the folder of
+    its one script mounted read-only, labelled with the run and `authproxy`, no published port. The token is NOT in it: `-e NAME` names the role's variable and Docker takes the value
+    from the environment of the process that runs `docker` (the guard child, `_guard_env`); the script reads it from its own environment. `--env NAME` tells the script which one."""
+    assert ctx.endpoint is not None and ctx.role_var is not None
+    upstream = urlsplit(ctx.endpoint.url).port
+    if upstream is None:
+        raise Stop(5, "endpoint.json holds a URL without a port: run mcp_cmd.py down and up again")
+    args = ["-B", "/proxy/" + AUTHPROXY_SCRIPT, "--port", str(AUTHPROXY_PORT), "--upstream-port", str(upstream), "--env", ctx.role_var]
+    try:
+        return provision.docker_argv(provision.FORWARDER_TOOL, args, lock=ctx.lock, network=ctx.endpoint.netns, mounts=[Mount(folder.resolve(), "/proxy", "ro")], entrypoint="python3",
+                                     user=provision.unprivileged_user(), name=provision.authproxy_name(ctx.run_id), env_names=[ctx.role_var],
+                                     labels={provision.RUN_LABEL: ctx.run_id, provision.TOOL_LABEL: target_run.AUTHPROXY_TOOL}, detach=True, memory="256m", cpus="1", dry_run=dry_run)
+    except ValueError as exc:
+        raise Stop(2, plain_text(str(exc), 300))
+
+
+def _authproxy_logs(ctx: Ctx) -> str:
+    _code, out, _err = RUNNER(["docker", "logs", provision.authproxy_name(ctx.run_id)], env=None, cwd=str(ctx.root), timeout=60.0)
+    return out or ""
+
+
+@contextlib.contextmanager
+def role_session(ctx: Ctx) -> Iterator[None]:
+    """Around the calls of a command that was given `--role`: start the header forwarder, wait until it reports that it listens, and remove it on every exit. Without a role it does nothing.
+    A dry run shows the forwarder's guard command and starts nothing."""
+    if ctx.role is None:
+        yield
+        return
+    if ctx.dry:
+        _show(guarded(ctx.root, ctx.target, AUTHPROXY_CLASS, ctx.run_id, SURFACE, START_TIMEOUT, authproxy_argv(ctx, authproxy_folder(ctx), dry_run=True), ctx.flow))
+        yield
+        return
+    command = authproxy_argv(ctx, _prepare_authproxy(ctx))
+    sandbox.remove_tool_containers(ctx.root, ctx.run_id, RUNNER, tool=target_run.AUTHPROXY_TOOL)         # one left by a command that was killed
+    try:
+        with secrets_scrub.hide(ctx.environ.get(ctx.role_var or "", "")):
+            code, _out, err, _s = _run_guarded(ctx, AUTHPROXY_CLASS, command, START_TIMEOUT, _guard_env(ctx))
+            if code in GUARD_CODES:
+                raise _guard_stop(code, err, "the header forwarder")
+            if code != 0:
+                raise Stop(4, "the header forwarder could not start: %s" % _brief(err))
+            for _ in range(AUTHPROXY_POLLS):
+                SLEEP(1.0)
+                if any('"listening"' in line for line in _authproxy_logs(ctx).splitlines()):
+                    break
+            else:
+                raise Stop(4, "the header forwarder did not report that it was listening: no call presented the token")
+            yield
+    finally:
+        sandbox.remove_tool_containers(ctx.root, ctx.run_id, RUNNER, tool=target_run.AUTHPROXY_TOOL)
 
 
 def _launch(scope: Any, target: Optional[str], root: Path) -> "target_run.Launch":
@@ -553,8 +673,8 @@ def run_inspector(ctx: Ctx, words: Sequence[str], *, era: str, method: str, cls:
         raise _guard_stop(code, err, "the Inspector")
     n, path = _next_call_file(calls_dir(ctx.run_dir))
     quarantine = ctx.surface_dir / "quarantine"
-    termtext.quarantine(quarantine, "call-%d.stdout" % n, out.encode("utf-8", "surrogatepass"))
-    termtext.quarantine(quarantine, "call-%d.stderr" % n, err.encode("utf-8", "surrogatepass"))
+    termtext.quarantine(quarantine, "call-%d.stdout" % n, secrets_scrub.scrub_values(out).encode("utf-8", "surrogatepass"))       # raw, but never with a secret value of the scope in it
+    termtext.quarantine(quarantine, "call-%d.stderr" % n, secrets_scrub.scrub_values(err).encode("utf-8", "surrogatepass"))
     status = classify_exit(code, err)
     parsed: Any = None
     too_big = len(out) > MAX_STDOUT_BYTES
@@ -589,11 +709,11 @@ def run_inspector(ctx: Ctx, words: Sequence[str], *, era: str, method: str, cls:
 def _initialize(ctx: Ctx, era: str, retries: int) -> Call:
     """`initialize` with `era` (`auto` by default); a server that is not answering yet (the bridge starts listening a moment after its container does) is asked again."""
     assert ctx.endpoint is not None
-    call = run_inspector(ctx, inspector_argv(ctx.endpoint.url, "initialize", era=era), era=era, method="initialize")
+    call = run_inspector(ctx, inspector_argv(ctx.call_url, "initialize", era=era), era=era, method="initialize")
     attempt = 1
     while call.status in ("unreachable", "stdio_down") and attempt < retries:
         SLEEP(1.0)
-        call = run_inspector(ctx, inspector_argv(ctx.endpoint.url, "initialize", era=era), era=era, method="initialize")
+        call = run_inspector(ctx, inspector_argv(ctx.call_url, "initialize", era=era), era=era, method="initialize")
         attempt += 1
     return call
 
@@ -646,7 +766,7 @@ def _list_all(ctx: Ctx, method: str, era: str, deadline: float) -> Tuple[Dict[st
     while pages < MAX_PAGES:
         if time.monotonic() > deadline:
             return {key: items}, pages, failure("incomplete", "inventory deadline: %d seconds for every call together" % INVENTORY_DEADLINE)
-        call = run_inspector(ctx, inspector_argv(ctx.endpoint.url, method, era=era, cursor=cursor), era=era, method=method)
+        call = run_inspector(ctx, inspector_argv(ctx.call_url, method, era=era, cursor=cursor), era=era, method=method)
         if not call.ok:
             return {key: items}, pages, failure(call.status, "the call did not answer (%s)" % call.status, call)
         pages += 1
@@ -683,7 +803,7 @@ def _hint(status: str, era: str, ctx: Optional[Ctx] = None) -> str:
     hints = {"era_mismatch": "the server does not speak the era asked for (%s): run the inventory with --era auto, or --era %s%s" % (era, "legacy" if era == "modern" else "modern", step),
              "unreachable": "the server is not answering on the bridge: check `up`, and mcp_cmd.py down then up again%s" % (" (a modern-only server needs up --upstream modern)" if step else ""),
              "stdio_down": "the stdio server never came up or exited early: read the container's log",
-             "auth": "the server wants authentication, which the plugin does not pass yet",
+             "auth": "the server wants authentication: give the command `--role NAME` (a scope role with `token: ${VAR}`, an http target); the server's own OAuth flow is not reached",
              "rate_limited": "the server answered 429: wait, then run again",
              "misspelled_flag": "the Inspector was given a flag it does not know (the command is wrong, not the server)",
              "unparsed": "the answer could not be read as JSON within the limits (size %d bytes, depth %d): the inventory is incomplete, not empty" % (MAX_STDOUT_BYTES, importkit.JSON_DEPTH),
@@ -694,12 +814,18 @@ def _hint(status: str, era: str, ctx: Optional[Ctx] = None) -> str:
 
 def cmd_inventory(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     ctx = _prepare(args, root, environ)
+    with role_session(ctx):
+        return _inventory(args, ctx)
+
+
+def _inventory(args: argparse.Namespace, ctx: Ctx) -> int:
     assert ctx.endpoint is not None
+    root = ctx.root
     era = args.era
     if ctx.dry:
         listed = era if era != "auto" else "legacy"
         for method in ("initialize",) + LIST_METHODS:
-            words = inspector_argv(ctx.endpoint.url, method, era=era if method == "initialize" else listed)
+            words = inspector_argv(ctx.call_url, method, era=era if method == "initialize" else listed)
             _show(guarded(root, ctx.target, "observe", ctx.run_id, SURFACE, INSPECTOR_TIMEOUT, _node_command(ctx, words), ctx.flow))
         warn("a dry run shows the list calls with the era %s; the real run pins the era `initialize` finds" % listed)
         return 0
@@ -784,13 +910,19 @@ def _inventory_failed(ctx: Ctx, call: Call, era: str, started: float, summary: M
 
 def cmd_call(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     ctx = _prepare(args, root, environ)
+    with role_session(ctx):
+        return _call(args, ctx)
+
+
+def _call(args: argparse.Namespace, ctx: Ctx) -> int:
     assert ctx.endpoint is not None
+    root = ctx.root
     era = args.era
     if era is None:
         known = read_found_era(ctx.run_dir)
         era = known["era"] if known else "auto"
     prompt_args = args.prompt_arg or ()
-    words = inspector_argv(ctx.endpoint.url, args.method, era=era, tool=args.tool_name, args_json=args.args_json, cursor=args.cursor, uri=args.uri, prompt=args.prompt_name,
+    words = inspector_argv(ctx.call_url, args.method, era=era, tool=args.tool_name, args_json=args.args_json, cursor=args.cursor, uri=args.uri, prompt=args.prompt_name,
                            prompt_args=prompt_args)
     if ctx.dry:
         _show(guarded(root, ctx.target, tools.inspector_class(words), ctx.run_id, SURFACE, INSPECTOR_TIMEOUT, _node_command(ctx, words), ctx.flow))
@@ -1001,10 +1133,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--root", help="project under test (default: the current directory)")
     sub = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
 
-    def common_args(p: argparse.ArgumentParser, target: bool = False) -> None:
+    def common_args(p: argparse.ArgumentParser, target: bool = False, role: bool = False) -> None:
         p.add_argument("--run", required=True)
         if target:
             p.add_argument("--target", required=True, metavar="mcp:NAME", help="the mcp target of the confirmed scope")
+        if role:
+            p.add_argument("--role", metavar="NAME", help="present the bearer token of this scope role (its `token: ${VAR}` entry; the value is read from this process's environment and never "
+                                                          "enters a command line) to an http target")
         p.add_argument("--flow", help="the flow whose approval a production action needs")
         p.add_argument("--dry-run", action="store_true", help="print the guard command (one JSON list per line) and start nothing")
 
@@ -1013,12 +1148,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--upstream", choices=UPSTREAM_CHOICES, help="the era the bridge speaks to the server (default: the era an inventory found, else legacy; never auto)")
     p.set_defaults(func=cmd_up)
     p = sub.add_parser("inventory", help="initialize, then list the tools, resources, templates and prompts", allow_abbrev=False)
-    common_args(p)
+    common_args(p, role=True)
     p.add_argument("--target", metavar="mcp:NAME", help="the mcp target (default: the only one of the scope)")
     p.add_argument("--era", choices=ERA_CHOICES, default="auto", help="the era `initialize` asks for (default auto; the era it finds is pinned for the lists)")
     p.set_defaults(func=cmd_inventory)
     p = sub.add_parser("call", help="one Inspector call, recorded as runs/<run>/mcp/calls/<n>.json", allow_abbrev=False)
-    common_args(p)
+    common_args(p, role=True)
     p.add_argument("--target", metavar="mcp:NAME", help="the mcp target (default: the only one of the scope)")
     p.add_argument("--method", required=True, choices=INSPECTOR_METHODS)
     p.add_argument("--era", choices=ERA_CHOICES, help="default: the era the inventory found, else auto")
