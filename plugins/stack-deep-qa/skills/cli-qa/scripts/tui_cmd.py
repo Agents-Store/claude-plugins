@@ -433,14 +433,14 @@ def start_command(ctx: "cli_discover.Ctx", driver: str, program: Sequence[str]) 
     cols, rows = SIZE
     mounts = _mounts(ctx) if driver == "tui-test" else []
     words = tui_start_words() if driver == "tui-test" else tmux_start_words(program)
-    return target_run.argv(ctx.launch, [], root=ctx.root, run_id=ctx.run_id, lock=ctx.lock, name=container(ctx), network="none", pty=True, detach=True, command=words, tool_mounts=mounts,
+    return target_run.argv(ctx.launch, [], root=ctx.root, run_id=ctx.run_id, lock=ctx.lock, name=container(ctx), network=ctx.network, pty=True, detach=True, command=words, tool_mounts=mounts,
                            scratch=scratch, env={"TERM": TERM, "COLUMNS": str(cols), "LINES": str(rows)}, image=ctx.image, environ=ctx.environ, dry_run=ctx.dry)
 
 
 def probe_tmux(ctx: "cli_discover.Ctx") -> Tuple[bool, str]:
     """`tmux -V` in the image of the target (observe): `(True, version)` or `(False, reason)`. An image with no tmux, or a start that failed, is unsupported with that reason."""
     try:
-        command = target_run.argv(ctx.launch, [], root=ctx.root, run_id=ctx.run_id, lock=ctx.lock, name=container(ctx), network="none", command=["tmux", "-V"], image=ctx.image,
+        command = target_run.argv(ctx.launch, [], root=ctx.root, run_id=ctx.run_id, lock=ctx.lock, name=container(ctx), network=ctx.network, command=["tmux", "-V"], image=ctx.image,
                                   environ=ctx.environ, dry_run=ctx.dry)
     except (ValueError, target_run.Refused) as exc:
         return False, "the runner refused the probe: %s" % plain_text(str(exc), 120)

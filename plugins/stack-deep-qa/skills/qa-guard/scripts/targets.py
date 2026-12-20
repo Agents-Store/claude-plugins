@@ -64,6 +64,7 @@ class Target:
     binary: Optional[str] = None              # an mcp or cli target only: a relative path inside the project, mounted read-only
     port: Optional[int] = None                # an http mcp target only: the port the service listens on inside the sandbox
     path: Optional[str] = None                # an http mcp target only: the URL path of the endpoint (default `/mcp`)
+    network: Optional[str] = None             # a cli target only: `none` (the default; None when the scope does not say) or `sandbox` (the run's internal networks)
 
 
 APP_PLATFORMS = ("android", "ios")
@@ -379,7 +380,8 @@ def parse_ownership(raw: Any, problems: List[str]) -> Optional[Ownership]:
 
 # ---------------------------------------------------------------- how an mcp or cli target is started
 
-LAUNCH_KEYS = ("run", "transport", "service", "binary", "port", "path")
+LAUNCH_KEYS = ("run", "transport", "service", "binary", "port", "path", "network")
+NETWORKS = ("none", "sandbox")               # the network of a cli target: no network (the default), or the internal networks the run's sandbox made for the project
 LAUNCH_KINDS = ("mcp", "cli")
 TRANSPORTS = ("stdio", "http")
 SENTINEL = "CHANGE-ME"                       # the draft's placeholder: a scope that still holds it is unconfirmed
@@ -564,14 +566,14 @@ def parse_launch(raw: Mapping[str, Any], kind: Any, problems: List[str]) -> Dict
     """The launch keys of one target entry as `Target` fields; problems are appended, never raised.
 
     Only an `mcp` or a `cli` target may carry them. With `run`, exactly one of `service` (the program lives in a Compose
-    service) or `binary` (a path inside the project) says where it is. An `mcp` target with `transport: http` names the
+    service) or `binary` (a path inside the project) says where it is. A `cli` target may carry `network: none|sandbox`. An `mcp` target with `transport: http` names the
     `service` to reach, its `port` and its `path`; `run` is then optional. `CHANGE-ME`, the draft's placeholder, is refused
     everywhere: a scope that still holds it is unconfirmed."""
     fields: Dict[str, Any] = {}
     if kind not in LAUNCH_KINDS:
         for key in LAUNCH_KEYS:
             if key in raw:
-                problems.append("%s belongs to an mcp or cli target only" % key)
+                problems.append("network belongs to a cli target only" if key == "network" else "%s belongs to an mcp or cli target only" % key)
         return fields
     has_run = "run" in raw
     run = _parse_run(raw["run"], problems) if has_run else ()
@@ -586,6 +588,14 @@ def parse_launch(raw: Mapping[str, Any], kind: Any, problems: List[str]) -> Dict
     elif kind == "mcp":
         transport = "stdio"
     http = transport == "http"
+    network: Optional[str] = None
+    if "network" in raw:
+        if kind != "cli":
+            problems.append("network belongs to a cli target only")
+        elif not isinstance(raw["network"], str) or raw["network"] not in NETWORKS:
+            problems.append("network must be none or sandbox")
+        else:
+            network = raw["network"]
     service = _parse_service(raw["service"], problems) if "service" in raw else None
     binary = _parse_binary(raw["binary"], problems) if "binary" in raw else None
     port: Optional[int] = None
@@ -610,7 +620,7 @@ def parse_launch(raw: Mapping[str, Any], kind: Any, problems: List[str]) -> Dict
             problems.append("run needs a service or a binary that holds the program")
     elif "service" in raw or "binary" in raw:
         problems.append("service and binary say where run is: without run they mean nothing")
-    fields.update(run=run, transport=transport, service=service, binary=binary, port=port, path=path)
+    fields.update(run=run, transport=transport, service=service, binary=binary, port=port, path=path, network=network)
     return fields
 
 

@@ -1000,6 +1000,7 @@ class Ctx:
     stats: Dict[str, int] = field(default_factory=dict)
     runner: Any = None                                      # the seam of the caller that shares this context (`cli_cmd.py`, `tui_cmd.py`); None: this module's `RUNNER`
     role: str = ROLE                                        # the container's role: `cli` for a call, `tui` for a terminal session (`target_run.name`)
+    network: Any = "none"                                   # what every container of the target joins: `none`, or the run's internal networks when the target says `network: sandbox` (`_prepare`)
 
     @property
     def target(self) -> str:
@@ -1108,12 +1109,12 @@ def _clear_scratch(folder: Path) -> Optional[str]:
 
 
 def call_command(ctx: Ctx, words: Sequence[str], env: Optional[Mapping[str, str]] = None) -> List[str]:
-    """The runner's `docker run` for the target with `words` after its own `run`: `--network none`, the scratch folder, `env` through the runner's mapping. ValueError for anything the runner refuses.
+    """The runner's `docker run` for the target with `words` after its own `run`: `--network none` (or the run's internal networks, for a target with `network: sandbox`), the scratch folder, `env` through the runner's mapping. ValueError for anything the runner refuses.
     On a dry run nothing is made: no scratch folder, no copy of a binary, no hand-over."""
     scratch = ctx.scratch
     if not ctx.dry:
         scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
-    return target_run.argv(ctx.launch, list(words), root=ctx.root, run_id=ctx.run_id, lock=ctx.lock, name=target_run.name(ctx.run_id, ROLE), network="none",
+    return target_run.argv(ctx.launch, list(words), root=ctx.root, run_id=ctx.run_id, lock=ctx.lock, name=target_run.name(ctx.run_id, ROLE), network=ctx.network,
                            scratch=scratch, env=dict(env or {}), image=ctx.image, environ=ctx.environ, dry_run=ctx.dry)
 
 
@@ -1560,7 +1561,13 @@ def _prepare(args: argparse.Namespace, root: Path, environ: Mapping[str, str], *
             raise Stop(4, plain_text(str(exc), 300))
     elif launch.binary is None:
         image = "sha256:" + "0" * 64                                            # a dry run shows the command; no container exists to read the image of
-    return Ctx(root, args.run, run_dir, launch, lock, environ, image, framework, cmdkit.flow_arg(getattr(args, "flow", None)), bool(getattr(args, "dry_run", False)))
+    ctx = Ctx(root, args.run, run_dir, launch, lock, environ, image, framework, cmdkit.flow_arg(getattr(args, "flow", None)), bool(getattr(args, "dry_run", False)))
+    if launch is not None and launch.network == target_run.SANDBOX:
+        try:
+            ctx.network = target_run.sandbox_networks(root, args.run, runner=RUNNER, dry_run=ctx.dry)
+        except target_run.Refused as exc:
+            raise Stop(2, plain_text(str(exc), 300))
+    return ctx
 
 
 def cmd_tree(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:

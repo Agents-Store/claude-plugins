@@ -425,6 +425,7 @@ def public_view(scope: Scope) -> dict:
             **({"platform": t.platform, "backends": list(t.backends)} if t.kind == "app" else {}),
             **({"run": list(t.run), "transport": t.transport, "service": t.service, "binary": t.binary, "port": t.port, "path": t.path}
                if t.kind in _targets.LAUNCH_KINDS else {}),
+            **({"network": t.network} if t.network is not None else {}),
         })
     return {"version": scope.version, "project": scope.project, "capability_level": scope.capability_level,
             "lease_budget_eur": scope.lease_budget_eur, "targets": targets,

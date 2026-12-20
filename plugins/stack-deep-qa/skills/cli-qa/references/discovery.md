@@ -1,7 +1,7 @@
 # CLI command discovery
 
 `cli_discover.py` finds every command and flag of the CLI under test and writes `runs/<run>/cli/tree.json` (`schema: deep-qa/cli-tree@1`). `app_model.py import-cli-tree` turns it into the nodes
-`cli:ANY:/<command path>`. Every process that runs target code goes through the target runner (`target_run.argv`: read-only root, no capability, `--network none`, the project read-only, a
+`cli:ANY:/<command path>`. Every process that runs target code goes through the target runner (`target_run.argv`: read-only root, no capability, `--network none` unless the target says `network: sandbox`, the project read-only, a
 non-root user) inside `qa_guard.py run --target cli:NAME --surface cli --class observe`.
 
 ```bash
@@ -90,7 +90,7 @@ call that is `not_cleaned`: the node says so, the tree is incomplete, and the fo
 
 ## What the sandbox contains and what it does not prevent
 
-A CLI that is lax about `--help` and runs `delete` when it is given `delete --help` is **contained, not prevented**: the call has no network, the project is mounted read-only, the root is read-only, and `/scratch` is the
+A CLI that is lax about `--help` and runs `delete` when it is given `delete --help` is **contained, not prevented**: the call has no network (or only the run's internal sandbox networks, for a target with `network: sandbox`), the project is mounted read-only, the root is read-only, and `/scratch` is the
 only writable mount, so such a command can damage nothing the run cares about. It is not detected either.
 
 ## Commands that are skipped, and why the tree says so

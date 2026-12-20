@@ -638,6 +638,7 @@ class Sandbox(unittest.TestCase):
         self.assertEqual(env["project"], "qa-" + RUN)
         self.assertEqual(env["forwarder"], "qa-%s-fwd" % RUN)
         self.assertEqual(env["network"], "qa-%s_qa_scan" % RUN)
+        self.assertEqual(env["networks"], ["qa-%s_qa_scan" % RUN, "qa-%s_default" % RUN])           # the internal networks a publisher joins, the scan network first: what `network: sandbox` of a cli target joins
         self.assertEqual(env["compose_files"], ["compose.yml"])
         self.assertEqual(env["seeds"], [])
         self.assertTrue(env["started_at"])

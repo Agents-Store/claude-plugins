@@ -1490,7 +1490,8 @@ def _check_pins(pins: Mapping[str, Mapping[str, int]], targets: Mapping[str, Seq
 
 
 def _bring_up(root: Path, run_id: str, files: Sequence[str],
-              pinned: Optional[Mapping[str, Mapping[str, int]]] = None, pins: Optional[Mapping[str, Mapping[str, int]]] = None) -> Tuple[Dict[str, Dict[str, int]], Optional[str]]:
+              pinned: Optional[Mapping[str, Mapping[str, int]]] = None, pins: Optional[Mapping[str, Mapping[str, int]]] = None) -> Tuple[Dict[str, Dict[str, int]], Optional[str], List[str]]:
+    """Bring the project up; `(ports, forwarder, networks)`: the networks are the run's internal ones (the scan network first), the ones the publisher joins and `env.json` records."""
     project = project_name(run_id)
     # before any `compose config`: Compose reads includes, `extends`, `.env` and links on its own, so each Compose file is read
     # by the pinned yq with full YAML semantics and every file it names goes through the path rule (`compose_read.walk`)
@@ -1520,7 +1521,7 @@ def _bring_up(root: Path, run_id: str, files: Sequence[str],
         _check_scan_network(root, run_id)
         networks = _check_project_networks(root, run_id, config)
         ports = _publish(root, run_id, targets, networks, pins)
-        return ports, _start_forwarder(root, run_id, ports)
+        return ports, _start_forwarder(root, run_id, ports), list(networks)
     except BaseException:
         _teardown(root, run_id)
         raise
@@ -1568,10 +1569,10 @@ def cmd_up(args: argparse.Namespace) -> int:
     _need_forwarder_image(root)
     _need_image(root, "yq")
     _check_gateway_isolation(root, args.run)
-    ports, forwarder = _bring_up(root, args.run, files, pins=pins)
+    ports, forwarder, networks = _bring_up(root, args.run, files, pins=pins)
     _write_env(root, args.run, {
         "schema": ENV_SCHEMA, "project": project_name(args.run), "compose_files": files, "services": ports,
-        "forwarder": forwarder, "publisher": publisher_name(args.run) if ports else None, "network": _scan_network(args.run),
+        "forwarder": forwarder, "publisher": publisher_name(args.run) if ports else None, "network": _scan_network(args.run), "networks": networks,
         "seeds": [], "started_at": _now(), "stopped_at": None, **({"env_file": env_file} if env_file else {}), **({"pins": pins} if pins else {})})        # the path only, never a value
     _note(root, args.run, {"sandbox": "up", "project": project_name(args.run), "services": len(ports)})
     _say("sandbox up: %s" % project_name(args.run))
@@ -1643,12 +1644,12 @@ def cmd_reset(args: argparse.Namespace) -> int:
     if code != 0:
         raise Exit(4, "docker compose down failed (exit %d): %s" % (code, _brief(err)))
     try:
-        ports, forwarder = _bring_up(root, args.run, env["compose_files"], pins=env.get("pins") or None)       # the same pinned ports again
+        ports, forwarder, networks = _bring_up(root, args.run, env["compose_files"], pins=env.get("pins") or None)       # the same pinned ports again
     except Exit:
         env["stopped_at"] = _now()          # _bring_up already removed what it started
         _write_env(root, args.run, env)
         raise
-    env.update({"services": ports, "forwarder": forwarder, "publisher": publisher_name(args.run) if ports else None,
+    env.update({"services": ports, "forwarder": forwarder, "publisher": publisher_name(args.run) if ports else None, "networks": networks,
                 "started_at": _now(), "stopped_at": None})
     _write_env(root, args.run, env)
     _replay(root, seeds, args.run)

@@ -110,6 +110,7 @@ A target has these keys, and no others:
 | `run` | `mcp` and `cli` targets only, optional: the argument list that starts the server or the program, 1 to 32 strings of at most 256 characters, no control or format characters. It is data, never a shell line: the first word is the program and cannot be a shell (`bash`, `sh`, `zsh`, `env bash` and the like), no command string goes to a shell or an interpreter (see below), and `${VAR}` is not expanded. Quote a number or a yes/no word (`"8080"`). Needs `service` or `binary` |
 | `service` | `mcp` and `cli` targets only: the Compose service whose image holds the program (`[a-z0-9_-]+`, at most 63 characters). With `run`, exactly one of `service` and `binary` |
 | `binary` | `mcp` and `cli` targets only: a path inside the project, relative, no `..`, no absolute path, no link on the way (a leading `./` is dropped). With `run`, exactly one of `service` and `binary`. It need not exist yet when the scope is read, so a build can make it |
+| `network` | `cli` targets only, optional: `none` (the default) or `sandbox`. With `sandbox` the target runner joins the internal networks the run's sandbox made for the project (the ones its publisher joins) instead of `--network none`; any other value is refused |
 | `transport` | `mcp` targets only: `stdio` (the default, the server speaks on its standard streams) or `http` |
 | `port` | `mcp` targets with `transport: http` only, required: the port the service listens on inside the sandbox, 1 to 65535 |
 | `path` | `mcp` targets with `transport: http` only: the URL path of the endpoint, default `/mcp` |
@@ -152,6 +153,10 @@ the program is the `service` image or the `binary` (mounted read-only into a pla
 - http: `transport: http`, the `service` that already serves the endpoint, its `port` and `path`; `run` is optional (it starts the server
   inside that service) and `binary` does not apply, because the plugin reaches the service by its Compose name.
 - A target with none of these keys is still valid, and the guard still judges it by name; nothing can then start it.
+- network (`cli` targets): `network: sandbox` lets a CLI whose real work is talking to the project's server reach it. The runner joins the internal networks recorded in `runs/<run>/env.json` by `sandbox.py up` (the scan
+  network first, then the project's own), one `--network` flag each, and the CLI reaches the services by their Compose names. It never joins the publish network, a network with a gateway or a route out (each is inspected
+  first), another run's network, the default bridge or the host network; the run's sandbox must be up, or the wrappers stop with exit 2 and the reason. A `binary` script still needs an image with its interpreter, so use a
+  `service` whose image has it (a pinned Node runner image is deferred).
 
 No command string reaches a shell or an interpreter. For a shell, `python` (any version), `node`, `nodejs`, `ruby`, `perl`, `php`, `bun`, `deno`, `tsx`,
 `ts-node`, `lua`, `awk`, `gawk`, `tclsh`, `Rscript` and `osascript` (read through `env`, `sudo`, `nice` and the other wrappers the guard knows), `run` is

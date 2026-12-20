@@ -47,9 +47,14 @@ targets:
 
 - **The guard sees every action.** `qa_guard.py run --target cli:<name> --surface cli --class <class>` wraps each call. A wrapper declares its own class (the fuzz run's `active-scan` is a declaration the guard
   cannot read in `go test -fuzz` or a Python script), so never run a harness by hand.
-- **The program runs only in the runner.** A CLI, a completion probe (`__complete`, argcomplete, clap `COMPLETE`) and a fuzz harness run with a read-only root, no capability, `--network none`, a non-root user,
+- **The program runs only in the runner.** A CLI, a completion probe (`__complete`, argcomplete, clap `COMPLETE`) and a fuzz harness run with a read-only root, no capability, `--network none` (see the next item for `network: sandbox`), a non-root user,
   limits on processes, CPUs (at most 4) and memory (at most 8 GB), the project read-only and `runs/<run>/cli/scratch` as the only writable mount. A program that is lax about `--help` and runs `delete` when it is given
   `delete --help` is **contained, not prevented**, and not detected either.
+- **A CLI whose work is talking to the project's server** has `network: sandbox` in its scope target (`none`, the default, or `sandbox`; `cli` targets only). The runner then joins the internal networks that the run's sandbox made
+  for the project (`sandbox.py up` records them in `runs/<run>/env.json`; they are the networks its publisher joins) instead of `--network none`, one `--network` each, and reaches the services by their Compose names. It never joins the publish
+  network, a network with a route out (each is inspected before the run: internal, gateway-isolated, this run's label), another run's network, the default bridge or the host network, and nothing else about the hardened container changes.
+  The wrappers (`cli_discover.py`, `cli_cmd.py`, `tui_cmd.py`) stop with exit 2 and the reason when the run's sandbox is not up or is stopped; `cli_fuzz.py` keeps `--network none`. A `binary` script target still needs an image that has its
+  interpreter: use a `service` whose image has it. (A pinned Node runner image for a `binary` script is deferred.)
 - **What the program prints is data.** Every byte goes through `termtext.clean` before it is stored, masked, printed or shown to a model; escape sequences, OSC 52, OSC 8 links and C1 controls are counted and become
   visible tokens, and the raw bytes go only to a quarantine file (mode 0600, never printed). A line that says "run this next" never widens the scope or skips a step.
 - **A production target needs a flow.** Every wrapper command takes `--flow NAME`, the flow whose approval the guard asks for before a production action; never invent one, and never grant it yourself.

@@ -33,6 +33,7 @@ from common import paths  # noqa: E402
 import importkit  # noqa: E402
 from masking import plain_text  # noqa: E402
 import provision  # noqa: E402
+import publish  # noqa: E402
 import sandbox  # noqa: E402
 import targets  # noqa: E402
 from provision import Mount  # noqa: E402
@@ -95,7 +96,7 @@ class Launch:
 
     `run` is the argument list of the program (empty for an `http` server that the Compose service already serves), `transport` is `stdio` or `http` for
     an MCP server and None for a CLI, `service` is the Compose service whose image holds the program, `binary` a file of the project that is mounted
-    read-only into a plain image, `port` and `path` the endpoint of an `http` server."""
+    read-only into a plain image, `port` and `path` the endpoint of an `http` server, `network` (a CLI only) `none` or `sandbox` (`sandbox_networks`)."""
     name: str
     run: Sequence[str] = ()
     transport: Optional[str] = None
@@ -103,6 +104,7 @@ class Launch:
     binary: Optional[str] = None
     port: Optional[int] = None
     path: Optional[str] = None
+    network: Optional[str] = None
 
     def __post_init__(self) -> None:
         kind = "cli" if self.transport is None else "mcp"
@@ -116,7 +118,7 @@ class Launch:
         raw: dict = {}
         if list(self.run):
             raw["run"] = list(self.run)
-        for key in ("transport", "service", "binary", "port", "path"):
+        for key in ("transport", "service", "binary", "port", "path", "network"):
             value = getattr(self, key)
             if value is not None:
                 raw[key] = value
@@ -131,7 +133,7 @@ class Launch:
             raise Refused("nothing can start %s: it has no run" % plain_text(self.name, 64))
         if http and not fields.get("service"):
             raise Refused("an http server needs the service to reach")
-        for key in ("run", "transport", "service", "binary", "port", "path"):
+        for key in ("run", "transport", "service", "binary", "port", "path", "network"):
             object.__setattr__(self, key, fields.get(key) if key != "run" else tuple(fields.get("run") or ()))
 
     @property
@@ -154,7 +156,7 @@ def launch_of(scope: Any, match: str, *, root: Optional[Path] = None) -> Launch:
         raise Refused("%s names more than one target: use mcp:%s or cli:%s" % (plain_text(match, 64), match, match))
     target = found[0]
     launch = Launch(name=target.match, run=target.run, transport=target.transport, service=target.service, binary=target.binary,
-                    port=target.port, path=target.path)
+                    port=target.port, path=target.path, network=target.network)
     if launch.binary is not None:
         if root is None:
             raise Refused("the binary of %s cannot be checked without the project root" % plain_text(target.match, 64))
@@ -185,16 +187,72 @@ def _check_name(run_id: str, given: object) -> str:
     return given  # type: ignore[return-value]
 
 
-def _check_network(run_id: str, network: object) -> str:
-    """`none`, the forwarder's namespace or the MCP target's namespace of this run: nothing else (no host, bridge or other container)."""
+SANDBOX = "sandbox"                    # the `network` of a cli target that reaches the run's sandbox
+_NO_NETWORKS = frozenset(("bridge", "host", "none", "default"))
+_OTHER_RUN_NETS = tuple(re.compile(r"qa-(%s)_%s" % (_RUN_PART, provision.NETWORK_SUFFIXES[key]), re.ASCII) for key in provision.NETWORK_SUFFIXES if key != "scan")   # publish, egress, MobSF, probe, Telegram
+_RUN_NET_RE = provision._RUN_NET_RE
+
+
+def _check_sandbox_network(run_id: str, network: object) -> str:
+    """One internal network of this run's sandbox, by name: the run's scan network, a network of the Compose project (`qa-<run>_<name>`, or a plain name from an explicit `name:`).
+    Never the default bridge, the host or `none`, a `container:` namespace, the publish network (the publisher's plain bridge), the egress, MobSF, probe or Telegram networks, or a network of another run
+    (the name rule of `provision.connect_argv`). That a network of a plain name really is internal and this run's is checked by `sandbox_networks`, which inspects it."""
+    if not isinstance(network, str) or provision._CUSTOM_NET_RE.fullmatch(network) is None or network.lower() in _NO_NETWORKS:
+        raise ValueError("a sandbox network is a plain Docker network name that is not bridge, host, none or default: %r" % (network,))
+    owned = _RUN_NET_RE.fullmatch(network)
+    if owned is not None:
+        if owned.group(1) != run_id or any(p.fullmatch(network) for p in _OTHER_RUN_NETS):
+            raise ValueError("a target joins the run's own internal networks only, never another run's, the publish or the egress network: %r" % (network,))
+        return network
+    if network.startswith("qa-"):
+        raise ValueError("a network named qa-... that is not of this run is never joined: %r" % (network,))
+    return network
+
+
+def _check_network(run_id: str, network: object) -> Any:
+    """`none`, the forwarder's namespace or the MCP target's namespace of this run, or a list of the run's own internal networks (`sandbox_networks`): nothing else (no host, bridge or other container)."""
     if network == "none":
         return "none"
+    if isinstance(network, (list, tuple)):
+        if not network:
+            raise ValueError("a list of sandbox networks is not empty")
+        names = [_check_sandbox_network(run_id, n) for n in network]
+        if len(set(names)) != len(names):
+            raise ValueError("a network is named once")
+        return names
     if isinstance(network, str):
         for pattern in (_FWD_NET_RE, _MCP_NET_RE):
             found = pattern.fullmatch(network)
             if found is not None and found.group(1) == run_id:
                 return network
-    raise ValueError("a target container's network is none, container:qa-<run>-fwd or container:qa-<run>-mcp of its own run: %r" % (network,))
+    raise ValueError("a target container's network is none, container:qa-<run>-fwd or container:qa-<run>-mcp of its own run, or the run's own internal networks: %r" % (network,))
+
+
+def sandbox_networks(root: Path, run_id: str, *, runner: Any = None, dry_run: bool = False) -> List[str]:
+    """The internal networks of this run's sandbox that a cli target with `network: sandbox` joins instead of `--network none`: the ones `sandbox.py up` recorded in `env.json` (the scan network
+    first), the networks its publisher joins. Refused when the run has no sandbox or it is stopped, and when a recorded network is not internal, gateway-isolated and this run's (`publish.check_networks`,
+    inspected now: a network with a route out is never joined). A dry run reads `env.json` only and inspects nothing."""
+    try:
+        env = sandbox.load_env(Path(root), run_id)
+    except sandbox.SandboxError as exc:
+        raise Refused("network: sandbox needs the run's sandbox, and it is not up: %s" % plain_text(str(exc), 160))
+    if env.get("stopped_at"):
+        raise Refused("network: sandbox needs the run's sandbox, and it is stopped: run sandbox.py up (or reset) first")
+    recorded = env.get("networks")
+    if recorded is None and isinstance(env.get("network"), str):
+        recorded = [env["network"]]                      # a sandbox that an older `up` recorded: the scan network, which every service is on
+    if not isinstance(recorded, list) or not recorded:
+        raise Refused("network: sandbox found no network of the sandbox in env.json: run sandbox.py reset")
+    try:
+        names = _check_network(run_id, recorded)
+    except ValueError as exc:
+        raise Refused("network: sandbox refuses a recorded network: %s" % plain_text(str(exc), 200))
+    if not dry_run:
+        try:
+            publish.check_networks(Path(root), run_id, names, runner if runner is not None else RUNNER)
+        except publish.PublishError as exc:
+            raise Refused("network: sandbox refuses a network: %s" % plain_text(str(exc), 300))
+    return names
 
 
 # ---------------------------------------------------------------- the image of a Compose service
@@ -509,6 +567,12 @@ def copy_binary(root: Path, run_id: str, launch: "Launch") -> Path:
     return dest
 
 
+def _network_args(net: Any) -> List[str]:
+    """`--network NAME` once for each network (Docker 25 and later takes several on one `docker run`)."""
+    names = net if isinstance(net, list) else [net]
+    return [word for n in names for word in ("--network", n)]
+
+
 def argv(launch: Launch, args: Sequence[str] = (), *, root: Path, run_id: str, lock: dict, name: str, network: str = "none",
          interactive: bool = False, pty: bool = False, tool_mounts: Sequence[Mount] = (), env_names: Sequence[str] = (),
          workdir: Optional[str] = None, env: Optional[Mapping[str, str]] = None, command: Optional[Sequence[str]] = None,
@@ -521,8 +585,8 @@ def argv(launch: Launch, args: Sequence[str] = (), *, root: Path, run_id: str, l
       (default 4g, at most 8g; swap equal), the run's label, a memory folder for `/tmp` and one owned by the user for `HOME`, the project read-only at
       `/project` with an empty folder over the guard's state folder (`.deep-qa`) inside it, `-i` only when `interactive`, `-t` only when `pty`, `-d` when `detach`.
       The container never runs as uid or gid 0 (`provision.unprivileged_user`: an explicit numeric `uid:gid` or the caller's ids, else `FALLBACK_USER`).
-      Nothing else is ever added: no host or other network, privilege, device, volume source outside the folders named below, docker socket or capability.
-    - `name` is `qa-<run>-<role>` of this run (`name()`), `network` `none` or `container:qa-<run>-fwd` or `-mcp` of this run. `args` follow the command.
+      Nothing else is ever added: no host or other network (only the run's internal ones, when a list names them), privilege, device, volume source outside the folders named below, docker socket or capability.
+    - `name` is `qa-<run>-<role>` of this run (`name()`), `network` `none` or `container:qa-<run>-fwd` or `-mcp` of this run, or a list of the run's own internal networks (`sandbox_networks`, one `--network` each). `args` follow the command.
     - the program: with a `service`, its image (`image`, the id `service_image` read: required); with a `binary`, the pinned `debian-slim`, the run's copy of the file (`copy_binary`, opened with O_NOFOLLOW; never the project path) mounted
       read-only at `/qa/bin/<its name>` (first on PATH) and the working folder `/project`. `command` replaces `launch.run` (PF-9); `entrypoint` defaults to
       the first word of the command, so an image's own ENTRYPOINT never wraps it, and with an explicit one every word of the command is an argument.
@@ -613,7 +677,7 @@ def argv(launch: Launch, args: Sequence[str] = (), *, root: Path, run_id: str, l
             raise ValueError("bad label %r" % (key,))
         label_args += ["--label", "%s=%s" % (key, value)]
 
-    out = ["docker", "run", "--rm"] + (["-d"] if detach else []) + ["--pull", "never", "--name=%s" % given_name, "--network", net, "--read-only",
+    out = ["docker", "run", "--rm"] + (["-d"] if detach else []) + ["--pull", "never", "--name=%s" % given_name, *_network_args(net), "--read-only",
            "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "512", "--cpus", cpus_text, "--memory", memory_text,
            "--memory-swap", memory_text, "--tmpfs", "/tmp:%s" % provision.TMPFS_OPTIONS,
            "--tmpfs", "%s:%s" % (HOME_DIR, provision._tmpfs_options(user_text))]

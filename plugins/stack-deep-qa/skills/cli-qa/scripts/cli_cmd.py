@@ -197,7 +197,7 @@ def target_command(ctx: "cli_discover.Ctx", words: Sequence[str], *, interactive
     if not ctx.dry:
         ctx.scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
         tighten_folder(ctx.scratch)
-    return target_run.argv(ctx.launch, list(words), root=ctx.root, run_id=ctx.run_id, lock=ctx.lock, name=target_run.name(ctx.run_id, ctx.role), network="none", scratch=ctx.scratch,
+    return target_run.argv(ctx.launch, list(words), root=ctx.root, run_id=ctx.run_id, lock=ctx.lock, name=target_run.name(ctx.run_id, ctx.role), network=ctx.network, scratch=ctx.scratch,
                            image=ctx.image, environ=ctx.environ, interactive=interactive, dry_run=ctx.dry)
 
 
@@ -209,7 +209,7 @@ def runner_command(ctx: "cli_discover.Ctx", command: Sequence[str], *, tool_moun
     if not ctx.dry:
         ctx.scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
         tighten_folder(ctx.scratch)
-    return target_run.argv(ctx.launch, [], root=ctx.root, run_id=ctx.run_id, lock=ctx.lock, name=target_run.name(ctx.run_id, ctx.role), network="none", scratch=ctx.scratch, image=ctx.image,
+    return target_run.argv(ctx.launch, [], root=ctx.root, run_id=ctx.run_id, lock=ctx.lock, name=target_run.name(ctx.run_id, ctx.role), network=ctx.network, scratch=ctx.scratch, image=ctx.image,
                            environ=ctx.environ, interactive=interactive, command=list(command), tool_mounts=list(tool_mounts), env=dict(env or {}), workdir=workdir, dry_run=ctx.dry)
 
 
