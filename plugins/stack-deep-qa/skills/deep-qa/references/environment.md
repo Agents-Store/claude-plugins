@@ -212,6 +212,9 @@ the project, so it finds each service by name (resolved when a connection comes,
 again). It relays the mapped ports and routes nothing, so an app service still has no way out. The sandbox reads the host
 ports with `docker port`; an address that is not `127.0.0.1` stops the run. The result is
 `services: {service: {target_port: host_port}}` in `env.json` (and `publisher` names the container); `ports` prints it.
+Which ports it publishes: every TCP `ports` target of the merged configuration and every TCP `expose` entry (an integer, or `"N"`, `"N/tcp"`, `"N-M"`, `"N-M/tcp"`; a range is expanded, and the ranges of one service may add up to 16 ports at most, more is
+refused by `up` with exit 4 and "refused:" before anything starts; `/udp` and `/sctp` entries are not published). An app whose Compose file only `expose`s its port is published like one that maps it. The image's own `EXPOSE` line is not read:
+the merged configuration does not carry it, so a service that relies on it alone names the port in `expose`.
 The same module serves any other container that needs a loopback port (MobSF, `qa-<run>-pub-mobsf`, started by `mobsec_cmd.py mobsf`): `publish.start`
 checks, for every network it joins, that it is this run's, internal and gateway-isolated; `publish.stop`
 removes one publisher alone, and only `sandbox.py down` removes the publish network.

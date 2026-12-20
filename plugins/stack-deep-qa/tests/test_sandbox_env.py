@@ -388,6 +388,62 @@ class Pins(Base):
         self.assertEqual(self.env_json()["services"]["web"]["3000"], 38080)
 
 
+def config_with(**service):
+    base = json.loads(CONFIG_OK)
+    base["services"]["web"].pop("ports", None)
+    base["services"]["web"].update(service)
+    return json.dumps(base)
+
+
+class Expose(Base):
+    def targets(self, **service):
+        return sandbox._tcp_targets(json.loads(config_with(**service))["services"]["web"])
+
+    def test_expose_ports_are_published_with_the_ports_targets(self):
+        self.assertEqual(self.targets(expose=["3000"]), [3000])
+        self.assertEqual(self.targets(expose=[4000, "4001/tcp", "4002-4003", "4005-4006/tcp"]), [4000, 4001, 4002, 4003, 4005, 4006])
+        both = json.loads(config_with(expose=["3000", "9000"], ports=[{"target": 3000, "published": "8080", "protocol": "tcp"}, {"target": 53, "protocol": "udp"}]))["services"]["web"]
+        self.assertEqual(sandbox._tcp_targets(both), [3000, 9000])                        # the union, each once; `ports` UDP is not TCP
+
+    def test_udp_and_other_protocols_and_unreadable_entries_are_left_out(self):
+        self.assertEqual(self.targets(expose=["5353/udp", "6000/sctp", "7000-7002/udp", "x", "", "80-", "0", "70000", "9-3", True, None, 1.5, "8080/TCP"]), [8080])
+
+    def test_a_service_with_neither_ports_nor_expose_has_none(self):
+        self.assertEqual(self.targets(), [])
+        self.assertEqual(self.targets(expose=[]), [])
+
+    def test_the_image_expose_line_is_not_read(self):                                       # the merged configuration does not carry it
+        self.assertIn("own `EXPOSE` line is not read", (DEEPQA.parent / "references/environment.md").read_text())
+
+    def test_up_publishes_an_exposed_port_and_records_it(self):
+        fake = FakeDocker(config=config_with(expose=["3000", "4000-4001"]))
+        code, _out, err = self.up(fake)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(sorted(self.env_json()["services"]["web"], key=int), ["3000", "4000", "4001"])
+        (run,) = [c for c in fake.calls if c[:2] == ["docker", "run"] and sandbox.publisher_name(RUN) in c]
+        self.assertEqual(sum(1 for a in run if a == "-p"), 3)
+
+    def test_ranges_that_add_up_to_more_than_16_ports_are_refused_before_anything_starts(self):
+        for expose in (["4000-4016"], ["4000-4007", "5000-5008"], ["1-65535"]):
+            with self.subTest(expose):
+                fake = FakeDocker(config=config_with(expose=expose))
+                code, _out, err = self.up(fake)
+                self.assertEqual(code, 4)
+                self.assertIn("refused:", err)
+                self.assertIn("service web", err)
+                self.assertIn("16", err)
+                self.assertEqual([c for c in fake.calls if c[:2] == ["docker", "compose"] and " up " in " ".join(c)], [])
+        fake = FakeDocker(config=config_with(expose=["4000-4015"]))                        # exactly 16 is allowed
+        self.assertEqual(self.up(fake)[0], 0)
+        self.call(fake, "down", "--run", RUN)
+        fake = FakeDocker(config=config_with(expose=["4000-4015", "9000"]))                # single ports do not count toward the cap
+        self.assertEqual(self.up(fake)[0], 0)
+
+    def test_a_pin_may_name_an_exposed_port(self):
+        self.assertEqual(self.up(FakeDocker(config=config_with(expose=["3000"])), "--pin", "web:3000=38080")[0], 0)
+        self.assertEqual(self.env_json()["services"]["web"]["3000"], 38080)
+
+
 @unittest.skipUnless(shutil.which("docker"), "needs the docker CLI (and its compose plugin) for the real interpolation")
 class RealCompose(Base):
     """`docker compose config` interpolates `${NAME}` from the environment the sandbox gives it: the values of the env file, nothing else. No daemon is needed and no container starts."""

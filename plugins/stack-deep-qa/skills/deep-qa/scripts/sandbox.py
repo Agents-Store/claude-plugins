@@ -955,6 +955,8 @@ def _refusals(config: Mapping[str, Any], root: Path) -> List[str]:
                 why.append(problem)
             elif _inside_state(root, path):
                 why.append("reads %s, which is inside the guard's state folder (%s): move the file out of it" % (_shown(root, path), STATE_NAME))
+        if _range_ports(service) > MAX_EXPOSE_RANGE_PORTS:
+            why.append("exposes port ranges of %d ports together: at most %d ports per service may come from ranges of `expose` (name the ports you test)" % (_range_ports(service), MAX_EXPOSE_RANGE_PORTS))
         logging = service.get("logging")
         if isinstance(logging, dict) and logging.get("driver") and logging["driver"] not in LOCAL_LOGGING:
             why.append("logs through the %s driver" % plain_text(logging["driver"], 40))
@@ -1043,11 +1045,45 @@ def _refusals(config: Mapping[str, Any], root: Path) -> List[str]:
     return problems
 
 
+MAX_EXPOSE_RANGE_PORTS = 16        # the ports that the ranges of one service's `expose` may add together: a range is a convenience, not a way to open thousands of relays
+_EXPOSE_RE = re.compile(r"(\d{1,5})(?:-(\d{1,5}))?(?:/([A-Za-z]+))?", re.ASCII)
+
+
+def _expose_entries(service: Mapping[str, Any]) -> List[Tuple[int, int]]:
+    """The `(first, last)` TCP port ranges of a service's `expose`: an integer, or a string `N`, `N/tcp`, `N-M` or `N-M/tcp`; `/udp` and `/sctp` are not TCP and an entry that does not read as a port
+    range is left out (Compose validates the file itself). The image's own `EXPOSE` is not read: the configuration does not carry it."""
+    found: List[Tuple[int, int]] = []
+    for entry in service.get("expose") or []:
+        if isinstance(entry, bool):
+            continue
+        if isinstance(entry, int):
+            first, last, proto = entry, entry, "tcp"
+        elif isinstance(entry, str):
+            parsed = _EXPOSE_RE.fullmatch(entry.strip())
+            if parsed is None:
+                continue
+            first, last, proto = int(parsed.group(1)), int(parsed.group(2) or parsed.group(1)), (parsed.group(3) or "tcp").lower()
+        else:
+            continue
+        if proto == "tcp" and 1 <= first <= last <= 65535:
+            found.append((first, last))
+    return found
+
+
+def _range_ports(service: Mapping[str, Any]) -> int:
+    """How many ports the ranges (`N-M` with M above N) of `expose` add up to, counted without listing them."""
+    return sum(last - first + 1 for first, last in _expose_entries(service) if last > first)
+
+
 def _tcp_targets(service: Mapping[str, Any]) -> List[int]:
+    """The TCP container ports the sandbox publishes for a service: every `ports` target and every `expose` port (a range expanded, at most `MAX_EXPOSE_RANGE_PORTS` of them: `_refusals` refuses more)."""
     found = set()
     for port in service.get("ports") or []:
         if isinstance(port, dict) and isinstance(port.get("target"), int) and port.get("protocol", "tcp") == "tcp":
             found.add(port["target"])
+    if _range_ports(service) <= MAX_EXPOSE_RANGE_PORTS:
+        for first, last in _expose_entries(service):
+            found.update(range(first, last + 1))
     return sorted(found)
 
 
