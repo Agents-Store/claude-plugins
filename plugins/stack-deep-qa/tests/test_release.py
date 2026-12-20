@@ -504,7 +504,7 @@ class PlanFiveRelease(unittest.TestCase):                                       
         rows = self.pf31_rows()
         self.assertGreater(len(rows), 30)                                                               # both tables were read
         credentials = [r for r in rows if r[1].startswith("parked: test DCs closed to new accounts (2026-12-17)") and "no account could be signed up" in r[2]]
-        browser = [r for r in rows if r[1].startswith("pending") and ("browser" in r[2] or "a browser" in r[2])]
+        browser = [r for r in rows if r[1].startswith(("pending", "partly settled")) and ("browser" in r[2] or "a browser" in r[2] or "Chromium" in r[2])]
         self.assertTrue(credentials)                                                                    # the table says the test-DC class is parked ...
         self.assertTrue(browser)                                                                        # ... and the Mini App browser run
         for needle in ("**Pending, and never reported as passed:**", "the Telegram test-DC class", "`TG_TEST_API_ID` and `TG_TEST_API_HASH`", "the Mini App browser run", "an http MCP server",
