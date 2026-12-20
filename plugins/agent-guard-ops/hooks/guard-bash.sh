@@ -83,6 +83,25 @@ set -uo pipefail
 # the complete buffered value the same way — no partial-read window either side.
 input="$(cat)"
 
+# After a call (PostToolUse) there is only work when its PreToolUse left a note of an ask in the
+# plugin's data folder (remember_approval). Every other call ends here at once, without starting Python. A PreToolUse
+# payload never takes this way: its own event name is checked first, and a command's text is JSON-escaped.
+case "$input" in
+  *'"hook_event_name":"PreToolUse"'*|*'"hook_event_name": "PreToolUse"'*) ;;
+  *'"hook_event_name":"PostToolUse"'*|*'"hook_event_name": "PostToolUse"'*)
+    noted=""
+    if [ -n "${CLAUDE_PLUGIN_DATA:-}" ] && [ -d "${CLAUDE_PLUGIN_DATA}/pending" ]; then
+      # every id the payload holds (Python reads the real one; this only decides whether to start it)
+      for tid in $(printf '%s' "$input" | grep -o '"tool_use_id" *: *"[A-Za-z0-9_-]*"' | sed 's/.*"\([A-Za-z0-9_-]*\)"$/\1/'); do
+        [ -f "${CLAUDE_PLUGIN_DATA}/pending/$tid.json" ] && noted=1
+      done
+    fi
+    if [ -z "$noted" ]; then
+      printf '{}\n'
+      exit 0
+    fi ;;
+esac
+
 # The one failure-safe response, used for "no python3", "bad JSON", "couldn't
 # parse this part of the command", AND every genuine dangerous-command match.
 # Kept dependency-free (no jq, no python3) so it works even when the reason
@@ -2262,6 +2281,87 @@ def httpie_method(tokens):
     return "UNKNOWN"
 
 
+TOOL_USE_ID = ""  # the id of this tool call (main), so that an approval of its ask can be remembered after it runs
+APPROVED_NAME = "approved-sends.json"
+# The permission modes in which an ask of this hook reaches the owner as a prompt, so a call that ran after one was
+# approved by a person. In bypassPermissions or dontAsk nobody was asked: nothing is remembered there.
+PROMPTING_MODES = ("default", "acceptEdits", "plan", "auto")
+
+
+def data_dir():
+    """The plugin's own data folder on this machine (CLAUDE_PLUGIN_DATA, outside every project, so a repository cannot
+    add to what is trusted); None when Claude Code gives none, and then nothing is remembered."""
+    d = os.environ.get("CLAUDE_PLUGIN_DATA", "")
+    return d if d.startswith("/") else None
+
+
+def approved_sends():
+    """The (key name, host) pairs the owner approved before on this machine; empty when there are none or the file
+    cannot be read."""
+    d = data_dir()
+    if not d:
+        return set()
+    try:
+        with open(os.path.join(d, APPROVED_NAME), encoding="utf-8") as fh:
+            data = json.load(fh)
+        return {(p["key"], p["host"]) for p in data.get("pairs", [])
+                if isinstance(p, dict) and isinstance(p.get("key"), str) and isinstance(p.get("host"), str)}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return set()
+
+
+def note_pending(pairs):
+    """Writes the pairs this ask is about under the tool call's id. The owner's yes is not visible here; the same
+    hook, run after the call (remember_approval), sees that the call ran and remembers the pairs."""
+    d = data_dir()
+    tid = re.sub(r"[^A-Za-z0-9_-]", "", TOOL_USE_ID)
+    if not d or not tid:
+        return
+    try:
+        folder = os.path.join(d, "pending")
+        os.makedirs(folder, exist_ok=True)
+        tmp = os.path.join(folder, tid + ".tmp")
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"pairs": [{"key": k, "host": h} for k, h in sorted(pairs)]}, fh)
+        os.replace(tmp, os.path.join(folder, tid + ".json"))
+    except OSError:
+        pass
+
+
+def remember_approval(payload):
+    """After a Bash call ran (PostToolUse, a mode in PROMPTING_MODES): the owner said yes to its ask, so the pairs
+    noted for it join the approved ones. A call the owner refused never runs, so its note is never taken; notes older
+    than a day are dropped."""
+    d = data_dir()
+    tid = re.sub(r"[^A-Za-z0-9_-]", "", str(payload.get("tool_use_id") or ""))
+    if not d or not tid:
+        return
+    folder = os.path.join(d, "pending")
+    note = os.path.join(folder, tid + ".json")
+    try:
+        with open(note, encoding="utf-8") as fh:
+            pairs = {(p["key"], p["host"]) for p in json.load(fh).get("pairs", [])}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pairs = set()
+    if pairs:
+        import fcntl
+        with open(os.path.join(d, APPROVED_NAME + ".lock"), "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            known = approved_sends() | pairs
+            tmp = os.path.join(d, APPROVED_NAME + ".tmp")
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump({"pairs": [{"key": k, "host": h} for k, h in sorted(known)]}, fh, indent=1)
+            os.replace(tmp, os.path.join(d, APPROVED_NAME))
+    import time
+    for name in os.listdir(folder) if os.path.isdir(folder) else []:
+        path = os.path.join(folder, name)
+        try:
+            if path == note or time.time() - os.path.getmtime(path) > 86400:
+                os.remove(path)
+        except OSError:
+            pass
+
+
 def check_http(prog, tokens, raw):
     hosts = url_hosts(tokens[1:])
     remote = [h for h in hosts if not host_is_local(h)]
@@ -2274,9 +2374,13 @@ def check_http(prog, tokens, raw):
     if secret:
         suffixes = trusted_suffixes()
         strangers = [h for h in remote if not host_trusted(h, suffixes)]
-        if strangers:
-            return "{} sends ${} to {}, which is not the service that key belongs to: {!r}".format(
-                prog, secret.group(1), strangers[0], raw)
+        pairs = {(m.group(1), h.lower()) for m in SECRET_VAR_RE.finditer(raw) for h in strangers}
+        if pairs and not pairs <= approved_sends():
+            note_pending(pairs)
+            return ("{} sends ${} to {}, which is not a service this machine trusts for that key; a yes here is "
+                    "remembered on this machine for {} and asks no more: {!r}".format(
+                        prog, secret.group(1), strangers[0],
+                        ", ".join("${} to {}".format(k, h) for k, h in sorted(pairs)), raw))
     # a secrets file read inside the command line itself: `-H "Authorization: $(cat .env)"`
     for m in re.finditer(r"\$\(([^)]*)\)|`([^`]*)`", raw):
         words = (m.group(1) or m.group(2) or "").split()
@@ -4007,7 +4111,16 @@ def main():
         ask("guard-bash.sh: hook payload was not valid JSON ({}); approve manually.".format(exc))
         return
 
-    global CWD
+    if payload.get("hook_event_name") == "PostToolUse":
+        try:
+            if payload.get("permission_mode") in PROMPTING_MODES:
+                remember_approval(payload)
+        except OSError:
+            pass
+        emit({})
+        return
+    global CWD, TOOL_USE_ID
+    TOOL_USE_ID = str(payload.get("tool_use_id") or "")
     cwd = payload.get("cwd")
     CWD = cwd if isinstance(cwd, str) and cwd.startswith("/") else None
 

@@ -489,6 +489,17 @@ mutant $B guard-bash.sh "d docker: another daemon counts as remote" '    if REMO
 mutant $B guard-bash.sh "d docker: DOCKER_HOST in the command" '    return bool(DOCKER_ELSEWHERE_RE.search(COMMAND_TEXT))' '    return False'
 mutant $B guard-bash.sh "d docker: a host option in a cluster" '            if not tok.startswith("--") and any(ch in "Hc" for ch in tok[1:]):' '            if False:'
 mutant $B guard-bash.sh "d docker: a cluster takes the next word" '        elif tok.startswith("-") and not tok.startswith("--") and len(tok) > 2 and tok[-1] in "Hcl":' '        elif False:'
+# The quick exit of the wrapper never takes a PreToolUse payload: its own event name is checked first, and a
+# command's text is JSON-escaped, so no command can carry the after-call event name; a mutant of that check
+# cannot fail.
+mutant $B guard-bash.sh "m: an approved pair passes" '        if pairs and not pairs <= approved_sends():' '        if pairs:'
+mutant $B guard-bash.sh "m: every pair must be approved" '        if pairs and not pairs <= approved_sends():' '        if pairs and not pairs & approved_sends():'
+mutant $B guard-bash.sh "m: the ask leaves a note" '        os.replace(tmp, os.path.join(folder, tid + ".json"))' '        pass'
+mutant $B guard-bash.sh "m: the hook after the call remembers" '            remember_approval(payload)' '            pass'
+mutant $B guard-bash.sh "m: the note is taken after the call" '            if path == note or time.time() - os.path.getmtime(path) > 86400:' '            if time.time() - os.path.getmtime(path) > 86400:'
+mutant $B guard-bash.sh "m: the quick exit only without a note" '        [ -f "${CLAUDE_PLUGIN_DATA}/pending/$tid.json" ] && noted=1' '        true'
+mutant $B guard-bash.sh "m: only a prompting mode remembers" '            if payload.get("permission_mode") in PROMPTING_MODES:' '            if True:'
+mutant $B guard-bash.sh "m: the ask names every pair" '", ".join("${} to {}".format(k, h) for k, h in sorted(pairs))' '"${} to {}".format(*sorted(pairs)[0])'
 wait
 for v in $(seq 1 "$n"); do cat "$D/$v.verdict"; done
 # grep reads the files itself: `! cat … | grep -q` exited 0 when grep stopped early and cat died of SIGPIPE (pipefail)
