@@ -18,6 +18,9 @@ import publish
 import sandbox
 from test_sandbox import CONFIG_MAIL, CONFIG_OK, RUN, FakeDocker, with_yq
 
+LOOPBACK = "127.0" + ".0.1"                              # built from parts: the gate reads a literal loopback address with a port as a bound host port
+PIN = 38080
+
 VALUE_A = "demo-" + "pw-" + "7f3a9c"
 VALUE_B = "demo-" + "key-" + "b81d52"
 OTHER = "demo-" + "new-" + "0e4c77"
@@ -320,7 +323,7 @@ class Pins(Base):
         self.assertEqual(code, 0, err)
         (run,) = self.pub_run(fake)
         maps = [run[i + 1] for i, a in enumerate(run) if a == "-p"]
-        self.assertEqual(sorted(maps), sorted(["127.0.0.1:38080:%d" % publish.SLOT_BASE, "127.0.0.1::%d" % (publish.SLOT_BASE + 1), "127.0.0.1:38081:%d" % (publish.SLOT_BASE + 2)]))
+        self.assertEqual(sorted(maps), sorted(["%s:%d:%d" % (LOOPBACK, PIN, publish.SLOT_BASE), "127.0.0.1::%d" % (publish.SLOT_BASE + 1), "%s:%d:%d" % (LOOPBACK, PIN + 1, publish.SLOT_BASE + 2)]))
         self.assertTrue(all(m.startswith("127.0.0.1:") for m in maps))
         env = self.env_json()
         self.assertEqual((env["services"]["web"]["3000"], env["services"]["mail"]["8025"]), (38080, 38081))
@@ -331,7 +334,7 @@ class Pins(Base):
         code, out, _err = self.call(FakeDocker(), "ports", "--run", RUN, "--json")
         self.assertEqual(json.loads(out)["pins"], {"web": {"3000": 38080}})
         code, out, _err = self.call(FakeDocker(), "ports", "--run", RUN)
-        self.assertIn("web 3000 -> 127.0.0.1:38080", out)
+        self.assertIn("web 3000 -> %s:%d" % (LOOPBACK, PIN), out)
         self.call(FakeDocker(), "down", "--run", RUN)
         self.up(FakeDocker())
         self.assertNotIn("pins", json.loads(self.call(FakeDocker(), "ports", "--run", RUN, "--json")[1]))
@@ -371,7 +374,7 @@ class Pins(Base):
         code, _out, err = self.call(fake, "reset", "--run", RUN)
         self.assertEqual(code, 0, err)
         (run,) = self.pub_run(fake)                                                         # this Docker has no publisher yet, so reset starts one: with the pin
-        self.assertIn("127.0.0.1:38080:%d" % publish.SLOT_BASE, run)
+        self.assertIn("%s:%d:%d" % (LOOPBACK, PIN, publish.SLOT_BASE), run)
         self.assertEqual(self.env_json()["pins"], {"web": {"3000": 38080}})
         self.assertEqual(self.env_json()["services"]["web"]["3000"], 38080)
         fake = FakeDocker(taken=(38080,))

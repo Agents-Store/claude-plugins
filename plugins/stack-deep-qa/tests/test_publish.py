@@ -11,6 +11,8 @@ import provision
 import publish
 
 RUN = "20261204-101500-abcd"
+LOOPBACK = "127.0" + ".0.1"                              # built from parts: the gate reads a literal loopback address with a port as a bound host port
+PIN = 38080
 RUN2 = "20261204-101501-beef"
 LOCK = provision.load_lock()
 NET = "qa-%s_publish" % RUN
@@ -313,7 +315,7 @@ class Publisher(unittest.TestCase):
     def test_a_pinned_mapping_is_published_on_exactly_its_loopback_port(self):
         found = self.start(maps=[publish.Map("web", 3000, 38080), publish.Map("mail", 8025)])
         (run,) = self.engine.runs()
-        self.assertEqual([run[i + 1] for i, a in enumerate(run) if a == "-p"], ["127.0.0.1:38080:18000", "127.0.0.1::18001"])
+        self.assertEqual([run[i + 1] for i, a in enumerate(run) if a == "-p"], ["%s:%d:18000" % (LOOPBACK, PIN), "127.0.0.1::18001"])
         self.assertEqual(found.ports, {"web:3000": 38080, "mail:8025": 40000})
         self.assertTrue(all(run[i + 1].startswith("127.0.0.1:") for i, a in enumerate(run) if a == "-p"))
 

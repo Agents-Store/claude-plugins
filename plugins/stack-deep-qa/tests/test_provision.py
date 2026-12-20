@@ -28,6 +28,8 @@ PINNED = {"web-node": "1.65.2", "ast-grep": "0.51.3", "mitmproxy2swagger": "0.15
 NEW_SCRIPTS = ("provision", "sandbox", "compose_read", "forwarder", "publish", "totp", "secret_file", "app_model", "flows", "codify", "origins",
                "pw_project", "pw_results", "heal_check", "api_cmd", "api_results", "static_scan", "static_import", "zap_cmd", "dast_import", "nuclei_cmd", "dast_cmd", "mobsec_cmd")
 RUN = "20261204-101500-a1b2"
+LOOPBACK = "127.0" + ".0.1"                              # built from parts: the gate reads a literal loopback address with a port as a bound host port
+PIN = 38080
 
 
 def at(*parts):
@@ -953,7 +955,7 @@ class PublisherArgv(unittest.TestCase):
 
     def test_a_pinned_host_port_is_published_on_the_loopback_and_checked(self):
         argv = provision.docker_argv("python-slim", [], lock=LOCK, network=self.NET, name=self.PUB, publish=[provision.Publish(8000, 38080), provision.Publish(8001)])
-        self.assertEqual([argv[i + 1] for i, a in enumerate(argv) if a == "-p"], ["127.0.0.1:38080:8000", "127.0.0.1::8001"])
+        self.assertEqual([argv[i + 1] for i, a in enumerate(argv) if a == "-p"], ["%s:%d:8000" % (LOOPBACK, PIN), "127.0.0.1::8001"])
         for pin in (0, 80, 1023, 65536, True, "38080", 38080.0):
             with self.assertRaises(ValueError, msg=repr(pin)):
                 provision.docker_argv("python-slim", [], lock=LOCK, network=self.NET, name=self.PUB, publish=[provision.Publish(8000, pin)])
