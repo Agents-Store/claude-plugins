@@ -704,9 +704,52 @@ class FakeRemote:
     def cli(self) -> RemoteCli:
         return RemoteCli(self.root, self.environ, self.LEASE, in_process=True)
 
-    def core(self, steps: Steps, root: Path) -> Session:
-        """`core_session` against this fake, without the login-shell step (see `core_session`)."""
-        return core_session(self.cli(), steps, root, self.LEASE, shell_check=False)
+    def core(self, steps: Steps, root: Path, work: Optional[Callable[[Session, Commands], None]] = None) -> Session:
+        """`core_session` against this fake, without the login-shell step (see `core_session`). `work` is the stand-in for the engine part (`web_project_work`)."""
+        return core_session(self.cli(), steps, root, self.LEASE, shell_check=False, work=work)
+
+    def run_folder(self, run_id: str) -> Path:
+        """The run's folder on the fake machine."""
+        return self.home / "deep-qa-run" / self.LEASE / "project" / ".deep-qa" / "runs" / run_id
+
+    def web_project_work(self, steps: Steps) -> Callable[[Session, Commands], None]:
+        """The free half of the web fixture steps: the run folder of the fake machine gets the layout that `pw_project.py init` and a test leave (`write_web_project`), so the pull of the
+        local-only seam meets what the live pull meets (a link to the provisioned install inside the run folder) and fails the same way."""
+        def work(session: Session, commands: Commands) -> None:
+            with steps("web-project"):
+                write_web_project(self.run_folder(session.remote_run), self.home / "tools" / "web-node")
+        return work
+
+
+# ---------------------------------------------------------------- the layout the web steps leave in a run folder
+
+def write_web_project(folder: Path, install: Path) -> None:
+    """`runs/<run>/web/project` as `pw_project.py init` leaves it (the asset files, `package.json`, `specs/`, `results/`, the `project.json` of `web/`) with one spec and one result, and
+    `node_modules` as a link to `install/node_modules`, a folder outside the run folder (the provisioned `web-node` install)."""
+    import pw_project
+    (install / "node_modules" / "pkg").mkdir(parents=True, exist_ok=True)
+    (install / "node_modules" / "pkg" / "index.js").write_text("module.exports = 1;\n")
+    project = folder / "web" / "project"
+    (project / "specs").mkdir(parents=True, exist_ok=True)
+    (project / "results").mkdir(exist_ok=True)
+    for name in pw_project.ASSET_FILES:
+        shutil.copyfile(str(pw_project.ASSETS / name), str(project / name))
+    (project / "package.json").write_text('{"private": true}\n')
+    (project / "specs" / "home.spec.ts").write_text("// demo spec\n")
+    (project / "results" / "report.json").write_text("{}\n")
+    (folder / "web" / pw_project.META_FILE).write_text('{"schema": "%s", "base_url": "http://%s:40001"}\n' % (pw_project.META_SCHEMA, LOOPBACK))
+    link = project / "node_modules"
+    if link.is_symlink() or link.exists():
+        link.unlink()
+    link.symlink_to(install / "node_modules")
+
+
+def links_under(folder: Path) -> List[str]:
+    """Every symbolic link below `folder`, as paths relative to it (a pulled run holds none: the pull never creates one)."""
+    found = []
+    for here, dirs, files in os.walk(str(folder)):
+        found.extend(os.path.relpath(os.path.join(here, name), str(folder)) for name in dirs + files if os.path.islink(os.path.join(here, name)))
+    return sorted(found)
 
 
 # ---------------------------------------------------------------- the deadline of a lease (a session that is killed after create ends deleted by it)
@@ -787,6 +830,13 @@ def core_session(cli: RemoteCli, steps: Steps, root: Path, lease_id: str, *, wor
             folder = root / str(out.pull.get("dir") or "x")
             if not folder.is_dir() or not any(folder.rglob("report.md")):
                 raise StepFailed("step 'pull': the pulled run has no report.md")
+            skipped = out.pull.get("skipped") or []
+            if skipped or out.pull.get("skipped_total"):                                                   # the pull leaves the derived folders out at the source: anything it had to skip is a new kind of entry
+                raise StepFailed("step 'pull': the pull skipped %s entr%s that %s not a plain file or folder: %s" % (out.pull.get("skipped_total") or len(skipped), "y" if len(skipped) == 1 else "ies",
+                                 "is" if len(skipped) == 1 else "are", ", ".join("%s (%s)" % (e.get("path"), e.get("kind")) for e in skipped[:5] if isinstance(e, dict)) or "?"))
+            held = links_under(folder)
+            if held:
+                raise StepFailed("step 'pull': the pulled run holds a link (%s)" % ", ".join(held[:5]))
     except StepFailed as exc:
         failures.append(exc)
     if len(failures) == 1:

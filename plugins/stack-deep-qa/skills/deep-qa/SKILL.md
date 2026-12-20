@@ -386,7 +386,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/remote.py" exec --lease "$LEASE" -- python3
 
 ### RS5. Pull the run
 
-`pull` fetches the run folder into `.deep-qa/remote/<lease>/` and verifies its ledger with the guard's own check. A ledger that does not verify writes `incomplete.json` beside the run and exits 5: its findings are not to be trusted, and the files stay as evidence. Build the report from the pulled run only after the pull exited 0.
+`pull` fetches the run folder into `.deep-qa/remote/<lease>/` and verifies its ledger with the guard's own check. The derived folders (the web project's `node_modules` link) stay on the machine and a link or device in the archive is skipped, never created; the summary names both (`left_out`, `skipped`). A ledger that does not verify writes `incomplete.json` beside the run and exits 5: its findings are not to be trusted, and the files stay as evidence. Build the report from the pulled run only after the pull exited 0.
 
 ```bash
 python3 "${CLAUDE_SKILL_DIR}/scripts/remote.py" pull --lease "$LEASE" --run "$REMOTE_RUN"

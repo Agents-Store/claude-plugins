@@ -94,11 +94,15 @@ class RemoteLocalOnly(unittest.TestCase):
         local_checks(self, root, run_id)
         steps = rl.Steps()
         with rl.FakeRemote(root, run_id) as fake:
-            session = fake.core(steps, root)
-        self.assertEqual(steps.names(), ["push", "remote-run", "confirm-scope", "status", "report", "pull"])
+            session = fake.core(steps, root, work=fake.web_project_work(steps))                       # the run folder holds the web project's layout, `node_modules` link included
+        self.assertEqual(steps.names(), ["push", "remote-run", "confirm-scope", "status", "web-project", "report", "pull"])
+        self.assertEqual((session.pull["left_out"], session.pull["skipped"]), (["web/project/node_modules"], []))
+        pulled = root / session.pull["dir"]
+        self.assertTrue((pulled / "web/project/specs/home.spec.ts").is_file())
+        self.assertEqual(rl.links_under(pulled), [])
         after = rl.take_snapshot(root, run_id=run_id)
         self.assertEqual(after.new_since(before), [])
-        sys.stderr.write("[remote-live] local-only run ok: %s\n" % ", ".join(steps.names()))
+        sys.stderr.write("[remote-live] local-only run ok: %s (left out of the pull: %s)\n" % (", ".join(steps.names()), ", ".join(session.pull["left_out"]) or "nothing"))
 
 
 def run_remote(session, steps: "rl.Steps", env) -> "rl.Session":

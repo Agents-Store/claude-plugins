@@ -739,6 +739,54 @@ class CoreSession(unittest.TestCase):
         self.assertTrue((root / session.pull["dir"]).is_dir())
         self.assertNotEqual(session.remote_run, run_id)
 
+    @unittest.skipIf(not all(__import__("shutil").which(t) for t in ("git", "tar", "bash", "find")), "git, tar, bash and find are needed")
+    def test_the_fake_seams_run_folder_has_the_web_projects_layout_and_the_pull_brings_it_back_without_the_link(self):       # RED before the pull fix: exit 4 at the pull
+        root, run_id = self.fake()
+        steps = rl.Steps(out=lambda text: None)
+        with rl.FakeRemote(root, run_id) as fake:
+            session = fake.core(steps, root, work=fake.web_project_work(steps))
+            made = fake.run_folder(session.remote_run) / "web/project/node_modules"
+            self.assertTrue(made.is_symlink())                                                                  # the layout on the "machine" holds the link `pw_project.py init` makes
+        self.assertEqual(steps.names(), ["push", "remote-run", "confirm-scope", "status", "web-project", "report", "pull"])
+        self.assertEqual(session.pull["left_out"], ["web/project/node_modules"])
+        self.assertEqual(session.pull["skipped"], [])
+        pulled = root / session.pull["dir"]
+        self.assertTrue((pulled / "web/project/specs/home.spec.ts").is_file())
+        self.assertTrue((pulled / "web/project/package.json").is_file())
+        self.assertFalse(os.path.lexists(str(pulled / "web/project/node_modules")))
+        self.assertEqual(rl.links_under(pulled), [])
+
+    def stub_pull(self, summary, folder_setup=None):
+        class Cli(StubCli):
+            def push(self, root):
+                return done(0, "{}")
+
+            def pull(self, run):
+                return done(0, json.dumps(summary))
+        cli = Cli({"getent": done(0, "bash\n"), "new-run": done(0, json.dumps({"run_id": RUN})), "status": done(0, "{}")})
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        (Path(tmp.name) / "x").mkdir()
+        (Path(tmp.name) / "x" / "report.md").write_text("r")
+        if folder_setup:
+            folder_setup(Path(tmp.name) / "x")
+        return rl.core_session(cli, rl.Steps(out=lambda text: None), Path(tmp.name), "lease-1a2b3c4d")
+
+    def test_a_pull_that_skipped_an_entry_fails_the_pull_step_and_names_it(self):
+        ok = {"complete": True, "ledger": {"ok": True}, "dir": "x", "skipped": [], "skipped_total": 0, "left_out": [], "left_out_total": 0}
+        self.assertTrue(self.stub_pull(ok).pull["complete"])
+        bad = dict(ok, skipped=[{"path": "evidence/link", "kind": "link"}], skipped_total=1)
+        with self.assertRaises(rl.StepFailed) as caught:
+            self.stub_pull(bad)
+        self.assertIn("step 'pull'", str(caught.exception))
+        self.assertIn("evidence/link (link)", str(caught.exception))
+
+    def test_a_pulled_run_that_holds_a_link_fails_the_pull_step(self):
+        ok = {"complete": True, "ledger": {"ok": True}, "dir": "x"}
+        with self.assertRaises(rl.StepFailed) as caught:
+            self.stub_pull(ok, lambda folder: os.symlink("report.md", str(folder / "link")))
+        self.assertIn("link", str(caught.exception))
+
     def test_report_and_pull_still_run_after_a_failed_work_and_its_failure_is_raised_last(self):
         class Cli(StubCli):
             def push(self, root):

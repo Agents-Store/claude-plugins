@@ -20,8 +20,10 @@ The remote layout is `~/deep-qa-run/<lease>/{project,plugin,secrets.env}` under 
   refused, and so is a name that changes how a command runs (`PATH`, `LD_*`, `GIT_*`, `DOCKER_*`, `SSH_*`, `DEEP_QA_*`, `SCW_*`, ...). Values travel on ssh's standard input only, never in an argument, a log or the ledger.
 - `exec` takes an argument list and quotes every word with `shlex.quote`; it never hands a raw string to the remote shell. The word `{PLUGIN}` inside an argument is replaced by the
   remote plugin's path first (`DEEP_QA_PLUGIN` holds it too). All that the target and the remote machine print is untrusted: each line goes through `termtext.clean`, and one longer than 64 KiB is replaced by a marker line.
-- `pull` unpacks with explicit member checks (regular files and folders only: no link, device, absolute or `..` path; a size cap per file and in total), into a new folder that must not
-  exist, and verifies the pulled ledger with the guard's own `ledger.verify`. A chain that does not verify writes `incomplete.json` beside the run and exits 5.
+- `pull` leaves the derived folders of the run out at the source (`DERIVED_FOLDERS`: the web project's `node_modules` is a link to the provisioned install, made by `pw_project.py init`),
+  unpacks with explicit member checks (absolute and `..` paths, names twice and the size caps are refused; a link, a device or another entry that is not a plain file or folder is skipped, never
+  created), into a new folder that must not exist, and verifies the pulled ledger with the guard's own `ledger.verify`. Its summary names what was left out and what was skipped. A chain that does not verify writes `incomplete.json`
+  beside the run and exits 5.
 
 Exit codes: 0 ok; 2 bad input or a lease that is refused; 3 `secrets` without `--yes`; 4 a refusal (deleted or expired lease, an unsafe archive) or a failed remote step; 5 unreadable state or a
 ledger that does not verify. `exec` returns the remote command's own code instead (255 is ssh's own failure; 97 and 98 are this script's: no project folder, no `secrets.env`).
@@ -88,6 +90,10 @@ SMALL_TIMEOUT_S = 120.0
 LINE_CAP = 64 * 1024                           # `exec` reads its output in lines of at most this many bytes
 CHUNK = 1024 * 1024
 ERROR_CAP = 64 * 1024                          # of a failed step's standard error, this much is kept
+# Folders the plugin derives on the machine, never results: `pw_project.py init` links `web/project/node_modules` to the provisioned `web-node` install (a link out of the run folder, and an install if
+# it were a copy). `pull` leaves a folder of this name out of the archive at the source and names it in its summary.
+DERIVED_FOLDERS = ("node_modules",)
+MAX_LISTED = 50                                # of what a pull left out or skipped, this many are named in its summary (the total is given too)
 
 _NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}", re.ASCII)
 _HOME_RE = re.compile(r"/[A-Za-z0-9._/+@=-]{1,300}", re.ASCII)
@@ -568,6 +574,27 @@ def _download(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str], co
     return total
 
 
+def _pull_command(lease_id: str, run_id: str) -> str:
+    """The remote command that writes the run folder as a tar archive on standard output, without the derived folders (`tar` matches a name below any folder, `--no-anchored`)."""
+    excluded = " ".join("--exclude=%s" % shlex.quote(name) for name in DERIVED_FOLDERS)
+    return "cd {b}/{p}/.deep-qa/runs && tar -cf - {x} -- {r}".format(b=_base(lease_id), p=PROJECT, x=excluded, r=run_id)
+
+
+def _left_out(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str], lease_id: str, run_id: str) -> List[str]:
+    """What `_pull_command` leaves out of the run folder, as paths below it (what the machine says is data: only a path that starts with the run id is kept, cleaned and cut)."""
+    names = " -o ".join("-name %s" % shlex.quote(name) for name in DERIVED_FOLDERS)
+    command = "cd {b}/{p}/.deep-qa/runs 2>/dev/null && find {r} \\( {n} \\) -prune -print 2>/dev/null; true".format(b=_base(lease_id), p=PROJECT, r=run_id, n=names)
+    found: List[str] = []
+    for line in _step(root, rec, environ, command, "listing the derived folders of the run").decode("utf-8", "replace").splitlines():
+        if line.startswith(run_id + "/"):
+            found.append(plain_text(line[len(run_id) + 1:], 120))
+    return sorted(found)
+
+
+def _listed(items: Sequence[Any]) -> List[Any]:
+    return list(items[:MAX_LISTED])
+
+
 def _member_parts(name: str, run_id: str) -> Tuple[str, ...]:
     """The path of an archive member below the run folder, as a tuple of names; Stop 4 for anything that is not a plain relative path inside `<run id>/`."""
     if not name or len(name) > MAX_NAME_CHARS or name.startswith("/") or "\\" in name:
@@ -581,17 +608,35 @@ def _member_parts(name: str, run_id: str) -> Tuple[str, ...]:
     return tuple(parts[1:])
 
 
-def _check_archive(archive: "tarfile.TarFile", run_id: str) -> List[Tuple["tarfile.TarInfo", Tuple[str, ...]]]:
-    """Every member, checked before anything is written: regular files and folders only, plain paths below the run folder, no name twice, the size caps."""
+def _kind_word(member: "tarfile.TarInfo") -> str:
+    if member.issym() or member.islnk():
+        return "link"
+    if member.ischr() or member.isblk():
+        return "device"
+    if member.isfifo():
+        return "fifo"
+    return "other"
+
+
+def _check_archive(archive: "tarfile.TarFile", run_id: str) -> Tuple[List[Tuple["tarfile.TarInfo", Tuple[str, ...]]], List[Dict[str, str]]]:
+    """`(members, skipped)`, checked before anything is written. Members: regular files and folders, plain paths below the run folder, no name twice, the size caps. Skipped: a link, a device,
+    a fifo or any other entry that is not a plain file or folder, as `{"path", "kind"}`: it is never created here, whatever it points at. A path that is not plain is refused whatever the entry is."""
     found: List[Tuple["tarfile.TarInfo", Tuple[str, ...]]] = []
+    skipped: List[Dict[str, str]] = []
     seen = set()
     total = 0
+    count = 0
     for member in archive:
-        if len(found) >= MAX_PULL_MEMBERS:
+        count += 1
+        if count > MAX_PULL_MEMBERS:
             raise Stop(4, "refused: the archive holds more than %d entries" % MAX_PULL_MEMBERS)
         parts = _member_parts(member.name, run_id)
+        if parts in seen:
+            raise Stop(4, "refused: the archive holds one name twice (%s)" % plain_text("/".join(parts), 80))
+        seen.add(parts)
         if member.type not in (tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.DIRTYPE):
-            raise Stop(4, "refused: the archive holds a link, a device or another entry that is not a plain file or folder (%s)" % plain_text("/".join(parts) or run_id, 80))
+            skipped.append({"path": plain_text("/".join(parts) or run_id, 120), "kind": _kind_word(member)})
+            continue
         if member.isreg():
             if parts == (INCOMPLETE,):
                 raise Stop(4, "refused: %s is this script's own marker, not a name a run may have" % INCOMPLETE)
@@ -600,13 +645,10 @@ def _check_archive(archive: "tarfile.TarFile", run_id: str) -> List[Tuple["tarfi
             total += member.size
             if total > MAX_PULL_TOTAL_BYTES:
                 raise Stop(4, "refused: the run folder holds more than %d MiB" % (MAX_PULL_TOTAL_BYTES >> 20))
-        if parts in seen:
-            raise Stop(4, "refused: the archive holds one name twice (%s)" % plain_text("/".join(parts), 80))
-        seen.add(parts)
         found.append((member, parts))
     if not found:
         raise Stop(4, "the machine sent no run folder")
-    return found
+    return found, skipped
 
 
 def _unpack(archive: "tarfile.TarFile", members: Sequence[Tuple["tarfile.TarInfo", Tuple[str, ...]]], stage: Path) -> Tuple[int, int]:
@@ -653,7 +695,8 @@ def cmd_pull(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
     stage = Path(tempfile.mkdtemp(prefix=".pull-%s-" % args.run, dir=str(parent)))              # a dot name: no run lookup sees it, and it is renamed into place only when complete
     try:
         archive_file = stage / ".archive.tar"
-        _download(root, rec, environ, "cd {b}/{p}/.deep-qa/runs && tar -cf - -- {r}".format(b=_base(args.lease), p=PROJECT, r=args.run), archive_file)
+        left_out = _left_out(root, rec, environ, args.lease, args.run)
+        _download(root, rec, environ, _pull_command(args.lease, args.run), archive_file)
         content = stage / "run"
         os.mkdir(str(content), 0o700)
         try:
@@ -662,7 +705,7 @@ def cmd_pull(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
             raise Stop(4, "refused: what the machine sent is not a tar archive") from None
         with archive:
             try:
-                members = _check_archive(archive, args.run)
+                members, skipped = _check_archive(archive, args.run)
                 files, size = _unpack(archive, members, content)
             except (tarfile.TarError, OSError) as exc:
                 raise Stop(4, "refused: the archive does not unpack safely (%s)" % type(exc).__name__) from None
@@ -679,9 +722,14 @@ def cmd_pull(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
     finally:
         shutil.rmtree(str(stage), ignore_errors=True)
     shown = {"schema": SCHEMA_PULL, "lease": args.lease, "run": args.run, "dir": os.path.relpath(str(destination), str(root)), "files": files, "bytes": size,
-             "ledger": {"ok": chain["ok"], "entries": chain["entries"], "message": chain["message"]}, "complete": complete}
-    _note(root, rec, {"remote": "pull", "lease": args.lease, "run": args.run, "files": files, "bytes": size, "complete": complete})
+             "ledger": {"ok": chain["ok"], "entries": chain["entries"], "message": chain["message"]}, "complete": complete,
+             "left_out": _listed(left_out), "left_out_total": len(left_out), "skipped": _listed(skipped), "skipped_total": len(skipped)}
+    _note(root, rec, {"remote": "pull", "lease": args.lease, "run": args.run, "files": files, "bytes": size, "complete": complete, "left_out": len(left_out), "skipped": len(skipped)})
     _emit(shown)
+    if skipped:
+        cmdkit.warn("pull of run %s skipped %d entr%s that %s not a plain file or folder (nothing was created for %s): %s"
+                    % (args.run, len(skipped), "y" if len(skipped) == 1 else "ies", "is" if len(skipped) == 1 else "are", "it" if len(skipped) == 1 else "them",
+                       plain_text(", ".join("%s (%s)" % (e["path"], e["kind"]) for e in skipped[:5]) + (", ..." if len(skipped) > 5 else ""), 400)))
     if not complete:
         cmdkit.warn("the pulled ledger of run %s does not verify (%s): %s/%s marks the run incomplete; its findings are not to be trusted"
                     % (args.run, plain_text(chain["message"], 120), shown["dir"], INCOMPLETE))

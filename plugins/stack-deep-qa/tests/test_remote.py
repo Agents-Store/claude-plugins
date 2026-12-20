@@ -768,31 +768,104 @@ class Pull(RemoteBase):
         self.assertEqual(len(self.spawns), count)
         self.assertEqual({p: p.read_bytes() for p in self.pulled(run).rglob("*") if p.is_file()}, before)
 
-    def test_pull_refuses_a_link_in_the_run_folder_and_leaves_nothing_behind(self):
+    def web_project(self, folder):
+        """The layout `pw_project.py init` leaves in a run: `web/project` with its specs and results, and `node_modules` as a link to the provisioned install (outside the run folder)."""
+        install = self.home / "tools/web-node/node_modules"
+        (install / "pkg").mkdir(parents=True)
+        (install / "pkg/index.js").write_text("module.exports = 1;\n")
+        project = folder / "web/project"
+        (project / "specs").mkdir(parents=True)
+        (project / "results").mkdir()
+        (project / "specs/home.spec.ts").write_text("// spec\n")
+        (project / "results/report.json").write_text("{}\n")
+        (project / "package.json").write_text('{"private": true}\n')
+        os.symlink(str(install), str(project / "node_modules"))
+        return install
+
+    def test_pull_brings_a_run_whose_web_project_links_node_modules_and_names_what_it_left_out(self):          # RED before the fix: exit 4, "refused: the archive holds a link"
+        run, folder = self.make_remote_run()
+        install = self.web_project(folder)
+        done = self.pull(run)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        shown = json.loads(done.stdout)
+        self.assertEqual((shown["complete"], shown["ledger"]["ok"]), (True, True))
+        self.assertEqual((shown["left_out"], shown["left_out_total"]), (["web/project/node_modules"], 1))
+        self.assertEqual((shown["skipped"], shown["skipped_total"]), ([], 0))
+        pulled = self.pulled(run)
+        self.assertEqual((pulled / "web/project/specs/home.spec.ts").read_text(), "// spec\n")             # the results of the run came back
+        self.assertEqual((pulled / "web/project/results/report.json").read_text(), "{}\n")
+        self.assertEqual((pulled / "report.md").read_text(), "# report\n")
+        self.assertFalse(os.path.lexists(str(pulled / "web/project/node_modules")))
+        self.assertTrue((install / "pkg/index.js").exists())                                                   # the install on the machine is untouched
+        self.assertEqual(self.links_under(pulled), [])
+        self.assertNotIn("skipped", done.stderr)                                                               # what the plugin itself derived is expected, not a warning
+
+    def test_pull_leaves_a_copied_node_modules_out_too_whatever_its_size(self):
+        run, folder = self.make_remote_run()
+        copy = folder / "web/project/node_modules/pkg"
+        copy.mkdir(parents=True)
+        (copy / "big.js").write_text("x" * 5000)
+        (folder / "web/project/results").mkdir(parents=True)
+        (folder / "web/project/results/ok.json").write_text("{}\n")
+        with mock.patch.object(remote, "MAX_PULL_TOTAL_BYTES", 4000):                                        # the copy alone would have been refused as too large
+            done = self.pull(run)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        shown = json.loads(done.stdout)
+        self.assertEqual(shown["left_out"], ["web/project/node_modules"])
+        self.assertFalse(os.path.lexists(str(self.pulled(run) / "web/project/node_modules")))
+        self.assertTrue((self.pulled(run) / "web/project/results/ok.json").is_file())
+
+    def test_a_clean_run_has_nothing_left_out_and_nothing_skipped(self):
+        run, _folder = self.make_remote_run()
+        shown = json.loads(self.pull(run).stdout)
+        self.assertEqual((shown["left_out"], shown["left_out_total"], shown["skipped"], shown["skipped_total"]), ([], 0, [], 0))
+
+    def test_the_pull_command_leaves_out_only_the_derived_folders_by_name(self):
+        command = remote._pull_command(LEASE, self.run_id)
+        self.assertIn("tar -cf - --exclude=node_modules -- %s" % self.run_id, command)
+        self.assertEqual(remote.DERIVED_FOLDERS, ("node_modules",))
+
+    def test_the_names_the_summary_lists_come_from_the_machine_only_when_they_are_below_the_run_folder(self):
+        run, folder = self.make_remote_run()
+        self.web_project(folder)
+        listing = self.home / "listing.txt"
+        listing.write_bytes(("%s/web/project/node_modules\n/etc/passwd\nother/node_modules\n%s/a\x1b[31mb/node_modules\n" % (run, run)).encode())
+        self.spawn_hook = lambda command: "cat %s" % listing if "find " in command else None
+        shown = json.loads(self.pull(run).stdout)
+        self.assertEqual(len(shown["left_out"]), 2, shown["left_out"])
+        self.assertIn("web/project/node_modules", shown["left_out"])
+        self.assertTrue(all("\x1b" not in name for name in shown["left_out"]), shown["left_out"])
+
+    def links_under(self, folder):
+        return sorted(os.path.join(d, n) for d, dirs, files in os.walk(str(folder)) for n in dirs + files if os.path.islink(os.path.join(d, n)))
+
+    def test_pull_skips_a_link_that_is_not_a_derived_folder_names_it_and_creates_none(self):
         run, folder = self.make_remote_run()
         os.symlink("report.md", str(folder / "evidence/link"))
+        os.symlink("/etc/passwd", str(folder / "absolute-link"))
         done = self.pull(run)
-        self.assertEqual(done.returncode, 4, done.stderr)
-        self.assertIn("link", done.stderr)
-        self.assertFalse(self.pulled(run).exists())
-        self.assertEqual(os.listdir(str(self.pulled(run).parent)), [])                       # the staging folder is gone too
+        self.assertEqual(done.returncode, 0, done.stderr)
+        shown = json.loads(done.stdout)
+        self.assertEqual(sorted((e["path"], e["kind"]) for e in shown["skipped"]), [("absolute-link", "link"), ("evidence/link", "link")])
+        self.assertEqual(shown["skipped_total"], 2)
+        self.assertIn("skipped 2 entries", done.stderr)
+        self.assertIn("evidence/link (link)", done.stderr)
+        pulled = self.pulled(run)
+        self.assertEqual(self.links_under(pulled), [])
+        self.assertFalse(os.path.lexists(str(pulled / "evidence/link")))
+        self.assertFalse(os.path.lexists(str(pulled / "absolute-link")))
+        self.assertEqual((pulled / "evidence/shot.txt").read_text(), "evidence\n")
+        self.assertEqual(os.listdir(str(pulled.parent)), [run])                                              # no staging folder is left
 
     def crafted(self, members):
         path = self.home / "crafted.tar"
         path.write_bytes(self.archive_of(members))
         self.spawn_hook = lambda command: "cat %s" % path if "tar -cf -" in command else None
 
-    def test_pull_refuses_links_absolute_paths_and_overwrites(self):
+    def test_pull_refuses_absolute_paths_and_overwrites(self):
         remote_root = self.root / ".deep-qa/remote"
         parent = self.pulled("x").parent
-        # a link in the run folder, on the machine
-        run, folder = self.make_remote_run()
-        os.symlink("report.md", str(folder / "evidence/link"))
-        done = self.pull(run)
-        self.assertEqual(done.returncode, 4, done.stderr)
-        self.assertIn("link", done.stderr)
-        self.assertFalse(self.pulled(run).exists())
-        self.assertEqual(os.listdir(str(parent)), [])
+        run, _folder = self.make_remote_run()
         # a member with an absolute path, sent by a hostile machine
         target = remote_root / "absolute-escape.txt"
         self.crafted([(self.run_id + "/", tarfile.DIRTYPE, None), (self.run_id + "/fine.txt", tarfile.REGTYPE, b"fine"), (str(target), tarfile.REGTYPE, b"bad")])
@@ -847,18 +920,72 @@ class Pull(RemoteBase):
     def check(self, members, run=None):
         run = run or self.run_id
         with tarfile.open(fileobj=io.BytesIO(self.archive_of(members, run))) as archive:
+            return remote._check_archive(archive, run)[0]
+
+    def check_skipped(self, members, run=None):
+        run = run or self.run_id
+        with tarfile.open(fileobj=io.BytesIO(self.archive_of(members, run))) as archive:
             return remote._check_archive(archive, run)
 
-    def test_the_archive_check_refuses_links_devices_absolute_and_dotdot_paths(self):
+    def test_the_archive_check_skips_links_devices_and_fifos_and_never_lets_one_into_the_members(self):
         r = self.run_id
-        for kind in (tarfile.SYMTYPE, tarfile.LNKTYPE, tarfile.CHRTYPE, tarfile.BLKTYPE, tarfile.FIFOTYPE):
-            with self.assertRaises(Stop, msg=kind) as caught:
-                self.check([(r + "/", tarfile.DIRTYPE, None), (r + "/x", kind, None)])
-            self.assertEqual(caught.exception.code, 4)
-        for name in ("/etc/passwd", "/" + self.run_id + "/x", r + "/../x", r + "/a/../../x", "../" + r + "/x", "other/x", r + "/a\\b", r + "/" + "d/" * 60 + "f", r + "/bad\x1bname"):
+        for kind, word in ((tarfile.SYMTYPE, "link"), (tarfile.LNKTYPE, "link"), (tarfile.CHRTYPE, "device"), (tarfile.BLKTYPE, "device"), (tarfile.FIFOTYPE, "fifo")):
+            members, skipped = self.check_skipped([(r + "/", tarfile.DIRTYPE, None), (r + "/ok", tarfile.REGTYPE, b"1"), (r + "/a/x", kind, None)])
+            self.assertEqual([parts for _info, parts in members], [(), ("ok",)], kind)
+            self.assertEqual(skipped, [{"path": "a/x", "kind": word}], kind)
+
+    def test_the_archive_check_refuses_absolute_and_dotdot_paths_whatever_the_entry_is(self):
+        r = self.run_id
+        for kind in (tarfile.SYMTYPE, tarfile.LNKTYPE, tarfile.CHRTYPE, tarfile.BLKTYPE, tarfile.FIFOTYPE, tarfile.REGTYPE, tarfile.DIRTYPE):
+            for name in ("/etc/passwd", r + "/../x", r + "/a/../../x", "../" + r + "/x", "other/x", r + "/bad\x1bname"):
+                with self.assertRaises(Stop, msg=(kind, name)) as caught:
+                    self.check([(name, kind, b"x" if kind == tarfile.REGTYPE else None)])
+                self.assertEqual(caught.exception.code, 4, (kind, name))
+        for name in ("/" + self.run_id + "/x", r + "/a\\b", r + "/" + "d/" * 60 + "f"):
             with self.assertRaises(Stop, msg=name) as caught:
                 self.check([(name, tarfile.REGTYPE, b"x")])
             self.assertEqual(caught.exception.code, 4, name)
+
+    def test_a_skipped_name_counts_as_a_name_and_as_an_entry(self):
+        r = self.run_id
+        with self.assertRaises(Stop):
+            self.check([(r + "/a", tarfile.SYMTYPE, None), (r + "/a", tarfile.REGTYPE, b"1")])
+        with self.assertRaises(Stop):
+            self.check([(r + "/a", tarfile.SYMTYPE, None), (r + "/a", tarfile.SYMTYPE, None)])
+        with mock.patch.object(remote, "MAX_PULL_MEMBERS", 2):
+            with self.assertRaises(Stop):
+                self.check([(r + "/", tarfile.DIRTYPE, None), (r + "/a", tarfile.SYMTYPE, None), (r + "/b", tarfile.SYMTYPE, None)])
+        with self.assertRaises(Stop):                                                                          # nothing but skipped entries is no run folder
+            self.check([(r + "/a", tarfile.SYMTYPE, None)])
+
+    def test_a_hostile_archive_with_a_link_a_device_and_a_file_below_the_link_creates_no_special_entry(self):
+        r = self.run_id
+        outside = self.root / ".deep-qa/remote/escaped"
+        members = [(r + "/", tarfile.DIRTYPE, None), (r + "/report.md", tarfile.REGTYPE, b"# report\n"), (r + "/evidence", tarfile.SYMTYPE, None), (r + "/evidence/x", tarfile.REGTYPE, b"below"),
+                   (r + "/dev", tarfile.CHRTYPE, None), (r + "/pipe", tarfile.FIFOTYPE, None), (r + "/hard", tarfile.LNKTYPE, None)]
+        self.crafted(members)
+        self.push_ok()
+        done = self.pull(r)
+        self.assertEqual(done.returncode, 5, done.stderr)                                                      # it ran to the ledger: a crafted run has none, so it is marked incomplete
+        shown = json.loads(done.stdout)
+        self.assertEqual(sorted((e["path"], e["kind"]) for e in shown["skipped"]), [("dev", "device"), ("evidence", "link"), ("hard", "link"), ("pipe", "fifo")])
+        pulled = self.pulled(r)
+        for _dir, dirs, files in os.walk(str(pulled)):
+            for name in dirs + files:
+                mode = os.lstat(os.path.join(_dir, name)).st_mode
+                self.assertTrue(stat.S_ISREG(mode) or stat.S_ISDIR(mode), name)
+        self.assertTrue((pulled / "evidence").is_dir() and not (pulled / "evidence").is_symlink())            # what a hostile link would have redirected is a plain folder
+        self.assertEqual((pulled / "evidence/x").read_text(), "below")
+        self.assertFalse(outside.exists())
+        self.assertFalse(os.path.lexists(str(pulled / "dev")) or os.path.lexists(str(pulled / "pipe")) or os.path.lexists(str(pulled / "hard")))
+
+    def test_a_hostile_archive_with_a_link_and_a_dotdot_path_is_refused_and_creates_nothing(self):
+        r = self.run_id
+        self.crafted([(r + "/", tarfile.DIRTYPE, None), (r + "/link", tarfile.SYMTYPE, None), (r + "/../../x", tarfile.REGTYPE, b"bad")])
+        done = self.pull(r)
+        self.assertEqual(done.returncode, 4, done.stderr)
+        self.assertFalse(self.pulled(r).exists())
+        self.assertEqual(os.listdir(str(self.pulled(r).parent)), [])
 
     def test_the_archive_check_refuses_a_name_twice_the_reserved_marker_and_the_size_caps(self):
         r = self.run_id

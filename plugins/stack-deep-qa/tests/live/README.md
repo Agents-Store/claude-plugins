@@ -107,7 +107,7 @@ No host, address or login of the machine is ever written: the recordings go thro
 
 `test_live_remote.py` runs RS1 to RS6 of the remote session on one rented Docker host and settles the checks that waited for a port since plan 5: create, `prepare --purpose docker-host`,
 `remote.py push`, `exec`, `status` and `pull`; the plugin's own web fixture (Playwright against the demo shop of `fixtures/remote_project`), an API fixture (Hurl), the http MCP fixture
-target (`mcp_cmd.py up`, `inventory`, the `auth-boundary` and `dns-rebinding` probes) and the Mini App page in a browser, all on the machine's loopback; then the report, the pull, the
+target (`mcp_cmd.py up`, `inventory`, the `auth-boundary` and `dns-rebinding` probes) and the Mini App page in a browser, all on the machine's loopback; then the report, the pull (the run comes back without the derived `node_modules` link; the live test fails if the pull skipped anything or the pulled run holds a link), the
 delete and a sweep. The four target steps (web fixture, API fixture, http MCP target, Mini App) are independent: each runs after the sandbox is up whatever an earlier one did, the report and the pull run even when one failed, and the test fails at the end with every failure listed (the inventory check reads the tool names from the `tools.json` that `mcp_cmd.py inventory` writes, because the command itself prints only a summary, and a failed check prints the names it found, the exit code and the end of stderr). It checks this machine before and after: no socket of the test's process tree, no container labelled `deep-qa.*` that publishes a port, no Docker object of ours left
 here or on the machine, and the doctor's `no_open_port` row `ok`. The exact command line is in the file's docstring; the price rule is its own:
 
@@ -121,7 +121,7 @@ DEEP_QA_LIVE=1 DEEP_QA_LIVE_LOCAL_ONLY=1 python3 -B -m unittest discover -s test
 |---|---|
 | `DEEP_QA_LIVE_REMOTE_MINUTES` | the planned minutes and the lease's deletion deadline, 30 to 720, default 90 |
 | `DEEP_QA_LIVE_REMOTE_CAP_EUR` | lowers the cap of EUR 2; a larger value is ignored. The test prints the hourly price, the planned minutes and the cap, and refuses to order when price x minutes, the first started hour or the lease's reserve (started hours) is over the cap |
-| `DEEP_QA_LIVE_LOCAL_ONLY=1` | development: the cost gate on a stand-in offer, every command line of the run checked against the parser of its script, the project, scope and flows, and push, remote run, confirmation, status, report and pull through `remote_live.FakeRemote` (a local shell stands in for the machine; no ssh, no port) |
+| `DEEP_QA_LIVE_LOCAL_ONLY=1` | development: the cost gate on a stand-in offer, every command line of the run checked against the parser of its script, the project, scope and flows, and push, remote run, confirmation, status, report and pull through `remote_live.FakeRemote` (a local shell stands in for the machine; no ssh, no port); the run folder there holds the layout the web steps leave (`web/project` with its `node_modules` link), so a pull that cannot bring such a run back fails here, for free |
 
 The delete, the final sweep and the check of this machine run whatever failed (the original error propagates; the after-check problems are printed beside it), SIGTERM and SIGHUP are turned into an interrupt for the run (a background kill still deletes), and the check of this machine covers this run's own objects only (the server is shared).
 
