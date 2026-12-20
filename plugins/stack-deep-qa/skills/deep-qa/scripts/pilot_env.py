@@ -381,25 +381,29 @@ def cmd_env(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
         name, sep, value = item.partition("=")
         if not sep or NAME_RE.fullmatch(name) is None:
             raise Stop(2, "--set takes NAME=VALUE")
-        if SENSITIVE_NAME_RE.search(name):
-            raise Stop(4, "refused: %s holds a sensitive stem (token, secret, passw, key, auth, cookie, session); --set is for switches only" % name)
+        if name in chosen:
+            raise Stop(2, "%s is named by more than one of --set, --generate and --shape (or twice by one)" % name)
         chosen[name] = value
     given_twice = sorted({name for name in set(chosen) | set(shaped_values) | set(explicit_generate)
                           if (name in chosen) + (name in shaped_values) + explicit_generate.count(name) > 1})
-    if given_twice:
+    if given_twice:                                                    # exit 2 in every combination, before the sensitive-name refusal of `--set` (4)
         raise Stop(2, "%s is named by more than one of --set, --generate and --shape (or twice by one)" % ", ".join(given_twice))
+    for name in chosen:
+        if SENSITIVE_NAME_RE.search(name):
+            raise Stop(4, "refused: %s holds a sensitive stem (token, secret, passw, key, auth, cookie, session); --set is for switches only" % name)
     explicit = set(chosen) | set(shaped_values) | set(explicit_generate)
     names = sorted(set(compose_wanted) | explicit)
     if not names:
         raise Stop(2, "the Compose file names no variable and no option gives one")
-    refused = sorted({name for name in names
-                      if any(secrets_scrub.production_shaped(v) for v in (example.get(name), compose_defaults.get(name), chosen.get(name)))})
+    overridden = set(explicit_generate) | set(shaped_values)           # a name an option generates takes nothing from the example, the Compose default or the environment: none of those is looked at
+    refused = sorted({name for name in names if name not in overridden
+                      and any(secrets_scrub.production_shaped(v) for v in ((chosen[name],) if name in chosen else (example.get(name), compose_defaults.get(name))))})
     values: Dict[str, str] = {}
     groups: Dict[str, List[str]] = {"generated": [], "generated_explicit": [], "shaped": [], "third_party_empty": [], "urls": [], "defaults": [], "set": [], "from_environment": [], "empty": []}
     plain_taken: Dict[str, str] = {}
     for name in names:
         default = example.get(name) or compose_defaults.get(name) or ""
-        if kind_of(name, default) == "plain" and name not in chosen and name not in HOST_NAMES and isinstance(environ.get(name), str) and environ[name]:
+        if name not in overridden and kind_of(name, default) == "plain" and name not in chosen and name not in HOST_NAMES and isinstance(environ.get(name), str) and environ[name]:
             plain_taken[name] = environ[name]
     refused = sorted(set(refused) | {name for name, value in plain_taken.items() if secrets_scrub.production_shaped(value)})
     if refused:

@@ -493,6 +493,36 @@ class EnvOptionTests(Base):
             self.assertEqual(code, 2, (args, err))
             self.assertFalse(self.target.exists(), args)
 
+    def test_a_name_in_two_options_is_exit_2_in_every_combination_a_sensitive_set_included(self):
+        self.project()
+        for args in (("--set", "JWT_SECRET=x", "--generate", "JWT_SECRET"), ("--set", "SESSION_SALT=x", "--shape", "SESSION_SALT=hex:8"), ("--set", "SEND_UPDATES=x", "--generate", "SEND_UPDATES"),
+                     ("--generate", "JWT_SECRET", "--shape", "JWT_SECRET=hex:8"), ("--set", "A_TOKEN=1", "--set", "A_TOKEN=2"), ("--set", "SEND_UPDATES=1", "--set", "SEND_UPDATES=2"),
+                     ("--shape", "JWT_SECRET=hex:8", "--set", "JWT_SECRET=x", "--generate", "JWT_SECRET")):
+            code, out, err = self.env(*args)
+            self.assertEqual(code, 2, (args, err))
+            self.assertFalse(self.target.exists(), args)
+        self.assertEqual(self.env("--set", "JWT_SECRET=x")[0], 4)                       # one option alone keeps its own refusal
+
+    def test_a_live_shaped_default_or_environment_value_of_a_generated_or_shaped_name_is_no_refusal(self):
+        stripe = live_values()["stripe"]
+        for option in (("--generate", "STRIPE_SECRET_KEY"), ("--shape", "STRIPE_SECRET_KEY=hex:24")):
+            with self.subTest(option):
+                self.project(example=ENV_EXAMPLE.replace("STRIPE_SECRET_KEY=\n", "STRIPE_SECRET_KEY=%s\n" % stripe))      # the example's default is live-shaped, and Compose's own is empty
+                code, out, err = self.env("--force", *option) if self.target.exists() else self.env(*option)
+                self.assertEqual(code, 0, err)
+                self.assertNotIn(stripe, self.target.read_text(encoding="utf-8") + out + err)
+        self.project()
+        compose = (self.root / "docker-compose.yml").read_text(encoding="utf-8").replace("${NODE_ENV:-development}", "${NODE_ENV:-%s}" % stripe)
+        (self.root / "docker-compose.yml").write_text(compose, encoding="utf-8")
+        self.assertEqual(self.env("--force", "--shape", "NODE_ENV=digits:6")[0], 0)                                    # a live-shaped default of Compose
+        self.assertEqual(self.env("--force", "--generate", "NODE_ENV")[0], 0)
+        self.assertEqual(self.env("--force")[0], 4)                                                                    # not overridden: still a refusal
+        for option in (("--generate", "NODE_ENV"), ("--shape", "NODE_ENV=digits:6")):
+            code, out, err = self.env("--force", *option, environ={"NODE_ENV": stripe})                                # a live-shaped value of the environment
+            self.assertEqual(code, 0, (option, err))
+            self.assertNotIn(stripe, self.target.read_text(encoding="utf-8"))
+        self.assertEqual(self.env("--force", environ={"NODE_ENV": stripe})[0], 4)
+
     def test_a_shape_that_always_looks_like_a_live_credential_is_redrawn_then_refused(self):
         self.project()
         draws = []
