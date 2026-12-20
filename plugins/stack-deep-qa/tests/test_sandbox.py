@@ -67,6 +67,7 @@ class FakeDocker:
                  compose_ps="", mail_out="", image_ok=True, fail=(), raw=None, probe_keeps=True, probe_gateway="", scan_inspect=None,
                  explicit_networks=None, foreign_networks=(), listed=None, probe=None, idle_networks=()):
         self.raw, self.envs, self.probe_keeps, self.probe_gateway = raw, [], probe_keeps, probe_gateway
+        self.inputs = []                                                  # `(argv, standard input)` of every call that was given one
         self.scan_inspect = scan_inspect                                  # the recorded `docker network inspect` of the run's scan network
         self.calls, self.config, self.version, self.port, self.ls, self.running = [], config, version, host_port, ls, running
         self.compose_ps, self.mail_out, self.image_ok, self.fail = compose_ps, mail_out, image_ok, fail
@@ -120,6 +121,8 @@ class FakeDocker:
     def __call__(self, argv, **kw):
         self.calls.append(list(argv))
         self.envs.append((list(argv), kw.get("env")))
+        if kw.get("input") is not None and argv[:3] != ["docker", "buildx", "build"]:
+            self.inputs.append((list(argv), kw["input"]))
         words = " ".join(argv)
         if argv[:3] == ["docker", "buildx", "build"]:                    # a probe build of `sandbox._probe_build`
             folder = os.path.dirname(argv[argv.index("-f") + 1]) if "-f" in argv and argv[argv.index("-f") + 1] != "-" else None

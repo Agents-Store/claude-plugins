@@ -12,6 +12,7 @@ they are and changes only how they are named, published and networked.
 python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" up --run "$RUN" --compose compose.yml
 python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" ports --run "$RUN" --json
 python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" seed --run "$RUN" --service web -- ./seed.sh --demo
+python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" seed --run "$RUN" --service web --file .deep-qa/env/seed.sh
 python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" reset --run "$RUN"
 python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" mail --run "$RUN" --to jane@example.test
 python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" status --json
@@ -242,6 +243,11 @@ read-only. The proxy's log shows each refusal as `TCP_DENIED/403`.
 `seed` runs a command inside a service (`docker compose exec -T`) and records `{service, argv}` in `env.json`. A
 command line that carries a credential (`--password=...`) is refused with exit 2: give the service its credentials
 through its own environment or a file in the project, never through the command.
+
+`seed --file PATH` runs a script instead of a command: `docker compose exec -T SERVICE sh -s` with the file's bytes on standard input, so nothing of the script is on a command line. The file is a plain file that lies inside the
+project (`.deep-qa/env/` included; a relative path is the project's; no link on the path or at the end), at most 1 MiB of UTF-8 text; `--file` and a command after `--` exclude each other. `env.json` records `{service, file, sha256}`
+(the path relative to the project and the digest, never the content). `reset` reads each recorded file again before it takes anything down and replays what it read: a file that changed (or is gone) is exit 2, "the seed file ... changed
+since it ran", and the fix is to run `seed` again after `down`. A script reaches the app's credentials through the service's own environment (`"$QA_ADMIN_PASSWORD"`, set by `up --env-file`), never as a literal in the file.
 
 `reset` returns the environment to its first state without changing a single URL:
 

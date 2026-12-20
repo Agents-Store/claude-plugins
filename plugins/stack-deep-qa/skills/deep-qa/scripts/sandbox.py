@@ -69,6 +69,7 @@ PUBLISH_NETWORK = provision.NETWORK_SUFFIXES["publish"]          # `qa-<run>_pub
 LABEL = provision.RUN_LABEL
 COMPOSE_DEFAULTS = ("compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml")
 MAX_CONFIG_BYTES = 8 * 1024 * 1024
+MAX_SEED_FILE_BYTES = 1024 * 1024         # `seed --file`: a seed script is text, and one megabyte is far more than a seed needs
 MAX_MAIL_BYTES = 2 * 1024 * 1024
 UP_TIMEOUT = 900.0
 MAX_LINKS, MAX_CODES = 20, 10
@@ -254,13 +255,14 @@ def _compose_env() -> Dict[str, str]:
     return provision._env(os.environ, compose=True)
 
 
-def _run(root: Path, argv: Sequence[str], timeout: float = 120.0) -> Tuple[int, str, str]:
+def _run(root: Path, argv: Sequence[str], timeout: float = 120.0, stdin: Optional[str] = None) -> Tuple[int, str, str]:
+    extra: Dict[str, Any] = {} if stdin is None else {"input": stdin}
     if list(argv[:2]) == ["docker", "compose"]:
         env = _compose_env()
         env.update(_Active.values)            # the values of `up --env-file`, in the environment of Compose and nowhere else; the names were checked against this environment's own
-        code, out, err = RUNNER(list(argv), env=env, cwd=str(root), timeout=timeout)
+        code, out, err = RUNNER(list(argv), env=env, cwd=str(root), timeout=timeout, **extra)
         return code, out, _relay(err)
-    return RUNNER(list(argv), cwd=str(root), timeout=timeout)
+    return RUNNER(list(argv), cwd=str(root), timeout=timeout, **extra)
 
 
 def _why(err: str) -> str:
@@ -1496,9 +1498,48 @@ def cmd_up(args: argparse.Namespace) -> int:
     return 0
 
 
-def _replay(root: Path, env: Mapping[str, Any], run_id: str) -> None:
+def _seed_file(root: Path, given: str) -> Tuple[str, bytes]:
+    """`(path relative to the project, bytes)` of the seed file `given`: a plain file that lies inside the project (`.deep-qa/env/` included) with no link on the path or at the end, at most `MAX_SEED_FILE_BYTES`
+    bytes of UTF-8 text. Exit 2 otherwise."""
+    absolute = Path(os.path.normpath(os.path.join(str(root), given)))        # a relative path is the project's, like a Compose file's
+    try:
+        relative = absolute.relative_to(root)
+    except ValueError:
+        raise Exit(2, "--file is a plain file inside the project (a link that leads in does not count)") from None
+    try:
+        data = importkit.read_plain(absolute, MAX_SEED_FILE_BYTES, base=root)
+        data.decode("utf-8")
+    except importkit.Skip:
+        raise Exit(2, "--file %s is not a plain file of at most %d bytes (a link on the path does not count)" % (plain_text(relative.as_posix(), 120), MAX_SEED_FILE_BYTES)) from None
+    except UnicodeDecodeError:
+        raise Exit(2, "--file %s is not UTF-8 text" % plain_text(relative.as_posix(), 120)) from None
+    return relative.as_posix(), data
+
+
+def _file_seed_argv(project: str, service: str) -> List[str]:
+    return _compose(project, "exec", "-T", service, "sh", "-s")        # the file goes in on standard input: nothing of it is on a command line
+
+
+def _read_seeds(root: Path, env: Mapping[str, Any]) -> List[Tuple[Mapping[str, Any], Optional[str]]]:
+    """Every recorded seed with the text of its file (`None` for a command): each file is read again and must hold what it held when it ran (the digest in `env.json`), else Exit 2, before anything is taken down."""
+    found: List[Tuple[Mapping[str, Any], Optional[str]]] = []
     for seed in env["seeds"]:
-        code, _out, err = _run(root, _compose(project_name(run_id), "exec", "-T", seed["service"], *seed["argv"]), 600.0)
+        if "file" not in seed:
+            found.append((seed, None))
+            continue
+        relative, data = _seed_file(root, str(root / str(seed["file"])))
+        if hashlib.sha256(data).hexdigest() != seed.get("sha256"):
+            raise Exit(2, "the seed file %s changed since it ran: run seed again (and down, to start from the changed file)" % plain_text(relative, 120))
+        found.append((seed, data.decode("utf-8")))
+    return found
+
+
+def _replay(root: Path, seeds: Sequence[Tuple[Mapping[str, Any], Optional[str]]], run_id: str) -> None:
+    for seed, text in seeds:
+        if text is None:
+            code, _out, err = _run(root, _compose(project_name(run_id), "exec", "-T", seed["service"], *seed["argv"]), 600.0)
+        else:
+            code, _out, err = _run(root, _file_seed_argv(project_name(run_id), seed["service"]), 600.0, stdin=text)
         if code != 0:
             raise Exit(4, "replaying the seed in %s failed (exit %d): %s" % (seed["service"], code, _brief(err)))
 
@@ -1508,6 +1549,7 @@ def cmd_reset(args: argparse.Namespace) -> int:
     _need_run(root, args.run)
     env = load_env(root, args.run)
     _use_recorded_env_file(root, env)
+    seeds = _read_seeds(root, env)            # a seed file that changed is exit 2 now, before anything is removed
     _preflight(root)
     _need_forwarder_image(root)
     _need_image(root, "yq")
@@ -1529,7 +1571,7 @@ def cmd_reset(args: argparse.Namespace) -> int:
     env.update({"services": ports, "forwarder": forwarder, "publisher": publisher_name(args.run) if ports else None,
                 "started_at": _now(), "stopped_at": None})
     _write_env(root, args.run, env)
-    _replay(root, env, args.run)
+    _replay(root, seeds, args.run)
     _note(root, args.run, {"sandbox": "reset", "project": project_name(args.run), "seeds": len(env["seeds"])})
     _say("sandbox reset: %s" % project_name(args.run))
     return 0
@@ -1576,19 +1618,32 @@ def cmd_seed(args: argparse.Namespace) -> int:
     command = list(args.command)
     if command and command[0] == "--":
         command = command[1:]
-    if not command:
-        raise Exit(2, "put the command after --")
-    joined = " ".join(command)
-    if mask_text(joined) != joined:
-        raise Exit(2, "the command holds a credential: give it to the service through its own environment")
+    if args.file and command:
+        raise Exit(2, "give --file or a command after --, not both")
+    if not command and not args.file:
+        raise Exit(2, "put the command after --, or name a --file")
+    record: Dict[str, Any]
+    text: Optional[str] = None
+    if args.file:
+        relative, data = _seed_file(root, args.file)
+        text = data.decode("utf-8")
+        record = {"service": args.service, "file": relative, "sha256": hashlib.sha256(data).hexdigest()}      # never the content
+    else:
+        joined = " ".join(command)
+        if mask_text(joined) != joined:
+            raise Exit(2, "the command holds a credential: give it to the service through its own environment")
+        record = {"service": args.service, "argv": command}
     env = load_env(root, args.run)
     if env.get("stopped_at"):
         raise Exit(2, "this run's sandbox is stopped")
     _use_recorded_env_file(root, env)
-    code, _out, err = _run(root, _compose(project_name(args.run), "exec", "-T", args.service, *command), 600.0)
+    if text is None:
+        code, _out, err = _run(root, _compose(project_name(args.run), "exec", "-T", args.service, *command), 600.0)
+    else:
+        code, _out, err = _run(root, _file_seed_argv(project_name(args.run), args.service), 600.0, stdin=text)
     if code != 0:
         raise Exit(4, "the seed failed (exit %d): %s" % (code, _brief(err)))
-    env["seeds"].append({"service": args.service, "argv": command})
+    env["seeds"].append(record)
     _write_env(root, args.run, env)
     _say("seeded %s" % args.service)
     return 0
@@ -1817,7 +1872,9 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("seed", help="run a command in a service and record it for reset")
     p.add_argument("--run", required=True)
     p.add_argument("--service", required=True)
-    p.add_argument("command", nargs=argparse.REMAINDER, help="-- CMD [ARGS...]")
+    p.add_argument("--file", metavar="PATH", help="a script of the project (a path relative to the project, or absolute; a plain file inside it, `.deep-qa/env/` included; at most %d bytes of UTF-8) that `sh -s` in the service reads on standard input; "
+                                                  "recorded by path and sha256 for reset, which refuses a file that changed" % MAX_SEED_FILE_BYTES)
+    p.add_argument("command", nargs=argparse.REMAINDER, help="-- CMD [ARGS...] (instead of --file)")
     p.set_defaults(func=cmd_seed)
 
     p = sub.add_parser("reset", help="rebuild the environment on the same ports and replay the seeds")

@@ -1,6 +1,7 @@
 """`sandbox.py up --env-file`, `seed --file`, `up --pin`, the `expose` key: environment fixes a pilot needs (plan 6, task 11, batch A1)."""
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import shutil
@@ -224,6 +225,88 @@ class EnvFileLater(Base):
         self.call(FakeDocker(), "down", "--run", RUN)
         self.assertEqual((sandbox._Active.values, sandbox._Active.stack), ({}, None))
         self.assertEqual(sandbox._relay("password " + VALUE_A), "password " + VALUE_A)
+
+
+class SeedFile(Base):
+    SCRIPT = "#!/bin/sh\nset -e\necho seeding\n./manage.py createuser --email admin@example.test --password \"$QA_ADMIN_PASSWORD\"\n"
+
+    def setUp(self):
+        super().setUp()
+        (self.root / ".deep-qa/env").mkdir(parents=True, exist_ok=True)
+        self.seed = self.root / ".deep-qa/env/seed.sh"
+        self.seed.write_text(self.SCRIPT)
+        self.assertEqual(self.up(FakeDocker())[0], 0)
+
+    def seed_cmd(self, fake, *extra):
+        return self.call(fake, "seed", "--run", RUN, "--service", "web", *extra)
+
+    def test_the_file_goes_to_sh_s_on_standard_input_and_is_recorded_by_digest_not_content(self):
+        fake = FakeDocker()
+        code, _out, err = self.seed_cmd(fake, "--file", ".deep-qa/env/seed.sh")
+        self.assertEqual(code, 0, err)
+        (argv, text), = fake.inputs
+        self.assertEqual(argv[-5:], ["exec", "-T", "web", "sh", "-s"])
+        self.assertEqual(text, self.SCRIPT)
+        self.assertFalse(any("createuser" in word or "seed.sh" in word for word in argv))
+        record, = self.env_json()["seeds"]
+        self.assertEqual(record, {"service": "web", "file": ".deep-qa/env/seed.sh", "sha256": hashlib.sha256(self.SCRIPT.encode()).hexdigest()})
+        self.assertNotIn("createuser", (self.root / ".deep-qa/runs" / RUN / "env.json").read_text())
+
+    def test_a_command_seed_is_recorded_as_before(self):
+        self.assertEqual(self.seed_cmd(FakeDocker(), "--", "./seed.sh", "--demo")[0], 0)
+        self.assertEqual(self.env_json()["seeds"], [{"service": "web", "argv": ["./seed.sh", "--demo"]}])
+
+    def test_a_file_and_a_command_together_or_neither_exit_2(self):
+        for extra in (("--file", ".deep-qa/env/seed.sh", "--", "./seed.sh"), ()):
+            fake = FakeDocker()
+            self.assertEqual(self.seed_cmd(fake, *extra)[0], 2, extra)
+            self.assertEqual([c for c in fake.calls if " exec " in " ".join(c)], [])
+
+    def test_a_file_outside_the_project_a_link_a_folder_a_big_file_and_binary_exit_2(self):
+        outside = self.folder / "seed.sh"
+        outside.write_text("echo hi\n")
+        link_in = self.root / "link.sh"
+        link_in.symlink_to(self.seed)
+        linked_dir = self.root / "linked"
+        linked_dir.symlink_to(self.root / ".deep-qa/env")
+        link_out = self.root / "out.sh"
+        link_out.symlink_to(outside)
+        (self.root / "big.sh").write_text("#" * (sandbox.MAX_SEED_FILE_BYTES + 1))
+        (self.root / "bin.sh").write_bytes(b"echo \xff\xfe\n")
+        for target in (str(outside), str(link_in), "linked/seed.sh", str(link_out), ".deep-qa/env", "big.sh", "bin.sh", "absent.sh", "../seed.sh", str(self.root / ".." / self.folder.name / "seed.sh")):
+            with self.subTest(target):
+                fake = FakeDocker()
+                code, _out, err = self.seed_cmd(fake, "--file", target)
+                self.assertEqual(code, 2, err)
+                self.assertEqual(fake.inputs, [])
+        self.assertEqual(self.env_json()["seeds"], [])
+
+    def test_a_failed_file_seed_is_not_recorded(self):
+        code, _out, _err = self.seed_cmd(FakeDocker(fail=(" exec ",)), "--file", ".deep-qa/env/seed.sh")
+        self.assertEqual(code, 4)
+        self.assertEqual(self.env_json()["seeds"], [])
+
+    def test_reset_replays_the_file_and_a_command_in_order(self):
+        self.seed_cmd(FakeDocker(), "--", "./first.sh")
+        self.seed_cmd(FakeDocker(), "--file", ".deep-qa/env/seed.sh")
+        fake = FakeDocker()
+        code, _out, err = self.call(fake, "reset", "--run", RUN)
+        self.assertEqual(code, 0, err)
+        execs = [c for c in fake.calls if " exec " in " ".join(c)]
+        self.assertEqual([c[-1] for c in execs], ["./first.sh", "-s"])
+        self.assertEqual(fake.inputs[-1][1], self.SCRIPT)
+
+    def test_reset_refuses_a_file_that_changed_before_it_takes_anything_down(self):
+        self.seed_cmd(FakeDocker(), "--file", ".deep-qa/env/seed.sh")
+        self.seed.write_text(self.SCRIPT + "echo more\n")
+        fake = FakeDocker()
+        code, _out, err = self.call(fake, "reset", "--run", RUN)
+        self.assertEqual(code, 2)
+        self.assertIn("changed since it ran", err)
+        self.assertIn(".deep-qa/env/seed.sh", err)
+        self.assertEqual(fake.calls, [])
+        self.seed.unlink()
+        self.assertEqual(self.call(FakeDocker(), "reset", "--run", RUN)[0], 2)               # a file that is gone is the same refusal
 
 
 @unittest.skipUnless(shutil.which("docker"), "needs the docker CLI (and its compose plugin) for the real interpolation")
