@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -96,6 +97,8 @@ class RemoteLocalOnly(unittest.TestCase):
         with rl.FakeRemote(root, run_id) as fake:
             session = fake.core(steps, root, work=fake.web_project_work(steps))                       # the run folder holds the web project's layout, `node_modules` link included
         self.assertEqual(steps.names(), ["push", "remote-run", "confirm-scope", "status", "web-project", "report", "pull"])
+        started = [word for argv in fake.spawns for word in argv if re.search(r"sandbox\.py|docker\s+(?:run|compose|create|start|exec)\b", word)]
+        self.assertEqual(started, [])                                                      # local-only brings no sandbox and no container up (`status` only lists with `docker ps`): no port opens on this machine
         self.assertEqual((session.pull["left_out"], session.pull["skipped"]), (["web/project/node_modules"], []))
         pulled = root / session.pull["dir"]
         self.assertTrue((pulled / "web/project/specs/home.spec.ts").is_file())

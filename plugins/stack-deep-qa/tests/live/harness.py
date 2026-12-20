@@ -22,7 +22,7 @@ import time
 import unittest
 import urllib.request
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 HERE = Path(__file__).resolve().parent
 TESTS = HERE.parent
@@ -42,6 +42,7 @@ import sandbox  # noqa: E402
 import state  # noqa: E402
 
 LIVE_ENV = "DEEP_QA_LIVE"
+LOCAL_ONLY_ENV = "DEEP_QA_LIVE_LOCAL_ONLY"
 TARGETS = HERE / "targets.json"
 REPO = FIXTURES / "live" / "repo"
 LOOPBACK = sandbox.LOOPBACK
@@ -65,10 +66,24 @@ def docker(*args: str, timeout: float = 120.0) -> Tuple[int, str, str]:
     return provision.run_command(["docker", *args], timeout=timeout)
 
 
-def require_live(test: unittest.TestCase) -> None:
-    """Skip `test` unless `DEEP_QA_LIVE=1` and a Docker engine answers."""
+def ports_allowed(environ: Optional[Mapping[str, str]] = None) -> bool:
+    """True when a live test may bring up a sandbox, and so its loopback publisher: `DEEP_QA_LIVE=1` and not `DEEP_QA_LIVE_LOCAL_ONLY=1`. Local-only mode promises that no container opens a port on this
+    machine, so every live test that can start a sandbox goes through this one function (`require_ports`, `require_live`, and so `project` and `session`)."""
+    env = os.environ if environ is None else environ
+    return env.get(LIVE_ENV) == "1" and env.get(LOCAL_ONLY_ENV) != "1"
+
+
+def require_ports(test: object) -> None:
+    """Skip `test` (an instance or a class in `setUpClass`) unless `ports_allowed()`; the engine is not asked."""
+    if os.environ.get(LOCAL_ONLY_ENV) == "1":
+        raise unittest.SkipTest("%s=1 (local-only) promises that no port opens on this machine: a test that starts a sandbox does not run" % LOCAL_ONLY_ENV)
     if os.environ.get(LIVE_ENV) != "1":
         raise unittest.SkipTest("set %s=1 to run the live tests (real containers, on this machine)" % LIVE_ENV)
+
+
+def require_live(test: unittest.TestCase) -> None:
+    """Skip `test` unless `ports_allowed()` and a Docker engine answers."""
+    require_ports(test)
     code, _out, _err = docker("info", "--format", "{{.ServerVersion}}", timeout=60.0)
     if code != 0:
         raise unittest.SkipTest("no Docker engine answers")
@@ -464,6 +479,8 @@ class LiveSession:
                               env=self.env, capture_output=True, text=True, timeout=timeout, input=stdin)
 
     def sandbox(self, *args: str, timeout: float = 900.0) -> "subprocess.CompletedProcess[str]":
+        if os.environ.get(LOCAL_ONLY_ENV) == "1":                       # the last line of defence: whatever reached here, local-only starts no sandbox
+            raise unittest.SkipTest("a sandbox opens a loopback port: not in local-only mode")
         return self.script(DEEPQA / "sandbox.py", *args, timeout=timeout)
 
     def runs_dir(self) -> Path:

@@ -10,7 +10,7 @@ Run it (from the plugin folder; `nsc` on PATH, `NSC_TOKEN_FILE` naming a token f
 
 It skips by itself without them, and in the default suite. `DEEP_QA_LIVE_MINUTES` sets the Mac's server-side duration (default 120, at most 150: the owner's ceiling is EUR 20 of machine time per live run,
 and Namespace is counted at its overage price). `DEEP_QA_LIVE_RECORD=1` also keeps the recorded outputs under `tests/fixtures/<tool>/live/` (through `record.rewrite`; a recording that still holds
-the instance id or its cluster is refused). `DEEP_QA_LIVE_LOCAL_ONLY=1` runs the free half of the set-up and orders nothing.
+the instance id or its cluster is refused). With `DEEP_QA_LIVE_LOCAL_ONLY=1` this class skips: it brings a sandbox up, and local-only mode opens no port.
 
 The Scaleway Apple silicon live check stays pending: no Mac mini was in stock on 2026-12-12, and the tests ran on Namespace.
 """
@@ -216,6 +216,7 @@ class IosLive(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
+        harness.require_ports(cls)                         # local-only mode opens no port: this class brings a sandbox up, so it does not run there
         gaps = missing_environment(os.environ)
         if gaps:
             raise unittest.SkipTest("a live Namespace run needs: %s" % ", ".join(gaps))
@@ -240,8 +241,6 @@ class IosLive(unittest.TestCase):
         cls.prepare_backend()
         cls.make_expo_repo()
         cls.sandbox_up()
-        if os.environ.get("DEEP_QA_LIVE_LOCAL_ONLY") == "1":
-            return
         started = time.monotonic()
         cls.answers["create"] = cls.session.create(cls.minutes)
         cls.answers["create_s"] = round(time.monotonic() - started, 1)

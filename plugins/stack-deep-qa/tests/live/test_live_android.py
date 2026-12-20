@@ -130,6 +130,7 @@ class AndroidLive(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
+        harness.require_ports(cls)                         # local-only mode opens no port: this class brings a sandbox up, so it does not run there
         cls.pins = apps.targets()
         cls.A, cls.B = cls.pins["app_a"], cls.pins["app_b"]
         cls.answers = {}
@@ -145,8 +146,6 @@ class AndroidLive(unittest.TestCase):
         live.environ.update(cls.accounts_env())
         cls.prepare_apps()
         cls.sandbox_up()
-        if os.environ.get("DEEP_QA_LIVE_LOCAL_ONLY") == "1":          # development: the free half only, to try the pieces that need no machine
-            return
         created = live.create(int(os.environ.get(lh.TTL_VAR) or lh.DEFAULT_TTL_MINUTES), os.environ.get(lh.ZONE_VAR))
         cls.answers["create"] = created
         cls.answers["ours"] = live.verify_ours()                     # the first paid step: is the machine ours, by tag and by name?

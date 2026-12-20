@@ -14,7 +14,7 @@ This spends the owner's money, so every choice leans to "deleted too early" over
   address, login and key of the machine are used and never shown (`LeaseSession.ssh` returns the remote text; recorded text goes through `record.rewrite`).
 
 A lease never outlives the process that ordered it: there is no switch that keeps a machine across runs of the class (a development session that did was removed: it broke the rule that a machine
-is deleted right after its tests). `DEEP_QA_LIVE_LOCAL_ONLY=1` runs the free half of the set-up and orders nothing.
+is deleted right after its tests). A test class that also brings a sandbox up skips in `DEEP_QA_LIVE_LOCAL_ONLY=1` (`harness.require_ports`): local-only mode opens no port.
 """
 from __future__ import annotations
 
