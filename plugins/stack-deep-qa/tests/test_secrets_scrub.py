@@ -798,7 +798,7 @@ class TelegramTestSecrets(unittest.TestCase):
 
 
 class ProductionShaped(unittest.TestCase):
-    """`production_shaped`: the one test of `remote.py secrets` and `pilot.py env`. Every input is built from fragments at run time, so no file of the tests holds a whole credential shape."""
+    """`production_shaped`: the one test of `remote.py secrets` and `pilot_env.py`. Every input is built from fragments at run time, so no file of the tests holds a whole credential shape."""
 
     def values(self):
         return {

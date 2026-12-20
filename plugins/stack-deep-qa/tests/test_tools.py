@@ -2202,7 +2202,7 @@ class Plan5Classes(unittest.TestCase):
         for name in ("mobile_results", "mcp_results", "mcp_lint", "cli_results", "tg_results", "pilot"):
             self.assertIn(name + ".py", tools.READ_ONLY_SCRIPTS)
             self.assertIn(name, tools.READ_ONLY_SCRIPTS)
-        for name in ("mcp_baseline", "mcp_cmd", "mcp_probe", "cli_cmd", "cli_discover", "tui_cmd", "cli_fuzz", "tg_relay", "tg_cmd", "tg_http", "tg_user", "tg_accounts", "tg_purge", "maestro_cmd", "traffic_cmd"):
+        for name in ("mcp_baseline", "mcp_cmd", "mcp_probe", "cli_cmd", "cli_discover", "tui_cmd", "cli_fuzz", "tg_relay", "tg_cmd", "tg_http", "tg_user", "tg_accounts", "tg_purge", "maestro_cmd", "traffic_cmd", "pilot_env"):
             self.assertNotIn(name + ".py", tools.READ_ONLY_SCRIPTS)
             self.assertFalse(any(path.endswith("/" + name + ".py") for path in tools.IMPORTER_PATHS), name)
         written = [path for path in sorted(tools.IMPORTER_PATHS) if (PLUGIN / path).is_file()]

@@ -860,7 +860,7 @@ def _resolve(words: List[str]) -> Tuple[Optional[str], Optional[int], bool]:
 # labels and folders, never as programs to run. Every name here must stay a script that opens no socket and starts no process.
 # Plan 5 (PF-2) lists every importer of the plan at once: `mobile_results` (plan 4) and the four that Tasks 7, 8, 11 and 17 write (`mcp_results`, `mcp_lint`, `cli_results`, `tg_results`).
 # A path whose file does not exist yet is inert (`_is_plugin_script` needs the file), so listing it early relaxes nothing; the task that writes the script adds a test that it is listed.
-# Plan 6 adds `pilot` (Task 10: `audit` and `compare` only read; `env` writes files in the project's own `.deep-qa/env/`; `audit --remote` hands one audit to `remote.py exec`).
+# Plan 6 adds `pilot` (Task 10: `audit`, `calibrate` and `compare` read a run and the owner's notes and start no process; `pilot_env.py` writes a file and is not an importer).
 # `mcp_baseline.py` (accepts a rug-pull baseline) and the wrappers are not importers: they write, or start processes.
 READ_ONLY_SCRIPTS: FrozenSet[str] = frozenset(
     name + suffix for name in ("dast_import", "static_import", "api_results", "pw_results", "heal_check",

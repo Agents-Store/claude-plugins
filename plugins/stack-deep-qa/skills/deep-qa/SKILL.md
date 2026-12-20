@@ -490,4 +490,4 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/state.py" plan show --run "$RUN"
 `resume` prints the latest unfinished run id (exit 1 when there is none). Continue from its plan: leave
 `done` tasks alone, pick up the rest, and keep using the same run id. A run that rented a machine checks `lease.py status` and `device.py status` first: it reuses the lease and the device it has (a second `device.py up`
 exits 4), and a machine past its deadline is deleted by `lease.py sweep --delete` before anything else.
-A run against one of the owner's real projects on a leased Docker host follows [pilots](references/pilots.md): a fresh clone, generated values (`pilot.py env`), observe-only on production, then `compare`, `calibrate`, `audit`, `pull` and the deletion.
+A run against one of the owner's real projects on a leased Docker host follows [pilots](references/pilots.md): a fresh clone, generated values (`pilot_env.py`), observe-only on production, then `compare`, `calibrate`, `audit`, `pull` and the deletion.

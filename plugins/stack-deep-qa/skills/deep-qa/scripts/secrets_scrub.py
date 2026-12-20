@@ -27,7 +27,7 @@ scope's roles and of a target's `ownership.token`, each in its URL-encoded, base
 - `file_holds_value(path, root)` reads a file in blocks and says whether it holds a value (for files that are copied as they are,
   such as screenshots).
 - `production_shaped(value)` says whether a value has the shape of a live credential (`production_shape` names which); `remote.py secrets` refuses to send such a value to a rented
-  machine, and `pilot.py env` refuses one in a pilot's environment. It reads the SHAPE only, never a project's scope: a value that merely looks like a credential is refused too.
+  machine, and `pilot_env.py` refuses one in a pilot's environment. It reads the SHAPE only, never a project's scope: a value that merely looks like a credential is refused too.
 
 Standard library only.
 """
@@ -527,7 +527,7 @@ def production_shape(value: object) -> Optional[str]:
 
 
 def production_shaped(value: object) -> bool:
-    """True when `value` has the shape of a live credential (`production_shape`). The one test that `remote.py secrets` and `pilot.py env` share: no production secret reaches a lease or a pilot."""
+    """True when `value` has the shape of a live credential (`production_shape`). The one test that `remote.py secrets` and `pilot_env.py` share: no production secret reaches a lease or a pilot."""
     return production_shape(value) is not None
 
 
