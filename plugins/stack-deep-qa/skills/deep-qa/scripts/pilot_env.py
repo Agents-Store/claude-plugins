@@ -1,16 +1,21 @@
 """The local values of a pilot's stack: one private file, `.deep-qa/env/pilot.env`, for the Compose file of the pilot (plan 6, task 10).
 
-    pilot_env.py [--root PROJECT] --compose FILE [--set NAME=VALUE ...] [--force]
+    pilot_env.py [--root PROJECT] --compose FILE [--set NAME=VALUE ...] [--generate NAME ...] [--shape NAME=ALPHABET:LENGTH[:PREFIX] ...] [--force]
 
 It writes a file, so it is not an importer of results and not listed in `tools.IMPORTER_PATHS` (`pilot.py` is the one that is). It prints names only.
 
 - `--compose` must be a `.yml` or `.yaml` file whose name does not start with `.env`.
-- It reads the variable names of the Compose file and of `.env.example` or `.env.sample` (next to the Compose file and in the project root), and nothing else: **never** the project's own `.env` or
-  `.env.*`. Compose is read as text only: `${NAME}`, `${NAME:-default}` and `$NAME` are found; `include`, `extends` and `env_file` are not followed.
+- It writes the names that the Compose file reads and the names that `--set`, `--generate` or `--shape` give: nothing else. `.env.example` or `.env.sample` (next to the Compose file and in the project root) only
+  supplies the defaults of names that Compose reads; a name that is in the example but neither read nor given is not written. **Never** the project's own `.env` or `.env.*` is read. Compose is read as text only:
+  `${NAME}`, `${NAME:-default}` and `$NAME` are found; `include`, `extends` and `env_file` are not followed.
 - A secret gets `secrets.token_urlsafe(32)`; a URL or host gets the name of the Compose service on the sandbox's network (the service whose name or image fits the variable or the URL's scheme; a
   password inside the URL is the generated password of that service); a third party's key (a vendor's name in the variable's name, or `API_KEY`, `BOT_TOKEN`, `CLIENT_SECRET`...) stays empty; any
   other name takes the default of the project's example or the process environment's value.
 - `--set NAME=VALUE` is for switches only (`SEND_UPDATES=false`). A NAME that holds a sensitive stem of the guard's masking table (token, secret, passw, key, auth, cookie, session) is refused.
+- `--generate NAME` (repeatable) gives NAME a fresh `secrets.token_urlsafe(32)` whatever its name looks like (a name the heuristics would leave plain or empty); `--shape NAME=ALPHABET:LENGTH[:PREFIX]` (repeatable) gives it a random
+  value of the shape the app checks: ALPHABET is `hex` (`0-9a-f`), `base32` (`A-Z2-7`), `base62` (`A-Za-z0-9`), `urlsafe` (`A-Za-z0-9-_`) or `digits`; LENGTH is 6 to 256 characters after the PREFIX (`[A-Za-z0-9_-]`, up to 16).
+  Characters are drawn with `secrets.choice`; a draw that has the shape of a live credential is drawn again (20 times at most, then exit 2). Both are allowed for sensitive names, `--set` is not. An option wins over the
+  heuristics; a name in two options is exit 2.
 - A default, a `--set` value or an environment value that has the shape of a live credential (`secrets_scrub.production_shaped`) is refused, naming the variable and never the value; nothing is written.
 - It writes only below the project's own `.deep-qa/env/` (it makes `env/` but never `.deep-qa/` itself: a project without `.deep-qa/` is refused, exit 2), there is no `--out`, and no link may stand on that path (`.deep-qa` itself included): every step is opened without following links, relative to
   the folder above it. The file has mode 0600 and the folder 0700. An existing file is not replaced without `--force`, and `--force` replaces only a plain file of that one name there, so it can
@@ -185,6 +190,29 @@ def new_secret() -> str:
     raise RuntimeError("could not generate a secret")
 
 
+ALPHABETS = {"hex": "0123456789abcdef", "base32": "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567", "base62": "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
+             "urlsafe": "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_", "digits": "0123456789"}
+SHAPE_MIN, SHAPE_MAX, SHAPE_REDRAWS = 6, 256, 20
+_PREFIX_RE = re.compile(r"[A-Za-z0-9_-]{0,16}")
+
+
+def shape_value(name: str, spec: str) -> str:
+    """A random value of `ALPHABET:LENGTH[:PREFIX]` (see the module text); a draw that looks like a live credential is drawn again, 20 times at most. `Stop(2)` on a bad spec or when no draw passes."""
+    parts = spec.split(":")
+    if len(parts) not in (2, 3) or parts[0] not in ALPHABETS or re.fullmatch(r"[0-9]{1,4}", parts[1]) is None:
+        raise Stop(2, "--shape %s takes ALPHABET:LENGTH[:PREFIX] with ALPHABET one of %s" % (name, ", ".join(sorted(ALPHABETS))))
+    length = int(parts[1])
+    prefix = parts[2] if len(parts) == 3 else ""
+    if not SHAPE_MIN <= length <= SHAPE_MAX or _PREFIX_RE.fullmatch(prefix) is None:
+        raise Stop(2, "--shape %s: LENGTH is %d to %d, PREFIX is up to 16 of A-Za-z0-9_-" % (name, SHAPE_MIN, SHAPE_MAX))
+    alphabet = ALPHABETS[parts[0]]
+    for _ in range(SHAPE_REDRAWS):
+        value = prefix + "".join(secrets.choice(alphabet) for _ in range(length))
+        if not secrets_scrub.production_shaped(value):
+            return value
+    raise Stop(2, "--shape %s: every draw has the shape of a live credential; choose another alphabet, length or prefix" % name)
+
+
 def _url_value(name: str, default: str, services: Sequence[Tuple[str, str]], generated: Mapping[str, str]) -> str:
     """The local form of a URL or host default: a loopback host becomes the service's name, and a password in it the generated one of that service."""
     if not default:
@@ -335,6 +363,20 @@ def cmd_env(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
     compose_defaults, compose_wanted = compose_names(compose_text)
     services = compose_services(compose_text)
     chosen: Dict[str, str] = {}
+    explicit_generate: List[str] = []
+    shapes: Dict[str, str] = {}
+    for name in args.generate or []:
+        if NAME_RE.fullmatch(name) is None:
+            raise Stop(2, "--generate takes a variable name")
+        explicit_generate.append(name)
+    for item in args.shape or []:
+        name, sep, spec = item.partition("=")
+        if not sep or NAME_RE.fullmatch(name) is None:
+            raise Stop(2, "--shape takes NAME=ALPHABET:LENGTH[:PREFIX]")
+        if name in shapes:
+            raise Stop(2, "%s is named by more than one of --set, --generate and --shape (or twice by one)" % name)
+        shapes[name] = spec
+    shaped_values = {name: shape_value(name, spec) for name, spec in shapes.items()}
     for item in args.set or []:
         name, sep, value = item.partition("=")
         if not sep or NAME_RE.fullmatch(name) is None:
@@ -342,13 +384,18 @@ def cmd_env(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
         if SENSITIVE_NAME_RE.search(name):
             raise Stop(4, "refused: %s holds a sensitive stem (token, secret, passw, key, auth, cookie, session); --set is for switches only" % name)
         chosen[name] = value
-    names = sorted(set(compose_wanted) | set(example) | set(chosen))
+    given_twice = sorted({name for name in set(chosen) | set(shaped_values) | set(explicit_generate)
+                          if (name in chosen) + (name in shaped_values) + explicit_generate.count(name) > 1})
+    if given_twice:
+        raise Stop(2, "%s is named by more than one of --set, --generate and --shape (or twice by one)" % ", ".join(given_twice))
+    explicit = set(chosen) | set(shaped_values) | set(explicit_generate)
+    names = sorted(set(compose_wanted) | explicit)
     if not names:
-        raise Stop(2, "the Compose file and the example name no variable")
+        raise Stop(2, "the Compose file names no variable and no option gives one")
     refused = sorted({name for name in names
                       if any(secrets_scrub.production_shaped(v) for v in (example.get(name), compose_defaults.get(name), chosen.get(name)))})
     values: Dict[str, str] = {}
-    groups: Dict[str, List[str]] = {"generated": [], "third_party_empty": [], "urls": [], "defaults": [], "set": [], "from_environment": [], "empty": []}
+    groups: Dict[str, List[str]] = {"generated": [], "generated_explicit": [], "shaped": [], "third_party_empty": [], "urls": [], "defaults": [], "set": [], "from_environment": [], "empty": []}
     plain_taken: Dict[str, str] = {}
     for name in names:
         default = example.get(name) or compose_defaults.get(name) or ""
@@ -359,11 +406,19 @@ def cmd_env(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
         raise Stop(4, "refused: the value of %s has the shape of a live credential; nothing was written (remove it from the example, the command or the environment)" % ", ".join(refused))
     kinds = {name: kind_of(name, example.get(name) or compose_defaults.get(name) or "") for name in names}
     for name in names:                                                 # the secrets first: a URL reuses a service's password
-        if name not in chosen and kinds[name] == "secret":
+        if name in explicit_generate:
+            values[name] = new_secret()
+            groups["generated_explicit"].append(name)
+        elif name in shaped_values:
+            values[name] = shaped_values[name]
+            groups["shaped"].append(name)
+        elif name not in chosen and kinds[name] == "secret":
             values[name] = new_secret()
             groups["generated"].append(name)
     for name in names:
         default = example.get(name) or compose_defaults.get(name) or ""
+        if name in explicit_generate or name in shaped_values:
+            continue
         if name in chosen:
             values[name] = chosen[name]
             groups["set"].append(name)
@@ -383,7 +438,8 @@ def cmd_env(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
             groups["defaults" if default else "empty"].append(name)
     if any(secrets_scrub.production_shaped(value) for value in values.values()):          # what is written is checked too, whatever the path it took
         raise Stop(4, "refused: a value has the shape of a live credential; nothing was written")
-    lines = ["# local values of a pilot's stack, written by pilot_env.py; never committed; it reaches a lease only through `remote.py secrets --env-file`"]
+    lines = ["# local values of a pilot's stack, written by pilot_env.py; never committed;",
+             "# it goes to a lease only through `remote.py secrets --env-file`, and locally to `sandbox.py up --env-file`"]
     lines += ["%s=%s" % (name, _format_value(name, values[name])) for name in sorted(values)]
     folder_fd = _env_folder(root)
     try:
@@ -403,6 +459,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--compose", required=True, metavar="FILE", help="the project's Compose file (inside the project), read as text")
     parser.add_argument("--set", action="append", metavar="NAME=VALUE", help="switches only: a value for one dev switch such as SEND_UPDATES=false (repeatable); a name with a sensitive stem "
                                                                             "(token, secret, passw, key, auth, cookie, session) and a value shaped like a live credential are refused")
+    parser.add_argument("--generate", action="append", metavar="NAME", help="give NAME a fresh random secret whatever its name looks like (repeatable; allowed for sensitive names)")
+    parser.add_argument("--shape", action="append", metavar="NAME=ALPHABET:LENGTH[:PREFIX]",
+                        help="give NAME a random value of that shape (repeatable; ALPHABET hex, base32, base62, urlsafe or digits; LENGTH 6 to 256; PREFIX up to 16 of A-Za-z0-9_-); allowed for sensitive names")
     parser.add_argument("--force", action="store_true", help="replace an existing pilot.env (only that file, only there)")
     parser.set_defaults(func=cmd_env)
     return parser

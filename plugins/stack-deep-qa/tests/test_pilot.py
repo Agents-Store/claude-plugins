@@ -202,11 +202,11 @@ class EnvTests(Base):
         self.assertEqual(stat.S_IMODE(os.stat(str(self.target)).st_mode), 0o600)
         self.assertEqual(stat.S_IMODE(os.stat(str(self.root / ".deep-qa/env")).st_mode), 0o700)
         values = read_env_file(self.target)
-        self.assertEqual(set(values), {"DATABASE_URL", "JWT_SECRET", "STRIPE_SECRET_KEY", "REDIS_URL", "NODE_ENV", "SEND_UPDATES", "FROM_DOT_ENV_ONLY", "OPENAI_API_KEY", "POSTGRES_PASSWORD"})
+        self.assertEqual(set(values), {"DATABASE_URL", "JWT_SECRET", "STRIPE_SECRET_KEY", "REDIS_URL", "NODE_ENV", "SEND_UPDATES", "FROM_DOT_ENV_ONLY", "POSTGRES_PASSWORD"})        # OPENAI_API_KEY is in the example only: Compose does not read it, so it is not written
         self.assertGreaterEqual(len(values["JWT_SECRET"]), 43)                                 # secrets.token_urlsafe(32)
         self.assertNotEqual(values["JWT_SECRET"], "changeme")
         self.assertGreaterEqual(len(values["POSTGRES_PASSWORD"]), 43)
-        self.assertEqual((values["STRIPE_SECRET_KEY"], values["OPENAI_API_KEY"]), ("", ""))     # third-party keys stay empty
+        self.assertEqual(values["STRIPE_SECRET_KEY"], "")                                       # third-party keys stay empty
         self.assertEqual(values["DATABASE_URL"], "postgres://demo:%s@db:5432/demo" % values["POSTGRES_PASSWORD"])      # the service name, the database's own generated password
         self.assertEqual(values["REDIS_URL"], "redis://cache:6379")
         self.assertEqual((values["NODE_ENV"], values["SEND_UPDATES"]), ("development", "true"))
@@ -217,10 +217,10 @@ class EnvTests(Base):
         report = json.loads(out)
         self.assertEqual(report["file"], ".deep-qa/env/pilot.env")
         self.assertEqual(sorted(report["generated"]), ["JWT_SECRET", "POSTGRES_PASSWORD"])
-        self.assertEqual(sorted(report["third_party_empty"]), ["OPENAI_API_KEY", "STRIPE_SECRET_KEY"])
+        self.assertEqual(sorted(report["third_party_empty"]), ["STRIPE_SECRET_KEY"])
         self.assertEqual(sorted(report["urls"]), ["DATABASE_URL", "REDIS_URL"])
         self.assertIn("NODE_ENV", report["defaults"])
-        listed = [name for key in ("generated", "third_party_empty", "urls", "defaults", "set", "from_environment", "empty") for name in report[key]]
+        listed = [name for key in ("generated", "generated_explicit", "shaped", "third_party_empty", "urls", "defaults", "set", "from_environment", "empty") for name in report[key]]
         self.assertEqual(sorted(listed), sorted(values))
 
     def test_env_never_reads_the_projects_own_dot_env_files(self):
@@ -378,9 +378,10 @@ class EnvTests(Base):
         self.assertEqual(code, 0, err)
         after = sorted(str(p.relative_to(self.root)) for p in (self.root / ".deep-qa").rglob("*"))
         self.assertEqual([p for p in after if p not in before], [".deep-qa/env", ".deep-qa/env/pilot.env"])
-        header = self.target.read_text(encoding="utf-8").splitlines()[0]
+        header = " ".join(self.target.read_text(encoding="utf-8").splitlines()[:2])
         self.assertIn("never committed", header)
         self.assertIn("remote.py secrets --env-file", header)
+        self.assertIn("sandbox.py up --env-file", header)
         self.assertNotIn("never commit or copy", header)
 
     def test_env_reads_a_compose_file_only_and_never_an_env_file(self):
@@ -407,6 +408,132 @@ class EnvTests(Base):
             self.assertIn(phrase, text, phrase)
         for word in ("--out", "--seed"):
             self.assertNotIn(word, text)
+
+
+class EnvOptionTests(Base):
+    """`--generate` and `--shape`, and which names `pilot_env.py` writes (plan 6, task 11, A1-6)."""
+    project = EnvTests.project
+    env = EnvTests.env
+    target = EnvTests.target
+
+    def test_only_names_that_compose_reads_or_an_option_gives_are_written(self):
+        self.project(example=ENV_EXAMPLE + "ONLY_IN_EXAMPLE=x\nPUBLIC_URL=https://example.test\n")
+        self.assertEqual(self.env()[0], 0)
+        written = read_env_file(self.target)
+        self.assertNotIn("ONLY_IN_EXAMPLE", written)
+        self.assertNotIn("PUBLIC_URL", written)
+        self.assertNotIn("OPENAI_API_KEY", written)
+        self.assertIn("JWT_SECRET", written)
+        # a name that an option gives is written even when neither Compose nor the example has it; the example's default still serves a Compose name
+        self.assertEqual(self.env("--force", "--set", "EXTRA_SWITCH=on")[0], 0)
+        self.assertEqual(read_env_file(self.target)["EXTRA_SWITCH"], "on")
+
+    def test_a_live_looking_default_of_a_name_that_is_not_written_is_not_a_refusal(self):
+        value = live_values()["stripe"]
+        self.project(example=ENV_EXAMPLE + "UNUSED_KEY=%s\n" % value)
+        code, out, err = self.env()
+        self.assertEqual(code, 0, err)
+        self.assertNotIn(value, self.target.read_text(encoding="utf-8"))
+
+    def test_generate_gives_a_fresh_secret_to_any_name_and_reports_it_apart(self):
+        self.project()
+        code, out, err = self.env("--generate", "NODE_ENV", "--generate", "SEND_UPDATES", "--generate", "SESSION_SALT")
+        self.assertEqual(code, 0, err)
+        values = read_env_file(self.target)
+        for name in ("NODE_ENV", "SEND_UPDATES", "SESSION_SALT"):
+            self.assertGreaterEqual(len(values[name]), 43, name)
+            self.assertNotIn(values[name], out + err)
+        report = json.loads(out)
+        self.assertEqual(sorted(report["generated_explicit"]), ["NODE_ENV", "SEND_UPDATES", "SESSION_SALT"])
+        self.assertNotIn("NODE_ENV", report["defaults"])
+        self.assertEqual(report["shaped"], [])
+        self.assertEqual(sorted(report["generated"]), ["JWT_SECRET", "POSTGRES_PASSWORD"])
+
+    def test_generate_wins_over_third_party_and_url_heuristics(self):
+        self.project()
+        code, out, err = self.env("--generate", "STRIPE_SECRET_KEY", "--generate", "REDIS_URL")
+        self.assertEqual(code, 0, err)
+        values = read_env_file(self.target)
+        self.assertGreaterEqual(len(values["STRIPE_SECRET_KEY"]), 43)
+        self.assertGreaterEqual(len(values["REDIS_URL"]), 43)
+        self.assertNotIn("STRIPE_SECRET_KEY", json.loads(out)["third_party_empty"])
+
+    def test_shape_draws_from_the_alphabet_with_the_length_and_prefix_and_is_allowed_for_sensitive_names(self):
+        self.project()
+        code, out, err = self.env("--shape", "JWT_SECRET=hex:32", "--shape", "SESSION_SALT=base32:24:app_", "--shape", "PIN_CODE=digits:6", "--shape", "API_KEY=base62:40", "--shape", "COOKIE_SECRET=urlsafe:64:x-")
+        self.assertEqual(code, 0, err)
+        values = read_env_file(self.target)
+        self.assertRegex(values["JWT_SECRET"], r"\A[0-9a-f]{32}\Z")
+        self.assertRegex(values["SESSION_SALT"], r"\Aapp_[A-Z2-7]{24}\Z")
+        self.assertRegex(values["PIN_CODE"], r"\A[0-9]{6}\Z")
+        self.assertRegex(values["API_KEY"], r"\A[A-Za-z0-9]{40}\Z")
+        self.assertRegex(values["COOKIE_SECRET"], r"\Ax-[A-Za-z0-9_-]{64}\Z")
+        report = json.loads(out)
+        self.assertEqual(sorted(report["shaped"]), ["API_KEY", "COOKIE_SECRET", "JWT_SECRET", "PIN_CODE", "SESSION_SALT"])
+        self.assertNotIn("JWT_SECRET", report["generated"])
+        for value in values.values():
+            if value:
+                self.assertNotIn(value, out + err)
+        self.assertEqual(self.env("--set", "JWT_SECRET=x", "--force")[0], 4)           # --set keeps refusing a sensitive name
+
+    def test_shape_values_differ_between_runs(self):
+        self.project()
+        self.assertEqual(self.env("--shape", "JWT_SECRET=hex:32")[0], 0)
+        first = read_env_file(self.target)["JWT_SECRET"]
+        self.assertEqual(self.env("--shape", "JWT_SECRET=hex:32", "--force")[0], 0)
+        self.assertNotEqual(first, read_env_file(self.target)["JWT_SECRET"])
+
+    def test_bad_specs_and_a_name_in_two_options_exit_2_and_write_nothing(self):
+        self.project()
+        for args in (("--shape", "X"), ("--shape", "X=hex"), ("--shape", "X=hex:abc"), ("--shape", "X=octal:12"), ("--shape", "X=hex:5"), ("--shape", "X=hex:257"), ("--shape", "X=hex:8:%s" % ("p" * 17)),
+                     ("--shape", "X=hex:8:a b"), ("--shape", "X=hex:8:a:b"), ("--shape", "1X=hex:8"), ("--generate", "1X"), ("--generate", "A-B"), ("--shape", "X=HEX:8"),
+                     ("--generate", "X", "--generate", "X"), ("--generate", "X", "--shape", "X=hex:8"), ("--shape", "X=hex:8", "--shape", "X=hex:9"), ("--set", "X=1", "--generate", "X"),
+                     ("--set", "X=1", "--shape", "X=hex:8")):
+            code, out, err = self.env(*args)
+            self.assertEqual(code, 2, (args, err))
+            self.assertFalse(self.target.exists(), args)
+
+    def test_a_shape_that_always_looks_like_a_live_credential_is_redrawn_then_refused(self):
+        self.project()
+        draws = []
+
+        def always_live(value):
+            draws.append(value)
+            return True
+        with mock.patch.object(secrets_scrub, "production_shaped", always_live):
+            code, out, err = self.env("--shape", "PIN_CODE=digits:6")
+        self.assertEqual(code, 2, err)
+        self.assertEqual(len(draws), pilot_env.SHAPE_REDRAWS)
+        self.assertFalse(self.target.exists())
+        for value in draws:
+            self.assertNotIn(value, out + err)
+
+    def test_a_shape_that_looks_live_once_is_drawn_again(self):
+        self.project()
+        calls = []
+        real = secrets_scrub.production_shaped
+
+        def first_is_live(value):
+            calls.append(value)
+            return len(calls) == 1 or real(value)
+        with mock.patch.object(secrets_scrub, "production_shaped", first_is_live):
+            code, out, err = self.env("--shape", "PIN_CODE=digits:6")
+        self.assertEqual(code, 0, err)
+        self.assertNotEqual(read_env_file(self.target)["PIN_CODE"], calls[0])
+
+    def test_a_prefix_that_makes_every_value_live_shaped_is_refused_without_naming_the_value(self):
+        self.project()
+        stem = "sk_" + "live_"
+        code, out, err = self.env("--shape", "PIN_CODE=base62:30:%s" % stem)
+        self.assertEqual(code, 2, err)
+        self.assertFalse(self.target.exists())
+
+    def test_without_the_new_options_the_report_has_the_two_new_groups_empty(self):
+        self.project()
+        code, out, err = self.env()
+        self.assertEqual(code, 0, err)
+        report = json.loads(out)
+        self.assertEqual((report["generated_explicit"], report["shaped"]), ([], []))
 
 
 class AuditTests(Base):
