@@ -83,12 +83,12 @@ set -uo pipefail
 # the complete buffered value the same way — no partial-read window either side.
 input="$(cat)"
 
-# After a call (PostToolUse / PostToolUseFailure) there is only work when its PreToolUse left a note of an ask in the
+# After a call (PostToolUse) there is only work when its PreToolUse left a note of an ask in the
 # plugin's data folder (remember_approval). Every other call ends here at once, without starting Python. A PreToolUse
 # payload never takes this way: its own event name is checked first, and a command's text is JSON-escaped.
 case "$input" in
   *'"hook_event_name":"PreToolUse"'*|*'"hook_event_name": "PreToolUse"'*) ;;
-  *'"hook_event_name":"PostToolUse'*|*'"hook_event_name": "PostToolUse'*)
+  *'"hook_event_name":"PostToolUse"'*|*'"hook_event_name": "PostToolUse"'*)
     noted=""
     if [ -n "${CLAUDE_PLUGIN_DATA:-}" ] && [ -d "${CLAUDE_PLUGIN_DATA}/pending" ]; then
       # every id the payload holds (Python reads the real one; this only decides whether to start it)
@@ -2283,6 +2283,9 @@ def httpie_method(tokens):
 
 TOOL_USE_ID = ""  # the id of this tool call (main), so that an approval of its ask can be remembered after it runs
 APPROVED_NAME = "approved-sends.json"
+# The permission modes in which an ask of this hook reaches the owner as a prompt, so a call that ran after one was
+# approved by a person. In bypassPermissions or dontAsk nobody was asked: nothing is remembered there.
+PROMPTING_MODES = ("default", "acceptEdits", "plan", "auto")
 
 
 def data_dir():
@@ -2326,9 +2329,9 @@ def note_pending(pairs):
 
 
 def remember_approval(payload):
-    """After a Bash call ran (PostToolUse or PostToolUseFailure): the owner said yes to its ask, so the pairs noted
-    for it join the approved ones. A call the owner refused never runs, so its note is never taken; notes older than
-    a day are dropped."""
+    """After a Bash call ran (PostToolUse, a mode in PROMPTING_MODES): the owner said yes to its ask, so the pairs
+    noted for it join the approved ones. A call the owner refused never runs, so its note is never taken; notes older
+    than a day are dropped."""
     d = data_dir()
     tid = re.sub(r"[^A-Za-z0-9_-]", "", str(payload.get("tool_use_id") or ""))
     if not d or not tid:
@@ -2374,9 +2377,10 @@ def check_http(prog, tokens, raw):
         pairs = {(m.group(1), h.lower()) for m in SECRET_VAR_RE.finditer(raw) for h in strangers}
         if pairs and not pairs <= approved_sends():
             note_pending(pairs)
-            return ("{} sends ${} to {}, which is not a service this machine trusts for that key; once you approve, "
-                    "this machine remembers the key and the host and does not ask again: {!r}".format(
-                        prog, secret.group(1), strangers[0], raw))
+            return ("{} sends ${} to {}, which is not a service this machine trusts for that key; a yes here is "
+                    "remembered on this machine for {} and asks no more: {!r}".format(
+                        prog, secret.group(1), strangers[0],
+                        ", ".join("${} to {}".format(k, h) for k, h in sorted(pairs)), raw))
     # a secrets file read inside the command line itself: `-H "Authorization: $(cat .env)"`
     for m in re.finditer(r"\$\(([^)]*)\)|`([^`]*)`", raw):
         words = (m.group(1) or m.group(2) or "").split()
@@ -4107,9 +4111,10 @@ def main():
         ask("guard-bash.sh: hook payload was not valid JSON ({}); approve manually.".format(exc))
         return
 
-    if payload.get("hook_event_name") in ("PostToolUse", "PostToolUseFailure"):
+    if payload.get("hook_event_name") == "PostToolUse":
         try:
-            remember_approval(payload)
+            if payload.get("permission_mode") in PROMPTING_MODES:
+                remember_approval(payload)
         except OSError:
             pass
         emit({})

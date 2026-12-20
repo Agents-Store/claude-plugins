@@ -9,12 +9,13 @@ Fixes, corrections and discoveries made while using this plugin. Newest first.
 coded for one owner, and a list in a project file could be widened by any repository; the per-machine option
 `trusted_api_hosts` needs the owner to edit settings for every new service.
 **Fix:** the guard remembers the owner's yes. When it asks about a key and a host, it writes the pair under the tool
-call's id in its data folder (`CLAUDE_PLUGIN_DATA`); the same hook, registered for PostToolUse and PostToolUseFailure,
-sees that the call ran (so the owner approved it) and adds the pair to `approved-sends.json` there. The next send of
-that key to that host passes; another key, another host, or the pair next to an unapproved key still asks. A refused
-call never runs, so its note is dropped after a day. The data folder lies under Claude Code's plugins folder, which the
-guards already protect: a Bash or file write there asks (tested). After every other call the wrapper exits before
-starting Python.
+call's id in its data folder (`CLAUDE_PLUGIN_DATA`); the same hook, registered for PostToolUse, sees that the call ran
+in a mode where its ask reached a person (default, acceptEdits, plan, auto; never bypassPermissions or dontAsk), so the
+owner approved it, and adds the pair to `approved-sends.json` there. The ask names every pair a yes will remember. The
+next send of that key to that host passes; another key, another host, or the pair next to an unapproved key still asks.
+A refused call never runs and a failed run is not read as a yes; such a note is dropped after a day. The data folder
+lies under Claude Code's plugins folder, which the guards already protect: a Bash or file write there asks (tested).
+After every other call the wrapper exits before starting Python.
 **Asked by:** the owner (2026-12-19): «я ж не буду постоянно говорить что доверено что нет? … зачем хардкодить».
 
 ## 2026-12-17 — hooks (1.1.1): docker stop on another daemon was judged by this machine's containers

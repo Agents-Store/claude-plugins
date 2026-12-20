@@ -498,6 +498,8 @@ mutant $B guard-bash.sh "m: the ask leaves a note" '        os.replace(tmp, os.p
 mutant $B guard-bash.sh "m: the hook after the call remembers" '            remember_approval(payload)' '            pass'
 mutant $B guard-bash.sh "m: the note is taken after the call" '            if path == note or time.time() - os.path.getmtime(path) > 86400:' '            if time.time() - os.path.getmtime(path) > 86400:'
 mutant $B guard-bash.sh "m: the quick exit only without a note" '        [ -f "${CLAUDE_PLUGIN_DATA}/pending/$tid.json" ] && noted=1' '        true'
+mutant $B guard-bash.sh "m: only a prompting mode remembers" '            if payload.get("permission_mode") in PROMPTING_MODES:' '            if True:'
+mutant $B guard-bash.sh "m: the ask names every pair" '", ".join("${} to {}".format(k, h) for k, h in sorted(pairs))' '"${} to {}".format(*sorted(pairs)[0])'
 wait
 for v in $(seq 1 "$n"); do cat "$D/$v.verdict"; done
 # grep reads the files itself: `! cat … | grep -q` exited 0 when grep stopped early and cat died of SIGPIPE (pipefail)
