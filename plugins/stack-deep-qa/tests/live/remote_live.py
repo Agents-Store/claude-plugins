@@ -60,6 +60,7 @@ CHROMIUM_LIBS = ("libnss3", "libatk1.0-0t64", "libatk-bridge2.0-0t64", "libcups2
 LOOPBACK = ".".join(("127", "0", "0", "1"))
 SERVICES = ("web", "api", "mcp", "miniapp")
 MCP_NAME = "demo-http"
+FIXTURE_TOOLS = ("echo", "total")      # the tools the http MCP fixture serves (`fixtures/remote_project/srv/fixture.py`)
 GIT_ENV = {"GIT_AUTHOR_NAME": "Demo", "GIT_AUTHOR_EMAIL": "demo@example.test", "GIT_COMMITTER_NAME": "Demo", "GIT_COMMITTER_EMAIL": "demo@example.test",
            "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0"}
 
@@ -198,6 +199,45 @@ def last_json(text: str) -> Dict[str, Any]:
         if isinstance(value, dict):
             return value
     return {}
+
+
+def _names_in(tools_text: str) -> List[str]:
+    """The tool names of `inventory/tools.json` (`{"tools": [{"name": ...}]}`); an empty list for anything else."""
+    try:
+        document = json.loads(tools_text or "")
+    except ValueError:
+        return []
+    items = document.get("tools") if isinstance(document, dict) else None
+    return [str(item["name"]) for item in items if isinstance(item, dict) and isinstance(item.get("name"), str)] if isinstance(items, list) else []
+
+
+def check_inventory(inventory: "subprocess.CompletedProcess[str]", tools_file: "subprocess.CompletedProcess[str]", expect: Sequence[str] = FIXTURE_TOOLS) -> List[str]:
+    """The tool names of the inventory, or a `StepFailed` that says what it found. `mcp_cmd.py inventory` prints a JSON summary (status, counts, failures, the folder) and writes the names
+    to `tools.json`: the names are read from that file (`tools_file` is the output of `cat` on it), never searched for in the summary."""
+    summary = last_json(inventory.stdout)
+    names = _names_in(tools_file.stdout) if tools_file.returncode == 0 else []
+    missing = [name for name in expect if name not in names]
+    problems = []
+    if inventory.returncode != 0:
+        problems.append("exit %s" % inventory.returncode)
+    status = summary.get("status") or "unknown"
+    if status != "ran":
+        problems.append("the summary says it did not run")
+    if summary.get("failures"):
+        problems.append("failures: %s" % tail(json.dumps(summary["failures"]), 300))
+    if tools_file.returncode != 0:
+        problems.append("tools.json: exit %s: %s" % (tools_file.returncode, tail(tools_file.stderr or tools_file.stdout, 150)))
+    if missing:
+        problems.append("missing tools: %s" % ", ".join(missing))
+    if problems:
+        raise StepFailed("step 'mcp-inventory': the inventory does not name the fixture's tools (%s); status %s; found: %s; counts: %s; stderr: %s"
+                         % ("; ".join(problems), status, ", ".join(names) or "none", json.dumps(summary.get("counts")), tail(inventory.stderr, 200) or "(empty)"))
+    return names
+
+
+def attempt_failure(step: str, what: str, done: "subprocess.CompletedProcess[str]", exit_code: Any) -> "StepFailed":
+    """The failure of a fixture run whose own report said it did not pass: the exit it reported and the end of what the command printed (its report and log paths are in there)."""
+    return StepFailed("step '%s': %s exited %s; command exit %s; output tail: %s" % (step, what, exit_code, done.returncode, tail((done.stdout or "") + "\n" + (done.stderr or ""), 400)))
 
 
 # ---------------------------------------------------------------- this machine's ports and containers
@@ -463,6 +503,10 @@ class Commands:
     def mcp_inventory(self) -> List[str]:
         return _py("mcp-qa", "mcp_cmd.py", "inventory", "--run", self.run, "--target", "mcp:" + MCP_NAME)
 
+    def mcp_tools_file(self) -> List[str]:
+        """The file `mcp_cmd.py inventory` writes the tools to (it prints only a summary), as a path inside the project, built from the run id here and never from the machine's text."""
+        return ["cat", ".deep-qa/runs/%s/mcp/inventory/tools.json" % self.run]
+
     def mcp_probe(self, klass: str) -> List[str]:
         return _py("mcp-qa", "mcp_probe.py", "run", "--run", self.run, "--class", klass, "--target", "mcp:" + MCP_NAME)
 
@@ -722,19 +766,33 @@ def core_session(cli: RemoteCli, steps: Steps, root: Path, lease_id: str, *, wor
         need(cli.exec(commands.confirm()), "confirm-scope")
     with steps("status"):
         out.status = last_json(need(cli.status(), "status").stdout)
+    failures: List[StepFailed] = []
     if work is not None:
-        work(out, commands)
-    with steps("report"):
-        need(cli.exec(commands.report()), "report")
-    with steps("pull"):
-        done = need(cli.pull(out.remote_run), "pull")
-        out.pull = last_json(done.stdout)
-        ledger_ok = bool(isinstance(out.pull.get("ledger"), dict) and out.pull["ledger"].get("ok"))
-        if not (out.pull.get("complete") and ledger_ok):
-            raise StepFailed("step 'pull': the pulled run is not complete or its ledger does not verify")
-        folder = root / str(out.pull.get("dir") or "x")
-        if not folder.is_dir() or not any(folder.rglob("report.md")):
-            raise StepFailed("step 'pull': the pulled run has no report.md")
+        try:
+            work(out, commands)
+        except StepFailed as exc:                                                                           # the report and the pull still run: what the run left is the evidence of the failure
+            failures.append(exc)
+    try:
+        with steps("report"):
+            need(cli.exec(commands.report()), "report")
+    except StepFailed as exc:
+        failures.append(exc)
+    try:
+        with steps("pull"):
+            done = need(cli.pull(out.remote_run), "pull")
+            out.pull = last_json(done.stdout)
+            ledger_ok = bool(isinstance(out.pull.get("ledger"), dict) and out.pull["ledger"].get("ok"))
+            if not (out.pull.get("complete") and ledger_ok):
+                raise StepFailed("step 'pull': the pulled run is not complete or its ledger does not verify")
+            folder = root / str(out.pull.get("dir") or "x")
+            if not folder.is_dir() or not any(folder.rglob("report.md")):
+                raise StepFailed("step 'pull': the pulled run has no report.md")
+    except StepFailed as exc:
+        failures.append(exc)
+    if len(failures) == 1:
+        raise failures[0]
+    if failures:
+        raise StepFailed("%d failures:\n%s" % (len(failures), "\n".join("- " + str(f) for f in failures)))
     return out
 
 
@@ -766,34 +824,54 @@ def make_work(cli: RemoteCli, steps: Steps) -> Callable[[Session, Commands], Non
             with steps("ports"):
                 ports = parse_ports(ex("ports", cmds.ports()).stdout)
             base = {name: "http://%s:%d" % (LOOPBACK, port) for name, port in ports.items()}
-            with steps("web-fixture"):
-                ex("web-fixture-init", cmds.pw_init(base["web"]))
-                ex("web-fixture-spec", cmds.copy_spec("web-fixture.spec.ts"))
-                ex("web-fixture-node", cmds.add_node())
-                ex("web-fixture-flow", cmds.add_flow("web-fixture"))
-                attempt = (last_json(ex("web-fixture-test", cmds.pw_test("web-fixture"), timeout=900.0).stdout).get("attempts") or [{}])[0]
-                if attempt.get("exit") != 0:
-                    raise StepFailed("step 'web-fixture': the Playwright run exited %s" % attempt.get("exit"))
-            with steps("api-fixture"):
-                reply = last_json(ex("api-fixture", cmds.hurl(base["api"]), timeout=900.0).stdout)
-                if reply.get("exit") != 0:
-                    raise StepFailed("step 'api-fixture': Hurl exited %s" % reply.get("exit"))
-            with steps("mcp-http-target"):
+
+            def web_fixture() -> None:
+                with steps("web-fixture"):
+                    ex("web-fixture-init", cmds.pw_init(base["web"]))
+                    ex("web-fixture-spec", cmds.copy_spec("web-fixture.spec.ts"))
+                    ex("web-fixture-node", cmds.add_node())
+                    ex("web-fixture-flow", cmds.add_flow("web-fixture"))
+                    ran = ex("web-fixture-test", cmds.pw_test("web-fixture"), timeout=900.0)
+                    attempt = (last_json(ran.stdout).get("attempts") or [{}])[0]
+                    if attempt.get("exit") != 0:
+                        raise attempt_failure("web-fixture", "the Playwright run", ran, attempt.get("exit"))
+
+            def api_fixture() -> None:
+                with steps("api-fixture"):
+                    ran = ex("api-fixture", cmds.hurl(base["api"]), timeout=900.0)
+                    reply = last_json(ran.stdout)
+                    if reply.get("exit") != 0:
+                        raise attempt_failure("api-fixture", "Hurl", ran, reply.get("exit"))
+
+            def mcp_target() -> None:
+                with steps("mcp-http-target"):
+                    try:
+                        ex("mcp-up", cmds.mcp_up(), timeout=900.0)
+                        inventory = cli.exec(cmds.mcp_inventory(), timeout=900.0)                    # not `ex`: a failed inventory's summary says why, and the check prints it
+                        check_inventory(inventory, cli.exec(cmds.mcp_tools_file(), timeout=120.0))
+                        for klass in ("auth-boundary", "dns-rebinding"):
+                            ex("mcp-probe-" + klass, cmds.mcp_probe(klass), timeout=900.0)
+                    finally:
+                        ex("mcp-down", cmds.mcp_down(), timeout=600.0)
+
+            def mini_app() -> None:
+                with steps("mini-app"):
+                    ex("mini-app-write", cmds.miniapp_write(base["miniapp"]), timeout=600.0)
+                    ex("mini-app-flow", cmds.add_flow("tg-miniapp-direct-link"))
+                    ran = ex("mini-app-test", cmds.pw_test("tg-miniapp-direct-link"), timeout=900.0)
+                    attempt = (last_json(ran.stdout).get("attempts") or [{}])[0]
+                    if attempt.get("exit") != 0:
+                        raise attempt_failure("mini-app", "the browser run", ran, attempt.get("exit"))
+                    ex("mini-app-collect", cmds.miniapp_collect(), timeout=600.0)
+
+            problems: List[str] = []
+            for target_step in (web_fixture, api_fixture, mcp_target, mini_app):                      # independent of each other: one that fails does not hide the rest
                 try:
-                    ex("mcp-up", cmds.mcp_up(), timeout=900.0)
-                    if "echo" not in ex("mcp-inventory", cmds.mcp_inventory(), timeout=900.0).stdout:
-                        raise StepFailed("step 'mcp-inventory': the inventory does not name the fixture's tools")
-                    for klass in ("auth-boundary", "dns-rebinding"):
-                        ex("mcp-probe-" + klass, cmds.mcp_probe(klass), timeout=900.0)
-                finally:
-                    ex("mcp-down", cmds.mcp_down(), timeout=600.0)
-            with steps("mini-app"):
-                ex("mini-app-write", cmds.miniapp_write(base["miniapp"]), timeout=600.0)
-                ex("mini-app-flow", cmds.add_flow("tg-miniapp-direct-link"))
-                attempt = (last_json(ex("mini-app-test", cmds.pw_test("tg-miniapp-direct-link"), timeout=900.0).stdout).get("attempts") or [{}])[0]
-                if attempt.get("exit") != 0:
-                    raise StepFailed("step 'mini-app': the browser run exited %s" % attempt.get("exit"))
-                ex("mini-app-collect", cmds.miniapp_collect(), timeout=600.0)
+                    target_step()
+                except StepFailed as exc:
+                    problems.append(str(exc))
+            if problems:
+                raise StepFailed("%d target step%s failed:\n- %s" % (len(problems), "" if len(problems) == 1 else "s", "\n- ".join(problems)))
         except BaseException as exc:
             failure = exc
             raise

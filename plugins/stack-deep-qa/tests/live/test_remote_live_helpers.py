@@ -551,8 +551,11 @@ class StubCli:
 
 
 PORTS_OUT = json.dumps({"services": {s: {"8080": 41000 + i} for i, s in enumerate(rl.SERVICES)}})
+INVENTORY_SUMMARY = {"tool": "inspector", "out": ".deep-qa/runs/%s/mcp/inventory" % RUN, "era": "modern", "protocol_version": "2025-06-18", "calls": 5,
+                     "counts": {"tools": 2, "resources": 0, "prompts": 0}, "skipped": {}, "failures": [], "status": "ran"}          # what `mcp_cmd.py inventory` prints: a summary, never the tool names
+TOOLS_FILE = {"schema": 1, "kind": "tools", "era": "modern", "tools": [{"name": "echo", "description": "Return the text."}, {"name": "total", "description": "Sum."}], "complete": True}
 WORK_ANSWERS = {"sandbox.py ports": done(0, PORTS_OUT), "pw_project.py test": done(0, json.dumps({"attempts": [{"exit": 0}]})), "api_cmd.py hurl": done(0, json.dumps({"exit": 0})),
-                "inventory": done(0, json.dumps({"tools": ["echo", "total"]}))}
+                "mcp_cmd.py inventory": done(0, json.dumps(INVENTORY_SUMMARY)), "inventory/tools.json": done(0, json.dumps(TOOLS_FILE))}
 
 
 class Work(unittest.TestCase):
@@ -602,7 +605,7 @@ class Work(unittest.TestCase):
         cli, steps, lines = self.run_work({"api_cmd.py hurl": done(0, json.dumps({"exit": 3}))}, "step 'api-fixture'")
         self.assertIn("sandbox.py down", self.verbs(cli))
         self.assertIn("sandbox-down", steps.names())
-        cli, _s, _l = self.run_work({"inventory": done(0, "{}")}, "step 'mcp-inventory'")
+        cli, _s, _l = self.run_work({"mcp_cmd.py inventory": done(0, "{}")}, "step 'mcp-inventory'")
         self.assertIn("mcp_cmd.py down", self.verbs(cli))                        # the target comes down even when the inventory failed
         self.assertIn("sandbox.py down", self.verbs(cli))
 
@@ -622,6 +625,87 @@ class Work(unittest.TestCase):
     def test_a_cleanup_failure_after_another_failure_does_not_hide_the_first(self):
         answers = {"api_cmd.py hurl": done(0, json.dumps({"exit": 3})), "sandbox.py down": done(4, "", "down failed")}
         self.run_work(answers, "step 'api-fixture'")
+
+    # ---- live run 2: the inventory prints a summary and writes the tool names to tools.json; the old check looked for "echo" in the summary and failed a good run
+
+    def test_the_inventory_is_read_from_the_file_the_command_writes_not_from_what_it_prints(self):
+        cli, _steps, _lines = self.run_work({})
+        reads = [c for c in cli.calls if c[:1] == ["cat"]]
+        self.assertEqual(reads, [["cat", ".deep-qa/runs/%s/mcp/inventory/tools.json" % RUN]])                 # the path is built here, never taken from the machine's own text
+        self.assertEqual(rl.Commands(RUN).mcp_tools_file(), reads[0])
+
+    def test_the_inventory_check_names_what_was_found_and_what_is_missing(self):
+        good = rl.check_inventory(done(0, json.dumps(INVENTORY_SUMMARY)), done(0, json.dumps(TOOLS_FILE)))
+        self.assertEqual(good, ["echo", "total"])
+        only_echo = {**TOOLS_FILE, "tools": TOOLS_FILE["tools"][:1]}
+        with self.assertRaises(rl.StepFailed) as caught:
+            rl.check_inventory(done(0, json.dumps(INVENTORY_SUMMARY)), done(0, json.dumps(only_echo)))
+        text = str(caught.exception)
+        for needle in ("step 'mcp-inventory'", "total", "found: echo", "status ran"):
+            self.assertIn(needle, text)
+
+    def test_a_summary_that_only_mentions_echo_is_not_a_pass(self):                                           # the old check was `"echo" in stdout`
+        summary = {**INVENTORY_SUMMARY, "out": "/x/echo/inventory", "counts": {"tools": 0}}
+        with self.assertRaises(rl.StepFailed) as caught:
+            rl.check_inventory(done(0, json.dumps(summary)), done(0, json.dumps({**TOOLS_FILE, "tools": []})))
+        self.assertIn("found: none", str(caught.exception))
+
+    def test_an_inventory_that_failed_says_why(self):
+        summary = {**INVENTORY_SUMMARY, "status": "failed", "failures": [{"method": "tools/list", "status": "unreachable", "exit": 4, "call": 2, "reason": "connect refused"}]}
+        with self.assertRaises(rl.StepFailed) as caught:
+            rl.check_inventory(done(4, json.dumps(summary), "inspector: connection refused"), done(0, json.dumps(TOOLS_FILE)))
+        text = str(caught.exception)
+        for needle in ("exit 4", "status failed", "unreachable", "connect refused", "connection refused"):
+            self.assertIn(needle, text)
+
+    def test_a_tools_file_that_cannot_be_read_says_so(self):
+        for tools in (done(1, "", "cat: no such file"), done(0, "not json"), done(0, json.dumps({"tools": "x"})), done(0, json.dumps([1]))):
+            with self.subTest(tools.stdout or tools.stderr):
+                with self.assertRaises(rl.StepFailed) as caught:
+                    rl.check_inventory(done(0, json.dumps(INVENTORY_SUMMARY)), tools)
+                self.assertIn("step 'mcp-inventory'", str(caught.exception))
+                self.assertIn("found: none", str(caught.exception))
+
+    def test_the_machines_address_is_hidden_in_what_a_failed_check_prints(self):
+        steps = rl.Steps(hide=["203.0.113.9", "demo"], out=lambda text: None)
+        cli = StubCli({**WORK_ANSWERS, "mcp_cmd.py inventory": done(4, "", "cannot reach 203.0.113.9 as demo")})
+        with self.assertRaises(rl.StepFailed) as caught:
+            rl.make_work(cli, steps)(rl.Session(), rl.Commands(RUN))
+        self.assertNotIn("203.0.113.9", str(caught.exception))
+        self.assertIn("<lease-host>", str(caught.exception))
+
+    def test_every_independent_target_step_runs_whatever_an_earlier_one_did(self):
+        for failing, others in (("api_cmd.py hurl", ("mcp-http-target", "mini-app")), ("pw_project.py test", ("api-fixture", "mcp-http-target"))):
+            with self.subTest(failing):
+                answers = {failing: done(0, json.dumps({"exit": 3, "attempts": [{"exit": 3}]}))}
+                cli, steps, _lines = self.run_work(answers, "step '")
+                for name in others:
+                    self.assertIn(name, steps.names())
+                self.assertIn("sandbox-down", steps.names())
+                self.assertEqual(self.verbs(cli)[-1], "status")
+
+    def test_all_the_failures_are_listed_at_the_end(self):
+        answers = {"pw_project.py test": done(0, json.dumps({"attempts": [{"exit": 1}]})), "api_cmd.py hurl": done(0, json.dumps({"exit": 3})),
+                   "mcp_cmd.py inventory": done(0, json.dumps({**INVENTORY_SUMMARY, "status": "failed"}))}
+        cli, steps, _lines = self.run_work(answers, "4 target steps failed")
+        for name in ("web-fixture", "api-fixture", "mcp-http-target", "mini-app", "sandbox-down"):
+            self.assertIn(name, steps.names())
+        try:
+            rl.make_work(StubCli({**WORK_ANSWERS, **answers}), rl.Steps(out=lambda text: None))(rl.Session(), rl.Commands(RUN))
+        except rl.StepFailed as exc:
+            for needle in ("step 'web-fixture'", "step 'api-fixture'", "step 'mcp-inventory'", "step 'mini-app'"):
+                self.assertIn(needle, str(exc))
+        verbs = self.verbs(cli)
+        self.assertIn("mcp_cmd.py down", verbs)                                                                # the target and the sandbox come down once, as before
+        self.assertEqual(verbs.count("sandbox.py down"), 1)
+
+    def test_a_failed_fixture_run_prints_its_exit_code_and_the_end_of_its_output(self):
+        out = "noise\n" * 100 + json.dumps({"attempts": [{"n": 1, "exit": 7, "log": "results/web-fixture-1.log"}]})
+        with self.assertRaises(rl.StepFailed) as caught:
+            rl.make_work(StubCli({**WORK_ANSWERS, "pw_project.py test": done(0, out)}), rl.Steps(out=lambda text: None))(rl.Session(), rl.Commands(RUN))
+        text = str(caught.exception)
+        self.assertIn("exited 7", text)
+        self.assertIn("web-fixture-1.log", text)
 
     def test_a_port_the_sandbox_did_not_publish_stops_before_any_fixture_runs(self):
         cli, _steps, _lines = self.run_work({"sandbox.py ports": done(0, json.dumps({"services": {}}))}, "step 'ports'")
@@ -654,6 +738,58 @@ class CoreSession(unittest.TestCase):
         self.assertTrue(session.pull["complete"] and session.pull["ledger"]["ok"])
         self.assertTrue((root / session.pull["dir"]).is_dir())
         self.assertNotEqual(session.remote_run, run_id)
+
+    def test_report_and_pull_still_run_after_a_failed_work_and_its_failure_is_raised_last(self):
+        class Cli(StubCli):
+            def push(self, root):
+                return done(0, "{}")
+
+            def pull(self, run):
+                return done(0, json.dumps({"complete": True, "ledger": {"ok": True}, "dir": "x"}))
+        cli = Cli({"getent": done(0, "bash\n"), "new-run": done(0, json.dumps({"run_id": RUN})), "status": done(0, "{}")})
+        steps = rl.Steps(out=lambda text: None)
+
+        def work(session, commands):
+            with steps("api-fixture"):
+                raise rl.StepFailed("step 'api-fixture': demo failure")
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "x").mkdir()
+            (Path(tmp) / "x" / "report.md").write_text("r")
+            with self.assertRaises(rl.StepFailed) as caught:
+                rl.core_session(cli, steps, Path(tmp), "lease-1a2b3c4d", work=work)
+        self.assertEqual(steps.names()[-3:], ["api-fixture", "report", "pull"])
+        self.assertIn("demo failure", str(caught.exception))
+        self.assertNotIn("step 'pull'", str(caught.exception))                                                   # the pull itself was fine: it is not listed as a failure
+
+    def test_a_failed_pull_after_a_failed_work_lists_both(self):
+        class Cli(StubCli):
+            def push(self, root):
+                return done(0, "{}")
+
+            def pull(self, run):
+                return done(0, "{}")
+        cli = Cli({"getent": done(0, "bash\n"), "new-run": done(0, json.dumps({"run_id": RUN})), "status": done(0, "{}")})
+
+        def work(session, commands):
+            raise rl.StepFailed("step 'web-fixture': demo failure")
+        with self.assertRaises(rl.StepFailed) as caught:
+            rl.core_session(cli, rl.Steps(out=lambda text: None), Path("."), "lease-1a2b3c4d", work=work)
+        text = str(caught.exception)
+        self.assertIn("demo failure", text)
+        self.assertIn("step 'pull'", text)
+
+    def test_an_interrupt_in_the_work_is_not_swallowed(self):
+        class Cli(StubCli):
+            def push(self, root):
+                return done(0, "{}")
+        cli = Cli({"getent": done(0, "bash\n"), "new-run": done(0, json.dumps({"run_id": RUN})), "status": done(0, "{}")})
+
+        def work(session, commands):
+            raise KeyboardInterrupt()
+        steps = rl.Steps(out=lambda text: None)
+        with self.assertRaises(KeyboardInterrupt):
+            rl.core_session(cli, steps, Path("."), "lease-1a2b3c4d", work=work)
+        self.assertNotIn("report", steps.names())
 
     def test_the_login_shell_step_is_there_unless_the_fake_leaves_it_out(self):
         class Cli(StubCli):
