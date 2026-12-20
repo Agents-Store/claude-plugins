@@ -531,13 +531,24 @@ def _parse_binary(value: Any, problems: List[str]) -> Optional[str]:
 
 
 def _parse_port(value: Any, problems: List[str]) -> Optional[int]:
+    if isinstance(value, str) and SENTINEL in value:
+        problems.append("port still holds %s: replace it with the port the service listens on" % SENTINEL)
+        return None
     if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 65535:
         problems.append("port must be an integer from 1 to 65535")
         return None
     return value
 
 
+def valid_http_path(value: Any) -> bool:
+    """Whether `value` is a URL path a scope target of kind mcp accepts (the `CHANGE-ME` placeholder as a segment is not one)."""
+    return isinstance(value, str) and _HTTP_PATH_RE.fullmatch(value) is not None and "//" not in value and SENTINEL not in value and ".." not in value.split("/")
+
+
 def _parse_http_path(value: Any, problems: List[str]) -> Optional[str]:
+    if isinstance(value, str) and SENTINEL in value:
+        problems.append("path still holds %s: replace it with the URL path of the endpoint" % SENTINEL)
+        return None
     if not isinstance(value, str) or _HTTP_PATH_RE.fullmatch(value) is None or "//" in value:
         problems.append("path must start with `/` and hold letters, digits and `._~/-` only")
         return None

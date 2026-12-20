@@ -602,6 +602,213 @@ class Plan5Surfaces(unittest.TestCase):                                         
         self.assertFalse((root / ".deep-qa/scope.yml").exists())
 
 
+SDK_IMPORT = 'import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";\n'
+SHOP_PACKAGE = json.dumps({"name": "acme-shop", "dependencies": {"next": "15", "@modelcontextprotocol/sdk": "1"}})
+
+
+def mcp_routes(result):
+    return [s for s in result["surfaces"] if s["framework"] == "mcp-route"]
+
+
+class RouteServedMcp(unittest.TestCase):
+    """A web app may serve an MCP endpoint from a route handler that imports the MCP SDK (the `mcp-route` entry)."""
+
+    def one(self, files):
+        found = mcp_routes(detect(make_project(self, files)))
+        self.assertEqual(len(found), 1, found)
+        return found[0]
+
+    def test_next_app_router_route_file_is_an_http_endpoint_at_its_folder(self):
+        for file, url in (("app/mcp/route.ts", "/mcp"), ("src/app/mcp/route.ts", "/mcp"), ("app/route.js", "/"),
+                          ("src/app/(rpc)/mcp/route.tsx", "/mcp"), ("app/api/[transport]/route.ts", "/api/CHANGE-ME")):
+            with self.subTest(file):
+                e = self.one({"package.json": SHOP_PACKAGE, file: SDK_IMPORT + "export async function POST() {}\n"})
+                self.assertEqual((e["surface"], e["path"], e["ids"]), ("mcp", ".", {"mcp_path": url, "mcp": "acme-shop"}))
+                self.assertEqual(e["evidence"], [{"file": file, "signal": "route:next-app"}])
+
+    def test_the_route_of_a_package_in_a_monorepo_belongs_to_that_package(self):
+        e = self.one({"apps/web/package.json": json.dumps({"name": "web", "dependencies": {"next": "15"}}),
+                      "apps/web/app/mcp/route.ts": SDK_IMPORT, "package.json": '{"name": "root"}'})
+        self.assertEqual((e["path"], e["ids"]), ("apps/web", {"mcp_path": "/mcp", "mcp": "web"}))
+
+    def test_a_route_file_outside_an_app_folder_or_in_a_private_one_is_no_next_route(self):
+        for file in ("server/mcp/route.ts", "app/_internal/route.ts", "app/@slot/route.ts"):
+            with self.subTest(file):
+                self.assertEqual(mcp_routes(detect(make_project(self, {"package.json": SHOP_PACKAGE, file: SDK_IMPORT}))), [])
+
+    def test_pages_router_api_file(self):
+        for file, url in (("pages/api/mcp.ts", "/api/mcp"), ("src/pages/api/mcp/index.js", "/api/mcp"), ("pages/api/rpc/[name].ts", "/api/rpc/CHANGE-ME")):
+            with self.subTest(file):
+                e = self.one({"package.json": SHOP_PACKAGE, file: 'const { Server } = require("@modelcontextprotocol/sdk/server/index.js");\n'})
+                self.assertEqual((e["ids"]["mcp_path"], e["evidence"][0]), (url, {"file": file, "signal": "route:next-pages"}))
+        self.assertEqual(mcp_routes(detect(make_project(self, {"package.json": SHOP_PACKAGE, "pages/mcp.ts": SDK_IMPORT}))), [])   # not under pages/api
+
+    def test_express_hono_and_fastify_files_that_mount_a_path(self):
+        cases = {
+            "express": ('import express from "express";\nconst app = express();\napp.get("/health", (_q, r) => r.send("ok"));\napp.post("/mcp", handler);\n', "/mcp"),
+            "hono": ('import { Hono } from "hono";\nconst app = new Hono();\napp.all("/rpc/mcp", (c) => handler(c));\n', "/rpc/mcp"),
+            "fastify": ('const fastify = require("fastify")();\nfastify.route({ method: "POST", url: "/tools/mcp", handler });\n', "/tools/mcp"),
+        }
+        for framework, (body, url) in cases.items():
+            with self.subTest(framework):
+                e = self.one({"package.json": '{"name": "acme-shop"}', "server/index.ts": SDK_IMPORT + body})
+                self.assertEqual((e["ids"]["mcp_path"], e["evidence"]), (url, [{"file": "server/index.ts", "signal": "route:%s" % framework}]))
+        e = self.one({"package.json": '{"name": "acme-shop"}', "src/main.ts": SDK_IMPORT + 'import { serve } from "@hono/node-server";\nconst app = new Hono();\napp.use("/mcp", h);\n'})
+        self.assertEqual(e["evidence"][0]["signal"], "route:hono")
+
+    def test_a_file_that_mounts_several_paths_none_named_mcp_leaves_the_path_to_the_human(self):
+        e = self.one({"package.json": '{"name": "acme-shop"}', "api.ts": SDK_IMPORT + 'import express from "express";\napp.get("/a", h);\napp.post("/b", h);\n'})
+        self.assertEqual(e["ids"]["mcp_path"], "/CHANGE-ME")
+        e = self.one({"package.json": '{"name": "acme-shop"}', "api.ts": SDK_IMPORT + 'import express from "express";\napp.get("/only", h);\n'})
+        self.assertEqual(e["ids"]["mcp_path"], "/only")
+
+    def test_a_mention_of_the_sdk_is_no_endpoint(self):
+        comment = '// import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";\nexport async function POST() {}\n'
+        block = '/*\nimport { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";\n*/\nexport async function POST() {}\n'
+        quoted = 'const doc = "see @modelcontextprotocol/sdk for the server";\nexport async function POST() {}\n'
+        no_import = 'export async function POST() { return new Response("mcp") }\n'
+        for name, body in (("line comment", comment), ("block comment", block), ("a string", quoted), ("no import", no_import)):
+            with self.subTest(name):
+                files = {"package.json": SHOP_PACKAGE, "app/mcp/route.ts": body, "server.ts": body + 'import express from "express";\napp.post("/mcp", h);\n'}
+                self.assertEqual(mcp_routes(detect(make_project(self, files))), [])
+        no_mount = {"package.json": SHOP_PACKAGE, "server.ts": SDK_IMPORT + 'import express from "express";\nconst app = express();\n'}
+        self.assertEqual(mcp_routes(detect(make_project(self, no_mount))), [])                      # a stdio server that happens to use express: no path, no endpoint
+        self.assertEqual(mcp_routes(detect(make_project(self, {"package.json": SHOP_PACKAGE, "server.ts": 'import express from "express";\napp.post("/mcp", h);\n'}))), [])
+
+    def test_test_files_and_example_folders_are_not_endpoints(self):
+        for file in ("tests/app/mcp/route.ts", "app/mcp/route.test.ts", "examples/app/mcp/route.ts", "src/server.spec.ts"):
+            with self.subTest(file):
+                files = {"package.json": SHOP_PACKAGE, file: SDK_IMPORT + 'import express from "express";\napp.post("/mcp", h);\n'}
+                self.assertEqual(mcp_routes(detect(make_project(self, files))), [])
+
+    def test_the_import_must_be_inside_the_first_16_kib(self):
+        late = "const x = 1;\n" * 2000 + SDK_IMPORT
+        self.assertGreater(len(late), detect_mod.IMPORT_BYTES)
+        self.assertEqual(mcp_routes(detect(make_project(self, {"package.json": SHOP_PACKAGE, "app/mcp/route.ts": late}))), [])
+
+    def test_at_most_max_route_reads_source_files_are_read(self):
+        files = {"package.json": SHOP_PACKAGE, "app/mcp/route.ts": SDK_IMPORT}
+        for n in range(6):
+            files["a%d/x.ts" % n] = "export {}\n"
+        original = detect_mod.MAX_ROUTE_READS
+        detect_mod.MAX_ROUTE_READS = 3
+        self.addCleanup(setattr, detect_mod, "MAX_ROUTE_READS", original)
+        self.assertEqual(mcp_routes(detect(make_project(self, files))), [])                          # the folders are walked breadth first: the route is the fifth read
+
+    def test_the_draft_is_an_http_target_that_waits_for_the_service_and_the_port(self):
+        root = make_project(self, {"package.json": SHOP_PACKAGE, "src/app/mcp/route.ts": SDK_IMPORT})
+        r = run_py(DETECT_PY, "--root", str(root), "--draft", cwd=root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        draft = (root / ".deep-qa/scope.draft.yml").read_text()
+        self.assertIn("    kind: mcp\n    match: acme-shop\n    env: local\n    classes: [observe, mutate, active-scan]\n"
+                      "    transport: http\n    service: CHANGE-ME\n    port: CHANGE-ME\n    path: /mcp\n", draft)
+        self.assertEqual(draft.count("kind: mcp"), 1)                                             # the SDK in package.json names the same server: one target
+        self.assertNotIn("run: [CHANGE-ME]", draft)
+        import scope as scope_mod
+        s = scope_mod.parse_scope(draft, {})
+        named = [e for e in s.errors if "(mcp)" in e]
+        self.assertEqual(sorted(e.split(": ", 1)[1].split(" still")[0] for e in named), ["port", "service"])
+        self.assertTrue(all("CHANGE-ME" in e for e in named), named)
+        done = scope_mod.parse_scope(draft.replace("service: CHANGE-ME", "service: web").replace("port: CHANGE-ME", "port: 3000"), {})
+        self.assertEqual(done.errors, ())
+        mcp = [t for t in done.targets if t.kind == "mcp"][0]
+        self.assertEqual((mcp.transport, mcp.service, mcp.port, mcp.path, mcp.run), ("http", "web", 3000, "/mcp", ()))
+
+    def test_a_dynamic_segment_keeps_the_path_unconfirmed(self):
+        root = make_project(self, {"package.json": SHOP_PACKAGE, "app/api/[transport]/route.ts": SDK_IMPORT})
+        r = run_py(DETECT_PY, "--root", str(root), "--draft", cwd=root)
+        draft = (root / ".deep-qa/scope.draft.yml").read_text()
+        self.assertIn("    path: /api/CHANGE-ME\n", draft)
+        import scope as scope_mod
+        errors = scope_mod.parse_scope(draft.replace("service: CHANGE-ME", "service: web").replace("port: CHANGE-ME", "port: 3000"), {}).errors
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("path still holds CHANGE-ME", errors[0])
+
+    def test_without_a_route_the_draft_is_unchanged(self):
+        import scope as scope_mod
+        text = scope_mod.draft_text({"project": "acme-shop", "surfaces": [{"surface": "mcp", "framework": "mcp-ts", "path": ".", "ids": {"mcp": "acme-mcp"}}]})
+        self.assertIn("    run: [CHANGE-ME]\n    service: CHANGE-ME\n", text)
+        self.assertNotIn("transport", text.split("targets:")[1])
+
+    def test_a_hostile_path_in_the_surfaces_file_is_not_written(self):
+        import scope as scope_mod
+        for bad in ("/a b", "/../x", "x", "/a\nkind: host", "//x", "/" + "a" * 200, 5):
+            text = scope_mod.draft_text({"surfaces": [{"surface": "mcp", "path": ".", "ids": {"mcp": "acme-mcp", "mcp_path": bad}}]})
+            self.assertNotIn("transport", text.split("targets:")[1], bad)
+
+
+SPEC_NEXT = "export async function GET() { return Response.json({ openapi: '3.0.0' }); }\n"
+
+
+def spec_routes(result):
+    return [s for s in result["surfaces"] if s["surface"] == "api" and any(ev["signal"] == "route:openapi" for ev in s["evidence"])]
+
+
+class RouteServedOpenapi(unittest.TestCase):
+    """A route folder or a handler that serves the OpenAPI document is an `api` surface with the evidence `route:openapi`."""
+
+    def one(self, files):
+        found = spec_routes(detect(make_project(self, files)))
+        self.assertEqual(len(found), 1, found)
+        return found[0]
+
+    def test_a_route_folder_named_like_the_document(self):
+        for file, url in (("app/openapi.json/route.ts", "/openapi.json"), ("src/app/api/swagger.json/route.js", "/api/swagger.json"),
+                          ("app/(docs)/openapi.yaml/route.ts", "/openapi.yaml")):
+            with self.subTest(file):
+                e = self.one({"package.json": '{"name": "acme-shop"}', file: SPEC_NEXT})
+                self.assertEqual((e["framework"], e["ids"], e["evidence"]), ("openapi", {"openapi_path": url}, [{"file": file, "signal": "route:openapi"}]))
+
+    def test_a_pages_router_file_named_like_the_document(self):
+        e = self.one({"package.json": '{"name": "acme-shop"}', "pages/api/openapi.json.ts": SPEC_NEXT})
+        self.assertEqual((e["ids"], e["evidence"][0]["signal"]), ({"openapi_path": "/api/openapi.json"}, "route:openapi"))
+        self.assertEqual(spec_routes(detect(make_project(self, {"package.json": "{}", "lib/openapi.json.ts": SPEC_NEXT}))), [])    # not a route
+
+    def test_a_handler_for_the_path(self):
+        cases = {"server.ts": ('app.get("/openapi.json", (_q, r) => r.json(spec));\n', "/openapi.json"),
+                 "api/docs.js": ("router.get('/v1/swagger.json', serve);\n", "/v1/swagger.json"),
+                 "app.py": ('@app.route("/openapi.json")\ndef spec():\n    return {}\n', "/openapi.json"),
+                 "hono.ts": ('const app = new Hono();\napp.all(`/swagger.yaml`, (c) => c.text(y));\n', "/swagger.yaml")}
+        for file, (body, url) in cases.items():
+            with self.subTest(file):
+                e = self.one({"package.json": '{"name": "acme-shop"}', file: body})
+                self.assertEqual((e["ids"], e["evidence"]), ({"openapi_path": url}, [{"file": file, "signal": "route:openapi"}]))
+
+    def test_a_client_a_comment_or_a_mention_is_no_handler(self):
+        py_only = {"python comment": '# @app.route("/openapi.json")\n'}
+        ts_only = {"line comment": '// app.get("/openapi.json", h);\n', "block comment": '/*\napp.get("/openapi.json", h);\n*/\n'}
+        both = {"axios": 'const spec = await axios.get("/openapi.json");\n', "fetch client": 'client.get("/openapi.json");\nrequests.get("/swagger.json")\n',
+                "another path": 'app.get("/docs", h);\napp.get("/openapi", h);\n', "no call": 'const url = "/openapi.json";\n',
+                "a longer name": 'widget("/openapi.json");\n'}
+        cases = [(n, "server.py", b) for n, b in {**py_only, **both}.items()] + [(n, "server.ts", b) for n, b in {**ts_only, **both}.items()]
+        for name, file, body in cases:
+            with self.subTest("%s %s" % (name, file)):
+                self.assertEqual(spec_routes(detect(make_project(self, {"package.json": "{}", file: body}))), [])
+
+    def test_tests_and_examples_are_not_routes(self):
+        for file in ("tests/server.ts", "examples/app/openapi.json/route.ts", "server.test.ts"):
+            with self.subTest(file):
+                self.assertEqual(spec_routes(detect(make_project(self, {"package.json": "{}", file: 'app.get("/openapi.json", h);\n'}))), [])
+
+    def test_the_draft_says_the_document_is_fetched_from_the_running_stack(self):
+        root = make_project(self, {"package.json": '{"name": "acme-shop", "dependencies": {"next": "15"}}', "app/openapi.json/route.ts": SPEC_NEXT})
+        r = run_py(DETECT_PY, "--root", str(root), "--draft", cwd=root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        draft = (root / ".deep-qa/scope.draft.yml").read_text()
+        self.assertIn("# api: a route of the project serves its OpenAPI document at /openapi.json. Fetch it from the running stack at that path; never read it from a file.\n", draft)
+        import scope as scope_mod
+        self.assertEqual(scope_mod.parse_scope(draft, {}).errors, ())                               # a hint is a comment: the scope is still valid
+        plain = make_project(self, {"package.json": '{"dependencies": {"next": "15"}}'})
+        run_py(DETECT_PY, "--root", str(plain), "--draft", cwd=plain)
+        self.assertNotIn("# api:", (plain / ".deep-qa/scope.draft.yml").read_text())
+
+    def test_a_hostile_path_in_the_surfaces_file_is_not_written(self):
+        import scope as scope_mod
+        for bad in ("/a\nkind: host", "x", "/../x", 5, "/a b"):
+            text = scope_mod.draft_text({"surfaces": [{"surface": "api", "path": ".", "ids": {"openapi_path": bad}}]})
+            self.assertNotIn("# api:", text, bad)
+
+
 class Cli(unittest.TestCase):
     def test_cli_writes_cache_and_draft_but_never_scope(self):
         root = make_project(self, {"package.json": '{"dependencies": {"next": "15"}}'})

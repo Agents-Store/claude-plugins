@@ -85,7 +85,7 @@ Statuses: `pending`, `running`, `done`, `skipped`, `failed`, `blocked`. Surfaces
 
 Written by `detect.py --write` (and by `--draft`). `evidence` lists the files and signals that led to
 a surface; `compose` lists compose files found; `truncated` is true when the walk stopped at its file
-limit.
+limit. `ids` holds the names the draft uses: `mcp`, `cli`, `android`, `ios`, and for a route-served endpoint `mcp_path` (the URL path of the MCP endpoint) and `openapi_path` (where a route serves the OpenAPI document).
 
 ```json
 {

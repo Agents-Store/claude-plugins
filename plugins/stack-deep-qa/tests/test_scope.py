@@ -666,6 +666,23 @@ class LaunchSpec(unittest.TestCase):                                            
         self.assertEqual(twice.count("kind: cli"), 1)                              # one target per name, however many entries found it
         self.assertIn("CHANGE-ME", text.split("targets:")[0])                      # the header says what to do with the placeholder
 
+    def test_a_draft_placeholder_in_the_port_or_the_path_is_named(self):
+        target = ("version: 1\ntargets:\n  - id: shop-mcp\n    kind: mcp\n    match: shop-mcp\n    env: local\n    classes: [observe]\n"
+                  "    transport: http\n    service: web\n    port: %s\n    path: %s\n")
+        for port, path, needle in (("CHANGE-ME", "/mcp", "port still holds CHANGE-ME"), ("8080", "/api/CHANGE-ME", "path still holds CHANGE-ME"),
+                                   ("8080", "CHANGE-ME", "path still holds CHANGE-ME")):
+            s = parse_scope(target % (port, path), {})
+            self.assertEqual(s.targets, ())
+            self.assertEqual(len(s.errors), 1, s.errors)
+            self.assertIn("(shop-mcp)", s.errors[0])
+            self.assertIn(needle, s.errors[0])
+        s = parse_scope(target % ("0", "/mcp"), {})
+        self.assertIn("port must be an integer from 1 to 65535", s.errors[0])               # a wrong port keeps its own message
+        self.assertEqual(parse_scope(target % ("8080", "/mcp"), {}).errors, ())
+        self.assertTrue(targets.valid_http_path("/mcp") and targets.valid_http_path("/"))
+        for bad in ("mcp", "/a b", "//x", "/a/../b", "/CHANGE-ME", "", 5, None):
+            self.assertFalse(targets.valid_http_path(bad), bad)
+
     def test_draft_for_a_bot_is_unchanged(self):
         text = draft_text({"project": "acme-shop", "surfaces": [{"surface": "telegram", "framework": "grammy", "path": "bot"}]})
         self.assertIn("  - id: telegram-bot\n    kind: bot\n    match: ${DEEP_QA_BOT_USERNAME}\n    env: local\n    classes: [observe, mutate]\n", text)

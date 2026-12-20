@@ -42,6 +42,11 @@ NOT_PRODUCT_FILES = {"setup.py", "conftest.py", "noxfile.py", "manage.py"}
 MARKER_FILES = {"__main__.py", "cli.py", "main.py"}     # a file that makes a package or a project a program
 IMPORT_BYTES = 16384                       # how far into a Python file the `import argparse` line is looked for
 MAX_ID = 64                                # the longest name a scope target of kind mcp or cli accepts
+MAX_ROUTE_READS = 2000                     # source files whose first IMPORT_BYTES are read for a route (an MCP endpoint, an OpenAPI handler)
+JS_EXTS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts")
+ROUTE_EXTS = JS_EXTS + (".py",)
+MAX_ROUTE_PATH = 127                       # the longest URL path a scope target accepts (`targets._HTTP_PATH_RE`)
+PLACEHOLDER = "CHANGE-ME"                  # a path segment that is not a fixed word (`[id]`): the draft keeps it unconfirmed
 MAX_EVIDENCE = 20
 MAX_LINE = 4096
 CONSOLE_WINDOW = 4096
@@ -140,6 +145,15 @@ _TOML_KEY_RE = re.compile(r"""^[ \t]*["']?([A-Za-z0-9_.\-]+)["']?[ \t]*=""")
 _REQ_NAME_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._\-]*[A-Za-z0-9])?")
 _CONSOLE_RE = re.compile(r"([A-Za-z0-9_.\-]{1,128})[ \t]{0,16}=[ \t]{0,16}[\w.]{1,256}:[\w.]+")
 _NAME_CHARS = "a-z0-9_.\\-"
+# A route file: every pattern is applied to one line and has no nested quantifier.
+_SDK_IMPORT_RE = re.compile(r"""(?:\bfrom[ \t]*|\bimport[ \t]*\(?[ \t]*|\brequire[ \t]*\([ \t]*)["']@modelcontextprotocol/sdk(?:/[A-Za-z0-9_./-]{0,128})?["']""")
+_WEB_IMPORT_RE = re.compile(r"""(?:\bfrom[ \t]*|\bimport[ \t]*\(?[ \t]*|\brequire[ \t]*\([ \t]*)["'](express|fastify|hono|@hono/[A-Za-z0-9._-]{1,64}|hono/[A-Za-z0-9._/-]{1,64})["']""")
+_MOUNT_RE = re.compile(r"""\.(?:all|get|post|put|patch|delete|use|route|basePath|any)[ \t]*\([ \t]*["'`](/[A-Za-z0-9._~/-]{0,127})["'`]""")
+_MOUNT_URL_RE = re.compile(r"""\burl[ \t]*:[ \t]*["'`](/[A-Za-z0-9._~/-]{0,127})["'`]""")
+_SPEC_ROUTE_RE = re.compile(r"""(?:([A-Za-z_][A-Za-z0-9_]{0,40})\.|(?<![A-Za-z0-9_.]))(?:get|all|use|route|any|add_url_rule|add_api_route|add_route)[ \t]*\([ \t]*["'`](/[A-Za-z0-9._~/-]{0,64}(?:openapi|swagger)\.(?:json|ya?ml))["'`]""")
+# a receiver that is a client reading a spec, not a server serving it
+HTTP_CLIENTS = frozenset({"axios", "http", "https", "client", "request", "requests", "got", "ky", "superagent", "supertest", "agent", "cy", "session",
+                          "httpx", "page", "browser", "fetch", "ctx"})
 
 
 def _norm(name: str) -> str:
@@ -309,6 +323,95 @@ def _script_name(pyproject: Optional[str], other: Sequence[str]) -> Optional[str
     return None
 
 
+def _strip_block_comments(text: str) -> str:
+    """`text` without its `/* ... */` comments (an unterminated one drops the rest). Linear: no regex."""
+    if "/*" not in text:
+        return text
+    out: List[str] = []
+    pos = 0
+    while True:
+        start = text.find("/*", pos)
+        if start < 0:
+            out.append(text[pos:])
+            break
+        out.append(text[pos:start])
+        end = text.find("*/", start + 2)
+        if end < 0:
+            break
+        out.append(" ")
+        pos = end + 2
+    return "".join(out)
+
+
+def _code_lines(text: str, ext: str) -> List[str]:
+    """The lines of a source file that are code: a line that starts with a line-comment marker and the text of a block comment are dropped."""
+    if ext != ".py":
+        text = _strip_block_comments(text)
+    marker = "#" if ext == ".py" else "//"
+    return [line for line in _lines(text) if not line.lstrip().startswith(marker)]
+
+
+def _url_segments(parts: Sequence[str]) -> Optional[List[str]]:
+    """The URL path segments of folders and a file stem under a router root: a route group `(x)` adds none, a dynamic segment `[x]` becomes the placeholder,
+    and a private folder (`_x`) or a parallel slot (`@x`) is no route at all (None)."""
+    out: List[str] = []
+    for part in parts:
+        if not part or part.startswith(("_", "@")):
+            return None
+        if part.startswith("(") and part.endswith(")"):
+            continue
+        if part.startswith("[") or not re.fullmatch(r"[A-Za-z0-9._~-]{1,64}", part):
+            out.append(PLACEHOLDER)
+        else:
+            out.append(part)
+    return out
+
+
+def _join_url(segments: Sequence[str]) -> Optional[str]:
+    url = "/" + "/".join(segments)
+    return url if len(url) <= MAX_ROUTE_PATH else None
+
+
+def _next_app_url(sub: Sequence[str]) -> Optional[str]:
+    """The URL path of a Next.js App Router route folder (`sub` = folders under the project root, without the file), else None."""
+    if sub[:1] == ["app"]:
+        rest = list(sub[1:])
+    elif sub[:2] == ["src", "app"]:
+        rest = list(sub[2:])
+    else:
+        return None
+    segments = _url_segments(rest)
+    return _join_url(segments) if segments is not None else None
+
+
+def _next_pages_api_url(sub: Sequence[str], stem: str) -> Optional[str]:
+    """The URL path of a Pages Router API file under `pages/api` (`sub` = folders under the project root, `stem` = the file name without its extension), else None."""
+    if sub[:2] == ["pages", "api"]:
+        rest = list(sub[1:])
+    elif sub[:3] == ["src", "pages", "api"]:
+        rest = list(sub[2:])
+    else:
+        return None
+    segments = _url_segments(rest + ([] if stem == "index" else [stem]))
+    return _join_url(segments) if segments is not None else None
+
+
+def _file_stem(name: str, exts: Sequence[str]) -> Optional[str]:
+    for ext in exts:
+        if name.endswith(ext) and len(name) > len(ext):
+            return name[:-len(ext)]
+    return None
+
+
+def _chosen_mount(paths_seen: Sequence[str]) -> str:
+    """The path a file that serves an MCP endpoint mounts: the first one that names `mcp`, else the only one, else the placeholder."""
+    unique = list(dict.fromkeys(paths_seen))
+    for url in unique:
+        if "mcp" in url.lower():
+            return url
+    return unique[0] if len(unique) == 1 else "/" + PLACEHOLDER
+
+
 class _Collector:
     def __init__(self) -> None:
         self.entries: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
@@ -319,6 +422,10 @@ class _Collector:
         self.markers: List[Tuple[str, str]] = []       # (folder, name) of every `__main__.py`, `cli.py` and `main.py` outside those folders
         self.pkg_dirs: Set[str] = set()                # folders with an `__init__.py`
         self.py_roots: Set[str] = set()                # folders with a Python manifest: where a project's own CLI is attributed
+        self.js_roots: Dict[str, Optional[str]] = {}   # folders with a package.json -> the package name a scope target can carry
+        self.route_reads = 0                           # source files read for a route, at most MAX_ROUTE_READS
+        self.mcp_hits: List[Dict[str, Any]] = []       # source files that import the MCP SDK: where they are and what they mount
+        self.spec_hits: List[Dict[str, Any]] = []      # route folders, files and handlers that serve an OpenAPI document
 
     def add(self, surface: str, framework: str, rel: str, file: str, signal: str,
             ids: Optional[Dict[str, str]] = None) -> None:
@@ -332,6 +439,66 @@ class _Collector:
             if path == "." or d == path or d.startswith(path + "/"):
                 return value
         return None
+
+    @staticmethod
+    def _root_of(rel: str, roots: Iterable[str]) -> str:
+        """The deepest of `roots` that holds `rel`, else the project root."""
+        best = "."
+        for root in roots:
+            if root in ("", "."):
+                continue
+            if (rel == root or rel.startswith(root + "/")) and (best == "." or len(root) > len(best)):
+                best = root
+        return best
+
+    @staticmethod
+    def _below(rel: str, root: str) -> List[str]:
+        """The folders of `rel` under the project `root`."""
+        parts = [p for p in rel.split("/") if p]
+        return parts[len(root.split("/")):] if root not in ("", ".") else parts
+
+    def _fold_routes(self) -> None:
+        """Entries for the MCP endpoints and the OpenAPI documents that a web app serves from a route. One draft target per project: the first route (by file name)
+        names the path, every route is listed as evidence."""
+        found: List[Tuple[Any, ...]] = []
+        for hit in self.mcp_hits:
+            root = self._root_of(hit["rel"], self.js_roots)
+            sub = self._below(hit["rel"], root)
+            url, signal = None, ""
+            if hit["stem"] == "route":
+                url, signal = _next_app_url(sub), "route:next-app"
+            if url is None:
+                url, signal = _next_pages_api_url(sub, hit["stem"]), "route:next-pages"
+            if url is None and hit["framework"] and hit["mounts"]:
+                url, signal = _chosen_mount(hit["mounts"]), "route:%s" % hit["framework"]
+            if url is not None:
+                found.append((root, "mcp", "mcp" not in url.lower(), hit["file"], url, signal))
+        for hit in self.spec_hits:
+            root = self._root_of(hit["rel"], set(self.js_roots) | self.py_roots)
+            sub = self._below(hit["rel"], root)
+            if hit["kind"] == "folder":
+                url = _next_app_url(sub)
+            elif hit["kind"] == "pages":
+                url = _next_pages_api_url(sub, hit["stem"])
+            else:
+                url = hit["url"]
+            if url is not None:
+                found.append((root, "api", False, hit["file"], url, "route:openapi"))
+        first: Set[Tuple[str, str]] = set()
+        for root, kind, unnamed, file, url, signal in sorted(found, key=lambda f: (f[0], f[1], f[2], f[3])):
+            ids: Dict[str, str] = {}
+            if (root, kind) not in first:
+                first.add((root, kind))
+                if kind == "mcp":
+                    ids["mcp_path"] = url
+                    if self.js_roots.get(root):
+                        ids["mcp"] = str(self.js_roots[root])
+                else:
+                    ids["openapi_path"] = url
+            if kind == "mcp":
+                self.add("mcp", "mcp-route", root, file, signal, ids)
+            else:
+                self.add("api", "openapi", root, file, signal, ids)
 
     def _fold_native(self) -> Dict[Tuple[str, str, str], Dict[str, Any]]:
         """Entries with each native mobile folder merged into the cross-platform app that contains it."""
@@ -387,6 +554,7 @@ class _Collector:
 
     def result(self) -> List[Dict[str, Any]]:
         out = []
+        self._fold_routes()
         entries = self._fold_native()
         self._fold_argparse(entries)
         for (surface, framework, path), e in sorted(entries.items(), key=lambda kv: (kv[0][2], kv[0][0], kv[0][1])):
@@ -430,6 +598,7 @@ def _package_json(c: _Collector, rel: str, base: str, data: dict, texts: Dict[st
             cli_name = _valid_id(name.rsplit("/", 1)[-1])
     package = data.get("name")
     mcp_name = _target_name(package.rsplit("/", 1)[-1]) if isinstance(package, str) else None
+    c.js_roots[rel or "."] = mcp_name
     npm_ids: Dict[str, Dict[str, str]] = {}
     if cli_name and len(cli_name) <= MAX_ID:
         npm_ids["cli"] = {"cli": cli_name}
@@ -615,6 +784,47 @@ def _scan(root: str, max_depth: int) -> Tuple[_Collector, bool]:
     return c, truncated
 
 
+def _route_files(c: _Collector, rel: str, base: str, names: Dict[str, "os.DirEntry[str]"]) -> None:
+    """Routes of a web app that serve an MCP endpoint or an OpenAPI document. A route folder or file named after the document is a hit by its name; a source
+    file is read for its first IMPORT_BYTES (at most MAX_ROUTE_READS files): an MCP endpoint imports the MCP SDK (an import line, not a mention in a comment)
+    and mounts a path, an OpenAPI handler registers `/openapi.json` or `/swagger.json` as a route."""
+    parts = rel.split("/")
+    if NOT_PRODUCT_DIRS.intersection(parts) or any(part.startswith("bench") for part in parts):
+        return
+    folder = parts[-1].lower()
+    for name in sorted(names):
+        lower = name.lower()
+        if _SPEC_NAME_RE.fullmatch(folder) and _file_stem(lower, JS_EXTS) == "route":
+            c.spec_hits.append({"rel": rel, "file": _join(rel, name), "kind": "folder", "stem": "route", "url": None})
+        stem = _file_stem(lower, JS_EXTS)
+        if stem is not None and _SPEC_NAME_RE.fullmatch(stem):
+            c.spec_hits.append({"rel": rel, "file": _join(rel, name), "kind": "pages", "stem": stem, "url": None})
+        ext = next((e for e in ROUTE_EXTS if lower.endswith(e)), None)
+        if ext is None or ".test." in lower or ".spec." in lower or lower.endswith(".d.ts") or c.route_reads >= MAX_ROUTE_READS:
+            continue
+        c.route_reads += 1
+        head = _read_head(os.path.join(base, name), IMPORT_BYTES)
+        if not head or not any(word in head for word in ("modelcontextprotocol", "openapi", "swagger")):
+            continue
+        code = _code_lines(head, ext)
+        file = _join(rel, name)
+        seen_spec: Set[str] = set()
+        for line in code:
+            for m in _SPEC_ROUTE_RE.finditer(line):
+                if (m.group(1) or "").lower() not in HTTP_CLIENTS and m.group(2) not in seen_spec:
+                    seen_spec.add(m.group(2))
+                    c.spec_hits.append({"rel": rel, "file": file, "kind": "handler", "stem": "", "url": m.group(2)})
+        if ext in JS_EXTS and any(_SDK_IMPORT_RE.search(line) for line in code):
+            framework = None
+            for line in code:
+                w = _WEB_IMPORT_RE.search(line)
+                if w:
+                    framework = w.group(1).replace("@hono/", "hono/").split("/")[0]
+                    break
+            mounts = [m.group(1) for line in code for rx in (_MOUNT_RE, _MOUNT_URL_RE) for m in rx.finditer(line)]
+            c.mcp_hits.append({"rel": rel, "file": file, "stem": stem or "", "framework": framework, "mounts": mounts})
+
+
 def _analyze_dir(c: _Collector, rel: str, base: str, names: Dict[str, "os.DirEntry[str]"]) -> None:
     texts: Dict[str, Optional[str]] = {}
 
@@ -679,6 +889,7 @@ def _analyze_dir(c: _Collector, rel: str, base: str, names: Dict[str, "os.DirEnt
                 head = _read_head(os.path.join(base, name), IMPORT_BYTES)
                 if head and "argparse" in head and any(_ARGPARSE_RE.match(line) for line in _lines(head)):
                     c.argparse.append((rel, _join(rel, name)))
+    _route_files(c, rel, base, names)
     if "pubspec.yaml" in names:
         body = text("pubspec.yaml")
         if body and any(_FLUTTER_RE.fullmatch(line) for line in _lines(body)):

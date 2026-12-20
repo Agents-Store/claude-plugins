@@ -448,6 +448,7 @@ _DRAFT_HEADER = """# Draft scope - generated from the detected surfaces. A human
 # An mcp or cli target says how its program starts: `run` is the argument list (never a shell line) and `service`
 # (a Compose service) or `binary` (a path inside the project) says where the program is. Replace every CHANGE-ME:
 # a scope that still holds one is unconfirmed, and nothing runs against it.
+# An mcp target with `transport: http` reaches an endpoint a web app serves from a route: name its `service` and `port`.
 #
 # Credentials are references only, resolved from the environment at run time. Name them without the DEEP_QA_ prefix
 # (that prefix is this plugin's own, and `remote.py secrets` never sends it to a rented machine):
@@ -473,6 +474,25 @@ def _launch_name(kind: str, value: Any) -> Optional[str]:
     return text if text is not None and _targets.validate_match(kind, text) is None else None
 
 
+def _route_path(value: Any) -> Optional[str]:
+    """The URL path of an MCP endpoint that a route serves, when it is one the scope would accept (a dynamic segment arrives as `CHANGE-ME`, and stays unconfirmed)."""
+    if not isinstance(value, str):
+        return None
+    probe = value.replace(_targets.SENTINEL, "x")
+    return value if _targets.valid_http_path(probe) else None
+
+
+def _spec_paths(entries: List[Dict[str, Any]]) -> List[str]:
+    """The URL paths at which a route serves the OpenAPI document, each one the scope's path rule accepts."""
+    found: List[str] = []
+    for e in entries:
+        ids = e.get("ids") if isinstance(e.get("ids"), dict) else {}
+        value = ids.get("openapi_path") if e.get("surface") == "api" else None
+        if isinstance(value, str) and _targets.valid_http_path(value) and value not in found:
+            found.append(value)
+    return found
+
+
 def draft_text(surfaces: dict) -> str:
     """A conservative scope draft for the detected surfaces: level L0, local targets only,
     never `exploit`, never `production`."""
@@ -482,6 +502,8 @@ def draft_text(surfaces: dict) -> str:
     targets: List[Dict[str, Any]] = []
     used: set = set()
     launched: set = set()
+    http_names = {("mcp", _launch_name("mcp", (e.get("ids") or {}).get("mcp")) or "${DEEP_QA_MCP_NAME}") for e in entries
+                  if e.get("surface") == "mcp" and isinstance(e.get("ids"), dict) and _route_path((e.get("ids") or {}).get("mcp_path")) is not None}
 
     def add(base: str, kind: str, match: str, classes: List[str], **extra: Any) -> None:
         tid, n = base, 1
@@ -510,9 +532,17 @@ def draft_text(surfaces: dict) -> str:
             key = "mcp" if surface == "mcp" else "cli"
             name = _launch_name(surface, ids.get(key)) or (_launch_name(surface, e.get("bin")) if surface == "cli" else None)
             name = name or "${DEEP_QA_%s_NAME}" % key.upper()
+            mcp_path = _route_path(ids.get("mcp_path")) if surface == "mcp" else None
+            if mcp_path is None and (surface, name) in http_names:
+                continue                             # the same server is served by a route: the http target below is the draft of it
             if (surface, name) in launched:
                 continue
             launched.add((surface, name))
+            if mcp_path is not None:
+                # an endpoint served by a route of a web app: reached over http; the service and its port are the human's to fill in
+                add(surface, surface, name, ["observe", "mutate", "active-scan"], transport="http", service=_targets.SENTINEL,
+                    port=_targets.SENTINEL, path=mcp_path)
+                continue
             add(surface, surface, name, ["observe", "mutate", "active-scan"] if surface == "mcp" else ["observe", "mutate"],
                 run=[_targets.SENTINEL], service=_targets.SENTINEL)
     name = project if isinstance(project, str) and project else "my-project"
@@ -520,4 +550,7 @@ def draft_text(surfaces: dict) -> str:
         name = scope_yaml.ForcedQuotes(name)                 # anything but a plain name is written in quotes
     doc = {"version": 1, "project": name,
            "capability_level": "L0", "lease_budget_eur": 0, "third_party": [], "roles": [], "targets": targets}
-    return _DRAFT_HEADER + "\n" + scope_yaml.dumps(doc)
+    hints = "".join(
+        "# api: a route of the project serves its OpenAPI document at %s. Fetch it from the running stack at that path; never read it from a file.\n" % url
+        for url in _spec_paths(entries))
+    return _DRAFT_HEADER + hints + "\n" + scope_yaml.dumps(doc)

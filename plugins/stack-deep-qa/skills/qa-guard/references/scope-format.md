@@ -114,6 +114,8 @@ A target has these keys, and no others:
 | `port` | `mcp` targets with `transport: http` only, required: the port the service listens on inside the sandbox, 1 to 65535 |
 | `path` | `mcp` targets with `transport: http` only: the URL path of the endpoint, default `/mcp` |
 
+A draft that detects an MCP endpoint served by a route of a web app writes `transport: http`, the route's `path`, and `service: CHANGE-ME` and `port: CHANGE-ME` (a dynamic route folder becomes a `CHANGE-ME` path segment). `CHANGE-ME` in `service`, `port` or `path` is refused by name (`port still holds CHANGE-ME`), so the scope stays invalid until a human fills it in.
+
 ## Kinds and matching
 
 The guard judges the host a client would really reach. A target string is normalised first: host
