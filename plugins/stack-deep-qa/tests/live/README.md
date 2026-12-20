@@ -98,7 +98,7 @@ machine are installed first, each with the human's yes: `provision.py install --
 | `DEEP_QA_LIVE_TTL_MINUTES` | the machine's deletion deadline, default 180 (the owner's ceiling is about three hours) |
 | `DEEP_QA_LIVE_ZONE` | one zone instead of the cheapest in stock |
 | `DEEP_QA_LIVE_RECORD=1` | keep the recorded outputs under `fixtures/<tool>/live/` (through `record.rewrite`; a recording that still holds the machine's address or login is refused) |
-| `DEEP_QA_LIVE_LOCAL_ONLY=1` | development only: the free half of the set-up (downloads, image, repository, sandbox) and no machine |
+| `DEEP_QA_LIVE_LOCAL_ONLY=1` | development only, and it promises that no container and no port is started on this machine: every live test that brings a sandbox up (and so its loopback publisher) skips, `test_live_android.py` and `test_live_ios.py` included, through `harness.require_ports`; only `test_live_remote.py` has a local-only run (below), which orders no machine and starts no sandbox |
 
 Everything free is done before the order (so a failure there costs nothing), the machine lives only as long as the class, and `docker ps -a --filter label=deep-qa.run` must print nothing afterwards.
 No host, address or login of the machine is ever written: the recordings go through `record.rewrite` and are refused when they still hold either.
