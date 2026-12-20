@@ -699,6 +699,17 @@ class ProtocolTests(unittest.TestCase):
             done = subprocess.run([sys.executable, "-B", str(hook)], input=json.dumps(event), text=True, capture_output=True, timeout=60, cwd=str(PLUGIN))
             decision = json.loads(done.stdout)["hookSpecificOutput"]["permissionDecision"] if done.stdout.strip() else None
             self.assertEqual(decision if decision != "allow" else None, wanted, (command, done.stdout[:300]))
+        # the documented order of the remote session: the run and its confirmation come before the stack, and only the confirmation asks the owner
+        forms = (("state.py", "new-run --mode standard --lease %s" % LEASE, "", None),
+                 ("qa-guard/scripts/qa_guard.py", "--root . scope confirm --run %s --answer yes" % RUN, "", "ask"),
+                 ("sandbox.py", "up --run %s --compose .deep-qa/env/compose.yml" % RUN, "--with-secrets ", None))
+        for script, rest, flag, wanted in forms:
+            path = script if "/" in script else "deep-qa/scripts/" + script
+            command = 'python3 "%s" exec --lease %s %s-- python3 {PLUGIN}/skills/%s %s' % (DEEPQA / "remote.py", LEASE, flag, path, rest)
+            event = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": command}}
+            done = subprocess.run([sys.executable, "-B", str(hook)], input=json.dumps(event), text=True, capture_output=True, timeout=60, cwd=str(PLUGIN))
+            decision = json.loads(done.stdout)["hookSpecificOutput"]["permissionDecision"] if done.stdout.strip() else None
+            self.assertEqual(decision if decision != "allow" else None, wanted, (command, done.stdout[:300]))
         # `env` is no command of `pilot.py` and `audit` has no `--remote`: a lease is audited through `remote.py exec`
         with self.assertRaises(SystemExit):
             with contextlib.redirect_stderr(io.StringIO()):
@@ -725,13 +736,18 @@ class ProtocolTests(unittest.TestCase):
         order = [text.index(marker) for marker in ("**The environment.**", "**The remote session.**", "**The surfaces.**", "**Audit on the lease.**", "**Pull.**", "**Compare.**", "**Calibrate.**", "**Audit.**", "**Delete.**")]
         self.assertEqual(order, sorted(order))                                                  # the steps stand in the order the commands run
         block = (DEEPQA.parent / "references/pilots.md").read_text(encoding="utf-8").split("```bash\n", 1)[1].split("```", 1)[0]
-        marks = ["pilot_env.py", "push --lease", "--env-file", "--env-file", "exec --lease \"$LEASE\" --with-secrets", "pilot.py audit --run \"$REMOTE_RUN\"\n", "pull --lease", "compare --findings",
+        marks = ["pilot_env.py", "push --lease", "--env-file", "--env-file", "state.py new-run", "scope confirm", "exec --lease \"$LEASE\" --with-secrets", "pilot.py audit --run \"$REMOTE_RUN\"\n", "pull --lease", "compare --findings",
                  "calibrate --run", "pilot.py\" --root \"$PILOT\" audit", "delete --lease", "sweep\n"]
         at, found = 0, []
         for mark in marks:
             at = block.index(mark, at) + 1
             found.append(at)
         self.assertEqual(found, sorted(found), marks)
+        self.assertLess(block.index("state.py new-run"), block.index("scope confirm"))                    # the run exists and is confirmed before the stack: `sandbox.py up` and `seed` need the run
+        self.assertLess(block.index("scope confirm"), block.index("sandbox.py up"))
+        self.assertLess(block.index("sandbox.py up"), block.index("sandbox.py seed"))
+        self.assertLess(block.index("secrets --lease"), block.index("state.py new-run"))
+        self.assertLess(text.index("`state.py new-run`"), text.index("only then the stack is brought up"))
         for line in block.splitlines():
             if "pilot.py\" --root" in line:                                                    # what runs after the pull reads the pulled folder, never a local run that does not exist
                 self.assertIn(".deep-qa/remote/$LEASE/runs/$REMOTE_RUN", line)
