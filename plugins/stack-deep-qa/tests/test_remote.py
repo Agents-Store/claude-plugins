@@ -166,11 +166,12 @@ class Push(RemoteBase):
         (self.root / ".deep-qa/scope.yml").write_text(SCOPE)                              # untracked and not counted: the state folder never travels with the project
         (self.root / ".deep-qa/approvals/secret-note").write_text("never leaves\n")
         shown = self.push_ok()
-        self.assertEqual(set(shown), {"lease", "project_sha", "plugin_sha", "bytes"})
+        self.assertEqual(set(shown), {"lease", "project_sha", "plugin_sha", "bytes", "ignore_lines"})
+        self.assertEqual(shown["ignore_lines"], [".dockerignore"])
         self.assertEqual((shown["lease"], shown["project_sha"], shown["plugin_sha"]), (LEASE, self.project_sha, self.plugin_sha))
         self.assertGreater(shown["bytes"], 0)
         project = self.base / "project"
-        self.assertEqual(self.tree(project), [".gitignore", "app.py", "docs", "docs/readme.txt"])
+        self.assertEqual(self.tree(project), [".dockerignore", ".gitignore", "app.py", "docs", "docs/readme.txt"])
         self.assertEqual((project / "app.py").read_text(), "print('demo')\n")
         self.assertTrue((self.base / "plugin/skills/qa-guard/scripts/qa_guard.py").is_file())
         self.assertTrue((self.base / "plugin/README.md").is_file())
@@ -180,6 +181,91 @@ class Push(RemoteBase):
         notes = [e for e in ledger.read(self.root / ".deep-qa/runs" / self.run_id / "ledger.jsonl") if e["event"] == "note"]
         self.assertEqual([n["detail"]["remote"] for n in notes], ["push"])
         self.assertEqual((notes[0]["detail"]["project_sha"], notes[0]["detail"]["plugin_sha"]), (self.project_sha, self.plugin_sha))
+        self.assertEqual(notes[0]["detail"]["ignore_lines"], 1)
+
+    # ---- the `.deep-qa/` line of the ignore files of the copy (plan 6, task 11, A1-5)
+
+    def commit_files(self, files, links=None):
+        for name, text in files.items():
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(text if isinstance(text, bytes) else text.encode())
+        for name, target in (links or {}).items():
+            (self.root / name).symlink_to(target)
+        commit_all(self.root)
+
+    def sent(self, name):
+        return (self.base / "project" / name).read_bytes()
+
+    def test_a_project_without_an_ignore_file_gets_a_root_one_in_the_copy_only(self):
+        shown = self.push_ok()
+        self.assertEqual(self.sent(".dockerignore"), b".deep-qa/\n")
+        self.assertEqual(shown["ignore_lines"], [".dockerignore"])
+        self.assertFalse((self.root / ".dockerignore").exists())                       # the local project is untouched
+        self.assertEqual(git(self.root, "status", "--porcelain", "--", ".", ":(exclude).deep-qa"), "")
+
+    def test_the_line_is_added_last_to_the_root_file_and_every_ignore_file_of_the_copy(self):
+        self.commit_files({".dockerignore": "node_modules\n!node_modules/keep\n", "Dockerfile.dockerignore": "*.md", "api/.dockerignore": "# nothing\n", "api/web.dockerignore": "dist\r\n",
+                           "api/readme.md": "x\n", "notes.dockerignore.txt": "not an ignore file\n"})
+        before = (self.root / ".dockerignore").read_bytes()
+        shown = self.push_ok()
+        self.assertEqual(self.sent(".dockerignore"), b"node_modules\n!node_modules/keep\n.deep-qa/\n")
+        self.assertEqual(self.sent("Dockerfile.dockerignore"), b"*.md\n.deep-qa/\n")           # no trailing newline: one is added first
+        self.assertEqual(self.sent("api/.dockerignore"), b"# nothing\n.deep-qa/\n")
+        self.assertEqual(self.sent("api/web.dockerignore"), b"dist\r\n.deep-qa/\n")
+        self.assertEqual(self.sent("notes.dockerignore.txt"), b"not an ignore file\n")
+        self.assertEqual(sorted(shown["ignore_lines"]), [".dockerignore", "Dockerfile.dockerignore", "api/.dockerignore", "api/web.dockerignore"])
+        self.assertEqual((self.root / ".dockerignore").read_bytes(), before)                 # the local files are untouched
+        self.assertEqual(git(self.root, "status", "--porcelain", "--", ".", ":(exclude).deep-qa"), "")
+
+    def test_a_file_whose_last_pattern_is_the_line_already_is_left_as_it_is(self):
+        text = "build\n.deep-qa/\n\n# kept\n"
+        self.commit_files({".dockerignore": text})
+        shown = self.push_ok()
+        self.assertEqual(self.sent(".dockerignore").decode(), text)
+        self.assertEqual(shown["ignore_lines"], [])
+
+    def test_a_second_push_adds_the_line_once(self):
+        self.push_ok()
+        self.push_ok()
+        self.assertEqual(self.sent(".dockerignore"), b".deep-qa/\n")
+
+    def test_the_line_in_the_middle_is_not_enough_a_later_pattern_could_bring_the_state_back(self):
+        self.commit_files({".dockerignore": ".deep-qa/\n!.deep-qa/scope.yml\n"})
+        self.push_ok()
+        self.assertEqual(self.sent(".dockerignore"), b".deep-qa/\n!.deep-qa/scope.yml\n.deep-qa/\n")
+
+    def test_a_link_named_like_an_ignore_file_is_not_followed_and_is_listed(self):
+        self.commit_files({"real.txt": "target text\n"}, links={"Dockerfile.dockerignore": "real.txt"})
+        shown = self.push_ok()
+        self.assertEqual(shown["ignore_skipped"], ["Dockerfile.dockerignore"])
+        self.assertTrue((self.base / "project/Dockerfile.dockerignore").is_symlink())
+        self.assertEqual(self.sent("real.txt"), b"target text\n")                              # what it points at is not changed either
+        self.assertEqual(self.sent(".dockerignore"), b".deep-qa/\n")
+
+    def test_an_ignore_file_over_the_cap_is_skipped_not_changed(self):
+        big = b"a\n" * (remote.MAX_IGNORE_BYTES // 2 + 1)
+        self.commit_files({"big.dockerignore": big})
+        shown = self.push_ok()
+        self.assertEqual(shown["ignore_skipped"], ["big.dockerignore"])
+        self.assertEqual(self.sent("big.dockerignore"), big)
+
+    def test_the_copy_keeps_modes_and_content_of_every_other_file(self):
+        self.commit_files({"run.sh": "#!/bin/sh\necho hi\n"})
+        os.chmod(self.root / "run.sh", 0o755)
+        git(self.root, "add", "-A")
+        git(self.root, "update-index", "--chmod=+x", "run.sh")
+        git(self.root, "commit", "-q", "-m", "mode")
+        self.push_ok()
+        self.assertEqual(os.stat(self.base / "project/run.sh").st_mode & 0o111, 0o111)
+        self.assertEqual(self.sent("app.py"), b"print('demo')\n")
+
+    def test_the_state_sent_with_it_is_not_in_the_image_context_the_copy_builds_from(self):
+        state.init_state(self.root)
+        (self.root / ".deep-qa/scope.yml").write_text(SCOPE)
+        self.push_ok("--state")
+        self.assertTrue((self.base / "project/.deep-qa/scope.yml").is_file())
+        self.assertEqual(self.sent(".dockerignore").decode().splitlines()[-1], ".deep-qa/")
 
     def test_push_refuses_untracked_files_and_sends_nothing(self):
         (self.root / "notes.txt").write_text("not committed\n")

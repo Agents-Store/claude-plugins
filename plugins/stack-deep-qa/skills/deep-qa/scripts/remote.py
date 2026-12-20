@@ -14,6 +14,8 @@ The remote layout is `~/deep-qa-run/<lease>/{project,plugin,secrets.env}` under 
 
 - Every subcommand refuses a lease that is not in the local lease records, is not a Docker host, is deleted (exit 4) or is past its deadline (exit 4).
 - ssh is built only by `lease.ssh_argv` (and the tar copy by `lease.PUSH`): the same options as every other lease call, the lease's private known-hosts file, one key, no agent, no forward.
+- `push` puts the line `.deep-qa/` last in the root `.dockerignore` of the copy on the machine (made when the project has none) and in every `*.dockerignore` file of it (one whose last pattern is that line already is left as it is), so a
+  build there never copies the state folder into an image; only the archive is changed, never the local project. The summary lists them as `ignore_lines`; a link named like an ignore file is not followed and is listed in `ignore_skipped`.
 - `push` sends only what `git archive HEAD` holds, and refuses a project with untracked files. `.deep-qa/` never travels with the project; `--state` sends `.deep-qa/scope.yml` and the
   plain files of `.deep-qa/env/` except `pilot.env` (the Compose file and the seed of a pilot), all mode 0600 in a 0700 folder, and nothing else from `.deep-qa/`, so the run and its confirmation are made
   on the lease (`exec -- ... state.py new-run`, `qa_guard.py scope confirm`) in the controller's own session. The files of `env/` are plain files of a safe name and at most `MAX_SCOPE_BYTES` each, at most
@@ -44,6 +46,7 @@ import hashlib
 import io
 import json
 import os
+import posixpath
 import re
 import shlex
 import shutil
@@ -247,6 +250,62 @@ def _archive(folder: Path, target: Path, *pathspec: str) -> int:
     return size
 
 
+# ---------------------------------------------------------------- the state folder out of the build contexts
+
+STATE_IGNORE_LINE = ".deep-qa/"
+IGNORE_SUFFIX = ".dockerignore"
+MAX_IGNORE_BYTES = 1024 * 1024
+MAX_LISTED_IGNORE = 50                         # of the ignore files a push changed or left alone, this many are named in its summary (the total is given too)
+
+
+def _last_pattern(text: str) -> Optional[str]:
+    """The last line of an ignore file that is neither blank nor a comment, stripped; None when there is none."""
+    last: Optional[str] = None
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#"):
+            last = stripped
+    return last
+
+
+def _ignore_the_state(source: Path, target: Path) -> Tuple[List[str], List[str]]:
+    """Copy the project archive `source` to `target`, with `.deep-qa/` as the last line of the root `.dockerignore` (made when the project has none) and of every `*.dockerignore` file of the copy, so a build on
+    the machine never puts the guard's state folder (`push --state` puts `scope.yml` and `env/` there) into an image. A file whose last pattern is that line already is left as it is. Only the archive is
+    changed: the local project never is. A link or another entry that is not a plain file named like an ignore file, or one over `MAX_IGNORE_BYTES`, is not followed or changed: it is listed as skipped
+    (the sandbox on the machine refuses such an ignore file when it checks the build). Returns `(paths changed or made, paths skipped)`."""
+    changed: List[str] = []
+    skipped: List[str] = []
+    seen_root = False
+    with tarfile.open(str(source), "r:") as src, tarfile.open(str(target), "w", format=tarfile.PAX_FORMAT) as dst:
+        for member in src:
+            name = posixpath.normpath(member.name)
+            if posixpath.basename(name).endswith(IGNORE_SUFFIX):
+                if name == IGNORE_SUFFIX:
+                    seen_root = True
+                if not member.isreg() or member.size > MAX_IGNORE_BYTES:
+                    skipped.append(name)
+                else:
+                    handle = src.extractfile(member)
+                    data = handle.read() if handle is not None else b""
+                    if _last_pattern(data.decode("utf-8", "replace")) != STATE_IGNORE_LINE:
+                        data += (b"" if not data or data.endswith(b"\n") else b"\n") + STATE_IGNORE_LINE.encode() + b"\n"
+                        member.size = len(data)
+                        changed.append(name)
+                    dst.addfile(member, io.BytesIO(data))
+                    continue
+            if member.isreg():
+                dst.addfile(member, src.extractfile(member))
+            else:
+                dst.addfile(member)
+        if not seen_root:
+            made = tarfile.TarInfo(IGNORE_SUFFIX)
+            body = (STATE_IGNORE_LINE + "\n").encode()
+            made.size, made.mode, made.mtime = len(body), 0o644, 0
+            dst.addfile(made, io.BytesIO(body))
+            changed.append(IGNORE_SUFFIX)
+    return changed, skipped
+
+
 # ---------------------------------------------------------------- the plugin without git
 
 PLUGIN_SKIP_DIRS = frozenset((".git", "__pycache__"))
@@ -423,7 +482,10 @@ def cmd_push(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
     with tempfile.TemporaryDirectory(prefix="deepqa-push-") as scratch:
         folder = Path(scratch)
         project_tar, plugin_tar, scope_tar = folder / "project.tar", folder / "plugin.tar", folder / "scope.tar"
-        sent += _archive(project, project_tar, ".", ":(exclude).deep-qa")
+        _archive(project, project_tar, ".", ":(exclude).deep-qa")
+        ignore_changed, ignore_skipped = _ignore_the_state(project_tar, folder / "project-ignored.tar")
+        os.replace(str(folder / "project-ignored.tar"), str(project_tar))
+        sent += os.stat(str(project_tar)).st_size
         if checkout:
             sent += _archive(PLUGIN_ROOT, plugin_tar)
         else:
@@ -444,11 +506,18 @@ def cmd_push(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
         raise Stop(2, str(exc))
     except ValueError:
         raise Stop(2, "the run %s has no readable plan.json: make the run again with state.py new-run" % plain_text(str(rec["run_id"]), 40)) from None
-    detail = {"remote": "push", "lease": args.lease, "project_sha": project_sha, "plugin_sha": plugin_sha, "bytes": sent, "state": scope is not None}
+    detail = {"remote": "push", "lease": args.lease, "project_sha": project_sha, "plugin_sha": plugin_sha, "bytes": sent, "state": scope is not None, "ignore_lines": len(ignore_changed)}
+    if ignore_skipped:
+        detail["ignore_skipped"] = len(ignore_skipped)
     if env_files:
         detail["env_files"] = len(env_files)
     _note(root, rec, detail)
-    shown: Dict[str, Any] = {"lease": args.lease, "project_sha": project_sha, "plugin_sha": plugin_sha, "bytes": sent}
+    shown: Dict[str, Any] = {"lease": args.lease, "project_sha": project_sha, "plugin_sha": plugin_sha, "bytes": sent,
+                             "ignore_lines": [plain_text(path, 120) for path in ignore_changed[:MAX_LISTED_IGNORE]]}      # the files of the copy that got the `.deep-qa/` line
+    if len(ignore_changed) > MAX_LISTED_IGNORE:
+        shown["ignore_lines_total"] = len(ignore_changed)
+    if ignore_skipped:
+        shown["ignore_skipped"] = [plain_text(path, 120) for path in ignore_skipped[:MAX_LISTED_IGNORE]]            # links and the like: not followed, not changed
     if scope is not None:
         shown["state"] = ["scope.yml"] + ["%s/%s" % (ENV_FOLDER, name) for name, _body in env_files]
     _emit(shown)

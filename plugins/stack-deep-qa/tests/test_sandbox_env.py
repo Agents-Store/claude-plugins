@@ -444,6 +444,28 @@ class Expose(Base):
         self.assertEqual(self.env_json()["services"]["web"]["3000"], 38080)
 
 
+class BuildContextOutside(Base):
+    """A build context or an additional context outside the project is refused whatever its spelling (the pilot's `.dockerignore` rule of `remote.py push` covers only what is inside the copy)."""
+
+    def refusals(self, build):
+        config = {"services": {"web": {"image": "example/shop", "build": build}}}
+        return sandbox._refusals(config, self.root)
+
+    def test_a_context_that_leaves_the_project_is_refused(self):
+        (self.root / "app").mkdir()
+        parent = str(self.root.parent)
+        for spelling in ("..", "../", "../sibling", str(self.root / "app" / ".." / ".."), parent, parent + "/"):
+            for build in ({"context": spelling}, {"context": str(self.root / "app"), "additional_contexts": {"base": spelling}}, {"context": str(self.root / "app"), "additional_contexts": ["base=" + spelling]}):
+                with self.subTest((spelling, sorted(build))):
+                    problems = self.refusals(build)
+                    self.assertTrue(any("service web" in p and ("build context" in p or "additional context" in p) for p in problems), problems)
+
+    def test_the_project_itself_and_folders_in_it_are_not_refused(self):
+        (self.root / "app").mkdir()
+        for build in ({"context": str(self.root)}, {"context": str(self.root / "app"), "additional_contexts": {"base": str(self.root)}}):
+            self.assertEqual(self.refusals(build), [], build)
+
+
 @unittest.skipUnless(shutil.which("docker"), "needs the docker CLI (and its compose plugin) for the real interpolation")
 class RealCompose(Base):
     """`docker compose config` interpolates `${NAME}` from the environment the sandbox gives it: the values of the env file, nothing else. No daemon is needed and no container starts."""
