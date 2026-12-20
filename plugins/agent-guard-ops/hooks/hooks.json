@@ -1,5 +1,5 @@
 {
-  "description": "Asks before irreversible deletion, takeover of the host or of the guards, and secrets leaving the machine: one hook for Bash, one for MCP tools, one for the Edit, Write, MultiEdit and NotebookEdit file tools.",
+  "description": "Asks before irreversible deletion, takeover of the host or of the guards, and secrets leaving the machine: one hook for Bash, one for MCP tools, one for the Edit, Write, MultiEdit and NotebookEdit file tools. After a Bash call it remembers a key the owner approved for a host, so the same send does not ask again.",
   "hooks": {
     "PreToolUse": [
       {
@@ -32,6 +32,30 @@
             "command": "bash \"${CLAUDE_PLUGIN_ROOT}/hooks/guard-files.sh\"",
             "timeout": 15,
             "statusMessage": "Checking the file against the guards and system paths"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/hooks/guard-bash.sh\"",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/hooks/guard-bash.sh\"",
+            "timeout": 15
           }
         ]
       }
