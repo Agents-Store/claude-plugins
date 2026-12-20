@@ -16,7 +16,7 @@ import envfile
 import provision
 import publish
 import sandbox
-from test_sandbox import CONFIG_MAIL, CONFIG_OK, RUN, FakeDocker, with_yq
+from test_sandbox import CONFIG_MAIL, CONFIG_OK, RUN, FakeDocker, compose_ps, with_yq
 
 LOOPBACK = "127.0" + ".0.1"                              # built from parts: the gate reads a literal loopback address with a port as a bound host port
 PIN = 38080
@@ -38,6 +38,24 @@ class LeakingDocker(FakeDocker):
             self.calls.append(list(argv))
             self.envs.append((list(argv), kw.get("env")))
             return 1, "", "starting web\nError: bad login for user with password %s on the database" % self.leak
+        return super().__call__(argv, **kw)
+
+
+class LeakingAnswers(FakeDocker):
+    """A Docker whose `exec` (a seed) and whose guarded mail fetch quote a value of the environment in the stdout and stderr they answer."""
+
+    def __init__(self, *args, leak="", **kw):
+        super().__init__(*args, **kw)
+        self.leak = leak
+
+    def __call__(self, argv, **kw):
+        words = " ".join(argv)
+        if self.leak and (" exec " in words or "_mail-fetch" in words):
+            self.calls.append(list(argv))
+            self.envs.append((list(argv), kw.get("env")))
+            if kw.get("input") is not None:
+                self.inputs.append((list(argv), kw["input"]))
+            return 1, "subject: reset link for %s\n" % self.leak, "Error: login refused for password %s on the mail host\nsecond line\n" % self.leak
         return super().__call__(argv, **kw)
 
 
@@ -223,6 +241,32 @@ class EnvFileLater(Base):
         self.assertEqual(len(down), 1)
         self.assertNotIn("QA_ADMIN_PASSWORD", down[0][1])
         self.assertTrue(self.env_json()["stopped_at"])
+
+    def test_the_mail_stdout_and_stderr_relay_hide_a_value_by_value(self):
+        self.assertEqual(self.up(FakeDocker(config=CONFIG_MAIL, host_port=PIN), "--env-file", self.env_file())[0], 0)
+        fake = LeakingAnswers(config=CONFIG_MAIL, host_port=PIN, leak=VALUE_A, compose_ps=compose_ps(("web", "example/shop"), ("mail", "axllent/mailpit:v1")))
+        code, out, err = self.call(fake, "mail", "--run", RUN, "--to", "jane@example.test")
+        self.assertEqual(code, 1, err)
+        self.assertTrue([c for c in fake.calls if "_mail-fetch" in " ".join(c)])
+        self.assertIn("subject: reset link for ***", out)
+        self.assertNotIn(VALUE_A, out + err)
+        self.assertIn("refused", err)
+        self.assertIn("***", err)
+
+    def test_the_seed_failure_text_hides_a_value_by_value_for_a_command_and_for_a_file(self):
+        self.assertEqual(self.up(FakeDocker(), "--env-file", self.env_file())[0], 0)
+        (self.root / ".deep-qa/env").mkdir(parents=True, exist_ok=True)
+        (self.root / ".deep-qa/env/seed.sh").write_text("echo seeding\n")
+        for extra in (("--", "./seed.sh"), ("--file", ".deep-qa/env/seed.sh")):
+            with self.subTest(extra[0]):
+                fake = LeakingAnswers(leak=VALUE_A)
+                code, out, err = self.call(fake, "seed", "--run", RUN, "--service", "s", *extra)
+                self.assertEqual(code, 4, err)
+                self.assertIn("the seed failed", err)
+                self.assertIn("refused", err)
+                self.assertNotIn(VALUE_A, out + err)
+        self.assertEqual(self.env_json()["seeds"], [])
+        self.assertNotIn(VALUE_A, (self.root / ".deep-qa/runs" / RUN / "env.json").read_text())
 
     def test_the_hidden_values_do_not_outlive_the_command(self):
         self.up_with()

@@ -205,8 +205,8 @@ a job that dependency in the project's Compose file.
 
 After `up --wait` the sandbox starts the publisher (`publish.py`): a container `qa-<run>-pub` of the pinned `python-slim`
 image (hardened like every tool container) on the run's plain bridge `qa-<run>_publish`. A publisher (`qa-<run>-pub`, or `qa-<run>-pub-<purpose>` for another user) is one of the only containers
-the sandbox itself creates on a non-internal network; the egress proxy of a staging session, on `qa-<run>_egress_out`, is the other kind of container of a run with a route out. It is started with one `-p 127.0.0.1::<slot>` per service port, so Docker
-chooses each host port and publishes it on loopback only, and runs `forwarder.py --listen 0.0.0.0` with one `--map` per
+the sandbox itself creates on a non-internal network; the egress proxy of a staging session, on `qa-<run>_egress_out`, is the other kind of container of a run with a route out. It is started with one `-p 127.0.0.1::<slot>` per service port (`127.0.0.1:HOST:SLOT` for a port that `up --pin` pins to the loopback port `HOST`), so Docker
+chooses each unpinned host port and publishes every one on loopback only, and runs `forwarder.py --listen 0.0.0.0` with one `--map` per
 slot to `<service>:<target port>`. After it started, the publisher is joined to `qa_scan` and every internal network of
 the project, so it finds each service by name (resolved when a connection comes, so a service that restarts is found
 again). It relays the mapped ports and routes nothing, so an app service still has no way out. The sandbox reads the host

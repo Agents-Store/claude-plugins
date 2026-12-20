@@ -14,7 +14,9 @@ outside host gets none (mock it, spec section 9). The publishers (`qa-<run>-pub`
 `qa-<run>_publish` bridge (on this engine a container on an internal network gets no port mapping); it relays the mapped service
 ports to the host's loopback and nothing else. The forwarder stays on the internal network, because scanner containers join its network
 namespace, so they use the same loopback URL as the host browser. `reset` rebuilds the environment on the same ports (the publisher
-keeps them) and replays the recorded seeds; `down` removes only what this run created. `up --env-file FILE` gives the Compose app the values its file reads: a private file of `NAME=value` lines
+keeps them) and replays the recorded seeds; `down` removes only what this run created. `up --pin SERVICE:TARGET=HOSTPORT` (repeatable, at most 8) publishes that service port on the loopback port HOSTPORT instead of one Docker chooses, as `127.0.0.1:HOST:SLOT` (the other ports stay `127.0.0.1::SLOT`; a pin
+that is already in use on the machine is exit 4, and `env.json` records the pins). `seed --file PATH` runs a script of the project (a plain file inside it, at most `MAX_SEED_FILE_BYTES` of UTF-8 text) as `docker compose exec -T SERVICE sh -s`
+with the file's bytes on standard input, so nothing of the script is on a command line; the path and sha256 are recorded, `reset` replays the file and refuses one that changed. `up --env-file FILE` gives the Compose app the values its file reads: a private file of `NAME=value` lines
 (`envfile.py`: a regular file of this user, mode 0600, no link at its last component) whose values go into the environment of every `docker compose` command of the run and nowhere else (no command line, note,
 `env.json` or stream: its path is recorded, and what the sandbox relays is scrubbed of the values by value; later commands read the file again). State is `runs/<run>/env.json`
 (`deep-qa/env@1`) and the override under `runs/<run>/sandbox/`. The Compose `config` output holds environment
