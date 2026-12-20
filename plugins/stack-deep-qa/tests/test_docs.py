@@ -1556,6 +1556,18 @@ class RemoteSessionDocs(unittest.TestCase):                                  # p
         script = (self.DEEP / "assets/lease/prepare-docker.sh").read_text(encoding="utf-8")
         self.assertNotIn("systemd alone", script)
 
+    def test_a_docker_host_is_documented_as_carrying_the_pinned_node(self):                                   # plan 6, task 9: the first live run found no npm on the machine
+        import provision
+        version = provision.load_lock()["tools"]["node"]["version"]
+        leases = flat(self.DEEP / "references/leases.md")
+        self.has(leases, "Node.js %s and npm from the official tarball" % version)
+        self.has(leases, "sha256 of the pinned release")
+        self.has(leases, "`node` entry of `tools.lock.json`")
+        readme = flat(PLUGIN / "README.md")
+        self.has(readme, "Node.js %s and npm" % version)
+        script = (self.DEEP / "assets/lease/prepare-docker.sh").read_text(encoding="utf-8")
+        self.assertIn("NODE_VERSION='%s'" % version, script)
+
     def test_the_first_run_scenario_does_not_name_a_test_dc_layer(self):
         import doctor
         first = flat(PLUGIN / "skills/examples/references/scenarios/first-run.md")

@@ -491,7 +491,13 @@ class Commands:
         return ["bash", "-c", 'dpkg-query -W -f="${Package}\\n" ' + " ".join(CHROMIUM_LIBS) + " 2>/dev/null; true"]
 
     def lib_check(self) -> List[str]:
-        return ["bash", "-c", "missing=$(for f in ~/.cache/ms-playwright/chromium-*/chrome-linux*/chrome; do ldd \"$f\" 2>/dev/null | grep 'not found'; done); printf '%s' \"$missing\""]
+        """The shared libraries that the installed Chromium builds (the full one and the headless shell a headless run starts) cannot find, one line each; empty when none is missing. The browsers
+        are in the plugin's tools folder (`provision.py which` names it), not in the user's `~/.cache/ms-playwright`. No browser binary found is a failure (exit 3), never an empty answer."""
+        script = ('dir="$(python3 "$DEEP_QA_PLUGIN/skills/deep-qa/scripts/provision.py" which --tool playwright-chromium)" || { echo "the Chromium install is not found" >&2; exit 3; }; '
+                  'bins="$(find "$dir" -type f \\( -name chrome -o -name chrome-headless-shell \\) -perm -u+x)"; '
+                  '[ -n "$bins" ] || { echo "no Chromium binary under $dir" >&2; exit 3; }; '
+                  'missing="$(printf \'%s\\n\' "$bins" | while read -r f; do ldd "$f" 2>/dev/null | grep \'not found\'; done)"; printf \'%s\' "$missing"')
+        return ["bash", "-c", script]
 
     def apt_libs(self) -> List[str]:
         """Install the system libraries Chromium needs, those the machine's package index knows (the names differ between Ubuntu releases). The login can sudo: the plugin's own setup does."""

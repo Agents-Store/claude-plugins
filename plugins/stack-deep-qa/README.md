@@ -126,7 +126,7 @@ Every external engine is listed once in `skills/deep-qa/tools.lock.json`; a vers
 | `android-build` | platform 37.0, build-tools 37.0.0, NDK 27.1.12297006 and CMake 3.22.1 (what Expo SDK 58 and React Native 0.88 ask for) | Android SDK License Agreement | installed only when a build asks for them (`build_app.py ... --install-sdk-parts`); unpacked into the folder of `android-sdk` |
 | `docker-engine` | Docker Engine 29.10.2 and Compose plugin 5.8.1, from Docker's apt repository for Ubuntu 24.04 (key fingerprint pinned) | Apache-2.0 | installed only on a leased Docker host (`lease.py create --purpose docker-host`) by `assets/lease/prepare-docker.sh`, never on this machine; the daemon's TCP socket stays off and only ssh is open |
 | `temurin-jdk` | 17.0.21.1_2 | GPL-2.0 with Classpath Exception | the JDK that runs Maestro, jadx and Gradle |
-| `node` | 24.24.0 | MIT | Node 24 LTS for the Expo build of an app |
+| `node` | 24.24.0 | MIT | Node 24 LTS for the Expo build of an app; a leased Docker host gets the same release (Node.js 24.24.0 and npm from the official tarball, sha256 checked) from `assets/lease/prepare-docker.sh`, because the tools installed there run `npm ci` |
 | `maestro` | 2.13.0 | Apache-2.0 | mobile UI flows (guard class `mutate`); analytics, update check and the AI commands are off or never used |
 | `jadx` | 1.5.7 | Apache-2.0 | decompiles an APK for the static mobile checks |
 | `mobsfscan` | 1.2.0 | LGPL-3.0 | mobile source scan; runs from a hash-pinned virtual environment |

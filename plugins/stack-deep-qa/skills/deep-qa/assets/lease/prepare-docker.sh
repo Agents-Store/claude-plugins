@@ -5,11 +5,12 @@
 # It makes the machine a Docker host and nothing more:
 #   - Docker Engine and the Compose plugin from Docker's own apt repository, at the versions pinned below, after the repository's key has been checked against the pinned fingerprint;
 #   - python3 (3.10 at least) and git;
+#   - Node.js and npm at the release pinned below (the official tarball of nodejs.org, checked against a pinned sha256 before it is unpacked): the plugin's own tool installs (the MCP Inspector) run `npm ci` on the machine;
 #   - the login user in the docker group;
 #   - ufw on, with ssh the only port that is open.
 # The Docker daemon is left on its local socket. This script never gives it a network address, never writes its configuration file and never starts it by hand.
 #
-# Pins: the lines below and the `docker-engine` entry of tools.lock.json must say the same (tests/test_lease.py checks it). A pin changes in both places or in neither.
+# Pins: the lines below and the `docker-engine` and `node` entries of tools.lock.json must say the same (tests/test_lease.py checks it). A pin changes in both places or in neither.
 # Every command that needs root is `sudo -n`: a machine that asks for a password fails here, it does not wait. apt-get goes through apt_get below.
 # The group the login joins is seen only by a session that starts later: lease.py opens a new ssh session and runs `docker version` there.
 set -euo pipefail
@@ -28,6 +29,13 @@ REPOSITORY='https://download.docker.com/linux/ubuntu'
 KEY_URL='https://download.docker.com/linux/ubuntu/gpg'
 SUITE='noble'
 COMPONENT='stable'
+
+NODE_VERSION='24.24.0'
+NODE_BASE_URL='https://nodejs.org/dist'
+NODE_SHA256_X64='dde10a3a9dc4b3a942ecd0aef322dd9ed3ad869eebe7988cfba8101efd6ea937'
+NODE_SHA256_ARM64='b6f6681e3560e4d61ffbcd6686e25640624276f4b6b28015647bbeee0fb9a5a8'
+NODE_HOME="/usr/local/lib/nodejs"
+NODE_BIN="/usr/local/bin"
 
 fail() {
   printf 'prepare-docker: %s\n' "$*" >&2
@@ -80,9 +88,28 @@ apt_update
 apt_get install -y -qq --no-install-recommends ca-certificates curl gnupg git python3 ufw
 python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' || fail "python3 is older than 3.10"
 
-# ---- the repository key: exactly one primary key, with exactly the pinned fingerprint, before anything trusts it
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
+
+# ---- Node.js and npm: the official tarball of the pinned release, its sha256 checked before a byte of it is unpacked (Ubuntu's own `nodejs` is another, older release: apt is not used)
+case "$(dpkg --print-architecture)" in
+  amd64) node_arch=x64; node_sha256="$NODE_SHA256_X64" ;;
+  arm64) node_arch=arm64; node_sha256="$NODE_SHA256_ARM64" ;;
+  *) fail "Node ${NODE_VERSION}: no build is pinned for the architecture $(dpkg --print-architecture)" ;;
+esac
+node_name="node-v${NODE_VERSION}-linux-${node_arch}"
+curl -fsSL --proto '=https' --tlsv1.2 --max-time 300 "$NODE_BASE_URL/v${NODE_VERSION}/${node_name}.tar.gz" -o "$work/node.tar.gz"
+node_found="$(sha256sum "$work/node.tar.gz" | awk '{ print $1 }')"
+[ "$node_found" = "$node_sha256" ] || fail "Node ${NODE_VERSION}: the download has the sha256 ${node_found:-none}, not the pinned one"
+sudo -n install -d -m 0755 "$NODE_HOME" "$NODE_BIN"
+sudo -n tar -xzf "$work/node.tar.gz" -C "$NODE_HOME" --no-same-owner
+for node_tool in node npm npx; do
+  sudo -n ln -sfn "$NODE_HOME/$node_name/bin/$node_tool" "$NODE_BIN/$node_tool"
+done
+[ "$(node --version)" = "v${NODE_VERSION}" ] || fail "Node is $(node --version 2>/dev/null || echo missing), pinned v${NODE_VERSION}"
+npm_version="$(npm --version)" && [ -n "$npm_version" ] || fail "npm does not answer after the Node install"
+
+# ---- the repository key: exactly one primary key, with exactly the pinned fingerprint, before anything trusts it
 export GNUPGHOME="$work/gnupg"
 mkdir -m 700 "$GNUPGHOME"
 curl -fsSL --proto '=https' --tlsv1.2 --max-time 60 "$KEY_URL" -o "$work/docker.asc"
@@ -163,4 +190,4 @@ unexpected="$(printf '%s\n' "$listeners" | awk '
   { print $4, ($6 == "" ? "(no process)" : $6) }')"
 [ -z "$unexpected" ] || fail "something other than sshd listens on a network address: $unexpected"
 
-printf 'docker engine %s, compose %s, %s, ssh the only open port; docker is ready\n' "$server" "$compose" "$(python3 -V)"
+printf 'docker engine %s, compose %s, %s, node %s, npm %s, ssh the only open port; docker is ready\n' "$server" "$compose" "$(python3 -V)" "${NODE_VERSION}" "$npm_version"

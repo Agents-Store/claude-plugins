@@ -448,6 +448,51 @@ class Commands(unittest.TestCase):
         self.assertIn("sudo -n", script)
         self.assertNotIn("curl", script)
 
+    # ---- found by the rehearsal of the first live run: Playwright's browsers are in the plugin's tools folder, not in ~/.cache/ms-playwright, so the old check looked at nothing and passed
+
+    def lib_check_run(self, browsers, ldd_says="", with_provision=True):
+        """Run `Commands.lib_check()` on this machine against a fake plugin (whose provision.py prints a fake browser folder) and a fake `ldd`."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tools = root / "tools" / "playwright-chromium" / "1.0"
+            tools.mkdir(parents=True)
+            for relative in browsers:
+                path = tools / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("#!/bin/sh\n")
+                path.chmod(0o755)
+            script = root / "plugin" / "skills" / "deep-qa" / "scripts" / "provision.py"
+            script.parent.mkdir(parents=True)
+            script.write_text("import sys\nsys.exit(%s)\n" % ("print(%r)" % str(tools) if with_provision else "7"))
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            (bin_dir / "ldd").write_text("#!/bin/sh\ncase \"$1\" in *%s*) printf '\\tlibfake.so.1 => not found\\n\\tlibc.so.6 => found\\n' ;; esac\n" % (ldd_says or "NOTHING-MATCHES"))
+            (bin_dir / "ldd").chmod(0o755)
+            env = {"PATH": "%s:/usr/bin:/bin" % bin_dir, "HOME": str(root / "home"), "DEEP_QA_PLUGIN": str(root / "plugin"), "XDG_CACHE_HOME": str(root / "no-ms-playwright-here")}
+            return subprocess.run(rl.Commands(RUN).lib_check(), capture_output=True, text=True, env=env, timeout=30, stdin=subprocess.DEVNULL)
+
+    BROWSERS = ("chromium-1255/chrome-linux64/chrome", "chromium_headless_shell-1255/chrome-headless-shell-linux64/chrome-headless-shell", "chromium-1255/chrome-linux64/chrome_sandbox")
+
+    def test_the_library_check_looks_where_the_installer_put_the_browser_and_at_both_binaries(self):
+        found = self.lib_check_run(self.BROWSERS, ldd_says="chrome-headless-shell")                       # only the headless shell (what a headless run starts) misses a library
+        self.assertEqual(found.returncode, 0, found.stderr)
+        self.assertIn("libfake.so.1 => not found", found.stdout)
+        self.assertNotIn("libc.so.6", found.stdout)
+        clean = self.lib_check_run(self.BROWSERS)
+        self.assertEqual((clean.returncode, clean.stdout.strip()), (0, ""))
+        both = self.lib_check_run(self.BROWSERS, ldd_says="chrome")
+        self.assertIn("libfake.so.1", both.stdout)
+
+    def test_a_library_check_that_finds_no_browser_fails_instead_of_passing(self):
+        for label, kwargs in (("an empty folder", {"browsers": ()}), ("only a helper binary", {"browsers": ("chromium-1/x/chrome_sandbox",)}), ("the folder cannot be read", {"browsers": self.BROWSERS, "with_provision": False})):
+            with self.subTest(label):
+                done_ = self.lib_check_run(**kwargs)
+                self.assertNotEqual(done_.returncode, 0, done_.stdout)
+                self.assertTrue(done_.stderr.strip(), "a failure says why")
+
+    def test_the_library_check_does_not_read_the_browser_folder_of_the_users_home(self):
+        self.assertNotIn("ms-playwright", " ".join(rl.Commands(RUN).lib_check()))
+
     def test_the_ports_text_is_read_for_every_fixture_service(self):
         text = "noise\n" + json.dumps({"services": {s: {"8080": 41000 + i} for i, s in enumerate(rl.SERVICES)}})
         self.assertEqual(rl.parse_ports(text), {"web": 41000, "api": 41001, "mcp": 41002, "miniapp": 41003})

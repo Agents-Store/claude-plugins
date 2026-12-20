@@ -4366,7 +4366,11 @@ class PrepareDockerScript(unittest.TestCase):
         settings = {"STUB_FPR": self.FPR, "STUB_SERVER": engine_ver.split(":", 1)[1].split("-", 1)[0], "STUB_CLIENT": engine_ver.split(":", 1)[1].split("-", 1)[0],
                     "STUB_COMPOSE": pins["packages"]["docker-compose-plugin"].split("-", 1)[0], "STUB_PUB_COUNT": "1", "STUB_PORTS": "", "STUB_UFW_EXTRA": "",
                     "STUB_CODENAME": "noble", "STUB_ID": "ubuntu", "STUB_UPDATE_FAILS": "0", "STUB_SS_FAIL": "", "STUB_UPDATE_MESSAGE": LOCK_MESSAGE,
-                    "STUB_SHELL": "/bin/bash", "STUB_GETENT_FAILS": "", "STUB_LOCALIZED": ""}
+                    "STUB_SHELL": "/bin/bash", "STUB_GETENT_FAILS": "", "STUB_LOCALIZED": "", "STUB_ARCH": "amd64"}
+        node = LOCK_NOW()["node"]
+        settings["STUB_NODE_VERSION"] = "v" + node["version"]
+        settings["STUB_NODE_SHA"] = node["assets"]["linux-x86_64"]["sha256"]
+        settings["STUB_NPM_VERSION"] = "10.9.8"
         settings.update(overrides)
         for package, version in pins["packages"].items():
             (folder / ("pkg-" + package)).write_text(overrides.get("pkg:" + package, version))
@@ -4384,7 +4388,10 @@ class PrepareDockerScript(unittest.TestCase):
                    '      echo "pub:-:4096:1:8D81803C0EBFCD88:1487788586:::-:::escaESCA::::::23::0:"; echo "fpr:::::::::$STUB_FPR:"\n'
                    '      echo "sub:-:4096:1:7EA0A9C3F273FCD8:1487788586:::::::::"; echo "fpr:::::::::D3306A018370199E527AE7997EA0A9C3F273FCD8:"; n=$((n+1)); done ;;\n'
                    '  *--dearmor*) while [ $# -gt 0 ]; do if [ "$1" = -o ] || [ "$1" = --output ]; then : > "$2"; fi; shift; done ;;\nesac\n',
-            "dpkg": 'case "$1" in --print-architecture) echo amd64 ;; esac\n',
+            "dpkg": 'case "$1" in --print-architecture) echo "$STUB_ARCH" ;; esac\n',
+            "sha256sum": 'printf "%s\\n" "sha256sum $*" >> "$STUB_LOG"\nprintf "%s  %s\\n" "$STUB_NODE_SHA" "$1"\n',
+            "node": 'case "$1" in --version) echo "$STUB_NODE_VERSION" ;; esac\n',
+            "npm": 'case "$1" in --version) echo "$STUB_NPM_VERSION" ;; esac\n',
             "dpkg-query": 'for last; do :; done\ncat "$STUB_DIR/pkg-$last"\n',
             "docker": 'case "$*" in\n  "version --format {{.Server.Version}}") echo "$STUB_SERVER" ;;\n  "version --format {{.Client.Version}}") echo "$STUB_CLIENT" ;;\n'
                       '  "compose version --short") echo "$STUB_COMPOSE" ;;\nesac\nexit 0\n',
@@ -4467,6 +4474,84 @@ class PrepareDockerScript(unittest.TestCase):
         self.assertIn("docker engine %s" % engine, done.stdout)                                            # printed back
         self.assertIn("compose %s" % pins["compose_version"], done.stdout)
         self.assertIn("Python 3.", done.stdout)
+
+    # ---- Node.js (the first live run: the Docker host had no `npm`, so `provision.py install --tool inspector` failed at `npm ci`)
+
+    def node_pin(self):
+        return LOCK_NOW()["node"]
+
+    def node_lines(self, log):
+        return [line for line in log if line.startswith("sudo tar") or line.startswith("sudo ln") or "nodejs.org" in line or line.startswith("sha256sum")]
+
+    def test_node_is_pinned_to_the_locks_release_and_its_checksums(self):
+        node = self.node_pin()
+        text = DOCKER_SCRIPT.read_text()
+        self.assertEqual(node_pin_problems(text, node), [])                                                  # version, base url and both checksums are the lock's
+        for broken in (text.replace("NODE_VERSION='%s'" % node["version"], "NODE_VERSION='24.0.0'"),
+                       text.replace(node["assets"]["linux-x86_64"]["sha256"], node["assets"]["linux-aarch64"]["sha256"], 1),
+                       text.replace("NODE_SHA256_ARM64='", "NODE_SHA256_ARM64='0"), text.replace("NODE_BASE_URL='https://", "NODE_BASE_URL='http://"),
+                       text.replace("NODE_VERSION='", "#NODE_VERSION='")):
+            self.assertNotEqual(node_pin_problems(broken, node), [])
+        self.assertTrue(node["version"][0].isdigit() and "latest" not in text.lower().split("node_version")[1][:40])
+
+    def test_node_comes_from_the_official_tarball_checked_by_sha256_before_anything_is_unpacked(self):
+        node = self.node_pin()
+        done, log, _folder = self.run_script()
+        self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
+        lines = self.node_lines(log)
+        url = node["assets"]["linux-x86_64"]["url"]
+        download = next(i for i, line in enumerate(log) if line.startswith("curl") and url in line)
+        check = next(i for i, line in enumerate(log) if line.startswith("sha256sum"))
+        unpack = next(i for i, line in enumerate(log) if line.startswith("sudo tar"))
+        links = [i for i, line in enumerate(log) if line.startswith("sudo ln")]
+        self.assertTrue(download < check < unpack < min(links), log)                                         # downloaded, checked, unpacked, then linked
+        self.assertIn("--proto =https", log[download])                                                      # https only
+        self.assertIn("--no-same-owner", log[unpack])                                                       # root owns what it unpacks, whoever owns the tarball's files
+        self.assertRegex(log[unpack], r"-C /usr/local/lib/nodejs\b")
+        self.assertEqual(len(links), 3, lines)
+        for name in ("node", "npm", "npx"):
+            self.assertTrue([line for line in log if line.startswith("sudo ln") and line.endswith("/usr/local/bin/" + name)], (name, log))
+        self.assertIn("node %s, npm" % node["version"], done.stdout)                                         # printed back with the rest
+
+    def test_a_tarball_with_another_checksum_is_refused_and_nothing_is_unpacked_or_linked(self):
+        for label, change in (("another checksum", {"STUB_NODE_SHA": "0" * 64}), ("the arm64 checksum on amd64", {"STUB_NODE_SHA": self.node_pin()["assets"]["linux-aarch64"]["sha256"]}),
+                              ("an empty answer", {"STUB_NODE_SHA": ""})):
+            with self.subTest(label):
+                done, log, _folder = self.run_script(**change)
+                self.assertNotEqual(done.returncode, 0, done.stdout)
+                self.assertIn("Node", done.stderr)
+                self.assertFalse([line for line in log if line.startswith("sudo tar") or line.startswith("sudo ln")], log)
+                self.assertFalse([line for line in log if "docker-ce" in line], log)                         # and Docker was never asked for: the machine is not half-made
+                self.assertNotIn("is ready", done.stdout)
+
+    def test_what_node_and_npm_say_after_the_install_must_be_the_pin(self):
+        for label, change in (("another version", {"STUB_NODE_VERSION": "v24.24.1"}), ("no v", {"STUB_NODE_VERSION": "24.24.0"}), ("an empty answer", {"STUB_NODE_VERSION": ""}),
+                              ("npm that prints nothing", {"STUB_NPM_VERSION": ""})):
+            with self.subTest(label):
+                done, _log, _folder = self.run_script(**change)
+                self.assertNotEqual(done.returncode, 0, done.stdout)
+                self.assertNotIn("is ready", done.stdout)
+
+    def test_arm64_takes_its_own_tarball_and_checksum_and_an_unknown_architecture_nothing(self):
+        node = self.node_pin()
+        done, log, _folder = self.run_script(STUB_ARCH="arm64", STUB_NODE_SHA=node["assets"]["linux-aarch64"]["sha256"])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue([line for line in log if line.startswith("curl") and node["assets"]["linux-aarch64"]["url"] in line], log)
+        self.assertFalse([line for line in log if node["assets"]["linux-x86_64"]["url"] in line], log)
+        for arch in ("i386", "riscv64", ""):
+            done, log, _folder = self.run_script(STUB_ARCH=arch)
+            self.assertNotEqual(done.returncode, 0, arch)
+            self.assertFalse([line for line in log if "nodejs.org" in line or line.startswith("sudo tar")], (arch, log))
+
+    def test_node_is_installed_after_the_prerequisites_and_before_docker(self):
+        done, log, _folder = self.run_script()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        prerequisites = next(i for i, line in enumerate(log) if " apt-get " in line and " install " in line and "docker-ce" not in line)
+        unpack = next(i for i, line in enumerate(log) if line.startswith("sudo tar"))
+        engine = next(i for i, line in enumerate(log) if " apt-get " in line and "docker-ce" in line)
+        self.assertTrue(prerequisites < unpack < engine, log)                                                 # curl is there when it is needed, and a bad Node stops the script before Docker
+        self.assertNotIn("nodejs", " ".join(line for line in log if " apt-get " in line))                     # not from apt: Ubuntu's own Node is a different, older one
+        self.assertEqual(sum(" install " in line and " apt-get " in line for line in log), 2)
 
     def test_the_script_fails_when_what_docker_says_disagrees_with_the_pins(self):
         for label, change in (("the server", {"STUB_SERVER": "29.10.1"}), ("the client", {"STUB_CLIENT": "29.9.3"}), ("compose", {"STUB_COMPOSE": "5.8.0"}),
@@ -4628,7 +4713,8 @@ class PrepareDockerScript(unittest.TestCase):
         text = DOCKER_SCRIPT.read_text()
         for word in ("deep-qa", "qa-guard", "provision.py", "scp", "rsync", "SCW_", "DEEP_QA_SSH_KEY", "git clone", "git pull"):
             self.assertNotIn(word, text, word)
-        self.assertNotRegex(text, r"\btar\b")
+        tars = [line for line in text.splitlines() if re.search(r"(^|\s)tar\s", line) and not line.lstrip().startswith("#")]                      # `tar` unpacks one thing: the checked Node tarball (the plugin is copied by remote.py, never here)
+        self.assertEqual(tars, ['sudo -n tar -xzf "$work/node.tar.gz" -C "$NODE_HOME" --no-same-owner'])
         self.assertNotRegex(text, r"sudo (?!-n\b)")                                                              # every privileged command is `sudo -n`: nothing waits for a password
         self.assertNotRegex(text, "cur" + r"l[^\n]*\|\s*(ba)?sh", "a download is never piped into a shell")
 
@@ -4643,6 +4729,18 @@ def pin_assignment_problems(text, pins):
     if pins["packages"]["docker-ce"] != pins["packages"]["docker-ce-cli"]:
         problems.append("client and daemon differ")
     return problems
+
+
+def node_pin_problems(text, node):
+    """The `NAME='value'` lines of the script that disagree with the lock's `node` entry (the release the plugin itself installs under the tools folder): the version, the base of the
+    download URL (each asset's URL is that base + `/v<version>/node-v<version>-linux-<arch>.tar.gz`) and the checksum of each Linux build."""
+    version, x64, arm = node["version"], node["assets"]["linux-x86_64"], node["assets"]["linux-aarch64"]
+    base = "https://nodejs.org/dist"
+    problems = []
+    if x64["url"] != "%s/v%s/node-v%s-linux-x64.tar.gz" % (base, version, version) or arm["url"] != "%s/v%s/node-v%s-linux-arm64.tar.gz" % (base, version, version):
+        problems.append("the lock's URLs are not the base + version form")
+    wanted = {"NODE_VERSION": version, "NODE_BASE_URL": base, "NODE_SHA256_X64": x64["sha256"], "NODE_SHA256_ARM64": arm["sha256"]}
+    return problems + [name for name, value in wanted.items() if re.search(r"(?m)^%s='%s'$" % (name, re.escape(value)), text) is None]
 
 
 def LOCK_NOW():
