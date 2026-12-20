@@ -316,7 +316,7 @@ class Push(RemoteBase):
         (env / "docker-compose.yml").write_text("services: {}\n")
         (env / "seed.sql").write_text("select 1;\n")
         (env / "pilot.env").write_text("DEMO_DB_PASSWORD=local-demo-value\n")                       # reaches the machine through `secrets --env-file` only
-        (env / ".pilot.env.0123abcd.tmp").write_text("DEMO_DB_PASSWORD=leftover-demo-value\n")      # a leftover of an interrupted write: never sent
+        (env / ".other-note").write_text("dot-note-stays-home-demo\n")
         shown = self.push_ok("--state")
         self.assertEqual(shown["state"], ["scope.yml", "env/docker-compose.yml", "env/seed.sql"])
         folder = self.base / "project/.deep-qa"
@@ -328,9 +328,32 @@ class Push(RemoteBase):
         self.assertEqual((folder / "env/seed.sql").read_text(), "select 1;\n")
         everything = b"".join(p.read_bytes() for p in self.base.rglob("*") if p.is_file())
         self.assertNotIn(b"local-demo-value", everything)
-        self.assertNotIn(b"leftover-demo-value", everything)
+        self.assertNotIn(b"dot-note-stays-home-demo", everything)
         notes = [e for e in ledger.read(self.root / ".deep-qa/runs" / self.run_id / "ledger.jsonl") if e["event"] == "note"]
         self.assertEqual(notes[-1]["detail"]["env_files"], 2)
+
+    def test_push_state_refuses_any_other_env_like_file_in_the_env_folder_before_sending_anything(self):
+        state.init_state(self.root)
+        (self.root / ".deep-qa/scope.yml").write_text(SCOPE)
+        env = self.root / ".deep-qa/env"
+        env.mkdir()
+        (env / "seed.sql").write_text("select 1;\n")
+        (env / "pilot.env").write_text("DEMO_DB_PASSWORD=local-demo-value\n")
+        for name in ("pilot.env.bak", "local.env", "Local.ENV", "prod.env.old", ".env", ".env.local", ".pilot.env.0123abcd.tmp", "a.b.env", "x.ENV.1"):
+            with self.subTest(name):
+                path = env / name
+                path.write_text("DEMO_DB_PASSWORD=other-demo-value\n")
+                done = self.remote("push", "--lease", LEASE, "--project", str(self.root), "--state")
+                self.assertEqual(done.returncode, 2, done.stderr)
+                self.assertIn(name, done.stderr)
+                self.assertNotIn("other-demo-value", done.stdout + done.stderr)
+                self.assertEqual((self.pushes, self.spawns), ([], []))                       # nothing was sent
+                self.assertFalse(self.base.exists())
+                path.unlink()
+        for name in ("environment.yml", "seed.sql", "compose.yml", "env.sql", "pilot.environment"):                   # names that only look close are sent
+            (env / name).write_text("x\n")
+        self.assertEqual(self.push_ok("--state")["state"][0], "scope.yml")
+
 
     def test_a_second_push_state_makes_the_remote_env_folder_match_the_local_one(self):
         state.init_state(self.root)

@@ -400,8 +400,14 @@ def _read_scope(project: Path) -> bytes:
         os.close(fd)
 
 
+def _env_like(name: str) -> bool:
+    lowered = name.lower()
+    return lowered.endswith(".env") or ".env." in lowered
+
+
 def _read_env_files(project: Path) -> List[Tuple[str, bytes]]:
-    """The plain files of `.deep-qa/env/` that travel with `--state`: every one except `pilot.env` and the names that start with a dot. A link, a folder, an odd name, a file over `MAX_SCOPE_BYTES` or more than
+    """The plain files of `.deep-qa/env/` that travel with `--state`: every one except `pilot.env` and the names that start with a dot. Any other file whose lowercase name ends in `.env` or holds `.env.`
+    (`pilot.env.bak`, `local.env`, `.env`) is `Stop(2)` before anything is sent: it may hold values that `--state` must never carry. A link, a folder, an odd name, a file over `MAX_SCOPE_BYTES` or more than
     `MAX_ENV_FILES` files is `Stop(2)`: nothing is sent."""
     paths.check_state_dir(project)
     folder = paths.state_dir(project) / ENV_FOLDER
@@ -420,6 +426,9 @@ def _read_env_files(project: Path) -> List[Tuple[str, bytes]]:
         raise Stop(2, "--state: .deep-qa/env cannot be read") from None
     found: List[Tuple[str, bytes]] = []
     for name in names:
+        if name != PILOT_ENV and _env_like(name):
+            raise Stop(2, "--state: .deep-qa/env/%s looks like an env file (its name ends in .env or holds .env.): values go to a lease only through `secrets --env-file` from pilot.env, so rename or remove it; nothing was sent"
+                       % plain_text(name, 60))
         if name == PILOT_ENV or name.startswith("."):
             continue
         if _ENV_FILE_NAME_RE.fullmatch(name) is None:

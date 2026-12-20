@@ -829,7 +829,9 @@ class ProtocolTests(unittest.TestCase):
         # the documented order of the remote session: the run and its confirmation come before the stack, and only the confirmation asks the owner
         forms = (("state.py", "new-run --mode standard --lease %s" % LEASE, "", None),
                  ("qa-guard/scripts/qa_guard.py", "--root . scope confirm --run %s --answer yes" % RUN, "", "ask"),
-                 ("sandbox.py", "up --run %s --compose .deep-qa/env/compose.yml" % RUN, "--with-secrets ", None))
+                 ("sandbox.py", "up --run %s --compose .deep-qa/env/compose.yml --env-file {SECRETS} --pin app:3000=38080" % RUN, "", None),
+                 ("sandbox.py", "up --run %s --compose .deep-qa/env/compose.yml" % RUN, "--with-secrets ", None),
+                 ("sandbox.py", "seed --run %s --service app --file .deep-qa/env/seed.sh" % RUN, "", None))
         for script, rest, flag, wanted in forms:
             path = script if "/" in script else "deep-qa/scripts/" + script
             command = 'python3 "%s" exec --lease %s %s-- python3 {PLUGIN}/skills/%s %s' % (DEEPQA / "remote.py", LEASE, flag, path, rest)
@@ -852,7 +854,8 @@ class ProtocolTests(unittest.TestCase):
                        "A failing `pull` is fixed and repeated **before** the delete", "`left_out` and `skipped`", "`pilot_env.py`", "environment not built", "(P1 to P5)",
                        "iOS was verified live on a rented Mac (Namespace), amended by owner decision 4 of 2026-12-17", "no rented machine is forgotten", "without an LLM",
                        "switches only", "`include`, `extends` and `env_file` are not followed", "`remote.py push --state`", "`remote.py secrets --env-file`", "take no `DEEP_QA_` prefix",
-                       "`pilot.env` is never committed and never pushed", "`.deep-qa/remote/$LEASE/runs/$REMOTE_RUN/`", "{PLUGIN}/skills/deep-qa/scripts/pilot.py audit --run", "remote.py\" --root \"$PILOT\" exec --lease"):
+                       "`pilot.env` is never committed and never pushed", "`sandbox.py up --env-file {SECRETS}`", "`seed --file .deep-qa/env/<script>`", "`--pin SERVICE:TARGET=HOSTPORT`", "`--with-secrets` is still needed",
+                       "`lease.py delete` and `lease.py sweep` take `--root \"$PILOT\"`", "as a menu here, on this machine", "The owner's answer is recorded on the lease in step 4", "`{\"run_id\": ..., \"dir\": ...}`", "`.deep-qa/remote/$LEASE/runs/$REMOTE_RUN/`", "{PLUGIN}/skills/deep-qa/scripts/pilot.py audit --run", "remote.py\" --root \"$PILOT\" exec --lease"):
             self.assertIn(phrase, text, phrase)
         self.assertNotIn("--seed", text)                                                       # the seed is its own step, run through `remote.py exec`
         self.assertNotIn("--remote", text)                                                     # the audit on a lease is `remote.py exec`, not an option of `pilot.py`
@@ -863,7 +866,7 @@ class ProtocolTests(unittest.TestCase):
         order = [text.index(marker) for marker in ("**The environment.**", "**The remote session.**", "**The surfaces.**", "**Audit on the lease.**", "**Pull.**", "**Compare.**", "**Calibrate.**", "**Audit.**", "**Delete.**")]
         self.assertEqual(order, sorted(order))                                                  # the steps stand in the order the commands run
         block = (DEEPQA.parent / "references/pilots.md").read_text(encoding="utf-8").split("```bash\n", 1)[1].split("```", 1)[0]
-        marks = ["pilot_env.py", "push --lease", "--env-file", "--env-file", "state.py new-run", "scope confirm", "exec --lease \"$LEASE\" --with-secrets", "pilot.py audit --run \"$REMOTE_RUN\"\n", "pull --lease", "compare --findings",
+        marks = ["pilot_env.py", "push --lease", "--env-file", "--env-file", "state.py new-run", "scope confirm", "sandbox.py up --run \"$REMOTE_RUN\" --compose .deep-qa/env/compose.yml --env-file {SECRETS}", "sandbox.py seed --run \"$REMOTE_RUN\" --service app --file", "pilot.py audit --run \"$REMOTE_RUN\"\n", "pull --lease", "compare --findings",
                  "calibrate --run", "pilot.py\" --root \"$PILOT\" audit", "delete --lease", "sweep\n"]
         at, found = 0, []
         for mark in marks:
