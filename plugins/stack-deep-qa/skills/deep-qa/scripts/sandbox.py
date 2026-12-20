@@ -69,6 +69,7 @@ PUBLISH_NETWORK = provision.NETWORK_SUFFIXES["publish"]          # `qa-<run>_pub
 LABEL = provision.RUN_LABEL
 COMPOSE_DEFAULTS = ("compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml")
 MAX_CONFIG_BYTES = 8 * 1024 * 1024
+MAX_PINS = 8                              # `up --pin`: the most host ports one run pins
 MAX_SEED_FILE_BYTES = 1024 * 1024         # `seed --file`: a seed script is text, and one megabyte is far more than a seed needs
 MAX_MAIL_BYTES = 2 * 1024 * 1024
 UP_TIMEOUT = 900.0
@@ -78,6 +79,7 @@ RUNNER = provision.RUNNER            # patchable, as in provision.py: runner(arg
 
 # a Compose service or network name is `[a-zA-Z0-9._-]+`; one that starts with a dot or a dash is left out (it would read as an option or a relative name)
 _NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*", re.ASCII)
+_PIN_RE = re.compile(r"([A-Za-z0-9_][A-Za-z0-9._-]*):(\d{1,5})=(\d{1,5})", re.ASCII)
 _ADDRESS_RE = re.compile(r"[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,255}", re.ASCII)
 _VERSION_RE = re.compile(r"v?(\d+)\.(\d+)\.(\d+)")
 _PUBLISHED_RE = re.compile(r"(\d{1,3}(?:\.\d{1,3}){3}|\[[0-9A-Fa-f:]+\]):(\d{1,5})")
@@ -1419,8 +1421,38 @@ def _explicit_network_problems(root: Path, run_id: str, config: Mapping[str, Any
     return problems
 
 
+def parse_pins(given: Sequence[str]) -> Dict[str, Dict[str, int]]:
+    """`{service: {target: host port}}` of the `--pin SERVICE:TARGET=HOSTPORT` values: at most `MAX_PINS`, a host port from 1024 to 65535, a mapping and a host port each once. Exit 2 otherwise."""
+    if len(given) > MAX_PINS:
+        raise Exit(2, "--pin is given at most %d times" % MAX_PINS)
+    pins: Dict[str, Dict[str, int]] = {}
+    ports = set()
+    for item in given:
+        found = _PIN_RE.fullmatch(item)
+        if found is None:
+            raise Exit(2, "--pin is SERVICE:TARGET=HOSTPORT (a Compose service, the container port, a host port from 1024 to 65535): %s" % plain_text(item, 60))
+        service, target, host = found.group(1), int(found.group(2)), int(found.group(3))
+        if not 1 <= target <= 65535 or not 1024 <= host <= 65535:
+            raise Exit(2, "--pin %s:%d=%d: the container port is 1 to 65535 and the host port 1024 to 65535" % (plain_text(service, 60), target, host))
+        if str(target) in pins.get(service, {}):
+            raise Exit(2, "--pin names %s:%d twice" % (plain_text(service, 60), target))
+        if host in ports:
+            raise Exit(2, "--pin gives the host port %d twice" % host)
+        ports.add(host)
+        pins.setdefault(service, {})[str(target)] = host
+    return pins
+
+
+def _check_pins(pins: Mapping[str, Mapping[str, int]], targets: Mapping[str, Sequence[int]]) -> None:
+    """Exit 2 when a pin names a service port that the sandbox does not publish (the TCP ports of the merged configuration)."""
+    for service, by_target in pins.items():
+        for target in by_target:
+            if int(target) not in targets.get(service, ()):
+                raise Exit(2, "--pin %s:%s names a port that the sandbox does not publish (it publishes TCP ports the Compose file gives as `ports` or `expose`)" % (plain_text(service, 60), target))
+
+
 def _bring_up(root: Path, run_id: str, files: Sequence[str],
-              pinned: Optional[Mapping[str, Mapping[str, int]]] = None) -> Tuple[Dict[str, Dict[str, int]], Optional[str]]:
+              pinned: Optional[Mapping[str, Mapping[str, int]]] = None, pins: Optional[Mapping[str, Mapping[str, int]]] = None) -> Tuple[Dict[str, Dict[str, int]], Optional[str]]:
     project = project_name(run_id)
     # before any `compose config`: Compose reads includes, `extends`, `.env` and links on its own, so each Compose file is read
     # by the pinned yq with full YAML semantics and every file it names goes through the path rule (`compose_read.walk`)
@@ -1438,6 +1470,8 @@ def _bring_up(root: Path, run_id: str, files: Sequence[str],
     if problems:
         raise Exit(4, "refused: " + "; ".join(problems))
     targets = {name: _tcp_targets(service) for name, service in config["services"].items()}
+    if pins:
+        _check_pins(pins, targets)              # before anything starts: a pin that names nothing is exit 2
     override = _sandbox_dir(root, run_id) / "compose.override.yml"
     override.write_text(_override_text(run_id, config, root=root), encoding="utf-8")
     try:
@@ -1447,27 +1481,34 @@ def _bring_up(root: Path, run_id: str, files: Sequence[str],
             raise Exit(4, "docker compose up failed (exit %d): %s" % (code, _why(err)))
         _check_scan_network(root, run_id)
         networks = _check_project_networks(root, run_id, config)
-        ports = _publish(root, run_id, targets, networks)
+        ports = _publish(root, run_id, targets, networks, pins)
         return ports, _start_forwarder(root, run_id, ports)
     except BaseException:
         _teardown(root, run_id)
         raise
 
 
-def _publish(root: Path, run_id: str, targets: Mapping[str, Sequence[int]], networks: Sequence[str]) -> Dict[str, Dict[str, int]]:
-    """Open every TCP service port on the host's loopback through the run's publisher: `{service: {target: host port}}`.
-    The publisher joins the scan network and every internal network of the project, so it reaches each service by name."""
-    maps = [publish.Map(service, int(port)) for service, found in targets.items() for port in found]
+def _publish(root: Path, run_id: str, targets: Mapping[str, Sequence[int]], networks: Sequence[str],
+             pins: Optional[Mapping[str, Mapping[str, int]]] = None) -> Dict[str, Dict[str, int]]:
+    """Open every TCP service port on the host's loopback through the run's publisher: `{service: {target: host port}}`; a port in `pins` (`{service: {target: host port}}`) on that host port, the others on the
+    one Docker chooses. The publisher joins the scan network and every internal network of the project, so it reaches each service by name."""
+    maps = [publish.Map(service, int(port), (pins or {}).get(service, {}).get(str(port))) for service, found in targets.items() for port in found]
     if not maps:
         return {}
     try:
         found = publish.start(root, run_id, publish.SANDBOX, maps, list(networks), lock=provision.load_lock(), runner=RUNNER)
+    except publish.PortTaken as exc:
+        raise Exit(4, "cannot publish the service ports: the host port %d that --pin asks for is already in use on this machine" % exc.port)
     except (publish.PublishError, ValueError) as exc:          # ValueError: more mappings than a publisher takes, or a name it cannot relay
         raise Exit(4, "cannot publish the service ports: %s" % exc)
     ports: Dict[str, Dict[str, int]] = {}
     for key, host_port in found.ports.items():
         service, _sep, target = key.rpartition(":")
         ports.setdefault(service, {})[target] = host_port
+    for service, by_target in (pins or {}).items():
+        for target, wanted in by_target.items():
+            if ports.get(service, {}).get(target) != wanted:           # the publisher must hold exactly the port that was asked for
+                raise Exit(4, "cannot publish the service ports: %s:%s is not on the pinned host port %d" % (plain_text(service, 60), target, wanted))
     return ports
 
 
@@ -1480,6 +1521,7 @@ def cmd_up(args: argparse.Namespace) -> int:
         existing = None
     if existing is not None and not existing.get("stopped_at"):
         raise Exit(2, "this run's sandbox is already up: use reset or down")
+    pins = parse_pins(args.pin or [])            # exit 2 before anything starts
     env_file = os.path.abspath(args.env_file) if args.env_file else None
     if env_file:
         _activate(root, read_env_file(env_file))          # before anything starts: a bad file is exit 2
@@ -1488,11 +1530,11 @@ def cmd_up(args: argparse.Namespace) -> int:
     _need_forwarder_image(root)
     _need_image(root, "yq")
     _check_gateway_isolation(root, args.run)
-    ports, forwarder = _bring_up(root, args.run, files)
+    ports, forwarder = _bring_up(root, args.run, files, pins=pins)
     _write_env(root, args.run, {
         "schema": ENV_SCHEMA, "project": project_name(args.run), "compose_files": files, "services": ports,
         "forwarder": forwarder, "publisher": publisher_name(args.run) if ports else None, "network": _scan_network(args.run),
-        "seeds": [], "started_at": _now(), "stopped_at": None, **({"env_file": env_file} if env_file else {})})        # the path only, never a value
+        "seeds": [], "started_at": _now(), "stopped_at": None, **({"env_file": env_file} if env_file else {}), **({"pins": pins} if pins else {})})        # the path only, never a value
     _note(root, args.run, {"sandbox": "up", "project": project_name(args.run), "services": len(ports)})
     _say("sandbox up: %s" % project_name(args.run))
     return 0
@@ -1563,7 +1605,7 @@ def cmd_reset(args: argparse.Namespace) -> int:
     if code != 0:
         raise Exit(4, "docker compose down failed (exit %d): %s" % (code, _brief(err)))
     try:
-        ports, forwarder = _bring_up(root, args.run, env["compose_files"])
+        ports, forwarder = _bring_up(root, args.run, env["compose_files"], pins=env.get("pins") or None)       # the same pinned ports again
     except Exit:
         env["stopped_at"] = _now()          # _bring_up already removed what it started
         _write_env(root, args.run, env)
@@ -1654,8 +1696,10 @@ def cmd_ports(args: argparse.Namespace) -> int:
     _need_run(root, args.run)
     env = load_env(root, args.run)
     if args.json:
-        _say(json.dumps({"project": env.get("project"), "services": env["services"],
-                         "forwarder": env.get("forwarder"), "network": env.get("network")}, indent=2))
+        shown = {"project": env.get("project"), "services": env["services"], "forwarder": env.get("forwarder"), "network": env.get("network")}
+        if env.get("pins"):
+            shown["pins"] = env["pins"]               # only when `up --pin` was used: the output is unchanged otherwise
+        _say(json.dumps(shown, indent=2))
         return 0
     for service, by_target in sorted(env["services"].items()):
         for target, host_port in sorted(by_target.items(), key=lambda item: int(item[0])):
@@ -1862,6 +1906,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--env-file", metavar="FILE", help="a private file of NAME=value lines (a regular file of this user, mode 0600, no link at its last component, at most %d KiB and %d names) whose values "
                                                      "are put into the environment of every docker compose command of this run, never on a command line, in a note or in env.json (its path is kept there); "
                                                      "the lease's secrets.env is one" % (envfile.MAX_BYTES // 1024, envfile.MAX_NAMES))
+    p.add_argument("--pin", action="append", default=[], metavar="SERVICE:TARGET=HOSTPORT",
+                   help="publish that service port on this loopback port (1024 to 65535; at most %d) instead of one Docker chooses, for an app that needs the same origin every time; "
+                        "the port must be one the sandbox publishes, and a port that is already in use is exit 4" % MAX_PINS)
     p.set_defaults(func=cmd_up)
 
     p = sub.add_parser("ports", help="the published ports of the run's sandbox")

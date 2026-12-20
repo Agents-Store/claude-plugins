@@ -220,8 +220,10 @@ class Mount:
 
 @dataclass(frozen=True)
 class Publish:
-    """One container port that a publisher opens on the host's loopback: always `-p 127.0.0.1::<port>`, the host port is Docker's choice."""
+    """One container port that a publisher opens on the host's loopback: `-p 127.0.0.1::<port>`, the host port being Docker's choice, or `-p 127.0.0.1:<host_port>:<port>` when the caller pins it
+    (`host_port`, 1024 to 65535: the one thing a pilot needs that Docker's choice cannot give, an origin that stays the same). The address is always the loopback."""
     container_port: int
+    host_port: Optional[int] = None
 
 
 # ---------------------------------------------------------------- lock file and locations
@@ -1234,12 +1236,20 @@ def docker_argv(tool: str, args: Sequence[str], *, lock: dict, network: str = "n
         if len(publish) > MAX_PUBLISH:
             raise ValueError("a publisher opens at most %d ports" % MAX_PUBLISH)
         seen = set()
+        pinned = set()
         for item in publish:
             port = item.container_port if isinstance(item, Publish) else None
             if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535 or port in seen:
                 raise ValueError("a published container port is a number from 1 to 65535, each once: %r" % (port,))
             seen.add(port)
-            publish_args += ["-p", "127.0.0.1::%d" % port]
+            pin = item.host_port
+            if pin is None:
+                publish_args += ["-p", "127.0.0.1::%d" % port]
+                continue
+            if isinstance(pin, bool) or not isinstance(pin, int) or not 1024 <= pin <= 65535 or pin in pinned:
+                raise ValueError("a pinned host port is a number from 1024 to 65535, each once: %r" % (pin,))
+            pinned.add(pin)
+            publish_args += ["-p", "127.0.0.1:%d:%d" % (pin, port)]
     memory_text = memory if memory is not None else entry.get("memory", DEFAULT_MEMORY)
     _memory_bytes(memory_text)
     cpus_text = _check_cpus(cpus if cpus is not None else entry.get("cpus", MAX_CPUS))

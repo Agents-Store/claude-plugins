@@ -62,11 +62,20 @@ class PublishError(Exception):
     """A publisher could not be started, joined or read."""
 
 
+class PortTaken(PublishError):
+    """A host port that was asked for (`Map.host_port`) is already in use on this machine; `port` is that port."""
+
+    def __init__(self, port: int) -> None:
+        super().__init__("the host port %d is already in use on this machine" % port)
+        self.port = port
+
+
 @dataclass(frozen=True)
 class Map:
-    """One service port to open on the host: `service` is a Compose service (or a container) name on the internal networks."""
+    """One service port to open on the host: `service` is a Compose service (or a container) name on the internal networks. `host_port` pins the loopback port (1024 to 65535); None leaves it to Docker."""
     service: str
     target: int
+    host_port: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -200,6 +209,11 @@ def _check_maps(maps: Sequence[Map]) -> List[Map]:
         if (item.service, item.target) in seen:
             raise ValueError("a mapping is listed once")
         seen.add((item.service, item.target))
+        if item.host_port is not None and (isinstance(item.host_port, bool) or not isinstance(item.host_port, int) or not 1024 <= item.host_port <= 65535):
+            raise ValueError("a pinned host port is a number from 1024 to 65535")
+    pins = [item.host_port for item in found if item.host_port is not None]
+    if len(set(pins)) != len(pins):
+        raise ValueError("a host port is pinned once")
     return found
 
 
@@ -279,6 +293,35 @@ def _read_ports(root: Path, ask: Any, name: str, slots: Sequence[int]) -> Dict[i
     return found
 
 
+_TAKEN_RE = re.compile(r"already allocated|address already in use|port is already|ports are not available", re.IGNORECASE)
+_BIND_RE = re.compile(r":(\d{1,5})\b")
+
+
+def _taken_port(err: str, wanted: Sequence[Map]) -> Optional[int]:
+    """The pinned host port that Docker's error text says is taken: the one it names, else the only pinned one; None when the error is another one or no port was pinned."""
+    pins = [item.host_port for item in wanted if item.host_port is not None]
+    if not pins or _TAKEN_RE.search(err or "") is None:
+        return None
+    for found in _BIND_RE.findall(err or ""):
+        if int(found) in pins:
+            return int(found)
+    return pins[0] if len(pins) == 1 else None
+
+
+def _pins_kept(described: MappingT[str, Any], slots: Sequence[int], wanted: Sequence[Map]) -> bool:
+    """Whether a publisher that already runs holds each pinned host port (its `HostConfig.PortBindings`); true when nothing is pinned (the behaviour without pins is unchanged)."""
+    pinned = [(slot, item.host_port) for slot, item in zip(slots, wanted) if item.host_port is not None]
+    if not pinned:
+        return True
+    host = described.get("HostConfig") if isinstance(described.get("HostConfig"), dict) else {}
+    bindings = host.get("PortBindings") if isinstance(host.get("PortBindings"), dict) else {}
+    for slot, pin in pinned:
+        rows = bindings.get("%d/tcp" % slot)
+        if not isinstance(rows, list) or not any(isinstance(row, dict) and row.get("HostPort") == str(pin) and row.get("HostIp") == LOOPBACK for row in rows):
+            return False
+    return True
+
+
 def start(root: Path, run_id: str, purpose: str, maps: Sequence[Map], internal_networks: Sequence[str], *, lock: dict,
           runner: Any = None) -> Publisher:
     """Start the publisher of `purpose` for the run (or keep the one that already relays exactly these mappings), join it to `internal_networks`
@@ -309,7 +352,7 @@ def start(root: Path, run_id: str, purpose: str, maps: Sequence[Map], internal_n
             raise PublishError("a container named %s exists and is not this run's" % name)
         config = existing.get("Config") if isinstance(existing.get("Config"), dict) else {}
         running = isinstance(existing.get("State"), dict) and bool(existing["State"].get("Running"))
-        if not (running and config.get("Cmd") == args):
+        if not (running and config.get("Cmd") == args and _pins_kept(existing, slots, wanted)):
             if not _remove(root, ask, name, run_id):
                 raise PublishError("cannot replace the publisher %s" % name)
             existing = None
@@ -321,9 +364,13 @@ def start(root: Path, run_id: str, purpose: str, maps: Sequence[Map], internal_n
         script.chmod(0o644)
         argv = provision.docker_argv(TOOL, args, lock=lock, network=network_name(run_id), mounts=[Mount(folder.resolve(), "/fwd", "ro")],
                                      entrypoint="python3", labels={LABEL: run_id}, name=name, detach=True,
-                                     publish=[Publish(slot) for slot in slots])
+                                     publish=[Publish(slot, item.host_port) for slot, item in zip(slots, wanted)])
         code, _out, err = _ask(ask, root, argv, 120.0)
         if code != 0:
+            taken = _taken_port(err, wanted)
+            if taken is not None:
+                _remove(root, ask, name, run_id)          # `docker run` leaves the container it could not start
+                raise PortTaken(taken)
             raise PublishError("cannot start the publisher %s: %s" % (name, _brief(err)))
         created = True
     try:

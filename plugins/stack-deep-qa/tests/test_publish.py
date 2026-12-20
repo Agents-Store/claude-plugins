@@ -31,8 +31,9 @@ MAPS = [publish.Map("web", 3000), publish.Map("mail", 8025)]
 class Engine:
     """A small Docker engine: networks, containers and their ports, as far as the publisher touches them. It records every argv."""
 
-    def __init__(self, first_port=40000, fail=(), port_text=None):
+    def __init__(self, first_port=40000, fail=(), port_text=None, taken=()):
         self.calls, self.networks, self.containers, self.fail, self.port_text = [], {}, {}, fail, port_text
+        self.taken = set(taken)                                                     # host ports in use on the machine: a pinned `docker run` of one fails
         self.next_port = first_port
         for name in (SCAN, BACK):                                                   # the internal networks Compose made for the run's project
             self.networks[name] = {"labels": {"com.docker.compose.project": "qa-" + RUN, "deep-qa.run": RUN}, "internal": True, "driver": "bridge",
@@ -85,19 +86,25 @@ class Engine:
             network = argv[argv.index("--network") + 1]
             labels = dict(a.split("=", 1) for i, a in enumerate(argv) if i and argv[i - 1] == "--label")
             image = next(i for i, a in enumerate(argv) if "@sha256:" in a)
-            slots = [int(argv[i + 1].split("::")[1]) for i, a in enumerate(argv) if a == "-p"]
+            maps = [argv[i + 1].split(":") for i, a in enumerate(argv) if a == "-p"]         # `127.0.0.1::SLOT`, or `127.0.0.1:HOST:SLOT` for a pinned port
+            pins = {int(m[2]): int(m[1]) for m in maps if m[1]}
+            for host in pins.values():
+                if host in self.taken:
+                    return 125, "", "docker: Error response from daemon: Bind for 127.0.0.1:%d failed: port is already allocated." % host
             ports = {}
-            for slot in slots:
-                ports[slot] = self.next_port
-                self.next_port += 1
+            for m in maps:
+                slot = int(m[2])
+                ports[slot] = pins.get(slot) or self.next_port
+                self.next_port += 0 if slot in pins else 1
             self.containers[name] = {"argv": list(argv), "networks": [network], "labels": labels, "cmd": argv[image + 1:],
-                                     "ports": ports}
+                                     "ports": ports, "pins": pins}
             return 0, "abcdef012345\n", ""
         if argv[:2] == ["docker", "inspect"]:
             container = self.containers.get(argv[-1])
             if container is None:
                 return 1, "[]", "Error: No such object: " + argv[-1]
             return 0, json.dumps([{"State": {"Running": True}, "Config": {"Labels": container["labels"], "Cmd": container["cmd"]},
+                                   "HostConfig": {"PortBindings": {"%d/tcp" % slot: [{"HostIp": "127.0.0.1", "HostPort": str(host)}] for slot, host in container.get("pins", {}).items()}},
                                    "NetworkSettings": {"Networks": {n: {} for n in container["networks"]}}}]), ""
         if argv[:2] == ["docker", "port"]:
             container = self.containers.get(argv[-1])
@@ -302,6 +309,45 @@ class Publisher(unittest.TestCase):
             with self.assertRaises(publish.PublishError, msg=text):
                 self.start(engine=engine)
             self.assertEqual(engine.containers, {}, text)
+
+    def test_a_pinned_mapping_is_published_on_exactly_its_loopback_port(self):
+        found = self.start(maps=[publish.Map("web", 3000, 38080), publish.Map("mail", 8025)])
+        (run,) = self.engine.runs()
+        self.assertEqual([run[i + 1] for i, a in enumerate(run) if a == "-p"], ["127.0.0.1:38080:18000", "127.0.0.1::18001"])
+        self.assertEqual(found.ports, {"web:3000": 38080, "mail:8025": 40000})
+        self.assertTrue(all(run[i + 1].startswith("127.0.0.1:") for i, a in enumerate(run) if a == "-p"))
+
+    def test_a_second_start_with_the_same_pins_keeps_the_container_and_other_pins_replace_it(self):
+        maps = [publish.Map("web", 3000, 38080), publish.Map("mail", 8025)]
+        self.start(maps=maps)
+        self.start(maps=maps)
+        self.assertEqual(len(self.engine.runs()), 1)
+        found = self.start(maps=[publish.Map("web", 3000, 38081), publish.Map("mail", 8025)])
+        self.assertEqual(len(self.engine.runs()), 2)
+        self.assertEqual(found.ports["web:3000"], 38081)
+        self.start(maps=[publish.Map("web", 3000), publish.Map("mail", 8025)])               # nothing pinned: the running publisher is kept, as before pins existed
+        self.assertEqual(len(self.engine.runs()), 2)
+
+    def test_a_pinned_port_that_is_in_use_is_port_taken_and_leaves_no_publisher(self):
+        self.engine = Engine(taken=(38080,))
+        with self.assertRaises(publish.PortTaken) as caught:
+            self.start(maps=[publish.Map("web", 3000, 38080), publish.Map("mail", 8025)])
+        self.assertEqual(caught.exception.port, 38080)
+        self.assertIsInstance(caught.exception, publish.PublishError)
+        self.assertEqual(self.engine.containers, {})
+
+    def test_another_failure_of_docker_run_is_not_port_taken(self):
+        self.engine = Engine(fail=("docker run",))
+        with self.assertRaises(publish.PublishError) as caught:
+            self.start(maps=[publish.Map("web", 3000, 38080)])
+        self.assertNotIsInstance(caught.exception, publish.PortTaken)
+
+    def test_pins_are_checked(self):
+        for maps in ([publish.Map("web", 3000, 1023)], [publish.Map("web", 3000, 65536)], [publish.Map("web", 3000, True)], [publish.Map("web", 3000, "38080")],
+                     [publish.Map("web", 3000, 38080), publish.Map("mail", 8025, 38080)]):
+            with self.assertRaises(ValueError, msg=repr(maps)):
+                self.start(maps=maps)
+        self.assertEqual(self.engine.calls, [])
 
     def test_mappings_are_checked(self):
         for maps in ([], [publish.Map("web", 3000), publish.Map("web", 3000)], [publish.Map("we b", 3000)],

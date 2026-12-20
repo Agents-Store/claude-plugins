@@ -14,8 +14,9 @@ from helpers import *  # noqa: F401,F403
 import compose_read
 import envfile
 import provision
+import publish
 import sandbox
-from test_sandbox import CONFIG_OK, RUN, FakeDocker, with_yq
+from test_sandbox import CONFIG_MAIL, CONFIG_OK, RUN, FakeDocker, with_yq
 
 VALUE_A = "demo-" + "pw-" + "7f3a9c"
 VALUE_B = "demo-" + "key-" + "b81d52"
@@ -307,6 +308,84 @@ class SeedFile(Base):
         self.assertEqual(fake.calls, [])
         self.seed.unlink()
         self.assertEqual(self.call(FakeDocker(), "reset", "--run", RUN)[0], 2)               # a file that is gone is the same refusal
+
+
+class Pins(Base):
+    def pub_run(self, fake):
+        return [c for c in fake.calls if c[:2] == ["docker", "run"] and sandbox.publisher_name(RUN) in c]
+
+    def test_a_pin_publishes_that_port_on_the_pinned_loopback_port_and_nothing_wider(self):
+        fake = FakeDocker(config=CONFIG_MAIL)
+        code, _out, err = self.up(fake, "--pin", "web:3000=38080", "--pin", "mail:8025=38081")
+        self.assertEqual(code, 0, err)
+        (run,) = self.pub_run(fake)
+        maps = [run[i + 1] for i, a in enumerate(run) if a == "-p"]
+        self.assertEqual(sorted(maps), sorted(["127.0.0.1:38080:%d" % publish.SLOT_BASE, "127.0.0.1::%d" % (publish.SLOT_BASE + 1), "127.0.0.1:38081:%d" % (publish.SLOT_BASE + 2)]))
+        self.assertTrue(all(m.startswith("127.0.0.1:") for m in maps))
+        env = self.env_json()
+        self.assertEqual((env["services"]["web"]["3000"], env["services"]["mail"]["8025"]), (38080, 38081))
+        self.assertEqual(env["pins"], {"web": {"3000": 38080}, "mail": {"8025": 38081}})
+
+    def test_ports_json_shows_the_pins_only_when_there_are_some(self):
+        self.up(FakeDocker(), "--pin", "web:3000=38080")
+        code, out, _err = self.call(FakeDocker(), "ports", "--run", RUN, "--json")
+        self.assertEqual(json.loads(out)["pins"], {"web": {"3000": 38080}})
+        code, out, _err = self.call(FakeDocker(), "ports", "--run", RUN)
+        self.assertIn("web 3000 -> 127.0.0.1:38080", out)
+        self.call(FakeDocker(), "down", "--run", RUN)
+        self.up(FakeDocker())
+        self.assertNotIn("pins", json.loads(self.call(FakeDocker(), "ports", "--run", RUN, "--json")[1]))
+        self.assertNotIn("pins", self.env_json())
+
+    def test_a_pin_that_names_an_unpublished_port_or_is_badly_written_exits_2_before_anything_starts(self):
+        for pin in ("web:9999=38080", "db:3000=38080", "web:3000=1023", "web:3000=65536", "web:3000", "web=38080", "web:3000=0x9000", "-x:3000=38080", "web:0=38080", "web:70000=38080"):
+            with self.subTest(pin):
+                fake = FakeDocker()
+                code, _out, err = self.up(fake, "--pin", pin)
+                self.assertEqual(code, 2, err)
+                self.assertEqual([c for c in fake.calls if c[:2] == ["docker", "compose"] and " up " in " ".join(c)], [])
+                self.assertEqual(self.pub_run(fake), [])
+                self.assertFalse((self.root / ".deep-qa/runs" / RUN / "env.json").exists())
+
+    def test_a_mapping_or_a_host_port_pinned_twice_and_more_than_eight_pins_exit_2(self):
+        cases = (["web:3000=38080", "web:3000=38081"], ["web:3000=38080", "mail:8025=38080"], ["web:%d=%d" % (3000 + i, 38000 + i) for i in range(sandbox.MAX_PINS + 1)])
+        for pins in cases:
+            fake = FakeDocker(config=CONFIG_MAIL)
+            code, _out, err = self.up(fake, *[a for pin in pins for a in ("--pin", pin)])
+            self.assertEqual(code, 2, pins)
+            self.assertEqual(fake.calls, [])
+
+    def test_a_pinned_port_that_is_taken_exits_4_naming_it_and_removes_what_started(self):
+        fake = FakeDocker(taken=(38080,))
+        code, _out, err = self.up(fake, "--pin", "web:3000=38080")
+        self.assertEqual(code, 4)
+        self.assertIn("38080", err)
+        self.assertIn("already in use", err)
+        self.assertEqual(fake.pubs, {})
+        self.assertTrue(any(c[:2] == ["docker", "compose"] and "down" in c for c in fake.calls), "the Compose project was taken down again")
+
+    def test_reset_publishes_the_same_pins_again_and_exits_4_when_one_is_taken_by_then(self):
+        self.up(FakeDocker(), "--pin", "web:3000=38080")
+        fake = FakeDocker()
+        fake.pubs = {}
+        code, _out, err = self.call(fake, "reset", "--run", RUN)
+        self.assertEqual(code, 0, err)
+        (run,) = self.pub_run(fake)                                                         # this Docker has no publisher yet, so reset starts one: with the pin
+        self.assertIn("127.0.0.1:38080:%d" % publish.SLOT_BASE, run)
+        self.assertEqual(self.env_json()["pins"], {"web": {"3000": 38080}})
+        self.assertEqual(self.env_json()["services"]["web"]["3000"], 38080)
+        fake = FakeDocker(taken=(38080,))
+        code, _out, err = self.call(fake, "reset", "--run", RUN)
+        self.assertEqual(code, 4)
+        self.assertIn("38080", err)
+
+    def test_the_publisher_that_reset_keeps_still_holds_the_pin(self):
+        fake = FakeDocker()
+        self.up(fake, "--pin", "web:3000=38080")
+        fake.calls.clear()
+        self.assertEqual(self.call(fake, "reset", "--run", RUN)[0], 0)
+        self.assertEqual(self.pub_run(fake), [])                                           # kept, so Docker keeps the port
+        self.assertEqual(self.env_json()["services"]["web"]["3000"], 38080)
 
 
 @unittest.skipUnless(shutil.which("docker"), "needs the docker CLI (and its compose plugin) for the real interpolation")

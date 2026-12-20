@@ -27,6 +27,10 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" down --run "$RUN"
   and what the sandbox relays of Compose's output has them hidden by value (`secrets_scrub.hide`). A name that changes how a command runs (`PATH`, `LD_*`, `PYTHON*`, `GIT_*`, `DOCKER_*`, `SSH_*`, `DEEP_QA_*`, ...), one the Compose environment
   sets already (`HOME`, `LANG`, the proxy names, `XDG_*`) and one Compose itself reads (`COMPOSE_*`, `BUILDX_*`, `BUILDKIT_*`) is refused, so the file cannot name a Compose file the checks did not read. Every later command of the run (`seed`, `reset`, `mail`) reads the file again; a file that is
   gone or has become unsafe is exit 2 naming it, and `down` says so and removes the run without the values. A leased machine's `secrets.env` is such a file (`remote.py exec ... sandbox.py up --env-file {SECRETS}`, [remote](remote.md)).
+- `up --pin SERVICE:TARGET=HOSTPORT` (repeatable, at most 8) publishes that service port on the loopback port `HOSTPORT` (1024 to 65535) instead of one Docker chooses, for an app whose origin must not change
+  (a login callback, a CORS or cookie rule, a base URL baked into a build). The pin must name a TCP port the sandbox publishes (a `ports` target, or an `expose` entry, see below), a mapping and a host port each once, else exit 2 before anything
+  starts. The publisher still binds `127.0.0.1` only (`-p 127.0.0.1:HOSTPORT:SLOT`); the port is checked after the publisher starts, and one that is already in use on this machine is exit 4 naming the port, with what `up` started taken down again. `env.json` records the
+  pins (`pins`, only when used) and `ports --json` shows them; `reset` publishes the same ports again (a publisher it keeps holds them; one it has to replace is started with the pins).
 - Exit codes are the plugin-wide ones: 2 usage, 4 refused or unavailable, 5 a bad state file or lock.
 - The state is `.deep-qa/runs/<run>/env.json` (`deep-qa/env@1`): the project name, the Compose files, the published
   ports of every service, the forwarder, the seeds, and `started_at` / `stopped_at`.

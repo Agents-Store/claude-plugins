@@ -951,6 +951,15 @@ class PublisherArgv(unittest.TestCase):
     NET = "qa-%s_publish" % RUN
     PUB = "qa-%s-pub" % RUN
 
+    def test_a_pinned_host_port_is_published_on_the_loopback_and_checked(self):
+        argv = provision.docker_argv("python-slim", [], lock=LOCK, network=self.NET, name=self.PUB, publish=[provision.Publish(8000, 38080), provision.Publish(8001)])
+        self.assertEqual([argv[i + 1] for i, a in enumerate(argv) if a == "-p"], ["127.0.0.1:38080:8000", "127.0.0.1::8001"])
+        for pin in (0, 80, 1023, 65536, True, "38080", 38080.0):
+            with self.assertRaises(ValueError, msg=repr(pin)):
+                provision.docker_argv("python-slim", [], lock=LOCK, network=self.NET, name=self.PUB, publish=[provision.Publish(8000, pin)])
+        with self.assertRaises(ValueError):
+            provision.docker_argv("python-slim", [], lock=LOCK, network=self.NET, name=self.PUB, publish=[provision.Publish(8000, 38080), provision.Publish(8001, 38080)])
+
     def test_publish_is_loopback_only_and_only_for_a_publisher(self):
         argv = provision.docker_argv("python-slim", [], lock=LOCK, network=self.NET, name=self.PUB,
                                      publish=[provision.Publish(8000)])

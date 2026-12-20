@@ -65,8 +65,9 @@ class FakeDocker:
     """Answers the docker commands sandbox.py sends; records every argv."""
     def __init__(self, config=CONFIG_OK, version="2.29.1", host_port=49153, ls="[]", running=True,
                  compose_ps="", mail_out="", image_ok=True, fail=(), raw=None, probe_keeps=True, probe_gateway="", scan_inspect=None,
-                 explicit_networks=None, foreign_networks=(), listed=None, probe=None, idle_networks=()):
+                 explicit_networks=None, foreign_networks=(), listed=None, probe=None, idle_networks=(), taken=()):
         self.raw, self.envs, self.probe_keeps, self.probe_gateway = raw, [], probe_keeps, probe_gateway
+        self.taken = set(taken)                                           # host ports that are in use on this machine: a `docker run` that pins one fails
         self.inputs = []                                                  # `(argv, standard input)` of every call that was given one
         self.scan_inspect = scan_inspect                                  # the recorded `docker network inspect` of the run's scan network
         self.calls, self.config, self.version, self.port, self.ls, self.running = [], config, version, host_port, ls, running
@@ -143,12 +144,17 @@ class FakeDocker:
             pub = self.pubs.get(argv[-1])
             if pub is None:
                 return 1, "", "No such container"
-            return 0, "".join("%d/tcp -> 127.0.0.1:%d\n" % (slot, self.port + slot - publish.SLOT_BASE) for slot in pub["slots"]), ""
+            return 0, "".join("%d/tcp -> 127.0.0.1:%d\n" % (slot, pub["pins"].get(slot) or self.port + slot - publish.SLOT_BASE) for slot in pub["slots"]), ""
         if argv[:2] == ["docker", "run"] and "--name" in argv and re.fullmatch(r"qa-[0-9-a-f]+-pub(-[a-z0-9]+)?", argv[argv.index("--name") + 1]):
             image = next(i for i, a in enumerate(argv) if "@sha256:" in a)
+            maps = [argv[i + 1].split(":") for i, a in enumerate(argv) if a == "-p"]          # `127.0.0.1::SLOT`, or `127.0.0.1:HOST:SLOT` for a pinned port
+            pins = {int(m[2]): int(m[1]) for m in maps if m[1]}
+            for slot, host in pins.items():
+                if host in self.taken:
+                    return 125, "", "docker: Error response from daemon: driver failed programming external connectivity on endpoint x: Bind for 127.0.0.1:%d failed: port is already allocated." % host
             self.pubs[argv[argv.index("--name") + 1]] = {
                 "cmd": argv[image + 1:], "networks": [argv[argv.index("--network") + 1]], "run": RUN_OF(argv),
-                "slots": [int(argv[i + 1].split("::")[1]) for i, a in enumerate(argv) if a == "-p"]}
+                "slots": [int(m[2]) for m in maps], "pins": pins}
             return 0, "abcdef012345", ""
         if argv[:3] == ["docker", "network", "create"]:
             self.nets[argv[-1]] = RUN_OF(argv)
@@ -216,6 +222,7 @@ class FakeDocker:
             if pub is None:
                 return 1, "[]", "No such object"
             return 0, json.dumps([{"State": {"Running": True}, "Config": {"Labels": {"deep-qa.run": pub["run"]}, "Cmd": pub["cmd"]},
+                                   "HostConfig": {"PortBindings": {"%d/tcp" % slot: [{"HostIp": "127.0.0.1", "HostPort": str(host)}] for slot, host in pub["pins"].items()}},
                                    "NetworkSettings": {"Networks": {n: {} for n in pub["networks"]}}}]), ""
         if argv[:2] == ["docker", "inspect"]:
             name = argv[-1]
