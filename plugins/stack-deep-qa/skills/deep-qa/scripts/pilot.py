@@ -2,7 +2,7 @@
 
     pilot.py audit     --run RUN [--dir DIR] [--scope FILE ...]   no action above `observe` on a production target, and a ledger that verifies
     pilot.py calibrate --run RUN [--dir DIR]                       `calibration.json` in the run folder: actions per second, backoffs, stage times, budget
-    pilot.py compare   --findings FILE --baseline DIR [--out FILE] new, known and missed items against a folder of Markdown notes
+    pilot.py compare   --findings FILE --baseline DIR new, known and missed items against a folder of Markdown notes
 
 The values for a pilot's local stack are `pilot_env.py`'s: it writes a file, so it is not an importer and has its own script. This one reads what a run or the owner left and sends nothing, and
 it starts no process, so it is listed in `tools.IMPORTER_PATHS`; `calibrate` only reads the run and writes its own file in it. To audit a run that lives on a lease, run this script there
@@ -12,7 +12,7 @@ it starts no process, so it is listed in `tools.IMPORTER_PATHS`; `calibrate` onl
   `--scope`; otherwise the actions above `observe` are listed as `scope-unavailable`. It prints sequence numbers and reason names, never the ledger's text.
 - `calibrate` takes actions per second per target from the `action.start` times (the ledger's clock has whole seconds), the 429 count from `backoff` entries (the agent reports them), `duration_s`
   of each action per stage (a stage is a surface) and the budget from the run state. HTTP requests per second are not in the ledger and are not reported.
-- `compare` reads Markdown files (headings and list items only) below the baseline folder and changes nothing there; it writes `compare.json` in a run folder and prints counts and item titles.
+- `compare` reads Markdown files (headings and list items only) below the baseline folder and changes nothing there; it writes `compare.json` at the top of the run folder of its findings (a run of the project, or a pulled one) and nowhere else: there is no `--out`.
   An item matches a finding by the URL path, or by at least two shared lower-case words of four letters or more.
 
 Exit codes: 0 ok; 2 bad input; 5 audit failed, or state that cannot be read or written.
@@ -58,8 +58,8 @@ MAX_NOTE_FILES = 200
 MAX_NOTE_DEPTH = 4
 MAX_TOTAL_NOTE_BYTES = 20 * 1024 ** 2
 OBSERVE = "observe"
+COMPARE_FILE = "compare.json"          # the one file `compare` writes, always at the top of the run folder of its findings
 SAFE_ENVS = ("local", "staging")
-NO_WRITE_NAMES = frozenset(("ledger.jsonl", "findings.jsonl", "plan.json", "env.json", "flows.json"))
 
 
 # ---------------------------------------------------------------- shared
@@ -362,12 +362,9 @@ def _finding_rows(path: Path) -> List[Tuple[str, Dict[str, Any]]]:
 def cmd_compare(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     findings_path = Path(os.path.abspath(args.findings))
     run = _run_of(root, findings_path)
-    out = Path(os.path.abspath(args.out)) if args.out else (findings_path.parent / "compare.json")
-    out_run = _run_of(root, out.parent / "x")
-    if run is None and not args.out:
-        raise Stop(2, "--findings lies in no run folder: give --out inside one")
-    if out_run is None or out.name in NO_WRITE_NAMES or out.is_dir():
-        raise Stop(2, "--out must be a file of a run folder (never its ledger, findings or plan)")
+    if run is None:
+        raise Stop(2, "--findings must lie in a run folder of the project, or in a pulled one below .deep-qa/remote")
+    out = run / COMPARE_FILE
     baseline = Path(os.path.abspath(args.baseline))
     if not baseline.is_dir() or baseline.is_symlink():
         raise Stop(2, "--baseline is not a folder")
@@ -425,7 +422,6 @@ def build_parser() -> argparse.ArgumentParser:
     p = add("compare", cmd_compare, "list new, known and missed items against a folder of Markdown notes")
     p.add_argument("--findings", required=True, metavar="FILE", help="the run's findings.jsonl")
     p.add_argument("--baseline", required=True, metavar="DIR", help="the folder of the owner's own reports and notes (read only)")
-    p.add_argument("--out", metavar="FILE", help="default: compare.json beside the findings file; always inside a run folder")
     return parser
 
 

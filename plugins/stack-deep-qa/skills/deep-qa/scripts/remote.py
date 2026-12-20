@@ -5,7 +5,7 @@ work runs ON the lease. This script moves the project and the plugin there, runs
 and the sandbox all run on the lease, so every port stays there.
 
     remote.py push    --lease ID --project DIR [--state]     the project's `git archive HEAD` and the plugin (`git archive HEAD`, or its regular files when installed without git), through `tar | ssh`
-    remote.py secrets --lease ID --names A,B [--yes]          the named variables of THIS command's environment, into `secrets.env` (mode 0600) over ssh stdin
+    remote.py secrets --lease ID (--names A,B | --env-file F) [--yes]   the named variables of THIS command's environment, or the values of a file in `.deep-qa/env/`, into `secrets.env` (mode 0600) over ssh stdin
     remote.py exec    --lease ID [--with-secrets] -- CMD...   CMD in the remote project, stdin closed, every output line cleaned, the exit code passed through
     remote.py pull    --lease ID --run RUN                    the run folder, into a new folder of the project's `.deep-qa/remote/<lease>`, safely unpacked, its ledger verified
     remote.py status  --lease ID                              the lease record, the remote disk and the count of labelled containers
@@ -14,10 +14,14 @@ The remote layout is `~/deep-qa-run/<lease>/{project,plugin,secrets.env}` under 
 
 - Every subcommand refuses a lease that is not in the local lease records, is not a Docker host, is deleted (exit 4) or is past its deadline (exit 4).
 - ssh is built only by `lease.ssh_argv` (and the tar copy by `lease.PUSH`): the same options as every other lease call, the lease's private known-hosts file, one key, no agent, no forward.
-- `push` sends only what `git archive HEAD` holds, and refuses a project with untracked files. `.deep-qa/` never travels with the project; `--state` sends exactly `.deep-qa/scope.yml`
-  (mode 0600) and nothing else from it, so the run and its confirmation are made on the lease (`exec -- ... state.py new-run`, `qa_guard.py scope confirm`) in the controller's own session.
+- `push` sends only what `git archive HEAD` holds, and refuses a project with untracked files. `.deep-qa/` never travels with the project; `--state` sends `.deep-qa/scope.yml` and the
+  plain files of `.deep-qa/env/` except `pilot.env` (the Compose file and the seed of a pilot), all mode 0600 in a 0700 folder, and nothing else from `.deep-qa/`, so the run and its confirmation are made
+  on the lease (`exec -- ... state.py new-run`, `qa_guard.py scope confirm`) in the controller's own session. The files of `env/` are plain files of a safe name and at most `MAX_SCOPE_BYTES` each, at most
+  `MAX_ENV_FILES` of them, never a link or a folder; a name that starts with a dot (a leftover of `pilot_env.py`) is never sent.
 - `secrets` is a consent step: without `--yes` it prints the names it would send and exits 3. A value that has the shape of a live credential (`secrets_scrub.production_shaped`) is
   refused, and so is a name that changes how a command runs (`PATH`, `LD_*`, `GIT_*`, `DOCKER_*`, `SSH_*`, `DEEP_QA_*`, `SCW_*`, ...). Values travel on ssh's standard input only, never in an argument, a log or the ledger.
+  `--env-file F` reads names and values from one plain file directly inside the project's `.deep-qa/env/` (no link on the path, at most `MAX_ENV_FILE_BYTES`, at most `MAX_ENV_FILE_NAMES` names; the lines are
+  `NAME=value` or `NAME='value'`, `#` starts a comment) instead of the environment; the same refusals and the same `--yes` apply, and `--names` and `--env-file` exclude each other.
 - `exec` takes an argument list and quotes every word with `shlex.quote`; it never hands a raw string to the remote shell. The word `{PLUGIN}` inside an argument is replaced by the
   remote plugin's path first (`DEEP_QA_PLUGIN` holds it too). All that the target and the remote machine print is untrusted: each line goes through `termtext.clean`, and one longer than 64 KiB is replaced by a marker line.
 - `pull` leaves the derived folders of the run out at the source (`DERIVED_FOLDERS`: the web project's `node_modules` is a link to the provisioned install, made by `pw_project.py init`),
@@ -99,6 +103,12 @@ _NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}", re.ASCII)
 _HOME_RE = re.compile(r"/[A-Za-z0-9._/+@=-]{1,300}", re.ASCII)
 _SHA_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", re.ASCII)
 MAX_NAMES = 50
+MAX_ENV_FILE_NAMES = 500                       # `secrets --env-file`: a Compose stack names more variables than `--names` is meant for
+MAX_ENV_FILE_BYTES = 256 * 1024
+MAX_ENV_FILES = 50                             # `push --state`: the most files of `.deep-qa/env/` that travel
+ENV_FOLDER = "env"
+PILOT_ENV = "pilot.env"                        # written by pilot_env.py; reaches the machine only through `secrets --env-file`
+_ENV_FILE_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}", re.ASCII)
 # A secret is sourced with `set -a` into the one command that asks for it, so a name that changes how that command runs is a way to run something else. Compared in upper case.
 REFUSED_NAME_PREFIXES = ("SCW_",                # the machine renter's credentials never go to a machine it rented
                          "LD_", "DYLD_",        # the dynamic loader
@@ -333,12 +343,53 @@ def _read_scope(project: Path) -> bytes:
         os.close(fd)
 
 
-def _scope_tar(target: Path, data: bytes) -> int:
-    """A tar archive of the one file `scope.yml`, mode 0600, owned by nobody in particular."""
+def _read_env_files(project: Path) -> List[Tuple[str, bytes]]:
+    """The plain files of `.deep-qa/env/` that travel with `--state`: every one except `pilot.env` and the names that start with a dot. A link, a folder, an odd name, a file over `MAX_SCOPE_BYTES` or more than
+    `MAX_ENV_FILES` files is `Stop(2)`: nothing is sent."""
+    paths.check_state_dir(project)
+    folder = paths.state_dir(project) / ENV_FOLDER
+    try:
+        info = os.lstat(str(folder))
+    except FileNotFoundError:
+        return []
+    except OSError:
+        raise Stop(2, "--state: .deep-qa/env cannot be looked at") from None
+    if not stat.S_ISDIR(info.st_mode):
+        raise Stop(2, "--state: .deep-qa/env is a link or not a folder")
+    try:
+        with os.scandir(str(folder)) as scan:
+            names = sorted(entry.name for entry in scan)
+    except OSError:
+        raise Stop(2, "--state: .deep-qa/env cannot be read") from None
+    found: List[Tuple[str, bytes]] = []
+    for name in names:
+        if name == PILOT_ENV or name.startswith("."):
+            continue
+        if _ENV_FILE_NAME_RE.fullmatch(name) is None:
+            raise Stop(2, "--state: .deep-qa/env holds a file whose name is not plain (%s): letters, digits, `.`, `_` and `-` only" % plain_text(name, 60))
+        if len(found) >= MAX_ENV_FILES:
+            raise Stop(2, "--state: .deep-qa/env holds more than %d files" % MAX_ENV_FILES)
+        try:
+            found.append((name, importkit.read_plain(folder / name, MAX_SCOPE_BYTES, base=project)))
+        except importkit.Skip:
+            raise Stop(2, "--state: .deep-qa/env/%s is not a plain file of at most %d bytes (a link or a folder does not count)" % (name, MAX_SCOPE_BYTES)) from None
+    return found
+
+
+def _scope_tar(target: Path, data: bytes, env_files: Sequence[Tuple[str, bytes]] = ()) -> int:
+    """A tar archive of `scope.yml` and, when there are any, `env/<file>` (mode 0600; the folder `env` 0700), owned by nobody in particular."""
     with tarfile.open(str(target), "w") as archive:
         member = tarfile.TarInfo("scope.yml")
         member.size, member.mode, member.mtime, member.uid, member.gid, member.uname, member.gname = len(data), 0o600, 0, 0, 0, "", ""
         archive.addfile(member, io.BytesIO(data))
+        if env_files:
+            folder = tarfile.TarInfo(ENV_FOLDER)
+            folder.type, folder.mode, folder.mtime, folder.uid, folder.gid, folder.uname, folder.gname = tarfile.DIRTYPE, 0o700, 0, 0, 0, "", ""
+            archive.addfile(folder)
+            for name, body in env_files:
+                member = tarfile.TarInfo("%s/%s" % (ENV_FOLDER, name))
+                member.size, member.mode, member.mtime, member.uid, member.gid, member.uname, member.gname = len(body), 0o600, 0, 0, 0, "", ""
+                archive.addfile(member, io.BytesIO(body))
     return os.stat(str(target)).st_size
 
 
@@ -361,6 +412,7 @@ def cmd_push(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
         raise Stop(2, "refused: %d file(s) of the project are neither tracked nor ignored, and only `git archive HEAD` is sent: commit them or ignore them (%s%s)"
                    % (len(loose), ", ".join(loose[:5]), ", ..." if len(loose) > 5 else ""))
     scope = _read_scope(project) if args.state else None
+    env_files = _read_env_files(project) if args.state else []
     base = _base(args.lease)
     run_dir = paths.run_dir(root, str(rec["run_id"]))
     try:
@@ -383,10 +435,11 @@ def cmd_push(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
               "mkdir -p {b}/{p} && find {b}/{p} -mindepth 1 -maxdepth 1 ! -name .deep-qa -exec rm -rf {{}} + && tar -xf - -C {b}/{p}".format(b=base, p=PROJECT), "the project")
         _send(root, rec, environ, plugin_tar, "rm -rf {b}/{g} && mkdir -p {b}/{g} && tar -xf - -C {b}/{g}".format(b=base, g=PLUGIN), "the plugin")
         if scope is not None:
-            sent += _scope_tar(scope_tar, scope)
+            sent += _scope_tar(scope_tar, scope, env_files)
             folder_state = "{b}/{p}/.deep-qa".format(b=base, p=PROJECT)
             _send(root, rec, environ, scope_tar,
-                  "umask 077 && mkdir -p {d} && chmod 700 {d} && tar -xf - -C {d} --no-same-permissions && chmod 600 {d}/scope.yml".format(d=folder_state), "the scope")
+                  "umask 077 && mkdir -p {d} && chmod 700 {d} && rm -rf {d}/{e} && tar -xf - -C {d} --no-same-permissions && chmod 600 {d}/scope.yml"
+                  " && if [ -d {d}/{e} ]; then chmod 700 {d}/{e} && find {d}/{e} -type f -exec chmod 600 {{}} +; fi".format(d=folder_state, e=ENV_FOLDER), "the scope")
     try:
         state_mod.bind_engine(run_dir, args.lease, "ssh")                      # only now: every archive was sent
     except state_mod.InputError as exc:
@@ -394,28 +447,71 @@ def cmd_push(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
     except ValueError:
         raise Stop(2, "the run %s has no readable plan.json: make the run again with state.py new-run" % plain_text(str(rec["run_id"]), 40)) from None
     detail = {"remote": "push", "lease": args.lease, "project_sha": project_sha, "plugin_sha": plugin_sha, "bytes": sent, "state": scope is not None}
+    if env_files:
+        detail["env_files"] = len(env_files)
     _note(root, rec, detail)
     shown: Dict[str, Any] = {"lease": args.lease, "project_sha": project_sha, "plugin_sha": plugin_sha, "bytes": sent}
     if scope is not None:
-        shown["state"] = ["scope.yml"]
+        shown["state"] = ["scope.yml"] + ["%s/%s" % (ENV_FOLDER, name) for name, _body in env_files]
     _emit(shown)
     return 0
 
 
 # ---------------------------------------------------------------- secrets
 
+def _env_file_values(root: Path, given: str) -> Dict[str, str]:
+    """The `NAME=value` pairs of one plain file directly inside the project's `.deep-qa/env/` (no link on the path), in file order. A value is the text after the first `=`, or the text between one pair of single
+    quotes (`pilot_env.py` writes those); a blank line and a line that starts with `#` are skipped. A name twice, a line that is no assignment or a file over the caps is `Stop(2)`, never quoting the line."""
+    real_root = Path(os.path.realpath(str(root)))
+    absolute = Path(os.path.abspath(given))
+    path = Path(os.path.realpath(str(absolute.parent))) / absolute.name
+    if path.parent != real_root / paths.STATE_DIR / ENV_FOLDER:
+        raise Stop(2, "--env-file must be a file directly inside the project's .deep-qa/%s/" % ENV_FOLDER)
+    try:
+        text = importkit.read_plain(path, MAX_ENV_FILE_BYTES, base=real_root).decode("utf-8")
+    except importkit.Skip:
+        raise Stop(2, "--env-file is not a plain file of at most %d bytes (a link on the path does not count)" % MAX_ENV_FILE_BYTES) from None
+    except UnicodeDecodeError:
+        raise Stop(2, "--env-file is not UTF-8 text") from None
+    values: Dict[str, str] = {}
+    for number, line in enumerate(text.split("\n"), 1):
+        line = line.rstrip("\r")
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        name, sep, value = line.partition("=")
+        if not sep or _NAME_RE.fullmatch(name) is None:
+            raise Stop(2, "--env-file line %d is not NAME=value" % number)
+        if len(value) >= 2 and value[0] == value[-1] == "'" and "'" not in value[1:-1]:
+            value = value[1:-1]
+        if name in values:
+            raise Stop(2, "--env-file names %s twice" % name)
+        if len(values) >= MAX_ENV_FILE_NAMES:
+            raise Stop(2, "--env-file names more than %d variables" % MAX_ENV_FILE_NAMES)
+        values[name] = value
+    if not values:
+        raise Stop(2, "--env-file names no variable")
+    return values
+
+
 def cmd_secrets(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     rec = _lease(root, args.lease)
-    names = args.names.split(",") if args.names else []
-    if not names or len(names) > MAX_NAMES or len(set(names)) != len(names) or any(_NAME_RE.fullmatch(n) is None for n in names):
-        raise Stop(2, "--names is a comma-separated list of 1 to %d distinct variable names" % MAX_NAMES)
+    if args.env_file is not None:
+        values = _env_file_values(root, args.env_file)
+        names = list(values)
+    else:
+        names = args.names.split(",") if args.names else []
+        if not names or len(names) > MAX_NAMES or len(set(names)) != len(names) or any(_NAME_RE.fullmatch(n) is None for n in names):
+            raise Stop(2, "--names is a comma-separated list of 1 to %d distinct variable names" % MAX_NAMES)
+        values = {}
     for name in names:
         if name.upper() in REFUSED_NAMES or name.upper().startswith(REFUSED_NAME_PREFIXES):
             raise Stop(2, "refused: %s is a credential of this plugin's own or a setting that changes how a command runs (shell, loader, interpreter, git, docker, ssh): it never goes to a rented machine" % name)
-    missing = [n for n in names if not environ.get(n)]
-    if missing:
-        raise Stop(2, "not set in this command's environment: %s" % ", ".join(missing))
-    shaped = [(n, secrets_scrub.production_shape(environ[n])) for n in names]
+    if args.env_file is None:
+        missing = [n for n in names if not environ.get(n)]
+        if missing:
+            raise Stop(2, "not set in this command's environment: %s" % ", ".join(missing))
+        values = {n: environ[n] for n in names}
+    shaped = [(n, secrets_scrub.production_shape(values[n])) for n in names]
     shaped = [(n, label) for n, label in shaped if label is not None]
     if shaped:
         raise Stop(2, "refused: %s ha%s the shape of a live credential (%s): no production secret goes to a rented machine"
@@ -424,7 +520,7 @@ def cmd_secrets(args: argparse.Namespace, root: Path, environ: Mapping[str, str]
         _emit({"lease": args.lease, "would_send": names, "consent": "needed: run it again with --yes to send these to the machine"})
         cmdkit.warn("nothing was sent: --yes is the consent to put these %d value(s) on the rented machine" % len(names))
         return 3
-    text = "".join("%s=%s\n" % (name, shlex.quote(environ[name])) for name in names)
+    text = "".join("%s=%s\n" % (name, shlex.quote(values[name])) for name in names)
     target = "%s/%s" % (_base(args.lease), SECRETS_FILE)
     _step(root, rec, environ, "umask 077 && mkdir -p {b} && cat > {t}.new && chmod 600 {t}.new && mv -f {t}.new {t}".format(b=_base(args.lease), t=target),
           "writing secrets.env", data=text.encode("utf-8"))
@@ -796,9 +892,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = add("push", cmd_push, "send the project's and the plugin's `git archive HEAD` to the machine")
     p.add_argument("--project", required=True, help="the project to send (a git work tree; untracked files are refused)")
-    p.add_argument("--state", action="store_true", help="also send .deep-qa/scope.yml (mode 0600) and nothing else from .deep-qa/")
+    p.add_argument("--state", action="store_true", help="also send .deep-qa/scope.yml and the plain files of .deep-qa/env/ except pilot.env (mode 0600), and nothing else from .deep-qa/")
     p = add("secrets", cmd_secrets, "write the named variables of this environment to the machine's secrets.env (needs --yes)")
-    p.add_argument("--names", required=True, help="comma-separated variable names")
+    which = p.add_mutually_exclusive_group(required=True)
+    which.add_argument("--names", help="comma-separated variable names, read from this command's environment (at most %d)" % MAX_NAMES)
+    which.add_argument("--env-file", metavar="FILE", help="a plain file directly inside the project's .deep-qa/env/ (NAME=value lines, at most %d names): the names and values are read from it, never from "
+                                                          "the command line or the environment" % MAX_ENV_FILE_NAMES)
     p.add_argument("--yes", action="store_true", help="the human's consent to put these values on the rented machine")
     p = add("exec", cmd_exec, "run a command in the remote project (the word {PLUGIN} is the remote plugin's path)")
     p.add_argument("--with-secrets", action="store_true", help="load the machine's secrets.env into the command's environment")

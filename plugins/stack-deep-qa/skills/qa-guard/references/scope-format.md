@@ -75,8 +75,8 @@ third_party:
   - https://cdn.example.test
 roles:
   - name: admin
-    username: ${DEEP_QA_ADMIN_USER}
-    secret: ${DEEP_QA_ADMIN_PASSWORD}
+    username: ${QA_ADMIN_USER}
+    secret: ${QA_ADMIN_PASSWORD}
 ```
 
 ## Keys
@@ -89,7 +89,7 @@ roles:
 | `lease_budget_eur` | non-negative number, the spend limit for rented machines |
 | `targets` | non-empty list; every `id` is unique |
 | `third_party` | origins (scheme, host, optional port) that may be observed but never touched |
-| `roles` | test accounts; every value except `name` is a `${VAR}` reference |
+| `roles` | test accounts; every value except `name` is a `${VAR}` reference (name it without the `DEEP_QA_` prefix, which `remote.py secrets` never sends to a rented machine) |
 
 Credentials are never literal values: a role value that is not `${NAME}` makes the scope invalid.
 `scope show` prints the references, never the values they resolve to.

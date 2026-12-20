@@ -4,6 +4,7 @@
 
 It writes a file, so it is not an importer of results and not listed in `tools.IMPORTER_PATHS` (`pilot.py` is the one that is). It prints names only.
 
+- `--compose` must be a `.yml` or `.yaml` file whose name does not start with `.env`.
 - It reads the variable names of the Compose file and of `.env.example` or `.env.sample` (next to the Compose file and in the project root), and nothing else: **never** the project's own `.env` or
   `.env.*`. Compose is read as text only: `${NAME}`, `${NAME:-default}` and `$NAME` are found; `include`, `extends` and `env_file` are not followed.
 - A secret gets `secrets.token_urlsafe(32)`; a URL or host gets the name of the Compose service on the sandbox's network (the service whose name or image fits the variable or the URL's scheme; a
@@ -11,7 +12,7 @@ It writes a file, so it is not an importer of results and not listed in `tools.I
   other name takes the default of the project's example or the process environment's value.
 - `--set NAME=VALUE` is for switches only (`SEND_UPDATES=false`). A NAME that holds a sensitive stem of the guard's masking table (token, secret, passw, key, auth, cookie, session) is refused.
 - A default, a `--set` value or an environment value that has the shape of a live credential (`secrets_scrub.production_shaped`) is refused, naming the variable and never the value; nothing is written.
-- It writes only below the project's own `.deep-qa/env/`, there is no `--out`, and no link may stand on that path (`.deep-qa` itself included): every step is opened without following links, relative to
+- It writes only below the project's own `.deep-qa/env/` (it makes `env/` but never `.deep-qa/` itself: a project without `.deep-qa/` is refused, exit 2), there is no `--out`, and no link may stand on that path (`.deep-qa` itself included): every step is opened without following links, relative to
   the folder above it. The file has mode 0600 and the folder 0700. An existing file is not replaced without `--force`, and `--force` replaces only a plain file of that one name there, so it can
   never reach `scope.yml`, an approval or a ledger.
 
@@ -43,7 +44,6 @@ from common import paths  # noqa: E402
 import importkit  # noqa: E402
 from masking import _NAME_RE as SENSITIVE_NAME_RE  # noqa: E402  (the guard's own table of sensitive stems)
 import secrets_scrub  # noqa: E402
-import state as state_mod  # noqa: E402
 
 SCHEMA_ENV = "deep-qa/pilot-env@1"
 ENV_FOLDER = "env"
@@ -270,10 +270,9 @@ def _env_folder(root: Path) -> int:
     try:
         state_link = os.lstat(str(paths.state_dir(root)))
     except FileNotFoundError:
-        state_mod.init_state(root)
-    else:
-        if not stat.S_ISDIR(state_link.st_mode):
-            raise Stop(5, ".deep-qa is a link or not a folder; it must be a real folder")
+        raise Stop(2, "the project has no .deep-qa/ yet: make it first (`state.py init`, or the scope draft); its .gitignore is what keeps pilot.env out of git") from None
+    if not stat.S_ISDIR(state_link.st_mode):
+        raise Stop(5, ".deep-qa is a link or not a folder; it must be a real folder")
     fds: List[int] = []
     try:
         fds.append(os.open(str(root), O_DIR & ~getattr(os, "O_NOFOLLOW", 0)))
@@ -329,6 +328,8 @@ def cmd_env(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
         compose.relative_to(real_root)
     except ValueError:
         raise Stop(2, "--compose must be a file inside the project") from None
+    if compose.name.lower().startswith(".env") or compose.suffix.lower() not in (".yml", ".yaml"):
+        raise Stop(2, "--compose must be a Compose file (.yml or .yaml), never an .env file")
     compose_text = _read(compose, MAX_COMPOSE_BYTES, "the Compose file", base=real_root).decode("utf-8", "replace")
     example = _read_example(real_root, compose)
     compose_defaults, compose_wanted = compose_names(compose_text)
@@ -382,7 +383,7 @@ def cmd_env(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
             groups["defaults" if default else "empty"].append(name)
     if any(secrets_scrub.production_shaped(value) for value in values.values()):          # what is written is checked too, whatever the path it took
         raise Stop(4, "refused: a value has the shape of a live credential; nothing was written")
-    lines = ["# local values of a pilot's stack, written by pilot_env.py; never commit or copy this file to a lease"]
+    lines = ["# local values of a pilot's stack, written by pilot_env.py; never committed; it reaches a lease only through `remote.py secrets --env-file`"]
     lines += ["%s=%s" % (name, _format_value(name, values[name])) for name in sorted(values)]
     folder_fd = _env_folder(root)
     try:

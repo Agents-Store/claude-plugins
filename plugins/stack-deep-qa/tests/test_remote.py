@@ -1,6 +1,7 @@
 """`remote.py`: the plugin's commands on a leased Docker host. No ssh process starts here: a fake seam runs the remote command line in a local shell whose home folder is a temp "remote" root."""
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import os
@@ -221,6 +222,96 @@ class Push(RemoteBase):
         self.assertEqual(stat.S_IMODE(os.stat(str(folder / "scope.yml")).st_mode), 0o600)
         self.assertEqual((folder / "scope.yml").read_text(), SCOPE)
 
+    def test_push_state_also_sends_the_plain_files_of_the_env_folder_except_pilot_env(self):
+        state.init_state(self.root)
+        (self.root / ".deep-qa/scope.yml").write_text(SCOPE)
+        env = self.root / ".deep-qa/env"
+        env.mkdir()
+        (env / "docker-compose.yml").write_text("services: {}\n")
+        (env / "seed.sql").write_text("select 1;\n")
+        (env / "pilot.env").write_text("DEMO_DB_PASSWORD=local-demo-value\n")                       # reaches the machine through `secrets --env-file` only
+        (env / ".pilot.env.0123abcd.tmp").write_text("DEMO_DB_PASSWORD=leftover-demo-value\n")      # a leftover of an interrupted write: never sent
+        shown = self.push_ok("--state")
+        self.assertEqual(shown["state"], ["scope.yml", "env/docker-compose.yml", "env/seed.sql"])
+        folder = self.base / "project/.deep-qa"
+        self.assertEqual(self.tree(folder), ["env", "env/docker-compose.yml", "env/seed.sql", "scope.yml"])
+        for name in ("scope.yml", "env/docker-compose.yml", "env/seed.sql"):
+            self.assertEqual(stat.S_IMODE(os.stat(str(folder / name)).st_mode), 0o600, name)
+        self.assertEqual(stat.S_IMODE(os.stat(str(folder / "env")).st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(os.stat(str(folder)).st_mode), 0o700)
+        self.assertEqual((folder / "env/seed.sql").read_text(), "select 1;\n")
+        everything = b"".join(p.read_bytes() for p in self.base.rglob("*") if p.is_file())
+        self.assertNotIn(b"local-demo-value", everything)
+        self.assertNotIn(b"leftover-demo-value", everything)
+        notes = [e for e in ledger.read(self.root / ".deep-qa/runs" / self.run_id / "ledger.jsonl") if e["event"] == "note"]
+        self.assertEqual(notes[-1]["detail"]["env_files"], 2)
+
+    def test_a_second_push_state_makes_the_remote_env_folder_match_the_local_one(self):
+        state.init_state(self.root)
+        (self.root / ".deep-qa/scope.yml").write_text(SCOPE)
+        env = self.root / ".deep-qa/env"
+        env.mkdir()
+        (env / "seed.sql").write_text("select 1;\n")
+        self.push_ok("--state")
+        (env / "seed.sql").unlink()
+        (env / "other.sql").write_text("select 2;\n")
+        self.push_ok("--state")
+        self.assertEqual(self.tree(self.base / "project/.deep-qa/env"), ["other.sql"])
+        (env / "other.sql").unlink()
+        self.assertEqual(self.push_ok("--state")["state"], ["scope.yml"])
+        self.assertFalse((self.base / "project/.deep-qa/env").exists())
+
+    def test_push_state_refuses_a_link_a_folder_an_odd_name_or_a_big_file_in_the_env_folder_and_sends_nothing(self):
+        state.init_state(self.root)
+        (self.root / ".deep-qa/scope.yml").write_text(SCOPE)
+        env = self.root / ".deep-qa/env"
+        env.mkdir()
+        (env / "ok.yml").write_text("services: {}\n")
+        outside = self.root / ".deep-qa/approvals/note.txt"
+        outside.write_text("never leaves\n")
+        cases = {"link": lambda: os.symlink(str(outside), str(env / "link.yml")),
+                 "folder": lambda: (env / "sub").mkdir(),
+                 "name": lambda: (env / "bad name.yml").write_text("x\n"),
+                 "big": lambda: (env / "big.sql").write_bytes(b"x" * (remote.MAX_SCOPE_BYTES + 1)),
+                 "fifo": lambda: os.mkfifo(str(env / "pipe"))}
+        for label, make in cases.items():
+            make()
+            done = self.remote("push", "--lease", LEASE, "--project", str(self.root), "--state")
+            self.assertEqual(done.returncode, 2, (label, done.stderr))
+            self.assertNotIn("Traceback", done.stderr)
+            self.assertEqual((self.pushes, self.spawns), ([], []), label)
+            for path in sorted(env.iterdir()):
+                if path.name != "ok.yml":
+                    if path.is_dir() and not path.is_symlink():
+                        path.rmdir()
+                    else:
+                        path.unlink()
+        self.assertEqual(self.push_ok("--state")["state"], ["scope.yml", "env/ok.yml"])
+        os.symlink(str(self.root / ".deep-qa/approvals"), str(env.parent / "env2"))
+        shutil.rmtree(str(env))
+        os.symlink(str(self.root / ".deep-qa/approvals"), str(env))                                 # the env folder itself is a link
+        done = self.remote("push", "--lease", LEASE, "--project", str(self.root), "--state")
+        self.assertEqual(done.returncode, 2, done.stderr)
+
+    def test_push_state_sends_at_most_fifty_env_files(self):
+        state.init_state(self.root)
+        (self.root / ".deep-qa/scope.yml").write_text(SCOPE)
+        env = self.root / ".deep-qa/env"
+        env.mkdir()
+        for index in range(remote.MAX_ENV_FILES + 1):
+            (env / ("f%03d.sql" % index)).write_text("x\n")
+        done = self.remote("push", "--lease", LEASE, "--project", str(self.root), "--state")
+        self.assertEqual(done.returncode, 2, done.stderr)
+        self.assertEqual(self.pushes, [])
+
+    def test_push_without_state_never_sends_the_env_folder(self):
+        state.init_state(self.root)
+        env = self.root / ".deep-qa/env"
+        env.mkdir()
+        (env / "seed.sql").write_text("select 1;\n")
+        self.push_ok()
+        self.assertFalse((self.base / "project/.deep-qa").exists())
+
     def test_push_state_without_a_scope_is_refused_before_anything_is_sent(self):
         done = self.remote("push", "--lease", LEASE, "--project", str(self.root), "--state")
         self.assertEqual(done.returncode, 2, done.stderr)
@@ -424,6 +515,148 @@ class Secrets(RemoteBase):
         self.assertFalse(secrets_scrub.production_shaped(fragments("sk_", "live_", "x" * 24)))
         self.assertFalse(secrets_scrub.production_shaped(fragments("sk_", "test_", "A1b2C3d4E5f6G7h8I9j0K1l2")))
         self.assertFalse(secrets_scrub.production_shaped("a plain password"))
+
+
+class SecretsEnvFile(RemoteBase):
+    """`remote.py secrets --env-file`: the values of a file of the project's `.deep-qa/env/`, in place of the command's environment."""
+
+    def setUp(self):
+        super().setUp()
+        self.env_dir = self.root / ".deep-qa/env"
+        self.env_dir.mkdir()
+        self.file = self.env_dir / "pilot.env"
+
+    def write(self, text, name="pilot.env"):
+        path = self.env_dir / name
+        path.write_text(text)
+        return path
+
+    def send(self, *extra, path=None, env=None):
+        return self.remote("secrets", "--lease", LEASE, "--env-file", str(path or self.file), *extra, env=env)
+
+    def test_the_values_come_from_the_file_and_never_from_argv_the_environment_or_the_output(self):
+        self.write("# local values of a pilot's stack\n\nQA_DB_PASSWORD=plain-demo-one\nQA_NOTE='two words, a $dollar and `ticks`'\nQA_EMPTY=\nQA_URL=http://db:5432/demo\n")
+        done = self.send("--yes", env={"QA_DB_PASSWORD": "from-the-environment"})
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads(done.stdout)["sent"], ["QA_DB_PASSWORD", "QA_NOTE", "QA_EMPTY", "QA_URL"])
+        target = self.base / "secrets.env"
+        self.assertEqual(stat.S_IMODE(os.stat(str(target)).st_mode), 0o600)
+        self.assertEqual(self.tree(self.base), ["secrets.env"])
+        for name, wanted in (("QA_DB_PASSWORD", "plain-demo-one"), ("QA_NOTE", "two words, a $dollar and `ticks`"), ("QA_EMPTY", ""), ("QA_URL", "http://db:5432/demo")):
+            loaded = subprocess.run(["/bin/sh", "-c", '. "$0" && printf %s "$' + name + '"', str(target)], capture_output=True, text=True)
+            self.assertEqual(loaded.stdout, wanted, name)
+        for needle in ("plain-demo-one", "two words", "dollar", "ticks"):
+            for argv in self.spawns:
+                self.assertFalse([w for w in argv if needle in w], argv)
+            self.assertNotIn(needle, done.stdout + done.stderr)
+        notes = [e for e in ledger.read(self.root / ".deep-qa/runs" / self.run_id / "ledger.jsonl") if e["event"] == "note"]
+        self.assertEqual(notes[-1]["detail"], {"remote": "secrets", "lease": LEASE, "names": ["QA_DB_PASSWORD", "QA_NOTE", "QA_EMPTY", "QA_URL"]})
+        self.assertNotIn(b"plain-demo-one", b"".join(p.read_bytes() for p in (self.root / ".deep-qa").rglob("*") if p.is_file() and p.name != "pilot.env"))
+
+    def test_without_yes_it_prints_the_names_only_and_sends_nothing(self):
+        self.write("QA_DB_PASSWORD=plain-demo-one\nQA_FLAG=on\n")
+        done = self.send()
+        self.assertEqual(done.returncode, 3, done.stderr)
+        self.assertEqual(json.loads(done.stdout)["would_send"], ["QA_DB_PASSWORD", "QA_FLAG"])
+        self.assertNotIn("plain-demo-one", done.stdout + done.stderr)
+        self.assertEqual((self.spawns, self.pushes), ([], []))
+
+    def test_names_and_env_file_exclude_each_other_and_one_of_them_is_needed(self):
+        self.write("QA_FLAG=on\n")
+        both = self.remote("secrets", "--lease", LEASE, "--names", "QA_FLAG", "--env-file", str(self.file), "--yes", env={"QA_FLAG": "x"})
+        neither = self.remote("secrets", "--lease", LEASE, "--yes")
+        self.assertEqual((both.returncode, neither.returncode), (2, 2))
+        self.assertEqual((self.spawns, self.pushes), ([], []))
+
+    def test_the_file_must_be_a_plain_file_directly_inside_the_env_folder_with_no_link_on_the_path(self):
+        self.write("QA_FLAG=on\n")
+        (self.env_dir / "sub").mkdir()
+        (self.env_dir / "sub/deep.env").write_text("QA_FLAG=on\n")
+        os.symlink(str(self.file), str(self.env_dir / "link.env"))
+        elsewhere = self.root / "elsewhere.env"
+        elsewhere.write_text("QA_FLAG=on\n")
+        inside_state = self.root / ".deep-qa/scope.yml"
+        inside_state.write_text(SCOPE)
+        cases = {"outside the folder": elsewhere, "the scope": inside_state, "a subfolder": self.env_dir / "sub/deep.env", "a link": self.env_dir / "link.env",
+                 "a folder": self.env_dir / "sub", "missing": self.env_dir / "gone.env", "dotted": self.env_dir / ".." / "scope.yml"}
+        for label, path in cases.items():
+            done = self.send("--yes", path=path)
+            self.assertEqual(done.returncode, 2, (label, done.stderr))
+            self.assertNotIn("Traceback", done.stderr)
+        moved = self.root / "moved-env"
+        shutil.move(str(self.env_dir), str(moved))
+        os.symlink(str(moved), str(self.env_dir))                                                  # `.deep-qa/env` itself is a link: its files are not the project's own
+        done = self.send("--yes")
+        self.assertEqual(done.returncode, 2, done.stderr)
+        self.assertEqual((self.spawns, self.pushes), ([], []))
+        self.assertFalse((self.base / "secrets.env").exists())
+
+    def test_the_same_names_are_refused_as_for_names(self):
+        for name in ("DEEP_QA_ANYTHING", "SCW_SECRET_KEY", "PATH", "LD_PRELOAD", "GIT_DIR", "DOCKER_HOST", "SSH_AUTH_SOCK", "PYTHONPATH", "BASH_FUNC_x", lease.SSH_KEY_VAR):
+            self.write("QA_FLAG=on\n%s=demo-value-that-must-not-be-echoed\n" % name)
+            done = self.send("--yes")
+            self.assertEqual(done.returncode, 2, (name, done.stderr))
+            self.assertIn(name, done.stderr)
+            self.assertNotIn("demo-value-that-must-not-be-echoed", done.stdout + done.stderr)
+        self.assertEqual((self.spawns, self.pushes), ([], []))
+
+    def test_a_production_shaped_value_in_the_file_is_refused_by_name_and_never_echoed(self):
+        for label, value in production_values().items():
+            self.write("QA_FLAG=on\nQA_THING='%s'\n" % value)
+            done = self.send("--yes")
+            self.assertEqual(done.returncode, 2, (label, done.stderr))
+            self.assertIn("QA_THING", done.stderr)
+            self.assertNotIn(value, done.stdout + done.stderr)
+        self.assertEqual((self.spawns, self.pushes), ([], []))
+
+    def test_a_file_may_name_more_than_fifty_variables_up_to_the_file_cap(self):
+        self.write("".join("QA_VAR_%03d=v%d\n" % (i, i) for i in range(120)))
+        done = self.send("--yes")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(len(json.loads(done.stdout)["sent"]), 120)
+        self.write("".join("QA_VAR_%03d=v\n" % i for i in range(remote.MAX_ENV_FILE_NAMES)))
+        self.assertEqual(self.send("--yes").returncode, 0)
+        self.write("".join("QA_VAR_%03d=v\n" % i for i in range(remote.MAX_ENV_FILE_NAMES + 1)))
+        self.assertEqual(self.send("--yes").returncode, 2)
+        done = self.remote("secrets", "--lease", LEASE, "--names", ",".join("QA_N%02d" % i for i in range(remote.MAX_NAMES + 1)), "--yes", env={"QA_N%02d" % i: "x" for i in range(remote.MAX_NAMES + 1)})
+        self.assertEqual(done.returncode, 2)                                                       # `--names` keeps its own, smaller cap
+        self.write("QA_BIG=" + "x" * remote.MAX_ENV_FILE_BYTES + "\n")
+        self.assertEqual(self.send("--yes").returncode, 2)
+
+    def test_a_malformed_file_is_refused_without_quoting_its_lines(self):
+        bad = {"no equals": "QA_FLAG=on\nthis-has-no-equals-DEMO-LINE\n", "bad name": "QA_FLAG=on\n9bad=DEMO-LINE\n", "twice": "QA_FLAG=on\nQA_FLAG=off\n", "empty": "# nothing\n\n",
+               "not utf-8": None}
+        for label, text in bad.items():
+            if text is None:
+                self.file.write_bytes(b"QA_FLAG=\xff\xfe\n")
+            else:
+                self.write(text)
+            done = self.send("--yes")
+            self.assertEqual(done.returncode, 2, (label, done.stderr))
+            self.assertNotIn("DEMO-LINE", done.stdout + done.stderr)
+            self.assertNotIn("Traceback", done.stderr)
+        self.assertEqual((self.spawns, self.pushes), ([], []))
+
+    def test_the_file_pilot_env_writes_is_read_back_as_it_was_written(self):
+        import pilot_env
+        compose = self.root / "docker-compose.yml"
+        compose.write_text("services:\n  db:\n    image: postgres:16\n    environment:\n      POSTGRES_PASSWORD: ${QA_DB_PASSWORD}\n  app:\n    image: demo-shop\n    environment:\n      DATABASE_URL: ${QA_DATABASE_URL:-postgres://demo:x@db:5432/shop}\n      GREETING: ${QA_GREETING:-hello world}\n")
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = pilot_env.main(["--root", str(self.root), "--compose", str(compose)])
+        self.assertEqual(code, 0)
+        written = {}
+        for line in self.file.read_text().splitlines():
+            if line and not line.startswith("#"):
+                name, _sep, value = line.partition("=")
+                written[name] = value.strip("'")
+        self.assertTrue(written)
+        done = self.send("--yes")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(sorted(json.loads(done.stdout)["sent"]), sorted(written))
+        target = self.base / "secrets.env"
+        for name, value in written.items():
+            loaded = subprocess.run(["/bin/sh", "-c", '. "$0" && printf %s "$' + name + '"', str(target)], capture_output=True, text=True)
+            self.assertEqual(loaded.stdout, value, name)
 
 
 class Exec(RemoteBase):

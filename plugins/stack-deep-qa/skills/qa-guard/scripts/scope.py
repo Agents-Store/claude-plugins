@@ -449,11 +449,12 @@ _DRAFT_HEADER = """# Draft scope - generated from the detected surfaces. A human
 # (a Compose service) or `binary` (a path inside the project) says where the program is. Replace every CHANGE-ME:
 # a scope that still holds one is unconfirmed, and nothing runs against it.
 #
-# Credentials are references only, resolved from the environment at run time:
+# Credentials are references only, resolved from the environment at run time. Name them without the DEEP_QA_ prefix
+# (that prefix is this plugin's own, and `remote.py secrets` never sends it to a rented machine):
 # roles:
 #   - name: admin
-#     username: ${DEEP_QA_ADMIN_USER}
-#     secret: ${DEEP_QA_ADMIN_PASSWORD}
+#     username: ${QA_ADMIN_USER}
+#     secret: ${QA_ADMIN_PASSWORD}
 """
 
 

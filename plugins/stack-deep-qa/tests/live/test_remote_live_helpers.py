@@ -740,6 +740,22 @@ class CoreSession(unittest.TestCase):
         self.assertNotEqual(session.remote_run, run_id)
 
     @unittest.skipIf(not all(__import__("shutil").which(t) for t in ("git", "tar", "bash", "find")), "git, tar, bash and find are needed")
+    def test_the_fake_seams_push_state_carries_the_plain_files_of_the_env_folder_and_not_pilot_env(self):
+        root, run_id = self.fake()
+        env = root / ".deep-qa/env"
+        env.mkdir()
+        (env / "compose.yml").write_text("services: {}\n")
+        (env / "pilot.env").write_text("DEMO_DB_PASSWORD=local-demo-value\n")
+        steps = rl.Steps(out=lambda text: None)
+        with rl.FakeRemote(root, run_id) as fake:
+            fake.core(steps, root)
+            there = fake.home / "deep-qa-run" / fake.LEASE / "project" / ".deep-qa"
+            self.assertEqual(sorted(p.name for p in (there / "env").iterdir()), ["compose.yml"])
+            self.assertEqual(oct((there / "env/compose.yml").stat().st_mode & 0o777), "0o600")
+            self.assertEqual(oct((there / "env").stat().st_mode & 0o777), "0o700")
+            self.assertNotIn(b"local-demo-value", b"".join(p.read_bytes() for p in fake.home.rglob("*") if p.is_file()))
+
+    @unittest.skipIf(not all(__import__("shutil").which(t) for t in ("git", "tar", "bash", "find")), "git, tar, bash and find are needed")
     def test_the_fake_seams_run_folder_has_the_web_projects_layout_and_the_pull_brings_it_back_without_the_link(self):       # RED before the pull fix: exit 4 at the pull
         root, run_id = self.fake()
         steps = rl.Steps(out=lambda text: None)

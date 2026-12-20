@@ -353,8 +353,9 @@ class Draft(unittest.TestCase):
     def test_draft_header_documents_classes_envs_and_roles(self):
         head = draft_text({"surfaces": []}).split("version:")[0]
         for word in ["observe", "mutate", "active-scan", "exploit", "load", "local", "staging", "production",
-                     ".deep-qa/scope.yml", "${DEEP_QA_"]:
+                     ".deep-qa/scope.yml", "${QA_ADMIN_USER}", "DEEP_QA_ prefix"]:
             self.assertIn(word, head)
+        self.assertNotIn("${DEEP_QA_", head)                                           # `remote.py secrets` refuses that prefix: the example names its roles without it
 
 class AppTargets(unittest.TestCase):                                              # plan 4, task 6
     APP_OLD = "    match: com.example.shop\n    env: local\n    classes: [observe, mutate]\n"

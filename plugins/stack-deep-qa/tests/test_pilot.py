@@ -361,6 +361,43 @@ class EnvTests(Base):
         self.assertEqual(self.env("--force")[0], 5)
         self.assertEqual(self.env()[0], 4)
 
+    def test_env_without_a_state_folder_makes_nothing_and_exits_2(self):
+        self.project()
+        shutil.rmtree(str(self.root / ".deep-qa"))
+        before = sorted(str(p.relative_to(self.root)) for p in self.root.rglob("*"))
+        code, out, err = self.env()
+        self.assertEqual(code, 2, err)
+        self.assertIn("state.py init", err)
+        self.assertEqual(sorted(str(p.relative_to(self.root)) for p in self.root.rglob("*")), before)          # no .deep-qa, no approvals/, cache/, runs/ or .gitignore
+        self.assertFalse((self.root / ".deep-qa").exists())
+
+    def test_env_makes_the_env_folder_only_and_leaves_the_other_state_folders_alone(self):
+        self.project()
+        before = sorted(str(p.relative_to(self.root)) for p in (self.root / ".deep-qa").rglob("*"))
+        code, out, err = self.env()
+        self.assertEqual(code, 0, err)
+        after = sorted(str(p.relative_to(self.root)) for p in (self.root / ".deep-qa").rglob("*"))
+        self.assertEqual([p for p in after if p not in before], [".deep-qa/env", ".deep-qa/env/pilot.env"])
+        header = self.target.read_text(encoding="utf-8").splitlines()[0]
+        self.assertIn("never committed", header)
+        self.assertIn("remote.py secrets --env-file", header)
+        self.assertNotIn("never commit or copy", header)
+
+    def test_env_reads_a_compose_file_only_and_never_an_env_file(self):
+        self.project()
+        (self.root / "compose.txt").write_text(COMPOSE, encoding="utf-8")
+        for name in (".env", ".env.production", ".ENV.local", ".env.yml", "compose.txt", "compose"):
+            path = self.root / name
+            if not path.exists():
+                path.write_text(COMPOSE, encoding="utf-8")
+            code, out, err = call_env("--root", str(self.root), "--compose", str(path))
+            self.assertEqual(code, 2, (name, err))
+            self.assertFalse(self.target.exists(), name)
+        for name in ("docker-compose.yml", "compose.yaml"):
+            (self.root / name).write_text(COMPOSE, encoding="utf-8")
+            self.assertEqual(call_env("--root", str(self.root), "--compose", str(self.root / name), "--force")[0], 0, name)
+        self.assertNotIn(DOT_ENV_SENTINEL, self.target.read_text(encoding="utf-8"))
+
     def test_env_help_says_switches_only_and_that_compose_is_read_as_text(self):
         with contextlib.redirect_stdout(io.StringIO()) as shown:
             with self.assertRaises(SystemExit):
@@ -577,6 +614,33 @@ class CompareTests(Base):
         self.assertNotIn("PRIVATE-PARAGRAPH-MARK", json.dumps(saved))
         self.assertEqual(sorted(p.name for p in self.run_dir.iterdir()), ["compare.json", "findings.jsonl"])
 
+    def test_compare_has_no_out_and_writes_only_compare_json_at_the_top_of_the_run_folder(self):
+        for flag in ("--out", "--output"):
+            for target in (self.run_dir / "ledger.jsonl", self.run_dir / "plan.json", self.run_dir / "notes.txt", self.baseline / "x.json"):
+                code, out, err = call("--root", str(self.root), "compare", "--findings", str(self.findings), "--baseline", str(self.baseline), flag, str(target))
+                self.assertEqual(code, 2, (flag, err))                                         # there is no such option
+                self.assertFalse(target.exists(), target)
+        self.assertFalse(hasattr(pilot, "NO_WRITE_NAMES"))
+        (self.run_dir / "ledger.jsonl").write_text("held\n", encoding="utf-8")
+        deeper = self.run_dir / "web" / "found"
+        deeper.mkdir(parents=True)
+        shutil.copy(str(self.findings), str(deeper / "more.jsonl"))
+        before = sorted(str(p.relative_to(self.root)) for p in self.root.rglob("*"))
+        code, out, err = call("--root", str(self.root), "compare", "--findings", str(deeper / "more.jsonl"), "--baseline", str(self.baseline))
+        self.assertEqual(code, 0, err)
+        added = [p for p in sorted(str(p.relative_to(self.root)) for p in self.root.rglob("*")) if p not in before]
+        self.assertEqual(added, [".deep-qa/runs/%s/compare.json" % RUN])                       # at the top of the run folder, whatever the depth of the findings
+        self.assertEqual((self.run_dir / "ledger.jsonl").read_text(encoding="utf-8"), "held\n")
+
+    def test_compare_writes_into_the_pulled_run_folder_of_its_findings(self):
+        pulled = self.root / ".deep-qa/remote" / LEASE / "runs" / RUN
+        pulled.mkdir(parents=True)
+        shutil.copy(str(self.findings), str(pulled / "findings.jsonl"))
+        code, out, err = call("--root", str(self.root), "compare", "--findings", str(pulled / "findings.jsonl"), "--baseline", str(self.baseline))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads((pulled / "compare.json").read_text(encoding="utf-8"))["counts"], json.loads(out)["counts"])
+        self.assertFalse((self.run_dir / "compare.json").exists())                               # the project's own run is not the one that was compared
+
     def test_one_shared_word_is_no_match_and_a_path_of_one_slash_is_none(self):
         (self.baseline / "e2e.md").write_text("- Checkout was fine, see / for the start\n- The banner says nothing useful\n", encoding="utf-8")
         (self.root / ".deep-qa/runs" / RUN / "findings.jsonl").write_text(json.dumps({"id": "F9", "title": "Checkout banner flickers", "route": "/"}) + "\n", encoding="utf-8")
@@ -591,8 +655,6 @@ class CompareTests(Base):
         code, out, err = call("--root", str(self.root), "compare", "--findings", str(elsewhere), "--baseline", str(self.baseline))
         self.assertEqual(code, 2, err)
         self.assertFalse((self.root / "compare.json").exists())
-        code, out, err = call("--root", str(self.root), "compare", "--findings", str(elsewhere), "--baseline", str(self.baseline), "--out", str(self.baseline / "x.json"))
-        self.assertEqual(code, 2, err)
         self.assertEqual(sorted(p.name for p in self.baseline.iterdir()), ["e2e.md", "ignored.txt", "notes"])
         with open(str(self.findings), "a", encoding="utf-8") as handle:
             handle.write("{not json\n")
@@ -629,6 +691,14 @@ class ProtocolTests(unittest.TestCase):
             done = subprocess.run([sys.executable, "-B", str(hook)], input=json.dumps(event), text=True, capture_output=True, timeout=60, cwd=str(PLUGIN))
             decision = json.loads(done.stdout)["hookSpecificOutput"]["permissionDecision"] if done.stdout.strip() else None
             self.assertIn(decision, (None, "allow"), (command, done.stdout[:300]))
+        # the consent of `secrets` is asked for with a file as with names; `push --state` and a pull are infrastructure
+        for command, wanted in (('python3 "%s" secrets --lease %s --env-file .deep-qa/env/pilot.env --yes' % (DEEPQA / "remote.py", LEASE), "ask"),
+                                ('python3 "%s" secrets --lease %s --env-file .deep-qa/env/pilot.env' % (DEEPQA / "remote.py", LEASE), None),
+                                ('python3 "%s" push --lease %s --project . --state' % (DEEPQA / "remote.py", LEASE), None)):
+            event = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": command}}
+            done = subprocess.run([sys.executable, "-B", str(hook)], input=json.dumps(event), text=True, capture_output=True, timeout=60, cwd=str(PLUGIN))
+            decision = json.loads(done.stdout)["hookSpecificOutput"]["permissionDecision"] if done.stdout.strip() else None
+            self.assertEqual(decision if decision != "allow" else None, wanted, (command, done.stdout[:300]))
         # `env` is no command of `pilot.py` and `audit` has no `--remote`: a lease is audited through `remote.py exec`
         with self.assertRaises(SystemExit):
             with contextlib.redirect_stderr(io.StringIO()):
@@ -643,13 +713,29 @@ class ProtocolTests(unittest.TestCase):
                        "The owner sets `lease_budget_eur` in the scope menu", "the draft writes 0", "`lease.py sweep` once for each lease kind used", "Delete is the controller's own step and comes last, after the audit",
                        "A failing `pull` is fixed and repeated **before** the delete", "`left_out` and `skipped`", "`pilot_env.py`", "environment not built", "(P1 to P5)",
                        "iOS was verified live on a rented Mac (Namespace), amended by owner decision 4 of 2026-12-17", "no rented machine is forgotten", "without an LLM",
-                       "switches only", "`include`, `extends` and `env_file` are not followed", "{PLUGIN}/skills/deep-qa/scripts/pilot.py audit --run", "remote.py\" exec --lease"):
+                       "switches only", "`include`, `extends` and `env_file` are not followed", "`remote.py push --state`", "`remote.py secrets --env-file`", "take no `DEEP_QA_` prefix",
+                       "`pilot.env` is never committed and never pushed", "`.deep-qa/remote/$LEASE/runs/$REMOTE_RUN/`", "{PLUGIN}/skills/deep-qa/scripts/pilot.py audit --run", "remote.py\" --root \"$PILOT\" exec --lease"):
             self.assertIn(phrase, text, phrase)
         self.assertNotIn("--seed", text)                                                       # the seed is its own step, run through `remote.py exec`
         self.assertNotIn("--remote", text)                                                     # the audit on a lease is `remote.py exec`, not an option of `pilot.py`
         self.assertNotIn("pilot.py env", text.replace("`pilot_env.py`", ""))
-        for step in ("Scope draft, then the owner's menu, then confirm", "The remote session", "The environment", "The surfaces", "Production: observe only", "Compare", "Calibrate", "Audit", "Pull, then delete"):
-            self.assertIn(step, text, step)
+        for step in ("Scope draft, then the owner's menu, then confirm", "The environment", "The remote session", "The surfaces", "Production: observe only", "Audit on the lease", "Pull", "Compare",
+                     "Calibrate", "Audit", "Delete"):
+            self.assertIn("**%s.**" % step, text, step)
+        order = [text.index(marker) for marker in ("**The environment.**", "**The remote session.**", "**The surfaces.**", "**Audit on the lease.**", "**Pull.**", "**Compare.**", "**Calibrate.**", "**Audit.**", "**Delete.**")]
+        self.assertEqual(order, sorted(order))                                                  # the steps stand in the order the commands run
+        block = (DEEPQA.parent / "references/pilots.md").read_text(encoding="utf-8").split("```bash\n", 1)[1].split("```", 1)[0]
+        marks = ["pilot_env.py", "push --lease", "--env-file", "--env-file", "exec --lease \"$LEASE\" --with-secrets", "pilot.py audit --run \"$REMOTE_RUN\"\n", "pull --lease", "compare --findings",
+                 "calibrate --run", "pilot.py\" --root \"$PILOT\" audit", "delete --lease", "sweep\n"]
+        at, found = 0, []
+        for mark in marks:
+            at = block.index(mark, at) + 1
+            found.append(at)
+        self.assertEqual(found, sorted(found), marks)
+        for line in block.splitlines():
+            if "pilot.py\" --root" in line:                                                    # what runs after the pull reads the pulled folder, never a local run that does not exist
+                self.assertIn(".deep-qa/remote/$LEASE/runs/$REMOTE_RUN", line)
+                self.assertNotIn("$RUN\"", line.replace("$REMOTE_RUN\"", ""))
         self.assertIn("references/pilots.md", (DEEPQA.parent / "SKILL.md").read_text(encoding="utf-8"))
 
     def test_the_clis_run_as_scripts(self):

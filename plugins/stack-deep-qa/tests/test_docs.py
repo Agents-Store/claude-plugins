@@ -1013,7 +1013,7 @@ class MobileDocs(unittest.TestCase):                                     # plan 
                 seen.append((path.name, tuple(sorted({t.kind for t in parsed.targets if t.kind in ("mcp", "cli")}))))
         self.assertIn(("scope-format.md", ("cli", "mcp")), seen)
         shown = scope.parse_scope((PLUGIN / "skills/qa-guard/references/scope-format.md").read_text(encoding="utf-8").split("```yaml\n", 1)[1].split("```", 1)[0],
-                                  {"DEEP_QA_ADMIN_USER": "x", "DEEP_QA_ADMIN_PASSWORD": "y"})
+                                  {"QA_ADMIN_USER": "x", "QA_ADMIN_PASSWORD": "y"})
         self.assertEqual(shown.errors, ())
         by = {t.id: t for t in shown.targets}
         self.assertEqual((by["shop-mcp"].run, by["shop-mcp"].service, by["shop-mcp"].transport), (("node", "dist/server.js"), "mcp", "stdio"))
