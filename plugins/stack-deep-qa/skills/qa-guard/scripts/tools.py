@@ -1484,31 +1484,45 @@ def inspector_class(words: Sequence[str]) -> str:
 
 def inspector_data_indexes(argv: Sequence[str]) -> FrozenSet[int]:
     """The indexes of the words of `argv` that are the data of an MCP Inspector call: the value of `--tool-args-json` (spaced or glued with `=`) and the `key=value` words of `--tool-arg` (the run up to the next
-    dash word, or the glued `--tool-arg=key=value`), after an Inspector program (`inspector`, `mcp-inspector`, a script or a package spec that `_plan5_word` names) that has `--cli` as its first word. The
-    Inspector sends such a word to the server under test as an argument of the tool; it names no file for the Inspector itself (the plugin's MCP path-traversal probe sends a `file://` canary this way).
-    `qa_guard` does not refuse a `file://` URL there and refuses it everywhere else. A word after a pair that is no pair (a stdio target's command) is not data. Linear."""
+    dash word, or the glued `--tool-arg=key=value`), when the Inspector is the PROGRAM of the command and has `--cli` as its first word. The program is what `tool_of` finds behind the wrappers (`env`, `sudo`,
+    `timeout`, `xargs`, a package launcher such as `npx` or `pnpm dlx`, a container's image command) or the script that `node` runs (`node .../.bin/inspector`, also as the command of a container); a word `inspector`
+    that stands after another program (`chromium inspector --cli ...`) is an argument of that program and exempts nothing. The Inspector sends such a word to the server under test as an argument of the tool;
+    it names no file for the Inspector itself (the plugin's MCP path-traversal probe sends a `file://` canary this way). `qa_guard` does not refuse a `file:` URL there and refuses it everywhere else. A word after a
+    pair that is no pair (a stdio target's command) is not data. Linear."""
     words = [str(word) for word in argv]
-    found: set = set()
+    resolved = _resolve(words)
+    if resolved[2]:
+        return frozenset()                             # `env -S` rewrote the words: the indexes belong to a list nobody has
+    script = _script_tool(words, None, resolved)
+    names = ("inspector", "mcp-inspector")
+    if script is not None and script[0] in names:
+        at: Optional[int] = script[1]
+    elif resolved[0] in names:
+        at = resolved[1]
+        if at is None:                                 # a package launcher or a container's image command: no word of its own, the first word that names the Inspector
+            at = next((index for index, word in enumerate(words) if _plan5_word(word) in names), None)
+    else:
+        return frozenset()
     count = len(words)
-    for at, word in enumerate(words):
-        if _plan5_word(word) not in ("inspector", "mcp-inspector") or at + 1 >= count or words[at + 1] != "--cli":
-            continue
-        i = at + 2
-        while i < count:
-            name, equals, _value = words[i].partition("=")
-            i += 1
-            if name == "--tool-args-json":
-                if equals:
-                    found.add(i - 1)
-                elif i < count:
-                    found.add(i)
-                    i += 1
-            elif name == "--tool-arg":
-                if equals:
-                    found.add(i - 1)
-                while i < count and not words[i].startswith("-") and "=" in words[i][1:]:
-                    found.add(i)
-                    i += 1
+    found: set = set()
+    if at is None or at + 1 >= count or words[at + 1] != "--cli":
+        return frozenset()
+    i = at + 2
+    while i < count:
+        name, equals, _value = words[i].partition("=")
+        i += 1
+        if name == "--tool-args-json":
+            if equals:
+                found.add(i - 1)
+            elif i < count:
+                found.add(i)
+                i += 1
+        elif name == "--tool-arg":
+            if equals:
+                found.add(i - 1)
+            while i < count and not words[i].startswith("-") and "=" in words[i][1:]:
+                found.add(i)
+                i += 1
     return frozenset(found)
 
 
@@ -2479,33 +2493,36 @@ def _httpie_class(args: Sequence[str]) -> str:
 
 
 _WEB_SCHEMES = frozenset(("http", "https", "ftp", "ftps", "ws", "wss"))
+_PROXY_SCHEMES = frozenset(("socks4", "socks4a", "socks5", "socks5h"))        # the schemes of a proxy address (`-x socks5://host`): curl cannot fetch them as a URL, so they carry no command
 _SCHEME_IN_WORD_RE = re.compile(r"(?<![A-Za-z0-9+.-])([A-Za-z][A-Za-z0-9+.-]*)://")
+_SCHEME_AT_START_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*)://")
 _FILE_SCHEME_RE = re.compile(r"(?:^|=)file:", re.IGNORECASE)          # curl reads `file:/path` and `file:///path`; the word starts with it, or follows `--url=`
-_CLIENT_PROXY_FLAGS = frozenset(("-x", "--proxy", "--preproxy", "--proxy1.0"))
 
 
-def _carries_command_scheme(args: Sequence[str]) -> bool:
+def _carries_command_scheme(args: Sequence[str], program: str = "curl") -> bool:
     """Whether a word of the words after `curl` or `wget` is a URL of a scheme that is not http, https, ftp, ftps, ws or wss (`gopher://`, `dict://`, `smtp://`, `imap://`, `telnet://`, `tftp://`,
     `ldap://`, `smb://`, `sftp://`, `file:`): the URL itself carries the payload (`gopher://host:6379/_FLUSHALL` sends the bytes after `_`, `dict://host/flushall` a command), whatever the flags say.
-    The value of a proxy option (`-x socks5://host:1080`) names how to reach the host and is not read. A lower-case match; a scheme is read anywhere in a word (`--url=gopher://...`). Linear."""
-    count = len(args)
-    i = 0
-    while i < count:
-        word = args[i]
-        i += 1
-        lowered = word.lower()
-        if lowered in _CLIENT_PROXY_FLAGS:
-            i += 1                                     # the proxy's own value
-            continue
-        if lowered.startswith(("--proxy=", "--preproxy=", "--proxy1.0=")):
-            continue
-        if lowered.startswith("-x") and "://" in word:
-            continue                                   # `-xsocks5://host:1080`
+    Every word is read, the value of an option too (`-H -x gopher://...` has no proxy: `-x` is the header and the URL is fetched), and no word is skipped for what the word before it is: the schemes of a proxy
+    address (`socks4`, `socks4a`, `socks5`, `socks5h`) are the only ones that are let through besides the web ones, since curl cannot fetch them. A scheme is read anywhere in a word (`--url=gopher://...`),
+    in any case, and at the start of the value that a short option has glued to it (`-xgopher://...`: for `curl` the text after the first option letter that takes a value, as `_curl_class` reads it; for
+    `wget` after any letter). Linear."""
+    for word in args:
         if _FILE_SCHEME_RE.search(word):
             return True
         for found in _SCHEME_IN_WORD_RE.finditer(word):
-            if found.group(1).lower() not in _WEB_SCHEMES:
+            scheme = found.group(1).lower()
+            if scheme not in _WEB_SCHEMES and scheme not in _PROXY_SCHEMES:
                 return True
+        if len(word) > 3 and word[0] == "-" and word[1] != "-" and "://" in word:
+            if program == "curl":
+                value = next((word[k + 1:] for k in range(1, len(word)) if word[k] in _CURL_VALUE_SHORT), "")
+                values = [value]
+            else:
+                values = [word[k:] for k in range(2, len(word))]
+            for value in values:
+                glued = _SCHEME_AT_START_RE.match(value)
+                if glued is not None and glued.group(1).lower() not in _WEB_SCHEMES and glued.group(1).lower() not in _PROXY_SCHEMES:
+                    return True
     return False
 
 
@@ -2513,7 +2530,7 @@ def http_client_class(words: Sequence[str], program: str = "curl") -> str:
     """The least class of an HTTP client command, from the words after the program (`program` is `curl`, `wget`, `http`, `https`, `xh` or `httpie`, as `_base` names it): `observe` for a read, `mutate` for a write method, a body,
     a configuration file and anything the reader cannot read (an option with no value, a lone shell metacharacter, an option of the httpie family nobody listed). The readers are `_curl_class`, `_wget_class` and `_httpie_class`. Linear."""
     args = [str(word) for word in words]
-    if program in ("curl", "wget") and _carries_command_scheme(args):
+    if program in ("curl", "wget") and _carries_command_scheme(args, program):
         return "mutate"
     if program == "curl":
         return _curl_class(args)

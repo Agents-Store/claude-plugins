@@ -2496,6 +2496,19 @@ class HttpClients(unittest.TestCase):
             self.assertEqual(required_class(["env", "A=1", "curl", url]), "mutate", url)
             self.assertEqual(required_class(["bash", "-c", "curl -s %s" % url]), "mutate", url)       # the string of a shell is read like the argv
 
+    def test_a_proxy_flag_that_is_the_value_of_another_option_hides_nothing(self):               # fix round 2: `-x` after `-H` is the header, and the URL after it is fetched
+        gopher = "gopher://localhost/_FLUSHALL"
+        for words in (["-H", "-x", gopher], ["-A", "-x", gopher], ["-o", "-x", gopher], ["-e", "-x", gopher], ["-u", "-x", gopher], ["-b", "-x", gopher], ["--proxy-header", "-x", gopher],
+                      ["-H", "--proxy", gopher], ["-H", "--preproxy", gopher], ["-X", gopher], ["-x", gopher], ["--proxy", gopher], ["--proxy=" + gopher], ["-x" + gopher], ["-xsocks5://localhost", gopher],
+                      ["-H", "-X", gopher], ["-sx", gopher], ["-xtftp://localhost/x"], ["-sSxdict://localhost/flushall"], ["-Hx", "-x", "gopher://localhost/_x"]):
+            self.assertEqual(self.curl(*words), "mutate", words)
+        self.assertEqual(required_class(["wget", "-Ogopher://localhost/_x", NOTES]), "mutate")
+        self.assertEqual(required_class(["wget", "-x", gopher]), "mutate")                          # `-x` of wget is `--force-directories` and takes no value
+        self.assertEqual(required_class(["wget", "-x", NOTES]), "observe")
+        for words in (["-x", "http://proxy.example.test:3128", NOTES], ["--proxy", "https://proxy.example.test", NOTES], ["-x", "socks5h://localhost", NOTES], ["-x", "socks4://localhost", NOTES],
+                      ["--preproxy", "socks5://localhost", NOTES], ["--proxy=socks4a://localhost", NOTES], ["-xsocks5://localhost", NOTES], ["-sSx", "socks5://localhost", NOTES]):
+            self.assertEqual(self.curl(*words), "observe", words)                                  # a real proxy stays a read; its scheme is read like every other word's
+
     def test_the_lines_of_the_review_need_mutate(self):
         port = ":" + "6379"                                                                                 # a port beside a host name is a deployment's in the scrub, so it is built here
         self.assertEqual(required_class(["curl", "gopher://localhost" + port + "/_FLUSHALL"]), "mutate")
@@ -2606,6 +2619,21 @@ class InspectorData(unittest.TestCase):
             self.assertEqual(self.indexes(argv), [], argv)
         argv = ["inspector"] + self.SERVER + ["--tool-arg", "a=b", "curl", self.FILE]                         # a stdio target's command words are no pairs: only the pair is data
         self.assertEqual(self.indexes(argv), [argv.index("a=b")])
+
+    def test_the_inspector_must_be_the_program_of_the_command(self):                            # fix round 2: a decoy word `inspector --cli` after another program is no exemption
+        data = ["--tool-args-json", '{"p":"%s"}' % self.FILE]
+        for decoy in (["chromium", "inspector", "--cli"] + data, ["curl", "inspector", "--cli"] + data, ["ffmpeg", "-i", "inspector", "--cli", "--tool-arg", "a=" + self.FILE],
+                      ["git", "clone", "inspector", "--cli", "--tool-arg", "x=" + self.FILE], ["docker", "run", "--rm", "img", "chromium", "inspector", "--cli"] + data,
+                      ["bash", "-c", "inspector --cli --tool-args-json " + self.FILE], ["python3", "-c", "pass", "inspector", "--cli"] + data, ["echo", "mcp-inspector", "--cli"] + data,
+                      ["node", "server.js", "inspector", "--cli"] + data, ["env", "A=1", "chromium", "inspector", "--cli"] + data):
+            self.assertEqual(self.indexes(decoy), [], decoy)
+
+    def test_the_program_shapes_the_plugin_builds_and_the_usual_launchers_count(self):
+        data = ["--cli", "--method", "tools/list", "--tool-args-json", '{"p":"%s"}' % self.FILE]
+        for argv in (["inspector"] + data, ["env", "A=1", "inspector"] + data, ["sudo", "-n", "mcp-inspector"] + data, ["timeout", "5", "inspector"] + data, ["xargs", "inspector"] + data,
+                     ["npx", "@modelcontextprotocol/inspector@2.19.0"] + data, ["pnpm", "dlx", "@modelcontextprotocol/inspector"] + data, ["docker", "run", "--rm", "img", "inspector"] + data,
+                     ["docker", "run", "--rm", "img", "node", "/o/node_modules/.bin/inspector"] + data, ["timeout", "5", "node", "/o/node_modules/.bin/inspector"] + data):
+            self.assertEqual(self.indexes(argv), [len(argv) - 1], argv)
 
     def test_a_long_line_is_read_once(self):
         argv = ["inspector"] + self.SERVER + ["--tool-arg"] + ["a=b"] * 100000

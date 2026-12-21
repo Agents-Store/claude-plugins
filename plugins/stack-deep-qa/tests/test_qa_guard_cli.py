@@ -1615,6 +1615,13 @@ class HttpClientGate(GateHelpers):
         for url in (self.NOTES, "https://localhost:8443/", "ftp://localhost/a", "wss://localhost/s"):
             self.assertIsNone(self.gate(["curl", "-s", url], "observe"), url)
 
+    def test_a_proxy_flag_that_is_the_value_of_another_option_is_refused_at_observe(self):      # fix round 2
+        gopher = "gopher://localhost/_FLUSHALL"
+        for words in (["-H", "-x", gopher], ["-A", "-x", gopher], ["-o", "-x", gopher], ["-e", "-x", gopher], ["-u", "-x", gopher], ["-b", "-x", gopher], ["-H", "--proxy", gopher]):
+            refusal = self.gate(["curl"] + words, "observe")
+            self.assertEqual((refusal["reason"], refusal["required_class"]), ("class-too-low", "mutate"), words)
+        self.assertIsNone(self.gate(["curl", "-x", "http://localhost:3128", self.NOTES], "observe"))
+
     def test_a_wrong_method_probe_at_a_production_target_needs_a_class_above_observe(self):    # ruling D1
         prod = "https://shop.example.test/notes/1"
         refusal = self.gate(["curl", "-X", "DELETE", prod], "observe", target="https://shop.example.test/")
@@ -1668,6 +1675,24 @@ class UrlSchemeGate(GateHelpers):
         self.assertEqual(refusal["argument_reason"], "unsupported-scheme")
         refusal = self.gate(wrapped + ["--tool-args-json", json.dumps({"path": canary, "url": "http://other.test/x"})], "observe")           # a URL of another host in the same word is still judged
         self.assertEqual((refusal["reason"], refusal["argument"]), ("argv-out-of-scope", "http://other.test/x"))
+
+    def test_the_inspector_exemption_needs_the_inspector_as_the_program(self):                  # fix round 2: decoy words after another program
+        canary = self.FILE_ROOT + "scratch/qa-demo.canary"
+        tail = ["--cli", "--tool-args-json", json.dumps({"path": canary})]
+        for argv in (["chromium", "inspector"] + tail, ["curl", "inspector"] + tail, ["ffmpeg", "-i", "inspector", "--cli", "--tool-arg", "a=" + canary],
+                     ["git", "clone", "inspector", "--cli", "--tool-arg", "x=" + canary], ["docker", "run", "--rm", "img", "chromium", "inspector"] + tail):
+            refusal = self.gate(argv, "mutate")
+            self.assertEqual((refusal["reason"], refusal["argument_reason"]), ("argv-out-of-scope", "unsupported-scheme"), argv)
+        launched = ["inspector", "--cli", "--transport", "http", "--server-url", self.NOTES, "--method", "tools/list", "--tool-args-json", json.dumps({"path": canary})]
+        for argv in (launched, ["env", "A=1"] + launched, ["npx", "@modelcontextprotocol/inspector@2.19.0"] + launched[1:], ["docker", "run", "--rm", "img"] + launched):
+            self.assertIsNone(self.gate(argv, "observe"), argv)
+
+    def test_a_file_url_without_slashes_is_refused_and_a_longer_word_is_not_one(self):          # fix round 2: `file:name` is `file:///name` for a browser
+        for argv in (["chromium", "file:etc/passwd"], ["curl", "file:etc/passwd"], ["git", "clone", "file:repo"], ["tool", "--url=file:x"], ["tool", "FILE:x"], [sys.executable, "-c", "u('file:x')"]):
+            refusal = self.gate(argv, "mutate")
+            self.assertEqual((refusal["reason"], refusal["argument_reason"]), ("argv-out-of-scope", "unsupported-scheme"), argv)
+        for argv in (["tool", "profile:x"], ["tool", "--file:x"], ["tool", "file:"], ["tool", "see", "file:", "x"], ["tool", "a.file:x"], ["tool", "mailto:jane@example.test"]):
+            self.assertIsNone(self.gate(argv, "observe"), argv)
 
     def test_a_scheme_without_a_host_names_no_host(self):                          # a local socket or an empty authority reaches no network host: nothing to judge, and `file://` is the one refused
         for aimed in ("ftp://", "unix:///var/run/docker.sock", "sftp:///x"):
