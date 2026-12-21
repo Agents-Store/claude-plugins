@@ -1092,6 +1092,44 @@ class ExecJson(RemoteBase):
             for leaked in secrets:
                 self.assertNotIn(leaked, done.stdout, (index, done.stdout))
 
+    CARRIED = (                                                                                          # re-review of T5 round 3: a quote left open on the line that opens a secret-named bracket
+        ("api_keys: [ it's\n  foo ]\n  \"k2k2k2k2\"\n]", ("k2k2",)),
+        ("secret = { don't\n  a: [\n  b ]\n  c ]\n  pw: hunter2hunter2\n}", ("hunter2",)),
+        ('"api_keys": [ // we don\'t log\n  x ]\n  "k2k2k2k2"\n]', ("k2k2",)),
+        ('secret = { "\n  x ]\n  pw: hunter2hunter2\n}', ("hunter2",)),
+        ('secret = { "\n  y }\n  "pw": "hunter2hunter2"\n}', ("hunter2",)),
+        ("tokens: [ // don't\n  x ]\n  \"k2k2k2k2\"\n]", ("k2k2",)),
+        ("tokens: [ // don't\n]\n  pw: hunter2hunter2\n}", ("hunter2",)),
+    )
+
+    def test_an_open_quote_on_the_opener_line_is_carried_under_exec(self):
+        for index, (document, secrets) in enumerate(self.CARRIED):
+            (self.home / "probe.txt").write_text(document + "\nafter: plain line\n")
+            done = self.exec_("cat", str(self.home / "probe.txt"))
+            self.assertEqual(done.returncode, 0, done.stderr)
+            for leaked in secrets:
+                self.assertNotIn(leaked, done.stdout, (index, done.stdout))
+
+    def test_a_hidden_line_prints_one_mask_not_two_under_exec(self):
+        for document, want in (("api_keys: [ it's\n  foo\n  bar baz\n  qux\n", "api_keys: ***\n  ***\n  ***\n  ***\n"),                 # the quote is carried from the opener line
+                               ("api_keys: [\n  it's here\n  foo\n  bar baz\n", "api_keys: ***\n  ***\n  ***\n  ***\n")):               # the quote is carried from a hidden line
+            (self.home / "probe.txt").write_text(document)
+            done = self.exec_("cat", str(self.home / "probe.txt"))
+            self.assertEqual(done.stdout, want)
+
+    def test_a_continued_closing_line_hides_the_next_line_under_exec(self):
+        for index, (document, tail) in enumerate((
+                ("api_keys: [\n  \"a\"\n]\\\n  pw: hunter2hunter2\nplain\n", "plain\n"),
+                ("api_keys: [\n  foo\n  x ] // done \\\n  pw: hunter2hunter2\nplain\n", "plain\n"),
+                ("api_keys: [\n  foo\n]\\\n  a \\\n  pw: hunter2hunter2\nplain\n", "plain\n"),
+                ("api_keys: [ x ]\\\n  pw: hunter2hunter2\nplain\n", "plain\n"),
+                ("api_keys: [\n  foo\n]\\\\\n  visible: yes\nplain\n", "  visible: yes\nplain\n"))):
+            (self.home / "probe.txt").write_text(document)
+            done = self.exec_("cat", str(self.home / "probe.txt"))
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertNotIn("hunter2hunter2", done.stdout, (index, done.stdout))
+            self.assertTrue(done.stdout.endswith("\n" + tail), (index, done.stdout))
+
     def test_a_known_number_inside_a_secret_named_array_keeps_the_array_open_under_exec(self):               # re-review of T5, M-A
         state.init_state(self.root)
         (self.root / ".deep-qa/scope.yml").write_text(SCOPE + "roles:\n  - name: admin\n    username: ${DEMO_ROLE_USER}\n    secret: ${DEMO_ROLE_SECRET}\n")

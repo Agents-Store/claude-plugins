@@ -479,11 +479,11 @@ class StructuredMode(unittest.TestCase):
     PRINTS_AFTER = ("hex colour", "url", "block comment", "quoted brackets, closer inside")                                                # a line after the entry prints only when no quote or counted-out closer is left over
 
     @staticmethod
-    def piecewise(text):
+    def piecewise(text, ending="\n"):
         """What `remote.py exec` does: each line with its newline through one `state`, and the newline put back when the scrub took it with an unclosed bracket."""
         state, out = [], []
-        for line in text.split("\n"):
-            piece = mask_text_structured(line + "\n", state)
+        for line in text.split(ending):
+            piece = mask_text_structured(line + ending, state)
             out.append(piece if piece.endswith("\n") else piece + "\n")
         return "".join(out), state
 
@@ -509,6 +509,88 @@ class StructuredMode(unittest.TestCase):
         out, state = self.piecewise('secret = {\n  a = [1, 2]\n  "k1k1k1k1"\n}\nplain')               # a bracket pair on one line opens and closes one level
         self.assertEqual((state, "k1k1" in out), ([], False))
         self.assertTrue(out.endswith("}\nplain\n"))
+
+    OPENER_QUOTES = ("api_keys: [ it's", "secret = { don't", '"api_keys": [ // we don\'t log', 'secret = { "', "tokens: [ // don't")        # re-review of T5 round 3: a quote left open on the opener line
+    CLOSER_LINES = ("  x ]", "]", "  y }", "}")
+    SECRET_LINES = ('  "k2k2k2k2"', "  pw: hunter2hunter2", '  "pw": "hunter2hunter2"')
+    MARKERS = ("k2k2k2k2", "hunter2hunter2")
+
+    def carried_documents(self):
+        yield "review probe 1", ["api_keys: [ it's", "  foo ]", '  "k2k2k2k2"', "]"]
+        yield "review probe 2", ["secret = { don't", "  a: [", "  b ]", "  c ]", "  pw: hunter2hunter2", "}"]
+        for opener in self.OPENER_QUOTES:                                                                # each opener is followed by an unbalanced closer line and then a secret line
+            for closer in self.CLOSER_LINES:
+                for secret in self.SECRET_LINES:
+                    yield "%s | %s | %s" % (opener, closer, secret), [opener, closer, secret, "]", "}", "after: plain line"]
+
+    def test_an_open_quote_on_the_opener_line_is_carried(self):
+        for name, lines in self.carried_documents():
+            text = "\n".join(lines)
+            by_line_state = []
+            shown_by = {"whole text": mask_text_structured(text), "line + newline": self.piecewise(text)[0],
+                        "line": "\n".join(mask_text_structured(line, by_line_state) for line in lines)}      # one state, the line with and without its newline
+            for how, shown in shown_by.items():
+                for marker in self.MARKERS:
+                    self.assertNotIn(marker, shown, (name, how, shown))
+            self.assertEqual(mask_text_structured(shown_by["whole text"]), shown_by["whole text"], name)       # a fixed point
+
+    def test_the_opener_line_pushes_its_open_quote_on_top_of_its_brackets(self):
+        for opener, want in (("api_keys: [ it's", [True, 2]), ('secret = { "', [True, 3]), ("tokens: [ // don't", [True, 2]), ("secret = { [ it's", [True, True, 2]),
+                             ('"api_keys": [ // we don\'t log', [True, 2])):
+            for text in (opener, opener + "\n"):
+                state = []
+                mask_text_structured(text, state)
+                self.assertEqual(state, want, text)
+        for text, want in (("secret = {", [True]), ("api_keys: [ 'a' ] and 'b'\n", []), ("it's a note\nplain\n", [])):          # no quote left open, or no secret-named bracket: nothing is carried
+            state = []
+            mask_text_structured(text, state)
+            self.assertEqual(state, want, text)
+
+    def test_a_hidden_line_prints_one_mask_not_two(self):
+        out, state = self.piecewise("api_keys: [ it's\n  foo\n  bar baz\n  qux")
+        self.assertEqual((out, state), ("api_keys: ***\n  ***\n  ***\n  ***\n", [True, 2]))
+        for stack in ([True, 2], [True, 3], [True, True, 2]):                                                 # a carried quote on top: the empty piece after the newline prints nothing
+            state = list(stack)
+            self.assertEqual(mask_text_structured("  a b\n", state), "  ***\n", stack)
+            self.assertEqual(state, stack)
+            self.assertEqual(mask_text_structured("\n", list(stack)), "***\n", stack)                          # a blank line inside the quote is one hidden line
+        out, state = self.piecewise('api_keys: [\n  "x"\n  it\'s here\n  more\n  stuff\n]\nplain')
+        self.assertEqual(out, 'api_keys: ***\n  "***"\n  ***\n  ***\n  ***\n***\n***\n')                         # one output line for each of the seven input lines; the quote stays open to the end
+
+    def test_a_continued_closing_line_hides_the_next_line(self):
+        for name, lines, want in (
+            ("closing line", ["api_keys: [", '  "a"', "]\\", "  pw: hunter2hunter2", "plain"], "plain"),
+            ("closing line with a comment", ["api_keys: [", "  foo", "  x ] // done \\", "  pw: hunter2hunter2", "plain"], "plain"),
+            ("a chain", ["api_keys: [", "  foo", "]\\", "  a \\", "  pw: hunter2hunter2", "plain"], "plain"),
+            ("opener and closer on one line", ["api_keys: [ x ]\\", "  pw: hunter2hunter2", "plain"], "plain"),
+            ("opener and closer on one line, then a chain", ["api_keys: { x: 1 } \\", "  a \\", "  pw: hunter2hunter2", "plain"], "plain"),
+            ("a nested entry", ["secret = {", "  inner: [", "    foo", "  ]\\", "  pw: hunter2hunter2", "}", "plain"], "plain"),
+            ("a hidden line inside the entry", ["api_keys: [", "  foo \\", "  pw: hunter2hunter2", "]", "plain"], "plain"),
+            ("an even run is no continuation", ["api_keys: [", "  foo", "]\\\\", "  visible: yes", "plain"], "  visible: yes\nplain"),
+            ("a blank line ends the chain", ["api_keys: [", "  foo", "]\\", "", "plain"], "plain"),
+        ):
+            for ending in ("\n", "\r\n"):
+                shown, state = self.piecewise(ending.join(lines), ending)
+                self.assertNotIn("hunter2hunter2", shown, (name, ending, shown))
+                self.assertTrue(shown.replace("\r", "").endswith("\n" + want + "\n"), (name, ending, shown))
+                self.assertEqual(state, [], (name, ending))
+            whole = mask_text_structured("\n".join(lines))
+            self.assertNotIn("hunter2hunter2", whole, name)
+            self.assertTrue(whole.endswith("\n" + want), (name, whole))
+
+    def test_a_json_line_that_closes_the_entry_keeps_no_string_after_the_closer(self):                   # the text masker hides the rest of the closing line
+        out, state = self.piecewise('api_keys: [\n  "a"\n], {"x": "k3k3k3k3", "n": 5}\n{"y": "plain"}')
+        self.assertEqual((out, state), ('api_keys: ***\n  "***"\n], {"***": "***", "***": 5}\n{"y": "plain"}\n', []))        # keys too, a number stays
+        out, state = self.piecewise('{\n  "api_keys": [\n    "a"\n  ], "b": "k3k3k3k3"\n}')
+        self.assertEqual(json.loads(out), {"api_keys": ["***"], "***": "***"})                              # a closer on a later line than its opener: still valid JSON
+        self.assertEqual(mask_text_structured('{"api_keys": ["a"], "b": "plain"}'), '{"api_keys": ["***"], "b": "plain"}')        # a bracket that the line itself opens and closes: what follows stays
+
+    def test_text_without_a_secret_entry_prints_as_before(self):                                          # no secret-named bracket: a quote or a backslash hides nothing
+        for text in ("items: [\n  it's \\\n  next\n]\nplain", "echo hello \\\n  world", "a: 1\\\\\nb: 2", "name: x\\\nlabel: y", "say \"hi\nthere's\n[\n]", '{"a": ["b"]}\n  ],\nplain \\'):
+            shown, state = self.piecewise(text)
+            self.assertEqual(shown, text + "\n", text)
+            self.assertEqual(mask_text_structured(text), text, text)
+        self.assertEqual(self.piecewise("token: [\n  a\n]\nafter\nmore")[0], "token: ***\n  ***\n]\nafter\nmore\n")      # the same document with a secret-named opener: the lines after the entry print
 
     def test_a_pretty_printed_document_hides_lists_and_records_under_a_secret_key(self):                       # review of T5, Critical 2
         document = {"api_keys": ["sk-demo-aaaa1111", "sk-demo-bbbb2222"], "auth": {"token_list": ["tok-demo-1111", "tok-demo-2222"], "data": {"deep": ["deep-demo-3333"]}},
@@ -606,9 +688,18 @@ class StructuredMode(unittest.TestCase):
                   "token: [\n\"x\"\n" * (size // 12), "token: [\n" + "  word word ]\n" * (size // 14), "token: [\n" + "  \"a\n" * (size // 6),
                   "token: [\n" + "  it's [\n" * (size // 10), "token: [\n" + "  # [ {\n" * (size // 9), "token: [\n" + "  \"[x]\" ]\n" * (size // 11), "token: [\n" + "  http://x [ ' ]\n" * (size // 16),
                   "token: [\n" + "  /* [ */ } \" ]\n" * (size // 16), "token: [\n" + "  ] \"x\"\n" * (size // 9))
-        for text in shapes:
+        opener_quotes = ("token: [ it's\n" + "  x ]\n" * (size // 7), "token: [ \"\n" + "  \"a\" ]\n" * (size // 10), "token: [ // don't\n" * (size // 18), "secret = { \"\n" * (size // 14),
+                         "token: [ it's\n" + "  y }\n  \"k2k2k2k2\"\n" * (size // 22), "token: [ x ]\\\n" * (size // 14), "token: [\n" + "  ]\\\n" * (size // 5), "token: [\n]\\\n" + "  a \\\n" * (size // 6),
+                         "token: [ it's \\\n" * (size // 16), "x: 1\n" + "token: abc\\\n" * (size // 13), "token: [\n" + "  a \\\n" * (size // 6))
+        for text in shapes + opener_quotes:
             start = time.process_time()
             mask_text_structured(text)
+            self.assertLess(time.process_time() - start, 10.0, text[:16])
+        for text in opener_quotes:                                                                     # and line by line, as `remote.py exec` feeds it: one state, the line with its line break
+            start = time.process_time()
+            state = []
+            for line in text.split("\n"):
+                mask_text_structured(line + "\n", state)
             self.assertLess(time.process_time() - start, 10.0, text[:16])
 
 
