@@ -163,6 +163,11 @@ def android_manifest() -> str:
     return (FIXTURES / "android/AndroidManifest.xml").read_text(encoding="utf-8").replace("<!--APPLICATION-END-->", APPLICATION_END)
 
 
+def manifest_fixture(name: str = "AndroidManifest.xml") -> str:
+    """A demo manifest of `tests/fixtures/android/manifests/` as the XML it stands for: a file that has an application element stops short of its closing tag, and this puts it back."""
+    return (FIXTURES / "android/manifests" / name).read_text(encoding="utf-8").replace("<!--APPLICATION-END-->", APPLICATION_END)
+
+
 def small_manifest(inner: str, package: str = "com.example.shop") -> str:
     """A manifest of `package` whose application holds `inner` (activities)."""
     return ('<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="%s"><application>' % package) + inner + APPLICATION_END + "</manifest>"

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A demo library manifest: it has no application element, so there is nothing to patch. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.example.shoplib">
+    <uses-permission android:name="android.permission.INTERNET" />
+</manifest>
