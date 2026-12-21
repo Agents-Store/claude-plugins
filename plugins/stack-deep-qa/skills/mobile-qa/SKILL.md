@@ -79,6 +79,9 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/build_app.py" build-ios-simulator --run "$R
   secret is built by the user and passed in with `--apk`. An Expo or React Native app is installed by **its own committed lockfile** (`npm ci`, or the pinned pnpm or yarn classic, `--frozen-lockfile --ignore-scripts`); the plugin never makes a lockfile, and
   the `package manager` preflight row fails for no lockfile, yarn Berry, two lockfiles that `packageManager` does not settle, a pnpm lockfile no pinned pnpm reads, or a manager that is not installed (`provision.py install --tool pnpm-10`, `pnpm-11` or `yarn`); the pnpm is the pin of the major the project's `packageManager` names, else the newest pin that reads the lockfile and runs on the Node in use (a Node too old for the project's own pinned major fails the row).
   [building](references/building.md) has the steps, the environment the build sees and the exit codes.
+- `--build-var NAME=VALUE` (repeatable, on `build-android-debug` and `build-ios-simulator`) gives an Expo or React Native build a **public** variable without a commit to the app: the name is `EXPO_PUBLIC_` and capitals, with no `SECRET`, `TOKEN`,
+  `PASSWORD`, `PRIVATE` or `KEY` in it, the value is a short plain string that is no live credential, and a URL value must be an origin of the app target's `backends` in `scope.yml` (else exit 4). It reaches only the bundling steps
+  (`expo prebuild`, Gradle, `xcodebuild`), never the install step; `build.json` records the names, never the values. Use it to hand the app the sandbox address (`--build-var EXPO_PUBLIC_API_URL=http://127.0.0.1:<port>`).
 - `build-ios-simulator` builds on the Mac, nowhere else, and writes `mobile/app.ipa` (the simulator `.app` zipped, for MobSF) and `ios-build.json`. **An Expo or React Native simulator build is Release**: a Debug
   build shows a red "No script URL provided" screen, because it asks a Metro server that a rented Mac does not have. A native iOS project stays Debug.
 - The Android SDK is downloaded on the machine that uses it, after the human has read the terms; `--yes` on `lease.py create` and `provision.py install` is that consent, never yours to give.
@@ -92,7 +95,8 @@ So:
 
 1. **Give the app that address**, in a way that is in the commit that is built (`git archive HEAD`: a file you edited and did not commit is not in the build). An environment file or a build-time variable the project
    already reads (for an Expo app, `EXPO_PUBLIC_API_URL` in a committed `.env`), or a field the app has for the server address that a Maestro flow types. The port is only known after `sandbox.py up`, and it changes
-   from one run to the next, so a build that bakes it in is rebuilt for each run; an app that takes its address from a setting or a flow is not.
+   from one run to the next, so a build that bakes it in is rebuilt for each run; an app that takes its address from a setting or a flow is not. An Expo or React Native app that reads `EXPO_PUBLIC_API_URL` needs no commit for
+   it: `build_app.py ... --build-var EXPO_PUBLIC_API_URL=http://127.0.0.1:<port>` passes it to the bundling steps (the origin must already be in the app target's `backends`).
 2. **Allow cleartext HTTP to loopback in that build.** The sandbox speaks plain HTTP. Android 9 and later refuse cleartext by default, so the build needs `android:usesCleartextTraffic="true"`, or a network security
    config that permits cleartext for `127.0.0.1` (an Expo app: the `usesCleartextTraffic` property of the `expo-build-properties` plugin). An iOS app talks to an IP address without an App Transport Security
    exception. A release build for production keeps the setting off: this is for the build of the run.

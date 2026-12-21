@@ -1,0 +1,28 @@
+version: 1
+project: acme-shop
+capability_level: L0
+lease_budget_eur: 0
+third_party: []
+roles: []
+targets:
+  - id: device-loopback
+    kind: host
+    match: 127.0.0.1
+    env: local
+    classes: [observe, mutate]
+  - id: android-app
+    kind: app
+    match: com.example.shop
+    env: local
+    classes: [observe, mutate, active-scan]
+    platform: android
+    backends:
+      - http://127.0.0.1:8080
+  - id: ios-app
+    kind: app
+    match: com.example.shop
+    env: local
+    classes: [observe, mutate]
+    platform: ios
+    backends:
+      - http://127.0.0.1:8080

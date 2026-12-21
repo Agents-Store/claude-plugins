@@ -11,6 +11,7 @@ RUN=<run id>
 python3 skills/mobile-qa/scripts/build_app.py preflight --run "$RUN"
 python3 skills/mobile-qa/scripts/build_app.py build-android-debug --run "$RUN"
 python3 skills/mobile-qa/scripts/build_app.py build-android-debug --run "$RUN" --where lease:LEASE_ID
+python3 skills/mobile-qa/scripts/build_app.py build-android-debug --run "$RUN" --build-var EXPO_PUBLIC_API_URL=http://127.0.0.1:8080
 python3 skills/mobile-qa/scripts/build_app.py build-android-debug --run "$RUN" --apk path/inside/the/project/app-debug.apk
 ```
 
@@ -28,7 +29,7 @@ app. Anything else exits 4 and writes nothing.
 ```
 
 `where` is `local`, `lease:<id>` or `supplied` (`--apk`). `dirty` is true when `git status --porcelain` lists anything but `.deep-qa`: the build is of
-`git archive HEAD`, so uncommitted changes are not in it. `sdk`, `jdk` and `node` (only when a Node step ran) are each `user` or `pinned`, never a path. `manager` (Expo and React Native only) is the name of the package manager that installed the app's packages: `npm`, `pnpm` or `yarn`; for pnpm and yarn `manager_version` is the pinned version used and `manager_why` is `project-pin` (the project's own `packageManager` major is pinned and was used) or `fallback` (the newest pin that reads the lockfile and runs on the Node in use); `node_version` is the Node the build used, read where it runs (`node --version`: the Node on `PATH` locally, the lease's or the Mac's own there), left out when it could not be read; never a path. `variant` is `release` for Expo and React Native and `debug` for the others (an APK given with `--apk` has none). Flutter adds `flutter_version`. `warnings` holds
+`git archive HEAD`, so uncommitted changes are not in it. `sdk`, `jdk` and `node` (only when a Node step ran) are each `user` or `pinned`, never a path. `build_vars` (only when `--build-var` was used) lists the names of the public build variables, never their values. `manager` (Expo and React Native only) is the name of the package manager that installed the app's packages: `npm`, `pnpm` or `yarn`; for pnpm and yarn `manager_version` is the pinned version used and `manager_why` is `project-pin` (the project's own `packageManager` major is pinned and was used) or `fallback` (the newest pin that reads the lockfile and runs on the Node in use); `node_version` is the Node the build used, read where it runs (`node --version`: the Node on `PATH` locally, the lease's or the Mac's own there), left out when it could not be read; never a path. `variant` is `release` for Expo and React Native and `debug` for the others (an APK given with `--apk` has none). Flutter adds `flutter_version`. `warnings` holds
 the preflight's warnings and the Gradle wrapper warning. No host, address, login or path of a lease is ever written.
 
 ## The copy, and what runs in it
@@ -97,7 +98,28 @@ exit 4, "killed (out of memory or stopped)", with the step's name. The preflight
 A step sees `PATH`, `HOME`, `LANG`, `LC_ALL`, `TMPDIR`, `JAVA_HOME`, `ANDROID_HOME`, `ANDROID_SDK_ROOT` and `GRADLE_USER_HOME` (those that are set) and `CI=1`,
 `EXPO_NO_TELEMETRY=1`, `DO_NOT_TRACK=1`, `GRADLE_OPTS=-Dorg.gradle.daemon=false` and the Gradle property above. Nothing else: no `SCW_*`, no
 `DEEP_QA_*`, no token of the user's shell. A debug build that needs a secret (a signing key, a registry token) is therefore built by the user and
-passed in with `--apk`.
+passed in with `--apk`. The one addition is the public build variables below, and only in the steps that bundle.
+
+## Public build variables: `--build-var NAME=VALUE`
+
+An Expo or React Native app reads its server address at build time from an `EXPO_PUBLIC_*` variable (`EXPO_PUBLIC_API_URL`), which the bundler writes into the JavaScript that ships. The sandbox's port changes
+from one run to the next, so the build needs a way to be given the address without a commit to the app's repository. `--build-var` (repeatable; `build-android-debug` and `build-ios-simulator`) is that way, with limits
+that keep it from becoming a second environment:
+
+- **The name** is `EXPO_PUBLIC_` and 1 to 60 capitals, digits or underscores, and holds none of `SECRET`, `TOKEN`, `PASSWORD`, `PRIVATE` or `KEY`. Any other name is exit 2. The prefix is the one Expo inlines into the bundle that
+  every user of the app receives, so a secret in such a variable is a leak by definition, and a variable of any other name (`NODE_OPTIONS`, `PATH`) would change how the build runs. The same name twice is exit 2.
+- **The value** is 1 to 300 characters of letters, digits and `: / . _ ? = & % @ + , ; ~ -`, and is not shaped like a live credential (`secrets_scrub.production_shaped`, the test that `remote.py secrets` uses); anything else is exit 2.
+  The value is never repeated in a message, a ledger note or `build.json`.
+- **A URL value must be a backend of the scope.** A value that starts with `http://`, `https://`, `ws://` or `wss://` (any other `scheme://` is refused too) must have a scheme, host and port that the `backends` of the scope's
+  app target list (`ws` counts as `http` and `wss` as `https`), the way `traffic_cmd.py` reads them; otherwise exit 4: "the variable points outside the scope's backends: the app would talk to a host this run may not
+  touch". The reason is the one of the whole plugin: a build must not teach the app a host that this run is not allowed to touch. A URL with a login in it (`http://user@host`) is exit 2. Only URLs are checked: a value that is a bare
+  host name is not, so name no host that way.
+- **Where they go.** The variables join the environment of the bundling steps only: `expo prebuild` and Gradle on Android (a React Native app's JavaScript is bundled inside Gradle), `expo prebuild` and `xcodebuild` on the
+  Mac, locally and on a lease. The `install` step, which runs the project's packages, never sees them, and the environment stays an allow-list: the given names are the only additions. On a lease and on a Mac each is one
+  shell word (`shlex.quote`), so a value with `&` or `;` is passed whole. Flutter and a native project read no `EXPO_PUBLIC_*` variable: `--build-var` for one is exit 4.
+- **`--apk`** skips the build, so `--apk` with `--build-var` is exit 2.
+- **`build.json`** (and `ios-build.json`) gets `"build_vars": ["EXPO_PUBLIC_API_URL"]`: the sorted names. The values are not recorded. Without the option nothing changes.
+- **What it does not cover.** The variables are read at build time: a native module that reads `EXPO_PUBLIC_*` only at run time is not reached. An app that builds its address from something else (a setting, a flow that types it) does not need the option.
 
 ## Local or on a lease
 
@@ -140,8 +162,8 @@ that is built (`git show HEAD:<path>`), not from the working tree; `dirty` still
 | Exit | Case |
 |---|---|
 | 0 | built (or `--apk` accepted), or a preflight with no `FAIL` |
-| 2 | usage: a bad option, `--apk` with `--where`, an unknown lease, `--app` that disagrees with the device, an `--apk` that is not a plain file of the project (a folder, a link that leaves it, a file of `.deep-qa`, over 1 GiB) |
-| 4 | a failed preflight, an APK of another package, no or several APKs, a step killed before its limit, a missing `flutter`, `node`, `aapt2` or pinned package manager, no lockfile, yarn Berry, two lockfiles that `packageManager` does not settle, a failed build step |
+| 2 | usage: a bad option, a bad `--build-var` (name, value, a login in a URL, the same name twice), `--apk` with `--where` or with `--build-var`, an unknown lease, `--app` that disagrees with the device, an `--apk` that is not a plain file of the project (a folder, a link that leaves it, a file of `.deep-qa`, over 1 GiB) |
+| 4 | a failed preflight, a `--build-var` URL that is no backend of the scope (or `--build-var` for a project that is not Expo or React Native), an APK of another package, no or several APKs, a step killed before its limit, a missing `flutter`, `node`, `aapt2` or pinned package manager, no lockfile, yarn Berry, two lockfiles that `packageManager` does not settle, a failed build step |
 | 5 | bad state, or the checksum of the fetched APK does not match |
 | 124 | a step past its time limit |
 

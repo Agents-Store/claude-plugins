@@ -11,6 +11,7 @@ import hashlib
 import io
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -1679,6 +1680,161 @@ class ManagersOnALease(Base):
         self.assertIn("provision.py install --tool pnpm-11", err)
         self.assertEqual([e for e in self.fake.timeline if e[0] == "pipe"], [])
         self.assertNotIn(LEASED_HOST, err)
+
+
+SCOPE_LOOPBACK = (FIXTURES / "android" / "manifests" / "scope-loopback.yml").read_text(encoding="utf-8")        # the demo app's scope with `backends: [http://127.0.0.1:8080]`
+ALLOWED_ENV = {"PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "JAVA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "GRADLE_USER_HOME", "CI", "EXPO_NO_TELEMETRY", "DO_NOT_TRACK", "GRADLE_OPTS",
+               "ORG_GRADLE_PROJECT_android.builder.sdkDownload"}
+URL_VAR = "EXPO_PUBLIC_API_URL=http://127.0.0.1:8080"
+LIVE_SHAPE = "sk_" + "live_" + "A1b2C3d4E5f6G7h8"                                  # the shape of a live Stripe key, built from fragments
+
+
+class BuildVariables(Base):
+    """`--build-var NAME=VALUE` (plan 6, B2): public build variables for the bundling steps, and only those."""
+
+    def setUp(self):
+        super().setUp()
+        self.put(".deep-qa/scope.yml", SCOPE_LOOPBACK)
+
+    def reset(self):
+        """Forget what an earlier build of this test did, so the next command is judged alone."""
+        for seen in (self.fake.timeline, self.fake.step_envs, self.fake.step_cwds):
+            seen.clear()
+        shutil.rmtree(str(self.mobile()), ignore_errors=True)
+
+    def refused(self, *variables, code=2, text=None):
+        self.reset()
+        args = [w for item in variables for w in ("--build-var", item)]
+        got, out, err = self.main("build-android-debug", "--run", self.run_id, *args)
+        self.assertEqual(got, code, "%s: %s%s" % (variables, out, err))
+        if text is not None:
+            self.assertIn(text, err)
+        self.assertEqual(self.fake.steps(), [], variables)                                 # nothing was copied or built
+        self.assertEqual([e for e in self.fake.timeline if e[0] == "pipe"], [], variables)
+        self.nothing_written()
+        for item in variables:
+            value = item.partition("=")[2]
+            if len(value) > 12:
+                self.assertNotIn(value, out + err)                                         # a value is never repeated in a message
+        return err
+
+    def test_build_var_passes_only_expo_public_names_and_refuses_other_prefixes_and_secret_like_names(self):
+        for bad in ("API_URL=x", "NODE_OPTIONS=--inspect", "PATH=/tmp", "EXPO_PUBLIC_=x", "expo_public_flavor=x", "EXPO_PUBLIC_FLAVOR_é=x", "EXPO_PUBLIC_" + "A" * 61 + "=x",
+                    "EXPO_TOKEN=x", " EXPO_PUBLIC_FLAVOR=x", "EXPO_PUBLIC_FLAVOR", "=x"):
+            self.refused(bad)
+        for word in ("SECRET", "TOKEN", "PASSWORD", "PRIVATE", "KEY"):
+            err = self.refused("EXPO_PUBLIC_API_%s=x" % word)
+            self.assertIn("EXPO_PUBLIC_API_%s" % word, err)                                    # the name may appear, the value never
+        self.refused("EXPO_PUBLIC_FLAVOR=a", "EXPO_PUBLIC_FLAVOR=b")                           # the same name twice
+        self.reset()
+        self.build("--build-var", "EXPO_PUBLIC_" + "A" * 60 + "=qa")                            # 60 characters after the prefix are the most
+        self.reset()
+        self.build("--build-var", "EXPO_PUBLIC_FLAVOR=qa")
+
+    def test_build_var_value_charset_length_and_production_shape_are_refused(self):
+        for value in ("a" * 301, "", "has space", "semi$colon", "back`tick", "quo'te", 'dou"ble', "lt<gt", "pi|pe", "par(en)", "new\nline", "caf\u00e9", "back\\slash", "hash#frag"):
+            self.refused("EXPO_PUBLIC_FLAVOR=" + value)
+        err = self.refused("EXPO_PUBLIC_FLAVOR=" + LIVE_SHAPE)
+        self.assertIn("live Stripe key", err)                                                  # the shape is named, the value is not
+        self.assertNotIn(LIVE_SHAPE, err)
+        self.reset()
+        self.build("--build-var", "EXPO_PUBLIC_FLAVOR=" + "a" * 300)                           # 300 characters are the most
+        self.reset()
+        self.build("--build-var", "EXPO_PUBLIC_FLAVOR=a:/._?=&%@+,;~-b")                        # every character of the set is accepted (it is no URL: no scheme)
+
+    def test_a_url_value_outside_the_scopes_backends_exits_4_and_one_inside_passes(self):
+        text = "points outside the scope's backends: the app would talk to a host this run may not touch"
+        for url in ("http://127.0.0.1:8000", "https://127.0.0.1:8080", "http://127.0.0.2:4310", "http://api.example.test", "http://127.0.0.1", "wss://127.0.0.1:8080",
+                    "ftp://127.0.0.1:8080", "http://"):
+            err = self.refused("EXPO_PUBLIC_API_URL=" + url, code=4, text=text)
+            self.assertIn("EXPO_PUBLIC_API_URL", err)
+        for url in ("http://alice@127.0.0.1:8080", "http://127.0.0.1:8080@api.example.test/x"):
+            self.refused("EXPO_PUBLIC_API_URL=" + url, code=2, text="credentials")                 # a login in a URL ends in the shipped bundle, whichever host it names
+        for url in ("http://127.0.0.1:8080", "http://127.0.0.1:8080/", "http://127.0.0.1:8080/api/v1?x=1", "HTTP://127.0.0.1:8080", "ws://127.0.0.1:8080/socket"):
+            self.reset()
+            self.build("--build-var", "EXPO_PUBLIC_API_URL=" + url)
+            self.assertEqual(self.result()["build_vars"], ["EXPO_PUBLIC_API_URL"])
+        self.put(".deep-qa/scope.yml", SCOPE)                                                  # a scope whose app lists no backend: a URL cannot be one of them
+        self.refused(URL_VAR, code=4, text=text)
+        self.reset()
+        self.build("--build-var", "EXPO_PUBLIC_FLAVOR=qa")                                     # a value that is no URL needs no backend
+
+    def test_build_vars_reach_the_bundling_steps_and_not_the_install_step_and_the_environment_stays_an_allow_list(self):
+        self.build("--build-var", URL_VAR, "--build-var", "EXPO_PUBLIC_FLAVOR=qa")
+        names = {"EXPO_PUBLIC_API_URL", "EXPO_PUBLIC_FLAVOR"}
+        install, prebuild, gradle = self.fake.step_envs
+        self.assertEqual(self.fake.steps()[0][:2], ["npm", "ci"])
+        self.assertFalse(names & set(install), install)                                       # the install step runs the project's packages: it sees none of them
+        for env in (prebuild, gradle):
+            self.assertEqual((env["EXPO_PUBLIC_API_URL"], env["EXPO_PUBLIC_FLAVOR"]), ("http://127.0.0.1:8080", "qa"))
+        for env in self.fake.step_envs:
+            self.assertEqual(set(env) - ALLOWED_ENV - names, set())                           # still an allow-list: the names are the only additions
+        self.assertEqual(set(install) - ALLOWED_ENV, set())
+        self.reset()
+        self.write_surfaces("react-native")                                                    # a React Native app: the install and Gradle (its bundling runs inside Gradle)
+        for rel, text in FILES["react-native"].items():
+            self.put(rel, text)
+        self.commit()
+        self.build("--build-var", "EXPO_PUBLIC_FLAVOR=qa")
+        install, gradle = self.fake.step_envs
+        self.assertNotIn("EXPO_PUBLIC_FLAVOR", install)
+        self.assertEqual(gradle["EXPO_PUBLIC_FLAVOR"], "qa")
+
+    def test_build_vars_are_refused_for_a_project_that_does_not_read_them(self):
+        for framework in ("flutter", "native-android"):
+            self.write_surfaces(framework, path=PATHS[framework])
+            for rel, text in FILES[framework].items():
+                self.put(rel, text)
+            self.commit()
+            self.fake.framework = framework
+            self.refused("EXPO_PUBLIC_FLAVOR=qa", code=4, text="Expo and React Native")
+
+    def test_build_json_records_variable_names_and_never_their_values(self):
+        value = "qa-sandbox-demo-7"
+        out, err = self.build("--build-var", "EXPO_PUBLIC_FLAVOR=" + value, "--build-var", URL_VAR)
+        result = self.result()
+        self.assertEqual(result["build_vars"], ["EXPO_PUBLIC_API_URL", "EXPO_PUBLIC_FLAVOR"])
+        for text in (out, err, self.everything_written(), json.dumps(result)):
+            self.assertNotIn(value, text)
+        ledger = [line for line in self.everything_written().splitlines() if "EXPO_PUBLIC_FLAVOR" in line and "build" in line]
+        self.assertTrue(all(value not in line for line in ledger))
+
+    def test_a_supplied_apk_is_not_built_so_build_vars_are_a_usage_error(self):
+        self.put("a.apk", "x")
+        code, _out, err = self.main("build-android-debug", "--run", self.run_id, "--apk", "a.apk", "--build-var", "EXPO_PUBLIC_FLAVOR=qa")
+        self.assertEqual(code, 2, err)
+        self.assertIn("--build-var", err)
+        self.nothing_written()
+        self.assertEqual(self.main("preflight", "--run", self.run_id, "--build-var", "EXPO_PUBLIC_FLAVOR=qa")[0], 2)           # only the two build commands take it
+
+    def test_a_build_without_the_options_has_the_same_steps_and_environment_as_before(self):
+        self.build()
+        steps = self.fake.steps()
+        self.assertEqual([s[:2] for s in steps], [["npm", "ci"], ["node_modules/.bin/expo", "prebuild"], ["./gradlew", "assembleRelease"]])
+        for env in self.fake.step_envs:
+            self.assertEqual(set(env) - ALLOWED_ENV, set())
+        self.assertEqual(self.fake.step_envs[0].get("CI"), "1")
+        self.assertEqual(set(self.result()), {"schema", "apk", "sha256", "package", "framework", "where", "dirty", "sdk", "jdk", "warnings", "node", "variant", "manager", "node_version"})
+
+
+class BuildVariablesOnALease(Base):
+    def setUp(self):
+        super().setUp()
+        self.put(".deep-qa/scope.yml", SCOPE_LOOPBACK)
+        self.plant_lease()
+
+    def test_the_lease_script_of_each_bundling_step_names_the_variables_quoted_and_the_install_step_does_not(self):
+        self.build("--where", "lease:lease-one", "--build-var", "EXPO_PUBLIC_API_URL=http://127.0.0.1:8080/a?b=1&c=2;d", "--build-var", "EXPO_PUBLIC_FLAVOR=qa")
+        scripts = self.fake.ssh_scripts()
+        word = shlex.quote("EXPO_PUBLIC_API_URL=http://127.0.0.1:8080/a?b=1&c=2;d")
+        self.assertEqual(word[0], "'")                                                          # shell words of the value are quoted
+        install, prebuild, gradle = [next(s for s in scripts if needle in s) for needle in ("npm ci", "expo prebuild", "gradlew assembleRelease")]
+        self.assertNotIn("EXPO_PUBLIC", install)
+        for script in (prebuild, gradle):
+            self.assertIn(word, script)
+            self.assertIn("EXPO_PUBLIC_FLAVOR=qa", script)
+            self.assertIn("env -i", script)
+        self.assertEqual(self.result()["build_vars"], ["EXPO_PUBLIC_API_URL", "EXPO_PUBLIC_FLAVOR"])
 
 
 class Parts(unittest.TestCase):

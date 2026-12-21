@@ -16,6 +16,9 @@ allow-list (`build_env`); the plugin's own secrets never reach it.
 - Each tool of a local build is decided on its own: the user's `ANDROID_HOME` (else `ANDROID_SDK_ROOT`) when set, else the pinned SDK; the user's `JAVA_HOME` only when
   its `release` file says 17 (read, never run), else the pinned JDK; the user's node and npm on `PATH`, else the pinned Node. A lease build uses the pinned tools.
   `build.json` records `sdk`, `jdk` and `node` as `user` or `pinned`. The preflight reads `compileSdk` and the Gradle wrapper from `HEAD`, the commit that is built.
+- `--build-var NAME=VALUE` (repeatable, `build-android-debug` and `build-ios-simulator`) gives an Expo or React Native build a public variable (`parse_build_vars`): `EXPO_PUBLIC_` and capitals, no `SECRET`, `TOKEN`, `PASSWORD`, `PRIVATE` or `KEY` in the
+  name, a short plain value that is no live credential, and a URL value must be an origin of the app target's `backends` in the scope (exit 4 otherwise). The variables are in the environment of the bundling steps only (`Step.env` of `expo prebuild`, Gradle,
+  `xcodebuild`), never of the install step; `build.json` and `ios-build.json` record the names (`build_vars`), never the values.
 - Nothing is installed, downloaded or accepted: `sdkmanager` and `android` are never run (the preflight only looks for `sdkmanager`), every
   Gradle run gets `android.builder.sdkDownload=false` and no daemon, licences are reported and never accepted.
 - The APK is found by glob and must be exactly one. Its package, read with `aapt2 dump badging` (`package_of`), must be the scope's app, or the
@@ -63,9 +66,10 @@ import zipfile
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
+from urllib.parse import urlsplit
 
 _HERE = Path(__file__).resolve().parent
-for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
+for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts", _HERE.parents[1] / "web-qa" / "scripts"):
     if str(_folder) not in sys.path:
         sys.path.insert(0, str(_folder))
 
@@ -80,6 +84,7 @@ import kvm  # noqa: E402
 import lease  # noqa: E402
 import macssh  # noqa: E402
 from masking import MIN_SECRET_LEN, mask_values, plain_text  # noqa: E402
+import origins  # noqa: E402
 import provision  # noqa: E402
 import secrets_scrub  # noqa: E402
 
@@ -558,6 +563,13 @@ PNPM_10_ENV = (("npm_config_manage_package_manager_versions", "false"), ("pnpm_c
                ("npm_config_package_manager_strict", "false"), ("pnpm_config_package_manager_strict", "false"))
 YARN_ENV = (("SKIP_YARN_COREPACK_CHECK", "1"),)
 WHY_PROJECT, WHY_FALLBACK = "project-pin", "fallback"            # recorded in build.json: the project's own `packageManager` major was pinned and used, or the newest pin that reads the lockfile was
+# Public build variables (`--build-var`, plan 6 B2): Expo inlines an `EXPO_PUBLIC_*` variable into the JavaScript bundle that every user of the app receives, so the name may hold no word of a secret, the
+# value is a short plain string (no shell metacharacter, no space) that is no live credential, and a URL must be an origin the scope names as a backend of the app: the build must not teach the app a host
+# this run may not touch.
+BUILD_VAR_NAME = re.compile(r"EXPO_PUBLIC_[A-Z0-9_]{1,60}")
+BUILD_VAR_SECRET_WORDS = ("SECRET", "TOKEN", "PASSWORD", "PRIVATE", "KEY")
+BUILD_VAR_VALUE = re.compile(r"[A-Za-z0-9:/._?=&%@+,;~-]{1,300}")
+_URL_START = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
 _PM_FIELD_RE = re.compile(r"([A-Za-z][A-Za-z0-9._-]{0,30})@([^+\s]{1,40})")
 _PNPM_VERSION_RE = re.compile(r"^lockfileVersion:[ \t]*['\"]?([0-9]+(?:\.[0-9]+)?)['\"]?[ \t]*$", re.M)
 
@@ -659,6 +671,44 @@ def manager_env(manager: Optional[Manager]) -> Tuple[Tuple[str, str], ...]:
         major = _major(manager.version)
         return PNPM_11_ENV if major is None or major >= 11 else PNPM_10_ENV
     return ()
+
+
+def _backend_key(parsed: Tuple[str, str, int]) -> Tuple[str, str, int]:
+    """An origin with `ws` and `wss` read as `http` and `https` (a WebSocket is served from the origin of the page), the way `origins` matches them."""
+    return {"ws": "http", "wss": "https"}.get(parsed[0], parsed[0]), parsed[1], parsed[2]
+
+
+def parse_build_vars(items: Optional[Sequence[str]], root: Path, app: str) -> Tuple[Tuple[str, str], ...]:
+    """The `--build-var NAME=VALUE` options as `((name, value), ...)` in the order given. Stop 2 for bad input: no `=`, a name that is not `EXPO_PUBLIC_` and capitals, digits and underscores (at most 60 after
+    the prefix) or that holds `SECRET`, `TOKEN`, `PASSWORD`, `PRIVATE` or `KEY`, the same name twice, a value that is empty, longer than 300 characters or outside `BUILD_VAR_VALUE`, that has the shape of a live
+    credential (`secrets_scrub.production_shaped`) or is a URL with a login in it. Stop 4 for a value that is a URL whose origin (scheme, host and port) is not one of the `backends` of the scope's target of
+    `app` (read as `traffic_cmd.backend_origins` reads them). The message names the variable and never its value."""
+    found: Dict[str, str] = {}
+    for item in items or ():
+        name, equals, value = item.partition("=")
+        if not equals or BUILD_VAR_NAME.fullmatch(name) is None or any(word in name for word in BUILD_VAR_SECRET_WORDS):
+            raise Stop(2, "--build-var takes NAME=VALUE with a name of EXPO_PUBLIC_ and capitals, digits and underscores (at most 60 after the prefix), none of SECRET, TOKEN, PASSWORD, PRIVATE or KEY in it: %s"
+                       % plain_text(name, 90))
+        if name in found:
+            raise Stop(2, "--build-var %s is given twice" % name)
+        if BUILD_VAR_VALUE.fullmatch(value) is None:
+            raise Stop(2, "--build-var %s: the value is 1 to 300 characters of letters, digits and : / . _ ? = & %% @ + , ; ~ -" % name)
+        shape = secrets_scrub.production_shape(value)
+        if shape is not None:
+            raise Stop(2, "--build-var %s: the value has the shape of a %s: a build variable ends in the bundle that every user of the app receives" % (name, shape))
+        found[name] = value
+    if any(_URL_START.match(value) for value in found.values()):
+        import traffic_cmd                                                             # not at the top: traffic_cmd imports maestro_cmd, which imports this module
+        backends = {_backend_key(parsed) for parsed, _text in traffic_cmd.backend_origins(cmdkit.need_scope(root), app)}
+        for name, value in found.items():
+            if _URL_START.match(value) is None:
+                continue
+            parsed = origins.parse_origin(value)
+            if parsed is not None and urlsplit(value).username is not None:
+                raise Stop(2, "--build-var %s: the URL holds credentials: a build variable ends in the bundle that every user of the app receives" % name)
+            if parsed is None or _backend_key(parsed) not in backends:
+                raise Stop(4, "--build-var %s: the variable points outside the scope's backends: the app would talk to a host this run may not touch (the origin must be one of the `backends` of the app target)" % name)
+    return tuple(found.items())
 
 
 def declared_manager(rel: str, folder: str, read_text: Callable[[str], str]) -> Tuple[str, str]:
@@ -810,7 +860,8 @@ def install_step(manager: Optional[Manager], project: Project, store_root: str, 
     return Step("install", argv, cwd, timeout, manager_env(manager))
 
 
-def plan(project: Project, manager: Optional[Manager] = None, store_root: str = "") -> List[Step]:
+def plan(project: Project, manager: Optional[Manager] = None, store_root: str = "", build_vars: Sequence[Tuple[str, str]] = ()) -> List[Step]:
+    """The steps of an Android build. `build_vars` (`--build-var`) join the environment of the bundling steps, `expo prebuild` and Gradle, and not of the install step (nor of Flutter's, which reads none)."""
     release = android_variant(project.framework) == "release"
     gradle = ("./gradlew",) + (GRADLE_RELEASE_ARGS if release else GRADLE_ARGS)
     install = install_step(manager, project, store_root, TIMEOUTS["install"])
@@ -818,9 +869,9 @@ def plan(project: Project, manager: Optional[Manager] = None, store_root: str = 
         return [Step("flutter build apk", FLUTTER + ("build", "apk", "--debug"), project.rel, TIMEOUTS["flutter build apk"], FLUTTER_ENV)]
     assert project.gradle_rel is not None
     name = "gradle assembleRelease" if release else "gradle assembleDebug"
-    build = Step(name, gradle, project.gradle_rel, TIMEOUTS[name])
+    build = Step(name, gradle, project.gradle_rel, TIMEOUTS[name], tuple(build_vars))
     if project.framework == "expo":
-        prebuild = Step("expo prebuild", ("node_modules/.bin/expo", "prebuild", "--platform", "android", "--no-install"), project.rel, TIMEOUTS["expo prebuild"])
+        prebuild = Step("expo prebuild", ("node_modules/.bin/expo", "prebuild", "--platform", "android", "--no-install"), project.rel, TIMEOUTS["expo prebuild"], tuple(build_vars))
         return [install, prebuild, build]
     if project.framework == "react-native":
         return [install, build]
@@ -1134,6 +1185,7 @@ class Context:
     machine: Optional[Lease] = None
     install_parts: bool = False
     manager: Optional["Manager"] = None                                    # the package manager of the app, set by `collect_rows` (None until then, and for a project with no JavaScript packages)
+    build_vars: Tuple[Tuple[str, str], ...] = ()                           # `--build-var`: the public variables of the bundling steps (`parse_build_vars`)
     warnings: List[str] = field(default_factory=list)
 
     @property
@@ -1365,7 +1417,7 @@ def build_locally(ctx: Context, project: Project, work: Path) -> Tuple[Path, Opt
         except (provision.NotInstalled, ValueError, KeyError, OSError):
             raise Stop(4, "%s is not installed here: provision.py install --tool %s --yes" % (ctx.manager.name, ctx.manager.tool or ctx.manager.name))
     step_env = build_env(ctx.environ, ctx.tc, manager_dir)                  # the manager's folder is on PATH for the steps, not for git or aapt2
-    for step in plan(project, ctx.manager, str(work)):
+    for step in plan(project, ctx.manager, str(work), ctx.build_vars):
         cwd = src / step.cwd
         if not cwd.is_dir() or not _inside(src, cwd):
             raise Stop(4, "step %s: its folder is not in the copy of the project" % step.name)
@@ -1391,7 +1443,7 @@ def build_remotely(ctx: Context, project: Project, work: Path) -> Tuple[Path, Op
     assert machine is not None
     machine.ship(ctx.root)
     machine.use_manager(ctx.manager)
-    for step in plan(project, ctx.manager, machine.store_root):
+    for step in plan(project, ctx.manager, machine.store_root, ctx.build_vars):
         if step.name in GRADLE_STEPS:
             message = wrapper_warning(machine.text(_join(step.cwd, WRAPPER_FILE)))
             if message:
@@ -1483,12 +1535,14 @@ def finish(ctx: Context, run_dir: Path, source: Path, info: Mapping[str, Any]) -
             for key in ("manager_version", "manager_why", "node_version"):
                 if info.get(key):
                     result[key] = info[key]
+        if info.get("build_vars"):
+            result["build_vars"] = list(info["build_vars"])          # the names of the `--build-var` options, never their values
         os.replace(str(temp), str(run_dir / FOLDER / APK_FILE))
         write_json_atomic(run_dir / FOLDER / RESULT_FILE, result)
     finally:
         _discard(temp)
     cmdkit.ledger_note(ctx.root, ctx.run_id, {"build": "android-debug", "where": result["where"], "framework": result["framework"], "package": found,
-                                              "sha256": sha, "dirty": result["dirty"]}, surface="android")
+                                              "sha256": sha, "dirty": result["dirty"], **({"build_vars": result["build_vars"]} if "build_vars" in result else {})}, surface="android")
     sys.stdout.write(json.dumps(result, indent=2) + "\n")
     return 0
 
@@ -1558,15 +1612,15 @@ def resolve_ios_app(root: Path, run_id: str, choice: Optional[str]) -> str:
     return dev.app
 
 
-def ios_steps(project: Project, has_podfile: bool, manager: Optional[Manager] = None, store_root: str = "") -> List[Step]:
-    """The steps before `xcodebuild`, in the copy on the Mac (`cwd` relative to it); the install is `install_step`'s, the same as on Android."""
+def ios_steps(project: Project, has_podfile: bool, manager: Optional[Manager] = None, store_root: str = "", build_vars: Sequence[Tuple[str, str]] = ()) -> List[Step]:
+    """The steps before `xcodebuild`, in the copy on the Mac (`cwd` relative to it); the install is `install_step`'s, the same as on Android. `build_vars` join the environment of `expo prebuild` only."""
     ios_dir = _join(project.rel, "ios")
     npm = install_step(manager, project, store_root, IOS_TIMEOUTS["install"])
     pods = Step("pod install", ("pod", "install"), ios_dir if project.framework != "native" else project.rel, IOS_TIMEOUTS["pod install"])
     if project.framework == "flutter":
         return [Step("flutter build ios", FLUTTER + ("build", "ios", "--simulator"), project.rel, IOS_TIMEOUTS["flutter build ios"], FLUTTER_ENV)]
     if project.framework == "expo":
-        prebuild = Step("expo prebuild", ("node_modules/.bin/expo", "prebuild", "--platform", "ios", "--no-install"), project.rel, IOS_TIMEOUTS["expo prebuild"])
+        prebuild = Step("expo prebuild", ("node_modules/.bin/expo", "prebuild", "--platform", "ios", "--no-install"), project.rel, IOS_TIMEOUTS["expo prebuild"], tuple(build_vars))
         return [npm, prebuild, pods]
     if project.framework == "react-native":
         return [npm, pods]
@@ -1582,12 +1636,13 @@ def ios_products(configuration: str) -> str:
     return "%s/Build/Products/%s-iphonesimulator" % (IOS_DERIVED, configuration)
 
 
-def xcodebuild_step(project: Project, entry: str, scheme: str) -> Step:
-    """`xcodebuild -workspace|-project ENTRY -scheme S -configuration C -sdk iphonesimulator -derivedDataPath D CODE_SIGNING_ALLOWED=NO`, in the folder of the Xcode project (`C` from `ios_configuration`)."""
+def xcodebuild_step(project: Project, entry: str, scheme: str, build_vars: Sequence[Tuple[str, str]] = ()) -> Step:
+    """`xcodebuild -workspace|-project ENTRY -scheme S -configuration C -sdk iphonesimulator -derivedDataPath D CODE_SIGNING_ALLOWED=NO`, in the folder of the Xcode project (`C` from `ios_configuration`);
+    `build_vars` are in its environment (its bundling phase reads them)."""
     flag = "-workspace" if entry.endswith(".xcworkspace") else "-project"
     folder = project.rel if project.framework == "native" else _join(project.rel, "ios")
     argv = ("xcodebuild", flag, entry, "-scheme", scheme, "-configuration", ios_configuration(project.framework), "-sdk", "iphonesimulator", "-derivedDataPath", IOS_DERIVED, "CODE_SIGNING_ALLOWED=NO")
-    return Step("xcodebuild", argv, folder, IOS_TIMEOUTS["xcodebuild"])
+    return Step("xcodebuild", argv, folder, IOS_TIMEOUTS["xcodebuild"], tuple(build_vars))
 
 
 def pick_entry(names: Sequence[str]) -> str:
@@ -1810,7 +1865,7 @@ def build_on_mac(ctx: Context, machine: MacMachine, project: Project, scheme: Op
     machine.ship(ctx.root)
     machine.use_manager(ctx.manager)
     version: Optional[str] = machine.flutter_version() if project.framework == "flutter" else None
-    for step in ios_steps(project, machine.has_file(_join(project.rel, "Podfile")), ctx.manager, machine.store_root):
+    for step in ios_steps(project, machine.has_file(_join(project.rel, "Podfile")), ctx.manager, machine.store_root, ctx.build_vars):
         run_step(ctx, machine, step)
     if project.framework == "flutter":
         products = _join(project.rel, FLUTTER_PRODUCTS)
@@ -1819,7 +1874,7 @@ def build_on_mac(ctx: Context, machine: MacMachine, project: Project, scheme: Op
         name = scheme if scheme is not None else entry.rsplit(".", 1)[0]
         if _SCHEME_RE.fullmatch(name) is None:
             raise Stop(2, "--scheme is a plain name")
-        build = xcodebuild_step(project, entry, name)
+        build = xcodebuild_step(project, entry, name, ctx.build_vars)
         run_step(ctx, machine, build)
         products = _join(build.cwd, ios_products(ios_configuration(project.framework)))
     app = one_app(machine.app_names(products))
@@ -1851,14 +1906,22 @@ def finish_ios(ctx: Context, run_dir: Path, source: Path, info: Mapping[str, Any
                     result[key] = info[key]
         if info.get("flutter_version"):
             result["flutter_version"] = info["flutter_version"]
+        if info.get("build_vars"):
+            result["build_vars"] = list(info["build_vars"])          # the names of the `--build-var` options, never their values
         os.replace(str(temp), str(run_dir / FOLDER / IPA_FILE))
         write_json_atomic(run_dir / FOLDER / IOS_RESULT_FILE, result)
     finally:
         _discard(temp)
     cmdkit.ledger_note(ctx.root, ctx.run_id, {"build": "ios-simulator", "where": result["where"], "framework": result["framework"], "bundle_id": found, "sha256": sha,
-                                              "dirty": result["dirty"]}, surface="ios")
+                                              "dirty": result["dirty"], **({"build_vars": result["build_vars"]} if "build_vars" in result else {})}, surface="ios")
     sys.stdout.write(json.dumps(result, indent=2) + "\n")
     return 0
+
+
+def need_js_for_build_vars(ctx: Context, project: Project) -> None:
+    """Stop 4 when `--build-var` was given for a project that reads none: only Expo and React Native bundle `EXPO_PUBLIC_*` into the app."""
+    if ctx.build_vars and project.framework not in JS_FRAMEWORKS:
+        raise Stop(4, "--build-var is for Expo and React Native projects: this %s project reads no EXPO_PUBLIC_ variable" % project.framework)
 
 
 def cmd_build_ios(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
@@ -1868,10 +1931,11 @@ def cmd_build_ios(args: argparse.Namespace, root: Path, environ: Mapping[str, st
     scheme = args.scheme
     if scheme is not None and _SCHEME_RE.fullmatch(scheme) is None:
         raise Stop(2, "--scheme is a plain name of letters, digits, space, '.', '_', '+' and '-'")
+    build_vars = parse_build_vars(args.build_var, root, bundle)
     lock = cmdkit.lock_or_stop()
     host, config = ios_host(root, args.run, lease_id, environ, run_dir / "device")
     record = lease.get_record(root, lease_id, need_server=True) if lease_id is not None else {}
-    ctx = Context(root, args.run, bundle, environ, lock, None, macssh.ssh_env(environ), lease_id)       # type: ignore[arg-type]  (no Android toolchain: the Mac builds)
+    ctx = Context(root, args.run, bundle, environ, lock, None, macssh.ssh_env(environ), lease_id, build_vars=build_vars)       # type: ignore[arg-type]  (no Android toolchain: the Mac builds)
     machine = MacMachine(root, args.run, host, config, environ, lock, [str(record.get("ip") or ""), str(record.get("ssh_user") or "")])
     try:
         error, project = "", None
@@ -1891,6 +1955,7 @@ def cmd_build_ios(args: argparse.Namespace, root: Path, environ: Mapping[str, st
         if failed or project is None:
             sys.stderr.write(render(rows))
             return 4
+        need_js_for_build_vars(ctx, project)
         for row in rows:
             if row.status == "WARN":
                 ctx.warn("%s: %s" % (row.name, row.detail))
@@ -1899,7 +1964,7 @@ def cmd_build_ios(args: argparse.Namespace, root: Path, environ: Mapping[str, st
         with scratch(environ) as work:
             source, place, _sha, version = build_on_mac(ctx, machine, project, scheme, work)
             return finish_ios(ctx, run_dir, source, {"framework": project.framework, "where": "mac" if lease_id is None else "mac:" + lease_id, "dirty": dirty, "app_on_mac": place,
-                                                     "flutter_version": version, **manager_record(ctx.manager)})
+                                                     "flutter_version": version, "build_vars": sorted(name for name, _value in build_vars), **manager_record(ctx.manager)})
     finally:
         if machine.shipped:
             machine.remove()
@@ -1925,11 +1990,15 @@ def cmd_build(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) 
     run_dir = cmdkit.need_run(root, args.run)
     package = resolve_app(root, args.run, args.app)
     lease_id = parse_where(args.where, args.apk)
+    if args.apk is not None and args.build_var:
+        raise Stop(2, "--apk skips the build, so --build-var has nothing to do")
+    build_vars = parse_build_vars(args.build_var, root, package)
     supplied = cmdkit.file_arg(root, args.apk, "--apk", APK_LIMIT) if args.apk is not None else None
     if supplied is not None and _inside(root / paths.STATE_DIR, supplied):
         raise Stop(2, "--apk is a file of the state folder (%s): that is never an APK" % paths.STATE_DIR)
     ctx = _context(root, args.run, package, environ, lease_id)
     ctx.install_parts = bool(getattr(args, "install_sdk_parts", False))
+    ctx.build_vars = build_vars
     if supplied is not None:
         need_aapt2(ctx.tc)
         return finish(ctx, run_dir, supplied, {"framework": None, "where": "supplied", "dirty": None, "sdk": None, "jdk": None})
@@ -1939,6 +2008,7 @@ def cmd_build(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) 
         if failed or project is None:
             sys.stderr.write(render(rows))
             return 4
+        need_js_for_build_vars(ctx, project)
         for row in rows:
             if row.status == "WARN":
                 ctx.warn("%s: %s" % (row.name, row.detail))
@@ -1953,10 +2023,14 @@ def cmd_build(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) 
             return finish(ctx, run_dir, source, {"framework": project.framework, "where": ctx.where, "dirty": dirty, "sdk": ctx.tc.sdk if local else "pinned",
                                                  "jdk": ctx.tc.jdk if local else "pinned", "flutter_version": version,
                                                  "node": (ctx.tc.node if local else "pinned") if project.framework in ("expo", "react-native") else None,
-                                                 "variant": android_variant(project.framework), **manager_record(ctx.manager)})
+                                                 "variant": android_variant(project.framework), "build_vars": sorted(name for name, _value in build_vars), **manager_record(ctx.manager)})
     finally:
         if ctx.machine is not None and ctx.machine.shipped:
             ctx.machine.remove()
+
+
+BUILD_VAR_HELP = ("a public build variable for the bundling steps (repeatable): EXPO_PUBLIC_<CAPITALS>, no SECRET, TOKEN, PASSWORD, PRIVATE or KEY in the name, a plain value of at most 300 characters, "
+                  "and a URL must be an origin of the app's backends in scope.yml")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1977,9 +2051,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--install-sdk-parts", action="store_true", help="the human agreed to the Android SDK terms: install the pinned parts a React Native build asks for (platform, build-tools, NDK, CMake) when they are missing")
     p.add_argument("--apk", metavar="PATH", help="an APK you built: skip the build, read its package, and keep it as the run's app (inside the project folder)")
     p.add_argument("--where", help="local (default) or lease:ID, a prepared lease of this run")
+    p.add_argument("--build-var", action="append", metavar="NAME=VALUE", help=BUILD_VAR_HELP)
     p = add("build-ios-simulator", cmd_build_ios, "build the iOS simulator app on a Mac and check that it is the scope's app")
     p.add_argument("--where", help="mac (default: the Mac of this run's iOS device, else DEEP_QA_MAC_SSH) or mac:LEASE_ID, a Mac lease of this run")
     p.add_argument("--scheme", metavar="NAME", help="the Xcode scheme (default: the name of the workspace)")
+    p.add_argument("--build-var", action="append", metavar="NAME=VALUE", help=BUILD_VAR_HELP)
     return parser
 
 

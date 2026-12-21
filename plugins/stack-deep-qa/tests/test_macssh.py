@@ -1085,6 +1085,30 @@ class IosBuild(Base):
                     self.assertNotIn("--disable-analytics", " ".join(steps))                             # the persistent setting would write the user's own
                     self.assertEqual(json.loads((self.run_dir / "mobile" / build_app.IOS_RESULT_FILE).read_text())["flutter_version"], "3.99.0")
 
+    def test_build_vars_reach_prebuild_and_xcodebuild_quoted_and_not_the_install_or_pod_steps(self):             # plan 6, B2
+        (self.root / ".deep-qa/scope.yml").write_text((FIXTURES / "android/manifests/scope-loopback.yml").read_text(encoding="utf-8"), encoding="utf-8")
+        value = "http://127.0.0.1:8080/a?b=1&c=2;d"
+        out, _err = self.build("--build-var", "EXPO_PUBLIC_API_URL=" + value, "--build-var", "EXPO_PUBLIC_FLAVOR=qa-demo-7")
+        install, prebuild, pods, xcodebuild = self.steps()
+        for text in (prebuild, xcodebuild):
+            self.assertIn(shlex.quote("EXPO_PUBLIC_API_URL=" + value), text)
+            self.assertIn("EXPO_PUBLIC_FLAVOR=qa-demo-7", text)
+            self.assertIn("env -i", text)
+        for text in (install, pods):
+            self.assertNotIn("EXPO_PUBLIC", text)
+        for record in (json.loads(out), json.loads((self.run_dir / "mobile" / build_app.IOS_RESULT_FILE).read_text())):
+            self.assertEqual(record["build_vars"], ["EXPO_PUBLIC_API_URL", "EXPO_PUBLIC_FLAVOR"])
+            self.assertNotIn("qa-demo-7", json.dumps(record))                                                  # names only
+        self.assertNotIn("qa-demo-7", self.everything_written())
+
+    def test_build_vars_are_refused_for_a_native_ios_project(self):
+        (self.root / ".deep-qa/scope.yml").write_text((FIXTURES / "android/manifests/scope-loopback.yml").read_text(encoding="utf-8"), encoding="utf-8")
+        common.write_json_atomic(self.root / ".deep-qa/cache/surfaces.json", {"surfaces": [{"surface": "ios", "framework": "native-ios", "path": "apps/shop", "ids": {"ios": BUNDLE}}]})
+        out, err = self.build("--build-var", "EXPO_PUBLIC_FLAVOR=qa", expect=4)
+        self.assertIn("Expo and React Native", err)
+        self.assertFalse([e for e in self.mac.timeline if e[0] == "pipe"])                                     # nothing was copied
+        out, err = self.build("--build-var", "EXPO_PUBLIC_API_KEY=x", expect=2)                                  # a secret-like name is refused before anything runs
+
     def test_ios_bundle_id_must_match_the_scope_app(self):                                                 # Review Focus 5
         self.mac.plutil = OTHER
         out, err = self.build(expect=4)
@@ -1244,6 +1268,20 @@ class ScriptsKeepTheirStdin(Base):
         ok = self.bash(machine.step_script(build_app.Step("demo", ("sh", "-c", "cat > /dev/null; echo fine"), "sub", 30)), home)
         self.assertEqual((ok.returncode, ok.stdout), (0, "fine\n"))
         self.assertEqual(self.bash(machine.step_script(build_app.Step("demo", ("true",), "missing", 30)), home).returncode, 97)
+
+    def test_the_ios_step_script_passes_the_variables_quoted_with_shlex(self):                          # plan 6, B2: a value holds `&`, `;` and `?`, which the shell would read
+        machine = self.machine()
+        value = "a?b=1&c=2;d~e%20f,g+h@i"
+        step = build_app.Step("demo", ("env",), "sub", 30, (("EXPO_PUBLIC_A", value), ("EXPO_PUBLIC_B", "plain")))
+        script = machine.step_script(step)
+        self.assertIn(" " + shlex.quote("EXPO_PUBLIC_A=" + value) + " ", script)
+        home = make_project(self, {})
+        (home / machine.rdir / "sub").mkdir(parents=True)
+        done = self.bash(script, home)
+        lines = done.stdout.split("\n")
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertIn("EXPO_PUBLIC_A=" + value, lines)                                                    # the shell ran nothing of the value and passed it whole
+        self.assertIn("EXPO_PUBLIC_B=plain", lines)
 
     def test_a_failed_step_also_names_the_error_lines_of_its_log_and_a_good_one_does_not(self):               # live run, Task 16: the tail alone ended in notes
         machine = self.machine()
