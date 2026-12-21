@@ -1531,6 +1531,91 @@ class WriteChecks(NotesApi):
 
 
 
+class Bodies(NotesApi):
+    """`--body OPERATION_ID=FILE`: a write cell is sent with the body, and a rejection as invalid says to give one."""
+
+    def body_file(self, name="note.json", text=None):
+        path = self.run_dir / "bodies" / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(text if text is not None else (WRITE_FIXTURES / "body-note.json").read_text(encoding="utf-8"), encoding="utf-8")
+        return path
+
+    def put_cell(self, actor, owner="alice"):
+        return self.cell("PUT /notes/{id}", actor, owner)
+
+    def test_a_write_cell_uses_the_given_body_and_the_gate_still_refuses_a_literal_credential(self):
+        path = self.body_file()
+        code, summary = self.run_cells("--writes", "--cell", self.put_cell("bob"), "--body", "PUT /notes/{id}=%s" % path)
+        self.assertEqual(code, 0, summary)
+        puts = self.sent("PUT", "/notes/n1")
+        self.assertEqual([c["role"] for c in puts], ["bob", "alice"])
+        for call in puts:
+            self.assertIn('Content-Type: application/json\n{"text":"hello from the demo notes API"}\nHTTP *', call["text"])
+            self.assertEqual(api_cmd.check_hurl(call["text"]), "mutate")
+        self.assertEqual([c for c in self.target.calls if c["method"] == "GET"][0]["text"].count("Content-Type"), 0)
+        self.target.calls.clear()
+        literal = "Bearer " + "abcdefghijklmnopqrstuvwxyz" + "0123456789"
+        bad = self.body_file("bad.json", json.dumps({"text": "Authorization: " + literal}))
+        code, out = self.run_cells("--writes", "--cell", self.put_cell("bob"), "--body", "PUT /notes/{id}=%s" % bad)
+        self.assertEqual(code, 4, out)
+        self.assertEqual(self.target.calls, [])
+        secret = self.body_file("secret.json", json.dumps({"text": TOKENS["DEEP_QA_BOB_TOKEN"]}))
+        code, out = self.run_cells("--writes", "--cell", self.put_cell("bob"), "--body", "PUT /notes/{id}=%s" % secret)
+        self.assertEqual(code, 4, out)
+        self.assertEqual(self.target.calls, [])
+        for text in (out if isinstance(out, str) else json.dumps(out), sys.stderr.getvalue()):
+            self.assertNotIn(literal, text)
+            self.assertNotIn(TOKENS["DEEP_QA_BOB_TOKEN"], text)
+
+    def test_a_body_is_a_json_file_in_the_run_folder_for_a_write_operation(self):
+        outside = self.root / "outside.json"
+        outside.write_text('{"text": "x"}', encoding="utf-8")
+        inside = self.body_file()
+        notjson = self.body_file("text.json", "not json")
+        code, out = self.run_cells("--writes", "--cell", self.put_cell("bob"), "--body", "PUT /notes/{id}=%s" % inside)   # the good case
+        self.assertEqual(code, 0, out)
+        self.seed_owners()
+        self.target.calls.clear()
+        cases = ["PUT /notes/{id}=%s" % outside,                                    # not in the run folder
+                 "PUT /notes/{id}=%s" % notjson,                                    # not JSON
+                 "PUT /notes/{id}=%s" % (self.run_dir / "bodies/missing.json"),
+                 "GET /notes/{id}=%s" % inside,                                     # a read has no body
+                 "PATCH /notes/{id}=%s" % inside,                                   # not an operation of the matrix
+                 "no-equals-sign"]
+        for item in cases:
+            self.target.calls.clear()
+            code, out = self.run_cells("--writes", "--body", item)
+            self.assertEqual(code, 2, (item, out))
+            self.assertEqual(self.target.calls, [])
+        code, _ = self.run_cells("--body", "PUT /notes/{id}=%s" % inside, "--body", "PUT /notes/{id}=%s" % inside)
+        self.assertEqual(code, 2)                                                   # one body per operation
+
+    def test_a_400_owner_cell_without_a_body_says_to_give_one(self):
+        self.target.served[("PUT", "/notes/n1", "alice")] = 400
+        code, summary = self.run_cells("--writes", "--cell", self.put_cell("alice"))
+        self.assertEqual(code, 0, summary)
+        row = self.rows(cell=self.put_cell("alice"))[0]
+        self.assertEqual(row["outcome"], "inconclusive")
+        self.assertIn("rejected as invalid", row["reason"])
+        self.assertIn("--body", row["reason"])
+        self.own("alice", "GET /notes/{id}", "n1")
+        self.target.served[("PUT", "/notes/n1", "alice")] = 422
+        self.run_cells("--writes", "--cell", self.put_cell("alice"))
+        self.assertIn("--body", self.rows(cell=self.put_cell("alice"))[0]["reason"])
+        self.own("alice", "GET /notes/{id}", "n1")                                  # with a body the hint is not given again
+        self.body_file()
+        self.run_cells("--writes", "--cell", self.put_cell("alice"), "--body", "PUT /notes/{id}=%s" % (self.run_dir / "bodies/note.json"))
+        self.assertNotIn("--body", self.rows(cell=self.put_cell("alice"))[0]["reason"])
+
+    def test_a_foreign_write_rejected_as_invalid_without_a_body_is_not_a_denial(self):
+        self.target.served[("PUT", "/notes/n1", "bob")] = 422                       # validation may run before the access check
+        code, summary = self.run_cells("--writes", "--cell", self.put_cell("bob"))
+        self.assertEqual(code, 0, summary)
+        row = self.rows(cell=self.put_cell("bob"))[0]
+        self.assertEqual(row["outcome"], "inconclusive", row)
+        self.assertIn("--body", row["reason"])
+
+
 class JudgingWrites(unittest.TestCase):
     """`judge_write`: a foreign write is judged only on an object that was there."""
     deny = {"actor": "bob", "owner": "alice", "expect": "deny"}

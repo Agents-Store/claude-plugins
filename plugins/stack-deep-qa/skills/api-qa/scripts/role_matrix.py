@@ -6,11 +6,13 @@ writes `runs/<run>/api/matrix/matrix.json`, schema `deep-qa/role-matrix@2` (a `@
 flag. `show` prints what the file holds and which operations got no cells. `build`,
 `own` and `show` send nothing.
 
-`run --base URL [--cell M-...]... [--writes]` sends the cells. Every cell is one guarded Hurl run (`api_cmd.cmd_hurl`, called in
+`run --base URL [--cell M-...]... [--writes] [--body OPERATION_ID=FILE]...` sends the cells. Every cell is one guarded Hurl run (`api_cmd.cmd_hurl`, called in
 this process, so its route, role-token file, scrub and ledger rules are the ones of `api_cmd.py hurl`): the file is
 `METHOD {{base_url}}/path/<owner's id>`, `Authorization: Bearer {{token}}` unless the actor is `anonymous`, `HTTP *` and a capture of the
 status. The class is `observe` for GET, HEAD and OPTIONS and `mutate` for a write, so the guard's rate limits and approvals apply per
-cell. An anonymous cell has no Authorization line, no `--role` and no secrets file. A write cell (POST, PUT, PATCH, DELETE) runs
+cell. An anonymous cell has no Authorization line, no `--role` and no secrets file. No body is invented: a write cell carries one only
+when `--body OPERATION_ID=FILE` names a JSON file of the run folder for its operation (it goes through the Hurl gate, and a literal
+credential in it is refused with exit 4). A write cell (POST, PUT, PATCH, DELETE) runs
 only with `--writes` and only when the base is the run's own sandbox; each is followed by `sandbox.py reset` (called in this
 process), and a reset that fails ends the run with exit 4, because the next cell would see the changed state. On any other base
 only read cells run, and the output says so. The owner's own cell of a read group runs first and a foreign read is judged against
@@ -99,7 +101,7 @@ import api_results  # noqa: E402
 import app_model  # noqa: E402
 import cmdkit  # noqa: E402
 from cmdkit import Stop  # noqa: E402
-from masking import plain_text  # noqa: E402
+from masking import mask_text_keep_refs, plain_text  # noqa: E402
 import locking  # noqa: E402
 import provision  # noqa: E402
 import sandbox  # noqa: E402
@@ -130,6 +132,8 @@ OUTCOMES = ("ok", "leak", "inconclusive", "failed", "blocked", "skipped")
 MAX_LISTED = 50
 LOCK_TIMEOUT_S = 10.0
 STALE_REASON = "owner ids are stale after a reset: record them again with `own`"
+MAX_BODY_BYTES = 64 * 1024
+REJECTED = (400, 422)             # a request the target rejected as invalid: a body may be missing
 
 _ROLE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}", re.ASCII)
 _PATH_RE = re.compile(r"/[A-Za-z0-9._~!$&'()*+,=:@/{}-]{0,%d}" % (MAX_PATH_LEN - 1), re.ASCII)
@@ -550,14 +554,17 @@ def concrete_path(row: Mapping[str, Any], owner_id: str) -> str:
     return _PARAM_RE.sub(lambda _found: owner_id, row["path"])
 
 
-def cell_request(row: Mapping[str, Any], owner_id: str, actor: str) -> Tuple[str, Optional[str]]:
+def cell_request(row: Mapping[str, Any], owner_id: str, actor: str, body: Optional[str] = None) -> Tuple[str, Optional[str]]:
     """`(Hurl file text, role)` of one cell: the request on the owner's object, the credential as `{{token}}` unless the actor is
     `anonymous` (no Authorization line, and the role is None, so the run has no `--role` and no secrets file), `HTTP *` and a
-    capture of the status. Never a body: the matrix invents none."""
+    capture of the status. A body is sent only when `--body` named one for the operation (`body` is its compact JSON text, one
+    line); the matrix invents none."""
     role = None if actor == ANONYMOUS else actor
     lines = ["%s {{base_url}}%s" % (row["method"], concrete_path(row, owner_id))]
     if role is not None:
         lines.append("Authorization: Bearer {{token}}")
+    if body is not None:
+        lines += ["Content-Type: application/json", body]
     lines += ["HTTP *", "[Captures]", "status: status"]
     text = "\n".join(lines) + "\n"
     if role is None and "Authorization" in text:
@@ -569,17 +576,20 @@ def _served(status: Optional[int]) -> bool:
     return status is not None and 200 <= status < 300
 
 
-def judge(cell: Mapping[str, Any], status: Optional[int], owner_status: Optional[int]) -> Tuple[str, str]:
+def judge(cell: Mapping[str, Any], status: Optional[int], owner_status: Optional[int], needs_body: bool = False) -> Tuple[str, str]:
     """`(outcome, reason)` of a cell that got a response `status`, given what the owner's own request got (`owner_status`, None when
     it did not run or had no response). The owner's own cell is `ok` when it succeeded and `inconclusive` otherwise: the role
     may not perform the operation, or the id is wrong. A foreign cell cannot be judged unless the owner succeeded. With `expect`
     `deny` it is a `leak` when the actor was served (2xx), `inconclusive` when the target failed (5xx: that is no denial) and `ok`
     otherwise; with `expect` `allow` (the operation has no security
     requirement, so the cell may be public or take optional authentication) a 2xx is `ok` and any other answer is
-    `inconclusive`, never a candidate."""
+    `inconclusive`, never a candidate. `needs_body` is true for a write cell that was sent with no body: an owner's own request that
+    was rejected as invalid (400 or 422) then says to give one."""
     if cell["actor"] == cell["owner"]:
         if _served(status):
             return "ok", ""
+        if needs_body and status in REJECTED:
+            return "inconclusive", BODY_HINT_OWNER + " (HTTP %d)" % status
         return "inconclusive", "the owner's own request got HTTP %s: the role may not perform this operation, or the id is wrong" % status
     if not _served(owner_status):
         shown = "no response" if owner_status is None else "HTTP %d" % owner_status
@@ -596,6 +606,7 @@ def judge(cell: Mapping[str, Any], status: Optional[int], owner_status: Optional
                             "not a candidate" % status)
 
 
+BODY_HINT_OWNER = "the owner's own request was rejected as invalid: give a body with `--body`"
 GONE_REASON = "the object was gone before the request: it is missing (the owner's read of it got %s), so this cell cannot be judged"
 
 
@@ -603,12 +614,14 @@ def _shown(status: Optional[int]) -> str:
     return "no response" if status is None else "HTTP %d" % status
 
 
-def judge_write(cell: Mapping[str, Any], status: int, existence: Optional[int], checked: bool) -> Tuple[str, str]:
+def judge_write(cell: Mapping[str, Any], status: int, existence: Optional[int], checked: bool,
+                needs_body: bool = False) -> Tuple[str, str]:
     """`(outcome, reason)` of a foreign write cell that got a response `status`. `existence` is what the owner's read of the same
     object got immediately before (None: no response), `checked` says whether such a read exists (an object with no read
     operation has none). A write to an object that was not there is never judged: `inconclusive`. With `expect` `deny` a 2xx is a
     `leak`; a 5xx is no denial; a 404 or 410 is a denial only after a passed existence check (without one the object may never
-    have been there, so it stays `inconclusive`); any other answer is `ok`. With `expect` `allow` it is as `judge` says."""
+    have been there, so it stays `inconclusive`); a 400 or 422 with no body (`needs_body`) is not a denial either, since validation
+    may run before the access check; any other answer is `ok`. With `expect` `allow` it is as `judge` says."""
     if checked and not _served(existence):
         return "inconclusive", GONE_REASON % _shown(existence)
     if cell["expect"] != "deny":
@@ -617,6 +630,9 @@ def judge_write(cell: Mapping[str, Any], status: int, existence: Optional[int], 
         return "leak", ""
     if status >= 500:
         return "inconclusive", "the target answered HTTP %d: a server error is no denial, so this cell cannot be judged" % status
+    if needs_body and status in REJECTED:
+        return "inconclusive", ("the request was rejected as invalid (HTTP %d) before access could be judged: give a body with "
+                                "`--body`" % status)
     if status in (404, 410) and not checked:
         return "inconclusive", ("HTTP %d, and the object has no read operation, so it cannot be checked that the object was there: "
                                 "a missing object is not a denial" % status)
@@ -627,12 +643,14 @@ class _Cells:
     """The sending side of a run or a check: one guarded Hurl run per cell, a reset after each write cell."""
 
     def __init__(self, root: Path, run_dir: Path, run_id: str, matrix: Mapping[str, Any], base: str, host: str, port: int,
-                 environ: Mapping[str, str], writes: bool, flow: Optional[str] = None) -> None:
+                 environ: Mapping[str, str], writes: bool, flow: Optional[str] = None,
+                 bodies: Optional[Mapping[str, str]] = None) -> None:
         self.root, self.run_dir, self.run_id, self.base, self.environ = root, run_dir, run_id, base, environ
         self.operations = {row["id"]: row for row in matrix["operations"]}
         self.owner_ids = {(o["object"], o["role"]): o["id"] for o in matrix["owners"]}
         self.stale = {(o["object"], o["role"]) for o in matrix["owners"] if o["stale"]}      # ids that a reset may have taken away
         self.all_cells = list(matrix["cells"])
+        self.bodies = dict(bodies or {})              # operation id -> compact JSON text, from `--body`
         self.on_sandbox = api_cmd.on_sandbox(root, run_id, host, port)
         self.writes_flag = writes
         self.flow = flow                          # the flow whose granted approval the guard looks for; the cells' guard runs carry it
@@ -647,6 +665,10 @@ class _Cells:
 
     def path_of(self, cell: Mapping[str, Any]) -> str:
         return concrete_path(self.row_of(cell), self.object_id(cell))
+
+    def needs_body(self, cell: Mapping[str, Any]) -> bool:
+        """A write cell that is sent with no body: a 400 or 422 for it may only mean that one is missing."""
+        return cell_class(self.row_of(cell)) == "mutate" and cell["operation"] not in self.bodies
 
     def is_stale(self, cell: Mapping[str, Any]) -> bool:
         return (cell["object"], cell["owner"]) in self.stale
@@ -703,7 +725,7 @@ class _Cells:
         `excerpt`, `folder` (the Hurl run, relative to the run) and `guard` (the guard's own exit code, when it did not run the
         tool); `reset_failed` carries the reason when the reset after a write did not succeed."""
         row = self.row_of(cell)
-        text, role = cell_request(row, self.object_id(cell), cell["actor"])
+        text, role = cell_request(row, self.object_id(cell), cell["actor"], self.bodies.get(cell["operation"]))
         try:
             kind = api_cmd.check_hurl(text)
         except api_cmd.Refused as exc:
@@ -939,7 +961,7 @@ def _write_group(cells: _Cells, run_list: Sequence[Mapping[str, Any]], owner_cel
         if halt:
             return True
         if sent is not None and sent.get("status") is not None and "guard" not in sent:
-            outcome, why = judge_write(cell, sent["status"], existence, read is not None)
+            outcome, why = judge_write(cell, sent["status"], existence, read is not None, cells.needs_body(cell))
             out.update(outcome=outcome, reason=why)
             if outcome == "leak":
                 done.hits.append(_hit(cells, cell, row, "mutate", sent, existence, excerpt))
@@ -951,7 +973,7 @@ def _write_group(cells: _Cells, run_list: Sequence[Mapping[str, Any]], owner_cel
         if halt:
             return True
         if sent is not None and sent.get("status") is not None and "guard" not in sent:
-            outcome, why = judge(owner_cell, sent["status"], None)
+            outcome, why = judge(owner_cell, sent["status"], None, cells.needs_body(owner_cell))
             out.update(outcome=outcome, reason=why)
         if _lost_reset(done, sent):
             return True
@@ -1084,6 +1106,60 @@ def _base_of(value: str) -> Tuple[str, str, int]:
     return base, host, port
 
 
+def _split_body_arg(item: str, operations: Mapping[str, Any]) -> Tuple[str, str]:
+    """`(operation id, file)` of a `--body OPERATION_ID=FILE`. The operation id holds a space and may hold `=`, and so may a file
+    name, so the first `=` whose left side is an operation of the matrix splits it. Stop 2 when none is."""
+    for index, char in enumerate(item if isinstance(item, str) else ""):
+        if char != "=":
+            continue
+        try:
+            operation = _operation_arg(item[:index])
+        except ValueError:
+            continue
+        if operation in operations:
+            return operation, item[index + 1:]
+    raise Stop(2, "--body is 'METHOD /path/{param}=FILE': an operation of the matrix (show lists them), then a JSON file inside the run folder")
+
+
+def load_bodies(root: Path, run_dir: Path, matrix: Mapping[str, Any], items: Optional[Sequence[str]]) -> Dict[str, str]:
+    """The bodies of `--body OPERATION_ID=FILE` (repeatable, one per operation): the compact one-line JSON text of each file. A body
+    is for a write operation of the matrix; its file is a regular JSON object or array inside the run folder (links followed) of at
+    most `MAX_BODY_BYTES` (Stop 2 otherwise). It goes through the Hurl gate as a request of its operation would, and must hold
+    no literal credential: a bearer value, a token or the value of a role or target secret (Stop 4 as for a refused Hurl file; the
+    message never repeats the text). Nothing is sent before every body has passed."""
+    operations = {row["id"]: row for row in matrix["operations"]}
+    bodies: Dict[str, str] = {}
+    folder = run_dir.resolve()
+    for item in items or []:
+        operation, value = _split_body_arg(item, operations)
+        label = secrets_scrub.scrub(operation[:120])
+        if cell_class(operations[operation]) != "mutate":
+            raise Stop(2, "--body is for a write operation (POST, PUT, PATCH, DELETE): %s reads" % label)
+        if operation in bodies:
+            raise Stop(2, "--body names %s twice: one body per operation" % label)
+        path = cmdkit.file_arg(root, value, "--body", MAX_BODY_BYTES)
+        try:
+            path.relative_to(folder)
+        except ValueError:
+            raise Stop(2, "--body is outside the run folder: keep the body file in the run's own folder (a link that leads out does not count)")
+        try:
+            document = loads_bounded(path.read_bytes().decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            raise Stop(2, "--body is not strict UTF-8 JSON: %s" % label)
+        if not isinstance(document, (dict, list)):
+            raise Stop(2, "--body is a JSON object or array: %s" % label)
+        text = json.dumps(document, separators=(",", ":"), ensure_ascii=True)
+        if mask_text_keep_refs(text) != text or secrets_scrub.holds_value(text, root) or secrets_scrub.scrub(text, root) != text:
+            raise Stop(4, "the Hurl gate refuses the body of %s: it holds a literal credential (a bearer value, a token or a secret): "
+                          "never write one into a body" % label)
+        try:
+            api_cmd.check_hurl(cell_request(operations[operation], "probe", ANONYMOUS, text)[0])
+        except api_cmd.Refused as exc:
+            raise Stop(4, "the Hurl gate refuses the body of %s: %s" % (label, exc))
+        bodies[operation] = text
+    return bodies
+
+
 def cmd_run(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     started = time.monotonic()
     run_dir = cmdkit.need_run(root, args.run)
@@ -1092,8 +1168,9 @@ def cmd_run(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
     selected = _select(matrix, args.cell or [])
     if not selected:
         raise Stop(2, "the matrix has no cells: record the owners with own first (a foreign actor needs two roles)")
+    bodies = load_bodies(root, run_dir, matrix, getattr(args, "body", None))
     cells = _Cells(root, run_dir, args.run, matrix, base, host, port, environ, args.writes,
-                   cmdkit.flow_arg(getattr(args, "flow", None)))
+                   cmdkit.flow_arg(getattr(args, "flow", None)), bodies)
     cells.need_tokens(selected)
     done = _Execution()
     writes = _writes_text(selected, cells)
@@ -1152,8 +1229,9 @@ def cmd_check(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) 
         raise Stop(2, "this cell expects the actor to be served (the operation has no security requirement): nothing to reproduce")
     owner_cell = next(c for c in matrix["cells"] if (c["operation"], c["owner"], c["actor"]) ==
                       (cell["operation"], cell["owner"], cell["owner"]))
+    bodies = load_bodies(root, run_dir, matrix, getattr(args, "body", None))
     cells = _Cells(root, run_dir, args.run, matrix, base, host, port, environ, args.writes,
-                   cmdkit.flow_arg(getattr(args, "flow", None)))
+                   cmdkit.flow_arg(getattr(args, "flow", None)), bodies)
     blocked = cells.may_not_run(cell)
     if blocked is not None:
         raise Stop(4, blocked)
@@ -1267,6 +1345,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--cell", action="append", metavar="M-ID", help="send only this cell (and its owner's cell); repeatable")
     p.add_argument("--writes", action="store_true", help="also send write cells (POST, PUT, PATCH, DELETE): the run's own sandbox only, "
                                                           "each followed by a sandbox reset")
+    p.add_argument("--body", action="append", metavar="OPERATION_ID=FILE",
+                   help="send this JSON file (inside the run folder) as the body of a write operation, for example "
+                        "'PUT /notes/{id}=.deep-qa/runs/RUN/bodies/note.json'; repeatable, one per operation; no literal credential")
     p.add_argument("--flow", metavar="FLOW", help="the flow whose human approval lets a production target run (`qa_guard.py approve grant --flow`)")
     p.set_defaults(func=cmd_run)
     p = sub.add_parser("check", help="send the actor's cell and the owner's again; prints {\"reproduced\": bool, ...}",
@@ -1275,6 +1356,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--base", required=True, metavar="URL")
     p.add_argument("--cell", required=True, metavar="M-ID")
     p.add_argument("--writes", action="store_true", help="needed for a write cell; the run's own sandbox only")
+    p.add_argument("--body", action="append", metavar="OPERATION_ID=FILE",
+                   help="the body of a write operation, as for run: send the same JSON file the cell was found with")
     p.add_argument("--flow", metavar="FLOW", help="the flow whose human approval lets a production target run (`qa_guard.py approve grant --flow`)")
     p.set_defaults(func=cmd_check)
     return parser

@@ -2,7 +2,7 @@
 
 The role x operation x foreign-object replay (spec section 8.3) covers what Schemathesis' BOLA check cannot: writes and cases with
 several roles. `role_matrix.py` builds the matrix, records who owns what, sends the cells and re-checks what leaked. It never invents a request
-body: a write cell is sent without one.
+body: a write cell is sent without one, unless `--body` names a file for its operation (see "Bodies").
 
 ```bash
 python3 "${CLAUDE_SKILL_DIR}/scripts/role_matrix.py" --root "$ROOT" build --run "$RUN" --spec .deep-qa/openapi.yaml
@@ -12,6 +12,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/role_matrix.py" --root "$ROOT" own --run "$
 python3 "${CLAUDE_SKILL_DIR}/scripts/role_matrix.py" --root "$ROOT" show --run "$RUN" --cells
 python3 "${CLAUDE_SKILL_DIR}/scripts/role_matrix.py" --root "$ROOT" run --run "$RUN" --base "$BASE"
 python3 "${CLAUDE_SKILL_DIR}/scripts/role_matrix.py" --root "$ROOT" run --run "$RUN" --base "$BASE" --writes
+python3 "${CLAUDE_SKILL_DIR}/scripts/role_matrix.py" --root "$ROOT" run --run "$RUN" --base "$BASE" --writes --body "PUT /notes/{id}=.deep-qa/runs/$RUN/bodies/note.json"
 python3 "${CLAUDE_SKILL_DIR}/scripts/role_matrix.py" --root "$ROOT" check --run "$RUN" --base "$BASE" --cell "$CELL"
 ```
 
@@ -62,6 +63,16 @@ no `--role` and no secrets file.
   and the write is not sent. A 404 or 410 from the actor is a denial (`ok`) only when the existence check passed immediately
   before. An object with no read operation has no existence check: its foreign write is `leak` on a 2xx and `ok` on another
   refusal, but stays `inconclusive` on a 404 or 410, never `ok`, because the object may never have been there.
+- **Bodies.** `--body OPERATION_ID=FILE` (repeatable, one per operation, on `run` and `check`) sends a JSON body with every cell of
+  that write operation, the owner's and the foreign ones. The operation id is the one `show` lists (`PUT /notes/{id}`). The file is
+  a JSON object or array of at most 64 KiB inside the run folder (`.deep-qa/runs/<run>/`; a link that leads out does not count),
+  and holds only demo or sandbox data. It is written as one compact line after `Content-Type: application/json` and goes through
+  the Hurl gate like any request: a bearer value, a token or the value of a role secret in it is refused with exit 4 before anything
+  is sent, and the message never repeats it. A body for a read operation, a file outside the run folder or one that is not JSON is
+  exit 2. A write cell sent **without** a body that was rejected as invalid (400 or 422) is `inconclusive` and says so: for the
+  owner's cell "the owner's own request was rejected as invalid: give a body with `--body`", and for a foreign write the same,
+  because validation may run before the access check, so that answer is no denial. A candidate that was found with a body is checked
+  with the same `--body`: the replay command of a candidate does not carry it, so add it to the `check` command.
 - **Stale owners.** A reset runs after every write cell, and a reset may take away the object whose id was recorded (an
   auto-numbered id is not given again). So after a reset every owner is marked `stale: true` in `matrix.json`, and a group whose
   owner is stale is **not sent**: its rows are `skipped` with the reason "owner ids are stale after a reset: record them again
@@ -72,8 +83,9 @@ no `--role` and no secrets file.
   an earlier cell of the class (the first guard code ends the exit code). `skipped`: a write cell that may not run.
 - **Candidates.** `candidates/api-matrix.json`, `API-` ids built as the other importers build them, oracle `bola` (a read), `bfla` (a
   write, CWE-285) or `ignored-auth` (anonymous). Evidence under `evidence/api/role-matrix/`: the owner's and the actor's status and a
-  masked excerpt of at most 2000 characters of each response. A body is never sent, so a write cell on an operation that needs one
-  is `inconclusive` or `ok` (the target answered 4xx), never a candidate: the matrix does not prove writes safe.
+  masked excerpt of at most 2000 characters of each response (for a write, the "owner" is the existence read). Without `--body` a
+  write cell on an operation that needs a body is `inconclusive` (400 or 422) or `ok` (another 4xx), never a candidate: the matrix does not
+  prove writes safe.
 - **Files.** `results.json` (schema `deep-qa/role-matrix-results@1`: one row per cell with `outcome`, `status`, `owner_status`,
   `reason` and the Hurl run `folder`, plus `counts`). Every run merges into the earlier files: a cell's row and candidate are
   replaced only by a real judgement (`ok`, `leak`, `inconclusive`). A rerun that sent nothing (`skipped`: no `--writes`, off the
@@ -142,7 +154,8 @@ only knows `@1` refuses a `@2` file with exit 5: copy the plugin version with th
 | a matrix that would hold the value of a role secret, or more than 500 owners or 40000 cells | exit 5 for a secret in the spec, exit 2 for the counts |
 | the yq image is not installed | exit 4 |
 | `run` or `check` with a base that is not an http(s) origin, a role without a token, an unknown cell, a matrix with no cells; `check` of the owner's own cell or of a cell that expects `allow` | exit 2 |
-| a failed sandbox reset, a missing Hurl image, a refused Hurl file; `check` of a write cell without `--writes` or off the run's sandbox | exit 4 |
+| a `--body` that is not `OPERATION_ID=FILE` for an operation of the matrix, names a read operation or an operation twice, is outside the run folder, over 64 KiB or not a JSON object or array | exit 2 |
+| a failed sandbox reset, a missing Hurl image, a refused Hurl file or a `--body` that holds a literal credential; `check` of a write cell without `--writes` or off the run's sandbox | exit 4 |
 | the guard did not run a cell (124 timeout, 125 refused, 126, 127) | results are written; the first such code is the exit code |
 | a cell's tool exited with 124 to 127 itself (`docker run` exits 125 on an engine error; the guard reports it as 123) | that cell is `failed` ("the target gave no response"); no class is blocked and the next cell is tried |
 

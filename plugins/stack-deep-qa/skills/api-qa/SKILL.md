@@ -135,7 +135,9 @@ also replays as the seeded `schemathesis` command, which compares both peers its
    preceded by the owner's read of the same object (the existence check), the owner's own write runs last, and a foreign write
    whose object was gone (the read was not 2xx) is `inconclusive`, never `ok`; a 404 or 410 counts as a denial only after a passed
    existence check. A reset marks every owner `stale` (`show` prints the flag): a group on a stale owner is `skipped` until `own`
-   records the ids again, so run the write groups one at a time with `--cell`, `own` before each. Build with `--privileged ROLE` for every role that is legitimately served
+   records the ids again, so run the write groups one at a time with `--cell`, `own` before each. A write that needs a request body
+   is given one with `--body OPERATION_ID=FILE` (a JSON file inside the run folder, demo or sandbox data only; a literal credential
+   in it is refused with exit 4); without one a 400 or 422 is `inconclusive` and says to give a body. Build with `--privileged ROLE` for every role that is legitimately served
    other roles' objects (an admin), or its access is reported as leaks. Privilege is per role, not per operation: a role that is
    privileged for reads also gets `allow` on writes, so a write it should not be allowed is not reported (`bfla`); name a role
    privileged only when it may do all of it, and say in the report that its write access was not tested. A rerun never erases an earlier result it did not
@@ -146,6 +148,7 @@ also replays as the seeded `schemathesis` command, which compares both peers its
 python3 "${CLAUDE_SKILL_DIR}/scripts/role_matrix.py" --root "$ROOT" build --run "$RUN" --spec .deep-qa/openapi.yaml
 python3 "${CLAUDE_SKILL_DIR}/scripts/role_matrix.py" --root "$ROOT" own --run "$RUN" --role alice --operation 'GET /orders/{id}' --id 1001
 python3 "${CLAUDE_SKILL_DIR}/scripts/role_matrix.py" --root "$ROOT" run --run "$RUN" --base "$BASE" --writes
+python3 "${CLAUDE_SKILL_DIR}/scripts/role_matrix.py" --root "$ROOT" run --run "$RUN" --base "$BASE" --writes --body "PUT /notes/{id}=.deep-qa/runs/$RUN/bodies/note.json"
 ```
 
 ## Candidates
