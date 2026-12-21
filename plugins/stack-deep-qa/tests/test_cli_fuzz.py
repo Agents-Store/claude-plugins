@@ -35,6 +35,7 @@ import termtext
 import tools
 from test_cli_cmd import Base, Seam, RUN, ESC, BEL
 from test_cli_discover import scope_text
+from test_cli_network import env_json
 
 setUpModule, tearDownModule = module_scrub_scope()                 # `importkit.signature` masks by the project's values: it needs a project
 
@@ -216,6 +217,34 @@ class GoRun(FuzzBase):
                 self.assertEqual(self.evidence(done["candidates"][0])["source"]["minimized"], minimized)
             else:
                 self.assertTrue(any("reproduced %d of 2" % passed in o["message"] for o in done["other"]))
+
+    def sandbox_target(self, up):
+        """The target says `network: sandbox`; `up` says whether the run's sandbox is up (its `env.json` names the two networks)."""
+        (self.root / ".deep-qa/scope.yml").write_text(scope_text(binary=False, network="sandbox"))
+        confirm_scope(self.root, RUN)
+        scan, default = "qa-%s_qa_scan" % RUN, "qa-%s_default" % RUN
+        if up:
+            (self.run_dir / "env.json").write_text(json.dumps(env_json()), encoding="utf-8")
+        return scan, default
+
+    def test_fuzz_and_the_image_probe_never_join_the_sandbox_networks(self):       # fix round 1: `active-scan` with mutated inputs stays on `--network none` whatever the field says
+        for up in (True, False):                                                    # the sandbox is not even needed: the fuzzer does not look at it
+            with self.subTest(sandbox_up=up):
+                shutil.rmtree(str(self.run_dir / "cli/fuzz"), ignore_errors=True)
+                (self.run_dir / "env.json").unlink(missing_ok=True)
+                self.seam.calls.clear()
+                self.seen.clear()
+                scan, default = self.sandbox_target(up)
+                self.script(GO_PASS, 0, [])
+                self.assertEqual(self.go(), 0, self.err.getvalue())
+                calls = [c for c in self.seam.calls if c.get("words") is not None]
+                self.assertIn(("version",), [c["words"] for c in calls])        # the image probe (`go version`) ran
+                self.assertTrue(any(any(a.startswith("-fuzz=") for a in c["words"]) for c in calls))      # and so did the fuzz call
+                for call in calls:
+                    self.assertEqual([call["inner"][i + 1] for i, word in enumerate(call["inner"]) if word == "--network"], ["none"], call["words"])
+                    for name in (scan, default):
+                        self.assertNotIn(name, " ".join(call["argv"]))
+                self.assertFalse([c for c in self.seam.calls if c["argv"][:3] == ["docker", "network", "inspect"]])      # nothing of the sandbox was even asked about
 
     def test_a_clean_run_is_a_result_with_no_crash_and_still_a_finished_one(self):
         self.script(GO_PASS, 0, [])

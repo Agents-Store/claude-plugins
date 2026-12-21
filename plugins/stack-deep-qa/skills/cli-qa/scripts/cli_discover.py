@@ -1528,7 +1528,7 @@ def tree_document(ctx: Ctx, tree: Tree, seconds: float) -> Dict[str, Any]:
 
 # ---------------------------------------------------------------- commands
 
-def _prepare(args: argparse.Namespace, root: Path, environ: Mapping[str, str], *, need_target: bool = True) -> Ctx:
+def _prepare(args: argparse.Namespace, root: Path, environ: Mapping[str, str], *, need_target: bool = True, sandbox_network: bool = True) -> Ctx:
     run_dir = cmdkit.need_run(root, args.run)
     lock = cmdkit.lock_or_stop()
     scope = cmdkit.need_scope(root)
@@ -1551,6 +1551,12 @@ def _prepare(args: argparse.Namespace, root: Path, environ: Mapping[str, str], *
     framework = getattr(args, "framework", None)
     if framework is not None and framework not in detect.CLI_DISCOVERY:
         raise Stop(2, "--framework is one of %s" % ", ".join(sorted(detect.CLI_DISCOVERY)))
+    network: Any = "none"
+    if launch is not None and launch.network == target_run.SANDBOX and sandbox_network:      # first: a target of the sandbox needs it up, and that is the answer (exit 2) before the image of its service is looked for
+        try:
+            network = target_run.sandbox_networks(root, args.run, runner=RUNNER, dry_run=bool(getattr(args, "dry_run", False)))
+        except target_run.Refused as exc:
+            raise Stop(2, plain_text(str(exc), 300))
     image: Optional[str] = None
     if launch is None:
         pass
@@ -1562,11 +1568,7 @@ def _prepare(args: argparse.Namespace, root: Path, environ: Mapping[str, str], *
     elif launch.binary is None:
         image = "sha256:" + "0" * 64                                            # a dry run shows the command; no container exists to read the image of
     ctx = Ctx(root, args.run, run_dir, launch, lock, environ, image, framework, cmdkit.flow_arg(getattr(args, "flow", None)), bool(getattr(args, "dry_run", False)))
-    if launch is not None and launch.network == target_run.SANDBOX:
-        try:
-            ctx.network = target_run.sandbox_networks(root, args.run, runner=RUNNER, dry_run=ctx.dry)
-        except target_run.Refused as exc:
-            raise Stop(2, plain_text(str(exc), 300))
+    ctx.network = network
     return ctx
 
 

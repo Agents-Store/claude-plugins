@@ -41,9 +41,10 @@ def fixture(name):
     return (FIX / name).read_text(encoding="utf-8")
 
 
-def scope_text(binary=True):
+def scope_text(binary=True, **extra):
     target = {"id": "cli-shopctl", "kind": "cli", "match": "shopctl", "env": "local", "classes": CLASSES, "run": ["shopctl"]}
     target.update({"binary": "dist/shopctl"} if binary else {"service": "shop"})
+    target.update(extra)
     doc = {"version": 1, "project": "acme-shop", "capability_level": "L0", "lease_budget_eur": 0, "third_party": [], "roles": [], "targets": [target]}
     return _DRAFT_HEADER + "\n" + scope_yaml.dumps(doc)
 

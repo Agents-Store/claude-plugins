@@ -1640,6 +1640,7 @@ def cmd_reset(args: argparse.Namespace) -> int:
     except publish.PublishError as exc:
         raise Exit(4, "cannot free the networks of the publisher: %s" % exc)
     _detach_relay(root, args.run)               # the Telegram relay too, when there is one (`tg_relay.py attach` joins it again)
+    remove_tool_containers(root, args.run)      # as `down` does: a canary, an authproxy or a `network: sandbox` TUI session on a project network would make the network removal below fail
     code, err = _compose_down(root, args.run)
     if code != 0:
         raise Exit(4, "docker compose down failed (exit %d): %s" % (code, _brief(err)))

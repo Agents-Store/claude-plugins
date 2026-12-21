@@ -1105,7 +1105,7 @@ def cmd_run(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
         plan.blobs = [words_blob(s.argv) for s in seeds_found if s.stdin is None][:MAX_SEEDS]
     else:
         plan.argvs = [list(s.argv) for s in seeds_found if s.stdin is None][:MAX_SEEDS]
-    ctx = cli_cmd._context(args, root, environ, role=ROLE)
+    ctx = cli_cmd._context(args, root, environ, role=ROLE, sandbox_network=False)        # always `--network none`, whatever the target's `network` field says
     began = time.monotonic()
     verdict, outcome, stats = Verdict(status="unsupported", why=unsupported or ""), cli_cmd.Outcome("not_run"), {}
     crash: Optional[Dict[str, Any]] = None

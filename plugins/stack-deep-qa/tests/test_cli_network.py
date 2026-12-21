@@ -32,9 +32,11 @@ DEFAULT = "qa-%s_default" % RUN
 CLASSES = ["observe", "mutate", "active-scan"]
 
 
-def scope_with(**extra):
+def scope_with(drop=(), **extra):
     target = {"id": "cli-shopctl", "kind": "cli", "match": "shopctl", "env": "local", "classes": CLASSES, "run": ["shopctl"], "binary": "dist/shopctl"}
     target.update(extra)
+    for key in drop:
+        del target[key]
     doc = {"version": 1, "project": "acme-shop", "capability_level": "L0", "lease_budget_eur": 0, "third_party": [], "roles": [], "targets": [target]}
     return _DRAFT_HEADER + "\n" + scope_yaml.dumps(doc)
 
@@ -299,6 +301,69 @@ class CliRuns(unittest.TestCase):
         self.assertEqual(ctx.network, [SCAN, DEFAULT])
         command = cli_discover.call_command(ctx, ["--help"])
         self.assertEqual([command[i + 1] for i, w in enumerate(command) if w == "--network"], [SCAN, DEFAULT])
+
+
+class ServiceTarget(unittest.TestCase):
+    """A `service` target (the project's own image) with `network: sandbox`: the sandbox is asked for FIRST, so a run with no sandbox, or a stopped one, is exit 2 with the sandbox reason - not exit 4 for a missing service container."""
+
+    def setUp(self):
+        self.lock = fixture_lock()
+        self.root = make_project(self, {".deep-qa/scope.yml": scope_with(drop=("binary",), service="shop", network="sandbox"), "src/app.py": "print(1)\n"})
+        self.run_dir = self.root / ".deep-qa/runs" / RUN
+        (self.run_dir / "cli").mkdir(parents=True)
+        confirm_scope(self.root, RUN)
+        self.seam = NetSeam()
+        self.seam.ps = "abcdef123456\n"                         # the service container exists: only the sandbox state differs between the cases
+        self.addCleanup(mock.patch.stopall)
+        mock.patch.object(cli_discover, "RUNNER", self.seam).start()
+        mock.patch.object(cmdkit, "ledger_note", lambda root, run, detail, surface: None).start()
+        mock.patch.object(provision.os, "fchown", lambda fd, uid, gid: None).start()
+
+    def main(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli_cmd.main(["--root", str(self.root), *args])
+        return code, out.getvalue(), err.getvalue()
+
+    def run_status(self):
+        return self.main("run", "--run", RUN, "--target", "cli:shopctl", "--input", "benign", "--repeat", "1", "--", "status")
+
+    def test_the_scope_is_a_service_target_on_the_sandbox(self):
+        launch = target_run.launch_of(cmdkit.need_scope(self.root), "cli:shopctl", root=self.root)
+        self.assertEqual((launch.binary, launch.service, launch.network), (None, "shop", target_run.SANDBOX))
+
+    def test_no_sandbox_is_exit_2_with_the_sandbox_reason(self):
+        self.seam.ps = ""                                         # and no service container either: the sandbox is still what is named
+        code, _out, err = self.run_status()
+        self.assertEqual(code, 2, err)
+        self.assertIn("network: sandbox", err)
+        self.assertIn("is not up", err)
+        self.assertNotIn("no container of the service", err)
+        self.assertEqual([c for c in self.seam.calls if c.get("words") is not None], [])
+
+    def test_a_sandbox_whose_containers_are_stopped_is_exit_2_with_the_sandbox_reason(self):
+        (self.run_dir / "env.json").write_text(json.dumps(env_json(stopped_at="2026-12-17T11:00:00Z")), encoding="utf-8")
+        self.seam.ps = ""                                         # `down` removed the containers
+        code, _out, err = self.run_status()
+        self.assertEqual(code, 2, err)
+        self.assertIn("network: sandbox", err)
+        self.assertIn("stopped", err)
+        self.assertNotIn("no container of the service", err)
+        self.assertEqual([c for c in self.seam.calls if c.get("words") is not None], [])
+
+    def test_a_dry_run_without_the_sandbox_is_exit_2_too(self):
+        code, _out, err = self.main("run", "--run", RUN, "--target", "cli:shopctl", "--input", "benign", "--repeat", "1", "--dry-run", "--", "status")
+        self.assertEqual(code, 2, err)
+        self.assertIn("is not up", err)
+
+    def test_with_the_sandbox_up_the_service_target_joins_its_networks(self):
+        (self.run_dir / "env.json").write_text(json.dumps(env_json()), encoding="utf-8")
+        code, _out, err = self.run_status()
+        self.assertEqual(code, 0, err)
+        calls = [c for c in self.seam.calls if c.get("words") is not None]
+        self.assertTrue(calls)
+        for call in calls:
+            self.assertEqual([call["inner"][i + 1] for i, word in enumerate(call["inner"]) if word == "--network"], [SCAN, DEFAULT])
 
 
 if __name__ == "__main__":

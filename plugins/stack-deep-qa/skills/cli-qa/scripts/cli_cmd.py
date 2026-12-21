@@ -380,8 +380,9 @@ def _incomplete(result: Result) -> bool:
 
 # ---------------------------------------------------------------- commands
 
-def _context(args: argparse.Namespace, root: Path, environ: Mapping[str, str], role: str = cli_discover.ROLE) -> "cli_discover.Ctx":
-    ctx = cli_discover._prepare(args, root, environ)
+def _context(args: argparse.Namespace, root: Path, environ: Mapping[str, str], role: str = cli_discover.ROLE, *, sandbox_network: bool = True) -> "cli_discover.Ctx":
+    """The context of a command. `sandbox_network=False` (the fuzz harness) keeps `--network none` whatever the target's `network` field says, and does not need the sandbox."""
+    ctx = cli_discover._prepare(args, root, environ, sandbox_network=sandbox_network)
     ctx.runner = _runner()
     ctx.role = role
     if not ctx.dry:

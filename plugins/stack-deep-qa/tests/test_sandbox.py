@@ -1649,6 +1649,41 @@ class Sandbox(unittest.TestCase):
         self.assertEqual(sandbox.remove_tool_containers(self.root, RUN, fake) >= 1, True)
         self.assertNotIn(["docker", "rm", "-f", "eeeeeeeeeeee"], fake.calls)
 
+    def test_reset_removes_the_tool_containers_before_compose_down(self):          # fix round 1: a leftover on a project network fails the network removal of `down`
+        tool = {"ID": "0123456789ab", "Names": "qa-%s-authproxy" % RUN, "State": "running", "Status": "Up", "Labels": "deep-qa.run=%s,deep-qa.tool=authproxy" % RUN}
+
+        class Leftover(FakeDocker):
+            """The tool container sits on a project network until it is removed; `compose down` fails while it does."""
+            def __init__(self, *a, **kw):
+                super().__init__(*a, **kw)
+                self.alive = True
+                self.events = []
+
+            def __call__(self, argv, **kw):
+                argv = [str(a) for a in argv]
+                if argv[:2] == ["docker", "ps"] and "label=deep-qa.run=%s" % RUN in argv and not any(a.startswith("label=com.docker.compose") for a in argv):
+                    self.calls.append(list(argv))
+                    return 0, (json.dumps(tool) if self.alive else ""), ""
+                if argv[:3] == ["docker", "rm", "-f"] and argv[3] == tool["ID"]:
+                    self.calls.append(list(argv))
+                    self.alive = False
+                    self.events.append("rm-tool")
+                    return 0, "", ""
+                if argv[:2] == ["docker", "compose"] and "down" in argv:
+                    self.events.append("down-while-tool-alive" if self.alive else "down")
+                    if self.alive:
+                        self.calls.append(list(argv))
+                        return 1, "", "network has active endpoints"
+                return super().__call__(argv, **kw)
+
+        fake = Leftover()
+        self.up(fake)
+        fake.alive, fake.events = True, []
+        rc, _, _ = self.run_cmd(fake, "reset", "--run", RUN)
+        self.assertEqual(rc, 0)
+        self.assertEqual(fake.events, ["rm-tool", "down"])
+        self.assertFalse(fake.alive)
+
     def test_down_removes_the_tool_containers_of_this_run_and_no_other(self):       # final review I4
         fake = self.with_ps(self.ps_rows())()
         self.up(fake)
