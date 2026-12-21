@@ -56,7 +56,7 @@ class Session(unittest.TestCase):
         with scanrun.session(self.root, RUN, STAGING, lock=LOCK, runner=None, tool="zap") as first:
             self.assertEqual(self.calls, ["start"])
             with self.assertRaises(cmdkit.Stop) as caught:
-                with scanrun.session(self.root, RUN, STAGING, lock=LOCK, runner=None, tool="nuclei"):
+                with scanrun.session(self.root, RUN, STAGING, lock=LOCK, runner=None, tool="hurl"):       # a light tool: the scanner lock is not what refuses it
                     self.fail("the second session must not start")
             self.assertEqual(caught.exception.code, 4)
             message = str(caught.exception)
@@ -66,7 +66,7 @@ class Session(unittest.TestCase):
             self.assertEqual(self.calls, ["start"])                                      # no second proxy start, no removal, no stop under the first scanner
             first.code = 0
         self.assertEqual(self.calls, ["start", "stop"])
-        with scanrun.session(self.root, RUN, STAGING, lock=LOCK, runner=None, tool="nuclei") as later:    # the lock ends with the session
+        with scanrun.session(self.root, RUN, STAGING, lock=LOCK, runner=None, tool="hurl") as later:    # the lock ends with the session
             later.code = 0
         self.assertEqual(self.calls, ["start", "stop", "start", "stop"])
 
@@ -82,7 +82,7 @@ class Session(unittest.TestCase):
             with scanrun.session(self.root, other, scanrun.Route("staging", egress.network_in(other), "http://x:3128",
                                                                  [egress.Allowed("shop.example.test", 80)]), lock=LOCK, runner=None, tool="nuclei") as two:
                 two.code = 0
-            with scanrun.session(self.root, RUN, SANDBOX, lock=LOCK, runner=None, tool="dalfox") as sandbox_one:   # no proxy, no lock
+            with scanrun.session(self.root, RUN, SANDBOX, lock=LOCK, runner=None, tool="hurl") as sandbox_one:   # no proxy, no lock
                 sandbox_one.code = 0
             one.code = 0
 
@@ -100,6 +100,8 @@ class Session(unittest.TestCase):
             time.sleep(60)
         """)
         holder = subprocess.Popen([sys.executable, "-c", code, str(path)], stdout=subprocess.PIPE, text=True)
+        self.addCleanup(holder.stdout.close)
+        self.addCleanup(holder.wait)
         self.addCleanup(holder.kill)
         self.assertEqual(holder.stdout.readline().strip(), "held")
         with self.assertRaises(cmdkit.Stop) as caught:
@@ -133,6 +135,154 @@ class Session(unittest.TestCase):
             self.assertEqual(victim.read_text(), "keep me\n", plant)
             self.assertFalse((self.root / "ghost.txt").exists(), plant)
         self.assertEqual(self.calls, [])
+
+    # ---- one heavy scanner at a time (plan 6, T8 (62))
+
+    def test_a_second_heavy_scanner_on_the_sandbox_route_is_refused_with_the_holder_named(self):
+        with mock.patch.object(scanrun, "_clock_hhmm", lambda: "17:05"):
+            with scanrun.session(self.root, RUN, SANDBOX, lock=LOCK, runner=None, tool="zap") as first:
+                with self.assertRaises(cmdkit.Stop) as caught:
+                    with scanrun.session(self.root, RUN, SANDBOX, lock=LOCK, runner=None, tool="nuclei"):
+                        self.fail("the second scanner must not start")
+                self.assertEqual(caught.exception.code, 4)
+                self.assertEqual(str(caught.exception), "another scanner (zap, started 17:05) holds this run; wait or stop it")
+                self.assertEqual(self.calls, [])                                          # no container removed under the first scanner, no proxy touched
+                first.code = 0
+        with scanrun.session(self.root, RUN, SANDBOX, lock=LOCK, runner=None, tool="nuclei") as later:          # the lock ended with the first
+            later.code = 0
+
+    def test_every_heavy_scanner_takes_the_lock_on_both_routes_and_the_light_ones_do_not(self):
+        for route in (SANDBOX, STAGING):
+            for heavy in ("zap", "nuclei", "schemathesis", "cats", "dalfox"):
+                with self.subTest(route=route.kind, tool=heavy):
+                    with scanrun.session(self.root, RUN, route, lock=LOCK, runner=None, tool=heavy) as one:
+                        with self.assertRaises(cmdkit.Stop) as caught:
+                            with scanrun.session(self.root, RUN, SANDBOX, lock=LOCK, runner=None, tool="dalfox"):
+                                self.fail("must not start")
+                        self.assertIn("another scanner (%s, started " % heavy, str(caught.exception))
+                        one.code = 0
+        with scanrun.session(self.root, RUN, SANDBOX, lock=LOCK, runner=None, tool="zap") as scanner:
+            for light in ("hurl", "curl", "role-matrix"):
+                with scanrun.session(self.root, RUN, SANDBOX, lock=LOCK, runner=None, tool=light) as free:         # Hurl and the matrix are free
+                    free.code = 0
+            scanner.code = 0
+
+    def test_the_heavy_tools_are_the_names_the_wrappers_use(self):
+        import api_cmd
+        import dast_cmd
+        import nuclei_cmd
+        import zap_cmd
+        self.assertEqual(scanrun.HEAVY_TOOLS, {zap_cmd.ZAP_TOOL, nuclei_cmd.NUCLEI_TOOL, api_cmd.SCHEMATHESIS_TOOL, api_cmd.CATS_TOOL,
+                                               dast_cmd.DALFOX_TOOL})
+        self.assertNotIn(api_cmd.HURL_TOOL, scanrun.HEAVY_TOOLS)
+
+    def test_the_lock_is_per_run_so_two_runs_can_scan_in_parallel(self):
+        other = "20261209-101500-beef"
+        (self.root / ".deep-qa/runs" / other).mkdir(parents=True)
+        with scanrun.session(self.root, RUN, SANDBOX, lock=LOCK, runner=None, tool="zap") as one:
+            with scanrun.session(self.root, other, scanrun.Route("sandbox", "container:qa-%s-fwd" % other, None), lock=LOCK, runner=None,
+                                 tool="zap") as two:
+                two.code = 0
+            one.code = 0
+
+    def test_the_lock_is_released_when_the_session_ends_even_after_a_failure(self):
+        with self.assertRaises(RuntimeError):
+            with scanrun.session(self.root, RUN, SANDBOX, lock=LOCK, runner=None, tool="zap"):
+                raise RuntimeError("boom")
+        with self.assertRaises(KeyboardInterrupt):
+            with scanrun.session(self.root, RUN, STAGING, lock=LOCK, runner=None, tool="nuclei"):
+                raise KeyboardInterrupt()
+        with mock.patch.object(scanrun.egress, "start", side_effect=egress.EgressError("no image")):
+            with self.assertRaises(cmdkit.Stop):                                          # a proxy that does not start leaves the scanner lock free too
+                self.run_session(STAGING, 0)
+        with scanrun.session(self.root, RUN, SANDBOX, lock=LOCK, runner=None, tool="zap") as again:
+            again.code = 0
+        with mock.patch.object(scanrun.sandbox, "remove_tool_containers", side_effect=OSError("the listing broke")):
+            with self.assertRaises(OSError):
+                self.run_session(SANDBOX, 124)
+        with scanrun.session(self.root, RUN, SANDBOX, lock=LOCK, runner=None, tool="zap") as again:
+            again.code = 0
+
+    def test_a_second_scanner_does_not_wait_for_a_staging_proxy_it_cannot_have(self):
+        with scanrun.session(self.root, RUN, STAGING, lock=LOCK, runner=None, tool="zap") as first:
+            with self.assertRaises(cmdkit.Stop) as caught:
+                with scanrun.session(self.root, RUN, STAGING, lock=LOCK, runner=None, tool="nuclei"):
+                    self.fail("must not start")
+            self.assertIn("another scanner (zap, started ", str(caught.exception))          # the scanner lock answers first, with the scanner's name
+            self.assertEqual(self.calls, ["start"])
+            first.code = 0
+
+    def _hold_in_a_process(self, content):
+        import subprocess
+        import sys
+        import textwrap
+        path = self.root / ".deep-qa/runs" / RUN / "scanner.lock"
+        code = textwrap.dedent("""
+            import fcntl, os, sys, time
+            fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            os.write(fd, sys.argv[2].encode())
+            print("held", flush=True)
+            time.sleep(60)
+        """)
+        holder = subprocess.Popen([sys.executable, "-c", code, str(path), content], stdout=subprocess.PIPE, text=True)
+        self.addCleanup(holder.stdout.close)
+        self.addCleanup(holder.wait)
+        self.addCleanup(holder.kill)
+        self.assertEqual(holder.stdout.readline().strip(), "held")
+        return holder, path
+
+    def test_a_lock_held_by_another_process_names_its_holder_and_a_killed_holder_frees_it(self):
+        holder, path = self._hold_in_a_process("cats 09:30\n")
+        with self.assertRaises(cmdkit.Stop) as caught:
+            with scanrun.session(self.root, RUN, SANDBOX, lock=LOCK, runner=None, tool="zap"):
+                self.fail("must not start")
+        self.assertEqual(str(caught.exception), "another scanner (cats, started 09:30) holds this run; wait or stop it")
+        holder.kill()                                                                     # any signal: the kernel drops a flock with its process
+        holder.wait()
+        self.assertTrue(path.is_file())                                                   # the file is left behind, and a leftover file is not a holder
+        with scanrun.session(self.root, RUN, SANDBOX, lock=LOCK, runner=None, tool="zap") as free:
+            free.code = 0
+
+    def test_a_holder_line_that_is_not_a_tool_and_a_time_is_never_echoed(self):
+        self._hold_in_a_process("\x1b[31mevil tool\nsecret-value-123 99:99\n")
+        with self.assertRaises(cmdkit.Stop) as caught:
+            with scanrun.session(self.root, RUN, SANDBOX, lock=LOCK, runner=None, tool="zap"):
+                self.fail("must not start")
+        self.assertEqual(str(caught.exception), "another scanner (unknown) holds this run; wait or stop it")
+
+    def test_a_planted_scanner_lock_file_is_refused_with_exit_4_and_nothing_is_written_through_it(self):
+        victim = self.root / "victim.txt"
+        victim.write_text("keep me\n")
+        lock = self.root / ".deep-qa/runs" / RUN / "scanner.lock"
+        for plant in ("link", "dangling", "folder"):
+            if lock.is_symlink() or lock.is_file():
+                lock.unlink()
+            elif lock.is_dir():
+                lock.rmdir()
+            if plant == "link":
+                os.symlink(str(victim), str(lock))
+            elif plant == "dangling":
+                os.symlink(str(self.root / "ghost.txt"), str(lock))
+            else:
+                lock.mkdir()
+            with self.assertRaises(cmdkit.Stop) as caught:
+                with scanrun.session(self.root, RUN, SANDBOX, lock=LOCK, runner=None, tool="zap"):
+                    self.fail("must not start")
+            self.assertEqual(caught.exception.code, 4, plant)
+            self.assertIn("lock", str(caught.exception), plant)
+            self.assertEqual(victim.read_text(), "keep me\n", plant)
+            self.assertFalse((self.root / "ghost.txt").exists(), plant)
+
+    def test_the_holder_file_records_the_tool_and_the_utc_start_time(self):
+        with mock.patch.object(scanrun, "_clock_hhmm", lambda: "08:07"):
+            with scanrun.session(self.root, RUN, SANDBOX, lock=LOCK, runner=None, tool="dalfox") as live:
+                self.assertEqual((self.root / ".deep-qa/runs" / RUN / "scanner.lock").read_text(), "dalfox 08:07\n")
+                live.code = 0
+        import re
+        self.assertRegex(scanrun._clock_hhmm(), r"^\d\d:\d\d$")
+        self.assertEqual(scanrun._clock_hhmm(), __import__("time").strftime("%H:%M", __import__("time").gmtime()))
+
 
     def test_a_normal_staging_run_stops_the_proxy_and_removes_no_container(self):
         self.run_session(STAGING, 0)

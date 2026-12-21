@@ -40,6 +40,8 @@ that the guard does not allow, is refused with exit 4 before anything starts. Th
 the run ends, even when it fails. A run that the guard stops at its timeout (exit 124) also removes the run's ZAP container, by
 the labels `deep-qa.run=<run>` and `deep-qa.tool=zap`, never by name or without a filter.
 
+ZAP is a heavy scanner: it holds `runs/<run>/scanner.lock` for the whole run, on the sandbox route too, so a second heavy scanner of the run (Nuclei, Schemathesis, CATS, dalfox, another ZAP) exits 4 with `another scanner (zap, started 17:05) holds this run; wait or stop it`. The lock is per run, and a dry run takes none.
+
 ## Facts checked at the pin
 
 | What | Value |

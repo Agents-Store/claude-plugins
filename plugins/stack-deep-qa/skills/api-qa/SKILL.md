@@ -185,7 +185,7 @@ candidate is not replayed, because a role token in it would not reproduce the re
 
 | Script | 0 | 2 | 3 | 4 | 5 | 125 |
 |---|---|---|---|---|---|---|
-| `api_cmd.py` | the tool ran (its own exit code is in the printed JSON) | usage, bad role or file, bad `--target` | the guard asks for an approval | no route to the target (not a sandbox port, the guard does not allow the host, an IP literal), a tool with no proxy option for a staging host, tool or image missing, a refused Hurl file, the egress proxy did not start | bad state | the guard refused to start |
+| `api_cmd.py` | the tool ran (its own exit code is in the printed JSON) | usage, bad role or file, bad `--target` | the guard asks for an approval | no route to the target (not a sandbox port, the guard does not allow the host, an IP literal), a tool with no proxy option for a staging host, tool or image missing, a refused Hurl file, the egress proxy did not start, another heavy scanner (`schemathesis` or `cats`) holds the run | bad state | the guard refused to start |
 | `api_results.py candidates` | written | usage, folder outside `api/` | | | no input could be read | |
 | `api_results.py replay` | printed | usage, a candidate that cannot be replayed safely | | | | |
 | `role_matrix.py` | built, recorded, shown, run, checked | usage, no cell, a base or role that cannot be used | | a failed reset, a missing image, a write check off the sandbox | a damaged matrix | the guard's code for a cell (124-127) |

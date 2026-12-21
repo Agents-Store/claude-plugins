@@ -797,6 +797,22 @@ class Outcome(Replay):
             self.assertEqual([c[0] for c in self.egress_calls], ["start", "stop"])
             self.assertEqual(self.order, ["rm", "stop"] if rows else ["stop"])
 
+    def test_a_replay_that_starts_a_scanner_takes_the_lock_of_the_run(self):                # plan 6, T8 (62): ZAP, Nuclei and dalfox replays are heavy scanners too
+        cid = self.zap_candidate(uri=BASE + "/rest/products/1")
+        fd = scanrun._hold_scanner(self.root, RUN, "nuclei")
+        self.addCleanup(lambda: scanrun.locking.release(fd) if fd is not None else None)
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err):
+            rc, _ = self.replay(cid)
+        self.assertEqual(rc, 4)
+        self.assertIn("another scanner (nuclei, started ", err.getvalue())
+        self.assertEqual([a for a in self.seen if any(w.endswith("qa_guard.py") for w in a[:3])], [])      # no guard command: nothing started
+        scanrun.locking.release(fd)
+        fd = None
+        self.assertEqual(self.replay(cid)[0], 0)                                                 # and the lock is free again once the holder ended
+        again = scanrun._hold_scanner(self.root, RUN, "zap")                                     # the replay released its own
+        scanrun.locking.release(again)
+
     def test_a_runner_that_raises_still_removes_the_container_and_the_proxy(self):
         self.explode = True
         self.engine_rows = [{"ID": "0123456789ab", "Names": "x", "Labels": "deep-qa.run=%s,deep-qa.tool=zap" % RUN}]

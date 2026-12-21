@@ -322,6 +322,55 @@ class Api(ApiBase):
         for command in (hurl, self.st()):
             self.assertEqual(self.main(*command, status=125)[0], 125, command[0])
 
+    def hold_scanner(self, tool="zap"):
+        fd = scanrun._hold_scanner(self.root, RUN, tool)
+        state = [fd]
+
+        def let_go():
+            if state:
+                scanrun.locking.release(state.pop())
+        self.addCleanup(let_go)
+        return let_go
+
+    def cats(self, *extra):
+        return ("cats", "--run", RUN, "--service", "web", "--port", "3000", "--spec", "openapi.json", *extra)
+
+    def test_a_second_heavy_scanner_on_the_sandbox_route_is_refused_with_the_holder_named(self):          # plan 6, T8 (62): Schemathesis and CATS
+        with mock.patch.object(scanrun, "_clock_hhmm", lambda: "17:05"):
+            let_go = self.hold_scanner("zap")
+        with mock.patch.object(api_cmd.provision, "release_path", lambda *a, **k: CATS_BIN):
+            for command in (self.st(), self.cats()):
+                err = io.StringIO()
+                self.seen.clear()
+                with mock.patch("sys.stderr", err):
+                    rc, _ = self.main(*command)
+                self.assertEqual(rc, 4, command[0])
+                self.assertIn("another scanner (zap, started 17:05) holds this run; wait or stop it", err.getvalue(), command[0])
+                self.assertEqual([a for a in self.seen if any(w.endswith("qa_guard.py") for w in a[:3])], [], command[0])
+                self.assertEqual(self.main(*command, "--dry-run")[0], 0, command[0])         # a dry run takes no lock
+            let_go()
+            for command in (self.st(), self.cats()):
+                self.assertEqual(self.main(*command)[0], 0, command[0])
+
+    def test_the_lock_is_released_when_the_wrapper_ends_even_after_a_failure(self):                      # plan 6, T8 (62)
+        with mock.patch.object(api_cmd.provision, "release_path", lambda *a, **k: CATS_BIN):
+            for command in (self.st(), self.cats()):
+                for status in (125, 124, 3):
+                    self.main(*command, status=status)
+                    fd = scanrun._hold_scanner(self.root, RUN, "zap")                        # free again after a refusal, a timeout and a result
+                    scanrun.locking.release(fd)
+                with mock.patch.object(api_cmd, "_launch", side_effect=OSError("the runner broke")):
+                    self.assertEqual(self.main(*command)[0], 5)
+                fd = scanrun._hold_scanner(self.root, RUN, "zap")
+                scanrun.locking.release(fd)
+
+    def test_hurl_runs_while_a_scanner_holds_the_lock(self):                                       # plan 6, T8 (62): Hurl and the matrix are light
+        self.hold_scanner("zap")
+        rc, out = self.main("hurl", "--run", RUN, "--target", BASE + "/", "--file", "ok.hurl")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(json.loads(out)["exit"], 0)
+        self.assertTrue([a for a in self.seen if any(w.endswith("qa_guard.py") for w in a[:3])])      # it reached the guard: nothing refused it
+
     def test_cats_skips_payload_bomb_fuzzers_and_masks_auth(self):
         argv = self.dry("cats", "--run", RUN, "--service", "web", "--port", "3000", "--spec", "openapi.json",
                         "--role", "alice")

@@ -6,6 +6,9 @@
 The plan always ends with two reports: `report.json` (the `traditional-json-plus` template, with every request and
 response) and `report.sarif.json` (`sarif-json`). `dast_import.py` turns them into `DAST-` candidates.
 
+ZAP is a heavy scanner: `scanrun.session` holds `runs/<run>/scanner.lock` for the whole run on every route (sandbox included), and a second heavy
+scanner of the run exits 4 ("another scanner (nuclei, started 17:05) holds this run; wait or stop it"); a dry run takes no lock.
+
 The network is the control, the guard the door. The one `qa_guard.py run` carries `--target URL --class active-scan
 --surface security` (ZAP is always `active-scan`: even a passive plan crawls), and the plan names that origin only: its
 context, its OpenAPI import (`targetUrl` is the guarded target whatever the spec's `servers` say) and its GraphQL endpoint

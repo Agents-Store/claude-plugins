@@ -32,6 +32,10 @@ Every tool container carries the run and tool labels (`deep-qa.run=<run>`, `deep
 guard gets `--timeout` a little under the runner's so a timeout stops the container, and a run that ends in exit 124, or in which the
 runner raised, removes the run's container of that tool before the egress proxy and its networks go (`scanrun.session`).
 
+Schemathesis and CATS are heavy scanners: `scanrun.session` holds `runs/<run>/scanner.lock` for the whole run on every route, so a second heavy
+scanner of the run (ZAP, Nuclei, dalfox included) exits 4 ("another scanner (zap, started 17:05) holds this run; wait or stop it"). Hurl is light and
+takes no scanner lock; a dry run takes none either.
+
 Exit codes: 0 the tool ran (its own exit code is in the printed JSON), 2 usage, 3 / 4 / 124 / 125 / 126 / 127 the
 guard did not run the tool, 4 also a refused Hurl file, a target with no route, a tool with no proxy option, an installed tool or
 sandbox that is missing, 5 bad state.

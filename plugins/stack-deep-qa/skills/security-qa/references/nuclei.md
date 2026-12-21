@@ -45,6 +45,8 @@ when the run ends, even when it fails; a guard timeout also removes the run's Nu
 and `deep-qa.tool=nuclei`, before the proxy. A host that is an IP literal, or that the guard does not allow, is refused with
 exit 4 before anything starts.
 
+Nuclei is a heavy scanner: it holds `runs/<run>/scanner.lock` for the whole run, on the sandbox route too, so a second heavy scanner of the run exits 4 with `another scanner (nuclei, started 17:05) holds this run; wait or stop it` (the name and the time are the holder's). The lock is per run, and a dry run takes none.
+
 The other protocols of Nuclei (DNS, TCP, SSL, WHOIS, code, JavaScript) do not use an HTTP proxy, so `-pt http` runs HTTP templates
 only; `-ni` removes the interactsh callback server, so no out-of-band request is sent.
 

@@ -11,6 +11,9 @@ archive unpacked once). `-duc` stops the update check and the template install, 
 out-of-band callback leaves Docker), `-pt http` runs HTTP templates only (the other protocols do not use the proxy), and no flag
 that fetches a template, uploads a result or calls an AI service is ever passed.
 
+Nuclei is a heavy scanner: `scanrun.session` holds `runs/<run>/scanner.lock` for the whole run on every route (sandbox included), and a second heavy
+scanner of the run exits 4 ("another scanner (zap, started 17:05) holds this run; wait or stop it"); a dry run takes no lock.
+
 The network is the control, the guard the door. The one `qa_guard.py run` carries `--target URL --class active-scan --surface
 security`, and Nuclei is given that origin and no other:
 

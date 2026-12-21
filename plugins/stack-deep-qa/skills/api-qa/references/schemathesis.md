@@ -17,6 +17,8 @@ sandbox's published ports takes the route above. Any other host goes through `sc
 egress proxy for exactly that `host:port`, and the container joins `qa-<run>_egress_in` with `--proxy http://qa-<run>-egress:3128`. The
 schema fetched by `--spec-path` goes through the same proxy. The proxy and its two networks are removed when the run ends, after the
 tool's container. `--dry-run` shows the command and starts nothing.
+
+Schemathesis (and CATS) is a heavy scanner: it holds `runs/<run>/scanner.lock` for the whole run, on the sandbox route too, so a second heavy scanner of the run exits 4 with `another scanner (zap, started 17:05) holds this run; wait or stop it` (exit 4 and no container). Hurl and the role matrix are light and never take it; a scanner and a role run on one key share that key's rate limit. A dry run takes no lock.
 `--spec` names a file inside the project (a file elsewhere is refused with exit 2: copy it into the project first, for example under `.deep-qa/`): it is mounted read-only and
 `invocation.json` records its path relative to the project, which a later `--spec` resolves to the same file. `--spec-path` is where the app serves
 its schema (`/openapi.json`) and is recorded as `spec_path`, never beside `spec`.

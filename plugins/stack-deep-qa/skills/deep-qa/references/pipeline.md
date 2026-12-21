@@ -82,6 +82,8 @@ The surface skills run the flows under the roles in `scope.yml`. Every action ab
 through `qa_guard.py run`; actions outside it (browser, device, bot) are counted with
 `ledger append --event actions`. Evidence goes under `evidence/` of the run.
 
+**One heavy scanner per run.** ZAP, Nuclei, Schemathesis, CATS and dalfox (and `dast_cmd.py replay` when it starts one of them) take an exclusive lock on `runs/<run>/scanner.lock` for the whole of their run, on every route, the sandbox included. A second heavy scanner of the same run exits 4 with `another scanner (zap, started 17:05) holds this run; wait or stop it` and starts nothing, so the explorers run them one after the other. The lock is the kernel's (`flock`): it is per run, so two runs on one machine can scan in parallel, a wrapper killed by any signal frees it, and a leftover file with no live lock is not a holder. Hurl, the role matrix and `curl` are light and never take it; a heavy scanner and a role run on one key share that key's rate limit, so read the share of `429` answers before you raise a rate. A dry run takes no lock.
+
 ## 7. Verification
 
 A finding is accepted after it reproduces from a clean state at least 2 times out of 3 and after an

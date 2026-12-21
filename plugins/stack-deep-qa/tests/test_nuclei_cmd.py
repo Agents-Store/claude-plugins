@@ -294,6 +294,38 @@ class Nuclei(unittest.TestCase):
         tail = self.tail(argv)
         return tail[tail.index(IMAGE) + 1:]
 
+    def hold_scanner(self, tool="zap"):
+        fd = scanrun._hold_scanner(self.root, RUN, tool)
+        state = [fd]
+
+        def let_go():
+            if state:
+                scanrun.locking.release(state.pop())
+        self.addCleanup(let_go)
+        return let_go
+
+    def test_a_second_heavy_scanner_on_the_sandbox_route_is_refused_with_the_holder_named(self):          # plan 6, T8 (62)
+        with mock.patch.object(scanrun, "_clock_hhmm", lambda: "17:05"):
+            let_go = self.hold_scanner("zap")
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err):
+            rc, _ = self.main(*self.nuclei())
+        self.assertEqual(rc, 4)
+        self.assertIn("another scanner (zap, started 17:05) holds this run; wait or stop it", err.getvalue())
+        self.assertEqual([a for a in self.seen if any(w.endswith("qa_guard.py") for w in a[:3])], [])
+        self.assertEqual(self.main(*self.nuclei(), dry=True)[0], 0)                       # a dry run takes no lock
+        let_go()
+        self.assertEqual(self.main(*self.nuclei())[0], 0)
+
+    def test_the_lock_is_released_when_the_wrapper_ends_even_after_a_failure(self):                      # plan 6, T8 (62)
+        for how, status, explode in (("a guard refusal", 125, False), ("a runner that raises", 0, True), ("a timeout", 124, False)):
+            self.explode, self.guard_status = explode, status
+            self.assertNotEqual(self.main(*self.nuclei())[0], 0, how)
+            fd = scanrun._hold_scanner(self.root, RUN, "zap")
+            scanrun.locking.release(fd)
+        self.explode, self.guard_status = False, 0
+        self.assertEqual(self.main(*self.nuclei())[0], 0)
+
     def run_ok(self, *extra, **kw):
         rc, out = self.main(*self.nuclei(*extra, **kw))
         self.assertEqual(rc, 0, out)

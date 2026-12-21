@@ -664,6 +664,44 @@ class Zap(unittest.TestCase):
         self.assertEqual(rc, 5)                                       # an OSError of the runner is a state error
         self.assertEqual(self.order, ["rm", "stop"])
 
+    def hold_scanner(self, tool="nuclei"):
+        """Another heavy scanner of this run, in this process: a second open file description of the same lock file is refused like another process.
+        Returns the function that lets go (once)."""
+        fd = scanrun._hold_scanner(self.root, RUN, tool)
+        state = [fd]
+
+        def let_go():
+            if state:
+                scanrun.locking.release(state.pop())
+        self.addCleanup(let_go)
+        return let_go
+
+    def test_a_second_heavy_scanner_on_the_sandbox_route_is_refused_with_the_holder_named(self):          # plan 6, T8 (62)
+        with mock.patch.object(scanrun, "_clock_hhmm", lambda: "17:05"):
+            let_go = self.hold_scanner("nuclei")
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err):
+            rc, _ = self.main(*self.zap())                                                # the sandbox route: a loopback port of the run
+        self.assertEqual(rc, 4)
+        self.assertIn("another scanner (nuclei, started 17:05) holds this run; wait or stop it", err.getvalue())
+        self.assertEqual([a for a in self.seen if a[:3] != ["docker", "image", "inspect"]], [])      # nothing was started and nothing removed
+        self.assertEqual(self.notes, [])                                                  # a refused start is not an attempt of ZAP
+        self.assertEqual(self.main(*self.zap(), dry=True)[0], 0)                          # a dry run takes no lock and starts nothing
+        let_go()
+        self.assertEqual(self.main(*self.zap())[0], 0)                                    # the holder let go: the run goes ahead
+
+    def test_the_lock_is_released_when_the_wrapper_ends_even_after_a_failure(self):                      # plan 6, T8 (62)
+        for how in ("a guard refusal", "a runner that raises", "a timeout"):
+            self.explode = how == "a runner that raises"
+            self.guard_status = {"a guard refusal": 125, "a timeout": 124}.get(how, 0)
+            rc, _ = self.main(*self.zap())
+            self.assertNotEqual(rc, 0, how)
+            fd = scanrun._hold_scanner(self.root, RUN, "nuclei")                         # free again: a second scanner can take it
+            scanrun.locking.release(fd)
+        self.explode = False
+        self.guard_status = 0
+        self.assertEqual(self.main(*self.zap())[0], 0)
+
     def test_a_normal_staging_run_removes_no_container_but_stops_the_proxy(self):
         judge = mock.Mock()
         judge.decide.return_value = mock.Mock(verdict="allow", target_id="staging")
