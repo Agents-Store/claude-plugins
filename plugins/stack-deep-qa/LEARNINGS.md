@@ -987,3 +987,15 @@ TG section 11 and the carries to task 20, one row each (`settled` = answered and
 - **Raw output is scrubbed before it is kept:** the quarantine copy of a call's output held a value the server echoed; it is now scrubbed by value like everything else. Any test that claims "no file holds the value" must search the quarantine folder too.
 - **A test that was not run bit later:** changing which network a helper container may join broke an older refusal test in another module that only a full run showed. Run the modules that mention the touched admission rule, not only the ones of the changed feature.
 - **Still open (UNVERIFIED):** the Inspector through the forwarder against a real server (each request closes its connection; a long streamed answer is piped but not seen), and an HTTP SSRF probe against a real service.
+
+## 2026-12-21 — qa-guard: the guard reads the method of an HTTP client and every URL scheme
+
+**Problem:** `run --class observe -- curl -X DELETE <url>` was allowed (no HTTP client had a row), an `ftp://` or `sftp://` word of a command was never judged against the scope, and a refused encoded slash only said that the target was unparseable.
+**Fix:**
+- `curl`, `wget`, `http`, `https`, `xh` and `httpie` have rows with the floor `observe` and a reader (`tools.http_client_class`) that raises the class to `mutate` for a write method, a body, a configuration file or a command it cannot read. The names are not in the hook's `DEV_TOOLS` (the hook must not ask about a plain `curl`), so the guard's table is the hook's two sets plus `tools.HTTP_CLIENTS`; `docker run <shell> curl ...` stays a shell (the `_docker` exception covers the client names).
+- Any `scheme://host` word is judged by its host like an `http://` URL; `file://` is refused; a URL with no host is not judged. Keep the generic start rule linear (it is tried once per run of scheme characters).
+- `target-unparseable` carries a `detail` (a fixed phrase naming the cause), and an `argv-out-of-scope` refusal carries it as `argument_detail`. Never put the target's own text in it.
+- The IPv6 loopback needed no code: a `host` target `::1` already matches `http://[::1]:PORT/`; only the scope line was undocumented.
+- Ruling D1: `observe` refuses a write over a plain client, so a wrong-method probe against production needs a class above `observe`, which production refuses without approval.
+**Root cause:** The class check covered only the tools in the table, and the table held scanners and developer tools, not the clients an agent reaches for first.
+**Severity:** Major

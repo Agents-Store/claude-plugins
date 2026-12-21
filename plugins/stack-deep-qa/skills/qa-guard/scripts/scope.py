@@ -74,10 +74,14 @@ class Decision:
     reason: str
     target_id: Optional[str]
     env: Optional[str]
+    detail: Optional[str] = None            # the cause of a `target-unparseable` refusal, a fixed phrase (never the target's text); absent from the JSON otherwise
 
     def to_json(self) -> dict:
-        return {"verdict": self.verdict, "reason": self.reason,
-                "target_id": self.target_id, "env": self.env}
+        out = {"verdict": self.verdict, "reason": self.reason,
+               "target_id": self.target_id, "env": self.env}
+        if self.detail is not None:
+            out["detail"] = self.detail
+        return out
 
 
 # ---------------------------------------------------------------- scope matching
@@ -140,8 +144,8 @@ def decide(scope: Optional[Scope], target: str, action_class: str, *,
         return Decision("deny", "scope-missing", None, None)
     try:
         parsed = _parse_target(target)
-    except TargetError:
-        return Decision("deny", "target-unparseable", None, None)
+    except TargetError as exc:
+        return Decision("deny", "target-unparseable", None, None, str(exc))
     matched = [t for t in scope.targets if _target_matches(t, parsed)]
     if not matched:
         if is_third_party(scope, target):

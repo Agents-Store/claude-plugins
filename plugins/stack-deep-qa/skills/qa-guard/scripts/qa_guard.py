@@ -468,6 +468,25 @@ def _mitm_context(judge: Judge) -> Optional[tools.MitmContext]:
     return tools.MitmContext(str(judge.root), judge.run_id, _scope_origins(scope))
 
 
+_SCHEME_WORD_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*)://(.*)", re.DOTALL)
+_SCOPE_SCHEMES = ("http", "https", "ws", "wss")
+
+
+def _judged_candidate(candidate: str) -> Tuple[Optional[str], Optional[str]]:
+    """`(the text to judge, a refusal reason)` for one URL of the command line. A URL of another scheme (`ftp://`, `sftp://`, `ldap://`, `smb://`, ...) is judged by its host, as an `http://` URL
+    with the same host and port is; `file://` is refused (`unsupported-scheme`: it reads this machine's files, which no scope line covers); a URL with no host (`unix:///path`, `ftp://`) names
+    no network host and is not judged."""
+    found = _SCHEME_WORD_RE.fullmatch(candidate)
+    if found is None or found.group(1).lower() in _SCOPE_SCHEMES:
+        return candidate, None
+    if found.group(1).lower() == "file":
+        return None, "unsupported-scheme"
+    rest = found.group(2)
+    if not rest or rest[0] in "/?#":
+        return None, None
+    return "http://" + rest, None
+
+
 def _gate(judge: Judge, cmd: Sequence[str], target: str, cls: str) -> Tuple[Optional[Dict[str, Any]], Optional[Decision]]:
     """`(refusal, None)` when the command may not start, else `(None, the allowing decision)`."""
     if cls not in CLASSES:
@@ -489,10 +508,19 @@ def _gate(judge: Judge, cmd: Sequence[str], target: str, cls: str) -> Tuple[Opti
     for index, candidate in _argv_targets(cmd):
         if candidate in own_proxy:               # the run's own proxy is infrastructure the wrapper started, not a target
             continue
-        inner = judge.decide(candidate, cls)
-        if inner.verdict != "allow":
+        judged, why = _judged_candidate(candidate)
+        if why is not None:
             return {"verdict": "deny", "reason": "argv-out-of-scope", "argument": redact_text(candidate),
-                    "argument_index": index, "argument_reason": inner.reason}, None
+                    "argument_index": index, "argument_reason": why}, None
+        if judged is None:
+            continue
+        inner = judge.decide(judged, cls)
+        if inner.verdict != "allow":
+            refusal = {"verdict": "deny", "reason": "argv-out-of-scope", "argument": redact_text(candidate),
+                       "argument_index": index, "argument_reason": inner.reason}
+            if inner.detail is not None:
+                refusal["argument_detail"] = inner.detail
+            return refusal, None
     return None, decision
 
 

@@ -126,7 +126,7 @@ A draft that detects an MCP endpoint served by a route of a web app writes `tran
 
 The guard judges the host a client would really reach. A target string is normalised first: host
 in lower case, a trailing dot dropped, IDNA converted, IPv4-mapped IPv6 unwrapped. It is refused
-(`target-unparseable`) when it holds a backslash, whitespace or a control character, a path with
+(`target-unparseable`; the decision carries a `detail` that names the cause) when it holds a backslash, whitespace or a control character, a path with
 dot segments, encoded separators, a `;` or an encoded percent sign (`%25`), or a numeric host that is not a plain IP address. Userinfo
 (`https://good.example.test@evil.example.test`) is ignored when choosing the host.
 
@@ -134,7 +134,7 @@ dot segments, encoded separators, a `;` or an encoded percent sign (`%25`), or a
   continue it at a `/` boundary (`/api` covers `/api/orders`, not `/apix`). No query, fragment or
   credentials in the match.
 - `host`: the exact host name, any scheme and port; `*.example.test` covers subdomains only, never
-  the bare domain and never an IP address.
+  the bare domain and never an IP address. The IPv6 loopback is a host target too: `match: "::1"` (or `"[::1]"`) covers `http://[::1]:8080/` and every other port.
 - `cidr`: IP literals inside the range (IPv4 or IPv6).
 - `app`, `bot`, `mcp`, `cli`: written as `app:com.example.shop`, `bot:@shopbot`, `mcp:name`,
   `cli:name` in a target argument; a bot name starts with `@` and compares without case. For an `app` the

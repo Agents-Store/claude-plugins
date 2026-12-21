@@ -135,8 +135,12 @@ writes an `action.refused` entry, when:
   or name nobody listed ends nothing, and `wait-for-*` is a subcommand like any other. Also named: an inline `ANDROID_SERIAL=` (when it holds a dot or a colon) and `ADB_SERVER_SOCKET=tcp:HOST:PORT` (a `tcp:[` value is always a target: everything up to the closing bracket is the host, a zone id such as `%eth0` included, and a value with no closing bracket counts as a target too) (the names
   that adb's own binary holds). Inside a string argument a `-H` value and a `connect`, `disconnect` or `pair` word count only when they read like a host (a dot, a colon, `localhost`, a number of 8 or more digits, a `0x` word), so `--title "adb connect flow"` names none;
 - the command line names a URL or an IP literal that scope does not allow for the declared class
-  (`argv-out-of-scope`; the refusal names `argument`, redacted, and `argument_reason`). A URL starts at
-  `http://`, `https://`, `ws://` or `wss://`, in any case, anywhere in an argument (`-uhttp://host` too);
+  (`argv-out-of-scope`; the refusal names `argument`, redacted, `argument_reason` and, when the reason is `target-unparseable`, `argument_detail`). A URL starts at
+  `http://`, `https://`, `ws://` or `wss://`, in any case, anywhere in an argument (`-uhttp://host` too), and since plan 6 at any other `scheme://` that no letter, digit, `+`, `.` or `-` stands before
+  (`ftp://`, `sftp://`, `gopher://`, `ldap://`, `smb://`; also glued to a short option, `-xsocks5://host`): such a URL is judged by its host and port, as the `http://` URL with the same host and port
+  is, so `curl ftp://other.example.test/a` is `argv-out-of-scope` unless the scope covers `other.example.test`. `file://` is refused whatever the scope says (`argument_reason` `unsupported-scheme`):
+  it reads this machine's files. A URL with no host (`unix:///path`, `ftp://`) names no network host and is not judged. An IPv6 loopback literal is written in the scope as a `host` target
+  with `match: "::1"` (the brackets are optional, `"[::1]"` also works) and is matched by the argument `http://[::1]:PORT/`; without that line the argument is `argv-out-of-scope`;
   a scheme-relative `//host` counts at the start of an argument or right after an `=`. It runs to the
   next white space, quote or comma, or to where the next URL starts, and a candidate that does not
   parse is refused. An IP literal, with or without a port, counts as a whole argument or after an `=`. One URL is never read as a
@@ -184,7 +188,7 @@ The PreToolUse hook reads command text only; it is a second layer, not a sandbox
 | `scope-missing` | deny | there is no `scope.yml` |
 | `scope-invalid` | deny | `scope.yml` has errors |
 | `unknown-class` | deny | not `observe`, `mutate`, `active-scan`, `exploit` or `load` |
-| `target-unparseable` | deny | the target string cannot be judged |
+| `target-unparseable` | deny | the target string cannot be judged; the decision carries `detail`, the cause as a fixed phrase (an encoded separator `%2f` or `%5c`, a dot segment, a `;`, an encoded percent sign `%25`, an unsupported scheme, an empty or invalid host, an invalid port). Allowing an encoded slash for a traversal check stays refused |
 | `out-of-scope` | deny | no target and no third-party origin covers it |
 | `third-party-observe-only` | deny | a third-party origin allows `observe` only |
 | `class-not-allowed` | deny | the target does not list the class |

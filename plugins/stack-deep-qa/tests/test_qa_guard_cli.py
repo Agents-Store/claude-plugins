@@ -1591,3 +1591,56 @@ class HttpClientGate(GateHelpers):
         self.assertIsNone(self.gate(["curl", "-I", prod], "observe", target="https://shop.example.test/"))
         asked = self.gate(["curl", "-X", "DELETE", prod], "mutate", target="https://shop.example.test/")
         self.assertEqual((asked["verdict"], asked["reason"]), ("ask", "approval-required"))          # production: a human's approval, as for any other write
+
+class UrlSchemeGate(GateHelpers):
+    """Any `scheme://host` word of the argv is a target, a `file://` word is refused, the IPv6 loopback literal follows the documented scope line, and a refused target path names its cause."""
+
+    def test_an_ftp_url_outside_the_scope_is_refused_like_an_http_one(self):
+        for aimed in ("ftp://other.test/a", "sftp://other.test/a", "gopher://other.test/", "ldap://other.test/dc=x", "smb://other.test/share", "FTP://other.test/a",
+                      "--from-url=ftp://other.test/a", "-uftp://other.test/a", "x=y=sftp://other.test:2222/b"):
+            refusal = self.gate([sys.executable, "-c", "pass", "--from-url", aimed], "observe")
+            self.assertEqual(refusal["reason"], "argv-out-of-scope", aimed)
+        refusal = self.gate(["curl", "ftp://other.test/a"], "observe")
+        self.assertEqual((refusal["reason"], refusal["argument"], refusal["argument_reason"]), ("argv-out-of-scope", "ftp://other.test/a", "out-of-scope"))
+        for fine in ("ftp://localhost/a", "sftp://localhost:2222/b", "ldap://localhost/dc=x", "see:ftp://localhost/a,ftp://localhost/b", "plain/text//with//slashes", "a=b", "mailto:jane@example.test", "C:/dir"):
+            self.assertIsNone(self.gate([sys.executable, "-c", "pass", "--from-url", fine], "observe"), fine)
+        for evil in ("ftp://localhost/a;ftp://other.test/b", "ftp://localhost/a,ftp://other.test/b", "ftp://localhost/a/ftp://other.test/b", "http://localhost/?next=sftp://other.test/b"):
+            refusal = self.gate([sys.executable, "-c", "pass", evil], "observe")
+            self.assertEqual((refusal or {}).get("reason"), "argv-out-of-scope", evil)
+
+    def test_a_file_url_is_refused(self):
+        for aimed in ("file:///etc/passwd", "FILE:///etc/x", "--url=file:///etc/x", "-xfile://localhost/etc/x", "file://localhost/etc/x"):
+            refusal = self.gate(["curl", aimed], "observe")
+            self.assertEqual((refusal["reason"], refusal["argument_reason"]), ("argv-out-of-scope", "unsupported-scheme"), aimed)
+
+    def test_a_scheme_without_a_host_names_no_host(self):                          # a local socket or an empty authority reaches no network host: nothing to judge, and `file://` is the one refused
+        for aimed in ("ftp://", "unix:///var/run/docker.sock", "sftp:///x"):
+            self.assertIsNone(self.gate([sys.executable, "-c", "pass", aimed], "observe"), aimed)
+
+    def test_ipv6_loopback_literal_follows_the_documented_scope_line(self):       # gap 20: `kind: host`, `match: "::1"` (brackets optional); `http://[::1]:PORT/` matches it
+        with_line = self.scope_judge([{"id": "loop6", "kind": "host", "match": "::1", "env": "local", "classes": ["observe"]}])
+        for argv in (["curl", "http://[::1]:8080/"], ["curl", "http://[::1]/"], ["curl", "--url=http://[::1]:8080/notes/1"], ["curl", "[::1]"]):
+            self.assertIsNone(qa_guard._gate(with_line, argv, "http://[::1]:8080/", "observe")[0], argv)
+        bracketed = self.scope_judge([{"id": "loop6", "kind": "host", "match": "[::1]", "env": "local", "classes": ["observe"]}])
+        self.assertIsNone(qa_guard._gate(bracketed, ["curl", "http://[::1]:8080/"], "http://[::1]:8080/", "observe")[0])
+        without = self.scope_judge([{"id": "loop4", "kind": "host", "match": "127.0.0.1", "env": "local", "classes": ["observe"]}])
+        refusal = qa_guard._gate(without, ["curl", "http://[::1]:8080/"], "http://127.0.0.1/", "observe")[0]
+        self.assertEqual((refusal["reason"], refusal["argument"]), ("argv-out-of-scope", "http://[::1]:8080/"))
+        self.assertEqual(qa_guard._gate(without, ["curl", "-I", "http://[::1]:8080/"], "http://[::1]:8080/", "observe")[0]["reason"], "out-of-scope")
+
+    def test_encoded_slash_refusal_names_its_cause(self):                          # gap 74: the message only
+        for path, words in (("/a%2fb", "encoded separators"), ("/a%2Fb", "encoded separators"), ("/a%5cb", "encoded separators"), ("/a/../b", "dot segments"), ("/a/%2e%2e/b", "dot segments"),
+                            ("/a;jsessionid=1", "`;`"), ("/a%25b", "encoded percent signs")):
+            r = self.guard("check", "--target", "http://localhost" + path, "--class", "observe")
+            body = json.loads(r.stdout)
+            self.assertEqual((r.returncode, body["verdict"], body["reason"]), (4, "deny", "target-unparseable"), path)
+            self.assertIn(words, body["detail"], path)
+        r = self.guard("check", "--target", "ftp://localhost/a", "--class", "observe")
+        self.assertEqual((json.loads(r.stdout)["reason"], json.loads(r.stdout)["detail"]), ("target-unparseable", "unsupported scheme"))
+        ok = json.loads(self.guard("check", "--target", "http://localhost/a/b", "--class", "observe").stdout)
+        self.assertNotIn("detail", ok)                                             # a decision that is not an unparseable target carries none
+        refusal = self.gate([sys.executable, "-c", "pass", "http://localhost/a%2fb"], "observe")
+        self.assertEqual((refusal["reason"], refusal["argument_reason"]), ("argv-out-of-scope", "target-unparseable"))
+        self.assertIn("encoded separators", refusal["argument_detail"])
+        r = self.run_tool("http://localhost/a%2fb", "curl", self.NOTES)
+        self.assertEqual((r.returncode, json.loads(r.stderr)["reason"], "encoded separators" in json.loads(r.stderr)["detail"]), (125, "target-unparseable", True))
