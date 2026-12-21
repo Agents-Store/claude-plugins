@@ -1620,7 +1620,7 @@ class HttpClientGate(GateHelpers):
         for words in (["-H", "-x", gopher], ["-A", "-x", gopher], ["-o", "-x", gopher], ["-e", "-x", gopher], ["-u", "-x", gopher], ["-b", "-x", gopher], ["-H", "--proxy", gopher]):
             refusal = self.gate(["curl"] + words, "observe")
             self.assertEqual((refusal["reason"], refusal["required_class"]), ("class-too-low", "mutate"), words)
-        self.assertIsNone(self.gate(["curl", "-x", "http://proxy.example.test:3128", self.NOTES], "observe"))
+        self.assertIsNone(self.gate(["curl", "-x", "http://localhost", self.NOTES], "observe"))             # the proxy is a host the scope judges like any other
 
     def test_a_wrong_method_probe_at_a_production_target_needs_a_class_above_observe(self):    # ruling D1
         prod = "https://shop.example.test/notes/1"
