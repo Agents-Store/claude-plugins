@@ -89,7 +89,11 @@ names, which changed in 4.34.0. A check is any object with a `name` in the table
 | `response_schema_conformance` | `schema-violation` | bug | | low |
 
 The signature is `oracle|route|status class` (`5xx`, `2xx`, or `none`), so a route that fails with 500 for a hundred inputs is
-one candidate. The JSON and JUnit reports are not read: the NDJSON holds the same checks, and XML is never parsed.
+one candidate. For `http-5xx` the route is the **failing request's**, not the operation's: a run that tests `GET /notes/{id}` also
+sends other methods to the path (TRACE, OPTIONS), and when one of them gets the 5xx the candidate is `TRACE /notes/{id}`, with
+that method in `location.method`, in `actual` and in the signature, and the operation the run was testing in `operation`. A Hurl
+replay of it sends that method (`TRACE` is in the gate's methods as a `mutate` request); a `schemathesis` replay still names the
+operation (`--operation`), because `--include-name` matches the operation's own name. The JSON and JUnit reports are not read: the NDJSON holds the same checks, and XML is never parsed.
 
 ## The answer tally and `coverage`
 
@@ -120,6 +124,15 @@ in the line it prints:
   `inconclusive: rate limited` and `counts_as_attempt` is `false`: a replay that did not fail again may only have been refused. Run it
   again alone, with a lower rate or later. `failure_recorded` says whether a check failed in that run anyway (still evidence, but the
   attempt is not counted either way). Below 25 % the verdict is `reproduced` or `not reproduced` and the attempt counts.
+- **Checks nobody reads.** A failed check that has no oracle in the table (`content_type_conformance`, say) used to vanish. It is
+  now counted by name in `unmapped_checks` (`{"content_type_conformance": 1}`), added to `skipped`, and never becomes a candidate:
+  say in the report that the run reported a failure the reader cannot judge.
+- **Declared 5xx.** A `not_a_server_error` failure whose status the run's OpenAPI document lists for that operation (`501`, or
+  `5XX`; `default` declares nothing) is the contract, not a bug: it is no candidate and is counted in `declared_5xx` (distinct
+  route and status pairs). The reader takes the document from `openapi.json` in the tool folder. `api_cmd.py schemathesis` copies a
+  JSON `--spec` there when the folder has none; a YAML spec and a `--spec-path` served by the target are not copied, and then
+  `openapi_document` says `not recorded` (`read` and `unreadable` are the other values) and nothing is declared. An undeclared 5xx
+  is a high candidate as before.
 - Only Schemathesis has the tally; the CATS and Hurl results carry none.
 - The thresholds (10 % here, 25 % for a replay) are first guesses; Task 16 calibrates them.
 

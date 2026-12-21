@@ -121,7 +121,10 @@ LIMITS = {"ndjson_bytes": 64 * 1024 * 1024, "line_bytes": 16 * 1024 * 1024, "dep
           "cats_files": 5000, "cats_bytes": 4 * 1024 * 1024, "hurl_bytes": 16 * 1024 * 1024, "hurl_files": 1000,
           "hurl_entries": 5000, "invocation_bytes": 65536, "candidates_bytes": 32 * 1024 * 1024,
           "folder_entries": 20000, "checks_per_case": 50, "spec_bytes": 16 * 1024 * 1024, "unmapped_names": 50}
-HTTP_METHODS = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")
+# TRACE is here (and in `api_cmd.HURL_METHODS`) because a Schemathesis `not_a_server_error` failure can come from a TRACE request
+# that the run sent for a GET operation, and a replay has to send what failed. CONNECT stays out.
+HTTP_METHODS = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE")
+OPENAPI_DOCUMENT = "openapi.json"
 HURL_ORACLES = ("http-5xx", "ignored-auth", "bola", "hurl-assert")
 BODY_ORACLES = ("http-5xx", "ignored-auth", "bola")
 BODY_METHODS = ("POST", "PUT", "PATCH")
@@ -530,6 +533,30 @@ def replay_verdict(answers: Dict[str, Any], failed: bool) -> Dict[str, Any]:
     return {"verdict": "reproduced" if failed else "not reproduced", "counts_as_attempt": True, "failure_recorded": failed}
 
 
+def _declared_responses(folder: Path) -> Tuple[Optional[Dict[str, frozenset]], str]:
+    """`(route -> status keys, state)` from the OpenAPI document the run recorded in its tool folder (`openapi.json`, written by
+    `api_cmd.py schemathesis` for a JSON spec of the project). `state` is `read`, `not recorded` (no such file: a YAML spec or a
+    target-served one is not copied) or `unreadable` (not a regular file, too big, too deep or not JSON): then nothing is declared."""
+    handle = _open_regular(Path(folder) / OPENAPI_DOCUMENT)
+    if handle is None:
+        return None, "not recorded" if not os.path.lexists(str(Path(folder) / OPENAPI_DOCUMENT)) else "unreadable"
+    try:
+        with handle:
+            data = handle.read(LIMITS["spec_bytes"] + 1)
+        if len(data) > LIMITS["spec_bytes"]:
+            return None, "unreadable"
+        document = loads_bounded(data.decode("utf-8"), LIMITS["depth"])
+    except (OSError, ValueError, RecursionError):
+        return None, "unreadable"
+    declared: Dict[str, frozenset] = {}
+    for path, item in list(_dict(_dict(document).get("paths")).items())[:LIMITS["nodes"] // 100]:
+        for method, operation in _dict(item).items():
+            route = _route(method, path) if isinstance(method, str) else None
+            if route is not None:
+                declared[route] = frozenset(str(key).upper() for key in _dict(_dict(operation).get("responses")))
+    return declared, "read"
+
+
 class _Schemathesis:
     def __init__(self, builder: _Builder) -> None:
         self.builder = builder
@@ -538,6 +565,8 @@ class _Schemathesis:
         self.files = 0
         self.answers = _Answers()
         self.unmapped: Dict[str, int] = {}
+        self.declared: Optional[Dict[str, frozenset]] = None     # route -> the status keys the run's OpenAPI document lists
+        self.declared_hits: set = set()                           # (route, status) of the 5xx answers the document declares
 
     def read(self, path: Path) -> None:
         handle = _open_regular(path)
@@ -611,6 +640,12 @@ class _Schemathesis:
                     if isinstance(value, (dict, list)):
                         stack.append((value, link))
 
+    def is_declared(self, route: str, status: int) -> bool:
+        """Whether the run's OpenAPI document lists this status for the route, as the code or as `5XX`: a failure the contract
+        declares is no bug. `default` declares nothing (it says "any other answer", 5xx included or not). False without a document."""
+        keys = (self.declared or {}).get(route)
+        return keys is not None and (str(status) in keys or "5XX" in keys)
+
     def no_oracle(self, name: str) -> None:
         """A failed check that no oracle reads: counted by name (at most `unmapped_names` names, the rest under `other`), and in
         `skipped`, never a candidate."""
@@ -640,6 +675,15 @@ class _Schemathesis:
         status = _status(response.get("status_code"))
         message = _clip(check.get("message") or failure.get("message") or failure.get("title") or "")
         method = route.split(" ", 1)[0]
+        operation = None
+        if oracle == "http-5xx":
+            # the failing request, not the operation: a run that tests `GET /p` also sends other methods to it (TRACE, OPTIONS)
+            actual = (_str(request.get("method")) or _str(case.get("method"))).upper()
+            if actual in HTTP_METHODS and actual != method:
+                operation, route, method = route, "%s %s" % (actual, route.split(" ", 1)[1]), actual
+            if status is not None and 500 <= status <= 599 and self.is_declared(route, status):
+                self.declared_hits.add((route, status))
+                return
         uri = _good_uri(request.get("uri", request.get("url")))
         kind = "security" if oracle in SECURITY_CWE else "bug"
         where = "HTTP %s" % status if status is not None else "a response"
@@ -661,7 +705,8 @@ class _Schemathesis:
             oracle=oracle, route=route, signature="%s|%s|%s" % (oracle, route, _status_class(status)), kind=kind,
             severity=SEVERITY[oracle], title="%s: %s" % (oracle, route)[:TITLE_CHARS], rule_id=check["name"],
             expected=EXPECTED[oracle], actual=_clip("%s from %s%s" % (where, route, ": " + message if message else "")),
-            cwe=SECURITY_CWE.get(oracle), uri=uri, method=method, seed=self.seed, proof=proof, extra=actor)
+            cwe=SECURITY_CWE.get(oracle), uri=uri, method=method, seed=self.seed, proof=proof,
+            extra={**(actor or {}), **({"operation": operation} if operation else {})} or None)
 
 
 # ---------------------------------------------------------------- CATS
@@ -922,13 +967,15 @@ def _candidates(tool: str, real: Path, run_dir: Path) -> dict:
     extra: Dict[str, Any] = {}
     if tool == "schemathesis":
         reader = _Schemathesis(builder)
+        reader.declared, document = _declared_responses(real)
         names, skipped = _files(real, _NDJSON_FILE)
         for path in names:
             reader.read(path)
         skipped += reader.skipped
         opened = reader.files
         answers = reader.answers.to_json()
-        extra = {"answers": answers, "coverage": coverage_of(answers), "unmapped_checks": dict(sorted(reader.unmapped.items()))}
+        extra = {"answers": answers, "coverage": coverage_of(answers), "unmapped_checks": dict(sorted(reader.unmapped.items())),
+                 "declared_5xx": len(reader.declared_hits), "openapi_document": document}
     elif tool == "cats":
         opened, skipped = _read_cats(builder, real)
     else:
@@ -942,6 +989,7 @@ def answer_tally(folder: Path) -> Optional[Dict[str, Any]]:
     can be read. `failed` is whether any check of an oracle failed. The same reader as `candidates`, with nothing written, for the
     command that runs the tool: call it inside `secrets_scrub.active`."""
     reader = _Schemathesis(_Builder("schemathesis", Path(folder), {}))
+    reader.declared, _state = _declared_responses(Path(folder))
     names, _skipped = _files(Path(folder), _NDJSON_FILE)
     for path in names:
         reader.read(path)
@@ -1174,8 +1222,14 @@ def _replay_argv(candidate: Dict[str, Any], run_id: str) -> dict:
     if check is None:
         raise ValueError("no Schemathesis check repeats this oracle")
     route, _, _ = _route_parts(candidate)
+    operation = candidate.get("operation")           # the operation the run was testing, when the failing request had another method
+    if operation is not None:
+        operation = _need_text(operation, "operation", 300)
+        found = _LABEL.fullmatch(operation)
+        if found is None or found.group(1) not in HTTP_METHODS or not found.group(2).isascii():
+            raise ValueError("operation is not 'METHOD /path'")
     argv = _invocation_args(candidate, run_id, "schemathesis", file_only=False)
-    argv += ["--operation", route, "--checks", check]
+    argv += ["--operation", operation or route, "--checks", check]
     if candidate["oracle"] == "bola":
         peers = _dict(candidate.get("invocation")).get("peers")
         if (not isinstance(peers, list) or not peers or any(not isinstance(r, str) or _ROLE.fullmatch(r) is None
@@ -1327,7 +1381,7 @@ def cmd_candidates(args: argparse.Namespace) -> int:
     write_json_atomic(out, result)
     summary = {"out": str(out), "candidates": len(result["candidates"]), "skipped": result["skipped"], "files": result["files"],
                "over_limit": result["over_limit"]}
-    summary.update({key: result[key] for key in ("answers", "coverage", "unmapped_checks") if key in result})
+    summary.update({key: result[key] for key in ("answers", "coverage", "unmapped_checks", "declared_5xx", "openapi_document") if key in result})
     sys.stdout.write(json.dumps(summary) + "\n")
     if result["files"] == 0:
         sys.stderr.write("no %s output could be read in %s\n" % (args.tool, _clip(args.dir, 100)))

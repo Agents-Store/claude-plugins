@@ -320,6 +320,23 @@ class Api(ApiBase):
         self.assertNotIn("counts_as_attempt", printed)
         self.assertEqual(printed["coverage"], "reduced")
 
+    def test_a_schemathesis_run_records_the_json_document_it_ran_against(self):
+        rc, out = self.main(*self.st())
+        self.assertEqual(rc, 0, out)
+        folder = Path(json.loads(out)["out"])
+        self.assertEqual((folder / "openapi.json").read_bytes(), (self.root / "openapi.json").read_bytes())   # the reader's `declared_5xx` input
+        self.dry(*self.st())
+        self.assertEqual(sorted(p.name for p in self.run_dir.glob("api/schemathesis/*")), ["1"])    # a dry run creates no folder, copies nothing
+
+    def test_a_yaml_spec_or_one_served_by_the_target_is_not_recorded(self):
+        (self.root / "api.yaml").write_text("openapi: 3.0.3\ninfo: {title: t, version: '1'}\npaths: {}\n")
+        rc, out = self.main("schemathesis", "--run", RUN, "--service", "web", "--port", "3000", "--spec", "api.yaml")
+        self.assertEqual(rc, 0, out)
+        self.assertFalse((Path(json.loads(out)["out"]) / "openapi.json").exists())      # the reader says "not recorded": no guess
+        rc, out = self.main("schemathesis", "--run", RUN, "--service", "web", "--port", "3000", "--spec-path", "/openapi.json")
+        self.assertEqual(rc, 0, out)
+        self.assertFalse((Path(json.loads(out)["out"]) / "openapi.json").exists())
+
     def test_a_run_that_wrote_no_ndjson_prints_no_tally(self):
         rc, printed, err = self.run_writing(None)
         self.assertEqual((rc, err), (0, ""))
@@ -776,13 +793,20 @@ class Api(ApiBase):
     def test_hurl_cannot_redefine_the_base_or_use_other_methods(self):        # ruling M09
         for text in ("GET {{base_url}}/x\n[Options]\nvariable: base_url=http://evil.example.com\nHTTP 200\n",
                      "GET {{base_url}}/x\nHTTP 200\n[Captures]\nbase_url: header \"Location\"\n",
-                     "TRACE {{base_url}}/x\nHTTP 200\n", "CONNECT {{base_url}}/x\nHTTP 200\n",
+                     "CONNECT {{base_url}}/x\nHTTP 200\n",
                      "GET {{base_url}}/x\n--location\nHTTP 200\n", "GET {{base_url}}/x\r\nGET http://e.example.com/\r\n",
                      "GET {{base_url}}/x\rGET http://e.example.com/\nHTTP 200\n", "# only a comment\n", "",
                      "GET {{base_url}}/x\n\x00\nHTTP 200\n"):
             with self.assertRaises(api_cmd.Refused, msg=text):
                 api_cmd.check_hurl(text)
         self.assertEqual(api_cmd.check_hurl("GET {{base_url}}/x\r\nHTTP 200\r\n[Captures]\ntoken: jsonpath \"$.t\"\n"), "observe")
+
+    def test_hurl_allows_trace_as_a_mutate_method_and_still_refuses_connect(self):      # M09 relaxed for TRACE only (plan 6, task 11)
+        self.assertEqual(api_cmd.check_hurl("TRACE {{base_url}}/x\nHTTP *\n"), "mutate")       # not a read: the guard class follows
+        self.assertEqual(api_cmd.check_hurl("GET {{base_url}}/x\nHTTP *\n\nTRACE {{base_url}}/y\nHTTP *\n"), "mutate")
+        for method in ("CONNECT", "trace", "FETCH", "TRACK"):
+            with self.assertRaises(api_cmd.Refused, msg=method):
+                api_cmd.check_hurl("%s {{base_url}}/x\nHTTP *\n" % method)
 
     def test_hurl_request_headers_hold_references_not_credentials(self):      # ruling F05
         self.assertEqual(api_cmd.check_hurl("GET {{base_url}}/x\nAuthorization: Bearer {{token}}\nAccept: */*\nHTTP 200\n"),

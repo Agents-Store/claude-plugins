@@ -7,7 +7,7 @@ Hurl 8.1.0 (tag `8.1.0` of `Orange-OpenSource/hurl`, pinned in `tools.lock.json`
 python3 "${CLAUDE_SKILL_DIR}/scripts/api_cmd.py" --root "$ROOT" hurl --run "$RUN" --target "$BASE" --file flows/orders.hurl --file flows/refunds.hurl --role alice
 ```
 
-The guard class follows the methods in the files: `observe` for GET, HEAD and OPTIONS only, otherwise `mutate`. The target must be
+The guard class follows the methods in the files: `observe` for GET, HEAD and OPTIONS only, otherwise `mutate` (TRACE too: it is allowed only so that a replay can send the TRACE request that made a Schemathesis check fail; CONNECT and every other method stay refused). The target must be
 a plain http(s) origin. A port of the run's sandbox joins the run's forwarder network. Any other host must be one the guard allows for the
 files' class (a host that is in the scope, or a third-party origin of the scope for `observe` reads only: the guard allows nothing else on it): the run starts its egress proxy for that `host:port`,
 the container joins `qa-<run>_egress_in` and Hurl gets `--proxy http://qa-<run>-egress:3128`. Hurl never gets the `bridge` network, and a
@@ -16,7 +16,7 @@ file must live inside the project (a file elsewhere is refused with exit 2: copy
 
 ## The gate every file passes (`api_cmd.check_hurl`)
 
-- A request line is a method from `GET HEAD OPTIONS POST PUT PATCH DELETE` and `{{base_url}}` followed by `/`, `?` or the end.
+- A request line is a method from `GET HEAD OPTIONS POST PUT PATCH DELETE TRACE` and `{{base_url}}` followed by `/`, `?` or the end.
   No absolute URL, scheme-relative URL, other variable, `{{base_url}}.evil` or user-info host.
 - A response line is `HTTP`, an optional version (`HTTP/1.0`, `HTTP/1.1`, `HTTP/2`, `HTTP/3`), blanks and a status or `*`. Hurl 8.1.0
   itself refuses `HTTP evil`, `HTTP <url>`, `HTTP GET <url>`, `HTTP 20x`, a bare `HTTP`, `HTTP/2` without a status and `HTTP/2.0 200`

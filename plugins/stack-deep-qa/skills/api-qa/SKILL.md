@@ -173,7 +173,8 @@ be read: a scan that did not report is not a pass) and `over_limit` (candidates 
 **Read `coverage` before calling a check green.** A Schemathesis result carries `answers` (every recorded answer by class, how many were
 429 and their share) and `coverage`, `full` or `reduced`; `api_cmd.py schemathesis` prints the same when it ends. `reduced` means 10 % or
 more of the answers were 429: a rate limit per key refused the requests, so a check that passed on one never reached the code under test.
-Run again with a lower rate or a second key, and report the run as reduced, never as a pass. `answers.peers` says how many cross-role
+Run again with a lower rate or a second key, and report the run as reduced, never as a pass. The same result lists `unmapped_checks` (failed checks with no oracle, which are in `skipped`) and `declared_5xx` (failures the
+OpenAPI document declares, which are no candidates); report both. `answers.peers` says how many cross-role
 requests the BOLA check really sent (`null`, "not recorded", when the report does not carry them: that is not 0). See
 [schemathesis](references/schemathesis.md).
 

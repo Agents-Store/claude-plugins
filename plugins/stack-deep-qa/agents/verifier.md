@@ -120,6 +120,10 @@ python3 "$SKILLS/deep-qa/scripts/sandbox.py" --root "$ROOT" reset --run "$RUN"
 python3 "$SKILLS/api-qa/scripts/api_cmd.py" --root "$ROOT" hurl --run "$RUN" --target "$BASE" --file "$HURL"
 ```
 
+  An `http-5xx` candidate whose route names another method than its `operation` (a `TRACE /notes/{id}` found while testing
+  `GET /notes/{id}`) is replayed with the method of the failing request, so its Hurl file starts with that method and the replay is
+  not a plain GET: reset the sandbox first, as above.
+
 - For `bola` the replay prints `roles`: the one role that was served another role's object, never the object's owner (the owner is
   always served, so a replay as the owner would always fail its assert and always "reproduce"). Run it with `--role "$ROLE"`; the
   attempt reproduced when that run failed. A `bola` candidate with no known actor has an `argv` replay instead.

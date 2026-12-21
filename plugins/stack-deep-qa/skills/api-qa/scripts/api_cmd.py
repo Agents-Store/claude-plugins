@@ -76,7 +76,9 @@ PAYLOAD_BOMB_FUZZERS: Tuple[str, ...] = (
     "LargeNumberOfRandomAlphanumericHeaders", "LargeNumberOfRandomHeaders", "VeryLargeDecimalsInNumericFields",
     "VeryLargeIntegersInNumericFields", "VeryLargeStringsInFields", "VeryLargeStringsInHeaders",
     "VeryLargeUnicodeStringsInFields", "VeryLargeUnicodeStringsInHeaders")
-HURL_METHODS = ("GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE")
+# TRACE is allowed since plan 6 task 11 (it is a `mutate` method, like every one that is not a read): a Schemathesis failure can be a
+# TRACE request, and its replay has to send that method. CONNECT stays refused (ruling M09).
+HURL_METHODS = ("GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE", "TRACE")
 HURL_OBSERVE_METHODS = ("GET", "HEAD", "OPTIONS")
 # Every key the `[Options]` section of Hurl 8.1.0 accepts (`packages/hurl_core/src/parser/option.rs` at the tag, the match on
 # the option name), and the ones that cannot send traffic anywhere but the target or write a file. Every other key is refused:
@@ -600,8 +602,22 @@ def cmd_schemathesis(args: argparse.Namespace, root: Path, environ: Mapping[str,
     if not dry:
         _need_image(root, SCHEMATHESIS_TOOL, lock, environ)
         _write_invocation(folder, SCHEMATHESIS_TOOL, **aim.names, **where, role=args.role, peers=peers)
+        if args.spec is not None:
+            _record_document(spec, folder)
     return _dispatch(_Run(root, args, SCHEMATHESIS_TOOL, folder, _guard_env(environ), SCAN_TIMEOUT, _schemathesis_summary(args)),
                      mounts, private, build, aim.route, lock)
+
+
+def _record_document(spec: Path, folder: Path) -> None:
+    """Keep a JSON spec the run ran against as `openapi.json` in its tool folder (unless the folder has one), so that
+    `api_results.py candidates` can tell a 5xx the document declares from a failure. A YAML spec is not converted and one the target
+    serves (`--spec-path`) is not fetched: the reader then says `openapi_document: not recorded` and declares nothing."""
+    target = folder / "openapi.json"
+    if spec.suffix.lower() != ".json" or os.path.lexists(str(target)):
+        return
+    fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(spec.read_bytes())
 
 
 def _schemathesis_summary(args: argparse.Namespace):

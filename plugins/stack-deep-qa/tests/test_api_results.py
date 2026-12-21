@@ -440,7 +440,7 @@ class Replays(Base):
 
     def test_untrusted_candidates_are_refused_and_nothing_is_written(self):
         bad = [self.cand(id="API-ABCDEF12"), self.cand(id="../x"), self.cand(id="API-1a2b3c4"),
-               self.cand(location={"method": "TRACE", "uri": "http://h.example.test/x"}),
+               self.cand(location={"method": "TRACK", "uri": "http://h.example.test/x"}),
                self.cand(location={"method": "CONNECT", "uri": "http://h.example.test/x"}),
                self.cand(location={"method": "GET", "uri": "http://h.example.test/a b"}),
                self.cand(location={"method": "GET", "uri": "http://h.example.test/a\r\nHost: x"}),
@@ -543,6 +543,15 @@ class Replays(Base):
         both = self.cand(oracle="bola", seed=9, invocation=dict(self.ST_TARGET, peers=["alice", "bob"]))
         args = self.parsed(api_results.replay(both, run_dir=self.run_dir))
         self.assertEqual((args.target, args.peers), (self.TARGET, "alice,bob"))
+
+    def test_a_seeded_replay_of_another_method_keeps_the_operation_name(self):
+        post = self.cand(oracle="http-5xx", route="POST /notes/{id}", operation="PUT /notes/{id}", seed=3,
+                         invocation=self.ST_TARGET, location={"method": "POST", "uri": "https://shop.example.test/notes/7"})
+        args = self.parsed(api_results.replay(post, run_dir=self.run_dir))
+        self.assertEqual(args.operation, ["PUT /notes/{id}"])                          # `--include-name` matches the operation's own name
+        for bad in ("-x /notes", "PUT /a\nb", ["PUT /a"], "FETCH /a"):
+            with self.assertRaises(ValueError, msg=bad):
+                api_results.replay(dict(post, operation=bad), run_dir=self.run_dir)
 
     def test_a_candidate_read_from_a_staging_run_replays_to_that_origin(self):
         d = self.folder({"events.ndjson": (FIX / "schemathesis/events.ndjson").read_text(),
@@ -727,8 +736,8 @@ class AnswerTally(Base):
     check that "passed" on a 429 never reached the code under test. The fixture is a demo notes API run with a third of its
     answers 429."""
 
-    def read(self, name="events-rate-limited.ndjson", text=None):
-        d = self.folder({"events.ndjson": text if text is not None else (FIX / "schemathesis" / name).read_text()}, tool="schemathesis")
+    def read(self, name="events-rate-limited.ndjson", text=None, tool="schemathesis"):
+        d = self.folder({"events.ndjson": text if text is not None else (FIX / "schemathesis" / name).read_text()}, tool=tool)
         return api_results.candidates("schemathesis", d, run_dir=self.run_dir)
 
     def run_cli(self, *args):
@@ -798,6 +807,100 @@ class AnswerTally(Base):
         self.assertEqual((again["verdict"], again["counts_as_attempt"], again["failure_recorded"]),
                          ("inconclusive: rate limited", False, True))
         self.assertEqual(api_results.replay_verdict(share(0, 0), False)["verdict"], "not reproduced")   # no answer, no share: not a 429 finding
+
+    def http_5xx(self, out):
+        return {c["route"]: c for c in out["candidates"] if c["oracle"] == "http-5xx"}
+
+    def test_http_5xx_candidate_takes_the_method_of_the_failing_request(self):
+        out = self.read()
+        found = self.http_5xx(out)
+        self.assertIn("TRACE /notes/{id}", found)                                    # the operation is GET, the failing request TRACE
+        trace = found["TRACE /notes/{id}"]
+        self.assertEqual(trace["location"]["method"], "TRACE")
+        self.assertEqual(trace["signature"], "http-5xx|TRACE /notes/{id}|5xx")       # the method is part of the signature
+        self.assertTrue(trace["actual"].startswith("HTTP 500 from TRACE /notes/{id}"), trace["actual"])
+        self.assertEqual(trace["operation"], "GET /notes/{id}")                      # the operation the run was testing, kept apart
+        self.assertNotIn("GET /notes/{id}", found)                                   # that route did not fail
+        replayed = api_results.replay(trace, run_dir=self.run_dir)
+        text = Path(replayed["hurl"]).read_text()
+        self.assertTrue(text.startswith("TRACE {{base_url}}/notes/7\n"), text)       # a Hurl replay sends the failing method
+        self.assertEqual(api_cmd.check_hurl(text), "mutate")                         # TRACE is no read: the guard class follows
+
+    def test_a_candidate_whose_method_is_the_operations_has_no_operation_key(self):
+        found = self.http_5xx(self.read("events.ndjson"))
+        self.assertTrue(found)
+        for candidate in found.values():
+            self.assertNotIn("operation", candidate)
+
+    def test_failed_checks_without_an_oracle_are_counted_not_dropped(self):
+        out = self.read()
+        self.assertEqual(out["unmapped_checks"], {"content_type_conformance": 1})
+        self.assertFalse([c for c in out["candidates"] if c.get("rule_id") == "content_type_conformance"])
+        clean = self.read("events.ndjson")
+        self.assertEqual(clean["unmapped_checks"], {})
+        self.assertEqual(out["skipped"] - clean["skipped"], 1)                       # a check nobody read is a scan that did not report
+        printed = json.loads(self.run_cli_summary("events-rate-limited.ndjson").stdout)
+        self.assertEqual(printed["unmapped_checks"], {"content_type_conformance": 1})
+
+    def run_cli_summary(self, name, *files):
+        d = self.folder(dict({"events.ndjson": (FIX / "schemathesis" / name).read_text()}, **dict(files)), tool="schemathesis")
+        return run_py(APIQA / "api_results.py", "--root", str(self.root), "candidates", "--run", RUN, "--tool", "schemathesis",
+                      "--dir", str(d), cwd=self.root)
+
+    def test_a_declared_501_is_not_a_candidate_and_is_counted(self):
+        document = (FIX / "schemathesis/openapi-notes.json").read_text()
+        d = self.folder({"events.ndjson": (FIX / "schemathesis/events-rate-limited.ndjson").read_text(), "openapi.json": document},
+                        tool="schemathesis")
+        out = api_results.candidates("schemathesis", d, run_dir=self.run_dir)
+        self.assertEqual(out["declared_5xx"], 1)
+        found = self.http_5xx(out)
+        self.assertNotIn("GET /notes/{id}/export", found)                            # the document lists 501 for it
+        self.assertIn("TRACE /notes/{id}", found)                                    # the document says nothing of TRACE
+        self.assertEqual(out["openapi_document"], "read")
+        bare = self.read(tool="schemathesis-bare")                                    # no document: nothing can be declared
+        self.assertEqual((bare["declared_5xx"], bare["openapi_document"]), (0, "not recorded"))
+        self.assertIn("GET /notes/{id}/export", self.http_5xx(bare))
+        printed = json.loads(self.run_cli_summary("events-rate-limited.ndjson", ("openapi.json", document)).stdout)
+        self.assertEqual(printed["declared_5xx"], 1)
+
+    def test_an_undeclared_500_is_still_a_high_candidate(self):
+        document = (FIX / "schemathesis/openapi-notes.json").read_text()
+        d = self.folder({"events.ndjson": (FIX / "schemathesis/events.ndjson").read_text(), "openapi.json": document}, tool="schemathesis")
+        out = api_results.candidates("schemathesis", d, run_dir=self.run_dir)
+        found = self.http_5xx(out)
+        self.assertEqual(out["declared_5xx"], 0)
+        self.assertTrue(found)
+        self.assertTrue(all(c["severity"] == "high" for c in found.values()), found)
+        d = self.folder({"events.ndjson": (FIX / "schemathesis/events-rate-limited.ndjson").read_text(),
+                         "openapi.json": document.replace('"501"', '"404"', 1) if '"501"' in document else document},
+                        tool="schemathesis2")
+        again = api_results.candidates("schemathesis", d, run_dir=self.run_dir)
+        self.assertEqual(again["declared_5xx"], 0)                                   # 501 no longer listed: a high candidate again
+        export = self.http_5xx(again)["GET /notes/{id}/export"]
+        self.assertEqual(export["severity"], "high")
+
+    def test_a_5xx_range_in_the_document_declares_every_code_of_it_and_default_declares_nothing(self):
+        spec = json.loads((FIX / "schemathesis/openapi-notes.json").read_text())
+        export = spec["paths"]["/notes/{id}/export"]["get"]["responses"]
+        del export["501"]
+        export["5XX"] = {"description": "server trouble"}
+        d = self.folder({"events.ndjson": (FIX / "schemathesis/events-rate-limited.ndjson").read_text(),
+                         "openapi.json": json.dumps(spec)}, tool="schemathesis")
+        self.assertEqual(api_results.candidates("schemathesis", d, run_dir=self.run_dir)["declared_5xx"], 1)
+        del export["5XX"]
+        export["default"] = {"description": "anything"}
+        d = self.folder({"events.ndjson": (FIX / "schemathesis/events-rate-limited.ndjson").read_text(),
+                         "openapi.json": json.dumps(spec)}, tool="schemathesis3")
+        out = api_results.candidates("schemathesis", d, run_dir=self.run_dir)
+        self.assertEqual(out["declared_5xx"], 0)
+        self.assertIn("GET /notes/{id}/export", self.http_5xx(out))
+
+    def test_a_document_that_cannot_be_read_declares_nothing_and_says_so(self):
+        d = self.folder({"events.ndjson": (FIX / "schemathesis/events-rate-limited.ndjson").read_text(), "openapi.json": "{not json"},
+                        tool="schemathesis")
+        out = api_results.candidates("schemathesis", d, run_dir=self.run_dir)
+        self.assertEqual((out["declared_5xx"], out["openapi_document"]), (0, "unreadable"))
+        self.assertIn("GET /notes/{id}/export", self.http_5xx(out))
 
     def test_a_peer_that_was_never_answered_is_not_counted_as_sent(self):
         lines = (FIX / "schemathesis/events-rate-limited.ndjson").read_text().splitlines()
