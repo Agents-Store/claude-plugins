@@ -1057,9 +1057,38 @@ class ExecJson(RemoteBase):
         self.assertEqual(json.loads(head), {"api_keys": ["***", "***"], "auth": {"token_list": ["***"]}, "after": ["plain"], "token_budget": 7})
         self.assertEqual(json.loads(tail), {"x": ["still-plain"]})
 
+    PROBES = (
+        ('tokens: [\n  "k1k1k1k1",\n  "k2k2k2k2"\n]', ("k1k1", "k2k2")),
+        ('api_keys: [\n  "k1k1k1k1"\n]', ("k1k1",)),
+        ('secret = {\n "user": "bobbob",\n "pw": "hunter2hunter2"\n}', ("bobbob", "hunter2")),
+        ("session cookies: " + json.dumps([{"name": "sidsid", "value": "s3cr3tvalue"}], indent=2), ("sidsid", "s3cr3tvalue")),
+        ('"api_keys": [ // secrets\n  "k1k1k1k1",\n  "k2k2k2k2"\n],', ("k1k1", "k2k2")),
+        ('"api_keys": [ <- list\n  "k1k1k1k1"\n]', ("k1k1",)),
+    )
+
+    def test_a_text_line_that_opens_a_secret_named_bracket_hides_the_lines_after_it_under_exec(self):      # re-review of T5, C-A
+        for index, (opener, secrets) in enumerate(self.PROBES):
+            (self.home / "probe.txt").write_text(opener + "\nafter: plain line\n" + json.dumps({"x": "plain"}) + "\n")
+            done = self.exec_("cat", str(self.home / "probe.txt"))
+            self.assertEqual(done.returncode, 0, done.stderr)
+            for leaked in secrets:
+                self.assertNotIn(leaked, done.stdout, index)
+            self.assertTrue(done.stdout.endswith('\nafter: plain line\n{"x": "plain"}\n'), (index, done.stdout))
+
+    def test_a_known_number_inside_a_secret_named_array_keeps_the_array_open_under_exec(self):               # re-review of T5, M-A
+        state.init_state(self.root)
+        (self.root / ".deep-qa/scope.yml").write_text(SCOPE + "roles:\n  - name: admin\n    username: ${DEMO_ROLE_USER}\n    secret: ${DEMO_ROLE_SECRET}\n")
+        (self.home / "list.json").write_text('{\n  "token_list": [482913,\n    "k1k1k1k1"\n  ],\n  "note": "plain"\n}\n')
+        done = self.exec_("cat", str(self.home / "list.json"), env={"DEMO_ROLE_USER": "demo-user-name", "DEMO_ROLE_SECRET": "482913"})
+        self.assertNotIn("482913", done.stdout)
+        self.assertNotIn("k1k1", done.stdout)
+        self.assertIn('"note": "plain"', done.stdout)
+
     def test_a_text_line_with_a_numeric_secret_is_still_masked(self):                                   # review of T5, Critical 3
         done = self.exec_("sh", "-c", "echo 'export TOKEN=12345678901234'; echo 'TOKEN_BUDGET=8000000'; echo '\"token_budget\": 8000000,'")
         self.assertEqual(done.stdout, 'export TOKEN=***\nTOKEN_BUDGET=***\n"token_budget": 8000000,\n')
+        single = self.exec_("sh", "-c", "echo \"{'token': 12345678901234, 'x': 1}\"")
+        self.assertEqual(single.stdout, "{'token': ***, 'x': 1}\n")
 
     def test_plan_show_stays_valid_json_when_a_budget_is_set(self):
         script = "{PLUGIN}/skills/deep-qa/scripts/state.py"

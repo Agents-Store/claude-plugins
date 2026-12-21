@@ -202,10 +202,10 @@ def _eol(text: str, start: int) -> int:
     return _LINE_RE.match(text, start).end()           # type: ignore[union-attr]
 
 
-def _bracket_end(text: str, j: int) -> int:
-    """The index just past the bracket that closes the `{` or `[` at `j`, or the end of the text when it never
-    closes. One forward pass: it counts `{`/`[` against `}`/`]` and skips double- and single-quoted strings
-    (a backslash escapes the next character), so a bracket inside a string closes nothing."""
+def _bracket_scan(text: str, j: int) -> Tuple[int, int]:
+    """`(end, depth)` for the `{` or `[` at `j`: `end` is the index just past the bracket that closes it, or the end of the text when it never closes, and `depth` is how many brackets are still open at the end
+    of the text (0 when it closed). One forward pass: it counts `{`/`[` against `}`/`]` and skips double- and single-quoted strings (a backslash escapes the next character), so a bracket inside a string
+    closes nothing."""
     depth = 0
     i = j
     n = len(text)
@@ -220,9 +220,14 @@ def _bracket_end(text: str, j: int) -> int:
         elif c in "}]":
             depth -= 1
             if depth == 0:
-                return i + 1
+                return i + 1, 0
         i += 1
-    return n
+    return n, depth
+
+
+def _bracket_end(text: str, j: int) -> int:
+    """The index just past the bracket that closes the `{` or `[` at `j`, or the end of the text when it never closes."""
+    return _bracket_scan(text, j)[0]
 
 
 def _value_span(text: str, j: int, sep: str, quoted_name: bool, wrapper: str,
@@ -259,8 +264,9 @@ def _value_span(text: str, j: int, sep: str, quoted_name: bool, wrapper: str,
     return (token.end(), MASK) if token else None
 
 
-def _mask_pairs(text: str, refs: bool = False, structured: bool = False) -> str:
-    """Mask the value after every secret-named `NAME=value`, `NAME: value` and `"name": "value"`. `structured` is the mode of `mask_text_structured`."""
+def _mask_pairs(text: str, refs: bool = False, structured: bool = False, opened: Optional[List[int]] = None) -> str:
+    """Mask the value after every secret-named `NAME=value`, `NAME: value` and `"name": "value"`. `structured` is the mode of `mask_text_structured`. `opened` (structured mode) collects, for a secret-named
+    `{` or `[` that never closes in `text`, how many brackets are still open at the end: the lines that follow belong to it."""
     out: List[str] = []
     pos = 0
     for m in _STEM_RUN_RE.finditer(text):
@@ -277,12 +283,16 @@ def _mask_pairs(text: str, refs: bool = False, structured: bool = False) -> str:
                             m.group(0).lower().endswith("authorization"), refs, structured)
         if found is None or _kept(text[after.end():found[0]]):
             continue
-        if structured and after.group(1) != "" and after.group(2) == ":" and _plain_scalar(text[after.end():found[0]]):
+        if structured and after.group(1) == '"' and after.group(2) == ":" and _plain_scalar(text[after.end():found[0]]):
             continue                                       # JSON syntax inside a text line (a quoted key, a colon, a bare number): `"token_budget": 8000`. `TOKEN=12345678901234` and `pin: 123456` are values and are masked
         if refs and _is_ref_value(text[after.end():found[0]]):
             continue
         out.append(text[pos:after.end()])
         out.append(found[1])
+        if opened is not None and found[0] >= len(text) and after.end() < len(text) and text[after.end()] in "{[":
+            left = _bracket_scan(text, after.end())[1]
+            if left > 0:
+                opened.append(left)                        # a secret-named bracket that this text leaves open: what follows it is inside
         pos = found[0]
     out.append(text[pos:])
     return "".join(out)
@@ -380,13 +390,13 @@ def _mask_grouped_cookie_flags(text: str, refs: bool = False) -> str:
     return "".join(out)
 
 
-def _mask_once(text: str, refs: bool = False, structured: bool = False) -> str:
+def _mask_once(text: str, refs: bool = False, structured: bool = False, opened: Optional[List[int]] = None) -> str:
     text = _redact(text, refs, structured)
     text = _LONG_FLAG_RE.sub(lambda m: _mask_flag(m, refs), text)
     text = _SHORT_FLAG_RE.sub(lambda m: _mask_flag(m, refs), text)
     text = _WORD_FLAG_RE.sub(lambda m: _mask_flag(m, refs), text)
     text = _mask_grouped_cookie_flags(text, refs)
-    return _mask_pairs(text, refs, structured)
+    return _mask_pairs(text, refs, structured, opened)
 
 
 def mask_text(text: str) -> str:
@@ -529,9 +539,11 @@ def mask_values_deep(node: Any, values: Iterable[str]) -> Any:
 #   printed over many lines is read whole. Only the INSIDE of a string is ever changed, so the line is JSON after it as it was before. Every string VALUE of a secret-named key is replaced by `"***"`, and so is
 #   every string value inside an array or object that is that key's value, at any depth (`"cookies": [{"name": "sid", "value": "..."}]`); a number, `true`, `false` and `null` are kept. Every other string
 #   is masked as text, and falls back to `***` when its masked form is no JSON string.
-# - any other line is text: the same rules as `mask_text`, except that a number, `true`, `false` and `null` after a QUOTED name and a colon (JSON syntax inside a text line) are kept, `Bearer <x>` and `Basic <x>`
+# - any other line is text: the same rules as `mask_text`, except that a number, `true`, `false` and `null` after a DOUBLE-QUOTED name and a colon (JSON syntax inside a text line) are kept, `Bearer <x>` and `Basic <x>`
 #   lose only the credential (the rest of the line stays), and `check_name: status` is a check and its status (`_check_status_name`: two words or more, no secret stem such as `token` or `key` in it, and a
 #   bare word of `STATUS_WORDS` after it). `TOKEN=12345678901234`, `pin: 123456` and `TOKEN_BUDGET=8000000` in text are masked as they always were.
+#   A secret-named `{` or `[` that a text line opens and does not close (`api_keys: [`, `secret = {`, `"api_keys": [ // secrets`) is pushed on the same stack, so the lines that follow are inside it:
+#   a JSON line has its strings hidden, any other line prints only its indent, `***` and its brackets (`_hide_text_line`; a quote that does not close makes its closing brackets uncounted, so the line stays inside).
 #
 # A value the project knows is masked BY VALUE first and again after (`secrets_scrub.scrub(..., structured=True)`), and that does not depend on this mode.
 
@@ -557,6 +569,48 @@ def _json_tokens(body: str) -> Optional[List[Tuple[int, int, int]]]:
 
 def _mask_once_structured(text: str) -> str:
     return _mask_once(text, False, True)
+
+
+def _mask_block(block: Sequence[str], stack: List[bool]) -> str:
+    """The text lines of `block` masked as text; a secret-named bracket that the block leaves open is pushed on `stack` (once per bracket still open), so the lines that follow are hidden until it closes."""
+    opened: List[int] = []
+    out = _stable(lambda text: _mask_once(text, False, True, opened), "\n".join(block))
+    for left in opened:
+        for _ in range(left):
+            _push(stack, True)
+    return out
+
+
+def _hide_text_line(body: str, stack: List[bool]) -> str:
+    """A line that does not lex as JSON inside a secret-named bracket: nothing of it is printed but its indent, `***` and the brackets it opens or closes (counted outside quotes, and not after a `//`, `#` or
+    `/*`). A quote that does not close on the line makes the closing brackets unreliable: none of them is counted, so the line stays inside (the safe side)."""
+    shown: List[str] = []
+    steps: List[str] = []
+    quote = ""
+    i = 0
+    n = len(body)
+    while i < n:
+        c = body[i]
+        if quote:
+            if c == "\\":
+                i += 1
+            elif c == quote:
+                quote = ""
+        elif c in "\"'":
+            quote = c
+        elif c in "{[}]":
+            steps.append(c)
+        elif c == "#" or body.startswith(("//", "/*"), i):
+            break
+        i += 1
+    for c in steps:
+        if c in "{[":
+            _push(stack, True)
+            shown.append(c)
+        elif not quote and stack:
+            stack.pop()
+            shown.append(c)
+    return body[:n - len(body.lstrip())] + MASK + "".join(shown)
 
 
 def _json_string_ok(masked: str) -> bool:
@@ -658,22 +712,28 @@ def mask_text_structured(text: str, state: Optional[List[bool]] = None) -> str:
         body = line[:-1] if line.endswith("\r") else line
         tokens = _json_tokens(body)
         if tokens is None:
-            block.append(line)
+            if not block and stack and stack[-1]:
+                parts.append(_hide_text_line(body, stack) + line[len(body):])      # inside a secret-named bracket: no string and no word of it is printed
+            else:
+                block.append(line)
             continue
         if not any(kind == _STRING for _start, _end, kind in tokens):          # brackets, commas, numbers and blanks only: nothing to mask, but the brackets are counted
+            if block:
+                block.append(line)                                             # (a text block is read whole: its brackets are counted when it ends)
+                continue
             for start, _end, kind in tokens:
                 if kind == _PUNCT and body[start] in "{[":
                     _push(stack, bool(stack) and stack[-1])
                 elif kind == _PUNCT and body[start] in "}]" and stack:
                     stack.pop()
-            (block if block else parts).append(line)
+            parts.append(line)
             continue
         if block:
-            parts.append(_stable(_mask_once_structured, "\n".join(block)))
+            parts.append(_mask_block(block, stack))
             block = []
         parts.append(_mask_json_line(body, tokens, stack) + line[len(body):])
     if block:
-        parts.append(_stable(_mask_once_structured, "\n".join(block)))
+        parts.append(_mask_block(block, stack))
     return "\n".join(parts)
 
 

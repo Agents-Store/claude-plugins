@@ -383,7 +383,7 @@ class StructuredMode(unittest.TestCase):
     DOC = FIXTURES / "remote/openapi-demo.json"
 
     def test_numbers_booleans_and_null_after_a_sensitive_key_are_kept_in_exec_output_only(self):
-        numbers = ('"token_budget": 12000,', '  "token_budget": 12000', '"token_budget": -1.5e3,', '{"token_budget": 8000000, "x": y}', "{'max_tokens': -3, 'x': y}")      # JSON syntax: a quoted key, a colon, a bare number
+        numbers = ('"token_budget": 12000,', '  "token_budget": 12000', '"token_budget": -1.5e3,', '{"token_budget": 8000000, "x": y}', '{"x": 1, "max_tokens": -3, "y": z}')      # JSON syntax: a double-quoted key, a colon, a bare number
         for line in numbers:
             self.assertEqual(mask_text_structured(line), line, line)
             self.assertNotEqual(mask_text(line), line, line)                  # the default mode is unchanged: it masks the same line
@@ -415,6 +415,53 @@ class StructuredMode(unittest.TestCase):
         for text in ("auth: []", "auth: {}"):                                                               # an empty one holds nothing
             self.assertEqual(mask_text_structured(text), text.replace("[]", "***").replace("{}", "***"))
         self.assertEqual(mask_text_structured("api_keys: [sk-demo-aaaa, sk-demo-bbbb] tail"), "api_keys: ***")             # a list on the line itself is a value
+
+    def test_a_number_after_a_single_quoted_key_is_a_value(self):                                        # re-review of T5, I-C
+        for line, want in (("{'token': 12345678901234, 'x': 1}", "{'token': ***, 'x': 1}"), ("'password': 998877", "'password': ***"), ("{'max_tokens': -3, 'x': y}", "{'max_tokens': ***, 'x': y}"),
+                           ("{'token_budget': 8000000}", "{'token_budget': ***}")):
+            self.assertEqual(mask_text_structured(line), want, line)
+            self.assertEqual(mask_text_structured(line), mask_text(line), line)                            # the same as the default mode
+        self.assertEqual(mask_text_structured('"token_budget": 8000000,'), '"token_budget": 8000000,')
+
+    PROBES = {
+        "tokens": ('tokens: [\n  "k1k1k1k1",\n  "k2k2k2k2"\n]', ("k1k1", "k2k2")),
+        "api_keys": ('api_keys: [\n  "k1k1k1k1"\n]', ("k1k1",)),
+        "secret =": ('secret = {\n "user": "bobbob",\n "pw": "hunter2hunter2"\n}', ("bobbob", "hunter2")),
+        "label": ("session cookies: " + json.dumps([{"name": "sidsid", "value": "s3cr3tvalue"}], indent=2), ("sidsid", "s3cr3tvalue")),
+        "jsonc": ('"api_keys": [ // secrets\n  "k1k1k1k1",\n  "k2k2k2k2"\n],', ("k1k1", "k2k2")),
+        "arrow": ('"api_keys": [ <- list\n  "k1k1k1k1"\n]', ("k1k1",)),
+        "known number": ('"token_list": [***,\n  "k1k1k1k1"\n]', ("k1k1",)),                                 # `[482913,` after the value pass: a text line
+        "comment line inside": ('api_keys: [\n  "k1k1k1k1",\n  // a note about it, don\'t print it\n  "k2k2k2k2"\n]', ("k1k1", "k2k2", "note")),
+    }
+
+    def test_a_text_line_that_opens_a_secret_named_bracket_hides_the_lines_that_follow_it(self):         # re-review of T5, C-A
+        for name, (opener, secrets) in self.PROBES.items():
+            document = opener + "\nafter: plain line\n" + json.dumps({"x": "plain"})
+            out = mask_text_structured(document)
+            for leaked in secrets:
+                self.assertNotIn(leaked, out, name)
+            self.assertTrue(out.endswith('\nafter: plain line\n{"x": "plain"}'), (name, out))              # outside the bracket, a line still prints
+            lines, state, shown = document.split("\n"), [], []                                           # one line at a time with one state, as `remote.py exec` does
+            for line in lines:
+                shown.append(mask_text_structured(line, state))
+            piecewise = "\n".join(shown)
+            for leaked in secrets:
+                self.assertNotIn(leaked, piecewise, name)
+            self.assertTrue(piecewise.endswith('\nafter: plain line\n{"x": "plain"}'), (name, piecewise))
+            self.assertEqual(state, [], name)                                                            # every bracket was closed
+            self.assertEqual(mask_text_structured(out), out, name)                                       # a fixed point
+
+    def test_a_text_line_inside_a_secret_bracket_prints_no_word_and_a_quote_that_does_not_close_stays_inside(self):
+        def line_by_line(text):                                                                           # what `remote.py exec` does: one line at a time, one state
+            state = []
+            return "\n".join(mask_text_structured(line, state) for line in text.split("\n")), state
+        out, state = line_by_line('api_keys: [\n  sk-demo-aaaa1111, "unclosed ]\n  sk-demo-bbbb2222\n]\nplain')
+        self.assertNotIn("sk-demo", out)
+        self.assertEqual((out, state), ('api_keys: ***\n  ***\n  ***\n]\nplain', []))                   # the `]` after the open quote is not counted; the one on its own line closes it
+        out, state = line_by_line('secret = {\n  a = [1, 2]  # note ]\n  b = c\n}\nplain')
+        self.assertEqual((out, state), ('secret = ***\n  ***[]\n  ***\n}\nplain', []))
+        out, state = line_by_line('api_keys: [\n  "x"\n  more')                                          # never closed: everything after it stays hidden
+        self.assertEqual((out, state), ('api_keys: ***\n  "***"\n  ***', [True]))
 
     def test_a_pretty_printed_document_hides_lists_and_records_under_a_secret_key(self):                       # review of T5, Critical 2
         document = {"api_keys": ["sk-demo-aaaa1111", "sk-demo-bbbb2222"], "auth": {"token_list": ["tok-demo-1111", "tok-demo-2222"], "data": {"deep": ["deep-demo-3333"]}},
@@ -508,7 +555,8 @@ class StructuredMode(unittest.TestCase):
         size = 1 << 20
         shapes = ('"a": ' * (size // 5), '"token": "' * (size // 10), '{"' * (size // 2), '\\"' * (size // 2), "token: " * (size // 7), '"token": 1,\n' * (size // 13),
                   '"' * size, "\\" * size, "[" * size, "Bearer " * (size // 7), '"x": "' + "\\" * (size - 10), "auth:passed " * (size // 12), ('"k": "' + "a" * 50 + '", ') * (size // 60),
-                  '{"token": "' + '\\"' * (size // 2), "-b " * (size // 3), '"token":' + " " * size + "1")
+                  '{"token": "' + '\\"' * (size // 2), "-b " * (size // 3), '"token":' + " " * size + "1",
+                  "token: [\n\"x\"\n" * (size // 12), "token: [\n" + "  word word ]\n" * (size // 14), "token: [\n" + "  \"a\n" * (size // 6))
         for text in shapes:
             start = time.process_time()
             mask_text_structured(text)
