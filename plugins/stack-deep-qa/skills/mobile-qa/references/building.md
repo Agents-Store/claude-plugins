@@ -113,7 +113,7 @@ that keep it from becoming a second environment:
   The value is never repeated in a message, a ledger note or `build.json`.
 - **A URL value must be a backend of the scope.** A value that starts with `http://`, `https://`, `ws://` or `wss://` (any other `scheme://` is refused too) must have a scheme, host and port that the `backends` of the scope's
   app target list (`ws` counts as `http` and `wss` as `https`), the way `traffic_cmd.py` reads them; otherwise exit 4: "the variable points outside the scope's backends: the app would talk to a host this run may not
-  touch". The reason is the one of the whole plugin: a build must not teach the app a host that this run is not allowed to touch. A URL with a login in it (`http://user@host`) is exit 2. Only URLs are checked: a value that is a bare
+  touch". The reason is the one of the whole plugin: a build must not teach the app a host that this run is not allowed to touch. A URL with a login in it (`http://user@host`) is exit 2. A value holds **one** origin: a `://` anywhere after the scheme (`http://127.0.0.1:8080/a,http://other.test/`, `http://127.0.0.1:8080?u=http://other.test`) is exit 2, because the app could split the value and talk to the second host. Only URLs are checked: a value that is a bare
   host name is not, so name no host that way.
 - **Where they go.** The variables join the environment of the bundling steps only: `expo prebuild` and Gradle on Android (a React Native app's JavaScript is bundled inside Gradle), `expo prebuild` and `xcodebuild` on the
   Mac, locally and on a lease. The `install` step, which runs the project's packages, never sees them, and the environment stays an allow-list: the given names are the only additions. On a lease and on a Mac each is one
@@ -181,7 +181,7 @@ that is built (`git show HEAD:<path>`), not from the working tree; `dirty` still
 | Exit | Case |
 |---|---|
 | 0 | built (or `--apk` accepted), or a preflight with no `FAIL` |
-| 2 | usage: a bad option, a bad `--build-var` (name, value, a login in a URL, the same name twice), `--apk` with `--where`, `--build-var` or `--cleartext-sandbox`, an unknown lease, `--app` that disagrees with the device, an `--apk` that is not a plain file of the project (a folder, a link that leaves it, a file of `.deep-qa`, over 1 GiB) |
+| 2 | usage: a bad option, a bad `--build-var` (name, value, a login in a URL, a second URL in a value, the same name twice), `--apk` with `--where`, `--build-var` or `--cleartext-sandbox`, an unknown lease, `--app` that disagrees with the device, an `--apk` that is not a plain file of the project (a folder, a link that leaves it, a file of `.deep-qa`, over 1 GiB) |
 | 4 | a failed preflight, a `--build-var` URL that is no backend of the scope (or `--build-var` for a project that is not Expo or React Native), `--cleartext-sandbox` with no loopback backend or against a manifest it will not patch, an APK of another package, no or several APKs, a step killed before its limit, a missing `flutter`, `node`, `aapt2` or pinned package manager, no lockfile, yarn Berry, two lockfiles that `packageManager` does not settle, a failed build step |
 | 5 | bad state, or the checksum of the fetched APK does not match |
 | 124 | a step past its time limit |

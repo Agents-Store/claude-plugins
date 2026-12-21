@@ -1776,6 +1776,16 @@ class BuildVariables(Base):
         self.reset()
         self.build("--build-var", "EXPO_PUBLIC_FLAVOR=qa")                                     # a value that is no URL needs no backend
 
+    def test_a_value_that_holds_a_second_url_is_refused_whatever_its_first_origin_is(self):
+        for value in ("http://127.0.0.1:8080/a,http://evil.test/", "http://127.0.0.1:8080?u=http://evil.test", "http://127.0.0.1:8080/x?u=https://evil.test", "http://127.0.0.1:8080/a;ws://evil.test",
+                      "http://127.0.0.1:8080/x?next=file://a"):
+            err = self.refused("EXPO_PUBLIC_API_URL=" + value, text="second URL")
+            self.assertNotIn("evil.test", err)
+        self.reset()
+        self.build("--build-var", "EXPO_PUBLIC_API_URL=http://127.0.0.1:8080/a?b=1,2;c")                  # one URL with the characters of the set is still fine
+        self.reset()
+        self.build("--build-var", "EXPO_PUBLIC_FLAVOR=a:/b//c")                                           # and a value that is no URL may hold `//`, not `://`
+
     def test_build_vars_reach_the_bundling_steps_and_not_the_install_step_and_the_environment_stays_an_allow_list(self):
         self.build("--build-var", URL_VAR, "--build-var", "EXPO_PUBLIC_FLAVOR=qa")
         names = {"EXPO_PUBLIC_API_URL", "EXPO_PUBLIC_FLAVOR"}
