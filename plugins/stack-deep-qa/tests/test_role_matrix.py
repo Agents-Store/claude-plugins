@@ -9,6 +9,7 @@ import io
 import json
 import os
 import re
+import shutil
 from unittest import mock
 
 from helpers import *  # noqa: F401,F403
@@ -326,6 +327,30 @@ class Owners(Project):
         summary = self.build("api/smaller.json")
         self.assertEqual((summary["owners"], summary["dropped_owners"]), (1, 1))
         self.assertEqual(self.matrix()["owners"], [{"object": ORDER_OBJECT, "id": "1", "role": "alice"}])
+
+
+class PrintedJson(Project):
+    """Gaps 80 and 81 of the second pilot run: what the script prints is JSON after the scrub, whatever the text of a path or a key looks like to a masker."""
+
+    def test_show_and_build_print_valid_json_when_an_operation_path_ends_in_a_colon(self):
+        shutil.copyfile(str(FIXTURES / "openapi/colon.json"), str(self.root / "api/colon.json"))
+        built = self.build("api/colon.json")                                          # `build` parses its own output: a path that ends in `:` after `session` no longer breaks it
+        self.assertEqual(built["operations"], 2)
+        code, out, err = self.cli("show", "--run", RUN, "--cells")
+        self.assertEqual(code, 0, err)
+        shown = json.loads(out)
+        self.assertEqual([row["path"] for row in shown["operations"]], ["/notes/{id}", "/notes/{id}/session:"])
+        self.assertEqual(shown["operations"][1]["id"], "GET /notes/{id}/session:")
+
+    def test_a_role_value_in_a_printed_document_is_still_masked(self):
+        shutil.copyfile(str(FIXTURES / "openapi/colon.json"), str(self.root / "api/colon.json"))
+        token = TOKENS["DEEP_QA_ALICE_TOKEN"]
+        with secrets_scrub.active(self.root):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                role_matrix._say({"note": "alice sent %s" % token, "token_budget": 5, "route": "GET /session:"})
+        shown = json.loads(out.getvalue())
+        self.assertEqual(shown, {"note": "alice sent ***", "token_budget": 5, "route": "GET /session:"})
 
 
 class TheFile(Project):

@@ -3,7 +3,9 @@ from __future__ import annotations
 import time
 
 from helpers import *  # noqa: F401,F403
-from masking import mask_text, mask_text_keep_refs, mask_values, mask_values_deep, plain_text, value_forms
+import json
+
+from masking import mask_json, mask_text, mask_text_keep_refs, mask_text_structured, mask_values, mask_values_deep, plain_text, value_forms
 
 
 class ObjectValues(unittest.TestCase):                                         # triage 238
@@ -373,3 +375,121 @@ class AttachedCookieFlag(unittest.TestCase):                                  # 
             mask_text(text)
             self.assertLess(time.process_time() - start, 10.0, text[:12])
 
+
+
+class StructuredMode(unittest.TestCase):
+    """`mask_text_structured`: the mode the output of `remote.py exec` is cleaned with. The default `mask_text` stays as it was (it hides a number, an object and the rest of a line);
+    the structured mode never breaks the shape of a JSON document: only the inside of a string is masked."""
+    DOC = FIXTURES / "remote/openapi-demo.json"
+
+    def test_numbers_booleans_and_null_after_a_sensitive_key_are_kept_in_exec_output_only(self):
+        numbers = ('"token_budget": 12000,', '  "token_budget": 12000', '"token_budget": -1.5e3,', "token_budget: 12000", "token_budget = 12000", "max_tokens=-3", "session_ttl: 3600,")
+        for line in numbers:
+            self.assertEqual(mask_text_structured(line), line, line)
+            self.assertNotEqual(mask_text(line), line, line)                  # the default mode is unchanged: it masks the same line
+        for line in ('"cookie_secure": true,', '"password_hint": null', '"secret_flag": false'):
+            self.assertEqual(mask_text_structured(line), line, line)
+        self.assertEqual(mask_text('"token_budget": 12000,'), '"token_budget": ***,')               # the pinned default
+        self.assertEqual(mask_text_structured('"token_budget": "12000",'), '"token_budget": "***",')       # a quoted number is a string: masked
+        self.assertEqual(mask_text_structured("token_budget: 12000abc"), "token_budget: ***")
+
+    def test_a_masked_json_string_stays_a_quoted_string(self):
+        for raw, want in (('  "api_key": "demo-key-value-1234",', '  "api_key": "***",'),
+                          ('{"password": "a\\"b", "n": 1}', '{"password": "***", "n": 1}'),
+                          ('{"token": "", "x": "y"}', '{"token": "***", "x": "y"}'),
+                          ('{"a": {"secret": "s3cr3tvalue"}, "b": ["x", "y"]}', '{"a": {"secret": "***"}, "b": ["x", "y"]}')):
+            self.assertEqual(mask_text_structured(raw), want, raw)
+            if want.startswith("{"):
+                json.loads(want)
+
+    def test_an_opening_bracket_after_a_sensitive_key_is_kept_and_the_inside_is_scrubbed_on_its_own(self):
+        text = '{\n  "bearerAuth": {\n    "type": "http",\n    "password": "hunter2hunter2"\n  },\n  "cookies": [\n    {"sessionid": "abc"}\n  ],\n  "auth": []\n}\n'
+        out = mask_text_structured(text)
+        self.assertEqual(json.loads(out), {"bearerAuth": {"type": "http", "password": "***"}, "cookies": [{"sessionid": "***"}], "auth": []})
+        self.assertNotIn("hunter2", out)
+        self.assertEqual(mask_text('"bearerAuth": {"type": "http"}'), '"bearerAuth": ***')
+        for text in ("bearerAuth: {\n  type: http\n}", "cookies: [\n  a\n]", "auth: []"):                     # text, not JSON: an opening bracket that ends its line is kept
+            self.assertEqual(mask_text_structured(text), text)
+        self.assertEqual(mask_text_structured("api_keys: [sk-demo-aaaa, sk-demo-bbbb] tail"), "api_keys: ***")             # a list on the line itself is a value
+
+    def test_a_route_that_ends_in_a_colon_keeps_the_json_valid(self):
+        for raw in ('{"route": "GET /api/session:", "n": 1}', '{"route": "GET /session:", "next": "x"}', '{"route": "GET /api/auth:", "n": 2}', '{"summary": "token: ", "b": 1}', '{"a": "key=", "b": 1}',
+                    '{"path": "/v1/things/{id}:cancel", "n": 1}'):
+            self.assertEqual(len(json.loads(mask_text_structured(raw))), len(json.loads(raw)), raw)
+        for raw in ('  "route": "GET /api/session:",', '  "route": "GET /api/auth:"', '  "summary": "token: ",'):
+            self.assertEqual(mask_text_structured(raw), raw, raw)
+        self.assertEqual(json.loads(mask_text_structured('{"path": "/v1/session:cancel", "n": 1}'))["path"], "/v1/session:***")      # a value after the colon is still a value, inside its string
+        self.assertEqual(mask_text_structured('  "route": "GET /api/session:",'), '  "route": "GET /api/session:",')
+        self.assertEqual(mask_text_structured('{"route": "GET /session:", "next": "x"}'), '{"route": "GET /session:", "next": "x"}')
+
+    def test_prose_bearer_loses_only_the_credential(self):
+        self.assertEqual(mask_text_structured("Send the header Authorization: Bearer demo-bearer-value-abc123 and retry."),
+                         "Send the header Authorization: Bearer *** and retry.")
+        self.assertEqual(mask_text_structured('  "description": "Use Authorization: Bearer demo-bearer-value-abc123 on every call.",'),
+                         '  "description": "Use Authorization: Bearer *** on every call.",')
+        self.assertEqual(mask_text_structured("Authorization: Basic dXNlcjpwYXNzd29yZA=="), "Authorization: Basic ***")
+        self.assertEqual(mask_text_structured("curl -H 'Authorization: Bearer demo-bearer-value-abc123' https://notes.example.test/notes/7"),
+                         "curl -H 'Authorization: Bearer ***' https://notes.example.test/notes/7")
+        self.assertEqual(mask_text_structured('Authorization: Digest username="u", response="r"'), "Authorization: ***")
+        self.assertEqual(mask_text("Send the header Authorization: Bearer demo-bearer-value-abc123 and retry."), "Send the header Authorization: ***")      # the default is unchanged
+
+    def test_a_check_name_with_a_status_after_a_colon_is_not_masked(self):
+        for line in ("object_level_authorization: passed", "broken-authentication:failed", "session_fixation: skipped", "auth_bypass: blocked", "  - cookie_flags:pending", '"object_level_authorization": "passed",'):
+            self.assertEqual(mask_text_structured(line), line, line)
+            self.assertNotEqual(mask_text(line), line, line)
+        for line, want in (("password: failed", "password: ***"), ("api_secret_key: hunter2hunter2", "api_secret_key: ***"), ("session_fixation: abc123def456", "session_fixation: ***"),
+                           ("session_fixation: passed-but-not-bare", "session_fixation: ***"), ("session_fixation=passed", "session_fixation=***")):
+            self.assertEqual(mask_text_structured(line), want, line)
+
+    def test_known_secret_values_are_still_masked_in_structured_mode(self):
+        value = "demo-pin-481516"
+        for text in ('{"note": "the pin is %s ok", "pin": 7}' % value, 'pin: %s' % value, '"x": %s,' % value, "Bearer %s" % value):
+            masked = mask_text_structured(mask_values(text, value_forms(value)))                    # the value pass stays first
+            self.assertNotIn(value, masked, text)
+        self.assertEqual(json.loads(mask_text_structured(mask_values('{"note": "the pin is %s ok", "pin": 7}' % value, value_forms(value)))), {"note": "the pin is *** ok", "pin": 7})
+
+    def test_the_demo_document_stays_valid_json_and_keeps_what_is_not_secret(self):
+        masked = json.loads(mask_text_structured(self.DOC.read_text()))
+        self.assertEqual(masked["components"]["securitySchemes"]["bearerAuth"], {"type": "http", "scheme": "bearer"})
+        self.assertEqual(masked["x-limits"]["token_budget"], 12000)
+        self.assertIs(masked["x-limits"]["cookie_secure"], True)
+        self.assertIsNone(masked["x-limits"]["password_hint"])
+        example = masked["paths"]["/notes/{id}"]["get"]["responses"]["200"]["content"]["application/json"]["example"]
+        self.assertEqual((example["api_key"], example["token_budget"], example["revoked"], example["owner"]), ("***", 12000, False, None))
+        self.assertIn("Authorization: Bearer *** and the value", masked["info"]["description"])
+        self.assertNotIn("demo-bearer-value-abc123", json.dumps(masked))
+        self.assertEqual(masked["x-checks"], {"object_level_authorization": "passed", "broken-authentication": "failed", "session_fixation": "skipped"})
+        self.assertEqual(masked["paths"]["/notes/{id}"]["get"]["summary"], "Read one note; spider route /api/session:")
+        self.assertEqual(masked["security"], [{"bearerAuth": []}])
+
+    def test_the_result_is_a_fixed_point(self):
+        for text in (self.DOC.read_text(), "Authorization: Bearer abc123456", 'x "password": "abc", y', "token_budget: 5\nsecret: hunter2hunter2\n", '{"route": "GET /session:", "k": "token: v"}'):
+            once = mask_text_structured(text)
+            self.assertEqual(mask_text_structured(once), once, text[:40])
+
+    def test_structured_mode_is_linear_on_a_megabyte_of_hostile_text(self):
+        size = 1 << 20
+        shapes = ('"a": ' * (size // 5), '"token": "' * (size // 10), '{"' * (size // 2), '\\"' * (size // 2), "token: " * (size // 7), '"token": 1,\n' * (size // 13),
+                  '"' * size, "\\" * size, "[" * size, "Bearer " * (size // 7), '"x": "' + "\\" * (size - 10), "auth:passed " * (size // 12), ('"k": "' + "a" * 50 + '", ') * (size // 60),
+                  '{"token": "' + '\\"' * (size // 2), "-b " * (size // 3), '"token":' + " " * size + "1")
+        for text in shapes:
+            start = time.process_time()
+            mask_text_structured(text)
+            self.assertLess(time.process_time() - start, 10.0, text[:16])
+
+
+class MaskJson(unittest.TestCase):
+    """`mask_json`: the parsed form. A string is masked on its own, a number, a boolean and null never are, and the shape of the document is the one it had."""
+
+    def test_only_strings_are_masked_and_the_shape_stays(self):
+        node = {"token_budget": 12000, "api_key": "demo-key-value-1234", "ok": True, "none": None, "route": "GET /session:", "tokens": ["a1", "b2"], "bearerAuth": {"type": "http"},
+                "note": "send Authorization: Bearer demo-bearer-value-abc123 now", "object_level_authorization": "passed", "n": [1, 2.5, {"password": "x1y2z3w4"}]}
+        out = mask_json(node)
+        self.assertEqual(out, {"token_budget": 12000, "api_key": "***", "ok": True, "none": None, "route": "GET /session:", "tokens": ["***", "***"], "bearerAuth": {"type": "http"},
+                               "note": "send Authorization: Bearer *** now", "object_level_authorization": "passed", "n": [1, 2.5, {"password": "***"}]})
+        self.assertEqual(mask_json(out), out)
+        self.assertEqual(node["api_key"], "demo-key-value-1234")                                   # the input is not changed
+
+    def test_the_values_pass_comes_first(self):
+        value = "demo-pin-481516"
+        self.assertEqual(mask_json({"msg": "pin %s here" % value, "k": ["x", value]}, value_forms(value)), {"msg": "pin *** here", "k": ["x", "***"]})

@@ -415,6 +415,53 @@ class Warnings(unittest.TestCase):
         self.assertEqual(text, "")                                             # every variable set: silent
 
 
+    def test_the_unset_note_has_a_switch_and_the_other_warnings_have_none(self):        # plan 6 task 11 (A3-T5): `remote.py` turns the note off
+        root = make_project(self, {".deep-qa/scope.yml": SCOPE})
+        with secrets_scrub.unset_note(False):
+            found, text = self.values(root, {"DQ_DEMO_PASSWORD": DEMO_PASS})
+        self.assertIn(DEMO_PASS, found)                                         # the values that are set are still hidden
+        self.assertEqual(text, "")
+        secrets_scrub.clear_cache()
+        with mock.patch.dict(os.environ, {secrets_scrub.UNSET_NOTE_ENV: "0"}):
+            self.assertEqual(self.values(root, {"DQ_DEMO_PASSWORD": DEMO_PASS})[1], "")
+        secrets_scrub.clear_cache()
+        with mock.patch.dict(os.environ, {secrets_scrub.UNSET_NOTE_ENV: "1"}):
+            self.assertIn("${DQ_DEMO_TOKEN}", self.values(root, {"DQ_DEMO_PASSWORD": DEMO_PASS})[1])
+        secrets_scrub.clear_cache()
+        with secrets_scrub.unset_note(False):
+            broken = make_project(self, {".deep-qa/scope.yml": "version: 7\n"})
+            self.assertIn("cannot be parsed", self.values(broken, {})[1])          # an unreadable scope is still said
+
+
+class StructuredScrub(unittest.TestCase):
+    """`scrub(..., structured=True)` and `scrub_document`: JSON stays JSON after a scrub (gaps 80 and 81 of the second pilot run)."""
+
+    def setUp(self):
+        self.root = make_project(self, {".deep-qa/scope.yml": SCOPE})
+        env = mock.patch.dict(os.environ, ENV)
+        env.start()
+        self.addCleanup(env.stop)
+        secrets_scrub.clear_cache()
+        self.addCleanup(secrets_scrub.clear_cache)
+
+    def test_a_known_value_is_masked_first_and_the_shape_pass_is_the_structured_one(self):
+        text = json.dumps({"token_budget": 12000, "note": "pw is %s ok" % DEMO_PASS, "api_key": "k-demo-1234", "route": "GET /session:"}, indent=2)
+        out = secrets_scrub.scrub(text, self.root, structured=True)
+        self.assertNotIn(DEMO_PASS, out)
+        self.assertEqual(json.loads(out), {"token_budget": 12000, "note": "pw is *** ok", "api_key": "***", "route": "GET /session:"})
+
+    def test_scrub_document_walks_the_parsed_value(self):
+        document = {"token_budget": 12000, "ok": True, "none": None, "routes": ["GET /session:", "GET /auth:"], "pw": DEMO_PASS, "msg": "x %s y" % DEMO_TOKEN,
+                    "api_key": "demo-key-1234", "deep": {"secret": "s3cr3tvalue", "list": [1, 2, {"password": "pw123456"}]}}
+        out = secrets_scrub.scrub_document(document, self.root)
+        parsed = json.loads(out)
+        self.assertEqual(parsed, {"token_budget": 12000, "ok": True, "none": None, "routes": ["GET /session:", "GET /auth:"], "pw": "***", "msg": "x *** y", "api_key": "***",
+                                  "deep": {"secret": "***", "list": [1, 2, {"password": "***"}]}})
+        self.assertEqual(out, json.dumps(parsed, indent=2))
+        self.assertNotIn(DEMO_PASS, out)
+        self.assertNotIn(DEMO_TOKEN, out)
+
+
 class ScrubDirEnviron(unittest.TestCase):
     def test_scrub_dir_keeps_the_callers_environ(self):                      # plan 4 task 1 (A4)
         root = make_project(self, {".deep-qa/scope.yml": SCOPE})

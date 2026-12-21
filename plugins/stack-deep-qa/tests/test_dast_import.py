@@ -537,6 +537,18 @@ class CommandLine(Project):
         self.assertEqual(findings.find_candidate(self.run_dir, cid)["id"], cid)
         self.assertNotIn(TOKEN, out.read_text())
 
+    def test_a_candidate_whose_route_ends_in_a_colon_survives_as_valid_json_with_its_route(self):       # gap 80 of the second pilot run
+        self.put(source=ZAP / "report-colon-routes.json", name="report.json")
+        done = self.cli("candidates", "--run", RUN, "--tool", "zap", "--dir", str(self.folder))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        out = self.run_dir / "candidates" / "dast-zap.json"
+        listed = json.loads(out.read_text())                                                       # valid JSON
+        self.assertEqual(sorted((c["route"], c["signature"], c["location"]["uri"]) for c in listed["candidates"]),
+                         [("GET /api/auth:", "zap|zap-10038|GET|/api/auth:|-", "http://shop.example.test/api/auth:"),
+                          ("GET /api/session:", "zap|zap-10038|GET|/api/session:|-", "http://shop.example.test/api/session:")])
+        for path in sorted((self.run_dir / "evidence/dast/zap").glob("*.json")) + [out]:
+            self.assertIsInstance(json.loads(path.read_text()), dict, path.name)
+
     def test_a_relative_folder_and_a_confined_out(self):
         self.put()
         rel = os.path.relpath(str(self.folder), str(self.root))
