@@ -254,6 +254,43 @@ class Api(ApiBase):
         self.assertTrue((self.run_dir / "api/schemathesis/2/invocation.json").is_file())
         self.assertEqual(json.loads(out)["out"], str(folder))
 
+    def run_writing(self, ndjson, *extra):
+        """A real Schemathesis run on the fake runner, which writes `ndjson` into the run's folder as the tool would. Returns
+        `(exit code, the JSON line printed, what went to standard error)`."""
+        def runner(argv, **kw):
+            if argv[:3] == ["docker", "image", "inspect"] or "--" not in argv:
+                return 0, "", ""
+            mounts = {w.split(":")[1]: w.split(":")[0] for w in argv if w.endswith((":ro", ":rw")) and w.count(":") == 2}
+            if ndjson is not None:
+                (Path(mounts["/out"]) / "ndjson-1764900000.ndjson").write_text(ndjson, encoding="utf-8")
+            return 0, "", ""
+
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(api_cmd, "RUNNER", runner), mock.patch("sys.stdout", out), mock.patch("sys.stderr", err), \
+                mock.patch.dict(os.environ, TOKENS):
+            rc = api_cmd.main(["--root", str(self.root), *self.st(*extra)])
+        return rc, json.loads(out.getvalue().strip().splitlines()[-1]), err.getvalue()
+
+    def test_a_schemathesis_run_prints_the_answer_tally_when_it_ends(self):
+        rc, printed, err = self.run_writing((PLUGIN / "tests/fixtures/schemathesis/events-rate-limited.ndjson").read_text())
+        self.assertEqual(rc, 0, err)
+        self.assertEqual((printed["answers"]["total"], printed["answers"]["rate_limited"]), (25, 8))
+        self.assertEqual(printed["coverage"], "reduced")
+        self.assertIn("429", err)                                       # the share is in the result, and said on standard error
+        self.assertNotIn("verdict", printed)                            # not a seeded replay
+        self.assertNotIn("counts_as_attempt", printed)
+
+    def test_a_clean_schemathesis_run_prints_full_coverage_and_no_warning(self):
+        rc, printed, err = self.run_writing((PLUGIN / "tests/fixtures/schemathesis/events.ndjson").read_text())
+        self.assertEqual((rc, printed["coverage"], printed["answers"]["rate_limited"], err), (0, "full", 0, ""))
+
+    def test_a_run_that_wrote_no_ndjson_prints_no_tally(self):
+        rc, printed, err = self.run_writing(None)
+        self.assertEqual((rc, err), (0, ""))
+        self.assertNotIn("answers", printed)                            # nothing was read, so nothing is claimed
+        rc, printed, err = self.run_writing("")                         # a report that holds no answer is not a full one
+        self.assertEqual((printed["answers"]["total"], printed["coverage"]), (0, "reduced"))
+
     def test_invocation_spec_replays_to_the_same_file(self):                   # T10-c5
         outside = make_project(self, {"elsewhere/openapi.json": (API / "openapi.json").read_text()})
         far = str(outside / "elsewhere/openapi.json")

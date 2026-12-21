@@ -438,8 +438,9 @@ class _Run:
     guard argv for the whole mount list, so a dry run and a real run share one construction."""
 
     def __init__(self, root: Path, args: argparse.Namespace, tool: str, folder: Path, env: Dict[str, str],
-                 timeout: float) -> None:
+                 timeout: float, summary=None) -> None:
         self.root, self.args, self.tool, self.folder, self.env, self.timeout = root, args, tool, folder, env, timeout
+        self.summary = summary          # called with the folder after the scrub: the keys it returns join the printed line
 
 
 def _launch(run: _Run, mounts: Sequence[Mount], private: Sequence[Tuple[bytes, str, str]], build,
@@ -462,9 +463,13 @@ def _launch(run: _Run, mounts: Sequence[Mount], private: Sequence[Tuple[bytes, s
         cleaned = secrets_scrub.scrub_tree(run.folder, run.root)
         text = secrets_scrub.scrub("%s\n%s" % (out, err))
         err = secrets_scrub.scrub(err)
+        extra = run.summary(run.folder) if run.summary is not None else {}
     (run.folder / "run.log").write_bytes(text.encode("utf-8", "replace")[:MAX_LOG_BYTES])
     secrets_scrub.note_removed(run.root, _run_of(run), "api", run.tool, cleaned)
-    sys.stdout.write(json.dumps({"tool": run.tool, "out": str(run.folder), "exit": code, **cleaned.to_json()}) + "\n")
+    sys.stdout.write(json.dumps({"tool": run.tool, "out": str(run.folder), "exit": code, **cleaned.to_json(), **extra}) + "\n")
+    if extra.get("coverage") == "reduced":
+        import api_results
+        _warn(api_results.coverage_warning(extra["answers"]))
     if not cleaned.ok:
         _warn("%s left a file that could not be cleaned of a secret value: %s" % (run.tool, ", ".join(cleaned.failed[:3])))
         return 5
@@ -595,8 +600,20 @@ def cmd_schemathesis(args: argparse.Namespace, root: Path, environ: Mapping[str,
     if not dry:
         _need_image(root, SCHEMATHESIS_TOOL, lock, environ)
         _write_invocation(folder, SCHEMATHESIS_TOOL, **aim.names, **where, role=args.role, peers=peers)
-    return _dispatch(_Run(root, args, SCHEMATHESIS_TOOL, folder, _guard_env(environ), SCAN_TIMEOUT),
+    return _dispatch(_Run(root, args, SCHEMATHESIS_TOOL, folder, _guard_env(environ), SCAN_TIMEOUT, _schemathesis_summary(args)),
                      mounts, private, build, aim.route, lock)
+
+
+def _schemathesis_summary(args: argparse.Namespace):
+    """The tally a Schemathesis run prints when it ends (`answers` and `coverage`, read from the NDJSON of its own folder), so the
+    share of 429 is in the result and not only in `run.log`."""
+    def summary(folder: Path) -> Dict[str, object]:
+        import api_results                          # imported here: api_results imports this module for the Hurl gate
+        found = api_results.answer_tally(folder)
+        if found is None:
+            return {}
+        return {"answers": found["answers"], "coverage": found["coverage"]}
+    return summary
 
 
 def _relative(root: Path, path: Path) -> str:

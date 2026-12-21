@@ -722,6 +722,75 @@ class FromCandidate(unittest.TestCase):
         self.assertNotIn("hunter2-example", raw["actual"])
 
 
+class AnswerTally(Base):
+    """What the run's answers say about how real a pass is: a target that rate-limits one key answers 429 to many requests, and a
+    check that "passed" on a 429 never reached the code under test. The fixture is a demo notes API run with a third of its
+    answers 429."""
+
+    def read(self, name="events-rate-limited.ndjson", text=None):
+        d = self.folder({"events.ndjson": text if text is not None else (FIX / "schemathesis" / name).read_text()}, tool="schemathesis")
+        return api_results.candidates("schemathesis", d, run_dir=self.run_dir)
+
+    def run_cli(self, *args):
+        return run_py(APIQA / "api_results.py", "--root", str(self.root), *args, cwd=self.root)
+
+    def test_the_tally_counts_429_and_reports_the_share(self):
+        out = self.read()
+        answers = out["answers"]
+        self.assertEqual((answers["total"], answers["rate_limited"]), (25, 8))
+        self.assertEqual(answers["by_class"], {"2xx": 11, "4xx": 12, "5xx": 2})
+        self.assertAlmostEqual(answers["rate_limited_share"], 1 / 3, delta=0.03)
+        self.assertEqual(out["coverage"], "reduced")
+        d = self.folder({"events.ndjson": (FIX / "schemathesis/events-rate-limited.ndjson").read_text()}, tool="schemathesis")
+        r = self.run_cli("candidates", "--run", RUN, "--tool", "schemathesis", "--dir", str(d))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        printed = json.loads(r.stdout)
+        self.assertEqual((printed["answers"]["rate_limited"], printed["coverage"]), (8, "reduced"))
+        self.assertIn("429", r.stderr)                                       # a reduced result says so on standard error
+        self.assertIn("reduced", r.stderr)
+        written = json.loads((self.run_dir / "candidates/api-schemathesis.json").read_text())
+        self.assertEqual((written["coverage"], written["answers"]["total"]), ("reduced", 25))
+
+    def test_a_clean_run_reports_full_coverage_and_no_warning(self):
+        out = self.read("events.ndjson")
+        self.assertEqual(out["coverage"], "full")
+        self.assertEqual((out["answers"]["total"], out["answers"]["rate_limited"], out["answers"]["rate_limited_share"]), (5, 0, 0.0))
+        self.assertEqual(out["answers"]["by_class"], {"2xx": 4, "5xx": 1})
+        d = self.folder({"events.ndjson": (FIX / "schemathesis/events.ndjson").read_text()}, tool="schemathesis")
+        r = self.run_cli("candidates", "--run", RUN, "--tool", "schemathesis", "--dir", str(d))
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertEqual(json.loads(r.stdout)["coverage"], "full")
+
+    def test_a_run_with_no_recorded_answer_is_not_called_full(self):
+        out = self.read(text=json.dumps({"name": "not_a_server_error", "status": "failure", "label": "GET /p", "message": "500"}) + "\n")
+        self.assertEqual(out["answers"]["total"], 0)
+        self.assertIsNone(out["answers"]["rate_limited_share"])               # no share is not a share of 0
+        self.assertEqual(out["coverage"], "reduced")
+
+    def test_the_other_tools_carry_no_answer_tally(self):
+        d = self.folder({"report.json": (FIX / "hurl/report.json").read_text()}, tool="hurl")
+        out = api_results.candidates("hurl", d, run_dir=self.run_dir)
+        self.assertNotIn("answers", out)
+        self.assertNotIn("coverage", out)
+
+    def test_peers_count_is_reported_or_marked_not_recorded(self):
+        peers = self.read()["answers"]["peers"]
+        self.assertEqual(peers, {"sent": 4, "served": 0, "rate_limited": 2})      # bob and carol, twice each: two answered 429
+        self.assertEqual(self.read("events.ndjson")["answers"]["peers"], {"sent": 1, "served": 1, "rate_limited": 0})
+        for text in ((FIX / "schemathesis/live/events.ndjson").read_text(),            # the recorded live run holds no peer identity
+                     (FIX / "schemathesis/events-rate-limited.ndjson").read_text().replace("auth_identity", "identity_of")):
+            answers = self.read(text=text)["answers"]
+            self.assertIsNone(answers["peers"])
+            self.assertIn("not recorded", answers["peers_note"])                  # null with a reason, never a silent 0
+
+    def test_a_peer_that_was_never_answered_is_not_counted_as_sent(self):
+        lines = (FIX / "schemathesis/events-rate-limited.ndjson").read_text().splitlines()
+        last = json.loads(lines[-1])
+        del last["ScenarioFinished"]["recorder"]["interactions"]["p1"]
+        answers = self.read(text="\n".join(lines[:-1] + [json.dumps(last)]) + "\n")["answers"]
+        self.assertEqual(answers["peers"], {"sent": 3, "served": 0, "rate_limited": 1})
+
+
 class CommandLine(Base):
     def run_cli(self, *args):
         return run_py(APIQA / "api_results.py", "--root", str(self.root), *args, cwd=self.root)
