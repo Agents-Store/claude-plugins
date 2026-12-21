@@ -76,7 +76,9 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/build_app.py" build-ios-simulator --run "$R
 
 - `build-android-debug` builds `git archive HEAD` in a temporary copy (Expo, React Native, Flutter or a native Gradle project), checks that the package of the APK is the scope's app, and writes `mobile/app.apk` and
   `build.json`. It installs nothing and accepts no licence. Expo and React Native are built as `release` (their Debug build asks a Metro server for its JavaScript; a project whose release build type has its own keystore must pass an APK with `--apk`; not yet proven live, see [building](references/building.md)). A local build runs the project's own code as the user: a repository you do not trust is built on a lease (`--where lease:ID`), and a debug build that needs a
-  secret is built by the user and passed in with `--apk`. [building](references/building.md) has the steps, the environment the build sees and the exit codes.
+  secret is built by the user and passed in with `--apk`. An Expo or React Native app is installed by **its own committed lockfile** (`npm ci`, or the pinned pnpm or yarn classic, `--frozen-lockfile --ignore-scripts`); the plugin never makes a lockfile, and
+  the `package manager` preflight row fails for no lockfile, yarn Berry, two lockfiles that `packageManager` does not settle, a pnpm lockfile the pinned pnpm cannot read, or a manager that is not installed (`provision.py install --tool pnpm`).
+  [building](references/building.md) has the steps, the environment the build sees and the exit codes.
 - `build-ios-simulator` builds on the Mac, nowhere else, and writes `mobile/app.ipa` (the simulator `.app` zipped, for MobSF) and `ios-build.json`. **An Expo or React Native simulator build is Release**: a Debug
   build shows a red "No script URL provided" screen, because it asks a Metro server that a rented Mac does not have. A native iOS project stays Debug.
 - The Android SDK is downloaded on the machine that uses it, after the human has read the terms; `--yes` on `lease.py create` and `provision.py install` is that consent, never yours to give.

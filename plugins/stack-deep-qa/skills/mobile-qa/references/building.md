@@ -24,11 +24,11 @@ app. Anything else exits 4 and writes nothing.
 
 ```json
 {"schema": "deep-qa/build@1", "apk": "mobile/app.apk", "sha256": "...", "package": "com.example.shop", "framework": "expo",
- "where": "local", "dirty": false, "sdk": "pinned", "jdk": "pinned", "node": "user", "variant": "release", "warnings": []}
+ "where": "local", "dirty": false, "sdk": "pinned", "jdk": "pinned", "node": "user", "variant": "release", "manager": "npm", "warnings": []}
 ```
 
 `where` is `local`, `lease:<id>` or `supplied` (`--apk`). `dirty` is true when `git status --porcelain` lists anything but `.deep-qa`: the build is of
-`git archive HEAD`, so uncommitted changes are not in it. `sdk`, `jdk` and `node` (only when a Node step ran) are each `user` or `pinned`, never a path. `variant` is `release` for Expo and React Native and `debug` for the others (an APK given with `--apk` has none). Flutter adds `flutter_version`. `warnings` holds
+`git archive HEAD`, so uncommitted changes are not in it. `sdk`, `jdk` and `node` (only when a Node step ran) are each `user` or `pinned`, never a path. `manager` (Expo and React Native only) is the name of the package manager that installed the app's packages: `npm`, `pnpm` or `yarn`, never a path or a version. `variant` is `release` for Expo and React Native and `debug` for the others (an APK given with `--apk` has none). Flutter adds `flutter_version`. `warnings` holds
 the preflight's warnings and the Gradle wrapper warning. No host, address, login or path of a lease is ever written.
 
 ## The copy, and what runs in it
@@ -39,10 +39,36 @@ removed from it before any step, and the folder is removed afterwards, on a fail
 
 | Framework (from `detect.py --write`) | Steps, in the copy |
 |---|---|
-| `expo` | `npm ci --ignore-scripts`, `node_modules/.bin/expo prebuild --platform android --no-install` (the project's own `expo`, never `npx`), `./gradlew assembleRelease` in `android/` |
-| `react-native` | `npm ci --ignore-scripts`, `./gradlew assembleRelease` in `android/` |
+| `expo` | the `install` step (below), `node_modules/.bin/expo prebuild --platform android --no-install` (the project's own `expo`, never `npx`), `./gradlew assembleRelease` in `android/` |
+| `react-native` | the `install` step (below), `./gradlew assembleRelease` in `android/` |
 | `flutter` | `flutter --suppress-analytics build apk --debug`, with the `flutter` on `PATH` (not pinned; its version is recorded) |
 | native Android | `./gradlew assembleDebug` where the project's `gradlew` is |
+
+### The install step: the project's own lockfile and package manager
+
+The packages of an Expo or React Native app are installed from the lockfile that the commit holds, with the manager that wrote it. The plugin **never makes a lockfile at build time**: a lockfile made
+here would build other versions than the ones the owner tested. The manager is found from the project's folder up to the project root (a workspace keeps one lockfile at its root), the nearest folder
+that holds a lockfile deciding:
+
+| Lockfile (in the commit) | Manager | The `install` step (name `install`, 20 minutes) |
+|---|---|---|
+| `pnpm-lock.yaml` | pinned pnpm | `pnpm install --frozen-lockfile --ignore-scripts --store-dir <scratch>/pnpm-store` |
+| `yarn.lock` whose first lines say `# yarn lockfile v1` | pinned yarn classic | `yarn install --frozen-lockfile --ignore-scripts --non-interactive --cache-folder <scratch>/yarn-cache` |
+| `package-lock.json` or `npm-shrinkwrap.json` | npm (comes with Node) | `npm ci --ignore-scripts` |
+
+The step runs in the folder that holds the lockfile; the `expo prebuild` and Gradle steps keep the project's folder. The store and the cache are in the scratch folder, which is removed afterwards, on a
+failure too (on a lease and on a Mac, a folder `~/deepqa-build-<run>-pm` beside the copy, removed with it).
+
+- **No lockfile** exits 4: "no lockfile in the commit that is built: commit one (the plugin never makes one: it would build other versions than yours)". Nothing is installed or made.
+- **yarn Berry** (a `yarn.lock` with a `__metadata:` line) exits 4: "yarn Berry is not supported: build the APK yourself and pass --apk" (on the Mac: "...build the simulator app yourself"). Only yarn classic is pinned.
+- **Two lockfiles in one folder** exit 4 unless the project's `packageManager` field of `package.json` names one of the two managers. The field is read, never run. A field that names another manager than
+  the lockfile's is a `WARN` row naming both; the lockfile decides.
+- **The managers are pinned tools** (`provision.py install --tool pnpm`, `--tool yarn`; the lock's `pnpm` entry is the 11 line, whose lockfile version is `9.0`, which pnpm 12 reads too). They are installed
+  like every npm tool, `lease.py prepare` installs them on a lease and on a Mac, and their `node_modules/.bin` is put first on `PATH` for the build steps (not for `git` or `aapt2`). Nothing is fetched at build time: no `corepack`, no `npx`; pnpm
+  is told not to download the version `packageManager` names (`pnpm_config_pm_on_fail=ignore`) and yarn is told not to stop on it (`SKIP_YARN_COREPACK_CHECK=1`), for the install step only.
+- **Preflight rows** (`package manager`): `FAIL` for a refusal above; `FAIL` when the pinned manager is not installed (the row names `provision.py install --tool pnpm`); `FAIL` when a pnpm lockfile is a
+  `lockfileVersion` the pinned pnpm does not read (the row names both versions); `WARN` when `packageManager` names a version other than the pinned one (nothing is fetched to match it).
+- pnpm's `node_modules/react-native` is a link into `node_modules/.pnpm`: the version catalogue is read through it, and a link that leaves the copy of the project is not read.
 
 **Expo and React Native are built as `release`.** A Debug build of these two asks a Metro server for its JavaScript, and nothing serves one to an emulator on a rented machine: it shows the red "No script URL provided"
 screen that an iOS Debug build showed on the Mac. The release variant embeds the bundle. It is signed with the project's debug keystore, because the default templates of both frameworks give `release` the debug
@@ -60,7 +86,7 @@ preflight only checks that `cmdline-tools/latest/bin/sdkmanager` exists. The APK
 Flutter's telemetry is switched off for the run only: every Flutter call gets `--suppress-analytics` (the version probe too) and every Flutter step gets
 `FLUTTER_SUPPRESS_ANALYTICS=true`, locally and on a lease. The persistent `flutter --disable-analytics` is never used, because it writes the user's own settings.
 
-The time limits are this plugin's: `npm ci` 20 minutes, the prebuild 10, Gradle or Flutter 60. A step past its limit is stopped with its own process
+The time limits are this plugin's: the install step (`npm ci`, `pnpm install` or `yarn install`) 20 minutes, the prebuild 10, Gradle or Flutter 60. A step past its limit is stopped with its own process
 group and nothing else, and the command exits 124. The clock decides, not the exit code: a step that ran its whole limit timed out (on a lease, `timeout -k` may
 end it with 137 after the limit, which is still a timeout); a step that dies by a signal before its limit (137 from an out-of-memory kill, or any other 128+n) is
 exit 4, "killed (out of memory or stopped)", with the step's name. The preflight wants 10 GiB free on the filesystem of the build folder (TOOLS names no figure).
@@ -86,6 +112,7 @@ A local build decides each tool on its own, and a lease build always uses the pi
 - JDK: your `JAVA_HOME` when set and its `release` file says `JAVA_VERSION` 17 (the file is read, java is not run), else the pinned JDK 17. A JDK of
   another version is not a failure and not used: the preflight row says why.
 - Node and npm: yours on `PATH` when both are there, else the pinned Node (its folder is put on `PATH` only then).
+- pnpm and yarn classic: always the pinned ones (`provision.py install --tool pnpm` or `--tool yarn`), and only when the app's lockfile is theirs.
 
 ## aapt2 and the preflight
 
@@ -99,7 +126,7 @@ python3 -B skills/deep-qa/scripts/provision.py install --tool android-sdk --pack
 
 `preflight` prints one row per check (`ok`, `WARN` or `FAIL`) and exits 4 when any is a `FAIL`; `build-android-debug` runs it first. The rows: the
 project (a git repository with a commit, a detected Android project), the SDK (`ANDROID_HOME` with `sdkmanager`), JDK 17, the platform for the
-project's `compileSdk`, `aapt2`, licences, `node` or `flutter`, free disk and the Gradle wrapper. `compileSdk` and the wrapper are read from the commit
+project's `compileSdk`, `aapt2`, licences, `node` or `flutter`, the package manager of an Expo or React Native app, free disk and the Gradle wrapper. `compileSdk` and the wrapper are read from the commit
 that is built (`git show HEAD:<path>`), not from the working tree; `dirty` still says when the tree differs. Two rows only warn:
 
 - licences: the pinned install writes no `licenses/` files on purpose, and this tool never accepts one. If Gradle refuses the build for a licence,
@@ -113,7 +140,7 @@ that is built (`git show HEAD:<path>`), not from the working tree; `dirty` still
 |---|---|
 | 0 | built (or `--apk` accepted), or a preflight with no `FAIL` |
 | 2 | usage: a bad option, `--apk` with `--where`, an unknown lease, `--app` that disagrees with the device, an `--apk` that is not a plain file of the project (a folder, a link that leaves it, a file of `.deep-qa`, over 1 GiB) |
-| 4 | a failed preflight, an APK of another package, no or several APKs, a step killed before its limit, a missing `flutter`, `node` or `aapt2`, a failed build step |
+| 4 | a failed preflight, an APK of another package, no or several APKs, a step killed before its limit, a missing `flutter`, `node`, `aapt2` or pinned package manager, no lockfile, yarn Berry, two lockfiles that `packageManager` does not settle, a failed build step |
 | 5 | bad state, or the checksum of the fetched APK does not match |
 | 124 | a step past its time limit |
 

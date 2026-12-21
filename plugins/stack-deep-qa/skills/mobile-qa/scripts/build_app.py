@@ -7,8 +7,11 @@ are the target's own scripts with the network open: a local build runs the proje
 you do not trust is built on a lease (`--where lease:ID`), a rented machine that is deleted afterwards. The environment of every step is an
 allow-list (`build_env`); the plugin's own secrets never reach it.
 
-- `expo`: `npm ci --ignore-scripts`, the project's own `node_modules/.bin/expo prebuild --platform android --no-install` (never `npx`), then
-  `./gradlew assembleRelease` in `android/` (Expo and React Native are built as `release`, signed with the project's debug keystore: a Debug build asks Metro for its JavaScript, which nothing serves to the emulator). `react-native`: `npm ci --ignore-scripts`, then the same Gradle task. `flutter`: `flutter build apk --debug` with the
+- The packages of an `expo` or `react-native` app are installed by the app's own committed lockfile, never by a lockfile made here (`detect_manager`): `pnpm-lock.yaml` runs the pinned `pnpm install --frozen-lockfile --ignore-scripts`,
+  a `yarn.lock` of yarn classic the pinned `yarn install --frozen-lockfile --ignore-scripts --non-interactive`, `package-lock.json` or `npm-shrinkwrap.json` `npm ci --ignore-scripts`. The step is named `install`, runs in the folder of the lockfile
+  (the project's, else the nearest above it) and keeps its store or cache in the scratch folder. A project with no lockfile, with two that its `packageManager` field does not settle, or with a yarn Berry one is refused (exit 4).
+- `expo`: the install above, the project's own `node_modules/.bin/expo prebuild --platform android --no-install` (never `npx`), then
+  `./gradlew assembleRelease` in `android/` (Expo and React Native are built as `release`, signed with the project's debug keystore: a Debug build asks Metro for its JavaScript, which nothing serves to the emulator). `react-native`: the install, then the same Gradle task. `flutter`: `flutter build apk --debug` with the
   `flutter` on PATH (`--suppress-analytics` and `FLUTTER_SUPPRESS_ANALYTICS=true`, for this run only). A native project: Gradle where its wrapper is.
 - Each tool of a local build is decided on its own: the user's `ANDROID_HOME` (else `ANDROID_SDK_ROOT`) when set, else the pinned SDK; the user's `JAVA_HOME` only when
   its `release` file says 17 (read, never run), else the pinned JDK; the user's node and npm on `PATH`, else the pinned Node. A lease build uses the pinned tools.
@@ -24,7 +27,7 @@ allow-list (`build_env`); the plugin's own secrets never reach it.
 
 - `build-ios-simulator --run R [--where mac|mac:LEASE_ID] [--scheme NAME]` builds on the Mac of the run's iOS device (`mac-ssh`), else on the one in `DEEP_QA_MAC_SSH` or a Mac lease; Xcode needs a Mac and
   nothing is built here. `git archive HEAD | ssh mac tar -x` puts the tracked files only into `deepqa-build-<run>` under the login's home (`.deep-qa` is removed from it first), the steps run
-  there (`expo`: `npm ci --ignore-scripts`, the project's own `expo prebuild --platform ios --no-install`, `pod install`; `react-native`: `npm ci --ignore-scripts`, `pod install`; `flutter`:
+  there (`expo`: the same install, the project's own `expo prebuild --platform ios --no-install`, `pod install`; `react-native`: the install, `pod install`; `flutter`:
   `flutter --suppress-analytics build ios --simulator`; a native project: `pod install` when it has a Podfile), then `xcodebuild -workspace W -scheme S -configuration Debug|Release -sdk iphonesimulator
   -derivedDataPath D CODE_SIGNING_ALLOWED=NO`. The `.app` is found by glob under `Build/Products/<configuration>-iphonesimulator/` and must be exactly one; its `CFBundleIdentifier` (`plutil` on the Mac, then
   `plistlib` on the fetched file) must be the scope's iOS app, or the command exits 4 and writes nothing. `runs/<run>/mobile/app.ipa` (the `.app` zipped as `Payload/<App>.app`, for MobSF; sha256
@@ -89,8 +92,8 @@ SURFACES_FILE = "surfaces.json"
 # Free disk: TOOLS 6.5-6.6 name no figure for the build, so a floor of 10 GiB is used on the filesystem of the build folder (the Gradle caches, the
 # copy, node_modules and the outputs are what fills it).
 MIN_FREE_BYTES = 10 * 1024 ** 3
-# Step time limits: TOOLS 6 names none, so these are this plugin's: 20 minutes for `npm ci`, 10 for the prebuild, 60 for Gradle or Flutter.
-TIMEOUTS = {"npm ci": 1200.0, "expo prebuild": 600.0, "gradle assembleDebug": 3600.0, "gradle assembleRelease": 3600.0, "flutter build apk": 3600.0}
+# Step time limits: TOOLS 6 names none, so these are this plugin's: 20 minutes for the install of the app's packages (`npm ci`, `pnpm install` or `yarn install`), 10 for the prebuild, 60 for Gradle or Flutter.
+TIMEOUTS = {"install": 1200.0, "expo prebuild": 600.0, "gradle assembleDebug": 3600.0, "gradle assembleRelease": 3600.0, "flutter build apk": 3600.0}
 COPY_TIMEOUT_S = 600.0
 SHORT_TIMEOUT_S = 60.0
 FETCH_TIMEOUT_S = 600.0
@@ -313,6 +316,12 @@ def _inside(base: Path, path: Path) -> bool:
     return real == base_real or real.startswith(base_real + os.sep)
 
 
+def _read_inside(base: Path, path: Path) -> str:
+    """The text of `path` when it lies inside `base` once its links are followed (pnpm's isolated layout makes `node_modules/react-native` a link into `node_modules/.pnpm`), else nothing: a link
+    that leaves the copy of the project is not read."""
+    return _read_text(path) if _inside(base, path) else ""
+
+
 def _discard(path: Path) -> None:
     try:
         if path.is_symlink() or path.is_file():
@@ -398,12 +407,14 @@ def pinned_node_dir(lock: dict, environ: Mapping[str, str]) -> Optional[Path]:
     return folder if (folder / "node").is_file() else None
 
 
-def build_env(environ: Mapping[str, str], tc: Toolchain) -> Dict[str, str]:
+def build_env(environ: Mapping[str, str], tc: Toolchain, manager_dir: Optional[Path] = None) -> Dict[str, str]:
     """The environment of every command of a local build: the allow-listed part of `environ` (those that are set), the toolchain, the added switches
-    and nothing else. No `SCW_*`, no `DEEP_QA_*`: the build runs the target's own scripts. The pinned Node's folder joins `PATH` only when it is the Node in use."""
+    and nothing else. No `SCW_*`, no `DEEP_QA_*`: the build runs the target's own scripts. The pinned Node's folder joins `PATH` only when it is the Node in use, and the
+    `node_modules/.bin` of the pinned package manager (`manager_dir`, first, so that no other `pnpm` on `PATH` wins) only where the build steps ask for it: the plugin's own commands (git, aapt2) get none."""
     env = {name: environ[name] for name in PASS_THROUGH if environ.get(name)}
     env.update(tc.env)
-    front = ([str(Path(env["JAVA_HOME"]) / "bin")] if env.get("JAVA_HOME") else []) + ([str(tc.node_dir)] if tc.node_dir is not None else [])
+    front = (([str(manager_dir)] if manager_dir is not None else []) + ([str(Path(env["JAVA_HOME"]) / "bin")] if env.get("JAVA_HOME") else [])
+             + ([str(tc.node_dir)] if tc.node_dir is not None else []))
     env["PATH"] = ":".join(front + [env.get("PATH") or os.defpath])
     env.update(ADDED_ENV)
     return env
@@ -531,10 +542,153 @@ def android_variant(framework: str) -> str:
     return "release" if framework in ("expo", "react-native") else "debug"
 
 
-def plan(project: Project) -> List[Step]:
+# ---------------------------------------------------------------- the package manager of the app
+
+PINNED_MANAGERS = ("pnpm", "yarn")                              # the managers the tools lock pins (`provision.py install --tool pnpm`); npm comes with Node
+LOCKFILES = (("pnpm-lock.yaml", "pnpm"), ("yarn.lock", "yarn"), ("package-lock.json", "npm"), ("npm-shrinkwrap.json", "npm"))
+APK_YOURSELF = "build the APK yourself and pass --apk"
+IOS_YOURSELF = "build the simulator app yourself"
+NO_LOCKFILE = ("no lockfile in the commit that is built: commit one (the plugin never makes one: it would build other versions than yours)")
+MANAGER_ROW = "package manager"
+# What keeps a manager from fetching another version of itself or stopping on the project's `packageManager` field: pnpm 11 downloads the declared pnpm unless `pmOnFail` is `ignore` (it reads
+# `pnpm_config_*` variables, not `npm_config_*`); yarn classic stops on a field that names another yarn unless this is set. Both are for the install step alone.
+MANAGER_ENV = {"pnpm": (("pnpm_config_pm_on_fail", "ignore"),), "yarn": (("SKIP_YARN_COREPACK_CHECK", "1"),)}
+_PM_FIELD_RE = re.compile(r"([A-Za-z][A-Za-z0-9._-]{0,30})@([^+\s]{1,40})")
+_PNPM_VERSION_RE = re.compile(r"^lockfileVersion:[ \t]*['\"]?([0-9]+(?:\.[0-9]+)?)['\"]?[ \t]*$", re.M)
+
+
+@dataclass(frozen=True)
+class Manager:
+    """The package manager of an app, from the lockfile its commit holds: `name` (npm, pnpm or yarn), the `folder` of the lockfile (relative to the project root; the install runs there), its file name,
+    pnpm's `lockfileVersion` (else empty) and the `(name, version)` of the project's `packageManager` field (empty strings when there is none). Names and versions only: no file text."""
+    name: str
+    folder: str
+    lockfile: str
+    lock_version: str = ""
+    declared: Tuple[str, str] = ("", "")
+
+
+def declared_manager(rel: str, folder: str, read_text: Callable[[str], str]) -> Tuple[str, str]:
+    """`(name, version)` of the `packageManager` field of the nearest `package.json` from `rel` up to `folder` (the lockfile's); read, never run (corepack is never started). `("", "")` when there is none."""
+    where = rel
+    while True:
+        text = read_text(_join(where, "package.json"))
+        try:
+            data = json.loads(text) if text else None
+        except ValueError:
+            data = None
+        field = data.get("packageManager") if isinstance(data, dict) else None
+        if isinstance(field, str):
+            found = _PM_FIELD_RE.match(field.strip())
+            return (found.group(1), found.group(2)) if found else ("", "")
+        if where in (folder, "."):
+            return ("", "")
+        where = posixpath.dirname(where) or "."
+
+
+def detect_manager(rel: str, has_file: Callable[[str], bool], read_text: Callable[[str], str], yourself: str = APK_YOURSELF) -> Manager:
+    """The package manager of the project at `rel`: the lockfile in its folder, else in the nearest folder above it up to the project root (a workspace keeps one lockfile at its root). `has_file(path)` and
+    `read_text(path)` read the commit that is built. Stop 4 for no lockfile at all (one is never made: it would build other versions than the owner's), for yarn Berry, and for two lockfiles in one folder
+    that the project's `packageManager` field does not settle."""
+    folder = rel
+    while True:
+        present = [(name, manager) for name, manager in LOCKFILES if has_file(_join(folder, name))]
+        if present:
+            break
+        if folder == ".":
+            raise Stop(4, NO_LOCKFILE)
+        folder = posixpath.dirname(folder) or "."
+    names = sorted({manager for _name, manager in present})
+    declared = declared_manager(rel, folder, read_text)
+    if len(names) > 1:
+        if declared[0] not in names:
+            raise Stop(4, "two lockfiles in %s (%s): name the one that is used in the packageManager field of package.json, or remove the other"
+                       % ("the project root" if folder == "." else folder, " and ".join(name for name, _m in present)))
+        chosen = declared[0]
+    else:
+        chosen = names[0]
+    lockfile = next(name for name, manager in present if manager == chosen)
+    text = read_text(_join(folder, lockfile)) if chosen in ("yarn", "pnpm") else ""
+    version = ""
+    if chosen == "yarn":
+        if re.search(r"^__metadata:", text, re.M):
+            raise Stop(4, "yarn Berry is not supported: %s" % yourself)
+        if "# yarn lockfile v1" not in "\n".join(text.splitlines()[:8]):
+            raise Stop(4, "yarn.lock is not a yarn classic lockfile (its first lines do not say `# yarn lockfile v1`): %s" % yourself)
+    elif chosen == "pnpm":
+        found = _PNPM_VERSION_RE.search(text)
+        version = found.group(1) if found else ""
+    return Manager(chosen, folder, lockfile, version, declared)
+
+
+def _lock_version(text: str) -> str:
+    return text + ".0" if re.fullmatch(r"[0-9]+", text) else text
+
+
+def manager_rows(manager: Optional[Manager], error: str, *, installed: bool, lock: dict, where: str) -> List[Row]:
+    """The preflight rows of the package manager: a FAIL for a refused project (`error`), for a pnpm lockfile the pinned pnpm cannot read (named with both versions, checked first) and for a pinned manager
+    that is not installed (it names the install command), an `ok` row otherwise, and a WARN when the project's `packageManager` field names another manager or another version than the one used."""
+    if error:
+        return [Row(MANAGER_ROW, "FAIL", error)]
+    if manager is None:
+        return []
+    entry = lock["tools"].get(manager.name) if manager.name in PINNED_MANAGERS else None
+    place = manager.lockfile + ("" if manager.folder == "." else " in " + manager.folder)
+    rows: List[Row] = []
+    if manager.name == "pnpm" and entry is not None and _lock_version(manager.lock_version) not in entry.get("reads", []):
+        rows.append(Row(MANAGER_ROW, "FAIL", "%s is lockfileVersion %s, and the pinned pnpm %s reads %s only: commit a lockfile that pnpm 11 reads (the plugin never makes one), or build the app yourself"
+                        % (place, manager.lock_version or "(none)", entry["version"], ", ".join(entry.get("reads", [])))))
+    if entry is not None and not installed:
+        rows.append(Row(MANAGER_ROW, "FAIL", "%s %s is not installed %s: provision.py install --tool %s --yes" % (manager.name, entry["version"], where, manager.name)))
+    if not rows:
+        rows.append(Row(MANAGER_ROW, "ok", "%s%s (%s)" % (manager.name, " " + entry["version"] if entry is not None else "", place)))
+    named, version = manager.declared
+    if named and named != manager.name:
+        rows.append(Row(MANAGER_ROW, "WARN", "package.json names %s@%s in packageManager, and the committed lockfile is %s's (%s): the lockfile decides, the install uses %s"
+                        % (named, version, manager.name, place, manager.name)))
+    elif named and entry is not None and version != entry["version"]:
+        rows.append(Row(MANAGER_ROW, "WARN", "package.json names %s@%s in packageManager, and the build uses the pinned %s %s: nothing is fetched at build time" % (named, version, manager.name, entry["version"])))
+    return rows
+
+
+def manager_bin_dir(name: str, lock: dict, environ: Mapping[str, str]) -> Path:
+    """The `node_modules/.bin` of the installed pinned manager; `provision.NotInstalled` when it is not installed."""
+    return provision.bin_path(name, name, lock, environ).parent
+
+
+def manager_installed_here(name: str, lock: dict, environ: Mapping[str, str]) -> bool:
+    try:
+        manager_bin_dir(name, lock, environ)
+    except (provision.NotInstalled, ValueError, KeyError, OSError):
+        return False
+    return True
+
+
+def detect_in_commit(ctx: "Context", project: "Project", yourself: str = APK_YOURSELF) -> Manager:
+    """`detect_manager` over the commit that is built (`git cat-file` and `git show`, relative to the project root)."""
+    return detect_manager(project.rel, lambda rel: head_has(ctx, rel), lambda rel: head_text(ctx, rel), yourself)
+
+
+# ---------------------------------------------------------------- the steps
+
+def install_step(manager: Optional[Manager], project: Project, store_root: str, timeout: float) -> Step:
+    """The one `install` step: `npm ci --ignore-scripts` (the default, and what a project with a `package-lock.json` gets), `pnpm install --frozen-lockfile --ignore-scripts --store-dir S` or `yarn install
+    --frozen-lockfile --ignore-scripts --non-interactive --cache-folder C`, in the folder of the lockfile. The store and the cache are in `store_root` (the scratch folder, removed afterwards). Nothing here makes a lockfile."""
+    name = manager.name if manager is not None else "npm"
+    cwd = manager.folder if manager is not None else project.rel
+    if name == "pnpm":
+        argv: Tuple[str, ...] = ("pnpm", "install", "--frozen-lockfile", "--ignore-scripts", "--store-dir", store_root + "/pnpm-store")
+    elif name == "yarn":
+        argv = ("yarn", "install", "--frozen-lockfile", "--ignore-scripts", "--non-interactive", "--cache-folder", store_root + "/yarn-cache")
+    else:
+        argv = ("npm", "ci", "--ignore-scripts")
+    return Step("install", argv, cwd, timeout, MANAGER_ENV.get(name, ()))
+
+
+def plan(project: Project, manager: Optional[Manager] = None, store_root: str = "") -> List[Step]:
     release = android_variant(project.framework) == "release"
     gradle = ("./gradlew",) + (GRADLE_RELEASE_ARGS if release else GRADLE_ARGS)
-    npm = Step("npm ci", ("npm", "ci", "--ignore-scripts"), project.rel, TIMEOUTS["npm ci"])
+    install = install_step(manager, project, store_root, TIMEOUTS["install"])
     if project.framework == "flutter":
         return [Step("flutter build apk", FLUTTER + ("build", "apk", "--debug"), project.rel, TIMEOUTS["flutter build apk"], FLUTTER_ENV)]
     assert project.gradle_rel is not None
@@ -542,9 +696,9 @@ def plan(project: Project) -> List[Step]:
     build = Step(name, gradle, project.gradle_rel, TIMEOUTS[name])
     if project.framework == "expo":
         prebuild = Step("expo prebuild", ("node_modules/.bin/expo", "prebuild", "--platform", "android", "--no-install"), project.rel, TIMEOUTS["expo prebuild"])
-        return [npm, prebuild, build]
+        return [install, prebuild, build]
     if project.framework == "react-native":
-        return [npm, build]
+        return [install, build]
     return [build]
 
 
@@ -618,7 +772,7 @@ def render(rows: Sequence[Row]) -> str:
 
 
 def assemble(project: Optional[Project], project_error: str, facts: Mapping[str, Any], *, who: Mapping[str, str], remote: bool, sdk_number: Optional[int],
-             aapt2_error: str, wrapper_text: Optional[str]) -> List[Row]:
+             aapt2_error: str, wrapper_text: Optional[str], manager_rows: Sequence[Row] = ()) -> List[Row]:
     """The preflight rows, from the facts of the machine that builds (`local_facts` or `Lease.facts`). `who` says whose each tool is (`sdk`, `jdk`, `node`: user or pinned)."""
     where = "on the lease" if remote else "here"
     rows: List[Row] = []
@@ -647,6 +801,7 @@ def assemble(project: Optional[Project], project_error: str, facts: Mapping[str,
     if project is not None and project.framework in ("expo", "react-native"):
         rows.append(Row("node", "ok", "node and npm, %s" % who["node"]) if facts["node"] else
                     Row("node", "FAIL", "node and npm are not available %s (provision.py install --tool node --yes)" % where))
+        rows.extend(manager_rows)
     if project is not None and project.framework == "flutter":
         rows.append(Row("flutter", "ok", "flutter is on PATH") if facts["flutter"] else
                     Row("flutter", "FAIL", "flutter is not available %s: it is not pinned, install it yourself, or pass an APK with --apk" % where))
@@ -686,6 +841,16 @@ def _home_word(path: str) -> str:
     return '"$HOME"'.join(shlex.quote(piece) if piece else "" for piece in path.split(kvm.HOME_MARK))
 
 
+def _arg_word(arg: str) -> str:
+    """One word of a remote command line: a path that starts at the login's home (`kvm.HOME_MARK`) is filled in by the remote shell, anything else is quoted."""
+    return _home_word(arg) if kvm.HOME_MARK in arg else shlex.quote(arg)
+
+
+def _manager_dir_of(name: str, lock: dict, platform_name: Optional[str] = None) -> str:
+    """The `node_modules/.bin` of a pinned manager on a lease or a Mac, as a path under `kvm.HOME_MARK` (where `provision.py install` put it for the login)."""
+    return str(provision.install_dir(name, lock, {"HOME": kvm.HOME_MARK}) / "node_modules" / ".bin")
+
+
 class Lease:
     """A prepared lease that builds: every command goes through `kvm`, and every text that comes back is masked by the lease's host, address and login."""
 
@@ -695,6 +860,7 @@ class Lease:
         self.host = kvm.host_from_lease(root, run_id, lease_id, environ)
         self.secrets = [str(record.get("ip")), str(record.get("ssh_user")), str(self.host.target)]
         self.environ, self.lock, self.id = environ, lock, lease_id
+        self.manager_bin: Optional[str] = None                            # the pinned manager's `node_modules/.bin` (under `kvm.HOME_MARK`), on `PATH` for the build steps alone
         self.shipped = False                                              # set before the copy starts: from then on a folder may exist on the lease
         try:
             node = provision.release_target("node", lock, {"HOME": kvm.HOME_MARK}, kvm.REMOTE_PLATFORM) / "bin"
@@ -708,6 +874,19 @@ class Lease:
     def run(self, script: str, timeout: float) -> Tuple[int, str]:
         code, out = kvm.remote(self.host, self.lock, self.prefix + script, timeout, environ=self.environ)
         return code, self.mask(out)
+
+    @property
+    def store_root(self) -> str:
+        """Where a manager's store or cache goes: a folder beside the build folder (never inside the copy of the project), removed with it."""
+        return kvm.HOME_MARK + "/" + self.rdir + "-pm"
+
+    def has_manager(self, name: str) -> bool:
+        """Whether the pinned manager's executable is on the lease (`prepare` installs it with the other tools of the surface)."""
+        code, _out = self.run('test -x %s/%s' % (_home_word(_manager_dir_of(name, self.lock)), shlex.quote(name)), SHORT_TIMEOUT_S + 30)
+        return code == 0
+
+    def use_manager(self, manager: Optional["Manager"]) -> None:
+        self.manager_bin = _manager_dir_of(manager.name, self.lock) if manager is not None and manager.name in PINNED_MANAGERS else None
 
     def env(self) -> Dict[str, str]:
         return kvm.ssh_env(self.environ)
@@ -742,7 +921,8 @@ class Lease:
 
     def step_script(self, step: Step) -> str:
         words = " ".join(shlex.quote("%s=%s" % item) for item in list(ADDED_ENV.items()) + list(step.env))
-        inner = ('env -i HOME="$HOME" PATH="$PATH" JAVA_HOME="$JAVA_HOME" ANDROID_HOME="$ANDROID_HOME" %s %s' % (words, " ".join(shlex.quote(a) for a in step.argv)))
+        path = '"$PATH"' if self.manager_bin is None else '%s:"$PATH"' % _home_word(self.manager_bin)
+        inner = ('env -i HOME="$HOME" PATH=%s JAVA_HOME="$JAVA_HOME" ANDROID_HOME="$ANDROID_HOME" %s %s' % (path, words, " ".join(_arg_word(a) for a in step.argv)))
         return ('D="$HOME"/%s; L="$HOME"/%s.log; cd "$D"/%s || exit 97; timeout -k 10 %d %s > "$L" 2>&1; c=$?; tail -c %d "$L"; exit $c'
                 % (self.rdir, self.rdir, shlex.quote(step.cwd), int(step.timeout), inner, LOG_TAIL_BYTES))
 
@@ -791,7 +971,7 @@ class Lease:
         return _flutter_version(out) if code == 0 else None
 
     def remove(self) -> None:
-        code, _out = self.run('rm -rf -- "$HOME"/%s "$HOME"/%s.log' % (self.rdir, self.rdir), SHORT_TIMEOUT_S + 30)
+        code, _out = self.run('rm -rf -- "$HOME"/%s "$HOME"/%s.log "$HOME"/%s-pm' % (self.rdir, self.rdir, self.rdir), SHORT_TIMEOUT_S + 30)
         if code != 0:
             cmdkit.warn("the build folder on the lease could not be removed (exit %d): it goes with the lease" % code)
 
@@ -819,6 +999,7 @@ class Context:
     lease_id: Optional[str] = None
     machine: Optional[Lease] = None
     install_parts: bool = False
+    manager: Optional["Manager"] = None                                    # the package manager of the app, set by `collect_rows` (None until then, and for a project with no JavaScript packages)
     warnings: List[str] = field(default_factory=list)
 
     @property
@@ -941,7 +1122,20 @@ def collect_rows(ctx: Context) -> Tuple[List[Row], Optional[Project], Optional[i
     facts = ctx.machine.facts() if ctx.machine is not None else local_facts(ctx.tc, ctx.env, work_parent(ctx.environ))
     who = {"sdk": "pinned", "jdk": "pinned", "node": "pinned"} if ctx.machine is not None else {"sdk": ctx.tc.sdk, "jdk": ctx.tc.jdk, "node": ctx.tc.node,
                                                                                              "jdk_note": ctx.tc.jdk_note}
-    rows = assemble(project, error, facts, who=who, remote=ctx.machine is not None, sdk_number=sdk_number, aapt2_error=aapt2_error, wrapper_text=wrapper_text)
+    rows_of_manager: List[Row] = []
+    ctx.manager = None
+    if project is not None and project.framework in JS_FRAMEWORKS:                     # the packages of the app are installed by its own lockfile, the commit's
+        manager_error = ""
+        try:
+            ctx.manager = detect_in_commit(ctx, project)
+        except Stop as exc:
+            manager_error = exc.message
+        installed = True
+        if ctx.manager is not None and ctx.manager.name in PINNED_MANAGERS:
+            installed = ctx.machine.has_manager(ctx.manager.name) if ctx.machine is not None else manager_installed_here(ctx.manager.name, ctx.lock, ctx.environ)
+        rows_of_manager = manager_rows(ctx.manager, manager_error, installed=installed, lock=ctx.lock, where="on the lease" if ctx.machine is not None else "here")
+    rows = assemble(project, error, facts, who=who, remote=ctx.machine is not None, sdk_number=sdk_number, aapt2_error=aapt2_error, wrapper_text=wrapper_text,
+                    manager_rows=rows_of_manager)
     return rows, project, sdk_number
 
 
@@ -1035,7 +1229,14 @@ def build_locally(ctx: Context, project: Project, work: Path) -> Tuple[Path, Opt
     if project.framework == "flutter":
         found = RUNNER(list(FLUTTER) + ["--version", "--machine"], env={**ctx.env, **dict(FLUTTER_ENV)}, cwd=str(src), timeout=SHORT_TIMEOUT_S)
         version = _flutter_version(found[1]) if found[0] == 0 else None
-    for step in plan(project):
+    manager_dir: Optional[Path] = None
+    if ctx.manager is not None and ctx.manager.name in PINNED_MANAGERS:
+        try:
+            manager_dir = manager_bin_dir(ctx.manager.name, ctx.lock, ctx.environ)
+        except (provision.NotInstalled, ValueError, KeyError, OSError):
+            raise Stop(4, "%s is not installed here: provision.py install --tool %s --yes" % (ctx.manager.name, ctx.manager.name))
+    step_env = build_env(ctx.environ, ctx.tc, manager_dir)                  # the manager's folder is on PATH for the steps, not for git or aapt2
+    for step in plan(project, ctx.manager, str(work)):
         cwd = src / step.cwd
         if not cwd.is_dir() or not _inside(src, cwd):
             raise Stop(4, "step %s: its folder is not in the copy of the project" % step.name)
@@ -1043,9 +1244,9 @@ def build_locally(ctx: Context, project: Project, work: Path) -> Tuple[Path, Opt
             message = wrapper_warning(_read_text(cwd / WRAPPER_FILE))
             if message:
                 ctx.warn("gradle wrapper: " + message)
-            ensure_parts(ctx, _read_text(src / project.rel / RN_CATALOG))
+            ensure_parts(ctx, _read_inside(src, src / project.rel / RN_CATALOG))
         started = CLOCK()
-        code = STEP(step.argv, {**ctx.env, **dict(step.env)}, str(cwd), step.timeout, log)
+        code = STEP(step.argv, {**step_env, **dict(step.env)}, str(cwd), step.timeout, log)
         if code != 0:
             raise step_failure(step, code, read_tail(log), ctx.root, CLOCK() - started)
     folder, pattern = project.apk_place()
@@ -1060,7 +1261,8 @@ def build_remotely(ctx: Context, project: Project, work: Path) -> Tuple[Path, Op
     machine = ctx.machine
     assert machine is not None
     machine.ship(ctx.root)
-    for step in plan(project):
+    machine.use_manager(ctx.manager)
+    for step in plan(project, ctx.manager, machine.store_root):
         if step.name in GRADLE_STEPS:
             message = wrapper_warning(machine.text(_join(step.cwd, WRAPPER_FILE)))
             if message:
@@ -1147,6 +1349,8 @@ def finish(ctx: Context, run_dir: Path, source: Path, info: Mapping[str, Any]) -
             result["flutter_version"] = info["flutter_version"]
         if info.get("variant"):
             result["variant"] = info["variant"]                      # `release` for Expo and React Native (the JavaScript is embedded), `debug` otherwise; an APK given with --apk has none
+        if info.get("manager"):
+            result["manager"] = info["manager"]                      # the package manager's name that installed the app's packages (npm, pnpm or yarn), nothing else
         os.replace(str(temp), str(run_dir / FOLDER / APK_FILE))
         write_json_atomic(run_dir / FOLDER / RESULT_FILE, result)
     finally:
@@ -1162,7 +1366,7 @@ def finish(ctx: Context, run_dir: Path, source: Path, info: Mapping[str, Any]) -
 IOS_SCHEMA = "deep-qa/ios-build@1"
 IOS_RESULT_FILE = "ios-build.json"
 IPA_FILE = "app.ipa"
-IOS_TIMEOUTS = {"npm ci": 1200.0, "expo prebuild": 600.0, "pod install": 1800.0, "xcodebuild": 3600.0, "flutter build ios": 3600.0}
+IOS_TIMEOUTS = {"install": 1200.0, "expo prebuild": 600.0, "pod install": 1800.0, "xcodebuild": 3600.0, "flutter build ios": 3600.0}
 IOS_DERIVED = "deepqa-derived"                                   # `-derivedDataPath`, relative to the folder `xcodebuild` runs in
 JS_FRAMEWORKS = ("expo", "react-native")                                      # their Debug build loads its JavaScript from a Metro server: a simulator on a Mac that has none shows a red "No script URL provided" screen (live run of 2026-12-12)
 FLUTTER_PRODUCTS = "build/ios/iphonesimulator"
@@ -1222,10 +1426,10 @@ def resolve_ios_app(root: Path, run_id: str, choice: Optional[str]) -> str:
     return dev.app
 
 
-def ios_steps(project: Project, has_podfile: bool) -> List[Step]:
-    """The steps before `xcodebuild`, in the copy on the Mac (`cwd` relative to it)."""
+def ios_steps(project: Project, has_podfile: bool, manager: Optional[Manager] = None, store_root: str = "") -> List[Step]:
+    """The steps before `xcodebuild`, in the copy on the Mac (`cwd` relative to it); the install is `install_step`'s, the same as on Android."""
     ios_dir = _join(project.rel, "ios")
-    npm = Step("npm ci", ("npm", "ci", "--ignore-scripts"), project.rel, IOS_TIMEOUTS["npm ci"])
+    npm = install_step(manager, project, store_root, IOS_TIMEOUTS["install"])
     pods = Step("pod install", ("pod", "install"), ios_dir if project.framework != "native" else project.rel, IOS_TIMEOUTS["pod install"])
     if project.framework == "flutter":
         return [Step("flutter build ios", FLUTTER + ("build", "ios", "--simulator"), project.rel, IOS_TIMEOUTS["flutter build ios"], FLUTTER_ENV)]
@@ -1264,7 +1468,7 @@ def pick_entry(names: Sequence[str]) -> str:
     return chosen[0]
 
 
-def ios_rows(project: Optional[Project], project_error: str, facts: Mapping[str, Any]) -> List[Row]:
+def ios_rows(project: Optional[Project], project_error: str, facts: Mapping[str, Any], manager_rows: Sequence[Row] = ()) -> List[Row]:
     """The preflight rows of a Mac, from its facts (`MacMachine.facts`)."""
     rows = [Row("project", "ok", "%s project" % project.framework) if project is not None else Row("project", "FAIL", project_error)]
     rows.append(Row("xcode", "ok", "xcodebuild answers") if facts["xcode"] else Row("xcode", "FAIL", "xcodebuild does not answer on the Mac: Xcode and its command line tools are needed (xcode-select -p, xcodebuild -runFirstLaunch)"))
@@ -1273,6 +1477,7 @@ def ios_rows(project: Optional[Project], project_error: str, facts: Mapping[str,
     framework = project.framework if project is not None else ""
     if framework in ("expo", "react-native"):
         rows.append(Row("node", "ok", "node and npm are on the Mac") if facts["node"] else Row("node", "FAIL", "node and npm are not available on the Mac"))
+        rows.extend(manager_rows)
     if framework in ("expo", "react-native", "native"):
         rows.append(Row("cocoapods", "ok", "pod is on the Mac") if facts["pod"] else Row("cocoapods", "FAIL" if framework != "native" else "WARN", "pod is not available on the Mac"))
     if framework == "flutter":
@@ -1292,6 +1497,7 @@ class MacMachine:
         self.run_id, self.host, self.config, self.environ, self.lock = run_id, host, config, environ, lock
         self.secrets = [v for v in secrets_ if v] + [str(host.target)]
         self.shipped = False
+        self.manager_bin: Optional[str] = None                            # the pinned manager's `node_modules/.bin` (under `kvm.HOME_MARK`), on `PATH` for the build steps alone
         try:
             node = provision.release_target("node", lock, {"HOME": kvm.HOME_MARK}, macssh.REMOTE_PLATFORM) / "bin"
             self.node_bin = str(node).replace(kvm.HOME_MARK, "$HOME")
@@ -1329,6 +1535,25 @@ class MacMachine:
     def path_value(self) -> str:
         return '"%s"' % ((self.node_bin + ":" if self.node_bin else "") + MAC_PATH)
 
+    @property
+    def store_root(self) -> str:
+        """Where a manager's store or cache goes: a folder beside the build folder (never inside the copy of the project), removed with it."""
+        return kvm.HOME_MARK + "/" + self.rdir + "-pm"
+
+    def has_manager(self, name: str) -> bool:
+        """Whether the pinned manager's executable is on the Mac (`lease.py prepare` installs it with the other iOS tools)."""
+        code, _out = self.script('test -x %s/%s\n' % (_home_word(_manager_dir_of(name, self.lock)), shlex.quote(name)), SHORT_TIMEOUT_S + 30)
+        return code == 0
+
+    def use_manager(self, manager: Optional[Manager]) -> None:
+        self.manager_bin = _manager_dir_of(manager.name, self.lock) if manager is not None and manager.name in PINNED_MANAGERS else None
+
+    def step_path(self) -> str:
+        """`PATH` of a build step: the pinned manager's folder (when the app uses one) in front of `path_value`."""
+        if self.manager_bin is None:
+            return self.path_value()
+        return '"%s:%s"' % (self.manager_bin.replace(kvm.HOME_MARK, "$HOME"), self.path_value()[1:-1])
+
     def ship(self, root: Path) -> None:
         self.shipped = True
         line = "rm -rf -- %s && mkdir -m 0700 -- %s && tar -x --no-same-owner -f - -C %s && rm -rf -- %s/.deep-qa && test ! -e %s/.deep-qa" % ((shlex.quote(self.rdir),) * 5)
@@ -1342,7 +1567,7 @@ class MacMachine:
         its tail on the output. The script is read from the pipe of `bash -s`, so the step's own standard input is `/dev/null`: a child that reads it (a prompt of npm, pod or xcodebuild) would otherwise
         swallow the lines that follow it, the tail and the exit code."""
         words = " ".join(shlex.quote("%s=%s" % item) for item in list(IOS_ENV.items()) + list(step.env))
-        run = "/usr/bin/perl -e 'alarm shift; exec @ARGV or exit 127' %d env -i HOME=\"$HOME\" PATH=%s %s %s" % (int(step.timeout), self.path_value(), words, " ".join(shlex.quote(a) for a in step.argv))
+        run = "/usr/bin/perl -e 'alarm shift; exec @ARGV or exit 127' %d env -i HOME=\"$HOME\" PATH=%s %s %s" % (int(step.timeout), self.step_path(), words, " ".join(_arg_word(a) for a in step.argv))
         return ('D="$HOME"/%s\nL="$HOME"/%s.log\ncd "$D"/%s || exit 97\n%s > "$L" 2>&1 < /dev/null\nrc=$?\ntail -c %d "$L"\n'
                 'if [ "$rc" -ne 0 ]; then echo "--- the lines of the log that name an error"; grep -E "error:|Error:|fatal|failed|not found|No such file|cannot" "$L" < /dev/null | grep -vE "^[[:space:]]*export |^note:" | cut -c1-300 | head -n %d; fi\nexit $rc\n'
                 % (self.rdir, self.rdir, shlex.quote(step.cwd), run, LOG_TAIL_BYTES, LOG_ERROR_LINES))
@@ -1412,7 +1637,7 @@ class MacMachine:
         self.script('pkill -u "$(id -u)" -f -- %s 2>/dev/null </dev/null\nexit 0\n' % shlex.quote("/" + self.rdir + "/"), 60.0)
 
     def remove(self) -> None:
-        code, _out = self.script('rm -rf -- "$HOME"/%s "$HOME"/%s.log\n' % (shlex.quote(self.rdir), shlex.quote(self.rdir)), SHORT_TIMEOUT_S + 30)
+        code, _out = self.script('rm -rf -- "$HOME"/%s "$HOME"/%s.log "$HOME"/%s-pm\n' % (shlex.quote(self.rdir), shlex.quote(self.rdir), shlex.quote(self.rdir)), SHORT_TIMEOUT_S + 30)
         if code != 0:
             cmdkit.warn("the build folder on the Mac could not be removed (exit %d): it goes with the Mac" % code)
 
@@ -1450,8 +1675,9 @@ def run_step(ctx: Context, machine: MacMachine, step: Step) -> None:
 def build_on_mac(ctx: Context, machine: MacMachine, project: Project, scheme: Optional[str], work: Path) -> Tuple[Path, str, str, Optional[str]]:
     """Ship `git archive HEAD`, run the steps, find the one `.app`, check its bundle id on the Mac, keep it there and zip it. `(the fetched .ipa, the .app's place on the Mac, its sha256, Flutter's version)`."""
     machine.ship(ctx.root)
+    machine.use_manager(ctx.manager)
     version: Optional[str] = machine.flutter_version() if project.framework == "flutter" else None
-    for step in ios_steps(project, machine.has_file(_join(project.rel, "Podfile"))):
+    for step in ios_steps(project, machine.has_file(_join(project.rel, "Podfile")), ctx.manager, machine.store_root):
         run_step(ctx, machine, step)
     if project.framework == "flutter":
         products = _join(project.rel, FLUTTER_PRODUCTS)
@@ -1485,6 +1711,8 @@ def finish_ios(ctx: Context, run_dir: Path, source: Path, info: Mapping[str, Any
             raise Stop(4, "that .ipa is of bundle id %s, not of the scope's app %s: nothing was written" % (found, ctx.package))
         result: Dict[str, Any] = {"schema": IOS_SCHEMA, "ipa": "%s/%s" % (FOLDER, IPA_FILE), "sha256": sha, "bundle_id": found, "framework": info["framework"], "where": info["where"],
                                   "dirty": info["dirty"], "app_on_mac": info["app_on_mac"], "warnings": list(ctx.warnings)}
+        if info.get("manager"):
+            result["manager"] = info["manager"]                      # the package manager's name that installed the app's packages, nothing else
         if info.get("flutter_version"):
             result["flutter_version"] = info["flutter_version"]
         os.replace(str(temp), str(run_dir / FOLDER / IPA_FILE))
@@ -1518,7 +1746,18 @@ def cmd_build_ios(args: argparse.Namespace, root: Path, environ: Mapping[str, st
                 project = find_project(root, bundle, lambda rel: head_has(ctx, rel), "ios")
             except Stop as exc:
                 error = exc.message
-        rows = ios_rows(project, error, machine.facts())
+        manager_rows_of: List[Row] = []
+        if project is not None and project.framework in JS_FRAMEWORKS:
+            manager_error = ""
+            try:
+                ctx.manager = detect_in_commit(ctx, project, IOS_YOURSELF)
+            except Stop as exc:
+                manager_error = exc.message
+            installed = True
+            if ctx.manager is not None and ctx.manager.name in PINNED_MANAGERS:
+                installed = machine.has_manager(ctx.manager.name)
+            manager_rows_of = manager_rows(ctx.manager, manager_error, installed=installed, lock=lock, where="on the Mac")
+        rows = ios_rows(project, error, machine.facts(), manager_rows_of)
         failed = [row for row in rows if row.status == "FAIL"]
         if failed or project is None:
             sys.stderr.write(render(rows))
@@ -1531,7 +1770,7 @@ def cmd_build_ios(args: argparse.Namespace, root: Path, environ: Mapping[str, st
         with scratch(environ) as work:
             source, place, _sha, version = build_on_mac(ctx, machine, project, scheme, work)
             return finish_ios(ctx, run_dir, source, {"framework": project.framework, "where": "mac" if lease_id is None else "mac:" + lease_id, "dirty": dirty, "app_on_mac": place,
-                                                     "flutter_version": version})
+                                                     "flutter_version": version, "manager": ctx.manager.name if ctx.manager is not None else None})
     finally:
         if machine.shipped:
             machine.remove()
@@ -1585,7 +1824,7 @@ def cmd_build(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) 
             return finish(ctx, run_dir, source, {"framework": project.framework, "where": ctx.where, "dirty": dirty, "sdk": ctx.tc.sdk if local else "pinned",
                                                  "jdk": ctx.tc.jdk if local else "pinned", "flutter_version": version,
                                                  "node": (ctx.tc.node if local else "pinned") if project.framework in ("expo", "react-native") else None,
-                                                 "variant": android_variant(project.framework)})
+                                                 "variant": android_variant(project.framework), "manager": ctx.manager.name if ctx.manager is not None else None})
     finally:
         if ctx.machine is not None and ctx.machine.shipped:
             ctx.machine.remove()

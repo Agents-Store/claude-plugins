@@ -100,6 +100,9 @@ def unwrap(remote):
         return None
 
 
+LOCKFILE_NAMES = ("package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock")
+
+
 class Mac:
     """Every seam of the Mac in one place, recording what happened in one ordered `timeline`; `proc` is a stand-in for `/proc`."""
 
@@ -123,6 +126,9 @@ class Mac:
         self.ipa = make_ipa()
         self.sha = None                          # what the Mac says the .ipa's checksum is (None: the right one)
         self.podfile = False
+        self.no_manager = False
+        self.package_json = "{}"                             # what `git show HEAD:./package.json` answers
+        self.committed_locks = {"package-lock.json": "{}"}   # the lockfiles the commit that is built holds: file name -> text (the git of this fake answers `cat-file` and `show` for them)
         self.facts = "xcode=1\nnode=1\npod=1\nflutter=0\nfree_kb=%d\n" % (50 * 1024 ** 2)
         self.step_codes = {}                     # a marker in a step script -> its exit code
         self.step_tail = ""
@@ -146,6 +152,14 @@ class Mac:
         if argv[0] == "ssh":
             return self.ssh(argv, kw.get("input"))
         if argv[0] == "git":
+            spec = argv[-1]
+            name = spec.rsplit("/", 1)[-1]
+            if "cat-file" in argv and name in LOCKFILE_NAMES:
+                return (0, "", "") if name in self.committed_locks else (128, "", "fatal: path does not exist")
+            if "show" in argv and name in LOCKFILE_NAMES:
+                return (0, self.committed_locks[name], "") if name in self.committed_locks else (128, "", "fatal: path does not exist")
+            if "show" in argv and name == "package.json":
+                return 0, self.package_json, ""
             return 0, "", ""
         return 0, "", ""
 
@@ -194,6 +208,8 @@ class Mac:
         for marker, code in self.codes.items():
             if marker in text:
                 return code, "", ""
+        if text.startswith('test -x '):                                  # is the pinned package manager on the Mac
+            return (1 if self.no_manager else 0), "", ""
         if text.startswith('test -f "$HOME"/'):
             return (0 if self.podfile else 1), "", ""
         if "xcodebuild -version" in text:
@@ -963,6 +979,50 @@ class IosBuild(Base):
         self.assertNotIn("Pods.xcworkspace", xcodebuild)
         self.assertIn("deepqa-build-%s" % self.run_id, xcodebuild)
         self.assertEqual(xcodebuild.split("cd \"$D\"/")[1].split(" ")[0], "ios")                               # in the ios folder of the copy
+
+    def use_lockfile(self, name, text):
+        self.mac.committed_locks = {name: text}
+
+    def test_the_ios_plan_uses_the_same_install_step_and_the_mac_tool_list_includes_the_managers(self):
+        managers = FIXTURES / "android" / "managers"
+        self.use_lockfile("pnpm-lock.yaml", (managers / "pnpm/pnpm-lock.yaml").read_text(encoding="utf-8"))
+        out, _err = self.build()
+        steps = self.steps()
+        folder = "deepqa-build-" + self.run_id
+        pinned = provision.load_lock()["tools"]["pnpm"]
+        install = steps[0]
+        self.assertIn("pnpm install --frozen-lockfile --ignore-scripts --store-dir \"$HOME\"/%s-pm/pnpm-store" % folder, install)       # the store is beside the copy, removed with it
+        self.assertNotIn("npm ci", install)
+        self.assertIn('PATH="$HOME/.cache/deep-qa/tools/pnpm/%s/node_modules/.bin:$HOME/.cache/deep-qa/tools/node/' % pinned["version"], install)                  # the pinned manager first on PATH
+        self.assertIn("pnpm_config_pm_on_fail=ignore", install)
+        for text in steps:
+            self.assertNotIn("SCW_", text)
+            self.assertNotIn("DEEP_QA", text)
+            self.assertNotIn("corepack", text)
+            self.assertNotIn("npx", text)
+        self.assertEqual(json.loads(out)["manager"], "pnpm")
+        self.assertEqual(json.loads((self.run_dir / "mobile" / build_app.IOS_RESULT_FILE).read_text())["manager"], "pnpm")
+        self.assertTrue([text for text in self.mac.removed if folder + "-pm" in text])                                              # the store goes with the copy
+        self.assertEqual([name for name in lease.MAC_TOOLS if name in ("pnpm", "yarn")], ["pnpm", "yarn"])
+
+    def test_a_mac_without_the_pinned_manager_fails_the_preflight_naming_the_install_command_before_anything_is_copied(self):
+        managers = FIXTURES / "android" / "managers"
+        self.use_lockfile("yarn.lock", (managers / "yarn-classic/yarn.lock").read_text(encoding="utf-8"))
+        self.mac.no_manager = True
+        _out, err = self.build(expect=4)
+        self.assertIn("FAIL package manager", err)
+        self.assertIn("provision.py install --tool yarn", err)
+        self.assertEqual([e for e in self.mac.timeline if e[0] == "pipe"], [])
+
+    def test_the_mac_refuses_yarn_berry_and_a_project_with_no_lockfile(self):
+        managers = FIXTURES / "android" / "managers"
+        self.use_lockfile("yarn.lock", (managers / "yarn-berry/yarn.lock").read_text(encoding="utf-8"))
+        _out, err = self.build(expect=4)
+        self.assertIn("yarn Berry is not supported: build the simulator app yourself", err)
+        self.mac.committed_locks = {}
+        _out, err = self.build(expect=4)
+        self.assertIn("no lockfile in the commit that is built: commit one", err)
+        self.assertEqual([e for e in self.mac.timeline if e[0] == "pipe"], [])
 
     def test_expo_and_react_native_build_release_so_the_bundle_is_embedded_and_native_builds_debug(self):      # live run, Task 16: a Debug build showed "No script URL provided"
         self.assertEqual([build_app.ios_configuration(f) for f in ("expo", "react-native", "native", "flutter")], ["Release", "Release", "Debug", "Debug"])

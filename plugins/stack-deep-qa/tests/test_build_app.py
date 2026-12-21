@@ -122,9 +122,10 @@ class Fake:
             self.now += timeout
         if code != 0:
             return code
-        if name == "npm ci":
-            (cwd / "node_modules/.bin").mkdir(parents=True, exist_ok=True)
-            (cwd / "node_modules/.bin/expo").write_text("#!/bin/sh\n", encoding="utf-8")
+        if name == "install":                               # the manager leaves `node_modules/.bin/expo` in the folder of every package.json it installs (a workspace has several)
+            for manifest in [cwd / "package.json"] + [p for p in cwd.rglob("package.json") if "node_modules" not in p.parts]:
+                (manifest.parent / "node_modules/.bin").mkdir(parents=True, exist_ok=True)
+                (manifest.parent / "node_modules/.bin/expo").write_text("#!/bin/sh\n", encoding="utf-8")
         elif name == "expo prebuild":
             shutil.rmtree(str(cwd / "android"), ignore_errors=True)
             shutil.rmtree(str(cwd / "ios"), ignore_errors=True)
@@ -152,7 +153,9 @@ class Fake:
     @staticmethod
     def name_of(argv):
         words = " ".join(argv)
-        for needle, name in (("npm ci", "npm ci"), ("expo prebuild", "expo prebuild"), ("gradlew", "gradle")):
+        if argv[0] in ("npm", "pnpm", "yarn"):
+            return "install"
+        for needle, name in (("expo prebuild", "expo prebuild"), ("gradlew", "gradle")):
             if needle in words:
                 return name
         if argv[0] == "flutter" and "build" in argv:
@@ -487,11 +490,11 @@ class TheCopy(Base):
         self.nothing_written()
 
     def test_a_step_past_its_timeout_exits_124(self):
-        self.fake.codes["npm ci"] = 124
-        self.fake.limit_reached.add("npm ci")
+        self.fake.codes["install"] = 124
+        self.fake.limit_reached.add("install")
         code, _out, err = self.main("build-android-debug", "--run", self.run_id)
         self.assertEqual(code, 124, err)
-        self.assertIn("npm ci", err)
+        self.assertIn("step install ran past", err)
         self.assertIn("time limit", err)
         self.assertEqual(os.listdir(str(self.tmp)), [])
 
@@ -646,7 +649,7 @@ class Expo(Base):
     def test_build_json_holds_the_result_and_the_apk_is_a_copy_of_the_build_output(self):
         out, _err = self.build()
         result = self.result()
-        self.assertEqual(set(result), {"schema", "apk", "sha256", "package", "framework", "where", "dirty", "sdk", "jdk", "node", "warnings", "variant"})
+        self.assertEqual(set(result), {"schema", "apk", "sha256", "package", "framework", "where", "dirty", "sdk", "jdk", "node", "warnings", "variant", "manager"})
         self.assertEqual(result["variant"], "release")
         self.assertEqual((result["apk"], result["package"], result["framework"], result["where"]), ("mobile/app.apk", APP, "expo", "local"))
         self.assertEqual(result["sha256"], hashlib.sha256(APK_BYTES).hexdigest())
@@ -1033,7 +1036,7 @@ class Remote(Base):
         self.fake.remote_elapsed["npm ci"] = 1300
         code, _out, err = self.main("build-android-debug", "--run", self.run_id, "--where", "lease:lease-one")
         self.assertEqual(code, 124, err)
-        self.assertIn("npm ci", err)
+        self.assertIn("step install ran past", err)
         self.assertIn("rm -rf", self.fake.ssh_scripts()[-1])
 
     def test_on_a_lease_the_clock_decides_between_a_kill_and_a_timeout(self):
@@ -1119,6 +1122,347 @@ class Remote(Base):
 
 
 CATALOG = (FIXTURES / "android" / "live" / "libs.versions.toml").read_text(encoding="utf-8")
+
+
+MANAGERS = FIXTURES / "android" / "managers"
+NO_LOCKFILE_TEXT = "no lockfile in the commit that is built: commit one (the plugin never makes one: it would build other versions than yours)"
+
+
+class DetectingTheManager(unittest.TestCase):
+    """Plan 6 task 12 (B1): the package manager comes from the lockfile that the commit holds, in the project's folder or the nearest one above it."""
+
+    def detect(self, rel, files, **kw):
+        return build_app.detect_manager(rel, lambda path: path in files, lambda path: files.get(path, ""), **kw)
+
+    def test_detects_pnpm_yarn_and_npm_from_the_lockfile_in_the_folder_or_above_it(self):
+        pnpm = (MANAGERS / "pnpm/pnpm-lock.yaml").read_text(encoding="utf-8")
+        yarn = (MANAGERS / "yarn-classic/yarn.lock").read_text(encoding="utf-8")
+        cases = [
+            (".", {"pnpm-lock.yaml": pnpm}, ("pnpm", ".", "pnpm-lock.yaml")),
+            (".", {"yarn.lock": yarn}, ("yarn", ".", "yarn.lock")),
+            (".", {"package-lock.json": "{}"}, ("npm", ".", "package-lock.json")),
+            (".", {"npm-shrinkwrap.json": "{}"}, ("npm", ".", "npm-shrinkwrap.json")),
+            ("apps/shop", {"apps/shop/pnpm-lock.yaml": pnpm}, ("pnpm", "apps/shop", "pnpm-lock.yaml")),                          # in the project's own folder
+            ("apps/shop", {"pnpm-lock.yaml": pnpm}, ("pnpm", ".", "pnpm-lock.yaml")),                                           # a workspace keeps one at its root
+            ("apps/shop", {"apps/yarn.lock": yarn}, ("yarn", "apps", "yarn.lock")),                                              # any folder between
+            ("apps/shop", {"package-lock.json": "{}", "apps/shop/yarn.lock": yarn}, ("yarn", "apps/shop", "yarn.lock")),        # the nearest one decides
+        ]
+        for rel, files, wanted in cases:
+            with self.subTest(rel=rel, files=sorted(files)):
+                found = self.detect(rel, files)
+                self.assertEqual((found.name, found.folder, found.lockfile), wanted)
+        self.assertEqual(self.detect(".", {"pnpm-lock.yaml": pnpm}).lock_version, "9.0")
+        self.assertEqual(self.detect(".", {"package-lock.json": "{}", "npm-shrinkwrap.json": "{}"}).name, "npm")                  # the two npm files are one manager
+
+    def test_the_package_manager_field_is_read_from_the_nearest_package_json(self):
+        pnpm = (MANAGERS / "pnpm/pnpm-lock.yaml").read_text(encoding="utf-8")
+        files = {"pnpm-lock.yaml": pnpm, "package.json": '{"packageManager": "pnpm@10.4.0+sha512.abcdef"}', "apps/shop/package.json": '{"name": "shop"}'}
+        found = self.detect("apps/shop", files)
+        self.assertEqual(found.declared, ("pnpm", "10.4.0"))                                       # the hash after `+` is not part of the version
+        self.assertEqual(self.detect("apps/shop", {**files, "apps/shop/package.json": '{"packageManager": "yarn@1.22.19"}'}).declared, ("yarn", "1.22.19"))
+        self.assertEqual(self.detect(".", {"pnpm-lock.yaml": pnpm, "package.json": "not json"}).declared, ("", ""))
+
+
+class Managers(Base):
+    """The `install` step by the project's own lockfile, for pnpm and yarn classic as well as npm; nothing is fetched and no lockfile is made."""
+
+    def use_tree(self, tree, *, field=None, drop_npm=True):
+        if drop_npm:
+            git(self.root, "rm", "-q", "-f", "package-lock.json")
+        for source in (MANAGERS / tree).iterdir():
+            if source.name != "package.json":
+                shutil.copy(str(source), str(self.root / source.name))
+        if field is not None:
+            self.put("package.json", json.dumps({"name": "demo", "dependencies": {"expo": "58.1.2"}, "packageManager": field}))
+        self.commit()
+
+    def install_manager(self, name):
+        entry = LOCK["tools"][name]
+        directory = provision.install_dir(name, LOCK, self.environ)
+        (directory / "node_modules/.bin").mkdir(parents=True)
+        shutil.copy(str(MANAGERS / "fake-manager.sh"), str(directory / "node_modules/.bin" / name))
+        (directory / "node_modules/.bin" / name).chmod(0o755)
+        provision._write_marker(directory, name, entry)
+        return directory / "node_modules/.bin"
+
+    def rows(self, text):
+        return {line.split(":")[0].split(None, 1)[1].strip(): line.split()[0] for line in text.splitlines() if line.startswith(("ok", "WARN", "FAIL"))}
+
+    def test_pnpm_install_step_uses_frozen_lockfile_ignore_scripts_and_a_store_inside_the_scratch_folder(self):
+        self.use_tree("pnpm")
+        self.install_manager("pnpm")
+        self.build()
+        steps = self.fake.steps()
+        self.assertEqual(steps[0][:5], ["pnpm", "install", "--frozen-lockfile", "--ignore-scripts", "--store-dir"])
+        self.assertEqual(len(steps[0]), 6)
+        store = Path(steps[0][5])
+        self.assertTrue(store.is_relative_to(self.tmp), store)                                   # in the scratch folder, which is removed afterwards ...
+        self.assertFalse(store.is_relative_to(Path(self.fake.step_cwds[0])), store)             # ... and never in the copy of the project
+        self.assertEqual(store.name, "pnpm-store")
+        self.assertEqual(steps[1][0], "node_modules/.bin/expo")                                  # the other steps are the ones they were
+        self.assertEqual(Path(self.fake.step_cwds[0]), Path(self.fake.step_cwds[1]))
+        self.assertEqual(self.fake.step_envs[0]["pnpm_config_pm_on_fail"], "ignore")             # pnpm is not to fetch the version the package.json names
+        self.assertNotIn("pnpm_config_pm_on_fail", self.fake.step_envs[1])
+        self.assertEqual(os.listdir(str(self.tmp)), [])
+        self.assertEqual(self.result()["manager"], "pnpm")
+        self.assertNotIn(str(self.tmp), json.dumps(self.result()))                               # the name only, no path
+
+    def test_the_install_runs_where_the_lockfile_is_and_the_later_steps_where_the_project_is(self):
+        for rel in ("package.json", "app.json"):
+            (self.root / "apps/shop").mkdir(parents=True, exist_ok=True)
+            git(self.root, "mv", rel, "apps/shop/" + rel)
+        self.use_tree("pnpm")
+        self.write_surfaces("expo", path="apps/shop")
+        self.install_manager("pnpm")
+        self.build()
+        copy = Path(self.fake.step_cwds[0])
+        self.assertEqual(Path(self.fake.step_cwds[1]), copy / "apps/shop")
+        self.assertEqual(self.fake.steps()[0][:2], ["pnpm", "install"])
+
+    def test_yarn_classic_install_step_uses_frozen_lockfile_and_a_cache_inside_the_scratch_folder(self):
+        self.use_tree("yarn-classic")
+        self.install_manager("yarn")
+        self.build()
+        steps = self.fake.steps()
+        self.assertEqual(steps[0][:6], ["yarn", "install", "--frozen-lockfile", "--ignore-scripts", "--non-interactive", "--cache-folder"])
+        self.assertEqual(len(steps[0]), 7)
+        cache = Path(steps[0][6])
+        self.assertTrue(cache.is_relative_to(self.tmp), cache)
+        self.assertEqual(cache.name, "yarn-cache")
+        self.assertEqual(self.fake.step_envs[0]["SKIP_YARN_COREPACK_CHECK"], "1")
+        self.assertEqual(os.listdir(str(self.tmp)), [])
+        self.assertEqual(self.result()["manager"], "yarn")
+
+    def test_npm_stays_what_it_was_and_records_its_name(self):
+        self.build()
+        self.assertEqual(self.fake.steps()[0], ["npm", "ci", "--ignore-scripts"])
+        self.assertEqual(self.result()["manager"], "npm")
+        self.assertNotIn("pnpm_config_pm_on_fail", self.fake.step_envs[0])
+
+    def test_a_failed_install_names_the_step_and_still_removes_the_store(self):
+        self.use_tree("pnpm")
+        self.install_manager("pnpm")
+        self.fake.codes["install"] = 1
+        code, _out, err = self.main("build-android-debug", "--run", self.run_id)
+        self.assertEqual(code, 4, err)
+        self.assertIn("step install failed (exit 1)", err)
+        self.assertEqual(os.listdir(str(self.tmp)), [])
+        self.nothing_written()
+
+    def test_yarn_berry_exits_4_and_names_the_apk_option(self):
+        self.use_tree("yarn-berry")
+        self.install_manager("yarn")
+        code, _out, err = self.main("build-android-debug", "--run", self.run_id)
+        self.assertEqual(code, 4, err)
+        self.assertIn("yarn Berry is not supported: build the APK yourself and pass --apk", err)
+        self.assertEqual(self.fake.steps(), [])
+        self.nothing_written()
+        self.assertEqual(self.rows(self.preflight(expect=4))["package manager"], "FAIL")
+
+    def test_two_lockfiles_exit_4_unless_package_manager_field_picks_one_and_a_disagreeing_field_is_a_warn(self):
+        self.use_tree("two-lockfiles")
+        self.install_manager("pnpm")
+        self.install_manager("yarn")
+        code, _out, err = self.main("build-android-debug", "--run", self.run_id)
+        self.assertEqual(code, 4, err)
+        self.assertIn("two lockfiles", err)
+        self.assertIn("pnpm-lock.yaml", err)
+        self.assertIn("yarn.lock", err)
+        self.assertIn("packageManager", err)
+        self.assertEqual(self.fake.steps(), [])
+        self.put("package.json", json.dumps({"name": "demo", "dependencies": {"expo": "58.1.2"}, "packageManager": "npm@10.9.0"}))
+        self.commit()
+        self.assertEqual(self.main("build-android-debug", "--run", self.run_id)[0], 4)                  # a field that names neither does not settle it
+        self.put("package.json", json.dumps({"name": "demo", "dependencies": {"expo": "58.1.2"}, "packageManager": "yarn@1.22.22"}))
+        self.commit()
+        self.build()
+        self.assertEqual(self.fake.steps()[0][:2], ["yarn", "install"])                                  # the field picked one
+        self.fake.timeline.clear()
+        self.put("package.json", json.dumps({"name": "demo", "dependencies": {"expo": "58.1.2"}, "packageManager": "pnpm@11.29.1"}))
+        self.commit()
+        self.build()
+        self.assertEqual(self.fake.steps()[0][:2], ["pnpm", "install"])
+        # one lockfile and a field that names another manager: the lockfile decides, the disagreement is a warning that names both
+        git(self.root, "rm", "-q", "-f", "yarn.lock")
+        self.put("package.json", json.dumps({"name": "demo", "dependencies": {"expo": "58.1.2"}, "packageManager": "yarn@1.22.22"}))
+        self.commit()
+        text = self.preflight()
+        self.assertTrue([line for line in text.splitlines() if line.startswith("ok   package manager")], text)
+        warn = [line for line in text.splitlines() if line.startswith("WARN package manager")]
+        self.assertEqual(len(warn), 1, text)
+        self.assertIn("yarn@1.22.22", warn[0])
+        self.assertIn("pnpm", warn[0])
+        self.fake.timeline.clear()
+        self.build()
+        self.assertEqual(self.fake.steps()[0][:2], ["pnpm", "install"])
+        self.assertTrue([w for w in self.result().get("warnings", []) if "yarn@1.22.22" in w])
+
+    def test_a_package_manager_version_other_than_the_pinned_one_is_a_warn(self):
+        self.use_tree("pnpm", field="pnpm@10.4.0+sha512.abcdef")
+        self.install_manager("pnpm")
+        text = self.preflight()
+        warn = [line for line in text.splitlines() if line.startswith("WARN package manager")]
+        self.assertEqual(len(warn), 1, text)
+        self.assertIn("10.4.0", warn[0])
+        self.assertIn(LOCK["tools"]["pnpm"]["version"], warn[0])
+        self.assertTrue([line for line in text.splitlines() if line.startswith("ok   package manager")], text)
+
+    def test_no_lockfile_exits_4_and_nothing_is_installed_or_made(self):
+        self.use_tree("none")
+        code, _out, err = self.main("build-android-debug", "--run", self.run_id)
+        self.assertEqual(code, 4, err)
+        self.assertIn(NO_LOCKFILE_TEXT, err)
+        self.assertEqual(self.fake.steps(), [])
+        self.assertEqual(git(self.root, "status", "--porcelain", "--", ".", ":!.deep-qa").strip(), "")
+        self.assertEqual([p.name for p in self.root.iterdir() if "lock" in p.name], [])                  # no lockfile was made, in the project or anywhere else
+        self.assertEqual(os.listdir(str(self.tmp)), [])
+        self.nothing_written()
+        self.assertIn(NO_LOCKFILE_TEXT, self.preflight(expect=4))
+
+    def test_a_missing_pinned_manager_is_a_fail_row_naming_the_install_command_and_never_runs_corepack_or_npx(self):
+        self.use_tree("pnpm")
+        text = self.preflight(expect=4)
+        self.assertEqual(self.rows(text)["package manager"], "FAIL")
+        self.assertIn("provision.py install --tool pnpm", text)
+        code, _out, err = self.main("build-android-debug", "--run", self.run_id)
+        self.assertEqual(code, 4, err)
+        self.assertEqual(self.fake.steps(), [])
+        self.nothing_written()
+        everything = json.dumps(self.fake.timeline)
+        self.assertNotIn("corepack", everything)
+        self.assertNotIn("npx", everything)
+        self.install_manager("pnpm")
+        self.assertEqual(self.rows(self.preflight())["package manager"], "ok")
+        self.build()
+        self.assertFalse([w for argv in self.fake.steps() for w in argv if w in ("corepack", "npx")])
+
+    def test_a_pnpm_lockfile_version_the_pinned_pnpm_cannot_read_is_a_fail_row_naming_both_versions(self):
+        self.use_tree("pnpm-v6")
+        self.install_manager("pnpm")
+        text = self.preflight(expect=4)
+        row = [line for line in text.splitlines() if line.startswith("FAIL package manager")]
+        self.assertEqual(len(row), 1, text)
+        self.assertIn("6.0", row[0])                                                                       # the lockfile's version ...
+        self.assertIn("9.0", row[0])                                                                       # ... and what the pinned pnpm reads
+        self.assertEqual(self.fake.steps(), [])
+        self.assertEqual(self.main("build-android-debug", "--run", self.run_id)[0], 4)
+        self.assertEqual(self.fake.steps(), [])
+
+    def test_the_pinned_manager_directory_is_on_path_for_build_steps_only_and_the_environment_stays_an_allow_list(self):
+        self.environ_with = dict(self.environ, GITHUB_TOKEN="gh-demo-token", DEEP_QA_TOOLS_DIR=str(self.tools_dir))
+        self.use_tree("pnpm")
+        bin_dir = self.install_manager("pnpm")
+        self.build(environ=self.environ_with)
+        allowed = {"PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "JAVA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "GRADLE_USER_HOME", "CI", "EXPO_NO_TELEMETRY",
+                   "DO_NOT_TRACK", "GRADLE_OPTS", "ORG_GRADLE_PROJECT_android.builder.sdkDownload", "pnpm_config_pm_on_fail"}
+        for env in self.fake.step_envs:
+            self.assertEqual(env["PATH"].split(os.pathsep)[0], str(bin_dir), env["PATH"])                  # first, so no other pnpm on PATH wins
+            self.assertEqual(set(env) - allowed, set(), env)
+            self.assertFalse([k for k in env if k.startswith(("SCW_", "DEEP_QA_"))], env)
+        for _argv, env in self.fake.run_envs:                                                              # git and aapt2 get no manager directory
+            self.assertNotIn(str(bin_dir), env.get("PATH", ""))
+        self.assertNotIn("gh-demo-token", json.dumps(self.fake.step_envs))
+        env = build_app.build_env(self.environ, build_app.toolchain(self.environ, LOCK))
+        self.assertNotIn(str(bin_dir), env["PATH"])                                                        # without a manager directory the environment is what it was
+
+    def test_the_pinned_manager_runs_through_the_real_step_with_its_own_directory_first_on_path(self):
+        self.use_tree("pnpm")
+        bin_dir = self.install_manager("pnpm")
+        work = make_project(self, {"copy/package.json": "{}"})
+        env = build_app.build_env(self.environ, build_app.toolchain(self.environ, LOCK), bin_dir)
+        steps = build_app.plan(build_app.Project("expo", ".", "android"), build_app.Manager("pnpm", ".", "pnpm-lock.yaml", "9.0"), str(work))
+        step = steps[0]
+        code = build_app._step(step.argv, {**env, **dict(step.env)}, str(work / "copy"), 30.0, work / "step.log")
+        self.assertEqual(code, 0, (work / "step.log").read_text())
+        line = (bin_dir / "calls.log").read_text(encoding="utf-8").strip()
+        self.assertTrue(line.startswith("pnpm install --frozen-lockfile --ignore-scripts --store-dir %s/pnpm-store" % work), line)
+        self.assertIn("cwd=%s" % (work / "copy"), line)
+        self.assertIn("path0=%s" % bin_dir, line)
+        self.assertIn("pm_on_fail=ignore", line)
+
+    def lay_out_pnpm_node_modules(self, target):
+        """What `pnpm install` leaves: `node_modules/react-native` is a link into `node_modules/.pnpm`, not a folder."""
+        original = self.fake.step
+
+        def step(argv, env, cwd, timeout, log):
+            code = original(argv, env, cwd, timeout, log)
+            if self.fake.name_of([str(w) for w in argv]) == "install":
+                folder = Path(cwd) / "node_modules"
+                inside = folder / ".pnpm/react-native@0.89.0/node_modules/react-native/gradle"
+                inside.mkdir(parents=True)
+                (inside / "libs.versions.toml").write_text(CATALOG, encoding="utf-8")
+                (folder / "react-native").symlink_to(target if target else ".pnpm/react-native@0.89.0/node_modules/react-native")
+            return code
+        return step
+
+    def test_catalogue_is_found_through_a_symlinked_node_modules_package(self):
+        self.use_tree("pnpm")
+        self.install_manager("pnpm")
+        seen = []
+        with mock.patch.object(build_app, "STEP", self.lay_out_pnpm_node_modules(None)), mock.patch.object(build_app, "ensure_parts", lambda ctx, text: seen.append(text)):
+            self.build()
+        self.assertEqual(seen, [CATALOG])                                                              # the link is followed: `sdk_asks` reads the catalogue it points at
+
+    def test_a_node_modules_link_that_leaves_the_copy_is_not_read(self):
+        outside = make_project(self, {"react-native/gradle/libs.versions.toml": "secret = 'outside the copy'\n"})
+        self.use_tree("pnpm")
+        self.install_manager("pnpm")
+        seen = []
+        with mock.patch.object(build_app, "STEP", self.lay_out_pnpm_node_modules(str(outside / "react-native"))), mock.patch.object(build_app, "ensure_parts", lambda ctx, text: seen.append(text)):
+            self.build()
+        self.assertEqual(seen, [""])
+
+    def test_the_ios_plan_uses_the_same_install_step_and_the_mac_tool_list_includes_the_managers(self):
+        project = build_app.Project("expo", ".", "android")
+        for manager, wanted in ((build_app.Manager("pnpm", ".", "pnpm-lock.yaml", "9.0"), ["pnpm", "install", "--frozen-lockfile", "--ignore-scripts", "--store-dir", "/x/pnpm-store"]),
+                                (build_app.Manager("yarn", "apps", "yarn.lock"), ["yarn", "install", "--frozen-lockfile", "--ignore-scripts", "--non-interactive", "--cache-folder", "/x/yarn-cache"]),
+                                (None, ["npm", "ci", "--ignore-scripts"])):
+            steps = build_app.ios_steps(project, False, manager, "/x")
+            self.assertEqual((steps[0].name, list(steps[0].argv), steps[0].cwd), ("install", wanted, manager.folder if manager else "."))
+            self.assertEqual(steps[0].timeout, build_app.IOS_TIMEOUTS["install"])
+            self.assertEqual([s.name for s in steps], ["install", "expo prebuild", "pod install"])
+        self.assertEqual([s.name for s in build_app.ios_steps(build_app.Project("react-native", ".", "android"), False, None, "/x")], ["install", "pod install"])
+        for name in ("pnpm", "yarn"):
+            self.assertIn(name, lease.MAC_TOOLS)
+            self.assertIn("ios", LOCK["tools"][name]["surfaces"])
+
+
+class ManagersOnALease(Base):
+    """The same install step on a lease: the pinned manager is the lease's own (`lease.py prepare` put it there), the store is beside the copy."""
+    use_tree = Managers.use_tree
+
+    def setUp(self):
+        super().setUp()
+        self.plant_lease()
+
+    def test_a_lease_build_installs_with_the_pinned_manager_first_on_path_and_a_store_beside_the_copy(self):
+        self.use_tree("yarn-classic")
+        self.build("--where", "lease:lease-one")
+        scripts = self.fake.ssh_scripts()
+        folder = "deepqa-build-%s" % self.run_id
+        install = next(s for s in scripts if "yarn install" in s)
+        version = LOCK["tools"]["yarn"]["version"]
+        self.assertIn("yarn install --frozen-lockfile --ignore-scripts --non-interactive --cache-folder \"$HOME\"/%s-pm/yarn-cache" % folder, install)
+        self.assertIn('PATH="$HOME"/.cache/deep-qa/tools/yarn/%s/node_modules/.bin:"$PATH"' % version, install)
+        self.assertIn("SKIP_YARN_COREPACK_CHECK=1", install)
+        self.assertIn("env -i", install)
+        for script in scripts:
+            self.assertNotIn("corepack", script)
+            self.assertNotIn("npx", script)
+        order = [next(i for i, s in enumerate(scripts) if needle in s) for needle in ("yarn install", "expo prebuild", "gradlew assembleRelease")]
+        self.assertEqual(order, sorted(order))
+        self.assertIn("-pm", scripts[-1])                                                                  # removed with the copy
+        self.assertEqual(self.result()["manager"], "yarn")
+
+    def test_a_lease_without_the_pinned_manager_fails_the_preflight_and_copies_nothing(self):
+        self.use_tree("pnpm")
+        self.fake.remote_codes["tools/pnpm/"] = 1
+        code, _out, err = self.main("build-android-debug", "--run", self.run_id, "--where", "lease:lease-one")
+        self.assertEqual(code, 4, err)
+        self.assertIn("FAIL package manager", err)
+        self.assertIn("provision.py install --tool pnpm", err)
+        self.assertEqual([e for e in self.fake.timeline if e[0] == "pipe"], [])
+        self.assertNotIn(LEASED_HOST, err)
 
 
 class Parts(unittest.TestCase):
