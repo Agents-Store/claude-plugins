@@ -1485,7 +1485,8 @@ def inspector_class(words: Sequence[str]) -> str:
 def inspector_data_indexes(argv: Sequence[str]) -> FrozenSet[int]:
     """The indexes of the words of `argv` that are the data of an MCP Inspector call: the value of `--tool-args-json` (spaced or glued with `=`) and the `key=value` words of `--tool-arg` (the run up to the next
     dash word, or the glued `--tool-arg=key=value`), when the Inspector is the PROGRAM of the command and has `--cli` as its first word. The program is what `tool_of` finds behind the wrappers (`env`, `sudo`,
-    `timeout`, `xargs`, a package launcher such as `npx` or `pnpm dlx`, a container's image command) or the script that `node` runs (`node .../.bin/inspector`, also as the command of a container); a word `inspector`
+    `timeout`, `xargs`, a package launcher such as `npx` or `pnpm dlx`, a container's image command) or the script that `node` runs (`node .../.bin/inspector`, also as the command of a container), unless the container run carries an `--entrypoint` that is not the Inspector
+    (`docker run --entrypoint chromium IMG inspector --cli ...` runs chromium); a word `inspector`
     that stands after another program (`chromium inspector --cli ...`) is an argument of that program and exempts nothing. The Inspector sends such a word to the server under test as an argument of the tool;
     it names no file for the Inspector itself (the plugin's MCP path-traversal probe sends a `file://` canary this way). `qa_guard` does not refuse a `file:` URL there and refuses it everywhere else. A word after a
     pair that is no pair (a stdio target's command) is not data. Linear."""
@@ -1493,6 +1494,11 @@ def inspector_data_indexes(argv: Sequence[str]) -> FrozenSet[int]:
     resolved = _resolve(words)
     if resolved[2]:
         return frozenset()                             # `env -S` rewrote the words: the indexes belong to a list nobody has
+    for index, word in enumerate(words):               # a container's `--entrypoint` is the program, whatever the image command says: only the Inspector itself keeps the exemption
+        if word == "--entrypoint" or word.startswith("--entrypoint="):
+            entry = word.partition("=")[2] if "=" in word else (words[index + 1] if index + 1 < len(words) else "")
+            if _plan5_word(entry) not in ("inspector", "mcp-inspector"):
+                return frozenset()
     script = _script_tool(words, None, resolved)
     names = ("inspector", "mcp-inspector")
     if script is not None and script[0] in names:

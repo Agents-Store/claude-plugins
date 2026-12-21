@@ -2628,6 +2628,19 @@ class InspectorData(unittest.TestCase):
                       ["node", "server.js", "inspector", "--cli"] + data, ["env", "A=1", "chromium", "inspector", "--cli"] + data):
             self.assertEqual(self.indexes(decoy), [], decoy)
 
+    def test_a_container_entrypoint_that_is_not_the_inspector_exempts_nothing(self):             # fix round 3: `--entrypoint chromium IMG inspector --cli ...` runs chromium
+        data = ["--cli", "--tool-args-json", '{"p":"%s"}' % self.FILE]
+        script = "/o/node_modules/.bin/inspector"
+        for engine in ("docker", "podman", "nerdctl"):
+            for entry in (["--entrypoint", "chromium"], ["--entrypoint=chromium"], ["--entrypoint", "sh"], ["--entrypoint", "python3"], ["--entrypoint=curl"], ["--entrypoint", "node"], ["--entrypoint=/usr/bin/chromium"]):
+                for command in (["inspector"], ["node", script], [script]):
+                    argv = [engine, "run", "--rm"] + entry + ["img"] + command + data
+                    self.assertEqual(self.indexes(argv), [], argv)
+        compose = ["docker", "compose", "run", "--rm", "--entrypoint", "chromium", "svc", "inspector"] + data
+        self.assertEqual(self.indexes(compose), [], compose)
+        self.assertEqual(self.indexes(["docker", "run", "--entrypoint", "inspector", "img"] + data), [])         # the plugin never builds this shape: refused, as before
+        self.assertEqual(self.indexes(["docker", "run", "--rm", "img", "inspector"] + data), [len(data) + 4])      # no entrypoint: the image command is the program
+
     def test_the_program_shapes_the_plugin_builds_and_the_usual_launchers_count(self):
         data = ["--cli", "--method", "tools/list", "--tool-args-json", '{"p":"%s"}' % self.FILE]
         for argv in (["inspector"] + data, ["env", "A=1", "inspector"] + data, ["sudo", "-n", "mcp-inspector"] + data, ["timeout", "5", "inspector"] + data, ["xargs", "inspector"] + data,

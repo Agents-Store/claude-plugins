@@ -1687,6 +1687,23 @@ class UrlSchemeGate(GateHelpers):
         for argv in (launched, ["env", "A=1"] + launched, ["npx", "@modelcontextprotocol/inspector@2.19.0"] + launched[1:], ["docker", "run", "--rm", "img"] + launched):
             self.assertIsNone(self.gate(argv, "observe"), argv)
 
+    def test_a_container_entrypoint_decoy_is_refused_for_the_inspector_exemption(self):         # fix round 3
+        canary = self.FILE_ROOT + "scratch/qa-demo.canary"
+        tail = ["--cli", "--tool-args-json", json.dumps({"path": canary})]
+        script = "/o/node_modules/.bin/inspector"
+        for entry in (["--entrypoint", "chromium"], ["--entrypoint=chromium"], ["--entrypoint", "sh"], ["--entrypoint", "python3"], ["--entrypoint=curl"]):
+            for command in (["inspector"], ["node", script]):
+                for engine in (["docker", "run"], ["podman", "run"], ["docker", "compose", "run"]):
+                    argv = engine + ["--rm"] + entry + ["img"] + command + tail
+                    refusal = self.gate(argv, "mutate")
+                    if refusal["reason"] == "shell-wrapper":                                       # a shell as the entrypoint may be refused earlier still
+                        self.assertTrue(entry[-1].endswith("sh"), argv)
+                        continue
+                    self.assertEqual((refusal["reason"], refusal.get("argument_reason")), ("argv-out-of-scope", "unsupported-scheme"), argv)
+        refusal = self.gate(["docker", "run", "--entrypoint", "inspector", "img"] + tail, "mutate")
+        self.assertEqual(refusal["argument_reason"], "unsupported-scheme")
+        self.assertIsNone(self.gate(["docker", "run", "--rm", "img", "inspector", "--cli", "--method", "tools/list", "--tool-args-json", json.dumps({"path": canary})], "observe"))
+
     def test_a_file_url_without_slashes_is_refused_and_a_longer_word_is_not_one(self):          # fix round 2: `file:name` is `file:///name` for a browser
         for argv in (["chromium", "file:etc/passwd"], ["curl", "file:etc/passwd"], ["git", "clone", "file:repo"], ["tool", "--url=file:x"], ["tool", "FILE:x"], [sys.executable, "-c", "u('file:x')"]):
             refusal = self.gate(argv, "mutate")
