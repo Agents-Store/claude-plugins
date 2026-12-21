@@ -9,6 +9,10 @@ signature), `tool`, `oracle_level` 1 and `reproductions` `{"passed": 1, "attempt
 names one in its properties or its help, and a MobSF rule that names one in its metadata): a secret value never takes part in it, and a secret candidate's title is the rule's name, never
 the scanner's message, which some scanners fill with the match. A found secret is at least `high`.
 
+A build made with `build_app.py --cleartext-sandbox` carries a test patch (`runs/<run>/mobile/build.json`, `test_patches` holding `cleartext-loopback`): the candidates that the patch itself
+causes (a MobSF `clear_text_traffic` or `has_network_security` rule, a `network_security` row about clear text) are written with severity `info` and a title and text that start
+`Introduced by the test build (cleartext-loopback):`, never `high`, and the result names the patches in `test_patches`. A `build.json` that is missing, a link, too large or not that shape changes nothing.
+
 Everything read here is untrusted: files are regular files that are not links, at most 32 MiB of strict UTF-8, nested at
 most 64 levels, at most 50000 results per file and 2000 candidates in all (the most severe are kept); a file or line
 that breaks a limit is skipped and counted, and every text passes `secrets_scrub.scrub` (`masking.mask_text` plus the value of every role and target secret).
@@ -59,6 +63,11 @@ SCHEMA = "deep-qa/static-triage@1"
 ID_RE = re.compile(r"SEC-[0-9a-f]{8}", re.ASCII)
 MOBSF_SCHEMA = "deep-qa/mobsf-report@1"                    # the document `static_scan.reduce_mobsf` writes (a test keeps the two equal)
 MOBSF_FILE = "mobsf.json"
+BUILD_FILE = ("mobile", "build.json")                       # `build_app.py`'s result of the run: its `test_patches` name what was done to the copy that was built
+INTRODUCED = "Introduced by the test build (%s): "
+_CLEARTEXT_RULE = re.compile(r"(?:^|[._-])clear[_-]?text(?:[._-]|$)|usescleartexttraffic", re.I)
+_CLEARTEXT_TEXT = re.compile(r"clear[ _-]?text", re.I)
+_CLEARTEXT_RULES = ("has_network_security",)                # the rule that says the app has a network security config: the patch added one
 _MASTG = re.compile(r"MASTG-TEST-[0-9]{4}", re.ASCII)
 _CWE_TAG = re.compile(r"cwe-0*([1-9][0-9]{0,5})(?![0-9])", re.I | re.ASCII)
 _IAC_RULE = re.compile(r"(?:AVD-|DS-?[0-9]|KSV-?[0-9])")     # `DS-0002` (Trivy 0.69) and `DS002`; not `DSA-`, a Debian advisory
@@ -342,6 +351,39 @@ def _read_trufflehog(builder: _Builder, data: bytes) -> int:
     return bad
 
 
+def _test_patches(run_dir: Path) -> List[str]:
+    """The names in `runs/<run>/mobile/build.json`'s `test_patches` that this module knows (`cleartext-loopback`); an empty list for a file that is missing, a link, too large, not JSON or not that shape."""
+    data = _read_regular(Path(run_dir).joinpath(*BUILD_FILE))
+    if data is None:
+        return []
+    try:
+        names = _dict(loads_bounded(data.decode("utf-8"), LIMITS["depth"])).get("test_patches")
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        return []
+    return sorted({n for n in names if n == "cleartext-loopback"}) if isinstance(names, list) else []
+
+
+def _caused_by_cleartext_patch(candidate: Dict[str, Any]) -> bool:
+    """Whether the cleartext patch itself causes `candidate`: a MobSF or mobsfscan rule about clear text, the rule that the app has a network security config, or a row of the network security
+    section whose text is about clear text."""
+    rule = str(candidate.get("rule_id") or "")
+    if candidate.get("tool") not in ("mobsf", "mobsfscan"):
+        return False
+    tail = rule.rsplit(".", 1)[-1]
+    if tail in _CLEARTEXT_RULES or _CLEARTEXT_RULE.search(tail):
+        return True
+    return rule.startswith("network_security.") and _CLEARTEXT_TEXT.search(str(candidate.get("actual") or "")) is not None
+
+
+def _mark_patched(found: Dict[str, Dict[str, Any]], patch: str) -> None:
+    prefix = INTRODUCED % patch
+    for candidate in found.values():
+        if _caused_by_cleartext_patch(candidate):
+            candidate["severity"] = "info"
+            candidate["title"] = _clip(prefix + candidate["title"], TITLE_CHARS)
+            candidate["actual"] = _clip(prefix + str(candidate.get("actual") or candidate["title"]), TEXT_CHARS)
+
+
 def candidates(run_dir: Path) -> dict:
     """The candidates of every scanner folder of `runs/<run>/evidence/security/`: `{candidates, skipped, files,
     over_limit}`. `files` is the number of input files that were read, `skipped` the files and lines that were not,
@@ -385,8 +427,14 @@ def _candidates(run_dir: Path) -> dict:
                 skipped += 1
                 continue
             files += 1
+    patches = _test_patches(run_dir)
+    if "cleartext-loopback" in patches:
+        _mark_patched(builder.found, "cleartext-loopback")
     built = builder.build()
-    return {"candidates": built, "skipped": skipped + builder.invalid, "files": files, "over_limit": builder.over}
+    result = {"candidates": built, "skipped": skipped + builder.invalid, "files": files, "over_limit": builder.over}
+    if patches:
+        result["test_patches"] = patches
+    return result
 
 
 # ---------------------------------------------------------------- commands

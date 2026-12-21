@@ -1093,6 +1093,53 @@ class Mobsf(Base):
                 self.assertNotIn(DEMO_PASS, body, name)
                 self.assertNotIn(FAKE, body, name)
 
+    def cleartext_report(self):
+        """The demo report with the findings that a build with a cleartext config gets from MobSF: the manifest rule and a network security row about clear text."""
+        report = json.loads(read("mobsf/report.json"))
+        report["manifest_analysis"]["manifest_findings"].append(
+            {"rule": "clear_text_traffic", "title": "Clear text traffic is Enabled For App [android:usesCleartextTraffic=true]", "severity": "high",
+             "description": "The app intends to use cleartext network traffic.", "name": "App", "component": ["App"]})
+        report["network_security"]["network_findings"].append(
+            {"scope": ["127.0.0.1"], "severity": "high", "description": "Domain config is configured to permit clear text traffic to these domains."})
+        return report
+
+    def test_static_candidates_for_a_patched_build_mark_the_cleartext_rule_as_introduced_by_the_test_build_with_info_severity(self):
+        self.assertEqual(self.run_mobsf(api=Api(report=json.dumps(self.cleartext_report()).encode()))[0], 0)
+        before = static_import.candidates(self.run_dir)["candidates"]
+        plain = {c["rule_id"]: c for c in before}
+        self.assertEqual(plain["manifest_analysis.clear_text_traffic"]["severity"], "high")               # a build with no patch: as it was
+        self.assertNotIn("test_patches", static_import.candidates(self.run_dir))
+        (self.run_dir / "mobile").mkdir(exist_ok=True)
+        (self.run_dir / "mobile/build.json").write_text(json.dumps({"schema": "deep-qa/build@1", "test_patches": ["cleartext-loopback"]}), encoding="utf-8")
+        found = static_import.candidates(self.run_dir)
+        patched = {c["rule_id"]: c for c in found["candidates"]}
+        self.assertEqual(found["test_patches"], ["cleartext-loopback"])
+        rule = patched["manifest_analysis.clear_text_traffic"]
+        self.assertEqual(rule["severity"], "info")                                                     # never high: the test build made it
+        self.assertTrue(rule["title"].startswith("Introduced by the test build (cleartext-loopback):"), rule["title"])
+        self.assertTrue(rule["actual"].startswith("Introduced by the test build (cleartext-loopback):"), rule["actual"])
+        self.assertEqual((rule["id"], rule["signature"]), (plain["manifest_analysis.clear_text_traffic"]["id"], plain["manifest_analysis.clear_text_traffic"]["signature"]))   # the same finding, the same id
+        network = [c for c in found["candidates"] if c["rule_id"] == "network_security.127.0.0.1" and "clear text" in c["actual"]]
+        self.assertEqual([c["severity"] for c in network], ["info"])
+        for other in ("manifest_analysis.app_is_debuggable", "network_security.*"):                      # what the patch did not cause keeps its severity
+            self.assertEqual(patched[other]["severity"], plain[other]["severity"], other)
+        self.assertEqual(sorted(c["id"] for c in found["candidates"]), sorted(c["id"] for c in before))        # the same findings, no more and no fewer
+        for candidate in found["candidates"]:                                                          # still valid candidates
+            self.assertIn(candidate["severity"], ("info", "low", "medium", "high", "critical"))
+
+    def test_a_build_json_that_is_not_ours_changes_no_severity(self):
+        self.assertEqual(self.run_mobsf(api=Api(report=json.dumps(self.cleartext_report()).encode()))[0], 0)
+        mobile = self.run_dir / "mobile"
+        mobile.mkdir(exist_ok=True)
+        for text in ("not json", "[1]", json.dumps({"test_patches": "cleartext-loopback"}), json.dumps({"test_patches": ["other-patch", 7]}), json.dumps({"test_patches": []}), "x" * (static_import.LIMITS["file_bytes"] + 1)):
+            (mobile / "build.json").write_text(text, encoding="utf-8")
+            found = static_import.candidates(self.run_dir)
+            self.assertEqual({c["rule_id"]: c["severity"] for c in found["candidates"]}["manifest_analysis.clear_text_traffic"], "high", text[:30])
+            self.assertNotIn("test_patches", found)
+        (mobile / "build.json").unlink()
+        os.symlink(str(self.root / "main.py"), str(mobile / "build.json"))                              # a link is never read
+        self.assertNotIn("test_patches", static_import.candidates(self.run_dir))
+
     def test_the_schema_the_reader_checks_is_the_one_the_writer_writes(self):
         self.assertEqual(static_import.MOBSF_SCHEMA, static_scan.MOBSF_SCHEMA)
         self.assertEqual(static_import.MOBSF_FILE, static_scan.MOBSF_EVIDENCE)

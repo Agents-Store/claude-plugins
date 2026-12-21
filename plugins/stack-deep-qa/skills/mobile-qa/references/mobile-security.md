@@ -78,6 +78,15 @@ it joins and refuses one that is not this run's, internal and gateway-isolated, 
   unwind too): the order is the publisher, the container, the network. The sandbox's own publisher, the shared `qa-<run>_publish` network (it is `sandbox.py down`'s) and
   every other run's containers are not touched. A failed scan leaves no evidence and a `failed` note with the masked reason and the last lines MobSF printed.
 
+## A build with a test patch
+
+A build made with `build_app.py build-android-debug --cleartext-sandbox` ([building.md](building.md)) allows cleartext HTTP to the loopback hosts of the scope in the copy that was built, and says so in
+`runs/<run>/mobile/build.json` as `"test_patches": ["cleartext-loopback"]`. A static scan of that APK finds the exception that the patch made, so `static_import.py candidates` reads the file and, for the
+rules the patch itself causes, writes the candidate as **`info`**, never `high`, with a title and text that start `Introduced by the test build (cleartext-loopback):`: MobSF's `manifest_analysis.clear_text_traffic`
+and `manifest_analysis.has_network_security`, the same rules of mobsfscan, and a `network_security` row whose text is about clear text. The id and the signature are unchanged, and the result of `candidates` lists
+`test_patches`. Everything the patch did not cause (an exported component, a debuggable flag, a pinning row) keeps its severity. Triage such a candidate as the test build's, not as a finding about the app. A scan of
+the app's own release APK (`--apk`) has no `build.json` of this kind and reads as before.
+
 ## Exit codes and notes
 
 `0` ran, `2` usage (a bad run, a file outside the project or a link, an extension other than `.apk` for `--apk` and `.ipa` for `--ipa`), `4` a tool or image is
