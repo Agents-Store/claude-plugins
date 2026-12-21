@@ -67,8 +67,9 @@ Every bound is a constant below. An owner id is object data, not a secret, but i
 credential to `masking.mask_text`. Every text the commands print goes through `secrets_scrub`.
 
 Exit codes: 0 ok, 2 usage (no run, no matrix yet, an operation or role that does not exist, a refused id or a file outside the
-project, a base that is not an http(s) origin, a role without a token, an unknown cell), 4 the yq reader is not installed, the
-matrix is locked, a failed sandbox reset, a Hurl image that is missing, or a write check that is not allowed here, 5 a document or
+project, a base that is not an http(s) origin, a role without a token, an unknown cell, a `--body` that is not a JSON file of the
+run folder for a write operation), 4 the yq reader is not installed, the matrix is locked, a failed sandbox reset, a Hurl image that
+is missing, a `--body` that holds a literal credential, or a write check that is not allowed here, 5 a document or
 matrix that cannot be read or breaks its bounds, 124-127 the guard's own code for a cell (the first one seen ends the exit code).
 """
 from __future__ import annotations
@@ -1260,7 +1261,8 @@ def cmd_check(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) 
             else:
                 result[label + "_status"] = sent["status"]
                 if sent["status"] is None and not (write and label == "owner"):
-                    stop = "the target gave no response to the %s's request" % label
+                    stop = "the target gave no response to the %s" % ("owner's read of the object" if label == "existence"
+                                                                         else label + "'s request")
                 elif label == "existence" and not _served(sent["status"]):
                     stop = ("object missing: the owner's read of the object got HTTP %d before the request, so there was nothing to "
                             "reproduce (record the owner ids again with `own`)" % sent["status"])
