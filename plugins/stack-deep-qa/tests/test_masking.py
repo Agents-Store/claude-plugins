@@ -431,7 +431,7 @@ class StructuredMode(unittest.TestCase):
         "jsonc": ('"api_keys": [ // secrets\n  "k1k1k1k1",\n  "k2k2k2k2"\n],', ("k1k1", "k2k2")),
         "arrow": ('"api_keys": [ <- list\n  "k1k1k1k1"\n]', ("k1k1",)),
         "known number": ('"token_list": [***,\n  "k1k1k1k1"\n]', ("k1k1",)),                                 # `[482913,` after the value pass: a text line
-        "comment line inside": ('api_keys: [\n  "k1k1k1k1",\n  // a note about it, don\'t print it\n  "k2k2k2k2"\n]', ("k1k1", "k2k2", "note")),
+        "comment line inside": ('api_keys: [\n  "k1k1k1k1",\n  // a note about it, do not print it\n  "k2k2k2k2"\n]', ("k1k1", "k2k2", "note")),
     }
 
     def test_a_text_line_that_opens_a_secret_named_bracket_hides_the_lines_that_follow_it(self):         # re-review of T5, C-A
@@ -457,11 +457,58 @@ class StructuredMode(unittest.TestCase):
             return "\n".join(mask_text_structured(line, state) for line in text.split("\n")), state
         out, state = line_by_line('api_keys: [\n  sk-demo-aaaa1111, "unclosed ]\n  sk-demo-bbbb2222\n]\nplain')
         self.assertNotIn("sk-demo", out)
-        self.assertEqual((out, state), ('api_keys: ***\n  ***\n  ***\n]\nplain', []))                   # the `]` after the open quote is not counted; the one on its own line closes it
+        self.assertEqual((out, state), ('api_keys: ***\n  ***\n  ***\n***\n***', [True, 3]))          # the quote is carried to the next lines (as `mask_text` does): nothing after it is printed
         out, state = line_by_line('secret = {\n  a = [1, 2]  # note ]\n  b = c\n}\nplain')
         self.assertEqual((out, state), ('secret = ***\n  ***[]\n  ***\n}\nplain', []))
         out, state = line_by_line('api_keys: [\n  "x"\n  more')                                          # never closed: everything after it stays hidden
         self.assertEqual((out, state), ('api_keys: ***\n  "***"\n  ***', [True]))
+
+    OPENERS = {                                                                                          # re-review of T5 round 2: an opener behind a comment, a quote or an apostrophe
+        "hex colour": ("secret = {\n  color: #fff, list: [\n    \"k1k1k1k1\"\n  ]\n  \"pw\": \"hunter2hunter2\"\n}", ("k1k1", "hunter2")),
+        "url": ("secret = {\n  url: http://x, list: [\n    \"k1k1k1k1\"\n  ]\n  \"pw\": \"hunter2hunter2\"\n}", ("k1k1", "hunter2")),
+        "apostrophe": ("secret = {\n  it's: [\n    \"k1k1k1k1\"\n  ]\n  \"pw\": \"hunter2hunter2\"\n}", ("k1k1", "hunter2")),
+        "apostrophe in a list": ('api_keys: [\n  it\'s here [\n  "k1k1k1k1"\n  ]\n  "k2k2k2k2"\n]', ("k1k1", "k2k2")),
+        "apostrophe then quote": ('api_keys: [\n  it\'s here [ and \'more\'\n  "k1k1k1k1"\n  ]\n  "k2k2k2k2"\n]', ("k1k1", "k2k2")),
+        "block comment": ('secret = {\n  /* keep */ list: [\n    "k1k1k1k1"\n  ]\n  "pw": "hunter2hunter2"\n}', ("k1k1", "hunter2")),
+        "comment then opener": ('secret = {\n  a = 1 // note\n  list: { # and [\n    "k1k1k1k1"\n  }\n  "pw": "hunter2hunter2"\n}', ("k1k1", "hunter2")),
+        "quoted brackets": ('api_keys: [\n  note "[x]" here\n  "k1k1k1k1"\n]', ("k1k1",)),
+        "quoted brackets, closer inside": ('api_keys: [\n  note "[x]" and "]" here\n  "k1k1k1k1"\n  ]\n  "k2k2k2k2"\n]', ("k1k1", "k2k2")),
+        "double quote in prose": ('api_keys: [\n  say "hi [ there\n  "k1k1k1k1"\n  ]\n  "k2k2k2k2"\n]', ("k1k1", "k2k2")),
+    }
+
+    PRINTS_AFTER = ("hex colour", "url", "block comment", "quoted brackets, closer inside")                                                # a line after the entry prints only when no quote or counted-out closer is left over
+
+    @staticmethod
+    def piecewise(text):
+        """What `remote.py exec` does: each line with its newline through one `state`, and the newline put back when the scrub took it with an unclosed bracket."""
+        state, out = [], []
+        for line in text.split("\n"):
+            piece = mask_text_structured(line + "\n", state)
+            out.append(piece if piece.endswith("\n") else piece + "\n")
+        return "".join(out), state
+
+    def test_an_opener_behind_a_comment_a_colour_a_url_or_an_apostrophe_still_opens_a_level(self):
+        for name, (document, secrets) in self.OPENERS.items():
+            out, state = self.piecewise(document + "\nafter: plain line\n" + json.dumps({"x": "plain"}))
+            for leaked in secrets:
+                self.assertNotIn(leaked, out, name)
+            if name in self.PRINTS_AFTER:
+                self.assertTrue(out.endswith('\nafter: plain line\n{"x": "plain"}\n'), (name, out))
+                self.assertEqual(state, [], name)
+            else:                                                                                        # an opener in a quote or a comment counts, its closer does not, an open quote is carried: more is hidden, never less
+                self.assertNotIn("plain line", out, name)
+
+    def test_a_closer_counts_only_outside_a_quote_and_before_a_comment_marker(self):
+        out, state = self.piecewise('api_keys: [\n  a "]" b\n  "k1k1k1k1"\n]\nplain')                 # the `]` in the quote closes nothing: "k1k1k1k1" is still inside
+        self.assertNotIn("k1k1", out)
+        self.assertEqual(state, [])
+        out, state = self.piecewise('api_keys: [\n  a "[" b\n  "k1k1k1k1"\n]\nplain')                 # an opener in a quote counts, so the one `]` closes only one of two levels
+        self.assertEqual((state, "plain" in out.replace("plain\n", "", 1)), ([True], False))
+        out, state = self.piecewise('api_keys: [\n  http://x ]\n  "k1k1k1k1"\n]\n')                      # a `//` ends what is counted on that line: the `]` after it stays open
+        self.assertNotIn("k1k1", out)
+        out, state = self.piecewise('secret = {\n  a = [1, 2]\n  "k1k1k1k1"\n}\nplain')               # a bracket pair on one line opens and closes one level
+        self.assertEqual((state, "k1k1" in out), ([], False))
+        self.assertTrue(out.endswith("}\nplain\n"))
 
     def test_a_pretty_printed_document_hides_lists_and_records_under_a_secret_key(self):                       # review of T5, Critical 2
         document = {"api_keys": ["sk-demo-aaaa1111", "sk-demo-bbbb2222"], "auth": {"token_list": ["tok-demo-1111", "tok-demo-2222"], "data": {"deep": ["deep-demo-3333"]}},
@@ -556,7 +603,9 @@ class StructuredMode(unittest.TestCase):
         shapes = ('"a": ' * (size // 5), '"token": "' * (size // 10), '{"' * (size // 2), '\\"' * (size // 2), "token: " * (size // 7), '"token": 1,\n' * (size // 13),
                   '"' * size, "\\" * size, "[" * size, "Bearer " * (size // 7), '"x": "' + "\\" * (size - 10), "auth:passed " * (size // 12), ('"k": "' + "a" * 50 + '", ') * (size // 60),
                   '{"token": "' + '\\"' * (size // 2), "-b " * (size // 3), '"token":' + " " * size + "1",
-                  "token: [\n\"x\"\n" * (size // 12), "token: [\n" + "  word word ]\n" * (size // 14), "token: [\n" + "  \"a\n" * (size // 6))
+                  "token: [\n\"x\"\n" * (size // 12), "token: [\n" + "  word word ]\n" * (size // 14), "token: [\n" + "  \"a\n" * (size // 6),
+                  "token: [\n" + "  it's [\n" * (size // 10), "token: [\n" + "  # [ {\n" * (size // 9), "token: [\n" + "  \"[x]\" ]\n" * (size // 11), "token: [\n" + "  http://x [ ' ]\n" * (size // 16),
+                  "token: [\n" + "  /* [ */ } \" ]\n" * (size // 16), "token: [\n" + "  ] \"x\"\n" * (size // 9))
         for text in shapes:
             start = time.process_time()
             mask_text_structured(text)

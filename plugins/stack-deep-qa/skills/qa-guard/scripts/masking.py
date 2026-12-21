@@ -543,7 +543,7 @@ def mask_values_deep(node: Any, values: Iterable[str]) -> Any:
 #   lose only the credential (the rest of the line stays), and `check_name: status` is a check and its status (`_check_status_name`: two words or more, no secret stem such as `token` or `key` in it, and a
 #   bare word of `STATUS_WORDS` after it). `TOKEN=12345678901234`, `pin: 123456` and `TOKEN_BUDGET=8000000` in text are masked as they always were.
 #   A secret-named `{` or `[` that a text line opens and does not close (`api_keys: [`, `secret = {`, `"api_keys": [ // secrets`) is pushed on the same stack, so the lines that follow are inside it:
-#   a JSON line has its strings hidden, any other line prints only its indent, `***` and its brackets (`_hide_text_line`; a quote that does not close makes its closing brackets uncounted, so the line stays inside).
+#   a JSON line has its strings hidden, any other line prints only its indent, `***` and its brackets (`_hide_text_line`: every opener counts, whatever the quote or comment; a closer counts only outside a quote and before a `//`, `#` or `/*`; a quote left open at the end of the line is carried to the next line).
 #
 # A value the project knows is masked BY VALUE first and again after (`secrets_scrub.scrub(..., structured=True)`), and that does not depend on this mode.
 
@@ -567,6 +567,29 @@ def _json_tokens(body: str) -> Optional[List[Tuple[int, int, int]]]:
     return tokens
 
 
+def _json_sequence_ok(body: str, tokens: Sequence[Tuple[int, int, int]]) -> bool:
+    """False when two values (or a value and an opener) follow each other with nothing between them, as in `} "x"`, `] 5` or `"a" "b"`: the line lexes as JSON but is not JSON, and inside a secret-named bracket
+    it is read as text (nothing of it is printed) because the word after such a closer is not outside the entry."""
+    ended = False                                  # the last token ended a value: a string, a literal or a closer
+    last_string = False
+    for start, _end, kind in tokens:
+        char = body[start] if kind == _PUNCT else ""
+        if kind == _PUNCT and char == ":":
+            if not last_string:
+                return False
+            ended = last_string = False
+        elif kind == _PUNCT and char == ",":
+            ended = last_string = False
+        elif kind == _PUNCT and char in "}]":
+            ended, last_string = True, False
+        else:                                      # a string, a literal or an opener
+            if ended:
+                return False
+            ended = kind != _PUNCT
+            last_string = kind == _STRING
+    return True
+
+
 def _mask_once_structured(text: str) -> str:
     return _mask_once(text, False, True)
 
@@ -582,34 +605,38 @@ def _mask_block(block: Sequence[str], stack: List[bool]) -> str:
 
 
 def _hide_text_line(body: str, stack: List[bool]) -> str:
-    """A line that does not lex as JSON inside a secret-named bracket: nothing of it is printed but its indent, `***` and the brackets it opens or closes (counted outside quotes, and not after a `//`, `#` or
-    `/*`). A quote that does not close on the line makes the closing brackets unreliable: none of them is counted, so the line stays inside (the safe side)."""
+    """A line inside a secret-named bracket that does not lex as JSON (or follows a quote that an earlier line left open): nothing of it is printed but its indent, `***` and the brackets it opens or closes.
+    EVERY `{` and `[` of the line opens a level, whatever the quote or comment state (an apostrophe in prose, a `#fff`, a URL's `//` and a `/*` must not hide an opener: a level that is never opened lets the
+    entry close early and prints what follows). A `}` or `]` closes a level only outside a quote and before a `//`, `#` or `/*`; one that is not counted keeps the entry open, which hides more (the safe side).
+    A quote still open at the end of the line (a comment's apostrophe counts too) is carried to the next line as a stack entry of its own, as `mask_text` carries it: the next line starts inside that quote."""
     shown: List[str] = []
-    steps: List[str] = []
     quote = ""
+    if stack and stack[-1] in _QUOTE_OF_LEVEL:
+        quote = _QUOTE_OF_LEVEL[stack.pop()]        # type: ignore[index]
+    closing = True                                  # closers still count: no comment marker yet
     i = 0
     n = len(body)
     while i < n:
         c = body[i]
-        if quote:
+        if c in "{[":
+            _push(stack, True)
+            shown.append(c)
+        elif quote:
             if c == "\\":
                 i += 1
             elif c == quote:
                 quote = ""
         elif c in "\"'":
             quote = c
-        elif c in "{[}]":
-            steps.append(c)
+        elif closing and c in "}]":
+            if stack:
+                stack.pop()
+                shown.append(c)
         elif c == "#" or body.startswith(("//", "/*"), i):
-            break
+            closing = False
         i += 1
-    for c in steps:
-        if c in "{[":
-            _push(stack, True)
-            shown.append(c)
-        elif not quote and stack:
-            stack.pop()
-            shown.append(c)
+    if quote:
+        _push(stack, _QUOTE_LEVELS[quote])          # type: ignore[arg-type]
     return body[:n - len(body.lstrip())] + MASK + "".join(shown)
 
 
@@ -641,6 +668,8 @@ def _key_text(raw: str) -> str:
 
 
 MAX_OPEN_BRACKETS = 4096
+_QUOTE_LEVELS = {"'": 2, '"': 3}                # a stack entry that is no bracket: the quote that a hidden text line left open (`mask_text` carries such a quote across lines too)
+_QUOTE_OF_LEVEL = {2: "'", 3: '"'}
 
 
 def _push(stack: List[bool], inside: bool) -> None:
@@ -711,6 +740,8 @@ def mask_text_structured(text: str, state: Optional[List[bool]] = None) -> str:
     for line in text.split("\n"):
         body = line[:-1] if line.endswith("\r") else line
         tokens = _json_tokens(body)
+        if tokens is not None and not block and stack and stack[-1] and (stack[-1] in _QUOTE_OF_LEVEL or not _json_sequence_ok(body, tokens)):
+            tokens = None                                                      # inside a secret-named bracket, a line that follows an open quote or is no JSON (`} "x"`) is text
         if tokens is None:
             if not block and stack and stack[-1]:
                 parts.append(_hide_text_line(body, stack) + line[len(body):])      # inside a secret-named bracket: no string and no word of it is printed

@@ -1075,6 +1075,23 @@ class ExecJson(RemoteBase):
                 self.assertNotIn(leaked, done.stdout, index)
             self.assertTrue(done.stdout.endswith('\nafter: plain line\n{"x": "plain"}\n'), (index, done.stdout))
 
+    OPENERS = (
+        ('secret = {\n  color: #fff, list: [\n    "k1k1k1k1"\n  ]\n  "pw": "hunter2hunter2"\n}', ("k1k1", "hunter2")),
+        ('secret = {\n  url: http://x, list: [\n    "k1k1k1k1"\n  ]\n  "pw": "hunter2hunter2"\n}', ("k1k1", "hunter2")),
+        ('secret = {\n  it\'s: [\n    "k1k1k1k1"\n  ]\n  "pw": "hunter2hunter2"\n}', ("k1k1", "hunter2")),
+        ('api_keys: [\n  it\'s here [\n  "k1k1k1k1"\n  ]\n  "k2k2k2k2"\n]', ("k1k1", "k2k2")),
+        ('secret = {\n  /* keep */ list: [\n    "k1k1k1k1"\n  ]\n  "pw": "hunter2hunter2"\n}', ("k1k1", "hunter2")),
+        ('api_keys: [\n  note "[x]" here\n  "k1k1k1k1"\n]', ("k1k1",)),
+    )
+
+    def test_an_opener_behind_a_comment_a_colour_a_url_or_an_apostrophe_still_opens_a_level_under_exec(self):      # re-review of T5 round 2
+        for index, (document, secrets) in enumerate(self.OPENERS):
+            (self.home / "probe.txt").write_text(document + "\n")
+            done = self.exec_("cat", str(self.home / "probe.txt"))
+            self.assertEqual(done.returncode, 0, done.stderr)
+            for leaked in secrets:
+                self.assertNotIn(leaked, done.stdout, (index, done.stdout))
+
     def test_a_known_number_inside_a_secret_named_array_keeps_the_array_open_under_exec(self):               # re-review of T5, M-A
         state.init_state(self.root)
         (self.root / ".deep-qa/scope.yml").write_text(SCOPE + "roles:\n  - name: admin\n    username: ${DEMO_ROLE_USER}\n    secret: ${DEMO_ROLE_SECRET}\n")
