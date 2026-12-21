@@ -573,8 +573,8 @@ class Prepare(NsBase):
         self.assertEqual(len(script), 1)
         self.assertTrue(script[0][-1].endswith("--sudo-n"))                                          # no password on a Namespace Mac
         tools = [a[-1] for a in inner if "provision.py install" in a[-1]]
-        self.assertEqual(len(tools), 2, tools)                                                       # the darwin-arm64 JDK and Maestro, nothing else (jadx and mitmproxy run on this machine)
-        self.assertTrue("--tool temurin-jdk" in tools[0] and "--tool maestro" in tools[1], tools)
+        self.assertEqual(len(tools), 4, tools)                                                       # the darwin-arm64 JDK and Maestro, then the package managers of an app's lockfile (jadx and mitmproxy run on this machine)
+        self.assertTrue("--tool temurin-jdk" in tools[0] and "--tool maestro" in tools[1] and "--tool pnpm" in tools[2] and "--tool yarn" in tools[3], tools)
         self.assertIn("prepared_at", self.record())
 
     def test_the_lease_public_key_goes_on_standard_input_of_the_authorize_step(self):
