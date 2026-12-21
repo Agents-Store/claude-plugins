@@ -114,6 +114,16 @@ writes an `action.refused` entry, when:
   names the tool anywhere. `inspector`, `conformance`, `tmux` and `bats` are also ordinary words (`AMBIGUOUS_NAMES`): they count at a command position and as a whole argv word, and a
   longer string or a path with a trailing slash (`tests/conformance/`) is prose. A wrapper of the plugin never names `mcp-proxy` or `tui-test` as an argument value, because a distinctive name
   counts anywhere;
+- the plain HTTP clients (plan 6): `curl`, `wget`, `http`, `https`, `xh` and `httpie` have rows with the floor `observe` (`tools.TOOL_MIN_CLASS`; they are not in the hook's sets, so the hook asks nothing for a plain `curl`),
+  and `tools.http_client_class` raises the class from the words after the program. `http`, `https`, `xh` and `httpie` are ordinary words (`AMBIGUOUS_NAMES`): they count at a command position, so `echo http PUT done` is prose.
+  `curl` is `mutate` for `-X` or `--request` (also glued, `-XPUT`, or `--request=PUT`, in any case) with a method other than GET, HEAD and OPTIONS; for a body flag (`-d`, `--data*`, `--json`, `-F`, `--form*`, `-T`,
+  `--upload-file`, an abbreviated long flag) unless `-G` or `--get` is also given, which turns `-d`, `--data*` and `--json` into a query string and never `-F` or `-T`; for `-K` or `--config` (the file cannot be read);
+  and for `-Q`, `--quote` and the mail options. Each `--next` (or `-:`) segment is read alone. `wget` is `mutate` for `--method` other than GET and HEAD, `--post-data`, `--post-file`, `--body-data`, `--body-file`, `--config`
+  and an `-e` command that sets one of them. The httpie family is `mutate` for the first word when it is an upper-case method other than GET, HEAD and OPTIONS (a lower-case first word is a method only when a URL follows
+  it), for a data item (`name=value`, `name:=json`, `name=@file`, `name@file`, `@file`), for `--raw` and for an option the reader does not know; `name==value` (a query item) and `Header:value` stay `observe`. A command
+  the reader cannot read (an option with no value, a lone `\`, a command that a `$`, a backtick or `(` ends inside a string) is `mutate`, never lower. The reader finds the client behind the usual wrappers, inside a string,
+  after `find -exec`, `xargs`, `env -S`, as a container image (`curlimages/curl:8.5.0`) or `--entrypoint`. Ruling D1: `observe` therefore refuses a write method or a body over a plain client, and a wrong-method probe
+  against a production target needs a class above `observe`, which production refuses without an approval. A declared `load` class does not cover the `observe` floor, so `run --class load -- curl ...` is `class-too-low`;
 - the decision is not allow (its own reason, `verdict` ask or deny);
 - the command line names a host that an `adb` command reaches, also inside a string argument (`ssh h "adb -H HOST devices"`; every command of the string is read) (`-H HOST` and
   `-HHOST`, `-L tcp:HOST:PORT` and `-Ltcp:HOST:PORT`, a `-s` serial that holds a dot or a colon, the word after `connect`, `disconnect` and `pair`, an inline

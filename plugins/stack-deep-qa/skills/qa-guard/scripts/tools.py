@@ -33,6 +33,12 @@ from typing import Any, Dict, FrozenSet, List, NamedTuple, Optional, Sequence, T
 
 CLASS_RANK = {"observe": 0, "mutate": 1, "active-scan": 2, "exploit": 3}
 
+# plan 6, task 11 A3 T1 (gap 34): the plain HTTP clients. They are table tools with the floor `observe`; `http_client_class` reads the method and the body and raises the class to `mutate`.
+# They are not in `DEV_TOOLS` (the hook's set: it asks about a developer tool in a project under test, which it must not do for a plain `curl`). `http`, `https`, `xh` and `httpie` are also
+# ordinary words: they count where a command starts only.
+HTTP_CLIENTS: FrozenSet[str] = frozenset(("curl", "wget", "http", "https", "xh", "httpie"))
+HTTP_AMBIGUOUS: FrozenSet[str] = frozenset(("http", "https", "xh", "httpie"))
+
 TOOL_MIN_CLASS: Dict[str, str] = {
     "zap-baseline.py": "observe",
     **{name: "active-scan" for name in (
@@ -60,6 +66,7 @@ TOOL_MIN_CLASS: Dict[str, str] = {
     "tui-test": "observe",
     "tmux": "observe",
     "bats": "mutate",
+    **{name: "observe" for name in HTTP_CLIENTS},
 }
 
 # The mobile developer tools of the table: the guard reads `adb` by its subcommand, and the hook asks about them only in a project under test.
@@ -69,7 +76,7 @@ DEV_TOOLS: FrozenSet[str] = frozenset(("adb", "emulator", "xcrun", "maestro", "m
 # Names that are also ordinary words (`st`, `cats`, `zap`): they raise the class only at a command position.
 AMBIGUOUS_NAMES: FrozenSet[str] = frozenset((
     "st", "cats", "zap", "k6", "siege", "locust", "hydra", "shannon", "strix", "wrk", "vegeta", "emulator",
-    "inspector", "conformance", "tmux", "bats"))
+    "inspector", "conformance", "tmux", "bats")) | HTTP_AMBIGUOUS
 
 # ZAP image names that run `zap.sh` when the container command names no tool.
 ZAP_IMAGE_ALIASES: Dict[str, str] = {name: "zap.sh" for name in ("zaproxy", "zap-stable", "zap-weekly", "zap-bare")}
@@ -658,7 +665,7 @@ def _docker(words: List[str], i: int) -> str:
     for candidate in candidates:
         # a developer tool the container's command names, inside an image that is a shell, keeps the reading it had before the tool was in the table: the image
         # (`docker run bash adb ...` is a shell wrapper, as it was), so that adding a table name never takes a refusal away
-        if candidate in TOOL_MIN_CLASS and not (candidate in DEV_TOOLS and last in SHELLS):
+        if candidate in TOOL_MIN_CLASS and not ((candidate in DEV_TOOLS or candidate in HTTP_CLIENTS) and last in SHELLS):
             return candidate  # type: ignore[return-value]
     for candidate in candidates:
         if candidate in SHELLS:               # the container runs a command string we cannot read
@@ -1150,6 +1157,7 @@ def _string_classes(word: str, remote: bool = False, context: Optional[MitmConte
     found.update(_tg_http_classes(pieces, index))                                                    # `bash -c "python3 tg_http.py exec ..."`, `bash -c "python3 -mtg_http exec"`
     reads = _command_reads(pieces, index)
     found.update(_plan5_command_classes(pieces, index, reads))
+    found.update(_client_string_classes(pieces, index))                                              # `ssh host "curl -X PUT u"`: the method and the body of a client at a command start
     found.update(_mitm_string_classes(word, remote, context))
     by_names: Dict[int, Tuple[set, bool, List[str]]] = {}               # what the names of a command say, found once per list of names (a command that stands twice has one)
     for start, stop, names, _script in reads:
@@ -1160,7 +1168,7 @@ def _string_classes(word: str, remote: bool = False, context: Optional[MitmConte
             name_bases = [_base(name) for name in names]
             for name, name_base in zip(names, name_bases):        # an ambiguous name inside a string is prose (`echo cats and dogs`), except `emulator`, whose flags decide the class, and the plan 5 names at a command start
                 is_emulator = is_emulator_program(name_base)
-                cls = _named_class(name, is_emulator or name_base in _PLAN5_AMBIGUOUS)
+                cls = _named_class(name, is_emulator or name_base in _PLAN5_AMBIGUOUS or name_base in HTTP_AMBIGUOUS)
                 if cls is not None:
                     classes.add(cls)
                 emulator = emulator or is_emulator
@@ -1766,7 +1774,7 @@ class _Index:
     """What the readers of one word list ask of every word, found once: the basename (`bases`), the table name of a plan 5 tool the word names (`plan5()`), and for each name the indexes
     of the words that have it (`by_base()`, `by_plan5()`). `required_class` reads the same words with a dozen readers; each used to scan them all. `bases` and `plan5` may be given when
     the list is a slice of one that has them. Building each is one pass; a lookup is a dictionary access."""
-    __slots__ = ("items", "bases", "_plan5", "_by_base", "_by_plan5")
+    __slots__ = ("items", "bases", "_plan5", "_by_base", "_by_plan5", "_client_keys", "_by_client")
 
     def __init__(self, items: Sequence[str], bases: Optional[List[str]] = None, plan5: Optional[List[Optional[str]]] = None):
         self.items = items
@@ -1774,6 +1782,23 @@ class _Index:
         self._plan5 = plan5
         self._by_base: Optional[Dict[str, List[int]]] = None
         self._by_plan5: Optional[Dict[str, List[int]]] = None
+        self._client_keys: Optional[List[Optional[str]]] = None
+        self._by_client: Optional[Dict[str, List[int]]] = None
+
+    def client_keys(self) -> List[Optional[str]]:
+        """The HTTP client (`HTTP_CLIENTS`) that each word names by basename, image tag and digest included (`curl:8.5.0`), or None."""
+        if self._client_keys is None:
+            self._client_keys = [_client_key(base) for base in self.bases]
+        return self._client_keys
+
+    def by_client(self) -> Dict[str, List[int]]:
+        if self._by_client is None:
+            table: Dict[str, List[int]] = {}
+            for index, key in enumerate(self.client_keys()):
+                if key is not None:
+                    table.setdefault(key, []).append(index)
+            self._by_client = table
+        return self._by_client
 
     def plan5(self) -> List[Optional[str]]:
         if self._plan5 is None:
@@ -2165,6 +2190,364 @@ def _tool_classes(items: Sequence[str], name: str, read, skip: FrozenSet[int] = 
     return [read(items[i + 1:(len(items) if n == 0 or n + 1 >= len(at) else at[n + 1])]) for n, i in enumerate(at)]
 
 
+# --- plan 6, task 11 A3 T1 (gap 34): the HTTP clients ---------------------------------------------------------------------------------------------------------
+# `curl`, `wget` and the httpie family (`http`, `https`, `xh`, `httpie`) are table tools with the floor `observe`. `http_client_class` reads the words after one: a write method, a body, a configuration
+# file (its text cannot be read) or any word it cannot read makes the class `mutate`; a read stays `observe`. The four httpie names are ordinary words (`AMBIGUOUS_NAMES`): they are read where a command starts.
+# A client is not in `DEV_TOOLS`: that set is the hook's, and the hook asks about a developer tool in a project under test, which it must not do for a plain `curl`.
+_CLIENT_META = frozenset(";|&<>$`()\\\n")                  # a lone piece of a string that ends or reshapes a command: the words around it cannot be read as one plain command
+_CLIENT_SUBSTITUTION = frozenset("$`(")                  # a piece that ends a command where its arguments go on in an expansion: `curl -X $(...)`, `curl -X $METHOD`, a backtick pair (`)` closes a command: it is read)
+_HTTP_READ_METHODS = frozenset(("GET", "HEAD", "OPTIONS"))
+_WGET_READ_METHODS = frozenset(("GET", "HEAD"))
+
+# curl: the short options that take a value (`curl --help all`), and the long ones the reader must skip the value of, so that a value is never read as an option (`-A -X`, `-H 'X: -d'`).
+_CURL_VALUE_SHORT = frozenset("AbcCdDeEFHKmoPQrtTuUwxXyYz")
+_CURL_LONG_VALUE = frozenset((
+    "user-agent", "cookie", "cookie-jar", "continue-at", "dump-header", "referer", "cert", "header", "max-time", "connect-timeout", "output", "ftp-port", "range", "telnet-option", "user", "proxy-user",
+    "write-out", "proxy", "speed-time", "speed-limit", "time-cond", "url", "resolve", "connect-to", "cacert", "capath", "key", "pass", "retry", "retry-delay", "retry-max-time", "limit-rate",
+    "max-redirs", "interface", "local-port", "dns-servers", "trace", "trace-ascii", "stderr", "netrc-file", "oauth2-bearer", "aws-sigv4", "url-query", "variable", "unix-socket",
+    "abstract-unix-socket", "proxy-header", "cert-type", "key-type", "ciphers", "curves", "doh-url", "hsts", "alt-svc", "etag-save", "etag-compare", "parallel-max", "rate", "proto",
+    "proto-redir", "proto-default", "request-target", "preproxy", "noproxy", "user-agent", "keepalive-time", "happy-eyeballs-timeout-ms", "max-filesize", "output-dir", "libcurl", "write-out",
+    "json-header", "form-escape", "tls-max", "tlsv1", "ssl-reqd", "krb", "login-options", "proxy-cert", "proxy-key", "proxy-pass", "proxy-ciphers", "proxy-cacert", "proxy-capath"))
+# The long options that change what a request does: (name, what it is). A user may abbreviate a long option to a prefix that holds one name only; every prefix of two letters or more of a name below is read as the name
+# (an ambiguous prefix makes curl refuse the line, so the stricter reading costs nothing), except `get`, which only lowers a class and so is read when it is spelt out.
+_CURL_EFFECTS = (("request", "method"), ("data", "data"), ("data-ascii", "data"), ("data-binary", "data"), ("data-raw", "data"), ("data-urlencode", "data"), ("json", "data"),
+                 ("form", "other"), ("form-string", "other"), ("upload-file", "other"), ("quote", "write"), ("mail-from", "write"), ("mail-rcpt", "write"), ("mail-auth", "write"),
+                 ("config", "config"))
+_CURL_EFFECT_VALUE = frozenset(("method", "data", "other", "write", "config"))
+_CURL_SHORT_EFFECTS = {"X": "method", "d": "data", "F": "other", "T": "other", "Q": "write", "K": "config"}
+
+
+def _curl_effect(name: str) -> Optional[str]:
+    """What the long option `--NAME` (also a prefix of it) does to a request: `method`, `data`, `other` (a form or an upload), `write` (FTP and mail commands), `config`, `get`, `next`; None for any other option."""
+    if name.startswith("expand-"):
+        name = name[7:]                                  # `--expand-data`, `--expand-json`: the same options, their value expanded
+    if name == "get":
+        return "get"
+    if name == "next" or (len(name) >= 3 and "next".startswith(name)):
+        return "next"
+    for effect, kind in _CURL_EFFECTS:
+        if name == effect or (len(name) >= 2 and effect.startswith(name)):
+            return kind
+    return None
+
+
+def _curl_class(args: Sequence[str]) -> str:
+    """The class of the words after `curl`. Each request (`--next` ends one) is read alone; the class is the strictest of them. A request is `mutate` when `-X`/`--request` names a method other than GET, HEAD or OPTIONS, when it
+    has a body flag (`-d`, `--data*`, `--json`, `-F`, `--form*`, `-T`, `--upload-file`) unless `-G`/`--get` turns a data flag into a query string (a form and an upload are never turned), when it has `-K`/`--config` (the file
+    cannot be read), `-Q`/`--quote` or a mail option, and when an option has no value or a word is a shell metacharacter of its own (the line cannot be read). Linear."""
+    state = {"bad": False, "data": False, "other": False, "get": False}
+
+    def mutates() -> bool:
+        return bool(state["bad"] or state["other"] or (state["data"] and not state["get"]))
+
+    def apply(kind: Optional[str], value: str) -> bool:
+        """Records one option; True when the request that it ends is already `mutate`."""
+        if kind == "method":
+            if value.upper() not in _HTTP_READ_METHODS:
+                state["bad"] = True
+        elif kind in ("write", "config"):
+            state["bad"] = True
+        elif kind == "data":
+            state["data"] = True
+        elif kind == "other":
+            state["other"] = True
+        elif kind == "get":
+            state["get"] = True
+        elif kind == "next":
+            if mutates():
+                return True
+            state.update(bad=False, data=False, other=False, get=False)
+        return False
+
+    count = len(args)
+    i = 0
+    while i < count:
+        word = args[i]
+        i += 1
+        if len(word) == 1 and word in _CLIENT_META:
+            return "mutate"
+        if len(word) < 2 or word[0] != "-" or word == "--":
+            continue
+        if word[1] == "-":
+            name, equals, value = word[2:].lower().partition("=")
+            kind = _curl_effect(name)
+            takes = kind in _CURL_EFFECT_VALUE or name in _CURL_LONG_VALUE
+            if takes and not equals:
+                if i >= count:
+                    return "mutate"
+                value = args[i]
+                i += 1
+            if apply(kind, value if takes else ""):
+                return "mutate"
+            continue
+        for k in range(1, len(word)):
+            letter = word[k]
+            if letter in _CURL_VALUE_SHORT:
+                value = word[k + 1:]
+                if not value:
+                    if i >= count:
+                        return "mutate"
+                    value = args[i]
+                    i += 1
+                if apply(_CURL_SHORT_EFFECTS.get(letter), value):
+                    return "mutate"
+                break
+            if letter == "G":
+                state["get"] = True
+            elif letter == ":" and apply("next", ""):
+                return "mutate"
+    return "mutate" if mutates() else "observe"
+
+
+_WGET_EFFECTS = ("method", "post-data", "post-file", "body-data", "body-file", "config", "execute")
+_WGET_VALUE_SHORT = frozenset("oaOiBtTwQPlARDIXUe")
+_WGET_COMMANDS = ("postdata", "postfile", "method", "bodydata", "bodyfile", "config")
+
+
+def _wget_class(args: Sequence[str]) -> str:
+    """The class of the words after `wget`: `mutate` for `--method` other than GET and HEAD, `--post-data`, `--post-file`, `--body-data`, `--body-file`, `--config` (a file that cannot be read), an `-e`/`--execute` command that sets
+    one of those (`-e post_data=x`), an option with no value and a lone shell metacharacter; `observe` otherwise. Every prefix of two letters or more of a name is read as the name (the stricter reading). Linear."""
+    count = len(args)
+    i = 0
+    while i < count:
+        word = args[i]
+        i += 1
+        if len(word) == 1 and word in _CLIENT_META:
+            return "mutate"
+        if len(word) < 2 or word[0] != "-" or word == "--":
+            continue
+        if word[1] == "-":
+            name, equals, value = word[2:].lower().partition("=")
+            effect = next((e for e in _WGET_EFFECTS if name == e or (len(name) >= 2 and e.startswith(name))), None)
+            if effect is None:
+                continue
+            if effect in ("post-data", "post-file", "body-data", "body-file", "config"):
+                return "mutate"
+            if not equals:
+                if i >= count:
+                    return "mutate"
+                value = args[i]
+                i += 1
+            if effect == "method":
+                if value.upper() not in _WGET_READ_METHODS:
+                    return "mutate"
+            elif _wget_command_writes(value):
+                return "mutate"
+            continue
+        for k in range(1, len(word)):
+            letter = word[k]
+            if letter in _WGET_VALUE_SHORT:
+                value = word[k + 1:]
+                if not value:
+                    if i >= count:
+                        return "mutate" if letter == "e" else "observe"
+                    value = args[i]
+                    i += 1
+                if letter == "e" and _wget_command_writes(value):
+                    return "mutate"
+                break
+    return "observe"
+
+
+def _wget_command_writes(command: str) -> bool:
+    """Whether a `-e` command of wget (a `.wgetrc` line) sets a method, a body or a configuration file."""
+    return command.replace("-", "").replace("_", "").lower().startswith(_WGET_COMMANDS)
+
+
+# httpie and xh: `http [options] [METHOD] URL [ITEM ...]`. The options below are the ones the reader knows (the value options take the next word); an option nobody listed may take a value, so the line cannot be read: `mutate`.
+_HTTPIE_FLAGS = frozenset((
+    "json", "form", "multipart", "ignore-stdin", "verbose", "headers", "body", "meta", "quiet", "download", "continue", "stream", "follow", "check-status", "ignore-netrc", "offline", "debug", "traceback",
+    "unsorted", "sorted", "compress", "path-as-is", "all", "chunked", "help", "version", "curl", "curl-long", "https", "no-check-status", "no-stream", "no-verbose", "no-follow", "no-compress", "native-auth",
+    "ssl-sni", "no-session", "no-offline", "no-ignore-netrc", "no-debug", "no-traceback", "no-quiet", "no-download", "no-all", "no-chunked", "no-continue", "no-form", "no-json", "no-multipart", "no-headers", "no-body", "no-meta"))
+_HTTPIE_VALUE = frozenset((
+    "auth", "auth-type", "output", "style", "print", "history-print", "proxy", "verify", "cert", "cert-key", "cert-key-pass", "ssl", "timeout", "max-redirects", "max-headers", "pretty", "format-options",
+    "response-charset", "response-mime", "session", "session-read-only", "default-scheme", "boundary", "ciphers", "unix-socket", "bearer", "max-redirs", "http-version", "resolve", "interface", "local-address",
+    "pretty-print", "http-method", "port", "xheaders"))
+_HTTPIE_SHORT_FLAGS = frozenset("jfIvhbmqdcSFxV46")
+_HTTPIE_SHORT_VALUE = frozenset("aAospP")
+_HTTPIE_RAW = frozenset(("raw",))                    # a body: `mutate`
+_METHOD_WORD_RE = re.compile(r"[A-Za-z]+")
+_ITEM_SEPARATORS = ((":=@", "data"), ("==@", "query"), (":=", "data"), ("==", "query"), ("=@", "data"), (":@", "header"), ("=", "data"), ("@", "data"), (":", "header"), (";", "header"))
+
+
+def _httpie_item(item: str) -> str:
+    """`data`, `query` or `header` for a request item (`name=value`, `name:=json`, `name=@file`, `name@file`, `name==value`, `Header:value`), as httpie finds the first separator: left to right, a backslash escapes the next
+    character, and of the separators that start at one place the longest wins. An item with no separator is `data` (httpie refuses it, and the guard reads what it cannot read as the stricter class). Linear."""
+    i = 0
+    size = len(item)
+    while i < size:
+        char = item[i]
+        if char == "\\":
+            i += 2
+            continue
+        if char in "=:@;":
+            for separator, kind in _ITEM_SEPARATORS:
+                if item.startswith(separator, i):
+                    return kind
+        i += 1
+    return "data"
+
+
+def _httpie_class(args: Sequence[str]) -> str:
+    """The class of the words after `http`, `https`, `xh` or `httpie`: `mutate` for a first word that is a method other than GET, HEAD and OPTIONS (upper case, or letters only with a URL after it), for a data item (`a=b`, `a:=1`,
+    `a=@file`, `a@file`, `@file`), for `--raw`, for an option nobody listed and for a lone shell metacharacter; `observe` for the rest (`a==b`, `Header:value`). Linear."""
+    positional: List[str] = []
+    count = len(args)
+    i = 0
+    ended = False
+    while i < count:
+        word = args[i]
+        i += 1
+        if len(word) == 1 and word in _CLIENT_META:
+            return "mutate"
+        if ended or len(word) < 2 or word[0] != "-":
+            positional.append(word)
+            continue
+        if word == "--":
+            ended = True
+            continue
+        if word[1] == "-":
+            name, equals, _value = word[2:].partition("=")
+            if name in _HTTPIE_RAW:
+                return "mutate"
+            if name in _HTTPIE_VALUE:
+                if not equals:
+                    i += 1
+                continue
+            if name in _HTTPIE_FLAGS:
+                continue
+            return "mutate"
+        for k in range(1, len(word)):
+            letter = word[k]
+            if letter in _HTTPIE_SHORT_VALUE:
+                if k + 1 >= len(word):
+                    i += 1
+                break
+            if letter not in _HTTPIE_SHORT_FLAGS:
+                return "mutate"
+    if not positional:
+        return "observe"
+    first = positional[0]
+    items = positional[1:]
+    if _METHOD_WORD_RE.fullmatch(first) is not None and (first.isupper() or len(positional) > 1):
+        if first.upper() not in _HTTP_READ_METHODS:
+            return "mutate"
+        items = positional[2:]                       # the method, then the URL
+    return "mutate" if any(_httpie_item(item) == "data" for item in items) else "observe"
+
+
+def http_client_class(words: Sequence[str], program: str = "curl") -> str:
+    """The least class of an HTTP client command, from the words after the program (`program` is `curl`, `wget`, `http`, `https`, `xh` or `httpie`, as `_base` names it): `observe` for a read, `mutate` for a write method, a body,
+    a configuration file and anything the reader cannot read (an option with no value, a lone shell metacharacter, an option of the httpie family nobody listed). The readers are `_curl_class`, `_wget_class` and `_httpie_class`. Linear."""
+    args = [str(word) for word in words]
+    if program == "curl":
+        return _curl_class(args)
+    if program == "wget":
+        return _wget_class(args)
+    if program in HTTP_CLIENTS:
+        return _httpie_class(args)
+    return "mutate"
+
+
+def _client_key(base: str) -> Optional[str]:
+    """The client a basename names (`curl`, `curl:8.5.0` as an image reference, `curl@sha256:...`), else None."""
+    name = base
+    at = name.find("@", 1)
+    if at > 0:
+        name = name[:at]
+    colon = name.find(":")
+    if colon > 0:
+        name = name[:colon]
+    return name if name in HTTP_CLIENTS else None
+
+
+_CLIENT_DEPTH = 6
+
+
+def _client_starts(words: Sequence[str], table: "_Index", resolved: Tuple[Optional[str], Optional[int], bool], anywhere: bool,
+                   data: FrozenSet[int] = frozenset()) -> Dict[str, List[int]]:
+    """For each client a command line names, the indexes of the words that its reader reads from (the word after the client). The program at a command position counts for every client: the word
+    `_resolve` found behind the wrappers, a container's image or its command word (no index of its own: the first word that names the client), and the command after every later `-exec` of a `find`. With
+    `anywhere` (an argv: a launcher this module does not know hides the command, as for `adb`) every word that names `curl` or `wget` counts too, not an ordinary word such as `http`. Linear."""
+    found: Dict[str, set] = {}
+    keys = table.client_keys()
+    tool, at, rewritten = resolved
+    if tool in HTTP_CLIENTS and not rewritten:
+        if at is not None:
+            if at < len(keys) and keys[at] == tool:
+                found.setdefault(tool, set()).add(at + 1)
+        else:
+            first = next((i for i in table.by_client().get(tool, ()) if i not in data), None)
+            if first is not None:
+                found.setdefault(tool, set()).add(first + 1)
+    if "find" in table.by_base():
+        every = list(words)
+        k = _first_exec(every, 0)
+        seen = 0
+        while 0 <= k < len(every) - 1 and seen < _MAX_UNWRAP:
+            inner, inner_at, inner_rewritten = _resolve(every[k + 1:])
+            if inner in HTTP_CLIENTS and not inner_rewritten and inner_at is not None and keys[k + 1 + inner_at] == inner:
+                found.setdefault(inner, set()).add(k + 2 + inner_at)
+            seen += 1
+            k = _first_exec(every, k + 1)
+    if anywhere:
+        for key in ("curl", "wget"):
+            found.setdefault(key, set()).update(i + 1 for i in table.by_client().get(key, ()) if i not in data)
+    return {key: sorted(places) for key, places in found.items() if places}
+
+
+def _client_reads(words: Sequence[str], places: Dict[str, List[int]]) -> List[str]:
+    """The class `http_client_class` gives for every place of every client: the first place reads to the end of `words`, so that a word anywhere after it counts, each later one up to the next place of the
+    same client (the words are read twice at most)."""
+    out: List[str] = []
+    for key, starts in places.items():
+        for n, start in enumerate(starts):
+            stop = len(words) if n == 0 or n + 1 >= len(starts) else max(start, starts[n + 1] - 1)
+            out.append(http_client_class(words[start:stop], key))
+    return out
+
+
+def _client_classes(words: Sequence[str], table: "_Index", resolved: Tuple[Optional[str], Optional[int], bool], data: FrozenSet[int] = frozenset(), depth: int = 0) -> List[str]:
+    """The classes the HTTP clients of an argv read as (`_client_starts`, `_client_reads`). A command that `env -S STRING` rewrote is read again as its rewritten words; a chain deeper than
+    `_CLIENT_DEPTH` that still names a client is `mutate`."""
+    found = _client_reads(words, _client_starts(words, table, resolved, True, data))
+    if resolved[2]:
+        split = _env_split_words(words, table.bases)
+        if split is not None:
+            if depth >= _CLIENT_DEPTH:
+                if any(_client_key(_base(w)) for w in split):
+                    found.append("mutate")
+            else:
+                inner = _Index(split)
+                found.extend(_client_classes(split, inner, _resolve(split), frozenset(), depth + 1))
+    return found
+
+
+def _client_string_classes(pieces: Sequence[str], index: "_Index") -> List[str]:
+    """The classes of the HTTP clients that start a command of a string (`_command_ranges`): `echo curl -X PUT` is prose, `true; curl -X PUT u` and `env A=1 curl -X PUT u` are not. A command that ends at a
+    substitution, a backtick or an opening parenthesis (`curl -X $(...)`, `curl -X $METHOD`) cannot be read to its end and is `mutate`; a command that ends at `;`, `|`, `&`, `)` or a line break is read to that
+    piece. Linear."""
+    found: List[str] = []
+    seen = set()
+    for start, stop in _command_ranges(pieces):
+        key = tuple(pieces[start:stop])
+        if key in seen:
+            continue
+        seen.add(key)
+        segment = list(key)
+        table = index.slice(start, stop)
+        if not any(table.client_keys()) and "find" not in table.bases:
+            continue                                                       # no word of the command names a client
+        places = _client_starts(segment, table, _resolve(segment), False)
+        if not places:
+            continue
+        ending = pieces[stop] if stop < len(pieces) else None
+        if ending is not None and ending in _CLIENT_SUBSTITUTION:
+            found.append("mutate")
+        found.extend(_client_reads(segment, places))
+    return found
+
+
 _ENTRYPOINT_READERS = {"inspector": inspector_class, "mcp-inspector": inspector_class, "tmux": tmux_class, "tui-test": tui_test_class}
 _COMPOSE_GLOBAL_VALUE = frozenset((
     "-f", "--file", "-p", "--project-name", "--profile", "--project-directory", "--env-file", "--ansi", "--progress", "--parallel", "-H", "--host", "--context", "--log-level", "--config"))
@@ -2234,8 +2617,10 @@ def _entrypoint_classes(words: Sequence[str], index: _Index) -> List[str]:
         if got is None:
             continue
         _verb, after, program = got
-        name = _plan5_word(program) or ""
+        name = _plan5_word(program) or _client_key(_base(program)) or ""
         reader = _ENTRYPOINT_READERS.get(name)
+        if reader is None and name in HTTP_CLIENTS:
+            reader = lambda rest, key=name: http_client_class(rest, key)        # noqa: E731  `--entrypoint=curl IMAGE -X PUT URL`
         if reader is None:
             continue
         cost = len(words) - after
@@ -2298,6 +2683,7 @@ def required_class(argv: Sequence[str], context: Optional[MitmContext] = None) -
     split = _env_split_words(words, table.bases)                                # `env -S 'python3 -m tg_http' exec`: the string and the words after it are one command
     if split is not None:
         found.update(_tg_http_classes(split, _Index(split)))
+    found.update(_client_classes(words, table, resolved, data))               # `curl -X PUT`, `wget --post-data`, `http POST`: the method and the body of an HTTP client
     for program in PAID_CLIS:                                                  # only `lease.py` rents a machine: `nsc create`, `nsc run`, `scw ... server create` are `mutate` at least
         found.update(cls for cls in _tool_classes(words, program, paid_cli_class, data, index=table) if cls is not None)
     ssh = "ssh" in names                                                        # the capture on a host is one `ssh` command: only there are the host's paths (`$HOME/...`) read
@@ -2307,7 +2693,7 @@ def required_class(argv: Sequence[str], context: Optional[MitmContext] = None) -
     for index, word in enumerate(words):
         if index in data:
             continue
-        cls = _named_class(word, True, bases[index], plan5[index])             # a whole argv word counts by any name: no launcher list is complete
+        cls = None if bases[index] in HTTP_AMBIGUOUS else _named_class(word, True, bases[index], plan5[index])             # a whole argv word counts by any name: no launcher list is complete (`http` is prose)
         if cls is not None:
             found.add(cls)
         if word.isalnum():

@@ -67,7 +67,7 @@ def write_decision(tool_name: str, **tool_input):
 
 class HookGuard(unittest.TestCase):
     def test_attack_tools_match_the_guard_table(self):
-        self.assertEqual(set(guard.ATTACK_TOOLS) | set(guard.DEV_TOOLS), set(tools.TOOL_MIN_CLASS))    # plan 4: the developer tools are the hook's second set
+        self.assertEqual(set(guard.ATTACK_TOOLS) | set(guard.DEV_TOOLS) | tools.HTTP_CLIENTS, set(tools.TOOL_MIN_CLASS))    # plan 4: the developer tools are the hook's second set; plan 6: the HTTP clients are in the guard's table only
         self.assertEqual(guard.ZAP_IMAGES, frozenset({"zaproxy", "zap-stable", "zap-weekly", "zap-bare"}))
         self.assertEqual(set(guard.ZAP_IMAGES), set(tools.ZAP_IMAGE_ALIASES))
 
@@ -75,10 +75,10 @@ class HookGuard(unittest.TestCase):
         self.assertEqual(guard._WRAPPERS, tools._WRAPPERS)
         self.assertEqual(guard._LAUNCH_SUBCOMMANDS, tools._LAUNCH_SUBCOMMANDS)
         self.assertEqual(guard._SHELLS, tools.SHELLS)
-        self.assertEqual(guard.ATTACK_TOOLS | guard.DEV_TOOLS, frozenset(tools.TOOL_MIN_CLASS))
+        self.assertEqual(guard.ATTACK_TOOLS | guard.DEV_TOOLS | tools.HTTP_CLIENTS, frozenset(tools.TOOL_MIN_CLASS))
         self.assertFalse(guard.ATTACK_TOOLS & guard.DEV_TOOLS)
         self.assertEqual(guard.ZAP_IMAGES, frozenset(tools.ZAP_IMAGE_ALIASES))
-        self.assertEqual(guard.AMBIGUOUS_NAMES, tools.AMBIGUOUS_NAMES)
+        self.assertEqual(guard.AMBIGUOUS_NAMES | tools.HTTP_AMBIGUOUS, tools.AMBIGUOUS_NAMES)
         for name in ("_NPX_VALUE", "_NPX_CALL", "_ENV_SPLIT", "_PIPX_VALUE", "_UVX_VALUE", "_PYTHON_VALUE",
                      "_DOCKER_VALUE", "_DOCKER_GLOBAL_VALUE", "_COMMAND_VALUE", "_UV_RUN_VALUE", "_POETRY_VALUE",
                      "_NPM_VALUE", "_BUN_VALUE", "_DENO_VALUE", "_PM_VALUE", "_PNPM_COMMANDS", "_YARN_COMMANDS", "_BUN_COMMANDS", "_YARN_FOREACH_VALUE", "_SOURCE_SUFFIXES"):             # plan 6, task 1: the package-runner tables
@@ -2312,14 +2312,24 @@ class MobileTools(unittest.TestCase):                                           
             self.assertEqual(reason(out), guard.TUNNEL_MESSAGE, command)
             self.assertIsNone(guard.decide({"tool_name": "Bash", "tool_input": {"command": command}}), command)       # silent outside a project under test
 
+    def test_the_hook_does_not_ask_for_curl_alone(self):                          # plan 6, task 11 A3 T1: the HTTP clients are in the guard's table, not in the hook's sets
+        for name in ("curl", "wget", "http", "https", "xh", "httpie"):
+            self.assertNotIn(name, guard.DEV_TOOLS)
+            self.assertNotIn(name, guard.ATTACK_TOOLS)
+        for command in ("curl http://localhost:8080/notes/1", "curl -X PUT http://localhost:8080/notes/1", "wget -q http://localhost:8080/notes/1", "http PUT http://localhost:8080/notes/1",
+                        "env A=1 curl -d x http://localhost:8080/notes/1", "xh DELETE http://localhost:8080/notes/1", "timeout 5 curl -I http://localhost:8080/notes/1",
+                        "docker run --rm curlimages/curl:8.5.0 -X PUT http://localhost:8080/notes/1"):
+            for cwd in (self.root, self.plain, None):
+                self.assertIsNone(decide_bash(command, cwd=cwd), (command, cwd))
+
     def test_hook_table_equals_the_guard_table(self):
         self.assertEqual(guard.DEV_TOOLS, frozenset(("adb", "emulator", "xcrun", "maestro", "mitmproxy", "mitmdump", "mitmweb",
                                                      "inspector", "mcp-inspector", "mcpdo", "mcp-proxy", "tui-test", "tmux", "bats")))      # plan 5, task 6
         self.assertEqual(guard.DEV_TOOLS, tools.DEV_TOOLS)
         self.assertEqual(guard._EMULATOR_PROGRAM_RE.pattern, tools._EMULATOR_PROGRAM_RE.pattern)
-        self.assertEqual(guard.ATTACK_TOOLS | guard.DEV_TOOLS, frozenset(tools.TOOL_MIN_CLASS))
+        self.assertEqual(guard.ATTACK_TOOLS | guard.DEV_TOOLS | tools.HTTP_CLIENTS, frozenset(tools.TOOL_MIN_CLASS))
         self.assertFalse(guard.ATTACK_TOOLS & guard.DEV_TOOLS)
-        self.assertEqual(guard.AMBIGUOUS_NAMES, tools.AMBIGUOUS_NAMES)
+        self.assertEqual(guard.AMBIGUOUS_NAMES | tools.HTTP_AMBIGUOUS, tools.AMBIGUOUS_NAMES)
         self.assertIn("emulator", guard.AMBIGUOUS_NAMES)
         for name in guard.DEV_TOOLS:
             self.assertIn(name, tools.TOOL_MIN_CLASS)
@@ -2661,9 +2671,9 @@ class Plan5Tools(unittest.TestCase):                                            
     def test_the_hook_sets_and_the_guard_sets_are_equal(self):                          # the four places: TOOL_MIN_CLASS, ATTACK_TOOLS + DEV_TOOLS, AMBIGUOUS_NAMES, BRIEF_TABLE
         from test_tools import BRIEF_TABLE
         self.assertEqual(set(BRIEF_TABLE), set(tools.TOOL_MIN_CLASS))
-        self.assertEqual(guard.ATTACK_TOOLS | guard.DEV_TOOLS, frozenset(tools.TOOL_MIN_CLASS))
+        self.assertEqual(guard.ATTACK_TOOLS | guard.DEV_TOOLS | tools.HTTP_CLIENTS, frozenset(tools.TOOL_MIN_CLASS))
         self.assertFalse(guard.ATTACK_TOOLS & guard.DEV_TOOLS)
-        self.assertEqual(guard.AMBIGUOUS_NAMES, tools.AMBIGUOUS_NAMES)
+        self.assertEqual(guard.AMBIGUOUS_NAMES | tools.HTTP_AMBIGUOUS, tools.AMBIGUOUS_NAMES)
         self.assertEqual(guard._PLAN5_NAMES, tools.PLAN5_NAMES)
         self.assertEqual(guard._NODE_VALUE, tools._NODE_VALUE)
         self.assertEqual(guard._NODE_EVAL, tools._NODE_EVAL)

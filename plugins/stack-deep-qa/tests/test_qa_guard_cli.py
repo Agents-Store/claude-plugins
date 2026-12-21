@@ -1548,3 +1548,46 @@ class Plan5Gate(unittest.TestCase):                                             
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class GateHelpers(GuardCase):                                                     # plan 6, task 11 A3 T1: the real gate, no fake judge
+    NOTES = "http://localhost:8080/notes/1"
+
+    def judge(self):
+        return qa_guard.Judge(self.root, qa_guard.load_state(self.root), RUN, None)
+
+    def gate(self, cmd, cls, target="http://localhost/"):
+        return qa_guard._gate(self.judge(), cmd, target, cls)[0]
+
+    def scope_judge(self, targets):
+        import scope_yaml
+        from scope import _DRAFT_HEADER
+        doc = {"version": 1, "project": "acme-shop", "capability_level": "L0", "lease_budget_eur": 0, "third_party": [], "roles": [], "targets": targets}
+        root = make_project(self, {".deep-qa/scope.yml": _DRAFT_HEADER + "\n" + scope_yaml.dumps(doc)})
+        return qa_guard.Judge(root, qa_guard.load_state(root), None, None)
+
+class HttpClientGate(GateHelpers):
+    """A plain HTTP client is `observe` only when it reads. A write method or a body needs `mutate` (gap 34, ruling D1: on a production target that is a class above
+    `observe`, which production refuses without approval)."""
+
+    def test_curl_write_methods_at_observe_are_refused_with_a_class_reason(self):
+        for words in (["-X", "PUT"], ["-X", "DELETE"], ["-X", "PATCH"], ["-XPUT"], ["--request=delete"], ["-d", "a=b"], ["-F", "a=b"], ["-K", "curlrc"]):
+            r = self.run_tool("http://localhost/", "curl", *words, self.NOTES)
+            body = json.loads(r.stderr)
+            self.assertEqual((r.returncode, body["reason"], body["required_class"], body["tool"]), (125, "class-too-low", "mutate", "curl"), words)
+            self.assertEqual(ledger.read(self.ledger_path)[-1]["reason"], "class-too-low")
+        for words in (["-X", "GET"], ["-I"], ["-X", "OPTIONS"], []):
+            self.assertIsNone(self.gate(["curl"] + words + [self.NOTES], "observe"), words)
+        self.assertIsNone(self.gate(["curl", "-X", "PUT", self.NOTES], "mutate"))
+        self.assertIsNone(self.gate(["wget", "--post-data=x", self.NOTES], "mutate"))
+        self.assertEqual(self.gate(["wget", "--method=DELETE", self.NOTES], "observe")["required_class"], "mutate")
+        self.assertEqual(self.gate(["http", "PUT", self.NOTES], "observe")["required_class"], "mutate")
+        self.assertIsNone(self.gate(["http", self.NOTES, "a==b"], "observe"))
+
+    def test_a_wrong_method_probe_at_a_production_target_needs_a_class_above_observe(self):    # ruling D1
+        prod = "https://shop.example.test/notes/1"
+        refusal = self.gate(["curl", "-X", "DELETE", prod], "observe", target="https://shop.example.test/")
+        self.assertEqual((refusal["reason"], refusal["required_class"]), ("class-too-low", "mutate"))
+        self.assertIsNone(self.gate(["curl", "-I", prod], "observe", target="https://shop.example.test/"))
+        asked = self.gate(["curl", "-X", "DELETE", prod], "mutate", target="https://shop.example.test/")
+        self.assertEqual((asked["verdict"], asked["reason"]), ("ask", "approval-required"))          # production: a human's approval, as for any other write
