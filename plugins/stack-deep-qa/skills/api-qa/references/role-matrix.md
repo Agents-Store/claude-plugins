@@ -77,8 +77,10 @@ no `--role` and no secrets file.
   is sent, and the message never repeats it. A body for a read operation, a file outside the run folder or one that is not JSON is
   exit 2. A write cell sent **without** a body that was rejected as invalid (400 or 422) is `inconclusive` and says so: for the
   owner's cell "the owner's own request was rejected as invalid: give a body with `--body`", and for a foreign write the same,
-  because validation may run before the access check, so that answer is no denial. This applies only to an operation the document
-  gives a request body (the matrix row's `body`): a foreign DELETE answered 422 is an ordinary refusal and is not told to give one. A candidate that was found with a body is checked
+  because validation may run before the access check, so that answer is no denial. The "give a body" hint is for an operation the
+  document gives a request body (the matrix row's `body`) only: a foreign DELETE the document gives no body, answered 400 or 422 with
+  no body, is still `inconclusive` (the same reason as any write: validation may run before the access check) but says "the target refused the
+  request before deciding access (HTTP 422); this is not a denial: check the route by hand" and never "give a body". A candidate that was found with a body is checked
   with the same `--body`: the replay command of a candidate does not carry it, so add it to the `check` command.
 - **Stale owners.** A reset runs after every write cell, and a reset may take away the object whose id was recorded (an
   auto-numbered id is not given again). So after a reset every owner is marked `stale: true` in `matrix.json`, and a group whose

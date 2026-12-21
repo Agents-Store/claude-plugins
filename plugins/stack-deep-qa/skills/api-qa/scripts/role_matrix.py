@@ -635,6 +635,7 @@ def judge(cell: Mapping[str, Any], status: Optional[int], owner_status: Optional
 
 RATE_LIMITED = 429
 RATE_LIMITED_REASON = "the target rate-limited the request: run again alone or later; this is not a denial"
+UNJUDGED_REJECTION = ("the target refused the request before deciding access (HTTP %d); this is not a denial: check the route by hand")
 BODY_HINT_OWNER = "the owner's own request was rejected as invalid: give a body with `--body`"
 GONE_REASON = "the object was gone before the request: it is missing (the owner's read of it got %s), so this cell cannot be judged"
 
@@ -644,13 +645,14 @@ def _shown(status: Optional[int]) -> str:
 
 
 def judge_write(cell: Mapping[str, Any], status: int, existence: Optional[int], checked: bool,
-                needs_body: bool = False) -> Tuple[str, str]:
+                needs_body: bool = False, no_body: bool = False) -> Tuple[str, str]:
     """`(outcome, reason)` of a foreign write cell that got a response `status`. `existence` is what the owner's read of the same
     object got immediately before (None: no response), `checked` says whether such a read exists (an object with no read
     operation has none). A write to an object that was not there is never judged: `inconclusive`. With `expect` `deny` a 2xx is a
     `leak`; a 5xx is no denial; a 404 or 410 is a denial only after a passed existence check (without one the object may never
-    have been there, so it stays `inconclusive`); a 400 or 422 with no body (`needs_body`) is not a denial either, since validation
-    may run before the access check; any other answer is `ok`. With `expect` `allow` it is as `judge` says. HTTP 429 from the write or
+    have been there, so it stays `inconclusive`); a 400 or 422 on a write sent with no body (`no_body`) is not a denial either, since
+    validation may run before the access check: it says to give a body only when the operation takes one (`needs_body`); any other
+    answer is `ok`. With `expect` `allow` it is as `judge` says. HTTP 429 from the write or
     from the existence read is `inconclusive` for the rate limit, before the "gone" reason: a read that was refused says nothing about
     the object."""
     if status == RATE_LIMITED or existence == RATE_LIMITED:
@@ -663,9 +665,11 @@ def judge_write(cell: Mapping[str, Any], status: int, existence: Optional[int], 
         return "leak", ""
     if status >= 500:
         return "inconclusive", "the target answered HTTP %d: a server error is no denial, so this cell cannot be judged" % status
-    if needs_body and status in REJECTED:
-        return "inconclusive", ("the request was rejected as invalid (HTTP %d) before access could be judged: give a body with "
-                                "`--body`" % status)
+    if (needs_body or no_body) and status in REJECTED:
+        if needs_body:
+            return "inconclusive", ("the request was rejected as invalid (HTTP %d) before access could be judged: give a body with "
+                                    "`--body`" % status)
+        return "inconclusive", UNJUDGED_REJECTION % status
     if status in (404, 410) and not checked:
         return "inconclusive", ("HTTP %d, and the object has no read operation, so it cannot be checked that the object was there: "
                                 "a missing object is not a denial" % status)
@@ -705,7 +709,12 @@ class _Cells:
         guessed from the method (POST, PUT, PATCH), so a DELETE with no `requestBody` is never told to give a body."""
         row = self.row_of(cell)
         takes = row["body"] if "body" in row else row["method"] in BODY_METHODS
-        return cell_class(row) == "mutate" and takes and cell["operation"] not in self.bodies
+        return self.sent_without_body(cell) and takes
+
+    def sent_without_body(self, cell: Mapping[str, Any]) -> bool:
+        """A write cell that is sent with no body (`--body` named none for its operation): a 400 or 422 for it may come from
+        validation that runs before the access check, whether or not the operation takes a body."""
+        return cell_class(self.row_of(cell)) == "mutate" and cell["operation"] not in self.bodies
 
     def is_stale(self, cell: Mapping[str, Any]) -> bool:
         return (cell["object"], cell["owner"]) in self.stale
@@ -999,7 +1008,8 @@ def _write_group(cells: _Cells, run_list: Sequence[Mapping[str, Any]], owner_cel
         if halt:
             return True
         if sent is not None and sent.get("status") is not None and "guard" not in sent:
-            outcome, why = judge_write(cell, sent["status"], existence, read is not None, cells.needs_body(cell))
+            outcome, why = judge_write(cell, sent["status"], existence, read is not None, cells.needs_body(cell),
+                                       cells.sent_without_body(cell))
             out.update(outcome=outcome, reason=why)
             if outcome == "leak":
                 done.hits.append(_hit(cells, cell, row, "mutate", sent, existence, excerpt))

@@ -1826,7 +1826,19 @@ class BodyHint(NotesApi):
         self.assertEqual(code, 0, summary)
         row = self.rows(cell=self.delete_cell("bob"))[0]
         self.assertNotIn("--body", row["reason"])
-        self.assertEqual(row["outcome"], "ok", row)                             # a refusal like any other: no body was ever needed
+        self.assertEqual(row["outcome"], "inconclusive", row)                   # validation may run before the access check
+        self.assertIn("before deciding access (HTTP 422)", row["reason"])
+        self.assertIn("not a denial", row["reason"])
+        self.assertIn("check the route by hand", row["reason"])
+
+    def test_a_write_with_no_body_answered_400_or_422_is_never_ok_and_never_a_leak(self):
+        deny = {"actor": "bob", "owner": "alice", "expect": "deny"}
+        for status in (400, 422):
+            for takes in (True, False):
+                outcome, reason = role_matrix.judge_write(deny, status, 200, True, needs_body=takes, no_body=True)
+                self.assertEqual(outcome, "inconclusive", (status, takes))
+                self.assertEqual("--body" in reason, takes, (status, takes, reason))
+        self.assertEqual(role_matrix.judge_write(deny, 422, 200, True, no_body=False)[0], "ok")   # a body was sent: as before
 
     def test_an_owner_delete_answered_422_does_not_ask_for_a_body_either(self):
         self.target.served[("DELETE", "/notes/n1", "alice")] = 422
