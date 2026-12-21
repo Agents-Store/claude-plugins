@@ -1592,5 +1592,23 @@ class RemoteSessionDocs(unittest.TestCase):                                  # p
         self.assertNotRegex(text, r"\b(?!127\.0\.0\.1|192\.0\.2\.|198\.51\.100\.|203\.0\.113\.)\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b")
 
 
+class ResetBetweenDocs(unittest.TestCase):                                   # plan 6, T8 fix round 1
+    def test_the_verifier_resets_between_attempts_and_the_docs_agree(self):
+        verifier = flat(PLUGIN / "agents/verifier.md")
+        self.assertIn("--attempts 3 --reset-between", verifier)
+        for needle in ("holds `scanner.lock`", "exit 4", "could not verify from a clean state", "never verify a flow above `observe` without the reset"):
+            self.assertIn(needle, verifier)
+        self.assertNotIn("you never pass `--reset-between`", verifier)
+        self.assertIn("starts from the clean state the surface skill describes", verifier)        # the line that the flag makes true again
+        pipeline = flat(PLUGIN / "skills/deep-qa/references/pipeline.md")
+        for needle in ("--attempts 3 --reset-between", "no heavy scanner of the run is running", "never verifies without the reset"):
+            self.assertIn(needle, pipeline)
+        for doc in ("skills/web-qa/SKILL.md", "skills/web-qa/references/flows-and-specs.md", "skills/web-qa/scripts/pw_project.py"):
+            text = flat(PLUGIN / doc)
+            self.assertNotIn("the controller owns", text, doc)
+            self.assertNotIn("which the controller", text, doc)
+            self.assertIn("orchestrator", text, doc)
+
+
 if __name__ == "__main__":
     unittest.main()

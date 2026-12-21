@@ -76,11 +76,11 @@ three. The stored numbers are the attempts that really ran and the ones that rea
 replay that cannot be built) is not stored: it stays a candidate and goes under `blocked`.
 
 **A web flow.** Read the candidate in `candidates/web-$FLOW.json`, the flow in `flows.json` and its spec. Repeat the flow
-(the script does not reset the sandbox between attempts: a flow above `observe` warns "attempts share state", and you never pass `--reset-between`, which removes every tool container of the run and belongs to the controller) and read the reports into a scratch file, never into
+(for a flow above `observe` add `--reset-between`, so each attempt starts from the clean state the bar asks for: the script resets the sandbox before every attempt after the first, and that removes every tool container of the run, which the orchestrator owns; it refuses with exit 4 and resets nothing while a heavy scanner of the run holds `scanner.lock`, so then wait for the scanner to end and run it again, or report that you could not verify from a clean state, and never verify a flow above `observe` without the reset; a flow at `observe` needs no flag) and read the reports into a scratch file, never into
 `candidates/`:
 
 ```bash
-python3 "$SKILLS/web-qa/scripts/pw_project.py" --root "$ROOT" test --run "$RUN" --flow "$FLOW" --attempts 3
+python3 "$SKILLS/web-qa/scripts/pw_project.py" --root "$ROOT" test --run "$RUN" --flow "$FLOW" --attempts 3 --reset-between
 python3 "$SKILLS/web-qa/scripts/pw_results.py" --root "$ROOT" candidates --run "$RUN" --flow "$FLOW" --report "$REPORT1" "$REPORT2" "$REPORT3" --out "$ROOT/.deep-qa/runs/$RUN/verify/web-$FLOW.json"
 ```
 

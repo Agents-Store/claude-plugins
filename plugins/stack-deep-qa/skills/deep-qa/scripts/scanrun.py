@@ -105,6 +105,30 @@ def _clock_hhmm() -> str:
     return time.strftime("%H:%M", time.gmtime())
 
 
+def _busy_text(path: Path) -> str:
+    """The refusal of a run whose scanner lock is held: only a tool name and a time are ever shown, whatever the file holds."""
+    found = _HOLDER_RE.fullmatch(locking.read_holder(path))
+    who = "%s, started %s" % found.groups() if found else "unknown"
+    return "another scanner (%s) holds this run; wait or stop it" % who
+
+
+def scanner_busy(root: Path, run_id: str) -> Optional[str]:
+    """None when no heavy scanner of the run is running, else the refusal text of `_hold_scanner` ("another scanner (zap, started 17:05) holds
+    this run; wait or stop it"). A probe: it takes the lock only for an instant to test it, never waits, and creates nothing; a leftover
+    file with no live lock, a missing file or a missing run is free (it is `_hold_scanner` that refuses a run that does not exist)."""
+    path = paths.run_dir(root, run_id) / SCANNER_LOCK
+    if not path.exists() and not path.is_symlink():
+        return None
+    try:
+        fd = locking.try_hold(path)
+    except (locking.LockUnsafe, OSError) as exc:
+        return "the scanner lock file of this run cannot be used: %s" % plain_text(str(exc), 200)
+    if fd is None:
+        return _busy_text(path)
+    locking.release(fd)
+    return None
+
+
 def _hold_scanner(root: Path, run_id: str, tool: str) -> int:
     """The run's scanner lock, held by the calling process: an exclusive non-blocking `fcntl.flock` on `runs/<run>/scanner.lock`, which the
     kernel drops with the process whatever ends it, so a wrapper killed by any signal frees it and a leftover file with no live lock is not a
@@ -119,9 +143,7 @@ def _hold_scanner(root: Path, run_id: str, tool: str) -> int:
     except (locking.LockUnsafe, OSError) as exc:
         raise Stop(4, "the scanner lock file of this run cannot be used: %s" % plain_text(str(exc), 200))
     if fd is None:
-        found = _HOLDER_RE.fullmatch(locking.read_holder(path))        # only a tool name and a time are ever shown, whatever the file holds
-        who = "%s, started %s" % found.groups() if found else "unknown"
-        raise Stop(4, "another scanner (%s) holds this run; wait or stop it" % who)
+        raise Stop(4, _busy_text(path))
     try:
         os.ftruncate(fd, 0)
         os.pwrite(fd, ("%s %s\n" % (tool, _clock_hhmm())).encode("ascii", "replace"), 0)

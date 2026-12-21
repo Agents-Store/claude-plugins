@@ -3,7 +3,8 @@
 `init` writes the browser policy, copies the fixture, the policy module and the config from `assets/` and links
 `node_modules` to the provisioned `web-node` install. `test` runs one flow's spec through the guard at the
 flow's class, up to N attempts. The attempts of a flow above observe share the sandbox's state and it warns; only `--reset-between` runs
-`sandbox.py reset` between them (it removes every tool container of the run, which the controller owns). It prints
+`sandbox.py reset` between them (it removes every tool container of the run, which the orchestrator owns), and it refuses with exit 4 while a
+heavy scanner of the run holds `scanner.lock`, before it resets or runs anything. It prints
 `{"attempts": [{"n", "exit", "report", "log"}]}` and exits 0 when the attempts ran, whatever their result. Before it
 runs anything it refuses (exit 2) a spec, or a helper under `specs/`, whose code reaches around the browser
 policy: it takes `request`, `browser` or `playwright` from the test arguments, or uses `.request`, `.browser()`,
@@ -43,6 +44,7 @@ from common import guard_argv, paths, read_json, write_json_atomic  # noqa: E402
 import flows  # noqa: E402
 import origins  # noqa: E402
 import provision  # noqa: E402
+import scanrun  # noqa: E402
 import secrets_scrub  # noqa: E402
 
 ASSETS = _HERE.parent / "assets"
@@ -583,6 +585,10 @@ def cmd_test(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
     sandboxed = (run_dir / "env.json").exists()
     shared = cls != "observe" and attempts > 1
     resetting = shared and args.reset_between and sandboxed
+    if resetting:
+        busy = scanrun.scanner_busy(root, args.run)
+        if busy:
+            raise Refused("%s: --reset-between would remove its container, and nothing was reset or run; verify when it has ended" % busy, 4)
     if shared and args.reset_between and not sandboxed:
         _warn("warning: --reset-between has nothing to reset: the run has no sandbox")
     if shared and not resetting:
@@ -590,7 +596,7 @@ def cmd_test(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
             args.flow, cls, "" if args.reset_between else " (the sandbox is not reset between them; add --reset-between to reset it)"))
     if resetting:
         _warn("warning: --reset-between runs sandbox.py reset before every attempt after the first: it removes every tool container of the run "
-              "(a scanner, a canary, a proxy: the controller owns them) and brings the sandbox up again")
+              "(a scanner, a canary, a proxy: the orchestrator owns them) and brings the sandbox up again")
     reset = [sys.executable, "-B", str(Path(provision.__file__).resolve().with_name("sandbox.py")),
              "--root", str(root), "reset", "--run", args.run]
     done: List[Dict[str, object]] = []
@@ -646,7 +652,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--attempts", type=int, default=DEFAULT_ATTEMPTS, metavar="N")
     p.add_argument("--reset-between", action="store_true",
                    help="reset the run's sandbox between attempts of a flow above observe (sandbox.py reset: it removes every tool container "
-                        "of the run, which the controller owns); without it the attempts share state and it warns")
+                        "of the run, which the orchestrator owns); without it the attempts share state and it warns")
     p.set_defaults(func=cmd_test)
     return parser
 

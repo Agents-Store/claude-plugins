@@ -9,6 +9,7 @@ from unittest import mock
 from helpers import *  # noqa: F401,F403
 import ledger
 import pw_project
+import scanrun
 import secrets_scrub
 
 RUN = "20261204-101500-abcd"
@@ -151,7 +152,7 @@ class Project(ProjectCase):
         code, resets, specs, err = self.run_attempts("mutate", "--reset-between")
         self.assertEqual((code, len(resets), len(specs)), (0, 2, 3))                          # one reset between each pair of attempts
         self.assertIn("removes every tool container of the run", err)                        # the cost, and who owns it
-        self.assertIn("the controller", err)
+        self.assertIn("the orchestrator", err)
         self.assertNotIn("attempts share state", err)                                        # state is reset, so nothing is shared
         for reset in resets:
             self.assertEqual(reset[reset.index("reset") + 1:], ["--run", RUN])
@@ -176,6 +177,52 @@ class Project(ProjectCase):
         self.assertEqual(resets, [])
         self.assertIn("no sandbox", err)                                                      # nothing to reset: said, and the attempts share state
         self.assertIn("attempts share state", err)
+
+    def hold_scanner(self, tool="zap"):
+        """Another heavy scanner of this run, in this process (a second open file description of the lock is refused like another process).
+        Returns the function that lets go, once."""
+        fd = scanrun._hold_scanner(self.root, RUN, tool)
+        state = [fd]
+
+        def let_go():
+            if state:
+                scanrun.locking.release(state.pop())
+        self.addCleanup(let_go)
+        return let_go
+
+    def test_reset_between_is_refused_while_a_heavy_scanner_holds_the_run_and_resets_nothing(self):           # plan 6, T8 fix round 1
+        self.write_flow("mutate")
+        (self.root / ".deep-qa/runs" / RUN / "env.json").write_text(json.dumps({"schema": "deep-qa/env@1"}))
+        with mock.patch.object(scanrun, "_clock_hhmm", lambda: "17:05"):
+            self.hold_scanner("zap")
+        self.calls.clear()
+        err = io.StringIO()
+        with mock.patch.object(pw_project, "RUNNER", self.fake), mock.patch.dict(os.environ, self.env), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            code = pw_project.main(["--root", str(self.root), "test", "--run", RUN, "--flow", "checkout", "--attempts", "3", "--reset-between"])
+        self.assertEqual(code, 4)
+        self.assertIn("another scanner (zap, started 17:05) holds this run; wait or stop it", err.getvalue())
+        self.assertEqual(self.calls, [])                                                       # not an attempt, not a reset
+        # without the flag the attempts still run: the lock only guards the reset
+        self.calls.clear()
+        code, resets, specs, _err = self.run_attempts("mutate")
+        self.assertEqual((code, resets, len(specs)), (0, [], 3))
+
+    def test_reset_between_with_a_leftover_lock_file_and_no_live_holder_resets_as_before(self):
+        self.write_flow("mutate")
+        (self.root / ".deep-qa/runs" / RUN / "scanner.lock").write_text("zap 17:05\n")           # a dead scanner's file: no live lock
+        code, resets, specs, err = self.run_attempts("mutate", "--reset-between")
+        self.assertEqual((code, len(resets), len(specs)), (0, 2, 3))
+        self.assertNotIn("holds this run", err)
+
+    def test_a_probe_of_the_scanner_lock_creates_nothing_and_a_released_lock_is_free(self):
+        lock = self.root / ".deep-qa/runs" / RUN / "scanner.lock"
+        self.assertIsNone(scanrun.scanner_busy(self.root, RUN))
+        self.assertFalse(lock.exists())
+        let_go = self.hold_scanner("nuclei")
+        self.assertIn("another scanner (nuclei, started", scanrun.scanner_busy(self.root, RUN))
+        let_go()
+        self.assertIsNone(scanrun.scanner_busy(self.root, RUN))
 
     def test_a_failed_reset_still_stops_the_attempts_with_exit_4(self):
         self.write_flow("mutate")

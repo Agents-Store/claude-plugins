@@ -124,5 +124,5 @@ and stop the loop (3: it asks for an approval, 4: denied, 125: it did not start)
 outside the scope or a failed `sandbox.py reset`; 5 is bad state. The attempts of a flow above `observe` share the sandbox's
 state, and `test` warns "attempts share state": the reproduction count means less, and nothing resets the sandbox by itself.
 `--attempts N --reset-between` runs `sandbox.py reset` before every attempt after the first so each starts from the same state;
-the reset removes every tool container of the run (the controller owns them), so it needs a run in which no scanner is
-running, and it needs a sandbox (without one it says so and the attempts share state). Afterwards `flows.py set --status passed|failed --result "..."` records the outcome.
+the reset removes every tool container of the run (the orchestrator owns them), so it needs a run in which no scanner is
+running (while a heavy scanner holds `scanner.lock` it refuses with exit 4, names the holder and changes nothing), and it needs a sandbox (without one it says so and the attempts share state). Afterwards `flows.py set --status passed|failed --result "..."` records the outcome.
