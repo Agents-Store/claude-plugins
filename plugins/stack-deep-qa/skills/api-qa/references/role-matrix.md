@@ -77,7 +77,8 @@ no `--role` and no secrets file.
   is sent, and the message never repeats it. A body for a read operation, a file outside the run folder or one that is not JSON is
   exit 2. A write cell sent **without** a body that was rejected as invalid (400 or 422) is `inconclusive` and says so: for the
   owner's cell "the owner's own request was rejected as invalid: give a body with `--body`", and for a foreign write the same,
-  because validation may run before the access check, so that answer is no denial. A candidate that was found with a body is checked
+  because validation may run before the access check, so that answer is no denial. This applies only to an operation the document
+  gives a request body (the matrix row's `body`): a foreign DELETE answered 422 is an ordinary refusal and is not told to give one. A candidate that was found with a body is checked
   with the same `--body`: the replay command of a candidate does not carry it, so add it to the `check` command.
 - **Stale owners.** A reset runs after every write cell, and a reset may take away the object whose id was recorded (an
   auto-numbered id is not given again). So after a reset every owner is marked `stale: true` in `matrix.json`, and a group whose
@@ -127,12 +128,16 @@ only knows `@1` refuses a `@2` file with exit 5: copy the plugin version with th
 | Key | Content |
 |---|---|
 | `schema` | `deep-qa/role-matrix@2` |
-| `operations` | `{id, method, path, params, secured}` per operation whose path holds a `{param}`; `id` is `METHOD /path/{param}` |
+| `operations` | `{id, method, path, params, secured, body}` per operation whose path holds a `{param}`; `id` is `METHOD /path/{param}`; `body` is optional (see below) |
 | `roles` | the roles of `scope.yml` in order, then `anonymous` |
 | `privileged` | the roles that are legitimately served other roles' objects: scope roles, never `anonymous`, each once |
 | `owners` | `{object, id, role, stale}`: the object (the path up to its parameter, parameters written `{}`, so `/orders/{id}/invoice` is the object `/orders/{}`), its id, the role that owns it and whether a reset ran since the id was recorded |
 | `cells` | `{id, operation, actor, object, owner, expect}`: one actor against one operation on one owned object |
 
+- `body` is true when the document gives the operation a `requestBody` (or an OpenAPI 2 `body` or `formData` parameter). Only then does
+  a 400 or 422 on a write that was sent with no body say "give a body with `--body`"; a DELETE the document gives no body is never
+  told to. The key is optional so that a matrix written before it still loads: such a row is guessed from the method (POST, PUT and
+  PATCH take a body, DELETE does not) until the next `build` records it.
 - `secured` is the operation's own `security` when it has one, else the document's. An empty list, or a list with an empty
   requirement `{}`, means public. A `security` value that is not a list of objects ends `build` with exit 5.
 - `expect` is `allow` when the actor owns the object, is privileged or the operation is not secured, otherwise `deny`. A public

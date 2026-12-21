@@ -96,7 +96,7 @@ class Operations(Project):
         self.assertEqual(sorted(rows), ["DELETE /orders/{id}", "GET /notes/{id}", "GET /orders/{id}", "GET /orders/{id}/invoice",
                                         "GET /products/{sku}", "GET /users/{userId}/orders/{orderId}"])
         self.assertEqual(rows["GET /orders/{id}"], {"id": "GET /orders/{id}", "method": "GET", "path": "/orders/{id}",
-                                                    "params": ["id"], "secured": True})
+                                                    "params": ["id"], "secured": True, "body": False})
         self.assertEqual(rows["GET /users/{userId}/orders/{orderId}"]["params"], ["userId", "orderId"])
         for collection in ("GET /health", "GET /orders", "POST /orders"):
             self.assertNotIn(collection, rows)
@@ -1734,6 +1734,73 @@ class Bodies(NotesApi):
         row = self.rows(cell=self.put_cell("bob"))[0]
         self.assertEqual(row["outcome"], "inconclusive", row)
         self.assertIn("--body", row["reason"])
+
+
+class BodyHint(NotesApi):
+    """The hint "give a body with `--body`" is for an operation that takes one: a DELETE (no requestBody in the document) answered 422
+    says nothing about a missing body."""
+
+    def operation_rows(self):
+        return {r["id"]: r for r in self.matrix()["operations"]}
+
+    def test_the_matrix_records_which_operations_declare_a_body(self):
+        rows = self.operation_rows()
+        self.assertEqual({k: r["body"] for k, r in rows.items()},
+                         {"GET /notes/{id}": False, "PUT /notes/{id}": True, "DELETE /notes/{id}": False, "DELETE /drafts/{id}": False})
+        document = json.loads((WRITE_FIXTURES / "openapi.json").read_text(encoding="utf-8"))
+        document["paths"]["/notes/{id}"]["delete"]["parameters"] = [{"name": "payload", "in": "body", "schema": {"type": "object"}}]
+        document["paths"]["/drafts/{id}"]["delete"]["parameters"] = [{"name": "tag", "in": "query", "schema": {"type": "string"}}]
+        by_id = {r["id"]: r["body"] for r in role_matrix.operations_of(document)[0]}
+        self.assertTrue(by_id["DELETE /notes/{id}"])                          # an OpenAPI 2 style body parameter counts
+        self.assertFalse(by_id["DELETE /drafts/{id}"])                        # a query parameter does not
+
+    def test_a_foreign_delete_answered_422_without_a_body_is_not_told_to_give_one(self):
+        self.target.served[("DELETE", "/notes/n1", "bob")] = 422
+        code, summary = self.run_group("bob")
+        self.assertEqual(code, 0, summary)
+        row = self.rows(cell=self.delete_cell("bob"))[0]
+        self.assertNotIn("--body", row["reason"])
+        self.assertEqual(row["outcome"], "ok", row)                             # a refusal like any other: no body was ever needed
+
+    def test_an_owner_delete_answered_422_does_not_ask_for_a_body_either(self):
+        self.target.served[("DELETE", "/notes/n1", "alice")] = 422
+        code, summary = self.run_group("bob")
+        self.assertEqual(code, 0, summary)
+        row = self.rows(cell=self.delete_cell("alice"))[0]
+        self.assertEqual(row["outcome"], "inconclusive")
+        self.assertNotIn("--body", row["reason"])
+        self.assertIn("HTTP 422", row["reason"])
+
+    def test_a_write_that_declares_a_body_still_gets_the_hint(self):
+        self.target.served[("PUT", "/notes/n1", "bob")] = 422
+        code, summary = self.run_cells("--writes", "--cell", self.cell("PUT /notes/{id}", "bob", "alice"))
+        self.assertEqual(code, 0, summary)
+        self.assertIn("--body", self.rows(cell=self.cell("PUT /notes/{id}", "bob", "alice"))[0]["reason"])
+
+    def test_a_matrix_written_before_the_key_falls_back_to_post_put_and_patch(self):
+        path = role_matrix.matrix_path(self.run_dir)
+        document = json.loads(path.read_text(encoding="utf-8"))
+        for row in document["operations"]:
+            del row["body"]
+        path.write_text(json.dumps(document), encoding="utf-8")
+        role_matrix.validate(json.loads(path.read_text(encoding="utf-8")))       # the key is optional
+        self.target.served[("DELETE", "/notes/n1", "bob")] = 422
+        self.target.served[("PUT", "/notes/n1", "bob")] = 422
+        self.run_cells("--writes", "--cell", self.delete_cell("bob"))
+        self.assertNotIn("--body", self.rows(cell=self.delete_cell("bob"))[0]["reason"])
+        self.seed_owners()                                                       # the reset marked the owners stale
+        self.run_cells("--writes", "--cell", self.cell("PUT /notes/{id}", "bob", "alice"))
+        self.assertIn("--body", self.rows(cell=self.cell("PUT /notes/{id}", "bob", "alice"))[0]["reason"])
+
+    def test_the_body_key_is_a_bool_when_present(self):
+        document = self.matrix()
+        document["operations"][0]["body"] = "yes"
+        with self.assertRaises(role_matrix.Stop):
+            role_matrix.validate(document)
+        document["operations"][0]["body"] = True
+        document["operations"][0]["extra"] = 1
+        with self.assertRaises(role_matrix.Stop):
+            role_matrix.validate(document)
 
 
 class JudgingWrites(unittest.TestCase):

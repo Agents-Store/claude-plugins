@@ -37,10 +37,12 @@ file: a cell's row and candidate are replaced only by a real judgement (`ok`, `l
 `{"reproduced": bool, ...}`: true when the actor is served again (for a write, right after a passed existence check; the owner's
 later answer is evidence only). The verifier calls it once per attempt.
 
-The schema (every key is required, no other key is allowed; `validate` refuses anything else with exit 5):
+The schema (every key is required except an operation's `body`, and no other key is allowed; `validate` refuses anything else with
+exit 5):
 
     {"schema": "deep-qa/role-matrix@2",
-     "operations": [{"id": "GET /orders/{id}", "method": "GET", "path": "/orders/{id}", "params": ["id"], "secured": true}],
+     "operations": [{"id": "GET /orders/{id}", "method": "GET", "path": "/orders/{id}", "params": ["id"], "secured": true,
+                     "body": false}],
      "roles": ["alice", "bob", "anonymous"],
      "privileged": ["bob"],
      "owners": [{"object": "/orders/{}", "id": "1001", "role": "alice", "stale": false}],
@@ -49,7 +51,10 @@ The schema (every key is required, no other key is allowed; `validate` refuses a
 
 - An **operation** is a row when its path holds at least one `{param}` (a collection route has no object and is left out). Its `id`
   is `METHOD /path/{param}`, the string `own --operation` takes. `secured` comes from the operation's own `security` when it has
-  one (an empty list, or a list with an empty requirement `{}`, means the operation is public), else from the document's.
+  one (an empty list, or a list with an empty requirement `{}`, means the operation is public), else from the document's. `body` is
+  true when the document gives the operation a `requestBody` (or an OpenAPI 2 `body` or `formData` parameter): only then does a
+  400 or 422 on a write sent with no body tell the user to give one. It is optional so that an older matrix still loads; a row
+  without it is guessed from the method (POST, PUT and PATCH take a body, DELETE does not).
 - An **object** is named by the path up to and including the segment that holds the parameter, with the parameter written `{}`:
   `/orders/{id}` and `/orders/{id}/invoice` address the same object `/orders/{}`. Owners are unique per object and role: recording
   the same role and object again replaces the id and clears `stale`. Only an operation with exactly one path parameter has cells, since one id fills
@@ -144,6 +149,8 @@ _ID_RE = re.compile(r"[A-Za-z0-9._~@:+=,-]{1,%d}" % MAX_ID_LEN, re.ASCII)
 _OPERATION_RE = re.compile(r"([A-Za-z]+) (/\S*)", re.ASCII)
 _CELL_RE = re.compile(r"M-[0-9a-f]{8}", re.ASCII)
 _OPERATION_KEYS = frozenset(("id", "method", "path", "params", "secured"))
+_OPERATION_KEYS_WITH_BODY = _OPERATION_KEYS | {"body"}      # `body` is optional: an older matrix has none
+BODY_METHODS = ("POST", "PUT", "PATCH")                    # the guess for a row with no `body` key
 _OWNER_KEYS_V1 = frozenset(("object", "id", "role"))
 _OWNER_KEYS = _OWNER_KEYS_V1 | {"stale"}
 _CELL_KEYS = frozenset(("id", "operation", "actor", "object", "owner", "expect"))
@@ -187,6 +194,18 @@ def _requirements(value: object, where: str) -> Optional[bool]:
     return bool(value) and all(len(item) > 0 for item in value)
 
 
+def declares_body(operation: Mapping[str, Any], path_item: Mapping[str, Any]) -> bool:
+    """Whether the document says the operation takes a request body: a `requestBody`, or a `body` or `formData` parameter (OpenAPI
+    2), on the operation or inherited from its path item. A parameter that is a `$ref` is not followed."""
+    if isinstance(operation.get("requestBody"), dict):
+        return True
+    for source in (operation, path_item):
+        for parameter in source.get("parameters", ()) if isinstance(source.get("parameters"), list) else ():
+            if isinstance(parameter, dict) and parameter.get("in") in ("body", "formData"):
+                return True
+    return False
+
+
 def operations_of(document: object) -> Tuple[List[dict], Dict[str, int]]:
     """`(rows, counts)` for an OpenAPI document: one row per operation whose path holds a parameter, sorted by id, and
     `{"collections": routes without a parameter, "invalid": entries that could not be read, "multi_parameter": rows with more than
@@ -215,7 +234,8 @@ def operations_of(document: object) -> Tuple[List[dict], Dict[str, int]]:
             own = _requirements(operation.get("security"), operation_id(method, path))
             secured = default if own is None else own
             rows[operation_id(method, path)] = {"id": operation_id(method, path), "method": method, "path": path,
-                                                "params": params, "secured": bool(secured)}
+                                                "params": params, "secured": bool(secured),
+                                                "body": declares_body(operation, item)}
             if len(rows) > MAX_OPERATIONS:
                 raise Stop(5, "the OpenAPI document has more than %d operations with an object parameter" % MAX_OPERATIONS)
             if len(params) > 1:
@@ -323,7 +343,8 @@ def validate(data: object) -> Dict[str, Any]:
         raise _bad("privileged are distinct roles of the scope, never anonymous")
     seen_ops = set()
     for row in operations:
-        if not isinstance(row, dict) or set(row) != _OPERATION_KEYS or not isinstance(row["secured"], bool) \
+        if not isinstance(row, dict) or set(row) not in (_OPERATION_KEYS, _OPERATION_KEYS_WITH_BODY) \
+                or not isinstance(row.get("body", False), bool) or not isinstance(row["secured"], bool) \
                 or row["method"] not in app_model.HTTP_METHODS or not isinstance(row["path"], str) \
                 or path_params(row["path"]) != row["params"] or not row["params"] \
                 or row["id"] != operation_id(row["method"], row["path"]) or row["id"] in seen_ops:
@@ -679,8 +700,12 @@ class _Cells:
         return concrete_path(self.row_of(cell), self.object_id(cell))
 
     def needs_body(self, cell: Mapping[str, Any]) -> bool:
-        """A write cell that is sent with no body: a 400 or 422 for it may only mean that one is missing."""
-        return cell_class(self.row_of(cell)) == "mutate" and cell["operation"] not in self.bodies
+        """A write cell that is sent with no body although its operation takes one: a 400 or 422 for it may only mean that one is
+        missing. An operation takes one when the document says so (the row's `body`); a row from a matrix with no such key is
+        guessed from the method (POST, PUT, PATCH), so a DELETE with no `requestBody` is never told to give a body."""
+        row = self.row_of(cell)
+        takes = row["body"] if "body" in row else row["method"] in BODY_METHODS
+        return cell_class(row) == "mutate" and takes and cell["operation"] not in self.bodies
 
     def is_stale(self, cell: Mapping[str, Any]) -> bool:
         return (cell["object"], cell["owner"]) in self.stale
