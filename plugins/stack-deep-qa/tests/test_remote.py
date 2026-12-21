@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -904,6 +905,351 @@ class Exec(RemoteBase):
         self.assertEqual(notes[-1]["detail"], {"remote": "exec", "lease": LEASE, "command": "sh", "words": 3, "secrets": False, "exit": 3})
 
 
+class ExecTimeout(RemoteBase):
+    """Plan 6, task 11 (A3-T5): `exec --timeout`. The machine runs the command under `timeout -k`, and the controller stops waiting a little later."""
+
+    def setUp(self):
+        super().setUp()
+        self.push_ok()
+        secrets_scrub.clear_cache()
+        self.addCleanup(secrets_scrub.clear_cache)
+
+    def timed(self, seconds, *command):
+        return self.remote("exec", "--lease", LEASE, "--timeout", str(seconds), "--", *command)
+
+    def test_exec_wraps_the_command_in_timeout_and_a_cut_command_exits_124_with_the_marker(self):
+        done = self.timed(1, "sleep", "5")
+        self.assertEqual(done.returncode, 124, done.stderr)
+        self.assertIn("[deep-qa: the command was stopped after 1 s]", done.stderr)
+        self.assertIn("exec -- timeout -k 30 1 sleep 5", self.spawns[-1][-1])
+        notes = [e for e in ledger.read(self.root / ".deep-qa/runs" / self.run_id / "ledger.jsonl") if e["event"] == "note"]
+        self.assertEqual((notes[-1]["detail"]["exit"], notes[-1]["detail"]["cut"]), (124, True))
+
+    def test_a_command_that_ignores_the_first_signal_is_still_stopped_and_reads_as_cut(self):
+        with mock.patch.object(remote, "KILL_AFTER_S", 1):
+            done = self.timed(1, "sh", "-c", "trap '' TERM; while :; do sleep 0.2; done")
+        self.assertEqual(done.returncode, 124, done.stderr)                                # the machine's 137 (KILL was needed) is a cut command too
+        self.assertIn("stopped after 1 s", done.stderr)
+        self.assertIn("timeout -k 1 1 sh", self.spawns[-1][-1])
+
+    def test_a_command_that_ends_in_time_keeps_its_own_exit_code_and_no_marker(self):
+        done = self.timed(30, "sh", "-c", "echo fine; exit 7")
+        self.assertEqual((done.returncode, done.stdout), (7, "fine\n"))
+        self.assertNotIn("stopped", done.stderr)
+        quick = self.timed(30, "sh", "-c", "exit 124")                                    # a command's own 124 straight away is not a cut one
+        self.assertEqual(quick.returncode, 124)
+        self.assertNotIn("stopped", quick.stderr)
+
+    def test_the_default_is_an_hour_and_zero_means_no_limit(self):                         # a changed default: before this, exec had no limit
+        self.exec_("true")
+        self.assertIn("exec -- timeout -k 30 3600 true", self.spawns[-1][-1])
+        done = self.timed(0, "true")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue(self.spawns[-1][-1].endswith("; exec -- true"), self.spawns[-1][-1])
+        self.assertNotIn("timeout", self.spawns[-1][-1])
+
+    def test_a_timeout_that_is_not_a_whole_number_of_seconds_is_refused(self):
+        for bad in ("-1", "abc", "1.5", "", "604801", "99999999999999999999"):
+            done = self.timed(bad, "true")
+            self.assertEqual(done.returncode, 2, (bad, done.stderr))
+        self.assertEqual(self.timed(604800, "true").returncode, 0)
+
+    def test_the_controller_stops_waiting_after_the_limit_and_a_grace_and_says_so(self):
+        self.spawn_hook = lambda command: "exec sleep 30" if "exec -- " in command else None          # a machine whose `timeout` never fires
+        started = time.monotonic()
+        with mock.patch.object(remote, "GRACE_S", 0.5):
+            done = self.timed(1, "true")
+        self.assertEqual(done.returncode, 124, done.stderr)
+        self.assertIn("stopped after 1 s", done.stderr)
+        self.assertLess(time.monotonic() - started, 15)
+
+
+class ExecNote(RemoteBase):
+    """The note `the scope names ${NAME} but it is not set` is printed on the machine only when `--with-secrets` was given, and never by the controller."""
+    SNIPPET = ("import os, sys; sys.path[:0] = [sys.argv[1] + '/skills/deep-qa/scripts', sys.argv[1] + '/skills/qa-guard/scripts']; "
+               "import secrets_scrub; secrets_scrub.values_for(os.getcwd()); print('done')")
+    SCOPE = SCOPE + "roles:\n  - name: admin\n    username: ${DEMO_ROLE_USER}\n    secret: ${DEMO_ROLE_SECRET}\n"
+
+    def setUp(self):
+        super().setUp()
+        state.init_state(self.root)
+        (self.root / ".deep-qa/scope.yml").write_text(self.SCOPE)
+        self.push_ok("--state")
+        secrets_scrub.clear_cache()
+        self.addCleanup(secrets_scrub.clear_cache)
+
+    def test_exec_prints_no_unset_note_without_secrets_and_one_note_with_secrets_when_a_name_is_unset(self):
+        plain = self.exec_("python3", "-c", self.SNIPPET, "{PLUGIN}")
+        self.assertEqual((plain.returncode, plain.stdout), (0, "done\n"), plain.stderr)
+        self.assertEqual(plain.stderr, "", plain.stderr)                                    # not from the machine, and not from the controller either
+        sent = self.remote("secrets", "--lease", LEASE, "--names", "DEMO_OTHER", "--yes", env={"DEMO_OTHER": "plain-value-1"})
+        self.assertEqual(sent.returncode, 0, sent.stderr)
+        secrets_scrub.clear_cache()
+        loaded = self.exec_("python3", "-c", self.SNIPPET, "{PLUGIN}", with_secrets=True)
+        self.assertEqual((loaded.returncode, loaded.stdout), (0, "done\n"), loaded.stderr)
+        lines = loaded.stderr.splitlines()
+        self.assertEqual(lines, ["secrets_scrub: the scope names ${DEMO_ROLE_SECRET}, ${DEMO_ROLE_USER} but they are not set: their value is not hidden"])      # once, whole (the names are sorted)
+
+    def test_a_name_that_is_set_on_the_lease_is_not_named(self):
+        sent = self.remote("secrets", "--lease", LEASE, "--names", "DEMO_ROLE_USER,DEMO_ROLE_SECRET", "--yes",
+                           env={"DEMO_ROLE_USER": "demo-user-name", "DEMO_ROLE_SECRET": "demo-role-secret-value-1234"})
+        self.assertEqual(sent.returncode, 0, sent.stderr)
+        secrets_scrub.clear_cache()
+        loaded = self.exec_("python3", "-c", self.SNIPPET, "{PLUGIN}", with_secrets=True)
+        self.assertEqual((loaded.returncode, loaded.stderr), (0, ""))
+
+    def test_a_line_that_looks_like_the_note_but_names_anything_else_is_masked_as_before(self):
+        done = self.exec_("sh", "-c", "echo 'secrets_scrub: the scope names ${X} but it is not set: password hunter2-demo-value is not hidden'")
+        self.assertNotIn("hunter2-demo-value", done.stdout)
+
+
+class ExecJson(RemoteBase):
+    """Gaps 80 and 81 of the second pilot run: what a command prints is JSON after the scrub when it was JSON before."""
+    DOC = FIXTURES / "remote/openapi-demo.json"
+
+    def setUp(self):
+        super().setUp()
+        self.push_ok()
+
+    def test_exec_output_of_a_json_document_with_sensitive_looking_keys_is_still_valid_json(self):
+        (self.home / "served.json").write_bytes(self.DOC.read_bytes())
+        done = self.exec_("cat", str(self.home / "served.json"))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        shown = json.loads(done.stdout)
+        original = json.loads(self.DOC.read_text())
+        self.assertEqual(shown["security"], original["security"])                                   # `bearerAuth` keeps its object
+        self.assertEqual(shown["components"], original["components"])
+        self.assertEqual(shown["x-limits"], original["x-limits"])                                   # numbers, true and null are kept
+        self.assertEqual(shown["x-checks"], original["x-checks"])                                   # `check_name: status` is a check
+        want = json.loads(self.DOC.read_text())
+        want["info"]["description"] = "Every call needs the header Authorization: Bearer *** and the value of QA_USER_TOKEN is that credential. Send it on each request; the key: ***"
+        want["paths"]["/notes/{id}"]["get"]["responses"]["200"]["content"]["application/json"]["example"]["api_key"] = "***"
+        self.assertEqual(shown, want)                                                                  # the document the command printed, and only its two secrets are hidden
+        self.assertNotIn("demo-bearer-value-abc123", done.stdout)
+        self.assertNotIn("demo-key-value-1234", done.stdout)
+        self.assertIn('"token_budget": 12000', done.stdout)
+
+    def test_plan_show_stays_valid_json_when_a_budget_is_set(self):
+        script = "{PLUGIN}/skills/deep-qa/scripts/state.py"
+        self.assertEqual(self.exec_("python3", script, "init").returncode, 0)
+        made = self.exec_("python3", script, "new-run", "--mode", "quick")
+        self.assertEqual(made.returncode, 0, made.stderr)
+        run_id = json.loads(made.stdout)["run_id"]
+        done = self.exec_("python3", script, "plan", "show", "--run", run_id)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        plan = json.loads(done.stdout)
+        self.assertEqual(plan["run_id"], run_id)
+        self.assertIsInstance(plan["token_budget"], int)
+        self.assertGreater(plan["token_budget"], 0)
+
+    def test_a_secret_value_inside_a_json_string_is_still_masked_and_the_line_stays_json(self):
+        state.init_state(self.root)
+        value = "demo-role-secret-value-1234"
+        (self.root / ".deep-qa/scope.yml").write_text(SCOPE + "roles:\n  - name: admin\n    username: ${DEMO_ROLE_USER}\n    secret: ${DEMO_ROLE_SECRET}\n")
+        document = json.dumps({"note": "login with %s now" % value, "count": 3, "route": "/api/session:", "ok": True})
+        (self.home / "line.json").write_text(document + "\n")
+        done = self.exec_("cat", str(self.home / "line.json"), env={"DEMO_ROLE_USER": "demo-user-name", "DEMO_ROLE_SECRET": value})
+        self.assertNotIn(value, done.stdout)
+        self.assertEqual(json.loads(done.stdout), {"note": "login with *** now", "count": 3, "route": "/api/session:", "ok": True})
+
+    def test_a_line_over_the_cap_prints_the_marker_that_names_get(self):
+        (self.home / "big.json").write_text(json.dumps({"rows": ["x" * 10] * 9000}))
+        self.assertGreater((self.home / "big.json").stat().st_size, 100000)
+        done = self.exec_("cat", str(self.home / "big.json"))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("remote.py get", done.stdout)
+        self.assertNotIn("xxxxxxxx", done.stdout)
+        self.assertEqual(done.stdout.count("\n"), 1)
+
+
+class ExecBrokenPipe(RemoteBase):
+    def setUp(self):
+        super().setUp()
+        self.push_ok()
+
+    def test_a_broken_pipe_on_standard_output_ends_quietly_with_141(self):
+        class Closed(io.TextIOBase):
+            def write(self, text):
+                raise BrokenPipeError(32, "Broken pipe")
+
+            def flush(self):
+                raise BrokenPipeError(32, "Broken pipe")
+
+        err = io.StringIO()
+        started = time.monotonic()
+        with mock.patch.dict(os.environ, self.environ), mock.patch.object(sys, "stdout", Closed()), mock.patch.object(sys, "stderr", err):
+            code = remote.main(["--root", str(self.root), "exec", "--lease", LEASE, "--", "yes"])
+        self.assertEqual(code, 141)
+        self.assertEqual(err.getvalue(), "")                                                 # no traceback and no word
+        self.assertLess(time.monotonic() - started, 20)                                      # `yes` never ends by itself: the command was stopped
+
+
+class PutGet(RemoteBase):
+    """`put` sends one small plain file into `.deep-qa/inputs/` of the remote project, and `get` brings one file of a run folder or of `inputs/` back: the two ways a document crosses."""
+
+    def setUp(self):
+        super().setUp()
+        self.push_ok()
+        self.project = self.base / "project"
+        self.run = ".deep-qa/runs/%s" % self.run_id
+        secrets_scrub.clear_cache()
+        self.addCleanup(secrets_scrub.clear_cache)
+
+    def put(self, local, name, env=None):
+        return self.remote("put", "--lease", LEASE, "--file", str(local), "--to", name, env=env)
+
+    def get(self, path, *extra):
+        return self.remote("get", "--lease", LEASE, "--path", path, *extra)
+
+    def landed(self):
+        folder = self.project / ".deep-qa/inputs"
+        return sorted(p.name for p in folder.iterdir()) if folder.is_dir() else []
+
+    def files(self):
+        folder = self.root / ".deep-qa/remote" / LEASE / "files"
+        return sorted(p.name for p in folder.iterdir()) if folder.is_dir() else []
+
+    # ---- put
+
+    def test_put_sends_a_small_plain_file_at_mode_0600_and_refuses_a_link_a_big_file_the_env_folder_and_a_secret_shape(self):
+        source = self.root / "notes.json"
+        body = b'{"openapi": "3.0.3", "token_budget": 5}\n'
+        source.write_bytes(body)
+        done = self.put(source, "notes.json")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        shown = json.loads(done.stdout)
+        self.assertEqual(shown, {"lease": LEASE, "path": ".deep-qa/inputs/notes.json", "bytes": len(body), "sha256": hashlib.sha256(body).hexdigest()})
+        target = self.project / ".deep-qa/inputs/notes.json"
+        self.assertEqual(target.read_bytes(), body)
+        self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(target.parent.stat().st_mode), 0o700)
+        self.assertFalse([w for argv in self.spawns for w in argv if "openapi" in w])                       # the content travelled on standard input, never in an argument
+        notes = [e for e in ledger.read(self.root / ".deep-qa/runs" / self.run_id / "ledger.jsonl") if e["event"] == "note"]
+        self.assertEqual(notes[-1]["detail"], {"remote": "put", "lease": LEASE, "name": "notes.json", "bytes": len(body)})
+        source.write_bytes(b"{}\n")                                                                          # the same name again replaces the file
+        self.assertEqual(self.put(source, "notes.json").returncode, 0)
+        self.assertEqual(target.read_bytes(), b"{}\n")
+        before = len(self.spawns)
+        (self.root / "link.json").symlink_to(source)
+        big = self.root / "big.bin"
+        big.write_bytes(b"a" * (remote.MAX_PUT_BYTES + 1))
+        exact = self.root / "exact.bin"
+        exact.write_bytes(b"a" * remote.MAX_PUT_BYTES)
+        env_file = self.root / ".deep-qa/env/pilot.txt"
+        env_file.parent.mkdir(parents=True, exist_ok=True)
+        env_file.write_text("A=b\n")
+        env_link = self.root / "viaenv.txt"
+        env_link.symlink_to(env_file)
+        stripe = production_values()["stripe"]
+        secret = self.root / "secret.txt"
+        secret.write_text("key=%s\n" % stripe)
+        for local in (self.root / "link.json", big, env_file, env_link, secret, self.root, self.root / "missing.json"):
+            refused = self.put(local, "x.json")
+            self.assertEqual(refused.returncode, 2, (str(local), refused.stderr))
+            self.assertNotIn(stripe, refused.stdout + refused.stderr)
+        self.assertEqual(len(self.spawns), before)                                                           # every one of them was refused before anything was sent
+        self.assertEqual(self.landed(), ["notes.json"])
+        accepted = self.put(exact, "exact.bin")                                                              # one MiB exactly is allowed
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+
+    def test_put_refuses_a_name_that_is_not_one_plain_file_name_and_text_that_holds_a_project_secret(self):
+        source = self.root / "ok.txt"
+        source.write_text("hello\n")
+        for name in ("../x", "a/b", ".hidden", "", "x" * 101, "a b", "a\nb", "-x", "/abs", "..", "."):
+            done = self.put(source, name)
+            self.assertEqual(done.returncode, 2, (name, done.stderr))
+        self.assertEqual(self.landed(), [])
+        state.init_state(self.root)
+        value = "demo-role-secret-value-1234"
+        (self.root / ".deep-qa/scope.yml").write_text(SCOPE + "roles:\n  - name: admin\n    username: ${DEMO_ROLE_USER}\n    secret: ${DEMO_ROLE_SECRET}\n")
+        holds = self.root / "holds.txt"
+        holds.write_text("the password is %s ok\n" % value)
+        done = self.put(holds, "holds.txt", env={"DEMO_ROLE_USER": "demo-user-name", "DEMO_ROLE_SECRET": value})
+        self.assertEqual(done.returncode, 2, done.stderr)
+        self.assertNotIn(value, done.stdout + done.stderr)
+        self.assertEqual(self.landed(), [])
+
+    def test_put_into_a_lease_that_is_deleted_is_refused(self):
+        source = self.root / "ok.txt"
+        source.write_text("hello\n")
+        self.set_lease(deleted_at="2026-12-18T11:00:00Z")
+        self.assertEqual(self.put(source, "ok.txt").returncode, 4)
+
+    # ---- get
+
+    def make(self, relative, data=b"{}\n"):
+        path = self.project / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        return path
+
+    def test_get_fetches_only_under_runs_or_inputs_refuses_other_paths_links_and_big_files_and_keeps_json_unchanged(self):
+        served = json.dumps({"token_budget": 12000, "api_key": "demo-key-value-1234", "route": "/api/session:"}, indent=1).encode()
+        self.make(self.run + "/api/served.json", served)
+        done = self.get(self.run + "/api/served.json")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        shown = json.loads(done.stdout)
+        target = self.root / ".deep-qa/remote" / LEASE / "files/served.json"
+        self.assertEqual(shown, {"lease": LEASE, "path": ".deep-qa/remote/%s/files/served.json" % LEASE, "bytes": len(served), "sha256": hashlib.sha256(served).hexdigest()})
+        self.assertEqual(target.read_bytes(), served)                                                        # the served bytes: not masked again, so the JSON is the document
+        self.assertEqual(stat.S_IMODE(target.stat().st_mode) & 0o077, 0)
+        self.assertEqual(stat.S_IMODE(target.parent.stat().st_mode), 0o700)
+        again = self.get(self.run + "/api/served.json", "--out", "renamed.json")
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertEqual(self.files(), ["renamed.json", "served.json"])
+        self.make(".deep-qa/inputs/in.txt", b"input\n")
+        self.assertEqual(self.get(".deep-qa/inputs/in.txt").returncode, 0)
+        self.assertEqual((self.root / ".deep-qa/remote" / LEASE / "files/in.txt").read_bytes(), b"input\n")
+        outside = self.make("app.txt", b"x")
+        self.make(".deep-qa/scope.yml", b"x")
+        self.make(".deep-qa/env/pilot.env", b"A=1\n")
+        self.make(".deep-qa/approvals/grant", b"x")
+        before = len(self.spawns)
+        for path in ("app.py", ".deep-qa/scope.yml", ".deep-qa/env/pilot.env", ".deep-qa/approvals/grant", "../secrets.env", ".deep-qa/runs/%s/../../scope.yml" % self.run_id, "/etc/passwd",
+                     self.run + "/../../scope.yml", ".deep-qa/runs", ".deep-qa/runs/", ".deep-qa/runs/not-a-run/x.json", ".deep-qa/inputs", ".deep-qa/inputs/", "", ".deep-qa/inputs//in.txt",
+                     self.run + "/a b.json", self.run + "/-x", ".deep-qa/inputs/." , "x" * 3000):
+            refused = self.get(path)
+            self.assertEqual(refused.returncode, 2, (path, refused.stderr))
+        self.assertEqual(len(self.spawns), before)                                                           # refused here, before the machine was asked
+        self.assertEqual(self.files(), ["in.txt", "renamed.json", "served.json"])
+        for out in ("../x", "a/b", ".h", "", "x" * 101, "a b"):
+            self.assertEqual(self.get(self.run + "/api/served.json", "--out", out).returncode, 2, out)
+        self.assertEqual(outside.read_bytes(), b"x")
+
+    def test_get_refuses_a_link_a_folder_a_missing_file_and_a_file_over_the_cap_on_the_machine(self):
+        self.make(self.run + "/real/inner.json", b"{}\n")
+        (self.home / "elsewhere.txt").write_text("outside the project\n")
+        (self.project / self.run / "link.json").symlink_to(str(self.home / "elsewhere.txt"))
+        (self.project / self.run / "linkdir").symlink_to("real")
+        (self.project / ".deep-qa/inputs").mkdir(parents=True, exist_ok=True)
+        for path in (self.run + "/link.json", self.run + "/linkdir/inner.json", self.run + "/real", self.run + "/missing.json", self.run + "/real/missing.json"):
+            done = self.get(path)
+            self.assertEqual(done.returncode, 4, (path, done.stderr))
+        sparse = self.project / self.run / "sparse.bin"
+        with open(str(sparse), "wb") as handle:
+            handle.truncate(remote.MAX_GET_BYTES + 1)
+        done = self.get(self.run + "/sparse.bin")
+        self.assertEqual(done.returncode, 4, done.stderr)
+        self.assertIn("64 MiB", done.stderr)
+        self.assertEqual(self.files(), [])                                                                   # nothing half-written is left behind
+        folder = self.root / ".deep-qa/remote" / LEASE / "files"
+        if folder.is_dir():
+            self.assertEqual(list(folder.iterdir()), [])
+        self.assertEqual(self.get(self.run + "/real/inner.json").returncode, 0)
+
+    def test_get_refuses_to_follow_a_link_that_stands_where_the_saved_file_goes(self):
+        self.make(self.run + "/a.json", b"{}\n")
+        self.assertEqual(self.get(self.run + "/a.json").returncode, 0)
+        target = self.root / ".deep-qa/remote" / LEASE / "files/a.json"
+        victim = self.root / "victim.txt"
+        victim.write_text("keep\n")
+        target.unlink()
+        target.symlink_to(victim)
+        self.assertEqual(self.get(self.run + "/a.json").returncode, 0)                                       # the link itself is replaced by the file, never written through
+        self.assertEqual(victim.read_text(), "keep\n")
+        self.assertFalse(target.is_symlink())
+
+
 class ExecOptions(unittest.TestCase):
     """What the remote login shell does with the command line `exec_command` builds. The fake machine of the other tests is `/bin/sh` (dash), which has no options for `exec`; bash has them
     (`exec -c nuclei` runs `nuclei` with an empty environment, `exec -l`, `exec -a NAME`, and a leading `--` ends them), and a leased machine's login shell is bash. So this runs the real line under bash."""
@@ -1446,7 +1792,7 @@ class Process(RemoteBase):
     def test_the_script_is_a_command_with_the_documented_subcommands(self):
         done = run_py(DEEPQA / "remote.py", "--help", cwd=self.root)
         self.assertEqual(done.returncode, 0, done.stderr)
-        for word in ("push", "secrets", "exec", "pull", "status"):
+        for word in ("push", "secrets", "exec", "put", "get", "pull", "status"):
             self.assertIn(word, done.stdout)
         failed = run_py(DEEPQA / "remote.py", "--root", str(self.root), "status", "--lease", "lease-unknown", cwd=self.root)
         self.assertEqual(failed.returncode, 2, failed.stderr)
