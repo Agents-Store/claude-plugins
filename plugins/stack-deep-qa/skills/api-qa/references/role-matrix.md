@@ -97,7 +97,8 @@ no `--role` and no secrets file.
 - **Files.** `results.json` (schema `deep-qa/role-matrix-results@1`: one row per cell with `outcome`, `status`, `owner_status`,
   `reason` and the Hurl run `folder`, plus `counts`). Every run merges into the earlier files: a cell's row and candidate are
   replaced only by a real judgement (`ok`, `leak`, `inconclusive`). A rerun that sent nothing (`skipped`: no `--writes`, off the
-  sandbox), was refused (`blocked`) or got no response (`failed`) keeps the earlier row and candidate and adds `last_attempt` to the
+  sandbox), was refused (`blocked`), got no response (`failed`) or was rate-limited by the target (an `inconclusive` with the
+  "rate-limited" reason, from the actor, the owner or the existence read) keeps the earlier row and candidate and adds `last_attempt` to the
   row. A run that ends early (a failed reset, an error, Ctrl-C) still writes the rows it judged and an `error` note.
 - **Ledger.** Every run writes a note `{"scanner": "role-matrix", "status", "exit", "results", "seconds"}` (`results` is the number of
   candidates), with `error` when it did not run to its end; the guard's codes give the same outcomes as the scanners.

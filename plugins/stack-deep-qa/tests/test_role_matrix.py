@@ -888,6 +888,29 @@ class Rerunning(Running):
         self.assertGreater(len([c for c in self.target.calls if c["class"] == "mutate"]), before)
         self.assertEqual(self.rows(cell=cell)[0]["outcome"], "leak")
 
+    def test_a_rerun_that_the_target_rate_limited_keeps_the_result_and_the_candidate(self):
+        cell = self.leak_cell()
+        self.seed_owners()
+        self.target.served[("DELETE", "/orders/1001", "bob")] = 429          # a per-key limit hit on the rerun
+        code, _ = self.run_cells("--writes", "--cell", cell)
+        self.assertEqual(code, 0)
+        self.assert_kept(cell, "inconclusive")
+        self.assertEqual(self.rows(cell=cell)[0]["last_attempt"]["reason"], role_matrix.RATE_LIMITED_REASON)
+        self.assertEqual(self.results()["counts"]["leak"], 1)
+        self.target.served[("DELETE", "/orders/1001", "bob")] = 403          # a real refusal still replaces the leak
+        self.seed_owners()
+        self.run_cells("--writes", "--cell", cell)
+        self.assertEqual(self.rows(cell=cell)[0]["outcome"], "ok")
+        self.assertEqual(self.candidates(), [])
+
+    def test_a_rerun_whose_owner_was_rate_limited_keeps_the_result_too(self):
+        cell = self.leak_cell()
+        self.seed_owners()
+        self.target.served[("GET", "/orders/1001", "alice")] = 429             # the existence read of the object
+        self.run_cells("--writes", "--cell", cell)
+        self.assertEqual(self.rows(cell=cell)[0]["outcome"], "leak")
+        self.assertEqual([c["cell"] for c in self.candidates()], [cell])
+
     def test_a_full_run_that_ends_blocked_merges_instead_of_replacing(self):
         cell = self.leak_cell()
         self.seed_owners()

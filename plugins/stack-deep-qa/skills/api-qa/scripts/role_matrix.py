@@ -1077,15 +1077,22 @@ def _read_results(path: Path) -> List[Dict[str, Any]]:
 JUDGED = ("ok", "leak", "inconclusive")       # the outcomes that replace an earlier row; the others say only that nothing was judged
 
 
+def is_judgement(row: Mapping[str, Any]) -> bool:
+    """Whether a row of a run says something about the cell: one of `JUDGED`, except an `inconclusive` that only says the target
+    rate-limited the request (`RATE_LIMITED_REASON`): that is no judgement, so a rerun against a per-key limit never erases an
+    earlier `leak` or `ok`."""
+    return row["outcome"] in JUDGED and not (row["outcome"] == "inconclusive" and row.get("reason") == RATE_LIMITED_REASON)
+
+
 def _merge_rows(earlier: Sequence[Dict[str, Any]], fresh: Mapping[str, Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
     """The rows after a run: a fresh row replaces the earlier one of its cell only when it is a real judgement. A cell the run
-    did not send (`skipped`: no `--writes`, off the sandbox), could not send (`blocked` by the guard, `failed` with no response)
-    keeps its earlier row, with `last_attempt` saying what the later run found; a run that stopped early therefore never
+    did not send (`skipped`: no `--writes`, off the sandbox), could not send (`blocked` by the guard, `failed` with no response) or
+    that the target rate-limited (an `inconclusive` with `RATE_LIMITED_REASON`) keeps its earlier row, with `last_attempt` saying what the later run found; a run that stopped early therefore never
     turns a `leak` into a smaller file."""
     merged = {r["cell"]: r for r in earlier}
     for cell, row in fresh.items():
         before = merged.get(cell)
-        if row["outcome"] in JUDGED or before is None:
+        if is_judgement(row) or before is None:
             merged[cell] = row
         else:
             merged[cell] = dict(before, last_attempt={"outcome": row["outcome"], "reason": row["reason"]})
@@ -1106,7 +1113,7 @@ def _write_outputs(run_dir: Path, matrix: Mapping[str, Any], done: _Execution, b
             {"schema": RESULTS_SCHEMA, "base": base, "writes": writes, "counts": counts, "cells": rows}))
     built = api_results.matrix_candidates(run_dir, done.hits, cells=len(done.rows))
     path = run_dir / "candidates" / CANDIDATES_NAME
-    judged = {cell for cell, row in done.rows.items() if row["outcome"] in JUDGED}
+    judged = {cell for cell, row in done.rows.items() if is_judgement(row)}
     kept: List[Dict[str, Any]] = []
     if path.is_file():
         try:
