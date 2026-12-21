@@ -612,10 +612,12 @@ def _record_document(spec: Path, folder: Path) -> None:
     """Keep a JSON spec the run ran against as `openapi.json` in its tool folder (unless the folder has one), so that
     `api_results.py candidates` can tell a 5xx the document declares from a failure. A YAML spec is not converted and one the target
     serves (`--spec-path`) is not fetched: the reader then says `openapi_document: not recorded` and declares nothing."""
-    target = folder / "openapi.json"
-    if spec.suffix.lower() != ".json" or os.path.lexists(str(target)):
+    if spec.suffix.lower() != ".json":
         return
-    fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
+    try:
+        fd = os.open(str(folder / "openapi.json"), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
+    except FileExistsError:                           # the folder already holds one (a file or a link): it is kept as it is
+        return
     with os.fdopen(fd, "wb") as handle:
         handle.write(spec.read_bytes())
 

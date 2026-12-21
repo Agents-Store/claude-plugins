@@ -539,7 +539,10 @@ def _declared_responses(folder: Path) -> Tuple[Optional[Dict[str, frozenset]], s
     target-served one is not copied) or `unreadable` (not a regular file, too big, too deep or not JSON): then nothing is declared."""
     handle = _open_regular(Path(folder) / OPENAPI_DOCUMENT)
     if handle is None:
-        return None, "not recorded" if not os.path.lexists(str(Path(folder) / OPENAPI_DOCUMENT)) else "unreadable"
+        try:
+            return None, "unreadable" if importkit.present(Path(folder) / OPENAPI_DOCUMENT) else "not recorded"
+        except importkit.Skip:
+            return None, "unreadable"                 # a folder that cannot be searched says nothing about what it holds
     try:
         with handle:
             data = handle.read(LIMITS["spec_bytes"] + 1)

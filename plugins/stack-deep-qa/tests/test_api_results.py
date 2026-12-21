@@ -902,6 +902,12 @@ class AnswerTally(Base):
         self.assertEqual((out["declared_5xx"], out["openapi_document"]), (0, "unreadable"))
         self.assertIn("GET /notes/{id}/export", self.http_5xx(out))
 
+    def test_a_document_that_is_a_link_is_not_followed(self):
+        d = self.folder({"events.ndjson": (FIX / "schemathesis/events-rate-limited.ndjson").read_text()}, tool="schemathesis")
+        (d / "openapi.json").symlink_to(FIX / "schemathesis/openapi-notes.json")
+        out = api_results.candidates("schemathesis", d, run_dir=self.run_dir)
+        self.assertEqual((out["declared_5xx"], out["openapi_document"]), (0, "unreadable"))
+
     def test_a_peer_that_was_never_answered_is_not_counted_as_sent(self):
         lines = (FIX / "schemathesis/events-rate-limited.ndjson").read_text().splitlines()
         last = json.loads(lines[-1])
