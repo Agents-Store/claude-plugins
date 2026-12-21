@@ -11,6 +11,7 @@ import shutil
 import stat
 import sys
 import tarfile
+import tempfile
 import zipfile
 from unittest import mock
 
@@ -2265,6 +2266,69 @@ def modes_are_open(test, root):
                 test.assertEqual(mode & 0o004, 0o004, path)
                 if mode & 0o100:
                     test.assertEqual(mode & 0o001, 0o001, path)
+
+
+# ---------------------------------------------------------------- plan 6, task 12 (B1): the package managers of an app (pnpm and yarn classic)
+
+PLAN6_MANAGERS = {"pnpm": ("11.29.1", "sha512-wTrf2/a6mt25cUyk3JU4gZ1JwW7T8UL/HVCcJZ34JTePaISqbGc7DGfe1dCOfKXgUjk6TWOPcu85gUcpiYNscw=="),
+                  "yarn": ("1.22.22", "sha512-prL3kGtyG7o9Z9Sv8IPfBNrWTDmXB4Qbes8A9rEzt6wkJV8mUvoirjU0Mp3GGAU06Y0XQyA3/2/RQFVuK7MTfg==")}      # the `dist.integrity` the registry publishes for each version
+
+
+class PackageManagerPins(unittest.TestCase):
+    def test_lock_entries_for_pnpm_and_yarn_pass_the_lock_schema_and_name_a_committed_lockfile(self):
+        loaded = provision.load_lock()                                      # the structural check of every entry
+        for name, (version, integrity) in PLAN6_MANAGERS.items():
+            entry = loaded["tools"][name]
+            self.assertEqual((entry["source"], entry["version"], entry["upstream"]["pinned"], entry["prerelease"]), ("npm", version, version, False), name)
+            self.assertEqual(entry["surfaces"], ["android", "ios"], name)                    # the two build surfaces: a lease and a Mac install them with the rest
+            self.assertIs(entry["npm_scripts"], False, name)
+            self.assertEqual(entry["packages"], {name: version}, name)
+            folder = provision.SKILL_DIR / entry["lockfile"]
+            self.assertEqual(entry["lockfile"], "assets/npm/" + name)
+            manifest = json.loads((folder / "package.json").read_text())
+            self.assertEqual(manifest["dependencies"], {name: version}, name)               # an exact version, no range
+            document = json.loads((folder / "package-lock.json").read_text())
+            self.assertEqual(document["lockfileVersion"], 3)
+            package = document["packages"]["node_modules/" + name]
+            self.assertEqual((package["version"], package["integrity"]), (version, integrity), name)
+            self.assertTrue(package["resolved"].startswith("https://registry.npmjs.org/" + name + "/-/"), name)
+            self.assertNotIn("dependencies", package, name)                                   # nothing else is installed: the whole manager is one package
+            for bin_name, relative in entry["bins"].items():
+                self.assertEqual(relative, "node_modules/.bin/" + bin_name)
+                self.assertIn(bin_name, package["bin"], name)
+            self.assertIn(name, entry["bins"], name)                                         # the executable of its own name: what the build puts on PATH
+
+    def test_pnpm_names_the_lockfile_versions_it_reads_and_yarn_has_no_such_field(self):
+        pnpm = provision.load_lock()["tools"]["pnpm"]
+        self.assertEqual(pnpm["reads"], ["9.0"])
+        self.assertTrue(all(isinstance(v, str) and re.fullmatch(r"\d+\.\d+", v) for v in pnpm["reads"]))
+        self.assertNotIn("reads", provision.load_lock()["tools"]["yarn"])
+
+    def test_the_managers_install_through_the_npm_path_from_their_committed_lockfile(self):
+        seen = []
+
+        def runner(argv, *, env=None, cwd=None, timeout=None, input=None):
+            seen.append((list(argv), cwd))
+            if argv[:2] == ["npm", "ci"]:                                       # what npm leaves: the package at its version and one file for each bin the lock names
+                entry = LOCK["tools"][seen_tool[0]]
+                (Path(cwd) / "node_modules" / seen_tool[0]).mkdir(parents=True, exist_ok=True)
+                (Path(cwd) / "node_modules" / seen_tool[0] / "package.json").write_text(json.dumps({"name": seen_tool[0], "version": entry["version"]}))
+                (Path(cwd) / "node_modules" / ".bin").mkdir(exist_ok=True)
+                for name in entry["bins"]:
+                    (Path(cwd) / "node_modules" / ".bin" / name).write_text("#!/bin/sh\n")
+            return 0, "", ""
+
+        for tool in PLAN6_MANAGERS:
+            seen_tool = [tool]
+            with tempfile.TemporaryDirectory() as tmp:
+                env = {"HOME": tmp, "DEEP_QA_TOOLS_DIR": os.path.join(tmp, "tools"), "PATH": os.environ.get("PATH", "")}
+                self.assertEqual(provision.install(tool, LOCK, env, runner, True), 0, tool)
+                ci = [(argv, cwd) for argv, cwd in seen if argv[:2] == ["npm", "ci"]]
+                self.assertEqual(len(ci), 1, tool)
+                self.assertIn("--ignore-scripts", ci[0][0])
+                self.assertEqual((Path(ci[0][1]) / "package-lock.json").read_bytes(), (provision.ASSETS / "npm" / tool / "package-lock.json").read_bytes())
+                self.assertEqual(provision.bin_path(tool, tool, LOCK, env).name, tool)
+            seen.clear()
 
 
 class Plan5Pins(unittest.TestCase):
