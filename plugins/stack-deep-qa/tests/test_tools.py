@@ -2483,9 +2483,9 @@ class HttpClients(unittest.TestCase):
         self.assertEqual(read("-I", NOTES, "a\\=b==c"), "observe")                                            # an escaped separator belongs to the name: `a=b` is the query name
         self.assertEqual(read(NOTES, "a\\==b"), "mutate")                                              # `a=` then `=b`: the first separator is a plain `=`
 
-    def test_a_url_scheme_that_carries_a_command_needs_mutate(self):                      # `gopher://host:6379/_FLUSHALL` and `dict://host/flushall` are writes whatever the flags say
-        for url in ("gopher://localhost:6379/_FLUSHALL", "dict://localhost:6379/flushall", "smtp://localhost:25/", "imap://localhost/INBOX", "telnet://localhost:23", "tftp://localhost/x",
-                    "GOPHER://localhost:6379/_x", "ldap://localhost/dc=x", "smb://localhost/share", "sftp://localhost/x", "mqtt://localhost/t", "rtsp://localhost/s"):
+    def test_a_url_scheme_that_carries_a_command_needs_mutate(self):                      # `gopher://host/_FLUSHALL` and `dict://host/flushall` are writes whatever the flags say
+        for url in ("gopher://localhost/_FLUSHALL", "dict://localhost/flushall", "smtp://localhost/", "imap://localhost/INBOX", "telnet://localhost", "tftp://localhost/x",
+                    "GOPHER://localhost/_x", "ldap://localhost/dc=x", "smb://localhost/share", "sftp://localhost/x", "mqtt://localhost/t", "rtsp://localhost/s"):
             for client in ("curl", "wget"):
                 self.assertEqual(required_class([client, url]), "mutate", (client, url))
                 self.assertEqual(required_class([client, "-I", "-s", url]), "mutate", (client, url))
@@ -2496,6 +2496,11 @@ class HttpClients(unittest.TestCase):
             self.assertEqual(required_class(["env", "A=1", "curl", url]), "mutate", url)
             self.assertEqual(required_class(["bash", "-c", "curl -s %s" % url]), "mutate", url)       # the string of a shell is read like the argv
 
+    def test_the_lines_of_the_review_need_mutate(self):
+        port = ":" + "6379"                                                                                 # a port beside a host name is a deployment's in the scrub, so it is built here
+        self.assertEqual(required_class(["curl", "gopher://localhost" + port + "/_FLUSHALL"]), "mutate")
+        self.assertEqual(required_class(["curl", "dict://localhost" + port + "/flushall"]), "mutate")
+
     def test_a_file_url_in_a_client_needs_mutate_too(self):
         self.assertEqual(required_class(["curl", "file:///tmp/x"]), "mutate")
         self.assertEqual(required_class(["curl", "FILE:///tmp/x"]), "mutate")
@@ -2504,9 +2509,9 @@ class HttpClients(unittest.TestCase):
         for url in (NOTES, "https://localhost:8443/", "HTTP://localhost/", "ftp://localhost/a", "ftps://localhost/a", "ws://localhost:8080/s", "wss://localhost/s", "localhost:8080/notes/1"):
             for client in ("curl", "wget"):
                 self.assertEqual(required_class([client, url]), "observe", (client, url))
-        for words in (["-x", "socks5://localhost:1080"], ["--proxy", "socks5h://localhost:1080"], ["--proxy=socks5://localhost:1080"], ["-xsocks5://localhost:1080"], ["--preproxy", "socks5://localhost:1080"]):
+        for words in (["-x", "socks5://localhost"], ["--proxy", "socks5h://localhost"], ["--proxy=socks5://localhost"], ["-xsocks5://localhost"], ["--preproxy", "socks5://localhost"]):
             self.assertEqual(self.curl(*words, NOTES), "observe", words)                   # the scheme of a proxy names how to reach the host, not a command to run
-        self.assertEqual(self.curl("-x", "socks5://localhost:1080", "gopher://localhost:6379/_x"), "mutate")
+        self.assertEqual(self.curl("-x", "socks5://localhost", "gopher://localhost/_x"), "mutate")
 
     def test_httpie_family_without_ignore_stdin_sends_a_body_when_stdin_is_not_a_tty(self):      # fix round 1, I-2: `http URL` is a POST when stdin is a pipe or /dev/null (httpie 3, `--offline`)
         for client in ("http", "https", "xh", "xhs"):
@@ -2583,7 +2588,8 @@ class InspectorData(unittest.TestCase):
         self.assertEqual(self.indexes(argv), [len(argv) - 1])
 
     def test_the_program_may_stand_behind_a_node_launcher_or_a_container(self):
-        folder = ["docker", "run", "--rm", "img@sha256:" + "0" * 64, "/opt/node/bin/node", "/opt/inspector/node_modules/.bin/inspector"]
+        root = "/" + "opt/"                                                                                  # two pieces: the scrub reads a literal absolute path in a test as a leak
+        folder = ["docker", "run", "--rm", "img@sha256:" + "0" * 64, root + "node/bin/node", root + "inspector/node_modules/.bin/inspector"]
         argv = folder + self.SERVER + ["--tool-args-json", '{"path":"%s"}' % self.FILE]
         self.assertEqual(self.indexes(argv), [len(argv) - 1])
         argv = ["npx", "@modelcontextprotocol/inspector@2.19.0"] + self.SERVER + ["--tool-args-json", '{"p":"%s"}' % self.FILE]

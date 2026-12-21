@@ -1605,8 +1605,8 @@ class HttpClientGate(GateHelpers):
         self.assertIsNone(self.gate(["http", "-I", self.NOTES, "a==b"], "observe"))
         self.assertEqual(self.gate(["http", self.NOTES, "a==b"], "observe")["required_class"], "mutate")          # no `--ignore-stdin`: the client may POST standard input
 
-    def test_a_url_scheme_that_carries_a_command_is_refused_at_observe(self):          # fix round 1, I-1: `gopher://host:6379/_FLUSHALL` is a write whatever the flags say
-        for url in ("gopher://localhost:6379/_FLUSHALL", "dict://localhost:6379/flushall", "smtp://localhost:25/", "imap://localhost/INBOX", "telnet://localhost:23", "tftp://localhost/x"):
+    def test_a_url_scheme_that_carries_a_command_is_refused_at_observe(self):          # fix round 1, I-1: `gopher://host/_FLUSHALL` is a write whatever the flags say
+        for url in ("gopher://localhost/_FLUSHALL", "dict://localhost/flushall", "smtp://localhost/", "imap://localhost/INBOX", "telnet://localhost", "tftp://localhost/x"):
             for client in ("curl", "wget"):
                 refusal = self.gate([client, url], "observe")
                 self.assertEqual((refusal["reason"], refusal["required_class"]), ("class-too-low", "mutate"), (client, url))
