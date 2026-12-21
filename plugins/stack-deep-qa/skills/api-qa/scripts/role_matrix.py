@@ -1289,7 +1289,13 @@ def cmd_check(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) 
     try:
         for label, current in steps:
             sent = cells.play(current)
-            if "skipped" in sent:
+            evidence_only = write and label == "owner"      # the owner's own write runs last: what it got proves nothing
+            if "skipped" in sent and evidence_only:
+                result["owner_note"] = plain_text("the owner's own write did not run: %s" % sent["skipped"], 300)
+            elif "guard" in sent and evidence_only:
+                result["owner_note"] = plain_text("the guard did not run the owner's own write (exit %d: %s)"
+                                                  % (sent["guard"], scanrun.GUARD_OUTCOMES[sent["guard"]][2]), 300)
+            elif "skipped" in sent:
                 stop = sent["skipped"]
             elif "guard" in sent:
                 code = sent["guard"]

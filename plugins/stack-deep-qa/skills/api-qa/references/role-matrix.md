@@ -106,7 +106,10 @@ no `--role` and no secrets file.
 "actor_status", "owner_status", ...}`. For a read cell `reproduced` is true when the actor was served again (2xx) and the owner
 still is. For a write cell the owner's read of the object (the existence check) comes first, then the actor's write, then the
 owner's own write: `reproduced` is true when the actor was served (2xx) right after a passed existence check, and the owner's
-later answer is evidence only (`existence_status`, `existence_checked` and `owner_status` are printed). When the existence read
+later answer is evidence only (`existence_status`, `existence_checked` and `owner_status` are printed). So when the owner's own
+write is refused by the guard or does not run after the actor was served, `reproduced` stays true and `completed` stays true,
+the exit code stays 0 and `owner_note` says why that step did not run (a refusal of the actor's own request still ends the
+check with the guard's code). `--body` reaches the actor's and the owner's writes, never the existence read. When the existence read
 is not 2xx, nothing is sent to the object: `reproduced` is false, `completed` is false and `reason` starts with "object
 missing" (record the owner ids again with `own`; that is not a non-reproduction). An object with no read operation has no
 existence check (`existence_checked` is false). `completed` is false when a request got no response or the guard did not run it:

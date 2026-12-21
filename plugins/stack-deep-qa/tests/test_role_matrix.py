@@ -1651,6 +1651,72 @@ class RateLimitedWrites(NotesApi):
             self.assertIn("rate-limited", result["reason"])
 
 
+class CheckOwnerStep(NotesApi):
+    """`check` of a write cell: the owner's own write comes last and is evidence only, so a guard that refuses it must not take away
+    what the actor's request already proved; and `--body` reaches the actor's request."""
+    check = WriteChecks.check
+
+    def refuse_after_the_actor(self, code=125):
+        original = self.target.answer
+
+        def answer(method, path, role):
+            status = original(method, path, role)
+            if (method, role) == ("DELETE", "bob"):
+                self.target.exit_for["mutate"] = code            # the owner's own write that follows is refused by the guard
+            return status
+        self.target.answer = answer
+
+    def test_check_keeps_reproduced_when_the_guard_refuses_the_owner_step(self):
+        self.target.served[("DELETE", "/notes/n1", "bob")] = 204
+        self.refuse_after_the_actor()
+        code, result = self.check("--writes")
+        self.assertEqual(code, 0, result)
+        self.assertIs(result["reproduced"], True)
+        self.assertIs(result["completed"], True)
+        self.assertEqual((result["actor_status"], result["owner_status"], result["existence_status"]), (204, None, 200))
+        self.assertIn("owner", result["owner_note"])
+        self.assertIn("125", result["owner_note"])                             # why the owner step did not run
+        self.assertNotIn("reason", result)
+
+    def test_check_that_did_not_reproduce_is_also_complete_when_the_owner_step_is_refused(self):
+        self.target.served[("DELETE", "/notes/n1", "bob")] = 403
+        self.refuse_after_the_actor()
+        code, result = self.check("--writes")
+        self.assertEqual((code, result["reproduced"], result["completed"]), (0, False, True), result)
+        self.assertIn("owner_note", result)
+
+    def test_check_without_a_refusal_has_no_owner_note(self):
+        self.target.served[("DELETE", "/notes/n1", "bob")] = 204
+        code, result = self.check("--writes")
+        self.assertEqual((code, result["reproduced"], result["completed"]), (0, True, True))
+        self.assertNotIn("owner_note", result)
+
+    def test_a_guard_refusal_of_the_actor_step_still_ends_the_check_with_its_code(self):
+        self.target.exit_for["mutate"] = 125
+        code, result = self.check("--writes")
+        self.assertEqual(code, 125, result)
+        self.assertEqual((result["reproduced"], result["completed"]), (False, False))
+        self.assertNotIn("owner_note", result)
+
+    def test_check_sends_the_body_with_the_actor_and_none_with_the_existence_read(self):
+        path = self.run_dir / "bodies" / "note.json"
+        path.parent.mkdir(exist_ok=True)
+        path.write_text((WRITE_FIXTURES / "body-note.json").read_text(encoding="utf-8"), encoding="utf-8")
+        cell = self.cell("PUT /notes/{id}", "bob", "alice")
+        self.target.served[("PUT", "/notes/n1", "bob")] = 200
+        code, result = self.check("--writes", "--body", "PUT /notes/{id}=%s" % path, cell=cell)
+        self.assertEqual(code, 0, result)
+        self.assertTrue(result["reproduced"])
+        texts = {(c["method"], c["role"]): c["text"] for c in self.target.calls}
+        body = json.dumps(json.loads(path.read_text(encoding="utf-8")), separators=(",", ":"))
+        self.assertNotIn("Content-Type", texts[("GET", "alice")])                 # the existence read has no body
+        self.assertIn(body, texts[("PUT", "bob")])                                # the actor's write carries it
+        self.assertIn(body, texts[("PUT", "alice")])                              # and so does the owner's own, last
+        code, result = self.check("--writes", cell=cell)                          # without --body the PUT goes out empty
+        self.assertEqual(code, 0, result)
+        self.assertNotIn("Content-Type", [c["text"] for c in self.target.calls if (c["method"], c["role"]) == ("PUT", "bob")][-1])
+
+
 class Bodies(NotesApi):
     """`--body OPERATION_ID=FILE`: a write cell is sent with the body, and a rejection as invalid says to give one."""
 
