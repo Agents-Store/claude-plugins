@@ -120,8 +120,11 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" status
    |---|---|---|---|---|
    | `elastic-metal` | Android (KVM), the default | per started hour, EUR | a local timer, `--ttl-minutes` (30 to 720, default 240) | the Scaleway keys and `DEEP_QA_SSH_KEY` |
    | `elastic-metal` with `--purpose docker-host` | a Docker engine reached over ssh (no emulator; ssh the only open port; `prepare --purpose docker-host`) | per started hour, EUR | the same local timer | the Scaleway keys and `DEEP_QA_SSH_KEY` |
+   | `elastic-metal` with `--purpose docker-host --with-android` | the server half and the Android emulator on one machine (8 hardware threads, 24 GB at least; the Android SDK terms are shown; booked under `android`) | per started hour, EUR | the same local timer | the same |
    | `namespace-macos` | iOS | per minute, USD, by shape | the server's own `--duration` (`--minutes` 10 to 180) | `nsc` on `PATH`, and `nsc login` or a token file in `NSC_TOKEN_FILE` |
    | `apple-silicon` | iOS, a Scaleway Mac mini | Apple's 24 hour minimum, paid whatever is done | a local timer at `deletable_at` plus ten minutes | the Scaleway keys and `DEEP_QA_SSH_KEY`; check `lease.py stock` first |
+
+   **Cap the hourly price.** `lease.py offers --purpose docker-host --with-android --max-hourly-eur 0.2` is read only and shows the pick and the rows over the cap; the owner's standing cap for a Docker-host lease is EUR 0.2 an hour. A `create` with `--max-hourly-eur` orders nothing and exits 4 when every offer of the size costs more, and names the cheapest price; `--min-cores`, `--min-memory-gb` and `--min-threads` raise the floor for one command ([leases](references/leases.md)).
 
    **Each `create` without `--yes` prints the price and exits 3, and the owner's budget applies**: `lease_budget_eur` of `scope.yml` is the sum the run's leases may cost, and the draft's `0` refuses every one. Show the human the price
    (an Android machine also shows the SDK terms), the lifetime and the budget, and pass `--yes` only after their yes. A Namespace price is by the minute at the overage price, and a Mac mini's minimum is paid even when

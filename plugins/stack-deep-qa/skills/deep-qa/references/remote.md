@@ -25,6 +25,14 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/remote.py" pull --lease "$LEASE" --run "$RE
 
 Every subcommand takes `--lease ID` and refuses a lease that is not in this project's lease records (exit 2), is not a Docker host (exit 2), is deleted (exit 4) or is past its deadline (exit 4). Nothing is started for a lease that is refused.
 
+## One lease for the server half and Android
+
+A Docker host rented with `lease.py create --purpose docker-host --with-android --max-hourly-eur 0.2` (sizing and cap: [leases](leases.md)) is bare metal with KVM, so one machine serves a project's server half (the sandbox's Docker containers) and its Android emulator. `remote.py` accepts the record as it is (`purpose` `docker-host`, `engine` `ssh`; `android` is extra), and nothing in it checks that the machine has no emulator.
+
+- **Everything runs on the lease.** The emulator is started by `device.py up --backend local-kvm` through `remote.py exec` (`-- python3 {PLUGIN}/skills/mobile-qa/scripts/device.py up --run "$REMOTE_RUN" --backend local-kvm`): the run, the guard and its ledger, the sandbox's loopback ports and the emulator are on one machine and `adb reverse` reaches the sandbox over its loopback. No tunnel, no port on this server, no change to how `device.py up` works.
+- **Evidence comes back with `pull`.** Preparing the Android parts on the lease (the emulator libraries and the `kvm` group, the pinned Android tools) is the job of the plugin's own command after `push`; a by-hand `apt` line never belongs in a run plan.
+- **Unverified until the first live session:** the emulator surviving the end of an `exec` session on Ubuntu 24.04, the free disk of the chosen offer, and the memory of a machine that also runs the sandbox.
+
 ## The layout on the machine
 
 `~/deep-qa-run/<lease>/` under the login user:

@@ -291,12 +291,17 @@ LICENCE_PLAN: Callable[[dict, Mapping[str, str]], Tuple[int, str]] = _licence_pl
 
 @dataclass(frozen=True)
 class Minimums:
-    cpus: int = 6
+    cpus: int = 6                       # physical cores, summed over the CPUs
     memory_gb: int = 32
     disks: Tuple[str, ...] = ("ssd", "nvme")
+    threads: int = 0                    # hardware threads, summed over the CPUs (0: not asked); an emulator's vCPUs are threads
 
 
 PURPOSE_MINIMUMS = {"android": Minimums(), "docker-host": Minimums(cpus=4, memory_gb=16)}   # Elastic Metal is bare metal: KVM is always there, so neither purpose asks for it
+# A Docker host that also runs the Android emulator (`--with-android`): 8 hardware threads and 24 GB, counted in threads because an emulator's vCPUs are threads; a SATA disk is allowed,
+# an SSD or NVMe one wins at the same price (a live listing of 2026-12-21 had no 6-core, 24 GB offer in stock under EUR 0.2 an hour, but a 4-core, 8-thread, 96 GB SATA one at about 0.12)
+DOCKER_HOST_ANDROID_MINIMUMS = Minimums(cpus=4, memory_gb=24, disks=("ssd", "nvme", "sata", "hdd"), threads=8)
+_FAST_DISKS = ("ssd", "nvme")
 
 
 @dataclass(frozen=True)
@@ -339,12 +344,24 @@ def _x86(raw: Mapping[str, Any]) -> bool:
     return not any(arch in word for word in words for arch in _ARCH_WORDS)
 
 
-def pick_offer(offers: Sequence[Mapping[str, Any]], minimums: Minimums, *, os_by_zone: Optional[Mapping[str, str]] = None) -> Offer:
-    """The cheapest `price_per_hour` among offers that are `enable`d, in stock (`low` or `available`), billed hourly, in EUR, x86, and
-    have no GPU and meet `minimums` (cores summed over the CPUs, memory summed, every disk of a listed type). With `os_by_zone` an offer that lists that zone's
-    OS among its `incompatible_os_ids` is left out. Ties go to the lower fee, then the zone order of `ZONES`, then the name.
-    Stop 4 when none is left."""
-    best: Optional[Tuple[Tuple[float, float, int, str], Offer]] = None
+def _eur(value: float) -> str:
+    """A price for a message: two decimals, a third only when it is not zero (0.15, 0.077)."""
+    text = "%.3f" % value
+    return text[:-1] if text.endswith("0") else text
+
+
+def size_text(minimums: Minimums) -> str:
+    """The size a machine must have, as words: `6 cores and 24 GB`, or `4 cores, 8 threads and 24 GB`."""
+    if minimums.threads:
+        return "%d cores, %d threads and %d GB" % (minimums.cpus, minimums.threads, minimums.memory_gb)
+    return "%d cores and %d GB" % (minimums.cpus, minimums.memory_gb)
+
+
+def sized_offers(offers: Sequence[Mapping[str, Any]], minimums: Minimums, *, os_by_zone: Optional[Mapping[str, str]] = None) -> List[Tuple[Offer, Mapping[str, Any]]]:
+    """The offers that are `enable`d, in stock (`low` or `available`), billed hourly, in EUR, x86, have no GPU and meet `minimums` (cores summed over the CPUs, threads
+    likewise when asked, memory summed, every disk of a listed type), cheapest first (no cap here). With `os_by_zone` an offer that lists that zone's OS among its
+    `incompatible_os_ids` is left out. Ties go to an SSD or NVMe offer, then the lower fee, then the zone order of `ZONES`, then the name."""
+    found: List[Tuple[Tuple[float, int, float, int, str], Offer, Mapping[str, Any]]] = []
     for raw in offers:
         if not isinstance(raw, Mapping) or raw.get("enable") is not True or raw.get("stock") not in ("low", "available"):
             continue
@@ -361,6 +378,10 @@ def pick_offer(offers: Sequence[Mapping[str, Any]], minimums: Minimums, *, os_by
         disks = raw.get("disks")
         if cores is None or memory is None or cores < minimums.cpus or memory < minimums.memory_gb * 10 ** 9:
             continue
+        if minimums.threads:
+            threads = _sum(raw.get("cpus"), "thread_count")              # an offer that does not say how many threads it has cannot be shown to have enough
+            if threads is None or threads < minimums.threads:
+                continue
         wanted = tuple(d.lower() for d in minimums.disks)
         if not isinstance(disks, list) or not disks or not all(isinstance(d, dict) and str(d.get("type", "")).lower() in wanted for d in disks):
             continue
@@ -368,13 +389,60 @@ def pick_offer(offers: Sequence[Mapping[str, Any]], minimums: Minimums, *, os_by
             continue
         if os_by_zone is not None and os_by_zone.get(zone) in (raw.get("incompatible_os_ids") or []):
             continue
-        key = (price, fee, ZONES.index(zone), name)
-        if best is None or key < best[0]:
-            best = (key, Offer(ident, name, zone, price, fee))
-    if best is None:
-        raise Stop(4, "no offer in stock with at least %d cores, %d GB of memory and %s disks" % (
-            minimums.cpus, minimums.memory_gb, "/".join(minimums.disks)))
-    return best[1]
+        slow = 0 if all(str(d.get("type", "")).lower() in _FAST_DISKS for d in disks) else 1
+        found.append(((price, slow, fee, ZONES.index(zone), name), Offer(ident, name, zone, price, fee), raw))
+    found.sort(key=lambda item: item[0])
+    return [(offer, raw) for _key, offer, raw in found]
+
+
+def pick_offer(offers: Sequence[Mapping[str, Any]], minimums: Minimums, *, os_by_zone: Optional[Mapping[str, str]] = None, max_hourly: Optional[float] = None) -> Offer:
+    """The cheapest `price_per_hour` among `sized_offers`. With `max_hourly` an offer whose hourly price is above it is not a candidate (the one-off fee is not capped).
+    Stop 4 when none is left: when offers of the size exist but all are over the cap, the message names the cheapest of them."""
+    found = sized_offers(offers, minimums, os_by_zone=os_by_zone)
+    if not found:
+        raise Stop(4, "no offer in stock with at least %d cores%s, %d GB of memory and %s disks" % (
+            minimums.cpus, ", %d threads" % minimums.threads if minimums.threads else "", minimums.memory_gb, "/".join(minimums.disks)))
+    if max_hourly is None:
+        return found[0][0]
+    for offer, _raw in found:
+        if offer.price_per_hour <= max_hourly + 1e-9:
+            return offer
+    raise Stop(4, over_cap_text(found[0][0], minimums, max_hourly))
+
+
+def over_cap_text(cheapest: Offer, minimums: Minimums, max_hourly: float) -> str:
+    return "the cheapest offer with %s costs EUR %s an hour, over your cap EUR %s: nothing is ordered (raise the cap, or ask for a smaller size)" % (
+        size_text(minimums), _eur(cheapest.price_per_hour), _eur(max_hourly))
+
+
+_SIZE_OPTIONS = (("--with-android", "with_android"), ("--max-hourly-eur", "max_hourly_eur"), ("--min-cores", "min_cores"),
+                 ("--min-memory-gb", "min_memory_gb"), ("--min-threads", "min_threads"))
+
+
+def sizing_options_given(args: argparse.Namespace) -> List[str]:
+    """The sizing options of this command line, by name (`--with-android` only when set, the others when they have a value)."""
+    return [flag for flag, attr in _SIZE_OPTIONS if getattr(args, attr, None) not in (None, False)]
+
+
+def sizing(args: argparse.Namespace, purpose: str) -> Tuple[Minimums, Optional[float]]:
+    """The size floor and the hourly cap of one command: the purpose's own floor (a Docker host with `--with-android` has the bigger one), raised by `--min-cores`,
+    `--min-memory-gb` and `--min-threads`; a value below the purpose's floor is exit 2. The cap is `--max-hourly-eur`, a positive finite number, or None."""
+    if getattr(args, "with_android", False) and purpose != "docker-host":
+        raise Stop(2, "--with-android is for --purpose docker-host: a Docker host that also runs the Android emulator")
+    base = DOCKER_HOST_ANDROID_MINIMUMS if getattr(args, "with_android", False) else PURPOSE_MINIMUMS[purpose]
+    values = {}
+    for flag, attr, floor in (("--min-cores", "min_cores", base.cpus), ("--min-memory-gb", "min_memory_gb", base.memory_gb), ("--min-threads", "min_threads", base.threads)):
+        wanted = getattr(args, attr, None)
+        if wanted is None:
+            values[attr] = floor
+        elif wanted < floor or wanted < 0:
+            raise Stop(2, "%s %d is below the floor of this purpose (%d)" % (flag, wanted, floor))
+        else:
+            values[attr] = wanted
+    cap = getattr(args, "max_hourly_eur", None)
+    if cap is not None and not (math.isfinite(cap) and cap > 0):
+        raise Stop(2, "--max-hourly-eur is a positive number of euros per hour")
+    return Minimums(cpus=values["min_cores"], memory_gb=values["min_memory_gb"], disks=base.disks, threads=values["min_threads"]), cap
 
 
 def min_term_eur(offer: Offer) -> float:
@@ -1605,7 +1673,8 @@ def _failure(exc: "Stop", deleted: bool) -> "Stop":
 
 # ---------------------------------------------------------------- create
 
-def _plan_text(offer: Offer, ttl: int, deadline_s: int, budget: float, already: float, licence_text: str, purpose: str = "android") -> str:
+def _plan_text(offer: Offer, ttl: int, deadline_s: int, budget: float, already: float, licence_text: str, purpose: str = "android",
+               with_android: bool = False, cap: Optional[float] = None) -> str:
     reserve = reserve_eur(offer, ttl)
     lines = [
         "offer: %s in %s, EUR %.3f per hour plus EUR %.3f fee" % (offer.name, offer.zone, offer.price_per_hour, offer.fee),
@@ -1616,18 +1685,26 @@ def _plan_text(offer: Offer, ttl: int, deadline_s: int, budget: float, already: 
         % (deadline_s // 60),
     ]
     if purpose == "docker-host":
-        lines.append("purpose: a Docker host (Docker Engine reached over ssh; ssh is the only open port)")
+        lines.append("purpose: a Docker host (Docker Engine reached over ssh; ssh is the only open port)"
+                     + (" that also runs the Android emulator (KVM comes with bare metal); the whole ttl is paid for the one machine" if with_android else ""))
+    if cap is not None:
+        lines.append("price cap: EUR %s an hour (--max-hourly-eur); this offer costs EUR %s an hour" % (_eur(cap), _eur(offer.price_per_hour)))
     return "\n".join(lines) + "\n" + (licence_text.rstrip("\n") + "\n" if licence_text else "")
 
 
 def cmd_create(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     purpose = args.purpose or "android"
+    given = sizing_options_given(args)
+    if given and args.kind != KIND_METAL:
+        raise Stop(2, "%s is for elastic-metal only, not %s" % (", ".join(given), args.kind))
     if args.purpose is not None and args.kind != KIND_METAL:
         raise Stop(2, "--purpose (android or docker-host) is for elastic-metal only: a Docker host is bare metal, not %s" % args.kind)
+    with_android = bool(getattr(args, "with_android", False))
     if purpose == "docker-host":
         if args.surface is not None:
-            raise Stop(2, "a docker-host lease serves no surface of its own (its ledger surface is %s): leave out --surface" % DOCKER_HOST_SURFACE)
-        wanted = DOCKER_HOST_SURFACE
+            raise Stop(2, "a docker-host lease serves no surface of its own (its ledger surface is %s): leave out --surface"
+                       % ("android" if with_android else DOCKER_HOST_SURFACE))
+        wanted = "android" if with_android else DOCKER_HOST_SURFACE        # the combined lease is booked under android (decision O3)
     else:
         wanted = "android" if args.kind == KIND_METAL else "ios"                 # the surface a kind of machine serves
     if args.surface is not None and args.surface != wanted:
@@ -1637,6 +1714,7 @@ def cmd_create(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
         return cmd_create_apple(args, root, environ)
     if args.kind == KIND_NS:
         return cmd_create_ns(args, root, environ)
+    minimums, cap = sizing(args, purpose)
     cmdkit.need_run(root, args.run)
     scope = cmdkit.need_scope(root)
     client, project = need_credentials(environ)
@@ -1653,7 +1731,7 @@ def cmd_create(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
         raise Stop(5, "tools.lock.json: %s" % exc)
     secret_folder(root, environ)                                      # refused at once when there is no place for the key outside the project
     plan, licence_sha = "", None
-    if purpose == "android":                                          # a Docker host has no licence to show: the Android SDK terms are not part of it
+    if purpose == "android" or with_android:                          # a plain Docker host has no licence to show: the Android SDK terms are not part of it
         code, plan = LICENCE_PLAN(lock, environ)
         found = _SHA_LINE_RE.search(plan)
         expected = (lock.get("tools", {}).get("android-sdk") or {}).get("licence_sha256")
@@ -1673,19 +1751,19 @@ def cmd_create(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
     offers = [o for o in offers if o["zone"] in os_by_zone]           # a zone that does not offer the OS is not a candidate
     if not os_by_zone:
         raise Stop(4, "Ubuntu 24.04 is not offered in any zone that has offers")
-    offer = pick_offer(offers, PURPOSE_MINIMUMS[purpose], os_by_zone={z: v[0] for z, v in os_by_zone.items()})
+    offer = pick_offer(offers, minimums, os_by_zone={z: v[0] for z, v in os_by_zone.items()}, max_hourly=cap)     # the cap is checked first: the budget below decides only after it
     os_id, user = os_by_zone[offer.zone]
     reserve = reserve_eur(offer, ttl)
     deadline_s = deadline_seconds(ttl)
     budget = float(scope.lease_budget_eur)
     already = spent_eur(root, args.run)
-    sys.stdout.write(_plan_text(offer, ttl, deadline_s, budget, already, plan, purpose))
+    sys.stdout.write(_plan_text(offer, ttl, deadline_s, budget, already, plan, purpose, with_android, cap))
     if reserve + already > budget + 1e-9:
         raise Stop(4, "refused: this lease would reserve EUR %.3f and the run has used EUR %.3f, over lease_budget_eur %.2f in scope.yml "
                       "(a budget of 0 refuses every create)" % (reserve, already, budget))
     if not args.yes:
         sys.stdout.write("not created: run again with --yes once the human has agreed to this price%s\n"
-                         % (" and to the Android SDK terms" if purpose == "android" else ""))
+                         % (" and to the Android SDK terms" if purpose == "android" or with_android else ""))
         return 3
 
     ensure_secret_dir(root, environ)                                  # the key's place outside the project, made before anything is ordered
@@ -1707,6 +1785,8 @@ def cmd_create(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
         record.update(licence_plan_shown=True, licence_sha256=licence_sha)
     else:
         record.update(purpose=purpose, engine="ssh")                    # the Docker engine of this machine is reached over ssh, never over a network port of the daemon
+        if with_android:
+            record.update(android=True, licence_plan_shown=True, licence_sha256=licence_sha)
     body = {"offer_id": offer.id, "project_id": project, "name": name, "description": "deep-qa lease %s" % lease_id,
             "tags": tags_for(args.run), "protected": False,
             "install": {"os_id": os_id, "hostname": name, "ssh_key_ids": [ssh_key_id]}}
@@ -2700,7 +2780,11 @@ def cmd_prepare_docker(args: argparse.Namespace, root: Path, rec: dict, environ:
         raise
     rec["prepared_at"] = iso(CLOCK())
     _try_save(root, rec)
-    sys.stdout.write(json.dumps({"schema": "deep-qa/lease-prepared@1", "lease": args.lease, "purpose": "docker-host", "engine": "ssh", "tools": []}, indent=2) + "\n")
+    report: Dict[str, Any] = {"schema": "deep-qa/lease-prepared@1", "lease": args.lease, "purpose": "docker-host", "engine": "ssh", "tools": []}
+    if rec.get("android") is True:                                          # a Docker host that also runs the emulator: the Android parts are prepared from the plugin copy there
+        report["android"] = True
+        report["next"] = "remote.py push --lease %s --project <project>, then remote.py prepare-android --lease %s" % (args.lease, args.lease)
+    sys.stdout.write(json.dumps(report, indent=2) + "\n")
     return 0
 
 
@@ -3276,25 +3360,48 @@ def cmd_status(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
     return 0
 
 
+def _offer_row(offer: Offer, raw: Mapping[str, Any], cap: Optional[float]) -> Dict[str, Any]:
+    disks = [str(d.get("type", "")) for d in raw.get("disks") or [] if isinstance(d, dict)]
+    return {"name": offer.name, "zone": offer.zone, "stock": raw.get("stock"), "eur_per_hour": offer.price_per_hour, "fee": offer.fee,
+            "cores": _sum(raw.get("cpus"), "core_count"), "threads": _sum(raw.get("cpus"), "thread_count"),
+            "memory_gb": (_sum(raw.get("memories"), "capacity") or 0) // 10 ** 9, "disk": disks[0] if disks else None,
+            "over_cap": cap is not None and offer.price_per_hour > cap + 1e-9}
+
+
 def cmd_offers(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     client, _project = need_credentials(environ)
+    purpose = args.purpose or "android"
+    minimums, cap = sizing(args, purpose)
     zones = (args.zone,) if args.zone else ZONES
     if args.zone is not None and args.zone not in ZONES:
         raise Stop(2, "--zone is one of %s" % ", ".join(ZONES))
     offers, problems = list_offers(client, zones)
     chosen: Optional[Offer] = None
     try:
-        chosen = pick_offer(offers, PURPOSE_MINIMUMS[args.purpose or "android"])
+        chosen = pick_offer(offers, minimums, max_hourly=cap)
     except Stop:
         pass
     rows = []
     for raw in offers:
         price = money(raw.get("price_per_hour"))
         rows.append({"name": raw.get("name"), "zone": raw.get("zone"), "stock": raw.get("stock"), "enable": raw.get("enable"), "eur_per_hour": price})
-    sys.stdout.write(json.dumps({"chosen": None if chosen is None else {"name": chosen.name, "zone": chosen.zone,
-                                                                         "eur_per_hour": chosen.price_per_hour, "fee": chosen.fee,
-                                                                         "minimum_term_eur": round(min_term_eur(chosen), 4)},
-                                 "offers": rows, "errors": problems}, indent=2) + "\n")
+    answer: Dict[str, Any] = {"chosen": None if chosen is None else {"name": chosen.name, "zone": chosen.zone,
+                                                                     "eur_per_hour": chosen.price_per_hour, "fee": chosen.fee,
+                                                                     "minimum_term_eur": round(min_term_eur(chosen), 4)},
+                              "offers": rows, "errors": problems}
+    if sizing_options_given(args):                                     # without a sizing option the answer is what it always was
+        meeting = sized_offers(offers, minimums)
+        answer["floor"] = {"cores": minimums.cpus, "threads": minimums.threads, "memory_gb": minimums.memory_gb, "disks": list(minimums.disks)}
+        answer["meeting_size"] = [_offer_row(offer, raw, cap) for offer, raw in meeting[:5]]
+        if cap is not None:
+            answer["cap_eur_per_hour"] = cap
+        if chosen is None:
+            if not meeting:
+                answer["result"] = "no offer in stock meets the size"
+            elif cap is not None:
+                answer["result"] = "none under the cap"
+                answer["cheapest_over_cap"] = over_cap_text(meeting[0][0], minimums, cap)
+    sys.stdout.write(json.dumps(answer, indent=2) + "\n")
     return 0 if chosen is not None else 4
 
 
@@ -3370,9 +3477,19 @@ def build_parser() -> argparse.ArgumentParser:
         p.set_defaults(func=func)
         return p
 
+    def sizing_arguments(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--with-android", action="store_true", help="with --purpose docker-host: a Docker host that also runs the Android emulator; the floor is %d cores, %d hardware threads and %d GB "
+                                                                    "(create shows the Android SDK terms and books the lease under the android surface)"
+                       % (DOCKER_HOST_ANDROID_MINIMUMS.cpus, DOCKER_HOST_ANDROID_MINIMUMS.threads, DOCKER_HOST_ANDROID_MINIMUMS.memory_gb))
+        p.add_argument("--max-hourly-eur", type=float, default=None, metavar="EUR", help="never pick an offer whose hourly price is above this (the one-off fee is not capped); nothing is ordered when every offer of the size is over it")
+        p.add_argument("--min-cores", type=int, default=None, metavar="N", help="raise the floor to N physical cores (a value below the purpose's floor is refused)")
+        p.add_argument("--min-memory-gb", type=int, default=None, metavar="N", help="raise the floor to N GB of memory (a value below the purpose's floor is refused)")
+        p.add_argument("--min-threads", type=int, default=None, metavar="N", help="raise the floor to N hardware threads (the Android emulator's vCPUs are threads)")
+
     p = add("offers", cmd_offers, "list the hourly offers and the one create would pick (read only)")
     p.add_argument("--zone", help="one of %s" % ", ".join(ZONES))
     p.add_argument("--purpose", choices=PURPOSES, default=None, help="the machine for this purpose (default android): docker-host needs 4 cores and 16 GB, not 6 and 32")
+    sizing_arguments(p)
     p = add("create", cmd_create, "order a machine; exit 3 until --yes (the price and the SDK terms are shown first)")
     p.add_argument("--run", required=True)
     p.add_argument("--kind", choices=(KIND_METAL, KIND_APPLE, KIND_NS), default=KIND_METAL, help="elastic-metal (Android emulator), apple-silicon (Scaleway Mac) or namespace-macos (default %s)" % KIND_METAL)
@@ -3383,7 +3500,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--type", help="apple-silicon: the Mac mini type from `stock`, for example M2-M or M4-S")
     p.add_argument("--shape", help="namespace-macos: one of %s (default 6x14)" % ", ".join(NS_SHAPES))
     p.add_argument("--minutes", type=int, help="namespace-macos: the server-side deadline, %d to %d" % NS_MINUTES)
-    p.add_argument("--yes", action="store_true", help="the human agreed to the price (and to the Android SDK terms, or Apple's macOS licence for a Mac; a docker-host lease has no terms)")
+    sizing_arguments(p)
+    p.add_argument("--yes", action="store_true", help="the human agreed to the price (and to the Android SDK terms, or Apple's macOS licence for a Mac; a docker-host lease has no terms unless it is --with-android)")
     p = add("status", cmd_status, "the lease records, without secrets")
     p.add_argument("--lease")
     p = add("prepare", cmd_prepare, "copy the plugin to the machine and install the surface's tools (a Docker host: its setup script only); deletes the machine when it fails")

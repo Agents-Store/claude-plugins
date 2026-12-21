@@ -987,3 +987,11 @@ TG section 11 and the carries to task 20, one row each (`settled` = answered and
 - **Raw output is scrubbed before it is kept:** the quarantine copy of a call's output held a value the server echoed; it is now scrubbed by value like everything else. Any test that claims "no file holds the value" must search the quarantine folder too.
 - **A test that was not run bit later:** changing which network a helper container may join broke an older refusal test in another module that only a full run showed. Run the modules that mention the touched admission rule, not only the ones of the changed feature.
 - **Still open (UNVERIFIED):** the Inspector through the forwarder against a real server (each request closes its connection; a long streamed answer is piped but not seen), and an HTTP SSRF probe against a real service.
+
+## 2026-12-21 — plan 6 task 12, batch B3: size a Docker-host lease under a price cap
+
+- **What it is:** `lease.py offers` and `create` take `--max-hourly-eur` (a cap on the hourly price, every purpose), `--min-cores`, `--min-memory-gb`, `--min-threads` (raise the floor) and `--with-android` (a Docker host that also runs the emulator). Without them nothing changes.
+- **Count the emulator's CPUs in hardware threads.** The floor of `--with-android` is 8 threads and 24 GB, and a SATA disk is allowed (an SSD or NVMe offer wins at the same price). A floor of "6 cores and 24 GB" would have refused every offer in stock under the owner's cap on the day it was read, while a 4-core, 8-thread, 96 GB offer fit.
+- **The cap refuses, it does not round.** When offers of the size exist but all cost more, `create` exits 4, orders nothing and names the cheapest price; the cap is checked before the run's budget. Prices and stock change, so the plugin never remembers one: read `offers` again before each `create`.
+- **A combined lease keeps the Docker host's record** (`purpose`, `engine: ssh`) so `remote.py` takes it unchanged, plus `android: true` and the licence fields; it is booked under the `android` ledger surface.
+- **Still open (UNVERIFIED):** the emulator surviving the end of one `remote.py exec` session, the free disk of the chosen offer, and the memory of a machine that also runs the sandbox; none has met a live machine.

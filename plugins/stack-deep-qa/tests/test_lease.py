@@ -4719,6 +4719,261 @@ class PrepareDockerScript(unittest.TestCase):
         self.assertNotRegex(text, "cur" + r"l[^\n]*\|\s*(ba)?sh", "a download is never piped into a shell")
 
 
+# ---------------------------------------------------------------- sizing: the cap, the floors and a Docker host that also runs the emulator (plan 6, task 12, B3)
+
+class SizedBase(Base):
+    """Eight demo offers in one zone (`offers-sized.json`): 4 cores/16 GB at EUR 0.08, a SATA 4 cores/8 threads/96 GB at 0.12, 6/32 at 0.15, 8/32 at 0.17, 8/64 at 0.19,
+    16/64 at 0.31, an ARM one at 0.05 and a GPU one at 0.04."""
+
+    def setUp(self):
+        super().setUp()
+        self.fake.offers = fixture("offers-sized.json")
+
+    def order(self, *argv, ok=None):
+        code, out, err = self.lease("create", "--run", self.run_id, "--zone", "fr-par-2", *argv)
+        if ok is not None:
+            self.assertEqual(code, 0 if ok else code, err + out)
+        return code, out, err
+
+    def picked(self, *argv):
+        code, out, err = self.lease("offers", "--zone", "fr-par-2", *argv)
+        return code, json.loads(out) if out.strip().startswith("{") else out, err
+
+    def assertNothingOrdered(self):
+        self.assertEqual(self.posts(), [])
+        self.assertEqual(self.ledger_entries("lease.created"), [])
+
+
+class WithAndroid(SizedBase):
+    def test_with_android_raises_the_floor_shows_the_licence_plan_and_exits_3_without_yes(self):
+        self.assertEqual(lease.DOCKER_HOST_ANDROID_MINIMUMS.threads, 8)                            # the floor counts hardware threads: the emulator's vCPUs are threads
+        self.assertEqual(lease.DOCKER_HOST_ANDROID_MINIMUMS.memory_gb, 24)
+        code, out, err = self.order("--purpose", "docker-host", "--with-android")
+        self.assertEqual(code, 3, err)
+        self.assertIn("SZ-4C8T96G-SATA", out)                                                      # 4 cores, 8 threads, 96 GB on SATA: the floor accepts it
+        self.assertNotIn("SZ-4C16G-SSD", out)                                                      # the plain Docker host's pick is 16 GB: too small now
+        self.assertIn("licence_sha256", out)                                                       # the Android SDK licence plan, as the android purpose shows it
+        self.assertIn(LOCK["tools"]["android-sdk"]["licence_sha256"], out)
+        self.assertIn("Android SDK terms", out)
+        self.assertIn("EUR 0.120 per hour", out)
+        self.assertNothingOrdered()
+        code, out, err = self.order("--purpose", "docker-host", "--with-android", "--yes")
+        self.assertEqual(code, 0, err)
+
+    def test_the_floor_prefers_an_ssd_to_a_sata_offer_at_the_same_price_and_allows_sata(self):
+        sized = fixture("offers-sized.json")["fr-par-2"]["offers"]
+        sata = next(o for o in sized if o["name"] == "SZ-4C8T96G-SATA")
+        ssd = copy.deepcopy(sata)
+        ssd.update(name="SZ-4C8T96G-SSD", id="offer-sz-4c8t96g-ssd-fr-par-2", disks=[{"capacity": 10 ** 12, "type": "SSD"}])
+        minimums = lease.DOCKER_HOST_ANDROID_MINIMUMS
+        self.assertEqual(pick_offer([{**sata, "zone": "fr-par-2"}], minimums).name, "SZ-4C8T96G-SATA")
+        self.assertEqual(pick_offer([{**sata, "zone": "fr-par-2"}, {**ssd, "zone": "fr-par-2"}], minimums).name, "SZ-4C8T96G-SSD")
+        self.assertEqual(pick_offer([{**ssd, "zone": "fr-par-2"}, {**sata, "zone": "fr-par-2"}], minimums).name, "SZ-4C8T96G-SSD")
+        cheaper = {**sata, "zone": "fr-par-2", "price_per_hour": {"currency_code": "EUR", "units": 0, "nanos": 100000000}}
+        self.assertEqual(pick_offer([{**ssd, "zone": "fr-par-2"}, cheaper], minimums).name, "SZ-4C8T96G-SATA")      # only at the same price: a cheaper SATA offer still wins
+
+    def test_the_thread_floor_refuses_an_offer_with_fewer_threads_or_no_thread_count(self):
+        minimums = lease.DOCKER_HOST_ANDROID_MINIMUMS
+        sata = {**next(o for o in fixture("offers-sized.json")["fr-par-2"]["offers"] if o["name"] == "SZ-4C8T96G-SATA"), "zone": "fr-par-2"}
+        few = copy.deepcopy(sata)
+        few["cpus"][0]["thread_count"] = 4
+        none = copy.deepcopy(sata)
+        del none["cpus"][0]["thread_count"]
+        for offer in (few, none):
+            with self.assertRaises(lease.Stop) as caught:
+                pick_offer([offer], minimums)
+            self.assertEqual(caught.exception.code, 4)
+        self.assertEqual(pick_offer([few], Minimums(cpus=4, memory_gb=24, disks=minimums.disks)).name, "SZ-4C8T96G-SATA")      # no thread floor, no thread check
+
+    def test_with_android_record_has_android_true_the_licence_fields_the_docker_host_engine_and_the_android_surface(self):
+        _code, out, _err = self.order("--purpose", "docker-host", "--with-android", "--yes", ok=True)
+        rec = self.record()
+        self.assertEqual((rec["purpose"], rec["engine"], rec["android"], rec["surface"]), ("docker-host", "ssh", True, "android"))
+        self.assertIs(rec["licence_plan_shown"], True)
+        self.assertEqual(rec["licence_sha256"], LOCK["tools"]["android-sdk"]["licence_sha256"])
+        self.assertEqual(rec["offer"], "SZ-4C8T96G-SATA")
+        entry, = self.ledger_entries("lease.created")
+        self.assertEqual(entry["surface"], "android")                                              # decision O3: the combined lease is booked under android
+        self.assertEqual(entry["detail"]["purpose"], "docker-host")
+        done = json.loads(out[out.index("\n{") + 1:])                                                  # the plan comes first, the JSON after it
+        self.assertIn("--purpose docker-host", done["next"])
+
+    def test_remote_py_accepts_the_with_android_record_as_a_docker_host(self):
+        import remote
+        self.order("--purpose", "docker-host", "--with-android", "--yes", ok=True)
+        rec = remote._lease(self.root, "lease-1a2b3c4d")
+        self.assertEqual((rec["purpose"], rec["engine"], rec["android"]), ("docker-host", "ssh", True))
+
+    def test_with_android_belongs_to_a_docker_host_and_to_elastic_metal(self):
+        for argv in (("--with-android",), ("--purpose", "android", "--with-android"), ("--kind", "apple-silicon", "--purpose", "docker-host", "--with-android")):
+            code, _out, err = self.order(*argv, "--yes")
+            self.assertEqual(code, 2, (argv, err))
+            self.assertIn("--with-android", err)
+        code, _out, err = self.lease("offers", "--zone", "fr-par-2", "--with-android")
+        self.assertEqual(code, 2, err)
+        self.assertNothingOrdered()
+
+    def test_a_prepare_of_a_with_android_lease_prints_the_next_step(self):
+        self.order("--purpose", "docker-host", "--with-android", "--yes", ok=True)
+        code, out, err = self.lease("prepare", "--run", self.run_id, "--lease", "lease-1a2b3c4d", "--purpose", "docker-host")
+        self.assertEqual(code, 0, err)
+        report = json.loads(out)
+        self.assertEqual((report["purpose"], report["engine"]), ("docker-host", "ssh"))
+        self.assertEqual(report["android"], True)
+        self.assertIn("remote.py push", report["next"])
+        self.assertIn("remote.py prepare-android", report["next"])
+        self.assertEqual(self.fake.deleted, [])
+
+    def test_a_plain_docker_host_prepare_has_no_android_next_step(self):
+        self.order("--purpose", "docker-host", "--yes", ok=True)
+        code, out, _err = self.lease("prepare", "--run", self.run_id, "--lease", "lease-1a2b3c4d", "--purpose", "docker-host")
+        self.assertEqual(code, 0)
+        report = json.loads(out)
+        self.assertNotIn("android", report)
+        self.assertNotIn("next", report)
+
+
+class Cap(SizedBase):
+    def test_a_cap_skips_offers_above_it_and_picks_the_cheapest_under_it(self):
+        code, shown, err = self.picked("--purpose", "docker-host", "--min-cores", "6", "--max-hourly-eur", "0.18")
+        self.assertEqual((code, shown["chosen"]["name"]), (0, "SZ-6C32G-SSD"), err)
+        self.assertEqual(shown["chosen"]["eur_per_hour"], 0.15)
+        offers = [{**o, "zone": "fr-par-2"} for o in fixture("offers-sized.json")["fr-par-2"]["offers"]]
+        floor = Minimums(cpus=8, memory_gb=24)
+        self.assertEqual(pick_offer(offers, floor).name, "SZ-8C32G-SSD")
+        self.assertEqual(pick_offer(offers, floor, max_hourly=0.19).name, "SZ-8C32G-SSD")
+        for cap in (0.17, 0.1700000001):
+            self.assertEqual(pick_offer(offers, floor, max_hourly=cap).name, "SZ-8C32G-SSD", cap)            # a price equal to the cap is under it
+        code, out, err = self.order("--purpose", "docker-host", "--min-cores", "6", "--max-hourly-eur", "0.2", "--yes")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.record()["offer"], "SZ-6C32G-SSD")
+        self.assertIn("price cap: EUR 0.20 an hour", out)                                            # the cap line is in the plan
+
+    def test_when_every_offer_of_the_size_is_over_the_cap_create_orders_nothing_and_names_the_cheapest_price(self):
+        code, out, err = self.order("--purpose", "docker-host", "--min-cores", "6", "--min-memory-gb", "24", "--max-hourly-eur", "0.1", "--yes")
+        self.assertEqual(code, 4, err)
+        self.assertIn("the cheapest offer with 6 cores and 24 GB costs EUR 0.15 an hour, over your cap EUR 0.10", err)
+        self.assertNothingOrdered()
+        self.assertEqual(self.deletes(), [])
+        self.assertFalse((self.root / ".deep-qa/leases.json").exists() and json.loads((self.root / ".deep-qa/leases.json").read_text()))
+
+    def test_offers_lists_over_cap_rows_and_the_pick_or_none_under_the_cap(self):
+        code, shown, err = self.picked("--purpose", "docker-host", "--min-cores", "6", "--max-hourly-eur", "0.16")
+        self.assertEqual(code, 0, err)
+        rows = shown["meeting_size"]
+        self.assertEqual([r["name"] for r in rows], ["SZ-6C32G-SSD", "SZ-8C32G-SSD", "SZ-8C64G-NVME", "SZ-16C64G-NVME"])
+        self.assertEqual([r["over_cap"] for r in rows], [False, True, True, True])
+        self.assertEqual(shown["chosen"]["name"], "SZ-6C32G-SSD")
+        self.assertEqual(shown["cap_eur_per_hour"], 0.16)
+        code, shown, err = self.picked("--purpose", "docker-host", "--min-cores", "6", "--max-hourly-eur", "0.1")
+        self.assertEqual(code, 4)
+        self.assertIsNone(shown["chosen"])
+        self.assertEqual(shown["result"], "none under the cap")
+        self.assertTrue(all(r["over_cap"] for r in shown["meeting_size"]))
+        self.assertIn("the cheapest offer with 6 cores and 16 GB costs EUR 0.15 an hour, over your cap EUR 0.10", shown["cheapest_over_cap"])
+        code, shown, _err = self.picked("--purpose", "docker-host", "--min-cores", "4", "--min-memory-gb", "16", "--max-hourly-eur", "1")
+        self.assertEqual(len(shown["meeting_size"]), 5)                                              # the first five rows that meet the size
+
+    def test_the_cap_applies_to_the_android_purpose_too(self):
+        code, shown, err = self.picked("--purpose", "android", "--max-hourly-eur", "0.2")
+        self.assertEqual((code, shown["chosen"]["name"]), (0, "SZ-6C32G-SSD"), err)
+        code, out, err = self.order("--purpose", "android", "--max-hourly-eur", "0.14", "--yes")
+        self.assertEqual(code, 4, err)
+        self.assertIn("over your cap EUR 0.14", err)
+        self.assertIn("EUR 0.15 an hour", err)
+        self.assertNothingOrdered()
+        code, out, err = self.order("--max-hourly-eur", "0.15", "--yes")                             # no --purpose: the android one
+        self.assertEqual(code, 0, err)
+
+    def test_the_cap_is_checked_before_the_budget_and_both_refusals_order_nothing(self):
+        (self.root / ".deep-qa/scope.yml").write_text(SCOPE % "0")
+        code, _out, err = self.order("--purpose", "docker-host", "--min-cores", "6", "--max-hourly-eur", "0.1", "--yes")
+        self.assertEqual(code, 4)
+        self.assertIn("over your cap", err)
+        self.assertNotIn("lease_budget_eur", err)
+        self.assertNothingOrdered()
+        code, _out, err = self.order("--purpose", "docker-host", "--min-cores", "6", "--max-hourly-eur", "0.2", "--yes")
+        self.assertEqual(code, 4)
+        self.assertIn("lease_budget_eur", err)
+        self.assertNothingOrdered()
+
+    def test_a_cap_that_is_not_a_positive_number_is_exit_2(self):
+        for bad in ("0", "-1", "nan", "inf", "abc"):
+            code, _out, err = self.order("--purpose", "docker-host", "--max-hourly-eur", bad, "--yes")
+            self.assertEqual(code, 2, (bad, err))
+        self.assertNothingOrdered()
+
+    def test_the_cap_is_for_elastic_metal_only(self):
+        code, _out, err = self.lease("create", "--run", self.run_id, "--kind", "apple-silicon", "--max-hourly-eur", "0.5", "--yes")
+        self.assertEqual(code, 2, err)
+        self.assertIn("elastic-metal", err)
+        self.assertNothingOrdered()
+
+
+class Floors(SizedBase):
+    def test_min_cores_and_memory_raise_the_floor_and_a_value_below_the_purpose_floor_is_exit_2(self):
+        code, shown, err = self.picked("--purpose", "docker-host", "--min-cores", "8")
+        self.assertEqual((code, shown["chosen"]["name"]), (0, "SZ-8C32G-SSD"), err)
+        code, shown, err = self.picked("--purpose", "docker-host", "--min-memory-gb", "64")
+        self.assertEqual((code, shown["chosen"]["name"]), (0, "SZ-8C64G-NVME"), err)
+        code, shown, err = self.picked("--purpose", "docker-host", "--min-threads", "24")
+        self.assertEqual((code, shown["chosen"]["name"]), (0, "SZ-16C64G-NVME"), err)
+        code, out, err = self.order("--purpose", "docker-host", "--min-cores", "8", "--yes")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.record()["offer"], "SZ-8C32G-SSD")
+        for argv in (("--purpose", "docker-host", "--min-cores", "3"), ("--purpose", "docker-host", "--min-memory-gb", "8"),
+                     ("--purpose", "android", "--min-cores", "5"), ("--purpose", "android", "--min-memory-gb", "31"),
+                     ("--purpose", "docker-host", "--with-android", "--min-cores", "3"), ("--purpose", "docker-host", "--with-android", "--min-memory-gb", "16"),
+                     ("--purpose", "docker-host", "--with-android", "--min-threads", "6"), ("--purpose", "docker-host", "--min-threads", "-1")):
+            code, _out, err = self.lease("offers", "--zone", "fr-par-2", *argv)
+            self.assertEqual(code, 2, (argv, err))
+            self.assertIn("floor", err, argv)
+            code, _out, err = self.order(*argv, "--yes")
+            self.assertEqual(code, 2, (argv, err))
+        self.assertEqual(len(self.posts()), 1)                                                       # only the one create above
+
+    def test_the_raised_floor_is_in_the_refusal_when_nothing_has_it(self):
+        code, _out, err = self.order("--purpose", "docker-host", "--min-cores", "64", "--yes")
+        self.assertEqual(code, 4, err)
+        self.assertIn("64 cores", err)
+        self.assertNothingOrdered()
+
+    def test_without_the_new_flags_the_docker_host_pick_is_unchanged(self):
+        self.assertEqual(lease.PURPOSE_MINIMUMS["docker-host"], Minimums(cpus=4, memory_gb=16))
+        self.assertEqual(lease.PURPOSE_MINIMUMS["android"], Minimums())
+        code, shown, err = self.picked("--purpose", "docker-host")
+        self.assertEqual((code, shown["chosen"]["name"]), (0, "SZ-4C16G-SSD"), err)
+        self.assertEqual(set(shown), {"chosen", "offers", "errors"})                                 # no new key without a new option
+        code, out, err = self.order("--purpose", "docker-host", "--yes")
+        self.assertEqual(code, 0, err)
+        rec = self.record()
+        self.assertEqual((rec["offer"], rec["surface"], rec["purpose"], rec["engine"]), ("SZ-4C16G-SSD", "security", "docker-host", "ssh"))
+        for key in ("android", "licence_plan_shown", "licence_sha256"):
+            self.assertNotIn(key, rec)
+        self.assertNotIn("price cap", out)
+        self.assertNotIn("licence", out.lower())
+
+
+class HookTable(unittest.TestCase):
+    def test_hook_table_still_treats_create_as_the_consent_step_with_the_new_flags(self):
+        import guard
+        argvs = (["create", "--run", "R", "--purpose", "docker-host", "--with-android", "--yes"],
+                 ["--root", ".", "create", "--run", "R", "--purpose", "docker-host", "--with-android", "--max-hourly-eur", "0.2", "--yes"],
+                 ["create", "--run", "R", "--purpose", "docker-host", "--min-cores", "6", "--min-memory-gb", "24", "--min-threads", "12", "--yes"])
+        for args in argvs:
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertTrue(lease.build_parser().parse_args(args).yes, args)
+            command = "python3 lease.py " + " ".join(args)
+            out = guard.decide({"tool_name": "Bash", "tool_input": {"command": command}})
+            self.assertEqual(out and out["hookSpecificOutput"]["permissionDecision"], "ask", command)
+        quiet = (["create", "--run", "R", "--purpose", "docker-host", "--with-android", "--max-hourly-eur", "0.2"], ["offers", "--purpose", "docker-host", "--with-android"])
+        for args in quiet:
+            with contextlib.redirect_stderr(io.StringIO()):
+                lease.build_parser().parse_args(args)
+            self.assertIsNone(guard.decide({"tool_name": "Bash", "tool_input": {"command": "python3 lease.py " + " ".join(args)}}), args)
+        self.assertEqual(guard.CONSENT["lease.py"], {"create", "forget"})
+
+
 def pin_assignment_problems(text, pins):
     """The `NAME='value'` lines of the script that disagree with the lock entry: each variable is checked against its own package (a swap of two values is a problem),
     and a line that is commented out or missing is one too."""
