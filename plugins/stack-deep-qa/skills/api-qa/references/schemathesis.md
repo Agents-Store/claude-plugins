@@ -115,6 +115,11 @@ in the line it prints:
   ones, `rate_limited` the 429 ones. When the NDJSON carries no such case (a run without `--peers`, or a Schemathesis version that
   does not record the peer requests of passing cases) the field is `null` and `peers_note` says "not recorded": the cross-role
   check may have run and cannot be counted, which is not the same as 0.
+- **A replay under rate limiting is not a "not reproduced".** A seeded `schemathesis` run (every `argv` replay of a candidate carries
+  `--seed`) also prints `verdict`, `counts_as_attempt` and `failure_recorded`. With 25 % or more of its answers 429 the verdict is
+  `inconclusive: rate limited` and `counts_as_attempt` is `false`: a replay that did not fail again may only have been refused. Run it
+  again alone, with a lower rate or later. `failure_recorded` says whether a check failed in that run anyway (still evidence, but the
+  attempt is not counted either way). Below 25 % the verdict is `reproduced` or `not reproduced` and the attempt counts.
 - Only Schemathesis has the tally; the CATS and Hurl results carry none.
 - The thresholds (10 % here, 25 % for a replay) are first guesses; Task 16 calibrates them.
 

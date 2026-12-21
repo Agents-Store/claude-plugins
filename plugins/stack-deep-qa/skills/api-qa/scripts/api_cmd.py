@@ -606,13 +606,18 @@ def cmd_schemathesis(args: argparse.Namespace, root: Path, environ: Mapping[str,
 
 def _schemathesis_summary(args: argparse.Namespace):
     """The tally a Schemathesis run prints when it ends (`answers` and `coverage`, read from the NDJSON of its own folder), so the
-    share of 429 is in the result and not only in `run.log`."""
+    share of 429 is in the result and not only in `run.log`. A seeded run is a replay, and it also prints `verdict`,
+    `counts_as_attempt` and `failure_recorded` (`api_results.replay_verdict`): a replay that was mostly answered 429 is
+    `inconclusive: rate limited` and no attempt, never a "not reproduced"."""
     def summary(folder: Path) -> Dict[str, object]:
         import api_results                          # imported here: api_results imports this module for the Hurl gate
         found = api_results.answer_tally(folder)
         if found is None:
             return {}
-        return {"answers": found["answers"], "coverage": found["coverage"]}
+        out: Dict[str, object] = {"answers": found["answers"], "coverage": found["coverage"]}
+        if args.seed is not None:
+            out.update(api_results.replay_verdict(found["answers"], found["failed"]))
+        return out
     return summary
 
 

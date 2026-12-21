@@ -783,6 +783,22 @@ class AnswerTally(Base):
             self.assertIsNone(answers["peers"])
             self.assertIn("not recorded", answers["peers_note"])                  # null with a reason, never a silent 0
 
+    def test_a_replay_with_many_429_is_inconclusive_and_not_an_attempt(self):
+        def share(limited, total):
+            return {"total": total, "rate_limited": limited, "rate_limited_share": round(limited / total, 4) if total else None}
+        got = api_results.replay_verdict(share(4, 10), failed=False)
+        self.assertEqual(got, {"verdict": "inconclusive: rate limited", "counts_as_attempt": False, "failure_recorded": False})
+        got = api_results.replay_verdict(share(0, 10), failed=False)
+        self.assertEqual(got, {"verdict": "not reproduced", "counts_as_attempt": True, "failure_recorded": False})
+        got = api_results.replay_verdict(share(0, 10), failed=True)
+        self.assertEqual((got["verdict"], got["counts_as_attempt"]), ("reproduced", True))
+        self.assertEqual(api_results.replay_verdict(share(1, 4), False)["verdict"], "inconclusive: rate limited")   # 25 % is the line
+        self.assertEqual(api_results.replay_verdict(share(24, 100), False)["verdict"], "not reproduced")
+        again = api_results.replay_verdict(share(5, 10), failed=True)                # a failure under rate limiting is still reported
+        self.assertEqual((again["verdict"], again["counts_as_attempt"], again["failure_recorded"]),
+                         ("inconclusive: rate limited", False, True))
+        self.assertEqual(api_results.replay_verdict(share(0, 0), False)["verdict"], "not reproduced")   # no answer, no share: not a 429 finding
+
     def test_a_peer_that_was_never_answered_is_not_counted_as_sent(self):
         lines = (FIX / "schemathesis/events-rate-limited.ndjson").read_text().splitlines()
         last = json.loads(lines[-1])

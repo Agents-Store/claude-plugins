@@ -127,6 +127,10 @@ A `cats` candidate replays as `cats ... --paths <its path>` (only CATS has its f
 also replays as the seeded `schemathesis` command, which compares both peers itself. A role-matrix candidate (step 8) replays as
 `role_matrix.py check` for its cell; it prints `{"reproduced": ...}` (and `completed`) instead of a tool folder.
 
+A seeded `schemathesis` replay prints `verdict`, `counts_as_attempt` and `failure_recorded` with its tally. At 25 % of 429 or more the
+verdict is `inconclusive: rate limited` and `counts_as_attempt` is `false`: the target refused the replay, so it proves neither a
+reproduction nor a non-reproduction. Run it again alone or later.
+
 8. **Role matrix.** What Schemathesis' BOLA check cannot say: writes, several roles, anonymous. Build the matrix from the OpenAPI
    document and the roles of `scope.yml`, record who owns which object, then send the cells. Every cell is one guarded Hurl run;
    an anonymous cell sends no credential. Write cells run only with `--writes` and only against the run's own sandbox, each followed by a

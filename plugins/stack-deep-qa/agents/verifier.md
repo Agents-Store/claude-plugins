@@ -145,6 +145,11 @@ python3 "$SKILLS/api-qa/scripts/api_results.py" --root "$ROOT" candidates --run 
   The example reads a Schemathesis run; use `--tool cats` when the argv is a `cats` command. Exit 5 (no output could be read) is a tool problem, not a
   reproduction.
 
+  A seeded `schemathesis` replay also prints `verdict`, `counts_as_attempt` and `failure_recorded`. When `counts_as_attempt` is `false` (the verdict is
+  `inconclusive: rate limited`: a quarter or more of the answers were 429) the attempt is not counted in `--attempts`, as a reproduction or as a
+  non-reproduction: the target refused the replay. Run it again once, alone and after a pause; when it is inconclusive again report the
+  candidate under `blocked` with that reason. Never store a "0 of N" that includes such an attempt.
+
 - A role-matrix candidate (it has a `cell`; `bola`, `bfla` or `ignored-auth` from `role_matrix.py run`) also has an `argv` replay, and it is
   `role_matrix.py check`: it sends the actor's request and the owner's again, and a write cell carries `--writes`. A write cell has an
   existence check: the owner's read of the object is sent first, and the actor's write only when that read is 2xx. Run it through

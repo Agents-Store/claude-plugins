@@ -284,6 +284,42 @@ class Api(ApiBase):
         rc, printed, err = self.run_writing((PLUGIN / "tests/fixtures/schemathesis/events.ndjson").read_text())
         self.assertEqual((rc, printed["coverage"], printed["answers"]["rate_limited"], err), (0, "full", 0, ""))
 
+    @staticmethod
+    def answers_of(statuses, failing=False):
+        """One scenario of the demo notes API with one answer per status; the first fails `not_a_server_error` when `failing`."""
+        cases, checks, interactions = {}, {}, {}
+        for n, status in enumerate(statuses):
+            cid = "r%02d" % n
+            cases[cid] = {"value": {"method": "GET", "path": "/notes/{id}", "id": cid}, "is_probe": False}
+            checks[cid] = [{"name": "not_a_server_error", "status": "failure" if failing and n == 0 else "success"}]
+            interactions[cid] = {"request": {"method": "GET", "uri": "http://shop.example.test/notes/%d" % n},
+                                 "response": {"status_code": status}}
+        scenario = {"ScenarioFinished": {"phase": "fuzzing", "label": "GET /notes/{id}", "status": "failure" if failing else "success",
+                                         "recorder": {"label": "GET /notes/{id}", "cases": cases, "checks": checks,
+                                                      "interactions": interactions}}}
+        return json.dumps({"Initialize": {"seed": 42}}) + "\n" + json.dumps(scenario) + "\n"
+
+    def test_a_seeded_replay_under_rate_limiting_is_inconclusive_and_not_an_attempt(self):
+        rc, printed, err = self.run_writing(self.answers_of([200, 429, 429, 200, 429, 429, 200, 200, 200, 200]), "--seed", "42")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(printed["verdict"], "inconclusive: rate limited")
+        self.assertIs(printed["counts_as_attempt"], False)
+        self.assertEqual(printed["answers"]["rate_limited"], 4)
+        self.assertIn("429", err)
+
+    def test_a_seeded_replay_that_was_answered_counts_and_says_whether_it_failed_again(self):
+        rc, printed, err = self.run_writing(self.answers_of([200] * 10), "--seed", "42")
+        self.assertEqual((printed["verdict"], printed["counts_as_attempt"], printed["failure_recorded"], err),
+                         ("not reproduced", True, False, ""))
+        rc, printed, err = self.run_writing(self.answers_of([500] + [200] * 9, failing=True), "--seed", "42")
+        self.assertEqual((printed["verdict"], printed["counts_as_attempt"], printed["failure_recorded"]), ("reproduced", True, True))
+
+    def test_a_run_without_a_seed_is_no_replay_and_prints_no_verdict(self):
+        rc, printed, err = self.run_writing(self.answers_of([429] * 5 + [200] * 5))
+        self.assertNotIn("verdict", printed)
+        self.assertNotIn("counts_as_attempt", printed)
+        self.assertEqual(printed["coverage"], "reduced")
+
     def test_a_run_that_wrote_no_ndjson_prints_no_tally(self):
         rc, printed, err = self.run_writing(None)
         self.assertEqual((rc, err), (0, ""))
