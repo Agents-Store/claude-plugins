@@ -2482,6 +2482,31 @@ class HttpClients(unittest.TestCase):
         self.assertEqual(read(NOTES, "a\\=b==c"), "observe")                                            # an escaped separator belongs to the name: `a=b` is the query name
         self.assertEqual(read(NOTES, "a\\==b"), "mutate")                                              # `a=` then `=b`: the first separator is a plain `=`
 
+    def test_a_url_scheme_that_carries_a_command_needs_mutate(self):                      # `gopher://host:6379/_FLUSHALL` and `dict://host/flushall` are writes whatever the flags say
+        for url in ("gopher://localhost:6379/_FLUSHALL", "dict://localhost:6379/flushall", "smtp://localhost:25/", "imap://localhost/INBOX", "telnet://localhost:23", "tftp://localhost/x",
+                    "GOPHER://localhost:6379/_x", "ldap://localhost/dc=x", "smb://localhost/share", "sftp://localhost/x", "mqtt://localhost/t", "rtsp://localhost/s"):
+            for client in ("curl", "wget"):
+                self.assertEqual(required_class([client, url]), "mutate", (client, url))
+                self.assertEqual(required_class([client, "-I", "-s", url]), "mutate", (client, url))
+                self.assertEqual(tools.http_client_class([url], client), "mutate", (client, url))
+            self.assertEqual(required_class(["curl", "--url=" + url]), "mutate", url)
+            self.assertEqual(required_class(["curl", "-G", "-X", "GET", "--url", url]), "mutate", url)
+            self.assertEqual(required_class(["curl", NOTES, "--next", url]), "mutate", url)
+            self.assertEqual(required_class(["env", "A=1", "curl", url]), "mutate", url)
+            self.assertEqual(required_class(["bash", "-c", "curl -s %s" % url]), "mutate", url)       # the string of a shell is read like the argv
+
+    def test_a_file_url_in_a_client_needs_mutate_too(self):
+        self.assertEqual(required_class(["curl", "file:///tmp/x"]), "mutate")
+        self.assertEqual(required_class(["curl", "FILE:///tmp/x"]), "mutate")
+
+    def test_the_web_schemes_and_a_proxy_scheme_stay_observe(self):
+        for url in (NOTES, "https://localhost:8443/", "HTTP://localhost/", "ftp://localhost/a", "ftps://localhost/a", "ws://localhost:8080/s", "wss://localhost/s", "localhost:8080/notes/1"):
+            for client in ("curl", "wget"):
+                self.assertEqual(required_class([client, url]), "observe", (client, url))
+        for words in (["-x", "socks5://localhost:1080"], ["--proxy", "socks5h://localhost:1080"], ["--proxy=socks5://localhost:1080"], ["-xsocks5://localhost:1080"], ["--preproxy", "socks5://localhost:1080"]):
+            self.assertEqual(self.curl(*words, NOTES), "observe", words)                   # the scheme of a proxy names how to reach the host, not a command to run
+        self.assertEqual(self.curl("-x", "socks5://localhost:1080", "gopher://localhost:6379/_x"), "mutate")
+
     def test_a_url_stays_a_url_for_the_floor(self):
         for argv in (["curl", "https://nmap.example.test/nuclei"], ["curl", "-u=https://nmap.example.test/", "x"]):
             self.assertEqual(required_class(argv), "observe", argv)               # the reader names a client; the URL still names no scanner

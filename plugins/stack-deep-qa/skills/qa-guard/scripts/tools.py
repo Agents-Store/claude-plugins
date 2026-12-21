@@ -2436,10 +2436,43 @@ def _httpie_class(args: Sequence[str]) -> str:
     return "mutate" if any(_httpie_item(item) == "data" for item in items) else "observe"
 
 
+_WEB_SCHEMES = frozenset(("http", "https", "ftp", "ftps", "ws", "wss"))
+_SCHEME_IN_WORD_RE = re.compile(r"(?<![A-Za-z0-9+.-])([A-Za-z][A-Za-z0-9+.-]*)://")
+_FILE_SCHEME_RE = re.compile(r"(?:^|=)file:", re.IGNORECASE)          # curl reads `file:/path` and `file:///path`; the word starts with it, or follows `--url=`
+_CLIENT_PROXY_FLAGS = frozenset(("-x", "--proxy", "--preproxy", "--proxy1.0"))
+
+
+def _carries_command_scheme(args: Sequence[str]) -> bool:
+    """Whether a word of the words after `curl` or `wget` is a URL of a scheme that is not http, https, ftp, ftps, ws or wss (`gopher://`, `dict://`, `smtp://`, `imap://`, `telnet://`, `tftp://`,
+    `ldap://`, `smb://`, `sftp://`, `file:`): the URL itself carries the payload (`gopher://host:6379/_FLUSHALL` sends the bytes after `_`, `dict://host/flushall` a command), whatever the flags say.
+    The value of a proxy option (`-x socks5://host:1080`) names how to reach the host and is not read. A lower-case match; a scheme is read anywhere in a word (`--url=gopher://...`). Linear."""
+    count = len(args)
+    i = 0
+    while i < count:
+        word = args[i]
+        i += 1
+        lowered = word.lower()
+        if lowered in _CLIENT_PROXY_FLAGS:
+            i += 1                                     # the proxy's own value
+            continue
+        if lowered.startswith(("--proxy=", "--preproxy=", "--proxy1.0=")):
+            continue
+        if lowered.startswith("-x") and "://" in word:
+            continue                                   # `-xsocks5://host:1080`
+        if _FILE_SCHEME_RE.search(word):
+            return True
+        for found in _SCHEME_IN_WORD_RE.finditer(word):
+            if found.group(1).lower() not in _WEB_SCHEMES:
+                return True
+    return False
+
+
 def http_client_class(words: Sequence[str], program: str = "curl") -> str:
     """The least class of an HTTP client command, from the words after the program (`program` is `curl`, `wget`, `http`, `https`, `xh` or `httpie`, as `_base` names it): `observe` for a read, `mutate` for a write method, a body,
     a configuration file and anything the reader cannot read (an option with no value, a lone shell metacharacter, an option of the httpie family nobody listed). The readers are `_curl_class`, `_wget_class` and `_httpie_class`. Linear."""
     args = [str(word) for word in words]
+    if program in ("curl", "wget") and _carries_command_scheme(args):
+        return "mutate"
     if program == "curl":
         return _curl_class(args)
     if program == "wget":

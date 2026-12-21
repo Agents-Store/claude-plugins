@@ -1584,6 +1584,16 @@ class HttpClientGate(GateHelpers):
         self.assertEqual(self.gate(["http", "PUT", self.NOTES], "observe")["required_class"], "mutate")
         self.assertIsNone(self.gate(["http", self.NOTES, "a==b"], "observe"))
 
+    def test_a_url_scheme_that_carries_a_command_is_refused_at_observe(self):          # fix round 1, I-1: `gopher://host:6379/_FLUSHALL` is a write whatever the flags say
+        for url in ("gopher://localhost:6379/_FLUSHALL", "dict://localhost:6379/flushall", "smtp://localhost:25/", "imap://localhost/INBOX", "telnet://localhost:23", "tftp://localhost/x"):
+            for client in ("curl", "wget"):
+                refusal = self.gate([client, url], "observe")
+                self.assertEqual((refusal["reason"], refusal["required_class"]), ("class-too-low", "mutate"), (client, url))
+            refusal = self.gate(["curl", "-s", "-I", "-X", "GET", url], "observe")
+            self.assertEqual(refusal["reason"], "class-too-low", url)
+        for url in (self.NOTES, "https://localhost:8443/", "ftp://localhost/a", "wss://localhost/s"):
+            self.assertIsNone(self.gate(["curl", "-s", url], "observe"), url)
+
     def test_a_wrong_method_probe_at_a_production_target_needs_a_class_above_observe(self):    # ruling D1
         prod = "https://shop.example.test/notes/1"
         refusal = self.gate(["curl", "-X", "DELETE", prod], "observe", target="https://shop.example.test/")
@@ -1610,12 +1620,13 @@ class UrlSchemeGate(GateHelpers):
 
     def test_a_file_url_is_data_for_a_program_that_is_no_http_client(self):          # the MCP probes pass a `file://` URI as a tool argument
         self.assertIsNone(self.gate([sys.executable, "-c", "pass", "file:///tmp/x"], "observe"))
-        self.assertEqual(self.gate(["ssh", "demo-host", "curl file:///tmp/x"], "observe")["argument_reason"], "unsupported-scheme")
+        self.assertEqual(self.gate(["ssh", "demo-host", "curl file:///tmp/x"], "mutate")["argument_reason"], "unsupported-scheme")          # `curl file:` is a write class since round 1: the scheme refusal shows at `mutate`
+        self.assertEqual(self.gate(["curl", "file:///tmp/x"], "observe")["reason"], "class-too-low")
         self.assertEqual(self.gate(["xh", "file:///tmp/x"], "observe")["argument_reason"], "unsupported-scheme")
 
     def test_a_file_url_is_refused(self):
         for aimed in ("file:///etc/passwd", "FILE:///tmp/x", "--url=file:///tmp/x", "-xfile://localhost/tmp/x", "file://localhost/tmp/x"):
-            refusal = self.gate(["curl", aimed], "observe")
+            refusal = self.gate(["curl", aimed], "mutate")
             self.assertEqual((refusal["reason"], refusal["argument_reason"]), ("argv-out-of-scope", "unsupported-scheme"), aimed)
 
     def test_a_scheme_without_a_host_names_no_host(self):                          # a local socket or an empty authority reaches no network host: nothing to judge, and `file://` is the one refused

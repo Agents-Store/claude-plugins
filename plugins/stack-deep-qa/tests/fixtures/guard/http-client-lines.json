@@ -19,6 +19,9 @@
     {"argv": ["xh", "DELETE", "http://localhost:8080/notes/1"], "class": "mutate"},
     {"argv": ["echo", "http", "PUT", "done"], "class": null},
     {"argv": ["ssh", "demo-host", "curl -X PUT http://localhost:8080/notes/1"], "class": "mutate"},
-    {"argv": ["docker", "run", "--rm", "curlimages/curl:8.5.0", "-d", "a=b", "http://localhost:8080/notes"], "class": "mutate"}
+    {"argv": ["docker", "run", "--rm", "curlimages/curl:8.5.0", "-d", "a=b", "http://localhost:8080/notes"], "class": "mutate"},
+    {"argv": ["curl", "gopher://localhost:6379/_FLUSHALL"], "class": "mutate"},
+    {"argv": ["curl", "-s", "dict://localhost:6379/flushall"], "class": "mutate"},
+    {"argv": ["curl", "-x", "socks5://localhost:1080", "http://localhost:8080/notes/1"], "class": "observe"}
   ]
 }
