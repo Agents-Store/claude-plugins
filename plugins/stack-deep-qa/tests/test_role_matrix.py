@@ -762,6 +762,70 @@ class Judging(Running):
         self.assertEqual(self.results()["counts"]["failed"], 1)
 
 
+class RateLimited(Running):
+    """HTTP 429 is the target's rate limit, not an access decision: whoever got it, the cell cannot be judged."""
+    REASON = "the target rate-limited the request: run again alone or later; this is not a denial"
+
+    def test_an_actor_429_is_inconclusive_not_ok_in_the_matrix(self):
+        self.target.served[("GET", "/orders/1001", "bob")] = 429                    # was `ok`: a false pass
+        self.target.served[("GET", "/orders/1001", None)] = 429
+        code, summary = self.run_cells()
+        self.assertEqual(code, 0, summary)
+        for actor in ("bob", "anonymous"):
+            row = self.rows(operation="GET /orders/{id}", actor=actor, owner="alice")[0]
+            self.assertEqual(row["outcome"], "inconclusive", row)
+            self.assertEqual(row["reason"], self.REASON)
+            self.assertEqual(row["status"], 429)
+        self.assertEqual(self.candidates(), [])
+        self.assertEqual(self.rows(operation="GET /orders/{id}", actor="bob", owner="bob")[0]["outcome"], "ok")   # the other cells are judged
+
+    def test_an_owner_429_names_the_rate_limit_not_the_role(self):
+        self.target.served[("GET", "/orders/1001", "alice")] = 429
+        self.target.served[("GET", "/orders/1001", "bob")] = 200                    # would look like a leak
+        code, summary = self.run_cells()
+        self.assertEqual(code, 0, summary)
+        for actor in ("alice", "bob", "anonymous"):
+            row = self.rows(operation="GET /orders/{id}", actor=actor, owner="alice")[0]
+            self.assertEqual(row["outcome"], "inconclusive", row)
+            self.assertIn("rate-limited", row["reason"])
+            self.assertNotIn("the role may not perform", row["reason"])
+            self.assertNotIn("did not succeed", row["reason"])
+        self.assertEqual([c for c in self.candidates() if c["route"] == "GET /orders/{id}" and c["owner"] == "alice"], [])
+
+    def test_a_cell_that_expects_allow_and_got_429_is_rate_limited_not_a_mismatch(self):
+        self.own("bob", "GET /notes/{id}", "7")                                     # an operation with optional authentication
+        self.target.served[("GET", "/notes/7", "alice")] = 429
+        code, _ = self.run_cells()
+        self.assertEqual(code, 0)
+        row = self.rows(operation="GET /notes/{id}", actor="alice", owner="bob")[0]
+        self.assertEqual((row["outcome"], row["reason"]), ("inconclusive", self.REASON))
+
+
+class JudgingRates(unittest.TestCase):
+    """`judge` and `judge_write`: a 429 from the owner, the actor or the existence read comes first, over every other reason."""
+    REASON = "the target rate-limited the request: run again alone or later; this is not a denial"
+    deny = {"actor": "bob", "owner": "alice", "expect": "deny"}
+    own = {"actor": "alice", "owner": "alice", "expect": "allow"}
+
+    def test_a_read_answered_429_by_either_side_is_inconclusive(self):
+        for cell, status, owner in ((self.deny, 429, 200), (self.deny, 200, 429), (self.deny, 429, 429), (self.own, 429, None),
+                                    (dict(self.deny, expect="allow"), 429, 200)):
+            self.assertEqual(role_matrix.judge(cell, status, owner), ("inconclusive", self.REASON), (cell, status, owner))
+        self.assertEqual(role_matrix.judge(self.own, 429, None, needs_body=True)[1], self.REASON)         # over the body hint too
+
+    def test_a_write_answered_429_or_after_a_429_existence_read_is_inconclusive(self):
+        for status, existence in ((429, 200), (200, 429), (204, 429), (429, 404)):
+            self.assertEqual(role_matrix.judge_write(self.deny, status, existence, True), ("inconclusive", self.REASON), (status, existence))
+        self.assertEqual(role_matrix.judge_write(self.deny, 429, None, False), ("inconclusive", self.REASON))
+        self.assertEqual(role_matrix.judge_write(self.deny, 429, 200, True, needs_body=True)[1], self.REASON)
+        self.assertEqual(role_matrix.judge_write(dict(self.deny, expect="allow"), 429, 200, True), ("inconclusive", self.REASON))
+
+    def test_every_other_answer_is_judged_as_before(self):
+        self.assertEqual(role_matrix.judge(self.deny, 403, 200)[0], "ok")
+        self.assertEqual(role_matrix.judge(self.deny, 200, 200)[0], "leak")
+        self.assertIn("gone before the request", role_matrix.judge_write(self.deny, 204, 404, True)[1])
+
+
 class Rerunning(Running):
     """A rerun that sent nothing, or could not judge, never erases an earlier judgement."""
 
@@ -1529,6 +1593,62 @@ class WriteChecks(NotesApi):
         self.assertIs(result["existence_checked"], False)
         self.assertEqual([e[1] for e in self.target.events if e[0] == "hurl"], ["DELETE", "DELETE"])
 
+
+
+class RateLimitedWrites(NotesApi):
+    """A write group and a write check under a rate limit: nothing is called gone, denied or reproduced on a 429."""
+    REASON = "the target rate-limited the request: run again alone or later; this is not a denial"
+    check = WriteChecks.check
+
+    def test_an_existence_read_answered_429_names_the_rate_limit_not_a_missing_object(self):
+        self.target.served[("GET", "/notes/n1", "alice")] = 429
+        code, summary = self.run_group("bob")
+        self.assertEqual(code, 0, summary)
+        row = self.rows(cell=self.delete_cell("bob"))[0]
+        self.assertEqual((row["outcome"], row["reason"], row["owner_status"]), ("inconclusive", self.REASON, 429))
+        self.assertNotIn("missing", row["reason"])
+        self.assertEqual(self.sent("DELETE", "/notes/n1", "bob"), [])               # nothing is sent while the object cannot be read
+
+    def test_a_foreign_write_answered_429_is_inconclusive_and_no_denial(self):
+        self.target.served[("DELETE", "/notes/n1", "bob")] = 429
+        code, summary = self.run_group("bob")
+        self.assertEqual(code, 0, summary)
+        row = self.rows(cell=self.delete_cell("bob"))[0]
+        self.assertEqual((row["outcome"], row["reason"], row["status"]), ("inconclusive", self.REASON, 429))
+        self.assertEqual(self.candidates(), [])
+
+    def test_the_owner_write_answered_429_is_inconclusive(self):
+        self.target.served[("DELETE", "/notes/n1", "alice")] = 429
+        code, summary = self.run_group("bob")
+        self.assertEqual(code, 0, summary)
+        self.assertEqual(self.rows(cell=self.delete_cell("alice"))[0]["reason"], self.REASON)
+
+    def test_check_with_an_existence_read_answered_429_says_rate_limited_not_object_missing(self):
+        self.target.served[("DELETE", "/notes/n1", "bob")] = 204
+        self.target.served[("GET", "/notes/n1", "alice")] = 429
+        code, result = self.check("--writes")
+        self.assertEqual(code, 0, result)
+        self.assertFalse(result["reproduced"])
+        self.assertFalse(result["completed"])                                        # neither reproduced nor refuted: no attempt
+        self.assertIn("rate-limited", result["reason"])
+        self.assertNotIn("object missing", result["reason"])
+        self.assertEqual(self.sent("DELETE", "/notes/n1"), [])
+
+    def test_check_with_an_actor_429_is_not_a_non_reproduction(self):
+        self.target.served[("DELETE", "/notes/n1", "bob")] = 429
+        code, result = self.check("--writes")
+        self.assertEqual((code, result["reproduced"], result["completed"]), (0, False, False))
+        self.assertIn("rate-limited", result["reason"])
+
+    def test_a_read_check_with_a_429_from_the_actor_or_the_owner_does_not_complete(self):
+        for who in ("bob", "alice"):
+            self.target.served.clear()
+            self.target.served[("GET", "/notes/n1", "bob")] = 200
+            self.target.served[("GET", "/notes/n1", who)] = 429
+            cell = self.cell("GET /notes/{id}", "bob", "alice")
+            code, result = self.check(cell=cell)
+            self.assertEqual((code, result["reproduced"], result["completed"]), (0, False, False), who)
+            self.assertIn("rate-limited", result["reason"])
 
 
 class Bodies(NotesApi):

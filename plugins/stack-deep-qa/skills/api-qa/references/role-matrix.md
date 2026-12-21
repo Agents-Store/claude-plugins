@@ -62,7 +62,13 @@ no `--role` and no secrets file.
   existence check did not return 2xx (the reason says "the object was gone before the request" and names the missing object),
   and the write is not sent. A 404 or 410 from the actor is a denial (`ok`) only when the existence check passed immediately
   before. An object with no read operation has no existence check: its foreign write is `leak` on a 2xx and `ok` on another
-  refusal, but stays `inconclusive` on a 404 or 410, never `ok`, because the object may never have been there.
+  refusal, but stays `inconclusive` on a 404 or 410, never `ok`, because the object may never have been there. **HTTP 429** is the
+  target's rate limit, no access decision: a cell whose actor, owner or existence read was answered 429 is `inconclusive` with the
+  reason "the target rate-limited the request: run again alone or later; this is not a denial", for a read, a foreign write and an
+  owner's own cell alike, and that reason comes before every other (the role "may not perform it", the owner "did not succeed", the
+  object "was gone"). So a 429 is never `ok` and never a leak; run the cell again alone, with `--cell`, or later. `ok`: the answer is
+  what `expect` says. `failed`: no response. `blocked`: the guard refused an earlier cell of the class (the first guard code ends the
+  exit code). `skipped`: a write cell that may not run.
 - **Bodies.** `--body OPERATION_ID=FILE` (repeatable, one per operation, on `run` and `check`) sends a JSON body with every cell of
   that write operation, the owner's and the foreign ones. The operation id is the one `show` lists (`PUT /notes/{id}`). The file is
   a JSON object or array of at most 64 KiB inside the run folder (`.deep-qa/runs/<run>/`; a link that leads out does not count),
@@ -79,8 +85,7 @@ no `--role` and no secrets file.
   with `own`". Inside one write group the existence check before each foreign write decides whether the object is still there.
   Between groups run `own` again for the owners of the next group (an `own` clears only that owner's flag); a rerun that sent nothing
   keeps the earlier row. So a full `run --writes` sends the first write group only: run the others with `--cell` after `own`.
-  `check` is never refused for a stale owner: its own existence check says whether the object is there. `ok`: the answer is what `expect` says. `failed`: no response. `blocked`: the guard refused
-  an earlier cell of the class (the first guard code ends the exit code). `skipped`: a write cell that may not run.
+  `check` is never refused for a stale owner: its own existence check says whether the object is there.
 - **Candidates.** `candidates/api-matrix.json`, `API-` ids built as the other importers build them, oracle `bola` (a read), `bfla` (a
   write, CWE-285) or `ignored-auth` (anonymous). Evidence under `evidence/api/role-matrix/`: the owner's and the actor's status and a
   masked excerpt of at most 2000 characters of each response (for a write, the "owner" is the existence read). Without `--body` a
@@ -104,7 +109,10 @@ later answer is evidence only (`existence_status`, `existence_checked` and `owne
 is not 2xx, nothing is sent to the object: `reproduced` is false, `completed` is false and `reason` starts with "object
 missing" (record the owner ids again with `own`; that is not a non-reproduction). An object with no read operation has no
 existence check (`existence_checked` is false). `completed` is false when a request got no response or the guard did not run it:
-that is not an attempt. A write cell needs
+that is not an attempt. **A 429 is no attempt either**: when the existence read, the actor's request or (for a read cell) the owner's
+request is answered 429, `reproduced` is false, `completed` is false and `reason` is "the target rate-limited the request: run again
+alone or later; this is not a denial", never "object missing"; a write check's owner step is evidence only, so a 429 there changes
+nothing. A write cell needs
 `--writes` and the run's own sandbox (exit 4 otherwise) and is followed by a reset after each request. The owner's own cell and a
 cell that expects `allow` are refused (exit 2), and so is a cell whose candidate recorded another request than the matrix derives
 now (`own` recorded the owner's id again): run the cell again with `run --cell`, then check it. Every path after the first request

@@ -25,8 +25,9 @@ stale after a reset is not sent (`skipped`).
   anonymous actor.
 - `inconclusive`: the owner's own request did not succeed (the role may not perform the operation, or the id is wrong), the
   object was gone before a foreign write (its existence check was not 2xx), a write was rejected as invalid (400 or 422) with no
-  body, or an operation with no security requirement (public, or optional authentication) answered an actor with a non-2xx.
-  Never a candidate.
+  body, an operation with no security requirement (public, or optional authentication) answered an actor with a non-2xx, or
+  the target rate-limited a request of the cell (HTTP 429 from the actor, the owner or the existence read: "run again alone or
+  later; this is not a denial", which comes before every other reason). Never a candidate.
 - `ok`: the answer is what `expect` says. `failed`: no response. `blocked`: the guard refused an earlier cell of the class.
   `skipped`: a write cell that may not run here.
 
@@ -585,7 +586,11 @@ def judge(cell: Mapping[str, Any], status: Optional[int], owner_status: Optional
     otherwise; with `expect` `allow` (the operation has no security
     requirement, so the cell may be public or take optional authentication) a 2xx is `ok` and any other answer is
     `inconclusive`, never a candidate. `needs_body` is true for a write cell that was sent with no body: an owner's own request that
-    was rejected as invalid (400 or 422) then says to give one."""
+    was rejected as invalid (400 or 422) then says to give one. HTTP 429, from the actor or the owner, is the target's rate limit and
+    no access decision: the cell is `inconclusive` for that reason, which comes before every other (a 429 is not "a denial", not "the
+    role may not perform it", not "the owner failed")."""
+    if status == RATE_LIMITED or owner_status == RATE_LIMITED:
+        return "inconclusive", RATE_LIMITED_REASON
     if cell["actor"] == cell["owner"]:
         if _served(status):
             return "ok", ""
@@ -607,6 +612,8 @@ def judge(cell: Mapping[str, Any], status: Optional[int], owner_status: Optional
                             "not a candidate" % status)
 
 
+RATE_LIMITED = 429
+RATE_LIMITED_REASON = "the target rate-limited the request: run again alone or later; this is not a denial"
 BODY_HINT_OWNER = "the owner's own request was rejected as invalid: give a body with `--body`"
 GONE_REASON = "the object was gone before the request: it is missing (the owner's read of it got %s), so this cell cannot be judged"
 
@@ -622,7 +629,11 @@ def judge_write(cell: Mapping[str, Any], status: int, existence: Optional[int], 
     operation has none). A write to an object that was not there is never judged: `inconclusive`. With `expect` `deny` a 2xx is a
     `leak`; a 5xx is no denial; a 404 or 410 is a denial only after a passed existence check (without one the object may never
     have been there, so it stays `inconclusive`); a 400 or 422 with no body (`needs_body`) is not a denial either, since validation
-    may run before the access check; any other answer is `ok`. With `expect` `allow` it is as `judge` says."""
+    may run before the access check; any other answer is `ok`. With `expect` `allow` it is as `judge` says. HTTP 429 from the write or
+    from the existence read is `inconclusive` for the rate limit, before the "gone" reason: a read that was refused says nothing about
+    the object."""
+    if status == RATE_LIMITED or existence == RATE_LIMITED:
+        return "inconclusive", RATE_LIMITED_REASON
     if checked and not _served(existence):
         return "inconclusive", GONE_REASON % _shown(existence)
     if cell["expect"] != "deny":
@@ -956,7 +967,8 @@ def _write_group(cells: _Cells, run_list: Sequence[Mapping[str, Any]], owner_cel
             existence, excerpt = answer["status"], answer["excerpt"]
             out["owner_status"] = existence
             if not _served(existence):
-                out.update(outcome="inconclusive", reason=GONE_REASON % _shown(existence))
+                out.update(outcome="inconclusive", reason=RATE_LIMITED_REASON if existence == RATE_LIMITED
+                           else GONE_REASON % _shown(existence))
                 continue
         sent, halt = _deliver(cells, cell, out, done)
         if halt:
@@ -1263,6 +1275,8 @@ def cmd_check(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) 
                 if sent["status"] is None and not (write and label == "owner"):
                     stop = "the target gave no response to the %s" % ("owner's read of the object" if label == "existence"
                                                                          else label + "'s request")
+                elif sent["status"] == RATE_LIMITED and not (write and label == "owner"):
+                    stop = RATE_LIMITED_REASON                  # neither a reproduction nor a refutation: no attempt
                 elif label == "existence" and not _served(sent["status"]):
                     stop = ("object missing: the owner's read of the object got HTTP %d before the request, so there was nothing to "
                             "reproduce (record the owner ids again with `own`)" % sent["status"])
