@@ -28,7 +28,7 @@ app. Anything else exits 4 and writes nothing.
 ```
 
 `where` is `local`, `lease:<id>` or `supplied` (`--apk`). `dirty` is true when `git status --porcelain` lists anything but `.deep-qa`: the build is of
-`git archive HEAD`, so uncommitted changes are not in it. `sdk`, `jdk` and `node` (only when a Node step ran) are each `user` or `pinned`, never a path. `manager` (Expo and React Native only) is the name of the package manager that installed the app's packages: `npm`, `pnpm` or `yarn`, never a path or a version. `variant` is `release` for Expo and React Native and `debug` for the others (an APK given with `--apk` has none). Flutter adds `flutter_version`. `warnings` holds
+`git archive HEAD`, so uncommitted changes are not in it. `sdk`, `jdk` and `node` (only when a Node step ran) are each `user` or `pinned`, never a path. `manager` (Expo and React Native only) is the name of the package manager that installed the app's packages: `npm`, `pnpm` or `yarn`; for pnpm and yarn `manager_version` is the pinned version used and `manager_why` is `project-pin` (the project's own `packageManager` major is pinned and was used) or `fallback` (the newest pin that reads the lockfile); never a path. `variant` is `release` for Expo and React Native and `debug` for the others (an APK given with `--apk` has none). Flutter adds `flutter_version`. `warnings` holds
 the preflight's warnings and the Gradle wrapper warning. No host, address, login or path of a lease is ever written.
 
 ## The copy, and what runs in it
@@ -52,7 +52,7 @@ that holds a lockfile deciding:
 
 | Lockfile (in the commit) | Manager | The `install` step (name `install`, 20 minutes) |
 |---|---|---|
-| `pnpm-lock.yaml` | pinned pnpm | `pnpm install --frozen-lockfile --ignore-scripts --store-dir <scratch>/pnpm-store` |
+| `pnpm-lock.yaml` | pinned pnpm (the project's major, else the newest) | `pnpm install --frozen-lockfile --ignore-scripts --store-dir <scratch>/pnpm-store` |
 | `yarn.lock` whose first lines say `# yarn lockfile v1` | pinned yarn classic | `yarn install --frozen-lockfile --ignore-scripts --non-interactive --cache-folder <scratch>/yarn-cache` |
 | `package-lock.json` or `npm-shrinkwrap.json` | npm (comes with Node) | `npm ci --ignore-scripts` |
 
@@ -63,11 +63,12 @@ failure too (on a lease and on a Mac, a folder `~/deepqa-build-<run>-pm` beside 
 - **yarn Berry** (a `yarn.lock` with a `__metadata:` line) exits 4: "yarn Berry is not supported: build the APK yourself and pass --apk" (on the Mac: "...build the simulator app yourself"). Only yarn classic is pinned.
 - **Two lockfiles in one folder** exit 4 unless the project's `packageManager` field of `package.json` names one of the two managers. The field is read, never run. A field that names another manager than
   the lockfile's is a `WARN` row naming both; the lockfile decides.
-- **The managers are pinned tools** (`provision.py install --tool pnpm`, `--tool yarn`; the lock's `pnpm` entry is the 11 line, whose lockfile version is `9.0`, which pnpm 12 reads too). They are installed
+- **The managers are pinned tools** (`provision.py install --tool pnpm-10`, `--tool pnpm-11`, `--tool yarn`; one pnpm is pinned per supported major, because a frozen install with another major can stop on a lockfile settings mismatch; both read lockfile version `9.0`, which pnpm 12 reads too; there is no unversioned `pnpm` tool name). They are installed
   like every npm tool, `lease.py prepare` installs them on a lease and on a Mac, and their `node_modules/.bin` is put first on `PATH` for the build steps (not for `git` or `aapt2`). Nothing is fetched at build time: no `corepack`, no `npx`; pnpm
-  is told not to download the version `packageManager` names (`pnpm_config_pm_on_fail=ignore`) and yarn is told not to stop on it (`SKIP_YARN_COREPACK_CHECK=1`), for the install step only.
-- **Preflight rows** (`package manager`): `FAIL` for a refusal above; `FAIL` when the pinned manager is not installed (the row names `provision.py install --tool pnpm`); `FAIL` when a pnpm lockfile is a
-  `lockfileVersion` the pinned pnpm does not read (the row names both versions); `WARN` when `packageManager` names a version other than the pinned one (nothing is fetched to match it).
+  is told not to download the version `packageManager` names (pnpm 11: `pnpm_config_pm_on_fail=ignore`; pnpm 10: `manage-package-manager-versions` and `package-manager-strict` off, as `npm_config_*` and `pnpm_config_*` variables) and yarn is told not to stop on it (`SKIP_YARN_COREPACK_CHECK=1`), for the install step only.
+- **Which pnpm.** `packageManager` names `pnpm@<M>.…` and major M is pinned: that pin (`manager_why` `project-pin`); another minor or patch is a `WARN` row, not a stop. It names another major, another manager or nothing: the newest pinned major whose `reads` covers the lockfile's `lockfileVersion` (`fallback`), with a `WARN` row naming both versions when a field was there. No pinned major reads the lockfile: exit 4, the row names the lockfile's version and what each pin reads.
+- **Preflight rows** (`package manager`): `FAIL` for a refusal above; `FAIL` when the chosen pin is not installed (the row names its own command, for example `provision.py install --tool pnpm-10`); `FAIL` when a pnpm lockfile is a
+  `lockfileVersion` no pinned pnpm reads (the row names both versions); `WARN` when `packageManager` names a version other than the pin of its major, or a major that is not pinned (nothing is fetched to match it).
 - pnpm's `node_modules/react-native` is a link into `node_modules/.pnpm`: the version catalogue is read through it, and a link that leaves the copy of the project is not read.
 
 **Expo and React Native are built as `release`.** A Debug build of these two asks a Metro server for its JavaScript, and nothing serves one to an emulator on a rented machine: it shows the red "No script URL provided"
@@ -112,7 +113,7 @@ A local build decides each tool on its own, and a lease build always uses the pi
 - JDK: your `JAVA_HOME` when set and its `release` file says `JAVA_VERSION` 17 (the file is read, java is not run), else the pinned JDK 17. A JDK of
   another version is not a failure and not used: the preflight row says why.
 - Node and npm: yours on `PATH` when both are there, else the pinned Node (its folder is put on `PATH` only then).
-- pnpm and yarn classic: always the pinned ones (`provision.py install --tool pnpm` or `--tool yarn`), and only when the app's lockfile is theirs.
+- pnpm and yarn classic: always the pinned ones (`provision.py install --tool pnpm-10`, `--tool pnpm-11` or `--tool yarn`), and only when the app's lockfile is theirs.
 
 ## aapt2 and the preflight
 

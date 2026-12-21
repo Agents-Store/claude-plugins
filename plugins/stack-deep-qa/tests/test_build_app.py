@@ -1163,6 +1163,50 @@ class DetectingTheManager(unittest.TestCase):
         self.assertEqual(self.detect(".", {"pnpm-lock.yaml": pnpm, "package.json": "not json"}).declared, ("", ""))
 
 
+class SelectingThePin(unittest.TestCase):
+    """Which pinned pnpm builds an app: the project's own major when it is pinned, else the newest pin whose `reads` covers the lockfile."""
+
+    def pick(self, declared, lock_version="9.0", lock=LOCK, name="pnpm"):
+        manager = build_app.Manager(name, ".", name + "-lock.yaml", lock_version, declared)
+        return build_app.select_pin(manager, lock)
+
+    def lock_with(self, reads_10, reads_11):
+        import copy
+        lock = copy.deepcopy(LOCK)
+        lock["tools"]["pnpm-10"]["reads"] = reads_10
+        lock["tools"]["pnpm-11"]["reads"] = reads_11
+        return lock
+
+    def test_the_project_pin_of_a_pinned_major_is_used(self):
+        for declared, tool, why in ((("pnpm", "10.4.0"), "pnpm-10", "project-pin"), (("pnpm", "11.2.1"), "pnpm-11", "project-pin"),
+                                    (("pnpm", "9.15.9"), "pnpm-11", "fallback"), (("pnpm", "12.0.1"), "pnpm-11", "fallback"), (("", ""), "pnpm-11", "fallback"),
+                                    (("yarn", "1.22.19"), "pnpm-11", "fallback")):
+            with self.subTest(declared=declared):
+                manager, error = self.pick(declared)
+                self.assertEqual((error, manager.tool, manager.why, manager.version), ("", tool, why, LOCK["tools"][tool]["version"]))
+                self.assertEqual(manager.name, "pnpm")
+
+    def test_a_pin_that_does_not_read_the_lockfile_gives_way_to_one_that_does_and_none_is_an_error(self):
+        lock = self.lock_with(["9.0"], ["9.0", "10.0"])
+        manager, error = self.pick(("pnpm", "10.1.0"), "10.0", lock)                                  # the project's pin cannot read its own lockfile: the 11 pin can
+        self.assertEqual((error, manager.tool, manager.why), ("", "pnpm-11", "fallback"))
+        manager, error = self.pick(("pnpm", "10.1.0"), "9.0", lock)
+        self.assertEqual((error, manager.tool, manager.why), ("", "pnpm-10", "project-pin"))
+        manager, error = self.pick(("", ""), "11.0", lock)
+        self.assertEqual(manager.tool, "")
+        for text in ("11.0", LOCK["tools"]["pnpm-10"]["version"], LOCK["tools"]["pnpm-11"]["version"], "9.0, 10.0"):
+            self.assertIn(text, error)                                                                # the lockfile's version and what each pin reads
+        self.assertNotEqual(self.pick(("", ""), "", LOCK)[1], "")                                      # a lockfile that names no version is read by no pin
+
+    def test_yarn_and_npm_have_one_pin_or_none(self):
+        manager, error = self.pick(("yarn", "1.22.22"), "", LOCK, "yarn")
+        self.assertEqual((error, manager.tool, manager.version, manager.why), ("", "yarn", LOCK["tools"]["yarn"]["version"], "project-pin"))
+        manager, error = self.pick(("", ""), "", LOCK, "yarn")
+        self.assertEqual((error, manager.why), ("", "fallback"))
+        manager, error = self.pick(("npm", "10.9.0"), "", LOCK, "npm")
+        self.assertEqual((error, manager.tool, manager.version, manager.why), ("", "", "", ""))      # npm comes with Node: nothing is pinned or recorded
+
+
 class Managers(Base):
     """The `install` step by the project's own lockfile, for pnpm and yarn classic as well as npm; nothing is fetched and no lockfile is made."""
 
@@ -1176,13 +1220,15 @@ class Managers(Base):
             self.put("package.json", json.dumps({"name": "demo", "dependencies": {"expo": "58.1.2"}, "packageManager": field}))
         self.commit()
 
-    def install_manager(self, name):
-        entry = LOCK["tools"][name]
-        directory = provision.install_dir(name, LOCK, self.environ)
+    def install_manager(self, tool):
+        """The pinned manager of lock entry `tool` (`pnpm-10`, `pnpm-11`, `yarn`), as the stand-in script under the executable's own name."""
+        entry = LOCK["tools"][tool]
+        exe = next(iter(entry["packages"]))
+        directory = provision.install_dir(tool, LOCK, self.environ)
         (directory / "node_modules/.bin").mkdir(parents=True)
-        shutil.copy(str(MANAGERS / "fake-manager.sh"), str(directory / "node_modules/.bin" / name))
-        (directory / "node_modules/.bin" / name).chmod(0o755)
-        provision._write_marker(directory, name, entry)
+        shutil.copy(str(MANAGERS / "fake-manager.sh"), str(directory / "node_modules/.bin" / exe))
+        (directory / "node_modules/.bin" / exe).chmod(0o755)
+        provision._write_marker(directory, tool, entry)
         return directory / "node_modules/.bin"
 
     def rows(self, text):
@@ -1190,7 +1236,7 @@ class Managers(Base):
 
     def test_pnpm_install_step_uses_frozen_lockfile_ignore_scripts_and_a_store_inside_the_scratch_folder(self):
         self.use_tree("pnpm")
-        self.install_manager("pnpm")
+        self.install_manager("pnpm-11")
         self.build()
         steps = self.fake.steps()
         self.assertEqual(steps[0][:5], ["pnpm", "install", "--frozen-lockfile", "--ignore-scripts", "--store-dir"])
@@ -1213,7 +1259,7 @@ class Managers(Base):
             git(self.root, "mv", rel, "apps/shop/" + rel)
         self.use_tree("pnpm")
         self.write_surfaces("expo", path="apps/shop")
-        self.install_manager("pnpm")
+        self.install_manager("pnpm-11")
         self.build()
         copy = Path(self.fake.step_cwds[0])
         self.assertEqual(Path(self.fake.step_cwds[1]), copy / "apps/shop")
@@ -1241,7 +1287,7 @@ class Managers(Base):
 
     def test_a_failed_install_names_the_step_and_still_removes_the_store(self):
         self.use_tree("pnpm")
-        self.install_manager("pnpm")
+        self.install_manager("pnpm-11")
         self.fake.codes["install"] = 1
         code, _out, err = self.main("build-android-debug", "--run", self.run_id)
         self.assertEqual(code, 4, err)
@@ -1261,7 +1307,7 @@ class Managers(Base):
 
     def test_two_lockfiles_exit_4_unless_package_manager_field_picks_one_and_a_disagreeing_field_is_a_warn(self):
         self.use_tree("two-lockfiles")
-        self.install_manager("pnpm")
+        self.install_manager("pnpm-11")
         self.install_manager("yarn")
         code, _out, err = self.main("build-android-debug", "--run", self.run_id)
         self.assertEqual(code, 4, err)
@@ -1297,15 +1343,83 @@ class Managers(Base):
         self.assertEqual(self.fake.steps()[0][:2], ["pnpm", "install"])
         self.assertTrue([w for w in self.result().get("warnings", []) if "yarn@1.22.22" in w])
 
-    def test_a_package_manager_version_other_than_the_pinned_one_is_a_warn(self):
+    def package_manager_lines(self, text, status):
+        return [line for line in text.splitlines() if line.startswith(status + " package manager")]
+
+    def test_pnpm_10_in_package_manager_selects_the_10_pin(self):
         self.use_tree("pnpm", field="pnpm@10.4.0+sha512.abcdef")
-        self.install_manager("pnpm")
+        bin_10 = self.install_manager("pnpm-10")                                                   # only the 10 pin is installed: the 11 pin would be a missing-manager FAIL
         text = self.preflight()
-        warn = [line for line in text.splitlines() if line.startswith("WARN package manager")]
-        self.assertEqual(len(warn), 1, text)
+        self.assertEqual(len(self.package_manager_lines(text, "ok  ")), 1, text)
+        warn = self.package_manager_lines(text, "WARN")
+        self.assertEqual(len(warn), 1, text)                                                       # a minor or patch difference is a warning, not a stop
         self.assertIn("10.4.0", warn[0])
-        self.assertIn(LOCK["tools"]["pnpm"]["version"], warn[0])
-        self.assertTrue([line for line in text.splitlines() if line.startswith("ok   package manager")], text)
+        self.assertIn(LOCK["tools"]["pnpm-10"]["version"], warn[0])
+        self.build()
+        self.assertEqual(self.fake.steps()[0][:2], ["pnpm", "install"])
+        self.assertEqual(self.fake.step_envs[0]["PATH"].split(os.pathsep)[0], str(bin_10))
+        result = self.result()
+        self.assertEqual((result["manager"], result["manager_version"], result["manager_why"]), ("pnpm", LOCK["tools"]["pnpm-10"]["version"], "project-pin"))
+
+    def test_pnpm_11_in_package_manager_selects_the_11_pin(self):
+        self.use_tree("pnpm", field="pnpm@%s" % LOCK["tools"]["pnpm-11"]["version"])
+        bin_11 = self.install_manager("pnpm-11")
+        text = self.preflight()
+        self.assertEqual(self.package_manager_lines(text, "WARN"), [], text)                       # the project names the very version that is pinned
+        self.build()
+        self.assertEqual(self.fake.step_envs[0]["PATH"].split(os.pathsep)[0], str(bin_11))
+        result = self.result()
+        self.assertEqual((result["manager_version"], result["manager_why"]), (LOCK["tools"]["pnpm-11"]["version"], "project-pin"))
+
+    def test_pnpm_9_in_package_manager_selects_the_newest_pinned_major_with_a_warn(self):
+        self.use_tree("pnpm", field="pnpm@9.15.9")
+        self.install_manager("pnpm-10")
+        bin_11 = self.install_manager("pnpm-11")
+        text = self.preflight()
+        warn = self.package_manager_lines(text, "WARN")
+        self.assertEqual(len(warn), 1, text)
+        self.assertIn("9.15.9", warn[0])                                                           # both versions: the project's and the one used
+        self.assertIn(LOCK["tools"]["pnpm-11"]["version"], warn[0])
+        self.build()
+        self.assertEqual(self.fake.step_envs[0]["PATH"].split(os.pathsep)[0], str(bin_11))
+        result = self.result()
+        self.assertEqual((result["manager_version"], result["manager_why"]), (LOCK["tools"]["pnpm-11"]["version"], "fallback"))
+        self.assertTrue([w for w in result["warnings"] if "9.15.9" in w])
+
+    def test_no_package_manager_field_selects_the_newest_pinned_major_without_a_warn(self):
+        self.use_tree("pnpm")
+        self.install_manager("pnpm-10")
+        bin_11 = self.install_manager("pnpm-11")
+        text = self.preflight()
+        self.assertEqual(self.package_manager_lines(text, "WARN"), [], text)
+        self.build()
+        self.assertEqual(self.fake.step_envs[0]["PATH"].split(os.pathsep)[0], str(bin_11))
+        result = self.result()
+        self.assertEqual((result["manager"], result["manager_version"], result["manager_why"]), ("pnpm", LOCK["tools"]["pnpm-11"]["version"], "fallback"))
+
+    def test_a_missing_pin_of_the_chosen_major_names_that_pins_install_command(self):
+        self.use_tree("pnpm", field="pnpm@10.4.0")
+        self.install_manager("pnpm-11")                                                            # the other major is there; the project's is not
+        text = self.preflight(expect=4)
+        fail = self.package_manager_lines(text, "FAIL")
+        self.assertEqual(len(fail), 1, text)
+        self.assertIn("provision.py install --tool pnpm-10", fail[0])
+        self.assertEqual(self.fake.steps(), [])
+
+    def test_yarn_records_its_version_and_why(self):
+        self.use_tree("yarn-classic", field="yarn@1.22.19")
+        self.install_manager("yarn")
+        text = self.preflight()
+        self.assertEqual(len(self.package_manager_lines(text, "WARN")), 1, text)
+        self.build()
+        result = self.result()
+        self.assertEqual((result["manager"], result["manager_version"], result["manager_why"]), ("yarn", LOCK["tools"]["yarn"]["version"], "project-pin"))
+        self.use_tree("yarn-classic", field="yarn@4.1.0", drop_npm=False)
+        self.fake.timeline.clear()
+        text = self.preflight()
+        self.assertEqual(len(self.package_manager_lines(text, "WARN")), 1, text)                   # a Berry pin on a classic lockfile: the lockfile decides
+        self.build()
+        self.assertEqual(self.result()["manager_why"], "fallback")
 
     def test_no_lockfile_exits_4_and_nothing_is_installed_or_made(self):
         self.use_tree("none")
@@ -1323,7 +1437,7 @@ class Managers(Base):
         self.use_tree("pnpm")
         text = self.preflight(expect=4)
         self.assertEqual(self.rows(text)["package manager"], "FAIL")
-        self.assertIn("provision.py install --tool pnpm", text)
+        self.assertIn("provision.py install --tool pnpm-11", text)
         code, _out, err = self.main("build-android-debug", "--run", self.run_id)
         self.assertEqual(code, 4, err)
         self.assertEqual(self.fake.steps(), [])
@@ -1331,14 +1445,14 @@ class Managers(Base):
         everything = json.dumps(self.fake.timeline)
         self.assertNotIn("corepack", everything)
         self.assertNotIn("npx", everything)
-        self.install_manager("pnpm")
+        self.install_manager("pnpm-11")
         self.assertEqual(self.rows(self.preflight())["package manager"], "ok")
         self.build()
         self.assertFalse([w for argv in self.fake.steps() for w in argv if w in ("corepack", "npx")])
 
     def test_a_pnpm_lockfile_version_the_pinned_pnpm_cannot_read_is_a_fail_row_naming_both_versions(self):
         self.use_tree("pnpm-v6")
-        self.install_manager("pnpm")
+        self.install_manager("pnpm-11")
         text = self.preflight(expect=4)
         row = [line for line in text.splitlines() if line.startswith("FAIL package manager")]
         self.assertEqual(len(row), 1, text)
@@ -1351,7 +1465,7 @@ class Managers(Base):
     def test_the_pinned_manager_directory_is_on_path_for_build_steps_only_and_the_environment_stays_an_allow_list(self):
         self.environ_with = dict(self.environ, GITHUB_TOKEN="gh-demo-token", DEEP_QA_TOOLS_DIR=str(self.tools_dir))
         self.use_tree("pnpm")
-        bin_dir = self.install_manager("pnpm")
+        bin_dir = self.install_manager("pnpm-11")
         self.build(environ=self.environ_with)
         allowed = {"PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "JAVA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "GRADLE_USER_HOME", "CI", "EXPO_NO_TELEMETRY",
                    "DO_NOT_TRACK", "GRADLE_OPTS", "ORG_GRADLE_PROJECT_android.builder.sdkDownload", "pnpm_config_pm_on_fail"}
@@ -1367,10 +1481,10 @@ class Managers(Base):
 
     def test_the_pinned_manager_runs_through_the_real_step_with_its_own_directory_first_on_path(self):
         self.use_tree("pnpm")
-        bin_dir = self.install_manager("pnpm")
+        bin_dir = self.install_manager("pnpm-11")
         work = make_project(self, {"copy/package.json": "{}"})
         env = build_app.build_env(self.environ, build_app.toolchain(self.environ, LOCK), bin_dir)
-        steps = build_app.plan(build_app.Project("expo", ".", "android"), build_app.Manager("pnpm", ".", "pnpm-lock.yaml", "9.0"), str(work))
+        steps = build_app.plan(build_app.Project("expo", ".", "android"), build_app.Manager("pnpm", ".", "pnpm-lock.yaml", "9.0", ("", ""), "pnpm-11", "11.29.1", "fallback"), str(work))
         step = steps[0]
         code = build_app._step(step.argv, {**env, **dict(step.env)}, str(work / "copy"), 30.0, work / "step.log")
         self.assertEqual(code, 0, (work / "step.log").read_text())
@@ -1397,7 +1511,7 @@ class Managers(Base):
 
     def test_catalogue_is_found_through_a_symlinked_node_modules_package(self):
         self.use_tree("pnpm")
-        self.install_manager("pnpm")
+        self.install_manager("pnpm-11")
         seen = []
         with mock.patch.object(build_app, "STEP", self.lay_out_pnpm_node_modules(None)), mock.patch.object(build_app, "ensure_parts", lambda ctx, text: seen.append(text)):
             self.build()
@@ -1406,7 +1520,7 @@ class Managers(Base):
     def test_a_node_modules_link_that_leaves_the_copy_is_not_read(self):
         outside = make_project(self, {"react-native/gradle/libs.versions.toml": "secret = 'outside the copy'\n"})
         self.use_tree("pnpm")
-        self.install_manager("pnpm")
+        self.install_manager("pnpm-11")
         seen = []
         with mock.patch.object(build_app, "STEP", self.lay_out_pnpm_node_modules(str(outside / "react-native"))), mock.patch.object(build_app, "ensure_parts", lambda ctx, text: seen.append(text)):
             self.build()
@@ -1422,7 +1536,7 @@ class Managers(Base):
             self.assertEqual(steps[0].timeout, build_app.IOS_TIMEOUTS["install"])
             self.assertEqual([s.name for s in steps], ["install", "expo prebuild", "pod install"])
         self.assertEqual([s.name for s in build_app.ios_steps(build_app.Project("react-native", ".", "android"), False, None, "/x")], ["install", "pod install"])
-        for name in ("pnpm", "yarn"):
+        for name in ("pnpm-10", "pnpm-11", "yarn"):
             self.assertIn(name, lease.MAC_TOOLS)
             self.assertIn("ios", LOCK["tools"][name]["surfaces"])
 
@@ -1456,11 +1570,11 @@ class ManagersOnALease(Base):
 
     def test_a_lease_without_the_pinned_manager_fails_the_preflight_and_copies_nothing(self):
         self.use_tree("pnpm")
-        self.fake.remote_codes["tools/pnpm/"] = 1
+        self.fake.remote_codes["tools/pnpm-11/"] = 1
         code, _out, err = self.main("build-android-debug", "--run", self.run_id, "--where", "lease:lease-one")
         self.assertEqual(code, 4, err)
         self.assertIn("FAIL package manager", err)
-        self.assertIn("provision.py install --tool pnpm", err)
+        self.assertIn("provision.py install --tool pnpm-11", err)
         self.assertEqual([e for e in self.fake.timeline if e[0] == "pipe"], [])
         self.assertNotIn(LEASED_HOST, err)
 

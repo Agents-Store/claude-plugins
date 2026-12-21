@@ -989,21 +989,34 @@ class IosBuild(Base):
         out, _err = self.build()
         steps = self.steps()
         folder = "deepqa-build-" + self.run_id
-        pinned = provision.load_lock()["tools"]["pnpm"]
+        pinned = provision.load_lock()["tools"]["pnpm-11"]                                                         # no field: the newest pin that reads the lockfile
         install = steps[0]
         self.assertIn("pnpm install --frozen-lockfile --ignore-scripts --store-dir \"$HOME\"/%s-pm/pnpm-store" % folder, install)       # the store is beside the copy, removed with it
         self.assertNotIn("npm ci", install)
-        self.assertIn('PATH="$HOME/.cache/deep-qa/tools/pnpm/%s/node_modules/.bin:$HOME/.cache/deep-qa/tools/node/' % pinned["version"], install)                  # the pinned manager first on PATH
+        self.assertIn('PATH="$HOME/.cache/deep-qa/tools/pnpm-11/%s/node_modules/.bin:$HOME/.cache/deep-qa/tools/node/' % pinned["version"], install)                  # the pinned manager first on PATH
         self.assertIn("pnpm_config_pm_on_fail=ignore", install)
         for text in steps:
             self.assertNotIn("SCW_", text)
             self.assertNotIn("DEEP_QA", text)
             self.assertNotIn("corepack", text)
             self.assertNotIn("npx", text)
-        self.assertEqual(json.loads(out)["manager"], "pnpm")
-        self.assertEqual(json.loads((self.run_dir / "mobile" / build_app.IOS_RESULT_FILE).read_text())["manager"], "pnpm")
+        for record in (json.loads(out), json.loads((self.run_dir / "mobile" / build_app.IOS_RESULT_FILE).read_text())):
+            self.assertEqual((record["manager"], record["manager_version"], record["manager_why"]), ("pnpm", pinned["version"], "fallback"))
         self.assertTrue([text for text in self.mac.removed if folder + "-pm" in text])                                              # the store goes with the copy
-        self.assertEqual([name for name in lease.MAC_TOOLS if name in ("pnpm", "yarn")], ["pnpm", "yarn"])
+        self.assertEqual([name for name in lease.MAC_TOOLS if name.startswith(("pnpm", "yarn"))], ["pnpm-10", "pnpm-11", "yarn"])
+
+    def test_a_project_that_names_pnpm_10_gets_the_10_pin_on_the_mac_with_pnpm_10_switches(self):
+        managers = FIXTURES / "android" / "managers"
+        self.use_lockfile("pnpm-lock.yaml", (managers / "pnpm/pnpm-lock.yaml").read_text(encoding="utf-8"))
+        self.mac.package_json = json.dumps({"name": "acme-shop", "packageManager": "pnpm@10.4.0"})
+        out, _err = self.build()
+        install = self.steps()[0]
+        pinned = provision.load_lock()["tools"]["pnpm-10"]
+        self.assertIn('tools/pnpm-10/%s/node_modules/.bin:' % pinned["version"], install)
+        self.assertIn("pnpm_config_manage_package_manager_versions=false", install)               # pnpm 10's own switch: it never downloads the pnpm the project names
+        self.assertNotIn("pm_on_fail", install)
+        record = json.loads(out)
+        self.assertEqual((record["manager_version"], record["manager_why"]), (pinned["version"], "project-pin"))
 
     def test_a_mac_without_the_pinned_manager_fails_the_preflight_naming_the_install_command_before_anything_is_copied(self):
         managers = FIXTURES / "android" / "managers"

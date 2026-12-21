@@ -7,7 +7,7 @@ are the target's own scripts with the network open: a local build runs the proje
 you do not trust is built on a lease (`--where lease:ID`), a rented machine that is deleted afterwards. The environment of every step is an
 allow-list (`build_env`); the plugin's own secrets never reach it.
 
-- The packages of an `expo` or `react-native` app are installed by the app's own committed lockfile, never by a lockfile made here (`detect_manager`): `pnpm-lock.yaml` runs the pinned `pnpm install --frozen-lockfile --ignore-scripts`,
+- The packages of an `expo` or `react-native` app are installed by the app's own committed lockfile, never by a lockfile made here (`detect_manager`): `pnpm-lock.yaml` runs the pinned `pnpm install --frozen-lockfile --ignore-scripts` (one pnpm pin per major, `select_pin`: the project's own `packageManager` major when it is pinned, else the newest pin that reads the lockfile; `build.json` records the version and `project-pin` or `fallback`),
   a `yarn.lock` of yarn classic the pinned `yarn install --frozen-lockfile --ignore-scripts --non-interactive`, `package-lock.json` or `npm-shrinkwrap.json` `npm ci --ignore-scripts`. The step is named `install`, runs in the folder of the lockfile
   (the project's, else the nearest above it) and keeps its store or cache in the scratch folder. A project with no lockfile, with two that its `packageManager` field does not settle, or with a yarn Berry one is refused (exit 4).
 - `expo`: the install above, the project's own `node_modules/.bin/expo prebuild --platform android --no-install` (never `npx`), then
@@ -60,7 +60,7 @@ import time
 import unicodedata
 import plistlib
 import zipfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
@@ -544,15 +544,20 @@ def android_variant(framework: str) -> str:
 
 # ---------------------------------------------------------------- the package manager of the app
 
-PINNED_MANAGERS = ("pnpm", "yarn")                              # the managers the tools lock pins (`provision.py install --tool pnpm`); npm comes with Node
+PINNED_MANAGERS = ("pnpm", "yarn")                              # the managers the tools lock pins (`provision.py install --tool pnpm-11`, `--tool yarn`); npm comes with Node
 LOCKFILES = (("pnpm-lock.yaml", "pnpm"), ("yarn.lock", "yarn"), ("package-lock.json", "npm"), ("npm-shrinkwrap.json", "npm"))
 APK_YOURSELF = "build the APK yourself and pass --apk"
 IOS_YOURSELF = "build the simulator app yourself"
 NO_LOCKFILE = ("no lockfile in the commit that is built: commit one (the plugin never makes one: it would build other versions than yours)")
 MANAGER_ROW = "package manager"
-# What keeps a manager from fetching another version of itself or stopping on the project's `packageManager` field: pnpm 11 downloads the declared pnpm unless `pmOnFail` is `ignore` (it reads
-# `pnpm_config_*` variables, not `npm_config_*`); yarn classic stops on a field that names another yarn unless this is set. Both are for the install step alone.
-MANAGER_ENV = {"pnpm": (("pnpm_config_pm_on_fail", "ignore"),), "yarn": (("SKIP_YARN_COREPACK_CHECK", "1"),)}
+# What keeps a manager from fetching another version of itself or stopping on the project's `packageManager` field, for the install step alone: pnpm 11 downloads the declared pnpm unless `pmOnFail` is
+# `ignore` (it reads `pnpm_config_*` variables, not `npm_config_*`); pnpm 10 does the same unless `managePackageManagerVersions` is off and stops on another package manager's name unless
+# `packageManagerStrict` is off (it reads both families of variables); yarn classic stops on a field that names another yarn unless `SKIP_YARN_COREPACK_CHECK` is set.
+PNPM_11_ENV = (("pnpm_config_pm_on_fail", "ignore"),)
+PNPM_10_ENV = (("npm_config_manage_package_manager_versions", "false"), ("pnpm_config_manage_package_manager_versions", "false"),
+               ("npm_config_package_manager_strict", "false"), ("pnpm_config_package_manager_strict", "false"))
+YARN_ENV = (("SKIP_YARN_COREPACK_CHECK", "1"),)
+WHY_PROJECT, WHY_FALLBACK = "project-pin", "fallback"            # recorded in build.json: the project's own `packageManager` major was pinned and used, or the newest pin that reads the lockfile was
 _PM_FIELD_RE = re.compile(r"([A-Za-z][A-Za-z0-9._-]{0,30})@([^+\s]{1,40})")
 _PNPM_VERSION_RE = re.compile(r"^lockfileVersion:[ \t]*['\"]?([0-9]+(?:\.[0-9]+)?)['\"]?[ \t]*$", re.M)
 
@@ -566,6 +571,60 @@ class Manager:
     lockfile: str
     lock_version: str = ""
     declared: Tuple[str, str] = ("", "")
+    tool: str = ""                                  # the lock entry that is used (`pnpm-10`, `pnpm-11`, `yarn`); empty for npm, which comes with Node, and before `select_pin`
+    version: str = ""                               # the pinned version of that entry
+    why: str = ""                                   # `project-pin` or `fallback` (see `select_pin`); empty for npm
+
+
+def _major(version: str) -> Optional[int]:
+    head = version.split(".", 1)[0]
+    return int(head) if head.isdigit() else None
+
+
+def pins_of(name: str, lock: dict) -> List[Tuple[int, str, dict]]:
+    """The lock entries that pin the manager `name`, `(major, tool name, entry)`, the newest major first: `pnpm-10` and `pnpm-11` for pnpm (one pin per supported major, because a frozen install with another
+    major can stop on a lockfile settings mismatch), `yarn` for yarn classic."""
+    found = []
+    for tool, entry in lock["tools"].items():
+        if tool == name or (tool.startswith(name + "-") and tool[len(name) + 1:].isdigit()):
+            major = _major(str(entry.get("version", "")))
+            if major is not None:
+                found.append((major, tool, entry))
+    return sorted(found, key=lambda item: item[0], reverse=True)
+
+
+def select_pin(manager: Manager, lock: dict) -> Tuple[Manager, str]:
+    """Which pinned entry builds the app: `(the manager with tool, version and why filled in, "")`, or `(the manager, an error)` when no pin reads the lockfile.
+    The project names a major that is pinned (`packageManager` is `pnpm@<M>.…`) and that pin reads the lockfile: that pin, `project-pin`; a minor or patch difference is a warning row, not a stop.
+    Otherwise (another major, no field, or the pin cannot read the lockfile) the newest pin whose `reads` covers the lockfile's `lockfileVersion`: `fallback`. A manager that is not pinned (npm) is returned as it is."""
+    if manager.name not in PINNED_MANAGERS:
+        return manager, ""
+    pins = pins_of(manager.name, lock)
+    version = _lock_version(manager.lock_version)
+    readers = [pin for pin in pins if "reads" not in pin[2] or version in pin[2]["reads"]]
+    named, declared_version = manager.declared
+    wanted = _major(declared_version) if named == manager.name else None
+    chosen, why = next((pin for pin in readers if pin[0] == wanted), None), WHY_PROJECT
+    if chosen is None:
+        chosen, why = (readers[0] if readers else None), WHY_FALLBACK
+    if chosen is None:
+        place = manager.lockfile + ("" if manager.folder == "." else " in " + manager.folder)
+        reads = "; ".join("%s %s reads %s" % (manager.name, pin[2]["version"], ", ".join(pin[2].get("reads", []))) for pin in pins)
+        return manager, ("%s is lockfileVersion %s, and no pinned %s reads it (%s): commit a lockfile that a pinned %s reads (the plugin never makes one), or build the app yourself"
+                         % (place, manager.lock_version or "(none)", manager.name, reads, manager.name))
+    return replace(manager, tool=chosen[1], version=chosen[2]["version"], why=why), ""
+
+
+def manager_env(manager: Optional[Manager]) -> Tuple[Tuple[str, str], ...]:
+    """The switches of the install step that keep the manager from fetching another version of itself (`MANAGER`'s notes above)."""
+    if manager is None:
+        return ()
+    if manager.name == "yarn":
+        return YARN_ENV
+    if manager.name == "pnpm":
+        major = _major(manager.version)
+        return PNPM_11_ENV if major is None or major >= 11 else PNPM_10_ENV
+    return ()
 
 
 def declared_manager(rel: str, folder: str, read_text: Callable[[str], str]) -> Tuple[str, str]:
@@ -626,42 +685,66 @@ def _lock_version(text: str) -> str:
 
 
 def manager_rows(manager: Optional[Manager], error: str, *, installed: bool, lock: dict, where: str) -> List[Row]:
-    """The preflight rows of the package manager: a FAIL for a refused project (`error`), for a pnpm lockfile the pinned pnpm cannot read (named with both versions, checked first) and for a pinned manager
-    that is not installed (it names the install command), an `ok` row otherwise, and a WARN when the project's `packageManager` field names another manager or another version than the one used."""
+    """The preflight rows of the package manager, after `select_pin`: a FAIL for a refused project or a lockfile no pin reads (`error`, naming both versions) and for a pinned manager that is not installed
+    (it names the install command of the chosen pin), an `ok` row otherwise, and a WARN when the project's `packageManager` field names another manager, another version of the pinned major, or a major
+    that is not pinned (the row names both versions)."""
     if error:
         return [Row(MANAGER_ROW, "FAIL", error)]
     if manager is None:
         return []
-    entry = lock["tools"].get(manager.name) if manager.name in PINNED_MANAGERS else None
     place = manager.lockfile + ("" if manager.folder == "." else " in " + manager.folder)
     rows: List[Row] = []
-    if manager.name == "pnpm" and entry is not None and _lock_version(manager.lock_version) not in entry.get("reads", []):
-        rows.append(Row(MANAGER_ROW, "FAIL", "%s is lockfileVersion %s, and the pinned pnpm %s reads %s only: commit a lockfile that pnpm 11 reads (the plugin never makes one), or build the app yourself"
-                        % (place, manager.lock_version or "(none)", entry["version"], ", ".join(entry.get("reads", [])))))
-    if entry is not None and not installed:
-        rows.append(Row(MANAGER_ROW, "FAIL", "%s %s is not installed %s: provision.py install --tool %s --yes" % (manager.name, entry["version"], where, manager.name)))
+    if manager.tool and not installed:
+        rows.append(Row(MANAGER_ROW, "FAIL", "%s %s is not installed %s: provision.py install --tool %s --yes" % (manager.name, manager.version, where, manager.tool)))
     if not rows:
-        rows.append(Row(MANAGER_ROW, "ok", "%s%s (%s)" % (manager.name, " " + entry["version"] if entry is not None else "", place)))
+        reason = {WHY_PROJECT: "the pin of the project's own major", WHY_FALLBACK: "the newest pin that reads the lockfile"}.get(manager.why)
+        rows.append(Row(MANAGER_ROW, "ok", "%s%s (%s%s)" % (manager.name, " " + manager.version if manager.version else "", place, "; " + reason if reason else "")))
     named, version = manager.declared
     if named and named != manager.name:
         rows.append(Row(MANAGER_ROW, "WARN", "package.json names %s@%s in packageManager, and the committed lockfile is %s's (%s): the lockfile decides, the install uses %s"
                         % (named, version, manager.name, place, manager.name)))
-    elif named and entry is not None and version != entry["version"]:
-        rows.append(Row(MANAGER_ROW, "WARN", "package.json names %s@%s in packageManager, and the build uses the pinned %s %s: nothing is fetched at build time" % (named, version, manager.name, entry["version"])))
+    elif named and manager.why == WHY_PROJECT and version != manager.version:
+        rows.append(Row(MANAGER_ROW, "WARN", "package.json names %s@%s in packageManager, and the build uses the pinned %s %s of the same major: nothing is fetched at build time"
+                        % (named, version, manager.name, manager.version)))
+    elif named and manager.why == WHY_FALLBACK:
+        majors = ", ".join(str(pin[0]) for pin in sorted(pins_of(manager.name, lock)))
+        rows.append(Row(MANAGER_ROW, "WARN", "package.json names %s@%s in packageManager, a major that is not pinned (pinned: %s), or one that cannot read %s: the build uses the pinned %s %s, the newest that reads it"
+                        % (named, version, majors, place, manager.name, manager.version)))
     return rows
 
 
-def manager_bin_dir(name: str, lock: dict, environ: Mapping[str, str]) -> Path:
-    """The `node_modules/.bin` of the installed pinned manager; `provision.NotInstalled` when it is not installed."""
-    return provision.bin_path(name, name, lock, environ).parent
+def manager_bin_dir(manager: Manager, lock: dict, environ: Mapping[str, str]) -> Path:
+    """The `node_modules/.bin` of the installed pinned manager (its lock entry `manager.tool`); `provision.NotInstalled` when it is not installed."""
+    return provision.bin_path(manager.tool, manager.name, lock, environ).parent
 
 
-def manager_installed_here(name: str, lock: dict, environ: Mapping[str, str]) -> bool:
+def manager_installed_here(manager: Manager, lock: dict, environ: Mapping[str, str]) -> bool:
     try:
-        manager_bin_dir(name, lock, environ)
+        manager_bin_dir(manager, lock, environ)
     except (provision.NotInstalled, ValueError, KeyError, OSError):
         return False
     return True
+
+
+def manager_record(manager: Optional[Manager]) -> Dict[str, Any]:
+    """What `build.json` and `ios-build.json` say of the manager: its name, its pinned version and why that pin (`project-pin` or `fallback`); npm has no pin, so its name only. No path."""
+    if manager is None:
+        return {"manager": None}
+    return {"manager": manager.name, "manager_version": manager.version or None, "manager_why": manager.why or None}
+
+
+def resolve_manager(ctx: "Context", project: "Project", yourself: str, is_installed: Callable[[Manager], bool], where: str) -> Tuple[Optional[Manager], List[Row]]:
+    """Detect the manager of the commit that is built, choose its pin and make the preflight rows. `is_installed(manager)` asks the machine that builds (this one, a lease or the Mac)."""
+    manager: Optional[Manager] = None
+    error = ""
+    try:
+        manager, error = select_pin(detect_in_commit(ctx, project, yourself), ctx.lock)
+    except Stop as exc:
+        error = exc.message
+    installed = True
+    if manager is not None and not error and manager.tool:
+        installed = is_installed(manager)
+    return manager, manager_rows(manager, error, installed=installed, lock=ctx.lock, where=where)
 
 
 def detect_in_commit(ctx: "Context", project: "Project", yourself: str = APK_YOURSELF) -> Manager:
@@ -682,7 +765,7 @@ def install_step(manager: Optional[Manager], project: Project, store_root: str, 
         argv = ("yarn", "install", "--frozen-lockfile", "--ignore-scripts", "--non-interactive", "--cache-folder", store_root + "/yarn-cache")
     else:
         argv = ("npm", "ci", "--ignore-scripts")
-    return Step("install", argv, cwd, timeout, MANAGER_ENV.get(name, ()))
+    return Step("install", argv, cwd, timeout, manager_env(manager))
 
 
 def plan(project: Project, manager: Optional[Manager] = None, store_root: str = "") -> List[Step]:
@@ -880,13 +963,13 @@ class Lease:
         """Where a manager's store or cache goes: a folder beside the build folder (never inside the copy of the project), removed with it."""
         return kvm.HOME_MARK + "/" + self.rdir + "-pm"
 
-    def has_manager(self, name: str) -> bool:
-        """Whether the pinned manager's executable is on the lease (`prepare` installs it with the other tools of the surface)."""
-        code, _out = self.run('test -x %s/%s' % (_home_word(_manager_dir_of(name, self.lock)), shlex.quote(name)), SHORT_TIMEOUT_S + 30)
+    def has_manager(self, manager: "Manager") -> bool:
+        """Whether the chosen pin's executable is on the lease (`prepare` installs every pin of the surface)."""
+        code, _out = self.run('test -x %s/%s' % (_home_word(_manager_dir_of(manager.tool, self.lock)), shlex.quote(manager.name)), SHORT_TIMEOUT_S + 30)
         return code == 0
 
     def use_manager(self, manager: Optional["Manager"]) -> None:
-        self.manager_bin = _manager_dir_of(manager.name, self.lock) if manager is not None and manager.name in PINNED_MANAGERS else None
+        self.manager_bin = _manager_dir_of(manager.tool, self.lock) if manager is not None and manager.tool else None
 
     def env(self) -> Dict[str, str]:
         return kvm.ssh_env(self.environ)
@@ -1125,15 +1208,10 @@ def collect_rows(ctx: Context) -> Tuple[List[Row], Optional[Project], Optional[i
     rows_of_manager: List[Row] = []
     ctx.manager = None
     if project is not None and project.framework in JS_FRAMEWORKS:                     # the packages of the app are installed by its own lockfile, the commit's
-        manager_error = ""
-        try:
-            ctx.manager = detect_in_commit(ctx, project)
-        except Stop as exc:
-            manager_error = exc.message
-        installed = True
-        if ctx.manager is not None and ctx.manager.name in PINNED_MANAGERS:
-            installed = ctx.machine.has_manager(ctx.manager.name) if ctx.machine is not None else manager_installed_here(ctx.manager.name, ctx.lock, ctx.environ)
-        rows_of_manager = manager_rows(ctx.manager, manager_error, installed=installed, lock=ctx.lock, where="on the lease" if ctx.machine is not None else "here")
+        ctx.manager, rows_of_manager = resolve_manager(ctx, project, APK_YOURSELF,
+                                                       (lambda manager: ctx.machine.has_manager(manager)) if ctx.machine is not None else
+                                                       (lambda manager: manager_installed_here(manager, ctx.lock, ctx.environ)),
+                                                       "on the lease" if ctx.machine is not None else "here")
     rows = assemble(project, error, facts, who=who, remote=ctx.machine is not None, sdk_number=sdk_number, aapt2_error=aapt2_error, wrapper_text=wrapper_text,
                     manager_rows=rows_of_manager)
     return rows, project, sdk_number
@@ -1232,9 +1310,9 @@ def build_locally(ctx: Context, project: Project, work: Path) -> Tuple[Path, Opt
     manager_dir: Optional[Path] = None
     if ctx.manager is not None and ctx.manager.name in PINNED_MANAGERS:
         try:
-            manager_dir = manager_bin_dir(ctx.manager.name, ctx.lock, ctx.environ)
+            manager_dir = manager_bin_dir(ctx.manager, ctx.lock, ctx.environ)
         except (provision.NotInstalled, ValueError, KeyError, OSError):
-            raise Stop(4, "%s is not installed here: provision.py install --tool %s --yes" % (ctx.manager.name, ctx.manager.name))
+            raise Stop(4, "%s is not installed here: provision.py install --tool %s --yes" % (ctx.manager.name, ctx.manager.tool or ctx.manager.name))
     step_env = build_env(ctx.environ, ctx.tc, manager_dir)                  # the manager's folder is on PATH for the steps, not for git or aapt2
     for step in plan(project, ctx.manager, str(work)):
         cwd = src / step.cwd
@@ -1350,7 +1428,10 @@ def finish(ctx: Context, run_dir: Path, source: Path, info: Mapping[str, Any]) -
         if info.get("variant"):
             result["variant"] = info["variant"]                      # `release` for Expo and React Native (the JavaScript is embedded), `debug` otherwise; an APK given with --apk has none
         if info.get("manager"):
-            result["manager"] = info["manager"]                      # the package manager's name that installed the app's packages (npm, pnpm or yarn), nothing else
+            result["manager"] = info["manager"]                      # the package manager that installed the app's packages (npm, pnpm or yarn), its pinned version and why that pin: `project-pin` or `fallback`
+            for key in ("manager_version", "manager_why"):
+                if info.get(key):
+                    result[key] = info[key]
         os.replace(str(temp), str(run_dir / FOLDER / APK_FILE))
         write_json_atomic(run_dir / FOLDER / RESULT_FILE, result)
     finally:
@@ -1540,13 +1621,13 @@ class MacMachine:
         """Where a manager's store or cache goes: a folder beside the build folder (never inside the copy of the project), removed with it."""
         return kvm.HOME_MARK + "/" + self.rdir + "-pm"
 
-    def has_manager(self, name: str) -> bool:
-        """Whether the pinned manager's executable is on the Mac (`lease.py prepare` installs it with the other iOS tools)."""
-        code, _out = self.script('test -x %s/%s\n' % (_home_word(_manager_dir_of(name, self.lock)), shlex.quote(name)), SHORT_TIMEOUT_S + 30)
+    def has_manager(self, manager: Manager) -> bool:
+        """Whether the chosen pin's executable is on the Mac (`lease.py prepare` installs every pin of the iOS surface)."""
+        code, _out = self.script('test -x %s/%s\n' % (_home_word(_manager_dir_of(manager.tool, self.lock)), shlex.quote(manager.name)), SHORT_TIMEOUT_S + 30)
         return code == 0
 
     def use_manager(self, manager: Optional[Manager]) -> None:
-        self.manager_bin = _manager_dir_of(manager.name, self.lock) if manager is not None and manager.name in PINNED_MANAGERS else None
+        self.manager_bin = _manager_dir_of(manager.tool, self.lock) if manager is not None and manager.tool else None
 
     def step_path(self) -> str:
         """`PATH` of a build step: the pinned manager's folder (when the app uses one) in front of `path_value`."""
@@ -1712,7 +1793,10 @@ def finish_ios(ctx: Context, run_dir: Path, source: Path, info: Mapping[str, Any
         result: Dict[str, Any] = {"schema": IOS_SCHEMA, "ipa": "%s/%s" % (FOLDER, IPA_FILE), "sha256": sha, "bundle_id": found, "framework": info["framework"], "where": info["where"],
                                   "dirty": info["dirty"], "app_on_mac": info["app_on_mac"], "warnings": list(ctx.warnings)}
         if info.get("manager"):
-            result["manager"] = info["manager"]                      # the package manager's name that installed the app's packages, nothing else
+            result["manager"] = info["manager"]                      # the package manager that installed the app's packages, its pinned version and why that pin: `project-pin` or `fallback`
+            for key in ("manager_version", "manager_why"):
+                if info.get(key):
+                    result[key] = info[key]
         if info.get("flutter_version"):
             result["flutter_version"] = info["flutter_version"]
         os.replace(str(temp), str(run_dir / FOLDER / IPA_FILE))
@@ -1748,15 +1832,7 @@ def cmd_build_ios(args: argparse.Namespace, root: Path, environ: Mapping[str, st
                 error = exc.message
         manager_rows_of: List[Row] = []
         if project is not None and project.framework in JS_FRAMEWORKS:
-            manager_error = ""
-            try:
-                ctx.manager = detect_in_commit(ctx, project, IOS_YOURSELF)
-            except Stop as exc:
-                manager_error = exc.message
-            installed = True
-            if ctx.manager is not None and ctx.manager.name in PINNED_MANAGERS:
-                installed = machine.has_manager(ctx.manager.name)
-            manager_rows_of = manager_rows(ctx.manager, manager_error, installed=installed, lock=lock, where="on the Mac")
+            ctx.manager, manager_rows_of = resolve_manager(ctx, project, IOS_YOURSELF, machine.has_manager, "on the Mac")
         rows = ios_rows(project, error, machine.facts(), manager_rows_of)
         failed = [row for row in rows if row.status == "FAIL"]
         if failed or project is None:
@@ -1770,7 +1846,7 @@ def cmd_build_ios(args: argparse.Namespace, root: Path, environ: Mapping[str, st
         with scratch(environ) as work:
             source, place, _sha, version = build_on_mac(ctx, machine, project, scheme, work)
             return finish_ios(ctx, run_dir, source, {"framework": project.framework, "where": "mac" if lease_id is None else "mac:" + lease_id, "dirty": dirty, "app_on_mac": place,
-                                                     "flutter_version": version, "manager": ctx.manager.name if ctx.manager is not None else None})
+                                                     "flutter_version": version, **manager_record(ctx.manager)})
     finally:
         if machine.shipped:
             machine.remove()
@@ -1824,7 +1900,7 @@ def cmd_build(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) 
             return finish(ctx, run_dir, source, {"framework": project.framework, "where": ctx.where, "dirty": dirty, "sdk": ctx.tc.sdk if local else "pinned",
                                                  "jdk": ctx.tc.jdk if local else "pinned", "flutter_version": version,
                                                  "node": (ctx.tc.node if local else "pinned") if project.framework in ("expo", "react-native") else None,
-                                                 "variant": android_variant(project.framework), "manager": ctx.manager.name if ctx.manager is not None else None})
+                                                 "variant": android_variant(project.framework), **manager_record(ctx.manager)})
     finally:
         if ctx.machine is not None and ctx.machine.shipped:
             ctx.machine.remove()

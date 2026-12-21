@@ -99,8 +99,8 @@ python3 skills/mobile-qa/scripts/maestro_cmd.py install --run "$RUN"
 
 The `install` step is the one of an Android build ([building](building.md), "The install step"): the package manager comes from the lockfile that the commit holds (`npm ci --ignore-scripts`, the pinned
 `pnpm install --frozen-lockfile --ignore-scripts` or `yarn install --frozen-lockfile --ignore-scripts --non-interactive`), never from a lockfile made on the Mac, with its store or cache in `~/deepqa-build-<run>-pm`
-beside the copy. `lease.py prepare --surface ios` installs the pinned pnpm and yarn with the other iOS tools, their `node_modules/.bin` goes first on the step's `PATH`, and a Mac without the one the project needs
-fails the `package manager` row of the preflight with the `provision.py install --tool` command. yarn Berry and a project with no lockfile exit 4; `ios-build.json` records `"manager"` (the name only).
+beside the copy. `lease.py prepare --surface ios` installs the pinned pnpm 10, pnpm 11 and yarn with the other iOS tools, their `node_modules/.bin` goes first on the step's `PATH`, and a Mac without the one the project needs
+fails the `package manager` row of the preflight with the `provision.py install --tool` command. yarn Berry and a project with no lockfile exit 4; `ios-build.json` records `"manager"`, `"manager_version"` and `"manager_why"` (`project-pin` or `fallback`; names and versions only).
 
 - `xcodebuild -workspace W -scheme S -configuration Release -sdk iphonesimulator -derivedDataPath deepqa-derived CODE_SIGNING_ALLOWED=NO` (`-project` when there is no workspace). The workspace is the
   one `.xcworkspace` of the folder (`Pods.xcworkspace` never counts), the scheme is its name unless `--scheme` says otherwise. Each step runs under `env -i` with an allow-listed environment
