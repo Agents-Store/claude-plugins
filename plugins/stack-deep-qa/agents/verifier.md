@@ -150,7 +150,8 @@ python3 "$SKILLS/api-qa/scripts/api_results.py" --root "$ROOT" candidates --run 
   reproduction.
 
   A seeded `schemathesis` replay also prints `verdict`, `counts_as_attempt` and `failure_recorded`. When `counts_as_attempt` is `false` (the verdict is
-  `inconclusive: rate limited`: a quarter or more of the answers were 429) the attempt is not counted in `--attempts`, as a reproduction or as a
+  `inconclusive: rate limited`, a quarter or more of the answers were 429, or `inconclusive: no answer recorded`, the run recorded no
+  response at all: connection refused, or cut short) the attempt is not counted in `--attempts`, as a reproduction or as a
   non-reproduction: the target refused the replay. Run it again once, alone and after a pause; when it is inconclusive again report the
   candidate under `blocked` with that reason. Never store a "0 of N" that includes such an attempt.
 

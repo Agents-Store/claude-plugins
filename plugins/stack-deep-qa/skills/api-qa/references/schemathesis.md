@@ -123,7 +123,8 @@ in the line it prints:
   `--seed`) also prints `verdict`, `counts_as_attempt` and `failure_recorded`. With 25 % or more of its answers 429 the verdict is
   `inconclusive: rate limited` and `counts_as_attempt` is `false`: a replay that did not fail again may only have been refused. Run it
   again alone, with a lower rate or later. `failure_recorded` says whether a check failed in that run anyway (still evidence, but the
-  attempt is not counted either way). Below 25 % the verdict is `reproduced` or `not reproduced` and the attempt counts.
+  attempt is not counted either way). A run that recorded no answer at all (`rate_limited_share` is `null`: connection refused, or cut
+  before any response) is `inconclusive: no answer recorded` and no attempt either: it tested nothing. Below 25 % the verdict is `reproduced` or `not reproduced` and the attempt counts.
 - **Checks nobody reads.** A failed check that has no oracle in the table (`content_type_conformance`, say) used to vanish. It is
   now counted by name in `unmapped_checks` (`{"content_type_conformance": 1}`), added to `skipped`, and never becomes a candidate:
   say in the report that the run reported a failure the reader cannot judge.

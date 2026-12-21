@@ -129,7 +129,8 @@ also replays as the seeded `schemathesis` command, which compares both peers its
 
 A seeded `schemathesis` replay prints `verdict`, `counts_as_attempt` and `failure_recorded` with its tally. At 25 % of 429 or more the
 verdict is `inconclusive: rate limited` and `counts_as_attempt` is `false`: the target refused the replay, so it proves neither a
-reproduction nor a non-reproduction. Run it again alone or later.
+reproduction nor a non-reproduction. Run it again alone or later. A replay that recorded no answer at all (connection refused, run cut
+short) is `inconclusive: no answer recorded` and not an attempt either.
 
 8. **Role matrix.** What Schemathesis' BOLA check cannot say: writes, several roles, anonymous. Build the matrix from the OpenAPI
    document and the roles of `scope.yml`, record who owns which object, then send the cells. Every cell is one guarded Hurl run;

@@ -525,9 +525,12 @@ def coverage_warning(answers: Dict[str, Any]) -> str:
 def replay_verdict(answers: Dict[str, Any], failed: bool) -> Dict[str, Any]:
     """What one seeded replay says: `{"verdict", "counts_as_attempt", "failure_recorded"}`. At `INCONCLUSIVE_SHARE` of 429 or more
     the verdict is `inconclusive: rate limited` and the run is no attempt (a replay that did not fail may only have been refused;
-    one that did is still evidence, reported in `failure_recorded`); otherwise it is `reproduced` when a check failed again, else
-    `not reproduced`, and it counts."""
+    one that did is still evidence, reported in `failure_recorded`); a run that recorded no answer at all (share `None`: the
+    connection was refused, or the run was cut before any response) tested nothing and is `inconclusive: no answer recorded`, no
+    attempt either; otherwise it is `reproduced` when a check failed again, else `not reproduced`, and it counts."""
     share = answers.get("rate_limited_share")
+    if share is None:
+        return {"verdict": "inconclusive: no answer recorded", "counts_as_attempt": False, "failure_recorded": failed}
     if share is not None and share >= INCONCLUSIVE_SHARE:
         return {"verdict": "inconclusive: rate limited", "counts_as_attempt": False, "failure_recorded": failed}
     return {"verdict": "reproduced" if failed else "not reproduced", "counts_as_attempt": True, "failure_recorded": failed}

@@ -806,7 +806,9 @@ class AnswerTally(Base):
         again = api_results.replay_verdict(share(5, 10), failed=True)                # a failure under rate limiting is still reported
         self.assertEqual((again["verdict"], again["counts_as_attempt"], again["failure_recorded"]),
                          ("inconclusive: rate limited", False, True))
-        self.assertEqual(api_results.replay_verdict(share(0, 0), False)["verdict"], "not reproduced")   # no answer, no share: not a 429 finding
+        for failed in (False, True):                       # no answer recorded (refused connection, run cut short): nothing was tested
+            got = api_results.replay_verdict(share(0, 0), failed)
+            self.assertEqual(got, {"verdict": "inconclusive: no answer recorded", "counts_as_attempt": False, "failure_recorded": failed})
 
     def http_5xx(self, out):
         return {c["route"]: c for c in out["candidates"] if c["oracle"] == "http-5xx"}
