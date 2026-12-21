@@ -143,7 +143,7 @@ result: read the reports, not the exit code. The attempts of a flow above `obser
 ("attempts share state"): nothing resets it by itself. `--reset-between` runs `sandbox.py reset` before every attempt after the first
 (when the run has a sandbox); that **removes every tool container of the run** (a scanner, a canary, a proxy), which the
 orchestrator owns, so use it only when nothing else of the run is running, and it says so: while a heavy scanner of the run holds
-`scanner.lock` the command refuses with exit 4 (the holder is named) and resets and runs nothing. A flow at `observe` is never reset.
+`scanner.lock` the command refuses with exit 4 (the holder is named) and resets and runs nothing, and otherwise it holds that lock itself for the whole series (a heavy scanner that starts meanwhile exits 4 naming `pw-project-reset`). A flow at `observe` is never reset.
 Exit codes of the three scripts:
 
 | Script | 0 | 2 | 3 | 4 | 5 | 125 |

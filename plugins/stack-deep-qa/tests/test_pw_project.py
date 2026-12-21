@@ -215,14 +215,79 @@ class Project(ProjectCase):
         self.assertEqual((code, len(resets), len(specs)), (0, 2, 3))
         self.assertNotIn("holds this run", err)
 
-    def test_a_probe_of_the_scanner_lock_creates_nothing_and_a_released_lock_is_free(self):
-        lock = self.root / ".deep-qa/runs" / RUN / "scanner.lock"
-        self.assertIsNone(scanrun.scanner_busy(self.root, RUN))
-        self.assertFalse(lock.exists())
-        let_go = self.hold_scanner("nuclei")
-        self.assertIn("another scanner (nuclei, started", scanrun.scanner_busy(self.root, RUN))
-        let_go()
-        self.assertIsNone(scanrun.scanner_busy(self.root, RUN))
+    def run_series(self, *extra, runner=None):
+        """`test --attempts 3` on a mutate flow with a sandbox, the runner being `runner` (default: the recording fake)."""
+        self.write_flow("mutate")
+        (self.root / ".deep-qa/runs" / RUN / "env.json").write_text(json.dumps({"schema": "deep-qa/env@1"}))
+        err = io.StringIO()
+        with mock.patch.object(pw_project, "RUNNER", runner or self.fake), mock.patch.dict(os.environ, self.env), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            code = pw_project.main(["--root", str(self.root), "test", "--run", RUN, "--flow", "checkout", "--attempts", "3", *extra])
+        return code, err.getvalue()
+
+    def spy(self, seen, on_attempt=None):
+        """A runner that records, at the start of every call, what a second holder of the scanner lock gets."""
+        def runner(argv, **kw):
+            self.calls.append((list(argv), {}))
+            try:
+                fd = scanrun._hold_scanner(self.root, RUN, "nuclei")
+            except scanrun.Stop as exc:
+                seen.append(exc.message)
+            else:
+                scanrun.locking.release(fd)
+                seen.append(None)
+            return on_attempt(argv) if on_attempt else (0, "", "")
+        return runner
+
+    def test_reset_between_holds_the_scanner_lock_for_every_attempt(self):                                   # plan 6, T8 fix round 1, part 2
+        seen = []
+        with mock.patch.object(scanrun, "_clock_hhmm", lambda: "17:05"):
+            code, _err = self.run_series("--reset-between", runner=self.spy(seen))
+        self.assertEqual(code, 0)
+        self.assertEqual(len(seen), 5)                                                         # two resets and three attempts, each seen with the lock held
+        self.assertEqual(set(seen), {"another scanner (pw-project-reset, started 17:05) holds this run; wait or stop it"})
+        self.free()                                                                            # and it is let go when the series ends
+
+    def free(self):
+        fd = scanrun._hold_scanner(self.root, RUN, "zap")
+        scanrun.locking.release(fd)
+
+    def test_reset_between_releases_the_lock_after_a_failed_attempt(self):
+        seen = []
+        code, _err = self.run_series("--reset-between", runner=self.spy(seen, lambda argv: (3, "", "approval needed") if "qa_guard.py" in " ".join(argv) else (0, "", "")))
+        self.assertEqual(code, 3)                                                              # the guard's refusal stopped the series
+        self.free()
+        def raising(argv, **kw):
+            raise RuntimeError("boom")
+        with self.assertRaises(RuntimeError):
+            self.run_series("--reset-between", runner=raising)
+        self.free()                                                                            # an exception frees it too
+        def failing_reset(argv, **kw):
+            return (1, "", "compose broke") if "sandbox.py" in " ".join(argv) else (0, "", "")
+        self.assertEqual(self.run_series("--reset-between", runner=failing_reset)[0], 4)
+        self.free()
+
+    def test_a_heavy_scanner_started_during_reset_between_attempts_is_refused(self):
+        outcome = []
+
+        def runner(argv, **kw):
+            try:
+                with scanrun.session(self.root, RUN, scanrun.Route("sandbox", "container:qa-%s-fwd" % RUN, None), lock={}, runner=None, tool="zap"):
+                    outcome.append("started")
+            except scanrun.Stop as exc:
+                outcome.append((exc.code, exc.message))
+            return 0, "", ""
+        with mock.patch.object(scanrun, "_clock_hhmm", lambda: "17:05"):
+            self.run_series("--reset-between", runner=runner)
+        self.assertEqual(set(map(str, outcome)), {str((4, "another scanner (pw-project-reset, started 17:05) holds this run; wait or stop it"))})
+
+    def test_attempts_without_reset_between_take_no_lock(self):
+        seen = []
+        with mock.patch.object(scanrun, "hold_scanner") as taken:
+            code, _err = self.run_series(runner=self.spy(seen))
+        self.assertEqual(code, 0)
+        self.assertEqual(seen, [None, None, None])                                             # a second holder is never refused
+        taken.assert_not_called()                                                              # nothing in `pw_project.py` took or probed the lock
 
     def test_a_failed_reset_still_stops_the_attempts_with_exit_4(self):
         self.write_flow("mutate")

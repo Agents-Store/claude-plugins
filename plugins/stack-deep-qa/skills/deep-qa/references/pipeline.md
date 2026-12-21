@@ -88,7 +88,7 @@ through `qa_guard.py run`; actions outside it (browser, device, bot) are counted
 
 A finding is accepted after it reproduces from a clean state at least 2 times out of 3 and after an
 independent look at its evidence. Static-tool findings count at 1. See [findings-format](findings-format.md).
-The verification of a web flow above `observe` runs `pw_project.py test --attempts 3 --reset-between` (the reset is what makes the state clean), so it runs when no heavy scanner of the run is running: on the refusal (exit 4) the verifier waits for the scanner to end, or reports that it could not verify from a clean state, and never verifies without the reset.
+The verification of a web flow above `observe` runs `pw_project.py test --attempts 3 --reset-between` (the reset is what makes the state clean), so it runs when no heavy scanner of the run is running (it holds the run's `scanner.lock` for the whole series, so none can start meanwhile): on the refusal (exit 4) the verifier waits for the scanner to end, or reports that it could not verify from a clean state, and never verifies without the reset.
 Where subagents exist, a separate verifier without access to the explorer's reasoning does the second
 look; elsewhere the same agent re-reads the evidence in a second pass.
 

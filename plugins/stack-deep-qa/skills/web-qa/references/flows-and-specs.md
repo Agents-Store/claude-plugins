@@ -125,4 +125,4 @@ outside the scope or a failed `sandbox.py reset`; 5 is bad state. The attempts o
 state, and `test` warns "attempts share state": the reproduction count means less, and nothing resets the sandbox by itself.
 `--attempts N --reset-between` runs `sandbox.py reset` before every attempt after the first so each starts from the same state;
 the reset removes every tool container of the run (the orchestrator owns them), so it needs a run in which no scanner is
-running (while a heavy scanner holds `scanner.lock` it refuses with exit 4, names the holder and changes nothing), and it needs a sandbox (without one it says so and the attempts share state). Afterwards `flows.py set --status passed|failed --result "..."` records the outcome.
+running (while a heavy scanner holds `scanner.lock` it refuses with exit 4, names the holder and changes nothing; otherwise it holds the lock itself from before the first reset to the last attempt, released on every exit path, so a scanner cannot start meanwhile), and it needs a sandbox (without one it says so and the attempts share state). Afterwards `flows.py set --status passed|failed --result "..."` records the outcome.

@@ -112,23 +112,6 @@ def _busy_text(path: Path) -> str:
     return "another scanner (%s) holds this run; wait or stop it" % who
 
 
-def scanner_busy(root: Path, run_id: str) -> Optional[str]:
-    """None when no heavy scanner of the run is running, else the refusal text of `_hold_scanner` ("another scanner (zap, started 17:05) holds
-    this run; wait or stop it"). A probe: it takes the lock only for an instant to test it, never waits, and creates nothing; a leftover
-    file with no live lock, a missing file or a missing run is free (it is `_hold_scanner` that refuses a run that does not exist)."""
-    path = paths.run_dir(root, run_id) / SCANNER_LOCK
-    if not path.exists() and not path.is_symlink():
-        return None
-    try:
-        fd = locking.try_hold(path)
-    except (locking.LockUnsafe, OSError) as exc:
-        return "the scanner lock file of this run cannot be used: %s" % plain_text(str(exc), 200)
-    if fd is None:
-        return _busy_text(path)
-    locking.release(fd)
-    return None
-
-
 def _hold_scanner(root: Path, run_id: str, tool: str) -> int:
     """The run's scanner lock, held by the calling process: an exclusive non-blocking `fcntl.flock` on `runs/<run>/scanner.lock`, which the
     kernel drops with the process whatever ends it, so a wrapper killed by any signal frees it and a leftover file with no live lock is not a
@@ -150,6 +133,9 @@ def _hold_scanner(root: Path, run_id: str, tool: str) -> int:
     except OSError:
         pass                                         # the lock is held; only the name of the holder could not be written
     return fd
+
+
+hold_scanner = _hold_scanner      # for a caller that is not a scanner but must keep the run free of one (`pw_project.py test --reset-between`)
 
 
 def _hold_proxy(root: Path, run_id: str, tool: str) -> int:

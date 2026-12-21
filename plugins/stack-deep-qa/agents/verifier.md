@@ -76,7 +76,7 @@ three. The stored numbers are the attempts that really ran and the ones that rea
 replay that cannot be built) is not stored: it stays a candidate and goes under `blocked`.
 
 **A web flow.** Read the candidate in `candidates/web-$FLOW.json`, the flow in `flows.json` and its spec. Repeat the flow
-(for a flow above `observe` add `--reset-between`, so each attempt starts from the clean state the bar asks for: the script resets the sandbox before every attempt after the first, and that removes every tool container of the run, which the orchestrator owns; it refuses with exit 4 and resets nothing while a heavy scanner of the run holds `scanner.lock`, so then wait for the scanner to end and run it again, or report that you could not verify from a clean state, and never verify a flow above `observe` without the reset; a flow at `observe` needs no flag) and read the reports into a scratch file, never into
+(for a flow above `observe` add `--reset-between`, so each attempt starts from the clean state the bar asks for: the script resets the sandbox before every attempt after the first, and that removes every tool container of the run, which the orchestrator owns; it holds `scanner.lock` from before the first reset to the end of the last attempt, so a scanner cannot start in between (it exits 4, naming `pw-project-reset`), and it refuses with exit 4 and resets nothing while a heavy scanner of the run holds `scanner.lock`, so then wait for the scanner to end and run it again, or report that you could not verify from a clean state, and never verify a flow above `observe` without the reset; a flow at `observe` needs no flag) and read the reports into a scratch file, never into
 `candidates/`:
 
 ```bash
