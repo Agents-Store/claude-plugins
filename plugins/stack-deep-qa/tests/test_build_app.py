@@ -1786,6 +1786,13 @@ class BuildVariables(Base):
         self.reset()
         self.build("--build-var", "EXPO_PUBLIC_FLAVOR=a:/b//c")                                           # and a value that is no URL may hold `//`, not `://`
 
+    def test_a_value_that_does_not_start_with_a_scheme_holds_no_url_at_all(self):
+        for value in ("x,http://evil.test/", "127.0.0.1:8080,http://evil.test/", "a;HTTP://evil.test", "a,ws://evil.test", "a?u=file://b", "a,http://127.0.0.1:8080/"):
+            err = self.refused("EXPO_PUBLIC_API_URL=" + value, text="second URL")                          # no origin check runs on such a value, so none may pass
+            self.assertNotIn("evil.test", err)
+        self.reset()
+        self.build("--build-var", "EXPO_PUBLIC_API_HOST=127.0.0.1:8080")                                  # a bare host is not a URL and stays as it was
+
     def test_build_vars_reach_the_bundling_steps_and_not_the_install_step_and_the_environment_stays_an_allow_list(self):
         self.build("--build-var", URL_VAR, "--build-var", "EXPO_PUBLIC_FLAVOR=qa")
         names = {"EXPO_PUBLIC_API_URL", "EXPO_PUBLIC_FLAVOR"}

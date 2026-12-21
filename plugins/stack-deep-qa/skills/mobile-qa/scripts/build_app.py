@@ -702,8 +702,9 @@ def parse_build_vars(items: Optional[Sequence[str]], root: Path, app: str) -> Tu
         shape = secrets_scrub.production_shape(value)
         if shape is not None:
             raise Stop(2, "--build-var %s: the value has the shape of a %s: a build variable ends in the bundle that every user of the app receives" % (name, shape))
-        if "://" in _URL_START.sub("", value, count=1):
-            raise Stop(2, "--build-var %s: the value holds a second URL (a `://` after its scheme): one variable names one origin, and only that one is checked against the scope's backends" % name)
+        lead = _URL_START.match(value)                                                 # a value that starts with a scheme holds that one URL; any other `://` is a second URL
+        if "://" in value[lead.end() if lead else 0:]:
+            raise Stop(2, "--build-var %s: the value holds a second URL (a `://` after its scheme, or one in a value that does not start with a scheme): one variable names one origin, and only that one is checked against the scope's backends" % name)
         found[name] = value
     if any(_URL_START.match(value) for value in found.values()):
         import traffic_cmd                                                             # not at the top: traffic_cmd imports maestro_cmd, which imports this module
