@@ -17,6 +17,7 @@ in a container that `provision.docker_argv` builds: a read-only root, no capabil
   ledger or in a report). The calls are `upload`, `scan`, `report_json` and `delete_scan`, and no other path: the dynamic, Frida and Corellium endpoints are
   never called (`ALLOWED_PATHS`, checked on every call). What MobSF reports is read bounded (size, nesting, strict UTF-8), reduced to a closed list of
   sections and masked on its decoded text (`static_scan.reduce_mobsf`); the strings, URLs, e-mail addresses and secrets it found in the app are dropped.
+  The evidence also records `scanned_sha256`, the sha256 of the file that was scanned (computed here from the staged copy): `static_import` marks the rows of a test patch only for that file.
   Whatever happens, the MobSF container, its publisher and its network are removed by their run label before the command ends, and nothing else is.
   MobSF's own lookups during a scan fail on the internal network instead of leaving (live run of 2026-12-12).
 
@@ -56,7 +57,7 @@ for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts", _HERE.parents[1
 import build_app  # noqa: E402
 import cmdkit  # noqa: E402
 from cmdkit import Stop  # noqa: E402
-from common import image_present, loads_bounded, paths  # noqa: E402
+from common import image_present, loads_bounded, paths, read_json, write_json_atomic  # noqa: E402
 from masking import plain_text  # noqa: E402
 import provision  # noqa: E402
 from provision import Mount  # noqa: E402
@@ -584,15 +585,15 @@ def cmd_mobsf(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) 
     needs = _needs(root, lock, environ, (MOBSF,), (JADX,))
     if needs:
         raise Stop(4, "mobsf needs: %s (the human must agree)" % "; ".join(needs))
-    staged, _sha = build_app.stage(run_dir, source)
+    staged, sha = build_app.stage(run_dir, source)
     started = CLOCK()
     key = secrets.token_hex(32)                                   # of this run alone: never stored, never printed
     with secrets_scrub.hide(key):                                 # every writer of this process masks it, `scrub_dir` and the notes included
-        results, error = _scan_mobsf(root, args.run, lock, environ, key, kind, staged, run_dir.joinpath(*static_scan.EVIDENCE) / MOBSF)
+        results, error = _scan_mobsf(root, args.run, lock, environ, key, kind, staged, run_dir.joinpath(*static_scan.EVIDENCE) / MOBSF, sha)
         return _finish_mobsf(root, args.run, started, results, error)
 
 
-def _scan_mobsf(root: Path, run_id: str, lock: dict, environ: Mapping[str, str], key: str, kind: str, staged: Path, dest: Path) -> Tuple[int, str]:
+def _scan_mobsf(root: Path, run_id: str, lock: dict, environ: Mapping[str, str], key: str, kind: str, staged: Path, dest: Path, sha: str = "") -> Tuple[int, str]:
     """The scan itself, with its cleanup: `(results kept, the masked reason it failed or "")`. The staged copy is discarded and what was started is removed
     whatever happens, an interrupt included."""
     results = 0
@@ -608,6 +609,12 @@ def _scan_mobsf(root: Path, run_id: str, lock: dict, environ: Mapping[str, str],
                 results, unreadable = static_scan.scrub_dir(MOBSF, raw, dest, root)
                 if unreadable or not (dest / static_scan.MOBSF_EVIDENCE).is_file():
                     raise ApiError("the report could not be read: too large, too deeply nested, not UTF-8 or not a MobSF report")
+                if sha:                                           # which file this report is of: the static candidates tie a test-patch note to the APK it was made for
+                    kept = read_json(dest / static_scan.MOBSF_EVIDENCE, None)
+                    if not isinstance(kept, dict):
+                        raise ApiError("the evidence could not be read back")
+                    kept["scanned_sha256"] = sha
+                    write_json_atomic(dest / static_scan.MOBSF_EVIDENCE, kept)
         except (Failed, ApiError, TransportError, publish.PublishError, OSError, ValueError) as exc:
             error = clean(str(exc) or type(exc).__name__)
             static_scan.fresh_folder(dest)                        # a failed scan leaves nothing
