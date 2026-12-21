@@ -139,8 +139,11 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/heal_check.py" --before "$PROJECT/heal/$FLO
 ```
 
 `test` prints `{"attempts": [{"n", "exit", "report", "log"}]}` and exits 0 whenever the attempts ran, whatever their
-result: read the reports, not the exit code. A flow above `observe` gets `sandbox.py reset` between attempts when the run
-has a sandbox; without one the attempts share state and it warns. Exit codes of the three scripts:
+result: read the reports, not the exit code. The attempts of a flow above `observe` share the sandbox's state and it warns
+("attempts share state"): nothing resets it by itself. `--reset-between` runs `sandbox.py reset` before every attempt after the first
+(when the run has a sandbox); that **removes every tool container of the run** (a scanner, a canary, a proxy), which the
+controller owns, so use it only when nothing else of the run is running, and it says so. A flow at `observe` is never reset.
+Exit codes of the three scripts:
 
 | Script | 0 | 2 | 3 | 4 | 5 | 125 |
 |---|---|---|---|---|---|---|

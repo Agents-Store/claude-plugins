@@ -119,12 +119,75 @@ class Project(ProjectCase):
         attempts = json.loads(out.getvalue())["attempts"]
         self.assertEqual([(a["n"], a["exit"], a["report"] is not None) for a in attempts], [(1, 1, False), (2, 1, True)])
 
-    def test_mutate_flows_reset_between_attempts(self):
+    def run_attempts(self, cls, *extra, sandbox=True):
+        """`test --attempts 3` on a flow of class `cls`; returns (exit code, the resets the runner saw, what went to stderr)."""
+        self.write_flow(cls)
+        env_file = self.root / ".deep-qa/runs" / RUN / "env.json"
+        if sandbox:
+            env_file.write_text(json.dumps({"schema": "deep-qa/env@1"}))
+        elif env_file.exists():
+            env_file.unlink()
+        err = io.StringIO()
+        with mock.patch.object(pw_project, "RUNNER", self.fake), mock.patch.dict(os.environ, self.env), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            code = pw_project.main(["--root", str(self.root), "test", "--run", RUN, "--flow", "checkout", "--attempts", "3", *extra])
+        resets = [a for a, _ in self.calls if "sandbox.py" in " ".join(a) and "reset" in a]
+        specs = [a for a, _ in self.calls if "qa_guard.py" in " ".join(a)]
+        return code, resets, specs, err.getvalue()
+
+    def test_attempts_above_one_do_not_reset_by_default_and_warn(self):                       # plan 6, T8 (40): the first pilot's flow attempts reset shared state
+        for cls in ("mutate", "active-scan"):
+            self.calls.clear()
+            code, resets, specs, err = self.run_attempts(cls)
+            self.assertEqual((code, resets, len(specs)), (0, [], 3), cls)                     # three attempts ran, none of them reset anything
+            self.assertIn("attempts share state", err, cls)
+            self.assertIn("--reset-between", err, cls)                                        # and the warning says how to ask for a reset
+        self.calls.clear()
+        _code, resets, _specs, err = self.run_attempts("mutate", sandbox=False)               # the same without a sandbox
+        self.assertEqual(resets, [])
+        self.assertIn("attempts share state", err)
+
+    def test_reset_between_attempts_needs_the_flag_and_names_the_cost(self):                  # plan 6, T8 (40)
+        code, resets, specs, err = self.run_attempts("mutate", "--reset-between")
+        self.assertEqual((code, len(resets), len(specs)), (0, 2, 3))                          # one reset between each pair of attempts
+        self.assertIn("removes every tool container of the run", err)                        # the cost, and who owns it
+        self.assertIn("the controller", err)
+        self.assertNotIn("attempts share state", err)                                        # state is reset, so nothing is shared
+        for reset in resets:
+            self.assertEqual(reset[reset.index("reset") + 1:], ["--run", RUN])
+
+    def test_the_reset_flag_changes_nothing_for_an_observe_flow_or_one_attempt_or_a_run_without_a_sandbox(self):
+        self.calls.clear()
+        _code, resets, _specs, err = self.run_attempts("observe", "--reset-between")
+        self.assertEqual(resets, [])
+        self.assertNotIn("share state", err)
+        self.assertNotIn("removes every tool container", err)
+        self.calls.clear()
         self.write_flow("mutate")
         (self.root / ".deep-qa/runs" / RUN / "env.json").write_text(json.dumps({"schema": "deep-qa/env@1"}))
-        self.main("test", "--run", RUN, "--flow", "checkout", "--attempts", "3")
-        resets = [a for a, _ in self.calls if "sandbox.py" in " ".join(a) and "reset" in a]
-        self.assertEqual(len(resets), 2)
+        err = io.StringIO()
+        with mock.patch.object(pw_project, "RUNNER", self.fake), mock.patch.dict(os.environ, self.env), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            pw_project.main(["--root", str(self.root), "test", "--run", RUN, "--flow", "checkout", "--attempts", "1", "--reset-between"])
+        self.assertEqual([a for a, _ in self.calls if "sandbox.py" in " ".join(a)], [])
+        self.assertNotIn("share state", err.getvalue())
+        self.calls.clear()
+        _code, resets, _specs, err = self.run_attempts("mutate", "--reset-between", sandbox=False)
+        self.assertEqual(resets, [])
+        self.assertIn("no sandbox", err)                                                      # nothing to reset: said, and the attempts share state
+        self.assertIn("attempts share state", err)
+
+    def test_a_failed_reset_still_stops_the_attempts_with_exit_4(self):
+        self.write_flow("mutate")
+        (self.root / ".deep-qa/runs" / RUN / "env.json").write_text(json.dumps({"schema": "deep-qa/env@1"}))
+
+        def runner(argv, **kw):
+            self.calls.append((list(argv), {}))
+            return (1, "", "compose broke") if "sandbox.py" in " ".join(argv) else (0, "", "")
+        with mock.patch.object(pw_project, "RUNNER", runner), mock.patch.dict(os.environ, self.env), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            code = pw_project.main(["--root", str(self.root), "test", "--run", RUN, "--flow", "checkout", "--attempts", "3", "--reset-between"])
+        self.assertEqual(code, 4)
 
     def test_observe_flows_never_reset(self):
         self.write_flow("observe")

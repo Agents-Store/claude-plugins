@@ -999,3 +999,17 @@ TG section 11 and the carries to task 20, one row each (`settled` = answered and
 - Ruling D1: `observe` refuses a write over a plain client, so a wrong-method probe against production needs a class above `observe`, which production refuses without approval.
 **Root cause:** The class check covered only the tools in the table, and the table held scanners and developer tools, not the clients an agent reaches for first.
 **Severity:** Major
+
+## 2026-12-21 — plan 6 task 11, T8: sandbox rate defaults, one heavy scanner per run, attempts that do not reset by themselves
+
+**Problem:** A first pilot on a sandbox ran scanners at the guard's default of 2 requests a second (too slow to finish), started two heavy scanners in one run (they competed and each saw the other's load), and a flow retried with `--attempts` reset the sandbox between attempts without being asked, which also removed the tool containers of a scanner that was running.
+**Fix:**
+- `scope draft` writes `rate: {rps: 5, burst: 10}` on every `env: local` host and url target (not on app, bot, mcp or cli targets); the header says a sandbox may go up to 10 a second and that a human who edits `env` lowers the rate with it. A target with no `rate` keeps 2 and 5. The doctor's `scope_rate` row names a local target that has none. The dumper gained a `FlowMap` so the draft writes the rate on one line, as a human does.
+- The pace flags of ZAP, Nuclei and Schemathesis already came from one function (`common.pace_for`); a test now pins that the number in each command line is the guard's bucket for the same target, at 2, 5 and 10 a second. The "120 a minute against 2 a second" of the first pilot was the same rate read in two units, not two rates.
+- ZAP, Nuclei, Schemathesis, CATS and dalfox (and a replay that starts one) take `runs/<run>/scanner.lock` for their whole run on every route. It is a kernel `flock` taken in `scanrun.session` before the proxy lock: a killed wrapper frees it, a leftover file is not a holder, a refusal shows only a tool name and a time read from the file in a fixed shape, and it is per run so two runs can still scan in parallel. Hurl, the role matrix and `curl` are light and take none; a dry run takes none.
+- `pw_project.py test --attempts N` above 1 on a flow above `observe` warns "attempts share state" and resets nothing; `--reset-between` resets before every later attempt and says the reset removes every tool container of the run, which the orchestrating session owns.
+**Root cause:** The defaults were tuned for production hosts and applied to a project's own sandbox; "one at a time" was enforced for the staging proxy only, so the sandbox route had no check at all; and a reset was a side effect of a retry count.
+**Lessons:**
+- A lock added to a shared session broke older tests that ran a second tool in the same run to prove the proxy lock; they now use a light tool as the second one. When you add a lock around a shared entry point, look for tests that nest two sessions.
+- A pace test that already passes proves the tool's flag, not the fix: say which part was already right instead of inventing a failing case.
+**Severity:** Major

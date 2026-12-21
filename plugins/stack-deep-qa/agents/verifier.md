@@ -76,7 +76,7 @@ three. The stored numbers are the attempts that really ran and the ones that rea
 replay that cannot be built) is not stored: it stays a candidate and goes under `blocked`.
 
 **A web flow.** Read the candidate in `candidates/web-$FLOW.json`, the flow in `flows.json` and its spec. Repeat the flow
-(the script resets the sandbox between attempts when the run has one) and read the reports into a scratch file, never into
+(the script does not reset the sandbox between attempts: a flow above `observe` warns "attempts share state", and you never pass `--reset-between`, which removes every tool container of the run and belongs to the controller) and read the reports into a scratch file, never into
 `candidates/`:
 
 ```bash

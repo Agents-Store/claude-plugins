@@ -58,7 +58,7 @@ The plugin drafts `scope.yml` from the surfaces found; the human edits it and sa
 
 An ephemeral Docker Compose project for the target (`sandbox.py up --run "$RUN"`; `ports` prints where each
 service answers, `reset` rebuilds it between attempts and `down` removes it), or the URL the human gave. Never a
-shared dev database or a production database. Sessions and databases are reset between flows. Ports are
+shared dev database or a production database. Sessions and databases are reset between flows, not between the attempts of one flow, unless `pw_project.py test --reset-between` asks for it (the reset removes every tool container of the run). Ports are
 published as `127.0.0.1::PORT` and the run removes only what it created.
 
 When the engine is not on this machine, the whole run moves to a leased Docker host: the environment, the execution and the verification run there through `remote.py exec` (the steps RS1 to RS6 of the orchestrator), the run is pulled back before the report, and this server opens no port ([remote](remote.md)).
