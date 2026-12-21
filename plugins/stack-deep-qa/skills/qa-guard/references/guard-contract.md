@@ -114,15 +114,18 @@ writes an `action.refused` entry, when:
   names the tool anywhere. `inspector`, `conformance`, `tmux` and `bats` are also ordinary words (`AMBIGUOUS_NAMES`): they count at a command position and as a whole argv word, and a
   longer string or a path with a trailing slash (`tests/conformance/`) is prose. A wrapper of the plugin never names `mcp-proxy` or `tui-test` as an argument value, because a distinctive name
   counts anywhere;
-- the plain HTTP clients (plan 6): `curl`, `wget`, `http`, `https`, `xh` and `httpie` have rows with the floor `observe` (`tools.TOOL_MIN_CLASS`; they are not in the hook's sets, so the hook asks nothing for a plain `curl`),
-  and `tools.http_client_class` raises the class from the words after the program. `http`, `https`, `xh` and `httpie` are ordinary words (`AMBIGUOUS_NAMES`): they count at a command position, so `echo http PUT done` is prose.
+- the plain HTTP clients (plan 6): `curl`, `wget`, `http`, `https`, `xh`, `xhs` and `httpie` have rows with the floor `observe` (`tools.TOOL_MIN_CLASS`; they are not in the hook's sets, so the hook asks nothing for a plain `curl`),
+  and `tools.http_client_class` raises the class from the words after the program. `http`, `https`, `xh`, `xhs` and `httpie` are ordinary words (`AMBIGUOUS_NAMES`): they count at a command position, so `echo http PUT done` is prose.
   `curl` is `mutate` for `-X` or `--request` (also glued, `-XPUT`, or `--request=PUT`, in any case) with a method other than GET, HEAD and OPTIONS; for a body flag (`-d`, `--data*`, `--json`, `-F`, `--form*`, `-T`,
   `--upload-file`, an abbreviated long flag) unless `-G` or `--get` is also given, which turns `-d`, `--data*` and `--json` into a query string and never `-F` or `-T`; for `-K` or `--config` (the file cannot be read);
   and for `-Q`, `--quote` and the mail options. Each `--next` (or `-:`) segment is read alone. For `curl` and `wget` a URL of a scheme other than `http`, `https`, `ftp`, `ftps`, `ws` and `wss` is `mutate` whatever the
   flags say (`gopher://host:6379/_FLUSHALL`, `dict://host/flushall`, `smtp://`, `imap://`, `telnet://`, `tftp://`, `ldap://`, `smb://`, `sftp://` and `file:`): the URL itself carries the payload. The value of a proxy
   option (`-x socks5://host:1080`) names how to reach the host and is not read. `wget` is `mutate` for `--method` other than GET and HEAD, `--post-data`, `--post-file`, `--body-data`, `--body-file`, `--config`
   and an `-e` command that sets one of them. The httpie family is `mutate` for the first word when it is an upper-case method other than GET, HEAD and OPTIONS (a lower-case first word is a method only when a URL follows
-  it), for a data item (`name=value`, `name:=json`, `name=@file`, `name@file`, `@file`), for `--raw` and for an option the reader does not know; `name==value` (a query item) and `Header:value` stay `observe`. A command
+  it), for a data item (`name=value`, `name:=json`, `name=@file`, `name@file`, `@file`), for `--raw` and for an option the reader does not know; `name==value` (a query item) and `Header:value` stay `observe`.
+  A command with no method word and without `--ignore-stdin` (`-I`, or `--offline`) is `mutate` too: the client sends a body, and so a `POST`, whenever standard input is not a terminal, and a pipe, a file and `/dev/null` are
+  not (`http --offline URL < /dev/null` prints `POST` with `Content-Length: 0`, httpie 3). A method that reads (`GET`, `HEAD`, `OPTIONS`) stays `observe`. `run` also starts a command that names one of the family at a
+  command position (behind the wrappers, in a container, in a string) with standard input `/dev/null`, so that what the caller pipes is never sent as a body. A command
   the reader cannot read (an option with no value, a lone `\`, a command that a `$`, a backtick or `(` ends inside a string) is `mutate`, never lower. The reader finds the client behind the usual wrappers, inside a string,
   after `find -exec`, `xargs`, `env -S`, as a container image (`curlimages/curl:8.5.0`) or `--entrypoint`. Ruling D1: `observe` therefore refuses a write method or a body over a plain client, and a wrong-method probe
   against a production target needs a class above `observe`, which production refuses without an approval. A declared `load` class does not cover the `observe` floor, so `run --class load -- curl ...` is `class-too-low`;

@@ -34,7 +34,7 @@ BRIEF_TABLE = {
     "inspector": "observe", "mcp-inspector": "observe", "mcpdo": "mutate", "conformance": "active-scan", "mcp-proxy": "mutate",
     "tui-test": "observe", "tmux": "observe", "bats": "mutate",
     # plan 6, task 11 A3 T1 (gap 34): the HTTP clients; the floor is `observe`, `http_client_class` reads the method and the body
-    **{t: "observe" for t in ("curl", "wget", "http", "https", "xh", "httpie")},
+    **{t: "observe" for t in ("curl", "wget", "http", "https", "xh", "xhs", "httpie")},
 }
 
 
@@ -1052,7 +1052,7 @@ print(json.dumps({"ran": ran, "failed": failed, "violations": violations}))
                          ["st", "cats"])
         self.assertEqual(command_names([]), [])
         self.assertEqual(tools.AMBIGUOUS_NAMES, frozenset(
-            ("st", "cats", "zap", "k6", "siege", "locust", "hydra", "shannon", "strix", "wrk", "vegeta", "emulator", "inspector", "conformance", "tmux", "bats", "http", "https", "xh", "httpie")))
+            ("st", "cats", "zap", "k6", "siege", "locust", "hydra", "shannon", "strix", "wrk", "vegeta", "emulator", "inspector", "conformance", "tmux", "bats", "http", "https", "xh", "xhs", "httpie")))
 
     def test_ambiguous_names_are_all_in_the_table(self):
         self.assertTrue(tools.AMBIGUOUS_NAMES <= set(TOOL_MIN_CLASS))
@@ -2373,11 +2373,11 @@ class HttpClients(unittest.TestCase):
         return required_class(["curl"] + list(words))
 
     def test_the_table_rows_and_the_ambiguous_names(self):
-        for name in ("curl", "wget", "http", "https", "xh", "httpie"):
+        for name in ("curl", "wget", "http", "https", "xh", "xhs", "httpie"):
             self.assertEqual(TOOL_MIN_CLASS[name], "observe", name)
             self.assertIn(name, tools.HTTP_CLIENTS)
             self.assertNotIn(name, tools.DEV_TOOLS)                       # DEV_TOOLS is the hook's second set: the hook must not ask about a plain `curl`
-        for name in ("http", "https", "xh", "httpie"):
+        for name in ("http", "https", "xh", "xhs", "httpie"):
             self.assertIn(name, tools.AMBIGUOUS_NAMES)
         for name in ("curl", "wget"):
             self.assertNotIn(name, tools.AMBIGUOUS_NAMES)
@@ -2455,9 +2455,9 @@ class HttpClients(unittest.TestCase):
                      ["http", "--raw=x", NOTES], ["http", "--unknown-flag", NOTES], ["http", "-a", "u:p", "POST", NOTES], ["xh", "post", NOTES]):
             self.assertEqual(required_class(argv), "mutate", argv)
         for argv in (["wget", NOTES], ["wget", "-q", "-O", "-", NOTES], ["wget", "--method=GET", NOTES], ["wget", "--method", "HEAD", NOTES], ["wget", "--spider", NOTES], ["wget", "-e", "robots=off", NOTES],
-                     ["http", NOTES], ["http", NOTES, "a==b"], ["http", NOTES, "Accept:application/json"], ["http", "GET", NOTES], ["http", "HEAD", NOTES], ["http", "OPTIONS", NOTES],
-                     ["http", "--follow", "--verify=no", "-a", "u:p", NOTES, "a==b", "X-Note:x"], ["http", "--print=hb", "get", NOTES], ["xh", "--headers", NOTES], ["https", "localhost:8080/notes/1"],
-                     ["http", NOTES, "a==@f"], ["http", NOTES, "X-Empty;"], ["httpie", "GET", NOTES, "q==x:=y"], ["http", "-v", "HEAD", NOTES]):
+                     ["http", "-I", NOTES], ["http", "--ignore-stdin", NOTES, "a==b"], ["http", "-I", NOTES, "Accept:application/json"], ["http", "GET", NOTES], ["http", "HEAD", NOTES], ["http", "OPTIONS", NOTES],
+                     ["http", "--follow", "--verify=no", "--ignore-stdin", "-a", "u:p", NOTES, "a==b", "X-Note:x"], ["http", "--print=hb", "get", NOTES], ["xh", "-I", "--headers", NOTES], ["https", "-I", "localhost:8080/notes/1"],
+                     ["http", "-I", NOTES, "a==@f"], ["http", "-I", NOTES, "X-Empty;"], ["httpie", "GET", NOTES, "q==x:=y"], ["http", "-v", "HEAD", NOTES]):
             self.assertEqual(required_class(argv), "observe", argv)
 
     def test_http_word_in_prose_is_not_a_client(self):
@@ -2473,13 +2473,14 @@ class HttpClients(unittest.TestCase):
 
     def test_httpie_method_and_item_forms(self):
         read = lambda *words: tools.http_client_class(list(words), "http")                            # noqa: E731
-        self.assertEqual(read("localhost:8080/notes/1"), "observe")
+        self.assertEqual(read("-I", "localhost:8080/notes/1"), "observe")
+        self.assertEqual(read("localhost:8080/notes/1"), "mutate")                                       # no method word and no `--ignore-stdin`: the client may POST what it finds on standard input
         self.assertEqual(read("localhost", "a=b"), "mutate")                                             # httpie reads a first word of letters only as the method, so this is a method and an item at best
-        self.assertEqual(read("localhost"), "observe")
+        self.assertEqual(read("-I", "localhost"), "observe")
         self.assertEqual(read("delete", NOTES), "mutate")
         self.assertEqual(read("--auth-type", "bearer", "-a", "tok", "GET", NOTES), "observe")
         self.assertEqual(read("--auth-type=bearer", "-a", "tok", "PUT", NOTES), "mutate")
-        self.assertEqual(read(NOTES, "a\\=b==c"), "observe")                                            # an escaped separator belongs to the name: `a=b` is the query name
+        self.assertEqual(read("-I", NOTES, "a\\=b==c"), "observe")                                            # an escaped separator belongs to the name: `a=b` is the query name
         self.assertEqual(read(NOTES, "a\\==b"), "mutate")                                              # `a=` then `=b`: the first separator is a plain `=`
 
     def test_a_url_scheme_that_carries_a_command_needs_mutate(self):                      # `gopher://host:6379/_FLUSHALL` and `dict://host/flushall` are writes whatever the flags say
@@ -2506,6 +2507,27 @@ class HttpClients(unittest.TestCase):
         for words in (["-x", "socks5://localhost:1080"], ["--proxy", "socks5h://localhost:1080"], ["--proxy=socks5://localhost:1080"], ["-xsocks5://localhost:1080"], ["--preproxy", "socks5://localhost:1080"]):
             self.assertEqual(self.curl(*words, NOTES), "observe", words)                   # the scheme of a proxy names how to reach the host, not a command to run
         self.assertEqual(self.curl("-x", "socks5://localhost:1080", "gopher://localhost:6379/_x"), "mutate")
+
+    def test_httpie_family_without_ignore_stdin_sends_a_body_when_stdin_is_not_a_tty(self):      # fix round 1, I-2: `http URL` is a POST when stdin is a pipe or /dev/null (httpie 3, `--offline`)
+        for client in ("http", "https", "xh", "xhs"):
+            for words in ([NOTES], [NOTES, "a==b"], [NOTES, "Accept:text/html"], ["--follow", NOTES]):
+                self.assertEqual(required_class([client] + words), "mutate", (client, words))
+            for flag in ("--ignore-stdin", "-I", "-vI", "--offline"):
+                self.assertEqual(required_class([client, flag, NOTES]), "observe", (client, flag))
+                self.assertEqual(required_class([client, NOTES, flag]), "observe", (client, flag))
+                self.assertEqual(required_class([client, flag, NOTES, "a=b"]), "mutate", (client, flag))
+            for words in (["GET", NOTES], ["HEAD", NOTES], ["OPTIONS", NOTES], ["get", NOTES]):
+                self.assertEqual(required_class([client] + words), "observe", (client, words))          # a method that reads does not become a write by a body
+        self.assertEqual(required_class(["env", "A=1", "xhs", NOTES]), "mutate")
+        self.assertEqual(required_class(["bash", "-c", "xhs --ignore-stdin %s" % NOTES]), "observe")
+        self.assertEqual(required_class(["echo", "xhs", "done"]), None)                                  # `xhs` is an ordinary word: prose at an argument position
+
+    def test_names_httpie_client_finds_the_family_at_a_command_position(self):
+        for argv in (["http", NOTES], ["xhs", NOTES], ["xh", NOTES], ["https", NOTES], ["/usr/bin/http", NOTES], ["env", "A=1", "http", NOTES], ["timeout", "5", "xh", NOTES],
+                     ["docker", "run", "--rm", "img", "http", NOTES], ["ssh", "demo-host", "http " + NOTES], ["sh", "-c", "echo a; xhs " + NOTES]):
+            self.assertTrue(tools.names_httpie_client(argv), argv)
+        for argv in (["curl", NOTES], ["echo", "http"], ["tool", "--transport", "http"], ["python3", "-c", "pass"], ["wget", NOTES], ["cat", "xh"]):
+            self.assertFalse(tools.names_httpie_client(argv), argv)
 
     def test_a_url_stays_a_url_for_the_floor(self):
         for argv in (["curl", "https://nmap.example.test/nuclei"], ["curl", "-u=https://nmap.example.test/", "x"]):

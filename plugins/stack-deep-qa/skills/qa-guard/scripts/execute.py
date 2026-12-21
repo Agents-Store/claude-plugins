@@ -41,15 +41,15 @@ def on_sigterm(signum: int, frame: Any) -> None:
     raise KeyboardInterrupt
 
 
-def execute(cmd: Sequence[str], timeout: Optional[float]) -> Tuple[int, Dict[str, Any]]:
-    """Run `cmd` without a shell, in its own process group, with the caller's streams.
+def execute(cmd: Sequence[str], timeout: Optional[float], no_stdin: bool = False) -> Tuple[int, Dict[str, Any]]:
+    """Run `cmd` without a shell, in its own process group, with the caller's streams; with `no_stdin` its standard input is `/dev/null`, whatever the caller's is.
 
     Returns the exit code (GNU `timeout` conventions) and extra fields for `action.end`."""
     env = dict(os.environ)
     env["DO_NOT_TRACK"] = "1"
     options: Dict[str, Any] = {"start_new_session": True} if os.name == "posix" else {}
     try:
-        proc = subprocess.Popen(list(cmd), env=env, **options)
+        proc = subprocess.Popen(list(cmd), env=env, stdin=subprocess.DEVNULL if no_stdin else None, **options)
     except (FileNotFoundError, NotADirectoryError):
         return 127, {"error": "command not found"}
     except PermissionError:

@@ -36,8 +36,9 @@ CLASS_RANK = {"observe": 0, "mutate": 1, "active-scan": 2, "exploit": 3}
 # plan 6, task 11 A3 T1 (gap 34): the plain HTTP clients. They are table tools with the floor `observe`; `http_client_class` reads the method and the body and raises the class to `mutate`.
 # They are not in `DEV_TOOLS` (the hook's set: it asks about a developer tool in a project under test, which it must not do for a plain `curl`). `http`, `https`, `xh` and `httpie` are also
 # ordinary words: they count where a command starts only.
-HTTP_CLIENTS: FrozenSet[str] = frozenset(("curl", "wget", "http", "https", "xh", "httpie"))
-HTTP_AMBIGUOUS: FrozenSet[str] = frozenset(("http", "https", "xh", "httpie"))
+HTTP_CLIENTS: FrozenSet[str] = frozenset(("curl", "wget", "http", "https", "xh", "xhs", "httpie"))
+HTTPIE_FAMILY: FrozenSet[str] = frozenset(("http", "https", "xh", "xhs", "httpie"))           # the clients that read a body from standard input when it is not a terminal
+HTTP_AMBIGUOUS: FrozenSet[str] = HTTPIE_FAMILY
 
 TOOL_MIN_CLASS: Dict[str, str] = {
     "zap-baseline.py": "observe",
@@ -2395,6 +2396,7 @@ def _httpie_class(args: Sequence[str]) -> str:
     count = len(args)
     i = 0
     ended = False
+    ignored = False                                   # `--ignore-stdin`, `-I` or `--offline`: no body is read from standard input, or no request is sent
     while i < count:
         word = args[i]
         i += 1
@@ -2408,6 +2410,8 @@ def _httpie_class(args: Sequence[str]) -> str:
             continue
         if word[1] == "-":
             name, equals, _value = word[2:].partition("=")
+            if name in ("ignore-stdin", "offline"):
+                ignored = True
             if name in _HTTPIE_RAW:
                 return "mutate"
             if name in _HTTPIE_VALUE:
@@ -2425,15 +2429,23 @@ def _httpie_class(args: Sequence[str]) -> str:
                 break
             if letter not in _HTTPIE_SHORT_FLAGS:
                 return "mutate"
+            if letter == "I":
+                ignored = True
     if not positional:
         return "observe"
     first = positional[0]
     items = positional[1:]
+    explicit = False
     if _METHOD_WORD_RE.fullmatch(first) is not None and (first.isupper() or len(positional) > 1):
         if first.upper() not in _HTTP_READ_METHODS:
             return "mutate"
         items = positional[2:]                       # the method, then the URL
-    return "mutate" if any(_httpie_item(item) == "data" for item in items) else "observe"
+        explicit = True
+    if any(_httpie_item(item) == "data" for item in items):
+        return "mutate"
+    # No method word: the client picks POST when it finds a body, and it finds one on standard input whenever that is not a terminal, which a pipe, a file and `/dev/null` are (httpie 3 `--offline`: `http URL`
+    # < /dev/null is `POST` with `Content-Length: 0`). `--ignore-stdin` (`-I`) is the only way to keep it a GET; a method that reads (GET, HEAD, OPTIONS) stays one whatever stdin holds.
+    return "observe" if explicit or ignored else "mutate"
 
 
 _WEB_SCHEMES = frozenset(("http", "https", "ftp", "ftps", "ws", "wss"))
@@ -2686,6 +2698,19 @@ def _entrypoint_floor(name: str, marks: Dict[str, int], after: int) -> str:
     if name in ("inspector", "mcp-inspector") and marks["load"] > after:
         return "active-scan"
     return "mutate"
+
+
+def names_httpie_client(argv: Sequence[str]) -> bool:
+    """Whether `argv` runs a client of the httpie family (`HTTPIE_FAMILY`: `http`, `https`, `xh`, `xhs`, `httpie`) at a command position: the program behind the wrappers, a container's image or command, an
+    `-exec`, a command of a string argument. A lone `http` that is the value of another tool's option (`--transport http`) is not one. `qa_guard.py run` starts such a command with no standard input,
+    since the client sends what it finds there as the body of the request. Linear."""
+    words = [str(word) for word in argv]
+    if any(name in HTTPIE_FAMILY for name in command_names(words)):
+        return True
+    for word in words:
+        if not word.isalnum() and any(tool_of(command) in HTTPIE_FAMILY for command in string_commands(word)):
+            return True
+    return False
 
 
 def names_http_client(argv: Sequence[str]) -> bool:

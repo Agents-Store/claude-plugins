@@ -2313,7 +2313,7 @@ class MobileTools(unittest.TestCase):                                           
             self.assertIsNone(guard.decide({"tool_name": "Bash", "tool_input": {"command": command}}), command)       # silent outside a project under test
 
     def test_the_hook_does_not_ask_for_curl_alone(self):                          # plan 6, task 11 A3 T1: the HTTP clients are in the guard's table, not in the hook's sets
-        for name in ("curl", "wget", "http", "https", "xh", "httpie"):
+        for name in ("curl", "wget", "http", "https", "xh", "xhs", "httpie"):
             self.assertNotIn(name, guard.DEV_TOOLS)
             self.assertNotIn(name, guard.ATTACK_TOOLS)
         for command in ("curl http://localhost:8080/notes/1", "curl -X PUT http://localhost:8080/notes/1", "wget -q http://localhost:8080/notes/1", "http PUT http://localhost:8080/notes/1",

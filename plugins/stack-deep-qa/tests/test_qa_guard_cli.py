@@ -88,8 +88,8 @@ class GuardCase(unittest.TestCase):
     def guard(self, *args, env=None):                                              # S5: the guard's own `main` in this process (the same code, the same exit codes and streams)
         return run_main(qa_guard, "--root", str(self.root), *args, cwd=self.root, env=env)
 
-    def guard_process(self, *args, env=None):                                      # the real script, for a test whose subject is the process (its exit codes, its time limit, its process group)
-        return run_py(GUARD_PY, "--root", str(self.root), *args, cwd=self.root, env=env)
+    def guard_process(self, *args, env=None, stdin=None):                          # the real script, for a test whose subject is the process (its exit codes, its time limit, its process group)
+        return run_py(GUARD_PY, "--root", str(self.root), *args, cwd=self.root, env=env, stdin=stdin)
 
     def events(self):
         return [e["event"] for e in ledger.read(self.ledger_path)]
@@ -318,6 +318,26 @@ class Run(GuardCase):
         r = self.run_tool("http://localhost/", sys.executable, "-c", "import sys; sys.exit(7)")
         self.assertEqual(r.returncode, 7)
         self.assertEqual(ledger.read(self.ledger_path)[-1]["exit_code"], 7)
+
+    def reader(self, name):
+        """An executable named `name` that prints how many bytes it finds on standard input, in a folder of its own."""
+        folder = self.root / "reader-bin"
+        folder.mkdir(exist_ok=True)
+        path = folder / name
+        path.write_text("#!%s\nimport sys\nprint('stdin=%%d' %% len(sys.stdin.read()))\n" % sys.executable)
+        path.chmod(0o755)
+        return str(path)
+
+    def test_an_httpie_client_gets_no_standard_input_and_any_other_program_keeps_it(self):        # fix round 1, I-2: the client sends what it finds there as the request body
+        for name in ("http", "https", "xh", "xhs"):
+            r = self.guard_process("run", "--target", "http://localhost/", *OBSERVE, "--", self.reader(name), "--ignore-stdin", "http://localhost:8080/notes/1", stdin="a=b\n")
+            self.assertEqual((r.returncode, r.stdout.strip()), (0, "stdin=0"), (name, r.stderr))
+        r = self.guard_process("run", "--target", "http://localhost/", *OBSERVE, "--", self.reader("cat-like"), stdin="a=b\n")
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "stdin=4"), r.stderr)              # a program that is no httpie client is not touched
+        r = self.guard_process("run", "--target", "http://localhost/", *OBSERVE, "--", "env", "A=1", self.reader("xh"), "-I", "http://localhost:8080/notes/1", stdin="a=b\n")
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "stdin=0"), r.stderr)              # also behind a wrapper
+        r = self.guard_process("run", "--target", "http://localhost/", *OBSERVE, "--", self.reader("http"), "http://localhost:8080/notes/1", stdin="a=b\n")
+        self.assertEqual((r.returncode, json.loads(r.stderr)["reason"]), (125, "class-too-low"))   # without `--ignore-stdin` the client may still POST an empty body: `mutate`
 
     def fake(self, name, code):
         """An executable named `name` that exits with `code`, in a folder of its own."""
@@ -1582,7 +1602,8 @@ class HttpClientGate(GateHelpers):
         self.assertIsNone(self.gate(["wget", "--post-data=x", self.NOTES], "mutate"))
         self.assertEqual(self.gate(["wget", "--method=DELETE", self.NOTES], "observe")["required_class"], "mutate")
         self.assertEqual(self.gate(["http", "PUT", self.NOTES], "observe")["required_class"], "mutate")
-        self.assertIsNone(self.gate(["http", self.NOTES, "a==b"], "observe"))
+        self.assertIsNone(self.gate(["http", "-I", self.NOTES, "a==b"], "observe"))
+        self.assertEqual(self.gate(["http", self.NOTES, "a==b"], "observe")["required_class"], "mutate")          # no `--ignore-stdin`: the client may POST standard input
 
     def test_a_url_scheme_that_carries_a_command_is_refused_at_observe(self):          # fix round 1, I-1: `gopher://host:6379/_FLUSHALL` is a write whatever the flags say
         for url in ("gopher://localhost:6379/_FLUSHALL", "dict://localhost:6379/flushall", "smtp://localhost:25/", "imap://localhost/INBOX", "telnet://localhost:23", "tftp://localhost/x"):

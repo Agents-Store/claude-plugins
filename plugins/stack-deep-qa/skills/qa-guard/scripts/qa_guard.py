@@ -568,7 +568,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     approval_id = judge.approval_ids.get((decision.target_id or "", cls))
     start = log(run_dir, "action.start", approval=approval_id, target_id=decision.target_id, **base)
     began = time.monotonic()
-    code, extra = _execute(cmd, timeout)
+    code, extra = _execute(cmd, timeout, no_stdin=tools.names_httpie_client(cmd))      # an httpie-family client sends what it finds on standard input as the body of the request
     reported = code
     if code in GUARD_RANGE and not extra.get("timed_out") and not extra.get("error"):
         # The command itself exited with a number the guard keeps for its own answers: `docker run` exits 125 for an engine error
