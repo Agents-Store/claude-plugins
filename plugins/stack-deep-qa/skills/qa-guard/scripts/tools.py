@@ -1482,6 +1482,36 @@ def inspector_class(words: Sequence[str]) -> str:
     return "observe" if reads else "mutate"
 
 
+def inspector_data_indexes(argv: Sequence[str]) -> FrozenSet[int]:
+    """The indexes of the words of `argv` that are the data of an MCP Inspector call: the value of `--tool-args-json` (spaced or glued with `=`) and the `key=value` words of `--tool-arg` (the run up to the next
+    dash word, or the glued `--tool-arg=key=value`), after an Inspector program (`inspector`, `mcp-inspector`, a script or a package spec that `_plan5_word` names) that has `--cli` as its first word. The
+    Inspector sends such a word to the server under test as an argument of the tool; it names no file for the Inspector itself (the plugin's MCP path-traversal probe sends a `file://` canary this way).
+    `qa_guard` does not refuse a `file://` URL there and refuses it everywhere else. A word after a pair that is no pair (a stdio target's command) is not data. Linear."""
+    words = [str(word) for word in argv]
+    found: set = set()
+    count = len(words)
+    for at, word in enumerate(words):
+        if _plan5_word(word) not in ("inspector", "mcp-inspector") or at + 1 >= count or words[at + 1] != "--cli":
+            continue
+        i = at + 2
+        while i < count:
+            name, equals, _value = words[i].partition("=")
+            i += 1
+            if name == "--tool-args-json":
+                if equals:
+                    found.add(i - 1)
+                elif i < count:
+                    found.add(i)
+                    i += 1
+            elif name == "--tool-arg":
+                if equals:
+                    found.add(i - 1)
+                while i < count and not words[i].startswith("-") and "=" in words[i][1:]:
+                    found.add(i)
+                    i += 1
+    return frozenset(found)
+
+
 # `tmux`: observe only for the commands that print. Global options: `-L NAME` and `-S PATH` (the socket) and the flags `-2` and `-u` are skipped; `-f` (a configuration file, which runs
 # commands), `-c` (a shell command), `-C` (control mode), `-v` (a log file in the working folder), a glued value and every flag nobody listed are `mutate`.
 _TMUX_OBSERVE = frozenset(("capture-pane", "list-sessions", "list-windows", "list-panes", "display-message", "has-session", "show-options",
@@ -2710,24 +2740,6 @@ def names_httpie_client(argv: Sequence[str]) -> bool:
     for word in words:
         if not word.isalnum() and any(tool_of(command) in HTTPIE_FAMILY for command in string_commands(word)):
             return True
-    return False
-
-
-def names_http_client(argv: Sequence[str]) -> bool:
-    """Whether `argv` runs an HTTP client (`HTTP_CLIENTS`): `curl` or `wget` anywhere in it (a word, or a piece of a string argument), or a client at a command position (the program behind the wrappers, a
-    container's image or command, an `-exec`, a command of a string argument), so a lone `http` that is the value of another tool's option is not one. The guard refuses a `file://` URL only next to a
-    client: the client reads the file, while the same word is data for any other program (the MCP probes pass one as a tool argument). Linear."""
-    words = [str(word) for word in argv]
-    if any(name in HTTP_CLIENTS for name in command_names(words)):
-        return True
-    for word in words:
-        if _client_key(_base(word)) in ("curl", "wget"):
-            return True
-        if not word.isalnum():
-            if any(_client_key(_base(piece)) in ("curl", "wget") for piece in _pieces(word)):
-                return True
-            if any(tool_of(command) in HTTP_CLIENTS for command in string_commands(word)):
-                return True
     return False
 
 

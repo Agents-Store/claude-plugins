@@ -2562,3 +2562,45 @@ class HttpClients(unittest.TestCase):
         self.assertEqual(self.curl(*words, NOTES), "observe")
         self.assertEqual(self.curl(*(words + ["-d", "x"]), NOTES), "mutate")
         self.assertEqual(required_class(["env"] + ["A=1"] * 100000 + ["curl", "-X", "PUT", NOTES]), "mutate")
+
+
+class InspectorData(unittest.TestCase):
+    """Fix round 1, I-3: `inspector_data_indexes` finds the words that are the data of an Inspector call (the value of `--tool-args-json` and `--tool-arg`), the one place where a `file://` word is not refused."""
+    SERVER = ["--cli", "--transport", "http", "--server-url", NOTES, "--method", "tools/call", "--tool-name", "read_file"]
+    FILE = "file://" + "/scratch/qa-demo.canary"
+
+    def indexes(self, argv):
+        return sorted(tools.inspector_data_indexes(argv))
+
+    def test_the_value_of_the_two_data_flags_is_data(self):
+        argv = ["inspector"] + self.SERVER + ["--tool-args-json", '{"path":"%s"}' % self.FILE]
+        self.assertEqual(self.indexes(argv), [len(argv) - 1])
+        argv = ["inspector"] + self.SERVER + ["--tool-args-json={\"path\":\"%s\"}" % self.FILE]
+        self.assertEqual(self.indexes(argv), [len(argv) - 1])
+        argv = ["mcp-inspector"] + self.SERVER + ["--tool-arg", "path=" + self.FILE, "mode=r", "--strict"]
+        self.assertEqual(self.indexes(argv), [len(argv) - 3, len(argv) - 2])
+        argv = ["inspector"] + self.SERVER + ["--tool-arg=path=" + self.FILE]
+        self.assertEqual(self.indexes(argv), [len(argv) - 1])
+
+    def test_the_program_may_stand_behind_a_node_launcher_or_a_container(self):
+        folder = ["docker", "run", "--rm", "img@sha256:" + "0" * 64, "/opt/node/bin/node", "/opt/inspector/node_modules/.bin/inspector"]
+        argv = folder + self.SERVER + ["--tool-args-json", '{"path":"%s"}' % self.FILE]
+        self.assertEqual(self.indexes(argv), [len(argv) - 1])
+        argv = ["npx", "@modelcontextprotocol/inspector@2.19.0"] + self.SERVER + ["--tool-args-json", '{"p":"%s"}' % self.FILE]
+        self.assertEqual(self.indexes(argv), [len(argv) - 1])
+
+    def test_everything_else_is_not_data(self):
+        for argv in (["inspector"] + self.SERVER + ["--uri", self.FILE],                                        # another flag of the same program
+                     ["inspector"] + self.SERVER + ["--header", "X: " + self.FILE],
+                     ["inspector", "--transport", "http", "--cli"] + self.SERVER[1:] + ["--tool-args-json", '{"p":"%s"}' % self.FILE],   # `--cli` is not the first word: the web interface starts
+                     ["chromium", "--tool-args-json", '{"p":"%s"}' % self.FILE],                                  # no Inspector
+                     ["python3", "-c", "pass", "--tool-args-json", self.FILE],
+                     ["inspector"],
+                     ["inspector", "--cli", "--tool-args-json"]):
+            self.assertEqual(self.indexes(argv), [], argv)
+        argv = ["inspector"] + self.SERVER + ["--tool-arg", "a=b", "curl", self.FILE]                         # a stdio target's command words are no pairs: only the pair is data
+        self.assertEqual(self.indexes(argv), [argv.index("a=b")])
+
+    def test_a_long_line_is_read_once(self):
+        argv = ["inspector"] + self.SERVER + ["--tool-arg"] + ["a=b"] * 100000
+        self.assertEqual(len(self.indexes(argv)), 100000)

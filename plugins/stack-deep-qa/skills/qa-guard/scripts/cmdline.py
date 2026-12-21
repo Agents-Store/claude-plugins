@@ -19,6 +19,7 @@ _URL_START_RE = re.compile(r"(?:https?|wss?)://", re.IGNORECASE)
 # or `-`, and it starts where no such character stands before it, so the pattern is tried once per run of those characters (linear). A scheme that ends in `http`, `https`, `ws` or `wss`
 # (`xhttp://`) is left to `_URL_START_RE`, which finds the start inside it, as before.
 _SCHEME_START_RE = re.compile(r"(?<![A-Za-z0-9+.-])([A-Za-z][A-Za-z0-9+.-]*)://")
+_FILE_ONE_SLASH_RE = re.compile(r"(?<![A-Za-z0-9+.-])file:/(?!/)", re.IGNORECASE)      # `file:/path` is the same URL as `file:///path` for the programs that read one
 _GLUED_SCHEME_RE = re.compile(r"-[A-Za-z]([A-Za-z][A-Za-z0-9+.-]*)://")      # a short option with its value glued on: `-xsocks5://proxy`, `-uftp://host`
 _HTTP_ENDINGS = ("http", "https", "ws", "wss")
 _IP4_PORT_RE = re.compile(r"([0-9]{1,3}(?:\.[0-9]{1,3}){3}):[0-9]{1,5}")
@@ -117,6 +118,7 @@ def candidates(arg: str) -> List[str]:
         chunk = piece.group()
         starts = {m.start() for m in _URL_START_RE.finditer(chunk)}
         starts.update(m.start() for m in _SCHEME_START_RE.finditer(chunk) if not m.group(1).lower().endswith(_HTTP_ENDINGS))
+        starts.update(m.start() for m in _FILE_ONE_SLASH_RE.finditer(chunk))
         glued = _GLUED_SCHEME_RE.match(chunk)
         if glued is not None and not glued.group(1).lower().endswith(_HTTP_ENDINGS):
             starts.add(2)

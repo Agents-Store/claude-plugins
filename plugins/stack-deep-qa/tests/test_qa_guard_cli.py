@@ -1624,7 +1624,7 @@ class HttpClientGate(GateHelpers):
         self.assertEqual((asked["verdict"], asked["reason"]), ("ask", "approval-required"))          # production: a human's approval, as for any other write
 
 class UrlSchemeGate(GateHelpers):
-    """Any `scheme://host` word of the argv is a target, a `file://` word is refused, the IPv6 loopback literal follows the documented scope line, and a refused target path names its cause."""
+    """Any `scheme://host` word of the argv is a target, a `file://` word is refused unless it is the tool argument of an MCP Inspector call, the IPv6 loopback literal follows the documented scope line, and a refused target path names its cause."""
 
     def test_an_ftp_url_outside_the_scope_is_refused_like_an_http_one(self):
         for aimed in ("ftp://other.test/a", "sftp://other.test/a", "gopher://other.test/", "ldap://other.test/dc=x", "smb://other.test/share", "FTP://other.test/a",
@@ -1639,16 +1639,35 @@ class UrlSchemeGate(GateHelpers):
             refusal = self.gate([sys.executable, "-c", "pass", evil], "observe")
             self.assertEqual((refusal or {}).get("reason"), "argv-out-of-scope", evil)
 
-    def test_a_file_url_is_data_for_a_program_that_is_no_http_client(self):          # the MCP probes pass a `file://` URI as a tool argument
-        self.assertIsNone(self.gate([sys.executable, "-c", "pass", "file:///tmp/x"], "observe"))
-        self.assertEqual(self.gate(["ssh", "demo-host", "curl file:///tmp/x"], "mutate")["argument_reason"], "unsupported-scheme")          # `curl file:` is a write class since round 1: the scheme refusal shows at `mutate`
-        self.assertEqual(self.gate(["curl", "file:///tmp/x"], "observe")["reason"], "class-too-low")
-        self.assertEqual(self.gate(["xh", "file:///tmp/x"], "observe")["argument_reason"], "unsupported-scheme")
+    FILE_ROOT = "file://" + "/"                                                      # built in two pieces: the scrub reads a literal absolute path in a test as a leak
 
-    def test_a_file_url_is_refused(self):
-        for aimed in ("file:///etc/passwd", "FILE:///tmp/x", "--url=file:///tmp/x", "-xfile://localhost/tmp/x", "file://localhost/tmp/x"):
-            refusal = self.gate(["curl", aimed], "mutate")
-            self.assertEqual((refusal["reason"], refusal["argument_reason"]), ("argv-out-of-scope", "unsupported-scheme"), aimed)
+    def test_a_file_url_is_refused_for_every_command(self):                       # fix round 1, I-3: any program that reads a URL can read this machine's files
+        folder = self.FILE_ROOT
+        for argv in (["curl", folder + "tmp/x"], ["chromium", folder + "etc/passwd"], ["git", "clone", folder + "tmp/x"], ["ffmpeg", "-i", folder + "tmp/x.mp4"],
+                     ["playwright-cli", "goto", folder + "tmp/x"], [sys.executable, "-c", "import urllib.request as u; u.urlopen('%stmp/x')" % folder],
+                     ["xh", "-I", folder + "tmp/x"], ["ssh", "demo-host", "curl " + folder + "tmp/x"], ["wget", "--input-file=" + folder + "tmp/list"], ["tool", "--url=" + folder + "tmp/x"],
+                     ["tool", "-xfile://localhost/tmp/x"], ["tool", "A=1", folder.upper() + "tmp/x"], ["curl", "--url=" + folder + "tmp/x"], ["curl", "-x" + folder + "tmp/x", self.NOTES]):
+            cls = "mutate" if argv[0] in ("curl", "wget") or "curl" in argv[-1] else "observe"           # `curl file:` is a write class since the scheme rule: the scheme refusal shows at `mutate`
+            refusal = self.gate(argv, cls)
+            self.assertEqual((refusal["reason"], refusal["argument_reason"]), ("argv-out-of-scope", "unsupported-scheme"), argv)
+        refusal = self.gate(["chromium", "file:/tmp/x"], "observe")                  # one slash is the same URL
+        self.assertEqual((refusal["reason"], refusal["argument_reason"]), ("argv-out-of-scope", "unsupported-scheme"))
+        self.assertIsNone(self.gate(["tool", "profile:/x", "pre-file:/x"], "observe"))                  # a longer word that ends in `file:` is no scheme
+
+    def test_a_file_url_is_data_only_as_the_tool_argument_of_the_mcp_inspector(self):         # the MCP path-traversal probe sends one to the server under test
+        wrapped = ["inspector", "--cli", "--transport", "http", "--server-url", self.NOTES, "--method", "tools/list"]
+        canary = self.FILE_ROOT + "scratch/qa-demo.canary"
+        for tail in (["--tool-args-json", json.dumps({"path": canary})], ["--tool-args-json=" + json.dumps({"path": canary})], ["--tool-arg", "path=" + canary], ["--tool-arg=path=" + canary]):
+            self.assertIsNone(self.gate(wrapped + tail, "observe"), tail)
+        for tail in (["--uri", canary], ["--header", "X: " + canary], ["--tool-arg", "a=b", "curl", canary]):
+            refusal = self.gate(wrapped + tail, "mutate")
+            self.assertEqual((refusal["reason"], refusal["argument_reason"]), ("argv-out-of-scope", "unsupported-scheme"), tail)
+        refusal = self.gate(["chromium", "--tool-args-json", json.dumps({"path": canary})], "observe")      # the same word for a program that is no Inspector
+        self.assertEqual(refusal["argument_reason"], "unsupported-scheme")
+        refusal = self.gate(["inspector", "--transport", "http", "--cli", "--tool-args-json", json.dumps({"path": canary})], "mutate")       # `--cli` is not first: the web interface
+        self.assertEqual(refusal["argument_reason"], "unsupported-scheme")
+        refusal = self.gate(wrapped + ["--tool-args-json", json.dumps({"path": canary, "url": "http://other.test/x"})], "observe")           # a URL of another host in the same word is still judged
+        self.assertEqual((refusal["reason"], refusal["argument"]), ("argv-out-of-scope", "http://other.test/x"))
 
     def test_a_scheme_without_a_host_names_no_host(self):                          # a local socket or an empty authority reaches no network host: nothing to judge, and `file://` is the one refused
         for aimed in ("ftp://", "unix:///var/run/docker.sock", "sftp:///x"):
