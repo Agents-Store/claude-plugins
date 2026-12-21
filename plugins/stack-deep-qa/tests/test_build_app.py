@@ -2017,6 +2017,26 @@ class CleartextOnALease(Base):
         self.assertFalse([s for s in self.fake.ssh_scripts() if "gradlew assembleRelease" in s])
         self.assertEqual(self.fake.remote_inputs, [])                                           # nothing was written there
 
+    def test_the_manifest_swap_never_writes_through_an_existing_temporary_name(self):
+        self.build("--where", "lease:lease-one", "--cleartext-sandbox")
+        swap = next(s for s, _t in self.fake.remote_inputs if "mv -f" in s)
+        temp = ".AndroidManifest.xml.deepqa"
+        self.assertIn("test ! -e %s && test ! -L %s || exit 94" % (temp, temp), swap)                   # a planted file or link of that name is refused
+        self.assertLess(swap.index("exit 94"), swap.index("set -C"))
+        self.assertLess(swap.index("set -C"), swap.index("cat > " + temp))                              # and the write itself is noclobber: it never follows a link
+        config = next(s for s, _t in self.fake.remote_inputs if "set -C" in s and "mv -f" not in s)
+        self.assertIn("test ! -e res/xml/deepqa_network_security_config.xml && test ! -L res/xml/deepqa_network_security_config.xml || exit 95", config)
+
+    def test_a_planted_temporary_name_stops_the_build_and_is_not_removed(self):
+        self.fake.remote_codes["mv -f"] = 94
+        code, out, err = self.main("build-android-debug", "--run", self.run_id, "--where", "lease:lease-one", "--cleartext-sandbox")
+        self.assertEqual(code, 4, out + err)
+        self.assertIn("exists already on the lease", err)
+        self.assertFalse([s for s in self.fake.ssh_scripts() if "gradlew assembleRelease" in s])
+        cleanups = [s for s in self.fake.ssh_scripts() if "rm -f -- res/xml/deepqa_network_security_config.xml" in s]
+        self.assertEqual(len(cleanups), 1)
+        self.assertNotIn(".AndroidManifest.xml.deepqa", cleanups[0].split("rm -f --")[1])                # only what this tool made is removed
+
     def test_a_config_file_that_exists_on_the_lease_is_never_overwritten(self):
         self.fake.remote_codes["set -C"] = 95
         code, out, err = self.main("build-android-debug", "--run", self.run_id, "--where", "lease:lease-one", "--cleartext-sandbox")

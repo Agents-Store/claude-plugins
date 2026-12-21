@@ -1187,7 +1187,7 @@ class Lease:
         patched = manifest_patch.patch_text(self.read_manifest(folder))
         target = "res/xml/" + manifest_patch.CONFIG_NAME + ".xml"
         guard = self._in_folder(folder) + 'test ! -L res && test ! -L res/xml || exit 99; '
-        make = guard + ('mkdir -p res/xml && set -C && test ! -e %s || exit 95; cat > %s' % (target, target))      # noclobber: an existing file is never written
+        make = guard + ('mkdir -p res/xml && set -C && test ! -e %s && test ! -L %s || exit 95; cat > %s' % (target, target, target))      # noclobber: an existing file is never written
         code, _out = kvm.remote(self.host, self.lock, self.prefix + make, SHORT_TIMEOUT_S + 30, input=config, environ=self.environ)
         if code == 95:
             raise manifest_patch.PatchRefused("%s exists already on the lease: this tool never overwrites it" % target)
@@ -1195,11 +1195,15 @@ class Lease:
             raise manifest_patch.PatchRefused("the app's manifest folder is not inside the copy on the lease, or holds a link")
         if code != 0:
             raise kvm.ssh_failure("writing the network security config", code)
-        swap = self._in_folder(folder) + ('test -f %s && test ! -L %s || exit 99; cat > .%s.deepqa && chmod --reference=%s .%s.deepqa && mv -f -- .%s.deepqa %s'
-                                          % ((manifest_patch.MANIFEST,) * 7))
+        temp = "." + manifest_patch.MANIFEST + ".deepqa"
+        swap = self._in_folder(folder) + ('test -f %s && test ! -L %s || exit 99; test ! -e %s && test ! -L %s || exit 94; set -C; cat > %s && chmod --reference=%s %s && mv -f -- %s %s'
+                                          % (manifest_patch.MANIFEST, manifest_patch.MANIFEST, temp, temp, temp, manifest_patch.MANIFEST, temp, temp, manifest_patch.MANIFEST))
         code, _out = kvm.remote(self.host, self.lock, self.prefix + swap, SHORT_TIMEOUT_S + 30, input=patched, environ=self.environ)
         if code != 0:
-            kvm.remote(self.host, self.lock, self.prefix + self._in_folder(folder) + 'rm -f -- %s .%s.deepqa' % (target, manifest_patch.MANIFEST), SHORT_TIMEOUT_S + 30, environ=self.environ)
+            cleanup = 'rm -f -- %s' % target + ('' if code == 94 else ' .%s.deepqa' % manifest_patch.MANIFEST)       # a temporary name that was there before is not ours to remove
+            kvm.remote(self.host, self.lock, self.prefix + self._in_folder(folder) + cleanup, SHORT_TIMEOUT_S + 30, environ=self.environ)
+            if code == 94:
+                raise manifest_patch.PatchRefused(".%s.deepqa exists already on the lease: this tool never writes through an existing name" % manifest_patch.MANIFEST)
             raise kvm.ssh_failure("writing the patched manifest", code)
 
     def parts_present(self, paths_: Sequence[str]) -> List[str]:
