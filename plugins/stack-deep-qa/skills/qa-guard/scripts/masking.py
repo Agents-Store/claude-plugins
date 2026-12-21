@@ -183,9 +183,19 @@ def _plain_scalar(value: str) -> bool:
     return bool(value) and (_NUMBER_RE.fullmatch(value) is not None or value in KEPT_VALUES)
 
 
+# The stems of `_SENSITIVE` that also name what a security check is about: `object_level_authorization`, `broken-authentication`, `session_fixation`, `cookie_flags`, `auth_bypass`. They are taken out of a name before
+# it is asked whether it still holds a secret stem (`token`, `secret`, `passw`, `key`): `auth_token`, `db_password`, `api_key` and `session_secret` are never a check, whatever follows the colon.
+_CHECK_TOPIC_RE = re.compile(r"auth(?:orization|orisation|entication|enticate)?|cookie|session", re.IGNORECASE)
+
+
+def _check_status_name(name: str) -> bool:
+    """Whether `name` can be a check name whose value is a status: two or more words joined by `_` or `-`, and no secret stem left once the check topics (authorization, session, cookie, ...) are taken out."""
+    return _CHECK_NAME_RE.fullmatch(name) is not None and _NAME_RE.search(_CHECK_TOPIC_RE.sub("", name)) is None
+
+
 def _is_check_status(name: str, text: str, start: int) -> bool:
-    """Whether `name` is a check name (two or more words joined by `_` or `-`) and `text` has one bare word of `STATUS_WORDS` at `start`."""
-    return _CHECK_NAME_RE.fullmatch(name) is not None and _STATUS_RE.match(text, start) is not None
+    """Whether `name` is a check name (`_check_status_name`) and `text` has one bare word of `STATUS_WORDS` at `start`."""
+    return _check_status_name(name) and _STATUS_RE.match(text, start) is not None
 
 
 def _eol(text: str, start: int) -> int:
@@ -242,11 +252,6 @@ def _value_span(text: str, j: int, sep: str, quoted_name: bool, wrapper: str,
             return closed.end(), ch + MASK + ch
         return _eol(text, j), ch + MASK
     if ch in "{[":
-        if structured and sep == ":":
-            end = text.find("\n", j + 1, j + 66)
-            rest = text[j + 1:end] if end >= 0 else (text[j + 1:] if j + 66 >= len(text) else "x")
-            if rest.strip().rstrip(",") in ("", "]", "}"):
-                return None                               # structured mode: an object or array that opens at the end of its line (or is empty) is kept; what is inside it is masked on its own lines
         return _bracket_end(text, j), MASK
     if (sep == ":" or header) and not quoted_name:
         return (_WRAPPED_RES[wrapper].match(text, j).end() if wrapper else _eol(text, j)), MASK
@@ -272,8 +277,8 @@ def _mask_pairs(text: str, refs: bool = False, structured: bool = False) -> str:
                             m.group(0).lower().endswith("authorization"), refs, structured)
         if found is None or _kept(text[after.end():found[0]]):
             continue
-        if structured and _plain_scalar(text[after.end():found[0]]):
-            continue
+        if structured and after.group(1) != "" and after.group(2) == ":" and _plain_scalar(text[after.end():found[0]]):
+            continue                                       # JSON syntax inside a text line (a quoted key, a colon, a bare number): `"token_budget": 8000`. `TOKEN=12345678901234` and `pin: 123456` are values and are masked
         if refs and _is_ref_value(text[after.end():found[0]]):
             continue
         out.append(text[pos:after.end()])
@@ -517,17 +522,18 @@ def mask_values_deep(node: Any, values: Iterable[str]) -> Any:
 
 # ---------------------------------------------------------------- structured mode (the output of `remote.py exec`)
 #
-# `mask_text` reads text as text: after a secret-sounding name it hides a number, an object and the rest of the line, which breaks a JSON document it is run over (`"token_budget": ***,`, `"bearerAuth": ***`,
+# `mask_text` reads text as text: after a secret-sounding name it hides a number, an object and the rest of a line, which breaks a JSON document it is run over (`"token_budget": ***,`, `"bearerAuth": ***`,
 # a closing quote swallowed after a `route: "..."` that ends in a colon). `mask_text_structured` is the mode for text that may be JSON, line by line (`remote.py exec` prints what a command prints):
 #
-# - a line that is JSON (strings, numbers, `true`, `false`, `null`, brackets, commas and colons, and nothing else) is read as tokens: only the INSIDE of a string is ever changed, so the line is JSON
-#   after it as it was before. The value of a secret-named key is replaced by `"***"` if it is a string, and kept if it is a number, `true`, `false`, `null`, an object or an array (what is inside an
-#   object is judged by its own keys; the strings of an array on the same line are masked). Every other string is masked as text, and falls back to `***` when its masked form is no JSON string.
-# - any other line is text: the same rules as `mask_text`, except that a number, `true`, `false` and `null` after the name are kept, a `{` or `[` after `name:` that ends its line is kept, `Bearer <x>` and `Basic <x>` lose
-#   only the credential (the rest of the line stays), and `check_name: status` (a name of two words or more and a bare word of `STATUS_WORDS`) is a check and its status.
+# - a line that is JSON (strings, numbers, `true`, `false`, `null`, brackets, commas and colons, and nothing else) is read as tokens, and the open brackets are carried from line to line, so a document
+#   printed over many lines is read whole. Only the INSIDE of a string is ever changed, so the line is JSON after it as it was before. Every string VALUE of a secret-named key is replaced by `"***"`, and so is
+#   every string value inside an array or object that is that key's value, at any depth (`"cookies": [{"name": "sid", "value": "..."}]`); a number, `true`, `false` and `null` are kept. Every other string
+#   is masked as text, and falls back to `***` when its masked form is no JSON string.
+# - any other line is text: the same rules as `mask_text`, except that a number, `true`, `false` and `null` after a QUOTED name and a colon (JSON syntax inside a text line) are kept, `Bearer <x>` and `Basic <x>`
+#   lose only the credential (the rest of the line stays), and `check_name: status` is a check and its status (`_check_status_name`: two words or more, no secret stem such as `token` or `key` in it, and a
+#   bare word of `STATUS_WORDS` after it). `TOKEN=12345678901234`, `pin: 123456` and `TOKEN_BUDGET=8000000` in text are masked as they always were.
 #
-# What this gives up, and why that is accepted: a secret that is only digits after a secret-named name is kept (`pin: 123456`); a list of strings on lines of its own after a secret-named key is judged
-# line by line. A value the project knows is masked BY VALUE first and again after (`secrets_scrub.scrub(..., structured=True)`), and that does not depend on this mode.
+# A value the project knows is masked BY VALUE first and again after (`secrets_scrub.scrub(..., structured=True)`), and that does not depend on this mode.
 
 _JSON_TOKEN_RE = re.compile(r'([ \t]+)|"((?:[^"\\\r\n]|\\[^\r\n])*)"|(-?[0-9][0-9.eE+-]*|true|false|null)|([{}\[\],:])')
 _STRING, _LITERAL, _PUNCT = 2, 3, 4            # the group of `_JSON_TOKEN_RE` that matched
@@ -580,28 +586,44 @@ def _key_text(raw: str) -> str:
         return raw
 
 
-def _mask_json_line(body: str, tokens: Sequence[Tuple[int, int, int]]) -> str:
+MAX_OPEN_BRACKETS = 4096
+
+
+def _push(stack: List[bool], inside: bool) -> None:
+    """Open a bracket. More than `MAX_OPEN_BRACKETS` open at once is no document: the stack collapses to one entry that hides every string until it is closed (the safe side)."""
+    if len(stack) >= MAX_OPEN_BRACKETS:
+        stack[:] = [True]
+        return
+    stack.append(inside)
+
+
+def _mask_json_line(body: str, tokens: Sequence[Tuple[int, int, int]], stack: List[bool]) -> str:
+    """`body` (one line that lexes as JSON) with the inside of its strings masked. `stack` has one entry per bracket that is open, across the lines of a document: whether the bracket (an array or an object)
+    is the value of a secret-named key, or lies inside one that is. Every string value inside such a bracket, at any depth, is masked; a number, `true`, `false` and `null` never are."""
     out: List[str] = []
     pos = 0
-    stack: List[bool] = []                     # per open bracket: whether it is an array whose strings belong to a secret-named key (on this line)
     pending = False                            # the next value is the one of a secret-named key
-    key = ""
+    key: Optional[str] = None                  # the key whose value comes next
     n = len(tokens)
     for i, (start, end, kind) in enumerate(tokens):
         if kind == _PUNCT:
             char = body[start]
             if char in "{[":
-                stack.append(char == "[" and (pending or (bool(stack) and stack[-1])))
+                _push(stack, pending or (bool(stack) and stack[-1]))
                 pending = False
+                key = None
             elif char in "}]":
                 if stack:
                     stack.pop()
                 pending = False
+                key = None
             elif char == ",":
                 pending = False
+                key = None
             continue
         if kind == _LITERAL:
             pending = False
+            key = None
             continue
         raw = body[start + 1:end - 1]
         following = tokens[i + 1] if i + 1 < n else None
@@ -609,12 +631,12 @@ def _mask_json_line(body: str, tokens: Sequence[Tuple[int, int, int]]) -> str:
             key = _key_text(raw)
             pending = _NAME_RE.search(key) is not None
             replacement = _text_in_string(raw)
-        elif pending or (bool(stack) and stack[-1]):                                               # the value of a secret-named key, or an item of its array
-            status = pending and _CHECK_NAME_RE.fullmatch(key) is not None and _STATUS_RE.fullmatch(raw) is not None
-            replacement = _text_in_string(raw) if status else MASK
+        else:                                                                                      # a value
+            inside = pending or (bool(stack) and stack[-1])
+            status = key is not None and _check_status_name(key) and _STATUS_RE.fullmatch(raw) is not None
+            replacement = MASK if inside and not status else _text_in_string(raw)
             pending = False
-        else:
-            replacement = _text_in_string(raw)
+            key = None
         if replacement != raw:
             out.append(body[pos:start + 1])
             out.append(replacement)
@@ -623,23 +645,33 @@ def _mask_json_line(body: str, tokens: Sequence[Tuple[int, int, int]]) -> str:
     return "".join(out)
 
 
-def mask_text_structured(text: str) -> str:
+def mask_text_structured(text: str, state: Optional[List[bool]] = None) -> str:
     """`text` with credentials hidden, for output that may be JSON (see the notes above): the same shapes as `mask_text`, but a line that is JSON stays JSON. The result is a fixed point, and the
-    time is linear in the length of `text`."""
+    time is linear in the length of `text`. `state` is the list of open brackets (see `_mask_json_line`); a caller that masks one document in several pieces (`remote.py exec` prints it line by line)
+    passes the same empty list every time, and a document that was opened in an earlier piece is still read as one."""
     if not text:
         return text
     parts: List[str] = []
     block: List[str] = []
+    stack: List[bool] = state if state is not None else []                  # the open brackets of the JSON lines so far (see `_mask_json_line`): a document printed over many lines is read as one
     for line in text.split("\n"):
         body = line[:-1] if line.endswith("\r") else line
-        tokens = _json_tokens(body) if '"' in body else None
+        tokens = _json_tokens(body)
         if tokens is None:
             block.append(line)
+            continue
+        if not any(kind == _STRING for _start, _end, kind in tokens):          # brackets, commas, numbers and blanks only: nothing to mask, but the brackets are counted
+            for start, _end, kind in tokens:
+                if kind == _PUNCT and body[start] in "{[":
+                    _push(stack, bool(stack) and stack[-1])
+                elif kind == _PUNCT and body[start] in "}]" and stack:
+                    stack.pop()
+            (block if block else parts).append(line)
             continue
         if block:
             parts.append(_stable(_mask_once_structured, "\n".join(block)))
             block = []
-        parts.append(_mask_json_line(body, tokens) + line[len(body):])
+        parts.append(_mask_json_line(body, tokens, stack) + line[len(body):])
     if block:
         parts.append(_stable(_mask_once_structured, "\n".join(block)))
     return "\n".join(parts)
@@ -647,8 +679,8 @@ def mask_text_structured(text: str) -> str:
 
 def mask_json(node: Any, values: Iterable[str] = ()) -> Any:
     """A copy of a parsed JSON value with credentials masked on the parsed form, for a document that is printed or written after masking: a string is masked on its own (the known `values` first and last,
-    then its shapes as text), a number, `true`, `false` and `null` never are, and the shape of the document is the one it had. The string value of a secret-named key is `***`, and so is every string of a list
-    under such a key (an object under it is kept, its keys judged on their own); a check name and a bare status word are kept. Keys are masked as strings. A tree deeper than 64 levels has its deeper part
+    then its shapes as text), a `true`, `false`, `null` or number is kept, and the shape of the document is the one it had. Every string under a secret-named key is `***`, at any depth (a list, an object, a list
+    of objects); a check name and a bare status word are kept. A number that is a known value (a PIN, a one-time code) is `***` too. Keys are masked as strings. A tree deeper than 64 levels has its deeper part
     replaced by `***`. It is a fixed point."""
     known = frozenset(values)
 
@@ -671,11 +703,13 @@ def mask_json(node: Any, values: Iterable[str] = ()) -> Any:
                 shown = text(name) if isinstance(name, str) else name
                 while shown in made:
                     shown = "%s~" % shown
-                sensitive = isinstance(name, str) and _NAME_RE.search(name) is not None
-                if sensitive and isinstance(child, str) and _CHECK_NAME_RE.fullmatch(name) is not None and _STATUS_RE.fullmatch(child) is not None:
-                    sensitive = False
-                made[shown] = walk(child, sensitive and not isinstance(child, dict), depth + 1)
+                inside = secret or (isinstance(name, str) and _NAME_RE.search(name) is not None)
+                if inside and isinstance(name, str) and isinstance(child, str) and _check_status_name(name) and _STATUS_RE.fullmatch(child) is not None:
+                    inside = False                                        # a check and its status
+                made[shown] = walk(child, inside, depth + 1)
             return made
+        if known and isinstance(item, (int, float)) and not isinstance(item, bool) and (json.dumps(item) in known or str(item) in known):
+            return MASK                                                   # a number that IS a known value (a PIN, a one-time code): never a plain number
         return item
 
     return walk(node, False, 0)

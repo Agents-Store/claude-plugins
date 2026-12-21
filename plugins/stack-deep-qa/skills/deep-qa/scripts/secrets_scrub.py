@@ -12,7 +12,7 @@ scope's roles and of a target's `ownership.token`, each in its URL-encoded, base
   and the test phone numbers of the live runs. The registry holds paths and numbers, never a session; it is cleared at `tg_accounts.py down`.
 - `scrub(text, root)` is `mask_text` plus `mask_values`; `scrub_values` is the value pass alone (for text whose shape matters, such as
   a Markdown report); `scrub_json` is the value pass over every string of a JSON document. `scrub(text, root, structured=True)` reads the text as output that may be JSON
-  (`masking.mask_text_structured`: a line that is JSON stays JSON, a number after a secret-named key is kept; used by `remote.py exec` and by nothing else), and `scrub_document(value, root)` is the JSON
+  (`masking.mask_text_structured`: a line that is JSON stays JSON, a number after a quoted secret-named key is kept, every string inside a secret-named array or object is hidden; used by `remote.py exec` and by nothing else), and `scrub_document(value, root)` is the JSON
   text of a parsed value with each string masked on its own (`masking.mask_json`), for a document that is printed after a scrub.
 - The note `the scope names ${NAME} but it is not set` (a role's variable that this process does not have) is the one warning with a switch: `unset_note(False)` turns it off for a block, and the
   environment variable `DEEP_QA_SCRUB_UNSET_NOTE=0` for a whole process. `remote.py` turns it off for its own process (it holds no role values by design), and `exec` sets the variable on the machine
@@ -43,6 +43,7 @@ import sys
 sys.dont_write_bytecode = True
 
 import contextlib
+import functools
 import hashlib
 import json
 import os
@@ -320,15 +321,16 @@ def _values(root: Optional[Path]) -> FrozenSet[str]:
 
 # ---------------------------------------------------------------- text
 
-def scrub(text: str, root: Optional[Path] = None, *, keep_refs: bool = False, structured: bool = False) -> str:
+def scrub(text: str, root: Optional[Path] = None, *, keep_refs: bool = False, structured: bool = False, state: Optional[List[bool]] = None) -> str:
     """`text` with every secret value, then every credential shape, replaced by `***`.
 
     `root` is the project; without it the project of the innermost `active` block (none: shapes only). `keep_refs` leaves a
     sensitive value that is exactly one `${NAME}` or `{{name}}` reference visible, as `masking.mask_text_keep_refs` does. `structured` reads the text as output that may be JSON
-    (`masking.mask_text_structured`): the values of the project are hidden first as always, and a line that is JSON is JSON after the scrub."""
+    (`masking.mask_text_structured`): the values of the project are hidden first as always, and a line that is JSON is JSON after the scrub. `state` (an empty list kept by the caller)
+    carries the open brackets from one call to the next, for a document that is scrubbed line by line."""
     values = _values(root)
     text = mask_values(text, values)
-    text = (mask_text_structured if structured else mask_text_keep_refs if keep_refs else mask_text)(text)
+    text = (functools.partial(mask_text_structured, state=state) if structured else mask_text_keep_refs if keep_refs else mask_text)(text)
     return mask_values(text, values) if values else text
 
 
@@ -344,7 +346,7 @@ def scrub_json(value: Any, root: Optional[Path] = None) -> Any:
 
 def scrub_document(value: Any, root: Optional[Path] = None, *, indent: Optional[int] = 2) -> str:
     """The JSON text of a parsed `value` (default: indented by 2) with every string masked on its own, by the project's values and by shape (`masking.mask_json`): a number, `true`, `false` and `null` are
-    never masked, so what is printed is valid JSON with the shape the document had. The one way to print or write a document after a scrub; `scrub(json.dumps(value))` is not (it reads the text as text)."""
+    kept unless the number IS a known value (it becomes `"***"`), and every string under a secret-named key is hidden at any depth, so what is printed is valid JSON with the shape the document had. The one way to print or write a document after a scrub; `scrub(json.dumps(value))` is not (it reads the text as text)."""
     return json.dumps(masking.mask_json(value, _values(root)), indent=indent)
 
 

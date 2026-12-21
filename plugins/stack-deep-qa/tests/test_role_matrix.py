@@ -352,6 +352,18 @@ class PrintedJson(Project):
         shown = json.loads(out.getvalue())
         self.assertEqual(shown, {"note": "alice sent ***", "token_budget": 5, "route": "GET /session:"})
 
+    def test_a_role_value_that_is_a_number_is_masked_in_a_printed_document(self):                 # review of T5, Critical 1
+        pin = "48291357"
+        with mock.patch.dict(os.environ, {"DEEP_QA_ALICE_TOKEN": pin}):
+            secrets_scrub.clear_cache()
+            with secrets_scrub.active(self.root):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    role_matrix._say({"otp": int(pin), "code": pin, "list": [int(pin)], "k": {"a": int(pin)}, "token_budget": 5})
+        shown = json.loads(out.getvalue())
+        self.assertNotIn(pin, out.getvalue())
+        self.assertEqual(shown, {"otp": "***", "code": "***", "list": ["***"], "k": {"a": "***"}, "token_budget": 5})
+
 
 class TheFile(Project):
     def setUp(self):

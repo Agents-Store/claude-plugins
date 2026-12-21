@@ -1017,17 +1017,49 @@ class ExecJson(RemoteBase):
         self.assertEqual(done.returncode, 0, done.stderr)
         shown = json.loads(done.stdout)
         original = json.loads(self.DOC.read_text())
-        self.assertEqual(shown["security"], original["security"])                                   # `bearerAuth` keeps its object
-        self.assertEqual(shown["components"], original["components"])
+        self.assertEqual(shown["security"], original["security"])                                   # `bearerAuth: []` holds nothing: it is kept
+        self.assertEqual(shown["components"], {"securitySchemes": {"bearerAuth": {"type": "***", "scheme": "***"}}})          # everything under a secret-named key is hidden, over the lines of the document
         self.assertEqual(shown["x-limits"], original["x-limits"])                                   # numbers, true and null are kept
         self.assertEqual(shown["x-checks"], original["x-checks"])                                   # `check_name: status` is a check
         want = json.loads(self.DOC.read_text())
+        want["components"]["securitySchemes"]["bearerAuth"] = {"type": "***", "scheme": "***"}
         want["info"]["description"] = "Every call needs the header Authorization: Bearer *** and the value of QA_USER_TOKEN is that credential. Send it on each request; the key: ***"
         want["paths"]["/notes/{id}"]["get"]["responses"]["200"]["content"]["application/json"]["example"]["api_key"] = "***"
-        self.assertEqual(shown, want)                                                                  # the document the command printed, and only its two secrets are hidden
+        self.assertEqual(shown, want)                                                                  # the document the command printed: its two secrets and what is under `bearerAuth` are hidden
         self.assertNotIn("demo-bearer-value-abc123", done.stdout)
         self.assertNotIn("demo-key-value-1234", done.stdout)
         self.assertIn('"token_budget": 12000', done.stdout)
+
+    def test_a_candidate_file_whose_routes_end_in_a_colon_is_valid_json_with_its_routes_and_hides_what_is_secret(self):    # gap 80: seen through `exec -- cat`, as the pilot saw it
+        (self.home / "dast-zap.json").write_bytes((FIXTURES / "remote/candidates-colon.json").read_bytes())
+        done = self.exec_("cat", str(self.home / "dast-zap.json"))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        shown = json.loads(done.stdout)
+        original = json.loads((FIXTURES / "remote/candidates-colon.json").read_text())
+        self.assertEqual([c["route"] for c in shown["candidates"]], ["GET /api/session:", "GET /api/auth:"])
+        for got, want in zip(shown["candidates"], original["candidates"]):                          # `session:|-` reads as a name and a value in text: the string is masked after the colon, and is still a string
+            self.assertEqual(got["signature"].rstrip("*|-"), want["signature"].rstrip("|-"))
+        self.assertEqual([c["location"] for c in shown["candidates"]], [c["location"] for c in original["candidates"]])
+        self.assertEqual(shown["candidates"][0]["token_budget"], 12000)
+        self.assertEqual(shown["candidates"][0]["evidence"], {"cookies": [{"name": "***", "value": "***"}]})        # a list of records under a secret-named key, over the lines of the document
+        self.assertEqual(shown["candidates"][1]["api_keys"], ["***", "***"])
+        for leaked in ("demo-cookie-value", "demo-key-aaaa", "demo-key-bbbb"):
+            self.assertNotIn(leaked, done.stdout)
+
+    def test_a_pretty_printed_list_of_secrets_is_hidden_line_by_line_and_the_lines_after_it_are_not(self):         # review of T5, Critical 2
+        document = {"api_keys": ["sk-demo-aaaa1111", "sk-demo-bbbb2222"], "auth": {"token_list": ["tok-demo-1111"]}, "after": ["plain"], "token_budget": 7}
+        (self.home / "doc.json").write_text(json.dumps(document, indent=2) + "\nplain tail\n" + json.dumps({"x": ["still-plain"]}) + "\n")
+        done = self.exec_("cat", str(self.home / "doc.json"))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertNotIn("sk-demo", done.stdout)
+        self.assertNotIn("tok-demo", done.stdout)
+        head, tail = done.stdout.split("\nplain tail\n")
+        self.assertEqual(json.loads(head), {"api_keys": ["***", "***"], "auth": {"token_list": ["***"]}, "after": ["plain"], "token_budget": 7})
+        self.assertEqual(json.loads(tail), {"x": ["still-plain"]})
+
+    def test_a_text_line_with_a_numeric_secret_is_still_masked(self):                                   # review of T5, Critical 3
+        done = self.exec_("sh", "-c", "echo 'export TOKEN=12345678901234'; echo 'TOKEN_BUDGET=8000000'; echo '\"token_budget\": 8000000,'")
+        self.assertEqual(done.stdout, 'export TOKEN=***\nTOKEN_BUDGET=***\n"token_budget": 8000000,\n')
 
     def test_plan_show_stays_valid_json_when_a_budget_is_set(self):
         script = "{PLUGIN}/skills/deep-qa/scripts/state.py"

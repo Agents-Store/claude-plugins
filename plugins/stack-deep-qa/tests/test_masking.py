@@ -383,10 +383,14 @@ class StructuredMode(unittest.TestCase):
     DOC = FIXTURES / "remote/openapi-demo.json"
 
     def test_numbers_booleans_and_null_after_a_sensitive_key_are_kept_in_exec_output_only(self):
-        numbers = ('"token_budget": 12000,', '  "token_budget": 12000', '"token_budget": -1.5e3,', "token_budget: 12000", "token_budget = 12000", "max_tokens=-3", "session_ttl: 3600,")
+        numbers = ('"token_budget": 12000,', '  "token_budget": 12000', '"token_budget": -1.5e3,', '{"token_budget": 8000000, "x": y}', "{'max_tokens': -3, 'x': y}")      # JSON syntax: a quoted key, a colon, a bare number
         for line in numbers:
             self.assertEqual(mask_text_structured(line), line, line)
             self.assertNotEqual(mask_text(line), line, line)                  # the default mode is unchanged: it masks the same line
+        for line, want in (("export TOKEN=12345678901234", "export TOKEN=***"), ("TOKEN_BUDGET=8000000", "TOKEN_BUDGET=***"), ("token_budget: 12000", "token_budget: ***"),
+                           ("token_budget = 12000", "token_budget = ***"), ("max_tokens=-3", "max_tokens=***"), ("pin: 123456\nsecret: 99999999", "pin: 123456\nsecret: ***"),
+                           ("session_ttl: 3600,", "session_ttl: ***")):
+            self.assertEqual(mask_text_structured(line), want, line)           # in text, a number after a secret-named name is a value, as it always was
         for line in ('"cookie_secure": true,', '"password_hint": null', '"secret_flag": false'):
             self.assertEqual(mask_text_structured(line), line, line)
         self.assertEqual(mask_text('"token_budget": 12000,'), '"token_budget": ***,')               # the pinned default
@@ -402,15 +406,29 @@ class StructuredMode(unittest.TestCase):
             if want.startswith("{"):
                 json.loads(want)
 
-    def test_an_opening_bracket_after_a_sensitive_key_is_kept_and_the_inside_is_scrubbed_on_its_own(self):
+    def test_every_string_inside_a_secret_named_array_or_object_is_masked_across_lines(self):
         text = '{\n  "bearerAuth": {\n    "type": "http",\n    "password": "hunter2hunter2"\n  },\n  "cookies": [\n    {"sessionid": "abc"}\n  ],\n  "auth": []\n}\n'
         out = mask_text_structured(text)
-        self.assertEqual(json.loads(out), {"bearerAuth": {"type": "http", "password": "***"}, "cookies": [{"sessionid": "***"}], "auth": []})
+        self.assertEqual(json.loads(out), {"bearerAuth": {"type": "***", "password": "***"}, "cookies": [{"sessionid": "***"}], "auth": []})
         self.assertNotIn("hunter2", out)
         self.assertEqual(mask_text('"bearerAuth": {"type": "http"}'), '"bearerAuth": ***')
-        for text in ("bearerAuth: {\n  type: http\n}", "cookies: [\n  a\n]", "auth: []"):                     # text, not JSON: an opening bracket that ends its line is kept
-            self.assertEqual(mask_text_structured(text), text)
+        for text in ("auth: []", "auth: {}"):                                                               # an empty one holds nothing
+            self.assertEqual(mask_text_structured(text), text.replace("[]", "***").replace("{}", "***"))
         self.assertEqual(mask_text_structured("api_keys: [sk-demo-aaaa, sk-demo-bbbb] tail"), "api_keys: ***")             # a list on the line itself is a value
+
+    def test_a_pretty_printed_document_hides_lists_and_records_under_a_secret_key(self):                       # review of T5, Critical 2
+        document = {"api_keys": ["sk-demo-aaaa1111", "sk-demo-bbbb2222"], "auth": {"token_list": ["tok-demo-1111", "tok-demo-2222"], "data": {"deep": ["deep-demo-3333"]}},
+                    "cookies": [{"name": "sid", "value": "s3cr3tvalue", "httpOnly": True, "maxAge": 300}], "route": "GET /api/session:", "token_budget": 12000,
+                    "x-checks": {"object_level_authorization": "passed"}, "items": ["plain", {"label": "kept"}]}
+        for indent in (2, 4, None):
+            out = mask_text_structured(json.dumps(document, indent=indent))
+            for leaked in ("sk-demo", "tok-demo", "deep-demo", "s3cr3tvalue", '"sid"'):
+                self.assertNotIn(leaked, out, (indent, leaked))
+            self.assertEqual(json.loads(out), {"api_keys": ["***", "***"], "auth": {"token_list": ["***", "***"], "data": {"deep": ["***"]}},
+                                               "cookies": [{"name": "***", "value": "***", "httpOnly": True, "maxAge": 300}], "route": "GET /api/session:", "token_budget": 12000,
+                                               "x-checks": {"object_level_authorization": "passed"}, "items": ["plain", {"label": "kept"}]}, indent)
+        self.assertEqual(mask_text_structured(json.dumps(document, indent=2) + "\nplain line\n" + json.dumps({"after": "text"})),
+                         mask_text_structured(json.dumps(document, indent=2)) + "\nplain line\n" + json.dumps({"after": "text"}))         # the brackets are closed: what follows is not inside
 
     def test_a_route_that_ends_in_a_colon_keeps_the_json_valid(self):
         for raw in ('{"route": "GET /api/session:", "n": 1}', '{"route": "GET /session:", "next": "x"}', '{"route": "GET /api/auth:", "n": 2}', '{"summary": "token: ", "b": 1}', '{"a": "key=", "b": 1}',
@@ -433,6 +451,15 @@ class StructuredMode(unittest.TestCase):
         self.assertEqual(mask_text_structured('Authorization: Digest username="u", response="r"'), "Authorization: ***")
         self.assertEqual(mask_text("Send the header Authorization: Bearer demo-bearer-value-abc123 and retry."), "Send the header Authorization: ***")      # the default is unchanged
 
+    def test_a_name_that_holds_a_secret_stem_is_never_a_check(self):                                      # review of T5, Important 2
+        for line, want in (("db_password: pass", "db_password: ***"), ("api_key: failed", "api_key: ***"), ("auth_token: passed", "auth_token: ***"), ("session_secret: ok", "session_secret: ***"),
+                           ("db-passw: new", "db-passw: ***"), ("access_key: done", "access_key: ***"), ("auth_key: unknown", "auth_key: ***"),
+                           ('{"db_password": "pass", "n": 1}', '{"db_password": "***", "n": 1}'), ("object_level_authorization: passed", "object_level_authorization: passed")):
+            self.assertEqual(mask_text_structured(line), want, line)
+        for doc in ({"db_password": "pass", "api_key": "failed", "auth_token": "passed", "object_level_authorization": "passed", "broken-authentication": "failed"},):
+            self.assertEqual(mask_json(doc), {"db_password": "***", "api_key": "***", "auth_token": "***", "object_level_authorization": "passed", "broken-authentication": "failed"})
+            self.assertEqual(json.loads(mask_text_structured(json.dumps(doc, indent=2))), mask_json(doc))
+
     def test_a_check_name_with_a_status_after_a_colon_is_not_masked(self):
         for line in ("object_level_authorization: passed", "broken-authentication:failed", "session_fixation: skipped", "auth_bypass: blocked", "  - cookie_flags:pending", '"object_level_authorization": "passed",'):
             self.assertEqual(mask_text_structured(line), line, line)
@@ -450,7 +477,7 @@ class StructuredMode(unittest.TestCase):
 
     def test_the_demo_document_stays_valid_json_and_keeps_what_is_not_secret(self):
         masked = json.loads(mask_text_structured(self.DOC.read_text()))
-        self.assertEqual(masked["components"]["securitySchemes"]["bearerAuth"], {"type": "http", "scheme": "bearer"})
+        self.assertEqual(masked["components"]["securitySchemes"]["bearerAuth"], {"type": "***", "scheme": "***"})              # everything under a secret-named key is hidden
         self.assertEqual(masked["x-limits"]["token_budget"], 12000)
         self.assertIs(masked["x-limits"]["cookie_secure"], True)
         self.assertIsNone(masked["x-limits"]["password_hint"])
@@ -466,6 +493,16 @@ class StructuredMode(unittest.TestCase):
         for text in (self.DOC.read_text(), "Authorization: Bearer abc123456", 'x "password": "abc", y', "token_budget: 5\nsecret: hunter2hunter2\n", '{"route": "GET /session:", "k": "token: v"}'):
             once = mask_text_structured(text)
             self.assertEqual(mask_text_structured(once), once, text[:40])
+
+    def test_the_open_brackets_can_be_carried_by_the_caller_and_are_bounded(self):
+        state = []
+        lines = json.dumps({"api_keys": ["sk-demo-aaaa1111"], "after": ["plain"]}, indent=2).splitlines()
+        out = [mask_text_structured(line + "\n", state) for line in lines]                       # what `remote.py exec` does: one line at a time, one list
+        self.assertEqual(json.loads("".join(out)), {"api_keys": ["***"], "after": ["plain"]})
+        self.assertEqual(state, [])
+        deep = ['"a": ['] * 20000 + ['"sk-demo-aaaa1111"']
+        masked = mask_text_structured("\n".join(deep))
+        self.assertNotIn("sk-demo", masked)                                                        # more brackets than `MAX_OPEN_BRACKETS`: the safe side
 
     def test_structured_mode_is_linear_on_a_megabyte_of_hostile_text(self):
         size = 1 << 20
@@ -485,10 +522,22 @@ class MaskJson(unittest.TestCase):
         node = {"token_budget": 12000, "api_key": "demo-key-value-1234", "ok": True, "none": None, "route": "GET /session:", "tokens": ["a1", "b2"], "bearerAuth": {"type": "http"},
                 "note": "send Authorization: Bearer demo-bearer-value-abc123 now", "object_level_authorization": "passed", "n": [1, 2.5, {"password": "x1y2z3w4"}]}
         out = mask_json(node)
-        self.assertEqual(out, {"token_budget": 12000, "api_key": "***", "ok": True, "none": None, "route": "GET /session:", "tokens": ["***", "***"], "bearerAuth": {"type": "http"},
+        self.assertEqual(out, {"token_budget": 12000, "api_key": "***", "ok": True, "none": None, "route": "GET /session:", "tokens": ["***", "***"], "bearerAuth": {"type": "***"},
                                "note": "send Authorization: Bearer *** now", "object_level_authorization": "passed", "n": [1, 2.5, {"password": "***"}]})
         self.assertEqual(mask_json(out), out)
         self.assertEqual(node["api_key"], "demo-key-value-1234")                                   # the input is not changed
+
+    def test_every_string_under_a_secret_named_key_is_masked_at_any_depth(self):                  # review of T5, Critical 2
+        node = {"cookies": [{"name": "sid", "value": "s3cr3tvalue", "secure": True, "maxAge": 300}], "auth": {"data": {"deep": ["deep-demo-3333", 7]}, "ok_flag": None},
+                "other": [{"name": "kept", "n": 1}], "object_level_authorization": "passed", "session": {"object_level_authorization": "passed", "id": "abc"}}
+        self.assertEqual(mask_json(node), {"cookies": [{"name": "***", "value": "***", "secure": True, "maxAge": 300}], "auth": {"data": {"deep": ["***", 7]}, "ok_flag": None},
+                                           "other": [{"name": "kept", "n": 1}], "object_level_authorization": "passed", "session": {"object_level_authorization": "passed", "id": "***"}})
+
+    def test_a_number_that_is_a_known_value_is_masked_and_other_numbers_stay(self):                # review of T5, Critical 1
+        doc = {"otp": 482913, "code": "482913", "list": [482913, 7], "k": {"a": 482913, "b": 1.5}, "flag": True}
+        self.assertEqual(mask_json(doc, {"482913"}), {"otp": "***", "code": "***", "list": ["***", 7], "k": {"a": "***", "b": 1.5}, "flag": True})
+        self.assertEqual(mask_json(doc), doc)                                                      # no known value: numbers are numbers
+        self.assertEqual(mask_json({"pin": 1.5, "n": 15}, {"1.5"}), {"pin": "***", "n": 15})
 
     def test_the_values_pass_comes_first(self):
         value = "demo-pin-481516"
