@@ -11,6 +11,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -40,6 +41,7 @@ BADGING = (FIXTURES / "android" / "aapt2-badging.txt").read_text(encoding="utf-8
 WRAPPER = (FIXTURES / "android" / "gradle-wrapper.properties").read_text(encoding="utf-8")
 APP_JSON = (FIXTURES / "android" / "app.json").read_text(encoding="utf-8")
 GRADLE_BUILD = (FIXTURES / "android" / "gradle-build.txt").read_text(encoding="utf-8")
+WATCHED = ("AndroidManifest.xml", "deepqa_network_security_config.xml")
 APK_BYTES = b"PK\x03\x04 a debug apk of the demo shop"
 GIB = 1024 ** 3
 GIT_ENV = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com",
@@ -89,6 +91,10 @@ class Fake:
         self.remote_out = {}                              # a marker -> stdout
         self.remote_apks = [APK_NAME[framework]]
         self.remote_sha = hashlib.sha256(APK_BYTES).hexdigest()
+        self.manifest = None                              # text that `expo prebuild` writes as android/app/src/main/AndroidManifest.xml (None: it writes none)
+        self.seen = []                                    # (step name, {path in the copy: text}) of the manifest and the config file as each local step starts
+        self.remote_manifest = None                       # what the lease answers for a read of its AndroidManifest.xml
+        self.remote_inputs = []                           # (script, stdin) of every ssh call that was given a stdin
         self.fetched = APK_BYTES
         self.node_version = "v24.24.0"                    # what `node --version` answers on this machine (local build)
         self.facts = {"sdkmanager": "1", "java": 'openjdk version "17.0.21" 2026-10-20', "platforms": "android-35", "licences": "0", "free_kb": str(100 * 1024 * 1024),
@@ -120,6 +126,9 @@ class Fake:
             self.first_cwd = cwd
             self.copy_listing = sorted(str(p.relative_to(cwd)) for p in cwd.rglob("*") if p.is_file())
         name = self.name_of(argv)
+        copy = Path(log).parent / "src"
+        self.seen.append((name, {str(p.relative_to(copy)): p.read_text(encoding="utf-8") for p in sorted(copy.rglob("*"))
+                                 if p.is_file() and p.name in WATCHED and "node_modules" not in p.parts}))
         Path(log).write_text(self.tails.get(name, "log of %s\n" % name), encoding="utf-8")
         code = self.codes.get(name, 0)
         if name in self.limit_reached:
@@ -136,6 +145,9 @@ class Fake:
             (cwd / "android/gradle/wrapper").mkdir(parents=True)
             (cwd / "android/gradlew").write_text("#!/bin/sh\n", encoding="utf-8")
             (cwd / "android/gradle/wrapper/gradle-wrapper.properties").write_text(WRAPPER, encoding="utf-8")
+            if self.manifest is not None:
+                (cwd / "android/app/src/main").mkdir(parents=True)
+                (cwd / "android/app/src/main/AndroidManifest.xml").write_text(self.manifest, encoding="utf-8")
         elif name in ("gradle", "flutter"):
             relative = self.apks if self.apks is not None else self.default_apks(name)
             for rel, content in relative:
@@ -197,6 +209,11 @@ class Fake:
             if marker in script and marker not in ("tar -x", "fetch"):
                 self.now += self.remote_elapsed.get(marker, 0)
                 return code, self.remote_out.get(marker, "log tail %s %s\n" % (LEASED_HOST, LEASE_USER)), "stderr names %s" % LEASED_HOST
+        if "AndroidManifest.xml" in script and "head -c" in script and "cat >" not in script:
+            return (0, self.remote_manifest, "") if self.remote_manifest is not None else (98, "", "")
+        if kw.get("input") is not None:
+            self.remote_inputs.append((script, kw["input"]))
+            return 0, "", ""
         if "sdkmanager=" in script:
             return 0, "".join("%s=%s\n" % kv for kv in self.facts.items()), ""
         if "sha256sum" in script:
@@ -1835,6 +1852,167 @@ class BuildVariablesOnALease(Base):
             self.assertIn("EXPO_PUBLIC_FLAVOR=qa", script)
             self.assertIn("env -i", script)
         self.assertEqual(self.result()["build_vars"], ["EXPO_PUBLIC_API_URL", "EXPO_PUBLIC_FLAVOR"])
+
+
+def tree_digest(root: Path) -> str:
+    """One hash of every file of the project but its `.git` and `.deep-qa`, with its path and mode."""
+    digest = hashlib.sha256()
+    for path in sorted(root.rglob("*")):
+        rel = path.relative_to(root)
+        if rel.parts[0] in (".git", ".deep-qa") or not path.is_file():
+            continue
+        digest.update(("%s %o\n" % (rel, path.stat().st_mode & 0o777)).encode() + path.read_bytes())
+    return digest.hexdigest()
+
+
+MANIFEST_DIR = {"expo": "android/app/src/main", "react-native": "android/app/src/main", "flutter": "android/app/src/main", "native-android": "app/src/main"}
+ATTR = 'android:networkSecurityConfig="@xml/deepqa_network_security_config"'
+
+
+class Cleartext(Base):
+    """`--cleartext-sandbox` (plan 6, B2): a loopback-only network security config in the scratch copy, after the prebuild and before Gradle."""
+
+    def setUp(self):
+        super().setUp()
+        self.put(".deep-qa/scope.yml", SCOPE_LOOPBACK)
+        self.manifest_at = MANIFEST_DIR[self.FRAMEWORK] + "/AndroidManifest.xml"
+        self.config_at = MANIFEST_DIR[self.FRAMEWORK] + "/res/xml/deepqa_network_security_config.xml"
+        self.use_manifest(manifest_fixture())
+
+    def use_manifest(self, text):
+        if self.FRAMEWORK == "expo":
+            self.fake.manifest = text                                                            # a prebuild writes it
+        else:
+            self.put(self.manifest_at, text)                                                     # the project has it
+            self.commit()
+
+    def build_step(self):
+        return [name for name, _files in self.fake.seen][-1]
+
+    def test_the_patch_is_applied_after_prebuild_and_before_gradle_in_the_scratch_copy_and_the_project_tree_is_untouched(self):
+        before = tree_digest(self.root)
+        self.build("--cleartext-sandbox")
+        self.assertEqual(tree_digest(self.root), before)                                         # the owner's tree is untouched: no file made, none changed
+        names = [name for name, _files in self.fake.seen]
+        last = self.fake.seen[-1][1]                                                             # what the build step (Gradle or Flutter) finds in the copy
+        self.assertEqual(sorted(last), sorted([self.manifest_at, self.config_at]), names)
+        self.assertIn(ATTR, last[self.manifest_at])
+        self.assertEqual(last[self.manifest_at].replace(" " + ATTR, "", 1), manifest_fixture())
+        self.assertIn('<domain includeSubdomains="false">127.0.0.1</domain>', last[self.config_at])
+        self.assertIn('cleartextTrafficPermitted="true"', last[self.config_at])
+        for name, files in self.fake.seen[:-1]:                                                  # no earlier step (install, prebuild) sees a patch
+            self.assertFalse([p for p in files if p.endswith("deepqa_network_security_config.xml")] or [p for p, t in files.items() if ATTR in t], name)
+        if self.FRAMEWORK == "expo":
+            self.assertEqual(names, ["install", "expo prebuild", "gradle"])
+            self.assertEqual(self.fake.seen[1][1], {})                                          # the prebuild had written no manifest yet when it started
+        result = self.result()
+        self.assertEqual(result["test_patches"], ["cleartext-loopback"])
+        self.assertTrue([w for w in result["warnings"] if "cleartext-loopback" in w])            # named as a test patch, where the user reads the warnings
+
+    def test_a_manifest_that_already_has_a_network_security_config_stops_the_build_before_gradle(self):
+        self.use_manifest(manifest_fixture("AndroidManifest-network-config.xml"))
+        code, out, err = self.main("build-android-debug", "--run", self.run_id, "--cleartext-sandbox")
+        self.assertEqual(code, 4, out + err)
+        self.assertIn("@xml/network_security_config", err)
+        self.assertIn("--cleartext-sandbox", err)
+        self.assertFalse([s for s in self.fake.steps() if s[0] in ("./gradlew", "flutter")], self.fake.steps())
+        self.assertFalse((self.mobile() / "build.json").exists())
+
+    def test_a_manifest_with_no_application_stops_the_build(self):
+        self.use_manifest(manifest_fixture("AndroidManifest-no-application.xml"))
+        code, out, err = self.main("build-android-debug", "--run", self.run_id, "--cleartext-sandbox")
+        self.assertEqual((code, "application" in err), (4, True), out + err)
+        self.assertFalse((self.mobile() / "build.json").exists())
+
+
+class CleartextReactNative(Cleartext):
+    FRAMEWORK = "react-native"
+
+
+class CleartextFlutter(Cleartext):
+    FRAMEWORK = "flutter"
+
+
+class CleartextNative(Cleartext):
+    FRAMEWORK = "native-android"
+
+
+class CleartextOptions(Base):
+    def setUp(self):
+        super().setUp()
+        self.put(".deep-qa/scope.yml", SCOPE_LOOPBACK)
+        self.fake.manifest = manifest_fixture()
+
+    def test_a_scope_without_a_loopback_backend_exits_4_before_anything_is_copied(self):
+        elsewhere = SCOPE_LOOPBACK.replace("      - http://127.0.0.1:8080", "      - https://api.example.test").replace(
+            "targets:\n", "targets:\n  - id: api\n    kind: host\n    match: api.example.test\n    env: local\n    classes: [observe]\n", 1)
+        for text in (SCOPE, elsewhere):                                                          # no backend at all, and one that is no loopback address
+            self.put(".deep-qa/scope.yml", text)
+            code, out, err = self.main("build-android-debug", "--run", self.run_id, "--cleartext-sandbox")
+            self.assertEqual(code, 4, out + err)
+            self.assertIn("nothing to allow", err)
+            self.assertEqual(self.fake.steps(), [])
+            self.assertEqual([e for e in self.fake.timeline if e[0] == "pipe"], [])
+
+    def test_the_option_is_for_a_build_and_for_android(self):
+        self.put("a.apk", "x")
+        code, _out, err = self.main("build-android-debug", "--run", self.run_id, "--apk", "a.apk", "--cleartext-sandbox")
+        self.assertEqual(code, 2, err)
+        self.assertIn("--cleartext-sandbox", err)
+        self.assertEqual(self.main("build-ios-simulator", "--run", self.run_id, "--cleartext-sandbox")[0], 2)           # an iOS build has no such option
+        self.assertEqual(self.main("preflight", "--run", self.run_id, "--cleartext-sandbox")[0], 2)
+
+    def test_both_options_together_patch_the_copy_and_name_both_in_the_result(self):
+        self.build("--cleartext-sandbox", "--build-var", "EXPO_PUBLIC_API_URL=http://127.0.0.1:8080")
+        result = self.result()
+        self.assertEqual((result["build_vars"], result["test_patches"]), (["EXPO_PUBLIC_API_URL"], ["cleartext-loopback"]))
+        self.assertEqual(self.fake.step_envs[-1]["EXPO_PUBLIC_API_URL"], "http://127.0.0.1:8080")
+
+    def test_a_build_without_the_options_has_the_same_steps_and_environment_as_before_and_no_patch_keys(self):
+        self.build()
+        self.assertEqual([name for name, _f in self.fake.seen], ["install", "expo prebuild", "gradle"])
+        self.assertEqual(self.fake.seen[-1][1].keys(), {"android/app/src/main/AndroidManifest.xml"})          # the prebuild's manifest, as it was
+        self.assertNotIn(ATTR, self.fake.seen[-1][1]["android/app/src/main/AndroidManifest.xml"])
+        result = self.result()
+        self.assertFalse({"test_patches", "build_vars"} & set(result))
+
+
+class CleartextOnALease(Base):
+    def setUp(self):
+        super().setUp()
+        self.put(".deep-qa/scope.yml", SCOPE_LOOPBACK)
+        self.plant_lease()
+        self.fake.remote_manifest = manifest_fixture()
+
+    def test_the_lease_manifest_is_read_patched_here_and_written_back_between_prebuild_and_gradle(self):
+        self.build("--where", "lease:lease-one", "--cleartext-sandbox")
+        scripts = self.fake.ssh_scripts()
+        order = {n: next(i for i, s in enumerate(scripts) if n in s) for n in ("expo prebuild", "AndroidManifest.xml", "deepqa_network_security_config.xml", "gradlew assembleRelease")}
+        self.assertEqual(order["expo prebuild"] < order["AndroidManifest.xml"] < order["gradlew assembleRelease"], True, order)
+        self.assertLess(order["deepqa_network_security_config.xml"], order["gradlew assembleRelease"])
+        writes = dict((("config" if "deepqa_network_security_config.xml" in script and "AndroidManifest.xml" not in script else "manifest"), text) for script, text in self.fake.remote_inputs)
+        self.assertEqual(sorted(writes), ["config", "manifest"])
+        self.assertEqual(writes["manifest"].replace(" " + ATTR, "", 1), manifest_fixture())
+        self.assertIn('<domain includeSubdomains="false">127.0.0.1</domain>', writes["config"])
+        for script, _text in self.fake.remote_inputs:
+            self.assertIn("pwd -P", script)                                                      # the folder stays inside the copy
+            self.assertIn("-L", script)                                                          # and no link is followed
+        self.assertEqual(self.result()["test_patches"], ["cleartext-loopback"])
+
+    def test_a_lease_manifest_with_a_config_of_its_own_stops_before_gradle(self):
+        self.fake.remote_manifest = manifest_fixture("AndroidManifest-network-config.xml")
+        code, out, err = self.main("build-android-debug", "--run", self.run_id, "--where", "lease:lease-one", "--cleartext-sandbox")
+        self.assertEqual(code, 4, out + err)
+        self.assertIn("@xml/network_security_config", err)
+        self.assertFalse([s for s in self.fake.ssh_scripts() if "gradlew assembleRelease" in s])
+        self.assertEqual(self.fake.remote_inputs, [])                                           # nothing was written there
+
+    def test_a_config_file_that_exists_on_the_lease_is_never_overwritten(self):
+        self.fake.remote_codes["set -C"] = 95
+        code, out, err = self.main("build-android-debug", "--run", self.run_id, "--where", "lease:lease-one", "--cleartext-sandbox")
+        self.assertEqual(code, 4, out + err)
+        self.assertIn("exists", err)
+        self.assertFalse([s for s in self.fake.ssh_scripts() if "gradlew assembleRelease" in s])
 
 
 class Parts(unittest.TestCase):

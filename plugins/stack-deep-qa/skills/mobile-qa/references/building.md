@@ -12,6 +12,7 @@ python3 skills/mobile-qa/scripts/build_app.py preflight --run "$RUN"
 python3 skills/mobile-qa/scripts/build_app.py build-android-debug --run "$RUN"
 python3 skills/mobile-qa/scripts/build_app.py build-android-debug --run "$RUN" --where lease:LEASE_ID
 python3 skills/mobile-qa/scripts/build_app.py build-android-debug --run "$RUN" --build-var EXPO_PUBLIC_API_URL=http://127.0.0.1:8080
+python3 skills/mobile-qa/scripts/build_app.py build-android-debug --run "$RUN" --cleartext-sandbox
 python3 skills/mobile-qa/scripts/build_app.py build-android-debug --run "$RUN" --apk path/inside/the/project/app-debug.apk
 ```
 
@@ -29,7 +30,7 @@ app. Anything else exits 4 and writes nothing.
 ```
 
 `where` is `local`, `lease:<id>` or `supplied` (`--apk`). `dirty` is true when `git status --porcelain` lists anything but `.deep-qa`: the build is of
-`git archive HEAD`, so uncommitted changes are not in it. `sdk`, `jdk` and `node` (only when a Node step ran) are each `user` or `pinned`, never a path. `build_vars` (only when `--build-var` was used) lists the names of the public build variables, never their values. `manager` (Expo and React Native only) is the name of the package manager that installed the app's packages: `npm`, `pnpm` or `yarn`; for pnpm and yarn `manager_version` is the pinned version used and `manager_why` is `project-pin` (the project's own `packageManager` major is pinned and was used) or `fallback` (the newest pin that reads the lockfile and runs on the Node in use); `node_version` is the Node the build used, read where it runs (`node --version`: the Node on `PATH` locally, the lease's or the Mac's own there), left out when it could not be read; never a path. `variant` is `release` for Expo and React Native and `debug` for the others (an APK given with `--apk` has none). Flutter adds `flutter_version`. `warnings` holds
+`git archive HEAD`, so uncommitted changes are not in it. `sdk`, `jdk` and `node` (only when a Node step ran) are each `user` or `pinned`, never a path. `build_vars` (only when `--build-var` was used) lists the names of the public build variables, never their values. `test_patches` (only when `--cleartext-sandbox` was used) is `["cleartext-loopback"]`. `manager` (Expo and React Native only) is the name of the package manager that installed the app's packages: `npm`, `pnpm` or `yarn`; for pnpm and yarn `manager_version` is the pinned version used and `manager_why` is `project-pin` (the project's own `packageManager` major is pinned and was used) or `fallback` (the newest pin that reads the lockfile and runs on the Node in use); `node_version` is the Node the build used, read where it runs (`node --version`: the Node on `PATH` locally, the lease's or the Mac's own there), left out when it could not be read; never a path. `variant` is `release` for Expo and React Native and `debug` for the others (an APK given with `--apk` has none). Flutter adds `flutter_version`. `warnings` holds
 the preflight's warnings and the Gradle wrapper warning. No host, address, login or path of a lease is ever written.
 
 ## The copy, and what runs in it
@@ -121,6 +122,24 @@ that keep it from becoming a second environment:
 - **`build.json`** (and `ios-build.json`) gets `"build_vars": ["EXPO_PUBLIC_API_URL"]`: the sorted names. The values are not recorded. Without the option nothing changes.
 - **What it does not cover.** The variables are read at build time: a native module that reads `EXPO_PUBLIC_*` only at run time is not reached. An app that builds its address from something else (a setting, a flow that types it) does not need the option.
 
+## A test patch: `--cleartext-sandbox`
+
+The sandbox speaks plain HTTP on a loopback address, and Android 9 (API 28) and later refuse cleartext HTTP unless the app's network security config allows it. An app whose own config does not is not built
+for the sandbox, and the owner's repository is not where this tool edits. `--cleartext-sandbox` (`build-android-debug` only; there is none on iOS, see [ios-mac.md](ios-mac.md)) makes the exception in the
+**scratch copy** that is built, with `manifest_patch.py`, after `expo prebuild` (or right after the copy for React Native, Flutter and native projects) and right before Gradle (or `flutter build apk`):
+
+- it needs a loopback backend: the loopback hosts (`127.x.y.z`, `::1`, `localhost`) among the `backends` of the app target in the scope. None is exit 4 ("nothing to allow"), before anything is copied.
+- it writes `res/xml/deepqa_network_security_config.xml` next to the manifest (`android/app/src/main` of an Expo, React Native or Flutter app, `src/main` of the module of a native one): one `domain-config` with
+  `cleartextTrafficPermitted="true"` and one `domain` (`includeSubdomains="false"`) for each of those hosts. There is no `base-config`: every other host keeps the platform default for the app's target API level.
+- it adds `android:networkSecurityConfig="@xml/deepqa_network_security_config"` to the application element, as a text edit right after `<application`: the prefix the manifest uses, its comments, its other
+  namespaces and every other attribute stay as they were. On a lease the manifest is read, patched here and written back, by scripts that stay inside the copy and follow no link.
+- it stops (exit 4, nothing written, no APK built) when the manifest already has an `android:networkSecurityConfig` (named; there is no merge: build that app yourself and pass it with `--apk`), when the config
+  file exists, when there is no application element or more than one, when the manifest is missing, a link, over 1 MiB or not UTF-8, or when a `res` folder on the way is a link.
+- **the owner's tree is never touched**: it is only a `git archive HEAD` copy that is edited, and nothing is committed anywhere. `build.json` gets `"test_patches": ["cleartext-loopback"]` and a warning, so a
+  finding about cleartext traffic in that APK is read as the patch's: the static candidates writer marks it (see [mobile-security.md](mobile-security.md)).
+- an explicit `android:usesCleartextTraffic="false"` in the manifest is left as it is, and a network security config overrides it on API 24 and later. An app that targets an API level below 28 allows cleartext
+  by default, and the patch changes nothing there that matters.
+
 ## Local or on a lease
 
 A local build runs the project's own code (its npm install and Gradle scripts, with the network open) as the user, with the user's files. A
@@ -162,8 +181,8 @@ that is built (`git show HEAD:<path>`), not from the working tree; `dirty` still
 | Exit | Case |
 |---|---|
 | 0 | built (or `--apk` accepted), or a preflight with no `FAIL` |
-| 2 | usage: a bad option, a bad `--build-var` (name, value, a login in a URL, the same name twice), `--apk` with `--where` or with `--build-var`, an unknown lease, `--app` that disagrees with the device, an `--apk` that is not a plain file of the project (a folder, a link that leaves it, a file of `.deep-qa`, over 1 GiB) |
-| 4 | a failed preflight, a `--build-var` URL that is no backend of the scope (or `--build-var` for a project that is not Expo or React Native), an APK of another package, no or several APKs, a step killed before its limit, a missing `flutter`, `node`, `aapt2` or pinned package manager, no lockfile, yarn Berry, two lockfiles that `packageManager` does not settle, a failed build step |
+| 2 | usage: a bad option, a bad `--build-var` (name, value, a login in a URL, the same name twice), `--apk` with `--where`, `--build-var` or `--cleartext-sandbox`, an unknown lease, `--app` that disagrees with the device, an `--apk` that is not a plain file of the project (a folder, a link that leaves it, a file of `.deep-qa`, over 1 GiB) |
+| 4 | a failed preflight, a `--build-var` URL that is no backend of the scope (or `--build-var` for a project that is not Expo or React Native), `--cleartext-sandbox` with no loopback backend or against a manifest it will not patch, an APK of another package, no or several APKs, a step killed before its limit, a missing `flutter`, `node`, `aapt2` or pinned package manager, no lockfile, yarn Berry, two lockfiles that `packageManager` does not settle, a failed build step |
 | 5 | bad state, or the checksum of the fetched APK does not match |
 | 124 | a step past its time limit |
 

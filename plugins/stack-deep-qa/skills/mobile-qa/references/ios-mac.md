@@ -111,6 +111,8 @@ fails the `package manager` row of the preflight with the `provision.py install 
   again with `plistlib` on the fetched `.ipa`: it must equal the scope's iOS app, or the command exits 4 and writes nothing.
 - `runs/<run>/mobile/app.ipa` is the `.app` zipped as `Payload/<App>.app` (for MobSF), compared by sha256 with the Mac's own `shasum` (a mismatch is exit 5); `ios-build.json` records the bundle id,
   the framework, `where`, `dirty` and `app_on_mac` (`deepqa-ios-<run>/<App>.app`, relative to the login's home: the `.app` that `install` puts on the simulator). No host, address or login is written.
+- **No cleartext patch on iOS.** `--cleartext-sandbox` is an Android option (`build-ios-simulator` has none: exit 2). App Transport Security does not apply to a connection to an IP address literal such as `127.0.0.1`, so a
+  simulator build that talks to the sandbox needs no exception and no patch.
 - `--build-var NAME=VALUE` (repeatable) is the same option as on Android ([building](building.md), "Public build variables"): `EXPO_PUBLIC_*` only, no secret-like name, a URL value must be a backend of the scope. The variables are in the environment
   of `expo prebuild` and `xcodebuild` (the Release bundle is made by an Xcode build phase), each one shell word, and not of the `install` or `pod install` step; `ios-build.json` records the names. A project that is not Expo or React Native exits 4.
 - `maestro_cmd.py install` reads the bundle id of that `.app` again on the Mac and runs `simctl install` only when it is the device's app (exit 4 otherwise); `--apk` is refused.

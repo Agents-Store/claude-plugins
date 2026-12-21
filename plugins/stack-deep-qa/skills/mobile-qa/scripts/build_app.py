@@ -19,6 +19,9 @@ allow-list (`build_env`); the plugin's own secrets never reach it.
 - `--build-var NAME=VALUE` (repeatable, `build-android-debug` and `build-ios-simulator`) gives an Expo or React Native build a public variable (`parse_build_vars`): `EXPO_PUBLIC_` and capitals, no `SECRET`, `TOKEN`, `PASSWORD`, `PRIVATE` or `KEY` in the
   name, a short plain value that is no live credential, and a URL value must be an origin of the app target's `backends` in the scope (exit 4 otherwise). The variables are in the environment of the bundling steps only (`Step.env` of `expo prebuild`, Gradle,
   `xcodebuild`), never of the install step; `build.json` and `ios-build.json` record the names (`build_vars`), never the values.
+- `--cleartext-sandbox` (`build-android-debug` only) is a test patch (`manifest_patch.py`): in the scratch copy, after `expo prebuild` and before Gradle, the application element gets
+  `android:networkSecurityConfig` and `res/xml/deepqa_network_security_config.xml` allows cleartext for the loopback hosts among the scope's backends (exit 4 when there are none, or when the manifest
+  has a config of its own); the owner's tree is never touched, and `build.json` records `test_patches`.
 - Nothing is installed, downloaded or accepted: `sdkmanager` and `android` are never run (the preflight only looks for `sdkmanager`), every
   Gradle run gets `android.builder.sdkDownload=false` and no daemon, licences are reported and never accepted.
 - The APK is found by glob and must be exactly one. Its package, read with `aapt2 dump badging` (`package_of`), must be the scope's app, or the
@@ -83,6 +86,7 @@ from execute import kill_group  # noqa: E402
 import kvm  # noqa: E402
 import lease  # noqa: E402
 import macssh  # noqa: E402
+import manifest_patch  # noqa: E402
 from masking import MIN_SECRET_LEN, mask_values, plain_text  # noqa: E402
 import origins  # noqa: E402
 import provision  # noqa: E402
@@ -570,6 +574,8 @@ BUILD_VAR_NAME = re.compile(r"EXPO_PUBLIC_[A-Z0-9_]{1,60}")
 BUILD_VAR_SECRET_WORDS = ("SECRET", "TOKEN", "PASSWORD", "PRIVATE", "KEY")
 BUILD_VAR_VALUE = re.compile(r"[A-Za-z0-9:/._?=&%@+,;~-]{1,300}")
 _URL_START = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
+CLEARTEXT_PATCH = "cleartext-loopback"                  # the name in `build.json`'s `test_patches` of the loopback network security config (`--cleartext-sandbox`)
+PATCH_BEFORE = ("gradle assembleDebug", "gradle assembleRelease", "flutter build apk")
 _PM_FIELD_RE = re.compile(r"([A-Za-z][A-Za-z0-9._-]{0,30})@([^+\s]{1,40})")
 _PNPM_VERSION_RE = re.compile(r"^lockfileVersion:[ \t]*['\"]?([0-9]+(?:\.[0-9]+)?)['\"]?[ \t]*$", re.M)
 
@@ -709,6 +715,21 @@ def parse_build_vars(items: Optional[Sequence[str]], root: Path, app: str) -> Tu
             if parsed is None or _backend_key(parsed) not in backends:
                 raise Stop(4, "--build-var %s: the variable points outside the scope's backends: the app would talk to a host this run may not touch (the origin must be one of the `backends` of the app target)" % name)
     return tuple(found.items())
+
+
+def parse_cleartext_hosts(root: Path, app: str) -> Tuple[str, ...]:
+    """The loopback hosts (`127.x.y.z`, `::1`, `localhost`) among the `backends` of the scope's target of `app`, in the order the scope lists them, for `--cleartext-sandbox`. Stop 4 ("nothing to
+    allow") when there is none: the patch allows cleartext for a loopback backend and for nothing else."""
+    import traffic_cmd                                                             # not at the top: traffic_cmd imports maestro_cmd, which imports this module
+    hosts = [parsed[1] for parsed, _text in traffic_cmd.backend_origins(cmdkit.need_scope(root), app) if manifest_patch.is_loopback_host(parsed[1])]
+    if not hosts:
+        raise Stop(4, "--cleartext-sandbox: nothing to allow: no backend of the app target in the scope is a loopback address (127.0.0.1, ::1 or localhost)")
+    return tuple(dict.fromkeys(hosts))
+
+
+def manifest_folder(project: Project) -> str:
+    """Where the app's `AndroidManifest.xml` is in the copy: `src/main` of the module for a native project, `android/app/src/main` for the others."""
+    return _join(project.rel, "src/main" if project.framework == "native" else "android/app/src/main")
 
 
 def declared_manager(rel: str, folder: str, read_text: Callable[[str], str]) -> Tuple[str, str]:
@@ -1138,6 +1159,47 @@ class Lease:
         code, out = self.run('head -c 20000 -- "$HOME"/%s/%s 2>/dev/null' % (self.rdir, shlex.quote(relative)), SHORT_TIMEOUT_S + 30)
         return out if code == 0 else ""
 
+    def _in_folder(self, folder: str) -> str:
+        """The start of a script that works in `folder` of the copy: it must exist, and once its links are resolved still be inside the copy."""
+        return ('D="$HOME"/%s; cd "$D"/%s || exit 97; R="$(cd "$D" && pwd -P)"; case "$(pwd -P)/" in "$R"/*) ;; *) exit 99;; esac; ' % (self.rdir, shlex.quote(folder)))
+
+    def read_manifest(self, folder: str) -> str:
+        """The text of `AndroidManifest.xml` in `folder` of the copy on the lease (a plain file, at most `manifest_patch.LIMIT` bytes), as the lease sent it. PatchRefused when there is none, it is a link,
+        the folder is not inside the copy or the file is too large."""
+        script = self._in_folder(folder) + ('test -f %s && test ! -L %s || exit 98; head -c %d -- %s' % (manifest_patch.MANIFEST, manifest_patch.MANIFEST, manifest_patch.LIMIT + 1, manifest_patch.MANIFEST))
+        code, out = kvm.remote(self.host, self.lock, self.prefix + script, SHORT_TIMEOUT_S + 30, environ=self.environ)
+        reasons = {97: "the app's manifest folder (%s) is not in the copy on the lease" % folder, 98: "there is no plain %s in the copy on the lease (missing, or a link)" % manifest_patch.MANIFEST,
+                   99: "the app's manifest folder (%s) leaves the copy on the lease" % folder}
+        if code in reasons:
+            raise manifest_patch.PatchRefused(reasons[code])
+        if code != 0:
+            raise kvm.ssh_failure("reading the manifest", code)
+        if len(out.encode("utf-8")) > manifest_patch.LIMIT:
+            raise manifest_patch.PatchRefused("%s is larger than %d bytes" % (manifest_patch.MANIFEST, manifest_patch.LIMIT))
+        return out
+
+    def patch_manifest(self, folder: str, hosts: Sequence[str]) -> None:
+        """`manifest_patch` on the lease: the manifest is read, patched here (the same text edit, the same refusals) and written back, with the config file, by a script that stays inside the copy,
+        follows no link and never overwrites the config file. A failed write removes the config file again."""
+        config = manifest_patch.config_xml(hosts)
+        patched = manifest_patch.patch_text(self.read_manifest(folder))
+        target = "res/xml/" + manifest_patch.CONFIG_NAME + ".xml"
+        guard = self._in_folder(folder) + 'test ! -L res && test ! -L res/xml || exit 99; '
+        make = guard + ('mkdir -p res/xml && set -C && test ! -e %s || exit 95; cat > %s' % (target, target))      # noclobber: an existing file is never written
+        code, _out = kvm.remote(self.host, self.lock, self.prefix + make, SHORT_TIMEOUT_S + 30, input=config, environ=self.environ)
+        if code == 95:
+            raise manifest_patch.PatchRefused("%s exists already on the lease: this tool never overwrites it" % target)
+        if code in (97, 99):
+            raise manifest_patch.PatchRefused("the app's manifest folder is not inside the copy on the lease, or holds a link")
+        if code != 0:
+            raise kvm.ssh_failure("writing the network security config", code)
+        swap = self._in_folder(folder) + ('test -f %s && test ! -L %s || exit 99; cat > .%s.deepqa && chmod --reference=%s .%s.deepqa && mv -f -- .%s.deepqa %s'
+                                          % ((manifest_patch.MANIFEST,) * 7))
+        code, _out = kvm.remote(self.host, self.lock, self.prefix + swap, SHORT_TIMEOUT_S + 30, input=patched, environ=self.environ)
+        if code != 0:
+            kvm.remote(self.host, self.lock, self.prefix + self._in_folder(folder) + 'rm -f -- %s .%s.deepqa' % (target, manifest_patch.MANIFEST), SHORT_TIMEOUT_S + 30, environ=self.environ)
+            raise kvm.ssh_failure("writing the patched manifest", code)
+
     def parts_present(self, paths_: Sequence[str]) -> List[str]:
         """The sdkmanager paths (of `paths_`: the lock's own, `platforms;android-37.0`, not the ask) whose folder on the lease holds a `source.properties`."""
         code, out = self.run(parts_script(paths_), SHORT_TIMEOUT_S + 30)
@@ -1186,6 +1248,8 @@ class Context:
     install_parts: bool = False
     manager: Optional["Manager"] = None                                    # the package manager of the app, set by `collect_rows` (None until then, and for a project with no JavaScript packages)
     build_vars: Tuple[Tuple[str, str], ...] = ()                           # `--build-var`: the public variables of the bundling steps (`parse_build_vars`)
+    cleartext_hosts: Tuple[str, ...] = ()                                  # `--cleartext-sandbox`: the loopback hosts to allow (empty: no patch)
+    test_patches: List[str] = field(default_factory=list)                  # the patches made to the copy of the build, by name (`build.json`'s `test_patches`)
     warnings: List[str] = field(default_factory=list)
 
     @property
@@ -1391,6 +1455,25 @@ def ensure_parts(ctx: Context, catalog: str) -> None:
             raise Stop(4, "installing the SDK parts failed (exit %d)" % code)
 
 
+def patch_cleartext(ctx: Context, project: Project, src: Optional[Path]) -> None:
+    """The `--cleartext-sandbox` patch of the copy of the build, made once, after the prebuild and right before the step that builds the APK. Stop 4, with nothing written, when `manifest_patch` refuses."""
+    folder = manifest_folder(project)
+    try:
+        if ctx.machine is not None:
+            ctx.machine.patch_manifest(folder, ctx.cleartext_hosts)
+        else:
+            assert src is not None
+            target = src / folder
+            if not target.is_dir() or not _inside(src, target):
+                raise manifest_patch.PatchRefused("the app's manifest folder (%s) is not in the copy of the project" % folder)
+            manifest_patch.apply(target, ctx.cleartext_hosts)
+    except manifest_patch.PatchRefused as exc:
+        raise Stop(4, "--cleartext-sandbox: %s: nothing was patched and no APK was built" % plain_text(str(exc), 400))
+    ctx.test_patches.append(CLEARTEXT_PATCH)
+    ctx.warn("test patch %s: the copy that was built allows cleartext HTTP to %s (res/xml/%s.xml); the owner's tree is unchanged, and findings about cleartext traffic in this APK come from the patch" %
+             (CLEARTEXT_PATCH, ", ".join(ctx.cleartext_hosts), manifest_patch.CONFIG_NAME))
+
+
 def build_locally(ctx: Context, project: Project, work: Path) -> Tuple[Path, Optional[str]]:
     """Extract `git archive HEAD` into the scratch folder, run the steps, and return the one APK they left (and Flutter's version)."""
     src = work / "src"
@@ -1421,6 +1504,8 @@ def build_locally(ctx: Context, project: Project, work: Path) -> Tuple[Path, Opt
         cwd = src / step.cwd
         if not cwd.is_dir() or not _inside(src, cwd):
             raise Stop(4, "step %s: its folder is not in the copy of the project" % step.name)
+        if ctx.cleartext_hosts and step.name in PATCH_BEFORE and CLEARTEXT_PATCH not in ctx.test_patches:
+            patch_cleartext(ctx, project, src)
         if step.name in GRADLE_STEPS:
             message = wrapper_warning(_read_text(cwd / WRAPPER_FILE))
             if message:
@@ -1444,6 +1529,8 @@ def build_remotely(ctx: Context, project: Project, work: Path) -> Tuple[Path, Op
     machine.ship(ctx.root)
     machine.use_manager(ctx.manager)
     for step in plan(project, ctx.manager, machine.store_root, ctx.build_vars):
+        if ctx.cleartext_hosts and step.name in PATCH_BEFORE and CLEARTEXT_PATCH not in ctx.test_patches:
+            patch_cleartext(ctx, project, None)
         if step.name in GRADLE_STEPS:
             message = wrapper_warning(machine.text(_join(step.cwd, WRAPPER_FILE)))
             if message:
@@ -1537,12 +1624,14 @@ def finish(ctx: Context, run_dir: Path, source: Path, info: Mapping[str, Any]) -
                     result[key] = info[key]
         if info.get("build_vars"):
             result["build_vars"] = list(info["build_vars"])          # the names of the `--build-var` options, never their values
+        if info.get("test_patches"):
+            result["test_patches"] = list(info["test_patches"])      # the patches made to the copy that was built (`cleartext-loopback`)
         os.replace(str(temp), str(run_dir / FOLDER / APK_FILE))
         write_json_atomic(run_dir / FOLDER / RESULT_FILE, result)
     finally:
         _discard(temp)
     cmdkit.ledger_note(ctx.root, ctx.run_id, {"build": "android-debug", "where": result["where"], "framework": result["framework"], "package": found,
-                                              "sha256": sha, "dirty": result["dirty"], **({"build_vars": result["build_vars"]} if "build_vars" in result else {})}, surface="android")
+                                              "sha256": sha, "dirty": result["dirty"], **{k: result[k] for k in ("build_vars", "test_patches") if k in result}}, surface="android")
     sys.stdout.write(json.dumps(result, indent=2) + "\n")
     return 0
 
@@ -1993,12 +2082,16 @@ def cmd_build(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) 
     if args.apk is not None and args.build_var:
         raise Stop(2, "--apk skips the build, so --build-var has nothing to do")
     build_vars = parse_build_vars(args.build_var, root, package)
+    if args.apk is not None and args.cleartext_sandbox:
+        raise Stop(2, "--apk skips the build, so --cleartext-sandbox has nothing to patch")
+    hosts = parse_cleartext_hosts(root, package) if args.cleartext_sandbox else ()
     supplied = cmdkit.file_arg(root, args.apk, "--apk", APK_LIMIT) if args.apk is not None else None
     if supplied is not None and _inside(root / paths.STATE_DIR, supplied):
         raise Stop(2, "--apk is a file of the state folder (%s): that is never an APK" % paths.STATE_DIR)
     ctx = _context(root, args.run, package, environ, lease_id)
     ctx.install_parts = bool(getattr(args, "install_sdk_parts", False))
     ctx.build_vars = build_vars
+    ctx.cleartext_hosts = hosts
     if supplied is not None:
         need_aapt2(ctx.tc)
         return finish(ctx, run_dir, supplied, {"framework": None, "where": "supplied", "dirty": None, "sdk": None, "jdk": None})
@@ -2023,7 +2116,8 @@ def cmd_build(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) 
             return finish(ctx, run_dir, source, {"framework": project.framework, "where": ctx.where, "dirty": dirty, "sdk": ctx.tc.sdk if local else "pinned",
                                                  "jdk": ctx.tc.jdk if local else "pinned", "flutter_version": version,
                                                  "node": (ctx.tc.node if local else "pinned") if project.framework in ("expo", "react-native") else None,
-                                                 "variant": android_variant(project.framework), "build_vars": sorted(name for name, _value in build_vars), **manager_record(ctx.manager)})
+                                                 "variant": android_variant(project.framework), "build_vars": sorted(name for name, _value in build_vars),
+                                                 "test_patches": list(ctx.test_patches), **manager_record(ctx.manager)})
     finally:
         if ctx.machine is not None and ctx.machine.shipped:
             ctx.machine.remove()
@@ -2052,6 +2146,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--apk", metavar="PATH", help="an APK you built: skip the build, read its package, and keep it as the run's app (inside the project folder)")
     p.add_argument("--where", help="local (default) or lease:ID, a prepared lease of this run")
     p.add_argument("--build-var", action="append", metavar="NAME=VALUE", help=BUILD_VAR_HELP)
+    p.add_argument("--cleartext-sandbox", action="store_true", help="test patch: allow cleartext HTTP to the loopback backends of the scope in the copy that is built (never in your tree); needs a loopback backend")
     p = add("build-ios-simulator", cmd_build_ios, "build the iOS simulator app on a Mac and check that it is the scope's app")
     p.add_argument("--where", help="mac (default: the Mac of this run's iOS device, else DEEP_QA_MAC_SSH) or mac:LEASE_ID, a Mac lease of this run")
     p.add_argument("--scheme", metavar="NAME", help="the Xcode scheme (default: the name of the workspace)")

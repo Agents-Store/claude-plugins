@@ -98,7 +98,9 @@ So:
    from one run to the next, so a build that bakes it in is rebuilt for each run; an app that takes its address from a setting or a flow is not. An Expo or React Native app that reads `EXPO_PUBLIC_API_URL` needs no commit for
    it: `build_app.py ... --build-var EXPO_PUBLIC_API_URL=http://127.0.0.1:<port>` passes it to the bundling steps (the origin must already be in the app target's `backends`).
 2. **Allow cleartext HTTP to loopback in that build.** The sandbox speaks plain HTTP. Android 9 and later refuse cleartext by default, so the build needs `android:usesCleartextTraffic="true"`, or a network security
-   config that permits cleartext for `127.0.0.1` (an Expo app: the `usesCleartextTraffic` property of the `expo-build-properties` plugin). An iOS app talks to an IP address without an App Transport Security
+   config that permits cleartext for `127.0.0.1` (an Expo app: the `usesCleartextTraffic` property of the `expo-build-properties` plugin). When the app's own repository should stay as it is,
+   `build_app.py build-android-debug --cleartext-sandbox` makes that config in the scratch copy that is built (loopback hosts of the scope's `backends` only, nothing committed; `build.json` records
+   `test_patches`); it stops when the app already has a network security config of its own. An iOS app talks to an IP address without an App Transport Security
    exception. A release build for production keeps the setting off: this is for the build of the run.
 3. **Name the same origin in the scope**: the app target's `backends: [http://127.0.0.1:<port>]` and a `host` target `127.0.0.1` (the human writes it, the port is read from `sandbox.py ports`). The traffic
    capture's allow-list and the guard's checks read these.
