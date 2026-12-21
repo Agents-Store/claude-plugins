@@ -2760,7 +2760,7 @@ def cmd_prepare(args: argparse.Namespace, root: Path, environ: Mapping[str, str]
 # ---------------------------------------------------------------- prepare a Mac
 
 MAC_SCRIPT = "deep-qa/assets/lease/prepare-macos.sh"
-MAC_TOOLS = ("temurin-jdk", "maestro", "pnpm", "yarn")
+MAC_TOOLS = ("temurin-jdk", "maestro", "pnpm-10", "pnpm-11", "yarn")
 MAC_TOOLS_TIMEOUT_S = 3600.0
 MAC_SCRIPT_TIMEOUT_S = 3600.0
 

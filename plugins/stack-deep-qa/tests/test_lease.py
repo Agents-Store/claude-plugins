@@ -693,7 +693,7 @@ class Prepare(Base):
         installs = [c for c in commands[2:] if "provision.py install --tool" in c]
         self.assertEqual(len(installs), len(commands) - 2)
         tools = [re.search(r"--tool (\S+) --yes", c).group(1) for c in installs]
-        self.assertEqual(tools, ["android-sdk", "temurin-jdk", "node", "maestro", "jadx", "mobsfscan", "mitmproxy", "pnpm", "yarn"])
+        self.assertEqual(tools, ["android-sdk", "temurin-jdk", "node", "maestro", "jadx", "mobsfscan", "mitmproxy", "pnpm-10", "pnpm-11", "yarn"])
         self.assertNotIn("mobsf", tools)                                                           # a container runs on the agent's machine
         self.assertNotIn("android-image-34", tools)
 
@@ -3979,7 +3979,7 @@ class AppleSilicon(AppleBase):
         self.assertEqual(code, 0, err)
         installs = [argv[-1] for argv in self.runner.calls if argv[0] == "ssh" and "provision.py install --tool" in argv[-1]]
         tools = [re.search(r"--tool (\S+)", c).group(1) for c in installs]
-        self.assertEqual(tools, ["temurin-jdk", "maestro", "pnpm", "yarn"])                      # the managers an app's lockfile names, installed from the committed npm lockfiles
+        self.assertEqual(tools, ["temurin-jdk", "maestro", "pnpm-10", "pnpm-11", "yarn"])                      # the managers an app's lockfile names, installed from the committed npm lockfiles
         self.assertTrue(all(c.rstrip().endswith("--yes") for c in installs))
         self.assertEqual(json.loads(out)["tools"], tools)
 

@@ -942,7 +942,36 @@
       },
       "note": "Python 3.12 or newer is required by the package; mitmproxy2swagger keeps its own environment."
     },
-    "pnpm": {
+    "pnpm-10": {
+      "version": "10.34.10",
+      "source": "npm",
+      "license": "MIT",
+      "surfaces": [
+        "android",
+        "ios"
+      ],
+      "class": null,
+      "prerelease": false,
+      "upstream": {
+        "kind": "npm",
+        "id": "pnpm",
+        "pinned": "10.34.10"
+      },
+      "lockfile": "assets/npm/pnpm-10",
+      "npm_scripts": false,
+      "packages": {
+        "pnpm": "10.34.10"
+      },
+      "bins": {
+        "pnpm": "node_modules/.bin/pnpm",
+        "pnpx": "node_modules/.bin/pnpx"
+      },
+      "reads": [
+        "9.0"
+      ],
+      "note": "The package manager of an app that commits a pnpm-lock.yaml and names pnpm 10 in its packageManager field, so that a build installs the versions the owner tested. `reads` is the lockfileVersion values this version reads; a lockfile outside it is refused by build_app.py before any install. One pnpm is pinned per supported major, each a lock entry of its own, because a frozen install with another major can stop on a lockfile settings mismatch. The 10 line is a plain JavaScript package (no install script, no native part, no dependencies); like the 11 line it is pinned and not the 12 line: pnpm 12 is a Rust rewrite whose npm package links its binary in an install script, and the lock installs with --ignore-scripts. A project that names another major, or none, is built with the newest pin whose `reads` covers its lockfile. Nothing is fetched at build time."
+    },
+    "pnpm-11": {
       "version": "11.29.1",
       "source": "npm",
       "license": "MIT",
@@ -957,7 +986,7 @@
         "id": "pnpm",
         "pinned": "11.29.1"
       },
-      "lockfile": "assets/npm/pnpm",
+      "lockfile": "assets/npm/pnpm-11",
       "npm_scripts": false,
       "packages": {
         "pnpm": "11.29.1"
@@ -971,7 +1000,7 @@
       "reads": [
         "9.0"
       ],
-      "note": "The package manager of an app that commits a pnpm-lock.yaml, so that a build installs the versions the owner tested. `reads` is the lockfileVersion values this version reads; a lockfile outside it is refused by build_app.py before any install. The 11 line is a plain JavaScript package (no install script, no native part), which is why it is pinned and not the 12 line: pnpm 12 is a Rust rewrite whose npm package links its binary in an install script, and the lock installs with --ignore-scripts. A project whose packageManager field names another version is built with this one (a warning), and nothing is fetched at build time."
+      "note": "The package manager of an app that commits a pnpm-lock.yaml and names pnpm 11 in its packageManager field, so that a build installs the versions the owner tested. `reads` is the lockfileVersion values this version reads; a lockfile outside it is refused by build_app.py before any install. One pnpm is pinned per supported major, each a lock entry of its own, because a frozen install with another major can stop on a lockfile settings mismatch. The 11 line is a plain JavaScript package (no install script, no native part, no dependencies), which is why it is pinned and not the 12 line: pnpm 12 is a Rust rewrite whose npm package links its binary in an install script, and the lock installs with --ignore-scripts. A project that names another major, or none, is built with the newest pin whose `reads` covers its lockfile. Nothing is fetched at build time."
     },
     "yarn": {
       "version": "1.22.22",
