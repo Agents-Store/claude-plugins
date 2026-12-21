@@ -1,8 +1,9 @@
 """The role matrix: which role may do which operation to whose object, and who actually owns what.
 
 `build` reads an OpenAPI document (JSON, or YAML through the plugin's one hardened yq reader) and the roles of `scope.yml`, and
-writes `runs/<run>/api/matrix/matrix.json`, schema `deep-qa/role-matrix@1`. `own` records that a role owns one object, by the
-operation that addresses it and the object's id. `show` prints what the file holds and which operations got no cells. `build`,
+writes `runs/<run>/api/matrix/matrix.json`, schema `deep-qa/role-matrix@2` (a `@1` file still loads and is written back as `@2`).
+`own` records that a role owns one object, by the operation that addresses it and the object's id, and clears that owner's `stale`
+flag. `show` prints what the file holds and which operations got no cells. `build`,
 `own` and `show` send nothing.
 
 `run --base URL [--cell M-...]... [--writes]` sends the cells. Every cell is one guarded Hurl run (`api_cmd.cmd_hurl`, called in
@@ -12,27 +13,34 @@ status. The class is `observe` for GET, HEAD and OPTIONS and `mutate` for a writ
 cell. An anonymous cell has no Authorization line, no `--role` and no secrets file. A write cell (POST, PUT, PATCH, DELETE) runs
 only with `--writes` and only when the base is the run's own sandbox; each is followed by `sandbox.py reset` (called in this
 process), and a reset that fails ends the run with exit 4, because the next cell would see the changed state. On any other base
-only read cells run, and the output says so. The owner's own cell of each group runs first. A foreign cell is judged against it:
+only read cells run, and the output says so. The owner's own cell of a read group runs first and a foreign read is judged against
+it. A write group runs the other way round: each foreign cell is preceded by a read of the same object by its owner (the group's
+GET cell, the existence check) and followed by the reset, and the owner's own write runs last. A cell on an owner whose ids went
+stale after a reset is not sent (`skipped`).
 
-- `leak`: `expect` is `deny`, the owner's request succeeded (2xx) and the actor's did too. One `API-` candidate in
-  `candidates/api-matrix.json`: oracle `bola` for a read, `bfla` for a write, `ignored-auth` for an anonymous actor.
-- `inconclusive`: the owner's own request did not succeed (the role may not perform the operation, or the id is wrong), or an
-  operation with no security requirement (public, or optional authentication) answered an actor with a non-2xx. Never a candidate.
+- `leak`: `expect` is `deny`, the owner's request succeeded (2xx; for a write, the existence check did) and the actor's did too.
+  One `API-` candidate in `candidates/api-matrix.json`: oracle `bola` for a read, `bfla` for a write, `ignored-auth` for an
+  anonymous actor.
+- `inconclusive`: the owner's own request did not succeed (the role may not perform the operation, or the id is wrong), the
+  object was gone before a foreign write (its existence check was not 2xx), a write was rejected as invalid (400 or 422) with no
+  body, or an operation with no security requirement (public, or optional authentication) answered an actor with a non-2xx.
+  Never a candidate.
 - `ok`: the answer is what `expect` says. `failed`: no response. `blocked`: the guard refused an earlier cell of the class.
   `skipped`: a write cell that may not run here.
 
 `results.json` (schema `deep-qa/role-matrix-results@1`) holds one row per cell and the counts. Every run merges into the previous
 file: a cell's row and candidate are replaced only by a real judgement (`ok`, `leak`, `inconclusive`), so a rerun that sent nothing
 (`skipped`, `blocked`, `failed`) keeps the earlier result and records `last_attempt`. `check --base URL --cell M-...` runs the actor and the owner of one leak again and prints
-`{"reproduced": bool, ...}`: true when the actor is served again and the owner still is. The verifier calls it once per attempt.
+`{"reproduced": bool, ...}`: true when the actor is served again (for a write, right after a passed existence check; the owner's
+later answer is evidence only). The verifier calls it once per attempt.
 
 The schema (every key is required, no other key is allowed; `validate` refuses anything else with exit 5):
 
-    {"schema": "deep-qa/role-matrix@1",
+    {"schema": "deep-qa/role-matrix@2",
      "operations": [{"id": "GET /orders/{id}", "method": "GET", "path": "/orders/{id}", "params": ["id"], "secured": true}],
      "roles": ["alice", "bob", "anonymous"],
      "privileged": ["bob"],
-     "owners": [{"object": "/orders/{}", "id": "1001", "role": "alice"}],
+     "owners": [{"object": "/orders/{}", "id": "1001", "role": "alice", "stale": false}],
      "cells": [{"id": "M-0a1b2c3d", "operation": "GET /orders/{id}", "actor": "bob", "object": "/orders/{}",
                 "owner": "alice", "expect": "deny"}]}
 
@@ -41,7 +49,7 @@ The schema (every key is required, no other key is allowed; `validate` refuses a
   one (an empty list, or a list with an empty requirement `{}`, means the operation is public), else from the document's.
 - An **object** is named by the path up to and including the segment that holds the parameter, with the parameter written `{}`:
   `/orders/{id}` and `/orders/{id}/invoice` address the same object `/orders/{}`. Owners are unique per object and role: recording
-  the same role and object again replaces the id. Only an operation with exactly one path parameter has cells, since one id fills
+  the same role and object again replaces the id and clears `stale`. Only an operation with exactly one path parameter has cells, since one id fills
   one parameter; an operation with several is kept as a row and never has a cell.
 - **roles** are the roles of `scope.yml`, in its order, then `anonymous` (never a role of the scope). Role secrets are not read here.
 - **privileged** are the roles that are legitimately served other roles' objects (an admin, a support role): `build --privileged ROLE`
@@ -98,7 +106,8 @@ import sandbox  # noqa: E402
 import scanrun  # noqa: E402
 import secrets_scrub  # noqa: E402
 
-SCHEMA = "deep-qa/role-matrix@1"
+SCHEMA = "deep-qa/role-matrix@2"
+SCHEMA_V1 = "deep-qa/role-matrix@1"        # still read, and written back as SCHEMA: an owner there has no `stale` flag
 ANONYMOUS = "anonymous"
 EXPECTATIONS = ("allow", "deny")
 MAX_OPERATIONS = 2000
@@ -120,6 +129,7 @@ CANDIDATES_NAME = "api-matrix.json"
 OUTCOMES = ("ok", "leak", "inconclusive", "failed", "blocked", "skipped")
 MAX_LISTED = 50
 LOCK_TIMEOUT_S = 10.0
+STALE_REASON = "owner ids are stale after a reset: record them again with `own`"
 
 _ROLE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}", re.ASCII)
 _PATH_RE = re.compile(r"/[A-Za-z0-9._~!$&'()*+,=:@/{}-]{0,%d}" % (MAX_PATH_LEN - 1), re.ASCII)
@@ -128,7 +138,8 @@ _ID_RE = re.compile(r"[A-Za-z0-9._~@:+=,-]{1,%d}" % MAX_ID_LEN, re.ASCII)
 _OPERATION_RE = re.compile(r"([A-Za-z]+) (/\S*)", re.ASCII)
 _CELL_RE = re.compile(r"M-[0-9a-f]{8}", re.ASCII)
 _OPERATION_KEYS = frozenset(("id", "method", "path", "params", "secured"))
-_OWNER_KEYS = frozenset(("object", "id", "role"))
+_OWNER_KEYS_V1 = frozenset(("object", "id", "role"))
+_OWNER_KEYS = _OWNER_KEYS_V1 | {"stale"}
 _CELL_KEYS = frozenset(("id", "operation", "actor", "object", "owner", "expect"))
 _TOP_KEYS = frozenset(("schema", "operations", "roles", "privileged", "owners", "cells"))
 
@@ -283,13 +294,14 @@ def _bad(reason: str) -> Stop:
 
 
 def validate(data: object) -> Dict[str, Any]:
-    """`data` when it is a well-formed `deep-qa/role-matrix@1`; Stop 5 for an unknown version, a missing or extra key, a value of
-    the wrong type, a count over a bound, an owner that does not fit the operations or roles, or cells that are not what the
-    other keys derive."""
+    """`data` when it is a well-formed `deep-qa/role-matrix@2` (or `@1`, whose owners have no `stale` flag); Stop 5 for an unknown
+    version, a missing or extra key, a value of the wrong type, a count over a bound, an owner that does not fit the operations or
+    roles, or cells that are not what the other keys derive."""
     if not isinstance(data, dict):
         raise _bad("not an object")
-    if data.get("schema") != SCHEMA:
+    if data.get("schema") not in (SCHEMA, SCHEMA_V1):
         raise Stop(5, "the role matrix has the schema %s, not %s" % (secrets_scrub.scrub(str(data.get("schema"))[:60]), SCHEMA))
+    owner_keys = _OWNER_KEYS if data["schema"] == SCHEMA else _OWNER_KEYS_V1
     if set(data) != _TOP_KEYS:
         raise _bad("keys differ from the schema")
     operations, roles, owners, cells = data["operations"], data["roles"], data["owners"], data["cells"]
@@ -314,7 +326,8 @@ def validate(data: object) -> Dict[str, Any]:
     objects = {object_key(row["path"]) for row in operations}
     seen_owners = set()
     for owner in owners:
-        if not isinstance(owner, dict) or set(owner) != _OWNER_KEYS or owner["role"] not in roles[:-1] \
+        if not isinstance(owner, dict) or set(owner) != owner_keys or owner["role"] not in roles[:-1] \
+                or not isinstance(owner.get("stale", False), bool) \
                 or owner["object"] not in objects or not isinstance(owner["id"], str) \
                 or _ID_RE.fullmatch(owner["id"]) is None or ".." in owner["id"] or owner["id"] == "." \
                 or (owner["object"], owner["role"]) in seen_owners:
@@ -333,12 +346,19 @@ def validate(data: object) -> Dict[str, Any]:
     return data
 
 
+def upgrade(data: Dict[str, Any]) -> Dict[str, Any]:
+    """A valid matrix as `SCHEMA`: a `@1` file's owners get `stale: false` (nothing was reset under them that anyone knew of)."""
+    if data["schema"] == SCHEMA:
+        return data
+    return {**data, "schema": SCHEMA, "owners": [{**owner, "stale": False} for owner in data["owners"]]}
+
+
 def matrix_path(run_dir: Path) -> Path:
     return run_dir.joinpath(*MATRIX_PARTS) / MATRIX_NAME
 
 
 def load(run_dir: Path, required: bool = True) -> Optional[Dict[str, Any]]:
-    """The validated matrix of the run. Missing: Stop 2 telling to run `build` first (`required`), else None. A file that is a
+    """The validated matrix of the run, as `SCHEMA` (see `upgrade`). Missing: Stop 2 telling to run `build` first (`required`), else None. A file that is a
     link, not a regular file, larger than `MAX_MATRIX_BYTES`, not strict UTF-8 JSON or not valid: Stop 5."""
     path = matrix_path(run_dir)
     try:
@@ -353,7 +373,7 @@ def load(run_dir: Path, required: bool = True) -> Optional[Dict[str, Any]]:
         data = loads_bounded(path.read_bytes().decode("utf-8"))
     except (ValueError, UnicodeDecodeError):
         raise Stop(5, "the role matrix is not valid JSON: remove it and run build again")
-    return validate(data)
+    return upgrade(validate(data))
 
 
 def save(run_dir: Path, matrix: Dict[str, Any]) -> Path:
@@ -458,7 +478,7 @@ def cmd_own(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
                                                                                         len(row["params"])))
         key = object_key(row["path"])
         owners = [o for o in matrix["owners"] if not (o["object"] == key and o["role"] == args.role)]
-        owners.append({"object": key, "id": object_id, "role": args.role})
+        owners.append({"object": key, "id": object_id, "role": args.role, "stale": False})
         if len(owners) > MAX_OWNERS:
             raise Stop(2, "the matrix holds at most %d owners" % MAX_OWNERS)
         owners.sort(key=lambda o: (o["object"], o["role"]))
@@ -494,7 +514,8 @@ def cmd_show(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
     for cell in matrix["cells"]:
         expected[cell["expect"]] = expected.get(cell["expect"], 0) + 1
     shown = {"schema": matrix["schema"], "roles": matrix["roles"], "privileged": matrix["privileged"], "operations": matrix["operations"],
-             "owners": matrix["owners"], "cell_count": len(matrix["cells"]), "expect": expected, "coverage": coverage(matrix)}
+             "owners": matrix["owners"], "stale_owners": sum(1 for o in matrix["owners"] if o["stale"]),
+             "cell_count": len(matrix["cells"]), "expect": expected, "coverage": coverage(matrix)}
     if args.cells:
         shown["cells"] = matrix["cells"]
     _say(shown)
@@ -575,6 +596,33 @@ def judge(cell: Mapping[str, Any], status: Optional[int], owner_status: Optional
                             "not a candidate" % status)
 
 
+GONE_REASON = "the object was gone before the request: it is missing (the owner's read of it got %s), so this cell cannot be judged"
+
+
+def _shown(status: Optional[int]) -> str:
+    return "no response" if status is None else "HTTP %d" % status
+
+
+def judge_write(cell: Mapping[str, Any], status: int, existence: Optional[int], checked: bool) -> Tuple[str, str]:
+    """`(outcome, reason)` of a foreign write cell that got a response `status`. `existence` is what the owner's read of the same
+    object got immediately before (None: no response), `checked` says whether such a read exists (an object with no read
+    operation has none). A write to an object that was not there is never judged: `inconclusive`. With `expect` `deny` a 2xx is a
+    `leak`; a 5xx is no denial; a 404 or 410 is a denial only after a passed existence check (without one the object may never
+    have been there, so it stays `inconclusive`); any other answer is `ok`. With `expect` `allow` it is as `judge` says."""
+    if checked and not _served(existence):
+        return "inconclusive", GONE_REASON % _shown(existence)
+    if cell["expect"] != "deny":
+        return judge(cell, status, 200)
+    if _served(status):
+        return "leak", ""
+    if status >= 500:
+        return "inconclusive", "the target answered HTTP %d: a server error is no denial, so this cell cannot be judged" % status
+    if status in (404, 410) and not checked:
+        return "inconclusive", ("HTTP %d, and the object has no read operation, so it cannot be checked that the object was there: "
+                                "a missing object is not a denial" % status)
+    return "ok", ""
+
+
 class _Cells:
     """The sending side of a run or a check: one guarded Hurl run per cell, a reset after each write cell."""
 
@@ -583,6 +631,8 @@ class _Cells:
         self.root, self.run_dir, self.run_id, self.base, self.environ = root, run_dir, run_id, base, environ
         self.operations = {row["id"]: row for row in matrix["operations"]}
         self.owner_ids = {(o["object"], o["role"]): o["id"] for o in matrix["owners"]}
+        self.stale = {(o["object"], o["role"]) for o in matrix["owners"] if o["stale"]}      # ids that a reset may have taken away
+        self.all_cells = list(matrix["cells"])
         self.on_sandbox = api_cmd.on_sandbox(root, run_id, host, port)
         self.writes_flag = writes
         self.flow = flow                          # the flow whose granted approval the guard looks for; the cells' guard runs carry it
@@ -597,6 +647,35 @@ class _Cells:
 
     def path_of(self, cell: Mapping[str, Any]) -> str:
         return concrete_path(self.row_of(cell), self.object_id(cell))
+
+    def is_stale(self, cell: Mapping[str, Any]) -> bool:
+        return (cell["object"], cell["owner"]) in self.stale
+
+    def existence_cell(self, cell: Mapping[str, Any]) -> Optional[Mapping[str, Any]]:
+        """The owner's own GET cell on the object of `cell`, the read that says whether the object is there before a write: the
+        operation on the same path first, then the one on the object's own path, then the first GET by id. None when the object
+        has no read operation."""
+        gets = [c for c in self.all_cells if c["actor"] == c["owner"] == cell["owner"] and c["object"] == cell["object"]
+                and self.row_of(c)["method"] == "GET"]
+        own_path = self.row_of(cell)["path"]
+        gets.sort(key=lambda c: (self.row_of(c)["path"] != own_path, _PARAM_RE.sub("{}", self.row_of(c)["path"]) != cell["object"],
+                                 c["operation"]))
+        return gets[0] if gets else None
+
+    def mark_stale(self) -> Optional[str]:
+        """After a reset every owner's recorded id is in doubt: the flag is set in memory and in `matrix.json`. The reason when the
+        file could not be written (the next run would trust ids that a reset may have taken away)."""
+        self.stale = set(self.owner_ids)
+        try:
+            with locking.locked(matrix_path(self.run_dir), LOCK_TIMEOUT_S):
+                matrix = load(self.run_dir)
+                if all(o["stale"] for o in matrix["owners"]):
+                    return None
+                matrix = {**matrix, "owners": [{**o, "stale": True} for o in matrix["owners"]]}
+                save(self.run_dir, matrix)
+        except (Stop, OSError, locking.LockTimeout) as exc:
+            return "the owner ids could not be marked stale: %s" % plain_text(getattr(exc, "message", None) or str(exc), 160)
+        return None
 
     def may_not_run(self, cell: Mapping[str, Any]) -> Optional[str]:
         """Why a cell is not sent at all, or None. A write cell needs `--writes` and the run's own sandbox."""
@@ -663,16 +742,20 @@ class _Cells:
         return answer
 
     def _reset_after(self, row: Mapping[str, Any], answer: Dict[str, Any]) -> Optional[str]:
-        """Reset the sandbox after a write cell that may have been sent (not after one the guard did not run); the reason when
-        the reset failed, also kept in `answer["reset_failed"]`."""
+        """Reset the sandbox after a write cell that may have been sent (not after one the guard did not run) and mark every owner
+        stale; the reason when the reset failed or the flag could not be written, also kept in `answer["reset_failed"]`."""
         if cell_class(row) != "mutate" or answer.get("guard") in (125, 126, 127):
             return None
+        failed: Optional[str] = None
         try:
             reset_sandbox(self.root, self.run_id)
         except ResetFailed as exc:
-            answer["reset_failed"] = str(exc)
-            return str(exc)
-        return None
+            failed = str(exc)
+        marked = self.mark_stale()                     # also after a failed reset: the state is unknown then
+        failed = failed or marked
+        if failed is not None:
+            answer["reset_failed"] = failed
+        return failed
 
     def guard_seen(self, code: int, cls: str) -> None:
         if self.first_guard is None:
@@ -711,11 +794,176 @@ def _select(matrix: Mapping[str, Any], wanted: Sequence[str]) -> List[Mapping[st
     return picked
 
 
+def _deliver(cells: _Cells, cell: Mapping[str, Any], out: Dict[str, Any], done: _Execution) -> Tuple[Optional[Dict[str, Any]], bool]:
+    """Send `cell` for the row `out` and settle the row when there is nothing to judge: `skipped` (a write that may not run, the
+    Hurl gate), `blocked` (the guard refused the class before), a guard code or no response (`failed`). Returns `(answer, halt)`:
+    `answer` is what `_Cells.play` returned (None when nothing was sent), `halt` is true when a `Stop` ended the run (kept in
+    `done.stopped`, with the lost reset when a write was sent and could not be reset)."""
+    cls = out["class"]
+    reason = cells.may_not_run(cell)
+    if reason is not None:
+        out.update(outcome="skipped", reason=reason)
+        return None, False
+    if cls in cells.blocked:
+        out.update(outcome="blocked", reason="the guard refused an earlier cell of the class %s (exit %d)" % (cls, cells.blocked[cls]))
+        return None, False
+    try:
+        sent = cells.play(cell)
+    except Stop as exc:                      # a Hurl image that is missing, a refused scope: what was judged so far is kept
+        out.update(outcome="failed", reason=plain_text(exc.message, 200))
+        lost = getattr(exc, "reset_failed", None)             # a write that was sent and could not be reset: exit 4 says so
+        done.stopped = (4, "%s; %s" % (exc.message, lost)) if lost else (exc.code, exc.message)
+        return None, True
+    if "skipped" in sent:
+        out.update(outcome="skipped", reason=sent["skipped"])
+        return None, False
+    out["folder"] = sent["folder"]
+    if "guard" in sent:
+        code = sent["guard"]
+        cells.guard_seen(code, cls)
+        shown, _note_status, why = scanrun.GUARD_OUTCOMES[code]
+        out.update(outcome="blocked" if code == 125 else "failed", reason=why)
+    elif sent["status"] is None:
+        out.update(outcome="failed", reason="the target gave no response")
+    else:
+        out["status"] = sent["status"]
+    return sent, False
+
+
+def _start(cells: _Cells, done: _Execution, cell: Mapping[str, Any]) -> Dict[str, Any]:
+    """The row of a cell that is about to be handled, kept in `done` from now on."""
+    out = _row(cell, cell_class(cells.row_of(cell)))
+    done.rows[cell["id"]] = out
+    return out
+
+
+def _hit(cells: _Cells, cell: Mapping[str, Any], row: Mapping[str, Any], cls: str, sent: Mapping[str, Any], owner_status: Optional[int],
+         owner_excerpt: str) -> Dict[str, Any]:
+    return {"cell": cell["id"], "operation": cell["operation"], "method": row["method"], "path": cells.path_of(cell),
+            "base": cells.base, "actor": cell["actor"], "owner": cell["owner"],
+            "oracle": "ignored-auth" if cell["actor"] == ANONYMOUS else ("bfla" if cls == "mutate" else "bola"),
+            "owner_status": owner_status, "actor_status": sent["status"], "owner_excerpt": owner_excerpt, "actor_excerpt": sent["excerpt"]}
+
+
+def _lost_reset(done: _Execution, sent: Optional[Mapping[str, Any]]) -> bool:
+    if sent is not None and "reset_failed" in sent:
+        done.stopped = (4, sent["reset_failed"])
+        return True
+    return False
+
+
+def _read_group(cells: _Cells, run_list: Sequence[Mapping[str, Any]], owner_cell: Optional[Mapping[str, Any]], done: _Execution) -> bool:
+    """A read group: the owner's own cell first, then the foreign ones, each judged against what the owner just got. True when the
+    run has to stop."""
+    owner_status: Optional[int] = None
+    owner_excerpt = ""
+    for cell in run_list:
+        row = cells.row_of(cell)
+        cls = cell_class(row)
+        out = _start(cells, done, cell)
+        if cell["actor"] != cell["owner"]:
+            out["owner_status"] = owner_status
+        sent, halt = _deliver(cells, cell, out, done)
+        if halt:
+            return True
+        if sent is not None and sent.get("status") is not None and "guard" not in sent:
+            outcome, why = judge(cell, sent["status"], owner_status if cell["actor"] != cell["owner"] else None)
+            out.update(outcome=outcome, reason=why)
+            if cell["actor"] == cell["owner"]:
+                owner_status, owner_excerpt = sent["status"], sent["excerpt"]
+            elif outcome == "leak":
+                done.hits.append(_hit(cells, cell, row, cls, sent, owner_status, owner_excerpt))
+        if _lost_reset(done, sent):
+            return True
+    return False
+
+
+def _existence(cells: _Cells, read: Mapping[str, Any], out: Dict[str, Any], done: _Execution
+               ) -> Tuple[bool, Optional[Dict[str, Any]], bool]:
+    """The owner's read of the object right before a foreign write. `(usable, answer, halt)`: `usable` is false when the row `out`
+    was settled without it (the guard refused the read, or it got no response); `halt` when a `Stop` ended the run."""
+    if "observe" in cells.blocked:
+        out.update(outcome="blocked", reason="the guard refused an earlier cell of the class observe (exit %d): the existence of the "
+                                             "object cannot be checked" % cells.blocked["observe"])
+        return False, None, False
+    try:
+        sent = cells.play(read)
+    except Stop as exc:
+        out.update(outcome="failed", reason=plain_text(exc.message, 200))
+        done.stopped = (exc.code, exc.message)
+        return False, None, True
+    if "skipped" in sent:
+        out.update(outcome="skipped", reason=sent["skipped"])
+        return False, None, False
+    if "guard" in sent:
+        code = sent["guard"]
+        cells.guard_seen(code, "observe")
+        out.update(outcome="blocked" if code == 125 else "failed", reason=scanrun.GUARD_OUTCOMES[code][2])
+        return False, None, False
+    if sent["status"] is None:
+        out.update(outcome="failed", reason="the target gave no response to the existence read")
+        return False, None, False
+    return True, sent, False
+
+
+def _write_group(cells: _Cells, run_list: Sequence[Mapping[str, Any]], owner_cell: Optional[Mapping[str, Any]], done: _Execution) -> bool:
+    """A write group (one write operation on one owner's object): each foreign cell is preceded by the owner's read of the same
+    object (the existence check) and followed by the reset, and the owner's own write runs last. A foreign write whose object was
+    not there is `inconclusive` and is not sent. True when the run has to stop."""
+    foreign = [c for c in run_list if c is not owner_cell]
+    read = cells.existence_cell(run_list[0])
+    for cell in foreign:
+        row = cells.row_of(cell)
+        out = _start(cells, done, cell)
+        reason = cells.may_not_run(cell)
+        if reason is not None:
+            out.update(outcome="skipped", reason=reason)
+            continue
+        if "mutate" in cells.blocked:
+            out.update(outcome="blocked", reason="the guard refused an earlier cell of the class mutate (exit %d)" % cells.blocked["mutate"])
+            continue
+        existence: Optional[int] = None
+        excerpt = ""
+        if read is not None:
+            usable, answer, halt = _existence(cells, read, out, done)
+            if halt:
+                return True
+            if not usable:
+                continue
+            existence, excerpt = answer["status"], answer["excerpt"]
+            out["owner_status"] = existence
+            if not _served(existence):
+                out.update(outcome="inconclusive", reason=GONE_REASON % _shown(existence))
+                continue
+        sent, halt = _deliver(cells, cell, out, done)
+        if halt:
+            return True
+        if sent is not None and sent.get("status") is not None and "guard" not in sent:
+            outcome, why = judge_write(cell, sent["status"], existence, read is not None)
+            out.update(outcome=outcome, reason=why)
+            if outcome == "leak":
+                done.hits.append(_hit(cells, cell, row, "mutate", sent, existence, excerpt))
+        if _lost_reset(done, sent):
+            return True
+    if owner_cell is not None:
+        out = _start(cells, done, owner_cell)
+        sent, halt = _deliver(cells, owner_cell, out, done)
+        if halt:
+            return True
+        if sent is not None and sent.get("status") is not None and "guard" not in sent:
+            outcome, why = judge(owner_cell, sent["status"], None)
+            out.update(outcome=outcome, reason=why)
+        if _lost_reset(done, sent):
+            return True
+    return False
+
+
 def _execute(cells: _Cells, matrix: Mapping[str, Any], selected: Sequence[Mapping[str, Any]], done: _Execution) -> _Execution:
-    """Send the selected cells, group by group (an operation on one owner's object): the owner's own cell first, then the foreign
-    ones, so each is compared with an answer that was just given. Read groups run before write groups, so a guard that refuses
-    the write class costs no read cell. `done` is filled as it goes, so the caller still holds what was judged when something
-    other than a `Stop` ends the run."""
+    """Send the selected cells, group by group (an operation on one owner's object). A read group sends the owner's own cell first
+    and judges each foreign cell against it. A write group sends each foreign cell after a read of the object by its owner and
+    the owner's own write last (`_write_group`). Read groups run before write groups, so a guard that refuses the write class
+    costs no read cell. A group whose owner's id is stale (a reset ran since it was recorded) is not sent: its rows are `skipped`.
+    `done` is filled as it goes, so the caller still holds what was judged when something other than a `Stop` ends the run."""
     chosen = {c["id"] for c in selected}
     groups: Dict[Tuple[str, str], List[Mapping[str, Any]]] = {}
     for cell in matrix["cells"]:
@@ -728,57 +976,16 @@ def _execute(cells: _Cells, matrix: Mapping[str, Any], selected: Sequence[Mappin
         owner_cell = next((c for c in group if c["actor"] == c["owner"]), None)
         run_list = [c for c in group if c["id"] in chosen or c is owner_cell]
         run_list.sort(key=lambda c: c is not owner_cell)
-        owner_status: Optional[int] = None
-        owner_excerpt = ""
-        for cell in run_list:
-            row = cells.row_of(cell)
-            cls = cell_class(row)
-            out = _row(cell, cls)
-            done.rows[cell["id"]] = out
-            if cell["actor"] != cell["owner"]:
-                out["owner_status"] = owner_status
-            reason = cells.may_not_run(cell)
-            if reason is not None:
-                out.update(outcome="skipped", reason=reason)
-                continue
-            if cls in cells.blocked:
-                out.update(outcome="blocked", reason="the guard refused an earlier cell of the class %s (exit %d)"
-                                                     % (cls, cells.blocked[cls]))
-                continue
-            try:
-                sent = cells.play(cell)
-            except Stop as exc:                  # a Hurl image that is missing, a refused scope: what was judged so far is kept
-                out.update(outcome="failed", reason=plain_text(exc.message, 200))
-                lost = getattr(exc, "reset_failed", None)         # a write that was sent and could not be reset: exit 4 says so
-                done.stopped = (4, "%s; %s" % (exc.message, lost)) if lost else (exc.code, exc.message)
+        if cells.is_stale(group[0]):
+            for cell in run_list:
+                _start(cells, done, cell).update(outcome="skipped", reason=STALE_REASON)
+            continue
+        if cell_class(cells.operations[key[0]]) == "mutate":
+            run_list = [c for c in run_list if c is not owner_cell] + ([owner_cell] if owner_cell is not None else [])
+            if _write_group(cells, run_list, owner_cell, done):
                 return done
-            if "skipped" in sent:
-                out.update(outcome="skipped", reason=sent["skipped"])
-                continue
-            out["folder"] = sent["folder"]
-            if "guard" in sent:
-                code = sent["guard"]
-                cells.guard_seen(code, cls)
-                shown, _note_status, why = scanrun.GUARD_OUTCOMES[code]
-                out.update(outcome="blocked" if code == 125 else "failed", reason=why)
-            elif sent["status"] is None:
-                out.update(outcome="failed", reason="the target gave no response")
-            else:
-                out["status"] = sent["status"]
-                outcome, why = judge(cell, sent["status"], owner_status if cell["actor"] != cell["owner"] else None)
-                out.update(outcome=outcome, reason=why)
-                if cell["actor"] == cell["owner"]:
-                    owner_status, owner_excerpt = sent["status"], sent["excerpt"]
-                elif outcome == "leak":
-                    done.hits.append({
-                        "cell": cell["id"], "operation": cell["operation"], "method": row["method"],
-                        "path": cells.path_of(cell), "base": cells.base, "actor": cell["actor"], "owner": cell["owner"],
-                        "oracle": "ignored-auth" if cell["actor"] == ANONYMOUS else ("bfla" if cls == "mutate" else "bola"),
-                        "owner_status": owner_status, "actor_status": sent["status"], "owner_excerpt": owner_excerpt,
-                        "actor_excerpt": sent["excerpt"]})
-            if "reset_failed" in sent:
-                done.stopped = (4, sent["reset_failed"])
-                return done
+        elif _read_group(cells, run_list, owner_cell, done):
+            return done
     return done
 
 
@@ -954,10 +1161,17 @@ def cmd_check(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) 
     _same_object_as_the_evidence(run_dir, cells, cell)
     result: Dict[str, Any] = {"cell": cell["id"], "actor": cell["actor"], "owner": cell["owner"], "actor_status": None,
                               "owner_status": None, "completed": False, "reproduced": False, "status": "failed"}
+    write = cell_class(cells.row_of(cell)) == "mutate"
+    read = cells.existence_cell(cell) if write else None
+    steps = [("actor", cell), ("owner", owner_cell)]
+    if write:                                    # the existence check first, the owner's own write last and as evidence only
+        result.update(existence_checked=read is not None, existence_status=None)
+        if read is not None:
+            steps.insert(0, ("existence", read))
     code = 0
     stop: Optional[str] = None
     try:
-        for label, current in (("actor", cell), ("owner", owner_cell)):
+        for label, current in steps:
             sent = cells.play(current)
             if "skipped" in sent:
                 stop = sent["skipped"]
@@ -967,8 +1181,11 @@ def cmd_check(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) 
                 stop = scanrun.GUARD_OUTCOMES[code][2]
             else:
                 result[label + "_status"] = sent["status"]
-                if sent["status"] is None:
+                if sent["status"] is None and not (write and label == "owner"):
                     stop = "the target gave no response to the %s's request" % label
+                elif label == "existence" and not _served(sent["status"]):
+                    stop = ("object missing: the owner's read of the object got HTTP %d before the request, so there was nothing to "
+                            "reproduce (record the owner ids again with `own`)" % sent["status"])
             if "reset_failed" in sent:
                 code, stop = 4, sent["reset_failed"]
                 result["status"] = "failed"
@@ -988,7 +1205,7 @@ def cmd_check(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) 
         raise
     if stop is None:
         result.update(completed=True, status="ran",
-                      reproduced=_served(result["actor_status"]) and _served(result["owner_status"]))
+                      reproduced=_served(result["actor_status"]) and (write or _served(result["owner_status"])))
     else:
         result["reason"] = stop
     _record(root, args.run, started, code=code, results=int(result["reproduced"]), replay=True,

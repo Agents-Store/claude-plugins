@@ -131,7 +131,11 @@ also replays as the seeded `schemathesis` command, which compares both peers its
    document and the roles of `scope.yml`, record who owns which object, then send the cells. Every cell is one guarded Hurl run;
    an anonymous cell sends no credential. Write cells run only with `--writes` and only against the run's own sandbox, each followed by a
    reset; on staging only read cells run. A denied cell that is served becomes an `API-` candidate (`bola`, `bfla`,
-   `ignored-auth`) only when the owner's own request succeeded. Build with `--privileged ROLE` for every role that is legitimately served
+   `ignored-auth`) only when the owner's own request succeeded. A write group is sent the other way round: each foreign write is
+   preceded by the owner's read of the same object (the existence check), the owner's own write runs last, and a foreign write
+   whose object was gone (the read was not 2xx) is `inconclusive`, never `ok`; a 404 or 410 counts as a denial only after a passed
+   existence check. A reset marks every owner `stale` (`show` prints the flag): a group on a stale owner is `skipped` until `own`
+   records the ids again, so run the write groups one at a time with `--cell`, `own` before each. Build with `--privileged ROLE` for every role that is legitimately served
    other roles' objects (an admin), or its access is reported as leaks. Privilege is per role, not per operation: a role that is
    privileged for reads also gets `allow` on writes, so a write it should not be allowed is not reported (`bfla`); name a role
    privileged only when it may do all of it, and say in the report that its write access was not tested. A rerun never erases an earlier result it did not

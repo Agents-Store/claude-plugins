@@ -24,8 +24,8 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/role_matrix.py" --root "$ROOT" check --run 
    earlier list, `--no-privileged` clears it.
 2. `own` records, once per role and object, which object that role owns: the object the operation addresses and its id. The id comes
    from the sandbox seed or from an object a flow created (read it from the flow's own response, never guess). Recording the same
-   role and object again replaces the id. Do this for at least two roles: with one role the only foreign actor is `anonymous`, so a run covers no role against another role. Anonymous is always a foreign actor, because it owns nothing.
-3. `show` prints the roles, operations, owners and counts, and `coverage` (see below); `--cells` adds every cell.
+   role and object again replaces the id and clears that owner's `stale` flag (see "Stale owners" below). Do this for at least two roles: with one role the only foreign actor is `anonymous`, so a run covers no role against another role. Anonymous is always a foreign actor, because it owns nothing.
+3. `show` prints the roles, operations, owners (each with its `stale` flag, and `stale_owners` counts them) and counts, and `coverage` (see below); `--cells` adds every cell.
 4. `run` sends the cells. `check` sends one cell's actor and owner again.
 
 ## Coverage: what a green matrix does not cover
@@ -47,12 +47,28 @@ no `--role` and no secrets file.
 - **Writes.** A write cell runs only with `--writes` and only when `--base` is a published port of the run's own sandbox; each is
   followed by `sandbox.py reset`, and a reset that fails ends the run with exit 4. On staging or production only read cells run
   (the output's `writes` says so) and every write cell is `skipped`.
-- **Order.** Read groups first. In a group (one operation on one owner's object) the owner's own cell goes first; a foreign cell is
-  judged against what the owner just got. `--cell` sends the named cells and the owner cell of each.
-- **Judging.** `leak`: `expect` is `deny`, the owner got a 2xx and so did the actor. `inconclusive`: the owner's own request did not
+- **Order.** Read groups first. In a read group (one operation on one owner's object) the owner's own cell goes first; a foreign
+  cell is judged against what the owner just got. A **write group** runs the other way round, because a write changes the object:
+  each foreign cell is preceded by a read of the same object by its owner (the **existence check**: the group's GET cell, the
+  operation on the same path first, else the one on the object's own path, else any GET by id) and followed by the reset, and the
+  owner's own write cell runs **last**. For two foreign actors the requests are: read, foreign write, reset, read, foreign write,
+  reset, owner write, reset. `--cell` sends the named cells and the owner cell of each.
+- **Judging.** `leak`: `expect` is `deny`, the owner got a 2xx and so did the actor. For a write the owner's proof is the existence
+  check; the owner's own write, sent afterwards, is not needed for the verdict. `inconclusive`: the owner's own request did not
   succeed (the role may not perform the operation, or the id is wrong), a denied cell was answered with a 5xx (a server error is
   no denial; the reason carries the status), or an operation without a security requirement answered an actor with a non-2xx;
-  never a candidate. `ok`: the answer is what `expect` says. `failed`: no response. `blocked`: the guard refused
+  never a candidate. For a **foreign write**, `inconclusive` also means that the object was gone before the request: its
+  existence check did not return 2xx (the reason says "the object was gone before the request" and names the missing object),
+  and the write is not sent. A 404 or 410 from the actor is a denial (`ok`) only when the existence check passed immediately
+  before. An object with no read operation has no existence check: its foreign write is `leak` on a 2xx and `ok` on another
+  refusal, but stays `inconclusive` on a 404 or 410, never `ok`, because the object may never have been there.
+- **Stale owners.** A reset runs after every write cell, and a reset may take away the object whose id was recorded (an
+  auto-numbered id is not given again). So after a reset every owner is marked `stale: true` in `matrix.json`, and a group whose
+  owner is stale is **not sent**: its rows are `skipped` with the reason "owner ids are stale after a reset: record them again
+  with `own`". Inside one write group the existence check before each foreign write decides whether the object is still there.
+  Between groups run `own` again for the owners of the next group (an `own` clears only that owner's flag); a rerun that sent nothing
+  keeps the earlier row. So a full `run --writes` sends the first write group only: run the others with `--cell` after `own`.
+  `check` is never refused for a stale owner: its own existence check says whether the object is there. `ok`: the answer is what `expect` says. `failed`: no response. `blocked`: the guard refused
   an earlier cell of the class (the first guard code ends the exit code). `skipped`: a write cell that may not run.
 - **Candidates.** `candidates/api-matrix.json`, `API-` ids built as the other importers build them, oracle `bola` (a read), `bfla` (a
   write, CWE-285) or `ignored-auth` (anonymous). Evidence under `evidence/api/role-matrix/`: the owner's and the actor's status and a
@@ -69,8 +85,14 @@ no `--role` and no secrets file.
 ## Re-checking (`check`)
 
 `check --base URL --cell M-...` sends the actor's cell and the owner's again and prints `{"reproduced": bool, "completed": bool,
-"actor_status", "owner_status", ...}`. `reproduced` is true when the actor was served again (2xx) and the owner still is.
-`completed` is false when a request got no response or the guard did not run it: that is not an attempt. A write cell needs
+"actor_status", "owner_status", ...}`. For a read cell `reproduced` is true when the actor was served again (2xx) and the owner
+still is. For a write cell the owner's read of the object (the existence check) comes first, then the actor's write, then the
+owner's own write: `reproduced` is true when the actor was served (2xx) right after a passed existence check, and the owner's
+later answer is evidence only (`existence_status`, `existence_checked` and `owner_status` are printed). When the existence read
+is not 2xx, nothing is sent to the object: `reproduced` is false, `completed` is false and `reason` starts with "object
+missing" (record the owner ids again with `own`; that is not a non-reproduction). An object with no read operation has no
+existence check (`existence_checked` is false). `completed` is false when a request got no response or the guard did not run it:
+that is not an attempt. A write cell needs
 `--writes` and the run's own sandbox (exit 4 otherwise) and is followed by a reset after each request. The owner's own cell and a
 cell that expects `allow` are refused (exit 2), and so is a cell whose candidate recorded another request than the matrix derives
 now (`own` recorded the owner's id again): run the cell again with `run --cell`, then check it. Every path after the first request
@@ -78,15 +100,17 @@ prints one JSON object and writes a ledger note, and a write that was sent is al
 
 ## What is in `runs/<run>/api/matrix/matrix.json`
 
-Schema `deep-qa/role-matrix@1`. Every key below is required and no other key is allowed.
+Schema `deep-qa/role-matrix@2`. Every key below is required and no other key is allowed. A `deep-qa/role-matrix@1` file (its owners
+have no `stale` flag) still loads, with every owner not stale, and is written back as `@2` by the next `build` or `own`. A plugin that
+only knows `@1` refuses a `@2` file with exit 5: copy the plugin version with the matrix when a lease runs the matrix.
 
 | Key | Content |
 |---|---|
-| `schema` | `deep-qa/role-matrix@1` |
+| `schema` | `deep-qa/role-matrix@2` |
 | `operations` | `{id, method, path, params, secured}` per operation whose path holds a `{param}`; `id` is `METHOD /path/{param}` |
 | `roles` | the roles of `scope.yml` in order, then `anonymous` |
 | `privileged` | the roles that are legitimately served other roles' objects: scope roles, never `anonymous`, each once |
-| `owners` | `{object, id, role}`: the object (the path up to its parameter, parameters written `{}`, so `/orders/{id}/invoice` is the object `/orders/{}`), its id and the role that owns it |
+| `owners` | `{object, id, role, stale}`: the object (the path up to its parameter, parameters written `{}`, so `/orders/{id}/invoice` is the object `/orders/{}`), its id, the role that owns it and whether a reset ran since the id was recorded |
 | `cells` | `{id, operation, actor, object, owner, expect}`: one actor against one operation on one owned object |
 
 - `secured` is the operation's own `security` when it has one, else the document's. An empty list, or a list with an empty

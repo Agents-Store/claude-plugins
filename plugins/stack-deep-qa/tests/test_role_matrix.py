@@ -9,6 +9,7 @@ import io
 import json
 import os
 import re
+import sys
 from unittest import mock
 
 from helpers import *  # noqa: F401,F403
@@ -53,9 +54,10 @@ def fake_runner(argv, **kwargs):
 
 class Project(unittest.TestCase):
     scope = SCOPE
+    extra_files = {}
 
     def setUp(self):
-        self.root = make_project(self, {".deep-qa/scope.yml": self.scope, "api/matrix.yaml": SPEC_YAML})
+        self.root = make_project(self, {".deep-qa/scope.yml": self.scope, "api/matrix.yaml": SPEC_YAML, **self.extra_files})
         self.run_dir = self.root / ".deep-qa/runs" / RUN
         self.run_dir.mkdir(parents=True)
         for patch in (mock.patch.dict(os.environ, TOKENS), mock.patch.object(app_model, "RUNNER", fake_runner)):
@@ -271,7 +273,7 @@ class Owners(Project):
         for token in TOKENS.values():
             self.assertNotIn(token, raw + out + err)
         hand_edited = self.matrix()
-        hand_edited["owners"] = [{"object": ORDER_OBJECT, "id": "a/b", "role": "alice"}]
+        hand_edited["owners"] = [{"object": ORDER_OBJECT, "id": "a/b", "role": "alice", "stale": False}]
         self.write_matrix(hand_edited)
         self.assertEqual(self.cli("show", "--run", RUN)[0], 5)
 
@@ -307,7 +309,7 @@ class Owners(Project):
     def test_the_method_is_case_insensitive_and_recording_again_replaces(self):
         self.own("alice", "get /orders/{id}", "1")
         self.own("alice", "GET /orders/{id}/invoice", "2")            # the same object: replaces, never adds
-        self.assertEqual(self.matrix()["owners"], [{"object": ORDER_OBJECT, "id": "2", "role": "alice"}])
+        self.assertEqual(self.matrix()["owners"], [{"object": ORDER_OBJECT, "id": "2", "role": "alice", "stale": False}])
         self.own("bob", "GET /orders/{id}", "3")
         self.assertEqual([(o["role"], o["id"]) for o in self.matrix()["owners"]], [("alice", "2"), ("bob", "3")])
 
@@ -325,7 +327,7 @@ class Owners(Project):
         (self.root / "api/smaller.json").write_text(json.dumps(smaller), encoding="utf-8")
         summary = self.build("api/smaller.json")
         self.assertEqual((summary["owners"], summary["dropped_owners"]), (1, 1))
-        self.assertEqual(self.matrix()["owners"], [{"object": ORDER_OBJECT, "id": "1", "role": "alice"}])
+        self.assertEqual(self.matrix()["owners"], [{"object": ORDER_OBJECT, "id": "1", "role": "alice", "stale": False}])
 
 
 class TheFile(Project):
@@ -345,15 +347,18 @@ class TheFile(Project):
         matrix = self.matrix()
         self.assertEqual(list(matrix), ["schema", "operations", "roles", "privileged", "owners", "cells"])
         self.assertEqual(matrix["privileged"], [])
-        self.assertEqual(matrix["schema"], "deep-qa/role-matrix@1")
-        self.assertEqual(matrix["owners"], [{"object": ORDER_OBJECT, "id": "1", "role": "alice"}])
+        self.assertEqual(matrix["schema"], "deep-qa/role-matrix@2")
+        self.assertEqual(matrix["owners"], [{"object": ORDER_OBJECT, "id": "1", "role": "alice", "stale": False}])
         self.assertEqual(stat_mode(self.run_dir / "api/matrix/matrix.json") & 0o022, 0)        # not writable by others
         self.assertEqual([p.name for p in (self.run_dir / "api/matrix").iterdir() if p.name != "matrix.json"], ["matrix.json.lock"])
 
     def test_an_unknown_version_or_shape_is_integrity_exit_5(self):
         good = self.matrix()
         edits = {
-            "version": lambda m: m.update(schema="deep-qa/role-matrix@2"),
+            "version": lambda m: m.update(schema="deep-qa/role-matrix@3"),
+            "stale missing": lambda m: m["owners"][0].pop("stale"),
+            "stale not a flag": lambda m: m["owners"][0].update(stale="yes"),
+            "stale in a v1 file": lambda m: m.update(schema="deep-qa/role-matrix@1"),
             "extra key": lambda m: m.update(extra=1),
             "missing key": lambda m: m.pop("cells"),
             "not a list": lambda m: m.update(owners={}),
@@ -394,7 +399,7 @@ class TheFile(Project):
         path = self.run_dir / "api/matrix/matrix.json"
         path.write_text("{oops", encoding="utf-8")
         self.assertEqual(self.cli("show", "--run", RUN)[0], 5)
-        path.write_text('{"schema": "deep-qa/role-matrix@1", "x": NaN}', encoding="utf-8")
+        path.write_text('{"schema": "deep-qa/role-matrix@2", "x": NaN}', encoding="utf-8")
         self.assertEqual(self.cli("show", "--run", RUN)[0], 5)
         path.write_text("[" * 200 + "]" * 200, encoding="utf-8")
         self.assertEqual(self.cli("show", "--run", RUN)[0], 5)
@@ -505,7 +510,8 @@ class Privileged(Project):
 PORT = 49153
 BASE = "http://127.0.0.1:%d" % PORT                  # built at run time: the scrub rule bans a literal `127.0.0.1:<port>`
 STAGING = "https://staging.example.test"
-OWNERS = {"/orders/1001": "alice", "/orders/1002": "bob"}
+OWNERS = {"/orders/1001": "alice", "/orders/1002": "bob", "/notes/n1": "alice", "/notes/n2": "bob", "/drafts/d1": "alice",
+          "/drafts/d2": "bob"}
 BY_TOKEN = {value: name.split("_")[2].lower() for name, value in TOKENS.items()}      # tok-alice-... -> alice
 
 
@@ -525,9 +531,9 @@ class FakeTarget:
     def answer(self, method, path, role):
         if (method, path, role) in self.served:
             return self.served[(method, path, role)]
-        if path.startswith(("/products/", "/notes/")):
-            return 200
         owner = OWNERS.get(path.split("/invoice")[0])
+        if path.startswith(("/products/", "/notes/")) and owner is None:
+            return 200
         if role == owner:
             return 204 if method == "DELETE" else 200
         return 401 if role is None else 403
@@ -573,15 +579,19 @@ class FakeTarget:
 
 class Running(Project):
     build_args = ()
+    spec = "api/matrix.yaml"
+
+    def seed_owners(self):
+        self.own("alice", "GET /orders/{id}", "1001")
+        self.own("bob", "GET /orders/{id}", "1002")
 
     def setUp(self):
         super().setUp()
         (self.run_dir / "env.json").write_text(json.dumps({
             "schema": "deep-qa/env@1", "project": "qa-" + RUN, "compose_files": ["compose.yaml"], "seeds": [],
             "services": {"web": {"3000": PORT}}}))
-        self.build("api/matrix.yaml", *self.build_args)
-        self.own("alice", "GET /orders/{id}", "1001")
-        self.own("bob", "GET /orders/{id}", "1002")
+        self.build(self.spec, *self.build_args)
+        self.seed_owners()
         self.target = FakeTarget()
         self.notes, self.note_surfaces = [], []
         self.resets = []
@@ -773,6 +783,7 @@ class Rerunning(Running):
 
     def test_a_rerun_of_a_write_leak_without_writes_keeps_the_result_and_the_candidate(self):
         cell = self.leak_cell()
+        self.seed_owners()                                                  # the write run left the ids stale: record them again
         code, summary = self.run_cells("--cell", cell)                     # no --writes: the cell is skipped
         self.assertEqual(code, 0)
         self.assertEqual(summary["this_run"]["skipped"], 2)                 # the cell and its owner's cell
@@ -782,18 +793,21 @@ class Rerunning(Running):
 
     def test_a_rerun_the_guard_refuses_or_that_gets_no_response_keeps_the_result(self):
         cell = self.leak_cell()
+        self.seed_owners()
         self.target.exit_for["mutate"] = 125
         code, _ = self.run_cells("--writes", "--cell", cell)
         self.assertEqual(code, 125)
         self.assert_kept(cell, "blocked")
         self.target.exit_for.clear()
         self.target.silent.add(("DELETE", "/orders/1001", "bob"))
+        self.seed_owners()
         code, _ = self.run_cells("--writes", "--cell", cell)
         self.assertEqual(code, 0)
         self.assert_kept(cell, "failed")                                     # the owner's cell was served, the actor's got nothing
 
     def test_an_engine_error_of_a_cell_is_a_failed_cell_and_not_a_blocked_class(self):    # plan 3: 125 of `docker run` arrives as 123
         cell = self.leak_cell()
+        self.seed_owners()
         self.target.exit_for["mutate"] = scanrun.TOOL_RESERVED
         code, summary = self.run_cells("--writes", "--cell", cell)
         self.assertEqual(code, 0)                                            # the matrix ran; the cell did not get an answer
@@ -803,6 +817,7 @@ class Rerunning(Running):
         # no class is blocked: the next write cell is tried, as it would be after any failed request
         self.assertGreaterEqual(len([c for c in self.target.calls if c["class"] == "mutate"]), 1)
         self.target.exit_for.clear()
+        self.seed_owners()                                                   # the cell that was sent was followed by a reset
         before = len([c for c in self.target.calls if c["class"] == "mutate"])
         code, _ = self.run_cells("--writes", "--cell", cell)
         self.assertEqual(code, 0)
@@ -811,6 +826,7 @@ class Rerunning(Running):
 
     def test_a_full_run_that_ends_blocked_merges_instead_of_replacing(self):
         cell = self.leak_cell()
+        self.seed_owners()
         rows = len(self.results()["cells"])
         self.target.exit_for["mutate"] = 125
         self.target.exit_for["observe"] = 125
@@ -819,10 +835,12 @@ class Rerunning(Running):
         self.assertEqual(len(self.results()["cells"]), rows)
         self.assertEqual(self.rows(cell=cell)[0]["outcome"], "leak")
         self.assertEqual([c["cell"] for c in self.candidates()], [cell])
-        self.assertTrue(all(r["outcome"] in ("ok", "leak", "inconclusive") for r in self.results()["cells"]))
+        for row in self.results()["cells"]:                  # judged, or left alone by the first run because its owner was stale
+            self.assertTrue(row["outcome"] in ("ok", "leak", "inconclusive") or row["reason"] == STALE_REASON, row)
 
     def test_a_real_judgement_still_replaces_the_earlier_one(self):
         cell = self.leak_cell()
+        self.seed_owners()
         self.target.served[("DELETE", "/orders/1001", "bob")] = 403
         self.run_cells("--writes", "--cell", cell)
         self.assertEqual(self.rows(cell=cell)[0]["outcome"], "ok")
@@ -861,21 +879,35 @@ class Judgement5xx(Running):
         self.assertEqual(role_matrix.judge(cell, 200, 200)[0], "leak")
 
 
+def hurl_but_reads(answer):
+    """`api_cmd.cmd_hurl` that sends a read file as usual and answers `answer` for a write file (the read of the object that
+    precedes a write cell is sent first)."""
+    real = api_cmd.cmd_hurl
+
+    def hurl(args, root, environ):
+        if Path(args.file[0]).read_text(encoding="utf-8").startswith("GET "):
+            return real(args, root, environ)
+        return answer
+    return hurl
+
+
 class Failing(Running):
     """Every path leaves what was judged, a note, and (for check) one JSON object; a sent write is always reset."""
 
     def test_a_stop_after_a_write_was_sent_still_resets_the_sandbox(self):
         write = self.cell("DELETE /orders/{id}", "bob", "alice")
-        for patch in (mock.patch.object(api_cmd, "cmd_hurl", lambda *a, **k: 5),                      # a file that could not be cleaned
-                      mock.patch.object(api_cmd, "cmd_hurl", lambda *a, **k: 0)):                      # printed no run folder
+        for patch in (mock.patch.object(api_cmd, "cmd_hurl", hurl_but_reads(5)),                       # a file that could not be cleaned
+                      mock.patch.object(api_cmd, "cmd_hurl", hurl_but_reads(0))):                      # printed no run folder
             with patch:
                 self.resets.clear()
+                self.seed_owners()                                         # the earlier write left the ids stale
                 code, summary = self.run_cells("--writes", "--cell", write)
             self.assertEqual(code, 5, summary)
             self.assertEqual(len(self.resets), 1)                         # the first write cell: sent, then reset, then the run stopped
             self.assertEqual(self.notes[-1]["status"], "failed")
             self.assertTrue(self.results()["cells"])
         self.resets.clear()
+        self.seed_owners()
         with mock.patch.object(api_cmd, "cmd_hurl", lambda *a, **k: 5):
             code, summary = self.run_cells("--cell", self.cell("GET /orders/{id}", "bob", "alice"))
         self.assertEqual(code, 5)
@@ -884,7 +916,7 @@ class Failing(Running):
     def test_a_reset_that_fails_after_a_stop_is_reported_with_it(self):
         def broken(args):
             raise sandbox.Exit(4, "compose down failed")
-        with mock.patch.object(api_cmd, "cmd_hurl", lambda *a, **k: 5), mock.patch.object(sandbox, "cmd_reset", broken):
+        with mock.patch.object(api_cmd, "cmd_hurl", hurl_but_reads(5)), mock.patch.object(sandbox, "cmd_reset", broken):
             code, summary = self.run_cells("--writes", "--cell", self.cell("DELETE /orders/{id}", "bob", "alice"))
         self.assertEqual(code, 4)
         self.assertIn("reset", summary["stopped"])
@@ -893,7 +925,7 @@ class Failing(Running):
     def test_the_stop_of_a_write_check_resets_and_leaves_json_and_a_note(self):
         cell = self.cell("DELETE /orders/{id}", "bob", "alice")
         out = io.StringIO()
-        with mock.patch.object(api_cmd, "cmd_hurl", lambda *a, **k: 5), contextlib.redirect_stdout(out):
+        with mock.patch.object(api_cmd, "cmd_hurl", hurl_but_reads(5)), contextlib.redirect_stdout(out):
             code = role_matrix.main(["--root", str(self.root), "check", "--run", RUN, "--base", BASE, "--cell", cell, "--writes"])
         self.assertEqual(code, 5)
         self.assertEqual(len(self.resets), 1)
@@ -1040,7 +1072,10 @@ class Sending(Running):
     def test_every_cell_is_one_guarded_hurl_run_at_its_class(self):
         code, summary = self.run_cells("--writes")
         self.assertEqual(code, 0)
-        self.assertEqual(len(self.target.calls), len(self.matrix()["cells"]))
+        # every cell is one run, but bob's write group is stale after the first reset (3 cells, not sent), and each of the 2 foreign
+        # writes of alice's group is preceded by the owner's read of the object (2 more runs)
+        self.assertEqual(summary["counts"]["skipped"], 3)
+        self.assertEqual(len(self.target.calls), len(self.matrix()["cells"]) - 3 + 2)
         for call in self.target.calls:
             self.assertEqual(call["class"], "observe" if call["method"] == "GET" else "mutate", call)
             self.assertEqual(call["target"], BASE)
@@ -1055,13 +1090,17 @@ class Sending(Running):
         self.assertEqual(code, 0, summary)
         events = self.target.events
         writes = [i for i, e in enumerate(events) if e[0] == "hurl" and e[1] != "GET"]
-        self.assertEqual(len(writes), 6)                                 # DELETE /orders/{id}: 2 owners x 3 actors
+        self.assertEqual(len(writes), 3)                                 # DELETE /orders/{id} on alice's object: 3 actors; bob's group is stale
         for i in writes:
             self.assertEqual(events[i + 1], ("reset",), events[i:i + 2])
         self.assertEqual(len(self.resets), len(writes))
         self.assertEqual(self.resets[0], (self.root.resolve(), RUN))
-        self.assertEqual(events.count(("reset",)), 6)                    # and never after a read
+        self.assertEqual(events.count(("reset",)), 3)                    # and never after a read
         self.assertIn("ran on the run's own sandbox", summary["writes"])
+        stale = self.rows(outcome="skipped")
+        self.assertEqual(len(stale), 3)
+        self.assertEqual({r["reason"] for r in stale}, {STALE_REASON})
+        self.assertEqual({(r["operation"], r["owner"]) for r in stale}, {("DELETE /orders/{id}", "bob")})
 
     def test_write_cells_need_the_sandbox_and_the_writes_flag(self):    # staging: read cells only (call made for the owner)
         code, summary = self.run_cells()
@@ -1266,7 +1305,8 @@ class Checking(Running):
         self.assertEqual(self.target.calls, [])
         code, result = self.check("--writes", cell=cell)
         self.assertEqual((code, result["reproduced"]), (0, True))
-        self.assertEqual(self.target.events, [("hurl", "DELETE", "/orders/1001", "bob"), ("reset",),
+        self.assertEqual(self.target.events, [("hurl", "GET", "/orders/1001", "alice"),             # the existence check comes first
+                                              ("hurl", "DELETE", "/orders/1001", "bob"), ("reset",),
                                               ("hurl", "DELETE", "/orders/1001", "alice"), ("reset",)])
         self.target.events.clear()
         code, result = self.check("--writes", cell=cell, base=STAGING)               # never off the sandbox
@@ -1290,6 +1330,233 @@ class Checking(Running):
                 api_results.replay(bad, run_dir=self.run_dir)
         write = dict(candidate, route="DELETE /orders/{id}", oracle="bfla")
         self.assertIn("--writes", api_results.replay(write, run_dir=self.run_dir)["argv"])
+
+WRITE_FIXTURES = FIXTURES / "api/matrix-write"
+STALE_REASON = "owner ids are stale after a reset: record them again with `own`"
+
+
+class NotesApi(Running):
+    """The demo notes API of plan 6 (T2): `/notes/{id}` (read, replace, delete) owned by alice (`n1`) and bob (`n2`), and
+    `/drafts/{id}`, which has no read operation."""
+    spec = "api/notes.json"
+    extra_files = {"api/notes.json": (WRITE_FIXTURES / "openapi.json").read_text(encoding="utf-8")}
+
+    def seed_owners(self):
+        self.own("alice", "GET /notes/{id}", "n1")
+        self.own("bob", "GET /notes/{id}", "n2")
+
+    def delete_cell(self, actor, owner="alice"):
+        return self.cell("DELETE /notes/{id}", actor, owner)
+
+    def sent(self, method, path, role="*"):
+        return [c for c in self.target.calls if c["method"] == method and c["path"] == path and (role == "*" or c["role"] == role)]
+
+    def run_group(self, *actors, owner="alice"):
+        args = []
+        for actor in actors:
+            args += ["--cell", self.delete_cell(actor, owner)]
+        return self.run_cells("--writes", *args)
+
+
+class WriteGroups(NotesApi):
+    """A write cell is judged on an object that was alive when it was sent."""
+
+    def test_a_foreign_delete_on_a_missing_object_is_inconclusive_not_ok(self):
+        self.target.served[("GET", "/notes/n1", "alice")] = 404                    # the object is gone before the request
+        code, summary = self.run_group("bob")
+        self.assertEqual(code, 0, summary)
+        row = self.rows(cell=self.delete_cell("bob"))[0]
+        self.assertEqual(row["outcome"], "inconclusive", row)
+        self.assertIn("gone", row["reason"])
+        self.assertIn("missing", row["reason"])
+        self.assertEqual(row["owner_status"], 404)                                 # the existence read's answer
+        self.assertEqual(self.sent("DELETE", "/notes/n1", "bob"), [])               # nothing is sent to an object that is not there
+        self.assertEqual(self.candidates(), [])
+
+    def test_a_foreign_delete_on_a_live_object_that_is_served_is_a_leak(self):
+        self.target.served[("DELETE", "/notes/n1", "bob")] = 204
+        self.target.served[("DELETE", "/notes/n1", "alice")] = 404                 # the owner's own write is not needed for the verdict
+        code, summary = self.run_group("bob")
+        self.assertEqual(code, 0, summary)
+        found = self.candidates()
+        self.assertEqual([(c["oracle"], c["actor"], c["owner"]) for c in found], [("bfla", "bob", "alice")])
+        row = self.rows(cell=self.delete_cell("bob"))[0]
+        self.assertEqual((row["outcome"], row["status"], row["owner_status"]), ("leak", 204, 200))
+        evidence = json.loads((self.run_dir / found[0]["evidence"][0]).read_text(encoding="utf-8"))
+        self.assertEqual((evidence["owner_response"]["status"], evidence["actor_response"]["status"]), (200, 204))
+        owner_row = self.rows(cell=self.delete_cell("alice"))[0]
+        self.assertEqual(owner_row["outcome"], "inconclusive")                     # judged on its own, after the foreign cell
+        self.assertEqual(self.target.calls[-1]["role"], "alice")                   # the owner's own cell is sent last
+        self.assertEqual(self.target.calls[-1]["method"], "DELETE")
+
+    def test_a_foreign_delete_on_a_live_object_that_is_refused_is_ok(self):
+        for status in (403, 404):
+            self.target.served[("DELETE", "/notes/n1", "bob")] = status
+            code, summary = self.run_group("bob")
+            self.assertEqual(code, 0, summary)
+            row = self.rows(cell=self.delete_cell("bob"))[0]
+            self.assertEqual((row["outcome"], row["status"], row["owner_status"]), ("ok", status, 200), row)
+            self.assertEqual(self.candidates(), [])
+            self.own("alice", "GET /notes/{id}", "n1")                              # a reset left the ids stale
+
+    def test_the_owner_write_runs_after_the_foreign_writes_of_its_group(self):
+        code, summary = self.run_group("bob", "anonymous")
+        self.assertEqual(code, 0, summary)
+        self.assertEqual(self.target.events, [
+            ("hurl", "GET", "/notes/n1", "alice"), ("hurl", "DELETE", "/notes/n1", "bob"), ("reset",),
+            ("hurl", "GET", "/notes/n1", "alice"), ("hurl", "DELETE", "/notes/n1", None), ("reset",),
+            ("hurl", "DELETE", "/notes/n1", "alice"), ("reset",)])
+        self.assertEqual([self.rows(cell=self.delete_cell(a))[0]["outcome"] for a in ("alice", "bob", "anonymous")],
+                         ["ok", "ok", "ok"])
+
+    def test_owners_are_stale_after_a_reset_and_the_next_cell_is_not_sent(self):
+        self.assertEqual([o["stale"] for o in self.matrix()["owners"]], [False, False])
+        code, summary = self.run_group("bob")
+        self.assertEqual(code, 0, summary)
+        self.assertEqual([o["stale"] for o in self.matrix()["owners"]], [True, True])           # every owner, not only alice
+        shown = json.loads(self.cli("show", "--run", RUN)[1])
+        self.assertEqual([o["stale"] for o in shown["owners"]], [True, True])
+        sent = len(self.target.calls)
+        other = self.delete_cell("alice", owner="bob")                              # the next group: bob's object
+        read = self.cell("GET /notes/{id}", "alice", "bob")
+        code, summary = self.run_cells("--writes", "--cell", other, "--cell", read)
+        self.assertEqual(code, 0, summary)
+        self.assertEqual(len(self.target.calls), sent)                              # no request was made
+        for cell in (other, read):
+            row = self.rows(cell=cell)[0]
+            self.assertEqual((row["outcome"], row["reason"]), ("skipped", STALE_REASON))
+            self.assertIsNone(row["status"])
+        self.assertEqual(summary["this_run"]["skipped"], 4)                         # the two cells and the two owner cells
+
+    def test_own_clears_the_stale_flag(self):
+        self.run_group("bob")
+        self.assertEqual([o["stale"] for o in self.matrix()["owners"]], [True, True])
+        self.own("alice", "GET /notes/{id}", "n1")
+        flags = {o["role"]: o["stale"] for o in self.matrix()["owners"]}
+        self.assertEqual(flags, {"alice": False, "bob": True})                      # only that owner's flag
+        sent = len(self.target.calls)
+        code, summary = self.run_cells("--cell", self.cell("GET /notes/{id}", "bob", "alice"))
+        self.assertEqual(code, 0, summary)
+        self.assertGreater(len(self.target.calls), sent)                            # alice's object is trusted again
+
+    def test_a_v1_matrix_loads_and_is_written_as_v2(self):
+        old = json.loads((WRITE_FIXTURES / "matrix.json").read_text(encoding="utf-8"))
+        self.assertEqual(old["schema"], "deep-qa/role-matrix@1")
+        self.assertTrue(all("stale" not in o for o in old["owners"]))
+        self.assertEqual(role_matrix.validate(old)["schema"], "deep-qa/role-matrix@1")          # the old file is still valid
+        self.write_matrix(old)
+        shown = json.loads(self.cli("show", "--run", RUN)[1])
+        self.assertEqual([o["stale"] for o in shown["owners"]], [False, False])
+        self.assertEqual(self.matrix()["schema"], "deep-qa/role-matrix@1")                      # reading does not rewrite it
+        self.own("alice", "GET /notes/{id}", "n1")
+        written = self.matrix()
+        self.assertEqual(written["schema"], "deep-qa/role-matrix@2")
+        self.assertEqual([(o["role"], o["stale"]) for o in written["owners"]], [("alice", False), ("bob", False)])
+        self.assertEqual(role_matrix.validate(written)["schema"], role_matrix.SCHEMA)
+
+    def test_a_v2_matrix_with_a_missing_or_wrong_stale_flag_is_refused(self):
+        for edit in (lambda m: m["owners"][0].pop("stale"), lambda m: m["owners"][0].update(stale="yes")):
+            data = self.matrix()
+            edit(data)
+            self.write_matrix(data)
+            self.assertEqual(self.cli("show", "--run", RUN)[0], 5)
+        data = json.loads((WRITE_FIXTURES / "matrix.json").read_text(encoding="utf-8"))
+        data["owners"][0]["stale"] = False                                          # a v1 file has no such key
+        self.write_matrix(data)
+        self.assertEqual(self.cli("show", "--run", RUN)[0], 5)
+
+    def test_an_object_with_no_read_operation_has_no_existence_check(self):
+        self.own("alice", "DELETE /drafts/{id}", "d1")
+        self.own("bob", "DELETE /drafts/{id}", "d2")
+        cell = self.cell("DELETE /drafts/{id}", "bob", "alice")
+        self.target.served[("DELETE", "/drafts/d1", "bob")] = 404
+        code, summary = self.run_cells("--writes", "--cell", cell)
+        self.assertEqual(code, 0, summary)
+        row = self.rows(cell=cell)[0]
+        self.assertEqual(row["outcome"], "inconclusive", row)                       # a 404 is never a denial here
+        self.assertIn("no read operation", row["reason"])
+        self.assertEqual([c["method"] for c in self.target.calls], ["DELETE", "DELETE"])        # no existence read was sent
+        self.own("alice", "DELETE /drafts/{id}", "d1")
+        self.target.served[("DELETE", "/drafts/d1", "bob")] = 403
+        self.run_cells("--writes", "--cell", cell)
+        self.assertEqual(self.rows(cell=cell)[0]["outcome"], "ok")
+        self.own("alice", "DELETE /drafts/{id}", "d1")
+        self.target.served[("DELETE", "/drafts/d1", "bob")] = 204
+        self.run_cells("--writes", "--cell", cell)
+        self.assertEqual(self.rows(cell=cell)[0]["outcome"], "leak")
+
+
+class WriteChecks(NotesApi):
+    def check(self, *args, cell=None, base=BASE):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = role_matrix.main(["--root", str(self.root), "check", "--run", RUN, "--base", base,
+                                     "--cell", cell or self.delete_cell("bob"), *args])
+        try:
+            return code, json.loads(out.getvalue())
+        except ValueError:
+            return code, out.getvalue()
+
+    def test_check_reproduces_a_leak_without_needing_the_owner_to_succeed_afterwards(self):
+        self.target.served[("DELETE", "/notes/n1", "bob")] = 204
+        self.target.served[("DELETE", "/notes/n1", "alice")] = 404                  # the owner's later answer is evidence only
+        code, result = self.check("--writes")
+        self.assertEqual(code, 0, result)
+        self.assertTrue(result["reproduced"])
+        self.assertTrue(result["completed"])
+        self.assertEqual((result["actor_status"], result["owner_status"], result["existence_status"]), (204, 404, 200))
+        self.assertEqual(self.target.events, [("hurl", "GET", "/notes/n1", "alice"), ("hurl", "DELETE", "/notes/n1", "bob"), ("reset",),
+                                              ("hurl", "DELETE", "/notes/n1", "alice"), ("reset",)])
+
+    def test_check_does_not_reproduce_when_the_existence_read_fails(self):
+        self.target.served[("DELETE", "/notes/n1", "bob")] = 204
+        self.target.served[("GET", "/notes/n1", "alice")] = 404
+        code, result = self.check("--writes")
+        self.assertEqual(code, 0, result)
+        self.assertFalse(result["reproduced"])
+        self.assertIn("object missing", result["reason"])
+        self.assertEqual(result["existence_status"], 404)
+        self.assertEqual(self.sent("DELETE", "/notes/n1"), [])                      # nothing is sent to an object that is not there
+        self.assertEqual([e for e in self.target.events if e[0] == "reset"], [])
+
+    def test_check_of_a_write_cell_on_an_object_with_no_read_operation_says_it_was_not_checked(self):
+        self.own("alice", "DELETE /drafts/{id}", "d1")
+        cell = self.cell("DELETE /drafts/{id}", "bob", "alice")
+        self.target.served[("DELETE", "/drafts/d1", "bob")] = 204
+        code, result = self.check("--writes", cell=cell)
+        self.assertEqual(code, 0, result)
+        self.assertTrue(result["reproduced"])
+        self.assertIs(result["existence_checked"], False)
+        self.assertEqual([e[1] for e in self.target.events if e[0] == "hurl"], ["DELETE", "DELETE"])
+
+
+
+class JudgingWrites(unittest.TestCase):
+    """`judge_write`: a foreign write is judged only on an object that was there."""
+    deny = {"actor": "bob", "owner": "alice", "expect": "deny"}
+
+    def test_the_object_that_was_not_there_is_never_judged(self):
+        for existence in (404, 410, 500, None):
+            for status in (200, 204, 403, 404):
+                outcome, reason = role_matrix.judge_write(self.deny, status, existence, True)
+                self.assertEqual(outcome, "inconclusive", (existence, status))
+                self.assertIn("gone before the request", reason)
+
+    def test_a_live_object_decides_by_the_answer(self):
+        table = {200: "leak", 204: "leak", 403: "ok", 401: "ok", 404: "ok", 410: "ok", 302: "ok", 500: "inconclusive"}
+        for status, outcome in table.items():
+            self.assertEqual(role_matrix.judge_write(self.deny, status, 200, True)[0], outcome, status)
+
+    def test_without_an_existence_check_a_missing_object_is_never_a_denial(self):
+        self.assertEqual(role_matrix.judge_write(self.deny, 404, None, False)[0], "inconclusive")
+        self.assertEqual(role_matrix.judge_write(self.deny, 410, None, False)[0], "inconclusive")
+        self.assertEqual(role_matrix.judge_write(self.deny, 403, None, False)[0], "ok")
+        self.assertEqual(role_matrix.judge_write(self.deny, 204, None, False)[0], "leak")
+
+    def test_a_cell_that_expects_allow_is_never_a_leak(self):
+        allow = dict(self.deny, expect="allow")
+        self.assertEqual(role_matrix.judge_write(allow, 204, 200, True)[0], "ok")
+        self.assertEqual(role_matrix.judge_write(allow, 403, 200, True)[0], "inconclusive")
 
 
 class Responses(unittest.TestCase):

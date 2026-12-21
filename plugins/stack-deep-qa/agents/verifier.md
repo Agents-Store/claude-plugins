@@ -146,10 +146,14 @@ python3 "$SKILLS/api-qa/scripts/api_results.py" --root "$ROOT" candidates --run 
   reproduction.
 
 - A role-matrix candidate (it has a `cell`; `bola`, `bfla` or `ignored-auth` from `role_matrix.py run`) also has an `argv` replay, and it is
-  `role_matrix.py check`: it sends the actor's request and the owner's again, and a write cell carries `--writes`. Run it through
-  the same executor. It prints one JSON object with `reproduced`, `completed`, `actor_status` and `owner_status`. An attempt that
-  `completed` counts; `reproduced` true means the actor was served again and the owner still is (an owner that is no longer
-  served is no finding). `completed` false is not an attempt: run it again once, then report it under `blocked`. The check resets
+  `role_matrix.py check`: it sends the actor's request and the owner's again, and a write cell carries `--writes`. A write cell has an
+  existence check: the owner's read of the object is sent first, and the actor's write only when that read is 2xx. Run it through
+  the same executor. It prints one JSON object with `reproduced`, `completed`, `actor_status` and `owner_status` (a write cell also
+  `existence_status` and `existence_checked`). An attempt that `completed` counts; `reproduced` true means the actor was served
+  again (for a read, and the owner still is: an owner that is no longer served is no finding; for a write, right after a passed
+  existence check, and the owner's own later answer is evidence only). A `reason` that starts with "object missing" means the
+  existence check failed and nothing was sent: that is not an attempt either, and not a non-reproduction.
+  `completed` false is not an attempt: run it again once, then report it under `blocked`. The check resets
   the sandbox after each write request itself, and refuses a write off the run's own sandbox (exit 4: report it under `blocked`).
   There is no folder to read candidates from: the printed object is the result.
 
