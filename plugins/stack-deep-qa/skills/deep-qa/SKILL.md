@@ -71,6 +71,7 @@ SKILLS="$(cd "${CLAUDE_SKILL_DIR}/.." && pwd)"
 1. **Doctor.** What this machine can test and which pinned tools are missing. Say what cannot run and why; every
    surface that cannot run becomes a skipped task with its reason. When the Scaleway keys are set, its row `leases_remote` also lists machines that an
    earlier run left behind (with `--probe` it also counts the Namespace instances labelled `app=deep-qa`, and says so when it could not check them): say so before anything new is rented (step 4a).
+   Its row `scope_rate` warns about a `local` target of an existing scope with no `rate`: the guard's default of 2 a second makes scanner runs slow, so add `rate: {rps: 5, burst: 10}` to it (a sandbox may go up to 10 a second).
 
 ```bash
 python3 "${CLAUDE_SKILL_DIR}/scripts/doctor.py" --save --format text

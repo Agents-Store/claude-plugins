@@ -435,6 +435,10 @@ class ForcedQuotes(str):
     """A string that `dumps` always writes in double quotes, whatever its characters."""
 
 
+class FlowMap(dict):
+    """A mapping of scalars that `dumps` writes on one line as a value (`rate: {rps: 5, burst: 10}`), as a human writes it."""
+
+
 def _needs_quotes(value: str, flow: bool) -> bool:
     if isinstance(value, ForcedQuotes):
         return True
@@ -494,7 +498,9 @@ def _block(value: Any, indent: int) -> List[str]:
         lines: List[str] = []
         for key, item in value.items():
             head = pad + _key(key) + ":"
-            if isinstance(item, dict):
+            if isinstance(item, FlowMap) and item and all(_is_scalar(x) for x in item.values()):
+                lines.append(head + " {" + ", ".join("%s: %s" % (_key(k), _scalar(v, True)) for k, v in item.items()) + "}")
+            elif isinstance(item, dict):
                 if item:
                     lines.append(head)
                     lines.extend(_block(item, indent + 2))

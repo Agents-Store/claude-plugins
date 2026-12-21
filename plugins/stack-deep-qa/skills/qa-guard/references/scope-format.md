@@ -108,7 +108,7 @@ A target has these keys, and no others:
 | `match` | what the target covers; may contain `${VAR}`, resolved from the environment (an unset variable drops the target) |
 | `env` | `local`, `staging` or `production`; `local` is read from the address: a loopback, private (RFC 1918, link-local, unique-local) or reserved-name (`.test`, `.example`, `.invalid`, `.localhost`, `.local`, `.internal`, `.home.arpa`, and the one bare name `deep-qa-canary`, below) match, or a prefix kind, otherwise the target is dropped and the scope is invalid; the cloud metadata addresses `169.254.169.254` and `fd00:ec2::254`, and a CIDR that contains one, are never local |
 | `classes` | non-empty list of the classes the target allows |
-| `rate` | optional `{rps, burst}`: tokens per second and bucket size; default `2` and `5` |
+| `rate` | optional `{rps, burst}`: tokens per second and bucket size; default `2` and `5`. `scope draft` writes `rate: {rps: 5, burst: 10}` on every `local` `host` and `url` target (see below) |
 | `ownership` | optional `{method, token}`; method `well-known` or `dns`, token at least 8 characters |
 | `platform` | `app` targets only, optional: `android` or `ios` |
 | `backends` | `app` targets only, optional: the origins the app talks to (`scheme://host[:port]`, nothing else, kept without a trailing slash; `${VAR}` allowed). Each must be covered by a `host` target of the scope (any scheme and port of that host) or share the scheme, host and port of a `url` target, else the app target is dropped and the scope is invalid |
@@ -119,6 +119,10 @@ A target has these keys, and no others:
 | `transport` | `mcp` targets only: `stdio` (the default, the server speaks on its standard streams) or `http` |
 | `port` | `mcp` targets with `transport: http` only, required: the port the service listens on inside the sandbox, 1 to 65535 |
 | `path` | `mcp` targets with `transport: http` only: the URL path of the endpoint, default `/mcp` |
+
+**The drafted rate.** At the default of 2 requests a second and a burst of 5 a scanner run on a sandbox is slow, and the sandbox is the project's own copy, so `scope draft` writes `rate: {rps: 5, burst: 10}` on every `env: local` `host` and `url` target (the host targets for a web or API surface and the loopback target of an Android surface; an `app`, `bot`, `mcp` or `cli` target gets none). The number is provisional. The owner's ceiling for a sandbox is **10 requests a second**: raise `rps` up to 10 for a sandbox that can take it, and read the share of `429` answers in the API results before you do (an app with a limit per key answers more of them as the rate grows; a scanner and a role run on one key share that key's limit). The header of the draft says this too. A target without a `rate` keeps `2` and `5`, and the doctor's `scope_rate` row names a `local` target that has none. The rate belongs to the target, not to the draft: a human who changes `env` to `staging` or `production` must also lower the rate to `2` or less, and a staging or production host is never drafted with a rate above the default. `scope confirm` re-reads `env` and the rate with the rest of the file.
+
+Every scanner derives its own pace flag from the target's rate through `common.pace_for`, so the number in its command line is the guard's bucket for that target: 2 a second is ZAP's `reqsPerSec=2` (two threads), Nuclei's `-rl 2` and Schemathesis's `--rate-limit 120/m`.
 
 A draft that detects an MCP endpoint served by a route of a web app writes `transport: http`, the route's `path`, and `service: CHANGE-ME` and `port: CHANGE-ME` (a dynamic route folder becomes a `CHANGE-ME` path segment). `CHANGE-ME` in `service`, `port` or `path` is refused by name (`port still holds CHANGE-ME`), so the scope stays invalid until a human fills it in.
 

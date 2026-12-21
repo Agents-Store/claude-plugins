@@ -450,6 +450,9 @@ _DRAFT_HEADER = """# Draft scope - generated from the detected surfaces. A human
 # env: local, staging or production
 # capability_level: L0 (default), L1 or L2
 #
+# rate: a local host is drafted with {rps: 5, burst: 10}, because the default of 2 a second and a burst of 5 makes a scanner run slow.
+# On a sandbox this may be raised to 10 a second at most. If you change a target's env to staging or production, lower its rate to 2 or less.
+#
 # An mcp or cli target says how its program starts: `run` is the argument list (never a shell line) and `service`
 # (a Compose service) or `binary` (a path inside the project) says where the program is. Replace every CHANGE-ME:
 # a scope that still holds one is unconfirmed, and nothing runs against it.
@@ -498,6 +501,10 @@ def _spec_paths(entries: List[Dict[str, Any]]) -> List[str]:
     return found
 
 
+SANDBOX_RPS, SANDBOX_BURST = 5, 10              # the rate drafted on a local request target; the owner's ceiling for a sandbox is 10 a second
+_RATE_KINDS = ("host", "url")
+
+
 def draft_text(surfaces: dict) -> str:
     """A conservative scope draft for the detected surfaces: level L0, local targets only,
     never `exploit`, never `production`."""
@@ -516,6 +523,8 @@ def draft_text(surfaces: dict) -> str:
             n += 1
             tid = "%s-%d" % (base, n)
         used.add(tid)
+        if kind in _RATE_KINDS:
+            extra = {"rate": scope_yaml.FlowMap(rps=SANDBOX_RPS, burst=SANDBOX_BURST), **extra}
         targets.append({"id": tid, "kind": kind, "match": match, "env": "local", "classes": classes, **extra})
 
     if found & {"web", "api", "mcp"}:

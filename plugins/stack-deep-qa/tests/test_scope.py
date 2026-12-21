@@ -357,6 +357,37 @@ class Draft(unittest.TestCase):
             self.assertIn(word, head)
         self.assertNotIn("${DEEP_QA_", head)                                           # `remote.py secrets` refuses that prefix: the example names its roles without it
 
+    def test_draft_writes_an_explicit_rate_on_local_targets_and_none_on_others(self):       # plan 6, T8 (60)
+        text = draft_text({"project": "acme-shop", "surfaces": [
+            {"surface": "web", "framework": "nextjs", "path": "."},
+            {"surface": "android", "path": "apps/mobile", "ids": {"android": "com.example.shop"}},
+            {"surface": "telegram", "framework": "grammy", "path": "bot"},
+            {"surface": "cli", "path": ".", "ids": {"cli": "acme"}}]})
+        s = parse_scope(text, {"DEEP_QA_BOT_USERNAME": "acme_bot", "DEEP_QA_CLI_NAME": "acme"})
+        hosts = [t for t in s.targets if t.kind in ("host", "url")]
+        self.assertEqual([t.id for t in hosts], ["local-host", "local-ip", "device-loopback"])      # host targets and the android loopback target
+        for t in hosts:
+            self.assertEqual((t.env, t.rate.rps, t.rate.burst), ("local", 5.0, 10), t.id)
+        body = text.split("\nversion:")[1]
+        self.assertEqual(body.count("rate: {rps: 5, burst: 10}\n"), 3)                 # written out, in the flow form, nowhere else
+        self.assertEqual(body.count("rate:"), 3)
+        for t in s.targets:
+            if t.kind not in ("host", "url"):
+                self.assertEqual((t.rate.rps, t.rate.burst), (2.0, 5), t.id)            # an app, a bot or a CLI is not a request target
+        head = text.split("version:")[0]
+        self.assertIn("raised to 10 a second at most", head)                            # the owner's ceiling, named where the human edits
+
+    def test_the_draft_with_its_rate_parses_back_and_the_default_stays_2_and_5(self):       # plan 6, T8 (60)
+        text = draft_text({"project": "acme-shop", "surfaces": [{"surface": "web", "path": "."}, {"surface": "api", "path": "."}]})
+        s = parse_scope(text, {})
+        self.assertEqual(s.errors, ())
+        self.assertEqual([(t.rate.rps, t.rate.burst) for t in s.targets], [(5.0, 10)] * 2)
+        self.assertEqual(scope_yaml.loads(text)["targets"][0]["rate"], {"rps": 5, "burst": 10})
+        bare = parse_scope(text.replace("    rate: {rps: 5, burst: 10}\n", ""), {})
+        self.assertEqual([(t.rate.rps, t.rate.burst) for t in bare.targets], [(2.0, 5)] * 2)       # a target without a rate keeps the guard's default
+        staging = parse_scope(text.replace("env: local", "env: staging"), {})                    # the human edits `env` and nothing else: the rate is theirs to lower
+        self.assertEqual([t.env for t in staging.targets], ["staging"] * 2)
+
 class AppTargets(unittest.TestCase):                                              # plan 4, task 6
     APP_OLD = "    match: com.example.shop\n    env: local\n    classes: [observe, mutate]\n"
 

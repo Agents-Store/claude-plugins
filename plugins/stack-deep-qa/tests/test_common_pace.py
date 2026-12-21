@@ -1,8 +1,18 @@
 """`common.Pace`, `common.pace_for` and `common.guarded`: the pace a scope sets and the one guard command line."""
 from __future__ import annotations
 
+import contextlib
+import io
+import json
+import os
+from unittest import mock
+
 from helpers import *  # noqa: F401,F403
+import api_cmd
 import common
+import nuclei_cmd
+import provision
+import zap_cmd
 
 RUN = "20261209-101500-abcd"
 SCOPE = """version: 1
@@ -70,6 +80,80 @@ class PaceFor(unittest.TestCase):
             common.Pace(0)
         with self.assertRaises(ValueError):
             common.Pace(True)
+
+
+class WrapperPace(unittest.TestCase):
+    """Plan 6, T8 (R2): a wrapper's own pace flag is derived from the scope's rate through `common.pace_for`, so the number in its
+    command line is the number of the guard's bucket for the same target (`qa_guard.cmd_run` takes `rate.rps` of the decided target)."""
+
+    RUN = "20261209-101500-abcd"
+    PORT = 49153
+    BASE = "http://127.0.0.1:%d" % PORT
+
+    def scope_text(self, rate):
+        return """version: 1
+project: acme-shop
+capability_level: L0
+lease_budget_eur: 0
+targets:
+  - id: local
+    kind: host
+    match: 127.0.0.1
+    env: local
+    classes: [observe, mutate, active-scan]
+%sroles: []
+""" % (("    rate: {rps: %s, burst: 10}\n" % rate) if rate is not None else "")
+
+    def project(self, rate):
+        root = make_project(self, {".deep-qa/scope.yml": self.scope_text(rate), "openapi.json": json.dumps({"openapi": "3.0.0", "info": {"title": "t", "version": "1"}, "paths": {}}), "urls.txt": self.BASE + "/\n"})
+        run_dir = root / ".deep-qa/runs" / self.RUN
+        run_dir.mkdir(parents=True)
+        (run_dir / "env.json").write_text(json.dumps({"schema": "deep-qa/env@1", "project": "qa-" + self.RUN, "compose_files": ["compose.yaml"],
+                                                      "seeds": [], "services": {"web": {"3000": self.PORT}}}))
+        return root
+
+    def dry(self, module, root, *args):
+        out, err = io.StringIO(), io.StringIO()
+        templates = make_project(self, {"nuclei-templates-10.5.4/dast/x.yaml": "id: demo\n"}) / "nuclei-templates-10.5.4"
+        with mock.patch.object(module, "RUNNER", lambda argv, **kw: (0, "", "")), contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err), mock.patch.object(provision, "release_path", lambda *a, **k: templates):
+            rc = module.main(["--root", str(root), *args, "--dry-run"])
+        self.assertEqual(rc, 0, out.getvalue() + err.getvalue())
+        return json.loads(out.getvalue())
+
+    @staticmethod
+    def after(argv, word):
+        return argv[argv.index(word) + 1]
+
+    def bucket_per_minute(self, root):
+        """What the guard's bucket allows for the target: the rate of the scope target that decides it, as `qa_guard.cmd_run` reads it."""
+        import qa_guard
+        from scope import match_targets
+        scope = qa_guard.need_scope(root)
+        return int(match_targets(scope, self.BASE + "/")[0].rate.rps * 60)
+
+    def test_each_wrapper_pace_flag_matches_the_guard_rule_for_the_same_target(self):
+        for rate, per_minute in ((None, 120), (5, 300), (10, 600)):
+            with self.subTest(rate=rate):
+                root = self.project(rate)
+                self.assertEqual(self.bucket_per_minute(root), per_minute)               # the guard: 2 a second by default, else the scope's own
+                zap = self.dry(zap_cmd, root, "zap", "--run", self.RUN, "--target", self.BASE + "/")
+                cap = next(w for w in zap if w.startswith("network.ratelimit.rules.rule(0).reqsPerSec="))
+                self.assertEqual(int(cap.split("=")[1]) * 60, per_minute)                  # ZAP's per-host cap, in whole requests a second
+                pace = common.pace_for(__import__("qa_guard").need_scope(root), self.BASE + "/")
+                plan = zap_cmd.plan_yaml([self.BASE + "/"], mode="full", openapi=None, graphql=None, rate=pace, auth=False, proxy=None)
+                active = [j for j in __import__("scope_yaml").loads(plan)["jobs"] if j["type"] == "activeScan"][0]["parameters"]
+                self.assertEqual(active["threadPerHost"] * 60000 // active["delayInMs"], per_minute)      # and the threads and the delay say the same
+                nuclei = self.dry(nuclei_cmd, root, "nuclei", "--run", self.RUN, "--target", self.BASE + "/", "--openapi", "openapi.json")
+                self.assertEqual(int(self.after(nuclei, "-rl")) * 60, per_minute)
+                self.assertNotIn("-rld", nuclei)                                          # a whole request rate needs no window
+                sche = self.dry(api_cmd, root, "schemathesis", "--run", self.RUN, "--service", "web", "--port", "3000", "--spec", "openapi.json")
+                self.assertEqual(self.after(sche, "--rate-limit"), "%d/m" % per_minute)
+
+    def test_the_pace_is_the_scope_target_rate_with_nothing_added(self):
+        for rate in (1, 2, 5, 10):
+            pace = common.pace_for(__import__("qa_guard").need_scope(self.project(rate)), self.BASE + "/")
+            self.assertEqual((pace.rps, pace.per_minute), (rate, rate * 60))
 
 
 class Guarded(unittest.TestCase):

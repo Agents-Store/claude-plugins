@@ -737,6 +737,58 @@ class Leases(Base):
         self.assertNotIn("sentinel", c["detail"])
 
 
+class ScopeRate(Base):
+    """Plan 6, task 11 (T8, 60): a local target with no rate runs at the guard's default of 2 a second; the doctor says so."""
+
+    SCOPE = """version: 1
+project: demo-shop
+capability_level: L0
+lease_budget_eur: 0
+targets:
+  - id: local-host
+    kind: host
+    match: localhost
+    env: local
+    classes: [observe, mutate, active-scan]
+%s  - id: staging
+    kind: host
+    match: shop.example.test
+    env: staging
+    classes: [observe]
+roles: []
+"""
+
+    def write(self, rate):
+        d = self.root / ".deep-qa"
+        d.mkdir(exist_ok=True)
+        (d / "scope.yml").write_text(self.SCOPE % rate)
+
+    def test_doctor_notes_a_local_target_without_a_rate(self):
+        self.write("")
+        row = self.run_doctor()["checks"]["scope_rate"]
+        self.assertEqual(row["status"], "warn")
+        self.assertIn("local-host", row["detail"])
+        self.assertNotIn("staging", row["detail"])                                        # only a local target: a staging or production host stays slow on purpose
+        self.assertIn("the default of 2 a second makes scanner runs slow", row["detail"])
+        self.assertIn("rate:", row["detail"])                                              # and says what to write
+
+    def test_the_row_is_ok_with_a_rate_with_no_scope_or_with_an_unreadable_one(self):
+        self.assertEqual(self.status("scope_rate"), "ok")                                  # no scope.yml
+        self.write("    rate: {rps: 5, burst: 10}\n")
+        row = self.run_doctor()["checks"]["scope_rate"]
+        self.assertEqual(row["status"], "ok")
+        self.assertIn("every local target", row["detail"])
+        self.write("    rate: {rps: 2, burst: 5}\n")                                       # a rate written out at the default is still the human's choice
+        self.assertEqual(self.status("scope_rate"), "ok")
+        (self.root / ".deep-qa/scope.yml").write_text("version: 7\n")
+        self.assertEqual(self.status("scope_rate"), "warn")
+
+    def test_the_row_sits_before_the_leases_rows(self):
+        ids = doctor.CHECK_IDS
+        self.assertEqual(ids[ids.index("scope_rate") + 1:], ("leases", "leases_remote", "scrub"))
+        self.assertEqual(tuple(self.run_all()), ids)
+
+
 class Scrub(Base):
     """Plan 4 task 1 (A2): a role value under six characters is never hidden by value; the row names the role, never the value."""
 

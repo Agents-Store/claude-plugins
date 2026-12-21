@@ -117,7 +117,7 @@ and Nuclei's own `nuclei.jsonl` shows `Authorization: ***` in each request.
 
 ## Pace, measured
 
-The scope's rate for the target sets the limiter. With the header-logging server as the target and the run ended by its
+The scope's rate for the target sets the limiter, through `common.pace_for` and nothing else, so `-rl N` is the guard's bucket for the target (2 a second is `-rl 2`, a drafted sandbox rate of 5 is `-rl 5`, the owner's ceiling of 10 is `-rl 10`). With the header-logging server as the target and the run ended by its
 one-minute budget (the DAST templates send far more than a minute allows), the requests the server saw, by the engine's log
 timestamps:
 
