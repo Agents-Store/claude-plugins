@@ -2655,6 +2655,24 @@ def _entrypoint_floor(name: str, marks: Dict[str, int], after: int) -> str:
     return "mutate"
 
 
+def names_http_client(argv: Sequence[str]) -> bool:
+    """Whether `argv` runs an HTTP client (`HTTP_CLIENTS`): `curl` or `wget` anywhere in it (a word, or a piece of a string argument), or a client at a command position (the program behind the wrappers, a
+    container's image or command, an `-exec`, a command of a string argument), so a lone `http` that is the value of another tool's option is not one. The guard refuses a `file://` URL only next to a
+    client: the client reads the file, while the same word is data for any other program (the MCP probes pass one as a tool argument). Linear."""
+    words = [str(word) for word in argv]
+    if any(name in HTTP_CLIENTS for name in command_names(words)):
+        return True
+    for word in words:
+        if _client_key(_base(word)) in ("curl", "wget"):
+            return True
+        if not word.isalnum():
+            if any(_client_key(_base(piece)) in ("curl", "wget") for piece in _pieces(word)):
+                return True
+            if any(tool_of(command) in HTTP_CLIENTS for command in string_commands(word)):
+                return True
+    return False
+
+
 def required_class(argv: Sequence[str], context: Optional[MitmContext] = None) -> Optional[str]:
     """The least action class that `argv` needs, or None when no known scanner is named on it.
 

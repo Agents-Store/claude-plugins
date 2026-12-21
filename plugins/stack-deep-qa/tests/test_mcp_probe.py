@@ -815,7 +815,7 @@ class SsrfOnAnHttpTarget(ProbeBase):
             if "tools/call" in command and "--tool-args-json" in command and provision.CANARY_ALIAS in command[command.index("--tool-args-json") + 1]:
                 verdict = qa_guard._gate(judge, command, "mcp:demo-server", "active-scan")[0]
                 verdicts.append((verdict or {}).get("reason"))
-        self.assertEqual(verdicts, ["argv-out-of-scope", "argv-out-of-scope", None, None])                                # the guard reads http URLs as addresses: ftp and gopher ones it does not read (as for the loopback spellings)
+        self.assertEqual(verdicts, ["argv-out-of-scope"] * 4)                                # the guard reads every `scheme://host` as an address (plan 6: ftp and gopher too, which it used to skip)
         # in a run the guard's 125 is recorded for each refused call, and the labels are listed: the others went on
         self.fake.handler = lambda tool, arguments: (125, "", '{"verdict": "deny", "reason": "argv-out-of-scope"}') if "http://" + provision.CANARY_ALIAS in json.dumps(arguments) else text_reply("refused", error=True, code=5)
         self.assertEqual(self.run_ssrf(), 0, self.err.getvalue())

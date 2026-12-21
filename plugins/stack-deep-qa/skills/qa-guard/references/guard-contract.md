@@ -138,8 +138,8 @@ writes an `action.refused` entry, when:
   (`argv-out-of-scope`; the refusal names `argument`, redacted, `argument_reason` and, when the reason is `target-unparseable`, `argument_detail`). A URL starts at
   `http://`, `https://`, `ws://` or `wss://`, in any case, anywhere in an argument (`-uhttp://host` too), and since plan 6 at any other `scheme://` that no letter, digit, `+`, `.` or `-` stands before
   (`ftp://`, `sftp://`, `gopher://`, `ldap://`, `smb://`; also glued to a short option, `-xsocks5://host`): such a URL is judged by its host and port, as the `http://` URL with the same host and port
-  is, so `curl ftp://other.example.test/a` is `argv-out-of-scope` unless the scope covers `other.example.test`. `file://` is refused whatever the scope says (`argument_reason` `unsupported-scheme`):
-  it reads this machine's files. A URL with no host (`unix:///path`, `ftp://`) names no network host and is not judged. An IPv6 loopback literal is written in the scope as a `host` target
+  is, so `curl ftp://other.example.test/a` is `argv-out-of-scope` unless the scope covers `other.example.test`. `file://` is refused whatever the scope says when the command runs an HTTP client (`curl`, `wget` or the httpie family; `argument_reason` `unsupported-scheme`):
+  the client reads this machine's files. For any other program it is data and is not judged (the MCP probes pass a `file://` URI as a tool argument; a program outside the table can read any file whatever its words say). A URL with no host (`unix:///path`, `ftp://`) names no network host and is not judged. An IPv6 loopback literal is written in the scope as a `host` target
   with `match: "::1"` (the brackets are optional, `"[::1]"` also works) and is matched by the argument `http://[::1]:PORT/`; without that line the argument is `argv-out-of-scope`;
   a scheme-relative `//host` counts at the start of an argument or right after an `=`. It runs to the
   next white space, quote or comma, or to where the next URL starts, and a candidate that does not

@@ -1602,14 +1602,19 @@ class UrlSchemeGate(GateHelpers):
             self.assertEqual(refusal["reason"], "argv-out-of-scope", aimed)
         refusal = self.gate(["curl", "ftp://other.test/a"], "observe")
         self.assertEqual((refusal["reason"], refusal["argument"], refusal["argument_reason"]), ("argv-out-of-scope", "ftp://other.test/a", "out-of-scope"))
-        for fine in ("ftp://localhost/a", "sftp://localhost:2222/b", "ldap://localhost/dc=x", "see:ftp://localhost/a,ftp://localhost/b", "plain/text//with//slashes", "a=b", "mailto:jane@example.test", "C:/dir"):
+        for fine in ("ftp://localhost/a", "sftp://localhost/b", "ldap://localhost/dc=x", "see:ftp://localhost/a,ftp://localhost/b", "plain/text//with//slashes", "a=b", "mailto:jane@example.test", "C:/dir"):
             self.assertIsNone(self.gate([sys.executable, "-c", "pass", "--from-url", fine], "observe"), fine)
         for evil in ("ftp://localhost/a;ftp://other.test/b", "ftp://localhost/a,ftp://other.test/b", "ftp://localhost/a/ftp://other.test/b", "http://localhost/?next=sftp://other.test/b"):
             refusal = self.gate([sys.executable, "-c", "pass", evil], "observe")
             self.assertEqual((refusal or {}).get("reason"), "argv-out-of-scope", evil)
 
+    def test_a_file_url_is_data_for_a_program_that_is_no_http_client(self):          # the MCP probes pass a `file://` URI as a tool argument
+        self.assertIsNone(self.gate([sys.executable, "-c", "pass", "file:///tmp/x"], "observe"))
+        self.assertEqual(self.gate(["ssh", "demo-host", "curl file:///tmp/x"], "observe")["argument_reason"], "unsupported-scheme")
+        self.assertEqual(self.gate(["xh", "file:///tmp/x"], "observe")["argument_reason"], "unsupported-scheme")
+
     def test_a_file_url_is_refused(self):
-        for aimed in ("file:///etc/passwd", "FILE:///etc/x", "--url=file:///etc/x", "-xfile://localhost/etc/x", "file://localhost/etc/x"):
+        for aimed in ("file:///etc/passwd", "FILE:///tmp/x", "--url=file:///tmp/x", "-xfile://localhost/tmp/x", "file://localhost/tmp/x"):
             refusal = self.gate(["curl", aimed], "observe")
             self.assertEqual((refusal["reason"], refusal["argument_reason"]), ("argv-out-of-scope", "unsupported-scheme"), aimed)
 

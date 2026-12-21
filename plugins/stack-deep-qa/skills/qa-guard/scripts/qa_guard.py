@@ -472,15 +472,15 @@ _SCHEME_WORD_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*)://(.*)", re.DOTALL)
 _SCOPE_SCHEMES = ("http", "https", "ws", "wss")
 
 
-def _judged_candidate(candidate: str) -> Tuple[Optional[str], Optional[str]]:
+def _judged_candidate(candidate: str, client: bool) -> Tuple[Optional[str], Optional[str]]:
     """`(the text to judge, a refusal reason)` for one URL of the command line. A URL of another scheme (`ftp://`, `sftp://`, `ldap://`, `smb://`, ...) is judged by its host, as an `http://` URL
-    with the same host and port is; `file://` is refused (`unsupported-scheme`: it reads this machine's files, which no scope line covers); a URL with no host (`unix:///path`, `ftp://`) names
-    no network host and is not judged."""
+    with the same host and port is; `file://` is refused when the command names an HTTP client (`unsupported-scheme`: the client reads this machine's files, which no scope line covers) and is
+    data otherwise (the MCP probes pass one as a tool argument); a URL with no host (`unix:///path`, `ftp://`) names no network host and is not judged."""
     found = _SCHEME_WORD_RE.fullmatch(candidate)
     if found is None or found.group(1).lower() in _SCOPE_SCHEMES:
         return candidate, None
     if found.group(1).lower() == "file":
-        return None, "unsupported-scheme"
+        return None, ("unsupported-scheme" if client else None)
     rest = found.group(2)
     if not rest or rest[0] in "/?#":
         return None, None
@@ -505,10 +505,13 @@ def _gate(judge: Judge, cmd: Sequence[str], target: str, cls: str) -> Tuple[Opti
     if decision.verdict != "allow":
         return decision.to_json(), None
     own_proxy = _own_egress_proxy(judge.run_id)
+    client: Optional[bool] = None
     for index, candidate in _argv_targets(cmd):
         if candidate in own_proxy:               # the run's own proxy is infrastructure the wrapper started, not a target
             continue
-        judged, why = _judged_candidate(candidate)
+        if client is None and candidate[:5].lower() == "file:":
+            client = tools.names_http_client(cmd)
+        judged, why = _judged_candidate(candidate, bool(client))
         if why is not None:
             return {"verdict": "deny", "reason": "argv-out-of-scope", "argument": redact_text(candidate),
                     "argument_index": index, "argument_reason": why}, None

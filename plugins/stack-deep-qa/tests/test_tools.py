@@ -2451,7 +2451,7 @@ class HttpClients(unittest.TestCase):
                      ["wget", "--body-data=x", NOTES], ["wget", "--body-file", "f", NOTES], ["wget", "--method=OPTIONS", NOTES], ["wget", "--method"], ["wget", "--config=wgetrc", NOTES],
                      ["wget", "-e", "post_data=x", NOTES], ["wget", "-epost-data=x", NOTES], ["wget", "--execute", "method=PUT", NOTES], ["wget", "--post-d=x", NOTES],
                      ["http", "POST", NOTES], ["http", "PUT", NOTES], ["http", NOTES, "a=b"], ["http", "GET", NOTES, "a=b"], ["http", NOTES, "a:=1"], ["http", NOTES, "a=@f"], ["http", NOTES, "@f"],
-                     ["http", NOTES, "f@x.txt"], ["http", "--form", "DELETE", NOTES], ["https", "DELETE", "localhost:8080/notes/1"], ["xh", "PATCH", NOTES], ["httpie", "put", NOTES],
+                     ["http", NOTES, "f@upload"], ["http", "--form", "DELETE", NOTES], ["https", "DELETE", "localhost:8080/notes/1"], ["xh", "PATCH", NOTES], ["httpie", "put", NOTES],
                      ["http", "--raw=x", NOTES], ["http", "--unknown-flag", NOTES], ["http", "-a", "u:p", "POST", NOTES], ["xh", "post", NOTES]):
             self.assertEqual(required_class(argv), "mutate", argv)
         for argv in (["wget", NOTES], ["wget", "-q", "-O", "-", NOTES], ["wget", "--method=GET", NOTES], ["wget", "--method", "HEAD", NOTES], ["wget", "--spider", NOTES], ["wget", "-e", "robots=off", NOTES],
