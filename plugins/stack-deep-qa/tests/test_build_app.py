@@ -89,8 +89,9 @@ class Fake:
         self.remote_apks = [APK_NAME[framework]]
         self.remote_sha = hashlib.sha256(APK_BYTES).hexdigest()
         self.fetched = APK_BYTES
+        self.node_version = "v24.24.0"                    # what `node --version` answers on this machine (local build)
         self.facts = {"sdkmanager": "1", "java": 'openjdk version "17.0.21" 2026-10-20', "platforms": "android-35", "licences": "0", "free_kb": str(100 * 1024 * 1024),
-                      "node": "1", "flutter": "1"}
+                      "node": "1", "node_version": "v24.24.0", "flutter": "1"}
 
     # ---- build_app.RUNNER
     def runner(self, argv, *, env=None, cwd=None, timeout=None, input=None):
@@ -103,6 +104,8 @@ class Fake:
             return (0, "package: name='%s' versionCode='1'\n" % self.package, "") if self.package == APP else (0, BADGING.replace(APP, self.package), "")
         if argv[0].endswith("flutter") and "--version" in argv:
             return 0, self.flutter_json, ""
+        if argv[0] == "node" and argv[1:] == ["--version"]:
+            return (0, self.node_version + "\n", "") if self.node_version else (127, "", "node: not found")
         return 0, "", ""
 
     # ---- build_app.STEP
@@ -649,7 +652,7 @@ class Expo(Base):
     def test_build_json_holds_the_result_and_the_apk_is_a_copy_of_the_build_output(self):
         out, _err = self.build()
         result = self.result()
-        self.assertEqual(set(result), {"schema", "apk", "sha256", "package", "framework", "where", "dirty", "sdk", "jdk", "node", "warnings", "variant", "manager"})
+        self.assertEqual(set(result), {"schema", "apk", "sha256", "package", "framework", "where", "dirty", "sdk", "jdk", "node", "warnings", "variant", "manager", "node_version"})
         self.assertEqual(result["variant"], "release")
         self.assertEqual((result["apk"], result["package"], result["framework"], result["where"]), ("mobile/app.apk", APP, "expo", "local"))
         self.assertEqual(result["sha256"], hashlib.sha256(APK_BYTES).hexdigest())
@@ -1177,6 +1180,30 @@ class SelectingThePin(unittest.TestCase):
         lock["tools"]["pnpm-11"]["reads"] = reads_11
         return lock
 
+    def test_the_node_in_use_decides_among_the_pins_that_read_the_lockfile(self):
+        for node, declared, want in (((20, 11, 0), ("", ""), ("pnpm-10", "fallback", "")), ((20, 11, 0), ("pnpm", "9.15.9"), ("pnpm-10", "fallback", "")),
+                                     ((22, 12, 9), ("", ""), ("pnpm-10", "fallback", "")), ((22, 13, 0), ("", ""), ("pnpm-11", "fallback", "")),
+                                     ((18, 12, 0), ("pnpm", "10.4.0"), ("pnpm-10", "project-pin", "")), ((24, 24, 0), ("pnpm", "10.4.0"), ("pnpm-10", "project-pin", "")),
+                                     ((20, 11, 0), ("pnpm", "11.2.1"), ("", "", "needs Node")), ((18, 11, 9), ("", ""), ("", "", "needs Node")), ((16, 20, 2), ("pnpm", "10.1.0"), ("", "", "needs Node"))):
+            with self.subTest(node=node, declared=declared):
+                manager, error = build_app.select_pin(build_app.Manager("pnpm", ".", "pnpm-lock.yaml", "9.0", declared), LOCK, node)
+                self.assertEqual((manager.tool, manager.why), want[:2])
+                self.assertTrue(want[2] in error and (error != "" or want[2] == ""), error)
+                if error:
+                    self.assertIn("%d.%d.%d" % node, error)
+                else:
+                    self.assertEqual(manager.node, "%d.%d.%d" % node)
+
+    def test_without_a_known_node_nothing_is_held_against_a_pin(self):
+        manager, error = build_app.select_pin(build_app.Manager("pnpm", ".", "pnpm-lock.yaml", "9.0"), LOCK, None)
+        self.assertEqual((error, manager.tool, manager.node), ("", "pnpm-11", ""))
+
+    def test_the_node_version_text_is_read_from_node_version_output(self):
+        self.assertEqual(build_app.node_version_of("v20.11.0\n"), (20, 11, 0))
+        self.assertEqual(build_app.node_version_of("v22.13.1"), (22, 13, 1))
+        for text in ("", "node: not found", "garbage", "v20"):
+            self.assertIsNone(build_app.node_version_of(text), text)
+
     def test_the_project_pin_of_a_pinned_major_is_used(self):
         for declared, tool, why in ((("pnpm", "10.4.0"), "pnpm-10", "project-pin"), (("pnpm", "11.2.1"), "pnpm-11", "project-pin"),
                                     (("pnpm", "9.15.9"), "pnpm-11", "fallback"), (("pnpm", "12.0.1"), "pnpm-11", "fallback"), (("", ""), "pnpm-11", "fallback"),
@@ -1397,6 +1424,70 @@ class Managers(Base):
         result = self.result()
         self.assertEqual((result["manager"], result["manager_version"], result["manager_why"]), ("pnpm", LOCK["tools"]["pnpm-11"]["version"], "fallback"))
 
+    def test_node_20_with_no_package_manager_field_falls_back_to_pnpm_10_with_a_warn_naming_both_versions(self):
+        self.use_tree("pnpm")
+        self.fake.node_version = "v20.11.0"                                                         # pnpm 11 needs Node >= 22.13: only the 10 pin is usable
+        bin_10 = self.install_manager("pnpm-10")
+        text = self.preflight()
+        warn = self.package_manager_lines(text, "WARN")
+        self.assertEqual(len(warn), 1, text)
+        for needle in ("20.11.0", LOCK["tools"]["pnpm-11"]["version"], LOCK["tools"]["pnpm-11"]["node_min"], LOCK["tools"]["pnpm-10"]["version"]):
+            self.assertIn(needle, warn[0])
+        self.assertEqual(self.package_manager_lines(text, "FAIL"), [], text)
+        self.build()
+        self.assertEqual(self.fake.step_envs[0]["PATH"].split(os.pathsep)[0], str(bin_10))
+        result = self.result()
+        self.assertEqual((result["manager_version"], result["manager_why"], result["node_version"]), (LOCK["tools"]["pnpm-10"]["version"], "fallback", "20.11.0"))
+
+    def test_node_20_with_pnpm_11_named_by_the_project_is_a_fail_row_and_exit_4_before_anything_is_copied(self):
+        self.use_tree("pnpm", field="pnpm@11.2.1")
+        self.fake.node_version = "v20.11.0"
+        self.install_manager("pnpm-10")
+        self.install_manager("pnpm-11")
+        code, _out, err = self.main("build-android-debug", "--run", self.run_id)
+        self.assertEqual(code, 4, err)
+        fail = self.package_manager_lines(err, "FAIL")
+        self.assertEqual(len(fail), 1, err)
+        for needle in ("20.11.0", LOCK["tools"]["pnpm-11"]["version"], "pnpm@11.2.1", LOCK["tools"]["pnpm-11"]["node_min"]):
+            self.assertIn(needle, fail[0])
+        self.assertEqual(self.fake.steps(), [])
+        self.assertEqual([e for e in self.fake.timeline if e[0] == "pipe"], [])
+
+    def test_a_node_no_pin_runs_on_is_a_fail_row_and_exit_4(self):
+        self.use_tree("pnpm")
+        self.fake.node_version = "v16.20.2"
+        self.install_manager("pnpm-10")
+        self.install_manager("pnpm-11")
+        code, _out, err = self.main("build-android-debug", "--run", self.run_id)
+        self.assertEqual(code, 4, err)
+        fail = self.package_manager_lines(err, "FAIL")
+        self.assertEqual(len(fail), 1, err)
+        for needle in ("16.20.2", LOCK["tools"]["pnpm-10"]["version"], LOCK["tools"]["pnpm-10"]["node_min"], LOCK["tools"]["pnpm-11"]["version"], LOCK["tools"]["pnpm-11"]["node_min"]):
+            self.assertIn(needle, fail[0])
+        self.assertEqual(self.fake.steps(), [])
+
+    def test_node_24_keeps_the_choices_and_the_record_names_the_node(self):
+        self.use_tree("pnpm")
+        self.install_manager("pnpm-10")
+        self.install_manager("pnpm-11")
+        for field, tool, why in ((None, "pnpm-11", "fallback"), ("pnpm@10.4.0", "pnpm-10", "project-pin"), ("pnpm@11.2.1", "pnpm-11", "project-pin")):
+            with self.subTest(field=field):
+                manifest = {"name": "demo", "dependencies": {"expo": "58.1.2"}}
+                self.put("package.json", json.dumps({**manifest, "packageManager": field} if field else manifest))
+                self.commit()
+                self.build()
+                result = self.result()
+                self.assertEqual((result["manager_version"], result["manager_why"], result["node_version"]), (LOCK["tools"][tool]["version"], why, "24.24.0"))
+
+    def test_an_unreadable_node_version_does_not_stop_a_build_and_is_not_recorded(self):
+        self.use_tree("pnpm")
+        self.fake.node_version = ""                                                                 # `node --version` fails: nothing to compare, the newest pin is used
+        self.install_manager("pnpm-11")
+        self.build()
+        result = self.result()
+        self.assertEqual(result["manager_version"], LOCK["tools"]["pnpm-11"]["version"])
+        self.assertNotIn("node_version", result)
+
     def test_a_missing_pin_of_the_chosen_major_names_that_pins_install_command(self):
         self.use_tree("pnpm", field="pnpm@10.4.0")
         self.install_manager("pnpm-11")                                                            # the other major is there; the project's is not
@@ -1568,6 +1659,17 @@ class ManagersOnALease(Base):
         self.assertIn("-pm", scripts[-1])                                                                  # removed with the copy
         self.assertEqual(self.result()["manager"], "yarn")
 
+    def test_the_node_version_is_read_on_the_lease_and_chooses_the_pin(self):
+        self.use_tree("pnpm")
+        self.fake.facts = {**self.fake.facts, "node_version": "v20.11.0"}                          # what the lease's own `node --version` says (the pinned Node is 24: this is the fake's word)
+        code, _out, err = self.main("build-android-debug", "--run", self.run_id, "--where", "lease:lease-one")
+        self.assertEqual(code, 0, err)
+        scripts = self.fake.ssh_scripts()
+        self.assertTrue([s for s in scripts if "node --version" in s])                              # asked where the build runs
+        self.assertTrue([s for s in scripts if "pnpm install" in s and "tools/pnpm-10/" in s], scripts)
+        result = self.result()
+        self.assertEqual((result["manager_version"], result["manager_why"], result["node_version"]), (LOCK["tools"]["pnpm-10"]["version"], "fallback", "20.11.0"))
+
     def test_a_lease_without_the_pinned_manager_fails_the_preflight_and_copies_nothing(self):
         self.use_tree("pnpm")
         self.fake.remote_codes["tools/pnpm-11/"] = 1
@@ -1680,7 +1782,7 @@ class RemoteFlutter(Base):
         build = next(script for script in scripts if "build apk" in script)
         self.assertIn("FLUTTER_SUPPRESS_ANALYTICS=true", build)
         self.assertIn("flutter --suppress-analytics build apk --debug", build)
-        probe = next(script for script in scripts if "--version" in script)
+        probe = next(script for script in scripts if "flutter --suppress-analytics --version" in script)      # not the preflight facts, which also ask `node --version`
         self.assertIn("FLUTTER_SUPPRESS_ANALYTICS=true", probe)
         self.assertIn("flutter --suppress-analytics --version --machine", probe)
         self.assertFalse([script for script in scripts if "--disable-analytics" in script])

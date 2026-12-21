@@ -1005,6 +1005,28 @@ class IosBuild(Base):
         self.assertTrue([text for text in self.mac.removed if folder + "-pm" in text])                                              # the store goes with the copy
         self.assertEqual([name for name in lease.MAC_TOOLS if name.startswith(("pnpm", "yarn"))], ["pnpm-10", "pnpm-11", "yarn"])
 
+    def test_the_macs_node_version_is_read_through_the_fake_and_chooses_the_pin(self):
+        managers = FIXTURES / "android" / "managers"
+        self.use_lockfile("pnpm-lock.yaml", (managers / "pnpm/pnpm-lock.yaml").read_text(encoding="utf-8"))
+        self.mac.facts += "node_version=v20.11.0\n"                                              # `node --version` as the Mac's step PATH answers it
+        out, _err = self.build()
+        self.assertTrue([text for text in self.scripts() if "node --version" in text])          # asked on the Mac, not here
+        pinned = provision.load_lock()["tools"]["pnpm-10"]
+        self.assertIn('tools/pnpm-10/%s/node_modules/.bin:' % pinned["version"], self.steps()[0])
+        record = json.loads(out)
+        self.assertEqual((record["manager_version"], record["manager_why"], record["node_version"]), (pinned["version"], "fallback", "20.11.0"))
+
+    def test_a_mac_with_node_20_and_a_project_that_names_pnpm_11_fails_the_preflight_before_anything_is_copied(self):
+        managers = FIXTURES / "android" / "managers"
+        self.use_lockfile("pnpm-lock.yaml", (managers / "pnpm/pnpm-lock.yaml").read_text(encoding="utf-8"))
+        self.mac.package_json = json.dumps({"name": "acme-shop", "packageManager": "pnpm@11.2.1"})
+        self.mac.facts += "node_version=v20.11.0\n"
+        _out, err = self.build(expect=4)
+        self.assertIn("FAIL package manager", err)
+        self.assertIn("20.11.0", err)
+        self.assertIn(provision.load_lock()["tools"]["pnpm-11"]["version"], err)
+        self.assertEqual([e for e in self.mac.timeline if e[0] == "pipe"], [])
+
     def test_a_project_that_names_pnpm_10_gets_the_10_pin_on_the_mac_with_pnpm_10_switches(self):
         managers = FIXTURES / "android" / "managers"
         self.use_lockfile("pnpm-lock.yaml", (managers / "pnpm/pnpm-lock.yaml").read_text(encoding="utf-8"))

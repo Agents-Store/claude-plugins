@@ -2308,6 +2308,16 @@ class PackageManagerPins(unittest.TestCase):
             self.assertTrue(all(isinstance(v, str) and re.fullmatch(r"\d+\.\d+", v) for v in tools[name]["reads"]))
         self.assertNotIn("reads", tools["yarn"])
 
+    def test_each_pnpm_records_the_minimum_node_its_version_declares(self):
+        tools = provision.load_lock()["tools"]
+        self.assertEqual((tools["pnpm-10"]["node_min"], tools["pnpm-11"]["node_min"]), ("18.12", "22.13"))                 # the `engines.node` of each version in the registry
+        for name in ("pnpm-10", "pnpm-11"):
+            entry = tools[name]
+            document = json.loads((provision.SKILL_DIR / entry["lockfile"] / "package-lock.json").read_text())
+            self.assertEqual(document["packages"]["node_modules/pnpm"]["engines"]["node"], ">=" + entry["node_min"], name)   # the committed lockfile says the same
+            self.assertRegex(entry["node_min"], r"^\d+\.\d+(\.\d+)?$")
+        self.assertNotIn("node_min", tools["yarn"])
+
     def test_the_two_pnpm_majors_install_side_by_side_and_neither_has_an_install_script(self):
         tools = provision.load_lock()["tools"]
         self.assertEqual([tools[n]["version"].split(".")[0] for n in ("pnpm-10", "pnpm-11")], ["10", "11"])
