@@ -443,14 +443,17 @@ def cmd_status(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
     info["tunnels_alive"] = [kvm.process_state(pid, macssh.is_our_tunnel if dev.backend == "mac-ssh" else kvm.is_our_tunnel) == "ours" for pid in dev.tunnels]
     if dev.backend == "mac-ssh":
         host, config = _mac(root, args.run, dev, environ)
-        mine = [sim for sim in macssh.list_simulators(host, environ, config) if sim.udid == dev.udid]
-        info["simulator_state"] = mine[0].state if mine else "unknown"
+        try:
+            mine = [sim for sim in macssh.list_simulators(host, environ, config) if sim.udid == dev.udid]
+            info["simulator_state"] = mine[0].state if mine else "unknown"
+        except Stop:
+            info["simulator_state"] = "unknown"                     # the Mac did not answer: nobody could ask, and `status` still shows the rest
         info["adb_state"] = "none (an iOS simulator has no adb)"
         if dev.hop is not None:
             try:
                 info["hop_alive"] = macssh.hop_alive(host, args.run, environ, config)
             except Stop:
-                info["hop_alive"] = "unknown"                       # the Mac did not answer: that is not "the hop is down", and `status` still shows the rest
+                info["hop_alive"] = "unknown"                       # the Mac did not answer: that is not "the hop is down"
     elif dev.backend == "remote-kvm" and not kvm.tunnel_alive(dev.tunnels):
         info["adb_state"] = "tunnel-down"
     else:

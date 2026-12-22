@@ -1653,6 +1653,10 @@ class FixRoundDocs(unittest.TestCase):                                         #
         self.assertIn("releases it on every exit path", learnings)
         self.assertNotIn("it first probes `scanner.lock`", learnings)
 
+    def test_status_of_a_silent_mac_is_documented_as_unknown_for_both_fields(self):      # review T9, Important 2
+        text = flat(PLUGIN / "skills/mobile-qa/references/ios-mac.md")
+        self.assertIn('A Mac that answers nothing also gives `simulator_state: "unknown"`', text)
+
     def test_the_docs_sweep_of_the_fix_round_is_in_place(self):                      # plan 6, task 11 fix T9: each sentence names the gap it closes
         skills = PLUGIN / "skills"
         text = {name: flat(skills / name) for name in (

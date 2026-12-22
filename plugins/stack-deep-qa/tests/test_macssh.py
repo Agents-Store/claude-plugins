@@ -116,6 +116,7 @@ class Mac:
         self.devices_text = devices_text
         self.booted = set()
         self.codes = {}                          # a marker in a remote line -> its exit code
+        self.unreachable = False                 # True: every ssh call fails with 255
         self.listening = set()
         self.gateway = False
         self.no_listener = False
@@ -168,6 +169,8 @@ class Mac:
         return 0, "", ""
 
     def ssh(self, argv, stdin):
+        if self.unreachable:                                             # a Mac that does not answer any ssh call at all (ssh says 255)
+            return 255, "", "ssh: connect to host %s port 22: Operation timed out" % LEASED
         remote = argv[-1]
         if stdin is not None:
             self.stdin_of.append(stdin)
@@ -2156,6 +2159,19 @@ class HopDevice(HopBase):
         self.assertEqual(info["hop_alive"], "unknown")                                                   # not False: the hop may be fine, the Mac did not answer
         os.unlink(str(self.mac.state / "alive_255"))
         self.assertIs(self.status()["hop_alive"], True)
+
+    def test_status_of_a_mac_that_answers_nothing_survives_every_call_it_makes(self):         # review T9, Important 2: the realistic unreachable Mac fails list_simulators first
+        self.hop_up_cli()
+        self.mac.unreachable = True
+        info = self.status()
+        self.assertEqual(info["hop_alive"], "unknown")
+        self.assertEqual(info["simulator_state"], "unknown")                                   # not "Shutdown": nobody could ask
+        self.assertEqual(info["backend"], "mac-ssh")
+        self.assertIn("tunnels_alive", info)
+        self.mac.unreachable = False
+        info = self.status()
+        self.assertIs(info["hop_alive"], True)
+        self.assertEqual(info["simulator_state"], "Booted")
 
     def test_status_reports_hop_alive_and_device_json_holds_no_address_or_login(self):
         self.hop_up_cli()
