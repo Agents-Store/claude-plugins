@@ -15,6 +15,9 @@ Rules this module keeps:
   step that fixes it (`xcodebuild -downloadPlatform iOS`, which belongs to the prepare step of a Mac lease). `simctl create` is UNVERIFIED and never used.
 - **The simulator shares the Mac's network**, so `localhost` on it is the Mac. The only thing that reaches back to this machine is one `ssh -N` with an `-R 127.0.0.1:P:127.0.0.1:P` for each
   published sandbox port P (`Host.tunnel(ports, adb=False)`), and each of them must listen on the Mac's loopback address only (`check_listeners`).
+- **A sandbox on a Docker-host lease is reached by the Mac, never by this machine** (`hop_up`): the Mac makes its own ed25519 key, `remote.py authorize-hop` puts the public half on the lease as ONE restricted line, and one `ssh -N -f -L 127.0.0.1:P:127.0.0.1:P`
+  runs ON THE MAC (the host key of the lease pinned, only the hop key, no agent). The only listener is on the Mac's loopback; this machine opens no tunnel and no socket. Every script that holds the lease's address or login goes to the Mac on standard input; the key stays in the
+  Mac's folder `deepqa-hop-<run>` (mode 0700). `hop_down` kills that one ssh (recorded pid, command line checked), removes the folder and runs `revoke-hop`.
 - Paths on the Mac are relative to the login's home (the folder an ssh command starts in), so the login's name is never on a command line, in the ledger or in a file here.
 - The Mac is used and never shown: no message, file or ledger entry holds its address or login, and the text an ssh command printed is never repeated.
 """
@@ -39,6 +42,7 @@ for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
     if str(_folder) not in sys.path:
         sys.path.insert(0, str(_folder))
 
+import cmdkit  # noqa: E402
 from cmdkit import Stop  # noqa: E402
 import cmdline  # noqa: E402
 import common  # noqa: E402
@@ -47,6 +51,7 @@ import devstate  # noqa: E402
 import kvm  # noqa: E402
 import lease  # noqa: E402
 import provision  # noqa: E402
+import remote as remote_mod  # noqa: E402
 import tools as guard_tools  # noqa: E402
 
 ENV_VAR = "DEEP_QA_MAC_SSH"
@@ -63,6 +68,13 @@ LIST_TIMEOUT_S = 60.0
 LISTEN_WAIT_S = 15.0
 LISTEN_POLL_S = 1.0
 TUNNEL_WAIT_S = 30.0
+HOP_FOLDER = "deepqa-hop-%s"                         # the hop's folder on the Mac: its own key, the lease's host key line, the address and login, the ssh's pid; mode 0700, removed by `down`
+HOP_SSH_PORT = 22                                   # the lease's ssh port (`lease.ssh_options` names no other)
+HOP_REACH_S = 10                                    # `nc -z -w`: the Mac's own look at the lease's ssh port
+HOP_START_CODE, HOP_PID_CODE = 71, 72               # the exit codes of the start script
+HOP_KEY_TYPES = re.compile(r"(?:ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(?:256|384|521))", re.ASCII)
+HOP_KEY_BLOB = re.compile(r"[A-Za-z0-9+/]{16,2048}={0,2}", re.ASCII)
+MAX_HOP_HOST_KEYS = 8
 FOLDER = "deepqa-ios-%s"                            # the run's folder on the Mac: the built `.app` and the screenshots, removed by `down`
 MAESTRO_FOLDER = "deepqa-maestro-%s-%d"             # one Maestro run's work folder on the Mac
 FETCH_LIMIT = 256 * 1024 ** 2
@@ -400,28 +412,29 @@ def parse_listeners(text: str) -> Dict[int, List[str]]:
     return found
 
 
-def check_listeners(host: kvm.Host, ports: Sequence[int], environ: Mapping[str, str], config: Optional[str] = None, alive: Optional[Callable[[], bool]] = None) -> None:
+def check_listeners(host: kvm.Host, ports: Sequence[int], environ: Mapping[str, str], config: Optional[str] = None, alive: Optional[Callable[[], bool]] = None, hop: bool = False) -> None:
     """Each `-R` port must listen on the Mac's loopback address only (a sshd with `GatewayPorts` would open it to the Mac's network). ssh asks for the remote forwards after it connects, so a
     port that is not listening yet is waited for (`LISTEN_WAIT_S`), unless the tunnel's process ended meanwhile (`alive` says so: the wait is then pointless); a listener on any other
-    address fails at once."""
+    address fails at once. With `hop` the ports are the ones of the Mac's own ssh to the Docker host (`-L`), and the messages say so."""
     if not ports:
         return
+    what = "the hop's ssh" if hop else "the ssh tunnel"
     deadline = kvm.CLOCK() + LISTEN_WAIT_S
     while True:
         if alive is not None and not alive():
-            raise Stop(4, "the ssh tunnel ended before it was ready (a forward was refused or the login failed)")
+            raise Stop(4, "%s ended before it was ready (a forward was refused or the login failed)" % what)
         code, out = remote_run(host, ["netstat", "-an", "-p", "tcp"], environ, 30.0, config)
         if code != 0:
-            raise Stop(4, "the listeners on the Mac could not be read (netstat exit %d): the tunnel's ports are not proven to be loopback only" % code)
+            raise Stop(4, "the listeners on the Mac could not be read (netstat exit %d): the ports of %s are not proven to be loopback only" % (code, what))
         listening = parse_listeners(out)
         for port in ports:
             if any(address not in (LOOPBACK, "::1") for address in listening.get(port, ())):
-                raise Stop(4, "port %d listens beyond the Mac's loopback address (sshd GatewayPorts is on): the tunnel is torn down" % port)
+                raise Stop(4, ("port %d listens beyond the Mac's loopback address: the hop is torn down" % port) if hop else "port %d listens beyond the Mac's loopback address (sshd GatewayPorts is on): the tunnel is torn down" % port)
         absent = [port for port in ports if port not in listening]
         if not absent:
             return
         if kvm.CLOCK() >= deadline:
-            raise Stop(4, "port %d is not listening on the Mac after the tunnel opened" % absent[0])
+            raise Stop(4, "port %d is not listening on the Mac after %s opened" % (absent[0], "the hop's ssh" if hop else "the tunnel"))
         kvm.SLEEP(LISTEN_POLL_S)
 
 
@@ -444,6 +457,177 @@ def start_tunnel(host: kvm.Host, ports: Sequence[int], environ: Mapping[str, str
         kvm.stop_process(pid, is_our_tunnel)
         raise
     return pid
+
+
+# ---------------------------------------------------------------- the hop: the Mac dials the Docker host that runs the sandbox (plan 6, B7)
+
+def lease_host_keys(known_hosts: str, address: str) -> List[str]:
+    """The lease's host keys as lines of a known-hosts file for the Mac (`<address> <type> <key>`), read from the lease's own private known-hosts file (its names are hashed): only an ed25519, ecdsa or rsa key of plain base64. Stop 4 for none: the
+    controller has not reached that machine yet, so there is no host key to pin."""
+    found: List[str] = []
+    try:
+        with open(known_hosts, "r", encoding="utf-8", errors="replace") as handle:
+            lines = handle.read(1024 * 1024).splitlines()
+    except OSError:
+        lines = []
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 3 or parts[0].startswith(("@", "#")):
+            continue
+        if HOP_KEY_TYPES.fullmatch(parts[1]) is None or HOP_KEY_BLOB.fullmatch(parts[2]) is None:
+            continue
+        entry = "%s %s %s" % (address, parts[1], parts[2])
+        if entry not in found and len(found) < MAX_HOP_HOST_KEYS:
+            found.append(entry)
+    if not found:
+        raise Stop(4, "no host key of the Docker host is known here yet: reach the machine once (remote.py push or status) before the Mac is sent to it")
+    return found
+
+
+def _hop_head(run_id: str, step: str) -> str:
+    if _RUN_RE.fullmatch(run_id) is None:
+        raise ValueError("invalid run id")
+    return "# deepqa-hop %s\nset -eu\numask 077\ncd \"$HOME\"\nD=%s\n" % (step, HOP_FOLDER % run_id)
+
+
+def hop_reach_script(address: str) -> str:
+    """The Mac's own look at the lease's ssh port (`nc -z`): it runs before anything is authorized, so a Mac that cannot reach the machine leaves nothing behind. The address is in the text of a script on standard input, never in an argument."""
+    return "# deepqa-hop reach\nnc -z -w %d %s %d </dev/null >/dev/null 2>&1\n" % (HOP_REACH_S, shlex.quote(address), HOP_SSH_PORT)
+
+
+# What the Mac does with a pid: it is ours only when its command line is an ssh with the hop's own key and a loopback forward, so a pid that another program reuses is never signalled. The pids are the recorded one and every process of this
+# user whose command line holds the hop key's path (an ssh that started but whose pid was not written down is found that way).
+_HOP_IS_OURS = ('is_ours() { local c; c=$(ps -ww -p "$1" -o command= 2>/dev/null </dev/null) || return 1; case "${c%% *}" in ssh|*/ssh) ;; *) return 1 ;; esac; '
+                'case "$c" in *" -i $HOME/$D/key "*) ;; *) return 1 ;; esac; case "$c" in *" -L 127.0.0.1:"*) return 0 ;; esac; return 1; }\n')
+_HOP_PIDS = 'pids=$(cat "$D/pid" 2>/dev/null; pgrep -u "$(id -u)" -f -- "$HOME/$D/key" 2>/dev/null </dev/null || true)\n'
+_HOP_STOP_OURS = ('for p in $pids; do case "$p" in ""|*[!0-9]*) continue ;; esac; if is_ours "$p"; then kill "$p" 2>/dev/null; fi; done\n'
+                  'n=0; while [ "$n" -lt 5 ]; do any=0; for p in $pids; do case "$p" in ""|*[!0-9]*) continue ;; esac; if is_ours "$p"; then any=1; fi; done; [ "$any" = 0 ] && break; sleep 1; n=$((n+1)); done\n'
+                  'for p in $pids; do case "$p" in ""|*[!0-9]*) continue ;; esac; if is_ours "$p"; then kill -9 "$p" 2>/dev/null; fi; done\n')
+
+
+def hop_keygen_script(run_id: str) -> str:
+    """Make the hop's folder (0700) and the Mac's own ed25519 key in it; only the public line is printed. A hop folder that an earlier run left is cleaned first (its ssh is stopped only when it is ours)."""
+    return (_hop_head(run_id, "keygen").replace("set -eu\n", "set -u\n") + _HOP_IS_OURS + _HOP_PIDS + _HOP_STOP_OURS + 'set -e\nrm -rf -- "$D"\nmkdir -m 700 "$D"\n'
+            'ssh-keygen -q -t ed25519 -N "" -C "$D" -f "$D/key" </dev/null >/dev/null 2>&1\ncat "$D/key.pub"\n')
+
+
+def hop_target_script(run_id: str, address: str, login: str, host_keys: Sequence[str]) -> str:
+    """Put the lease's address, login and host key lines into the hop's folder (mode 0600), for the start script to read."""
+    lines = "".join("printf '%%s\\n' %s >> \"$D/known_hosts\"\n" % shlex.quote(line) for line in host_keys)
+    return (_hop_head(run_id, "target") + "printf '%%s\\n' %s > \"$D/address\"\nprintf '%%s\\n' %s > \"$D/login\"\n: > \"$D/known_hosts\"\n" % (shlex.quote(address), shlex.quote(login)) + lines)
+
+
+def hop_start_script(run_id: str, ports: Sequence[int]) -> str:
+    """ONE `ssh -N -f` with a `-L 127.0.0.1:P:127.0.0.1:P` per port, on the Mac: the lease's host key pinned (`StrictHostKeyChecking=yes`, the folder's known-hosts file), only the hop's key, no agent, no configuration file, a forward that fails ends it. Its pid (found
+    by the hop key's path in the command line, exactly one) is written to the folder. Exit 71: ssh did not start; 72: its process was not found."""
+    forwards = " ".join("-L 127.0.0.1:%d:127.0.0.1:%d" % (port, port) for port in sorted(ports))
+    options = ("-N -f -F /dev/null -o ExitOnForwardFailure=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o \"UserKnownHostsFile=$HOME/$D/known_hosts\" -o IdentitiesOnly=yes "
+               "-o IdentityAgent=none -o GatewayPorts=no -o ConnectTimeout=15 -o ServerAliveInterval=15 -o LogLevel=ERROR -i \"$HOME/$D/key\" -l \"$login\"")
+    pid_part = ('pids=$(pgrep -u "$(id -u)" -f -- "$HOME/$D/key" </dev/null) || exit %d\n'
+                'case "$pids" in ""|*[!0-9]*) exit %d ;; esac\n'
+                'printf "%%s\\n" "$pids" > "$D/pid"\n') % (HOP_PID_CODE, HOP_PID_CODE)
+    return (_hop_head(run_id, "start") + 'address=$(cat "$D/address"); login=$(cat "$D/login")\n'
+            + 'ssh %s %s -- "$address" </dev/null || exit %d\n' % (options, forwards, HOP_START_CODE) + pid_part)
+
+
+def hop_alive_script(run_id: str) -> str:
+    """Exit 0 when the hop's recorded pid is an ssh of ours (see `_HOP_IS_OURS`), 1 when it is not."""
+    return (_hop_head(run_id, "alive").replace("set -eu\n", "set -u\n") + _HOP_IS_OURS
+            + 'p=$(cat "$D/pid" 2>/dev/null) || exit 1\ncase "$p" in ""|*[!0-9]*) exit 1 ;; esac\nis_ours "$p"\n')
+
+
+def hop_stop_script(run_id: str) -> str:
+    """Stop the hop's ssh when it is ours (TERM, then KILL after five seconds), then remove the folder with its key, address and login. A pid that is not ours is left alone."""
+    return (_hop_head(run_id, "stop").replace("set -eu\n", "set -u\n") + _HOP_IS_OURS + _HOP_PIDS + _HOP_STOP_OURS + 'rm -rf -- "$D"\n[ ! -e "$D" ]\n')
+
+
+def hop_alive(host: kvm.Host, run_id: str, environ: Mapping[str, str], config: Optional[str] = None) -> bool:
+    """Whether the hop's ssh on the Mac is still ours and running (`status` shows it)."""
+    code, _out = remote_script(host, hop_alive_script(run_id), environ, SSH_TIMEOUT_S, config)
+    if code == 0:
+        return True
+    if code == 1:
+        return False
+    raise ssh_failure("the check of the hop's ssh", code)
+
+
+def hop_manual_step(lease_id: str, remote_run: str) -> str:
+    """What to do when the key line could not be removed from the Docker host: the one line, found by its marker (a name, no address); it also dies with the machine."""
+    return ("remove the line that ends in `%s` from ~/.ssh/authorized_keys on the Docker host, or run `remote.py revoke-hop --lease %s --run %s`; the line also dies with the machine"
+            % (remote_mod.hop_marker(remote_run, lease_id), lease_id, remote_run))
+
+
+def hop_down(root: Path, run_id: str, host: kvm.Host, lease_id: str, remote_run: str, environ: Mapping[str, str], config: Optional[str] = None) -> List[str]:
+    """Take the hop away: stop its ssh on the Mac and remove its folder, then `revoke-hop` on the Docker host (a lease whose record says it is deleted has no line left to remove). Every step is tried; the list holds one plain sentence for each that failed
+    (names only, never the address or the login)."""
+    problems: List[str] = []
+    try:
+        code, _out = remote_script(host, hop_stop_script(run_id), environ, SSH_TIMEOUT_S + 15.0, config)
+        if code != 0:
+            problems.append("the hop's ssh or its folder on the Mac could not be removed (exit %d)" % code)
+    except Stop:
+        problems.append("the hop's ssh or its folder on the Mac could not be removed")
+    try:
+        rec = lease.get_record(Path(root), lease_id, need_server=True)
+        if not rec.get("deleted_at"):
+            remote_mod.revoke_hop(Path(root), rec, environ, remote_run)
+    except Stop as exc:
+        problems.append("the hop's key line was not removed from the Docker host (%s): %s" % ("no such lease" if exc.code == 2 else "the machine did not answer", hop_manual_step(lease_id, remote_run)))
+    return problems
+
+
+def hop_up(root: Path, run_id: str, host: kvm.Host, rec: Mapping[str, Any], remote_run: str, ports: Sequence[int], environ: Mapping[str, str], config: Optional[str] = None) -> None:
+    """Make the Mac dial the Docker host `rec` and forward `ports` to its loopback. Order: the Mac looks at the lease's ssh port (exit 4 "the Mac cannot reach the Docker host's ssh port", nothing authorized); the Mac makes its key; `remote.authorize_hop` puts the
+    public half on the lease; the host key, address and login go into the Mac's folder; one `ssh -N -f` starts on the Mac; every port must listen on the Mac's loopback only. Any later failure takes it all away again (`hop_down`) and is raised."""
+    if not ports:
+        raise Stop(4, "there is no sandbox port to reach")
+    facts = lease.ssh_facts(rec, environ, root)
+    code, _out = remote_script(host, hop_reach_script(facts["address"]), environ, HOP_REACH_S + 30.0, config)
+    if code == 255:
+        raise ssh_failure("the Mac's look at the Docker host's ssh port", code)
+    if code != 0:
+        raise Stop(4, "the Mac cannot reach the Docker host's ssh port")
+    code, out = remote_script(host, hop_keygen_script(run_id), environ, SSH_TIMEOUT_S, config)
+    if code != 0:
+        raise ssh_failure("making the hop's key on the Mac", code)
+    try:
+        blob = remote_mod.parse_hop_key(out)
+    except Stop:
+        _clean_hop(root, run_id, host, str(rec["id"]), remote_run, environ, config, authorized=False)
+        raise Stop(4, "the Mac made no usable ed25519 key") from None
+    authorized = False
+    try:
+        remote_mod.authorize_hop(Path(root), rec, environ, remote_run, list(ports), blob)
+        authorized = True
+        keys = lease_host_keys(facts["known_hosts"], facts["address"])
+        code, _out = remote_script(host, hop_target_script(run_id, facts["address"], facts["user"], keys), environ, SSH_TIMEOUT_S, config)
+        if code != 0:
+            raise ssh_failure("putting the Docker host's host key on the Mac", code)
+        code, _out = remote_script(host, hop_start_script(run_id, ports), environ, SSH_TIMEOUT_S + 30.0, config)
+        if code == HOP_START_CODE:
+            raise Stop(4, "the Mac's ssh to the Docker host did not start (the host key, the key or a forward was refused)")
+        if code == HOP_PID_CODE:
+            raise Stop(4, "the Mac's ssh to the Docker host started but its process was not found")
+        if code != 0:
+            raise ssh_failure("starting the hop's ssh on the Mac", code)
+        check_listeners(host, ports, environ, config, alive=lambda: hop_alive(host, run_id, environ, config), hop=True)
+    except BaseException:
+        _clean_hop(root, run_id, host, str(rec["id"]), remote_run, environ, config, authorized=authorized)
+        raise
+
+
+def _clean_hop(root: Path, run_id: str, host: kvm.Host, lease_id: str, remote_run: str, environ: Mapping[str, str], config: Optional[str], *, authorized: bool) -> None:
+    """After a failed `hop_up`: the Mac's side always, the lease's line when it was written; a step that fails is a warning with the one manual step."""
+    try:
+        problems = hop_down(root, run_id, host, lease_id, remote_run, environ, config) if authorized else []
+        if not authorized:
+            code, _out = remote_script(host, hop_stop_script(run_id), environ, SSH_TIMEOUT_S + 15.0, config)
+            if code != 0:
+                problems.append("the hop's folder on the Mac could not be removed (exit %d)" % code)
+    except Stop:
+        problems = ["the hop could not be taken away again"]
+    for problem in problems:
+        cmdkit.warn("hop: %s" % problem)
 
 
 # ---------------------------------------------------------------- what comes back from the Mac
