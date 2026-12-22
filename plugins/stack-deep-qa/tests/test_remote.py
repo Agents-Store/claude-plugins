@@ -2110,6 +2110,25 @@ class Pull(RemoteBase):
         self.assertEqual(seen, plain)                                                                       # the second copy too
         self.assertFalse(os.path.lexists(str(self.pulled(run).parent / (run + ".2") / "web/project/node_modules")))
 
+    def test_every_numbered_copy_leaves_the_runs_secrets_folder_out(self):                           # plan 6, B5 with T6: the role tokens of a login never reach `<run>`, `<run>.2` or a later copy
+        run, folder = self.make_remote_run()
+        (folder / "secrets").mkdir()
+        os.chmod(str(folder / "secrets"), 0o700)
+        (folder / "secrets/role-tokens.env").write_text("QA_ALICE_TOKEN=stored-jwt-value-0002\n")
+        (folder / "evidence/secrets").mkdir()                                                       # a folder that merely has the name elsewhere is a result
+        (folder / "evidence/secrets/note.txt").write_text("kept\n")
+        parent = self.pulled(run).parent
+        for name in (run, run + ".2", run + ".3"):
+            done = self.numbered(run)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(json.loads(done.stdout)["left_out"], ["secrets"])
+            copy = parent / name
+            self.assertTrue(copy.is_dir(), name)
+            self.assertFalse(os.path.lexists(str(copy / "secrets")), name)
+            self.assertEqual((copy / "evidence/secrets/note.txt").read_text(), "kept\n")
+            self.assertNotIn("stored-jwt-value-0002", "".join(p.read_text() for p in copy.rglob("*") if p.is_file()))
+            self.assertNotIn("stored-jwt-value-0002", done.stdout + done.stderr)
+
     def test_a_numbered_pull_moves_on_when_another_pull_took_its_number_meanwhile(self):
         run, _folder = self.make_remote_run()
         self.assertEqual(self.numbered(run).returncode, 0)
