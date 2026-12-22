@@ -1044,6 +1044,9 @@
         "id": "@modelcontextprotocol/inspector",
         "pinned": "2.19.0"
       },
+      "requires": [
+        "node"
+      ],
       "lockfile": "assets/npm/inspector",
       "npm_scripts": false,
       "packages": {
@@ -1070,6 +1073,9 @@
         "id": "@modelcontextprotocol/conformance",
         "pinned": "0.2.0-alpha.12"
       },
+      "requires": [
+        "node"
+      ],
       "lockfile": "assets/npm/conformance",
       "npm_scripts": false,
       "packages": {
@@ -1094,6 +1100,9 @@
         "id": "mcp-proxy",
         "pinned": "6.11.8"
       },
+      "requires": [
+        "node"
+      ],
       "lockfile": "assets/npm/mcp-proxy",
       "npm_scripts": false,
       "packages": {

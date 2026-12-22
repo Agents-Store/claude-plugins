@@ -268,7 +268,32 @@ def load_lock(path: Path = LOCK_PATH) -> dict:
             _check_apt_entry(name, entry)
         elif entry["source"] == "pypi" and "layout" in entry:
             _check_site_entry(name, entry)
+    for name, entry in lock["tools"].items():
+        _check_requires(name, entry, lock)
     return lock
+
+
+def _check_requires(name: str, entry: dict, lock: dict) -> None:
+    """`requires`: a non-empty list of other pinned tools (never an image, never itself, no repeats, no cycle) that must be installed before this one can run: `["node"]` on the Node tools. A
+    `playwright-browser` entry keeps its older `requires`, the name of the npm tool whose `playwright` installs the browser; the check of that one is `_install_browser`'s."""
+    if "requires" not in entry or entry["source"] == "playwright-browser":
+        return
+    wanted = entry["requires"]
+    if not isinstance(wanted, list) or not wanted or len(set(map(str, wanted))) != len(wanted):
+        raise IntegrityError("tools.lock.json: %s: requires is a list of other pinned tools, each once" % name)
+    for other in wanted:
+        if not isinstance(other, str) or other == name or other not in lock["tools"] or lock["tools"][other]["source"] == "docker":
+            raise IntegrityError("tools.lock.json: %s: requires names another pinned tool that is not an image: %r" % (name, other))
+    seen = {name}
+    pending = list(wanted)
+    while pending:                                                   # a cycle would never finish installing
+        current = pending.pop()
+        if current in seen:
+            raise IntegrityError("tools.lock.json: %s: requires leads back to itself through %s" % (name, current))
+        seen.add(current)
+        further = lock["tools"][current].get("requires")
+        if isinstance(further, list):
+            pending.extend(further)
 
 
 _GIT_REPO_RE = re.compile(r"https://[a-z0-9][a-z0-9.-]{0,100}/[A-Za-z0-9._-]{1,100}(/[A-Za-z0-9._-]{1,100}){0,3}", re.ASCII)
@@ -814,18 +839,34 @@ def _listed_state(entry: dict, listed: Optional[Sequence[str]]) -> Tuple[bool, s
     return False, "image not pulled"
 
 
+def unmet_requirements(name: str, lock: dict, environ: Mapping[str, str]) -> List[str]:
+    """The tools that `name` requires (a list `requires`) and that are not installed at their pin, in the order the entry lists them; none for a tool with no list `requires`."""
+    required = lock["tools"][name].get("requires")
+    if not isinstance(required, list):
+        return []
+    return [other for other in required if not _file_state(other, lock["tools"][other], lock, environ)[0]]
+
+
 def status(lock: dict, environ: Mapping[str, str], runner: Runner, listed: Optional[Sequence[str]] = None,
            use_listing: bool = False) -> List[dict]:
     """One row per pinned tool. A container image is read with one `docker image inspect` each, or, with `use_listing`, from
-    `listed` (an `image_listing`, None when the engine did not answer) with no further command."""
+    `listed` (an `image_listing`, None when the engine did not answer) with no further command. A tool with a list `requires` has that list in its row, and when a tool it needs is not installed
+    it is not `installed`: its row says `blocked` (`node missing`) when its own files are there, and names the missing prerequisite in its detail when they are not."""
     rows = []
     for name, entry in lock["tools"].items():
         if entry["source"] == "docker":
             installed, detail = _listed_state(entry, listed) if use_listing else _docker_state(name, entry, runner)
         else:
             installed, detail = _file_state(name, entry, lock, environ)
-        rows.append({"name": name, "version": entry["version"], "source": entry["source"],
-                     "installed": installed, "detail": detail})
+        row = {"name": name, "version": entry["version"], "source": entry["source"], "installed": installed, "detail": detail}
+        if isinstance(entry.get("requires"), list):
+            row["requires"] = list(entry["requires"])
+            unmet = unmet_requirements(name, lock, environ)
+            if unmet and installed:
+                row.update(installed=False, blocked="%s missing" % ", ".join(unmet), detail="blocked: %s missing" % ", ".join(unmet))
+            elif unmet:
+                row["detail"] = "%s; needs %s, which is not installed" % (detail, ", ".join(unmet))
+        rows.append(row)
     return rows
 
 
@@ -2758,6 +2799,23 @@ def install(name: str, lock: dict, environ: Mapping[str, str], runner: Runner, y
     return code
 
 
+def install_with_requirements(name: str, lock: dict, environ: Mapping[str, str], runner: Runner, yes: bool, packages: Optional[Sequence[str]] = None) -> int:
+    """`install` for the command line: the tools a list `requires` names (the pinned `node` for the Node tools) are installed first, each by `install`, and the tool itself only when they all
+    succeeded. Without `--yes` the plan of the tool says which come first. A tool with no list `requires` goes straight to `install`."""
+    entry = _entry(name, lock)
+    needed = unmet_requirements(name, lock, environ) if isinstance(entry.get("requires"), list) else []
+    if not needed:
+        return install(name, lock, environ, runner, yes, packages)
+    if not yes:
+        _say("%s needs %s, which is not installed: --yes installs %s first" % (name, ", ".join(needed), "it" if len(needed) == 1 else "them"))
+    for other in needed:
+        code = install(other, lock, environ, runner, yes)
+        if code != 0 and yes:
+            _warn("%s: not installed, so %s was not installed either" % (other, name))
+            return code
+    return install(name, lock, environ, runner, yes, packages)
+
+
 # ---------------------------------------------------------------- command line
 
 def build_parser() -> argparse.ArgumentParser:
@@ -2773,7 +2831,7 @@ def build_parser() -> argparse.ArgumentParser:
     ins.add_argument("--packages", help="an android-sdk entry only: a comma-separated subset of its packages (the agent machine of remote-kvm needs platform-tools alone)")
     wh = sub.add_parser("which", help="print where an installed tool is; exit 4 when it is not installed")
     wh.add_argument("--tool", required=True)
-    wh.add_argument("--bin", help="the executable of an npm or Python tool")
+    wh.add_argument("--bin", help="the executable of an npm or Python tool: required for a tool with several (inspector: inspector, mcp-inspector, mcpdo); `status` lists the tools, the lock's `bins` the names")
     return parser
 
 
@@ -2788,7 +2846,7 @@ def _cmd_status(args: argparse.Namespace, lock: dict, environ: Mapping[str, str]
     else:
         for r in rows:
             _say("%-20s %-12s %-18s %-9s %s" % (r["name"], r["version"], r["source"],
-                                                "installed" if r["installed"] else "missing", r["detail"]))
+                                                "installed" if r["installed"] else "blocked" if r.get("blocked") else "missing", r["detail"]))
     return 0
 
 
@@ -2854,7 +2912,7 @@ def main(argv: Optional[Sequence[str]] = None, environ: Optional[Mapping[str, st
             return _cmd_status(args, lock, environ)
         if args.command == "install":
             chosen = [p for p in args.packages.split(",")] if args.packages is not None else None
-            return install(args.tool, lock, environ, RUNNER, args.yes, chosen)
+            return install_with_requirements(args.tool, lock, environ, RUNNER, args.yes, chosen)
         return _cmd_which(args, lock, environ)
     except ValueError as exc:
         _warn(str(exc))

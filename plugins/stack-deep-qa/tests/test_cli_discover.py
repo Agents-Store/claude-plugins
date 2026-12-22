@@ -1492,5 +1492,26 @@ class LiveRecordings(unittest.TestCase):
         self.assertEqual(flags.directive, 4)
 
 
+class InstallHint(Base):
+    """Plan 6, task 11, T7: a `flags` run that stops on a missing ast-grep says which command installs it."""
+
+    def test_flags_exit_4_names_the_install_command(self):
+        (self.root / "cmd").mkdir()
+
+        def missing(*_a, **_k):
+            raise provision.NotInstalled("ast-grep: not installed")
+        with mock.patch.object(provision, "bin_path", missing):
+            self.assertEqual(self.main("flags", "--run", RUN, "--source", str(self.root / "cmd"), "--framework", "cobra"), 4)
+        self.assertIn("provision.py install --tool ast-grep", self.err.getvalue())
+        self.assertIn("human must agree", self.err.getvalue())
+        self.err.truncate(0)
+        self.err.seek(0)
+        with mock.patch.object(cli_discover, "RUNNER", lambda argv, **kw: (1, "", "")):
+            self.assertEqual(self.main("flags", "--run", RUN, "--source", str(self.root / "cmd"), "--framework", "cobra"), 4)
+        text = self.err.getvalue()
+        self.assertIn("provision.py install --tool debian-slim", text)                               # the image's own hint is kept
+        self.assertEqual(text.count("provision.py install"), 1)                                     # and not doubled
+
+
 if __name__ == "__main__":
     unittest.main()

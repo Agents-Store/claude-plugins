@@ -14,6 +14,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/provision.py" which --tool web-node --bin p
 ```
 
 - `install` without `--yes` prints the sources it would fetch and exits 3. Pass `--yes` only after the human agreed.
+- `requires`: a pin may declare `requires: ["node"]` (the MCP Inspector, the conformance suite and `mcp-proxy` run on the pinned `node`). `status` then shows the tool as `blocked: node missing` (JSON: `"installed": false`, `"blocked": "node missing"`, and a `requires` list on every row of such a tool) instead of `installed`, and `install --tool inspector` installs the pinned `node` first, each by its own plan: without `--yes` it says so and exits 3, and a prerequisite that fails stops the install with its exit code. The `playwright-chromium` entry keeps its older `requires`, a plain string naming `web-node`.
 - `which` exits 4 when the tool is not installed; its other exit codes are the plugin-wide ones (2 usage, 5 integrity).
 - Installs land in `DEEP_QA_TOOLS_DIR` (default `$XDG_CACHE_HOME/deep-qa/tools`, else `~/.cache/deep-qa/tools`) as
   `<tools dir>/<name>/<version>`, never in the plugin or the project. Each holds `.installed.json`.

@@ -493,6 +493,21 @@ class Inventory(Base):
         super().setUp()
         self.endpoint()
 
+    def test_inventory_exit_4_names_node(self):
+        shutil.rmtree(str(provision.install_dir("node", self.lock, self.tools_env)))              # the Inspector is installed; the pinned node it runs on is not
+        self.assertEqual(self.main("inventory", "--run", RUN), 4)
+        text = self.err.getvalue()
+        self.assertIn("node", text)
+        self.assertIn("provision.py install --tool node", text)                                     # the missing piece, not the Inspector that is there
+        self.assertNotIn("install --tool inspector", text)
+        self.assertEqual(self.fake.calls, [])
+
+    def test_inventory_exit_4_names_the_inspector_when_it_is_the_inspector_that_is_missing(self):
+        shutil.rmtree(str(provision.install_dir("inspector", self.lock, self.tools_env)))
+        self.assertEqual(self.main("inventory", "--run", RUN), 4)
+        self.assertIn("provision.py install --tool inspector", self.err.getvalue())
+        self.assertNotIn("install --tool node", self.err.getvalue())
+
     def test_auto_then_the_found_era_is_pinned(self):
         self.assertEqual(self.main("inventory", "--run", RUN), 0, self.err.getvalue())
         words = [c[c.index("--cli"):] for c in self.fake.commands()]
