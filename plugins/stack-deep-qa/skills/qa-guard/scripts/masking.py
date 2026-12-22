@@ -104,12 +104,12 @@ def _is_ref_value(value: str) -> bool:
     return _REF_VALUE_RE.fullmatch(value) is not None
 
 
-# Structured mode reads the credential after `Bearer`/`Basic` as one word in which a backslash takes the next character with it (`abc\\"` in the text of a JSON string is one word), so that
-# masking it never leaves a lone `"` behind.
+# The text inside a JSON string (`_text_in_string`, `mask_json`) reads the credential after `Bearer`/`Basic` as one word in which a backslash takes the next character with it (`abc\\"` is one word), so that
+# masking it never leaves a lone `"` behind. A text line is read with `_SCHEME_AUTH_RE`, as `mask_text` reads it: there an escaped quote ends the word, and the name that follows it stays readable.
 _SCHEME_AUTH_STRUCTURED_RE = re.compile(r"\b(Bearer|Basic)(\s+)((?:%s|[^\s\\\"',;])+)" % _ESC, re.IGNORECASE)
 
 
-def _redact(text: str, refs: bool, structured: bool = False) -> str:
+def _redact(text: str, refs: bool, json_text: bool = False) -> str:
     def userinfo(m: "re.Match[str]") -> str:
         whole = m.group(0)
         if refs and _REF_USERINFO_RE.fullmatch(whole[len(m.group(1)):-1]):
@@ -122,7 +122,7 @@ def _redact(text: str, refs: bool, structured: bool = False) -> str:
         return m.group(1) + m.group(2) + "***"
 
     text = _USERINFO_RE.sub(userinfo, text)
-    text = (_SCHEME_AUTH_STRUCTURED_RE if structured else _SCHEME_AUTH_RE).sub(scheme, text)
+    text = (_SCHEME_AUTH_STRUCTURED_RE if json_text else _SCHEME_AUTH_RE).sub(scheme, text)
     return _redact_query(text, refs)
 
 
@@ -409,13 +409,18 @@ def _mask_grouped_cookie_flags(text: str, refs: bool = False) -> str:
     return "".join(out)
 
 
-def _mask_once(text: str, refs: bool = False, structured: bool = False, opened: Optional[List[Tuple[int, str]]] = None) -> str:
-    text = _redact(text, refs, structured)
+def _first_passes(text: str, refs: bool = False, json_text: bool = False) -> str:
+    """The passes of `_mask_once` that read a credential by its own shape and run before any bracket is counted: URL userinfo, `Bearer`/`Basic`, secret query values, secret flags and grouped cookie flags. What they hide
+    can hold a `]`, a `}` or a quote (`Bearer x]` is one credential), so a bracket scan that reads their output sees fewer of those characters than the text has."""
+    text = _redact(text, refs, json_text)
     text = _LONG_FLAG_RE.sub(lambda m: _mask_flag(m, refs), text)
     text = _SHORT_FLAG_RE.sub(lambda m: _mask_flag(m, refs), text)
     text = _WORD_FLAG_RE.sub(lambda m: _mask_flag(m, refs), text)
-    text = _mask_grouped_cookie_flags(text, refs)
-    return _mask_pairs(text, refs, structured, opened)
+    return _mask_grouped_cookie_flags(text, refs)
+
+
+def _mask_once(text: str, refs: bool = False, structured: bool = False, opened: Optional[List[Tuple[int, str]]] = None, json_text: bool = False) -> str:
+    return _mask_pairs(_first_passes(text, refs, json_text), refs, structured, opened)
 
 
 def mask_text(text: str) -> str:
@@ -559,13 +564,16 @@ def mask_values_deep(node: Any, values: Iterable[str]) -> Any:
 #   every string value inside an array or object that is that key's value, at any depth (`"cookies": [{"name": "sid", "value": "..."}]`); a number, `true`, `false` and `null` are kept. Every other string
 #   is masked as text, and falls back to `***` when its masked form is no JSON string.
 # - any other line is text: the same rules as `mask_text`, except that a number, `true`, `false` and `null` after a DOUBLE-QUOTED name and a colon (JSON syntax inside a text line) are kept, `Bearer <x>` and `Basic <x>`
-#   lose only the credential (the rest of the line stays), and `check_name: status` is a check and its status (`_check_status_name`: two words or more, no secret stem such as `token` or `key` in it, and a
+#   lose only the credential when they stand in prose (the rest of the line stays; as the value of an `Authorization` header or of any secret-named pair the value runs to the end of the line, as in `mask_text`), and `check_name: status` is a check and its status (`_check_status_name`: two words or more, no secret stem such as `token` or `key` in it, and a
 #   bare word of `STATUS_WORDS` after it). `TOKEN=12345678901234`, `pin: 123456` and `TOKEN_BUDGET=8000000` in text are masked as they always were.
 #   A secret-named `{` or `[` that a text line opens and does not close (`api_keys: [`, `secret = {`, `"api_keys": [ // secrets`) is pushed on the same stack, so the lines that follow are inside it:
 #   a JSON line has its strings hidden, any other line prints only its indent, `***` and its brackets (`_hide_text_line`: every opener counts, whatever the quote or comment; a closer counts only outside a quote and before a `//`, `#` or `/*`; a quote left open at the end of the line is carried to the next line).
 #   A quote that the OPENER line itself leaves open (`api_keys: [ it's`, `secret = { "`, `tokens: [ // don't`) is carried the same way, on top of the brackets it opened. A line that ends in an unescaped backslash, when it closes
 #   the entry, is hidden text, or ends in a value that `mask_text` masks, hides the next line as well (`mask_text` reads the line break as a continuation of the value). A JSON line that closes a bracket that it did not open
 #   keeps no string after the closer. A carried quote and a continuation are entries of the caller's `state` list, like the brackets; the empty piece after the last line break of a call is no line and prints nothing.
+#   A line that ends in `Bearer` or `Basic` is followed by a `_SCHEME` entry: the first token of the next line that is not blank is the credential. A line inside a secret-named bracket in which a credential hides a `}`, `]` or quote,
+#   a continued line that holds an unclosed double quote after a credential flag or `://` plus userinfo characters up to the backslash, and a JSON line in which a secret-named key follows the closer of the entry and a bracket follows that key,
+#   set `_HIDE_REST`; so does `hide_rest(state)`, which `remote.py exec` calls for a line it drops because it is over-long: what such a line opens is not known.
 #
 # A value the project knows is masked BY VALUE first and again after (`secrets_scrub.scrub(..., structured=True)`), and that does not depend on this mode.
 
@@ -613,7 +621,7 @@ def _json_sequence_ok(body: str, tokens: Sequence[Tuple[int, int, int]]) -> bool
 
 
 def _mask_once_structured(text: str) -> str:
-    return _mask_once(text, False, True)
+    return _mask_once(text, False, True, None, True)
 
 
 def _continues(body: str) -> bool:
@@ -622,9 +630,59 @@ def _continues(body: str) -> bool:
     return (len(body) - len(body.rstrip("\\"))) % 2 == 1
 
 
+_ENDS_SCHEME_RE = re.compile(r"\b(?:Bearer|Basic)\s*\Z", re.IGNORECASE)
+_SWALLOWABLE = frozenset("}]'\"")
+
+
+def _ends_in_scheme(body: str) -> bool:
+    """Whether the line ends in `Bearer` or `Basic` (blanks may follow): `mask_text` takes the credential from the first token of the next line that is not blank, as `\\s+` crosses the line breaks."""
+    return _ENDS_SCHEME_RE.search(body) is not None
+
+
+def _swallows_structure(body: str) -> bool:
+    """Whether the passes of `mask_text` that run before any bracket is counted (`_first_passes`) hide a `}`, `]` or quote of `body` inside a credential (`Bearer x]`, `curl --token x]`, `-u user:pass]`). Then
+    the base counts the brackets of a line it has changed, and this module cannot tell which of its closers and quotes survive."""
+    if not any(c in _SWALLOWABLE for c in body):
+        return False
+    first = _first_passes(body)
+    return first != body and [c for c in first if c in _SWALLOWABLE] != [c for c in body if c in _SWALLOWABLE]
+
+
+_USERINFO_OPEN_RE = re.compile(r"(?<![a-z0-9+.-])[a-z0-9+.-]+://(?:\\[^\n]|[^/?#\s@\\])*\\\Z", re.IGNORECASE)
+
+
+def _unclosed_quote(line: str) -> bool:
+    """Whether `line` holds an odd number of double quotes that no backslash escapes."""
+    count = 0
+    i = 0
+    n = len(line)
+    while i < n:
+        if line[i] == "\\":
+            i += 2
+            continue
+        if line[i] == '"':
+            count += 1
+        i += 1
+    return count % 2 == 1
+
+
+def _reads_into_the_next_line(line: str) -> bool:
+    """Whether `line`, which ends in a backslash, holds a credential that can end on the next line and take what stands before it with it: a flag value that opens a double quote the line does not close (`-b a"b \\`,
+    the quote closes on the next line and everything between is the value), or userinfo that has no `@` yet (`http://user:pw\\`). Read alone, the line leaves that text visible."""
+    if _USERINFO_OPEN_RE.search(line) is not None:
+        return True
+    return '"' in line and _unclosed_quote(line) and _first_passes(line) != line
+
+
+def _continues_in_base(body: str) -> bool:
+    """Whether the line break after `body` continues a value in `mask_text`: an odd run of backslashes does (`_continues`), and so does an even one when a credential of the line can end in it (`Bearer \\\\`, `--token a\\\\`: the
+    scheme and flag value patterns take a backslash and the line break after it as one character, whatever precedes it)."""
+    return _continues(body) or (body.endswith("\\") and _first_passes(body) != body)
+
+
 def _mask_block(block: Sequence[str], stack: List[bool], more: bool = False) -> str:
     """The text lines of `block` masked as text; `more` is true when a line follows the block in the text (its line break is part of what is masked, as in the whole text). A secret-named bracket that the block leaves open is pushed on `stack` (once per bracket still open), so the lines that follow are hidden until it closes; a quote
-    that the block leaves open inside it is carried to the next line as an entry of its own on top of those, as `_hide_text_line` carries one. When the last line of the block ends in a backslash and something in the block was masked (`api_keys: [ x ]\\`, `token: abc\\`, `Authorization: Bearer x \\`), the next line is hidden as well: `mask_text` reads it as part of the same value, and where the backslash stays in the output the text masker may still hide the next line."""
+    that the block leaves open inside it is carried to the next line as an entry of its own on top of those, as `_hide_text_line` carries one. When the last line of the block ends in a backslash and something in the block was masked (`api_keys: [ x ]\\`, `token: abc\\`, `Authorization: Bearer x \\`), the next line is hidden as well: `mask_text` reads it as part of the same value, and where the backslash stays in the output the text masker may still hide the next line. A last line that ends in `Bearer` or `Basic` pushes a `_SCHEME` entry. A last line that ends in a backslash and either holds an unclosed double quote that a flag value could take or ends in `://` and userinfo characters hides the rest of the output (`_reads_into_the_next_line`): the credential can end on the next line and take the text before it along."""
     opened: List[Tuple[int, str]] = []
     joined = "\n".join(block) + ("\n" if more else "")
     out = _stable(lambda text: _mask_once(text, False, True, opened), joined)
@@ -637,8 +695,14 @@ def _mask_block(block: Sequence[str], stack: List[bool], more: bool = False) -> 
         if quote:
             _push(stack, _QUOTE_LEVELS[quote])      # type: ignore[arg-type]
             carried = True
+    if _continues_in_base(_last_line(joined)) and _reads_into_the_next_line(_last_line(joined)):
+        stack[:] = [_HIDE_REST]                     # type: ignore[list-item]
+        raw = block[-1]
+        return raw[:len(raw) - len(raw.lstrip())] + MASK + ("\r" if raw.endswith("\r") else "")
     if not carried and _last_line(joined).endswith("\\") and out != (joined[:-1] if more else joined):          # a line that ends in a backslash and had a credential hidden: the next line is hidden too
         _push(stack, _CONTINUED)                    # type: ignore[arg-type]
+    if _ends_in_scheme(_last_line(joined)):
+        _push(stack, _SCHEME)                       # type: ignore[arg-type]
     return out
 
 
@@ -649,14 +713,19 @@ def _last_line(text: str) -> str:
 
 def _hide_text_line(body: str, stack: List[bool]) -> str:
     """A line inside a secret-named bracket that does not lex as JSON (or follows a quote that an earlier line left open), or the line after a backslash: nothing of it is printed but its indent, `***` and the brackets it opens
-    or closes. EVERY `{` and `[` of the line opens a level, whatever the quote or comment state (an apostrophe in prose, a `#fff`, a URL's `//` and a `/*` must not hide an opener: a level that is never opened lets the
-    entry close early and prints what follows). A `}` or `]` closes a level only outside a quote and before a `//`, `#` or `/*`; one that is not counted keeps the entry open, which hides more (the safe side).
-    A quote still open at the end of the line (a comment's apostrophe counts too) is carried to the next line as a stack entry of its own, as `mask_text` carries it: the next line starts inside that quote.
-    A line that ends in an unescaped backslash (and leaves no quote open) hides the next line as well (`_CONTINUED`): `mask_text` hides the next line as part of the same value, also after the line that closes the entry.
-    The state that a line leaves is only the base's while the line is read from inside a secret-named bracket: there the base counts brackets and skips quotes the way this function does. From the closer that ends the
-    entry on (or from its start, for the line after a backslash that is not inside one) the base reads the rest of the line as the end of a value, and whether it opens an entry of its own there depends on how it
-    split the value from the rest. So a bracket that such a line leaves open, or a quote that it opens there and leaves open, is not carried: the output that follows is hidden whole (`_HIDE_REST`). It hides more
-    than the base, which is the permitted direction."""
+    or closes. What the tests show of this reading, against `mask_text` at 56fbd048 on the documents they name:
+    - every `{` and `[` of the line opens a level, whatever the quote or comment state (an apostrophe in prose, a `#fff`, a URL's `//` and a `/*`);
+    - a `}` or `]` closes a level only outside a quote and before a `//`, `#` or `/*`;
+    - a quote still open at the end of the line (a comment's apostrophe counts too) is carried to the next line as a stack entry of its own;
+    - a line that ends in an unescaped backslash (and leaves no quote open) hides the next line as well (`_CONTINUED`), also after the line that closes the entry;
+    - a line that ends in `Bearer` or `Basic` hides the first token of the next line that is not blank (`_SCHEME`);
+    - a line in which a credential hides a `}`, `]` or quote (`Bearer x]`, `curl --token x]`, `-u user:pass]`: `_swallows_structure`) hides the rest of the output (`_HIDE_REST`): the base counts the brackets of the line it has
+      changed, and this function does not read that line;
+    - from the closer that ends the entry on, the base reads the rest of the line as text, and this function does not know how it splits the value from the rest: a bracket that the line leaves open there, or a quote that
+      it opens there and leaves open, hides the rest of the output (`_HIDE_REST`)."""
+    if _swallows_structure(body):
+        stack[:] = [_HIDE_REST]                     # type: ignore[list-item]
+        return body[:len(body) - len(body.lstrip())] + MASK
     shown: List[str] = []
     quote = ""
     if stack and stack[-1] in _QUOTE_OF_LEVEL:
@@ -696,8 +765,10 @@ def _hide_text_line(body: str, stack: List[bool]) -> str:
         stack[:] = [_HIDE_REST]                     # type: ignore[list-item]
     elif quote:
         _push(stack, _QUOTE_LEVELS[quote])          # type: ignore[arg-type]
-    elif _continues(body):
+    elif _continues_in_base(body):
         _push(stack, _CONTINUED)                    # type: ignore[arg-type]
+    if stack[:1] != [_HIDE_REST] and _ends_in_scheme(body):
+        _push(stack, _SCHEME)                       # type: ignore[arg-type]
     return body[:n - len(body.lstrip())] + MASK + "".join(shown)
 
 
@@ -714,7 +785,7 @@ def _text_in_string(raw: str, opens: Optional[List[Tuple[int, str]]] = None) -> 
     open (`"password: {x"`): the text masker reads that as an entry that runs on into the lines after the string, and a JSON reader does not."""
     if not raw or raw.isalnum():
         return raw
-    masked = _stable(lambda text: _mask_once(text, False, True, opens), raw) if opens is not None else _stable(_mask_once_structured, raw)
+    masked = _stable(lambda text: _mask_once(text, False, True, opens, True), raw) if opens is not None else _stable(_mask_once_structured, raw)
     if masked == raw or _json_string_ok(masked):
         return masked
     return MASK
@@ -734,10 +805,11 @@ _QUOTE_LEVELS = {"'": 2, '"': 3}                # a stack entry that is no brack
 _QUOTE_OF_LEVEL = {2: "'", 3: '"'}
 _CONTINUED = 4                                  # a stack entry that is no bracket: the line before ended in a backslash, so the next line is hidden (see `_hide_text_line`)
 _HIDE_REST = 5                                  # the only entry of the stack: every line that follows is hidden whole, and nothing of it is counted (see `_hide_continued`)
+_SCHEME = 6                                    # a stack entry that is no bracket: the line before ended in `Bearer` or `Basic`, so the first token of the next line that is not blank is the credential, whatever it holds (`mask_text` reads it across the line break)
 
 
 def _push(stack: List[bool], inside: bool) -> None:
-    """Open a bracket. More than `MAX_OPEN_BRACKETS` open at once is no document: the stack collapses to one entry that hides every string until it is closed (the safe side)."""
+    """Open a bracket. More than `MAX_OPEN_BRACKETS` open at once is no document: the stack collapses to one entry that hides every string until it is closed."""
     if len(stack) >= MAX_OPEN_BRACKETS:
         stack[:] = [True]
         return
@@ -755,12 +827,16 @@ def _mask_json_line(body: str, tokens: Sequence[Tuple[int, int, int]], stack: Li
     key: Optional[str] = None                  # the key whose value comes next
     began_inside = bool(stack and stack[-1])   # the line starts inside a secret-named bracket
     closed = False                             # the secret-named bracket that the line began in is closed: the rest of the line is hidden
+    secret_key_after = False                   # after the closer: the last key is secret-named, so a bracket that follows it is an entry that `mask_text` opens in the text
+    reopened = False
     n = len(tokens)
     opens: List[Tuple[int, str]] = []          # entries that the inside of a string opens as text
     for i, (start, end, kind) in enumerate(tokens):
         if kind == _PUNCT:
             char = body[start]
             if char in "{[":
+                if closed and secret_key_after:
+                    reopened = True
                 _push(stack, bool(pending or (stack and stack[-1])))
                 pending = False
                 key = None
@@ -775,8 +851,11 @@ def _mask_json_line(body: str, tokens: Sequence[Tuple[int, int, int]], stack: Li
             elif char == ",":
                 pending = False
                 key = None
+            if char != ":":
+                secret_key_after = False
             continue
         if kind == _LITERAL:
+            secret_key_after = False
             pending = False
             key = None
             continue
@@ -784,6 +863,7 @@ def _mask_json_line(body: str, tokens: Sequence[Tuple[int, int, int]], stack: Li
         following = tokens[i + 1] if i + 1 < n else None
         if closed:                                                                                 # after the closer of the bracket the line began in
             replacement = MASK
+            secret_key_after = following is not None and following[2] == _PUNCT and body[following[0]] == ":" and _NAME_RE.search(_key_text(raw)) is not None
             pending = False
             key = None
         elif following is not None and following[2] == _PUNCT and body[following[0]] == ":":          # a key
@@ -801,7 +881,7 @@ def _mask_json_line(body: str, tokens: Sequence[Tuple[int, int, int]], stack: Li
             out.append(replacement)
             pos = end - 1
     out.append(body[pos:])
-    if any(left or quote for left, quote in opens):
+    if reopened or any(left or quote for left, quote in opens):
         stack[:] = [_HIDE_REST]                    # type: ignore[list-item]  # the text masker opens an entry inside a string that the JSON reading does not: what it hides next is unknown, so the rest is hidden
     return "".join(out)
 
@@ -819,14 +899,22 @@ def _hide_continued(body: str, stack: List[bool]) -> str:
         stack[:] = [_HIDE_REST]                     # type: ignore[list-item]
     elif body.endswith("\\"):
         _push(stack, _CONTINUED)                    # type: ignore[arg-type]
+    elif _ends_in_scheme(body):
+        _push(stack, _SCHEME)                       # type: ignore[arg-type]
     return body[:len(body) - len(body.lstrip())] + MASK
+
+
+def hide_rest(state: List[bool]) -> None:
+    """Put `state` (the list that `mask_text_structured` keeps between calls) in the state in which every line that follows is hidden whole. A caller that drops a line without masking it calls this: what the line opened is unknown."""
+    state[:] = [_HIDE_REST]                         # type: ignore[list-item]
 
 
 def mask_text_structured(text: str, state: Optional[List[bool]] = None) -> str:
     """`text` with credentials hidden, for output that may be JSON (see the notes above): the same shapes as `mask_text`, but a line that is JSON stays JSON. The result is a fixed point, and the
     time is linear in the length of `text`. `state` is the list of open brackets (see `_mask_json_line`); a caller that masks one document in several pieces (`remote.py exec` prints it line by line)
     passes the same empty list every time, and a document that was opened in an earlier piece is still read as one. A carried quote, a line that ended in a backslash and `_HIDE_REST` are entries of that list too.
-    Every line is read on its own, with the state the lines before it left: the output does not depend on how the text is cut into pieces (the whole text, a line, two lines or three lines per call give the same bytes)."""
+    Every line is read on its own, with the state the lines before it left: a text that is cut only at line breaks gives the same bytes whole and one, two or three lines per call (the tests feed it so). A piece that ends in the middle of a line
+    is not that case: `remote.py exec` reads whole lines and never passes one."""
     if not text:
         return text
     parts: List[str] = []
@@ -838,9 +926,21 @@ def mask_text_structured(text: str, state: Optional[List[bool]] = None) -> str:
         if stack and stack[0] == _HIDE_REST:                                  # the state of the base is unknown from here on: nothing that follows is printed
             parts.append(body[:len(body) - len(body.lstrip())] + MASK + line[len(body):] if body.strip() else line)
             continue
+        top = stack[-1] if stack else False
+        if top == _SCHEME:
+            if not body.strip():
+                parts.append(line)                                        # blank lines do not end the wait: `\\s+` crosses them
+                continue
+            stack.pop()                                                   # the credential's first token is on this line: it is hidden whole, as a continued line is
+            parts.append(_hide_continued(body, stack) + line[len(body):])
+            continue
         tokens = _json_tokens(body)
         strings = tokens is not None and any(kind == _STRING for _start, _end, kind in tokens)
-        top = stack[-1] if stack else False
+        if top is True or top in _QUOTE_OF_LEVEL:
+            if _swallows_structure(body):                                 # inside a secret-named bracket: a credential that the base hides may take the closer or the quote with it
+                stack[:] = [_HIDE_REST]                                   # type: ignore[list-item]
+                parts.append(body[:len(body) - len(body.lstrip())] + MASK + line[len(body):] if body.strip() else line)
+                continue
         if index == last and not body and (top in _QUOTE_OF_LEVEL or top == _CONTINUED):
             parts.append(line)                                            # the empty piece after the last line break (a caller feeds `line + "\n"`) is no line: it prints nothing and changes nothing
             continue

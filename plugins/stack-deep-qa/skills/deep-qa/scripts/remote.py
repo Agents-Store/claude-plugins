@@ -78,7 +78,7 @@ from common import paths, write_json_atomic  # noqa: E402
 import importkit  # noqa: E402
 import lease  # noqa: E402
 import ledger  # noqa: E402
-from masking import plain_text  # noqa: E402
+from masking import hide_rest, plain_text  # noqa: E402
 import secrets_scrub  # noqa: E402
 import state as state_mod  # noqa: E402
 import termtext  # noqa: E402
@@ -652,7 +652,7 @@ def _remote_home(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str])
 def _pump(pipe: Any, sink: Any, lock: threading.Lock, root: Path, stream: str = "stdout", on_broken: Optional[Callable[[], None]] = None) -> None:
     """Copy `pipe` to `sink` line by line: each line cleaned of escape sequences and with the project's secret values hidden (`secrets_scrub.scrub(..., structured=True, state=...)`: a line that is JSON is JSON
     after it, a document printed over many lines is read as one, and every string under a secret-sounding key is hidden). A line is cleaned and scrubbed whole: one longer than `LINE_CAP` is never printed in pieces (a value or an escape sequence could
-    straddle the cut), it is read to its end and replaced by one marker line that says how much was dropped and how to fetch the file. A reader that has gone away (`| head`) ends the copy: `on_broken` is called."""
+    straddle the cut), it is read to its end and replaced by one marker line that says how much was dropped and how to fetch the file. The masker never sees a dropped line, so the stream is put in the state in which every line that follows is hidden (`masking.hide_rest`). A reader that has gone away (`| head`) ends the copy: `on_broken` is called."""
     state: List[bool] = []                     # the open brackets of the JSON that was printed so far: a secret-named array that opens on one line is still one on the next
     while True:
         chunk = pipe.readline(LINE_CAP)
@@ -668,6 +668,7 @@ def _pump(pipe: Any, sink: Any, lock: threading.Lock, root: Path, stream: str = 
                 if more.endswith(b"\n"):
                     break
             text = "[deep-qa: a line of %s longer than %d bytes was dropped: %d bytes; to read the file, fetch it with `remote.py get`]\n" % (stream, LINE_CAP, dropped)
+            hide_rest(state)                   # the masker never saw that line, so it cannot know what the line opened (`api_keys: [` and 70 KB): every line that follows on this stream is hidden
         else:
             text = termtext.clean(chunk).text
             if _UNSET_NOTE_RE.fullmatch(text) is None:

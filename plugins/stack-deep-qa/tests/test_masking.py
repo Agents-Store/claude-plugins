@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import time
 
 from helpers import *  # noqa: F401,F403
@@ -675,6 +676,70 @@ class StructuredMode(unittest.TestCase):
                 for how in ("1", "2", "3"):
                     self.assertEqual(fed[how], fed["whole+"], (lines, ending, how))
 
+    # Round 3. A credential that the first passes of `mask_text` hide (`Bearer`, `Basic`, a secret flag, userinfo, a secret query value) can swallow the closer that is next to it, and then the base keeps the entry open to the end of the text.
+    # Every marker `Zq<n>z` in these documents that `mask_text` at 56fbd048 hides must stay hidden in every feed; the tests check that the base does hide it (the rule is the base's, not a list of outputs).
+    SWALLOWED_CLOSERS = (
+        ["secret: [", "Bearer x]", "Zq0z"], ["api_keys: [", "  Basic dXNlcjpwYXNz]", "Zq0z"], ["secret: [", "  curl --token abcdef]", "Zq0z"], ["secret: [", "  --password=abcdef]]", "Zq0z"],
+        ["secret: [", "  --cookie sid=abcdef]", "Zq0z"], ["secret: [", "  -u user:pass]", "Zq0z"], ["secret: {", "  Bearer abc}", "Zq0z"], ["secret: [", "--api-key abc]", "Zq0z"],
+        ["token = {", "  -b sid=abc}", "Zq0z"], ["secret: [", "  ?token=abc]", "Zq0z"], ["secret: [", "  1,", "  Bearer abc]", "Zq0z"],
+        ["secret: [", '  ["Bearer x"]', "Zq0z"], ["secret: [", '  ["--token abc"]', "Zq0z"], ["secret: [", "  Bearer x'", "  ]", "Zq0z"], ["secret: [[", "  Bearer x]]", "Zq0z"],
+        ["secret: [", "  Bearer x]", "  Zq0z", "x Zq1z"], ["secret: [", "  Bearer x]", "Zq0z ]", "} Zq1z"])
+    # What the base closes (or leaves alone): the same rule, and these must not start to leak either.
+    CLOSED_BY_THE_BASE = (["secret: [", "pw: abc]", "Zq0z"], ["secret: [", "token=abc]", "Zq0z"], ["secret: [", "  -p abcdef]", "Zq0z"], ["secret: [", "--api-key abc ]", "Zq0z"], ["secret: [", "Bearer x ]", "Zq0z"], ["secret: [", "  https://u:p@host]", "Zq0z"])
+    # A line that ends in a scheme word: `mask_text` reads the credential from the first token of the next line that is not blank (`\s+` crosses line breaks).
+    TRAILING_SCHEME = (
+        ["x: Bearer ", "Zq0z z"], ["Basic", "", "Zq0z"], ["Authorization: Bearer", "Zq0z"], ["see the Bearer", "  ", "\t", "Zq0z and more"], ["secret: [", "Bearer ", "Zq0z", "Zq1z"],
+        ["secret: [", "  ]", "Basic ", "Zq0z]", "Zq1z"], ["x: Bearer", "Zq0z]", "Zq1z"], ["Bearer", "Zq0z}", "plain Zq1z"], ["api_keys: [", "  1,", "  Basic", "Zq0z]", "Zq1z"],
+        ["Bearer \\", "Zq0z Bearer", "Zq1z"], ["BEARER\t", "Zq0z"], ["a: [", "b Basic", "Zq0z ]", "c: {", "Zq1z", "Zq2z"], ["secret: [", "  x Bearer", "Zq0z ]", "Zq1z"])
+
+    def assert_the_base_hides_stay_hidden(self, lines):
+        markers = [m for m in re.findall(r"Zq\d+z", "\n".join(lines))]
+        hidden = [m for m in markers if m not in mask_text("\n".join(lines) + "\n")]
+        for ending in ("\n", "\r\n"):
+            for how, shown in self.every_feed(lines, ending).items():
+                for marker in hidden:
+                    self.assertNotIn(marker, shown, (lines, ending, how, marker, shown))
+        return hidden
+
+    def test_a_credential_that_swallows_the_closer_keeps_the_entry_open(self):                                    # round 3, finding 1
+        for lines in self.SWALLOWED_CLOSERS:
+            self.assertIn("Zq0z", self.assert_the_base_hides_stay_hidden(lines), lines)                            # the base does hide the marker: it is the rule
+        for lines in self.CLOSED_BY_THE_BASE:
+            self.assert_the_base_hides_stay_hidden(lines)
+
+    EVEN_RUN_AFTER_A_CREDENTIAL = (['password: [', 'Bearer \\\\', 'pw]', 'Zq0z'], ['password: [', '  Basic \\\\', 'x]', 'Zq0z', 'Zq1z'])
+
+    def test_an_even_run_of_backslashes_after_a_credential_continues_it(self):                                       # found by the fuzz with credential shapes in its tokens
+        for lines in self.EVEN_RUN_AFTER_A_CREDENTIAL:
+            self.assertIn("Zq0z", self.assert_the_base_hides_stay_hidden(lines), lines)
+
+    ESCAPED_APOSTROPHE = (["Bearer x\\'tokens':Zq0z"], [" Bearer \\'tokens': [Zq0z"], ["secret = Bearer x\\'password': Zq0z"], ["Basic ab\\'secret' = Zq0z", "Zq1z"], ['Basic dXNlcg==\\"secret": [ ', "Zq0z"], ['Bearer x\\"token": {', "Zq0z", "Zq1z"], ['a Bearer x\\"api_keys = [', "  Zq0z"])
+
+    def test_a_credential_in_a_text_line_does_not_take_an_escaped_quote_and_the_name_after_it(self):                        # found by the fuzz with credential shapes in its tokens
+        for lines in self.ESCAPED_APOSTROPHE:
+            self.assertIn("Zq0z", self.assert_the_base_hides_stay_hidden(lines), lines)
+
+    # A continued line whose credential closes on the next line: the base hides what stands before it on the line too (a quote that a flag value opens, userinfo that the next line ends with `@`).
+    CROSS_LINE_CREDENTIALS = (['-b s=a"tok = x Zq0z \\', 'b" y'], ['--token a"b Zq0z \\', 'c" y'], ['http://user:Zq0z\\', '@host'], ['x --password=a"b Zq0z \\', 'c"'], ['ok', '--cookie s="a Zq0z \\', 'b"', 'Zq1z'])
+    # An entry that closes in the middle of a JSON-looking line and a secret-named pair that opens another after the closer: `mask_text` reads the rest of the line as text.
+    OPENED_AFTER_THE_CLOSER = (['api_keys: [', '], "secret": {', 'Zq0z'], ['api_keys: [', '], "x_token": [', 'Zq0z'], ['api_keys: {', '}, "a": {"secret": [', 'Zq0z'], ['api_keys: [', '], "n": 1, "password": {"a": 1', 'Zq0z', 'Zq1z'])
+
+    def test_a_credential_that_ends_on_the_next_line_hides_what_stands_before_it(self):                            # found by the fuzz with credential shapes in its tokens
+        for lines in self.CROSS_LINE_CREDENTIALS:
+            self.assertIn("Zq0z", self.assert_the_base_hides_stay_hidden(lines), lines)
+
+    def test_a_pair_that_opens_an_entry_after_the_closer_of_another_hides_the_rest(self):                         # found by the fuzz with credential shapes in its tokens
+        for lines in self.OPENED_AFTER_THE_CLOSER:
+            self.assertIn("Zq0z", self.assert_the_base_hides_stay_hidden(lines), lines)
+        self.assertEqual(self.per_call(["api_keys: [", "  \"a\",", "], \"name\": [1]", "plain"], 1), "api_keys: ***\n  \"***\",\n], \"***\": [1]\nplain\n")      # no secret-named pair after the closer: nothing more is hidden
+
+    def test_a_line_that_ends_in_a_scheme_word_hides_the_first_token_of_the_next_line(self):                       # round 3, finding 3
+        for lines in self.TRAILING_SCHEME:
+            self.assertIn("Zq0z", self.assert_the_base_hides_stay_hidden(lines), lines)
+        self.assertEqual(mask_text_structured("Bearer"), "Bearer")                                                   # nothing follows: nothing to hide
+        self.assertEqual(mask_text_structured("Bearer\nplain\n"), "Bearer\n***\n")
+        self.assertEqual(self.per_call(["a Bearer ", "", "tok", "ok"], 1), "a Bearer \n\n***\nok\n")                 # a blank line does not end the wait; the line after the hidden one is read as usual
+
     AUTHORIZATION_LINES = (                                                                                # `mask_text` hides an Authorization value to the end of the line, whichever separator follows the name
         "Authorization: Bearer abcdef1234 = k9k9k9k9", "Authorization: Bearer = k9k9k9k9", "Authorization = Bearer abcdef1234 k9k9k9k9", "Authorization=Bearer abcdef1234, k9k9k9k9",
         "Proxy-Authorization: Bearer abcdef1234 = k9k9k9k9", "Proxy-Authorization = Basic abcdef1234 k9k9k9k9", "Proxy-Authorization=Bearer = k9k9k9k9", "authorization:Bearer abcdef1234 ; k9k9k9k9",
@@ -805,7 +870,9 @@ class StructuredMode(unittest.TestCase):
                          "token: [ it's \\\n" * (size // 16), "x: 1\n" + "token: abc\\\n" * (size // 13), "token: [\n" + "  a \\\n" * (size // 6),
                          "token=\\\n'k': {\n" * (size // 15), "token: [\n]\\\ntoken: [\n" * (size // 20), "token=\\\n" + "[[[[[[[[\n" * (size // 9), "token: [ x ]\\\n  [ it's \\\n" * (size // 22),
                          "token=\\\n\"api_keys\": [\n  \"k2k2k2k2\"\n]\\\n" * (size // 30),
-                         "token=\\\n]\n" * (size // 10), "token=\\\n  \"\n" * (size // 12), "\"password: {x\"\n" * (size // 14), "{\"a\": \"token: [x\"}\n" * (size // 19), "x\n" + "token: abc\\\n]]'\"\n" * (size // 18))                          # fix round 1 of T5b: a continued line that opens an entry
+                         "token=\\\n]\n" * (size // 10), "token=\\\n  \"\n" * (size // 12), "\"password: {x\"\n" * (size // 14), "{\"a\": \"token: [x\"}\n" * (size // 19), "x\n" + "token: abc\\\n]]'\"\n" * (size // 18),
+                         "Bearer \n" * (size // 8), "Bearer " + " " * size + "x", "token: [\n" + "  Bearer\n  x\n" * (size // 14), "token: [\n" + "  Bearer x ]\n" * (size // 14), "x://" + "a" * size + "\\\n", "a://" * (size // 4) + "\\\n",
+                         '-b "a \\\n' * (size // 8), '-b "' * (size // 4) + "\\\n", "token: [\n]" + ', "secret": {' * (size // 13) + "\n", "token: [\n" + '  "a", "secret": {\n' * (size // 20), "x" * size + "\n", "Basic\t" * (size // 6) + "\n")                          # fix round 1 of T5b: a continued line that opens an entry
         for text in shapes + opener_quotes:
             start = time.process_time()
             mask_text_structured(text)

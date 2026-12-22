@@ -876,7 +876,7 @@ class Exec(RemoteBase):
         self.assertEqual(done.stdout.count("\n"), 2, done.stdout)                           # one marker line, then the line after it
         self.assertIn("stdout", done.stdout.splitlines()[0])
         self.assertIn(str(cut + len(self.SECRET) + 200), done.stdout.splitlines()[0])        # the marker says how many bytes were dropped (the newline is not one)
-        self.assertEqual(done.stdout.splitlines()[1], "next line")
+        self.assertEqual(done.stdout.splitlines()[1], "***")                                 # the masker never saw the dropped line: what follows it on the stream is hidden whole
 
     def test_an_escape_sequence_across_the_old_line_boundary_never_appears(self):
         self.role_scope()
@@ -886,6 +886,18 @@ class Exec(RemoteBase):
         self.assertNotIn("QUFBQUFBQQ", done.stdout + done.stderr)
         self.assertNotRegex(done.stdout, "[\x00-\x08\x0b-\x1f\x7f-\x9f]")
         self.assertEqual(done.stdout.count("\n"), 1, done.stdout)
+
+    def test_an_over_long_line_hides_the_rest_of_its_stream(self):                                                  # round 3, finding 4: the masker never sees a dropped line, so it cannot see what that line opened
+        self.role_scope()
+        text = "api_keys: [" + "x" * (remote.LINE_CAP + 10) + "\nk9k9k9k9\n  \"a\": [\"k9k9k9k8\"]\nplain k9k9k9k7\n\nk9k9k9k6\n"
+        done = self.long_line(text)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        for marker in ("k9k9k9k9", "k9k9k9k8", "k9k9k9k7", "k9k9k9k6", "xxxx"):
+            self.assertNotIn(marker, done.stdout + done.stderr)
+        self.assertIn("was dropped", done.stdout)
+        self.assertEqual(done.stdout.splitlines()[1:], ["***", "  ***", "***", "", "***"], done.stdout)
+        plain = self.long_line("y" * (remote.LINE_CAP + 10) + "\nk9k9k9k5\n")                                      # whatever that line was: nothing after it is read against a state that has not seen it
+        self.assertNotIn("k9k9k9k5", plain.stdout)
 
     def test_an_over_long_line_on_standard_error_is_named_as_such(self):
         done = self.exec_("sh", "-c", "head -c %d /dev/zero | tr '\\0' z >&2; echo >&2; echo fine" % (remote.LINE_CAP * 3))
@@ -1152,6 +1164,23 @@ class ExecJson(RemoteBase):
             done = self.exec_("cat", str(self.home / "probe.txt"))
             self.assertEqual(done.returncode, 0, done.stderr)
             self.assertNotIn(marker, done.stdout, (index, done.stdout))
+
+    def test_a_credential_that_swallows_the_closer_keeps_the_entry_open_under_exec(self):                          # round 3, finding 1
+        document = "".join(line + "\n" for line in ("secret: [", "Bearer x]", "k9k9k9k9", "plain", "  \"a\": [\"k9k9k9k8\"]", "tail k9k9k9k7"))
+        (self.home / "probe.txt").write_text(document)
+        done = self.exec_("cat", str(self.home / "probe.txt"))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        for marker in ("k9k9k9k9", "k9k9k9k8", "k9k9k9k7"):
+            self.assertNotIn(marker, done.stdout)
+        (self.home / "probe.txt").write_text("secret: [\n  -u user:pass]\nk9k9k9k9\n")
+        self.assertNotIn("k9k9k9k9", self.exec_("cat", str(self.home / "probe.txt")).stdout)
+
+    def test_a_line_that_ends_in_a_scheme_word_hides_the_first_token_of_the_next_line_under_exec(self):            # round 3, finding 3
+        (self.home / "probe.txt").write_text("x: Bearer \n\n  k9k9k9k9 z\nk9k9k9k8\nsecret: [\nBasic\nk9k9k9k7]\nk9k9k9k6\n")
+        done = self.exec_("cat", str(self.home / "probe.txt"))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        for marker in ("k9k9k9k9", "k9k9k9k7", "k9k9k9k6"):
+            self.assertNotIn(marker, done.stdout)
 
     def test_an_authorization_value_is_hidden_to_the_end_of_the_line_under_exec(self):                          # fix round 2 addendum of T5b
         document = ("Authorization: Bearer abcdef1234 = k9k9k9k9\nProxy-Authorization = Basic abcdef1234 k9k9k9k9\nAuthorization=Bearer = k9k9k9k9\n"
