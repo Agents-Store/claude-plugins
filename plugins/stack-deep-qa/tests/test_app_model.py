@@ -108,6 +108,16 @@ class Model(unittest.TestCase):
         self.assertEqual(json.loads(r.stdout)["added"], 2)
         self.assertEqual(r.stderr, "")                                    # a run that found routes says nothing
 
+    def test_a_second_import_of_the_same_folder_adds_nothing_and_says_nothing(self):       # review T9, Important 1: the warning is about what was found, not what changed
+        shop = make_project(self, {"app/page.tsx": "", "app/about/page.tsx": ""})
+        first = self.cli("import-pages", str(shop))
+        self.assertEqual(json.loads(first.stdout)["added"], 2)
+        second = self.cli("import-pages", str(shop))
+        self.assertEqual((second.returncode, json.loads(second.stdout)), (0, {"added": 0, "updated": 0, "skipped": 0}))
+        self.assertEqual(second.stderr, "")                                                # the routes are there already: that is no "found no page or route"
+        empty = make_project(self, {"README.md": ""})
+        self.assertIn("found no page or route", self.cli("import-pages", str(empty)).stderr)       # a folder with nothing still warns
+
     def test_intercepting_private_and_symlinked_routes_are_not_routes(self):
         app = make_project(self, {"src/app/(.)photo/page.tsx": "", "src/app/_lib/page.tsx": "", "src/app/page.tsx": "",
                                   "src/pages/index.tsx": "", "src/pages/blog/[id].tsx": "", "src/pages/404.tsx": "",

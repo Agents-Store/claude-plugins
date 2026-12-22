@@ -1209,8 +1209,9 @@ def cmd_import_pages(args: argparse.Namespace) -> int:
     if not Path(args.dir).is_dir():
         raise Exit(2, "not a folder: %s" % mask_text(args.dir)[:200])
     folder = Path(args.dir)
-    counts = _apply(root, *_found(pages_nodes(folder)))
-    if not counts.get("added") and not counts.get("updated"):
+    batch = pages_nodes(folder)
+    counts = _apply(root, *_found(batch))
+    if not batch.nodes and not batch.skipped:                       # what the folder held, not what changed: a second import of the same folder adds nothing and is right
         sys.stderr.write(_no_pages_note(folder) + "\n")
     return _report(counts)
 
