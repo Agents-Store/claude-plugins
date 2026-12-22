@@ -827,5 +827,65 @@ class ProductionShaped(unittest.TestCase):
             self.assertFalse(secrets_scrub.production_shaped(value), repr(value))
 
 
+class RunStore(unittest.TestCase):
+    """The token a login stored for a role (plan 6, B5) is a secret value like any other: hidden by value, in every form, in whatever a tool wrote."""
+    STORED = "stored-bearer-value-7731"
+    LATER = "stored-bearer-value-9942"                    # the same length as STORED
+
+    def setUp(self):
+        self.root = project(self)
+        os.environ.pop("DQ_DEMO_TOKEN", None)              # the role's variable is not set: the run holds its token
+        self.run_dir = self.root / ".deep-qa/runs" / RUN
+        self.folder = self.run_dir / "api/hurl/1"
+        self.folder.mkdir(parents=True)
+
+    def store(self, token):
+        import common
+        common.write_role_token(self.run_dir, "DQ_DEMO_TOKEN", token)
+
+    def test_scrub_hides_the_stored_token_by_value_in_a_written_file(self):
+        self.store(self.STORED)
+        for n, text in enumerate((self.STORED, forms_of(self.STORED).pop(), "x %s y" % urllib.parse.quote(self.STORED, safe=""))):
+            (self.folder / ("out%d.txt" % n)).write_text("seen: %s\n" % text)
+        report = secrets_scrub.scrub_tree(self.folder, self.root)
+        self.assertEqual(sorted(report.scrubbed), ["out0.txt", "out1.txt", "out2.txt"], report.to_json())
+        for path in self.folder.iterdir():
+            self.assertNotIn(self.STORED, path.read_text())
+            self.assertIn("***", path.read_text())
+        with secrets_scrub.active(self.root):
+            self.assertEqual(secrets_scrub.scrub("a %s b" % self.STORED), "a *** b")
+        for form in forms_of(self.STORED):
+            self.assertIn(form, secrets_scrub.values_for(self.root))
+
+    def test_a_replaced_store_is_read_again_even_when_the_size_and_the_time_are_the_same(self):
+        self.store(self.STORED)
+        self.assertIn(self.STORED, secrets_scrub.values_for(self.root))
+        before = os.stat(str(self.run_dir / "secrets/role-tokens.env"))
+        self.store(self.LATER)
+        os.utime(str(self.run_dir / "secrets/role-tokens.env"), ns=(before.st_atime_ns, before.st_mtime_ns))     # same size, same time
+        values = secrets_scrub.values_for(self.root)
+        self.assertIn(self.LATER, values)
+        self.assertNotIn(self.STORED, values)
+
+    def test_a_missing_damaged_or_linked_store_adds_nothing_and_says_nothing(self):
+        self.assertEqual(secrets_scrub.run_store_values(self.root), frozenset())
+        folder = self.run_dir / "secrets"
+        folder.mkdir(mode=0o700)
+        (folder / "role-tokens.env").write_text("no equals sign\n=\nlower=case-name-value-1234\nDQ_X=\x00bad\n")
+        self.assertEqual(secrets_scrub.run_store_values(self.root), frozenset())
+        (folder / "role-tokens.env").unlink()
+        outside = self.root / "outside.env"
+        outside.write_text("DQ_DEMO_TOKEN=%s\n" % self.STORED)
+        os.symlink(str(outside), str(folder / "role-tokens.env"))
+        self.assertEqual(secrets_scrub.run_store_values(self.root), frozenset())                               # a link is not followed
+
+    def test_the_scope_warning_about_an_unset_token_is_not_said_for_a_variable_the_run_stored(self):
+        self.store(self.STORED)
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err):
+            secrets_scrub.values_for(self.root)
+        self.assertNotIn("DQ_DEMO_TOKEN", err.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

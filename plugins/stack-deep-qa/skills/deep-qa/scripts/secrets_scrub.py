@@ -10,6 +10,8 @@ scope's roles and of a target's `ownership.token`, each in its URL-encoded, base
   process environment (cached until either changes). Plan 5 (Task 17, CARRY5 C8) adds the Telegram test secrets that no role names: the environment's `TG_TEST_API_HASH` and
   `TG_TEST_BOT_TOKEN`, and what `tg_accounts.py` registers in `<root>/.deep-qa/cache/tg-secrets.json` (`tg_values`): the session files' content, the bot token file's content
   and the test phone numbers of the live runs. The registry holds paths and numbers, never a session; it is cleared at `tg_accounts.py down`.
+- Plan 6 (B5) adds the role tokens a login made at run time (`api_cmd.py login`): `run_store_values(root)` reads every `runs/<run>/secrets/role-tokens.env` of the project (a link or an oversized file adds nothing; read again when its size, time or inode changes)
+  and `values_for` includes them with their forms, so a token a target echoes is hidden like a role value; the scope's "`${VAR}` is not set" warning is not said for a variable the store holds.
 - `scrub(text, root)` is `mask_text` plus `mask_values`; `scrub_values` is the value pass alone (for text whose shape matters, such as
   a Markdown report); `scrub_json` is the value pass over every string of a JSON document.
 - Which project's values apply is never guessed. A call with an explicit `root` uses that project (a project with no scope or no
@@ -48,7 +50,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Dict, FrozenSet, Iterable, Iterator, List, Mapping, Optional, Tuple
 
-from common import guard_argv, paths  # noqa: E402  (also puts the guard's scripts on sys.path)
+from common import ROLE_TOKENS_FILE, SECRETS_FOLDER, guard_argv, parse_role_tokens, paths  # noqa: E402  (also puts the guard's scripts on sys.path)
 import masking  # noqa: E402
 from masking import MASK, MIN_SECRET_LEN, mask_text, mask_text_keep_refs, mask_values  # noqa: E402,F401
 from scope import ScopeError, parse_scope  # noqa: E402
@@ -183,9 +185,61 @@ def tg_values(root: Path, environ: Optional[Mapping[str, str]] = None) -> Frozen
     return value
 
 
+_store_cache: Dict[str, Tuple[Tuple[Any, ...], Dict[str, str]]] = {}
+STORE_BYTES = 1024 * 1024
+
+
+def _run_store_tokens(root: Path) -> Dict[str, str]:
+    """`{VAR: token}` over the role-token stores of every run of the project (`runs/<run>/secrets/role-tokens.env`, written by `api_cmd.py login`):
+    a variable that two runs hold takes the value of the later run folder. A store that is missing, a link, not a plain file or larger than
+    1 MiB adds nothing. Read again when a store's size, time or inode changes (`os.replace` of a new file changes the inode, so a rewrite of
+    the same size within the clock's tick is seen)."""
+    folder = paths.runs_dir(Path(root))
+    sig: List[Tuple[Any, ...]] = []
+    files: List[str] = []
+    try:
+        names = sorted(entry.name for entry in os.scandir(str(folder)) if entry.is_dir(follow_symlinks=False))
+    except OSError:
+        return {}
+    for name in names:
+        path = os.path.join(str(folder), name, SECRETS_FOLDER, ROLE_TOKENS_FILE)
+        try:
+            info = os.lstat(path)
+        except OSError:
+            continue
+        if not stat.S_ISREG(info.st_mode) or info.st_size > STORE_BYTES:
+            continue
+        sig.append((path, info.st_mtime_ns, info.st_size, info.st_ino))
+        files.append(path)
+    key = os.path.abspath(str(root))
+    hit = _store_cache.get(key)
+    if hit is not None and hit[0] == tuple(sig):
+        return hit[1]
+    tokens: Dict[str, str] = {}
+    for path in files:
+        data = _read_small(path, STORE_BYTES)
+        if data:
+            tokens.update(parse_role_tokens(data))
+    _store_cache[key] = (tuple(sig), tokens)
+    return tokens
+
+
+def run_store_names(root: Path) -> FrozenSet[str]:
+    """The variable names the runs' role-token stores hold (names only)."""
+    return frozenset(_run_store_tokens(root))
+
+
+def run_store_values(root: Path) -> FrozenSet[str]:
+    """The tokens the runs of the project stored, each with its forms (`masking.value_forms`): a token a login made at run time is hidden like any role value."""
+    found: set = set()
+    for token in _run_store_tokens(root).values():
+        found |= masking.value_forms(token)
+    return frozenset(found)
+
+
 def values_for(root: Path, environ: Optional[Mapping[str, str]] = None) -> FrozenSet[str]:
-    """The secret values of the project at `root`: its scope's (`scope_values`) and its Telegram test secrets (`tg_values`)."""
-    return scope_values(root, environ) | tg_values(root, environ)
+    """The secret values of the project at `root`: its scope's (`scope_values`), its Telegram test secrets (`tg_values`) and the role tokens its runs stored (`run_store_values`)."""
+    return scope_values(root, environ) | tg_values(root, environ) | run_store_values(root)
 
 
 def scope_values(root: Path, environ: Optional[Mapping[str, str]] = None) -> FrozenSet[str]:
@@ -220,7 +274,8 @@ def scope_values(root: Path, environ: Optional[Mapping[str, str]] = None) -> Fro
     except (ScopeError, UnicodeDecodeError, RecursionError):
         _warn_once((key, "unparsable"), "the scope of the project cannot be parsed: its secret values are not hidden")
         return frozenset()
-    unset = _unset_names(scope, environ)
+    stored = run_store_names(Path(root))
+    unset = [name for name in _unset_names(scope, environ) if name not in stored]       # a token the run's login stored is known
     if unset:
         _warn_once((key, "unset:" + ",".join(unset)), "the scope names %s but %s not set: %s value is not hidden"
                    % (", ".join("${%s}" % n for n in unset), "it is" if len(unset) == 1 else "they are",
@@ -238,6 +293,7 @@ def clear_cache() -> None:
     _cache.clear()
     _tg_cache.clear()
     _tg_registry_cache.clear()
+    _store_cache.clear()
     _warned.clear()
 
 

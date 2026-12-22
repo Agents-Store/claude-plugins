@@ -1532,5 +1532,101 @@ class Staging(ApiBase):
             self.assertIn("deep-qa.tool=" + tool, labels)
 
 
+# ---------------------------------------------------------------- log in as a role at run time (plan 6, B5)
+
+LOGIN = PLUGIN / "tests/fixtures/notes-login"
+LOGIN_SCOPE = (LOGIN / "scope.yml").read_text()
+LOGIN_ENV = {"QA_ALICE_EMAIL": "alice@example.test", "QA_ALICE_PASSWORD": "Sh0p-demo-pass-77",
+             "QA_BOB_EMAIL": "bob@example.test", "QA_BOB_PASSWORD": "Bob-demo-pass-2468"}
+
+
+def b64url(document):
+    import base64
+    return base64.urlsafe_b64encode(json.dumps(document, separators=(",", ":")).encode()).decode().rstrip("=")
+
+
+def demo_jwt(subject="demo-user-1", exp=1790000000):
+    """A demo JWT built at run time (no credential-shaped text in a file of the tests): the payload also holds an email and a scope, which no output may show."""
+    return ".".join((b64url({"alg": "HS256", "typ": "JWT"}),
+                     b64url({"sub": subject, "exp": exp, "email": "alice@example.test", "scope": "notes:read"}), "demo-signature-0001"))
+
+
+class RoleToken(unittest.TestCase):
+    """`common.role_token`: the environment first, the run's store second."""
+
+    def setUp(self):
+        import common
+        import scope as scope_module
+        self.common = common
+        self.root = make_project(self, {".deep-qa/scope.yml": LOGIN_SCOPE})
+        self.run_dir = self.root / ".deep-qa/runs" / RUN
+        self.run_dir.mkdir(parents=True)
+        self.scope = scope_module.parse_scope(LOGIN_SCOPE, LOGIN_ENV)
+
+    def test_role_token_prefers_the_environment_and_falls_back_to_the_run_store(self):
+        common = self.common
+        with self.assertRaises(ValueError) as caught:                       # nothing set, no store
+            common.role_token(self.scope, "alice", LOGIN_ENV, self.root, RUN)
+        self.assertIn("QA_ALICE_TOKEN", str(caught.exception))
+        self.assertIn("login", str(caught.exception))                       # it says what to do
+        common.write_role_token(self.run_dir, "QA_ALICE_TOKEN", "stored-token-0001")
+        self.assertEqual(common.role_token(self.scope, "alice", LOGIN_ENV, self.root, RUN), "stored-token-0001")
+        env = {**LOGIN_ENV, "QA_ALICE_TOKEN": "from-the-environment-0002"}
+        self.assertEqual(common.role_token(self.scope, "alice", env, self.root, RUN), "from-the-environment-0002")      # the environment wins
+        with self.assertRaises(ValueError) as caught:                       # the old three-argument call never looks at a store
+            common.role_token(self.scope, "alice", LOGIN_ENV)
+        self.assertEqual(str(caught.exception), "role alice: the environment variable QA_ALICE_TOKEN is not set")
+        with self.assertRaises(ValueError):                                 # another role's variable is not alice's token
+            common.role_token(self.scope, "bob", LOGIN_ENV, self.root, RUN)
+        other = "20261204-101500-ffff"
+        (self.root / ".deep-qa/runs" / other).mkdir()
+        with self.assertRaises(ValueError):                                 # another run's store is not this run's
+            common.role_token(self.scope, "alice", LOGIN_ENV, self.root, other)
+
+    def test_the_store_has_modes_0700_and_0600_and_holds_one_line_per_variable(self):
+        common = self.common
+        common.write_role_token(self.run_dir, "QA_ALICE_TOKEN", "stored-token-0001")
+        common.write_role_token(self.run_dir, "QA_BOB_TOKEN", "stored-token-0003")
+        common.write_role_token(self.run_dir, "QA_ALICE_TOKEN", "stored-token-0004")                           # replaces, never appends
+        folder, store = self.run_dir / "secrets", self.run_dir / "secrets/role-tokens.env"
+        self.assertEqual((stat.S_IMODE(folder.stat().st_mode), stat.S_IMODE(store.stat().st_mode)), (0o700, 0o600))
+        self.assertEqual(store.read_text(), "QA_ALICE_TOKEN=stored-token-0004\nQA_BOB_TOKEN=stored-token-0003\n")
+        self.assertEqual([p.name for p in folder.iterdir() if not p.name.endswith(".lock")], ["role-tokens.env"])          # no temporary file is left
+
+    def test_a_token_with_a_line_break_whitespace_or_over_8_kib_is_refused(self):
+        common = self.common
+        for bad in ("two\nlines", "has space", "tab\there", "cr\rhere", "nul\x00here", "\x7f", "", "x" * 8193, " leading", "trailing "):
+            with self.subTest(bad=repr(bad)[:20]):
+                self.assertIsNotNone(common.token_problem(bad))
+                with self.assertRaises(ValueError) as caught:
+                    common.write_role_token(self.run_dir, "QA_ALICE_TOKEN", bad)
+                self.assertNotIn(bad.strip() or "~", str(caught.exception).replace("the token", ""))          # the rule is named, never the value
+        self.assertFalse((self.run_dir / "secrets").exists())                                                   # nothing was written, not even the folder
+        self.assertIsNone(common.token_problem("x" * 8192))                                                     # the cap is inclusive
+        common.write_role_token(self.run_dir, "QA_ALICE_TOKEN", "kept-token-0001")
+        with self.assertRaises(ValueError):
+            common.write_role_token(self.run_dir, "QA_ALICE_TOKEN", "bad token")
+        self.assertEqual(common.read_role_tokens(self.run_dir), {"QA_ALICE_TOKEN": "kept-token-0001"})           # the old token stays
+        for name in ("lower", "1BAD", "A B", "", "A=B"):
+            with self.assertRaises(ValueError):
+                common.write_role_token(self.run_dir, name, "fine-token-0001")
+
+    def test_without_a_recipe_the_scheme_is_bearer_and_the_header_line_holds_it(self):
+        common = self.common
+        self.assertEqual(common.auth_scheme(self.run_dir, "alice"), "Bearer")
+        self.assertEqual(common.auth_scheme(None, "alice"), "Bearer")
+        env = {**LOGIN_ENV, "QA_ALICE_TOKEN": "tok-alice-0001"}
+        self.assertEqual(common.auth_header(self.scope, "alice", env, self.root, RUN), "Authorization: Bearer tok-alice-0001")
+        common.write_login(self.run_dir, "alice", {"path": "/api/login", "fields": ["email", "password"], "token_field": "token", "scheme": "JWT"})
+        self.assertEqual(common.auth_scheme(self.run_dir, "alice"), "JWT")
+        self.assertEqual(common.auth_scheme(self.run_dir, "bob"), "Bearer")
+        self.assertEqual(common.auth_header(self.scope, "alice", env, self.root, RUN), "Authorization: JWT tok-alice-0001")
+        self.assertEqual(common.auth_header(self.scope, "alice", env, self.root, RUN, token="{{token}}"), "Authorization: JWT {{token}}")
+        for bad in ("two words", "Bear\nXX", "", "9x", "x" * 40):
+            self.assertFalse(common.valid_scheme(bad), bad)
+        common.write_login(self.run_dir, "alice", {"scheme": "bad scheme"})                                      # a damaged recipe falls back, it never builds a header
+        self.assertEqual(common.auth_scheme(self.run_dir, "alice"), "Bearer")
+
+
 if __name__ == "__main__":
     unittest.main()

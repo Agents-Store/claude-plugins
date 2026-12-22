@@ -1,0 +1,20 @@
+version: 1
+project: demo-notes
+capability_level: L0
+lease_budget_eur: 0
+targets:
+  - id: local-ip
+    kind: host
+    match: 127.0.0.1
+    env: local
+    classes: [observe, mutate, active-scan]
+    rate: {rps: 5, burst: 10}
+roles:
+  - name: alice
+    email: ${QA_ALICE_EMAIL}
+    password: ${QA_ALICE_PASSWORD}
+    token: ${QA_ALICE_TOKEN}
+  - name: bob
+    email: ${QA_BOB_EMAIL}
+    password: ${QA_BOB_PASSWORD}
+    token: ${QA_BOB_TOKEN}
