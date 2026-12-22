@@ -946,7 +946,7 @@ _SSH_FORWARD_RE = re.compile(r"-L\S*", re.ASCII)
 
 
 def _loopback_host(host: str) -> bool:
-    """Whether the host part of a `docker ps` port binding (`127.0.0.1`, `[::1]`, `0.0.0.0`, `[::]` or `::`) is a loopback address; anything that does not parse is not."""
+    """Whether the host part of a `docker ps` port binding (`127.0.0.1`, `[::1]`) is a loopback address. The wildcards (`0.0.0.0`, `[::]`, `::`) are not loopback, they are every interface; anything that does not parse is not either."""
     try:
         return ipaddress.ip_address(host.strip("[]")).is_loopback
     except ValueError:

@@ -3633,6 +3633,41 @@ class BrowserLibraries(unittest.TestCase):
         self.assertEqual(self.install(self.host("noble"), "--yes", node=False), 4)
         self.assertEqual(self.calls, [])
 
+    def test_the_apt_update_retry_matches_a_held_lock_only(self):                                    # T7 minor: "lock" matched "block" and "clock"
+        for message, retried in (("E: Could not get lock /var/lib/apt/lists/lock. It is held by process 812", True),
+                                 ("E: Unable to acquire the dpkg frontend lock (/var/lib/dpkg/lock-frontend), is another process using it?", True),
+                                 ("E: Unable to lock directory /var/lib/apt/lists/", True),
+                                 ("E: Release file for http://archive.example.test/ubuntu/dists/noble/InRelease is not valid yet (invalid for another 3h): clock skew", False),
+                                 ("E: Failed to fetch http://archive.example.test/ubuntu/pool/main/b/block-tools.deb  Connection failed", False),
+                                 ("E: Unlocked, blocked by a firewall", False)):
+            with self.subTest(message=message[:40]):
+                env = self.host("noble")
+                env["DEEP_QA_TOOLS_DIR"] = str(make_project(self, {}))
+                updates, sleeps = [], []
+                base = self.runner()
+
+                def run(argv, *, env=None, cwd=None, timeout=600.0, _message=message):
+                    if "apt-get" in argv and "update" in argv:
+                        updates.append(1)
+                        return 100, "", _message
+                    return base(argv, env=env, cwd=cwd, timeout=timeout)
+                with mock.patch.object(provision, "RUNNER", run), mock.patch.object(provision, "SLEEP", sleeps.append):
+                    provision.main(["install", "--tool", "web-node", "--yes"], environ=env)
+                    self.assertEqual(provision.main(["install", "--tool", "playwright-chromium", "--yes"], environ=env), 4)
+                self.assertEqual(len(updates), provision.APT_TRIES if retried else 1)
+                self.assertEqual(len(sleeps), provision.APT_TRIES - 1 if retried else 0)
+
+    def test_an_unknown_series_refusal_names_the_id_it_read(self):                                   # T7 minor: "Ubuntu of an unknown series" for a Debian host
+        for os_id, series, wanted in (("debian", "bookworm", "ID=debian"), ("ubuntu", "focal", "Ubuntu focal"), ("ubuntu", "", "Ubuntu of an unknown series")):
+            with self.subTest(os_id=os_id, series=series):
+                env = self.host(series, os_id=os_id)
+                with self.assertRaises(ValueError) as raised:
+                    provision.browser_libraries(LOCK["tools"]["playwright-chromium"], env)
+                self.assertIn(wanted, str(raised.exception))
+                if os_id == "debian":
+                    self.assertNotIn("Ubuntu bookworm", str(raised.exception))
+                    self.assertNotIn("Ubuntu of an unknown", str(raised.exception))
+
     def test_a_held_package_lists_lock_is_waited_for_and_any_other_update_failure_is_not(self):
         env = self.host("noble")
         updates, sleeps = [], []
