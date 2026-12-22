@@ -76,6 +76,7 @@ for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
     if str(_folder) not in sys.path:
         sys.path.insert(0, str(_folder))
 
+import common  # noqa: E402
 from common import GUARD_SLACK, Pace, guarded, image_present, pace_for, read_bounded_json, role_token, write_json_atomic  # noqa: E402
 from masking import mask_text, plain_text  # noqa: E402
 import app_model  # noqa: E402
@@ -387,11 +388,15 @@ def jsonl_lines(folder: Path) -> int:
     return sum(1 for line in data.decode("utf-8", "replace").split("\n") if line.strip())
 
 
-def secrets_yaml(token: str, target: str) -> bytes:
+def secrets_yaml(token: str, target: str, scheme: str = "Bearer") -> bytes:
     """The secrets file of Nuclei 3.11.1 for one bearer token and one domain (`host`, or `host:port` when the port is not the
-    scheme's default, which is how Nuclei matches it). Strings are JSON strings, which YAML reads as written."""
+    scheme's default, which is how Nuclei matches it). Strings are JSON strings, which YAML reads as written. A scheme other than `Bearer` (the
+    `JWT` of a login recipe) cannot be a `bearertoken`, so it is sent as an `Authorization` header of the `header` type."""
     _scheme, host, port, _path = cmdkit.split_url(target, "the target")
     domain = "%s%s" % (host, ":%d" % port if port else "")
+    if scheme != common.DEFAULT_SCHEME:
+        return ("static:\n  - type: header\n    domains:\n      - %s\n    headers:\n      - key: \"Authorization\"\n        value: %s\n"
+                % (json.dumps(domain), json.dumps(common.auth_value(scheme, token)))).encode("utf-8")
     return ("static:\n  - type: bearertoken\n    domains:\n      - %s\n    token: %s\n"
             % (json.dumps(domain), json.dumps(token))).encode("utf-8")
 
@@ -485,7 +490,7 @@ def cmd_nuclei(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
     token = None
     if args.role:
         try:
-            token = role_token(scope, args.role, environ)
+            token = role_token(scope, args.role, environ, root, args.run)
         except ValueError as exc:
             raise Stop(2, plain_text(str(exc), 200))
     route = _route(root, args.run, scope, [target], flow)
@@ -496,7 +501,7 @@ def cmd_nuclei(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
     n, folder = _out_dir(run_dir, create=not dry)
     mounts = [Mount(templates, TEMPLATES_DIR, "ro"), Mount(folder / input_name, "%s/%s" % (IN_DIR, input_name), "ro"),
               Mount(folder, OUT_DIR, "rw")]
-    private: Optional[bytes] = secrets_yaml(token, target) if token is not None else None
+    private: Optional[bytes] = secrets_yaml(token, target, common.auth_scheme(run_dir, args.role)) if token is not None else None
 
     def build(secret_file: Optional[Path], network: str) -> List[str]:
         command_mounts = list(mounts)

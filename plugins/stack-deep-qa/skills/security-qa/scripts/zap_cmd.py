@@ -69,6 +69,7 @@ for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
     if str(_folder) not in sys.path:
         sys.path.insert(0, str(_folder))
 
+import common  # noqa: E402
 from common import Pace, guarded, image_present, pace_for, role_token, write_json_atomic  # noqa: E402
 from masking import plain_text  # noqa: E402
 import dast_import  # noqa: E402
@@ -331,10 +332,10 @@ def replay_plan_yaml(url: object, plugin: object, *, rate: Pace, auth: bool, pro
     return "\n".join(out.lines) + "\n"
 
 
-def auth_env(token: str, host: str) -> bytes:
+def auth_env(token: str, host: str, scheme: str = "Bearer") -> bytes:
     """The private environment file of a role run: ZAP reads its authentication header only from its process environment, and
-    sends it to the hosts whose name contains `host`."""
-    return ("%s=Bearer %s\n%s=%s\n" % (AUTH_VALUE_ENV, token, AUTH_SITE_ENV, host)).encode("utf-8")
+    sends it to the hosts whose name contains `host`. `scheme` is the word of the role's login recipe (`Bearer` without one)."""
+    return ("%s=%s\n%s=%s\n" % (AUTH_VALUE_ENV, common.auth_value(scheme, token), AUTH_SITE_ENV, host)).encode("utf-8")
 
 
 def rate_limit_args(host: str, rate: Pace) -> List[str]:
@@ -500,7 +501,7 @@ def cmd_zap(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
     token = None
     if args.role:
         try:
-            token = role_token(scope, args.role, environ)
+            token = role_token(scope, args.role, environ, root, args.run)
         except ValueError as exc:
             raise Stop(2, plain_text(str(exc), 200))
     route = _route(root, args.run, scope, urls, flow)
@@ -519,7 +520,7 @@ def cmd_zap(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
         mounts.insert(0, Mount(spec, openapi, "ro"))  # type: ignore[arg-type]
     private: Optional[bytes] = None
     if token is not None:
-        private = auth_env(token, host)
+        private = auth_env(token, host, common.auth_scheme(run_dir, args.role))
 
     def build(env_file: Optional[Path], network: str) -> List[str]:
         command = provision.docker_argv(ZAP_TOOL, zap_args(rate, host), lock=lock, network=network, mounts=mounts,

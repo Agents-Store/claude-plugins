@@ -27,7 +27,7 @@ candidates (`candidates/dast-nuclei.json`) with evidence under `evidence/dast/nu
 | `--target URL` | the one origin to scan; the guard is asked about exactly this URL |
 | `--openapi FILE` | an OpenAPI 3 or Swagger 2 file inside the project (JSON, or YAML, which the pinned yq reads). Nuclei is given a copy that it can send: its servers are the target and nothing else (the servers of the file, of its paths and of its operations are removed), every parameter has a placeholder value (a required parameter with none ends the run), and `security` is removed (see below). The project's own file is not changed |
 | `--urls FILE` | URLs inside the project, one per line, with their query strings (an app model's pages and requests). Only URLs on the target's own origin are scanned; the others are dropped, counted, and their origins printed so that another run can take them as its `--target` |
-| `--role ROLE` | the role's token goes to Nuclei in a private secrets file, as `Authorization: Bearer ...`, for the target's host and port only |
+| `--role ROLE` | the role's token goes to Nuclei in a private secrets file, as `Authorization: Bearer ...` (or the scheme word of the role's login recipe), for the target's host and port only |
 | `--max-minutes N` | time budget, 1 to 240 (default 20); the guard stops the container after it (exit 124, a `failed` note with 0 results; what Nuclei wrote before that stays in `nuclei.jsonl` and `candidates` can still read it). The printed JSON of a timeout has `partial_results`: the number of lines in `nuclei.jsonl` then (0 is said as 0), so a timed-out run is never mistaken for an empty one |
 
 A `#fragment` in the list is cut off and counted in `fragments` (an app's `/#/basket` is one request, `/`); a line that is not a plain
@@ -127,6 +127,10 @@ in its own folder (mode 0700) as `secret.yaml` (mode 0600), outside `.deep-qa/`,
 removed when the run ends. The token is on no command line, in no input file, and not in `invocation.json`. A wrapper that is
 told to stop with SIGTERM or SIGHUP unwinds like one that failed (exit 143 or 129) and removes the file and the run's container
 and proxy; only SIGKILL leaves the file in the temporary folder until the system removes it, the one case the wrapper cannot clean up.
+
+A role whose login recipe has another scheme word (`api_cmd.py login --scheme JWT`) gets a `header` secret instead, because `bearertoken` can only say `Bearer`:
+`type: header`, the same `domains`, and `headers: [{key: "Authorization", value: "JWT <token>"}]` (the `header` type of the same `authx` file format, from the documentation of the
+secrets file; not yet checked against a live Nuclei run). The token itself comes from the environment or from the run's login store.
 
 Live proof that the header is delivered (a server in the sandbox that prints, per request, only whether `Authorization` came, its
 scheme and its length): a list run without a role sent 300 requests, none with a credential; the same list with `--role` sent 300,

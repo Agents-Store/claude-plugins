@@ -448,6 +448,22 @@ class Nuclei(unittest.TestCase):
         self.assertEqual(self.main(*self.nuclei("--role", "alice"), env={"DEEP_QA_ALICE_TOKEN": ""})[0], 2)
         self.assertEqual(self.private, {})
 
+    def test_the_scheme_word_of_the_login_recipe_is_the_header_nuclei_sends_and_without_one_it_is_a_bearer_token(self):      # plan 6, B5
+        want = 'static:\n  - type: header\n    domains:\n      - "127.0.0.1:%d"\n    headers:\n      - key: "Authorization"\n        value: "JWT tok-alice-example"\n' % PORT
+        base = "http://127.0.0.1:%d/" % PORT
+        self.assertEqual(nuclei_cmd.secrets_yaml("tok-alice-example", base, "JWT").decode(), want)
+        self.assertIn("type: bearertoken", nuclei_cmd.secrets_yaml("tok", base).decode())
+        self.assertIn("type: bearertoken", nuclei_cmd.secrets_yaml("tok", base, "Bearer").decode())
+        common.write_login(self.run_dir, "alice", {"path": "/api/login", "fields": ["email"], "token_field": "token", "scheme": "JWT"})
+        self.run_ok("--role", "alice")
+        self.assertEqual(self.private["file"][1], want)
+        self.private.clear()
+        self.run_ok("--role", "bob")
+        self.assertIn("type: bearertoken", self.private["file"][1])
+        self.private.clear()
+        self.main(*self.nuclei("--role", "alice"), env={"DEEP_QA_ALICE_TOKEN": 'a"b'})                          # a quote stays inside the one JSON string
+        self.assertIn('value: "JWT a\\"b"', self.private["file"][1])
+
     def test_a_token_with_a_quote_or_a_backslash_stays_one_string(self):
         for token in ('a"b', "a\\b", "x: y # z", "a'b"):
             self.private.clear()

@@ -543,6 +543,21 @@ class Zap(unittest.TestCase):
         self.assertEqual(self.main(*self.zap("--role", "alice"), env={"DEEP_QA_ALICE_TOKEN": ""})[0], 2)
         self.assertEqual(self.private, {})
 
+    def test_the_scheme_word_of_the_login_recipe_is_the_word_zap_sends_and_without_one_it_is_bearer(self):          # plan 6, B5
+        self.assertEqual(zap_cmd.auth_env("tok", "h.example.test", "JWT").decode(), "ZAP_AUTH_HEADER_VALUE=JWT tok\nZAP_AUTH_HEADER_SITE=h.example.test\n")
+        self.assertEqual(zap_cmd.auth_env("tok", "h.example.test").decode(), "ZAP_AUTH_HEADER_VALUE=Bearer tok\nZAP_AUTH_HEADER_SITE=h.example.test\n")
+        common.write_login(self.run_dir, "alice", {"path": "/api/login", "fields": ["email"], "token_field": "token", "scheme": "JWT"})
+        self.assertEqual(self.main(*self.zap("--role", "alice"))[0], 0)
+        self.assertIn("ZAP_AUTH_HEADER_VALUE=JWT tok-alice-example\n", self.private["env"][1])
+        self.private.clear()
+        self.assertEqual(self.main(*self.zap("--role", "bob"))[0], 0)                                           # bob has no recipe
+        self.assertIn("ZAP_AUTH_HEADER_VALUE=Bearer tok-bob-example\n", self.private["env"][1])
+
+    def test_a_token_a_login_stored_reaches_zap_when_the_environment_has_none(self):
+        common.write_role_token(self.run_dir, "DEEP_QA_ALICE_TOKEN", "stored-alice-token-0001")
+        self.assertEqual(self.main(*self.zap("--role", "alice"), env={"DEEP_QA_ALICE_TOKEN": ""})[0], 0)
+        self.assertIn("ZAP_AUTH_HEADER_VALUE=Bearer stored-alice-token-0001\n", self.private["env"][1])
+
     def test_without_a_role_no_credential_file_exists(self):
         self.main(*self.zap())
         self.assertNotIn("env", self.private)

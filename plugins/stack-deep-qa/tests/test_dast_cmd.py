@@ -584,6 +584,24 @@ class Dalfox(Replay):
         self.assertNotIn("--config", self.args())                                       # without a role there is no config file at all: dalfox writes its own, inside its memory folder
         self.assertEqual(self.guard_argv[self.guard_argv.index("--network") + 1], "container:qa-%s-fwd" % RUN)    # and no other network is there to call out on
 
+    def test_the_scheme_word_of_the_login_recipe_is_the_header_dalfox_sends_and_without_one_it_is_bearer(self):           # plan 6, B5
+        self.assertEqual(json.loads(dast_cmd.dalfox_config("tok", "JWT")), {"scan": {"headers": ["Authorization: JWT tok"]}})
+        self.assertEqual(json.loads(dast_cmd.dalfox_config("tok")), {"scan": {"headers": ["Authorization: Bearer tok"]}})
+        cid = self.dalfox_candidate(uri=self.URL, role="alice")
+        common.write_login(self.run_dir, "alice", {"path": "/api/login", "fields": ["email"], "token_field": "token", "scheme": "JWT"})
+        self.result(cid)
+        self.assertEqual(json.loads(self.private["file"][1])["scan"]["headers"], ["Authorization: JWT tok-alice-example"])
+        self.private.clear()
+        self.result(cid, "--role", "bob")                                                                       # bob has no recipe
+        self.assertEqual(json.loads(self.private["file"][1])["scan"]["headers"], ["Authorization: Bearer tok-bob-example"])
+
+    def test_the_scheme_word_of_the_login_recipe_is_the_word_zap_sends_in_a_replay(self):
+        cid = self.zap_candidate(role="alice")
+        common.write_login(self.run_dir, "alice", {"path": "/api/login", "fields": ["email"], "token_field": "token", "scheme": "JWT"})
+        self.output["zap"] = (FIXTURES / "zap" / "report.json").read_text()
+        self.result(cid)
+        self.assertIn("ZAP_AUTH_HEADER_VALUE=JWT tok-alice-example", self.private["env"][1])
+
     def test_a_token_that_needs_quoting_stays_one_header(self):
         cid = self.dalfox_candidate(uri=self.URL, role="alice")
         for token in ('a"b', "a\\b", "x: y # z", "a'bé"):

@@ -68,6 +68,7 @@ for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
     if str(_folder) not in sys.path:
         sys.path.insert(0, str(_folder))
 
+import common  # noqa: E402
 from common import GUARD_SLACK, Pace, guarded, image_present, pace_for, role_token, write_json_atomic  # noqa: E402
 from masking import plain_text  # noqa: E402
 import cmdkit  # noqa: E402
@@ -256,10 +257,10 @@ def dalfox_argv(*, url: str, param: str, rate: Pace, proxy: Optional[str], confi
     return args + ["-o", cmdkit.container_path(out, "the output file")]
 
 
-def dalfox_config(token: str) -> bytes:
+def dalfox_config(token: str, scheme: str = "Bearer") -> bytes:
     """The private config file of a role run: dalfox reads a `headers` list under `[scan]` (JSON is accepted for a `.json` path),
     so the token travels in a file and not on the command line. JSON strings keep any character of a token as one string."""
-    return (json.dumps({"scan": {"headers": ["Authorization: Bearer %s" % token]}}) + "\n").encode("utf-8")
+    return (json.dumps({"scan": {"headers": ["Authorization: %s" % common.auth_value(scheme, token)]}}) + "\n").encode("utf-8")
 
 
 def _zap_unknown_rule(plugin: Optional[str]) -> str:
@@ -310,7 +311,7 @@ class Job:
 
 def _make_job(plan: Plan, *, root: Path, run_id: str, lock: dict, rate: Pace, route: scanrun.Route, folder: Path, minutes: int,
               flow: Optional[str],
-              token: Optional[str], environ: Mapping[str, str], dry: bool) -> Job:
+              token: Optional[str], environ: Mapping[str, str], dry: bool, scheme: str = "Bearer") -> Job:
     host = cmdkit.origin_of(plan.target, "the target")[1]
     labels = scanrun.labels(run_id, plan.tool)
     if plan.tool == "zap":
@@ -328,7 +329,7 @@ def _make_job(plan: Plan, *, root: Path, run_id: str, lock: dict, rate: Pace, ro
             return guarded(root, plan.target, SCANNER_CLASS, run_id, SURFACE, timeout, command, flow)
 
         return Job(tool="zap", label="ZAP", action_class=SCANNER_CLASS, files={zap_cmd.PLAN_NAME: text}, ok_codes=(0, 2), build=build_zap,
-                   private=zap_cmd.auth_env(token, host) if token is not None else None, private_suffix=".env", timeout=timeout,
+                   private=zap_cmd.auth_env(token, host, scheme) if token is not None else None, private_suffix=".env", timeout=timeout,
                    reported=lambda where, log: (where / (zap_cmd.JSON_REPORT + ".json")).is_file(),
                    missing_text="no report file %s.json" % zap_cmd.JSON_REPORT,
                    timeout_note="zap timed out (exit 124): its container was removed",
@@ -349,7 +350,7 @@ def _make_job(plan: Plan, *, root: Path, run_id: str, lock: dict, rate: Pace, ro
             return guarded(root, plan.target, SCANNER_CLASS, run_id, SURFACE, timeout, command, flow)
 
         return Job(tool="nuclei", label="Nuclei", action_class=SCANNER_CLASS, files={}, ok_codes=nuclei_cmd.RUN_EXIT_CODES, build=build_nuclei,
-                   private=nuclei_cmd.secrets_yaml(token, plan.target) if token is not None else None, private_suffix=".yaml",
+                   private=nuclei_cmd.secrets_yaml(token, plan.target, scheme) if token is not None else None, private_suffix=".yaml",
                    timeout=timeout, reported=nuclei_cmd._reported, missing_text="no output file %s" % nuclei_cmd.JSONL,
                    timeout_note="nuclei timed out (exit 124, the budget was %d minutes): its container was removed" % minutes,
                    log_reasons=nuclei_cmd.log_reasons, count=nuclei_cmd._count)
@@ -366,7 +367,7 @@ def _make_job(plan: Plan, *, root: Path, run_id: str, lock: dict, rate: Pace, ro
         return guarded(root, plan.target, DALFOX_CLASS, run_id, SURFACE, timeout, command, flow)
 
     return Job(tool=DALFOX_TOOL, label="dalfox", action_class=DALFOX_CLASS, files={}, ok_codes=(0, 1), build=build_dalfox,
-               private=dalfox_config(token) if token is not None else None, private_suffix=".json", timeout=timeout,
+               private=dalfox_config(token, scheme) if token is not None else None, private_suffix=".json", timeout=timeout,
                reported=lambda where, log: (where / dast_import.DALFOX_JSON).is_file(),
                missing_text="no output file %s" % dast_import.DALFOX_JSON,
                timeout_note="dalfox timed out (exit 124, the budget was %d minutes): its container was removed" % minutes,
@@ -438,7 +439,7 @@ def prepare(root: Path, run_id: str, candidate: Mapping[str, Any], environ: Mapp
     token = None
     if plan.role is not None:
         try:
-            token = role_token(scope, plan.role, environ)
+            token = role_token(scope, plan.role, environ, root, run_id)
         except ValueError as exc:
             raise Stop(2, plain_text(str(exc), 200))
     action_class = DALFOX_CLASS if plan.tool == DALFOX_TOOL else SCANNER_CLASS
@@ -448,7 +449,8 @@ def prepare(root: Path, run_id: str, candidate: Mapping[str, Any], environ: Mapp
     n, folder = cmdkit.out_dir(run_dir / "dast" / plan.tool, create=not dry)
     try:
         job = _make_job(plan, root=root, run_id=run_id, lock=lock, rate=rate, route=route, folder=folder, minutes=budget, flow=flow,
-                        token=token, environ=environ, dry=dry)
+                        token=token, environ=environ, dry=dry,
+                        scheme=common.auth_scheme(run_dir, plan.role) if plan.role else "Bearer")
     except BaseException:
         if not dry:
             with contextlib.suppress(OSError):
