@@ -520,22 +520,27 @@ def _read_decisions(source: str) -> Dict[str, Any]:
     return document
 
 
-def _check_decisions(document: Dict[str, Any], known: Dict[str, Dict[str, Any]]) -> Dict[str, Tuple[str, str]]:
-    checked: Dict[str, Tuple[str, str]] = {}
+def _check_decisions(document: Dict[str, Any], known: Dict[str, Dict[str, Any]]) -> Dict[str, Tuple[str, str, Optional[str]]]:
+    checked: Dict[str, Tuple[str, str, Optional[str]]] = {}
     for cid, entry in document.items():
         if ID_RE.fullmatch(cid) is None:
             raise Exit(2, "%s is not a candidate id (SEC- and 8 hex digits)" % _clip(cid, 40))
         if cid not in known:
             raise Exit(2, "no candidate %s: run candidates again" % cid)
-        if not isinstance(entry, dict) or set(entry) != {"decision", "reason"}:
-            raise Exit(2, "%s: a decision is {\"decision\": ..., \"reason\": ...}" % cid)
-        decision, reason = entry["decision"], entry["reason"]
+        if not isinstance(entry, dict) or not {"decision", "reason"} <= set(entry) <= {"decision", "reason", "severity"}:
+            raise Exit(2, "%s: a decision is {\"decision\": ..., \"reason\": ...} and may carry \"severity\"" % cid)
+        decision, reason, severity = entry["decision"], entry["reason"], entry.get("severity")
         if decision not in DECISIONS:
             raise Exit(2, "%s: decision is one of %s" % (cid, ", ".join(DECISIONS)))
         if not isinstance(reason, str) or not reason.strip() or len(reason) > REASON_CHARS or \
                 any(ord(c) < 32 and c not in "\n\t" for c in reason):
             raise Exit(2, "%s: reason is 1 to %d characters of text" % (cid, REASON_CHARS))
-        checked[cid] = (decision, secrets_scrub.scrub(reason.strip()))
+        if "severity" in entry:
+            if severity not in findings.SEVERITIES:
+                raise Exit(2, "%s: severity is one of %s" % (cid, ", ".join(findings.SEVERITIES)))
+            if decision == "reject":
+                raise Exit(2, "%s: a rejected candidate is not stored, so it has no severity to set" % cid)
+        checked[cid] = (decision, secrets_scrub.scrub(reason.strip()), severity)
     return checked
 
 
@@ -549,10 +554,12 @@ def _add(args: argparse.Namespace) -> int:
     known = {c["id"]: c for c in candidates(run_dir)["candidates"]}
     decisions = _check_decisions(_read_decisions(args.decisions), known)
     raws: Dict[str, Dict[str, Any]] = {}
-    for cid, (decision, _reason) in decisions.items():
+    for cid, (decision, _reason, severity) in decisions.items():
         if decision == "reject":
             continue
         raw = findings.from_candidate(known[cid], confidence="medium", oracle_level=1, reproductions=1)
+        if severity is not None:
+            findings.rate(raw, severity=severity)
         if decision == "known":
             raw["status"] = "known"
         try:
@@ -575,11 +582,13 @@ def _add(args: argparse.Namespace) -> int:
     except ValueError:
         raise Exit(5, "triage.json is not valid JSON")
     table = _dict(document.get("decisions"))
-    for cid, (decision, reason) in decisions.items():
+    for cid, (decision, reason, severity) in decisions.items():
         table[cid] = {"decision": decision, "reason": reason, "tool": known[cid]["tool"],
                       "signature": known[cid]["signature"], "finding": stored.get(cid)}
+        if severity is not None:
+            table[cid]["severity"] = severity
     write_json_atomic(path, {"schema": SCHEMA, "decisions": table})
-    counts = {name: sum(1 for d, _r in decisions.values() if d == name) for name in DECISIONS}
+    counts = {name: sum(1 for d, _r, _s in decisions.values() if d == name) for name in DECISIONS}
     sys.stdout.write(json.dumps({"triage": str(path), "findings_created": created, **counts}) + "\n")
     return 0
 
@@ -598,7 +607,8 @@ def build_parser() -> argparse.ArgumentParser:
                        allow_abbrev=False)
     p.add_argument("--run", required=True)
     p.add_argument("--decisions", required=True, metavar="FILE|-",
-                   help="a JSON object {candidate id: {decision, reason}}; - reads standard input")
+                   help="a JSON object {candidate id: {decision, reason[, severity]}}; - reads standard input; severity (critical, high, medium, low or info) is the "
+                        "triager's own rating and replaces the scanner's for a stored finding")
     p.set_defaults(func=cmd_add)
     return parser
 

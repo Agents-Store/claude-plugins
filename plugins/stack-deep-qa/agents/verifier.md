@@ -199,7 +199,8 @@ It prints one JSON line. Read three keys: `completed`, `reproduced` and `status`
 Replay at least twice and at most three times, and stop as soon as the bar (2 reproductions) can no longer be reached. Count only
 the completed attempts, and store the candidate with `findings.py add` as above, below the bar included. When the result
 says `reproduced_by` and it is not the candidate's own oracle (dalfox confirming a ZAP candidate), add `--reproduced-by "$ORACLE"`
-with that value: the finding then records which oracle reproduced it. The finding keeps the
+with that value: the finding then records which oracle reproduced it. When the importer's severity is not what the reproduced finding is worth, add `--severity LEVEL` (and `--kind KIND`
+when it is an observation, not a bug): the finding then says that you rated it. The finding keeps the
 candidate's own evidence; the replays' output is in `verify/`, read-only for you. A SQL injection is confirmed the same way as any
 other: by the scanner that found it, run again on the single URL with the single rule (there is no sqlmap).
 

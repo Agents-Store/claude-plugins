@@ -243,6 +243,33 @@ class Import(unittest.TestCase):
                 self.assertNotIn(dropped, f)
             self.assertTrue(findings.is_confirmed(f))
 
+    def test_a_static_decision_may_set_severity(self):
+        cands = static_import.candidates(self.run_dir)["candidates"]
+        first, second = cands[0], cands[1]
+        other = "info" if first["severity"] != "info" else "low"
+        decisions = {first["id"]: {"decision": "accept", "reason": "a policy finding, not a hole", "severity": other},
+                     second["id"]: {"decision": "known", "reason": "ticket exists"}}
+        r = run_py(SECQA / "static_import.py", "--root", str(self.root), "add", "--run", RUN, "--decisions", "-", cwd=self.root, stdin=json.dumps(decisions))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        stored = {f["signature"]: f for f in (json.loads(line) for line in (self.run_dir / "findings.jsonl").read_text().splitlines())}
+        rated = stored[first["signature"]]
+        self.assertEqual(rated["severity"], other)
+        self.assertEqual(rated["steps"], ["Rated by the verifier: severity %s, was %s." % (other, first["severity"])])
+        self.assertEqual(stored[second["signature"]]["severity"], second["severity"])           # no severity: the scanner's own
+        self.assertNotIn("steps", stored[second["signature"]])
+        triage = json.loads((self.run_dir / "triage.json").read_text())["decisions"]
+        self.assertEqual((triage[first["id"]]["severity"], "severity" in triage[second["id"]]), (other, False))
+
+    def test_a_bad_static_severity_changes_nothing(self):
+        cands = static_import.candidates(self.run_dir)["candidates"]
+        for entry in ({"decision": "accept", "reason": "x", "severity": "urgent"}, {"decision": "accept", "reason": "x", "severity": None},
+                      {"decision": "reject", "reason": "x", "severity": "low"}, {"decision": "accept", "reason": "x", "colour": "red"}):
+            r = run_py(SECQA / "static_import.py", "--root", str(self.root), "add", "--run", RUN, "--decisions", "-", cwd=self.root,
+                       stdin=json.dumps({cands[0]["id"]: entry}))
+            self.assertEqual(r.returncode, 2, (entry, r.stderr))
+        self.assertFalse((self.run_dir / "findings.jsonl").exists())
+        self.assertFalse((self.run_dir / "triage.json").exists())
+
     def test_decisions_read_from_stdin_and_are_idempotent(self):
         cands = static_import.candidates(self.run_dir)["candidates"]
         text = json.dumps({cands[0]["id"]: {"decision": "accept", "reason": "api_key=abcdef0123456789abcdef is live"}})

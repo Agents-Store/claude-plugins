@@ -331,6 +331,27 @@ def from_candidate(candidate: Mapping, *, confidence: str, oracle_level: object,
     return _masked(raw)
 
 
+def rate(raw: Dict[str, Any], *, severity: Optional[str] = None, kind: Optional[str] = None) -> Dict[str, Any]:
+    """`raw` (the fields of a finding taken from a candidate) with the verifier's own `severity` and `kind`, and a step that says so: "Rated by the verifier: severity high, was
+    medium." The importer's rating is a first reading of the tool's output (a policy finding of a scanner lands as high); the verifier who reproduced the finding knows what it is worth.
+    FindingError for a value that is not one of `SEVERITIES` or `KINDS`. A value equal to the candidate's own is no change and adds nothing."""
+    problems = []
+    if severity is not None and severity not in SEVERITIES:
+        problems.append("severity must be one of %s" % ", ".join(SEVERITIES))
+    if kind is not None and kind not in KINDS:
+        problems.append("kind must be one of %s" % ", ".join(KINDS))
+    if problems:
+        raise FindingError(problems)
+    said: List[str] = []
+    for name, value in (("severity", severity), ("kind", kind)):
+        if value is not None and raw.get(name) != value:
+            said.append("%s %s, was %s" % (name, value, raw.get(name)))
+            raw[name] = value
+    if said:
+        raw["steps"] = list(raw.get("steps") or []) + ["Rated by the verifier: %s." % "; ".join(said)]
+    return raw
+
+
 def is_confirmed(f: Mapping) -> bool:
     """A bug or security finding, not muted, reproduced once (static oracle) or twice (any other)."""
     if f.get("kind") not in ("bug", "security") or f.get("status") == "muted":
@@ -547,6 +568,12 @@ def _candidate_finding(args: argparse.Namespace, run: Path) -> Mapping:
         raise Exit(2, str(exc))
     raw = dict(from_candidate(candidate, confidence=args.confidence, oracle_level=args.oracle_level,
                               reproductions=args.reproductions, attempts=args.attempts))
+    if args.severity is not None or args.kind is not None:
+        for name, allowed in (("severity", SEVERITIES), ("kind", KINDS)):
+            value = getattr(args, name)
+            if value is not None and value not in allowed:
+                raise Exit(2, "--%s is one of %s" % (name, ", ".join(allowed)))
+        rate(raw, severity=args.severity, kind=args.kind)
     if args.reproduced_by is not None:
         if paths.ID_RE.fullmatch(args.reproduced_by) is None:
             raise Exit(2, "--reproduced-by is an oracle id: lower case letters, digits and hyphens, at most 63 characters")
@@ -561,7 +588,7 @@ def cmd_add(args: argparse.Namespace) -> int:
         if args.candidate is not None:
             raw = _candidate_finding(args, run)
         else:
-            stray = [name for name in VERDICT_OPTIONS + ("reproduced_by",) if getattr(args, name) is not None]
+            stray = [name for name in VERDICT_OPTIONS + ("reproduced_by", "severity", "kind") if getattr(args, name) is not None]
             if stray:
                 raise Exit(2, "--%s goes with --candidate only" % stray[0].replace("_", "-"))
             raw = _read_object(args)
@@ -599,6 +626,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--attempts", type=int, metavar="M", help="with --candidate: replays that ran")
     p.add_argument("--confidence", metavar="LEVEL", help="with --candidate: %s" % ", ".join(CONFIDENCES))
     p.add_argument("--oracle-level", metavar="N", help="with --candidate: 1, 2 or 3")
+    p.add_argument("--severity", metavar="LEVEL", help="with --candidate, optional: the verifier's own rating, one of %s; replaces the candidate's and is recorded as a step "
+                   "(\"Rated by the verifier\")" % ", ".join(SEVERITIES))
+    p.add_argument("--kind", metavar="KIND", help="with --candidate, optional: %s; replaces the candidate's, recorded the same way" % ", ".join(KINDS))
     p.add_argument("--reproduced-by", metavar="ORACLE", help="with --candidate, optional: the oracle that reproduced it when it is not the "
                    "candidate's own (dalfox-xss for a ZAP candidate); stored as a step of the finding")
     p.set_defaults(func=cmd_add)

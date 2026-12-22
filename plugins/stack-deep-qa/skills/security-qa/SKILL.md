@@ -98,8 +98,11 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/static_import.py" --root "$ROOT" candidates
 ```json
 {"SEC-0123abcd": {"decision": "accept", "reason": "user input reaches a shell in app/jobs.py"},
  "SEC-4567ef01": {"decision": "reject", "reason": "test fixture, never deployed"},
- "SEC-89abcdef": {"decision": "known", "reason": "tracked in the team's backlog"}}
+ "SEC-89abcdef": {"decision": "known", "reason": "tracked in the team's backlog", "severity": "low"}}
 ```
+
+   An entry may carry `severity` (`critical`, `high`, `medium`, `low` or `info`): the rating of the person who read the code, which replaces the scanner's for the stored finding (a policy
+   finding that a scanner rates `high`) and is recorded as a step; a `reject` entry has none, and anything else in an entry is refused.
 
 6. **Add.** `accept` stores a finding with status `new`, `known` one with status `known`, `reject` stores nothing; all
    three go to `triage.json`. `--decisions -` reads standard input, so an agent without a Write tool can pipe the JSON

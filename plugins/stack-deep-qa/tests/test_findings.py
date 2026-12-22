@@ -844,6 +844,35 @@ class CandidateSource(unittest.TestCase):
         stray = fp(self.root, "add", "--run", self.rid, "--json", json.dumps(BUG), "--reproduced-by", "dalfox-xss")
         self.assertEqual(stray.returncode, 2, stray.stderr)                                   # it goes with --candidate only
 
+    FULL = ("--reproductions", "2", "--attempts", "3", "--confidence", "high", "--oracle-level", "1")
+
+    def test_add_candidate_takes_severity_and_kind_and_records_who_rated(self):
+        self.write("api-schemathesis.json", dict(STATIC, id="SEC-0123abcd"))
+        r = self.add("SEC-0123abcd", *self.FULL, "--severity", "low", "--kind", "observation")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        (found,) = self.stored()
+        self.assertEqual((found["severity"], found["kind"]), ("low", "observation"))
+        self.assertEqual(found["steps"], ["Rated by the verifier: severity low, was high; kind observation, was security."])
+        self.assertNotIn("rated", json.dumps({k: v for k, v in found.items() if k != "steps"}))
+
+    def test_a_value_equal_to_the_candidates_own_adds_no_step_and_no_option_changes_nothing(self):
+        self.write("api-schemathesis.json", dict(STATIC, id="SEC-0123abcd"))
+        r = self.add("SEC-0123abcd", *self.FULL, "--severity", "high")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        (found,) = self.stored()
+        self.assertEqual(found["severity"], "high")
+        self.assertNotIn("steps", found)
+
+    def test_an_unknown_severity_or_kind_is_refused_and_nothing_is_stored(self):
+        self.write("api-schemathesis.json", dict(STATIC, id="SEC-0123abcd"))
+        for flag, bad in (("--severity", "urgent"), ("--severity", "High"), ("--kind", "vulnerability"), ("--kind", "")):
+            r = self.add("SEC-0123abcd", *self.FULL, flag, bad)
+            self.assertEqual(r.returncode, 2, (flag, bad, r.stderr))
+            self.assertIn(flag, r.stderr)
+        self.assertFalse((self.run / "findings.jsonl").exists())
+        stray = fp(self.root, "add", "--run", self.rid, "--json", json.dumps(BUG), "--severity", "low")
+        self.assertEqual(stray.returncode, 2, stray.stderr)                                   # it goes with --candidate only
+
     def test_an_api_candidate_is_stored_without_its_bookkeeping_and_with_the_real_numbers(self):
         self.write("api-schemathesis.json", CANDIDATE)
         r = self.add("API-1a2b3c4d")
