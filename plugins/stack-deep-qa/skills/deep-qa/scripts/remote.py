@@ -35,8 +35,10 @@ The remote layout is `~/deep-qa-run/<lease>/{project,plugin,secrets.env}` under 
   created), into a new folder that must not exist, and verifies the pulled ledger with the guard's own `ledger.verify`. Its summary names what was left out and what was skipped. A chain that does not verify writes `incomplete.json`
   beside the run and exits 5.
 - `pull --numbered` is the form for a copy taken while the run goes on (every 30 minutes of a long run, from the controller's own loop: this script has no scheduler). It never refuses a copy that is there: the first copy is `<run>`, the next ones `<run>.2`, `<run>.3`, ... (one above the highest number
-  that exists, so a number is never used twice, even when a copy was moved away), each unpacked and verified exactly like a plain pull and each with its own verdict in its own summary; an earlier copy is never changed. Without `--numbered` an existing copy is still refused (exit 2). The summary names the folder (`dir`) and
-  carries `earlier_copy`: the newest copy that was there before this pull, as `{"dir", "age_seconds"}` (the age counts from the time of its pull), or `null` when there was none, so a loop can see that a copy is recent and skip a pointless one.
+  that exists, so a number is never used twice, even when a copy was moved away; past `.999999` it refuses with exit 4), each unpacked and verified exactly like a plain pull and each with its own verdict in its own summary and its own ledger note (`dir`, `copy`); an earlier copy is never changed. Without `--numbered` an
+  existing copy is still refused (exit 2, and the message names `--numbered`). Once a run has a periodic copy, its last pull (RS5) is `--numbered` too: a plain pull would be refused. The summary names the folder (`dir`) and carries two fields about the copies that were there when the pull began: `earlier_copy`, the newest
+  one that is complete (`{"dir", "age_seconds", "complete": true}`, the age counting from the time of its pull; `null` when there is none), and `earlier_incomplete`, how many copies hold `incomplete.json` and are not counted (a pull of a live run can read a torn ledger tail: exit 5, the folder is kept under its number, marked). The age is
+  that of the previous copy at the start of this pull: it does not stop this pull, it tells the loop how stale its last good copy was (a small age means a person pulled by hand and the loop may lengthen its period).
 
 - `put` and `get` move one file each, over the same ssh call. `put` refuses (exit 2) a link, a file over 1 MiB, one under `.deep-qa/env/`, and text that has a live-credential shape or holds a secret value of the project; the content travels on standard input. `get` takes only a path of plain names below `.deep-qa/runs/<run>/`
   or directly in `.deep-qa/inputs/` (exit 2 otherwise); the machine refuses a link on the path, a folder, a missing file and one over 64 MiB (exit 4). The saved file is not masked again.
@@ -81,6 +83,7 @@ from common import paths, write_json_atomic  # noqa: E402
 import importkit  # noqa: E402
 import lease  # noqa: E402
 import ledger  # noqa: E402
+import pilot  # noqa: E402
 from masking import plain_text  # noqa: E402
 import secrets_scrub  # noqa: E402
 import state as state_mod  # noqa: E402
@@ -123,7 +126,7 @@ ERROR_CAP = 64 * 1024                          # of a failed step's standard err
 # it were a copy). `pull` leaves a folder of this name out of the archive at the source and names it in its summary.
 DERIVED_FOLDERS = ("node_modules",)
 NUMBERED_TRIES = 5                             # `pull --numbered`: how often a number that another pull took in the meantime is moved on
-_COPY_NUMBER_RE = re.compile(r"[2-9]|[1-9][0-9]{1,5}", re.ASCII)
+MAX_COPY_NUMBER = pilot.MAX_COPY_NUMBER        # the names of the copies (`<run>`, `<run>.2`, ...) are `pilot.copy_parts`'s: one grammar for the folders that are made here and those that `pilot.py` reads
 MAX_LISTED = 50                                # of what a pull left out or skipped, this many are named in its summary (the total is given too)
 
 _NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}", re.ASCII)
@@ -942,8 +945,8 @@ def _unpack(archive: "tarfile.TarFile", members: Sequence[Tuple["tarfile.TarInfo
 
 
 def _copies_of(parent: Path, run_id: str) -> List[Tuple[int, str]]:
-    """The copies of `run_id` in `parent`, as `(number, name)`: `<run>` is number 1, `<run>.<N>` is number N (N of at least 2, plain digits). Any other name (a dot-named staging folder, `<run>.notes`) is not a copy.
-    A `parent` that is not there has none; one that cannot be read is Stop 5."""
+    """The copies of `run_id` in `parent`, as `(number, name)`: `<run>` is number 1, `<run>.<N>` is number N (`pilot.copy_parts` is the one grammar). Any other name (a dot-named staging folder, `<run>.notes`, a number
+    that is too long) is not a copy. A `parent` that is not there has none; one that cannot be read is Stop 5."""
     found: List[Tuple[int, str]] = []
     try:
         names = [entry.name for entry in os.scandir(str(parent))]
@@ -952,35 +955,41 @@ def _copies_of(parent: Path, run_id: str) -> List[Tuple[int, str]]:
     except OSError:
         raise Stop(5, "cannot read the folder of the pulled runs") from None
     for name in names:
-        if name == run_id:
-            found.append((1, name))
-            continue
-        tail = name[len(run_id) + 1:] if name.startswith(run_id + ".") else ""
-        if _COPY_NUMBER_RE.fullmatch(tail):
-            found.append((int(tail), name))
+        parts = pilot.copy_parts(name)
+        if parts is not None and parts[0] == run_id:
+            found.append((parts[1], name))
     return sorted(found)
 
 
 def _numbered_destination(parent: Path, run_id: str) -> Path:
-    """The place of the next numbered copy: `<run>` when there is none, else `<run>.<N>` with N one above the highest number there is, so a number is not used twice even when a copy was moved away."""
+    """The place of the next numbered copy: `<run>` when there is none, else `<run>.<N>` with N one above the highest number there is, so a number is not used twice even when a copy was moved away. Stop 4 when that
+    number is past `MAX_COPY_NUMBER` (a name `_copies_of` could not see again)."""
     copies = _copies_of(parent, run_id)
     top = max([number for number, _name in copies] + [0])
+    if top >= MAX_COPY_NUMBER:
+        raise Stop(4, "no free copy number for run %s: the copies already reach .%d (move some away)" % (run_id, MAX_COPY_NUMBER))
     return parent / (run_id if top == 0 else "%s.%d" % (run_id, top + 1))
 
 
-def _earlier_copy(root: Path, parent: Path, run_id: str) -> Optional[Dict[str, Any]]:
-    """The newest copy of the run that is already here, as `{"dir", "age_seconds"}` (its folder's modification time is the time of its pull: `cmd_pull` sets it), or None when there is none."""
+def _earlier_copies(root: Path, parent: Path, run_id: str) -> Tuple[Optional[Dict[str, Any]], int]:
+    """`(the newest complete copy, the number of copies that are not complete)` of the run that are already here. A copy is complete when it holds no `incomplete.json` (its ledger verified when it was pulled): a copy that
+    failed verification is never the earlier copy. The newest is `{"dir", "age_seconds", "complete"}` (its folder's modification time is the time of its pull: `cmd_pull` sets it), or None."""
     newest: Optional[Tuple[float, str]] = None
+    incomplete = 0
     for _number, name in _copies_of(parent, run_id):
         try:
             info = os.lstat(str(parent / name))
         except OSError:
             continue
-        if stat.S_ISDIR(info.st_mode) and (newest is None or info.st_mtime > newest[0]):
+        if not stat.S_ISDIR(info.st_mode):
+            continue
+        if os.path.lexists(str(parent / name / INCOMPLETE)):
+            incomplete += 1
+        elif newest is None or info.st_mtime > newest[0]:
             newest = (info.st_mtime, name)
     if newest is None:
-        return None
-    return {"dir": os.path.relpath(str(parent / newest[1]), str(root)), "age_seconds": max(0, int(time.time() - newest[0]))}
+        return None, incomplete
+    return {"dir": os.path.relpath(str(parent / newest[1]), str(root)), "age_seconds": max(0, int(time.time() - newest[0])), "complete": True}, incomplete
 
 
 def cmd_pull(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
@@ -996,8 +1005,8 @@ def cmd_pull(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
     except importkit.Skip:                                    # a place that cannot be looked at is not one that is free
         raise Stop(5, "cannot check whether %s exists" % os.path.relpath(str(destination), str(root))) from None
     if taken:
-        raise Stop(2, "%s already exists: a pulled run is never overwritten (move it away to pull it again)" % os.path.relpath(str(destination), str(root)))
-    earlier = _earlier_copy(root, parent, args.run)
+        raise Stop(2, "%s already exists: a pulled run is never overwritten (move it away to pull it again, or pull with --numbered to keep one more copy)" % os.path.relpath(str(destination), str(root)))
+    earlier, earlier_incomplete = _earlier_copies(root, parent, args.run)
     for level in (folder, folder / args.lease, parent):
         _ensure_private_dir(level)
     stage = Path(tempfile.mkdtemp(prefix=".pull-%s-" % args.run, dir=str(parent)))              # a dot name: no run lookup sees it, and it is renamed into place only when complete
@@ -1039,8 +1048,9 @@ def cmd_pull(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
         shutil.rmtree(str(stage), ignore_errors=True)
     shown = {"schema": SCHEMA_PULL, "lease": args.lease, "run": args.run, "dir": os.path.relpath(str(destination), str(root)), "files": files, "bytes": size,
              "ledger": {"ok": chain["ok"], "entries": chain["entries"], "message": chain["message"]}, "complete": complete,
-             "left_out": _listed(left_out), "left_out_total": len(left_out), "skipped": _listed(skipped), "skipped_total": len(skipped), "earlier_copy": earlier}
-    _note(root, rec, {"remote": "pull", "lease": args.lease, "run": args.run, "files": files, "bytes": size, "complete": complete, "left_out": len(left_out), "skipped": len(skipped)})
+             "left_out": _listed(left_out), "left_out_total": len(left_out), "skipped": _listed(skipped), "skipped_total": len(skipped), "earlier_copy": earlier, "earlier_incomplete": earlier_incomplete}
+    _note(root, rec, {"remote": "pull", "lease": args.lease, "run": args.run, "files": files, "bytes": size, "complete": complete, "left_out": len(left_out), "skipped": len(skipped),
+                         "dir": shown["dir"], "copy": pilot.copy_parts(destination.name)[1]})
     _emit(shown)
     if skipped:
         cmdkit.warn("pull of run %s skipped %d entr%s that %s not a plain file or folder (nothing was created for %s): %s"

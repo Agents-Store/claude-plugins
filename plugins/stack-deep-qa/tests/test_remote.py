@@ -1645,6 +1645,7 @@ class Pull(RemoteBase):
         done = self.pull(run)
         self.assertEqual(done.returncode, 2, done.stderr)
         self.assertIn("never overwritten", done.stderr)
+        self.assertIn("--numbered", done.stderr)                                                           # the refusal says how to take one more copy
         self.assertEqual(sorted(os.listdir(str(self.pulled(run).parent))), [run])                          # no `.2` was made by a plain pull
         self.assertEqual(len(self.spawns), count)
 
@@ -1696,6 +1697,88 @@ class Pull(RemoteBase):
         self.assertEqual(json.loads(done.stdout)["dir"], ".deep-qa/remote/%s/runs/%s.3" % (LEASE, run))
         self.assertEqual((parent / (run + ".2") / "theirs.txt").read_text(), "another pull\n")                # their copy is untouched
         self.assertEqual(sorted(os.listdir(str(parent))), [run, run + ".2", run + ".3"])
+
+    def break_ledger(self, folder):
+        """The remote ledger with one entry changed after it was chained (what a pull of a live run may read as a torn tail); returns the text that puts it right."""
+        text = (folder / "ledger.jsonl").read_text()
+        (folder / "ledger.jsonl").write_text(text.replace('"quick"', '"deep"', 1))
+        return text
+
+    def test_a_copy_that_failed_verification_is_not_the_earlier_copy_a_loop_counts_on(self):
+        run, folder = self.make_remote_run()
+        parent = self.pulled(run).parent
+        self.assertEqual(self.numbered(run).returncode, 0)                                                  # <run>: complete
+        os.utime(str(parent / run), (time.time() - 3600, time.time() - 3600))
+        good = self.break_ledger(folder)
+        torn = self.numbered(run)
+        self.assertEqual(torn.returncode, 5, torn.stderr)                                                   # <run>.2: kept, marked incomplete, and the newest by time
+        self.assertTrue((parent / (run + ".2") / "incomplete.json").is_file())
+        self.assertEqual(json.loads(torn.stdout)["earlier_copy"]["dir"], ".deep-qa/remote/%s/runs/%s" % (LEASE, run))
+        (folder / "ledger.jsonl").write_text(good)
+        third = json.loads(self.numbered(run).stdout)                                                       # <run>.3
+        self.assertEqual(third["dir"], ".deep-qa/remote/%s/runs/%s.3" % (LEASE, run))
+        self.assertEqual(third["earlier_copy"]["dir"], ".deep-qa/remote/%s/runs/%s" % (LEASE, run))          # the complete copy, not the newer incomplete one
+        self.assertTrue(3500 <= third["earlier_copy"]["age_seconds"] <= 3800, third["earlier_copy"])
+        self.assertTrue(third["earlier_copy"]["complete"])
+        self.assertEqual(third["earlier_incomplete"], 1)                                                    # and the summary says one copy is not to be trusted
+
+    def test_when_every_earlier_copy_failed_verification_there_is_no_earlier_copy(self):
+        run, folder = self.make_remote_run()
+        self.break_ledger(folder)
+        self.assertEqual(self.numbered(run).returncode, 5)
+        again = self.numbered(run)
+        self.assertEqual(again.returncode, 5)
+        shown = json.loads(again.stdout)
+        self.assertIsNone(shown["earlier_copy"])
+        self.assertEqual(shown["earlier_incomplete"], 1)
+
+    def test_the_ledger_note_of_a_pull_names_the_copy(self):
+        run, _folder = self.make_remote_run()
+        for _ in range(2):
+            self.assertEqual(self.numbered(run).returncode, 0)
+        notes = [e["detail"] for e in ledger.read(self.root / ".deep-qa/runs" / self.run_id / "ledger.jsonl") if e["event"] == "note" and e["detail"].get("remote") == "pull"]
+        self.assertEqual([(n["dir"], n["copy"]) for n in notes],
+                         [(".deep-qa/remote/%s/runs/%s" % (LEASE, run), 1), (".deep-qa/remote/%s/runs/%s.2" % (LEASE, run), 2)])
+
+    def test_a_staging_folder_of_a_pull_in_progress_is_not_a_copy(self):
+        run, _folder = self.make_remote_run()
+        parent = self.pulled(run).parent
+        parent.mkdir(parents=True)
+        (parent / (".pull-%s-abc123" % run)).mkdir()                                                        # another pull's staging folder, the newest folder there
+        (parent / (".pull-%s-abc123" % run) / "run").mkdir()
+        first = json.loads(self.numbered(run).stdout)
+        self.assertEqual((first["dir"], first["earlier_copy"]), (".deep-qa/remote/%s/runs/%s" % (LEASE, run), None))
+        second = json.loads(self.numbered(run).stdout)
+        self.assertEqual(second["dir"], ".deep-qa/remote/%s/runs/%s.2" % (LEASE, run))
+        self.assertEqual(second["earlier_copy"]["dir"], ".deep-qa/remote/%s/runs/%s" % (LEASE, run))
+        self.assertTrue((parent / (".pull-%s-abc123" % run)).is_dir())                                       # and it is left alone
+
+    def test_the_last_free_number_is_bounded_and_a_longer_number_is_not_a_copy(self):
+        run, _folder = self.make_remote_run()
+        parent = self.pulled(run).parent
+        parent.mkdir(parents=True)
+        (parent / (run + ".1000000")).mkdir()                                                               # beyond the grammar: no copy, no number taken
+        done = self.numbered(run)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads(done.stdout)["dir"], ".deep-qa/remote/%s/runs/%s" % (LEASE, run))
+        (parent / (run + ".999999")).mkdir()
+        count = len(self.spawns)
+        done = self.numbered(run)
+        self.assertEqual(done.returncode, 4, done.stderr)
+        self.assertIn("no free copy number", done.stderr)
+        self.assertEqual(len(self.spawns), count)                                                           # refused before the machine was asked for anything
+
+    def test_remote_and_pilot_share_one_copy_grammar(self):
+        import pilot
+        self.assertEqual(remote.MAX_COPY_NUMBER, pilot.MAX_COPY_NUMBER)
+        run = self.run_id
+        parent = self.home / "copies"
+        parent.mkdir()
+        names = [run, run + ".2", run + ".999999", run + ".1", run + ".02", run + ".1000000", run + ".notes", ".pull-" + run + "-x", "other"]
+        for name in names:
+            (parent / name).mkdir()
+        self.assertEqual([name for _number, name in remote._copies_of(parent, run)], [run, run + ".2", run + ".999999"])
+        self.assertEqual([pilot.copy_parts(name) for name in (run, run + ".2", run + ".999999")], [(run, 1), (run, 2), (run, 999999)])
 
     def test_pull_prints_the_age_of_the_newest_earlier_copy(self):
         run, _folder = self.make_remote_run()
@@ -2010,6 +2093,26 @@ class Process(RemoteBase):
             self.assertIn(word, done.stdout)
         failed = run_py(DEEPQA / "remote.py", "--root", str(self.root), "status", "--lease", "lease-unknown", cwd=self.root)
         self.assertEqual(failed.returncode, 2, failed.stderr)
+
+
+class NumberedPullDocs(unittest.TestCase):
+    """The documented last pull of a run with a periodic copy must be one that works (a plain pull of an existing copy exits 2)."""
+
+    def test_the_final_pull_of_the_scenario_after_the_loop_is_numbered(self):
+        text = (PLUGIN / "skills/examples/references/scenarios/remote-run.md").read_text(encoding="utf-8")
+        section = text[text.index("## 5. RS5"):text.index("## 6. RS6")]
+        self.assertIn("/loop 30m", section)
+        commands = [line for line in section.splitlines() if "remote.py\" pull" in line and line.startswith("$")]
+        self.assertTrue(commands)
+        for line in commands:
+            self.assertIn("--numbered", line)                                                              # after the loop, a plain pull would exit 2
+        self.assertIn("already exists", section)
+
+    def test_the_reference_says_what_the_last_pull_is_and_what_the_age_is(self):
+        text = (PLUGIN / "skills/deep-qa/references/remote.md").read_text(encoding="utf-8")
+        for words in ("The last pull of such a run is `--numbered` too", "does not let this pull be skipped", "`earlier_incomplete`", "refuse (exit 2) a copy that holds `incomplete.json`"):
+            self.assertIn(words, text)
+        self.assertNotIn("can skip the next one", text)
 
 
 if __name__ == "__main__":
