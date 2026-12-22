@@ -2365,7 +2365,8 @@ class Pull(RemoteBase):
 
     def test_the_hop_scripts_leave_authorized_keys_at_0600_and_replace_a_symlink_by_a_file(self):          # addendum 11: what leases.md and ios-mac.md say
         marker = "deepqa-hop-20261220-000000-aaaa-lease"
-        line = 'restrict,port-forwarding,permitopen="127.0.0.1:41001",command="/bin/false" ssh-ed25519 AAAAdemo %s' % marker
+        line = remote.hop_line("AAAAdemo", [41001], marker)                                  # the line authorize-hop really writes, built by the module itself
+        self.assertIn("permitopen=", line)
         for label, script, data in (("authorize", remote._HOP_AUTHORIZE_SCRIPT, line + "\n"), ("revoke", remote._HOP_REVOKE_SCRIPT, "")):
             with self.subTest(label):
                 home = Path(tempfile.mkdtemp(prefix="deep-qa-hop-home-"))

@@ -3634,9 +3634,9 @@ class BrowserLibraries(unittest.TestCase):
         self.assertEqual(self.calls, [])
 
     def test_the_apt_update_retry_matches_a_held_lock_only(self):                                    # T7 minor: "lock" matched "block" and "clock"
-        for message, retried in (("E: Could not get lock /var/lib/apt/lists/lock. It is held by process 812", True),
-                                 ("E: Unable to acquire the dpkg frontend lock (/var/lib/dpkg/lock-frontend), is another process using it?", True),
-                                 ("E: Unable to lock directory /var/lib/apt/lists/", True),
+        for message, retried in (("E: Could not get lock <state-dir>/apt/lists/lock. It is held by process 812", True),
+                                 ("E: Unable to acquire the dpkg frontend lock (<state-dir>/dpkg/lock-frontend), is another process using it?", True),
+                                 ("E: Unable to lock directory <state-dir>/apt/lists/", True),
                                  ("E: Release file for http://archive.example.test/ubuntu/dists/noble/InRelease is not valid yet (invalid for another 3h): clock skew", False),
                                  ("E: Failed to fetch http://archive.example.test/ubuntu/pool/main/b/block-tools.deb  Connection failed", False),
                                  ("E: Unlocked, blocked by a firewall", False)):
