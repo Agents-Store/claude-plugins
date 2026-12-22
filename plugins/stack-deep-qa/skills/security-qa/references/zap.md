@@ -29,11 +29,13 @@ used and its cap (`{"phase": "active", "used_minutes": 21.0, "cap_minutes": 21}`
 `dast_import.py candidates` repeats in its summary and in the candidates file (`scan`). A run with no finding that was cut is not a pass: the
 phase did not look at everything it was given time for.
 
-The times come from the log's `Job <name> finished, time taken: H:MM:SS` lines (`phases_timed` says how many phases had one; with 0, `complete`
-only means that nothing said otherwise). A full run also prints `active_scan`: `given_minutes` (what the plan gave the active scan), `used_minutes`
+The times come from the log's `Job <name> finished, time taken: H:MM:SS` lines (`phases_timed` says how many phases had one).
+`complete` has three values: **true** only when the scan ended normally (exit 0 or 2) and the active phase of a full run (any phase of a baseline) has a time in the log;
+**false** for a cut, a guard timeout, a guard exit (125 to 127), a crash and a plan error (exit 1); **null** when the log gives no time to decide, with `unverified`
+saying why and a line on standard error. A null is not a pass: the wording of the log is the documented one and has not been seen on a live run. A full run also prints `active_scan`: `given_minutes` (what the plan gave the active scan), `used_minutes`
 and `stopped_on_time` (it stopped within a minute of its cap; false when ZAP ran past it, null when the log has no time for it). A run the guard
 stopped (exit 124) is `complete: false, cut_by: "timeout"`. The log wording is the pinned 2.17.1's; a version that prints other lines gives
-`phases_timed: 0`, never a false "cut".
+`phases_timed: 0` and `complete: null`, never a false "cut" and never a false "complete".
 
 | Option | Meaning |
 |---|---|

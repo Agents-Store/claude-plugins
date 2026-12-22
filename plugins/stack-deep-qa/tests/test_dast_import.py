@@ -555,6 +555,11 @@ class CommandLine(Project):
         (self.folder / "scan-status.json").write_text(json.dumps({**state, "complete": True, "cut_by": None, "cut": []}))
         done = self.cli("candidates", "--run", RUN, "--tool", "zap", "--dir", str(self.folder))
         self.assertEqual((json.loads(done.stdout)["complete"], "not complete" in done.stderr), (True, False))
+        (self.folder / "scan-status.json").write_text(json.dumps({**state, "complete": None, "cut_by": None, "cut": [], "unverified": "no job time in the log"}))
+        done = self.cli("candidates", "--run", RUN, "--tool", "zap", "--dir", str(self.folder))
+        summary = json.loads(done.stdout)                                           # not proven is repeated as it is, never as a pass
+        self.assertEqual((summary["complete"], summary["unverified"]), (None, "no job time in the log"))
+        self.assertIn("not verified", done.stderr)
         (self.folder / "scan-status.json").write_text("{not json")                  # a damaged status is not trusted and not fatal
         done = self.cli("candidates", "--run", RUN, "--tool", "zap", "--dir", str(self.folder))
         self.assertEqual(done.returncode, 0, done.stderr)

@@ -775,9 +775,54 @@ class Zap(unittest.TestCase):
 
     def test_a_log_with_no_job_times_cannot_prove_a_cut_and_says_so(self):
         self.out_text = "out"
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err):
+            summary = self.last_summary(self.main(*self.zap())[1])
+        self.assertEqual((summary["complete"], summary["cut_by"], summary["cut"]), (None, None, []))       # not proven either way: never True
+        self.assertEqual(summary["phases_timed"], 0)
+        self.assertIn("no job time", summary["unverified"])
+        self.assertIn("not verified", err.getvalue())                                                      # and a line on standard error says so
+        state = json.loads((self.run_dir / "dast/zap/1/scan-status.json").read_text())
+        self.assertEqual((state["complete"], state["unverified"]), (None, summary["unverified"]))
+
+    def test_complete_is_true_only_when_the_active_phase_was_timed_and_the_scan_ended_normally(self):
+        self.out_text = (FIXTURES / "log-finished-early.txt").read_text()
+        self.assertEqual(self.last_summary(self.main(*self.zap())[1])["complete"], True)
+        self.out_text = "\n".join(l for l in (FIXTURES / "log-finished-early.txt").read_text().splitlines() if "activeScan" not in l)     # the spider and the wait are timed, the active scan is not
         summary = self.last_summary(self.main(*self.zap())[1])
-        self.assertEqual((summary["complete"], summary["cut_by"], summary["cut"]), (True, None, []))
-        self.assertEqual(summary["phases_timed"], 0)                                          # no phase was timed: "complete" is not proven
+        self.assertEqual((summary["complete"], summary["phases_timed"]), (None, 2))
+        self.assertIn("activeScan", summary["unverified"])
+        baseline = self.last_summary(self.main(*self.zap("--mode", "baseline"))[1])                         # a baseline has no active phase: a timed phase is enough
+        self.assertEqual(baseline["complete"], True)
+        self.out_text = "nothing the plan printed"
+        self.assertEqual(self.last_summary(self.main(*self.zap("--mode", "baseline"))[1])["complete"], None)
+
+    def test_a_guard_exit_is_not_a_complete_scan_whatever_the_log_says(self):
+        self.out_text = (FIXTURES / "log-finished-early.txt").read_text()                                   # a log that would read as complete
+        for code in (125, 126, 127):
+            self.guard_status = code
+            err = io.StringIO()
+            with mock.patch("sys.stderr", err):
+                rc, out = self.main(*self.zap())
+            summary = self.last_summary(out)
+            self.assertEqual((rc, summary["complete"], summary["cut_by"]), (code, False, None), code)
+            self.assertIn("exit %d" % code, summary["unverified"])
+            state = json.loads((self.run_dir / "dast/zap/1/scan-status.json").read_text()) if (self.run_dir / "dast/zap/1/scan-status.json").exists() else None
+            self.assertTrue(state is None or state["complete"] is False, code)
+            self.assertIn("not complete", err.getvalue())
+
+    def test_a_plan_error_exit_is_not_a_complete_scan(self):
+        self.out_text = (FIXTURES / "log-finished-early.txt").read_text()
+        self.report = json.dumps({"site": [], "afPlanErrors": ["Job openapi failed: no spec"], "afPlanWarns": []})
+        self.guard_status = 1
+        summary = self.last_summary(self.main(*self.zap())[1])
+        self.assertEqual((summary["status"], summary["complete"]), ("ran", False))
+        self.assertIn("exit 1", summary["unverified"])
+        self.guard_status = 2                                                                               # warnings only: the plan ran to its end
+        self.assertEqual(self.last_summary(self.main(*self.zap())[1])["complete"], True)
+        self.guard_status = 137                                                                             # not a code ZAP uses for a finished plan
+        summary = self.last_summary(self.main(*self.zap())[1])
+        self.assertEqual((summary["status"], summary["complete"]), ("failed", False))
 
     def test_a_guard_timeout_is_not_a_complete_scan(self):
         self.guard_status = 124

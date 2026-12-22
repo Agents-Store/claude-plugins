@@ -368,11 +368,13 @@ def job_seconds(log: str) -> Dict[str, float]:
 
 
 def scan_state(log: str, caps: Mapping[str, int], *, mode: str, ajax: bool, code: int) -> Dict[str, object]:
-    """What the run's own log says about whether a time cap ended a phase: `{complete, cut_by, cut, phases_timed, active_scan}`.
+    """What the run's own log says about whether a time cap ended a phase: `{complete, cut_by, cut, phases_timed, unverified, active_scan}`.
 
     A phase is cut when it used `CUT_SHARE` of its cap or more, or when the log says the job was stopped (a cap, a limit). `cut` lists those
     phases with the minutes they used and their cap; `cut_by` is `max-minutes` then (and `timeout` for a run the guard stopped, which has no
-    log to read), else None. `phases_timed` is how many phases the log gave a time for: with 0, `complete` is only "nothing said otherwise".
+    log to read), else None. `phases_timed` is how many phases the log gave a time for. `complete` is True only when the scan ended normally (its exit code is one ZAP uses
+    for a finished plan, and not 1) and the active phase of a full run (a phase of a baseline) has a time in the log; with no time it is None and
+    `unverified` says why; a guard exit, a crash and a plan error are False with `unverified` naming the exit.
     `active_scan` (a full run only) says the minutes the active scan was given, the minutes it used and whether it stopped on time (None
     when the log has no time for it)."""
     times = job_seconds(log)
@@ -385,8 +387,22 @@ def scan_state(log: str, caps: Mapping[str, int], *, mode: str, ajax: bool, code
         used = times.get(job)
         if job in stopped or (used is not None and used >= CUT_SHARE * cap * 60):
             cut.append({"phase": key, "used_minutes": round(used / 60.0, 1) if used is not None else None, "cap_minutes": cap})
-    state: Dict[str, object] = {"complete": not cut and code != 124, "cut_by": "max-minutes" if cut else ("timeout" if code == 124 else None),
-                                "cut": cut, "phases_timed": len(times)}
+    complete: Optional[bool] = True
+    unverified: Optional[str] = None
+    if cut or code == 124:
+        complete = False
+    elif code not in PLAN_EXIT_CODES:                                  # a guard refusal or failure (125-127), a crash: the plan did not run to its end
+        complete, unverified = False, "the scan did not end normally (exit %d)" % code
+    elif code == 1:                                                    # ZAP's own "an error in the plan": a job may not have run
+        complete, unverified = False, "ZAP reported an error in its plan (exit 1): a job may not have run"
+    else:
+        wanted = "activeScan" if mode == "full" and caps.get("active", 0) > 0 else None
+        if wanted is not None and wanted not in times:
+            complete, unverified = None, "the log has no job time for %s: a cut cannot be told from a finish" % wanted
+        elif wanted is None and not times and any(caps.get(key, 0) > 0 for _job, key in PHASES):
+            complete, unverified = None, "the log has no job time for any phase: a cut cannot be told from a finish"
+    state: Dict[str, object] = {"complete": complete, "cut_by": "max-minutes" if cut else ("timeout" if code == 124 else None),
+                                "cut": cut, "phases_timed": len(times), "unverified": unverified}
     if mode == "full":
         used = times.get("activeScan")
         minutes = round(used / 60.0, 1) if used is not None else None
@@ -404,6 +420,8 @@ def _say_cut(state: Mapping[str, object]) -> None:
     if state["cut"] or state["cut_by"] == "timeout":
         cmdkit.warn("zap: the scan is not complete (%s): a run with no finding is not a pass; raise --max-minutes or narrow the target"
                     % state["cut_by"])
+    elif state["complete"] is not True:
+        cmdkit.warn("zap: the scan is %s (%s): a run with no finding is not a pass" % ("not complete" if state["complete"] is False else "not verified as complete", state["unverified"]))
 
 
 # ---------------------------------------------------------------- state, scope and the route
