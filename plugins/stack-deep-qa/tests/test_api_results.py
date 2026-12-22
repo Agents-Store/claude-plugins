@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 
 from helpers import *  # noqa: F401,F403
@@ -319,6 +321,25 @@ class HostileInputs(Base):
 
 
 class CatsAndHurl(Base):
+    def test_candidates_for_cats_writes_no_file_when_nothing_could_be_read(self):
+        """A CATS folder with no report (the tool failed before it wrote one) is exit 5 and leaves no `candidates/api-cats.json`: an empty file would read as a clean run."""
+        folder = self.folder({"run.log": "ERROR: no such file\n", "invocation.json": "{}"}, tool="cats")
+        out_file = self.run_dir / "candidates/api-cats.json"
+        err, out = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(out):
+            rc = api_results.main(["--root", str(self.root), "candidates", "--run", RUN, "--tool", "cats", "--dir", str(folder)])
+        self.assertEqual(rc, 5)
+        self.assertFalse(out_file.exists())
+        self.assertFalse((self.run_dir / "candidates").exists())
+        self.assertIn("no cats output could be read", err.getvalue())
+        summary = json.loads(out.getvalue())
+        self.assertEqual((summary["files"], summary["candidates"], summary["out"]), (0, 0, None))
+        (folder / "Test12.json").write_text((FIX / "cats/Test12.json").read_text())                      # a folder with a report still writes its file
+        with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            rc = api_results.main(["--root", str(self.root), "candidates", "--run", RUN, "--tool", "cats", "--dir", str(folder)])
+        self.assertEqual(rc, 0)
+        self.assertTrue(out_file.is_file())
+
     def test_a_cats_security_error_carries_evidence_and_a_warn_is_an_observation(self):
         doc = json.loads((FIX / "cats/Test12.json").read_text())
         bypass = dict(doc, fuzzer="BypassAuthenticationFuzzer", testId="Test 20")

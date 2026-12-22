@@ -37,7 +37,8 @@ A `--spec` that is a skeleton drafted from the app model (`app_model.py export-o
 
 Exit codes: 0 the tool ran (its own exit code is in the printed JSON), 2 usage, 3 / 4 / 124 / 125 / 126 / 127 the
 guard did not run the tool, 4 also a refused Hurl file, a target with no route, a tool with no proxy option, an installed tool or
-sandbox that is missing, a drafted skeleton given to `cats`, 5 bad state.
+sandbox that is missing, a drafted skeleton given to `cats`, a `cats` run that exited non-zero and wrote no report (the message names the
+first failing line of its log), 5 bad state.
 """
 from __future__ import annotations
 
@@ -134,6 +135,7 @@ PROXY_FLAGS = {
 
 SCHEMATHESIS_TOOL, CATS_TOOL, HURL_TOOL, HAR_TOOL, CATS_IMAGE = "schemathesis", "cats", "hurl", "mitmproxy2swagger", \
     "debian-slim"
+CATS_REPORTS = ("Test*.json", "cats-summary-report.json")    # what CATS writes when it ran; a non-zero exit with none of them is a failed run (exit 4), with them a result
 INVOCATION_SCHEMA = "deep-qa/api-invocation@1"
 SCAN_TIMEOUT = 3600.0
 HURL_TIMEOUT = 1800.0
@@ -462,9 +464,10 @@ class _Run:
     guard argv for the whole mount list, so a dry run and a real run share one construction."""
 
     def __init__(self, root: Path, args: argparse.Namespace, tool: str, folder: Path, env: Dict[str, str],
-                 timeout: float, summary=None) -> None:
+                 timeout: float, summary=None, reports: Sequence[str] = ()) -> None:
         self.root, self.args, self.tool, self.folder, self.env, self.timeout = root, args, tool, folder, env, timeout
         self.summary = summary          # called with the folder after the scrub: the keys it returns join the printed line
+        self.reports = tuple(reports)   # globs of the files the tool writes when it ran: a non-zero exit with none of them is a failed run, not a result
 
 
 def _launch(run: _Run, mounts: Sequence[Mount], private: Sequence[Tuple[bytes, str, str]], build,
@@ -506,7 +509,21 @@ def _launch(run: _Run, mounts: Sequence[Mount], private: Sequence[Tuple[bytes, s
     if code == scanrun.TOOL_RESERVED:
         _warn("%s exited with 123: the tool, or `docker run` (an engine error), exited with a code of 124 to 127, which the guard keeps for "
               "itself; the ledger has the real code: %s" % (run.tool, mask_text(err.strip()[-300:])))
+    if run.reports and code != 0 and not any(list(run.folder.glob(pattern)) for pattern in run.reports):
+        _warn("%s failed (exit %d) and wrote no report: %s" % (run.tool, code, mask_text(_first_failing_line(secrets_scrub.scrub(text)))))
+        return 4
     return 0
+
+
+_FAILING_LINE_RE = re.compile(r"error|fatal|exception|cannot|can't|unable|illegal|not support|unsupported|failed|denied|no such", re.IGNORECASE)
+
+
+def _first_failing_line(log: str, limit: int = 200) -> str:
+    """The first line of a tool's log that says what went wrong (an error word), else its first non-empty line; clipped. The caller scrubs and masks it."""
+    lines = [line.strip() for line in log.splitlines() if line.strip()]
+    if not lines:
+        return "the log is empty"
+    return plain_text(next((line for line in lines if _FAILING_LINE_RE.search(line)), lines[0]), limit)
 
 
 def _show(argv: Sequence[str]) -> None:
@@ -734,7 +751,7 @@ def cmd_cats(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
     if not dry:
         _need_image(root, CATS_IMAGE, lock, environ)
         _write_invocation(folder, CATS_TOOL, **names)
-    code = _dispatch(_Run(root, args, CATS_TOOL, folder, env, SCAN_TIMEOUT), mounts, [], build, aim.route, lock)
+    code = _dispatch(_Run(root, args, CATS_TOOL, folder, env, SCAN_TIMEOUT, reports=CATS_REPORTS), mounts, [], build, aim.route, lock)
     if not dry and folder.is_dir():
         # CATS empties its report folder before it writes its own files (live run, CATS 15.6.0): write the invocation again
         _write_invocation(folder, CATS_TOOL, **names)

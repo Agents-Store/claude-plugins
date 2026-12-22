@@ -582,6 +582,53 @@ class Api(ApiBase):
         self.assertEqual(stat.S_IMODE((folder / "invocation.json").stat().st_mode), 0o600)
         self.assertTrue((folder / "Test1.json").is_file())
 
+    def cats_with(self, tool):
+        stderr, stdout = io.StringIO(), io.StringIO()
+        with mock.patch.object(api_cmd, "RUNNER", tool), \
+                mock.patch.object(api_cmd.provision, "release_path", lambda *a, **k: CATS_BIN), \
+                mock.patch("sys.stdout", stdout), mock.patch("sys.stderr", stderr):
+            rc = api_cmd.main(["--root", str(self.root), "cats", "--run", RUN, "--service", "web", "--port", "3000", "--spec", "openapi.json"])
+        return rc, stdout.getvalue(), stderr.getvalue()
+
+    def test_cats_exit_is_nonzero_when_the_tool_failed_and_the_message_names_the_log_line(self):
+        """Pilot gap 30: CATS died on a CPU without AVX2 and `cats` still ended 0 with no report. A tool that exited non-zero and wrote no report is exit 4, and the first failing line of its log is in the message."""
+        failing = "Fatal glibc error: CPU does not support x86-64-v3\n"
+
+        def dies(argv, **kw):
+            if argv[:3] == ["docker", "image", "inspect"]:
+                return 0, "", ""
+            return 132, "starting CATS\n", failing
+        rc, out, err = self.cats_with(dies)
+        self.assertEqual(rc, 4)
+        self.assertIn("CPU does not support x86-64-v3", err)
+        self.assertIn("cats", err)
+        self.assertIn("exit 132", err)
+        self.assertEqual(json.loads(out)["exit"], 132)                                                   # the summary line is still printed first
+        self.assertEqual((self.run_dir / "api/cats/1/invocation.json").is_file(), True)
+
+        def dies_with_a_secret(argv, **kw):
+            if argv[:3] == ["docker", "image", "inspect"]:
+                return 0, "", ""
+            return 1, "", "ERROR: 401 for token %s\n" % TOKENS["DEEP_QA_ALICE_TOKEN"]
+        with mock.patch.dict(os.environ, TOKENS):
+            rc, _, err = self.cats_with(dies_with_a_secret)
+        self.assertEqual(rc, 4)
+        self.assertNotIn(TOKENS["DEEP_QA_ALICE_TOKEN"], err)
+
+        def finds_things(argv, **kw):                                                                     # a report was written: the findings are the result, whatever CATS exited with
+            if argv[:3] == ["docker", "image", "inspect"]:
+                return 0, "", ""
+            newest = max((self.run_dir / "api/cats").iterdir(), key=lambda p: int(p.name))
+            (newest / "Test1.json").write_text("{}")
+            return 1, "", "ERROR: some check failed\n"
+        rc, _, _ = self.cats_with(finds_things)
+        self.assertEqual(rc, 0)
+
+        def clean(argv, **kw):
+            return (0, "", "") if argv[:3] == ["docker", "image", "inspect"] else (0, "", "")
+        rc, _, _ = self.cats_with(clean)                                                                  # a run that exits 0 stays 0 (nothing says it must write a file)
+        self.assertEqual(rc, 0)
+
     def test_an_engine_error_is_not_read_as_a_guard_refusal(self):                  # live: docker run exits 125 on an engine error
         # `docker run` itself exits 125 when the engine cannot start the container (here: the forwarder is gone). The guard now
         # reports a command's own 124 to 127 as 123, so what reaches the wrapper is 123: the tool failed, nothing was refused

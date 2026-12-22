@@ -14,6 +14,8 @@ two proxy options below). See [schemathesis](schemathesis.md) for the route.
 
 CATS needs response schemas. A `--spec` that is a skeleton drafted from the app model (`x-deep-qa-draft: true`, see [no-spec](no-spec.md)) has none, so `cats` exits 4 with "CATS needs response schemas: a drafted skeleton has none", also with `--dry-run`, and runs nothing.
 
+CATS needs a CPU with AVX2, BMI1, BMI2 and FMA (x86-64 only). The doctor's `cpu_features` row says whether this machine has them, and warns when CATS is in the plan and a flag is missing; [leases](../../deep-qa/references/leases.md) says to pick such a CPU for a rented machine. When CATS exits non-zero and wrote no `Test*.json` and no `cats-summary-report.json`, `cats` ends **4** and names the first failing line of the run's log (`cats failed (exit 132) and wrote no report: ...`); the summary line with the tool's own exit code is printed first, and `invocation.json` and `run.log` stay. A run that wrote a report is a result whatever CATS exited with. `api_results.py candidates --tool cats` on such a folder ends 5 and writes **no** `candidates/api-cats.json` (its summary says `"out": null`), so an empty file is never read as a clean run.
+
 `--spec` names a file inside the project (a link that leads out does not count; a file elsewhere is refused with exit 2: copy it into the project first, for example under `.deep-qa/`); it is mounted read-only. `--paths` narrows the run to contract paths.
 
 ## Every flag `api_cmd.py` passes
