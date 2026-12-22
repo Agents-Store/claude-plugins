@@ -851,6 +851,14 @@ class CompareTests(Base):
             self.assertIn("newest complete copy: " + RUN + ".3", err)
             self.assertEqual(out, "")
 
+    def test_a_copy_whose_marker_cannot_be_checked_is_read_as_incomplete(self):
+        copies = self.pulled_copies()
+        self.assertFalse(pilot.marked_incomplete(copies[RUN]))
+        with mock.patch.object(importkit, "present", side_effect=importkit.Skip("cannot be checked")):
+            self.assertTrue(pilot.marked_incomplete(copies[RUN]))
+            code, out, err = self.compare_in(copies[RUN])
+        self.assertEqual(code, 2, err)
+
     def test_the_copy_grammar_is_one_and_built_on_the_run_id(self):
         for name, wanted in ((RUN, (RUN, 1)), (RUN + ".2", (RUN, 2)), (RUN + ".999999", (RUN, 999999)), (RUN + ".1", None), (RUN + ".02", None), (RUN + ".1000000", None),
                              (RUN + ".notes", None), (RUN + ".2x", None), (RUN + ".", None), ("x" + RUN, None), (RUN + "\n", None), (".pull-" + RUN + "-ab", None)):

@@ -81,11 +81,17 @@ def copy_parts(name: str) -> Optional[Tuple[str, int]]:
     return (run_id, int(tail)) if COPY_NUMBER_RE.fullmatch(tail) else None
 
 
+def marked_incomplete(folder: Path) -> bool:
+    """Whether a pulled copy holds `incomplete.json`. A folder that cannot be searched is read as marked: a copy that cannot be checked is not one whose findings are to be trusted (`importkit.present` says `Skip` for it)."""
+    try:
+        return importkit.present(folder / INCOMPLETE_FILE)
+    except importkit.Skip:
+        return True
+
+
 def _refuse_incomplete(folder: Path) -> None:
     """Stop 2 for a pulled copy that holds `incomplete.json` (its ledger did not verify, so its findings are not to be trusted); the message names the file and the newest complete copy of the same run beside it, if there is one."""
-    try:
-        os.lstat(str(folder / INCOMPLETE_FILE))
-    except OSError:
+    if not marked_incomplete(folder):
         return
     parts = copy_parts(folder.name)
     best: Optional[Tuple[float, str]] = None
@@ -103,7 +109,7 @@ def _refuse_incomplete(folder: Path) -> None:
                 info = os.lstat(str(sibling))
             except OSError:
                 continue
-            if not stat.S_ISDIR(info.st_mode) or os.path.lexists(str(sibling / INCOMPLETE_FILE)):
+            if not stat.S_ISDIR(info.st_mode) or marked_incomplete(sibling):
                 continue
             if best is None or info.st_mtime > best[0]:
                 best = (info.st_mtime, name)

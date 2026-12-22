@@ -983,7 +983,7 @@ def _earlier_copies(root: Path, parent: Path, run_id: str) -> Tuple[Optional[Dic
             continue
         if not stat.S_ISDIR(info.st_mode):
             continue
-        if os.path.lexists(str(parent / name / INCOMPLETE)):
+        if pilot.marked_incomplete(parent / name):
             incomplete += 1
         elif newest is None or info.st_mtime > newest[0]:
             newest = (info.st_mtime, name)
