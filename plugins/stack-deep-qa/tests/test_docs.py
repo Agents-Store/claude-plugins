@@ -1505,6 +1505,20 @@ class RemoteSessionDocs(unittest.TestCase):                                  # p
             if "sandbox.py" in line:
                 self.assertIn("remote.py", line.split("sandbox.py")[0])                                         # a sandbox command of a remote run goes through exec, never locally
 
+    def test_every_place_that_describes_the_hop_line_says_what_the_key_may_still_do(self):
+        """The line has no `permitlisten`, so the key may still request remote (`-R`) forwards: sshd keeps them on the lease's loopback. No text may claim "nothing else", and each names the caveat."""
+        places = {"remote.md": self.DEEP / "references/remote.md", "leases.md": self.DEEP / "references/leases.md", "ios-mac.md": self.DEEP.parent / "mobile-qa/references/ios-mac.md"}
+        for name, path in places.items():
+            text = flat(path)
+            self.has(text, "GatewayPorts no")
+            self.has(text, "(`-R`) forwards")
+            self.assertNotIn("and nothing else, and runs no command", text, name)
+            self.assertNotIn("nothing else can be a destination", text, name)
+            self.assertNotIn("forward only the named loopback ports and run nothing", text, name)
+        script = (self.DEEP / "scripts/remote.py").read_text(encoding="utf-8")
+        self.assertEqual(script.count("permitlisten"), script.count("no `permitlisten`"))                      # the script names permitlisten only to say that the line has none
+        self.assertIn("remote -R forwards are not blocked", script)                                            # the argparse help says it too
+
     def test_docs_never_suggest_a_port_or_tunnel_on_this_server(self):
         _skill, part = self.section()
         texts = {"SKILL.md (Remote session)": part, "references/remote.md": (self.DEEP / "references/remote.md").read_text(encoding="utf-8")}

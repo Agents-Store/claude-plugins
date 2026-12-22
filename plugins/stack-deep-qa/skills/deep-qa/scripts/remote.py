@@ -12,7 +12,7 @@ and the sandbox all run on the lease, so every port stays there.
     remote.py pull    --lease ID --run RUN                    the run folder, into a new folder of the project's `.deep-qa/remote/<lease>`, safely unpacked, its ledger verified
     remote.py status  --lease ID                              the lease record, the remote disk and the count of labelled containers
     remote.py prepare-android --lease ID                      the Android parts of a Docker host made with `--with-android`, from the plugin copy there: libraries script, virtualization check, the pinned tools, emulator preflight
-    remote.py authorize-hop   --lease ID --run RUN --ports P,P   one restricted line (one key, standard input) in the login's `authorized_keys`, so a rented Mac can reach the run's sandbox ports; no tunnel or socket here
+    remote.py authorize-hop   --lease ID --run RUN --ports P,P   one restricted line (one key, standard input) in the login's `authorized_keys`, so a rented Mac can forward to the run's sandbox ports; no tunnel or socket here
     remote.py revoke-hop      --lease ID --run RUN            takes that one line out again (the line is found by its marker and nothing else is touched)
 
 The remote layout is `~/deep-qa-run/<lease>/{project,plugin,secrets.env}` under the login user.
@@ -51,7 +51,7 @@ The remote layout is `~/deep-qa-run/<lease>/{project,plugin,secrets.env}` under 
 
 - `authorize-hop` and `revoke-hop` serve `device.py up --backend mac-ssh --sandbox-lease` (see `skills/mobile-qa/references/ios-mac.md`): a rented Mac reaches a sandbox that runs on this Docker host because the Mac dials the host itself, with a key it made. `authorize-hop` reads ONE line from standard
   input (one `ssh-ed25519` public key, no options, at most one comment word; anything else is exit 2 and no ssh call), refuses (exit 2) a port that the run's sandbox on the machine does not publish (`sandbox.py ports --run RUN --json` there) and appends the line
-  `restrict,port-forwarding,permitopen="127.0.0.1:P",...,command="/bin/false" ssh-ed25519 KEY deepqa-hop-<run>-<lease>` to the login's `~/.ssh/authorized_keys` (one `permitopen` per port, so the key can forward to those loopback ports and nowhere else, and runs no command). An older line with the same marker
+  `restrict,port-forwarding,permitopen="127.0.0.1:P",...,command="/bin/false" ssh-ed25519 KEY deepqa-hop-<run>-<lease>` to the login's `~/.ssh/authorized_keys` (one `permitopen` per port: the key's local forwards go to those loopback ports only; no pty, no agent, no X11 and no command, the command is `/bin/false`. The line has no `permitlisten`, so the key may still request remote (`-R`) forwards: sshd keeps those on the lease's loopback (`GatewayPorts no`), and the lease is deleted after the session). An older line with the same marker
   is replaced; every other line is kept as it is. `revoke-hop` removes the lines that end in that marker. Neither opens a tunnel or a socket on this machine; neither is a consent step. The summary (`deep-qa/remote-hop@1`) and the ledger note name the lease, the run and the ports; never the key, the address or the login.
 
 Exit codes: 0 ok; 2 bad input or a lease that is refused; 3 `secrets` without `--yes`; 4 a refusal (deleted or expired lease, an unsafe archive) or a failed remote step; 5 unreadable state or a
@@ -1305,6 +1305,8 @@ def parse_hop_key(text: str) -> str:
 
 
 def hop_line(blob: str, ports: Sequence[int], marker: str) -> str:
+    """The one line of the login's key file. It allows local forwards (`-L`) to the named loopback ports only (`permitopen`), and no pty, agent, X11 or command (`restrict`, forced command `/bin/false`). It has no `permitlisten`, so the key may still request remote
+    (`-R`) forwards: sshd keeps those on the lease's loopback (`GatewayPorts no`), and the lease is deleted after the session."""
     opens = ",".join('permitopen="127.0.0.1:%d"' % port for port in ports)
     return 'restrict,port-forwarding,%s,command="/bin/false" ssh-ed25519 %s %s' % (opens, blob, marker)
 
@@ -1345,7 +1347,7 @@ def lease_published_ports(root: Path, rec: Mapping[str, Any], environ: Mapping[s
 
 
 def authorize_hop(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str], run_id: str, ports: Sequence[int], blob: str) -> bool:
-    """Append the restricted line for `blob` and `ports` to the login's `authorized_keys` (an older line with the same marker is replaced); `True` when one was replaced. Exit 2 for a port the run's sandbox does not publish."""
+    """Append the restricted line for `blob` and `ports` (see `hop_line` for exactly what it allows, `-R` included) to the login's `authorized_keys` (an older line with the same marker is replaced); `True` when one was replaced. Exit 2 for a port the run's sandbox does not publish."""
     published = lease_published_ports(root, rec, environ, run_id)
     for port in ports:
         if port not in published:
@@ -1447,7 +1449,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--run", required=True)
     add("status", cmd_status, "the lease record, the machine's disk and its labelled containers")
     add("prepare-android", cmd_prepare_android, "prepare the Android parts on a Docker host made with --with-android, from the plugin copy there (push first): libraries, a virtualization check, the pinned tools, the emulator preflight")
-    p = add("authorize-hop", cmd_authorize_hop, "put one restricted line (one ed25519 public key read from standard input, forwarding only to the named loopback ports) into the login's authorized_keys")
+    p = add("authorize-hop", cmd_authorize_hop, "put one restricted line (one ed25519 public key read from standard input; local forwards to the named loopback ports only, no pty, agent, X11 or command; remote -R forwards are not blocked, sshd keeps them on the lease's loopback) into the login's authorized_keys")
     p.add_argument("--run", required=True, help="the run whose sandbox on the machine publishes the ports")
     p.add_argument("--ports", required=True, metavar="P,P", help="the sandbox's published host ports the key may forward to (at most %d)" % MAX_HOP_PORTS)
     p = add("revoke-hop", cmd_revoke_hop, "take the line that authorize-hop wrote for this run out of authorized_keys (the line is found by its marker)")
