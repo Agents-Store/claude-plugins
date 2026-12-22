@@ -622,6 +622,20 @@ class Dalfox(Replay):
         self.assertEqual(self.replay(cid, "--role", "nobody")[0], 2)
         self.assertEqual(self.replay(cid, env={"DEEP_QA_ALICE_TOKEN": ""})[0], 2)             # the candidate's own role has no token set
 
+    def test_replay_dry_run_names_with_secrets(self):                                          # gap 66: a role variable that is not set says how a lease supplies it
+        cid = self.dalfox_candidate(uri=self.URL, role="alice")
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err):
+            rc, _ = self.replay(cid, env={"DEEP_QA_ALICE_TOKEN": ""}, dry=True)
+        self.assertEqual(rc, 2)
+        self.assertIn("DEEP_QA_ALICE_TOKEN", err.getvalue())
+        self.assertIn("remote.py exec --with-secrets", err.getvalue())
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err):
+            rc, _ = self.replay(cid, "--role", "nobody", dry=True)                          # another refusal does not borrow the hint
+        self.assertEqual(rc, 2)
+        self.assertNotIn("--with-secrets", err.getvalue())
+
     def test_a_dry_run_shows_the_private_file_as_a_stand_in(self):
         shown = json.dumps(self.dry(self.dalfox_candidate(uri=self.URL, role="alice")))
         self.assertIn("<private>", shown)

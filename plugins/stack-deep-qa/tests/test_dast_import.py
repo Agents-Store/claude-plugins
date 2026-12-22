@@ -104,6 +104,19 @@ class Candidates(Project):
         # a broken rule id, a scheme that is no http, a method that is no HTTP method: skipped and counted
         self.assertEqual(result["skipped"], 3)
 
+    def test_zap_spider_routes_lose_trailing_punctuation(self):                # gap 64: the spider lifts a URL out of prose, the sentence's punctuation with it
+        self.put(source=ZAP / "spider-punctuation.json", name="report.json")
+        result = self.run_import()
+        routes = sorted(c["route"] for c in result["candidates"])
+        self.assertEqual(routes, ["GET /docs", "GET /help", "GET /notes/{id}", "GET /plain", "GET /wiki/Note_(draft)"])      # notes/7, 8 and 9 are one route once trimmed
+        uris = sorted(c["location"]["uri"] for c in result["candidates"])
+        self.assertIn("http://shop.example.test/notes/7", uris)                                  # the stored address is the trimmed one too
+        self.assertIn("http://shop.example.test/help?topic=a", uris)
+        self.assertIn("http://shop.example.test/wiki/Note_(draft)", uris)                        # a balanced pair is part of the address
+        for c in result["candidates"]:
+            self.assertNotRegex(c["route"], r"[,.:;]$")
+            self.assertNotRegex(c["signature"], r"[,.:;](\||$)")
+
     def test_ids_come_from_tool_oracle_method_route_and_parameter(self):
         self.put()
         xss = self.by_oracle(self.run_import())["zap-40012"][0]

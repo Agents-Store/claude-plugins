@@ -206,10 +206,24 @@ def _invocation(folder: Path) -> Dict[str, Any]:
 
 # ---------------------------------------------------------------- one request and response, masked
 
-def _good_uri(uri: object) -> Optional[str]:
-    """The masked absolute http(s) URL, or None when it is not one the findings accept."""
+_PROSE_END = ",.:;)"
+
+
+def _trim_prose(uri: str) -> str:
+    """`uri` without the punctuation of the sentence it was lifted from: the ZAP spider reads links out of page text, so a route can end in `,` `.` `:` `;` or `)` that no server
+    defined. A `)` stays when it closes a `(` of the address (`/wiki/Note_(draft)`)."""
+    while uri and uri[-1] in _PROSE_END and not (uri[-1] == ")" and uri.count("(") >= uri.count(")")):
+        uri = uri[:-1]
+    return uri
+
+
+def _good_uri(uri: object, *, spidered: bool = False) -> Optional[str]:
+    """The masked absolute http(s) URL, or None when it is not one the findings accept. `spidered` (a ZAP instance, which a spider may have lifted out of prose) trims the punctuation of
+    the sentence off its end first."""
     if not isinstance(uri, str) or not uri or len(uri) > 2000:
         return None
+    if spidered:
+        uri = _trim_prose(uri)
     if "\\" in uri or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in uri):
         return None
     try:
@@ -390,7 +404,7 @@ def _read_zap_json(builder: _Builder, document: Any) -> int:
                 instance = _dict(instance)
                 seen += 1
                 method = _str(instance.get("method")).upper()
-                uri = _good_uri(instance.get("uri"))
+                uri = _good_uri(instance.get("uri"), spidered=True)
                 if method not in HTTP_METHODS or uri is None:
                     skipped += 1
                     continue
@@ -459,8 +473,8 @@ def _read_zap_sarif(builder: _Builder, document: Any) -> int:
             rule = by_id.get(rule_id) or (by_id.get(found.group(1)) if found else None) or {}
             request = _dict(result.get("webRequest"))
             location = _dict(_list(result.get("locations"))[0] if _list(result.get("locations")) else None)
-            uri = _good_uri(request.get("target")) or _good_uri(
-                _dict(_dict(location.get("physicalLocation")).get("artifactLocation")).get("uri"))
+            uri = _good_uri(request.get("target"), spidered=True) or _good_uri(
+                _dict(_dict(location.get("physicalLocation")).get("artifactLocation")).get("uri"), spidered=True)
             method = _str(request.get("method")).upper() or "GET"
             if found is None or uri is None or method not in HTTP_METHODS:
                 skipped += 1

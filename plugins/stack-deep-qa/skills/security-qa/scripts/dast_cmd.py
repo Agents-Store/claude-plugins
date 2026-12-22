@@ -441,7 +441,9 @@ def prepare(root: Path, run_id: str, candidate: Mapping[str, Any], environ: Mapp
         try:
             token = role_token(scope, plan.role, environ, root, run_id)
         except ValueError as exc:
-            raise Stop(2, plain_text(str(exc), 200))
+            hint = ("; on a leased machine the variable comes from its secrets.env: run this command through `remote.py exec --with-secrets`, which loads it"
+                    if " is not set" in str(exc) else "")
+            raise Stop(2, plain_text(str(exc) + hint, 400))
     action_class = DALFOX_CLASS if plan.tool == DALFOX_TOOL else SCANNER_CLASS
     route = scanrun.choose_route(root, run_id, scope, [plan.target], action_class, _judge(root, run_id, flow))
     if not dry and not image_present(root, plan.tool, lock, environ, RUNNER):

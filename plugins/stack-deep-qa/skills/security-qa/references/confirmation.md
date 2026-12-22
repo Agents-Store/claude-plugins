@@ -17,7 +17,8 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/dast_cmd.py" --root "$ROOT" replay --run "$
 python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/findings.py" --root "$ROOT" add --run "$RUN" --candidate "$ID" --reproductions 2 --attempts 2 --confidence high --oracle-level 1 --reproduced-by dalfox-xss
 ```
 
-`--dry-run` prints the guard command (a JSON list; the private file of a role shows as `<private>`) and starts nothing.
+`--dry-run` prints the guard command (a JSON list; the private file of a role shows as `<private>`) and starts nothing. A role whose variable is not set stops it with exit 2; on a leased machine the
+variable lives in the machine's `secrets.env`, which only `remote.py exec --with-secrets` loads, and the message says so.
 `--role` replaces the role the candidate was found with (its `invocation.role`); a replay of a candidate found with a role is
 run with that role unless told otherwise. `--max-minutes` is the time budget, 1 to 30, default 5; the guard stops the container
 after it (exit 124).
@@ -56,8 +57,13 @@ guard does not allow it, 5 bad state or a file that could not be cleaned of a se
 | a persistent or DOM-based XSS: `zap-40014`, `zap-40026`, a stored, persistent, DOM or blind Nuclei template | the scanner that found it, with its one rule or template, as for a SQL injection. dalfox is not used: it sends its own payload and looks for it in the reply to that same request, which shows a reflection and not a stored or a DOM flow, so it would confirm the wrong claim (a payload that is not reflected at once would also count as a non-reproduction of a real stored XSS) |
 
 A candidate whose request is not a GET is blocked with exit 4: the evidence keeps a request line, header names and an excerpt, never
-a request body, so a POST cannot be sent again from it. A Nuclei candidate whose evidence names no template is blocked for the same
-reason. A blocked candidate stays a candidate.
+a request body, so a POST cannot be sent again from it (a POST replay is not built yet; it is planned for after the release). A Nuclei candidate whose evidence names no template is blocked for the same
+reason. A blocked candidate stays a candidate, and a POST one can still be confirmed by hand: the operator writes a Hurl request from the candidate's method and route (and a body of their own choosing), the
+controller puts the file in the project, and `api_cmd.py hurl --file ... --role ROLE` runs it as the role ([Hurl](../../api-qa/references/hurl.md)); its result confirms or rejects the candidate, and the verifier
+counts it as an attempt only when the run completed.
+
+If `replay` or `findings.py add` says that two candidates carry one id, a copy of a candidates file lies in `candidates/`: the message names both files. Keep copies outside `candidates/`; now that a second
+`candidates` run merges into its own file, a copy is no longer needed.
 
 dalfox is class `exploit`: the guard also needs `capability_level: L2` in scope.yml and `exploit` in the target's classes. ZAP and
 Nuclei replays are `active-scan`. The guard is asked about the candidate's URL without its query string (a query holds the payload
