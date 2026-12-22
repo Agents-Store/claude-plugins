@@ -940,12 +940,23 @@ def hurl_answer(folder: Path) -> Dict[str, Any]:
     return {"status": _status(response.get("status")), "body": "" if data is None else data.decode("utf-8", "replace")}
 
 
+def _beside_inside(folder: Path, target: Path) -> bool:
+    """Whether the folder that holds `target` really is `folder` or below it (every link on the way resolved), so that unlinking `target` can
+    touch nothing outside `folder`. `target` itself is never followed."""
+    try:
+        Path(os.path.realpath(str(target.parent))).relative_to(os.path.realpath(str(folder)))
+    except (ValueError, OSError):
+        return False
+    return True
+
+
 def drop_stored_bodies(folder: Path) -> int:
-    """Delete the response bodies Hurl stored under `folder`: the files `report.json` points at (any call, inside the folder, no link) and the files
-    of its `store/` folder, then `store/` itself when it is empty. `report.json` stays (status, URLs, no body). Only `api_cmd.py login` calls it,
-    when the app answered 2xx: that body may hold a live credential under a key nobody can name (`jwt`, a refresh token), which the scrub's shapes
-    do not hide, so it must not stay under `api/` for `remote.py pull` to copy. Returns how many files were removed; an error on one file
-    is ignored (the scrub still runs)."""
+    """Delete the response bodies Hurl stored under `folder`: the files `report.json` points at (any call, request or response) and the files
+    of its `store/` folder, then `store/` itself when it is empty (a `store` that is a link is removed as a link, never followed). Nothing is
+    touched unless the folder that holds it resolves to `folder` or below. `report.json` is left as it is (see `reduce_to_status`). Only
+    `api_cmd.py login` calls it: a 2xx body may hold a live credential under a key nobody can name (`jwt`, a refresh token), which the scrub's
+    shapes do not hide, so it must not stay under `api/` for `remote.py pull` to copy. Returns how many files were removed; an error on one
+    file is ignored (the scrub still runs)."""
     folder = Path(folder)
     names = set()
     path = folder / "report.json"
@@ -963,16 +974,18 @@ def drop_stored_bodies(folder: Path) -> int:
                                 and not _has_control(name):
                             names.add(name)
     store = folder / "store"
+    removed = 0
     try:
-        if store.is_dir() and not store.is_symlink():
+        if store.is_symlink():
+            store.unlink()                                          # the link itself; what it points at is not ours
+        elif store.is_dir():
             names.update("store/" + e.name for e in os.scandir(str(store)))
     except OSError:
         pass
-    removed = 0
     for name in sorted(names):
         target = folder / name
         try:
-            if name != "report.json" and (target.is_symlink() or target.is_file()):          # a link is removed itself, never followed
+            if name != "report.json" and _beside_inside(folder, target) and (target.is_symlink() or target.is_file()):    # a link is removed itself
                 target.unlink()
                 removed += 1
         except OSError:
@@ -982,6 +995,28 @@ def drop_stored_bodies(folder: Path) -> int:
     except OSError:
         pass
     return removed
+
+
+def reduce_to_status(folder: Path, status: Optional[int]) -> None:
+    """Leave the status line of a login's own folder and nothing else of the app's answer: the stored bodies are deleted (`drop_stored_bodies`) and
+    `report.json` is rewritten to the one status (Hurl's report also records the response headers, so a `Set-Cookie` or `X-Auth-Token` with a
+    session token would stay), or removed when the run got no response. Only `api_cmd.py login` calls it, on every path."""
+    folder = Path(folder)
+    drop_stored_bodies(folder)
+    path = folder / "report.json"
+    try:
+        if status is None:
+            if path.is_symlink() or path.exists():
+                path.unlink()
+            return
+        if path.is_symlink():
+            path.unlink()
+        _write_text(path, json.dumps([{"entries": [{"calls": [{"response": {"status": status}}]}]}]) + "\n")
+    except (OSError, ValueError):
+        try:
+            path.unlink()                                           # a status line that cannot be written is better missing than the answer's headers
+        except OSError:
+            pass
 
 
 # ---------------------------------------------------------------- invocation.json

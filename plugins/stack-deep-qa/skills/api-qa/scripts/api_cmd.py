@@ -38,7 +38,7 @@ reads the token at `--token-field` from the answer before the run folder is scru
 (folder 0700, file 0600). `common.role_token` reads the environment first and that store second, so every tool and the role matrix pick it up. The recipe (path, fields, token field, scheme; no
 secret) is `runs/<run>/api/logins.json`; `login --all` replays every recipe. The result line is `{"role", "status", "bytes", "expires"}` (`expires` is the JWT's `exp` claim only); the token is
 never printed. `--scheme` (`Bearer`, `JWT` or `Token`; default `Bearer`, or the word the role's recipe holds) is the word before the token in the Authorization header of every tool. A login the app answers outside 200-299, or
-with no usable token (not empty, at most 8 KiB, no white space or control character), exits 4 naming the status (never the body) and writes nothing. Its folder is `api/login/<n>/`.
+with no usable token (not empty, at most 8 KiB, no white space or control character), exits 4 naming the status (never the body) and writes nothing. Its folder is `api/login/<n>/`. The folder keeps the status line only (`report.json` with the status, no body, no response header or cookie: the answer is deleted once the token is read, whatever the exit code).
 
 Schemathesis and CATS are heavy scanners: `scanrun.session` holds `runs/<run>/scanner.lock` for the whole run on every route, so a second heavy
 scanner of the run (ZAP, Nuclei, dalfox included) exits 4 ("another scanner (zap, started 17:05) holds this run; wait or stop it"). Hurl is light and
@@ -974,10 +974,17 @@ def _login_role(args: argparse.Namespace, root: Path, environ: Mapping[str, str]
     result: Dict[str, object] = {}
 
     def harvest(folder: Path, code: int) -> None:
-        """Read the answer before the folder is scrubbed: the status, then the token at `--token-field`; write the store and the recipe."""
+        """Read the answer before the folder is scrubbed: the status, then the token at `--token-field`; write the store and the recipe. Whatever
+        happens, the folder is then cut down to the status line (no body, no response header: a session token may sit in either)."""
         import api_results
         answer = api_results.hurl_answer(folder)
         status = answer["status"]
+        try:
+            _harvest_answer(code, status, answer["body"])
+        finally:
+            api_results.reduce_to_status(folder, status)
+
+    def _harvest_answer(code: int, status: Optional[int], text: str) -> None:
         result["status"] = status
         if code != 0 or status is None:
             result["error"] = "the login request got no answer (the tool exited with %d)" % code
@@ -985,10 +992,8 @@ def _login_role(args: argparse.Namespace, root: Path, environ: Mapping[str, str]
         if not 200 <= status < 300:
             result["error"] = "the app answered HTTP %d" % status
             return
-        # a 2xx body may hold a live credential under a key that no mask knows (`jwt`, a refresh token): once read it is not kept, whatever follows
-        api_results.drop_stored_bodies(folder)
         try:
-            token = _token_at(json.loads(answer["body"]), args.token_field)
+            token = _token_at(json.loads(text), args.token_field)
         except (ValueError, RecursionError):
             token = None
         if not isinstance(token, str):

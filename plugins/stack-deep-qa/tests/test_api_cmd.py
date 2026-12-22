@@ -1656,6 +1656,7 @@ class LoginBase(ApiBase):
         self.addCleanup(secrets_scrub.clear_cache)
         self.tokens = {"alice@example.test": demo_jwt("alice-1"), "bob@example.test": demo_jwt("bob-2")}
         self.status = 200                      # what the app answers: 401 echoes the submitted password
+        self.headers = None                    # the response headers Hurl's report records (a list of {name, value}), when a test needs them
         self.answer = None                     # a function of the received body that returns the answer text, when a test needs a shape of its own
         self.sent = []                         # the JSON bodies the app received, as the secrets file carried them
         self.runner_hook = self.app_answers
@@ -1677,7 +1678,8 @@ class LoginBase(ApiBase):
         (out / "store/0001_response.json").write_text(text)
         (out / "report.json").write_text(json.dumps([{"filename": "/in/login.hurl", "entries": [{"index": 1, "line": 1, "calls": [{
             "request": {"method": "POST", "url": BASE + "/api/users/login"},
-            "response": {"status": self.status, "body": "store/0001_response.json"}}], "captures": [], "asserts": []}]}]))
+            "response": {"status": self.status, "body": "store/0001_response.json", **({"headers": self.headers} if self.headers else {})}}],
+            "captures": [], "asserts": []}]}]))
 
     def login(self, *extra, role="alice", status=0):
         rc, out = self.main("login", "--run", RUN, "--role", role, "--service", "web", "--port", "3000", "--path", "/api/users/login",
@@ -1774,6 +1776,65 @@ class Login(LoginBase):
                 self.assertEqual(self.kept_anywhere(token, out), [])
                 self.assertEqual([n for n in self.everything() if "/store/" in n], [])
 
+    def test_a_2xx_answer_is_not_kept_when_the_tool_or_the_guard_exits_non_zero(self):                # fix round 2
+        token = self.tokens["alice@example.test"]
+        for exit_code in (1, 125):                                                  # Hurl failed an assert on a 201; the guard's own refusal code
+            with self.subTest(exit_code):
+                self.status = 201
+                self.answer = lambda body: json.dumps({"token": token, "jwt": token})
+                rc, out = self.login(status=exit_code)
+                self.assertNotEqual(rc, 0)
+                self.assertFalse(self.store.exists())
+                self.assertEqual(self.kept_anywhere(token, out), [])
+                self.assertEqual([n for n in self.everything() if "/store/" in n], [])
+                report = [n for n in self.everything() if n.endswith("login/1/report.json")]
+                self.assertEqual(json.loads(self.everything()[report[0]]), [{"entries": [{"calls": [{"response": {"status": 201}}]}]}])
+
+    def test_response_headers_of_the_answer_are_not_kept_whether_or_not_the_token_was_stored(self):   # fix round 2
+        token, cookie, header = self.tokens["alice@example.test"], demo_jwt("cookie-3"), demo_jwt("header-4")
+        self.headers = [{"name": "Content-Type", "value": "application/json"}, {"name": "Set-Cookie", "value": "session=%s; HttpOnly" % cookie},
+                        {"name": "X-Auth-Token", "value": header}]
+        for label, key, want in (("not stored", "jwt", 4), ("stored", "token", 0)):               # in this order: the store is empty at first
+            with self.subTest(label):
+                self.answer = lambda body, key=key: json.dumps({key: token})
+                rc, out = self.login()
+                self.assertEqual(rc, want, sys.stderr.getvalue())
+                for value in (cookie, header, token) if want else (cookie, header):
+                    self.assertEqual(self.kept_anywhere(value, out), [], value)
+                if want:
+                    self.assertFalse(self.store.exists())
+                else:
+                    self.assertEqual(self.store.read_text(), "QA_ALICE_TOKEN=%s\n" % token)
+
+    def test_nothing_outside_the_login_folder_is_touched_through_a_link(self):                       # fix round 2
+        outside = Path(tempfile.mkdtemp(prefix="deep-qa-outside-"))
+        self.addCleanup(lambda: [f.unlink() for f in outside.iterdir()] and outside.rmdir() if outside.exists() else None)
+        (outside / "0001_response.json").write_text(json.dumps({"token": "not-ours-0001"}))
+        (outside / "other.json").write_text("not ours either")
+        before = {f.name: f.read_text() for f in outside.iterdir()}
+
+        def tool(argv):
+            mounts = {w.split(":")[1]: w.split(":")[0] for w in argv if w.endswith((":ro", ":rw")) and w.count(":") == 2}
+            out = Path(mounts["/out"])
+            (out / "store").symlink_to(outside)                                         # a `store` that is a link out of the folder
+            (out / "report.json").write_text(json.dumps([{"entries": [{"calls": [{"response": {"status": 200, "body": "store/0001_response.json"}}]}]}]))
+        self.runner_hook = tool
+        rc, out = self.login()
+        self.assertEqual(rc, 4)                                                                # the body behind the link is not read either
+        self.assertEqual({f.name: f.read_text() for f in outside.iterdir()}, before)
+        self.assertFalse((self.run_dir / "api/login/1/store").is_symlink())                    # the link itself is gone
+
+        def tool_with_inner_link(argv):                                                        # a real `store` folder that holds a link out of it
+            mounts = {w.split(":")[1]: w.split(":")[0] for w in argv if w.endswith((":ro", ":rw")) and w.count(":") == 2}
+            out = Path(mounts["/out"])
+            (out / "store").mkdir(exist_ok=True)
+            (out / "store/0001_response.json").symlink_to(outside / "0001_response.json")
+            (out / "report.json").write_text(json.dumps([{"entries": [{"calls": [{"response": {"status": 200, "body": "store/0001_response.json"}}]}]}]))
+        self.runner_hook = tool_with_inner_link
+        rc, out = self.login()
+        self.assertEqual({f.name: f.read_text() for f in outside.iterdir()}, before)
+        self.assertEqual(list((self.run_dir / "api/login/2").glob("store/*")), [])
+
     def test_a_refresh_token_next_to_the_stored_one_is_not_kept_either(self):                      # fix round 1
         token, refresh = self.tokens["alice@example.test"], demo_jwt("refresh-9")
         self.answer = lambda body: json.dumps({"token": token, "refresh": refresh, "exp": 1790000000})
@@ -1821,7 +1882,8 @@ class Login(LoginBase):
         every = self.everything()
         self.assertTrue(every)
         names = [n for n in every if n.endswith(("report.json", "0001_response.json"))]
-        self.assertEqual(len(names), 2, list(every))                              # the app's answer is kept, with the echo hidden
+        self.assertEqual(len(names), 1, list(every))                              # the status line is kept, the app's answer (and its echo) is not
+        self.assertEqual(json.loads(every[names[0]]), [{"entries": [{"calls": [{"response": {"status": 401}}]}]}])
         pool = dict(every, stdout=out, stderr=sys.stderr.getvalue())
         for value in (LOGIN_ENV["QA_ALICE_PASSWORD"], LOGIN_ENV["QA_ALICE_EMAIL"], self.tokens["alice@example.test"]):
             for form in forms_of_value(value):
