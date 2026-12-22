@@ -51,7 +51,10 @@ from `sandbox.py ports`). One run keeps its API files in `.deep-qa/runs/<run>/ap
    draft from a HAR the web exploration recorded: see [no-spec](references/no-spec.md). A mobile app's own API is the same: on Android
    `traffic_cmd.py capture` records what the app sends through a proxy that lets only the scope's `backends` through, and `traffic_cmd.py openapi` draws the draft
    from it and puts its operations into the app model, so the role matrix and the other tools take it as a spec ([mobile-qa](../mobile-qa/SKILL.md)). Say in the
-   report that the spec was derived from traffic. There is no capture on iOS yet.
+   report that the spec was derived from traffic. There is no capture on iOS yet. With no spec and no capture, but an app model the importers filled (the static ones read
+   the source, the dynamic ones read a HAR or a capture), `app_model.py export-openapi` drafts a skeleton from it: paths and methods only, no schemas, and security that is the
+   tester's claim (`--secure-all`, `--public`): see "From the app model" in [no-spec](references/no-spec.md). The skeleton is marked `x-deep-qa-draft`; every result that used it says
+   `spec: drafted`, CATS refuses it (exit 4), and the report says so and that an operation never seen is not tested.
 2. **Sandbox and tools.** The sandbox is up (or, for a staging host, the scope covers it and the guard has its ownership proof),
    the scope covers the URL, the roles have tokens. Install each tool after the human agreed:
 
@@ -205,7 +208,7 @@ candidate is not replayed, because a role token in it would not reproduce the re
 
 | Script | 0 | 2 | 3 | 4 | 5 | 125 |
 |---|---|---|---|---|---|---|
-| `api_cmd.py` | the tool ran (its own exit code is in the printed JSON) | usage, bad role or file, bad `--target` | the guard asks for an approval | no route to the target (not a sandbox port, the guard does not allow the host, an IP literal), a tool with no proxy option for a staging host, tool or image missing, a refused Hurl file, the egress proxy did not start | bad state | the guard refused to start |
+| `api_cmd.py` | the tool ran (its own exit code is in the printed JSON) | usage, bad role or file, bad `--target` | the guard asks for an approval | no route to the target (not a sandbox port, the guard does not allow the host, an IP literal), a tool with no proxy option for a staging host, tool or image missing, a refused Hurl file, the egress proxy did not start, `cats` given a drafted skeleton | bad state | the guard refused to start |
 | `api_results.py candidates` | written | usage, folder outside `api/` | | | no input could be read | |
 | `api_results.py replay` | printed | usage, a candidate that cannot be replayed safely | | | | |
 | `role_matrix.py` | built, recorded, shown, run, checked | usage, no cell, a base or role that cannot be used | | a failed reset, a missing image, a write check off the sandbox | a damaged matrix | the guard's code for a cell (124-127) |
@@ -217,5 +220,5 @@ On guard exit 3 ask the human as [qa-guard](../qa-guard/SKILL.md) says; on 4 or 
 - [schemathesis](references/schemathesis.md): flags, roles and peers, the NDJSON shape the reader uses.
 - [cats](references/cats.md): flags, skipped fuzzers, the per-test JSON shape.
 - [hurl](references/hurl.md): the gate, flags, the JSON report shape, replays.
-- [no-spec](references/no-spec.md): an OpenAPI draft from the HAR the web exploration recorded.
+- [no-spec](references/no-spec.md): an OpenAPI draft from the HAR the web exploration recorded, or from the app model.
 - [role-matrix](references/role-matrix.md): operations, owners, the cells of the role x operation x foreign-object replay, how they run and what they do not cover.

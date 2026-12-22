@@ -1966,5 +1966,139 @@ class Responses(unittest.TestCase):
         self.assertEqual(api_results.hurl_response(tmp / "missing"), {"status": None, "excerpt": ""})
 
 
+NOTES_MODEL = FIXTURES / "app-model/notes-model.json"
+DRAFT_PATH = ".deep-qa/runs/%s/api/openapi-from-model.json" % RUN
+
+
+def drafted(**options):
+    """The skeleton `app_model.py export-openapi` writes for the demo notes model, as text."""
+    document, _counts = app_model.draft_openapi(json.loads(NOTES_MODEL.read_text(encoding="utf-8")), **options)
+    return json.dumps(document)
+
+
+class DraftedBuild(Project):
+    """A matrix built from the skeleton of the app model (plan 6, B6): the label and the tester's claim travel with it."""
+    extra_files = {".deep-qa/app-model.json": NOTES_MODEL.read_text(encoding="utf-8")}
+
+    def export(self, *extra):
+        r = run_main(app_model, "--root", str(self.root), "export-openapi", "--run", RUN, *extra, cwd=self.root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_role_matrix_build_accepts_the_exported_file_and_its_summary_says_drafted(self):
+        self.export("--secure-all", "--public", "^/api/health$")
+        summary = self.build(DRAFT_PATH)
+        self.assertEqual((summary["spec"], summary["spec_security"]), ("drafted", "declared by the tester"))
+        self.assertIn("no response schemas", " ".join(summary["spec_notes"]))
+        self.assertIn("declared by the tester", " ".join(summary["spec_notes"]))
+        self.assertEqual((summary["operations"], summary["collections_left_out"]), (4, 4))       # four rows with an id; notes, health, me and the collection
+        matrix = self.matrix()
+        self.assertEqual((matrix["spec_kind"], matrix["spec_security"]), ("drafted", "declared by the tester"))
+        self.assertEqual(sorted(r["id"] for r in matrix["operations"]),
+                         ["DELETE /api/notes/{id}", "GET /api/notes/{id}", "PATCH /api/notes/{id}", "POST /api/notes/{id}/share"])
+        self.assertTrue(all(r["secured"] and r["body"] is False for r in matrix["operations"]))      # the draft declares no request body
+        self.own("alice", "GET /api/notes/{id}", "n1")                                             # a later command keeps the label
+        self.own("bob", "GET /api/notes/{id}", "n2")
+        self.assertEqual(self.matrix()["spec_kind"], "drafted")
+        self.assertEqual({c["expect"] for c in self.matrix()["cells"] if c["actor"] != c["owner"]}, {"deny"})
+        code, out, _err = self.cli("show", "--run", RUN)
+        shown = json.loads(out)
+        self.assertEqual((code, shown["spec"], shown["spec_security"]), (0, "drafted", "declared by the tester"))
+        self.build("api/matrix.yaml")                                                               # a real spec afterwards: no label
+        self.assertFalse({"spec_kind", "spec_security"} & set(self.matrix()))
+        self.assertNotIn("spec", json.loads(self.cli("show", "--run", RUN)[1]))
+
+    def test_a_draft_with_no_security_says_that_no_leak_can_be_found(self):
+        self.export()
+        summary = self.build(DRAFT_PATH)
+        self.assertEqual((summary["spec"], summary["spec_security"]), ("drafted", "none"))
+        self.assertIn("no leak can be found", " ".join(summary["spec_notes"]))
+        self.assertIn("--secure-all", " ".join(summary["spec_notes"]))
+        self.own("alice", "GET /api/notes/{id}", "n1")
+        self.own("bob", "GET /api/notes/{id}", "n2")
+        self.assertEqual({c["expect"] for c in self.matrix()["cells"]}, {"allow"})
+
+    def test_a_matrix_whose_spec_label_is_damaged_is_refused(self):
+        self.export("--secure-all")
+        self.build(DRAFT_PATH)
+        for damage in ({"spec_kind": "real"}, {"spec_security": "everything"}, {"spec_security": None}):
+            data = self.matrix()
+            data.update(damage)
+            self.write_matrix(data)
+            self.assertEqual(self.cli("show", "--run", RUN)[0], 5, damage)
+        data = self.matrix()
+        del data["spec_security"]
+        self.write_matrix(data)
+        self.assertEqual(self.cli("show", "--run", RUN)[0], 5)                                      # one of the two keys alone
+
+
+class DraftedRunning(Running):
+    """Running and checking cells of a matrix built from the skeleton: every result says `drafted`."""
+    spec = "api/draft.json"
+    extra_files = {"api/draft.json": drafted(secure_all=True)}
+
+    def seed_owners(self):
+        self.own("alice", "GET /api/notes/{id}", "n1")
+        self.own("bob", "GET /api/notes/{id}", "n2")
+
+    def setUp(self):
+        super().setUp()
+        for role in ("alice", "bob", None):
+            self.target.served[("GET", "/api/notes/n1", role)] = 200
+            self.target.served[("GET", "/api/notes/n2", role)] = 200
+
+    def test_the_run_summary_the_candidates_and_their_evidence_say_drafted(self):
+        code, summary = self.run_cells()
+        self.assertEqual(code, 0, summary)
+        self.assertEqual((summary["spec"], summary["spec_security"]), ("drafted", "declared by the tester"))
+        self.assertIn("no response schemas", " ".join(summary["notes"]))
+        found = self.candidates()
+        self.assertEqual(len(found), 4)                                                              # bob and anonymous read alice's note, and the reverse
+        document = json.loads((self.run_dir / "candidates/api-matrix.json").read_text(encoding="utf-8"))
+        self.assertEqual(document["spec"], "drafted")
+        for candidate in found:
+            self.assertEqual(candidate["invocation"]["spec_kind"], "drafted")
+            evidence = json.loads((self.run_dir / candidate["evidence"][0]).read_text(encoding="utf-8"))
+            self.assertEqual((evidence["spec"], evidence["note"]), ("drafted", api_results.DRAFT_NOTE))
+        replay = api_results.replay(found[0], run_dir=self.run_dir)
+        self.assertEqual(replay["spec"], "drafted")                                                  # the repeat is labelled too
+        out = io.StringIO()
+        cell = self.cell("GET /api/notes/{id}", "bob", "alice")
+        with contextlib.redirect_stdout(out):
+            code = role_matrix.main(["--root", str(self.root), "check", "--run", RUN, "--base", BASE, "--cell", cell])
+        result = json.loads(out.getvalue())
+        self.assertEqual((code, result["reproduced"], result["spec"], result["spec_security"]), (0, True, "drafted", "declared by the tester"))
+
+    def test_a_write_on_a_draft_has_no_body_so_a_422_is_never_told_to_give_one_and_is_never_a_denial(self):
+        rows = {r["id"]: r for r in self.matrix()["operations"]}
+        self.assertFalse(rows["PATCH /api/notes/{id}"]["body"])                      # the draft declares no requestBody: nothing takes one
+        self.target.served[("PATCH", "/api/notes/n1", "bob")] = 422
+        self.target.served[("PATCH", "/api/notes/n1", "alice")] = 422
+        cell = self.cell("PATCH /api/notes/{id}", "bob", "alice")
+        code, summary = self.run_cells("--writes", "--cell", cell)
+        self.assertEqual(code, 0, summary)
+        foreign = self.rows(cell=cell)[0]
+        self.assertEqual(foreign["outcome"], "inconclusive", foreign)                  # validation may run before the access check
+        self.assertIn("before deciding access (HTTP 422)", foreign["reason"])
+        self.assertIn("check the route by hand", foreign["reason"])
+        self.assertNotIn("--body", foreign["reason"])
+        own = self.rows(cell=self.cell("PATCH /api/notes/{id}", "alice", "alice"))[0]
+        self.assertEqual(own["outcome"], "inconclusive")
+        self.assertIn("may not perform this operation, or the id is wrong", own["reason"])       # the owner's own cell: the generic reason, never the hint
+        self.assertNotIn("--body", own["reason"])
+        self.assertEqual(self.candidates(), [])
+
+
+class Plain(Running):
+    def test_a_matrix_from_a_real_spec_is_not_labelled(self):
+        self.target.served[("GET", "/orders/1001", "bob")] = 200
+        code, summary = self.run_cells()
+        self.assertEqual(code, 0, summary)
+        self.assertFalse({"spec", "spec_security", "spec_notes"} & set(summary))
+        document = json.loads((self.run_dir / "candidates/api-matrix.json").read_text(encoding="utf-8"))
+        self.assertNotIn("spec", document)
+        self.assertTrue(document["candidates"])
+        self.assertTrue(all("spec_kind" not in c["invocation"] for c in document["candidates"]))
+
+
 if __name__ == "__main__":
     unittest.main()

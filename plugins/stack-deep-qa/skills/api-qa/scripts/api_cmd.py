@@ -32,9 +32,12 @@ Every tool container carries the run and tool labels (`deep-qa.run=<run>`, `deep
 guard gets `--timeout` a little under the runner's so a timeout stops the container, and a run that ends in exit 124, or in which the
 runner raised, removes the run's container of that tool before the egress proxy and its networks go (`scanrun.session`).
 
+A `--spec` that is a skeleton drafted from the app model (`app_model.py export-openapi`: `x-deep-qa-draft: true` at the top level of a JSON document) is labelled:
+`schemathesis` writes `"spec_kind": "drafted"` into `invocation.json` and prints `"spec": "drafted"`, and every later result says so; `cats` refuses it (exit 4), since it has no response schema.
+
 Exit codes: 0 the tool ran (its own exit code is in the printed JSON), 2 usage, 3 / 4 / 124 / 125 / 126 / 127 the
 guard did not run the tool, 4 also a refused Hurl file, a target with no route, a tool with no proxy option, an installed tool or
-sandbox that is missing, 5 bad state.
+sandbox that is missing, a drafted skeleton given to `cats`, 5 bad state.
 """
 from __future__ import annotations
 
@@ -55,7 +58,7 @@ for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
     if str(_folder) not in sys.path:
         sys.path.insert(0, str(_folder))
 
-from common import GUARD_CODES, guarded, paths, pace_for, role_token, write_json_atomic  # noqa: E402
+from common import GUARD_CODES, guarded, loads_bounded, paths, pace_for, role_token, write_json_atomic  # noqa: E402
 from masking import mask_text, mask_text_keep_refs, plain_text  # noqa: E402,F401
 import provision  # noqa: E402
 from provision import Mount  # noqa: E402
@@ -136,6 +139,8 @@ SCAN_TIMEOUT = 3600.0
 HURL_TIMEOUT = 1800.0
 HAR_TIMEOUT = 600.0
 MAX_SPEC_BYTES = 16 * 1024 * 1024
+DRAFT_MARKER = "x-deep-qa-draft"                  # `app_model.py export-openapi` writes it: the document is a skeleton, not the app's contract
+SPEC_KIND_DRAFTED = "drafted"                     # what `invocation.json` (`spec_kind`) and every summary say about a run that used one
 MAX_HURL_BYTES = 1024 * 1024
 MAX_HAR_BYTES = 256 * 1024 * 1024
 MAX_LOG_BYTES = 262144
@@ -423,6 +428,23 @@ def _write_invocation(folder: Path, tool: str, **names: object) -> None:
     write_json_atomic(folder / "invocation.json", {"schema": INVOCATION_SCHEMA, "tool": tool, **names})
 
 
+def is_drafted(spec: Optional[Path]) -> bool:
+    """Whether the JSON document at `spec` is a skeleton drafted from the app model (`x-deep-qa-draft: true` at its top level). Only a
+    JSON document is recognised, read with the same byte cap as every spec; a YAML one, one over the cap, one that does not parse and
+    one served by the target (`spec` None) are not, because the marker cannot be read there."""
+    if spec is None or spec.suffix.lower() != ".json":
+        return False
+    try:
+        with open(str(spec), "rb") as source:
+            data = source.read(MAX_SPEC_BYTES + 1)
+        if len(data) > MAX_SPEC_BYTES:
+            return False
+        document = loads_bounded(data.decode("utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return False
+    return isinstance(document, dict) and document.get(DRAFT_MARKER) is True
+
+
 def _need_image(root: Path, tool: str, lock: dict, environ: Mapping[str, str]) -> None:
     code, _out, _err = RUNNER(["docker", "image", "inspect", provision.image_ref(tool, lock)],
                               env=provision._env(environ), cwd=str(root), timeout=60.0)
@@ -557,8 +579,10 @@ def cmd_schemathesis(args: argparse.Namespace, root: Path, environ: Mapping[str,
     if any(_OPERATION_RE.fullmatch(o) is None for o in operations):
         raise Stop(2, "--operation is 'METHOD /path', as the candidates name routes")
     mounts: List[Mount] = []
+    drafted = False
     if args.spec is not None:
         spec = _file_arg(root, args.spec, "--spec", MAX_SPEC_BYTES)
+        drafted = is_drafted(spec)
         name = _container_name(spec, "--spec")
         mounts.append(Mount(spec, "%s/%s" % (SPEC_DIR, name), "ro"))
         location, where = "%s/%s" % (SPEC_DIR, name), {"spec": _relative(root, spec)}
@@ -601,9 +625,10 @@ def cmd_schemathesis(args: argparse.Namespace, root: Path, environ: Mapping[str,
 
     if not dry:
         _need_image(root, SCHEMATHESIS_TOOL, lock, environ)
-        _write_invocation(folder, SCHEMATHESIS_TOOL, **aim.names, **where, role=args.role, peers=peers)
+        kind = {"spec_kind": SPEC_KIND_DRAFTED} if drafted else {}
+        _write_invocation(folder, SCHEMATHESIS_TOOL, **aim.names, **where, role=args.role, peers=peers, **kind)
         _record_document(spec if args.spec is not None else None, folder)
-    return _dispatch(_Run(root, args, SCHEMATHESIS_TOOL, folder, _guard_env(environ), SCAN_TIMEOUT, _schemathesis_summary(args)),
+    return _dispatch(_Run(root, args, SCHEMATHESIS_TOOL, folder, _guard_env(environ), SCAN_TIMEOUT, _schemathesis_summary(args, drafted)),
                      mounts, private, build, aim.route, lock)
 
 
@@ -631,17 +656,19 @@ def _record_document(spec: Optional[Path], folder: Path) -> None:
         handle.write(data)
 
 
-def _schemathesis_summary(args: argparse.Namespace):
+def _schemathesis_summary(args: argparse.Namespace, drafted: bool = False):
     """The tally a Schemathesis run prints when it ends (`answers` and `coverage`, read from the NDJSON of its own folder), so the
     share of 429 is in the result and not only in `run.log`. A seeded run is a replay, and it also prints `verdict`,
     `counts_as_attempt` and `failure_recorded` (`api_results.replay_verdict`): a replay that was mostly answered 429 is
-    `inconclusive: rate limited` and no attempt, never a "not reproduced"."""
+    `inconclusive: rate limited` and no attempt, never a "not reproduced". A run of a drafted skeleton (`drafted`) also prints
+    `"spec": "drafted"`, whether or not the run recorded an answer: it checked no response against a schema."""
     def summary(folder: Path) -> Dict[str, object]:
         import api_results                          # imported here: api_results imports this module for the Hurl gate
         found = api_results.answer_tally(folder)
+        label: Dict[str, object] = {"spec": SPEC_KIND_DRAFTED} if drafted else {}
         if found is None:
-            return {}
-        out: Dict[str, object] = {"answers": found["answers"], "coverage": found["coverage"]}
+            return label
+        out: Dict[str, object] = {**label, "answers": found["answers"], "coverage": found["coverage"]}
         if args.seed is not None:
             out.update(api_results.replay_verdict(found["answers"], found["failed"]))
         return out
@@ -674,6 +701,8 @@ def cmd_cats(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
     proxy_arguments = aim.proxy_arguments(CATS_TOOL)
     token = _role_token(scope, args.role, environ) if args.role else None
     spec = _file_arg(root, args.spec, "--spec", MAX_SPEC_BYTES)
+    if is_drafted(spec):                            # before any folder is made or any image is looked for: nothing runs
+        raise Stop(4, "CATS needs response schemas: a drafted skeleton has none (use a real spec, or Schemathesis, which runs and is labelled drafted)")
     name = _container_name(spec, "--spec")
     paths_list = [p for p in (args.paths or "").split(",") if p]
     if args.paths is not None and (not paths_list or any(_REQUEST_PATH_RE.fullmatch(p) is None for p in paths_list)):

@@ -29,6 +29,10 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/role_matrix.py" --root "$ROOT" check --run 
 3. `show` prints the roles, operations, owners (each with its `stale` flag, and `stale_owners` counts them) and counts, and `coverage` (see below); `--cells` adds every cell.
 4. `run` sends the cells. `check` sends one cell's actor and owner again.
 
+A spec drafted from the app model works here (`build --spec .deep-qa/runs/$RUN/api/openapi-from-model.json`) and every output then says `spec: drafted`: `build`, `show`, `run` and `check` print `spec`, `spec_security` and, for `build` and `run`,
+`spec_notes` (`notes` for `run`), and the matrix candidates and their evidence carry it. The security of such a spec is the tester's claim, not the app's (`--secure-all` at export): a leak it finds is real, that the route should have refused is the
+tester's statement, and the report says so. A draft that declares none (`spec_security: none`) expects every cell to be served, so the matrix finds no leak; export again with `--secure-all` and build again.
+
 ## Coverage: what a green matrix does not cover
 
 `show` and `run` print `coverage`: how many operations have cells, how many do not and why, with the first 50 listed. An operation
@@ -137,6 +141,7 @@ only knows `@1` refuses a `@2` file with exit 5: copy the plugin version with th
 | Key | Content |
 |---|---|
 | `schema` | `deep-qa/role-matrix@2` |
+| `spec_kind`, `spec_security` | optional, both or neither: `"drafted"` and `"declared by the tester"` or `"none"`, only for a matrix built from a skeleton that `app_model.py export-openapi` drafted (see [no-spec](no-spec.md)); a `build` from any other spec drops them |
 | `operations` | `{id, method, path, params, secured, body}` per operation whose path holds a `{param}`; `id` is `METHOD /path/{param}`; `body` is optional (see below) |
 | `roles` | the roles of `scope.yml` in order, then `anonymous` |
 | `privileged` | the roles that are legitimately served other roles' objects: scope roles, never `anonymous`, each once |

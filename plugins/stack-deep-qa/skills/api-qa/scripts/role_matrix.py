@@ -155,6 +155,10 @@ _OWNER_KEYS_V1 = frozenset(("object", "id", "role"))
 _OWNER_KEYS = _OWNER_KEYS_V1 | {"stale"}
 _CELL_KEYS = frozenset(("id", "operation", "actor", "object", "owner", "expect"))
 _TOP_KEYS = frozenset(("schema", "operations", "roles", "privileged", "owners", "cells"))
+DRAFT_KEYS = frozenset(("spec_kind", "spec_security"))        # present together, only for a matrix built from a skeleton drafted from the app model
+SPEC_DRAFTED = api_cmd.SPEC_KIND_DRAFTED
+DRAFT_SECURITY = ("declared by the tester", "none")           # what `x-deep-qa-security` of the skeleton says
+DRAFT_NOTE = "the spec is drafted from the app model: no response schemas, so responses are not checked; an operation never seen is not tested"
 
 
 # ---------------------------------------------------------------- operations
@@ -308,9 +312,40 @@ def derive_cells(operations: Sequence[Mapping[str, Any]], roles: Sequence[str], 
 
 
 def assemble(operations: Sequence[dict], roles: Sequence[str], owners: Sequence[dict],
-             privileged: Sequence[str] = ()) -> Dict[str, Any]:
-    return {"schema": SCHEMA, "operations": list(operations), "roles": list(roles), "privileged": list(privileged),
-            "owners": list(owners), "cells": derive_cells(operations, roles, owners, privileged)}
+             privileged: Sequence[str] = (), draft: Optional[Mapping[str, str]] = None) -> Dict[str, Any]:
+    """The matrix for these rows. `draft` is `{"spec_kind": "drafted", "spec_security": ...}` for a matrix built from a skeleton drafted
+    from the app model (see `drafted_of`); without it the matrix has neither key."""
+    matrix = {"schema": SCHEMA, "operations": list(operations), "roles": list(roles), "privileged": list(privileged),
+              "owners": list(owners), "cells": derive_cells(operations, roles, owners, privileged)}
+    if draft:
+        matrix.update({key: draft[key] for key in sorted(DRAFT_KEYS)})
+    return matrix
+
+
+def drafted_of(document: object) -> Optional[Dict[str, str]]:
+    """`{"spec_kind", "spec_security"}` when the OpenAPI document is a skeleton drafted from the app model (`x-deep-qa-draft` is true
+    at its top level), else None. The security statement is the one the skeleton carries (`declared by the tester` or `none`); a
+    marker with any other statement is read as `none`, the safer claim."""
+    if not isinstance(document, dict) or document.get(api_cmd.DRAFT_MARKER) is not True:
+        return None
+    said = document.get("x-deep-qa-security")
+    return {"spec_kind": SPEC_DRAFTED, "spec_security": said if said in DRAFT_SECURITY else "none"}
+
+
+def label_of(matrix: Mapping[str, Any]) -> Dict[str, Any]:
+    """What a summary says about the spec of a drafted matrix: `spec`, `spec_security` and the notes that must travel with it; `{}`
+    for a matrix built from a real spec. Declared by the tester: a leak is real, that the route needs a credential is the tester's
+    claim. `none`: no operation requires a credential, so no cell denies anyone and the matrix can find no leak."""
+    if matrix.get("spec_kind") != SPEC_DRAFTED:
+        return {}
+    notes = [DRAFT_NOTE]
+    if matrix["spec_security"] == "none":
+        notes.append("the draft declares no security requirement, so every cell expects the actor to be served and no leak can be found: "
+                     "export again with --secure-all (and --public for the open routes) and build again")
+    else:
+        notes.append("security is declared by the tester, not read from the app: a leak is real, but that the route requires a credential "
+                     "is the tester's statement, and the report says so")
+    return {"spec": SPEC_DRAFTED, "spec_security": matrix["spec_security"], "spec_notes": notes}
 
 
 # ---------------------------------------------------------------- the file
@@ -328,8 +363,10 @@ def validate(data: object) -> Dict[str, Any]:
     if data.get("schema") not in (SCHEMA, SCHEMA_V1):
         raise Stop(5, "the role matrix has the schema %s, not %s" % (secrets_scrub.scrub(str(data.get("schema"))[:60]), SCHEMA))
     owner_keys = _OWNER_KEYS if data["schema"] == SCHEMA else _OWNER_KEYS_V1
-    if set(data) != _TOP_KEYS:
+    if set(data) not in (_TOP_KEYS, _TOP_KEYS | DRAFT_KEYS):
         raise _bad("keys differ from the schema")
+    if set(data) != _TOP_KEYS and (data["spec_kind"] != SPEC_DRAFTED or data["spec_security"] not in DRAFT_SECURITY):
+        raise _bad("the spec label is malformed")
     operations, roles, owners, cells = data["operations"], data["roles"], data["owners"], data["cells"]
     privileged = data["privileged"]
     if not all(isinstance(v, list) for v in (operations, roles, owners, cells, privileged)):
@@ -457,7 +494,9 @@ def cmd_build(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) 
     run_dir = cmdkit.need_run(root, args.run)
     roles = scope_roles(cmdkit.need_scope(root))
     spec = cmdkit.file_arg(root, args.spec, "--spec", app_model.MAX_SPEC_BYTES)
-    operations, counts = operations_of(read_spec(spec, args.run))
+    document = read_spec(spec, args.run)
+    operations, counts = operations_of(document)
+    draft = drafted_of(document)
     path = matrix_path(run_dir)
     with locking.locked(path, LOCK_TIMEOUT_S):
         before = load(run_dir, required=False)
@@ -469,9 +508,9 @@ def cmd_build(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) 
             else:
                 dropped += 1
         privileged = _privileged(args, roles, before)
-        save(run_dir, assemble(operations, roles, kept, privileged))
+        save(run_dir, assemble(operations, roles, kept, privileged, draft))
         matrix = load(run_dir)
-    _say({"matrix": "/".join(MATRIX_PARTS + (MATRIX_NAME,)), "operations": len(matrix["operations"]), "roles": matrix["roles"],
+    _say({**label_of(matrix), "matrix": "/".join(MATRIX_PARTS + (MATRIX_NAME,)), "operations": len(matrix["operations"]), "roles": matrix["roles"],
           "privileged": matrix["privileged"], "owners": len(matrix["owners"]), "cells": len(matrix["cells"]), "dropped_owners": dropped, **{
               "collections_left_out": counts["collections"], "invalid_entries": counts["invalid"],
               "multi_parameter_rows_without_cells": counts["multi_parameter"]}})
@@ -509,7 +548,8 @@ def cmd_own(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
         if len(owners) > MAX_OWNERS:
             raise Stop(2, "the matrix holds at most %d owners" % MAX_OWNERS)
         owners.sort(key=lambda o: (o["object"], o["role"]))
-        save(run_dir, assemble(matrix["operations"], roles, owners, matrix["privileged"]))
+        save(run_dir, assemble(matrix["operations"], roles, owners, matrix["privileged"],
+                               {k: matrix[k] for k in DRAFT_KEYS} if DRAFT_KEYS <= set(matrix) else None))
         matrix = load(run_dir)
     _say({"owner": {"object": key, "id": object_id, "role": args.role}, "owners": len(matrix["owners"]),
           "cells": len(matrix["cells"])})
@@ -540,7 +580,7 @@ def cmd_show(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
     expected: Dict[str, int] = {}
     for cell in matrix["cells"]:
         expected[cell["expect"]] = expected.get(cell["expect"], 0) + 1
-    shown = {"schema": matrix["schema"], "roles": matrix["roles"], "privileged": matrix["privileged"], "operations": matrix["operations"],
+    shown = {**label_of(matrix), "schema": matrix["schema"], "roles": matrix["roles"], "privileged": matrix["privileged"], "operations": matrix["operations"],
              "owners": matrix["owners"], "stale_owners": sum(1 for o in matrix["owners"] if o["stale"]),
              "cell_count": len(matrix["cells"]), "expect": expected, "coverage": coverage(matrix)}
     if args.cells:
@@ -1111,7 +1151,7 @@ def _write_outputs(run_dir: Path, matrix: Mapping[str, Any], done: _Execution, b
         counts = {name: sum(1 for r in rows if r["outcome"] == name) for name in OUTCOMES}
         write_json_atomic(results_path, secrets_scrub.scrub_json(
             {"schema": RESULTS_SCHEMA, "base": base, "writes": writes, "counts": counts, "cells": rows}))
-    built = api_results.matrix_candidates(run_dir, done.hits, cells=len(done.rows))
+    built = api_results.matrix_candidates(run_dir, done.hits, cells=len(done.rows), spec_kind=matrix.get("spec_kind"))
     path = run_dir / "candidates" / CANDIDATES_NAME
     judged = {cell for cell, row in done.rows.items() if is_judgement(row)}
     kept: List[Dict[str, Any]] = []
@@ -1251,8 +1291,10 @@ def cmd_run(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
     notes = []
     if len(matrix["roles"]) < 3:
         notes.append("fewer than two roles in scope.yml: no foreign role was tested, only anonymous cells can leak")
+    label = label_of(matrix)
+    notes += label.pop("spec_notes", [])
     summary: Dict[str, Any] = {
-        "results": "/".join(MATRIX_PARTS + (RESULTS_NAME,)), "base": base, "selected": len(selected), "ran": len(done.rows),
+        **label, "results": "/".join(MATRIX_PARTS + (RESULTS_NAME,)), "base": base, "selected": len(selected), "ran": len(done.rows),
         "counts": counts, "this_run": {name: sum(1 for r in done.rows.values() if r["outcome"] == name) for name in OUTCOMES},
         "candidates": found, "candidates_file": "candidates/" + CANDIDATES_NAME, "writes": writes,
         "coverage": coverage(matrix), "notes": notes}
@@ -1292,7 +1334,8 @@ def cmd_check(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) 
         raise Stop(4, blocked)
     cells.need_tokens([cell])
     _same_object_as_the_evidence(run_dir, cells, cell)
-    result: Dict[str, Any] = {"cell": cell["id"], "actor": cell["actor"], "owner": cell["owner"], "actor_status": None,
+    result: Dict[str, Any] = {**{k: v for k, v in label_of(matrix).items() if k != "spec_notes"},
+                              "cell": cell["id"], "actor": cell["actor"], "owner": cell["owner"], "actor_status": None,
                               "owner_status": None, "completed": False, "reproduced": False, "status": "failed"}
     write = cell_class(cells.row_of(cell)) == "mutate"
     read = cells.existence_cell(cell) if write else None

@@ -69,7 +69,7 @@ for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
     if str(_folder) not in sys.path:
         sys.path.insert(0, str(_folder))
 
-from api_cmd import Refused, check_hurl  # noqa: E402
+from api_cmd import SPEC_KIND_DRAFTED, Refused, check_hurl  # noqa: E402
 from app_model import norm_path  # noqa: E402
 from common import confine_out, loads_bounded, paths, read_bounded_json, write_json_atomic  # noqa: E402
 import findings  # noqa: E402
@@ -125,6 +125,7 @@ LIMITS = {"ndjson_bytes": 64 * 1024 * 1024, "line_bytes": 16 * 1024 * 1024, "dep
 # that the run sent for a GET operation, and a replay has to send what failed. CONNECT stays out.
 HTTP_METHODS = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE")
 OPENAPI_DOCUMENT = "openapi.json"
+DRAFT_NOTE = "responses are not checked: no schemas"       # what a candidate of a run on a drafted skeleton says in its evidence
 HURL_ORACLES = ("http-5xx", "ignored-auth", "bola", "hurl-assert")
 BODY_ORACLES = ("http-5xx", "ignored-auth", "bola")
 BODY_METHODS = ("POST", "PUT", "PATCH")
@@ -355,6 +356,7 @@ class _Builder:
         self.tool = tool
         self.run_dir = Path(run_dir)
         self.invocation = invocation
+        self.drafted = invocation.get("spec_kind") == SPEC_KIND_DRAFTED       # the run used a skeleton drafted from the app model
         self.found: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
         self.proof: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
         self.over = 0
@@ -404,7 +406,7 @@ class _Builder:
     def build(self) -> List[Dict[str, Any]]:
         built: List[Dict[str, Any]] = []
         for key, fields in self.found.items():
-            if fields["kind"] == "security":
+            if fields["kind"] == "security" or self.drafted:      # a drafted run labels every candidate, a bug too, in its evidence
                 fields["evidence"] = [self.write_evidence(key, self.proof.get(key) or {})]
             try:
                 findings.normalize(findings.from_candidate(fields, confidence="low", oracle_level=1, reproductions=1))
@@ -421,6 +423,8 @@ class _Builder:
         folder = self.run_dir / "evidence" / "api" / self.tool
         os.makedirs(str(folder), mode=0o755, exist_ok=True)
         document = {"tool": self.tool, "oracle": oracle, "route": _clip(route, 200), "signature": _clip(signature, 300)}
+        if self.drafted:
+            document.update({"spec": SPEC_KIND_DRAFTED, "note": DRAFT_NOTE})
         document.update(_mask_deep(proof))
         write_json_atomic(folder / name, document)
         return "evidence/api/%s/%s" % (self.tool, name)
@@ -924,6 +928,8 @@ def _invocation(folder: Path) -> Dict[str, Any]:
         text = _plain(document.get(key))
         if text is not None:
             out[key] = text
+    if document.get("spec_kind") == SPEC_KIND_DRAFTED:
+        out["spec_kind"] = SPEC_KIND_DRAFTED
     spec = document.get("spec")
     if isinstance(spec, list):
         names = [_plain(x) for x in spec[:100]]
@@ -987,6 +993,8 @@ def _candidates(tool: str, real: Path, run_dir: Path) -> dict:
     else:
         opened, skipped = _read_hurl(builder, real, run_dir.resolve())
     built = builder.build()
+    if builder.drafted:
+        extra = {"spec": SPEC_KIND_DRAFTED, **extra}
     return {"candidates": built, "skipped": skipped + builder.invalid, "files": opened, "over_limit": builder.over, **extra}
 
 
@@ -1287,6 +1295,13 @@ def replay(candidate: dict, *, run_dir: Path) -> dict:
     run_dir = Path(run_dir)
     if paths.RUN_ID_RE.fullmatch(run_dir.name) is None:
         raise ValueError("not a deep-qa run folder")
+    result = _replay(candidate, cid, oracle, run_dir)
+    if _dict(candidate.get("invocation")).get("spec_kind") == SPEC_KIND_DRAFTED:
+        result = {**result, "spec": SPEC_KIND_DRAFTED}                   # the repeat also checks no response against a schema
+    return result
+
+
+def _replay(candidate: Dict[str, Any], cid: str, oracle: str, run_dir: Path) -> dict:
     if _is_matrix(candidate):
         return _replay_matrix(candidate, run_dir.name)
     if _is_cats(candidate):
@@ -1324,15 +1339,18 @@ def _replay_matrix(candidate: Dict[str, Any], run_id: str) -> dict:
     return {"argv": argv}
 
 
-def matrix_candidates(run_dir: Path, hits: Sequence[Dict[str, Any]], *, cells: int) -> dict:
+def matrix_candidates(run_dir: Path, hits: Sequence[Dict[str, Any]], *, cells: int, spec_kind: Optional[str] = None) -> dict:
     """The candidates of a role-matrix run, `{candidates, skipped, files, over_limit}` as `candidates` returns them (`files` is
     the number of cell results that were read). A hit is a cell whose denied actor was served: `{cell, oracle, operation, method,
     path, base, actor, owner, owner_status, actor_status, owner_excerpt, actor_excerpt}`. Its id is `API-` and 8 hex digits of
     the signature `role-matrix|<oracle>|<cell>`, and the evidence file is named by the same hash, as the importers do. Every
-    text passes the value scrub; `oracle` is `bola` (a read), `bfla` (a write) or `ignored-auth` (anonymous)."""
+    text passes the value scrub; `oracle` is `bola` (a read), `bfla` (a write) or `ignored-auth` (anonymous). `spec_kind`
+    `"drafted"` (the matrix was built from a skeleton drafted from the app model) goes into every candidate's invocation, its
+    evidence file and the result."""
     run_dir = Path(run_dir)
+    kind = {"spec_kind": SPEC_KIND_DRAFTED} if spec_kind == SPEC_KIND_DRAFTED else {}
     with secrets_scrub.active(secrets_scrub.root_of(run_dir)):
-        builder = _Builder(MATRIX_TOOL, run_dir, {})
+        builder = _Builder(MATRIX_TOOL, run_dir, dict(kind))
         for hit in hits:
             oracle, cell = hit["oracle"], hit["cell"]
             if oracle not in MATRIX_ORACLES or _CELL_RE.fullmatch(cell) is None:
@@ -1346,14 +1364,15 @@ def matrix_candidates(run_dir: Path, hits: Sequence[Dict[str, Any]], *, cells: i
                 expected="a non-2xx answer for %s on an object that %s owns" % (actor, owner),
                 actual=_clip("HTTP %s for %s; the owner got HTTP %s" % (hit["actor_status"], actor, hit["owner_status"])),
                 uri=_good_uri(hit["base"].rstrip("/") + hit["path"]),
-                invocation={"tool": MATRIX_TOOL, "target": hit["base"].rstrip("/"), "cell": cell},
+                invocation={"tool": MATRIX_TOOL, "target": hit["base"].rstrip("/"), "cell": cell, **kind},
                 extra={"cell": cell, "actor": actor, "owner": owner},
                 proof={"cell": cell, "actor": actor, "owner": owner,
                        "request": {"method": hit["method"], "path": hit["path"]},
                        "owner_response": {"status": hit["owner_status"], "content": hit["owner_excerpt"]},
                        "actor_response": {"status": hit["actor_status"], "content": hit["actor_excerpt"]}})
         built = builder.build()
-    return {"candidates": built, "skipped": builder.invalid, "files": cells, "over_limit": builder.over}
+    return {"candidates": built, "skipped": builder.invalid, "files": cells, "over_limit": builder.over,
+            **({"spec": SPEC_KIND_DRAFTED} if kind else {})}
 
 
 # ---------------------------------------------------------------- command line
@@ -1387,7 +1406,7 @@ def cmd_candidates(args: argparse.Namespace) -> int:
     write_json_atomic(out, result)
     summary = {"out": str(out), "candidates": len(result["candidates"]), "skipped": result["skipped"], "files": result["files"],
                "over_limit": result["over_limit"]}
-    summary.update({key: result[key] for key in ("answers", "coverage", "unmapped_checks", "declared_5xx", "openapi_document") if key in result})
+    summary.update({key: result[key] for key in ("spec", "answers", "coverage", "unmapped_checks", "declared_5xx", "openapi_document") if key in result})
     sys.stdout.write(json.dumps(summary) + "\n")
     if result["files"] == 0:
         sys.stderr.write("no %s output could be read in %s\n" % (args.tool, _clip(args.dir, 100)))

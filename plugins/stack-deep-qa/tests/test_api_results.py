@@ -5,6 +5,7 @@ import json
 from helpers import *  # noqa: F401,F403
 import api_cmd
 import api_results
+import app_model
 import findings
 
 setUpModule, tearDownModule = module_scrub_scope()                 # the writers scrub for a named project
@@ -894,6 +895,56 @@ class AnswerTally(Base):
         self.assertEqual(again["declared_5xx"], 0)                                   # 501 no longer listed: a high candidate again
         export = self.http_5xx(again)["GET /notes/{id}/export"]
         self.assertEqual(export["severity"], "high")
+
+    def drafted_folder(self, kind="drafted"):
+        """A Schemathesis folder of a run on a skeleton drafted from the app model: the draft as its `openapi.json`, an `invocation.json`
+        that says so (`kind` None: a run on a real spec), and the events of a run whose 5xx answers include the one the real fixture declares."""
+        nodes = dict(app_model.make_node("operation", "api", path, method=method, source="static") for method, path in
+                     (("GET", "/notes/{id}"), ("GET", "/notes/{id}/export"), ("POST", "/notes"), ("GET", "/notes")))
+        document, _counts = app_model.draft_openapi({"schema": "deep-qa/app-model@1", "nodes": nodes, "edges": []})
+        invocation = {"schema": api_cmd.INVOCATION_SCHEMA, "tool": "schemathesis", "service": "web", "port": 3000, "spec": "draft.json"}
+        if kind:
+            invocation["spec_kind"] = kind
+        return self.folder({"events.ndjson": (FIX / "schemathesis/events-rate-limited.ndjson").read_text(),
+                            "openapi.json": json.dumps(document), "invocation.json": json.dumps(invocation)}, tool="schemathesis")
+
+    def test_a_drafted_skeleton_declares_no_5xx_so_every_5xx_stays_a_high_candidate_and_every_candidate_says_drafted(self):
+        d = self.drafted_folder()
+        out = api_results.candidates("schemathesis", d, run_dir=self.run_dir)
+        self.assertEqual((out["declared_5xx"], out["openapi_document"], out["spec"]), (0, "read", "drafted"))
+        found = self.http_5xx(out)
+        self.assertIn("GET /notes/{id}/export", found)                                # the real fixture declares 501 for it; the draft declares `default` only
+        self.assertTrue(all(c["severity"] == "high" for c in found.values()), found)
+        self.assertTrue(out["candidates"])
+        for candidate in out["candidates"]:                                           # a bug as well as a security candidate
+            self.assertEqual(candidate["invocation"]["spec_kind"], "drafted")
+            evidence = json.loads((self.run_dir / candidate["evidence"][0]).read_text())
+            self.assertEqual((evidence["spec"], evidence["note"]), ("drafted", "responses are not checked: no schemas"))
+        self.assertIn("bug", {c["kind"] for c in out["candidates"]})
+        replayed = api_results.replay(found["GET /notes/{id}/export"], run_dir=self.run_dir)
+        self.assertEqual(replayed["spec"], "drafted")
+
+    def test_a_run_on_a_real_spec_carries_no_label_and_no_evidence_for_a_bug(self):
+        d = self.drafted_folder(kind=None)
+        out = api_results.candidates("schemathesis", d, run_dir=self.run_dir)
+        self.assertNotIn("spec", out)
+        self.assertTrue(out["candidates"])
+        for candidate in out["candidates"]:
+            self.assertNotIn("spec_kind", candidate["invocation"])
+            self.assertEqual("evidence" in candidate, candidate["kind"] == "security", candidate)
+        self.assertNotIn("spec", api_results.replay(self.http_5xx(out)["GET /notes/{id}/export"], run_dir=self.run_dir))
+        d = self.drafted_folder(kind="real")                                            # any other value is not a label
+        self.assertNotIn("spec", api_results.candidates("schemathesis", d, run_dir=self.run_dir))
+
+    def test_the_candidates_summary_prints_spec_drafted(self):
+        d = self.drafted_folder()
+        r = run_py(APIQA / "api_results.py", "--root", str(self.root), "candidates", "--run", RUN, "--tool", "schemathesis", "--dir", str(d),
+                   cwd=self.root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        printed = json.loads(r.stdout)
+        self.assertEqual((printed["spec"], printed["declared_5xx"], printed["openapi_document"]), ("drafted", 0, "read"))
+        saved = json.loads(Path(printed["out"]).read_text())
+        self.assertEqual(saved["spec"], "drafted")
 
     def test_a_5xx_range_in_the_document_declares_every_code_of_it_and_default_declares_nothing(self):
         spec = json.loads((FIX / "schemathesis/openapi-notes.json").read_text())

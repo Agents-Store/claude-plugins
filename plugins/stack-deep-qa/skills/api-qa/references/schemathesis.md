@@ -136,6 +136,9 @@ in the line it prints:
   JSON `--spec` there (at most 16 MiB, the reader's own cap; a copy that was already in the folder is replaced, never kept); a YAML spec, a spec over the cap and a `--spec-path` served by the target are not copied (and leave no old copy), and then
   `openapi_document` says `not recorded` (`read` and `unreadable` are the other values) and nothing is declared. An undeclared 5xx
   is a high candidate as before.
+- **A drafted skeleton.** A `--spec` that carries `x-deep-qa-draft: true` (a skeleton `app_model.py export-openapi` wrote from the app model: paths and methods, `default` responses only) is recorded as `"spec_kind": "drafted"` in `invocation.json`,
+  and the run's printed line, `candidates` and `replay` say `"spec": "drafted"`, and every candidate's evidence file says "responses are not checked: no schemas". The draft is the run's `openapi.json`, so `declared_5xx` is 0 and every 5xx is a high
+  candidate. Schemathesis has no schema to check a response against, so it can find crashes only; say so in the report.
 - Only Schemathesis has the tally; the CATS and Hurl results carry none.
 - The thresholds (10 % here, 25 % for a replay) are first guesses; Task 16 calibrates them.
 

@@ -58,8 +58,18 @@ The skeleton is paths and methods, marked as a draft (`x-deep-qa-draft`). It has
 - **A short Schemathesis run.** With no schema to generate from it sends empty inputs, so it can only find crashes (a 5xx), never a response that does not match a contract; the skeleton declares no 5xx, so every 5xx is a candidate.
   Run it short, and call it that.
 
+**The label travels.** The skeleton carries `x-deep-qa-draft: true`, and every command that reads it says so: `api_cmd.py schemathesis` writes `"spec_kind": "drafted"` into the run's `invocation.json` and prints
+`"spec": "drafted"` in its line (even when the run recorded no answer); `api_results.py candidates` prints it, writes `"spec": "drafted"` in `candidates/api-schemathesis.json`, and gives **every** candidate of the run an evidence file that
+says `spec: drafted` and "responses are not checked: no schemas" (a bug as well as a security candidate), so the finding keeps it; `replay` prints it; `role_matrix.py build` records `spec_kind` and `spec_security` in `matrix.json` and
+`build`, `show`, `run` and `check` print `spec`, `spec_security` and notes; its candidates and their evidence carry it. Only a JSON skeleton is recognised (a YAML copy is not). `api_cmd.py cats` on a drafted skeleton exits 4 with "CATS needs
+response schemas: a drafted skeleton has none"; Schemathesis runs and is labelled.
+
+On a draft every 5xx is a candidate: the skeleton declares `default` only, so `declared_5xx` is 0 and the 501 a real spec lists is not excused. A write cell is sent with no body (the draft has no `requestBody`, so the matrix rows say `body: false`
+and the hint "give a body with `--body`" is never given): a 400 or 422 answered to it is `inconclusive`, "the target refused the request before deciding access ... check the route by hand", never a denial and never a leak. The owner's own cell
+that gets one says "the role may not perform this operation, or the id is wrong". Give a body with `--body` where the write matters.
+
 It does not support CATS, which needs response schemas, a conformance check (`status_code_conformance`, `response_schema_conformance`), a body-aware write test (a write cell is sent with no body unless `--body` names one) or `--secure-all` as evidence
-about the app. A route the importers cannot see (a custom endpoint registered at run time) is not in the draft, and **an operation never seen is not tested**: say so in the report.
+about the app. A matrix built from a draft that declares no security (`x-deep-qa-security: none`) says so in its build summary: every cell expects the actor to be served, so no leak can be found. A route the importers cannot see (a custom endpoint registered at run time) is not in the draft, and **an operation never seen is not tested**: say so in the report.
 
 The honest wording for the report: "Spec: drafted from the app model (N operations, S static and D dynamic; no response schemas). Security was declared by the tester (bearerAuth on K operations), not read from the app. The role matrix tested authorization
 only. Schemathesis ran a short crash hunt with empty inputs; responses were not checked. CATS: not run (no spec). An operation the importers never saw is not tested."

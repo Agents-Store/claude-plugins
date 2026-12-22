@@ -13,6 +13,8 @@ from unittest import mock
 
 from helpers import *  # noqa: F401,F403
 import api_cmd
+import api_results
+import app_model
 import egress
 import ownership
 import paths
@@ -377,6 +379,70 @@ class Api(ApiBase):
         self.assertFalse(stale.is_symlink())
         self.assertEqual((folder / "elsewhere.json").read_text(), "{}")
         self.assertEqual(stale.read_text(), spec.read_text())
+
+    def write_draft(self, name="drafted.json", **options):
+        """A skeleton drafted from the demo notes model, as a spec file of the project."""
+        model = json.loads((PLUGIN / "tests/fixtures/app-model/notes-model.json").read_text())
+        document, _counts = app_model.draft_openapi(model, **options)
+        (self.root / name).write_text(json.dumps(document))
+        return name
+
+    def invocation_of(self, number=1):
+        return json.loads((self.run_dir / "api/schemathesis" / str(number) / "invocation.json").read_text())
+
+    def test_api_cmd_writes_spec_kind_drafted_to_invocation_json_and_the_results_summary_and_evidence_say_so(self):
+        name = self.write_draft(secure_all=True)
+        events = (PLUGIN / "tests/fixtures/schemathesis/events-rate-limited.ndjson").read_text()
+        rc, printed, err = self.run_writing(events, "--spec", name)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(printed["spec"], "drafted")                                     # the run's own line says it, beside the tally
+        self.assertEqual(printed["answers"]["total"], 25)
+        info = self.invocation_of()
+        self.assertEqual((info["spec_kind"], info["spec"]), ("drafted", name))
+        folder = self.run_dir / "api/schemathesis/1"
+        self.assertEqual(json.loads((folder / "openapi.json").read_text())["x-deep-qa-draft"], True)       # the document the results read is the draft
+        out = api_results.candidates("schemathesis", folder, run_dir=self.run_dir)
+        self.assertEqual((out["spec"], out["declared_5xx"], out["openapi_document"]), ("drafted", 0, "read"))
+        self.assertTrue(out["candidates"])
+        for candidate in out["candidates"]:
+            evidence = json.loads((self.run_dir / candidate["evidence"][0]).read_text())
+            self.assertEqual((candidate["invocation"]["spec_kind"], evidence["spec"], evidence["note"]),
+                             ("drafted", "drafted", "responses are not checked: no schemas"))
+        rc, printed, err = self.run_writing(None, "--spec", name)                        # even a run that recorded no answer says so
+        self.assertEqual((rc, printed["spec"], "answers" in printed), (0, "drafted", False))
+        rc, printed, err = self.run_writing(events)                                      # a real spec: no label anywhere
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("spec", printed)
+        self.assertNotIn("spec_kind", self.invocation_of(3))
+
+    def test_only_a_json_document_with_the_marker_at_its_top_level_is_drafted(self):
+        name = self.write_draft()
+        self.assertTrue(api_cmd.is_drafted(self.root / name))
+        (self.root / "yaml.yaml").write_text("x-deep-qa-draft: true\n")
+        (self.root / "nested.json").write_text('{"paths": {"x-deep-qa-draft": true}}')
+        (self.root / "string.json").write_text('{"x-deep-qa-draft": "true"}')
+        (self.root / "list.json").write_text("[]")
+        (self.root / "broken.json").write_text("{")
+        for other in ("yaml.yaml", "nested.json", "string.json", "list.json", "broken.json", "openapi.json", "missing.json"):
+            self.assertFalse(api_cmd.is_drafted(self.root / other), other)
+        self.assertFalse(api_cmd.is_drafted(None))
+        with mock.patch.object(api_cmd, "MAX_SPEC_BYTES", 20):                           # over the reader's byte cap: not read, so not recognised
+            self.assertFalse(api_cmd.is_drafted(self.root / name))
+
+    def test_cats_refuses_a_drafted_spec_with_exit_4_and_the_reason(self):
+        name = self.write_draft()
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err):
+            for extra in ((), ("--dry-run",)):                                           # a dry run refuses too: there is nothing to show
+                rc, out = self.main("cats", "--run", RUN, "--service", "web", "--port", "3000", "--spec", name, *extra)
+                self.assertEqual((rc, out), (4, ""), extra)
+        self.assertIn("CATS needs response schemas: a drafted skeleton has none", err.getvalue())
+        self.assertEqual(self.seen, [])                                                  # no docker command, no image check
+        self.assertFalse((self.run_dir / "api/cats").exists())                           # no folder was made
+        argv = self.dry("cats", "--run", RUN, "--service", "web", "--port", "3000", "--spec", "openapi.json")   # a real spec still goes on
+        self.assertIn("/tools/cats/cats", " ".join(argv))
+        rc, _out, _err = self.run_writing(None, "--spec", name)                          # Schemathesis runs on the same draft, labelled
+        self.assertEqual(rc, 0)
 
     def test_a_run_that_wrote_no_ndjson_prints_no_tally(self):
         rc, printed, err = self.run_writing(None)
