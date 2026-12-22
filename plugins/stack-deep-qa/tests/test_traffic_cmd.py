@@ -1656,7 +1656,7 @@ class SessionFolderIsNeverWalked(unittest.TestCase):
         ('deep-qa/scripts/doctor.py', 'for entry in os.scandir(str(folder.parent)):'): (1, 'the Android SDK folders / the lease key folder of the state home'),
         ('deep-qa/scripts/doctor.py', 'with os.scandir(entry.path) as inner:'): (1, 'the Android SDK folders / the lease key folder of the state home'),
         ('deep-qa/scripts/findings.py', 'with os.scandir(str(folder)) as entries:'): (1, '`<run>/candidates`'),
-        ('deep-qa/scripts/lease.py', 'names = os.listdir(str(parent))'): (1, "the project's pulled copies of one lease, `.deep-qa/remote/<lease>/runs`, names only (`_has_complete_copy`: is a complete copy of a run there before an old rescued copy goes); never a run or the traffic folder"),
+        ('deep-qa/scripts/lease.py', 'names = os.listdir(str(parent))'): (1, "the `runs` folder of one lease below `.deep-qa/remote/<lease>` (the project's pulled copies), names only (`_has_complete_copy`: is a complete copy of a run there before an old rescued copy goes); never a run or the traffic folder"),
         ('deep-qa/scripts/lease.py', 'with os.scandir(str(folder)) as entries:'): (1, "the rescue folder of one lease in the state home, `deep-qa/rescue/<lease>`, names and ages only (`_age_out_rescue`); a copy is removed by its own name, never read"),
         ('deep-qa/scripts/lease.py', 'entries = list(os.scandir(str(folder)))'): (1, 'the lease key folder of the state home'),
         ('deep-qa/scripts/lease.py', 'entries = [e.name for e in os.scandir(str(secret_folder(root, environ))) if e.name.endswith(".env") and paths.ID_RE.fullmatch(e.name[:-4])]'): (1, 'the lease key folder of the state home'),

@@ -1684,7 +1684,7 @@ def rescue_folder(environ: Mapping[str, str], lease_id: str) -> Path:
 
 
 def _has_complete_copy(root: Path, lease_id: str, run_id: str) -> bool:
-    """Whether the project holds a pulled copy of `run_id` from this lease that verified (a folder of `.deep-qa/remote/<lease>/runs/` named `<run>` or `<run>.<N>` with no `incomplete.json`)."""
+    """Whether the project holds a pulled copy of `run_id` from this lease that verified (a folder named `<run>` or `<run>.<N>` in the `runs` folder of `.deep-qa/remote/<lease>`, with no `incomplete.json`)."""
     import pilot                                              # (lazily: the deadline's own command never needs it)
     parent = paths.state_dir(root) / "remote" / lease_id / "runs"
     try:
