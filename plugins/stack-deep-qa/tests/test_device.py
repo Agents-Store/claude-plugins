@@ -1084,6 +1084,41 @@ class LocalKvm(Base):
         self.up()
         self.assertEqual(self.device().adb_server, 5037)
 
+    def status(self):
+        code, out, err = self.main("status", "--run", self.run_id)
+        self.assertEqual(code, 0, err)
+        return json.loads(out)
+
+    def test_status_says_whether_the_emulator_process_is_alive(self):                         # plan 6, B7 scope addition: remote.md says a login that ends the emulator makes `status` report it as not up
+        self.up()
+        pid = self.device().emulator_pid
+        info = self.status()
+        self.assertIs(info["emulator_alive"], True)
+        self.assertEqual(info["adb_state"], "device")
+        self.fake.kill(pid, signal.SIGTERM)                                                  # the login ended: the process is gone and adb answers nothing
+        self.fake.state = ""
+        info = self.status()
+        self.assertIs(info["emulator_alive"], False)
+        self.assertEqual(info["adb_state"], "unknown")
+        self.assertEqual(info["emulator_pid"], pid)                                          # the record is not rewritten by a status
+        self.assertEqual(self.device().emulator_pid, pid)
+
+    def test_a_recorded_pid_that_is_another_program_or_another_users_process_is_not_our_emulator(self):
+        self.up()
+        pid = self.device().emulator_pid
+        self.fake.plant(pid, ["python3", "-m", "http.server"])
+        self.assertIs(self.status()["emulator_alive"], False)
+        self.fake.plant(pid, ["emulator", "-avd", kvm.AVD_NAME, "-no-window"])
+        self.assertIs(self.status()["emulator_alive"], True)
+        other = os.geteuid() + 1
+        with mock.patch.object(os, "geteuid", lambda: other):                                # the process is not owned by the user that asks
+            self.assertIs(self.status()["emulator_alive"], False)
+        self.assertEqual(self.fake.kills, [])                                                # a status sends no signal
+
+    def test_status_of_a_remote_device_does_not_claim_anything_about_a_process_it_cannot_see(self):
+        self.up(backend="remote-kvm")                                                       # the emulator's pid is on the host
+        self.assertNotIn("emulator_alive", self.status())
+
 
 # ---------------------------------------------------------------- plan 6, B4: the preflight that starts nothing
 

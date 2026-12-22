@@ -627,6 +627,19 @@ def process_state(pid: int, check: Callable[[Sequence[str]], bool]) -> str:
     return "ours" if check(words) else "foreign"
 
 
+def process_owned(pid: int) -> bool:
+    """Whether `PROC_ROOT/<pid>` belongs to the user that runs this script (a process of another user is never one this plugin started)."""
+    try:
+        return os.stat(str(Path(PROC_ROOT) / str(int(pid)))).st_uid == os.geteuid()
+    except (OSError, ValueError):
+        return False
+
+
+def emulator_alive(pid: Optional[int]) -> bool:
+    """Whether the recorded emulator process is still there: a process of this user whose command line is our emulator's (`is_our_emulator`). No signal is sent."""
+    return pid is not None and process_state(pid, is_our_emulator) == "ours" and process_owned(pid)
+
+
 def stop_process(pid: int, check: Callable[[Sequence[str]], bool]) -> bool:
     """Send SIGTERM to `pid` when it is ours, wait for it to end, SIGKILL if it does not. True when nothing of ours is left."""
     if process_state(pid, check) != "ours":

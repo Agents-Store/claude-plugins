@@ -399,6 +399,8 @@ def cmd_status(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
         info["adb_state"] = "tunnel-down"
     else:
         info["adb_state"] = kvm.adb_state(_tools_env(root, args.run, environ), dev.serial)
+    if dev.backend == "local-kvm":
+        info["emulator_alive"] = kvm.emulator_alive(dev.emulator_pid)      # a login that ended the emulator shows here, not only as an adb state of "unknown"
     sys.stdout.write(json.dumps(info, indent=2) + "\n")
     return 0
 
