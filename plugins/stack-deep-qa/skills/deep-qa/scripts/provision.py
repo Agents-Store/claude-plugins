@@ -26,6 +26,7 @@ import re
 import shutil
 import stat
 import tarfile
+import time
 import types
 import urllib.error
 import urllib.request
@@ -268,9 +269,31 @@ def load_lock(path: Path = LOCK_PATH) -> dict:
             _check_apt_entry(name, entry)
         elif entry["source"] == "pypi" and "layout" in entry:
             _check_site_entry(name, entry)
+        elif entry["source"] == "playwright-browser":
+            _check_browser_entry(name, entry)
     for name, entry in lock["tools"].items():
         _check_requires(name, entry, lock)
     return lock
+
+
+_SERIES_RE = re.compile(r"[a-z]{3,20}")
+_DEB_NAME_RE = re.compile(r"[a-z0-9][a-z0-9+.\-]{1,80}")
+
+
+def _check_browser_entry(name: str, entry: dict) -> None:
+    """A browser entry's optional `apt`: one list per Ubuntu series (its codename) of the packages the browser's libraries come in, each a plain package name (never an option or a shell word), listed once. The names
+    differ by series (24.04 renamed several `lib...` packages with a `t64` suffix), so there is no list that fits all."""
+    if "apt" not in entry:
+        return
+    libraries = entry["apt"]
+    if not isinstance(libraries, dict) or not libraries:
+        raise IntegrityError("tools.lock.json: %s: apt is one list of packages per Ubuntu series" % name)
+    for series, packages in libraries.items():
+        if not isinstance(series, str) or not _SERIES_RE.fullmatch(series):
+            raise IntegrityError("tools.lock.json: %s: apt has a bad series name" % name)
+        if (not isinstance(packages, list) or not packages or len(set(map(str, packages))) != len(packages)
+                or not all(isinstance(p, str) and _DEB_NAME_RE.fullmatch(p) for p in packages)):
+            raise IntegrityError("tools.lock.json: %s: apt %s is a list of package names, each once" % (name, series))
 
 
 def _check_requires(name: str, entry: dict, lock: dict) -> None:
@@ -2221,6 +2244,70 @@ def _install_npm(name: str, entry: dict, lock: dict, environ: Mapping[str, str],
     return 0
 
 
+DOCKER_HOST_MARKER = "/etc/qa-docker-host"      # `lease.py prepare --purpose docker-host` writes it: this machine is a leased Docker host the plugin may install libraries on
+SLEEP = time.sleep                                    # the seam of the wait between two `apt-get update` tries
+APT_TRIES, APT_WAIT = 5, 15.0
+
+
+def on_docker_host(environ: Mapping[str, str]) -> bool:
+    """True on a machine `prepare-docker.sh` set up: the marker file is there. The caller's own computer and this server never have it, so the library step is skipped there."""
+    return Path(environ.get("DEEP_QA_DOCKER_HOST_MARKER", DOCKER_HOST_MARKER)).is_file()
+
+
+def host_series(environ: Mapping[str, str]) -> Optional[str]:
+    """The Ubuntu series (`noble`, `jammy`) of this machine from its os-release, None when it is not Ubuntu or the file cannot be read."""
+    try:
+        text = Path(environ.get("DEEP_QA_OS_RELEASE", "/etc/os-release")).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    values = {}
+    for line in text.splitlines():
+        key, _, value = line.partition("=")
+        values[key.strip()] = value.strip().strip("\"'")
+    return values.get("VERSION_CODENAME") or None if values.get("ID") == "ubuntu" else None
+
+
+def browser_libraries(entry: dict, environ: Mapping[str, str]) -> Optional[Tuple[str, List[str]]]:
+    """`(series, packages)` to install for a browser entry on a Docker host, None when this machine is not one or the entry carries no list. ValueError (the message names the supported series)
+    when the machine's series has no list in the lock: a package name that is right for one series is wrong for the next, so nothing is guessed."""
+    libraries = entry.get("apt")
+    if not libraries or not on_docker_host(environ):
+        return None
+    series = host_series(environ)
+    if series not in libraries:
+        raise ValueError("this Docker host is Ubuntu %s; the lock has browser libraries for %s only" % (series or "of an unknown series", ", ".join(sorted(libraries))))
+    return series, list(libraries[series])
+
+
+def _install_browser_libraries(name: str, entry: dict, lock: dict, environ: Mapping[str, str], runner: Runner,
+                               libraries: Tuple[str, List[str]]) -> int:
+    """The pinned packages of the browser's shared libraries, with `sudo -n apt-get` (the script of `prepare` made the login user a passwordless sudoer), after `web-node` is known to be there.
+    The apt call is the one `prepare-docker.sh` makes: no questions, no restart prompt, English messages, a wait for the dpkg lock; a held package-lists lock is retried a few times."""
+    series, packages = libraries
+    required = entry["requires"]
+    try:
+        bin_path(required, "playwright", lock, environ)
+    except NotInstalled:
+        _warn("%s needs %s: run provision.py install --tool %s --yes first" % (name, required, required))
+        return 4
+    prefix = ["sudo", "-n", "env", "DEBIAN_FRONTEND=noninteractive", "NEEDRESTART_MODE=a", "LC_ALL=C", "apt-get", "-o", "DPkg::Lock::Timeout=300"]
+    env = _env(environ)
+    for attempt in range(APT_TRIES):
+        code, _out, err = runner(prefix + ["update", "-qq"], env=env, timeout=900.0)
+        if code == 0:
+            break
+        if attempt + 1 < APT_TRIES and "lock" in err.lower():
+            SLEEP(APT_WAIT)
+            continue
+        _warn("the browser libraries of Ubuntu %s were not installed: apt-get update failed: %s" % (series, mask_text(err.strip()[-300:])))
+        return 4
+    code, _out, err = runner(prefix + ["install", "-y", "-qq", "--no-install-recommends", *packages], env=env, timeout=1800.0)
+    if code != 0:
+        _warn("the browser libraries of Ubuntu %s were not installed: apt-get install failed: %s" % (series, mask_text(err.strip()[-300:])))
+        return 4
+    return 0
+
+
 def _install_browser(name: str, entry: dict, lock: dict, environ: Mapping[str, str], runner: Runner) -> int:
     required = entry["requires"]
     try:
@@ -2750,6 +2837,13 @@ def install(name: str, lock: dict, environ: Mapping[str, str], runner: Runner, y
         if not packages or unknown:
             _warn("--packages names packages of %s: %s" % (name, ", ".join(entry["packages"])))
             return 2
+    libraries = None
+    if entry["source"] == "playwright-browser":
+        try:
+            libraries = browser_libraries(entry, environ)
+        except ValueError as exc:             # an unknown series: refused before any command, with or without --yes
+            _warn("%s: %s" % (name, exc))
+            return 2
     if not yes:
         try:
             plan = _plan(name, entry, packages)
@@ -2757,9 +2851,15 @@ def install(name: str, lock: dict, environ: Mapping[str, str], runner: Runner, y
             _warn("%s: %s; release-binary tools (Opengrep, CATS) install on Linux hosts only" % (name, exc))
             return 4
         _say("would install %s %s: %s" % (name, entry["version"], plan))
+        if libraries is not None:
+            _say("this is a Docker host: first sudo apt-get install %d Ubuntu %s packages, the libraries the browser links against: %s" % (len(libraries[1]), libraries[0], " ".join(libraries[1])))
         _say("run again with --yes once the human has agreed")
         return 3
     source = entry["source"]
+    if libraries is not None:             # also when the browser is already there: a machine prepared after the browser was installed still lacks them
+        code = _install_browser_libraries(name, entry, lock, environ, runner, libraries)
+        if code != 0:
+            return code
     if source != "docker":
         ok, _detail = android_packages_state(name, packages, lock, environ) if packages else _file_state(name, entry, lock, environ)
         if ok:

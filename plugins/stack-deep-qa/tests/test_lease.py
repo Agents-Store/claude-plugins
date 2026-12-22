@@ -4454,7 +4454,8 @@ class PrepareDockerScript(unittest.TestCase):
         done, log, folder = self.run_script()
         self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
         written = {p.name: p.read_text() for p in (folder / "written").iterdir()}
-        self.assertEqual(set(written), {"docker.sources"})                                             # nothing but the apt source: no daemon.json, no unit override
+        self.assertEqual(set(written), {"docker.sources", "qa-docker-host"})                           # the apt source and the Docker-host marker: no daemon.json, no unit override
+        self.assertEqual(written["qa-docker-host"], "docker-host\n")
         self.assertEqual(tcp_spellings(written["docker.sources"] + "\n".join(log) + done.stdout), [])
         self.assertIn("Signed-By: %s/apt/keyrings/docker.gpg" % ETC, written["docker.sources"])
         self.assertIn("URIs: https://download.docker.com/linux/ubuntu", written["docker.sources"])
@@ -4720,6 +4721,17 @@ class PrepareDockerScript(unittest.TestCase):
             done, log, _folder = self.run_script(**change)
             self.assertNotEqual(done.returncode, 0)
             self.assertEqual(log, [])                                                                        # not one command ran
+
+    def test_the_script_writes_the_marker_that_provision_looks_for(self):
+        """Plan 6, task 11, T7: the browser's libraries are installed only where this marker is, so the script and `provision.py` must name the same path, and the marker is the last thing written."""
+        text = DOCKER_SCRIPT.read_text()
+        self.assertEqual(provision.DOCKER_HOST_MARKER, "/etc/qa-docker-host")
+        self.assertIn('| sudo -n tee "$ETC/qa-docker-host" >/dev/null', text)
+        done, log, _folder = self.run_script()
+        self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
+        marker = [i for i, line in enumerate(log) if line == "sudo tee %s/qa-docker-host" % ETC]
+        self.assertEqual(len(marker), 1)
+        self.assertGreater(marker[0], max(i for i, line in enumerate(log) if line.startswith("sudo ss")))      # written after every check: a machine that failed one has no marker
 
     def test_the_script_copies_no_plugin_and_reads_no_credential(self):
         text = DOCKER_SCRIPT.read_text()

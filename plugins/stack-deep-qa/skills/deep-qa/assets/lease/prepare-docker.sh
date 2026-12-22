@@ -190,4 +190,7 @@ unexpected="$(printf '%s\n' "$listeners" | awk '
   { print $4, ($6 == "" ? "(no process)" : $6) }')"
 [ -z "$unexpected" ] || fail "something other than sshd listens on a network address: $unexpected"
 
+# ---- the marker that tells the plugin's tool installer this machine is a prepared Docker host: only there does it install the browser's libraries through apt
+printf 'docker-host\n' | sudo -n tee "$ETC/qa-docker-host" >/dev/null
+
 printf 'docker engine %s, compose %s, %s, node %s, npm %s, ssh the only open port; docker is ready\n' "$server" "$compose" "$(python3 -V)" "${NODE_VERSION}" "$npm_version"
