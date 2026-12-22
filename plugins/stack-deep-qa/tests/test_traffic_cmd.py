@@ -1621,6 +1621,8 @@ class SessionFolderIsNeverWalked(unittest.TestCase):
     # (script, the line of the walker as written, white space folded) -> (how many times, where it starts). Never the run folder, `mobile/` or `mobile/traffic/`.
     WALKERS = {
         ('api-qa/scripts/api_results.py', 'with os.scandir(str(folder)) as entries:'): (1, 'one tool folder `api/<tool>/<n>`'),
+        ('deep-qa/scripts/app_model.py', 'for child in sorted(folder.iterdir()):'): (1, 'the folder a user passed to `import-pages` (one level, only to name sub-folders that hold `app/` or `pages/` in a warning)'),
+        ('deep-qa/scripts/importkit.py', 'names = sorted(entry.name for entry in os.scandir(str(folder)) if entry.name.endswith(".json"))'): (1, "the run's own `candidates/` folder (file names only; it holds candidate files, never a traffic folder)"),
         ('api-qa/scripts/api_results.py', 'names.update("store/" + e.name for e in os.scandir(str(store)))'): (1, "the `store/` folder of one login run (`api/login/<n>/store`, made by Hurl itself; flat file names only, removed one by one without following a link)"),
         ('cli-qa/scripts/cli_cmd.py', 'taken = [int(p.stem) for p in folder.iterdir() if re.fullmatch(r"\\d{1,9}\\.json", p.name)]'): (1, 'the run files `<run>/cli/runs`'),
         ('cli-qa/scripts/cli_cmd.py', 'for name in sorted(os.listdir(source_fd)):'): (1, 'the project folder, open by descriptor with no link followed (the copy a regression run works in), never the run'),
