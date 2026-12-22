@@ -905,6 +905,78 @@ class StructuredMode(unittest.TestCase):
                 self.assertEqual(mask_text_structured(line + ending), line + ending, line)                  # the bare status word, with blanks after it, is still a check and its status
                 self.assertEqual(self.per_call([line, "plain"], 1, ending), line + ending + "plain" + ending)
 
+    # T5d. Two older shapes that the independent probe of T5c found (both leak with the T5c fixes reverted).
+    COLON_AFTER_VALUE = (                                                                                  # C1: a secret key's quoted value followed by a colon: the line lexes as JSON, and a string before a colon was read as a key
+        '"password": "Zq1z":', '{"password": "Zq1z":"user": "u"}', '{"a": {"password": "Zq1z": 1}}', '"token": "Zq1z"\t:', '"password": "Zq1z" :', '{"db_auth_check": "pass Zq1z, _checkn": 1}', '{"session": "Zq1z":',
+    )
+
+    def test_a_secret_keys_quoted_value_followed_by_a_colon_is_hidden(self):                                  # T5d, C1
+        for line in self.COLON_AFTER_VALUE:
+            for ending in ("\n", "\r\n"):
+                self.assertNotIn("Zq1z", mask_text(line + ending), (line, ending, "the text masker hides the value"))
+                for how, shown in self.every_feed([line], ending).items():
+                    self.assertNotIn("Zq1z", shown, (line, ending, how, shown))
+        for line, kept in (('{"password": "Zq1z":"user": "u"}', '"user": "u"'), ('{"a": {"password": "Zq1z": 1}}', ': 1}}')):                  # what is not the value stays
+            self.assertIn(kept, mask_text_structured(line + "\n"), line)
+        for line in ('"a": "b":', '{"user": "u":', '"note": "text":', '{"a": "x", "token_budget": 8000}'):
+            self.assertEqual(mask_text_structured(line + "\n"), line + "\n", line)                           # no secret name: nothing is hidden
+
+    COLON_AFTER_VALUE_MORE = (                                                                             # the same cause in other positions, found by the mutation probe of T5d: a string that is not in key position is a value
+        (['{"password":["Zq1z":"user": "u"}', "plain"], ("Zq1z",)), (['{"a": {"token": {"session" "Zq1z":}}}'], ("Zq1z",)), (['secret: [', '{"db_audh_check": "pass Zq1z, _checkn": 1}', "]"], ("Zq1z",)),
+        (['"api_key": ["a", "Zq1z": 1]'], ("Zq1z",)), (['{"password//": "secret: [x"}', "Zq1z"], ("Zq1z",)), (['{"token": {"x -b k"}, "n": 1}', "Zq1z"], ("Zq1z",)),
+        (['{"a": [', '"token":{"session""Zq1z":', "Zq1z"], ("Zq1z",)),
+    )
+
+    def test_a_string_that_is_not_in_key_position_is_a_value_in_a_secret_entry(self):                         # T5d, C1 class
+        for lines, markers in self.COLON_AFTER_VALUE_MORE:
+            for ending in ("\n", "\r\n"):
+                hidden = [m for m in markers if m not in mask_text(ending.join(lines) + ending)]
+                self.assertEqual(hidden, list(markers), (lines, ending, "the text masker hides the marker"))
+                for how, shown in self.every_feed(lines, ending).items():
+                    for marker in hidden:
+                        self.assertNotIn(marker, shown, (lines, ending, how, shown))
+        for line in ('{"user": "u", "name": "n"}', '{"a": {"b": "c"}, "d": ["e", "f"]}', '{"token_budget": 8000, "k": "v"}', '{"db_auth_check": "passed", "n": 1}'):
+            self.assertEqual(mask_text_structured(line + "\n"), line + "\n", line)                           # nothing to hide: nothing hidden
+
+    def test_the_net_hides_a_span_that_the_text_masker_hides_inside_one_string_and_nothing_else(self):         # T5d: the per-line safety net
+        from masking import _hidden_spans
+        self.assertEqual(_hidden_spans("abc", "abc"), ([], []))
+        self.assertEqual(_hidden_spans('"a": "XY":', '"a": "***":'), ([(6, 8)], [(6, 8)]))
+        self.assertEqual(_hidden_spans("a=1 b=2", "a=*** b=***")[1], [(2, 3), (6, 7)])
+        self.assertEqual(_hidden_spans("aXa", "a***a")[0], [(1, 2)])
+        self.assertIsNone(_hidden_spans("abc", "xyz"))                                                     # not the text with spans replaced: a caller hides more
+        self.assertIsNone(_hidden_spans("abc", "a***d"))                                                   # the last piece is no end of the text
+        self.assertEqual(_hidden_spans("x ***", "x ***"), ([], []))                                        # a `***` that was there is no secret
+        for line in ('{"a": "x", "b": "y":', '"note": "x":', '{"a": "***":'):
+            self.assertEqual(mask_text_structured(line + "\n"), line + "\n", line)
+        self.assertEqual(mask_text_structured('"password": "Zq1z":\n'), '"password": "***":\n')
+        self.assertEqual(json.loads(mask_text_structured('{"password": "Zq1z", "n": {"k": "v"}}\n')), {"password": "***", "n": {"k": "v"}})
+
+    COOKIE_IN_BRACKET = ["secret: [", "bash -c 'curl --cookie \\", "$C'\\", "  ", "]", "Zq1z"]            # C2: the closing quote is swallowed by the cookie flag's continued value, so the base never closes the bracket
+
+    def test_a_cookie_flag_inside_an_unclosed_secret_bracket_hides_the_rest(self):                            # T5d, C2
+        for ending in ("\n", "\r\n"):
+            self.assertEqual(mask_text(ending.join(self.COOKIE_IN_BRACKET) + ending), "secret: ***", ending)   # the base: the bracket never closes
+            for how, shown in self.every_feed(self.COOKIE_IN_BRACKET, ending).items():
+                self.assertNotIn("Zq1z", shown, (ending, how, shown))
+                self.assertNotIn("]", shown.replace("secret: ***", "").replace("***", ""), (ending, how, shown))
+        for lines in (["secret: [", "bash -c 'curl --cookie \\", "$C'\\", "]", "Zq1z"], ["secret: [", "  x 'curl --cookie \\", "$C'\\", "", "]", "Zq1z"],
+                      ["secret: {", "bash -c 'curl --cookie \\", "$C'\\", "\t", "}", "Zq1z"]):
+            for ending in ("\n", "\r\n"):
+                self.assertNotIn("Zq1z", mask_text(ending.join(lines) + ending), (lines, ending))
+                for how, shown in self.every_feed(lines, ending).items():
+                    self.assertNotIn("Zq1z", shown, (lines, ending, how, shown))
+
+    def test_accepted_divergence_a_cookie_flag_in_a_json_looking_line_leaves_the_sibling_values(self):          # T5d, C3: the controller's ruling, pinned
+        """The JSON-aware mode masks by key. The text masker hides the non-secret siblings of a string that holds a cookie flag only as a side effect of swallowing the rest of the line (the flag's value runs
+        over the quotes that follow it). Values under non-secret keys after such a string are printed in exec output; `references/remote.md` says so. This test pins it: if it fails, the divergence moved."""
+        for line, marker in (('{"a": "curl -sb a=1", "b": "Zq2z"}', "Zq2z"), ('{"se:-b ssion": "Zq1z"}', "Zq1z"), ('{"-b session" "Zq1z"}', "Zq1z")):
+            self.assertNotIn(marker, mask_text(line), (line, "the text masker swallows the rest of the line"))
+            shown = mask_text_structured(line + "\n")
+            self.assertIn('"%s"' % marker, shown, line)                                                       # the sibling value is printed: the accepted divergence
+        self.assertEqual(mask_text_structured('{"a": "curl -sb a=1", "b": "Zq2z"}\n'), '{"a": "curl -sb ***", "b": "Zq2z"}\n')     # the cookie itself is hidden, the line stays JSON
+        self.assertEqual(json.loads(mask_text_structured('{"a": "curl -sb a=1", "b": "Zq2z"}\n')), {"a": "curl -sb ***", "b": "Zq2z"})
+
     def test_the_result_is_a_fixed_point(self):
         for text in (self.DOC.read_text(), "Authorization: Bearer abc123456", 'x "password": "abc", y', "token_budget: 5\nsecret: hunter2hunter2\n", '{"route": "GET /session:", "k": "token: v"}'):
             once = mask_text_structured(text)
@@ -925,6 +997,8 @@ class StructuredMode(unittest.TestCase):
         shapes = ('"a": ' * (size // 5), '"token": "' * (size // 10), '{"' * (size // 2), '\\"' * (size // 2), "token: " * (size // 7), '"token": 1,\n' * (size // 13),
                   '"' * size, "\\" * size, "[" * size, "Bearer " * (size // 7), '"x": "' + "\\" * (size - 10), "auth:passed " * (size // 12), ('"k": "' + "a" * 50 + '", ') * (size // 60),
                   '{"token": "' + '\\"' * (size // 2), "-b " * (size // 3), '"token":' + " " * size + "1",
+                  '{' + '"password": "Zq1z":' * (size // 20) + '}', '{' + '"k": "***", ' * (size // 12) + '}', '["' + 'secret: [x", "' * (size // 15) + '"]', '"token": {"x -b k"' * (size // 18),       # T5d: the net and the key reading
+                  '{"a": "' + '*** -b ' * (size // 7) + '"}', '{' + '"s": "x", "password": "q", ' * (size // 25) + '}', '{' + '"a" ' * (size // 4) + '}', '"a": "b":' * (size // 9),
                   "token: [\n\"x\"\n" * (size // 12), "token: [\n" + "  word word ]\n" * (size // 14), "token: [\n" + "  \"a\n" * (size // 6),
                   "token: [\n" + "  it's [\n" * (size // 10), "token: [\n" + "  # [ {\n" * (size // 9), "token: [\n" + "  \"[x]\" ]\n" * (size // 11), "token: [\n" + "  http://x [ ' ]\n" * (size // 16),
                   "token: [\n" + "  /* [ */ } \" ]\n" * (size // 16), "token: [\n" + "  ] \"x\"\n" * (size // 9))
@@ -955,7 +1029,7 @@ class Differential(unittest.TestCase):
     lines per call with one shared state, LF and CRLF; a marker `Zq<n>z` that `mask_text` hides and a feed prints is a leak (the rule of T5: over-hiding is the permitted direction). The families are the shapes the four review
     probes of `remote.py exec` used. `probe()` is the same generator with a larger count and an oracle of the caller's choice (the report of T5c ran it against `mask_text` at 56fbd048)."""
     SEEDS = (20261201, 20261202, 20261203)
-    DOCUMENTS = 1200                                                                                       # per seed: 3,600 documents of the families below plus the 11 fixed ones, five feeds each; about 6 s of CPU on the build host (python3.12, root)
+    DOCUMENTS = 1200                                                                                       # per seed: 3,600 documents of the families below plus the 11 fixed ones, five feeds each; the measured 4 to 5 s of CPU on the build host (python3.12, root); the assertion allows 10 s
     SECRET_NAMES = ("secret", "api_keys", "tokens", "password", "passwd", "api_key", '"api_keys"', "'secret'", '"tokens"', "private_key", "credentials", "session")
     CHECK_NAMES = ("db_auth_check", "session_check", "cookie_check", "my_auth", "object_level_authorization", "broken-authentication", "session_fixation", "auth_bypass", "cookie_flags", "a.session-check")
     STATUS = ("pass", "passed", "fail", "failed", "skip", "ok", "error", "unknown", "new", "muted", "blocked", "pending")
@@ -1060,6 +1134,35 @@ class Differential(unittest.TestCase):
         return rnd.choice((["token: " + "a" * 300 + mark()], ["pässword: %s" % mark(), "密码: x", "secret: %s é" % mark()], ["api_", "key: %s" % mark()], ["pass", "word: %s" % mark()], ["tok\\", "en: %s" % mark()],
                            ["secret: " + "x" * 5000 + mark()], ["秘密 token: %s ☃" % mark()], ["TOKEN=%s" % ("é" * 4 + mark())], ["session\\", "_id=%s" % mark()]))
 
+    @staticmethod
+    def family_colon(rnd, mark):
+        """A secret key's quoted value followed by a colon (T5d, C1): the line lexes as JSON and the value used to be read as a key."""
+        key = rnd.choice(('"password"', '"token"', '"session"', '"api_key"', '"db_auth_check"', '"secret"', '"cookie"', '"a_session_check"', '"x.auth"'))
+        value = rnd.choice((mark(), "pass %s, _checkn" % mark(), "a %s b" % mark(), "%s\\\"x" % mark(), "ok %s" % mark(), "%s" % mark() + "é"))
+        after = rnd.choice((":", ":", " :", "\t:", ": 1", ':"user": "u"', ': "x"', ":", ": true", ":\\", ": [", ': {"k": "%s"}' % mark()))
+        text = key + rnd.choice((": ", ":", " : ")) + '"' + value + '"' + after
+        lines = [rnd.choice(("%s", "{%s", "{%s}", '{"a": {%s}}', '{"a": %s', '[{%s}]', "  %s", '{"n": 1, %s')) % text]
+        if rnd.random() < .3:
+            lines += rnd.choice((["plain"], ["  \"k\": \"%s\"" % mark()], [mark()], ["}"]))
+        return lines
+
+    @staticmethod
+    def family_cookie_bracket(rnd, mark):
+        """A flag whose value runs on over a backslash line break inside a secret-named bracket, with a quote before it (T5d, C2): the base's flag value swallows the quote that closes it, and the bracket never closes."""
+        opener = rnd.choice(("secret", "api_keys", "tokens", "password", "'secret'", '"tokens"')) + rnd.choice((": [", " = {", ": {", ":[", " = ["))
+        flag = rnd.choice(("--cookie", "--cookie", "--token", "-b", "-sb", "--password", "-u", "--secret", "--api-key", "-Lsb", "--pass"))
+        quote = rnd.choice(("'", "'", '"'))
+        first = rnd.choice(("bash -c %%scurl %s \\", "x %%s%s \\", "  sh -c %%scurl -s %s \\", "run %%s%s \\")) % flag % quote
+        second = rnd.choice(("$C%s\\" % quote, "$C%s\\" % quote, "%s\\" % quote, "a=1 %s\\" % quote, mark() + quote + "\\", "$C" + quote, "$C%s \\" % quote))
+        blank = rnd.choice(("  ", "  ", "", "\t", "   "))
+        lines = [opener, first, second]
+        if rnd.random() < .85:
+            lines.append(blank)
+        lines += rnd.choice((["]"], ["}"], ["]", mark()], ["  " + mark(), "]"], ["]", "plain", mark()], ["  x ]", mark()]))
+        if lines[-1] != mark() and rnd.random() < .6:
+            lines.append(mark())
+        return lines
+
     POOL = ("secret:", "api_keys:", "token=", "password:", "tokens: [", "secret = {", "[", "{", "]", "}", "'", '"', "it's", "//", "#", "/*", "\\", " \\", "Bearer", "Basic", "Authorization:", "curl", "-sb", "-Lsb", "-b", "-u",
             "--token", "--cookie", "-H", "pass", "ok", "failed", "x_check:", "db_auth_check:", "my_auth:", "session_check:", "cookie_flags:", "Set-Cookie:", "Cookie:", "machine", "login", "password", "export", "API_TOKEN=",
             "postgres://u:", "@h", "?token=", "&key=", "a=", "sid=", "|", ">-", ":", "=", ",", ";", "\u00e9", "plain", "x", "pw:", "\t")
@@ -1073,10 +1176,12 @@ class Differential(unittest.TestCase):
             lines.append(rnd.choice((" ", " ", "")).join(parts) + rnd.choice(("", "", "", "\\", " \\")))
         return lines
 
-    FAMILIES = ("entry", "scheme", "flags", "check", "block", "netrc", "export", "connection", "cookie", "json", "misc", "pool")
-    FIXED = (                                                                                              # the review probes of T5 to T5c, verbatim
+    FAMILIES = ("entry", "scheme", "flags", "check", "block", "netrc", "export", "connection", "cookie", "json", "misc", "pool", "colon", "cookie_bracket")
+    FIXED = (                                                                                              # the review probes of T5 to T5d, verbatim
         ["api_keys: [ it's", "  foo ]", '  "k2k2k2k2"', "]"], ["secret = { don't", "  a: [", "  b ]", "  c ]", "  pw: hunter2hunter2", "}"], ["curl -sb \\", "a=Zq9z"], ["-sb Zq1z\\", "sid=abc"], ["curl -Lsb \\", "a=Zq9z"],
         ["db_auth_check: pass Zq1z"], ["session_check: ok Zq1z"], ["cookie_check: passed; Zq1z"], ["my_auth: pass\\", "Zq0z"], ["secret: [", "Bearer x]", "Zq0z"], ["x: Bearer ", "Zq0z z"],
+        ['"password": "Zq1z":'], ['{"password": "Zq1z":"user": "u"}'], ['{"a": {"password": "Zq1z": 1}}'], ['"token": "Zq1z"\t:'], ['"password": "Zq1z" :'], ['{"db_auth_check": "pass Zq1z, _checkn": 1}'], ['{"session": "Zq1z":'],      # T5d, C1
+        ["secret: [", "bash -c 'curl --cookie \\", "$C'\\", "  ", "]", "Zq1z"],                                  # T5d, C2
     )
 
     @classmethod

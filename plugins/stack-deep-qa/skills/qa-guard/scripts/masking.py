@@ -18,6 +18,7 @@ deep-qa scripts share one definition of what a secret value is.
 from __future__ import annotations
 
 import base64
+import bisect
 import json
 import re
 import unicodedata
@@ -589,7 +590,7 @@ def mask_values_deep(node: Any, values: Iterable[str]) -> Any:
 #   keeps no string after the closer. A carried quote and a continuation are entries of the caller's `state` list, like the brackets; the empty piece after the last line break of a call is no line and prints nothing.
 #   A line that ends in `Bearer` or `Basic` is followed by a `_SCHEME` entry: the first token of the next line that is not blank is the credential. A line inside a secret-named bracket in which a credential hides a `}`, `]` or quote,
 #   a continued line that holds an unclosed double quote after a credential flag or `://` plus userinfo characters up to the backslash, and a JSON line in which a secret-named key follows the closer of the entry and a bracket follows that key,
-#   set `_HIDE_REST`; so does `hide_rest(state)`, which `remote.py exec` calls for a line it drops because it is over-long: what such a line opens is not known.
+#   set `_HIDE_REST`; so do a line that leaves a quote open inside a secret-named bracket (or at its opener) and holds a credential flag that runs on over the line break (T5d), a JSON line that opens a secret-named bracket and holds a string with a credential that takes its closer, and `hide_rest(state)`, which `remote.py exec` calls for a line it drops because it is over-long: what such a line opens is not known.
 #
 # A value the project knows is masked BY VALUE first and again after (`secrets_scrub.scrub(..., structured=True)`), and that does not depend on this mode.
 
@@ -711,7 +712,8 @@ def _mask_block(block: Sequence[str], stack: List[bool], more: bool = False) -> 
         if quote:
             _push(stack, _QUOTE_LEVELS[quote])      # type: ignore[arg-type]
             carried = True
-    if _continues_in_base(_last_line(joined)) and _reads_into_the_next_line(_last_line(joined)):
+    last = _last_line(joined)
+    if _continues_in_base(last) and (_reads_into_the_next_line(last) or (carried and _first_passes(last, False, False, True) != last)):      # T5d, C2: a quote left open inside the entry and a credential that runs on over the line break: the next line can swallow the quote that closes it
         stack[:] = [_HIDE_REST]                     # type: ignore[list-item]
         raw = block[-1]
         return raw[:len(raw) - len(raw.lstrip())] + MASK + ("\r" if raw.endswith("\r") else "")
@@ -777,8 +779,8 @@ def _hide_text_line(body: str, stack: List[bool]) -> str:
         elif c == "#" or body.startswith(("//", "/*"), i):
             closing = False
         i += 1
-    if (quote and not quote_trusted) or (not trusted and len(stack) > floor):
-        stack[:] = [_HIDE_REST]                     # type: ignore[list-item]
+    if (quote and not quote_trusted) or (not trusted and len(stack) > floor) or (quote and _continues_in_base(body) and _first_passes(body, False, False, True) != body):
+        stack[:] = [_HIDE_REST]                     # type: ignore[list-item]  # the last case (T5d, C2): a flag whose value runs on over the line break takes the lines that follow with it, quotes and closers included, and where the quote that this line left open ends is not known
     elif quote:
         _push(stack, _QUOTE_LEVELS[quote])          # type: ignore[arg-type]
     elif _continues_in_base(body):
@@ -832,6 +834,97 @@ def _push(stack: List[bool], inside: bool) -> None:
     stack.append(inside)
 
 
+def _hidden_spans(raw: str, masked: str) -> Optional[Tuple[List[Tuple[int, int]], List[Tuple[int, int]]]]:
+    """`(candidates, core)` for `masked`, which is `raw` with some of its spans replaced by `***` (every masker of this module only does that): the spans of `raw` that were hidden. The text between two masks is
+    kept text, so `masked.split("***")` gives the kept pieces, and `raw` is the first piece, a hidden span, the next piece, ... up to the last piece. Where a kept piece occurs more than once in `raw`, the split is
+    not unique: `candidates` holds the spans of the leftmost and of the rightmost reading, except a span that is `***` itself (one of them or a span between them is the one that was hidden, so a caller that must not miss one tests every candidate), and
+    `core` holds the part that every reading hides (a caller that asks whether a span is still printed tests that it is covered by `core`). None when `masked` is no such text (a caller then hides more). Each piece is found
+    once, going forward for the leftmost reading and backward for the rightmost one: linear in the length of `raw`."""
+    if masked == raw:
+        return [], []
+    pieces = masked.split(MASK)
+    head, tail = pieces[0], pieces[-1]
+    n = len(raw)
+    if len(pieces) == 1 or len(head) + len(tail) > n or not raw.startswith(head) or not raw.endswith(tail):
+        return None
+    limit = n - len(tail)
+    left_starts: List[int] = []
+    left_ends: List[int] = []
+    pos = len(head)
+    for piece in pieces[1:-1]:
+        at = raw.find(piece, pos, limit)
+        if at < 0:
+            return None
+        left_starts.append(pos)
+        left_ends.append(at)
+        pos = at + len(piece)
+    left_starts.append(pos)
+    left_ends.append(limit)
+    right_starts: List[int] = [0] * len(left_starts)
+    right_ends: List[int] = [0] * len(left_starts)
+    right_ends[-1] = limit
+    stop = limit
+    for i in range(len(pieces) - 2, 0, -1):
+        piece = pieces[i]
+        at = raw.rfind(piece, len(head), stop)
+        if at < 0:
+            return None
+        right_starts[i] = at + len(piece)
+        right_ends[i - 1] = at
+        stop = at
+    right_starts[0] = len(head)
+    candidates = sorted({(a, b) for a, b in list(zip(left_starts, left_ends)) + list(zip(right_starts, right_ends)) if b > a and raw[a:b] != MASK})      # a `***` that the text already held is no secret
+    core = [(a, b) for a, b in zip(right_starts, left_ends) if b > a]
+    return candidates, core
+
+
+def _covered(spans: Sequence[Tuple[int, int]], low: int, high: int) -> bool:
+    """Whether every index of `[low, high)` lies in one of `spans` (sorted by start, as `_hidden_spans` gives them)."""
+    at = low
+    for a, b in spans:
+        if a > at:
+            break
+        if b > at:
+            at = b
+        if at >= high:
+            return True
+    return at >= high
+
+
+def _net_for_strings(body: str) -> Callable[[int, int, str, str], str]:
+    """The safety net of `_mask_json_line`: a function `net(start, end, raw, replacement)` for the string token at `start..end` of `body` (its quotes included), whose `raw` inside is printed as `replacement`. The text
+    masker reads a line as text, and the structured one reads it as JSON; they can disagree on which string is a value (`"password": "x":` is a key and a value for the one, and a key and a colon for the other). The net
+    asks the text masker about the line on its own: when it hides a span that lies inside this one string and `replacement` still prints it, the whole inside of the string is `***` (the line stays JSON). A line read alone can only hide
+    less than the document does, so the net adds hiding and never removes any. A span that the text masker hides across the end of the string (a cookie flag's value runs over the quotes that follow it) is not
+    attributed to a string: that is the accepted divergence of the JSON-aware mode (`references/remote.md`, the exec output section). The result is `replacement` or `***`."""
+    cache: List[Any] = []
+
+    def spans() -> Optional[List[Tuple[int, int]]]:
+        if not cache:
+            found = _hidden_spans(body, mask_text(body))
+            cache.append(None if found is None else found[0])
+        return cache[0]
+
+    def net(start: int, end: int, raw: str, replacement: str) -> str:
+        found = spans()
+        if found is None:
+            return MASK                                                    # what the text masker hid cannot be told: every string is hidden
+        low, high = start + 1, end - 1
+        index = bisect.bisect_left(found, (low, -1))
+        hidden: Any = False
+        while index < len(found) and found[index][0] < high:
+            a, b = found[index]
+            index += 1
+            if b <= high:
+                if hidden is False:
+                    hidden = _hidden_spans(raw, replacement)
+                if hidden is None or not _covered(hidden[1], a - low, b - low):
+                    return MASK
+        return replacement
+
+    return net
+
+
 def _mask_json_line(body: str, tokens: Sequence[Tuple[int, int, int]], stack: List[bool]) -> str:
     """`body` (one line that lexes as JSON) with the inside of its strings masked. `stack` has one entry per bracket that is open, across the lines of a document: whether the bracket (an array or an object)
     is the value of a secret-named key, or lies inside one that is. Every string value inside such a bracket, at any depth, is masked; a number, `true`, `false` and `null` never are. A line that began inside a
@@ -845,18 +938,26 @@ def _mask_json_line(body: str, tokens: Sequence[Tuple[int, int, int]], stack: Li
     closed = False                             # the secret-named bracket that the line began in is closed: the rest of the line is hidden
     secret_key_after = False                   # after the closer: the last key is secret-named, so a bracket that follows it is an entry that `mask_text` opens in the text
     reopened = False
+    opened_here = False                        # the line opens a secret-named bracket
     n = len(tokens)
     opens: List[Tuple[int, str]] = []          # entries that the inside of a string opens as text
+    net = _net_for_strings(body)
+    kinds: List[str] = []                      # the brackets that this line opened and has not closed (`{` or `[`): what a string after a comma stands in, when the line itself opened it
     for i, (start, end, kind) in enumerate(tokens):
         if kind == _PUNCT:
             char = body[start]
             if char in "{[":
+                kinds.append(char)
                 if closed and secret_key_after:
                     reopened = True
+                if pending:
+                    opened_here = True
                 _push(stack, bool(pending or (stack and stack[-1])))
                 pending = False
                 key = None
             elif char in "}]":
+                if kinds:
+                    kinds.pop()
                 if stack:
                     was_inside = bool(stack[-1])
                     stack.pop()
@@ -877,28 +978,37 @@ def _mask_json_line(body: str, tokens: Sequence[Tuple[int, int, int]], stack: Li
             continue
         raw = body[start + 1:end - 1]
         following = tokens[i + 1] if i + 1 < n else None
+        kept = False                                                                               # a check's status word, kept on purpose
         if closed:                                                                                 # after the closer of the bracket the line began in
             replacement = MASK
             secret_key_after = following is not None and following[2] == _PUNCT and body[following[0]] == ":" and _NAME_RE.search(_key_text(raw)) is not None
             pending = False
             key = None
         elif following is not None and following[2] == _PUNCT and body[following[0]] == ":":          # a key
+            before = body[tokens[i - 1][0]] if i > 0 and tokens[i - 1][2] == _PUNCT else ("" if i == 0 else "x")
+            value_of = not (before == "" or before == "{" or (before == "," and kinds[-1:] != ["["]))    # T5d, C1: only the first thing on a line, a string after `{` and one after a comma in an object can be a key; any other string is a value whatever follows it (`"password": "x":`, `"password": ["x":`, `"a" "x":`), and a key as well
+            inside = value_of and (pending or (bool(stack) and stack[-1]))
             key = _key_text(raw)
             pending = _NAME_RE.search(key) is not None
-            replacement = _text_in_string(raw, opens)
+            text = _text_in_string(raw, opens)                                                     # also read when the string is hidden: the text masker may read an entry in it that the JSON reading does not (`"password//": "secret: [x"`), and `opens` says so
+            replacement = MASK if inside else text
         else:                                                                                      # a value
             inside = pending or (bool(stack) and stack[-1])
             status = key is not None and _check_status_name(key) and _STATUS_RE.fullmatch(raw) is not None
-            replacement = MASK if inside and not status else _text_in_string(raw, opens)
+            text = _text_in_string(raw, opens)                                                     # as above: read even when the string is hidden
+            replacement = MASK if inside and not status else text
+            kept = status
             pending = False
             key = None
+        if replacement != MASK and not kept:
+            replacement = net(start, end, raw, replacement)                                        # T5d: what the text masker hides inside this string is never printed
         if replacement != raw:
             out.append(body[pos:start + 1])
             out.append(replacement)
             pos = end - 1
     out.append(body[pos:])
-    if reopened or any(left or quote for left, quote in opens):
-        stack[:] = [_HIDE_REST]                    # type: ignore[list-item]  # the text masker opens an entry inside a string that the JSON reading does not: what it hides next is unknown, so the rest is hidden
+    if reopened or any(left or quote for left, quote in opens) or (opened_here and _swallows_structure(body)):
+        stack[:] = [_HIDE_REST]                    # type: ignore[list-item]  # the text masker opens an entry inside a string that the JSON reading does not: what it hides next is unknown, so the rest is hidden. So when a credential inside a string of the line takes the closer or the quote of an entry that the line opens with it (T5d: `"token": {"a -b k"}`)
     return "".join(out)
 
 
