@@ -1653,6 +1653,17 @@ class FixRoundDocs(unittest.TestCase):                                         #
         self.assertIn("releases it on every exit path", learnings)
         self.assertNotIn("it first probes `scanner.lock`", learnings)
 
+    def test_the_p1_record_names_every_plugin_gap_kind_the_brief_lists(self):             # review T9, gap 3
+        text = (PLUGIN / "LEARNINGS.md").read_text(encoding="utf-8")
+        record = text[text.index("## 2026-12-22 — pilot P1"):]
+        record = record[:record.index("\n## ", 5)] if "\n## " in record[5:] else record
+        flat_record = " ".join(record.split())
+        for kind in ("exec output that broke JSON and printed unset-secret warnings", "remote exec with no timeout", "a cut ZAP or Nuclei scan reported as complete",
+                     "a CLI run with zero parsed flags reported as complete", "MCP probes that passed without reaching the handler", "conformance with no role",
+                     "the doctor warning on the run's own loopback publisher", "browser libraries and the node prerequisite missing on a fresh host", "internal networks only"):
+            self.assertIn(kind, flat_record)
+        self.assertNotRegex(record, r"https?://|@[a-z]+\.[a-z]")                            # no address; the names of the pilot never enter this file
+
     def test_status_of_a_silent_mac_is_documented_as_unknown_for_both_fields(self):      # review T9, Important 2
         text = flat(PLUGIN / "skills/mobile-qa/references/ios-mac.md")
         self.assertIn('A Mac that answers nothing also gives `simulator_state: "unknown"`', text)

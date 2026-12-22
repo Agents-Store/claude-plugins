@@ -1167,11 +1167,20 @@ TG section 11 and the carries to task 20, one row each (`settled` = answered and
 
 ## 2026-12-22 — pilot P1: the first run of the plugin on a real project, on a rented Docker host
 
-- **What the project was:** a Next.js app with a headless CMS inside it, behind a reverse-proxy edge, with a command-line tool, an http MCP server and a hand-written OpenAPI document. One rented Docker host carried the sandbox; it took 815 to 882 seconds from creation until ssh first answered. Two runs were made. Production was observed only: GET at 1 request a second, no sign-in.
+- **What the project was:** a Next.js app with a headless CMS inside it, behind a reverse-proxy edge, with a command-line tool, an http MCP server and a hand-written OpenAPI document. One rented Docker host carried the project's own Compose file and seed, with internal networks only; it took 815 to 882 seconds from creation until ssh first answered. Two runs were made. Production was observed only: GET at 1 request a second, no sign-in.
 - **What was reached:** the web flows, the API engines from the OpenAPI document, the command-line tool inside the run's network, the MCP server over http, and static and dynamic security. The peak was 1 action a second per target; the busiest target took 166 actions in about 92 minutes.
 - **Against the project's own gates:** 15 new findings; 51 gate items reached and 155 not reached.
 - **What was not reached:** the write cells of the role matrix; the operator role as a matrix actor (it has no API key); the server's own OAuth consent.
-- **What it changed in the plugin:** about 30 gaps, fixed in T1 to T9 of plan 6. By kind: a probe that was refused or unfilled reported as clean (T4); a Docker host that could not run every tool the plugin names (T7); scan and request defaults tuned for production applied to a sandbox, and two heavy scanners in one run (T8); a controller held up for hours losing the run it had not yet pulled (T6); a run-time role secret that only some commands could carry (B5); candidates that a later import threw away or that could not be rated or given a severity (T9); and documents that named a flag, a limit or an exit code the code did not have (T9).
+- **What it changed in the plugin:** about 30 gaps, fixed in T1 to T9 of plan 6. The kinds, each under its own name:
+  - exec output that broke JSON and printed unset-secret warnings;
+  - remote exec with no timeout;
+  - a cut ZAP or Nuclei scan reported as complete;
+  - a CLI run with zero parsed flags reported as complete;
+  - MCP probes that passed without reaching the handler;
+  - conformance with no role;
+  - the doctor warning on the run's own loopback publisher;
+  - browser libraries and the node prerequisite missing on a fresh host.
+  Besides these eight, the batch also fixed: a run-time role secret that only some commands could carry; scan and request defaults tuned for production applied to a sandbox, and two heavy scanners in one run; a controller held up for hours losing the run it had not yet pulled; candidates that a later import threw away or that could not be rated or given a severity; and documents that named a flag, a limit or an exit code the code did not have.
 - **Rule kept:** a pilot's numbers about the project stay in the owner's folder; this entry holds counts and kinds only, and no name, address or finding text.
 
 ## 2026-12-22 — plan 6 task 11, batch A3, T9: candidates are kept and can be rated; the docs catch up
