@@ -20,8 +20,12 @@ CLI: `import-cli-tree` reads `runs/<run>/cli/tree.json` (`cli_discover.py tree`,
 positional arguments are its `params`, and how it was found (`static`, `probe`, `help`, `code`), whether the CLI hides it and its words are its `facts`. A command name is a path part only when it is a plain word; any other
 is eight hex digits of its hash and the name is a fact, so a name the CLI printed cannot bend a node id. A tree that says nothing (not complete, only a root with no flags, arguments or usage) is exit 5, never an empty CLI.
 
-Exit codes: 0 ok, 2 usage, 4 unavailable (a tool that was asked for by name, or no valid scope for `import-har`),
-5 bad input file or invalid state.
+Export: `export-openapi --run R [--out FILE] [--secure-all] [--public REGEX]...` writes the `api` operations of the model as an OpenAPI 3.0.3 skeleton, `runs/<run>/api/openapi-from-model.json`: paths and methods, every
+operation `responses: {"default": {"description": "not described"}}` and nothing else, no schema, body or example ever invented, `ANY` operations skipped and counted, and the marker `x-deep-qa-draft` so that every result that
+used it says "spec: drafted". Security is the tester's claim: none without `--secure-all`, `bearerAuth` on every operation but the `--public` routes with it.
+
+Exit codes: 0 ok, 2 usage (`export-openapi`: a refused `--out`, `--public` without `--secure-all`), 4 unavailable (a tool that was asked for by name, no valid scope for `import-har`, or no api operation in the model for
+`export-openapi`), 5 bad input file or invalid state (`export-openapi` also: a route that holds a secret value).
 """
 from __future__ import annotations
 
@@ -45,13 +49,14 @@ _HERE = str(Path(__file__).resolve().parent)
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
-from common import MAX_JSON_BYTES, loads_bounded, paths, read_bounded_json, read_json, write_json_atomic  # noqa: E402
+from common import MAX_JSON_BYTES, OUT_REFUSED_NAMES, confine_out, loads_bounded, paths, read_bounded_json, read_json, write_json_atomic  # noqa: E402
 import compose_read  # noqa: E402
 import importkit  # noqa: E402
 from locking import LockTimeout, locked  # noqa: E402
 from masking import mask_text  # noqa: E402
 import provision  # noqa: E402
 import secret_file  # noqa: E402
+import secrets_scrub  # noqa: E402
 import xmlsafe  # noqa: E402
 
 SCHEMA = "deep-qa/app-model@1"
@@ -89,6 +94,15 @@ CLI_TREE_SCHEMA = "deep-qa/cli-tree@1"
 CLI_HOWS = ("static", "probe", "help", "code")
 MAX_CLI_DEPTH = 6
 _CLI_WORD_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}", re.ASCII)
+DRAFT_OPENAPI = "3.0.3"
+DRAFT_FILE = "openapi-from-model.json"             # `runs/<run>/api/`: the skeleton `export-openapi` writes
+DRAFT_MARKER = "x-deep-qa-draft"                   # what `api_cmd.py`, `api_results.py` and `role_matrix.py` read to say "drafted"
+DRAFT_SECURITY_TESTER = "declared by the tester"
+DRAFT_SECURITY_NONE = "none"
+DRAFT_SCHEME = "bearerAuth"
+DRAFT_METHODS = tuple(m.lower() for m in HTTP_METHODS)
+MAX_PUBLIC_PATTERNS = 20
+MAX_PUBLIC_PATTERN = 200
 ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
 RULES_DIR = Path(__file__).resolve().parents[1] / "assets" / "ast-grep"
 PAYLOAD_METHODS = (("GET", ""), ("POST", ""), ("GET", "/{id}"), ("PATCH", "/{id}"), ("DELETE", "/{id}"))
@@ -112,6 +126,8 @@ _SEGMENTS = (
     (re.compile(r"<(?:[A-Za-z_]+:)?(%s)>" % _NAME), "{%s}"),  # Flask and Django, with or without a converter
 )
 _TEMPLATE_SEGMENT = re.compile(r"\{[^{}/]+\}")
+_DRAFT_VARIABLE = re.compile(r"\{([^{}/]*)\}")
+_DRAFT_NAME_CHARS = re.compile(r"[^A-Za-z0-9_.-]")
 _FORM_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _ROLE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")
 _SLUG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
@@ -1388,6 +1404,143 @@ def cmd_coverage(args: argparse.Namespace) -> int:
     return 0
 
 
+# ---------------------------------------------------------------- the drafted OpenAPI skeleton
+
+def _draft_path(route: str) -> Optional[Tuple[str, List[str]]]:
+    """`(OpenAPI path, parameter names)` of a model route, or None for a route that cannot be one. Every `{...}` becomes one
+    `{name}`: `{slug*}` (a catch-all) and `{id:int}` lose what follows the name, and a name that repeats in the path gets `_2`, `_3`."""
+    names: List[str] = []
+
+    def one(found: "re.Match[str]") -> str:
+        base = _DRAFT_NAME_CHARS.sub("", found.group(1).split(":", 1)[0])[:60] or "param"
+        name, n = base, 1
+        while name in names:
+            n += 1
+            name = "%s_%d" % (base, n)
+        names.append(name)
+        return "{%s}" % name
+
+    path = _DRAFT_VARIABLE.sub(one, route)
+    if "{" in _DRAFT_VARIABLE.sub("", route) or "}" in _DRAFT_VARIABLE.sub("", route):      # a brace that is no variable
+        return None
+    return path, names
+
+
+def draft_openapi(model: Mapping[str, Any], *, secure_all: bool = False,
+                  public: Sequence["re.Pattern[str]"] = ()) -> Tuple[Dict[str, Any], Dict[str, int]]:
+    """`(document, counts)`: an OpenAPI 3.0.3 skeleton of the `api` operation nodes of `model`, and what it holds (`operations`,
+    `skipped`, `static`, `dynamic`, `secured`, `public`).
+
+    Paths and methods only. Every operation has `responses: {"default": {"description": "not described"}}` and nothing else, apart from
+    the path's own required string parameters (declared once on the path item) and, with `secure_all`, `security: [{"bearerAuth": []}]`
+    on every operation whose path no `public` pattern matches (`re.search`). No response schema, request body or example is ever
+    invented, and security is the tester's claim, not the app's: without `secure_all` no operation declares any. A node whose method is
+    `ANY` (a framework that does not name it) is skipped, not expanded into the eight methods; so is a route that cannot be a path.
+    A node seen both ways counts in `static` and in `dynamic`."""
+    found: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    skipped = 0
+    for nid in sorted(model["nodes"]):
+        node = model["nodes"][nid]
+        if node.get("surface") != "api" or node.get("kind") != "operation":
+            continue
+        method = node.get("method")
+        drawn = _draft_path(node["path"]) if method in HTTP_METHODS else None
+        if drawn is None:
+            skipped += 1
+            continue
+        entry = found.setdefault((drawn[0], method.lower()), {"names": drawn[1], "sources": set()})
+        entry["sources"].add(node["source"])
+    paths_object: Dict[str, Dict[str, Any]] = {}
+    secured = 0
+    for (path, method) in sorted(found, key=lambda key: (key[0], DRAFT_METHODS.index(key[1]))):
+        item = paths_object.setdefault(path, {})
+        if found[(path, method)]["names"] and "parameters" not in item:
+            item["parameters"] = [{"name": name, "in": "path", "required": True, "schema": {"type": "string"}}
+                                  for name in found[(path, method)]["names"]]
+        operation: Dict[str, Any] = {"responses": {"default": {"description": "not described"}}}
+        if secure_all and not any(pattern.search(path) for pattern in public):
+            operation["security"] = [{DRAFT_SCHEME: []}]
+            secured += 1
+        item[method] = operation
+    document: Dict[str, Any] = {
+        "openapi": DRAFT_OPENAPI,
+        "info": {"title": "API drafted from the app model", "version": "draft",
+                 "description": "A skeleton drafted by deep-qa from the app model: paths and methods only, no response schema, no request "
+                                "body and no sample. It is not a contract."},
+        "paths": paths_object,
+        DRAFT_MARKER: True,
+        "x-deep-qa-sources": {"static": sum(1 for e in found.values() if e["sources"] & {"static", "both"}),
+                              "dynamic": sum(1 for e in found.values() if e["sources"] & {"dynamic", "both"})},
+        "x-deep-qa-security": DRAFT_SECURITY_TESTER if secure_all else DRAFT_SECURITY_NONE}
+    if secure_all:
+        document["components"] = {"securitySchemes": {DRAFT_SCHEME: {"type": "http", "scheme": "bearer"}}}
+    counts = {"operations": len(found), "skipped": skipped, "static": document["x-deep-qa-sources"]["static"],
+              "dynamic": document["x-deep-qa-sources"]["dynamic"], "secured": secured, "public": len(found) - secured if secure_all else 0}
+    return document, counts
+
+
+def _draft_out(run_dir: Path, raw: Optional[str]) -> Path:
+    """The file `export-openapi` writes: `runs/<run>/api/openapi-from-model.json`, or `--out` as the importers confine it (a new or plain
+    file inside `candidates/` or `verify/`, never a state file of the run) with one more place, a file directly in `api/` (the
+    folders below it hold the tool runs and the role matrix, which a skeleton must never replace). Exit 2 for any other path."""
+    target = os.path.abspath(raw) if raw else os.path.join(str(run_dir), "api", DRAFT_FILE)
+    parent = os.path.realpath(os.path.dirname(target))
+    name = os.path.basename(target)
+    if parent == os.path.join(os.path.realpath(str(run_dir)), "api"):
+        if name and name not in OUT_REFUSED_NAMES and not os.path.islink(target) and not os.path.isdir(target):
+            return Path(parent, name)
+    else:
+        try:
+            return confine_out(run_dir, target)
+        except ValueError:
+            pass
+    raise Exit(2, "--out must be a new or plain file directly in runs/<run>/api/, or inside runs/<run>/candidates/ or "
+                  "runs/<run>/verify/ (never ledger.jsonl, env.json or flows.json, a symlink or a folder)")
+
+
+def _public_patterns(values: Optional[Sequence[str]], secure_all: bool) -> List["re.Pattern[str]"]:
+    found: List["re.Pattern[str]"] = []
+    if values and not secure_all:
+        raise Exit(2, "--public goes with --secure-all: without it no operation declares a security requirement, so none is public")
+    for value in values or ():
+        if len(value) > MAX_PUBLIC_PATTERN or len(found) >= MAX_PUBLIC_PATTERNS:
+            raise Exit(2, "--public is a regular expression of at most %d characters, at most %d of them" % (MAX_PUBLIC_PATTERN, MAX_PUBLIC_PATTERNS))
+        try:
+            found.append(re.compile(value))
+        except re.error as exc:
+            raise Exit(2, "--public is not a regular expression: %s" % mask_text(str(exc))[:100])
+    return found
+
+
+def cmd_export_openapi(args: argparse.Namespace) -> int:
+    root = _root(args)
+    run_dir = need_run(root, args.run)
+    patterns = _public_patterns(args.public, args.secure_all)
+    out = _draft_out(run_dir, args.out)
+    document, counts = draft_openapi(load(root), secure_all=args.secure_all, public=patterns)
+    if counts["operations"] == 0:
+        raise Exit(4, "no api operation in the model: run the importers first" if counts["skipped"] == 0 else
+                   "no api operation with an HTTP method in the model (%d ANY skipped): run the importers first" % counts["skipped"])
+    if secrets_scrub.holds_value(json.dumps(document), root):
+        raise Exit(5, "the draft would hold the value of a role or target secret (in a route): nothing was written")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    write_json_atomic(out, document)
+    notes = ["drafted: paths and methods only, no response schema, no request body, no sample: say \"spec: drafted\" in the report, "
+             "and that responses are not checked",
+             "an operation never seen is not tested: a route the importers cannot see (one registered at run time) is not in the draft"]
+    if counts["skipped"]:
+        notes.append("%d operation(s) with the method ANY (or no usable path) were skipped, not expanded into every method" % counts["skipped"])
+    if args.secure_all:
+        notes.append("security is declared by the tester (bearerAuth on %d of %d operations), not read from the app: a leak the role matrix "
+                     "reports is real, but that the route needs a credential is the tester's claim, and the report says so"
+                     % (counts["secured"], counts["operations"]))
+    else:
+        notes.append("no operation declares a security requirement, so the role matrix expects every route to be served to everyone and can "
+                     "find no leak: pass --secure-all (and --public for the routes that are open) to declare it as the tester's claim")
+    _say(dict(counts, out=str(out), security=document["x-deep-qa-security"], spec="drafted", notes=notes))
+    return 0
+
+
 # ---------------------------------------------------------------- extract
 
 def _tool_failed(step: dict, code: int, err: str) -> None:
@@ -1534,6 +1687,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("file")
     p.add_argument("--run", required=True)
     p.set_defaults(func=cmd_import_har)
+
+    p = sub.add_parser("export-openapi", help="write the model's api operations as a drafted OpenAPI skeleton (paths and methods, no schemas)")
+    p.add_argument("--run", required=True)
+    p.add_argument("--out", metavar="FILE", help="default: runs/<run>/api/openapi-from-model.json; a file directly in api/, or inside candidates/ or verify/ of the run")
+    p.add_argument("--secure-all", action="store_true", help="declare bearerAuth on every operation: the tester's claim, not the app's")
+    p.add_argument("--public", action="append", metavar="REGEX", help="a route that stays open under --secure-all (matched against the path); repeatable")
+    p.set_defaults(func=cmd_export_openapi)
 
     p = sub.add_parser("add", help="add or merge one node (or one edge)")
     group = p.add_mutually_exclusive_group(required=True)

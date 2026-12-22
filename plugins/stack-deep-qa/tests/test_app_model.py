@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import re
 import subprocess
 import uuid
@@ -1090,6 +1091,206 @@ class Android(unittest.TestCase):
                              capture_output=True, text=True, timeout=120)
         self.assertEqual(out.returncode in (0, 1), True, out.stderr)
         self.assertEqual(sorted(json.loads(line)["text"] for line in out.stdout.splitlines() if line.strip()), ['"Home"', "'Feed'"])
+
+
+DRAFT_FILE = ".deep-qa/runs/%s/api/openapi-from-model.json" % RUN
+DRAFT_OPERATIONS = {("get", "/api/notes"), ("post", "/api/notes"), ("get", "/api/notes/{id}"), ("patch", "/api/notes/{id}"),
+                    ("delete", "/api/notes/{id}"), ("get", "/api/health"), ("get", "/api/me"), ("post", "/api/notes/{id}/share")}
+OPENAPI_METHODS = ("get", "put", "post", "delete", "options", "head", "patch", "trace")
+
+
+def json_keys(value) -> set:
+    """Every key of every object nested in `value`."""
+    if isinstance(value, dict):
+        return set(value) | set().union(*(json_keys(v) for v in value.values())) if value else set()
+    if isinstance(value, list):
+        return set().union(*(json_keys(v) for v in value)) if value else set()
+    return set()
+
+
+def check_openapi_3(test: unittest.TestCase, document: dict) -> None:
+    """The structure of OpenAPI 3.0.3 that a reader of a skeleton needs: version, info, paths, a declared required path
+    parameter for every template variable, and at least one described response for every operation."""
+    test.assertEqual(document["openapi"], "3.0.3")
+    test.assertIsInstance(document["info"]["title"], str)
+    test.assertIsInstance(document["info"]["version"], str)
+    test.assertTrue(document["paths"])
+    for path, item in document["paths"].items():
+        test.assertTrue(path.startswith("/"), path)
+        test.assertEqual(set(item) - {"parameters"} - set(OPENAPI_METHODS), set(), path)
+        declared = [p["name"] for p in item.get("parameters", [])]
+        test.assertEqual(sorted(re.findall(r"\{([^{}]+)\}", path)), sorted(declared), path)
+        test.assertEqual(len(set(declared)), len(declared), path)
+        for parameter in item.get("parameters", []):
+            test.assertEqual((parameter["in"], parameter["required"], parameter["schema"]), ("path", True, {"type": "string"}))
+        for method in set(item) & set(OPENAPI_METHODS):
+            responses = item[method]["responses"]
+            test.assertTrue(responses and all("description" in r for r in responses.values()), (path, method))
+
+
+class DraftFromTheModel(unittest.TestCase):
+    """`export-openapi`: a skeleton of the model's api operations for the role matrix, labelled as drafted (plan 6, B6)."""
+
+    def setUp(self):
+        self.root = make_project(self, {".deep-qa/.gitignore": "*\n", ".deep-qa/app-model.json": (FIX / "app-model/notes-model.json").read_text(),
+                                        ".deep-qa/runs/%s/ledger.jsonl" % RUN: "{}\n"})
+        self.run_dir = self.root / ".deep-qa/runs" / RUN
+
+    def cli(self, *args):
+        return run_main(app_model, "--root", str(self.root), *args, cwd=self.root)
+
+    def export(self, *extra):
+        r = self.cli("export-openapi", "--run", RUN, *extra)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout), json.loads((self.root / DRAFT_FILE).read_text())
+
+    def test_export_writes_a_valid_openapi_3_document_with_the_demo_notes_operations_and_nothing_else(self):
+        printed, document = self.export()
+        check_openapi_3(self, document)
+        found = {(m, path) for path, item in document["paths"].items() for m in item if m in OPENAPI_METHODS}
+        self.assertEqual(found, DRAFT_OPERATIONS)                                        # the page, the MCP tool and the ANY operation are not in it
+        self.assertEqual(set(document), {"openapi", "info", "paths", "x-deep-qa-draft", "x-deep-qa-sources", "x-deep-qa-security"})
+        self.assertEqual(printed["out"], str(self.root / DRAFT_FILE))
+        again = (self.root / DRAFT_FILE).read_bytes()
+        self.export()
+        self.assertEqual((self.root / DRAFT_FILE).read_bytes(), again)                    # the same model gives the same bytes
+        self.assertEqual(json.loads(self.cli("show", "--json").stdout), json.loads((FIX / "app-model/notes-model.json").read_text()))   # the model is read, not changed
+
+    def test_the_output_lists_the_counts_and_the_notes(self):
+        printed, _document = self.export()
+        self.assertEqual({k: printed[k] for k in ("operations", "skipped", "static", "dynamic", "spec", "security")},
+                         {"operations": 8, "skipped": 1, "static": 6, "dynamic": 2, "spec": "drafted", "security": "none"})
+        text = " ".join(printed["notes"])
+        self.assertIn("an operation never seen is not tested", text)
+        self.assertIn("no response schema", text)
+        self.assertIn("ANY", text)                                                       # the skipped operation is named by its kind
+        self.assertIn("--secure-all", text)                                              # with no security declared the matrix finds no leak
+
+    def test_colon_bracket_and_brace_route_forms_become_one_required_string_path_parameter(self):
+        for path in ("/api/a/:id", "/api/b/[id]", "/api/c/{id}", "/api/d/[...slug]", "/api/e/<id>", "/api/f/{id}/g/{id}", "/api/h/:noteId/items/:itemId"):
+            r = self.cli("add", "--node", json.dumps({"kind": "operation", "surface": "api", "path": path, "method": "PUT"}))
+            self.assertEqual(r.returncode, 0, (path, r.stderr))
+        _printed, document = self.export()
+        check_openapi_3(self, document)
+        paths = document["paths"]
+        for path in ("/api/a/{id}", "/api/b/{id}", "/api/c/{id}", "/api/e/{id}"):
+            self.assertEqual(paths[path]["parameters"], [{"name": "id", "in": "path", "required": True, "schema": {"type": "string"}}], path)
+            self.assertIn("put", paths[path])
+        self.assertEqual([p["name"] for p in paths["/api/d/{slug}"]["parameters"]], ["slug"])        # a catch-all is one parameter of that name
+        self.assertEqual(paths["/api/f/{id}/g/{id_2}"]["parameters"][1]["name"], "id_2")              # a name is declared once per path
+        self.assertEqual([p["name"] for p in paths["/api/h/{noteId}/items/{itemId}"]["parameters"]], ["noteId", "itemId"])
+
+    def test_any_method_nodes_are_skipped_and_counted_not_expanded(self):
+        printed, document = self.export()
+        self.assertNotIn("/api/legacy", document["paths"])
+        self.assertEqual(printed["skipped"], 1)
+        self.cli("add", "--node", json.dumps({"kind": "operation", "surface": "api", "path": "/api/other", "method": "ANY"}))
+        printed, document = self.export()
+        self.assertEqual((printed["skipped"], printed["operations"]), (2, 8))
+        self.assertFalse([p for p in document["paths"] if p in ("/api/legacy", "/api/other")])
+        self.assertEqual(sum(len([m for m in item if m in OPENAPI_METHODS]) for item in document["paths"].values()), 8)
+
+    def test_no_security_is_declared_without_secure_all_and_public_patterns_stay_open_with_it(self):
+        _printed, plain = self.export()
+        self.assertEqual(json_keys(plain) & {"security", "securitySchemes", "components"}, set())    # no requirement, no scheme
+        self.assertEqual((plain["x-deep-qa-security"], "components" in plain), ("none", False))
+        printed, secured = self.export("--secure-all", "--public", "^/api/health$", "--public", "^/api/me$")
+        self.assertEqual(secured["x-deep-qa-security"], "declared by the tester")
+        self.assertEqual(secured["components"], {"securitySchemes": {"bearerAuth": {"type": "http", "scheme": "bearer"}}})
+        self.assertNotIn("security", secured)                                            # never a document-wide default: each operation says it
+        for path, item in secured["paths"].items():
+            for method in set(item) & set(OPENAPI_METHODS):
+                if path in ("/api/health", "/api/me"):
+                    self.assertNotIn("security", item[method], (method, path))
+                else:
+                    self.assertEqual(item[method]["security"], [{"bearerAuth": []}], (method, path))
+        self.assertEqual((printed["secured"], printed["public"], printed["security"]), (6, 2, "declared by the tester"))
+        self.assertIn("the tester", " ".join(printed["notes"]))
+        _printed, again = self.export("--secure-all")                                    # the file is rewritten, not appended to
+        self.assertEqual([p for p, item in again["paths"].items() if "security" not in item.get("get", {"security": 1})], [])
+
+    def test_public_needs_secure_all_and_a_usable_pattern(self):
+        for extra in (("--public", "^/api/health$"), ("--secure-all", "--public", "("), ("--secure-all", "--public", "x" * 300)):
+            r = self.cli("export-openapi", "--run", RUN, *extra)
+            self.assertEqual(r.returncode, 2, extra)
+        self.assertFalse((self.root / DRAFT_FILE).exists())
+
+    def test_the_draft_carries_the_marker_the_source_counts_and_no_response_schema_body_or_example(self):
+        _printed, document = self.export("--secure-all")
+        self.assertIs(document["x-deep-qa-draft"], True)
+        self.assertEqual(document["x-deep-qa-sources"], {"static": 6, "dynamic": 2})
+        for path, item in document["paths"].items():
+            for method in set(item) & set(OPENAPI_METHODS):
+                operation = item[method]
+                self.assertEqual(operation["responses"], {"default": {"description": "not described"}}, (method, path))
+                self.assertEqual(set(operation) - {"security"}, {"responses"}, (method, path))      # no body, no summary, no operation id, no tag
+        text = json.dumps(document)
+        for word in ("requestBody", "example", "content", "$ref", "operationId", "src/app"):          # and no `where` of the model leaks into it
+            self.assertNotIn(word, text)
+        self.assertEqual(text.count('"schema"'), len([p for item in document["paths"].values() for p in item.get("parameters", [])]))   # a schema only for a path parameter
+
+    def test_a_node_seen_both_ways_counts_in_each_source(self):
+        self.cli("add", "--node", json.dumps({"kind": "operation", "surface": "api", "path": "/api/health", "method": "GET", "source": "dynamic"}))
+        printed, document = self.export()
+        self.assertEqual(document["x-deep-qa-sources"], {"static": 6, "dynamic": 3})
+        self.assertEqual(printed["operations"], 8)                                       # one operation, seen two ways
+
+    def test_an_empty_model_exits_4_and_writes_no_file(self):
+        for model in ((FIX / "app-model/empty-model.json").read_text(), None):
+            if model is None:
+                (self.root / ".deep-qa/app-model.json").unlink()                         # no model at all is an empty one
+            else:
+                (self.root / ".deep-qa/app-model.json").write_text(model)
+            r = self.cli("export-openapi", "--run", RUN)
+            self.assertEqual(r.returncode, 4, r.stderr)
+            self.assertIn("no api operation in the model: run the importers first", r.stderr)
+            self.assertFalse((self.run_dir / "api").exists())
+        only = json.loads((FIX / "app-model/notes-model.json").read_text())
+        only["nodes"] = {k: v for k, v in only["nodes"].items() if k == "api:ANY:/api/legacy"}      # ANY alone leaves no path
+        (self.root / ".deep-qa/app-model.json").write_text(json.dumps(only))
+        r = self.cli("export-openapi", "--run", RUN)
+        self.assertEqual(r.returncode, 4, r.stderr)
+        self.assertFalse((self.run_dir / "api").exists())
+
+    def test_an_out_path_outside_the_allowed_folders_is_refused(self):
+        self.export()
+        keep = (self.root / DRAFT_FILE).read_bytes()
+        (self.run_dir / "api/matrix").mkdir()
+        (self.run_dir / "api/matrix/matrix.json").write_text("keep")
+        (self.run_dir / "candidates").mkdir()
+        (self.run_dir / "candidates/link.json").symlink_to(self.root / ".deep-qa/app-model.json")
+        (self.run_dir / "api/folder.json").mkdir()
+        for out in (self.root / "elsewhere.json", self.root / ".deep-qa/scope.yml", self.root / ".deep-qa/app-model.json",
+                    self.run_dir / "ledger.jsonl", self.run_dir / "api/ledger.jsonl", self.run_dir / "report.md",
+                    self.run_dir / "api/matrix/matrix.json", self.run_dir / "api/../ledger.jsonl", self.run_dir / "candidates/link.json",
+                    self.run_dir / "api/folder.json", self.root / ".deep-qa/runs/other-run/api/x.json"):
+            r = self.cli("export-openapi", "--run", RUN, "--out", str(out))
+            self.assertEqual(r.returncode, 2, (str(out), r.stderr))
+            self.assertIn("--out", r.stderr)
+        self.assertFalse((self.root / "elsewhere.json").exists())
+        self.assertEqual((self.run_dir / "api/matrix/matrix.json").read_text(), "keep")
+        self.assertEqual((self.root / ".deep-qa/app-model.json").read_text(), (FIX / "app-model/notes-model.json").read_text())
+        self.assertEqual((self.root / DRAFT_FILE).read_bytes(), keep)
+        for out in (self.run_dir / "api/custom.json", self.run_dir / "candidates/draft.json", self.run_dir / "verify/draft.json"):
+            self.assertEqual(self.cli("export-openapi", "--run", RUN, "--out", str(out)).returncode, 0, str(out))
+            self.assertEqual(json.loads(out.read_text())["x-deep-qa-draft"], True)
+
+    def test_a_draft_that_would_hold_a_role_secret_is_refused_and_nothing_is_written(self):
+        (self.root / ".deep-qa/scope.yml").write_text(SCOPE + "roles:\n  - name: alice\n    token: ${DEEP_QA_ALICE_TOKEN}\n")
+        value = "tok-alice-" + "k7Q2x9Lm4Zr8"
+        self.cli("add", "--node", json.dumps({"kind": "operation", "surface": "api", "path": "/api/reset/" + value, "method": "GET"}))
+        with mock.patch.dict(os.environ, {"DEEP_QA_ALICE_TOKEN": value}):
+            r = self.cli("export-openapi", "--run", RUN)
+        self.assertEqual(r.returncode, 5, r.stderr)
+        self.assertNotIn(value, r.stdout + r.stderr)
+        self.assertFalse((self.root / DRAFT_FILE).exists())
+
+    def test_the_run_must_exist_and_the_real_script_exports(self):
+        self.assertEqual(self.cli("export-openapi", "--run", "20261204-101500-beef").returncode, 2)
+        r = run_py(APP, "--root", str(self.root), "export-openapi", "--run", RUN, "--secure-all", cwd=self.root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["operations"], 8)
+        self.assertEqual(json.loads((self.root / DRAFT_FILE).read_text())["x-deep-qa-security"], "declared by the tester")
 
 
 if __name__ == "__main__":

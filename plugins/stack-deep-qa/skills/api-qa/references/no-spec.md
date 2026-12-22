@@ -39,5 +39,30 @@ python3 skills/mobile-qa/scripts/traffic_cmd.py openapi --run "$RUN"
 above apply to the draft in the same way. An app that pins its certificates cannot be captured: the note says `pinned` and there is no draft.
 [traffic.md](../../mobile-qa/references/traffic.md) has the rules and what is still unverified.
 
+## From the app model
+
+The static importers (a headless CMS collection rule, the Next.js routes, Noir) and the dynamic ones (`traffic_cmd.py openapi`, `import-har`) already put the app's operations into the
+[app model](../../deep-qa/references/app-model.md). `export-openapi` writes them out as an OpenAPI skeleton, so that the role matrix and Schemathesis take them as a spec:
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/app_model.py" --root "$ROOT" export-openapi --run "$RUN" --secure-all --public '^/api/health$'
+python3 "${CLAUDE_SKILL_DIR}/scripts/role_matrix.py" --root "$ROOT" build --run "$RUN" --spec ".deep-qa/runs/$RUN/api/openapi-from-model.json"
+```
+
+The skeleton is paths and methods, marked as a draft (`x-deep-qa-draft`). It has no response schema, no request body and no example, and it never will: nothing in the model knows them. It supports:
+
+- **The role matrix.** Authorization is the value of the draft: who may read, change or delete whose object. A matrix built from it works as it does from a real spec, with one difference that the report must state: **the security
+  requirement is the tester's claim.** Without `--secure-all` no operation declares one and the matrix finds no leak (every route is "public"); with it every operation declares `bearerAuth` except the `--public` routes, and a cell
+  that serves a role the object is not its own is reported as a leak. The leak is real, but that the route should have refused is the tester's statement, not the app's.
+- **Hurl flows.** Anonymous and per-role flows that the tester writes for the routes the skeleton lists; they need no spec.
+- **A short Schemathesis run.** With no schema to generate from it sends empty inputs, so it can only find crashes (a 5xx), never a response that does not match a contract; the skeleton declares no 5xx, so every 5xx is a candidate.
+  Run it short, and call it that.
+
+It does not support CATS, which needs response schemas, a conformance check (`status_code_conformance`, `response_schema_conformance`), a body-aware write test (a write cell is sent with no body unless `--body` names one) or `--secure-all` as evidence
+about the app. A route the importers cannot see (a custom endpoint registered at run time) is not in the draft, and **an operation never seen is not tested**: say so in the report.
+
+The honest wording for the report: "Spec: drafted from the app model (N operations, S static and D dynamic; no response schemas). Security was declared by the tester (bearerAuth on K operations), not read from the app. The role matrix tested authorization
+only. Schemathesis ran a short crash hunt with empty inputs; responses were not checked. CATS: not run (no spec). An operation the importers never saw is not tested."
+
 When there is no HAR either, write Hurl flows for the operations the human names, or ask for the spec: a fuzzer without a
 contract only finds crashes.
