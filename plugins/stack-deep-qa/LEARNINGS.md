@@ -1113,3 +1113,11 @@ TG section 11 and the carries to task 20, one row each (`settled` = answered and
 - **A closed list of scheme words:** the masker leaves the word next to a `{{token}}` reference alone, so an arbitrary word there could be a credential. `Bearer`, `JWT` and `Token` only; add a word in `common.SCHEMES` and `masking.py` together.
 - **The answer is read before the folder is scrubbed:** the login harvests the token from the stored response body inside the run, then the folder is scrubbed. Reading it through Hurl's own capture into a second private file was left out for one less file holding a secret.
 - **Still open (UNVERIFIED until a live session):** that a real Hurl run stores the login response body where the harvest looks (`store/…`, as the fixture shape does); that Nuclei accepts the `header` secret type as written; that a framework that answers the token in a cookie only is refused clearly.
+
+## 2026-12-22 — plan 6 task 12, batch B7: the Mac dials the sandbox on a Docker host
+
+- **What it is:** `device.py up --backend mac-ssh --lease MAC --sandbox-lease L` makes the Mac open its own ssh to the Docker host (a key made on the Mac, one restricted `authorized_keys` line from `remote.py authorize-hop`, one `ssh -N -f -L` per port ON THE MAC), so this machine opens no tunnel and no socket. `down` takes the process, the folder and the line away; `status` shows `hop_alive`.
+- **Say where a forward lives.** A forward opened on the machine that runs the commands needs a listener there; one opened by the device's own host needs none. Choose the end that already has to listen.
+- **A grant that lasts must be one narrow line.** Port-forwarding only, one loopback port per `permitopen`, a forced `/bin/false`, a marker that names run and lease: the line can be found, replaced and removed by that marker alone.
+- **Secrets by place, not by care.** The address and login of the lease reach the Mac only on standard input of a script and stay in its 0700 folder; the Mac's key never leaves it. Tests assert the places.
+- **Still open (UNVERIFIED until the first live session):** that a rented Mac may open an outbound ssh to the lease; the restricted line on the lease's real image; `pgrep`, `ps` and `nc -w` on macOS; known-hosts files whose host names are hashed (the key is then taken as it stands and checked by shape only).

@@ -143,6 +143,30 @@ python3 skills/mobile-qa/scripts/mobsec_cmd.py mobsf --run "$RUN" --ipa .deep-qa
   unpacked) and, when the scope names an iOS app, be that app (exit 4 otherwise). MobSF's static analysis of an `.ipa` runs on Linux in the offline container; whether it accepts a simulator build is
   UNVERIFIED.
 
+## The sandbox on a Docker-host lease
+
+When the sandbox runs on a leased Linux machine (`lease.py create --purpose docker-host`, then `remote.py push`, `exec -- ... sandbox.py up`), the simulator reaches it through a hop that **the Mac dials itself**. This machine opens
+no tunnel, no `-R` and no `-L`, and nothing listens on it, not even on its loopback:
+
+```bash
+python3 skills/mobile-qa/scripts/device.py up --run "$RUN" --backend mac-ssh --lease "$MAC_LEASE" --sandbox-lease "$DOCKER_LEASE" --sandbox-run "$SANDBOX_RUN" --ports 41001,41002
+```
+
+- `--sandbox-lease` names the Docker-host lease. `--sandbox-run` is optional: the run whose sandbox runs there (default: `--run`). `--ports` is optional too and lists the sandbox's published ports to forward; without it the ports are the ones that run publishes
+  on the lease (`sandbox.py ports --run R --json`, read over the command channel). A port that run does not publish is exit 2 and nothing is changed. `--sandbox-run` and `--ports` need `--sandbox-lease`, which needs `--backend mac-ssh`.
+- The order: (1) the Mac must reach the lease's ssh port (`nc -z`); if it cannot, exit 4 "the Mac cannot reach the Docker host's ssh port" and nothing was authorized. (2) On the Mac, in a folder `deepqa-hop-<run>` (mode 0700), `ssh-keygen`
+  makes an ed25519 key; only the public line comes back. (3) `remote.py authorize-hop` appends one restricted line to the lease login's `authorized_keys`:
+  `restrict,port-forwarding,permitopen="127.0.0.1:P",...,command="/bin/false" <key> deepqa-hop-<run>-<lease>`. The key can forward only the named loopback ports and run nothing. (4) The lease's host key (from the lease's own known-hosts
+  file), its address and its login go into the Mac's folder, never to this machine's output. (5) On the Mac one `ssh -N -f` with a `-L 127.0.0.1:P:127.0.0.1:P` per port starts, with the host key pinned (`StrictHostKeyChecking=yes`), only the hop key and `ExitOnForwardFailure=yes`.
+  (6) The same listener check as for the reverse tunnel: every port must listen on the Mac's loopback only, or the hop is torn down and `up` exits 4.
+- The scope's app target keeps `backends: [http://127.0.0.1:P]`: on the Mac, `127.0.0.1:P` is now the sandbox.
+- `status` shows `hop_alive`. `device.json` holds `hop` with the lease id, the sandbox's run, the ports and `pid: "mac"` (the ssh runs on the Mac), `tunnels` empty, and never an address, a login or a path.
+- `down` stops the Mac's ssh (its recorded pid, checked against its command line first), removes the folder with the key, and runs `remote.py revoke-hop`, which removes that one marker line only. If the line cannot be removed
+  `down` exits 4, keeps the record and prints the one step to do by hand; the line also goes with the machine when it is deleted.
+- The commands that need the sandbox (`launch`, `screenshot`, `reset`, `maestro_cmd.py install` and `test`) stop with exit 4 when the hop is not running.
+
+UNVERIFIED until the first live session: that a rented Mac can open an outbound ssh connection to the lease; that the restricted line works as the OpenSSH manual says on the lease's image; `pgrep`, `ps` and `nc -w` on macOS.
+
 ## Current limits
 
 Said plainly, because a run that skips them must say so in its report and not call them passed:

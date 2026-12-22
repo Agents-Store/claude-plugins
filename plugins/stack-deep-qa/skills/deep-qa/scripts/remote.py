@@ -1363,10 +1363,20 @@ def revoke_hop(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str], r
     return out.strip() != b"removed=0"
 
 
-def _hop_run(run_id: str) -> str:
+def check_run_id(run_id: str, what: str = "--run") -> str:
+    """`run_id` when it has the shape of a run id; Stop 2 naming `what` otherwise."""
     if paths.RUN_ID_RE.fullmatch(run_id or "") is None:
-        raise Stop(2, "--run is not a run id")
+        raise Stop(2, "%s is not a run id" % what)
     return run_id
+
+
+def usable_lease(root: Path, lease_id: str) -> dict:
+    """The record of a Docker host that may be used now (`_lease`): exit 2 for an unknown lease or one that is not a Docker host, exit 4 for a deleted one or one past its deadline."""
+    return _lease(root, lease_id)
+
+
+def _hop_run(run_id: str) -> str:
+    return check_run_id(run_id)
 
 
 def _hop_key_from_stdin() -> str:

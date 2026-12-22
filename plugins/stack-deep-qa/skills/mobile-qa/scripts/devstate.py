@@ -48,6 +48,8 @@ LEASE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}", re.ASCII)       # a
 MAX_PID = 4194304
 FILE_NAME = "device.json"
 FIELDS = ("backend", "serial", "api", "adb_server", "app", "ssh", "lease", "tunnels", "emulator_pid", "udid", "ports", "snapshot", "adb_started")
+OPTIONAL_FIELDS = ("hop",)                                                 # present in the file only when set: a file of an older run is as valid as it was
+HOP_KEYS = frozenset(("lease", "run", "ports", "pid"))
 
 
 class DeviceStateError(Exception):
@@ -88,6 +90,7 @@ class Device:
     ports: List[int] = field(default_factory=list)       # the published sandbox ports that were reversed to the device
     snapshot: bool = False               # whether `up --save-snapshot` saved the `clean` snapshot
     adb_started: bool = False            # whether `up` started the adb server (here, or on the host): only then does `down` stop it
+    hop: Optional[Dict[str, Any]] = None  # mac-ssh with `--sandbox-lease`: `{"lease": the Docker host's lease id, "run": the sandbox's run there, "ports": the same ports, "pid": "mac"}`; the Mac's own ssh reaches the sandbox, so `tunnels` is empty
 
     def __post_init__(self) -> None:
         if self.backend not in BACKENDS:
@@ -133,18 +136,40 @@ class Device:
         self.ports = [_port(p, "a forwarded port") for p in self.ports]
         if not isinstance(self.snapshot, bool) or not isinstance(self.adb_started, bool):
             raise ValueError("snapshot and adb_started are true or false")
+        if self.hop is not None:
+            self._check_hop()
+
+    def _check_hop(self) -> None:
+        """What `hop` may hold: the ids of two names and the ports, nothing else: never an address, a login or a path (the Mac's ssh process lives on the Mac, and `pid` says only that)."""
+        hop = self.hop
+        if self.backend != "mac-ssh":
+            raise ValueError("only an iOS simulator reaches a sandbox over a hop")
+        if not isinstance(hop, dict) or set(hop) != HOP_KEYS:
+            raise ValueError("hop holds a lease, a run, ports and a pid kind")
+        if not isinstance(hop["lease"], str) or LEASE_ID_RE.fullmatch(hop["lease"]) is None:
+            raise ValueError("the hop's lease is a lease id")
+        if not isinstance(hop["run"], str) or paths.RUN_ID_RE.fullmatch(hop["run"]) is None:
+            raise ValueError("the hop's run is a run id")
+        if hop["pid"] != "mac":
+            raise ValueError("the hop's ssh process is on the Mac")
+        if not isinstance(hop["ports"], list) or not hop["ports"] or hop["ports"] != self.ports:
+            raise ValueError("the hop's ports are the device's ports")
+        if self.tunnels:
+            raise ValueError("a hop has no tunnel process here")
 
     def to_json(self) -> Dict[str, Any]:
         data: Dict[str, Any] = {"schema": SCHEMA}
         data.update({name: getattr(self, name) for name in FIELDS})
+        if self.hop is not None:
+            data["hop"] = self.hop
         return data
 
     @classmethod
     def from_json(cls, data: object) -> "Device":
-        if not isinstance(data, dict) or data.get("schema") != SCHEMA or set(data) != set(FIELDS) | {"schema"}:
+        if not isinstance(data, dict) or data.get("schema") != SCHEMA or not set(FIELDS) | {"schema"} <= set(data) <= set(FIELDS) | {"schema"} | set(OPTIONAL_FIELDS):
             raise DeviceStateError("device.json is not %s" % SCHEMA)
         try:
-            return cls(**{name: data[name] for name in FIELDS})
+            return cls(**{name: data[name] for name in FIELDS + OPTIONAL_FIELDS if name in data})
         except (ValueError, TypeError) as exc:
             raise DeviceStateError("device.json: %s" % exc) from None
 

@@ -2027,5 +2027,194 @@ class HostKeys(unittest.TestCase):
         self.assertEqual(caught.exception.code, 4)
 
 
+# ---------------------------------------------------------------- device.py up --sandbox-lease: the Mac dials the Docker host itself
+
+class HopDevice(HopBase):
+    """`device.py up/status/down` with the sandbox on a Docker-host lease. Nothing on this machine listens or tunnels."""
+
+    def setUp(self):
+        super().setUp()
+        self.docker.plant_sandbox(self.run_id, {"web": {"3000": 41001}, "api": {"8080": 41002}})
+        self.lease_id = self.rec["id"]
+
+    def hop_up_cli(self, *extra, expect=0):
+        return self.up("--sandbox-lease", self.lease_id, *extra, expect=expect)
+
+    def status(self):
+        code, out, err = self.call(device, "status", "--run", self.run_id)
+        self.assertEqual(code, 0, out + err)
+        return json.loads(out)
+
+    def down(self, expect=0):
+        code, out, err = self.call(device, "down", "--run", self.run_id)
+        self.assertEqual(code, expect, out + err)
+        return out, err
+
+    def test_up_with_a_sandbox_lease_starts_no_local_tunnel_and_binds_no_local_socket(self):
+        import socket
+
+        def refuse(*_a, **_k):
+            raise AssertionError("a socket was bound on this machine")
+        with mock.patch.object(socket.socket, "bind", refuse), mock.patch.object(socket.socket, "listen", refuse):
+            out, _err = self.hop_up_cli()
+        shown = json.loads(out)
+        self.assertEqual(shown["ports"], [41001, 41002])
+        everything = [a for kind, argv, _k in self.mac.timeline if kind in ("run", "spawn") for a in argv] + [a for argv in self.docker.spawns for a in argv]
+        self.assertEqual([a for a in everything if a in ("-R", "-L") or a.startswith(("-L", "-R"))], [])
+        self.assertEqual([entry for entry in self.mac.timeline if entry[0] == "spawn"], [])                  # no process started here at all
+        dev = self.device()
+        self.assertEqual(dev.tunnels, [])
+        self.assertEqual(dev.hop, {"lease": self.lease_id, "run": self.run_id, "ports": [41001, 41002], "pid": "mac"})
+        self.assertTrue(self.mac.child_alive())
+        self.assertEqual(self.mac.listening, {41001, 41002})
+
+    def test_ports_default_to_the_lease_runs_published_ports_and_the_option_overrides_them(self):
+        self.hop_up_cli()
+        self.assertEqual(self.device().ports, [41001, 41002])
+        self.down()
+        self.hop_up_cli("--ports", "41002")
+        self.assertEqual(self.device().ports, [41002])
+        self.assertEqual(sorted(w for w in self.mac.ssh_calls()[-1] if w.startswith("127.0.0.1:")), ["127.0.0.1:41002:127.0.0.1:41002"])
+        self.down()
+        self.docker.plant_sandbox("20261221-120000-beef", {"api": {"8080": 41777}})                          # another run on the same lease: its ports are the ones asked for
+        self.hop_up_cli("--sandbox-run", "20261221-120000-beef")
+        self.assertEqual(self.device().hop["run"], "20261221-120000-beef")
+        self.assertEqual(self.device().ports, [41777])
+
+    def test_a_port_the_lease_run_does_not_publish_is_refused_and_nothing_stays(self):
+        self.hop_up_cli("--ports", "41001,41999", expect=2)
+        self.assertIsNone(self.device())
+        self.assert_nothing_left()
+        self.assertEqual(self.mac.booted, set())
+
+    def test_the_hop_options_have_their_own_conditions(self):
+        for extra in (["--ports", "41001"], ["--sandbox-run", self.run_id]):
+            code, out, err = self.call(device, "up", "--run", self.run_id, "--backend", "mac-ssh", *extra)
+            self.assertEqual(code, 2, out + err)
+        code, out, err = self.call(device, "up", "--run", self.run_id, "--backend", "local-kvm", "--sandbox-lease", self.lease_id)
+        self.assertEqual(code, 2, out + err)
+        self.up("--sandbox-lease", "no-such-lease", expect=2)
+        self.assertIsNone(self.device())
+
+    def test_the_mac_that_cannot_reach_the_lease_is_exit_4_and_the_simulator_is_not_booted(self):
+        (self.mac.state / "no_reach").write_text("")
+        _out, err = self.hop_up_cli(expect=4)
+        self.assertIn("the Mac cannot reach the Docker host's ssh port", err)
+        self.assertEqual(self.mac.booted, set())
+        self.assertIsNone(self.device())
+        self.assert_nothing_left()
+
+    def test_a_boot_that_fails_takes_the_hop_away_again(self):
+        self.mac.codes["simctl boot"] = 1
+        self.hop_up_cli(expect=4)
+        self.assertIsNone(self.device())
+        self.assert_nothing_left()
+        self.assertFalse(self.mac.child_alive())
+
+    def test_status_reports_hop_alive_and_device_json_holds_no_address_or_login(self):
+        self.hop_up_cli()
+        info = self.status()
+        self.assertIs(info["hop_alive"], True)
+        self.assertEqual(info["tunnels_alive"], [])
+        self.mac.children[-1].kill()
+        self.assertIs(self.status()["hop_alive"], False)
+        raw = (self.run_dir / "device.json").read_text()
+        for secret in (DOCKER_ADDRESS, DOCKER_LOGIN, "id_demo", "known_hosts", HOP_BLOB, "authorized_keys", str(self.mac.login_home)):
+            self.assertNotIn(secret, raw)
+        self.assertEqual(sorted(json.loads(raw)["hop"]), ["lease", "pid", "ports", "run"])
+
+    def test_a_dead_hop_stops_the_commands_that_need_the_sandbox(self):
+        self.hop_up_cli()
+        self.mac.children[-1].kill()
+        code, out, err = self.call(device, "launch", "--run", self.run_id)
+        self.assertEqual(code, 4, out + err)
+        self.assertIn("the Mac's ssh to the Docker host is not running", err)
+
+    def test_down_kills_the_mac_ssh_removes_the_folder_and_revokes_the_line_and_a_failed_revoke_is_exit_4_with_the_manual_step(self):
+        self.hop_up_cli()
+        child = self.mac.children[-1]
+        out, _err = self.down()
+        self.assertIn("device stopped", out)
+        self.assertIsNotNone(child.poll())
+        self.assert_nothing_left()
+        self.assertIsNone(self.device())
+        self.hop_up_cli()
+        self.docker.spawn_hook = lambda command: "echo 'permission denied' >&2; exit 255"
+        _out, err = self.down(expect=4)
+        marker = remote.hop_marker(self.run_id, self.lease_id)
+        self.assertIn(marker, err)
+        self.assertIn("revoke-hop --lease %s --run %s" % (self.lease_id, self.run_id), err)
+        self.assertNotIn(DOCKER_ADDRESS, err)
+        self.assertNotIn(DOCKER_LOGIN, err)
+        self.assertIsNotNone(self.device())                                                                     # the record stays: down can be run again
+        self.assertFalse(self.mac.folder(self.run_id).exists())
+        self.docker.spawn_hook = None
+        self.down()
+        self.assertEqual(self.docker.hop_lines(self.run_id), [])
+        self.assertIsNone(self.device())
+
+    def test_no_address_login_or_key_path_reaches_the_output_the_ledger_or_an_error_message(self):
+        shown = []
+        shown.extend(self.hop_up_cli())
+        shown.append(json.dumps(self.status()))
+        shown.extend(self.down())
+        (self.mac.state / "no_reach").write_text("")
+        shown.extend(self.hop_up_cli(expect=4))
+        for path in sorted(self.run_dir.rglob("*")):                                                           # the run's own files: the lease store (its record names the address) belongs to lease.py
+            if path.is_file():
+                shown.append(path.read_bytes().decode("utf-8", "replace"))
+        text = "\n".join(shown)
+        for secret in (DOCKER_ADDRESS, DOCKER_LOGIN, "/nonexistent/id_demo", HOP_BLOB, HOST_BLOB, PRIVATE_MARK):
+            self.assertNotIn(secret, text)
+
+    def test_the_scopes_app_target_is_not_touched_and_the_sandbox_ports_stay_the_loopback_ports(self):
+        scope = self.root / ".deep-qa" / "scope.yml"
+        before = scope.read_bytes() if scope.exists() else None
+        self.hop_up_cli()
+        self.assertEqual(scope.read_bytes() if scope.exists() else None, before)                                  # the Mac's own forward makes http://127.0.0.1:P true there: nothing in the scope changes
+        self.assertEqual(sorted(w for w in self.mac.ssh_calls()[-1] if w.startswith("127.0.0.1:")), ["127.0.0.1:41001:127.0.0.1:41001", "127.0.0.1:41002:127.0.0.1:41002"])
+
+
+class HopRecord(Base):
+    """`device.json` of a hop device: an optional validated `hop`, nothing else new."""
+
+    HOP = {"lease": "lease-1a2b3c4d", "run": "20261222-043135-9c70", "ports": [41001, 41002], "pid": "mac"}
+
+    def plant(self, hop, **over):
+        return self.plant_device(ports=[41001, 41002], hop=hop, **over)
+
+    def test_a_hop_record_round_trips_and_a_record_without_one_has_no_such_key(self):
+        self.plant(dict(self.HOP))
+        self.assertEqual(self.device().hop, self.HOP)
+        self.assertEqual(json.loads((self.run_dir / "device.json").read_text())["hop"], self.HOP)
+        self.plant_device()
+        self.assertNotIn("hop", json.loads((self.run_dir / "device.json").read_text()))
+        self.assertIsNone(self.device().hop)
+
+    def test_a_hop_that_holds_anything_else_is_refused(self):
+        bad = [dict(self.HOP, address="203.0.113.9"), {k: v for k, v in self.HOP.items() if k != "pid"}, dict(self.HOP, pid=4242), dict(self.HOP, lease="../x"), dict(self.HOP, run="r"),
+               dict(self.HOP, ports=[41001]), dict(self.HOP, ports=[]), "mac", ["mac"]]
+        for hop in bad:
+            with self.assertRaises(ValueError, msg=str(hop)):
+                self.plant(hop)
+        with self.assertRaises(ValueError):
+            self.plant(dict(self.HOP), tunnels=[4242])                                                          # a hop has no tunnel process here
+        with self.assertRaises(ValueError):
+            devstate.Device("local-kvm", "emulator-5554", 35, 5037, "com.example.shop", None, None, [], 4242, None, [], False, False, dict(self.HOP))
+
+    def test_a_damaged_hop_in_the_file_is_exit_5(self):
+        self.plant(dict(self.HOP))
+        raw = json.loads((self.run_dir / "device.json").read_text())
+        raw["hop"]["pid"] = "other"
+        devstate.write_raw(self.root, self.run_id, raw)
+        code, out, err = self.call(device, "status", "--run", self.run_id)
+        self.assertEqual(code, 5, out + err)
+        raw["hop"] = dict(self.HOP)
+        raw["extra"] = 1
+        devstate.write_raw(self.root, self.run_id, raw)
+        code, out, err = self.call(device, "status", "--run", self.run_id)
+        self.assertEqual(code, 5, out + err)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -562,11 +562,15 @@ def _need_device(root: Path, run_id: str) -> Device:
     return dev
 
 
-def _need_tunnel(dev: Device) -> None:
+def _need_tunnel(dev: Device, root: Optional[Path] = None, run_id: Optional[str] = None, environ: Optional[Mapping[str, str]] = None) -> None:
     if dev.backend == "remote-kvm" and not kvm.tunnel_alive(dev.tunnels):
         raise Stop(4, "the ssh tunnel to the host is not running: without it adb and Maestro would reach a server of their own here; run device.py down, then up again")
-    if dev.backend == "mac-ssh" and dev.ports and not macssh.tunnel_alive(dev.tunnels):
-        raise Stop(4, "the ssh tunnel to the Mac is not running: the simulator would not reach the sandbox; run device.py down, then up again")
+    if dev.backend == "mac-ssh" and dev.ports:
+        if dev.hop is not None:                                   # the Mac's own ssh to a Docker host: the check is a call to the Mac
+            if root is None or run_id is None or environ is None or not macssh.route_alive(root, run_id, dev, environ):
+                raise Stop(4, "the Mac's ssh to the Docker host is not running: the simulator would not reach the sandbox; run device.py down, then up again")
+        elif not macssh.tunnel_alive(dev.tunnels):
+            raise Stop(4, "the ssh tunnel to the Mac is not running: the simulator would not reach the sandbox; run device.py down, then up again")
 
 
 def _dry(commands: List[List[str]]) -> int:
@@ -610,7 +614,7 @@ def _install_ios(args: argparse.Namespace, root: Path, run_dir: Path, dev: Devic
     command = macssh.guarded_argv(root, args.run, dev, host, config, step, timeout=INSTALL_TIMEOUT_S)
     if args.dry_run:
         return _dry([command])
-    _need_tunnel(dev)
+    _need_tunnel(dev, root, args.run, environ)
     code, out = macssh.remote_run(host, ["plutil", "-extract", "CFBundleIdentifier", "raw", "-o", "-", place + "/Info.plist"], environ, 60.0, config)      # the bundle id is read again, on the Mac, before anything is installed
     if code != 0 or out.strip() != dev.app:
         raise Stop(4, "the app on the Mac is not of the scope's app %s (plutil exit %d): nothing was installed" % (dev.app, code))
@@ -1016,7 +1020,7 @@ def _test_on_mac(args: argparse.Namespace, root: Path, environ: Mapping[str, str
     snapshot = Snapshot(args.run, src, copy)
     try:
         results, typed = _check_flows(root, args.run, files, scope, app, snapshot.read)
-        _need_tunnel(dev)
+        _need_tunnel(dev, root, args.run, environ)
         snapshot.verify()
     except BaseException:
         shutil.rmtree(str(out), ignore_errors=True)

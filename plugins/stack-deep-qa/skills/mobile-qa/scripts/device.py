@@ -6,6 +6,10 @@ opens one `ssh -N` with an `-R` per published sandbox port: the simulator shares
 UNVERIFIED), and a Mac without a runtime is a refusal that names the step that fixes it. The commands on the app are `qa_guard.py run --target app:<bundle id> --surface ios --class <class> -- ssh ...
 /bin/sh -c '<xcrun simctl ...>'` (`macssh.guarded_argv`): `screenshot`, `launch` and `reset` (an uninstall: install the app again with `maestro_cmd.py install`). `shell` and `dump` are Android's.
 
+`up --backend mac-ssh --lease MAC --sandbox-lease DOCKERLEASE [--sandbox-run RUN] [--ports P,P]` is for a sandbox that runs on a Docker-host lease: the Mac dials that machine itself (`macssh.hop_up`: its own key, one restricted line on the
+lease from `remote.py authorize-hop`, one `ssh -N -f -L 127.0.0.1:P:127.0.0.1:P` ON THE MAC), so this machine opens no tunnel and no socket. The ports default to the ones the run's sandbox publishes on the lease. `down` takes the Mac's ssh, its folder and the line away
+(`remote.py revoke-hop`); `status` shows `hop_alive`. `device.json` names the lease, the run and the ports and no address.
+
 `up` starts the emulator (`--backend local-kvm`, or `remote-kvm` on the host in `DEEP_QA_KVM_SSH` or on a lease), waits for
 `sys.boot_completed`, and saves `runs/<run>/device.json` (`devstate.py`). On `remote-kvm` the adb server runs on the host; one
 `ssh -N` forwards this machine's adb port to it, so no adb server may run here, and one `-R` per published sandbox port brings the
@@ -59,6 +63,7 @@ import kvm  # noqa: E402
 import macssh  # noqa: E402
 from locking import LockTimeout  # noqa: E402
 import provision  # noqa: E402
+import remote  # noqa: E402
 import sandbox  # noqa: E402
 import secrets_scrub  # noqa: E402
 import xmlsafe  # noqa: E402
@@ -119,11 +124,16 @@ def _tools_env(root: Path, run_id: str, environ: Mapping[str, str]) -> dict:
     return kvm.local_env(cmdkit.lock_or_stop(), environ)
 
 
-def _need_tunnel(dev: Device) -> None:
+def _need_tunnel(dev: Device, root: Optional[Path] = None, run_id: Optional[str] = None, environ: Optional[Mapping[str, str]] = None) -> None:
+    """The way from the device to the sandbox must be up. For a hop device (the Mac's own ssh to a Docker host) the check is a call to the Mac, so `root`, `run_id` and `environ` are needed."""
     if dev.backend == "remote-kvm" and not kvm.tunnel_alive(dev.tunnels):
         raise Stop(4, "the ssh tunnel to the host is not running: without it adb would start a server of its own here; run device.py down, then up again")
-    if dev.backend == "mac-ssh" and dev.ports and not macssh.tunnel_alive(dev.tunnels):
-        raise Stop(4, "the ssh tunnel to the Mac is not running: the simulator would not reach the sandbox; run device.py down, then up again")
+    if dev.backend == "mac-ssh" and dev.ports:
+        if dev.hop is not None:
+            if root is None or run_id is None or environ is None or not macssh.route_alive(root, run_id, dev, environ):
+                raise Stop(4, "the Mac's ssh to the Docker host is not running: the simulator would not reach the sandbox; run device.py down, then up again")
+        elif not macssh.tunnel_alive(dev.tunnels):
+            raise Stop(4, "the ssh tunnel to the Mac is not running: the simulator would not reach the sandbox; run device.py down, then up again")
 
 
 def _scrub(text: str, root: Path) -> str:
@@ -174,10 +184,16 @@ def cmd_up(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> 
         raise Stop(4, "this run already has a device: run device.py down first")
     if args.lease is not None and args.backend not in devstate.REMOTE_BACKENDS:
         raise Stop(2, "--lease goes with --backend remote-kvm or mac-ssh")
+    if args.sandbox_lease is not None and args.backend != "mac-ssh":
+        raise Stop(2, "--sandbox-lease goes with --backend mac-ssh")
+    if (args.ports is not None or args.sandbox_run is not None) and args.sandbox_lease is None:
+        raise Stop(2, "--ports and --sandbox-run go with --sandbox-lease")
     if args.backend == "mac-ssh":
         if args.api is not None or args.save_snapshot or args.gpu is not None or args.memory_mb is not None or args.cores is not None:
             raise Stop(2, "--api, --save-snapshot, --gpu, --memory-mb and --cores are for an Android emulator: mac-ssh picks an existing simulator")
         app = devstate.ios_app(root, args.app)
+        if args.sandbox_lease is not None:
+            return _up_mac_hop(args, root, environ, app, run_dir / "device")
         return _up_mac(args, root, environ, app, _published_ports(root, args.run), run_dir / "device")
     if args.api is None:
         args.api = devstate.APIS[0]
@@ -289,6 +305,39 @@ def _up_mac(args, root: Path, environ, app: str, ports: List[int], work: Path) -
     return _report(dev)
 
 
+def _up_mac_hop(args, root: Path, environ, app: str, work: Path) -> int:
+    """`up --backend mac-ssh --sandbox-lease`: the sandbox runs on a Docker-host lease, and the Mac dials that machine itself. Nothing is opened or listened on here. The ports are `--ports` (each must be one the sandbox publishes there) or all
+    the ports the run's sandbox publishes on the lease. A failure after the hop was made takes it away again, then shuts the simulator down if it was booted."""
+    explicit = remote.parse_hop_ports(args.ports) if args.ports is not None else None
+    remote_run = remote.check_run_id(args.sandbox_run if args.sandbox_run is not None else args.run, "--sandbox-run")
+    rec = remote.usable_lease(root, args.sandbox_lease)
+    ports = explicit if explicit is not None else remote.lease_published_ports(root, rec, environ, remote_run)
+    host = macssh.host_of(root, args.run, args.lease, environ)
+    kvm.check_ssh_config(host, environ)
+    _folder(work)
+    config = macssh.write_alias_config(host, work)
+    chosen = macssh.choose_simulator(macssh.list_simulators(host, environ, config))
+    booted = hopped = False
+    try:
+        macssh.hop_up(root, args.run, host, rec, remote_run, ports, environ, config)
+        hopped = True
+        macssh.boot_device(host, chosen.udid, environ, config)
+        booted = True
+        macssh.wait_booted(host, chosen.udid, environ, config)
+        hop = {"lease": str(rec["id"]), "run": remote_run, "ports": list(ports), "pid": "mac"}
+        dev = Device("mac-ssh", None, chosen.major, None, app, host.source, host.lease_id, [], None, chosen.udid, list(ports), False, False, hop)
+        devstate.save(root, args.run, dev)
+    except BaseException:
+        if booted:
+            macssh.shutdown(host, chosen.udid, environ, config)
+        if hopped:
+            for problem in macssh.hop_down(root, args.run, host, str(rec["id"]), remote_run, environ, config):
+                cmdkit.warn("hop: %s" % problem)
+        raise
+    _note(root, args.run, "up", dev)
+    return _report(dev)
+
+
 def _clear_stale(root: Path, run_id: str, dev: Device, env: Mapping[str, str]) -> None:
     """Right after the boot, before the run's own reverses: no proxy and no reverse that a persisted AVD kept from an earlier run (guarded adb commands, class `mutate`). Stop 4 when
     the device does not take them away: a capture would otherwise go through a proxy that is not its own."""
@@ -351,6 +400,8 @@ def cmd_down(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
             problems.append("the simulator on the Mac could not be shut down")
         elif macssh.remove_folders(host, args.run, environ, config) != 0:
             cmdkit.warn("the run's folders on the Mac could not be removed: they go with the Mac")
+        if dev.hop is not None:
+            problems.extend(macssh.hop_down(root, args.run, host, dev.hop["lease"], dev.hop["run"], environ, config))
     elif dev.backend == "remote-kvm":
         host = _host(root, args.run, dev, environ)
         if kvm.remote_stop_emulator(host, dev.emulator_pid, lock, environ, dev.serial, dev.adb_started) != 0:
@@ -395,6 +446,8 @@ def cmd_status(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
         mine = [sim for sim in macssh.list_simulators(host, environ, config) if sim.udid == dev.udid]
         info["simulator_state"] = mine[0].state if mine else "unknown"
         info["adb_state"] = "none (an iOS simulator has no adb)"
+        if dev.hop is not None:
+            info["hop_alive"] = macssh.hop_alive(host, args.run, environ, config)
     elif dev.backend == "remote-kvm" and not kvm.tunnel_alive(dev.tunnels):
         info["adb_state"] = "tunnel-down"
     else:
@@ -612,7 +665,7 @@ def _ios_run(root: Path, args: argparse.Namespace, dev: Device, steps: List[List
     commands = [macssh.guarded_argv(root, args.run, dev, host, config, step, timeout=APP_TIMEOUT_S) for step in steps]
     if args.dry_run:
         return _dry(commands)
-    _need_tunnel(dev)
+    _need_tunnel(dev, root, args.run, environ)
     for argv in commands:
         code, out, err = kvm.run(argv, macssh.ssh_env(environ), APP_TIMEOUT_S)
         if code != 0:
@@ -740,6 +793,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--backend", choices=devstate.BACKENDS, required=True)
     p.add_argument("--api", type=int, choices=devstate.APIS, help="Android API level (default 35; 34 is the fallback image)")
     p.add_argument("--lease", help="the lease whose machine runs the emulator (remote-kvm) or the simulator (mac-ssh); without it the host is DEEP_QA_KVM_SSH or DEEP_QA_MAC_SSH")
+    p.add_argument("--sandbox-lease", metavar="LEASE", help="mac-ssh only: the Docker-host lease whose sandbox the simulator must reach; the Mac dials that machine itself (remote.py authorize-hop), nothing is opened or listened on here")
+    p.add_argument("--sandbox-run", metavar="RUN", help="with --sandbox-lease: the run whose sandbox runs on that lease (default: --run)")
+    p.add_argument("--ports", metavar="P,P", help="with --sandbox-lease: the sandbox's published ports the Mac forwards (default: every port the run's sandbox publishes on the lease)")
     p.add_argument("--app", metavar="TARGET_ID", help="the scope's app target, when it has more than one of the platform")
     p.add_argument("--save-snapshot", action="store_true", help="save the clean snapshot after the boot, for reset --snapshot")
     p.add_argument("--gpu", choices=kvm.GPU_MODES, help="the emulator's software renderer (default swiftshader_indirect)")

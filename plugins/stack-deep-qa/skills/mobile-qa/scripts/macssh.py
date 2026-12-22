@@ -551,6 +551,14 @@ def hop_alive(host: kvm.Host, run_id: str, environ: Mapping[str, str], config: O
     raise ssh_failure("the check of the hop's ssh", code)
 
 
+def route_alive(root: Path, run_id: str, dev: devstate.Device, environ: Mapping[str, str]) -> bool:
+    """Whether the way from the simulator to the sandbox is up: the Mac's own ssh to the Docker host for a hop device, the one reverse tunnel's process here for any other."""
+    if dev.hop is None:
+        return tunnel_alive(dev.tunnels)
+    host, config = mac_of(root, run_id, dev, environ)
+    return hop_alive(host, run_id, environ, config)
+
+
 def hop_manual_step(lease_id: str, remote_run: str) -> str:
     """What to do when the key line could not be removed from the Docker host: the one line, found by its marker (a name, no address); it also dies with the machine."""
     return ("remove the line that ends in `%s` from ~/.ssh/authorized_keys on the Docker host, or run `remote.py revoke-hop --lease %s --run %s`; the line also dies with the machine"
