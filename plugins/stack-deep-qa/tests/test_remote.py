@@ -1669,6 +1669,11 @@ class LibrariesScript(unittest.TestCase):
         for package in ("libx11-xcb1", "libxcb-cursor0", "libasound2t64", "libgl1", "libegl1", "unzip", "python3-venv"):
             self.assertIn(package, install)
         self.assertTrue(calls[3].startswith("usermod -aG kvm "), calls[3])
+        who = subprocess.run(["id", "-un"], capture_output=True, text=True, timeout=30).stdout.strip()
+        self.assertEqual(calls[3], "usermod -aG kvm %s" % who)                                       # the login the membership test looked at, by name
+        source = self.SCRIPT.read_text(encoding="utf-8")
+        self.assertIn('sudo -n usermod -aG kvm "$login"', source)                                    # addendum 7: one name, read once, used in the test and in the add
+        self.assertEqual(source.count("$(id -un)"), 1)
         self.log.write_text("")
         second = self.run_script()
         self.assertEqual(second.returncode, 0, second.stderr)
