@@ -3642,7 +3642,7 @@ class BrowserLibraries(unittest.TestCase):
             if "apt-get" in argv and "update" in argv:
                 updates.append(list(argv))
                 if len(updates) < 3:
-                    return 100, "", "E: Could not get lock /var/lib/apt/lists/lock. It is held by process 812"
+                    return 100, "", "E: Could not get lock on the package lists. It is held by process 812"
             return base(argv, env=env, cwd=cwd, timeout=timeout)
         with mock.patch.object(provision, "RUNNER", run):
             provision.main(["install", "--tool", "web-node", "--yes"], environ=env)

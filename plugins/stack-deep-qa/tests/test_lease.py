@@ -4725,11 +4725,12 @@ class PrepareDockerScript(unittest.TestCase):
     def test_the_script_writes_the_marker_that_provision_looks_for(self):
         """Plan 6, task 11, T7: the browser's libraries are installed only where this marker is, so the script and `provision.py` must name the same path, and the marker is the last thing written."""
         text = DOCKER_SCRIPT.read_text()
-        self.assertEqual(provision.DOCKER_HOST_MARKER, "/etc/qa-docker-host")
-        self.assertIn('| sudo -n tee "$ETC/qa-docker-host" >/dev/null', text)
+        self.assertEqual(provision.DOCKER_HOST_MARKER, "/usr/local/lib/qa-docker-host")
+        self.assertIn('MARKER_FILE="%s"' % provision.DOCKER_HOST_MARKER, text)
+        self.assertIn('| sudo -n tee "$MARKER_FILE" >/dev/null', text)
         done, log, _folder = self.run_script()
         self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
-        marker = [i for i, line in enumerate(log) if line == "sudo tee %s/qa-docker-host" % ETC]
+        marker = [i for i, line in enumerate(log) if line == "sudo tee %s" % provision.DOCKER_HOST_MARKER]
         self.assertEqual(len(marker), 1)
         self.assertGreater(marker[0], max(i for i, line in enumerate(log) if line.startswith("sudo ss")))      # written after every check: a machine that failed one has no marker
 

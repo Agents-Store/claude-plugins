@@ -2244,7 +2244,7 @@ def _install_npm(name: str, entry: dict, lock: dict, environ: Mapping[str, str],
     return 0
 
 
-DOCKER_HOST_MARKER = "/etc/qa-docker-host"      # `lease.py prepare --purpose docker-host` writes it: this machine is a leased Docker host the plugin may install libraries on
+DOCKER_HOST_MARKER = "/usr/local/lib/qa-docker-host"      # `lease.py prepare --purpose docker-host` writes it: this machine is a leased Docker host the plugin may install libraries on
 SLEEP = time.sleep                                    # the seam of the wait between two `apt-get update` tries
 APT_TRIES, APT_WAIT = 5, 15.0
 
