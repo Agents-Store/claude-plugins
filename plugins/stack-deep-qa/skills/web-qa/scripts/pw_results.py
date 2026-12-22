@@ -418,6 +418,8 @@ class _Collector:
         elif kind == "request-failed":
             method, path = _clip(entry.get("method"), 20), _clip(entry.get("path"), 200)
             error, origin = _clip(entry.get("error"), 100), _clip(entry.get("origin"), 100)
+            if entry.get("navigation") is True and error == "net::ERR_ABORTED":
+                return                                            # the spec left the page (or reloaded it) while it was loading: the browser's own cancel, not a bug
             self.candidate(kind, signature(kind, "%s %s %s" % (method, path, error)), _clip(title, 200), files, here,
                            SEVERITY[kind], expected="every request completes",
                            actual=_clip("%s %s%s failed: %s" % (method, origin, path, error)))

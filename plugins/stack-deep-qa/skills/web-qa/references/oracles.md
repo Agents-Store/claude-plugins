@@ -35,6 +35,7 @@ value has a different one. `route` is the page path found in the error, else the
   They go to `heal` with the spec file and line from `errorLocation`. A failed `expect` is never a heal item, even when
   its element was not found (`element(s) not found`): that is an `assertion` candidate, because the healer must keep
   every `expect` as it is. The verifier dismisses it when the locator inside the `expect` was simply stale.
+- **A navigation the spec itself cut short.** A `request-failed` entry with `error` `net::ERR_ABORTED` and `navigation: true` (the fixture sets it from `request.isNavigationRequest()`) is the browser cancelling a page load because the spec went on to another page or reloaded: it is no candidate. A script's request that is aborted (`navigation` false or missing), and a navigation that fails any other way (`net::ERR_CONNECTION_RESET`), still are.
 - **Blocked requests.** `blocked` lists `{origin, method}` for what the policy stopped (`WEBSOCKET` for a socket). A page
   that calls a third party the scope does not list is not a bug of the app; tell the human, who may list the origin.
 - **`other`.** A test timeout without a locator, a navigation timeout, `axe canary failed`, a refused API call. The first

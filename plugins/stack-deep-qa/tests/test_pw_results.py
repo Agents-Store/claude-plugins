@@ -161,6 +161,22 @@ class Results(unittest.TestCase):
         self.assertTrue(any("Cart badge counts items" in s for s, _ in found))               # the first line of the message
         self.assertTrue(any("Order status shown to the buyer" in s for s, _ in found))
 
+    def test_a_navigation_abort_made_by_the_spec_is_not_a_candidate(self):                    # gap 43
+        doc = self.fail_doc()
+        attachments = doc["suites"][0]["specs"][0]["tests"][0]["results"][0]["attachments"]
+        attachments[0]["body"] = body({"oracles": [
+            {"oracle": "request-failed", "method": "GET", "origin": "https://shop.example.test", "path": "/checkout",
+             "error": "net::ERR_ABORTED", "navigation": True},                                  # the spec went on to another page: its own doing
+            {"oracle": "request-failed", "method": "GET", "origin": "https://shop.example.test", "path": "/api/cart",
+             "error": "net::ERR_ABORTED", "navigation": False},                                 # a script's request that was cut: still a candidate
+            {"oracle": "request-failed", "method": "GET", "origin": "https://shop.example.test", "path": "/checkout",
+             "error": "net::ERR_CONNECTION_RESET", "navigation": True}], "blocked": []})       # a navigation that really failed: still a candidate
+        out = pw_results.candidates([self.report("a.json", json.dumps(doc))], run_dir=self.run_dir, flow="checkout")
+        failed = sorted(c["signature"] for c in out["candidates"] if c["oracle"] == "request-failed")
+        self.assertEqual(failed, ["GET /api/cart net::ERR_ABORTED", "GET /checkout net::ERR_CONNECTION_RESET"])
+        fixture = (PLUGIN / "skills/web-qa/assets/deep-qa-fixture.ts").read_text()
+        self.assertIn("isNavigationRequest()", fixture)                                          # the fixture says which requests were navigations
+
     def test_other_failures_are_listed_not_dropped(self):
         doc = self.fail_doc()
         result = doc["suites"][0]["specs"][1]["tests"][0]["results"][0]
