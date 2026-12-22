@@ -176,6 +176,7 @@ class Project(ProjectCase):
         _code, resets, _specs, err = self.run_attempts("mutate", "--reset-between", sandbox=False)
         self.assertEqual(resets, [])
         self.assertIn("no sandbox", err)                                                      # nothing to reset: said, and the attempts share state
+        self.assertIn("do not start from a clean state", err)
         self.assertIn("attempts share state", err)
 
     def hold_scanner(self, tool="zap"):
@@ -251,6 +252,29 @@ class Project(ProjectCase):
     def free(self):
         fd = scanrun._hold_scanner(self.root, RUN, "zap")
         scanrun.locking.release(fd)
+
+    def test_the_lock_is_let_go_when_the_code_between_taking_it_and_the_first_attempt_raises(self):      # T8 minor: the try opens right after the acquire
+        def warn(text):
+            if "runs sandbox.py reset" in text:                                                # the warning written after the lock is taken
+                raise RuntimeError("demo: a warning that cannot be written")
+        with mock.patch.object(pw_project, "_warn", side_effect=warn):
+            with self.assertRaises(RuntimeError):
+                self.run_series("--reset-between")
+        self.free()                                                                            # a held lock would refuse this
+
+    def test_a_lock_that_cannot_be_taken_is_refused_with_its_own_cause_not_a_scanner_story(self):
+        self.write_flow("mutate")
+        (self.root / ".deep-qa/runs" / RUN / "env.json").write_text(json.dumps({"schema": "deep-qa/env@1"}))
+        err = io.StringIO()
+        broken = scanrun.Stop(4, "the scanner lock file of this run cannot be used: demo")
+        with mock.patch.object(scanrun, "hold_scanner", side_effect=broken), mock.patch.object(pw_project, "RUNNER", self.fake), \
+                mock.patch.dict(os.environ, self.env), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            code = pw_project.main(["--root", str(self.root), "test", "--run", RUN, "--flow", "checkout", "--attempts", "3", "--reset-between"])
+        self.assertEqual(code, 4)
+        self.assertIn("cannot be used: demo", err.getvalue())
+        self.assertNotIn("when it has ended", err.getvalue())
+        self.assertNotIn("its container", err.getvalue())                                      # the old text told a scanner story for every cause
+        self.assertIn("nothing was reset or run", err.getvalue())
 
     def test_reset_between_releases_the_lock_after_a_failed_attempt(self):
         seen = []

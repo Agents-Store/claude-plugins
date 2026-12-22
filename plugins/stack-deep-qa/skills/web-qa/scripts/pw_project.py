@@ -591,19 +591,19 @@ def cmd_test(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
     if resetting:                                  # the series holds the run's scanner lock from before the first reset to the last attempt
         try:
             held = scanrun.hold_scanner(root, args.run, RESET_HOLDER)
-        except scanrun.Stop as exc:
-            raise Refused("%s: --reset-between would remove its container, and nothing was reset or run; verify when it has ended" % exc.message, 4)
-    if shared and args.reset_between and not sandboxed:
-        _warn("warning: --reset-between has nothing to reset: the run has no sandbox")
-    if shared and not resetting:
-        _warn("warning: flow %s is %s: its attempts share state%s" % (
-            args.flow, cls, "" if args.reset_between else " (the sandbox is not reset between them; add --reset-between to reset it)"))
-    if resetting:
-        _warn("warning: --reset-between runs sandbox.py reset before every attempt after the first: it removes every tool container of the run "
-              "(a scanner, a canary, a proxy: the orchestrator owns them) and brings the sandbox up again")
-    reset = [sys.executable, "-B", str(Path(provision.__file__).resolve().with_name("sandbox.py")),
-             "--root", str(root), "reset", "--run", args.run]
-    try:
+        except scanrun.Stop as exc:                # a held lock, a missing run or a lock file that cannot be used: the message says which; nothing was reset or run
+            raise Refused("%s (--reset-between needs this run's scanner lock: nothing was reset or run)" % exc.message, 4)
+    try:                                           # open at once: whatever raises from here on, the lock is let go
+        if shared and args.reset_between and not sandboxed:
+            _warn("warning: --reset-between has nothing to reset: the run has no sandbox; the attempts do not start from a clean state")
+        if shared and not resetting:
+            _warn("warning: flow %s is %s: its attempts share state%s" % (
+                args.flow, cls, "" if args.reset_between else " (the sandbox is not reset between them; add --reset-between to reset it)"))
+        if resetting:
+            _warn("warning: --reset-between runs sandbox.py reset before every attempt after the first: it removes every tool container of the run "
+                  "(a scanner, a canary, a proxy: the orchestrator owns them) and brings the sandbox up again")
+        reset = [sys.executable, "-B", str(Path(provision.__file__).resolve().with_name("sandbox.py")),
+                 "--root", str(root), "reset", "--run", args.run]
         done: List[Dict[str, object]] = []
         code = 0
         for n in range(1, attempts + 1):

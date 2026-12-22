@@ -76,7 +76,7 @@ three. The stored numbers are the attempts that really ran and the ones that rea
 replay that cannot be built) is not stored: it stays a candidate and goes under `blocked`.
 
 **A web flow.** Read the candidate in `candidates/web-$FLOW.json`, the flow in `flows.json` and its spec. Repeat the flow
-(for a flow above `observe` add `--reset-between`, so each attempt starts from the clean state the bar asks for: the script resets the sandbox before every attempt after the first, and that removes every tool container of the run, which the orchestrator owns; it holds `scanner.lock` from before the first reset to the end of the last attempt, so a scanner cannot start in between (it exits 4, naming `pw-project-reset`), and it refuses with exit 4 and resets nothing while a heavy scanner of the run holds `scanner.lock`, so then wait for the scanner to end and run it again, or report that you could not verify from a clean state, and never verify a flow above `observe` without the reset; a flow at `observe` needs no flag) and read the reports into a scratch file, never into
+(for a flow above `observe` add `--reset-between`, so each attempt starts from the clean state the bar asks for: the script resets the sandbox before every attempt after the first, and that removes every tool container of the run, which the orchestrator owns; it holds `scanner.lock` from before the first reset to the end of the last attempt, so a scanner cannot start in between (it exits 4, naming `pw-project-reset`), and it refuses with exit 4 and resets nothing while a heavy scanner of the run holds `scanner.lock`, so then wait for the scanner to end and run it again, or report that you could not verify from a clean state, and never verify a flow above `observe` without the reset; when the script warns that `--reset-between` has nothing to reset (the run has no sandbox), the attempts did not start from a clean state, so report that you could not verify from a clean state and confirm nothing; a flow at `observe` needs no flag) and read the reports into a scratch file, never into
 `candidates/`:
 
 ```bash
@@ -149,11 +149,13 @@ python3 "$SKILLS/api-qa/scripts/api_results.py" --root "$ROOT" candidates --run 
   The example reads a Schemathesis run; use `--tool cats` when the argv is a `cats` command. Exit 5 (no output could be read) is a tool problem, not a
   reproduction.
 
-  A seeded `schemathesis` replay also prints `verdict`, `counts_as_attempt` and `failure_recorded`. When `counts_as_attempt` is `false` (the verdict is
-  `inconclusive: rate limited`, a quarter or more of the answers were 429, or `inconclusive: no answer recorded`, the run recorded no
-  response at all: connection refused, or cut short) the attempt is not counted in `--attempts`, as a reproduction or as a
-  non-reproduction: the target refused the replay. Run it again once, alone and after a pause; when it is inconclusive again report the
-  candidate under `blocked` with that reason. Never store a "0 of N" that includes such an attempt.
+  A seeded `schemathesis` replay also prints `verdict`, `counts_as_attempt` and `failure_recorded`. A seeded replay that prints no `verdict` and no
+  `counts_as_attempt` is not an attempt either: read nothing into it, and report the candidate under `blocked`. When `counts_as_attempt` is `false` the
+  attempt is not counted in `--attempts`, as a reproduction or as a non-reproduction, and the verdict says which of two cases it was:
+  `inconclusive: rate limited` (a quarter or more of the answers were 429: the target slowed the replay down) or `inconclusive: no answer recorded`
+  (the run recorded no response at all: connection refused, or cut short; nothing is known about what the target would have answered, so do not say it
+  refused). Run it again once, alone and after a pause; when it is inconclusive again report the candidate under `blocked` with that reason. Never store
+  a "0 of N" that includes such an attempt.
 
 - A role-matrix candidate (it has a `cell`; `bola`, `bfla` or `ignored-auth` from `role_matrix.py run`) also has an `argv` replay, and it is
   `role_matrix.py check`: it sends the actor's request and the owner's again, and a write cell carries `--writes`. A write cell has an

@@ -1637,6 +1637,20 @@ class FixRoundDocs(unittest.TestCase):                                         #
         self.assertIn('"unknown"', ios)                                                  # hop_alive of a Mac that did not answer
         self.assertIn("a Mac with no `nc`", ios)
 
+    def test_the_verifier_names_the_two_inconclusive_causes_and_the_no_sandbox_case(self):
+        verifier = " ".join((PLUGIN / "agents/verifier.md").read_text(encoding="utf-8").split())
+        self.assertIn("`inconclusive: rate limited` (a quarter or more of the answers were 429", verifier)
+        self.assertIn("`inconclusive: no answer recorded`", verifier)
+        self.assertIn("so do not say it refused", verifier)                           # no answer is not a refusal
+        self.assertNotIn("the target refused the replay", verifier)
+        self.assertIn("prints no `verdict` and no `counts_as_attempt` is not an attempt", verifier)
+        self.assertIn("has nothing to reset (the run has no sandbox), the attempts did not start from a clean state, so report that you could not verify from a clean state and confirm nothing", verifier)
+        no_spec = " ".join((PLUGIN / "skills/api-qa/references/no-spec.md").read_text(encoding="utf-8").split())
+        self.assertIn("A catch-all route (`[...slug]`, `{slug*}`) is drafted as a single path segment `{slug}`, so the matrix tests only one-segment paths", no_spec)
+        learnings = (PLUGIN / "LEARNINGS.md").read_text(encoding="utf-8")
+        self.assertIn("releases it on every exit path", learnings)
+        self.assertNotIn("it first probes `scanner.lock`", learnings)
+
     def test_prepare_android_is_said_to_run_once_before_the_emulator_is_up(self):
         text = (self.DEEP / "references/remote.md").read_text(encoding="utf-8")
         self.assertIn("Run it before `device.py up`, once", text)
