@@ -260,7 +260,7 @@ class FixtureBehaviour(unittest.TestCase):
             {"oracle": "pageerror", "message": "boom"},
             {"oracle": "http-5xx", "method": "POST", "path": "/api/cart", "status": 503},
             {"oracle": "request-failed", "method": "GET", "origin": "https://redirect.example.net", "path": "/y",
-             "error": "net::ERR_NAME_NOT_RESOLVED"}])
+             "error": "net::ERR_NAME_NOT_RESOLVED", "navigation": False}])           # gap 43: the oracle says whether the request was a navigation
         self.assertEqual(out["hookedContextPages"], "function")
 
     def test_api_requests_are_refused_at_run_time(self):                        # Ruling T8-c1
