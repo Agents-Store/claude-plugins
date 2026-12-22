@@ -2358,6 +2358,28 @@ class Pull(RemoteBase):
             self.assertNotIn("role-tokens", source)
             self.assertNotIn("rglob(", source)
 
+    def test_the_hop_scripts_leave_authorized_keys_at_0600_and_replace_a_symlink_by_a_file(self):          # addendum 11: what leases.md and ios-mac.md say
+        marker = "deepqa-hop-20261220-000000-aaaa-lease"
+        line = 'restrict,port-forwarding,permitopen="127.0.0.1:41001",command="/bin/false" ssh-ed25519 AAAAdemo %s' % marker
+        for label, script, data in (("authorize", remote._HOP_AUTHORIZE_SCRIPT, line + "\n"), ("revoke", remote._HOP_REVOKE_SCRIPT, "")):
+            with self.subTest(label):
+                home = Path(tempfile.mkdtemp(prefix="deep-qa-hop-home-"))
+                self.addCleanup(shutil.rmtree, str(home), True)
+                (home / ".ssh").mkdir()
+                elsewhere = home / "keys-elsewhere"
+                elsewhere.write_text("ssh-ed25519 AAAAother other\n%s\n" % line.replace("AAAAdemo", "AAAAold"))
+                os.chmod(str(elsewhere), 0o644)
+                os.symlink(str(elsewhere), str(home / ".ssh/authorized_keys"))
+                done = subprocess.run(["/bin/bash", "-c", script, "_", marker], input=data, capture_output=True, text=True, timeout=60, cwd="/",
+                                      env={"HOME": str(home), "PATH": "/usr/local/bin:/usr/bin:/bin"})
+                self.assertEqual(done.returncode, 0, done.stderr)
+                target = home / ".ssh/authorized_keys"
+                self.assertFalse(target.is_symlink())
+                self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
+                self.assertIn("ssh-ed25519 AAAAother other", target.read_text())                              # every other line stays
+                self.assertEqual(sum(1 for text in target.read_text().splitlines() if text.endswith(marker)), 1 if label == "authorize" else 0)
+                self.assertIn("AAAAold", elsewhere.read_text())                                                # the file the link pointed at is not rewritten
+
     def test_the_names_the_summary_lists_come_from_the_machine_only_when_they_are_below_the_run_folder(self):
         run, folder = self.make_remote_run()
         self.web_project(folder)

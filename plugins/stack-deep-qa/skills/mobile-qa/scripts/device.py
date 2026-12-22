@@ -447,7 +447,10 @@ def cmd_status(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
         info["simulator_state"] = mine[0].state if mine else "unknown"
         info["adb_state"] = "none (an iOS simulator has no adb)"
         if dev.hop is not None:
-            info["hop_alive"] = macssh.hop_alive(host, args.run, environ, config)
+            try:
+                info["hop_alive"] = macssh.hop_alive(host, args.run, environ, config)
+            except Stop:
+                info["hop_alive"] = "unknown"                       # the Mac did not answer: that is not "the hop is down", and `status` still shows the rest
     elif dev.backend == "remote-kvm" and not kvm.tunnel_alive(dev.tunnels):
         info["adb_state"] = "tunnel-down"
     else:

@@ -585,14 +585,17 @@ def hop_down(root: Path, run_id: str, host: kvm.Host, lease_id: str, remote_run:
 
 
 def hop_up(root: Path, run_id: str, host: kvm.Host, rec: Mapping[str, Any], remote_run: str, ports: Sequence[int], environ: Mapping[str, str], config: Optional[str] = None) -> None:
-    """Make the Mac dial the Docker host `rec` and forward `ports` to its loopback. Order: the Mac looks at the lease's ssh port (exit 4 "the Mac cannot reach the Docker host's ssh port", nothing authorized); the Mac makes its key; `remote.authorize_hop` puts the
+    """Make the Mac dial the Docker host `rec` and forward `ports` to its loopback. Order: the Mac looks at the lease's ssh port (exit 4 "the Mac cannot reach the Docker host's ssh port", nothing authorized; a Mac with no `nc` is named); the lease's host keys are read first (none known is exit 4 before anything is made); the Mac makes its key; `remote.authorize_hop` puts the
     public half on the lease; the host key, address and login go into the Mac's folder; one `ssh -N -f` starts on the Mac; every port must listen on the Mac's loopback only. Any later failure takes it all away again (`hop_down`) and is raised."""
     if not ports:
         raise Stop(4, "there is no sandbox port to reach")
     facts = lease.ssh_facts(rec, environ, root)
+    keys = lease_host_keys(facts["known_hosts"], facts["address"])   # read here, before the Mac makes a key and before anything is authorized: a lease with no known host key leaves nothing to clean up
     code, _out = remote_script(host, hop_reach_script(facts["address"]), environ, HOP_REACH_S + 30.0, config)
     if code == 255:
         raise ssh_failure("the Mac's look at the Docker host's ssh port", code)
+    if code == 127:
+        raise Stop(4, "the Mac has no `nc` to look at the Docker host's ssh port: install it (it ships with macOS) or put it on the Mac's PATH")
     if code != 0:
         raise Stop(4, "the Mac cannot reach the Docker host's ssh port")
     code, out = remote_script(host, hop_keygen_script(run_id), environ, SSH_TIMEOUT_S, config)
@@ -603,11 +606,9 @@ def hop_up(root: Path, run_id: str, host: kvm.Host, rec: Mapping[str, Any], remo
     except Stop:
         _clean_hop(root, run_id, host, str(rec["id"]), remote_run, environ, config, authorized=False)
         raise Stop(4, "the Mac made no usable ed25519 key") from None
-    authorized = False
+    authorized = True                                                # set before the call: an authorize that failed after the line landed (the answer was lost) is still taken away, and `revoke-hop` with no line is a no-op
     try:
         remote_mod.authorize_hop(Path(root), rec, environ, remote_run, list(ports), blob)
-        authorized = True
-        keys = lease_host_keys(facts["known_hosts"], facts["address"])
         code, _out = remote_script(host, hop_target_script(run_id, facts["address"], facts["user"], keys), environ, SSH_TIMEOUT_S, config)
         if code != 0:
             raise ssh_failure("putting the Docker host's host key on the Mac", code)

@@ -1627,6 +1627,16 @@ class ResetBetweenDocs(unittest.TestCase):                                   # p
 class FixRoundDocs(unittest.TestCase):                                         # plan 6, task 11 fix T9: sentences a later edit must not drop
     DEEP = PLUGIN / "skills/deep-qa"
 
+    def test_the_hop_docs_say_what_the_authorized_keys_scripts_leave_and_what_a_listener_reaches(self):
+        for doc in (self.DEEP / "references/leases.md", PLUGIN / "skills/mobile-qa/references/ios-mac.md"):
+            text = doc.read_text(encoding="utf-8")
+            self.assertIn("mode 0600", text, doc)
+            self.assertIn("replaced by a regular file", text, doc)
+            self.assertIn("never to a new place on the lease", text, doc)
+        ios = (PLUGIN / "skills/mobile-qa/references/ios-mac.md").read_text(encoding="utf-8")
+        self.assertIn('"unknown"', ios)                                                  # hop_alive of a Mac that did not answer
+        self.assertIn("a Mac with no `nc`", ios)
+
     def test_prepare_android_is_said_to_run_once_before_the_emulator_is_up(self):
         text = (self.DEEP / "references/remote.md").read_text(encoding="utf-8")
         self.assertIn("Run it before `device.py up`, once", text)
