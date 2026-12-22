@@ -2932,7 +2932,8 @@ def install_with_requirements(name: str, lock: dict, environ: Mapping[str, str],
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="provision.py", description="Install, check and locate the pinned tools.")
     sub = parser.add_subparsers(dest="command", required=True)
-    st = sub.add_parser("status", help="what is installed, per pinned tool")
+    status_help = "what is installed, per pinned tool (a tool with several executables lists them: `which --tool T --bin NAME` prints where one is)"
+    st = sub.add_parser("status", help=status_help, description=status_help)
     st.add_argument("--surface", help="only the tools of one surface (web, api, security)")
     st.add_argument("--json", action="store_true", help="print deep-qa/provision-status@1")
     ins = sub.add_parser("install", help="install one pinned tool; without --yes only lists what it would fetch",

@@ -126,6 +126,8 @@ A spec follows these rules; `pw_project.py test` refuses a spec that breaks the 
   `process.env.NAME`.
 - It states what must be true with `expect`. It never weakens an assertion to make a test pass: a failing `expect` is a
   bug report against the app.
+- It cannot call the API. A flow that needs a live object (an order to cancel) gets it from `api_cmd.py hurl` before the spec runs; the address that Hurl captures is in `.deep-qa/runs/<run>/api/hurl/<n>/store/`, and the spec reads it from there.
+- A stored finding stays linked to its flow: the finding carries the flow id, and the flow carries the finding through its `--result` (`flows.py set --flow "$FLOW" --status failed --result "<finding id>"`: an id and a status word, never page text).
 
 ## Run, read, heal
 

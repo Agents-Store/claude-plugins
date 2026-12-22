@@ -9,6 +9,7 @@ RUN=<run id>
 python3 skills/mcp-qa/scripts/mcp_probe.py run --run "$RUN" --class command-injection --tool run_command --param command
 python3 skills/mcp-qa/scripts/mcp_probe.py run --run "$RUN" --class ssrf --tool fetch_url --param url --dry-run
 python3 skills/mcp-qa/scripts/mcp_probe.py run --run "$RUN" --class dns-rebinding
+python3 skills/mcp-qa/scripts/mcp_probe.py run --run "$RUN" --class dns-rebinding --role alice
 python3 skills/mcp-qa/scripts/mcp_probe.py permissions --run "$RUN"
 python3 skills/mcp-qa/scripts/mcp_results.py candidates --run "$RUN" --dir ".deep-qa/runs/$RUN/mcp"
 ```

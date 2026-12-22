@@ -15,7 +15,7 @@ Inventory first, then the static reads, then the probes, then conformance. Nothi
 
 | Step | Script | Class | What it does |
 |---|---|---|---|
-| 1 up | `mcp_cmd.py up` | `mutate` | starts the stdio server behind `mcp-proxy` in the target runner, or finds the published URL of an http service |
+| 1 up | `mcp_cmd.py up` | `mutate` | starts the stdio server behind `mcp-proxy` in the target runner, or finds the loopback URL of an http service, a port of the run's sandbox |
 | 2 inventory | `mcp_cmd.py inventory` | `observe` | `initialize`, then the lists of tools, resources, templates and prompts, one era pinned |
 | 3 lint | `mcp_lint.py scan` | none | rules P1 to P12 over the inventory: candidates `description-lint` and `rug-pull` |
 | 4 baseline | `mcp_baseline.py` | none | the human-approved listing that the rug-pull rule compares with |
@@ -82,7 +82,8 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/mcp_cmd.py" call --run "$RUN" --role qa-use
 python3 "${CLAUDE_SKILL_DIR}/scripts/mcp_cmd.py" down --run "$RUN"
 ```
 
-- An `http` target needs the sandbox up first (`sandbox.py up`); `up` then only finds the published loopback URL. A stdio target does not need the sandbox.
+- An `http` target needs the sandbox up first (`sandbox.py up`); `up` then only finds the loopback URL of a port of the run's sandbox. A stdio target does not need the sandbox.
+- **`call --args-json`** is a JSON object of at most 65536 characters, and the command line it travels on refuses `; | & < > $ ( )`, a backtick and a line break in it (exit 2). To send text that holds one of them, such as HTML, write the character as a JSON escape (`\u003cb\u003e` for `<b>`): the server receives the characters and the command line never holds them. There is no file argument, so a body that does not fit is not sent.
 - **Two eras.** A server speaks the legacy wire (every revision up to 2025-11-25), the modern one (2026-07-28), or both. `inventory` asks `initialize` once with `auto`, reads the version of the answer and pins that era
   for every later call. A modern client against a legacy server fails and that is not a defect: the run is `failed` with an `era_mismatch` hint, nothing is written as the server's inventory, and the next step is
   `mcp_cmd.py down`, then `up --upstream modern` (or `legacy`), then the inventory again. Nothing restarts by itself. [eras](references/eras.md) has the rules.

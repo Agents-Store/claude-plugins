@@ -69,6 +69,15 @@ file must live inside the project (a file elsewhere is refused with exit 2: copy
 - The path after `{{base_url}}` follows the scope's path rule: no `.` or `..` segment, no `%2e`, `%2f`, `%5c` or `%25`, no `;`.
 - A refused file ends the command with exit 4 before anything runs.
 
+## Writing a flow
+
+- **The gate reads lines; it does not parse Hurl.** A file that passes the gate can still be a parse error for Hurl itself (exit 2 when it runs, nothing sent). Check a new file by hand before its first run: sections in the order above, one request line
+  per request, a response line after every request that has asserts or captures.
+- **A failed assert ends the file.** Hurl stops at the first failure: no later request is sent, and no cleanup request (the `DELETE` at the end of a flow that created an object) runs, so an object that the flow made stays in the sandbox.
+- **A flow gets two variables: `base_url` and `token`.** There is no `--var` option, and the gate refuses any other variable in a request line; a value a later request needs comes from `[Captures]`.
+- **A wrong credential is tested with a captured, non-secret value.** A header value must be a `{{name}}` reference, so a literal bad token is refused. Capture something the app returned that is no secret (an id, a name) and send it as the credential:
+  `[Captures]` `wrong: jsonpath "$.id"`, then `Authorization: Bearer {{wrong}}`. The real token, the one of another role included, is never typed into a file.
+
 ## Every flag `api_cmd.py` passes
 
 | Flag | Meaning | Source |

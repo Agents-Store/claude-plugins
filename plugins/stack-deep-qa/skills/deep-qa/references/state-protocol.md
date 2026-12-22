@@ -45,7 +45,7 @@ so the human may commit `scope.yml` and nothing else leaves the machine through 
 
 ## plan.json
 
-Created by `state.py new-run`, changed by `plan add` and `plan set`, closed by `end-run`. Task ids are
+Created by `state.py new-run`, changed by `plan add` and `plan set`, read by `plan show`, closed by `end-run`. The three plan subcommands are `plan add --run R --surface S --title T` (it prints the task id), `plan set --run R --task ID --status S [--reason TEXT]` (`--run`, `--task` and `--status` are all required) and `plan show --run R`. Task ids are
 `t01`, `t02`, and so on, in the order they were added. `plan set` replaces the reason (omitting `--reason` clears it). `ended_at` appears after `end-run`. A run is
 unfinished (and `resume` offers it) while it has no `ended_at` and has no tasks or a task that is
 `pending` or `running`.

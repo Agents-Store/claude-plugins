@@ -179,7 +179,7 @@ python3 "${CLAUDE_SKILL_DIR}/../mobile-qa/scripts/build_app.py" build-ios-simula
 
    For a `telegram` task the sandbox is where the record-mode relay joins the bot's Compose project: `tg_relay.py up --mode record`, then `sandbox.py up` with the override file it wrote, then `tg_relay.py attach`
    (the commands are in [telegram-qa](../telegram-qa/SKILL.md), layer 2; the relay is the one container with a route out, and it forwards test paths only). For an `mcp` task with a stdio target the sandbox is not needed:
-   `mcp_cmd.py up` starts the server behind the stdio bridge in the target runner (step 7a); an `http` target is the sandbox's published port.
+   `mcp_cmd.py up` starts the server behind the stdio bridge in the target runner (step 7a); an `http` target is a port of the run's sandbox.
 
 6. **Model and exploration.** Fill the app model from the source, then let the explorers map the surfaces and write
    flows ([app-model](references/app-model.md)). For an Android app the model also takes the manifest (`import-android-manifest`, the merged one of a build when there is one) and each screen's view hierarchy; its

@@ -59,6 +59,12 @@ The tokens a login made are not here: they live in `runs/<run>/secrets/role-toke
 
 ## Order of work
 
+The API surface is a task of the run's plan; the orchestrator adds it before the first tool runs, and `plan set` closes it:
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/state.py" plan add --run "$RUN" --surface api --title "Check the API surface"
+```
+
 1. **Spec.** Use the app's own OpenAPI file, or the path where the app serves it (`--spec-path`). Without one, build a
    draft from a HAR the web exploration recorded: see [no-spec](references/no-spec.md). A mobile app's own API is the same: on Android
    `traffic_cmd.py capture` records what the app sends through a proxy that lets only the scope's `backends` through, and `traffic_cmd.py openapi` draws the draft

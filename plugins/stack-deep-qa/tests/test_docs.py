@@ -7,6 +7,8 @@ import json
 import pathlib
 import re
 import shlex
+import subprocess
+import sys
 import unittest
 from typing import Iterator, List, Optional, Tuple
 
@@ -1650,6 +1652,40 @@ class FixRoundDocs(unittest.TestCase):                                         #
         learnings = (PLUGIN / "LEARNINGS.md").read_text(encoding="utf-8")
         self.assertIn("releases it on every exit path", learnings)
         self.assertNotIn("it first probes `scanner.lock`", learnings)
+
+    def test_the_docs_sweep_of_the_fix_round_is_in_place(self):                      # plan 6, task 11 fix T9: each sentence names the gap it closes
+        skills = PLUGIN / "skills"
+        text = {name: flat(skills / name) for name in (
+            "mcp-qa/SKILL.md", "cli-qa/SKILL.md", "api-qa/SKILL.md", "web-qa/SKILL.md", "api-qa/references/hurl.md", "web-qa/references/flows-and-specs.md",
+            "deep-qa/references/leases.md", "deep-qa/references/remote.md", "deep-qa/references/state-protocol.md", "mcp-qa/references/probes.md", "deep-qa/SKILL.md",
+            "examples/references/scenarios/web-and-api-run.md")}
+        self.assertIn("`; | & < > $ ( )`, a backtick and a line break", text["mcp-qa/SKILL.md"])                               # 15
+        self.assertIn("`\\u003cb\\u003e`", text["mcp-qa/SKILL.md"])
+        self.assertIn("There is no file argument", text["mcp-qa/SKILL.md"])
+        self.assertIn("at most **64 words of at most 1024 characters each**", text["cli-qa/SKILL.md"])                          # 23
+        self.assertIn("state.py\" plan add --run \"$RUN\" --surface api", text["api-qa/SKILL.md"])                              # 37
+        self.assertIn("It cannot call the API", text["web-qa/SKILL.md"])                                                       # 75
+        self.assertIn("api/hurl/<n>/store/", text["web-qa/SKILL.md"])
+        self.assertIn("A stored finding stays linked to its flow", text["web-qa/SKILL.md"])                                    # 76
+        self.assertIn("--result", text["web-qa/SKILL.md"])
+        for needle in ("The gate reads lines; it does not parse Hurl", "A failed assert ends the file", "no cleanup request", "`base_url` and `token`",
+                       "A wrong credential is tested with a captured, non-secret value"):                                         # 77, 51, 35
+            self.assertIn(needle, text["api-qa/references/hurl.md"])
+        for needle in ("What a spec may not contain", "Imports are the deep-qa fixture only", "No `request` fixture", "No `newContext`"):      # 45
+            self.assertIn(needle, text["web-qa/references/flows-and-specs.md"])
+        self.assertIn("see the lease offer", text["deep-qa/references/leases.md"])                                              # 3(e)
+        self.assertIn("--args-json '{\"text\":\"hello\"}'", text["deep-qa/references/remote.md"])                                  # 72
+        self.assertIn("`plan set --run R --task ID --status S", text["deep-qa/references/state-protocol.md"])                    # R3
+        self.assertIn("`plan show --run R`", text["deep-qa/references/state-protocol.md"])
+        self.assertIn("--class dns-rebinding --role alice", (skills / "mcp-qa/references/probes.md").read_text(encoding="utf-8"))   # 14
+        self.assertIn("an `http` target is a port of the run's sandbox", text["deep-qa/SKILL.md"])                              # 3(f)
+        self.assertNotIn("an `http` target is the sandbox's published port", text["deep-qa/SKILL.md"])
+        self.assertIn("a port of the run's sandbox", text["mcp-qa/SKILL.md"])
+        self.assertNotIn("published loopback URL", text["mcp-qa/SKILL.md"])
+        self.assertIn("--target \"$BASE\"", text["examples/references/scenarios/web-and-api-run.md"])                             # 27: the scenario shows the tool and its folder
+        self.assertIn("api/hurl/1", text["examples/references/scenarios/web-and-api-run.md"])
+        done = subprocess.run([sys.executable, "-B", str(PLUGIN / "skills/deep-qa/scripts/provision.py"), "status", "--help"], capture_output=True, text=True, timeout=60)
+        self.assertIn("which --tool T --bin NAME", " ".join(done.stdout.split()))                                               # 5: in `status --help`
 
     def test_prepare_android_is_said_to_run_once_before_the_emulator_is_up(self):
         text = (self.DEEP / "references/remote.md").read_text(encoding="utf-8")

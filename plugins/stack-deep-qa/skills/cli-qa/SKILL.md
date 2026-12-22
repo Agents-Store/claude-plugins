@@ -95,6 +95,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/cli_results.py" --root . candidates --run "
 
 - `--input` says what the words are: `benign`, `malformed` or `unknown` (the default). The distinction matters: a stack trace after a bad argument is expected behaviour, and only a benign input makes it an oracle.
   `--stdin FILE` hands a file of the project to the program (at most 1 MiB, never a file under `.deep-qa/`).
+- A command is at most **64 words of at most 1024 characters each** (no NUL); a longer one is refused with exit 2, so send a long input through `--stdin` and not as a word.
 - A signature is a candidate only after **two clean-state runs** of the same command: a suspicious command is run again in a fresh container (`--repeat`, default 2). Seen once is `other`; not reproduced is `other`.
 - The oracles are `crash`, `hang`, `happy-path-nonzero`, `stack-trace`, `hostile-output`, `flag-drift` and `fuzz-crash` (and `tui-crash`, `tui-snapshot-diff`); SIGKILL, SIGTERM, SIGINT, SIGHUP and SIGPIPE are how a
   program is stopped, not defects. `hostile-output` that only echoes what the input carried is informational and never a candidate. [oracles](references/oracles.md) has the table, the exit-code range
