@@ -903,6 +903,17 @@ class Rerunning(Running):
         self.assertEqual(self.rows(cell=cell)[0]["outcome"], "ok")
         self.assertEqual(self.candidates(), [])
 
+    def test_a_rate_limited_rerun_over_a_row_that_judged_nothing_keeps_that_row_and_adds_last_attempt(self):    # T3 minor: the intended merge
+        limited = {"cell": "M-00000001", "outcome": "inconclusive", "reason": role_matrix.RATE_LIMITED_REASON}
+        for earlier in ({"cell": "M-00000001", "outcome": "skipped", "reason": "write cells need --writes"},
+                        {"cell": "M-00000001", "outcome": "blocked", "reason": "the guard refused the class"},
+                        {"cell": "M-00000001", "outcome": "inconclusive", "reason": "the owner's own request did not succeed"}):
+            row = role_matrix._merge_rows([earlier], {"M-00000001": limited})["M-00000001"]
+            self.assertEqual((row["outcome"], row["reason"]), (earlier["outcome"], earlier["reason"]), earlier)    # the earlier row stays
+            self.assertEqual(row["last_attempt"], {"outcome": "inconclusive", "reason": role_matrix.RATE_LIMITED_REASON})
+        row = role_matrix._merge_rows([], {"M-00000001": limited})["M-00000001"]                                  # a cell with no earlier row takes it
+        self.assertEqual(row, limited)
+
     def test_a_rerun_whose_owner_was_rate_limited_keeps_the_result_too(self):
         cell = self.leak_cell()
         self.seed_owners()

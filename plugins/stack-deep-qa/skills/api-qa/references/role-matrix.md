@@ -99,7 +99,10 @@ no `--role` and no secrets file.
   replaced only by a real judgement (`ok`, `leak`, `inconclusive`). A rerun that sent nothing (`skipped`: no `--writes`, off the
   sandbox), was refused (`blocked`), got no response (`failed`) or was rate-limited by the target (an `inconclusive` with the
   "rate-limited" reason, from the actor, the owner or the existence read) keeps the earlier row and candidate and adds `last_attempt` to the
-  row. A run that ends early (a failed reset, an error, Ctrl-C) still writes the rows it judged and an `error` note.
+  row. That holds for every earlier row, a `leak` and an `ok` as well as one that judged nothing: a rate-limited rerun over an earlier
+  `skipped`, `blocked` or other `inconclusive` row keeps that row as it was (the cell still counts under the earlier outcome, for example
+  as `skipped`) and records the rate-limited answer only in `last_attempt`. That is intended: a refusal by a rate limit says nothing about
+  access, so it never replaces what an earlier run found or left unjudged. A run that ends early (a failed reset, an error, Ctrl-C) still writes the rows it judged and an `error` note.
 - **Ledger.** Every run writes a note `{"scanner": "role-matrix", "status", "exit", "results", "seconds"}` (`results` is the number of
   candidates), with `error` when it did not run to its end; the guard's codes give the same outcomes as the scanners.
 

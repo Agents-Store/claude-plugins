@@ -665,7 +665,7 @@ def judge_write(cell: Mapping[str, Any], status: int, existence: Optional[int], 
         return "leak", ""
     if status >= 500:
         return "inconclusive", "the target answered HTTP %d: a server error is no denial, so this cell cannot be judged" % status
-    if (needs_body or no_body) and status in REJECTED:
+    if no_body and status in REJECTED:                  # `needs_body` is `no_body` and a body the operation takes: it only picks the wording
         if needs_body:
             return "inconclusive", ("the request was rejected as invalid (HTTP %d) before access could be judged: give a body with "
                                     "`--body`" % status)
