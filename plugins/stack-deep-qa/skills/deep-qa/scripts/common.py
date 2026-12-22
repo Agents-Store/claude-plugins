@@ -280,11 +280,15 @@ def read_logins(run_dir: Path) -> Dict[str, Dict[str, Any]]:
 
 def write_login(run_dir: Path, role: str, recipe: Mapping[str, Any]) -> None:
     """Record how `role` logs in (`recipe`: the path, field names, token field, scheme and where; names only) in the run's `api/logins.json`."""
-    logins = read_logins(run_dir)
-    logins[role] = dict(recipe)
     path = logins_path(run_dir)
     os.makedirs(str(path.parent), exist_ok=True)
-    write_json_atomic(path, {"schema": LOGINS_SCHEMA, "roles": logins})
+    folder = secrets_dir(run_dir)
+    os.makedirs(str(folder), mode=0o700, exist_ok=True)
+    import locking
+    with locking.locked(role_tokens_path(run_dir), 10.0):          # the store's own lock: two logins at once keep each other's recipe
+        logins = read_logins(run_dir)
+        logins[role] = dict(recipe)
+        write_json_atomic(path, {"schema": LOGINS_SCHEMA, "roles": logins})
 
 
 def valid_scheme(word: object) -> bool:

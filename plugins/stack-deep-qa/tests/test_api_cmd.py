@@ -1783,6 +1783,37 @@ class Login(LoginBase):
         self.assertEqual(self.kept_anywhere(refresh, out), [])
         self.assertEqual(self.kept_anywhere(token, out), [])
 
+    def test_two_roles_that_name_the_same_token_variable_are_refused_before_anything_runs(self):       # fix round 1
+        scope = self.root / ".deep-qa/scope.yml"
+        scope.write_text(scope.read_text().replace("token: ${QA_BOB_TOKEN}", "token: ${QA_ALICE_TOKEN}"), encoding="utf-8")
+        rc, out = self.login()
+        self.assertEqual(rc, 2)
+        message = sys.stderr.getvalue()
+        for word in ("alice", "bob", "QA_ALICE_TOKEN"):                                        # both roles and the variable, by name
+            self.assertIn(word, message)
+        for value in list(LOGIN_ENV.values()) + list(self.tokens.values()):
+            self.assertNotIn(value, message + out)
+        self.assertEqual(self.guard_runs(), [])                                                 # nothing was sent
+        self.assertFalse(self.store.exists())
+        self.assertFalse((self.run_dir / "api/logins.json").exists())
+
+    def test_login_recipes_written_at_the_same_time_all_stay(self):                              # fix round 1
+        import common
+        import threading
+        roles = ["r%02d" % n for n in range(24)]
+        gate = threading.Barrier(len(roles))
+
+        def write(role):
+            gate.wait()
+            for turn in range(6):
+                common.write_login(self.run_dir, role, {"path": "/l", "fields": ["email"], "token_field": "token", "scheme": "Bearer", "turn": turn})
+        threads = [threading.Thread(target=write, args=(role,)) for role in roles]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(sorted(common.read_logins(self.run_dir)), roles)
+
     def test_no_output_ledger_log_or_invocation_file_holds_the_token_or_the_password_even_when_the_app_echoes_the_password_in_a_401_body(self):
         self.status = 401
         rc, out = self.login()

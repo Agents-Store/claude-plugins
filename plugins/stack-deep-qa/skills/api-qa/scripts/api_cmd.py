@@ -949,6 +949,11 @@ def _login_role(args: argparse.Namespace, root: Path, environ: Mapping[str, str]
     if found is None:
         raise Stop(2, "role %s has no token key: add token: ${VAR} to it in scope.yml (the login stores its token under that name)" % role)
     var = found.group(1)
+    for other in scope.roles:                                      # one variable, one role: a second login would overwrite the first one's token
+        other_ref = other.get("token")
+        if other.get("name") != role and isinstance(other_ref, str) and other_ref == reference:
+            raise Stop(2, "roles %s and %s both keep their token in ${%s}: give each role its own token variable in scope.yml (a login stores one token per variable)"
+                       % (role, plain_text(str(other.get("name")), 60), var))
     body = _login_fields(scope, role, fields, environ)
     if environ.get(var):
         _warn("%s is set in the environment: it wins over the token this login stores for role %s" % (var, role))
