@@ -1139,8 +1139,19 @@ class ExecJson(RemoteBase):
             (self.home / "probe.txt").write_text(document)
             done = self.exec_("cat", str(self.home / "probe.txt"))
             self.assertEqual(done.returncode, 0, done.stderr)
-            self.assertNotIn(secret, done.stdout, (index, done.stdout))
-            self.assertTrue(done.stdout.endswith("\nplain\n"), (index, done.stdout))
+            self.assertNotIn(secret, done.stdout, (index, done.stdout))                    # a continued line that opens a bracket hides what follows (fix round 2)
+
+    def test_a_state_that_may_differ_from_the_base_hides_the_rest_of_the_output_under_exec(self):          # fix round 2 of T5b
+        for index, (document, marker) in enumerate((
+                ("{\ntoken: abc\\\n  it's\nsecret: [ ' ]\nhunter2hunter2\n", "hunter2hunter2"),
+                ("TOKEN=\\\n{\n] \"\nsecret = { \"\n]]\nhunter2hunter2\n", "hunter2hunter2"),
+                ("api_keys: [ Zq0x646Y\n] 'Zq1x871Y\napi_keys: [ it's ]Zq2x517Y\nname: Zq6x444Y\n", "Zq6x444Y"),
+                ("secret = {\n  { \"pw\": \"Zq3x159Y\" }\n]  \"Zq4x921Y\nsecret = [ \" ]Zq7x711Y\n  pw: Zq8x508Y\n", "Zq8x508Y"),
+                ("Authorization: Bearer abc123abc123\\\n#fff hunter2hunter2\n", "hunter2hunter2"))):
+            (self.home / "probe.txt").write_text(document)
+            done = self.exec_("cat", str(self.home / "probe.txt"))
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertNotIn(marker, done.stdout, (index, done.stdout))
 
     def test_a_known_number_inside_a_secret_named_array_keeps_the_array_open_under_exec(self):               # re-review of T5, M-A
         state.init_state(self.root)

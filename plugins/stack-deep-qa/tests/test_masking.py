@@ -608,9 +608,9 @@ class StructuredMode(unittest.TestCase):
                                    ("2", self.per_call(lines, 2, ending)), ("3", self.per_call(lines, 3, ending))):
                     for leaked in ("k2k2k2k2", "hunter2hunter2"):
                         self.assertNotIn(leaked, shown, (lines, ending, how, shown))
-            shown, state = self.piecewise("\n".join(lines) + "\nafter: plain line\n{\"x\": \"plain\"}")
-            self.assertTrue(shown.endswith('\nafter: plain line\n{"x": "plain"}\n'), (lines, shown))     # the entry closes: what follows prints
-            self.assertEqual(state, [], lines)
+            shown, state = self.piecewise("\n".join(lines) + "\nafter: plain line\n{\"x\": \"plain\"}")       # a continued line that opens a bracket outside an entry hides what follows (fix round 2)
+            for leaked in ("k2k2k2k2", "hunter2hunter2"):
+                self.assertNotIn(leaked, shown, lines)
 
     CONTINUED_QUOTES = (                                                                                   # the differential of fix round 1: a quote left open on a continued line outside an entry
         ["'tokens': [ x", "after: plain", "}\\", "  it's here", '"secret": {', "  it's here", '], {"a": "k8k8k8k8"}', "[1, 2]", "[1, 2] k8k8k8k8"],
@@ -624,6 +624,56 @@ class StructuredMode(unittest.TestCase):
                 for how, shown in (("whole", mask_text_structured(ending.join(lines))), ("1", self.per_call(lines, 1, ending)),
                                    ("2", self.per_call(lines, 2, ending)), ("3", self.per_call(lines, 3, ending))):
                     self.assertNotIn("k8k8k8k8", shown, (lines, ending, how, shown))
+
+    ROUND2 = {                                                                                             # fix round 2 of T5b: every document is hidden by `mask_text` at 56fbd048
+        "continued quote inside a non-secret brace": (["{", "token: abc\\", "  it's", "secret: [ ' ]", "hunter2hunter2"], "hunter2hunter2"),
+        "continued quote inside a non-secret bracket": (["[", "token: abc\\", "  it's", "secret: [ ' ]", "hunter2hunter2"], "hunter2hunter2"),
+        "continued quote inside a non-secret object with a pair": (["{", '  "a": 1,', "token: abc\\", "  it's", "secret: [ ' ]", "hunter2hunter2"], "hunter2hunter2"),
+        "continued line that is no opener but holds a brace": (["TOKEN=\\", "{", '] "', 'secret = { "', "]]", "hunter2hunter2"], "hunter2hunter2"),
+        "closing line that leaves a quote open": (["api_keys: [ Zq0x646Y", "] 'Zq1x871Y", "api_keys: [ it's ]Zq2x517Y", "name: Zq6x444Y"], "Zq6x444Y"),
+        "closing line with a quote after a nested record": (["secret = {", '  { "pw": "Zq3x159Y" }', ']  "Zq4x921Y', 'secret = [ " ]Zq7x711Y', "  pw: Zq8x508Y"], "Zq8x508Y"),
+        "a header whose backslash stays in the output": (["Authorization: Bearer abc123abc123\\", "#fff hunter2hunter2"], "hunter2hunter2"),
+        "a continued line after the opener holds the closer": (['secret = {\\', '] "Zq1z', "  // it's Zq2z", 'secret = [ " ]Zq3z', '} "Zq4z"', "  'Zq5z"], "Zq5z"),
+        "a continued line after the opener holds a quote": (['token: [\\', "] 'Zq1z", '  {', "tokens: [ it's", 'x ]', ']', 'plain Zq6z', '], Zq7z', '  -d Zq8z \\'], "Zq8z"),
+        "a credential line inside the entry before a continued closer": (['secret: [ # c', 'Authorization: Bearer Zq2z\\', ']]', '  "a": ["Zq4z"]', "x ] ' Zq5z", "token: 'Zq6z", '} Zq7z'], "Zq4z"),
+        "a continued line with an even run of backslashes": (['Authorization: Bearer Zq0z\\', ']\\\\', '} Zq2z', '', '}\\', ' Zq5z'], "Zq2z"),
+        "a credential line after the opener, then a continued closer": (['token: [\\', 'Authorization: Bearer Zq1z\\', '} Zq2z', '  "a": [', '} Zq4z', ']\\\\'], "Zq4z"),
+        "a JSON string that opens an entry as text": (['"password: {token: ( "', ')plainZq0zAuthorization: Bearer: '], "Zq0z"),
+        "a JSON string that opens an entry, then plain lines": (['"secret: [ "', 'Zq0z', 'after: plain'], "Zq0z"),
+        "a JSON record whose string opens an entry": (['{"note": "api_keys: [ a"}', 'Zq0z', '{"x": 1}'], "Zq0z"),
+        "a header with a space before the backslash": (["authorization: Bearer abc123abc123 \\", "#fff hunter2hunter2", "plain"], "hunter2hunter2"),
+    }
+
+    def every_feed(self, lines, ending="\n"):
+        """The document whole (with and without the last line break) and 1, 2 and 3 lines per call, with one state."""
+        fed = {"whole": mask_text_structured(ending.join(lines)), "whole+": mask_text_structured(ending.join(lines) + ending)}
+        for per in (1, 2, 3):
+            fed[str(per)] = self.per_call(lines, per, ending)
+        return fed
+
+    def test_a_state_that_may_differ_from_the_base_hides_the_rest_of_the_output(self):
+        for name, (lines, marker) in self.ROUND2.items():
+            for ending in ("\n", "\r\n"):
+                fed = self.every_feed(lines, ending)
+                for how, shown in fed.items():
+                    self.assertNotIn(marker, shown, (name, ending, how, shown))
+
+    def test_the_output_does_not_depend_on_how_the_text_is_cut_into_pieces(self):
+        for name, (lines, _marker) in self.ROUND2.items():
+            for ending in ("\n", "\r\n"):
+                fed = self.every_feed(lines, ending)
+                for how in ("1", "2", "3"):
+                    self.assertEqual(fed[how], fed["whole+"], (name, ending, how))
+        import random
+        rnd = random.Random(20261222)
+        pool = ["api_keys: [", "secret = {", "token=\\", "token: abc\\", "{", "[", '  "x"', "  pw: hunter2", "  it's", "]", "}", "]\\", "] 'q", '} "q', "plain", "", "#fff x", "Authorization: Bearer abc123abc123\\",
+                "'tokens': [ it's", 'secret = [ "', '{"a": 1}', '{"a": ["b"]}', "x = [ 1 ]", "  ]\\"]
+        for _ in range(400):
+            lines = [rnd.choice(pool) for _ in range(rnd.randint(2, 8))]
+            for ending in ("\n", "\r\n"):
+                fed = self.every_feed(lines, ending)
+                for how in ("1", "2", "3"):
+                    self.assertEqual(fed[how], fed["whole+"], (lines, ending, how))
 
     def test_a_json_line_that_closes_the_entry_keeps_no_string_after_the_closer(self):                   # the text masker hides the rest of the closing line
         out, state = self.piecewise('api_keys: [\n  "a"\n], {"x": "k3k3k3k3", "n": 5}\n{"y": "plain"}')
@@ -739,7 +789,8 @@ class StructuredMode(unittest.TestCase):
                          "token: [ it's\n" + "  y }\n  \"k2k2k2k2\"\n" * (size // 22), "token: [ x ]\\\n" * (size // 14), "token: [\n" + "  ]\\\n" * (size // 5), "token: [\n]\\\n" + "  a \\\n" * (size // 6),
                          "token: [ it's \\\n" * (size // 16), "x: 1\n" + "token: abc\\\n" * (size // 13), "token: [\n" + "  a \\\n" * (size // 6),
                          "token=\\\n'k': {\n" * (size // 15), "token: [\n]\\\ntoken: [\n" * (size // 20), "token=\\\n" + "[[[[[[[[\n" * (size // 9), "token: [ x ]\\\n  [ it's \\\n" * (size // 22),
-                         "token=\\\n\"api_keys\": [\n  \"k2k2k2k2\"\n]\\\n" * (size // 30))                          # fix round 1 of T5b: a continued line that opens an entry
+                         "token=\\\n\"api_keys\": [\n  \"k2k2k2k2\"\n]\\\n" * (size // 30),
+                         "token=\\\n]\n" * (size // 10), "token=\\\n  \"\n" * (size // 12), "\"password: {x\"\n" * (size // 14), "{\"a\": \"token: [x\"}\n" * (size // 19), "x\n" + "token: abc\\\n]]'\"\n" * (size // 18))                          # fix round 1 of T5b: a continued line that opens an entry
         for text in shapes + opener_quotes:
             start = time.process_time()
             mask_text_structured(text)
