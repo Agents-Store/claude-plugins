@@ -56,8 +56,10 @@ refuses everything outside this list.
 
 ## Roles and secrets
 
-`--role NAME` passes the values of one role of `scope.yml` to the flows. Each field of the role but `name` becomes a variable: a role with `username` and
-`password` gives `MAESTRO_USERNAME` and `MAESTRO_PASSWORD`, and a flow types it with `inputText: ${MAESTRO_PASSWORD}`. The values are read from the variables the
+`--role NAME` passes the values of one role of `scope.yml` to the flows. Each field of the role but `name` and `token` becomes a variable: a role with `username` and
+`password` gives `MAESTRO_USERNAME` and `MAESTRO_PASSWORD`, and a flow types it with `inputText: ${MAESTRO_PASSWORD}`. The `token` field never becomes a variable, whether its
+variable is set or not: a UI flow types the role's credentials and has no use for a bearer token (a role that logs in at run time names a `token` variable that stays unset on
+purpose, and `api_cmd.py login` keeps the token in the run's store). A role with a `token` and nothing else has no value to pass and is refused. The values are read from the variables the
 scope names and reach Maestro only through its environment: never `-e` (a value in the command line), never a file of the project. A role field named like one of
 Maestro's own switches (`cli_*`, `disable_*`, `driver_*`) is refused.
 

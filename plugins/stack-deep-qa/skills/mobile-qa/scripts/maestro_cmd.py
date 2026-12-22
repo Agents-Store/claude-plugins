@@ -23,7 +23,7 @@ any value disables it), and no flag of it that sends a screenshot to a cloud is 
 - `test` reads every flow file once (regular files only, no link) and runs Maestro on a checked private copy of them in `<out>/flows/` (`Snapshot`).
 - `test` runs `maestro --device S test --format junit --output <out>/report.xml --test-output-dir <out>/artifacts --debug-output <out>/debug FLOW` into
   `runs/<run>/mobile/maestro/<n>/`, then captures `adb logcat -d` (masked, bounded) and writes the ledger note of scanner `maestro`. A role's values reach Maestro
-  only as `MAESTRO_<NAME>` environment variables (`role_env`), never in a command line. `--dry-run` prints the guarded commands and runs none.
+  only as `MAESTRO_<NAME>` environment variables (`role_env`; the role's `token` is not one of them), never in a command line. `--dry-run` prints the guarded commands and runs none.
 
 A driver that did not start (Maestro on an API 35 emulator is UNVERIFIED) is a failed run with a hint, never a finding. Exit codes: 0 ok, 2 usage, 4 refused or
 unavailable, 5 bad state or a checksum mismatch, 124 to 127 as the guard reports them.
@@ -92,6 +92,7 @@ MAX_COMMANDS = 2000
 MAX_DEPTH = 12
 ENV_KEEP = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR")
 TELEMETRY = ("DO_NOT_TRACK", "MAESTRO_CLI_NO_ANALYTICS", "MAESTRO_DISABLE_UPDATE_CHECK", "MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED")
+ROLE_FIELDS_NOT_PASSED = ("name", "token")                         # the role's name is no value; a bearer token is for the API tools, and its variable may be unset by design
 RESERVED_ROLE_FIELDS = ("cli_", "disable_", "driver_")          # `MAESTRO_CLI_*`, `MAESTRO_DISABLE_*` and `MAESTRO_DRIVER_*` are Maestro's own switches
 DRIVER_HINT = "try an API 34 emulator: device.py up --api 34"
 IOS_DRIVER_HINT = "check the Mac: the Xcode licence and first-launch tasks (xcodebuild -runFirstLaunch), Java 17, the pinned Maestro and a booted simulator (Maestro builds its iOS driver on first use)"
@@ -490,16 +491,17 @@ class Snapshot:
 # ---------------------------------------------------------------- the role's values and Maestro's environment
 
 def role_env(scope: Any, role: str, environ: Mapping[str, str]) -> Dict[str, str]:
-    """The role's values as the `MAESTRO_<NAME>` variables a flow reads as `${MAESTRO_<NAME>}`: one per field of the role but its name (a role with
-    `username` and `password` gives `MAESTRO_USERNAME` and `MAESTRO_PASSWORD`). The value comes from the variable the scope names; a value never goes into a
-    command line. ValueError (a usage error) names the role and the variable, never a value. Whether Maestro 2.13.0 exposes such variables is UNVERIFIED;
+    """The role's values as the `MAESTRO_<NAME>` variables a flow reads as `${MAESTRO_<NAME>}`: one per field of the role but its `name` and its `token` (a
+    role with `username` and `password` gives `MAESTRO_USERNAME` and `MAESTRO_PASSWORD`). The `token` field never becomes a variable, set or not: a UI flow types
+    the role's credentials and has no use for a bearer token, and a role that logs in at run time (`api_cmd.py login`) names a `token` variable that is unset
+    by design. The value comes from the variable the scope names; a value never goes into a command line. ValueError (a usage error) names the role and the variable, never a value. Whether Maestro 2.13.0 exposes such variables is UNVERIFIED;
     the fallback is a mode-0600 copy of the flow with the values written in, removed after the run."""
     found = next((r for r in getattr(scope, "roles", ()) if isinstance(r, dict) and r.get("name") == role), None)
     if found is None:
         raise ValueError("scope.yml has no role %s" % plain_text(str(role), 60))
     out: Dict[str, str] = {}
     for key, reference in found.items():
-        if key == "name":
+        if key in ROLE_FIELDS_NOT_PASSED:
             continue
         match = _VAR_REFERENCE.fullmatch(reference) if isinstance(reference, str) else None
         if _FIELD.fullmatch(key) is None or key.startswith(RESERVED_ROLE_FIELDS) or match is None:

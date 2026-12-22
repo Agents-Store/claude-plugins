@@ -13,6 +13,7 @@ import io
 import json
 import os
 import sys
+from pathlib import Path
 from unittest import mock
 
 from helpers import *  # noqa: F401,F403  (puts the guard, the deep-qa and the mobile-qa scripts on sys.path)
@@ -339,6 +340,62 @@ class Environment(Base):
         with self.assertRaises(ValueError):
             maestro_cmd.role_env(clash, "r", self.environ)          # MAESTRO_CLI_NO_ANALYTICS would switch the telemetry back on
         self.assertEqual(self.main("test", "--run", self.run_id, "--flow", "flows/login.yaml", "--role", "nobody", "--dry-run")[0], 2)
+
+    # ---- a role that logs in at run time carries a `token` whose variable is unset by design: a flow types the credentials, never a bearer token
+    def runtime_login_role(self, **over):
+        role = {"name": "dora", "email": "${DEEP_QA_DORA_EMAIL}", "password": "${DEEP_QA_DORA_PASSWORD}", "token": "${DEEP_QA_DORA_TOKEN}"}
+        role.update(over)
+        return type("S", (), {"roles": (role,)})()
+
+    def test_role_env_skips_the_token_key_when_its_variable_is_unset(self):
+        environ = {"DEEP_QA_DORA_EMAIL": USER_VALUE, "DEEP_QA_DORA_PASSWORD": SECRET_VALUE}
+        self.assertEqual(maestro_cmd.role_env(self.runtime_login_role(), "dora", environ), {"MAESTRO_EMAIL": USER_VALUE, "MAESTRO_PASSWORD": SECRET_VALUE})
+
+    def test_role_env_never_passes_the_token_even_when_its_variable_is_set(self):
+        token = "tok-demo-QQ-9921-bearer"
+        environ = {"DEEP_QA_DORA_EMAIL": USER_VALUE, "DEEP_QA_DORA_PASSWORD": SECRET_VALUE, "DEEP_QA_DORA_TOKEN": token}
+        got = maestro_cmd.role_env(self.runtime_login_role(), "dora", environ)
+        self.assertEqual(got, {"MAESTRO_EMAIL": USER_VALUE, "MAESTRO_PASSWORD": SECRET_VALUE})
+        self.assertNotIn(token, repr(got))
+        self.assertNotIn("MAESTRO_TOKEN", got)
+        for line_break in ("tok\nen", "tok\ren"):                    # the token is not read, so even a malformed one is not this function's business
+            self.assertEqual(maestro_cmd.role_env(self.runtime_login_role(), "dora", dict(environ, DEEP_QA_DORA_TOKEN=line_break)), got)
+
+    def test_role_env_keeps_its_rules_for_every_other_key_of_a_role_with_a_token(self):
+        scope = self.runtime_login_role()
+        with self.assertRaises(ValueError) as raised:
+            maestro_cmd.role_env(scope, "dora", {"DEEP_QA_DORA_EMAIL": USER_VALUE})                      # password unset
+        self.assertIn("DEEP_QA_DORA_PASSWORD", str(raised.exception))
+        with self.assertRaises(ValueError) as raised:
+            maestro_cmd.role_env(scope, "dora", {"DEEP_QA_DORA_EMAIL": "a\nb", "DEEP_QA_DORA_PASSWORD": SECRET_VALUE})
+        self.assertIn("line break", str(raised.exception))
+        with self.assertRaises(ValueError):
+            maestro_cmd.role_env(self.runtime_login_role(cli_x="${DEEP_QA_DORA_EMAIL}"), "dora", {"DEEP_QA_DORA_EMAIL": USER_VALUE, "DEEP_QA_DORA_PASSWORD": SECRET_VALUE})
+
+    def test_a_role_with_only_a_token_has_no_value_to_pass(self):
+        scope = type("S", (), {"roles": ({"name": "svc", "token": "${DEEP_QA_SVC_TOKEN}"},)})()
+        for environ in ({}, {"DEEP_QA_SVC_TOKEN": "tok-demo-QQ-9921-bearer"}):
+            with self.assertRaises(ValueError) as raised:
+                maestro_cmd.role_env(scope, "svc", environ)
+            self.assertIn("has no value to pass", str(raised.exception))
+            self.assertNotIn("tok-demo", str(raised.exception))
+
+    def test_a_run_time_login_role_runs_a_flow_with_its_credentials_and_no_token(self):
+        scope = self.root / ".deep-qa/scope.yml"
+        scope.write_text(SCOPE.replace("roles:\n  - name: alice\n", "roles:\n  - name: dora\n    email: ${DEEP_QA_DORA_EMAIL}\n    password: ${DEEP_QA_DORA_PASSWORD}\n"
+                                       "    token: ${DEEP_QA_DORA_TOKEN}\n  - name: alice\n"), encoding="utf-8")
+        environ = dict(self.environ, DEEP_QA_DORA_EMAIL=USER_VALUE, DEEP_QA_DORA_PASSWORD=SECRET_VALUE)      # the token variable is unset
+        code, out, err = self.main("test", "--run", self.run_id, "--flow", "flows/login.yaml", "--role", "dora", environ=environ)
+        self.assertEqual(code, 0, out + err)
+        (_kind, argv, env), = self.fake.steps()
+        self.assertEqual({k: v for k, v in env.items() if k.startswith("MAESTRO_") and k not in maestro_cmd.TELEMETRY},
+                         {"MAESTRO_EMAIL": USER_VALUE, "MAESTRO_PASSWORD": SECRET_VALUE})
+
+    def test_the_android_and_the_mac_path_share_the_one_function_that_names_a_role_variable(self):
+        # `test` (Android) and `_test_on_mac` (iOS) both call `role_env`; nothing else makes a `MAESTRO_<KEY>` name, so the rule above holds for both
+        source = Path(maestro_cmd.__file__).read_text(encoding="utf-8")
+        self.assertEqual(source.count("role_env(scope, args.role, environ)"), 2)
+        self.assertEqual(source.count('"MAESTRO_" +'), 1)
 
     def test_the_maestro_of_the_lock_is_used_and_a_missing_one_is_refused(self):
         self.run_test()
