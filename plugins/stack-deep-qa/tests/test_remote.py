@@ -2203,6 +2203,184 @@ class Pull(RemoteBase):
         self.assertIn("larger", done.stderr)
 
 
+class Hop(RemoteBase):
+    """plan 6, B7: `remote.py authorize-hop` and `revoke-hop` put one restricted, marker-tagged line into the login's `authorized_keys` of a Docker host and take it out again. The remote shell is a local bash in a
+    temp home folder, so the script that edits the file runs for real; the sandbox's ports are read by the plugin's own `sandbox.py ports` from a planted `env.json`."""
+    HOP = FIXTURES / "hop"
+    RUN = "20261220-101500-abcd"
+    OTHER_RUN = "20261220-111500-ef01"
+    MARKER = "deepqa-hop-%s-%s" % (RUN, LEASE)
+    PORTS = {"web": {"3000": 41001}, "api": {"8080": 41002}}
+
+    def setUp(self):
+        super().setUp()
+        shutil.copytree(str(self.plugin_repo), str(self.base / "plugin"), ignore=shutil.ignore_patterns(".git"))
+        for run in (self.RUN, self.OTHER_RUN):
+            self.plant_sandbox(run, self.PORTS)
+        self.keys = self.home / ".ssh" / "authorized_keys"
+        self.keys.parent.mkdir(mode=0o700)
+        self.keys.write_text((self.HOP / "controller_authorized_keys").read_text())
+        os.chmod(str(self.keys), 0o600)
+        self.controller_line = (self.HOP / "controller_authorized_keys").read_text()
+
+    def plant_sandbox(self, run, services):
+        import sandbox
+        folder = self.base / "project" / ".deep-qa" / "runs" / run
+        folder.mkdir(parents=True, exist_ok=True)
+        env = {"schema": sandbox.ENV_SCHEMA, "project": "demo", "compose_files": [], "services": services, "seeds": [], "forwarder": None, "network": None}
+        (folder / "env.json").write_text(json.dumps(env))
+
+    def key_text(self, name="hop_ed25519.pub"):
+        return (self.HOP / name).read_text()
+
+    def key_blob(self, name="hop_ed25519.pub"):
+        return self.key_text(name).split()[1]
+
+    def authorize(self, stdin, ports="41001,41002", run=None, lease_id=LEASE):
+        return self.with_stdin("authorize-hop", lease_id, self.RUN if run is None else run, ports, stdin)
+
+    def with_stdin(self, command, lease_id, run, ports, stdin):
+        merged = dict(self.environ)
+        merged.update(GIT_ENV)
+        args = ["--root", str(self.root), command, "--lease", lease_id, "--run", run]
+        if ports is not None:
+            args += ["--ports", ports]
+        return run_main(remote, *args, cwd=self.root, env=merged, stdin=stdin)
+
+    def revoke(self, run=None, lease_id=LEASE):
+        return self.with_stdin("revoke-hop", lease_id, run or self.RUN, None, "")
+
+    def lines(self):
+        return self.keys.read_text().splitlines()
+
+    def restricted(self, key, ports=("41001", "41002"), marker=None):
+        opens = ",".join('permitopen="127.0.0.1:%s"' % p for p in ports)
+        return 'restrict,port-forwarding,%s,command="/bin/false" ssh-ed25519 %s %s' % (opens, key, marker or self.MARKER)
+
+    def test_authorize_hop_appends_one_restricted_line_with_one_permitopen_per_port_and_the_marker_and_keeps_the_controllers_own_line(self):
+        done = self.authorize(self.key_text())
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.lines(), [self.controller_line.strip(), self.restricted(self.key_blob())])
+        self.assertEqual(self.keys.read_text(), self.controller_line + self.restricted(self.key_blob()) + "\n")       # the controller's bytes first and unchanged
+        self.assertEqual(stat.S_IMODE(os.stat(str(self.keys)).st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(os.stat(str(self.keys.parent)).st_mode), 0o700)
+        shown = json.loads(done.stdout)
+        self.assertEqual(shown, {"schema": "deep-qa/remote-hop@1", "action": "authorize", "lease": LEASE, "run": self.RUN, "ports": [41001, 41002], "marker": self.MARKER, "replaced": False})
+        self.assertNotIn(self.key_blob(), done.stdout + done.stderr)                          # only the marker names the line: the key is not echoed
+        notes = [e["detail"] for e in ledger.read(self.root / ".deep-qa/runs" / self.run_id / "ledger.jsonl") if e["event"] == "note"]
+        self.assertEqual(notes[-1], {"remote": "authorize-hop", "lease": LEASE, "run": self.RUN, "ports": [41001, 41002], "replaced": False})
+        for argv in self.spawns:
+            self.assertNotIn(self.key_blob(), " ".join(argv))                                 # the key travels on standard input, never in an argument
+        self.assertFalse([w for argv in self.spawns for w in argv if w in ("-L", "-R", "-D")])
+
+    def test_a_key_with_a_comment_or_a_trailing_newline_is_taken_as_its_type_and_blob_only(self):
+        for text in (self.key_text("hop_ed25519_no_comment.pub"), self.key_text().rstrip("\n"), self.key_text() + "\n"):
+            self.keys.write_text(self.controller_line)
+            done = self.authorize(text)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(self.lines()[1], self.restricted(self.key_blob()))
+
+    def test_authorize_hop_refuses_an_rsa_key_a_key_with_options_two_lines_and_a_port_the_run_does_not_publish(self):
+        before = self.keys.read_bytes()
+        blob = self.key_blob()
+        for what, text in (("rsa", self.key_text("rsa.pub")), ("options", self.key_text("with_options.pub")), ("two lines", self.key_text("two_lines.pub")), ("empty", ""),
+                           ("a comment with a space", "ssh-ed25519 %s two words\n" % blob), ("a blob of another type", "ssh-ed25519 %s\n" % self.key_blob("rsa.pub")),
+                           ("a short blob", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5\n"), ("options in front", 'restrict ssh-ed25519 %s\n' % blob), ("a NUL", "ssh-ed25519 %s\x00\n" % blob),
+                           ("a blank line first", "\n" + self.key_text()), ("a carriage return", "ssh-ed25519 %s\r\n\r\n" % blob)):
+            self.spawns.clear()
+            done = self.authorize(text)
+            self.assertEqual(done.returncode, 2, "%s: %s" % (what, done.stderr))
+            self.assertEqual(self.spawns, [], what)                                           # a key that is refused costs no ssh call
+            self.assertEqual(self.keys.read_bytes(), before, what)
+        for ports in ("41003", "41001,41003", "22", "3000"):                                    # 3000 is the container's own port: only the published host port counts
+            done = self.authorize(self.key_text(), ports=ports)
+            self.assertEqual(done.returncode, 2, "%s: %s" % (ports, done.stderr))
+            self.assertIn("not published", done.stderr)
+            self.assertEqual(self.keys.read_bytes(), before, ports)
+        self.assertEqual(self.authorize(self.key_text()).returncode, 0)
+
+    def test_authorize_hop_refuses_bad_ports_a_bad_run_and_a_lease_that_is_not_usable(self):
+        before = self.keys.read_bytes()
+        for ports in ("", "abc", "0", "65536", "41001,,41002", "41001,41001", "-1", " 41001", ",".join(str(40000 + n) for n in range(17))):
+            self.spawns.clear()
+            done = self.authorize(self.key_text(), ports=ports)
+            self.assertEqual(done.returncode, 2, "%r: %s" % (ports, done.stderr))
+            self.assertEqual(self.spawns, [], ports)
+        for run in ("x", "../x", self.RUN + "/..", ""):
+            done = self.authorize(self.key_text(), run=run)
+            self.assertEqual(done.returncode, 2, run)
+        self.assertEqual(self.authorize(self.key_text(), lease_id="lease-unknown").returncode, 2)
+        self.set_lease(deleted_at="2026-12-20T10:00:00Z")
+        self.assertEqual(self.authorize(self.key_text()).returncode, 4)
+        self.assertEqual(self.keys.read_bytes(), before)
+
+    def test_a_run_without_a_sandbox_or_with_no_published_port_is_a_failure_that_changes_nothing(self):
+        before = self.keys.read_bytes()
+        done = self.authorize(self.key_text(), run="20261220-121500-0000")                      # no such run on the machine
+        self.assertEqual(done.returncode, 4, done.stderr)
+        self.assertEqual(self.keys.read_bytes(), before)
+        self.plant_sandbox(self.RUN, {})
+        done = self.authorize(self.key_text())
+        self.assertEqual(done.returncode, 4, done.stderr)
+        self.assertIn("publishes no port", done.stderr)
+        self.assertEqual(self.keys.read_bytes(), before)
+
+    def test_authorize_hop_replaces_an_older_line_with_the_same_marker(self):
+        self.assertEqual(self.authorize(self.key_text("hop_ed25519.pub")).returncode, 0)
+        other = self.authorize(self.key_text(), run=self.OTHER_RUN)                          # another run's line stays
+        self.assertEqual(other.returncode, 0, other.stderr)
+        newer = (self.HOP / "hop_ed25519.pub").read_text().replace(self.key_blob(), self.key_blob("hop_ed25519.pub")[:-4] + "ABCD")
+        done = self.authorize(newer, ports="41002")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue(json.loads(done.stdout)["replaced"])
+        other_marker = "deepqa-hop-%s-%s" % (self.OTHER_RUN, LEASE)
+        self.assertEqual(self.lines(), [self.controller_line.strip(), self.restricted(self.key_blob(), marker=other_marker), self.restricted(newer.split()[1], ports=("41002",))])
+        self.assertEqual(len([l for l in self.lines() if l.endswith(" " + self.MARKER)]), 1)
+
+    def test_revoke_hop_removes_the_marker_line_only_and_nothing_else(self):
+        self.authorize(self.key_text())
+        self.authorize(self.key_text(), run=self.OTHER_RUN)
+        self.keys.write_text(self.keys.read_text() + "# a comment that is not ours\n\nssh-ed25519 %s deepqa-hop-note\n" % self.key_blob())
+        kept = [l for l in self.keys.read_text().split("\n") if not l.endswith(" " + self.MARKER)]
+        done = self.revoke()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads(done.stdout), {"schema": "deep-qa/remote-hop@1", "action": "revoke", "lease": LEASE, "run": self.RUN, "marker": self.MARKER, "removed": True})
+        self.assertEqual(self.keys.read_text().split("\n"), kept)
+        self.assertEqual(stat.S_IMODE(os.stat(str(self.keys)).st_mode), 0o600)
+        self.assertEqual(self.controller_line.strip(), self.lines()[0])
+        again = self.revoke()                                                                # a second revoke finds nothing and is no failure
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertFalse(json.loads(again.stdout)["removed"])
+        self.assertEqual(self.keys.read_text().split("\n"), kept)
+        self.assertFalse([p for p in self.keys.parent.iterdir() if p.name != "authorized_keys"])        # no temporary file is left
+
+    def test_revoke_hop_without_an_authorized_keys_file_creates_none(self):
+        self.keys.unlink()
+        self.keys.parent.rmdir()
+        done = self.revoke()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertFalse(json.loads(done.stdout)["removed"])
+        self.assertFalse((self.home / ".ssh").exists())
+
+    def test_a_failed_ssh_call_names_the_step_and_never_the_address_or_the_login(self):
+        before = self.keys.read_bytes()
+        self.spawn_hook = lambda command: "echo 'ubuntu@203.0.113.9: Permission denied (publickey).' >&2; exit 255"
+        for call in (lambda: self.authorize(self.key_text()), self.revoke):
+            done = call()
+            self.assertEqual(done.returncode, 4, done.stderr)
+            for text in (done.stdout, done.stderr):
+                self.assertNotIn("203.0.113.9", text)
+                self.assertNotIn("ubuntu", text)
+        self.assertEqual(self.keys.read_bytes(), before)
+
+    def test_the_commands_are_plain_subcommands_of_the_script(self):
+        parser = remote.build_parser()
+        self.assertEqual(parser.parse_args(["authorize-hop", "--lease", "L1", "--run", self.RUN, "--ports", "1,2"]).command_name, "authorize-hop")
+        self.assertEqual(parser.parse_args(["revoke-hop", "--lease", "L1", "--run", self.RUN]).command_name, "revoke-hop")
+        for attr in ("yes", "names", "key", "key_file"):
+            self.assertFalse(hasattr(parser.parse_args(["authorize-hop", "--lease", "L1", "--run", self.RUN, "--ports", "1"]), attr), attr)      # the key comes on standard input, not from an option
+
+
 class Process(RemoteBase):
     def test_the_script_is_a_command_with_the_documented_subcommands(self):
         done = run_py(DEEPQA / "remote.py", "--help", cwd=self.root)

@@ -3362,7 +3362,8 @@ class RemoteExec(unittest.TestCase):                                            
                "echo x | python3 remote.py", "pypy3 remote.py", "python3 -m scripts.remote")
     GUARD = "python3 {PLUGIN}/skills/qa-guard/scripts/qa_guard.py"
     QUIET_ARGS = ("push --lease L1 --project .", "push --lease L1 --project . --state", "pull --lease L1 --run R", "status --lease L1", "--root . status --lease L1",
-                  "secrets --lease L1 --names A,B", "--root . secrets --lease L1 --names A,B", "prepare-android --lease L1", "--root . prepare-android --lease L1")
+                  "secrets --lease L1 --names A,B", "--root . secrets --lease L1 --names A,B", "prepare-android --lease L1", "--root . prepare-android --lease L1",
+                  "authorize-hop --lease L1 --run R --ports 41001,41002", "--root . authorize-hop --lease L1 --run R --ports 41001", "revoke-hop --lease L1 --run R", "--root . revoke-hop --lease L1 --run R")
 
     @staticmethod
     def parses(args):
@@ -3441,6 +3442,17 @@ class RemoteExec(unittest.TestCase):                                            
         self.assertIsNone(guard._remote_exec_start(["prepare-android", "--lease", "L1"]))
         self.assertIsNone(guard._remote_exec_start(["--root", ".", "prepare-android", "--lease", "L1"]))
         self.assertFalse(hasattr(self.parses(["prepare-android", "--lease", "L1"]), "yes"))
+
+    def test_the_hook_tables_list_authorize_hop_and_revoke_hop_as_plain_subcommands_and_not_consent_steps(self):
+        """plan 6, B7: the key goes on standard input and the line allows forwarding to named loopback ports only; neither command asks for a yes (the Mac's lease and the sandbox were consented to at `lease.py create`), and neither is `exec`."""
+        self.assertEqual(guard.CONSENT["remote.py"], frozenset(("secrets",)))
+        for args in (["authorize-hop", "--lease", "L1", "--run", "R", "--ports", "41001"], ["--root", ".", "authorize-hop", "--lease", "L1", "--run", "R", "--ports", "41001"],
+                     ["revoke-hop", "--lease", "L1", "--run", "R"], ["--root", ".", "revoke-hop", "--lease", "L1", "--run", "R"]):
+            self.assertIsNone(guard._remote_exec_start(args), args)
+            self.assertFalse(hasattr(self.parses(args), "yes"), args)
+        for entry in self.ENTRIES:
+            self.assertIsNone(decide_bash(entry + " authorize-hop --lease L1 --run R --ports 41001 < key.pub"), entry)
+            self.assertIsNone(decide_bash(entry + " revoke-hop --lease L1 --run R -- nuclei"), entry)               # nothing after `--` is a command of these two
 
     def test_remote_exec_is_read_as_if_its_command_were_typed_here(self):
         from test_tools import Tools as ToolsTests

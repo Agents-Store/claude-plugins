@@ -12,6 +12,8 @@ and the sandbox all run on the lease, so every port stays there.
     remote.py pull    --lease ID --run RUN                    the run folder, into a new folder of the project's `.deep-qa/remote/<lease>`, safely unpacked, its ledger verified
     remote.py status  --lease ID                              the lease record, the remote disk and the count of labelled containers
     remote.py prepare-android --lease ID                      the Android parts of a Docker host made with `--with-android`, from the plugin copy there: libraries script, virtualization check, the pinned tools, emulator preflight
+    remote.py authorize-hop   --lease ID --run RUN --ports P,P   one restricted line (one key, standard input) in the login's `authorized_keys`, so a rented Mac can reach the run's sandbox ports; no tunnel or socket here
+    remote.py revoke-hop      --lease ID --run RUN            takes that one line out again (the line is found by its marker and nothing else is touched)
 
 The remote layout is `~/deep-qa-run/<lease>/{project,plugin,secrets.env}` under the login user.
 
@@ -47,6 +49,11 @@ The remote layout is `~/deep-qa-run/<lease>/{project,plugin,secrets.env}` under 
   leaves the machine and its deadline alone: deleting it is the controller's choice. The summary (`deep-qa/remote-android-prepared@1`) and the ledger note hold the names of the tools, `kvm: rw` and `accel: ok`; no address, no login. The emulator itself is started later, with
   `exec -- python3 {PLUGIN}/skills/mobile-qa/scripts/device.py up --run RUN --backend local-kvm`; it is detached from the session that starts it.
 
+- `authorize-hop` and `revoke-hop` serve `device.py up --backend mac-ssh --sandbox-lease` (see `skills/mobile-qa/references/ios-mac.md`): a rented Mac reaches a sandbox that runs on this Docker host because the Mac dials the host itself, with a key it made. `authorize-hop` reads ONE line from standard
+  input (one `ssh-ed25519` public key, no options, at most one comment word; anything else is exit 2 and no ssh call), refuses (exit 2) a port that the run's sandbox on the machine does not publish (`sandbox.py ports --run RUN --json` there) and appends the line
+  `restrict,port-forwarding,permitopen="127.0.0.1:P",...,command="/bin/false" ssh-ed25519 KEY deepqa-hop-<run>-<lease>` to the login's `~/.ssh/authorized_keys` (one `permitopen` per port, so the key can forward to those loopback ports and nowhere else, and runs no command). An older line with the same marker
+  is replaced; every other line is kept as it is. `revoke-hop` removes the lines that end in that marker. Neither opens a tunnel or a socket on this machine; neither is a consent step. The summary (`deep-qa/remote-hop@1`) and the ledger note name the lease, the run and the ports; never the key, the address or the login.
+
 Exit codes: 0 ok; 2 bad input or a lease that is refused; 3 `secrets` without `--yes`; 4 a refusal (deleted or expired lease, an unsafe archive) or a failed remote step; 5 unreadable state or a
 ledger that does not verify. `exec` returns the remote command's own code instead (255 is ssh's own failure; 97 and 98 are this script's: no project folder, no `secrets.env`; 124 a command that `--timeout` stopped; 141 the output's reader went away).
 """
@@ -57,6 +64,7 @@ import sys
 sys.dont_write_bytecode = True
 
 import argparse
+import base64
 import hashlib
 import io
 import json
@@ -144,6 +152,13 @@ DERIVED_FOLDERS = ("node_modules",)
 SECRET_FOLDERS = ("secrets",)          # plan 6, B5: `runs/<run>/secrets/` holds the role tokens a login made on this machine; matched by path below the run folder, never copied
 MAX_LISTED = 50                                # of what a pull left out or skipped, this many are named in its summary (the total is given too)
 
+SCHEMA_HOP = "deep-qa/remote-hop@1"
+HOP_MARKER = "deepqa-hop-%s-%s"                # `authorized_keys` comment of the one line `authorize-hop` writes (run, lease): the only thing `revoke-hop` looks for
+MAX_HOP_PORTS = 16
+MAX_HOP_KEY_CHARS = 4096                       # of standard input: one public key line is about 100
+_HOP_KEY_RE = re.compile(r"ssh-ed25519 ([A-Za-z0-9+/]{68})(?: [A-Za-z0-9._@-]{1,64})?", re.ASCII)
+_HOP_PORT_RE = re.compile(r"[1-9][0-9]{0,4}", re.ASCII)
+_ED25519_HEAD = b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20"
 _NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}", re.ASCII)
 _HOME_RE = re.compile(r"/[A-Za-z0-9._/+@=-]{1,300}", re.ASCII)
 _SHA_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", re.ASCII)
@@ -1242,6 +1257,150 @@ def cmd_prepare_android(args: argparse.Namespace, root: Path, environ: Mapping[s
     return 0
 
 
+# ---------------------------------------------------------------- the hop (plan 6, B7): a rented Mac reaches the sandbox because the Mac dials this machine
+
+# The two scripts run on the lease with `bash -c SCRIPT _ MARKER`; the one new line comes on standard input. `awk` keeps every line that does not end in the marker, exactly as it is.
+_HOP_AUTHORIZE_SCRIPT = (
+    'set -eu; umask 077; marker="$1"; IFS= read -r new || exit 64; d="$HOME/.ssh"; f="$d/authorized_keys"; '
+    'mkdir -p "$d"; chmod 700 "$d"; touch "$f"; chmod 600 "$f"; t=$(mktemp "$d/.deepqa-hop.XXXXXX"); trap \'rm -f "$t"\' EXIT; '
+    'n=$(awk -v m="$marker" \'$NF == m {c++} END {print c+0}\' "$f"); awk -v m="$marker" \'$NF != m\' "$f" > "$t"; printf \'%s\\n\' "$new" >> "$t"; '
+    'chmod 600 "$t"; mv -f "$t" "$f"; trap - EXIT; echo "replaced=$n"')
+_HOP_REVOKE_SCRIPT = (
+    'set -eu; umask 077; marker="$1"; d="$HOME/.ssh"; f="$d/authorized_keys"; [ -f "$f" ] || { echo "removed=0"; exit 0; }; '
+    'n=$(awk -v m="$marker" \'$NF == m {c++} END {print c+0}\' "$f"); '
+    'if [ "$n" -gt 0 ]; then t=$(mktemp "$d/.deepqa-hop.XXXXXX"); trap \'rm -f "$t"\' EXIT; awk -v m="$marker" \'$NF != m\' "$f" > "$t"; chmod 600 "$t"; mv -f "$t" "$f"; trap - EXIT; fi; echo "removed=$n"')
+
+
+def hop_marker(run_id: str, lease_id: str) -> str:
+    return HOP_MARKER % (run_id, lease_id)
+
+
+def parse_hop_ports(text: str) -> List[int]:
+    """`--ports 41001,41002` as a list of distinct ports (at most `MAX_HOP_PORTS`, 1 to 65535, plain digits); Stop 2 otherwise."""
+    found: List[int] = []
+    for word in (text or "").split(","):
+        if _HOP_PORT_RE.fullmatch(word) is None or int(word) > 65535:
+            raise Stop(2, "--ports takes plain port numbers (1 to 65535) separated by commas")
+        if int(word) in found:
+            raise Stop(2, "--ports names a port twice")
+        found.append(int(word))
+    if not found or len(found) > MAX_HOP_PORTS:
+        raise Stop(2, "--ports takes one to %d ports" % MAX_HOP_PORTS)
+    return found
+
+
+def parse_hop_key(text: str) -> str:
+    """The base64 part of ONE `ssh-ed25519` public key line (an optional single comment word is dropped): the line has no options, no second line and no other key type; the decoded key has the ed25519 layout. Stop 2 otherwise."""
+    body = text.rstrip("\n")
+    match = _HOP_KEY_RE.fullmatch(body)
+    if match is None:
+        raise Stop(2, "standard input must hold one ssh-ed25519 public key on one line (no options, no other key type, no second line)")
+    try:
+        raw = base64.b64decode(match.group(1), validate=True)
+    except ValueError:
+        raw = b""
+    if len(raw) != len(_ED25519_HEAD) + 32 or not raw.startswith(_ED25519_HEAD):
+        raise Stop(2, "standard input does not hold an ed25519 public key")
+    return match.group(1)
+
+
+def hop_line(blob: str, ports: Sequence[int], marker: str) -> str:
+    opens = ",".join('permitopen="127.0.0.1:%d"' % port for port in ports)
+    return 'restrict,port-forwarding,%s,command="/bin/false" ssh-ed25519 %s %s' % (opens, blob, marker)
+
+
+def _hop_failed(rec: Mapping[str, Any], what: str, code: int, err: bytes) -> Stop:
+    """The stop of a failed hop step: the step's name and exit code, and what the machine said with the machine hidden (hidden first, cut after) and the project's secret values hidden; nothing for ssh's own failure (255) or a cut call (124)."""
+    reason = ""
+    if code in (255, 124):
+        reason = "ssh could not reach the machine" if code == 255 else "the call timed out"
+    else:
+        text = lease.hide_machine(termtext.clean(err[-ERROR_CAP:]).text, rec)
+        reason = secrets_scrub.scrub(plain_text(text.strip()[-FAILURE_TAIL_CHARS:], FAILURE_TAIL_CHARS))
+    return Stop(4, "%s failed (exit %d)%s" % (what, code, ": " + reason if reason else ""))
+
+
+def _hop_ssh(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str], command: str, what: str, *, data: Optional[bytes] = None) -> bytes:
+    code, out, err = _ssh(root, rec, environ, command, data=data)
+    if code != 0:
+        raise _hop_failed(rec, what, code, err)
+    return out
+
+
+def lease_published_ports(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str], run_id: str) -> List[int]:
+    """The host ports that run `run_id`'s sandbox publishes on the machine, read there with `sandbox.py ports --run RUN --json` (sorted). Stop 4 when it cannot be read or publishes none."""
+    home = _hop_ssh(root, rec, environ, 'printf %s "$HOME"', "reading the login's home folder").decode("utf-8", "replace")
+    if _HOME_RE.fullmatch(home) is None:
+        raise Stop(4, "the machine's home folder is not a plain absolute path")
+    command = exec_command(str(rec["id"]), home, ["python3", "-B", "%s/skills/deep-qa/scripts/sandbox.py" % PLACEHOLDER, "ports", "--run", run_id, "--json"], False, int(SMALL_TIMEOUT_S))
+    out = _hop_ssh(root, rec, environ, command, "reading the ports of run %s's sandbox" % run_id)
+    try:
+        services = json.loads(out.decode("utf-8", "replace"))["services"]
+        found = sorted({int(port) for by_target in services.values() for port in by_target.values()})
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise Stop(4, "the sandbox's ports on the machine are not readable")
+    if not found:
+        raise Stop(4, "run %s's sandbox publishes no port on the machine" % run_id)
+    return found
+
+
+def authorize_hop(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str], run_id: str, ports: Sequence[int], blob: str) -> bool:
+    """Append the restricted line for `blob` and `ports` to the login's `authorized_keys` (an older line with the same marker is replaced); `True` when one was replaced. Exit 2 for a port the run's sandbox does not publish."""
+    published = lease_published_ports(root, rec, environ, run_id)
+    for port in ports:
+        if port not in published:
+            raise Stop(2, "port %d is not published by run %s's sandbox on the machine" % (port, run_id))
+    marker = hop_marker(run_id, str(rec["id"]))
+    line = hop_line(blob, ports, marker)
+    out = _hop_ssh(root, rec, environ, "bash -c %s _ %s" % (shlex.quote(_HOP_AUTHORIZE_SCRIPT), shlex.quote(marker)), "putting the hop's key into authorized_keys", data=(line + "\n").encode("ascii"))
+    return out.strip() != b"replaced=0"
+
+
+def revoke_hop(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str], run_id: str) -> bool:
+    """Take the lines that end in the hop's marker out of the login's `authorized_keys`; `True` when there were some. Every other line stays as it is, and a missing file is not created."""
+    marker = hop_marker(run_id, str(rec["id"]))
+    out = _hop_ssh(root, rec, environ, "bash -c %s _ %s" % (shlex.quote(_HOP_REVOKE_SCRIPT), shlex.quote(marker)), "taking the hop's key out of authorized_keys")
+    return out.strip() != b"removed=0"
+
+
+def _hop_run(run_id: str) -> str:
+    if paths.RUN_ID_RE.fullmatch(run_id or "") is None:
+        raise Stop(2, "--run is not a run id")
+    return run_id
+
+
+def _hop_key_from_stdin() -> str:
+    try:
+        text = sys.stdin.read(MAX_HOP_KEY_CHARS + 1)
+    except (UnicodeDecodeError, OSError):
+        raise Stop(2, "standard input is not readable text")
+    if len(text) > MAX_HOP_KEY_CHARS:
+        raise Stop(2, "standard input is too long for one public key")
+    return parse_hop_key(text)
+
+
+def cmd_authorize_hop(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
+    run_id = _hop_run(args.run)
+    ports = parse_hop_ports(args.ports)
+    blob = _hop_key_from_stdin()
+    rec = _lease(root, args.lease)
+    replaced = authorize_hop(root, rec, environ, run_id, ports, blob)
+    _note(root, rec, {"remote": "authorize-hop", "lease": rec["id"], "run": run_id, "ports": ports, "replaced": replaced})
+    summary = {"schema": SCHEMA_HOP, "action": "authorize", "lease": rec["id"], "run": run_id, "ports": ports, "marker": hop_marker(run_id, str(rec["id"])), "replaced": replaced}
+    sys.stdout.write(secrets_scrub.scrub_document(summary, root) + "\n")
+    return 0
+
+
+def cmd_revoke_hop(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
+    run_id = _hop_run(args.run)
+    rec = _lease(root, args.lease)
+    removed = revoke_hop(root, rec, environ, run_id)
+    _note(root, rec, {"remote": "revoke-hop", "lease": rec["id"], "run": run_id, "removed": removed})
+    summary = {"schema": SCHEMA_HOP, "action": "revoke", "lease": rec["id"], "run": run_id, "marker": hop_marker(run_id, str(rec["id"])), "removed": removed}
+    sys.stdout.write(secrets_scrub.scrub_document(summary, root) + "\n")
+    return 0
+
+
 # ---------------------------------------------------------------- the command line
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1278,6 +1437,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--run", required=True)
     add("status", cmd_status, "the lease record, the machine's disk and its labelled containers")
     add("prepare-android", cmd_prepare_android, "prepare the Android parts on a Docker host made with --with-android, from the plugin copy there (push first): libraries, a virtualization check, the pinned tools, the emulator preflight")
+    p = add("authorize-hop", cmd_authorize_hop, "put one restricted line (one ed25519 public key read from standard input, forwarding only to the named loopback ports) into the login's authorized_keys")
+    p.add_argument("--run", required=True, help="the run whose sandbox on the machine publishes the ports")
+    p.add_argument("--ports", required=True, metavar="P,P", help="the sandbox's published host ports the key may forward to (at most %d)" % MAX_HOP_PORTS)
+    p = add("revoke-hop", cmd_revoke_hop, "take the line that authorize-hop wrote for this run out of authorized_keys (the line is found by its marker)")
+    p.add_argument("--run", required=True)
     return parser
 
 
