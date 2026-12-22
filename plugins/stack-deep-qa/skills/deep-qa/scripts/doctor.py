@@ -18,6 +18,7 @@ sys.dont_write_bytecode = True
 import argparse
 import json
 import os
+import ipaddress
 import platform
 import re
 import shlex
@@ -45,6 +46,12 @@ SCHEMA = "deep-qa/doctor@1"
 DEFAULT_SKILLS_DIR = Path(__file__).resolve().parents[2]
 KVM_DEVICE = "/dev/kvm"
 MEMINFO = "/proc/meminfo"
+CPUINFO_PATH = Path("/proc/cpuinfo")
+CATS_CPU_FLAGS = ("avx2", "bmi1", "bmi2", "fma")           # what CATS's native binary is built for (x86-64-v3): without them it dies on an illegal instruction
+BROWSER_TOOL = "playwright-chromium"
+BROWSER_BINARIES = ("chromium-*/chrome-linux*/chrome", "chromium_headless_shell-*/chrome-*/headless_shell",
+                    "chromium_headless_shell-*/chrome-*/chrome-headless-shell")      # where Playwright puts the browser, relative to the install folder
+MAX_MISSING_LIBS = 10
 DISK_OK_GB, DISK_WARN_GB = 30.0, 10.0
 MEM_OK_GB, MEM_WARN_GB = 8.0, 4.0
 MAX_LEASE_IDS = 10
@@ -60,7 +67,7 @@ SKILL_OF = {"web": "web-qa", "android": "mobile-qa", "ios": "mobile-qa", "api": 
             "cli": "cli-qa", "telegram": "telegram-qa", "security-static": "security-qa", "security-dynamic": "security-qa"}
 MAX_MISSING_TOOLS = 10
 CHECK_IDS = ("python", "tools_python", "node", "java", "docker", "compose", "uv", "tools", "gateway_isolation", "zap", "nuclei",
-             "dalfox", "egress", "inspector", "conformance", "mcp_proxy", "tui_test", "bats", "telethon", "hypothesis", "tma_node", "telegram_creds", "mobile_toolchain", "adb", "android_sdk", "android_build", "aapt2", "maestro", "kvm", "disk", "memory", "mac_ssh", "mac_ios", "namespace", "kvm_ssh", "kvm_adb", "scaleway", "lease_ssh_key", "docker_host", "no_open_port", "git", "state", "guard", "leases",
+             "dalfox", "egress", "inspector", "conformance", "mcp_proxy", "tui_test", "bats", "telethon", "hypothesis", "tma_node", "telegram_creds", "mobile_toolchain", "adb", "android_sdk", "android_build", "aapt2", "maestro", "kvm", "disk", "memory", "browser_libs", "cpu_features", "mac_ssh", "mac_ios", "namespace", "kvm_ssh", "kvm_adb", "scaleway", "lease_ssh_key", "docker_host", "no_open_port", "git", "state", "guard", "leases",
              "leases_remote", "scrub")
 # the rows of the dynamic scanners and the pinned tools of the lock each needs (the images are listed once, see `run_checks`)
 DYNAMIC_TOOLS = {"zap": ("zap",), "nuclei": ("nuclei", "nuclei-templates"), "dalfox": ("dalfox",), "egress": (provision.EGRESS_TOOL,)}
@@ -219,10 +226,17 @@ def _compose_check(which: Callable[[str], Optional[str]], runner: Runner) -> Che
     return _check("ok", detail) if version >= MIN_COMPOSE else _check("warn", "%s, %s+ needed for the sandbox" % (detail, need))
 
 
-def _uv_check(which: Callable[[str], Optional[str]]) -> Check:
+def _uv_users(lock: Optional[dict]) -> List[str]:
+    """The pinned tools that `provision.py install` builds with uv: the Python entries that are not a `site` layout (Schemathesis and the other scanners run from a pinned image and never need it)."""
+    if lock is None:
+        return ["mitmproxy2swagger", "mitmproxy", "mobsfscan"]
+    return sorted(name for name, entry in lock["tools"].items() if entry["source"] == "pypi" and "layout" not in entry)
+
+
+def _uv_check(which: Callable[[str], Optional[str]], lock: Optional[dict] = None) -> Check:
     if which("uv") is not None:
         return _check("ok", "uv found")
-    return _check("warn", "uv not found, the Python scanners and Schemathesis need it; mitmproxy needs Python 3.12 (uv fetches it, else run provision.py with python3.12)")
+    return _check("warn", "uv not found: %s install with it (mitmproxy needs Python 3.12; uv fetches it, else run provision.py with python3.12)" % ", ".join(_uv_users(lock)))
 
 
 def _load_lock() -> Optional[dict]:
@@ -613,6 +627,76 @@ def _memory_check(host: Host) -> Check:
     return _check("warn" if gb >= MEM_WARN_GB else "fail", detail)
 
 
+def _browser_binaries(directory: Path) -> List[Path]:
+    """The browser binaries Playwright put under `directory` (the install folder of `playwright-chromium`), the browser itself and its headless shell, in a stable order."""
+    found: List[Path] = []
+    for pattern in BROWSER_BINARIES:
+        found.extend(path for path in sorted(directory.glob(pattern)) if path.is_file())
+    return found
+
+
+def _browser_libs_check(host: Host, lock: Optional[dict], environ: Mapping[str, str], runner: Runner) -> Check:
+    """Whether the installed browser's shared libraries resolve: `ldd` on each browser binary of the `playwright-chromium` install, and every library it says `not found` is named (a fresh Ubuntu machine has none of them; `provision.py install --tool
+    playwright-chromium` installs the pinned list on a leased Docker host). Nothing installed, or a host that is not Linux, is "nothing to check", not a finding."""
+    if host.system != "Linux":
+        return _check("ok", "not applicable: the browser's shared libraries are checked on Linux only")
+    if lock is None:
+        return _check("warn", "the tools lock could not be read, so the browser was not looked for")
+    try:
+        binaries = _browser_binaries(provision.install_dir(BROWSER_TOOL, lock, environ))
+    except (provision.IntegrityError, ValueError, OSError, KeyError):
+        return _check("warn", "the browser's install folder could not be read, so its libraries were not checked")
+    if not binaries:
+        return _check("ok", "%s is not installed here: no browser, so no library to check" % BROWSER_TOOL)
+    missing: Set[str] = set()
+    unchecked = 0
+    for binary in binaries:
+        code, out = runner(["ldd", str(binary)])
+        if code != 0 and "not found" not in out:
+            unchecked += 1
+            continue
+        missing.update(match.group(1) for match in re.finditer(r"^\s*(\S+) => not found\s*$", out, re.MULTILINE))
+    if missing:
+        names = sorted(missing)
+        shown = ", ".join(names[:MAX_MISSING_LIBS])
+        more = " and %d more" % (len(names) - MAX_MISSING_LIBS) if len(names) > MAX_MISSING_LIBS else ""
+        return _check("warn", "the browser cannot start: %d shared librar%s missing (%s%s); provision.py install --tool %s installs them on a leased Docker host" % (len(names), "y is" if len(names) == 1 else "ies are", shown, more, BROWSER_TOOL))
+    if unchecked:
+        return _check("warn", "the browser's shared libraries could not be checked: ldd did not answer for %d of %d binaries" % (unchecked, len(binaries)))
+    return _check("ok", "every shared library of the browser resolves (%d binar%s checked with ldd)" % (len(binaries), "y" if len(binaries) == 1 else "ies"))
+
+
+def _cats_wanted(lock: Optional[dict], surfaces: Optional[Set[str]]) -> bool:
+    """CATS is in the plan when the project's surfaces include one that CATS serves (the lock names them); with no surfaces cached every tool counts, as the tools row does."""
+    entry = (lock or {}).get("tools", {}).get("cats")
+    return surfaces is None or entry is None or bool(set(surfaces) & set(entry["surfaces"]))
+
+
+def _cpu_features_check(host: Host, lock: Optional[dict], surfaces: Optional[Set[str]]) -> Check:
+    """Whether the CPU has what CATS's binary is built for (AVX2, BMI1, BMI2 and FMA, x86-64-v3): without them it dies on an illegal instruction after the install looked fine. Read from the `flags` of `/proc/cpuinfo`; checked only
+    when CATS is in the plan, and only on x86-64 Linux (anywhere else the row says it is not applicable)."""
+    if not _cats_wanted(lock, surfaces):
+        return _check("ok", "CATS is not wanted here (no api surface), so the CPU flags were not checked")
+    if host.system != "Linux" or platform.machine().lower() not in ("x86_64", "amd64"):
+        return _check("ok", "not applicable: CATS runs on x86-64 Linux, and the CPU flags are read there")
+    try:
+        text = CPUINFO_PATH.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return _check("ok", "not applicable: this machine has no readable /proc/cpuinfo")
+    flags: Set[str] = set()
+    for line in text.splitlines():
+        key, _sep, value = line.partition(":")
+        if key.strip() == "flags":
+            flags = set(value.split())
+            break
+    if not flags:
+        return _check("ok", "not applicable: /proc/cpuinfo lists no CPU flags")
+    lacking = [flag for flag in CATS_CPU_FLAGS if flag not in flags]
+    if lacking:
+        return _check("warn", "this CPU lacks %s, which CATS needs (its binary is built for x86-64-v3 and dies on an illegal instruction); pick a machine with a CPU that has AVX2 (leases.md), or leave CATS out and use Schemathesis" % ", ".join(lacking))
+    return _check("ok", "the CPU has %s: CATS can run" % ", ".join(CATS_CPU_FLAGS))
+
+
 def _ssh_check(name: str, environ: Mapping[str, str], runner: Runner, probe: bool) -> Check:
     value = _value(environ, name)
     if not value:
@@ -844,13 +928,28 @@ _PLUGIN_LABEL_PREFIX = "deep-qa" + "."          # joined here: a dotted literal 
 _SSH_FORWARD_RE = re.compile(r"-L\S*", re.ASCII)
 
 
-def _plugin_container_ports(runner: Runner) -> Tuple[Optional[List[str]], str]:
-    """The containers that carry a label of this plugin (`deep-qa.*`) and publish a port: `(names, "")`, or `(None, why)` when the engine did not answer or its text could not be read whole. `docker ps` is one read; its text is
-    parsed, never shown (a name is shown only when it is a plain container name). A line that is not JSON, or lacks `Labels` or `Ports`, is counted: garbage is never read as "none"."""
+def _loopback_host(host: str) -> bool:
+    """Whether the host part of a `docker ps` port binding (`127.0.0.1`, `[::1]`, `0.0.0.0`, `[::]` or `::`) is a loopback address; anything that does not parse is not."""
+    try:
+        return ipaddress.ip_address(host.strip("[]")).is_loopback
+    except ValueError:
+        return False
+
+
+def _binds_only_loopback(ports: str) -> bool:
+    """Whether every published binding of a `docker ps` Ports column (`HOST:PORT->PORT/tcp, ...`) is on a loopback address."""
+    published = [item.strip() for item in ports.split(",") if "->" in item]
+    return bool(published) and all(_loopback_host(item.split("->", 1)[0].rsplit(":", 1)[0]) for item in published)
+
+
+def _plugin_container_ports(runner: Runner) -> Tuple[Optional[List[Tuple[str, bool]]], str]:
+    """The containers that carry a label of this plugin (`deep-qa.*`) and publish a port: `([(name, loopback_only)], "")`, or `(None, why)` when the engine did not answer or its text could not be read whole. `loopback_only` is whether every binding of the
+    container is on a loopback address (the Ports column of `docker ps` names the bind address). `docker ps` is one read; its text is parsed, never shown (a name is shown only when it is a plain container name). A line that is not JSON, or lacks `Labels` or `Ports`,
+    is counted: garbage is never read as "none"."""
     code, out = runner(["docker", "ps", "--format", "{{json .}}"])
     if code != 0:
         return None, "the engine did not answer, so its containers were not checked"
-    found: List[str] = []
+    found: List[Tuple[str, bool]] = []
     skipped = 0
     for line in out.splitlines():
         if not line.strip():
@@ -866,7 +965,7 @@ def _plugin_container_ports(runner: Runner) -> Tuple[Optional[List[str]], str]:
         ours = any(label.split("=", 1)[0].startswith(_PLUGIN_LABEL_PREFIX) for label in row["Labels"].split(","))
         if ours and "->" in row["Ports"]:
             name = row.get("Names")
-            found.append(name if isinstance(name, str) and _CONTAINER_NAME_RE.fullmatch(name) else "(unnamed)")
+            found.append((name if isinstance(name, str) and _CONTAINER_NAME_RE.fullmatch(name) else "(unnamed)", _binds_only_loopback(row["Ports"])))
     if skipped:
         return None, "%d line(s) of the container list could not be read, so its containers were not checked" % skipped
     return found, ""
@@ -891,10 +990,10 @@ def _our_ssh_forwards(runner: Runner) -> Tuple[Optional[int], str]:
     return count, ""
 
 
-def _open_publisher_records(root: Path) -> Tuple[List[str], bool]:
+def _open_publisher_records(root: Path) -> Tuple[List[Tuple[str, str]], bool]:
     """The runs of this project whose `env.json` holds a publisher that is not stopped (`runs/<run>/env.json`, the sandbox's own record; a run pulled from a lease sits under `remote/` and is not
     one), and whether a record could not be read: a redirected state folder, an unreadable `runs/` (any error but a missing one), an unreadable record or one that is not an object is said, never read as
-    "none". A missing `runs/` is "none"."""
+    "none". A missing `runs/` is "none". Each is `(run id, the publisher's name in the record)`."""
     try:
         paths.check_state_dir(root)
     except paths.StateDirError:
@@ -906,7 +1005,7 @@ def _open_publisher_records(root: Path) -> Tuple[List[str], bool]:
         return [], False
     except OSError:
         return [], True
-    opened: List[str] = []
+    opened: List[Tuple[str, str]] = []
     unreadable = False
     for name in names:
         if not paths.RUN_ID_RE.fullmatch(name):
@@ -922,16 +1021,19 @@ def _open_publisher_records(root: Path) -> Tuple[List[str], bool]:
             unreadable = True
             continue
         if record.get("publisher") and not record.get("stopped_at"):
-            opened.append(name)
+            opened.append((name, record["publisher"] if isinstance(record["publisher"], str) else ""))
     return opened, unreadable
 
 
 def _no_open_port_check(root: Path, which: Callable[[str], Optional[str]], runner: Runner, environ: Mapping[str, str]) -> Check:
     """"This server opens no port", the remote session's promise, as three reads: no container labelled `deep-qa.*` publishes a port, no `ssh -L` of this plugin runs, and no `.deep-qa` publisher record
-    is open. Anything found is `warn` and named by count and plain id; a read that could not be made is `warn` too. It changes nothing and publishes nothing."""
+    is open. Anything found is `warn` and named by count and plain id; a read that could not be made is `warn` too. The one thing that is not a warning is the run's own publisher (`qa-<run>-pub`) while every
+    binding the engine lists for it is on a loopback address: that is the publisher doing what it is for, and the row says so (its record, open for as long as it runs, is then not a second finding). Any other bind,
+    and a loopback bind of any other container, stays a warning. It changes nothing and publishes nothing."""
     problems: List[str] = []
+    pinned: List[str] = []
     if which("docker") is None:
-        containers: Optional[List[str]] = []                               # no Docker here: no container can publish a port
+        containers: Optional[List[Tuple[str, bool]]] = []                  # no Docker here: no container can publish a port
     elif _value(environ, ENV_DOCKER) and not _value(environ, ENV_DOCKER).startswith("unix://"):
         containers = None
         problems.append("the Docker engine is remote (DOCKER_HOST), so its containers were not asked")
@@ -939,21 +1041,27 @@ def _no_open_port_check(root: Path, which: Callable[[str], Optional[str]], runne
         containers, why = _plugin_container_ports(runner)
         if containers is None:
             problems.append(why)
-    if containers:
-        shown = ", ".join(containers[:MAX_LEASE_IDS])
-        problems.append("%d container(s) labelled %s* publish a port: %s%s" % (len(containers), _PLUGIN_LABEL_PREFIX, shown, " and %d more" % (len(containers) - MAX_LEASE_IDS) if len(containers) > MAX_LEASE_IDS else ""))
+    named = [name for name, loopback in containers or [] if not (loopback and provision._PUB_NAME_RE.fullmatch(name))]
+    pinned = [name for name, loopback in containers or [] if loopback and provision._PUB_NAME_RE.fullmatch(name)]
+    if named:
+        shown = ", ".join(named[:MAX_LEASE_IDS])
+        problems.append("%d container(s) labelled %s* publish a port: %s%s" % (len(named), _PLUGIN_LABEL_PREFIX, shown, " and %d more" % (len(named) - MAX_LEASE_IDS) if len(named) > MAX_LEASE_IDS else ""))
     forwards, why = _our_ssh_forwards(runner)
     if forwards is None:
         problems.append(why)
     elif forwards:
         problems.append("%d ssh forward process(es) of this plugin run" % forwards)
-    opened, unreadable = _open_publisher_records(root)
+    records, unreadable = _open_publisher_records(root)
+    opened = [run for run, publisher in records if publisher not in pinned]               # a publisher the engine shows bound to loopback only is already said below
     if opened:
         problems.append("publisher record open for run %s%s" % (", ".join(opened[:MAX_LEASE_IDS]), " and %d more" % (len(opened) - MAX_LEASE_IDS) if len(opened) > MAX_LEASE_IDS else ""))
     if unreadable:
         problems.append("the publisher records could not be read (a redirected or unreadable state folder, or a run's env.json that is not a record), so none was checked")
     if problems:
         return _check("warn", "; ".join(problems))
+    if pinned:
+        return _check("ok", "this server opens no port beyond loopback: %s %s bound to loopback only; no other container labelled %s* publishes one, no ssh forward of this plugin runs"
+                      % (", ".join(pinned[:MAX_LEASE_IDS]), "is" if len(pinned) == 1 else "are", _PLUGIN_LABEL_PREFIX))
     return _check("ok", "this server opens no port: no container labelled %s* publishes one, no ssh forward of this plugin runs, no publisher record is open" % _PLUGIN_LABEL_PREFIX)
 
 
@@ -1012,7 +1120,7 @@ def run_checks(root: Path, environ: Mapping[str, str], *, which: Callable[[str],
         "java": _java_check(which, runner),
         "docker": _docker_check(which, runner, environ),
         "compose": _compose_check(which, runner),
-        "uv": _uv_check(which),
+        "uv": _uv_check(which, lock),
         "tools": _tools_check(environ, rows, lock, surfaces if surfaces is not None else _project_surfaces(root)),
         "gateway_isolation": _gateway_check(which, runner, environ),
         **{name: _dynamic_check(name, lock, rows, answered, which, runner) for name in DYNAMIC_TOOLS},
@@ -1027,6 +1135,8 @@ def run_checks(root: Path, environ: Mapping[str, str], *, which: Callable[[str],
         "kvm": _kvm_check(host),
         "disk": _disk_check(host),
         "memory": _memory_check(host),
+        "browser_libs": _browser_libs_check(host, lock, environ, runner),
+        "cpu_features": _cpu_features_check(host, lock, surfaces if surfaces is not None else _project_surfaces(root)),
         "mac_ssh": _ssh_check(ENV_MAC, environ, runner, probe),
         "mac_ios": _mac_ios_check(environ, runner, probe),
         "namespace": _namespace_check(environ, which, probe),

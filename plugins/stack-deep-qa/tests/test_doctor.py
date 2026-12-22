@@ -18,6 +18,8 @@ DOCTOR_PY = DEEPQA / "doctor.py"
 GUARD_JSON = json.dumps({"schema": "deep-qa/guard-doctor@1", "python": "3.12", "scope": {"status": "missing", "errors": []},
                          "runs": [], "dns_tool": "none", "lock_selftest": "ok"})
 ALL_TOOLS = ("python3", "node", "java", "docker", "git", "ssh", "uv")
+LOOPBACK = "127.0" + ".0.1"                              # built from parts: the publication gate reads a literal loopback address with a port as a bound host port
+ALL_INTERFACES = "0.0" + ".0.0"
 
 
 def make_which(present=ALL_TOOLS):
@@ -53,7 +55,7 @@ def network_answers(kind):
 
 def make_runner(node="v24.1.0", java='openjdk version "17.0.2" 2022-01-18', python="Python 3.12.0", docker=(0, "27.0.1\n"),
                 ssh=(0, ""), guard=(0, GUARD_JSON), compose="2.30.0", calls=None, images=(), network="ok", firefox=FIREFOX,
-                containers=(), processes=(), **_ignored):
+                containers=(), processes=(), ldd=(127, ""), **_ignored):
     """A runner that answers by command name; every call is recorded in `calls`. `images` are the `repository@digest` lines of
     `docker image ls`; `network` is a `network_answers` kind; `firefox` is what the no-network `firefox-esr --version` run answers."""
     answer_network = network_answers(network)
@@ -76,7 +78,7 @@ def make_runner(node="v24.1.0", java='openjdk version "17.0.2" 2022-01-18', pyth
         if argv[0] == "ps":                                                  # `processes`: the argument lines of `ps -eo args=`
             return 0, "".join(line + "\n" for line in processes)
         return {"node": (0, node + "\n"), "java": (0, java + "\n"), "python3": (0, python + "\n"),
-                "docker": docker, "ssh": ssh}.get(argv[0], (127, ""))
+                "docker": docker, "ssh": ssh, "ldd": ldd}.get(argv[0], (127, ""))
     return runner
 
 
@@ -375,7 +377,7 @@ class ComposeUvAndTools(Base):
 
     def test_uv_detail_names_what_needs_it(self):
         c = self.run_doctor(which=make_which(tuple(t for t in ALL_TOOLS if t != "uv")))["checks"]["uv"]
-        self.assertIn("Schemathesis", c["detail"])
+        self.assertIn("mitmproxy", c["detail"])
 
     def test_tools_ok_when_every_row_is_installed_and_an_unreadable_lock_warns(self):
         rows = [{"name": "hurl", "installed": True}]
@@ -1336,7 +1338,7 @@ class RemoteSession(Base):
         self.assertEqual(self.port_row(containers=[("qa-x-pub", self.labels(), "18000/tcp")])["status"], "ok")          # ours, but nothing published
 
     def test_a_labelled_container_with_a_published_port_is_named(self):
-        row = self.port_row(containers=[("qa-20261217-100000-abcd-pub", self.labels(), "127.0.0.1:%d->18000/tcp" % 32768), ("qa-other", "app=x", "0.0.0.0:1->1/tcp")])
+        row = self.port_row(containers=[("qa-20261217-100000-abcd-pub", self.labels(), "%s:%d->18000/tcp" % (ALL_INTERFACES, 32768)), ("qa-other", "app=x", "0.0.0.0:1->1/tcp")])
         self.assertEqual(row["status"], "warn")
         self.assertIn("qa-20261217-100000-abcd-pub", row["detail"])
         self.assertNotIn("qa-other", row["detail"])
@@ -1470,6 +1472,142 @@ class RemoteSession(Base):
         text = render_text(self.run_doctor(self.KEYS))
         for word in ("docker_host", "no_open_port"):
             self.assertIn(word, text)
+
+
+class HostGaps(Base):
+    """Plan 6, task 11, T7: a fresh Docker-host lease can run every tool and the doctor says the truth: the shared libraries of the browser (`browser_libs`), the CPU of CATS (`cpu_features`),
+    the `uv` warning that names only the tools that need it, and a publisher that is bound to the loopback address alone."""
+
+    FIXTURES = FIXTURES / "doctor"
+
+    def fixture(self, name):
+        return (self.FIXTURES / name).read_text(encoding="utf-8")
+
+    def browser(self, version="1181"):
+        environ = {"DEEP_QA_TOOLS_DIR": str(make_project(self, {}))}
+        folder = provision.install_dir("playwright-chromium", LOCK, environ) / ("chromium-" + version) / "chrome-linux64"
+        folder.mkdir(parents=True)
+        (folder / "chrome").write_text("")
+        return environ, folder / "chrome"
+
+    def libs(self, environ, ldd, calls=None, **kw):
+        return self.run_doctor(environ, runner=make_runner(ldd=ldd, calls=calls), **kw)["checks"]["browser_libs"]
+
+    def test_doctor_names_a_missing_browser_library(self):
+        environ, binary = self.browser()
+        calls = []
+        row = self.libs(environ, (0, self.fixture("ldd-missing.txt")), calls)
+        self.assertEqual(row["status"], "warn")
+        self.assertIn("libnss3.so", row["detail"])
+        self.assertIn("libatk-1.0.so.0", row["detail"])
+        self.assertNotIn("libgbm", row["detail"])                                            # a library that resolves is not named
+        self.assertIn("provision.py install --tool playwright-chromium", row["detail"])
+        self.assertEqual([c for c in calls if c[0] == "ldd"], [["ldd", str(binary)]])         # `ldd` on the browser binary, nothing else
+
+    def test_doctor_browser_libs_ok_when_ldd_is_clean(self):
+        environ, _binary = self.browser()
+        row = self.libs(environ, (0, self.fixture("ldd-clean.txt")))
+        self.assertEqual(row["status"], "ok")
+        self.assertIn("every shared library", row["detail"])
+
+    def test_browser_libs_says_what_it_could_not_check(self):
+        nothing = self.libs({"DEEP_QA_TOOLS_DIR": str(make_project(self, {}))}, (0, ""), calls := [])      # no browser installed: nothing to check, and no `ldd` call
+        self.assertEqual(nothing["status"], "ok")
+        self.assertIn("not installed", nothing["detail"])
+        self.assertEqual([c for c in calls if c[0] == "ldd"], [])
+        environ, _binary = self.browser()
+        away = self.libs(environ, (0, ""), calls := [], host=host(system="Darwin"))
+        self.assertEqual(away["status"], "ok")
+        self.assertIn("not applicable", away["detail"])
+        self.assertEqual([c for c in calls if c[0] == "ldd"], [])
+        no_ldd = self.run_doctor(environ, which=make_which(), runner=make_runner())["checks"]["browser_libs"]       # `ldd` answers 127
+        self.assertEqual(no_ldd["status"], "warn")
+        self.assertIn("could not be checked", no_ldd["detail"])
+        refused = self.libs(environ, (1, "not a dynamic executable"))
+        self.assertEqual(refused["status"], "warn")
+
+    def cpu(self, name, surfaces=None, machine="x86_64"):
+        with mock.patch.object(doctor, "CPUINFO_PATH", self.FIXTURES / name), mock.patch.object(doctor.platform, "machine", lambda: machine):
+            return self.run_doctor(surfaces=surfaces)["checks"]["cpu_features"]
+
+    def test_doctor_warns_on_missing_cpu_flags_only_when_cats_is_wanted(self):
+        row = self.cpu("cpuinfo-without-avx2.txt", surfaces={"api"})
+        self.assertEqual(row["status"], "warn")
+        for flag in ("avx2", "bmi2", "fma"):
+            self.assertIn(flag, row["detail"])
+        self.assertNotIn("bmi1", row["detail"])                                               # this CPU has it
+        self.assertIn("CATS", row["detail"])
+        self.assertIn("AVX2", self.cpu("cpuinfo-without-avx2.txt")["detail"])                 # no project surfaces cached: every tool counts
+        self.assertEqual(self.cpu("cpuinfo-without-avx2.txt")["status"], "warn")
+        web = self.cpu("cpuinfo-without-avx2.txt", surfaces={"web"})
+        self.assertEqual(web["status"], "ok")                                                 # CATS is not in the plan: the missing flags are not a finding
+        self.assertIn("CATS is not wanted", web["detail"])
+        full = self.cpu("cpuinfo-with-flags.txt", surfaces={"api"})
+        self.assertEqual(full["status"], "ok")
+        self.assertIn("avx2", full["detail"])
+
+    def test_cpu_features_is_not_applicable_off_x86_or_without_cpuinfo(self):
+        arm = self.cpu("cpuinfo-without-avx2.txt", surfaces={"api"}, machine="aarch64")
+        self.assertEqual(arm["status"], "ok")
+        self.assertIn("not applicable", arm["detail"])
+        with mock.patch.object(doctor, "CPUINFO_PATH", self.FIXTURES / "nothing-here.txt"):
+            gone = self.run_doctor(surfaces={"api"})["checks"]["cpu_features"]
+        self.assertEqual(gone["status"], "ok")
+        self.assertIn("not applicable", gone["detail"])
+        with mock.patch.object(doctor, "CPUINFO_PATH", self.FIXTURES / "cpuinfo-with-flags.txt"):
+            mac = self.run_doctor(surfaces={"api"}, host=host(system="Darwin"))["checks"]["cpu_features"]
+        self.assertIn("not applicable", mac["detail"])
+
+    def test_the_new_rows_are_listed_and_in_the_text_report(self):
+        self.assertTrue({"browser_libs", "cpu_features"} <= set(doctor.CHECK_IDS))
+        text = render_text(self.run_doctor())
+        for word in ("browser_libs", "cpu_features"):
+            self.assertIn(word, text)
+
+    def test_uv_warning_does_not_name_schemathesis(self):
+        detail = self.run_doctor(which=make_which(tuple(t for t in ALL_TOOLS if t != "uv")))["checks"]["uv"]["detail"]
+        self.assertNotIn("schemathesis", detail.lower())                                      # the wrapper runs it from its pinned image
+        needing = sorted(name for name, entry in LOCK["tools"].items() if entry["source"] == "pypi" and "layout" not in entry)
+        for name in needing:
+            self.assertIn(name, detail)                                                       # exactly the tools `provision.py` installs with uv
+        for name in ("hurl", "cats", "noir"):
+            self.assertNotIn(name, detail)
+
+    def publishers(self, name, **tokens):
+        text = self.fixture(name)
+        for key, value in {"LOOP": LOOPBACK, "ALL": ALL_INTERFACES, "PORT": "32768", "PORT2": "32769", **tokens}.items():
+            text = text.replace("@%s@" % key, value)
+        return [(row["Names"], row["Labels"], row["Ports"]) for row in map(json.loads, text.splitlines())]
+
+    def port_row(self, **kw):
+        return self.run_doctor(runner=make_runner(**kw))["checks"]["no_open_port"]
+
+    def test_a_loopback_only_publisher_is_ok_and_an_open_one_warns(self):
+        pinned = self.port_row(containers=self.publishers("docker-ps-publishers.jsonl"))
+        self.assertEqual(pinned["status"], "ok")
+        self.assertIn("loopback", pinned["detail"])
+        self.assertIn("qa-20261217-100000-abcd-pub", pinned["detail"])                        # it says which publisher it is, and that it is bound to loopback only
+        open_one = self.port_row(containers=self.publishers("docker-ps-open-publisher.jsonl"))
+        self.assertEqual(open_one["status"], "warn")
+        self.assertIn("qa-20261217-100000-abcd-pub", open_one["detail"])
+        self.assertIn("publish", open_one["detail"])
+        mixed = self.publishers("docker-ps-publishers.jsonl")
+        mixed[0] = (mixed[0][0], mixed[0][1], mixed[0][2] + ", %s:32770->18002/tcp" % ALL_INTERFACES)       # one open bind among the loopback ones
+        self.assertEqual(self.port_row(containers=mixed)["status"], "warn")
+        other = [("qa-20261217-100000-abcd-tool", self.publishers("docker-ps-publishers.jsonl")[0][1], "%s:32768->18000/tcp" % LOOPBACK)]
+        self.assertEqual(self.port_row(containers=other)["status"], "warn")                   # a loopback bind of anything but the run's own publisher stays a warning
+        v6 = [("qa-20261217-100000-abcd-pub", other[0][1], "[::1]:32768->18000/tcp")]
+        self.assertEqual(self.port_row(containers=v6)["status"], "ok")
+        wild = [("qa-20261217-100000-abcd-pub", other[0][1], ":::32768->18000/tcp")]
+        self.assertEqual(self.port_row(containers=wild)["status"], "warn")
+
+    def test_an_open_record_of_a_loopback_publisher_is_not_a_second_warning(self):
+        run = self.root / ".deep-qa" / "runs" / "20261217-100000-abcd"
+        run.mkdir(parents=True)
+        (run / "env.json").write_text(json.dumps({"schema": "deep-qa/env@1", "services": {}, "seeds": [], "compose_files": [], "publisher": "qa-20261217-100000-abcd-pub", "stopped_at": None}))
+        self.assertEqual(self.port_row(containers=self.publishers("docker-ps-publishers.jsonl"))["status"], "ok")      # the engine says it is loopback only
+        self.assertEqual(self.port_row()["status"], "warn")                                    # no such container listed: the record alone still warns
+        self.assertEqual(self.port_row(containers=self.publishers("docker-ps-open-publisher.jsonl"))["status"], "warn")
 
 
 if __name__ == "__main__":

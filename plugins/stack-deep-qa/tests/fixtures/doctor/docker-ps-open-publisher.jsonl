@@ -1,0 +1,1 @@
+{"Names": "qa-20261217-100000-abcd-pub", "Labels": "deep-qa.run=20261217-100000-abcd,deep-qa.tool=publisher", "Ports": "@ALL@:@PORT@->18000/tcp, :::@PORT@->18000/tcp"}
