@@ -950,6 +950,17 @@ def _beside_inside(folder: Path, target: Path) -> bool:
     return True
 
 
+def _still_there(path: Path) -> bool:
+    """Whether `path` (a link itself, never followed) is there; an error that is not "no such file" reads as there, so a clean-up that cannot look fails closed."""
+    try:
+        os.lstat(str(path))
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
 class NotCleaned(OSError):
     """`reduce_to_status` could not leave the status line only: `report.json` (with the response headers) or a stored body is still in the folder.
     The message names how many files, never one of their names or a byte of them."""
@@ -992,7 +1003,7 @@ def _drop_stored_bodies(folder: Path) -> Tuple[int, List[str]]:
                 removed += 1
         except OSError:
             pass
-        if name != "report.json" and _beside_inside(folder, target) and os.path.lexists(str(target)):
+        if name != "report.json" and _beside_inside(folder, target) and _still_there(target):
             left.append(name)
     try:
         store.rmdir()
@@ -1039,7 +1050,7 @@ def reduce_to_status(folder: Path, status: Optional[int]) -> None:
         except OSError:
             pass
     try:
-        if os.path.lexists(str(path)):
+        if _still_there(path):
             if status is None or path.is_symlink() or path.read_text(encoding="utf-8") != _status_line(status):
                 left.append("report.json")
     except (OSError, ValueError):
