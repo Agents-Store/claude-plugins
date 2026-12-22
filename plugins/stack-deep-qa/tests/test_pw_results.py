@@ -140,6 +140,27 @@ class Results(unittest.TestCase):
         self.assertEqual(len(assertions), 2)
         self.assertIn("Expected: visible", assertions[0]["signature"])
 
+    def test_expect_with_a_message_is_an_assertion_with_a_specific_signature(self):          # gap 41
+        doc = self.fail_doc()
+        messages = ("Error: Order status shown to the buyer\n\nexpect(locator).toHaveText(expected) failed\n\nLocator: getByTestId('order-status')\n"
+                    "Expected: \"Paid\"\nReceived: \"Pending\"\nTimeout: 5000ms\n\nCall log:\n  - waiting for getByTestId('order-status')\n",
+                    "Error: Cart badge counts items\n\nexpect(locator).toHaveText(expected) failed\n\nLocator: getByTestId('cart')\n"
+                    "Expected: \"3\"\nReceived: \"2\"\nTimeout: 5000ms\n")
+        for index, message in enumerate(messages):
+            result = doc["suites"][0]["specs"][index]["tests"][0]["results"][0]
+            result["status"] = "failed"
+            result["errors"] = [dict(result["errors"][0], message=message)]
+        out = pw_results.candidates([self.report("a.json", json.dumps(doc))], run_dir=self.run_dir, flow="checkout")
+        self.assertEqual((out["heal"], out["other"]), ([], []))
+        found = sorted((c["signature"], c["title"]) for c in out["candidates"] if c["oracle"] == "assertion")
+        self.assertEqual(len(found), 2)                                                      # two messages: two candidates, not one "Error: expect(...)" bucket
+        for signature, title in found:
+            self.assertIn("expect(locator).toHaveText(expected) failed", signature)          # the matcher
+            self.assertIn("Expected:", signature)
+            self.assertTrue(title.startswith("assertion: Error: "), title)
+        self.assertTrue(any("Cart badge counts items" in s for s, _ in found))               # the first line of the message
+        self.assertTrue(any("Order status shown to the buyer" in s for s, _ in found))
+
     def test_other_failures_are_listed_not_dropped(self):
         doc = self.fail_doc()
         result = doc["suites"][0]["specs"][1]["tests"][0]["results"][0]

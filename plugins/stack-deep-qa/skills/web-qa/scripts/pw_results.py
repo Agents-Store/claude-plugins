@@ -130,6 +130,8 @@ def signature(oracle: str, text: str) -> str:
         return "empty"
     picked = [lines[0]]
     if oracle == "assertion":
+        if not _EXPECT.search(lines[0]):                       # `expect(x, 'message')`: the message is the first line, the matcher follows it
+            picked += [line for line in lines[1:3] if _EXPECT.search(line)]
         picked += [line for line in lines[1:] if line.startswith(("Expected:", "Received:")) and line not in picked]
     joined = " | ".join(re.sub(r"\s+", " ", _normalise(line)) for line in picked)
     return secrets_scrub.scrub(joined[:SIGNATURE_CHARS])
@@ -312,7 +314,7 @@ def _classify(message: str) -> Tuple[str, str]:
     first = lines[0] if lines else ""
     if "strict mode violation" in message:
         return "heal", "strict-mode"
-    if _EXPECT.search(first):
+    if _EXPECT.search(first) or any(_EXPECT.search(line) for line in lines[1:3]):       # `expect(x, 'message')`: the message comes first, the matcher line next
         return "assertion", ""
     if _ACTION_TIMEOUT.search(message) and _WAITING_FOR.search(message):
         return "heal", "locator-timeout"
