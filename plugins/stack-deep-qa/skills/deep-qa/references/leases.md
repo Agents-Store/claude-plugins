@@ -89,7 +89,7 @@ Three profiles of an Elastic Metal machine (`offers` and `create` take the same 
 | Android | `--purpose android` (the default) | 6 cores, 32 GB | SSD or NVMe | the Android SDK terms | `android` |
 
 - **Threads, not cores, for the emulator.** The emulator's vCPUs are hardware threads, so `--with-android` counts the offers' `thread_count` (an offer that does not report it is not a candidate). `--min-threads N` raises that floor; `--min-cores N` still counts physical cores and `--min-memory-gb N` memory.
-  A value below the profile's floor is exit 2; without the options the pick is the profile's floor, so a plain Docker host is what it was.
+  A value below the profile's floor is exit 2; without the options the pick is the profile's floor, so a plain Docker host is what it was. An option given as `0` is given: `--min-threads 0` still adds the sizing keys to `offers`, and a `0` on a Mac kind is refused as elastic-metal only like any other sizing option.
 - **The cap.** `--max-hourly-eur X` (every profile, `elastic-metal` only) drops every offer whose `price_per_hour` is above X; the one-off fee is shown and not capped. The owner's standing cap for a Docker-host lease is **EUR 0.2 an hour**: pass `--max-hourly-eur 0.2`.
   When offers of the size exist but all cost more, `create` exits 4, orders nothing and says what the size costs: `the cheapest offer with 4 cores, 8 threads and 24 GB costs EUR 0.31 an hour, over your cap EUR 0.20`. The cap is checked before the run's budget; the budget (`lease_budget_eur`, cumulative per run) still decides after it, and either refusal orders nothing.
   The plan prints a `price cap` line. The plugin never remembers a price: stock and prices change, so read `offers` again before each `create`.

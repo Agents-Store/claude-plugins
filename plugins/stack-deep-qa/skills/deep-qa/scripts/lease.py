@@ -420,8 +420,8 @@ _SIZE_OPTIONS = (("--with-android", "with_android"), ("--max-hourly-eur", "max_h
 
 
 def sizing_options_given(args: argparse.Namespace) -> List[str]:
-    """The sizing options of this command line, by name (`--with-android` only when set, the others when they have a value)."""
-    return [flag for flag, attr in _SIZE_OPTIONS if getattr(args, attr, None) not in (None, False)]
+    """The sizing options of this command line, by name (`--with-android` only when set, the others when they have a value: a 0 is a value, and `0 == False` in Python, so the test is by identity)."""
+    return [flag for flag, attr in _SIZE_OPTIONS if getattr(args, attr, None) is not None and getattr(args, attr, None) is not False]
 
 
 def sizing(args: argparse.Namespace, purpose: str) -> Tuple[Minimums, Optional[float]]:

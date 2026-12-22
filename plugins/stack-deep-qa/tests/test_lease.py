@@ -4979,6 +4979,39 @@ class Floors(SizedBase):
         self.assertNotIn("licence", out.lower())
 
 
+class ZeroCountsAsGiven(SizedBase):
+    """B3 review: `0 == False` in Python, so `not in (None, False)` took an option given as 0 for one that was not given."""
+
+    def test_a_sizing_option_given_as_zero_is_given_and_is_refused_for_a_mac(self):
+        for argv in (("--min-cores", "0"), ("--min-memory-gb", "0"), ("--min-threads", "0"), ("--max-hourly-eur", "0"), ("--max-hourly-eur", "0.0")):
+            for kind in ("apple-silicon", "namespace-macos"):
+                code, _out, err = self.lease("create", "--run", self.run_id, "--kind", kind, *argv, "--yes")
+                self.assertEqual(code, 2, (kind, argv, err))
+                self.assertIn("elastic-metal", err, (kind, argv))
+        self.assertNothingOrdered()
+
+    def test_sizing_options_given_counts_zero_and_still_ignores_none_and_a_false_flag(self):
+        import argparse
+        base = dict(with_android=False, max_hourly_eur=None, min_cores=None, min_memory_gb=None, min_threads=None)
+        self.assertEqual(lease.sizing_options_given(argparse.Namespace(**base)), [])
+        self.assertEqual(lease.sizing_options_given(argparse.Namespace(**{**base, "min_threads": 0})), ["--min-threads"])
+        self.assertEqual(lease.sizing_options_given(argparse.Namespace(**{**base, "min_cores": 0, "max_hourly_eur": 0.0})), ["--max-hourly-eur", "--min-cores"])
+        self.assertEqual(lease.sizing_options_given(argparse.Namespace(**{**base, "with_android": True})), ["--with-android"])
+
+    def test_offers_with_a_zero_option_adds_the_sizing_keys_and_a_zero_below_a_floor_is_exit_2(self):
+        code, shown, err = self.picked("--purpose", "android", "--min-threads", "0")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(shown["floor"]["threads"], 0)
+        self.assertIn("meeting_size", shown)
+        for purpose in ("android", "docker-host"):                                                  # the floors of both purposes are above 0: a 0 is applied, and refused by the rule that already existed
+            code, _out, err = self.lease("offers", "--zone", "fr-par-2", "--purpose", purpose, "--min-cores", "0")
+            self.assertEqual(code, 2, (purpose, err))
+            self.assertIn("floor", err)
+        code, _out, err = self.lease("offers", "--zone", "fr-par-2", "--purpose", "docker-host", "--max-hourly-eur", "0.0")
+        self.assertEqual(code, 2, err)
+        self.assertIn("positive", err)
+
+
 class HookTable(unittest.TestCase):
     def test_hook_table_still_treats_create_as_the_consent_step_with_the_new_flags(self):
         import guard
