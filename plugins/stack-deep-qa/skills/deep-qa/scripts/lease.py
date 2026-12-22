@@ -106,7 +106,6 @@ SSH_KEY_VAR = "DEEP_QA_SSH_KEY"
 RESCUE_LEAD_S = 20 * 60                 # the rescue timer fires this long before the deletion deadline (which is itself DEADLINE_MARGIN_S before the end of the last reserved hour)
 RESCUE_CAP_S = 10 * 60                  # and ends within this long: `remote.py rescue` stops itself there, and the unit's own RuntimeMaxSec says the same
 RESCUE_MIN_LEASE_S = 40 * 60            # a lease of less than this (`--ttl-minutes`) gets no rescue timer
-RESCUE_KEEP_DAYS = 14                   # a rescued copy older than this goes, but only when the project holds a complete pulled copy of the same run: the only copy is never removed
 RESCUE_FOLDER = Path("deep-qa") / "rescue"      # under the state home, outside every project: `rescue/<lease>/<run>`
 LEASE_FOLDER = "leases"
 SECRET_FOLDER = Path("deep-qa") / "leases"   # under the state home, outside every project
@@ -1683,54 +1682,22 @@ def rescue_folder(environ: Mapping[str, str], lease_id: str) -> Path:
     return state_base(environ) / RESCUE_FOLDER / lease_id
 
 
-def _has_complete_copy(root: Path, lease_id: str, run_id: str) -> bool:
-    """Whether the project holds a pulled copy of `run_id` from this lease that verified (a folder named `<run>` or `<run>.<N>` in the `runs` folder of `.deep-qa/remote/<lease>`, with no `incomplete.json`)."""
-    import pilot                                              # (lazily: the deadline's own command never needs it)
-    parent = paths.state_dir(root) / "remote" / lease_id / "runs"
-    try:
-        names = os.listdir(str(parent))
-    except OSError:
-        return False
-    for name in names:
-        parts = pilot.copy_parts(name)
-        if parts is not None and parts[0] == run_id and os.path.isdir(str(parent / name)) and not pilot.marked_incomplete(parent / name):
-            return True
-    return False
-
-
-def _age_out_rescue(root: Path, lease_id: str, folder: Path) -> None:
-    """Remove the copies in `folder` that are older than `RESCUE_KEEP_DAYS` and are not the only copy: the project holds a complete pulled copy of the same run. Every other copy stays, however old."""
-    import pilot
-    cutoff = time.time() - RESCUE_KEEP_DAYS * 86400
-    with os.scandir(str(folder)) as entries:
-        listed = list(entries)
-    for entry in listed:
-        parts = pilot.copy_parts(entry.name)
-        try:
-            if parts is None or not entry.is_dir(follow_symlinks=False) or entry.stat(follow_symlinks=False).st_mtime > cutoff:
-                continue
-            if _has_complete_copy(root, lease_id, parts[0]):
-                shutil.rmtree(entry.path)
-        except OSError as exc:
-            warn_line("a rescued copy of %s could not be aged out (%s)" % (lease_id, type(exc).__name__))
-
-
 def settle_rescue(root: Optional[Path], lease_id: str, environ: Mapping[str, str], announce: bool = True) -> None:
-    """What happens to the rescue folder of a lease that is finished: it is removed when it is empty, and the copies in it that are older than `RESCUE_KEEP_DAYS` go only when they are not the only copy
-    (`_age_out_rescue`, with a project to look in). A folder that still holds a copy stays: it may be the only record of the run, and `announce` says where it is. Never raises."""
+    """What happens to the rescue folder of a lease that is finished: it is removed when it is empty, and only then. A copy in it is never removed automatically, whatever its age and whatever the project holds:
+    the project's files are the app under test's to write, so nothing there can vouch that a rescued copy is not the newest data of its run. A folder that still holds a copy stays, and `announce` says where it is
+    and how a person removes it. `root` is kept for the callers' sake. Never raises."""
     try:
         folder = rescue_folder(environ, lease_id)
         if os.path.islink(str(folder)) or not os.path.isdir(str(folder)):
             return
-        if _has_root(root):
-            _age_out_rescue(root, lease_id, folder)
         try:
             os.rmdir(str(folder))
             return
         except OSError:
             pass
         if announce:
-            warn_line("the run folders that the rescue timer copied from %s are kept in %s: the machine is gone, and a copy there may be the only one" % (lease_id, folder))
+            warn_line("the run folders that the rescue timer copied from %s are kept in %s: the machine is gone, and a copy there may be the only one or the newest; copies are never removed automatically "
+                      "(to use one, move it into the `runs` folder of `.deep-qa/remote/%s`; when you no longer need it, remove it by hand: delete that folder)" % (lease_id, folder, lease_id))
     except Exception as exc:
         warn_line("the rescue folder of %s could not be settled (%s)" % (lease_id, getattr(exc, "message", type(exc).__name__)))
 
@@ -1778,7 +1745,7 @@ def _cleanup_files(root: Optional[Path], rec: Mapping[str, Any], environ: Mappin
             os.rmdir(str(key_file.parent))                   # the last file of the project is gone: its empty folder goes too (a folder that is not empty stays)
         except OSError:
             pass
-    settle_rescue(root, lease_id, environ, announce)         # the rescue timer's copies: kept unless the folder is empty, or an old copy is not the only one
+    settle_rescue(root, lease_id, environ, announce)         # the rescue timer's copies: kept unless the folder is empty
 
 
 MARKER_MAX_AGE_S = 7 * 86400
@@ -1815,7 +1782,7 @@ def prune_finished(root: Path, environ: Mapping[str, str]) -> None:
         os.rmdir(str(folder))
     except OSError:
         pass
-    try:                                                       # the rescue folders of leases that are closed: empty ones go, old copies go when they are not the only one
+    try:                                                       # the rescue folders of leases that are closed: an empty one goes, one that holds a copy stays
         for rec in load_records(root):
             if rec.get("deleted_at") and rec.get("rescue_how") and isinstance(rec.get("id"), str) and paths.ID_RE.fullmatch(rec["id"]):
                 settle_rescue(root, rec["id"], environ, announce=False)

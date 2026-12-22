@@ -4575,7 +4575,7 @@ class RescueTimer(DockerHostBase):
         stops = [c for c in self.runner.calls if c[:1] == ["systemctl"]]
         self.assertIn(self.DEADLINE_UNIT + ".timer", stops[0])                                      # the deadline is stopped first
         self.assertTrue(any(self.RESCUE_UNIT + ".timer" in c for c in stops), stops)
-        self.assertTrue((copy / "ledger.jsonl").is_file())                                           # the copy may be the only one: it stays, whatever the age rule says
+        self.assertTrue((copy / "ledger.jsonl").is_file())                                           # the copy may be the only one: it stays
         self.assertIn(str(self.rescue_folder()), err)                                                # and a person is told where it is
         self.assertFalse(self.env_file().exists())
 
@@ -4598,37 +4598,53 @@ class RescueTimer(DockerHostBase):
         stops = [c for c in self.runner.calls if c[:1] == ["systemctl"]]
         self.assertTrue(any(self.RESCUE_UNIT + ".timer" in c for c in stops), stops)
 
-    def test_an_old_rescued_copy_goes_only_when_the_project_holds_a_complete_pulled_copy_of_that_run(self):
-        self.host()
-        only = self.leave_a_copy("20261201-090000-aaaa", age_days=lease.RESCUE_KEEP_DAYS + 1)
-        both = self.leave_a_copy("20261201-090000-bbbb", age_days=lease.RESCUE_KEEP_DAYS + 1)
-        young = self.leave_a_copy("20261201-090000-cccc", age_days=1)
-        broken = self.leave_a_copy("20261201-090000-dddd", age_days=lease.RESCUE_KEEP_DAYS + 1)
-        pulled = self.root / ".deep-qa/remote" / self.LEASE / "runs"
-        for name, marked in (("20261201-090000-bbbb.2", False), ("20261201-090000-cccc", False), ("20261201-090000-dddd", True)):
-            (pulled / name).mkdir(parents=True)
-            (pulled / name / "ledger.jsonl").write_text("{}\n")
-            if marked:
-                (pulled / name / "incomplete.json").write_text("{}\n")
-        self.assertEqual(self.lease("delete", "--lease", self.LEASE)[0], 0)
-        self.assertTrue(only.exists())                                                              # nothing else holds this run: the only copy is never removed
-        self.assertFalse(both.exists())                                                             # an old copy with a complete numbered pulled copy beside it is not the only one
-        self.assertTrue(young.exists())                                                             # a copy younger than the limit stays whatever else there is
-        self.assertTrue(broken.exists())                                                            # a pulled copy that is marked incomplete does not count
+    def pulled_copy(self, name, complete=True, age_days=0):
+        """A pulled copy of a run in the project (`.deep-qa/remote/<lease>/runs/<name>`), complete unless `complete` is False, dated `age_days` ago. Project files are the app under test's to write: nothing here vouches for anything."""
+        folder = self.root / ".deep-qa/remote" / self.LEASE / "runs" / name
+        folder.mkdir(parents=True)
+        (folder / "ledger.jsonl").write_text("{}\n")
+        if not complete:
+            (folder / "incomplete.json").write_text("{}\n")
+        os.utime(str(folder), (time.time() - age_days * 86400,) * 2)
+        return folder
 
-    def test_a_later_create_ages_out_what_a_finished_lease_left_under_the_same_rules(self):
+    def test_a_rescued_copy_is_never_removed_automatically_whatever_its_age_or_the_projects_copies(self):
         self.host()
-        both = self.leave_a_copy("20261201-090000-bbbb", age_days=lease.RESCUE_KEEP_DAYS + 1)
-        only = self.leave_a_copy("20261201-090000-aaaa", age_days=lease.RESCUE_KEEP_DAYS + 1)
-        pulled = self.root / ".deep-qa/remote" / self.LEASE / "runs" / "20261201-090000-bbbb"
-        pulled.mkdir(parents=True)
-        (pulled / "ledger.jsonl").write_text("{}\n")
+        alone = self.leave_a_copy("20261201-090000-aaaa", age_days=400)
+        beside = self.leave_a_copy("20261201-090000-bbbb", age_days=400)
+        marked = self.leave_a_copy("20261201-090000-cccc", age_days=400)
+        self.pulled_copy("20261201-090000-bbbb.2")                                                  # a complete pulled copy of the same run
+        self.pulled_copy("20261201-090000-cccc", complete=False)
+        self.assertEqual(self.lease("delete", "--lease", self.LEASE)[0], 0)
+        for copy in (alone, beside, marked):
+            self.assertTrue((copy / "ledger.jsonl").is_file(), copy.name)                           # the project's word never removes a copy, and neither does time
+        self.assertFalse(hasattr(lease, "RESCUE_KEEP_DAYS"))                                        # there is no age rule to tune
+
+    def test_a_project_copy_that_is_older_than_the_rescued_copy_does_not_remove_it(self):
+        self.host()
+        newest = self.leave_a_copy("20261201-090000-bbbb", age_days=30)                             # the last data of the run: taken at the end
+        self.pulled_copy("20261201-090000-bbbb", age_days=90)                                       # an older periodic pull of the same run, complete
+        self.assertEqual(self.lease("delete", "--lease", self.LEASE)[0], 0)
+        self.assertTrue((newest / "ledger.jsonl").is_file())
+
+    def test_a_later_create_and_sweep_keep_what_a_finished_lease_left(self):
+        self.host()
+        kept = self.leave_a_copy("20261201-090000-bbbb", age_days=400)
         with mock.patch.object(lease, "settle_rescue", lambda *a, **k: None):                        # the delete itself leaves the folder as it was
             self.assertEqual(self.lease("delete", "--lease", self.LEASE)[0], 0)
-        self.assertTrue(both.exists() and only.exists())
+        self.pulled_copy("20261201-090000-bbbb")
         lease.prune_finished(self.root, self.environ)
-        self.assertFalse(both.exists())
-        self.assertTrue(only.exists())
+        self.assertTrue((kept / "ledger.jsonl").is_file())
+
+    def test_the_kept_copy_is_named_with_the_way_to_remove_it(self):
+        self.host()
+        self.leave_a_copy()
+        code, _out, err = self.lease("delete", "--lease", self.LEASE)
+        self.assertEqual(code, 0, err)
+        self.assertIn(str(self.rescue_folder()), err)
+        flat = " ".join(err.split())
+        self.assertIn("never removed automatically", flat)
+        self.assertIn("remove it by hand", flat)
 
 
 class PrepareDockerScript(unittest.TestCase):

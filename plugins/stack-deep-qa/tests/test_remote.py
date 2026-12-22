@@ -3057,19 +3057,19 @@ class RescueDocs(unittest.TestCase):
         flat = self.read("skills/deep-qa/references/remote.md")
         section = flat[flat.index("## `rescue`"):flat.index("## One lease for the server half and Android")]
         for words in ("needs **no project**", "deep-qa/rescue/<lease>/<run>", "mode 0700", "It is `pull`", "secrets/` folder", "never overwrites the first", "`<run>.2`", "600 seconds", "RuntimeMaxSec",
-                      "never in the last minute", "Exit codes", "move it into the project by hand", "armed only for a Docker host"):
+                      "never in the last minute", "Exit codes", "move it into the project by hand", "armed only for a Docker host", "never removed automatically"):
             self.assertIn(words, section)
         self.assertIn("--env-file", build_rescue_example(self))
         parsed = remote.build_parser().parse_args(["rescue", "--lease", LEASE, "--env-file", "/state/deep-qa/leases/" + "a" * 32 + "/" + LEASE + ".env"])
         self.assertEqual((parsed.command_name, parsed.lease), ("rescue", LEASE))
-        self.assertEqual((remote.RESCUE_CAP_S, lease.RESCUE_LEAD_S // 60, lease.RESCUE_MIN_LEASE_S // 60, lease.RESCUE_KEEP_DAYS), (600, 20, 40, 14))
+        self.assertEqual((remote.RESCUE_CAP_S, lease.RESCUE_LEAD_S // 60, lease.RESCUE_MIN_LEASE_S // 60), (600, 20, 40))
 
     def test_leases_md_documents_the_timer_the_three_lines_and_the_other_leases(self):
         flat = self.read("skills/deep-qa/references/leases.md")
         section = flat[flat.index("### The rescue timer"):flat.index("What each survives:")]
         for words in ("`deepqa-rescue-<lease id>`", "20 minutes before the deletion deadline", "RuntimeMaxSec=600", "never waits for the rescue", "less than 40 minutes", "DEEP_QA_LEASE_ADDRESS", "DEEP_QA_LEASE_LOGIN",
-                      "DEEP_QA_LEASE_SSH_KEY", "never its content", "<lease>.known_hosts", "deep-qa/rescue/<lease id>/<run>", "only when it is empty", "older than 14 days",
-                      "complete pulled copy of the same run", "Namespace lease", "behave exactly as before"):
+                      "DEEP_QA_LEASE_SSH_KEY", "never its content", "<lease>.known_hosts", "deep-qa/rescue/<lease id>/<run>", "only when it is empty", "never removed automatically",
+                      "remove it by hand", "Namespace lease", "behave exactly as before"):
             self.assertIn(words, section)
 
     def test_the_scenario_and_the_readme_name_the_rescue_and_its_limit(self):
