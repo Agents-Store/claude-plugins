@@ -952,6 +952,14 @@ class StructuredMode(unittest.TestCase):
         self.assertEqual(mask_text_structured('"password": "Zq1z":\n'), '"password": "***":\n')
         self.assertEqual(json.loads(mask_text_structured('{"password": "Zq1z", "n": {"k": "v"}}\n')), {"password": "***", "n": {"k": "v"}})
 
+    def test_a_string_that_opens_a_secret_entry_hides_the_lines_after_it_but_not_its_siblings(self):           # T5d: the same principle as the pinned cookie flag: the JSON-aware mode masks by key
+        for lines, marker in ((['{"a": "secret: [x", "n": 1}', "Zq1z"], "Zq1z"), (['{"password//": "secret: [x"}', "Zq1z"], "Zq1z"), (['["token: {y", 3]', "  Zq1z"], "Zq1z")):
+            for ending in ("\n", "\r\n"):
+                self.assertNotIn(marker, mask_text(ending.join(lines) + ending), (lines, ending))
+                for how, shown in self.every_feed(lines, ending).items():
+                    self.assertNotIn(marker, shown, (lines, ending, how, shown))
+        self.assertEqual(mask_text_structured('{"a": "secret: [x", "b": "plain", "n": 3}\n'), '{"a": "secret: ***", "b": "plain", "n": 3}\n')       # the siblings on the line of the opener are printed (the text masker would hide them)
+
     COOKIE_IN_BRACKET = ["secret: [", "bash -c 'curl --cookie \\", "$C'\\", "  ", "]", "Zq1z"]            # C2: the closing quote is swallowed by the cookie flag's continued value, so the base never closes the bracket
 
     def test_a_cookie_flag_inside_an_unclosed_secret_bracket_hides_the_rest(self):                            # T5d, C2
