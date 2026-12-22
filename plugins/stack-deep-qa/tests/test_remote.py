@@ -1842,7 +1842,7 @@ class PrepareAndroid(RemoteBase):
         self.assertEqual(shown, {"schema": "deep-qa/remote-android-prepared@1", "lease": LEASE, "tools": self.TOOLS, "kvm": "rw", "accel": "ok"})
         self.assertEqual(self.rec["deleted_at"], None)
 
-    def test_the_kvm_check_passes_with_either_flag_and_stops_without_one(self):
+    def test_the_kvm_check_passes_with_either_the_vmx_or_the_svm_flag(self):
         self.real_kvm_check = True
         for name in ("cpuinfo-vmx.txt", "cpuinfo-svm.txt"):
             with mock.patch.object(remote, "CPUINFO_PATH", str(self.FIXTURES / name)):
@@ -2311,7 +2311,7 @@ class Pull(RemoteBase):
         self.assertEqual(remote.DERIVED_FOLDERS, ("node_modules",))
         self.assertEqual(remote.SECRET_FOLDERS, ("secrets",))
 
-    def test_pull_report_and_publish_leave_the_secrets_folder_out(self):            # plan 6, B5: the run-time role tokens never leave the machine they were made on
+    def test_pull_leaves_the_secrets_folder_out_and_report_and_publish_never_name_it(self):            # plan 6, B5: the run-time role tokens never leave the machine they were made on
         run, folder = self.make_remote_run()
         (folder / "secrets").mkdir()
         os.chmod(str(folder / "secrets"), 0o700)

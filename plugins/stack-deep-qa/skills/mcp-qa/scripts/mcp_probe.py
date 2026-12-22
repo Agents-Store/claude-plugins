@@ -48,7 +48,7 @@ for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
     if str(_folder) not in sys.path:
         sys.path.insert(0, str(_folder))
 
-from common import GUARD_CODES, confine_out, guarded, paths, write_json_atomic  # noqa: E402
+from common import DEFAULT_SCHEME, GUARD_CODES, auth_value, confine_out, guarded, paths, write_json_atomic  # noqa: E402
 import cmdkit  # noqa: E402
 from cmdkit import Stop, warn  # noqa: E402
 import findings  # noqa: E402
@@ -195,11 +195,12 @@ def _read_list(path: Optional[str], root: Optional[Path] = None) -> List[str]:
     return [line for line in plain if mask_text(line) == line and (root is None or not secrets_scrub.holds_value(line, root))][:LIST_LINES]
 
 
-def payloads(kind: str, c: Canary, *, port: int = CANARY_PORT, limit: Optional[int] = None, extra: Sequence[str] = (), host: Optional[str] = None, role: bool = False) -> List[Payload]:
+def payloads(kind: str, c: Canary, *, port: int = CANARY_PORT, limit: Optional[int] = None, extra: Sequence[str] = (), host: Optional[str] = None, role: bool = False, scheme: str = DEFAULT_SCHEME) -> List[Payload]:
     """The payloads of a class, every string assembled here from fragments and the nonce of `c` (no payload is stored anywhere); the first of a class is its control, `x`. `port` is the canary
     listener's, `limit` the schema's `maxLength` (the long value is one more), `extra` the values of a list the human provided (labelled `list-N`). `host` (an http target) is the name the listener answers
     to on the run's internal network (`provision.CANARY_ALIAS`): the loopback spellings reach nothing there, so the `ssrf` class aims at that name, with the redirect and the two other schemes. `role` (the run was given `--role`) adds the `role-token` payload of `auth-boundary`: it has no header of its own,
-    because that call goes through the header forwarder, which sets the role's token."""
+    because that call goes through the header forwarder, which sets the role's token. `scheme` is the role's scheme word (`ctx.role_scheme`: `Bearer`, `JWT` or `Token`): the malformed token of `auth-boundary` is sent with it, so a server that
+    reads one scheme only is probed with a token it would read if it were well formed."""
     if kind not in CLASSES:
         raise ValueError("a probe class is one of %s" % ", ".join(CLASSES))
     n = c.nonce
@@ -243,7 +244,7 @@ def payloads(kind: str, c: Canary, *, port: int = CANARY_PORT, limit: Optional[i
         found = [Payload("wrong-number", 12345), Payload("wrong-array", [1, "x"]), Payload("wrong-object", {"k": "v"}), Payload("null", None), Payload("omitted", OMIT), Payload("empty")]
     elif kind == "auth-boundary":
         control = Payload("control")
-        found = [Payload("malformed-token", None, ("Authorization: Bearer qa" + n,))] + ([Payload(ROLE_LABEL)] if role else [])
+        found = [Payload("malformed-token", None, ("Authorization: " + auth_value(scheme, "qa" + n),))] + ([Payload(ROLE_LABEL)] if role else [])
     elif kind == "dns-rebinding":
         control = Payload("control")
         foreign = "evil-%s.example.test" % n
@@ -1041,9 +1042,9 @@ def _scope_allows_mutate(ctx: "mcp_cmd.Ctx") -> bool:
     return any(t.kind == "mcp" and t.match == ctx.launch.name and "mutate" in t.classes for t in scope.targets)
 
 
-def _planned(kind: str, tool: Mapping[str, Any], param: Optional[str], c: Canary, extra: Sequence[str], host: Optional[str] = None, role: bool = False) -> List[Payload]:
+def _planned(kind: str, tool: Mapping[str, Any], param: Optional[str], c: Canary, extra: Sequence[str], host: Optional[str] = None, role: bool = False, scheme: str = DEFAULT_SCHEME) -> List[Payload]:
     spec = _props(tool).get(param or "", {})
-    return payloads(kind, c, limit=spec.get("maxLength") if isinstance(spec.get("maxLength"), int) else None, extra=extra, host=host, role=role)
+    return payloads(kind, c, limit=spec.get("maxLength") if isinstance(spec.get("maxLength"), int) else None, extra=extra, host=host, role=role, scheme=scheme)
 
 
 def cmd_run(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
@@ -1079,7 +1080,7 @@ def cmd_run(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
     extra = _read_list(args.list, root)
     networks = canary_networks(ctx, ctx.dry) if kind == "ssrf" else None            # an http target: the listener joins the run's internal networks under an alias, and the probe URLs name it
     host = provision.CANARY_ALIAS if networks else None
-    plans = {p: _planned(kind, tool, p, c, extra, host, role=ctx.role is not None and kind == "auth-boundary") for p in params}
+    plans = {p: _planned(kind, tool, p, c, extra, host, role=ctx.role is not None and kind == "auth-boundary", scheme=ctx.role_scheme) for p in params}
     probe = Probe(ctx, era, args.max_calls)
     with mcp_cmd.role_session(ctx):                      # `--role`: the header forwarder stands for the length of the calls and is removed after them
         if ctx.dry:
@@ -1213,7 +1214,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--list", metavar="FILE", help="a local list of extra values, one per line (never vendored; for the string classes)")
     p.add_argument("--max-calls", type=int, default=MAX_CALLS, metavar="N", help="at most this many calls (default %d)" % MAX_CALLS)
     p.add_argument("--out", metavar="FILE", help="default: candidates/mcp-probe.json in the run folder")
-    p.add_argument("--role", metavar="NAME", help="present the bearer token of this scope role (its `token: ${VAR}` entry; the value is read from this process's environment and never enters a "
+    p.add_argument("--role", metavar="NAME", help="present the bearer token of this scope role (its `token: ${VAR}` entry; the value is read from this process's environment, or else the token the run's `api_cmd.py login` stored, and never enters a "
                                                   "command line) on the calls of an http target; auth-boundary then compares the real token, a malformed one and none")
     p.add_argument("--flow", help="the flow whose approval a production action needs")
     p.add_argument("--dry-run", action="store_true", help="print the guard command of each call (one JSON list per line) and run nothing")

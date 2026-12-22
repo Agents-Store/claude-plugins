@@ -46,7 +46,7 @@ list) is a failed input, exit 5, never an empty server. `--dry-run` prints the g
 The two http classes refuse a stdio target (exit 2).
 
 **`--role NAME`** (any class, http target only) sends the calls through the header forwarder, which sets the role's bearer token on every request (`token: ${VAR}` of the scope's role; the value comes from the
-environment of the process that runs the probe and is never a word of any command line). The calls that are about a token of their own, the `auth-boundary` call with none and the one with a malformed token, bypass it and
+environment of the process that runs the probe, or else the token the run's `api_cmd.py login` stored, and is never a word of any command line). The calls that are about a token of their own, the `auth-boundary` call with none and the one with a malformed token, bypass it and
 reach the server as they are; `dns-rebinding` keeps its foreign `Host` and `Origin` (the forwarder mends only its own host). The forwarder stands for the length of one `run` and is removed after it. The server's own OAuth
 flow is not reached. Whether the Inspector's `fetch` sends a `Host` header it was given, and whether it exposes `WWW-Authenticate`, is **pending** (task 19 could not
 settle it): an `http` target needs the plugin's publisher to open a port of the sandbox, which the owner's rule for that run forbids on this server, so no http fixture ran. Until it is tried,

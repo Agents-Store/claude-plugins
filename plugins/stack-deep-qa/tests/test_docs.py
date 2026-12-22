@@ -1624,5 +1624,15 @@ class ResetBetweenDocs(unittest.TestCase):                                   # p
             self.assertIn("orchestrator", text, doc)
 
 
+class FixRoundDocs(unittest.TestCase):                                         # plan 6, task 11 fix T9: sentences a later edit must not drop
+    DEEP = PLUGIN / "skills/deep-qa"
+
+    def test_prepare_android_is_said_to_run_once_before_the_emulator_is_up(self):
+        text = (self.DEEP / "references/remote.md").read_text(encoding="utf-8")
+        self.assertIn("Run it before `device.py up`, once", text)
+        self.assertIn("5554 and 5555", text)                                   # what a second run runs into
+        self.assertIn("`device.py down`", text)
+
+
 if __name__ == "__main__":
     unittest.main()

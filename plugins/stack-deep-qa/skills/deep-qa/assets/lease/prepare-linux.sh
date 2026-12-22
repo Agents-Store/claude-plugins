@@ -41,5 +41,5 @@ login="$(id -un)"
 members="$(getent group kvm | cut -d: -f4)"
 case ",${members}," in
   *",${login},"*) ;;
-  *) sudo -n usermod -aG kvm "$(id -un)" ;;
+  *) sudo -n usermod -aG kvm "$login" ;;
 esac

@@ -1168,7 +1168,7 @@ def build_parser() -> argparse.ArgumentParser:
         if target:
             p.add_argument("--target", required=True, metavar="mcp:NAME", help="the mcp target of the confirmed scope")
         if role:
-            p.add_argument("--role", metavar="NAME", help="present the bearer token of this scope role (its `token: ${VAR}` entry; the value is read from this process's environment and never "
+            p.add_argument("--role", metavar="NAME", help="present the bearer token of this scope role (its `token: ${VAR}` entry; the value is read from this process's environment, or else the token the run's `api_cmd.py login` stored, and never "
                                                           "enters a command line) to an http target")
         p.add_argument("--flow", help="the flow whose approval a production action needs")
         p.add_argument("--dry-run", action="store_true", help="print the guard command (one JSON list per line) and start nothing")

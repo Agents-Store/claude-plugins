@@ -160,6 +160,7 @@ DRAFT_KEYS = frozenset(("spec_kind", "spec_security"))        # present together
 SPEC_DRAFTED = api_cmd.SPEC_KIND_DRAFTED
 STALE_NOTE = "every cell answered 401: tokens may be stale: run `api_cmd.py login --all`"
 DRAFT_SECURITY = tuple(api_results.DRAFT_SECURITY_NOTES)       # `declared by the tester` or `none`: the one set `api_results` words its candidates by (a drift would drop the label silently)
+DRAFT_SECURITY_TESTER, DRAFT_SECURITY_NONE = app_model.DRAFT_SECURITY_TESTER, app_model.DRAFT_SECURITY_NONE      # the app model's named constants: nothing here indexes the tuple by position
 DRAFT_NOTE = "the spec is drafted from the app model: no response schemas, so responses are not checked; an operation never seen is not tested"
 
 
@@ -332,7 +333,7 @@ def drafted_of(document: object, operations: Sequence[Mapping[str, Any]]) -> Opt
     if not isinstance(document, dict) or document.get(api_cmd.DRAFT_MARKER) is not True:
         return None
     declared = any(row.get("secured") is True for row in operations)
-    return {"spec_kind": SPEC_DRAFTED, "spec_security": DRAFT_SECURITY[0] if declared else DRAFT_SECURITY[1]}
+    return {"spec_kind": SPEC_DRAFTED, "spec_security": DRAFT_SECURITY_TESTER if declared else DRAFT_SECURITY_NONE}
 
 
 def label_of(matrix: Mapping[str, Any]) -> Dict[str, Any]:

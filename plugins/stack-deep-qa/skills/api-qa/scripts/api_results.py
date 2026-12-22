@@ -961,7 +961,8 @@ def _beside_inside(folder: Path, target: Path) -> bool:
 
 
 def _still_there(path: Path) -> bool:
-    """Whether `path` (a link itself, never followed) is there; an error that is not "no such file" reads as there, so a clean-up that cannot look fails closed."""
+    """Whether `path` (a link itself, never followed) is there; an error that is not "no such file" reads as there, so a clean-up that cannot look fails closed.
+    A report body name that is a directory reads as "left" too: deliberate, fail closed (a folder in that place is not a file this clean-up wrote, and it is not for it to look inside)."""
     try:
         os.lstat(str(path))
     except FileNotFoundError:
