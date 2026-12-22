@@ -30,7 +30,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/role_matrix.py" --root "$ROOT" check --run 
 4. `run` sends the cells. `check` sends one cell's actor and owner again.
 
 A spec drafted from the app model works here (`build --spec .deep-qa/runs/$RUN/api/openapi-from-model.json`) and every output then says `spec: drafted`: `build`, `show`, `run` and `check` print `spec`, `spec_security` and, for `build` and `run`,
-`spec_notes` (`notes` for `run`), and the matrix candidates and their evidence carry it. The security of such a spec is the tester's claim, not the app's (`--secure-all` at export): a leak it finds is real, that the route should have refused is the
+`spec_notes` (`notes` for `run`), and the matrix candidates and their evidence carry it. A matrix candidate also carries `spec_security` (in its invocation and in `candidates/api-matrix.json`) and its evidence file says `security_note`: "the security requirement was declared by the tester, not read from the app", so a finding read from the candidate alone does not look like the app ignoring its own auth. The security of such a spec is the tester's claim, not the app's (`--secure-all` at export): a leak it finds is real, that the route should have refused is the
 tester's statement, and the report says so. A draft that declares none (`spec_security: none`) expects every cell to be served, so the matrix finds no leak; export again with `--secure-all` and build again.
 
 ## Coverage: what a green matrix does not cover

@@ -1151,7 +1151,8 @@ def _write_outputs(run_dir: Path, matrix: Mapping[str, Any], done: _Execution, b
         counts = {name: sum(1 for r in rows if r["outcome"] == name) for name in OUTCOMES}
         write_json_atomic(results_path, secrets_scrub.scrub_json(
             {"schema": RESULTS_SCHEMA, "base": base, "writes": writes, "counts": counts, "cells": rows}))
-    built = api_results.matrix_candidates(run_dir, done.hits, cells=len(done.rows), spec_kind=matrix.get("spec_kind"))
+    built = api_results.matrix_candidates(run_dir, done.hits, cells=len(done.rows), spec_kind=matrix.get("spec_kind"),
+                                         spec_security=matrix.get("spec_security"))
     path = run_dir / "candidates" / CANDIDATES_NAME
     judged = {cell for cell, row in done.rows.items() if is_judgement(row)}
     kept: List[Dict[str, Any]] = []

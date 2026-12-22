@@ -126,6 +126,9 @@ LIMITS = {"ndjson_bytes": 64 * 1024 * 1024, "line_bytes": 16 * 1024 * 1024, "dep
 HTTP_METHODS = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE")
 OPENAPI_DOCUMENT = "openapi.json"
 DRAFT_NOTE = "responses are not checked: no schemas"       # what a candidate of a run on a drafted skeleton says in its evidence
+DRAFT_SECURITY_NOTES = {                                    # what a role-matrix candidate says about where the security requirement came from
+    "declared by the tester": "the security requirement was declared by the tester, not read from the app: that this route needs a credential is the tester's claim",
+    "none": "the draft declares no security requirement"}
 HURL_ORACLES = ("http-5xx", "ignored-auth", "bola", "hurl-assert")
 BODY_ORACLES = ("http-5xx", "ignored-auth", "bola")
 BODY_METHODS = ("POST", "PUT", "PATCH")
@@ -357,6 +360,7 @@ class _Builder:
         self.run_dir = Path(run_dir)
         self.invocation = invocation
         self.drafted = invocation.get("spec_kind") == SPEC_KIND_DRAFTED       # the run used a skeleton drafted from the app model
+        self.spec_security = invocation.get("spec_security") if self.drafted and invocation.get("spec_security") in DRAFT_SECURITY_NOTES else None
         self.found: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
         self.proof: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
         self.over = 0
@@ -425,6 +429,8 @@ class _Builder:
         document = {"tool": self.tool, "oracle": oracle, "route": _clip(route, 200), "signature": _clip(signature, 300)}
         if self.drafted:
             document.update({"spec": SPEC_KIND_DRAFTED, "note": DRAFT_NOTE})
+            if self.spec_security is not None:
+                document.update({"spec_security": self.spec_security, "security_note": DRAFT_SECURITY_NOTES[self.spec_security]})
         document.update(_mask_deep(proof))
         write_json_atomic(folder / name, document)
         return "evidence/api/%s/%s" % (self.tool, name)
@@ -1297,7 +1303,8 @@ def replay(candidate: dict, *, run_dir: Path) -> dict:
         raise ValueError("not a deep-qa run folder")
     result = _replay(candidate, cid, oracle, run_dir)
     if _dict(candidate.get("invocation")).get("spec_kind") == SPEC_KIND_DRAFTED:
-        result = {**result, "spec": SPEC_KIND_DRAFTED}                   # the repeat also checks no response against a schema
+        said = _dict(candidate.get("invocation")).get("spec_security")
+        result = {**result, "spec": SPEC_KIND_DRAFTED, **({"spec_security": said} if said in DRAFT_SECURITY_NOTES else {})}                   # the repeat also checks no response against a schema
     return result
 
 
@@ -1339,16 +1346,20 @@ def _replay_matrix(candidate: Dict[str, Any], run_id: str) -> dict:
     return {"argv": argv}
 
 
-def matrix_candidates(run_dir: Path, hits: Sequence[Dict[str, Any]], *, cells: int, spec_kind: Optional[str] = None) -> dict:
+def matrix_candidates(run_dir: Path, hits: Sequence[Dict[str, Any]], *, cells: int, spec_kind: Optional[str] = None,
+                      spec_security: Optional[str] = None) -> dict:
     """The candidates of a role-matrix run, `{candidates, skipped, files, over_limit}` as `candidates` returns them (`files` is
     the number of cell results that were read). A hit is a cell whose denied actor was served: `{cell, oracle, operation, method,
     path, base, actor, owner, owner_status, actor_status, owner_excerpt, actor_excerpt}`. Its id is `API-` and 8 hex digits of
     the signature `role-matrix|<oracle>|<cell>`, and the evidence file is named by the same hash, as the importers do. Every
     text passes the value scrub; `oracle` is `bola` (a read), `bfla` (a write) or `ignored-auth` (anonymous). `spec_kind`
     `"drafted"` (the matrix was built from a skeleton drafted from the app model) goes into every candidate's invocation, its
-    evidence file and the result."""
+    evidence file and the result; `spec_security` (`declared by the tester` or `none`) goes with it, and the evidence says that the
+    security requirement was declared by the tester, not read from the app."""
     run_dir = Path(run_dir)
     kind = {"spec_kind": SPEC_KIND_DRAFTED} if spec_kind == SPEC_KIND_DRAFTED else {}
+    if kind and spec_security in DRAFT_SECURITY_NOTES:        # where the requirement came from travels with the candidate: the tester's claim, not the app's
+        kind["spec_security"] = spec_security
     with secrets_scrub.active(secrets_scrub.root_of(run_dir)):
         builder = _Builder(MATRIX_TOOL, run_dir, dict(kind))
         for hit in hits:
@@ -1372,7 +1383,7 @@ def matrix_candidates(run_dir: Path, hits: Sequence[Dict[str, Any]], *, cells: i
                        "actor_response": {"status": hit["actor_status"], "content": hit["actor_excerpt"]}})
         built = builder.build()
     return {"candidates": built, "skipped": builder.invalid, "files": cells, "over_limit": builder.over,
-            **({"spec": SPEC_KIND_DRAFTED} if kind else {})}
+            **({"spec": SPEC_KIND_DRAFTED} if kind else {}), **({"spec_security": kind["spec_security"]} if "spec_security" in kind else {})}
 
 
 # ---------------------------------------------------------------- command line

@@ -2068,6 +2068,37 @@ class DraftedRunning(Running):
         result = json.loads(out.getvalue())
         self.assertEqual((code, result["reproduced"], result["spec"], result["spec_security"]), (0, True, "drafted", "declared by the tester"))
 
+    def test_a_candidate_on_a_drafted_spec_says_that_the_security_requirement_is_the_testers_claim(self):
+        code, summary = self.run_cells()
+        self.assertEqual(code, 0, summary)
+        found = self.candidates()
+        self.assertEqual({c["oracle"] for c in found}, {"bola", "ignored-auth"})
+        document = json.loads((self.run_dir / "candidates/api-matrix.json").read_text(encoding="utf-8"))
+        self.assertEqual((document["spec"], document["spec_security"]), ("drafted", "declared by the tester"))
+        for candidate in found:                                        # read from the candidate or its evidence alone, not from the run summary
+            self.assertEqual((candidate["invocation"]["spec_kind"], candidate["invocation"]["spec_security"]),
+                             ("drafted", "declared by the tester"))
+            evidence = json.loads((self.run_dir / candidate["evidence"][0]).read_text(encoding="utf-8"))
+            self.assertEqual(evidence["spec_security"], "declared by the tester")
+            self.assertIn("declared by the tester, not read from the app", evidence["security_note"])
+            self.assertEqual(evidence["note"], api_results.DRAFT_NOTE)                           # the responses note stays
+        replayed = api_results.replay(found[0], run_dir=self.run_dir)
+        self.assertEqual((replayed["spec"], replayed["spec_security"]), ("drafted", "declared by the tester"))
+
+    def test_matrix_candidates_carry_the_security_statement_only_for_a_drafted_spec(self):
+        hit = {"cell": "M-0123abcd", "oracle": "ignored-auth", "operation": "GET /api/notes/{id}", "method": "GET", "path": "/api/notes/n1",
+               "base": BASE, "actor": "anonymous", "owner": "alice", "owner_status": 200, "actor_status": 200, "owner_excerpt": "x", "actor_excerpt": "y"}
+        out = api_results.matrix_candidates(self.run_dir, [hit], cells=1, spec_kind="drafted", spec_security="none")
+        self.assertEqual((out["spec"], out["spec_security"]), ("drafted", "none"))
+        evidence = json.loads((self.run_dir / out["candidates"][0]["evidence"][0]).read_text(encoding="utf-8"))
+        self.assertIn("declares no security requirement", evidence["security_note"])
+        for kwargs in ({}, {"spec_security": "declared by the tester"}):                           # no draft: no statement, whatever is passed
+            out = api_results.matrix_candidates(self.run_dir, [hit], cells=1, **kwargs)
+            self.assertFalse({"spec", "spec_security"} & set(out))
+            self.assertNotIn("spec_security", out["candidates"][0]["invocation"])
+        out = api_results.matrix_candidates(self.run_dir, [hit], cells=1, spec_kind="drafted", spec_security="anything")
+        self.assertNotIn("spec_security", out)                                                     # an unknown statement is not copied
+
     def test_a_write_on_a_draft_has_no_body_so_a_422_is_never_told_to_give_one_and_is_never_a_denial(self):
         rows = {r["id"]: r for r in self.matrix()["operations"]}
         self.assertFalse(rows["PATCH /api/notes/{id}"]["body"])                      # the draft declares no requestBody: nothing takes one

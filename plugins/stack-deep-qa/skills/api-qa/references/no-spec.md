@@ -61,7 +61,7 @@ The skeleton is paths and methods, marked as a draft (`x-deep-qa-draft`). It has
 **The label travels.** The skeleton carries `x-deep-qa-draft: true`, and every command that reads it says so: `api_cmd.py schemathesis` writes `"spec_kind": "drafted"` into the run's `invocation.json` and prints
 `"spec": "drafted"` in its line (even when the run recorded no answer); `api_results.py candidates` prints it, writes `"spec": "drafted"` in `candidates/api-schemathesis.json`, and gives **every** candidate of the run an evidence file that
 says `spec: drafted` and "responses are not checked: no schemas" (a bug as well as a security candidate), so the finding keeps it; `replay` prints it; `role_matrix.py build` records `spec_kind` and `spec_security` in `matrix.json` and
-`build`, `show`, `run` and `check` print `spec`, `spec_security` and notes; its candidates and their evidence carry it. Only a JSON skeleton is recognised (a YAML copy is not). `api_cmd.py cats` on a drafted skeleton exits 4 with "CATS needs
+`build`, `show`, `run` and `check` print `spec`, `spec_security` and notes; its candidates, their invocation, `candidates/api-matrix.json` and their evidence carry both, and the evidence adds `security_note`: the security requirement was declared by the tester, not read from the app. Only a JSON skeleton is recognised (a YAML copy is not). `api_cmd.py cats` on a drafted skeleton exits 4 with "CATS needs
 response schemas: a drafted skeleton has none"; Schemathesis runs and is labelled.
 
 On a draft every 5xx is a candidate: the skeleton declares `default` only, so `declared_5xx` is 0 and the 501 a real spec lists is not excused. A write cell is sent with no body (the draft has no `requestBody`, so the matrix rows say `body: false`
