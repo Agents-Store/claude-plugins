@@ -232,14 +232,15 @@ class Gate(Base):
             self.assertEqual(self.records()[-1]["status"], "ok", words)                                                      # and the real gate let it through
         self.assertEqual(self.records()[-1]["class"], "mutate")
 
-    def test_a_program_named_after_a_scanner_is_refused_by_the_gate_and_is_an_incomplete_result(self):
+    def test_a_program_named_after_a_scanner_is_refused_by_the_gate_and_is_listed_as_refused(self):
         self.seam.judge = self.judge()
         self.assertEqual(self.main("run", "--run", RUN, "--", "nmap", "x"), 4, self.err.getvalue())
         record = self.records()[0]
         self.assertEqual(record["status"], "refused")
         self.assertIn("class-too-low", record["why"])
         self.assertIsNone(record["exit"])
-        self.assertEqual(self.candidates()["failed_runs"][0]["source"], "runs/1.json")
+        done = self.candidates()                                                                                   # plan 6, T4: refused is not rerunnable and is not an incomplete read
+        self.assertEqual((done["refused"][0]["source"], done["refused"][0]["hint"], done["failed_runs"], done["complete"]), ("runs/1.json", "not rerunnable", [], True))
 
     def test_the_command_is_the_hardened_runner_command(self):
         self.seam.answer = lambda words, n: (0, b"ok\n", b"")

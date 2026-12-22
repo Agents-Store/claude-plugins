@@ -120,3 +120,11 @@ the rules cannot say which sub-command owns a flag, and a flag spelled by a vari
 Commander `.option`, `.requiredOption` and `new Option` are read; TypeScript Commander sources need a copy of the rule with `language: typescript`. Every other parser (click, typer, urfave, clap, yargs,
 TUI frameworks) is `unsupported` in `flags.json`, which says so. The rules were written to the documented ast-grep output shape and, in task 19, run against real sources (see the section below). `drift.in_code_only` are flags the code declares and the help does not show; `drift.in_help_only` the reverse (`--help` itself is
 ignored: the parser adds it).
+
+**No flag parsed is not no flags.** When the rule parsed 0 flags from the source and the help lists any (the parser's own `--help` and `-h` do not count), `flags.json` and the printed JSON say
+`complete: false` with `reason: "no flag was parsed: the source may use a parser this rule does not read"` (a hand-written loop over `os.Args` or `sys.argv`, a framework the rule is not for), and a line
+goes to standard error. `cli_results.py candidates` then applies its existing rule, "flags not scored when the code was not read completely": no candidate comes from the help-only side. A source in
+which no rule can be wrong because it reads nothing (a help with no flag at all) stays complete. `--framework` is checked against the source's manifest (`package.json`, `pyproject.toml` and the other
+Python manifests, `go.mod`, `Cargo.toml`, found up to three levels below `--source`, `vendor` and `node_modules` skipped): a framework whose dependency is not named in any of them gives a warning in
+`warnings` of `flags.json` and on standard error that names the manifest (`--framework cobra: github.com/spf13/cobra is not in go.mod: the rule may be the wrong one for this source`), and one with no
+manifest at all says so. It is a hint, not a stop; `argparse` and the other frameworks that are not a dependency never warn.

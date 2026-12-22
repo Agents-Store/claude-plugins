@@ -1362,6 +1362,68 @@ class Commands(Base):
         self.assertEqual(json.loads((self.run_dir / "cli/flags.json").read_text())["unsupported"][0]["framework"], "click")
         self.assertFalse(json.loads((self.run_dir / "cli/flags.json").read_text())["complete"])
 
+    # ---- plan 6, T4, item 28: a source that no rule reads is not a source with no flags
+
+    def builtin_project(self):
+        """The demo CLI with a hand-written flag parser (`fixtures/cli/builtin-parser`), copied below the project, and a tree whose help lists its flags."""
+        source = self.root / "cmd"
+        shutil.copytree(FIX / "builtin-parser", source)
+        self.fake.reply(["--help"], out=(FIX / "builtin-parser" / "help.txt").read_text())
+        self.assertEqual(self.main("tree", "--run", RUN, "--target", "cli:shopctl"), 0, self.err.getvalue())
+        self.out.seek(0), self.out.truncate(), self.err.seek(0), self.err.truncate()
+        return source
+
+    def run_flags(self, source, framework, hits=""):
+        tools_dir = make_project(self, {})
+        binary = tools_dir / "ast-grep"
+        binary.write_text("x")
+
+        def runner(argv, **kw):
+            return (0, "", "") if argv[:3] == ["docker", "image", "inspect"] else (0, hits, "")
+
+        with mock.patch.object(cli_discover, "RUNNER", runner), mock.patch.object(provision, "bin_path", lambda *a, **k: binary), \
+                mock.patch.dict(os.environ, {"DEEP_QA_TOOLS_DIR": str(tools_dir)}):
+            code = self.main("flags", "--run", RUN, "--source", str(source), "--framework", framework)
+        return code, json.loads((self.run_dir / "cli/flags.json").read_text())
+
+    def test_flags_with_zero_parsed_and_a_help_with_flags_is_incomplete(self):
+        source = self.builtin_project()
+        code, document = self.run_flags(source, "argparse")
+        self.assertEqual(code, 0, self.err.getvalue())
+        self.assertEqual(document["hits"], [])
+        self.assertFalse(document["complete"])
+        self.assertEqual(document["reason"], "no flag was parsed: the source may use a parser this rule does not read")
+        summary = json.loads(self.out.getvalue().splitlines()[-1])
+        self.assertEqual((summary["complete"], summary["reason"]), (False, document["reason"]))
+        self.assertIn("no flag was parsed", self.err.getvalue())
+        # the same source with a rule that did parse flags is complete, and a help with no flag at all does not make it incomplete
+        hits = (AST / "cobra" / "hits.jsonl").read_text()
+        code, document = self.run_flags(source, "cobra", hits)
+        self.assertEqual(document["reason"], None)
+        self.assertTrue(document["complete"])
+        self.fake.reply(["--help"], out="Usage: shopctl\n\nNo options.\n")
+        self.assertEqual(self.main("tree", "--run", RUN, "--target", "cli:shopctl"), 0)
+        code, document = self.run_flags(source, "argparse")
+        self.assertTrue(document["complete"])
+        self.assertEqual(document["reason"], None)
+
+    def test_framework_without_a_dependency_warns_with_the_manifest_name(self):
+        source = self.builtin_project()
+        code, document = self.run_flags(source, "cobra")
+        self.assertEqual(code, 0)
+        self.assertEqual(document["warnings"], ["--framework cobra: github.com/spf13/cobra is not in go.mod: the rule may be the wrong one for this source"])
+        self.assertIn("github.com/spf13/cobra is not in go.mod", self.err.getvalue())
+        self.assertNotIn(str(self.root), json.dumps(document["warnings"]))
+        # a manifest that names the dependency says nothing; a framework with no dependency to name (argparse) says nothing
+        (source / "go.mod").write_text("module example.test/shopctl\n\ngo 1.22\n\nrequire github.com/spf13/cobra v1.8.0\n")
+        self.assertEqual(self.run_flags(source, "cobra")[1]["warnings"], [])
+        self.assertEqual(self.run_flags(source, "argparse")[1]["warnings"], [])
+        # no manifest of the family at all is said too, and a folder whose manifest is a link is not read
+        (source / "go.mod").unlink()
+        self.assertEqual(self.run_flags(source, "cobra")[1]["warnings"], ["--framework cobra: no go.mod in the source, so github.com/spf13/cobra cannot be checked"])
+        (source / "go.mod").symlink_to("/etc/hostname")
+        self.assertIn("go.mod", self.run_flags(source, "cobra")[1]["warnings"][0])
+
     def test_the_table_and_the_order_agree_with_detect_and_the_docs(self):
         text = (PLUGIN / "skills/cli-qa/references/discovery.md").read_text()
         rows = dict(re.findall(r"^\| ([a-z-]+) \| ([a-z-]+) \|", text, re.M))

@@ -33,8 +33,9 @@ the program's answer: that run is `failed`, an incomplete result.
 
 ## Incomplete is not clean
 
-A run that was `refused`, could not run (`failed`), left a container or a scratch folder that could not be cleaned (`not_cleaned`) or printed more than 64 KiB on a stream (`too_large`) is listed in
-`failed_runs` of the result and makes `complete` false. It is never read as "no finding". A run is `not_cleaned` when `docker rm -f` of the container was not confirmed: the scratch folder is not touched while a
+A run that could not run (`failed`), left a container or a scratch folder that could not be cleaned (`not_cleaned`) or printed more than 64 KiB on a stream (`too_large`) is listed in
+`failed_runs` of the result, with the hint to run it again, and makes `complete` false. It is never read as "no finding". A run the guard **refused** (`refused`: the class is too low, a scanner's name, a flow
+it has no approval for) started nothing and a second try gets the same answer, so it is listed apart, under `refused` with the hint `not rerunnable`, counted in `scored.refused`, and does not make `complete` false. A run is `not_cleaned` when `docker rm -f` of the container was not confirmed: the scratch folder is not touched while a
 container may still write to it, and the next run does not start until the container is confirmed gone.
 
 ## The oracles

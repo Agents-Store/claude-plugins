@@ -1660,6 +1660,42 @@ def _ast_runner() -> Any:
     return runner
 
 
+NO_FLAG_PARSED = "no flag was parsed: the source may use a parser this rule does not read"
+_MANIFEST_NAMES = {"npm": ("package.json",), "py": ("pyproject.toml", "requirements.txt", "Pipfile", "setup.cfg", "setup.py"), "go": ("go.mod",), "cargo": ("Cargo.toml",)}
+_MANIFEST_DEPTH = 3
+_MANIFEST_SKIP = {"vendor", "node_modules", ".git", "target", "dist", "build", "__pycache__"}
+
+
+def framework_manifest_warning(source: Path, framework: Optional[str]) -> Optional[str]:
+    """Why `--framework` may be the wrong one for `source`: None when the framework has no dependency to look for (argparse, a script) or when a manifest of the source (below it, three
+    levels at most, `vendor` and `node_modules` skipped, a link never followed) names its dependency; else a sentence naming the dependency and the manifest that lacks it. A hint, never a stop."""
+    if framework is None:
+        return None
+    families = (("npm", detect.NPM_SIGNALS), ("py", detect.PY_SIGNALS), ("go", detect.GO_SIGNALS), ("cargo", detect.CARGO_SIGNALS))
+    wanted = [(family, name) for family, table in families for name, entries in table.items() if ("cli", framework) in entries]
+    if not wanted:
+        return None
+    seen: Set[str] = set()
+    for family, name in wanted:
+        names = _MANIFEST_NAMES[family]
+        for folder, dirs, files in os.walk(str(source)):
+            depth = len(Path(folder).relative_to(source).parts)
+            dirs[:] = sorted(d for d in dirs if d not in _MANIFEST_SKIP and not os.path.islink(os.path.join(folder, d))) if depth < _MANIFEST_DEPTH else []
+            for file in sorted(files):
+                if file not in names and not (family == "py" and re.fullmatch(r"requirements[A-Za-z0-9._-]*\.txt", file)):
+                    continue
+                text = detect._read_text(os.path.join(folder, file))
+                if text is None:
+                    continue
+                seen.add(file)
+                if re.search(r"(?<![A-Za-z0-9_.-])%s(?![A-Za-z0-9_-])" % re.escape(name), text, re.I):
+                    return None
+    name = wanted[0][1]
+    if not seen:
+        return "--framework %s: no %s in the source, so %s cannot be checked" % (plain_text(framework, 40), " or ".join(_MANIFEST_NAMES[wanted[0][0]][:1]), plain_text(name, 60))
+    return "--framework %s: %s is not in %s: the rule may be the wrong one for this source" % (plain_text(framework, 40), plain_text(name, 60), " or ".join(sorted(seen)[:3]))
+
+
 def cmd_flags(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     ctx = _prepare(args, root, environ, need_target=False)
     source = Path(os.path.realpath(args.source))
@@ -1707,15 +1743,20 @@ def cmd_flags(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) 
     help_flags = _help_flag_names(tree) if tree is not None else set()
     code_flags = {n for h in hits for n in [h["flag"], *h["aliases"]]}
     drift = flag_drift(code_flags, help_flags) if tree is not None else None
+    # a help that lists flags and a source in which no rule parsed one: the source may use a parser no rule reads, which is not a source with no flags (plan 6, T4)
+    reason = NO_FLAG_PARSED if (parsers and not hits and not failed and not unsupported and help_flags - {"--help", "-h"}) else None
+    warnings = [w for w in [framework_manifest_warning(source, framework)] if w]
+    for text in ([reason] if reason else []) + warnings:
+        warn(text)
     document = {"schema": FLAGS_SCHEMA, "source": str(source.relative_to(Path(os.path.realpath(root)))) or ".", "hits": hits[:MAX_HITS], "unsupported": unsupported,
-                "failed": failed, "complete": not failed and not unsupported,
+                "failed": failed, "complete": not failed and not unsupported and reason is None, "reason": reason, "warnings": warnings,
                 "drift": None if drift is None else {"in_code_only": drift.in_code_only, "in_help_only": drift.in_help_only},
                 "note": None if tree is not None else "no tree.json: run `cli_discover.py tree` first; the flags are not compared with the help"}
     write_json_atomic(ctx.cli_dir / "flags.json", importkit.mask_parsed(document, root))
     cmdkit.ledger_note(root, ctx.run_id, {"scanner": SCANNER, "status": "failed" if failed else "ran", "exit": 4 if failed else 0, "results": len(hits), "seconds": 0,
                                          **({"error": failed[0]} if failed else {})}, surface=SURFACE)
     sys.stdout.write(json.dumps({"tool": SCANNER, "out": str(ctx.cli_dir / "flags.json"), "flags": len(code_flags), "unsupported": unsupported, "failed": failed,
-                                 "drift": document["drift"]}) + "\n")
+                                 "complete": document["complete"], "reason": reason, "warnings": warnings, "drift": document["drift"]}) + "\n")
     return 4 if failed else 0
 
 
