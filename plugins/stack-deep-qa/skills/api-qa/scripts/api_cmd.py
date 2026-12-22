@@ -37,7 +37,7 @@ one guarded Hurl run at class `mutate` (the same route, rate bucket and approval
 reads the token at `--token-field` from the answer before the run folder is scrubbed, and keeps it as `VAR=value` (the role's own `token: ${VAR}` name) in `runs/<run>/secrets/role-tokens.env`
 (folder 0700, file 0600). `common.role_token` reads the environment first and that store second, so every tool and the role matrix pick it up. The recipe (path, fields, token field, scheme; no
 secret) is `runs/<run>/api/logins.json`; `login --all` replays every recipe. The result line is `{"role", "status", "bytes", "expires"}` (`expires` is the JWT's `exp` claim only); the token is
-never printed. `--scheme` (default `Bearer`, or the word the role's recipe holds) is the word before the token in the Authorization header of every tool. A login the app answers outside 200-299, or
+never printed. `--scheme` (`Bearer`, `JWT` or `Token`; default `Bearer`, or the word the role's recipe holds) is the word before the token in the Authorization header of every tool. A login the app answers outside 200-299, or
 with no usable token (not empty, at most 8 KiB, no white space or control character), exits 4 naming the status (never the body) and writes nothing. Its folder is `api/login/<n>/`.
 
 Schemathesis and CATS are heavy scanners: `scanrun.session` holds `runs/<run>/scanner.lock` for the whole run on every route, so a second heavy
@@ -939,7 +939,7 @@ def _login_role(args: argparse.Namespace, root: Path, environ: Mapping[str, str]
     if _TOKEN_FIELD_RE.fullmatch(args.token_field) is None:
         raise Stop(2, "--token-field is a key of the answer's JSON, or a dotted path of keys (data.token)")
     if not common.valid_scheme(args.scheme):
-        raise Stop(2, "--scheme is one plain word, as Bearer or JWT")
+        raise Stop(2, "--scheme is one of Bearer, JWT or Token")
     role = args.role
     entry = next((r for r in scope.roles if r.get("name") == role), None)
     reference = entry.get("token") if entry is not None else None

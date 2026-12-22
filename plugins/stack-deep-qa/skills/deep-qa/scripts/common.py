@@ -169,7 +169,7 @@ LOGINS_SCHEMA = "deep-qa/api-logins@1"
 MAX_ROLE_TOKEN_BYTES = 8192
 MAX_STORE_BYTES = 1024 * 1024
 DEFAULT_SCHEME = "Bearer"
-_SCHEME_RE = re.compile(r"[A-Za-z][A-Za-z0-9._-]{0,31}", re.ASCII)
+SCHEMES = ("Bearer", "JWT", "Token")      # the words the masker lets stand before a `{{token}}` reference (qa-guard `masking.py`)
 
 
 def secrets_dir(run_dir: Path) -> Path:
@@ -288,8 +288,9 @@ def write_login(run_dir: Path, role: str, recipe: Mapping[str, Any]) -> None:
 
 
 def valid_scheme(word: object) -> bool:
-    """Whether `word` can be the first word of an Authorization header value (`Bearer`, `JWT`, `Token`): a token of letters, digits, '.', '_' and '-'."""
-    return isinstance(word, str) and _SCHEME_RE.fullmatch(word) is not None
+    """Whether `word` is one of `SCHEMES` (`Bearer`, `JWT`, `Token`), spelled so: the first word of an Authorization header value. A closed list, not a
+    pattern: the word sits next to a `{{token}}` reference in files the masker has to leave alone, and an arbitrary word there could be a credential."""
+    return isinstance(word, str) and word in SCHEMES
 
 
 def auth_scheme(run_dir: Optional[Path], role: str) -> str:
@@ -306,19 +307,20 @@ def auth_value(scheme: str, token: str) -> str:
 
 
 def auth_header_value(scope: object, role: str, environ: Mapping[str, str], root: Optional[Path] = None, run: Optional[str] = None,
-                      token: Optional[str] = None) -> str:
+                      token: Optional[str] = None, scheme: Optional[str] = None) -> str:
     """`<scheme> <token>` for `role`: the token from `role_token` (or `token` when the caller holds a placeholder such as `{{token}}`),
-    the scheme word from the run's recipe (`Bearer` without one). The value of the header, for a tool that names the header itself."""
+    the scheme word from the run's recipe (`Bearer` without one; `scheme` is a word the caller already read from it). The value of the
+    header, for a tool that names the header itself."""
     run_dir = paths.run_dir(Path(root), run) if root is not None and run is not None else None
     value = token if token is not None else role_token(scope, role, environ, root, run)
-    return auth_value(auth_scheme(run_dir, role), value)
+    return auth_value(scheme if scheme is not None else auth_scheme(run_dir, role), value)
 
 
 def auth_header(scope: object, role: str, environ: Mapping[str, str], root: Optional[Path] = None, run: Optional[str] = None,
-                token: Optional[str] = None) -> str:
+                token: Optional[str] = None, scheme: Optional[str] = None) -> str:
     """`Authorization: <scheme> <token>` for `role` (`auth_header_value` after the header name). Every place that builds the header calls
     this or `auth_header_value`, so the scheme word of a run's login recipe reaches every tool."""
-    return "Authorization: " + auth_header_value(scope, role, environ, root, run, token)
+    return "Authorization: " + auth_header_value(scope, role, environ, root, run, token, scheme)
 
 
 def role_token(scope: object, name: str, environ: Mapping[str, str], root: Optional[Path] = None, run: Optional[str] = None) -> str:

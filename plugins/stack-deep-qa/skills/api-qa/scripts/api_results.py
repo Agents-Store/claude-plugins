@@ -71,7 +71,7 @@ for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
 
 from api_cmd import SPEC_KIND_DRAFTED, Refused, check_hurl  # noqa: E402
 from app_model import norm_path  # noqa: E402
-from common import confine_out, loads_bounded, paths, read_bounded_json, write_json_atomic  # noqa: E402
+from common import auth_header, auth_scheme, confine_out, loads_bounded, paths, read_bounded_json, write_json_atomic  # noqa: E402
 import findings  # noqa: E402
 import importkit  # noqa: E402
 from masking import mask_text_keep_refs  # noqa: E402
@@ -1112,7 +1112,8 @@ def _replay_hurl(candidate: Dict[str, Any], cid: str, run_dir: Path) -> dict:
         method, target = _target(candidate)
         lines = ["%s {{base_url}}%s" % (method, target)]
         if oracle == "bola":
-            lines.append("Authorization: Bearer {{token}}")
+            lines.append(auth_header(None, _bola_actor(candidate), {}, token=TOKEN_REFERENCE,           # the word the actor's login recipe holds, else Bearer
+                                     scheme=auth_scheme(run_dir, _bola_actor(candidate))))
         lines += ["HTTP *", "[Asserts]", "status < 500" if oracle == "http-5xx" else "status >= 400"]
         text = "\n".join(lines) + "\n"
         if mask_text_keep_refs(text) != text:

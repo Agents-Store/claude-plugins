@@ -49,6 +49,11 @@ OPTIONS, `mutate` for a write. The Hurl file is the operation's method and path 
 {{token}}` line unless the actor is `anonymous`, `HTTP *` and a capture of the status. An anonymous cell has no Authorization line,
 no `--role` and no secrets file.
 
+**Roles that log in.** The word before `{{token}}` is `Bearer`, or the scheme of the actor's login recipe (`api_cmd.py login --scheme JWT`). A role's token comes from the
+environment, or when that has none from the run's own store (`runs/<run>/secrets/role-tokens.env`, written by `api_cmd.py login`): log in once per role first, then build and run
+the matrix, and log in again after `sandbox.py reset` of the whole sandbox or when a token has expired. When every answer the run got was `401` and at least one came from a role,
+`notes` says "every cell answered 401: tokens may be stale: run `api_cmd.py login --all`".
+
 - **Writes.** A write cell runs only with `--writes` and only when `--base` is a published port of the run's own sandbox; each is
   followed by `sandbox.py reset`, and a reset that fails ends the run with exit 4. On staging or production only read cells run
   (the output's `writes` says so) and every write cell is `skipped`.

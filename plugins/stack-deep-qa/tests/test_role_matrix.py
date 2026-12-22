@@ -22,6 +22,7 @@ import role_matrix
 import sandbox
 import scanrun
 import secrets_scrub
+from masking import mask_text_keep_refs
 
 RUN = "20261209-110000-abcd"
 TOKENS = {"DEEP_QA_ALICE_TOKEN": "tok-alice-example-1234", "DEEP_QA_BOB_TOKEN": "tok-bob-example-5678"}
@@ -2165,6 +2166,64 @@ class DraftedRunning(Running):
         self.assertIn("may not perform this operation, or the id is wrong", own["reason"])       # the owner's own cell: the generic reason, never the hint
         self.assertNotIn("--body", own["reason"])
         self.assertEqual(self.candidates(), [])
+
+
+class LoginTokens(Running):
+    """Plan 6, B5: the tokens of a run that logs in (a store and a recipe) reach the cells and the stale-token note."""
+
+    def recipe(self, role, scheme):
+        import common
+        common.write_login(self.run_dir, role, {"path": "/api/users/login", "fields": ["email", "password"], "token_field": "token", "scheme": scheme})
+
+    def test_the_scheme_word_of_the_recipe_is_used_by_matrix_cells(self):
+        self.recipe("alice", "JWT")
+        code, summary = self.run_cells()
+        self.assertEqual(code, 0, summary)
+        by_role = {}
+        for call in self.target.calls:
+            by_role.setdefault(call["role"], set()).add([l for l in call["text"].splitlines() if l.startswith("Authorization")][0] if call["role"] else None)
+        self.assertEqual(by_role["alice"], {"Authorization: JWT {{token}}"})
+        self.assertEqual(by_role["bob"], {"Authorization: Bearer {{token}}"})                    # bob has no recipe
+        self.assertEqual(by_role[None], {None})                                                  # anonymous carries none
+        for call in self.target.calls:
+            self.assertEqual(api_cmd.check_hurl(call["text"]), "observe")
+            self.assertEqual(mask_text_keep_refs(call["text"]), call["text"])
+        self.assertEqual(role_matrix.cell_request({"method": "GET", "path": "/orders/{id}", "params": ["id"]}, "1", "alice", scheme="JWT")[0].splitlines()[1],
+                         "Authorization: JWT {{token}}")
+        self.assertEqual(role_matrix.cell_request({"method": "GET", "path": "/orders/{id}", "params": ["id"]}, "1", "alice")[0].splitlines()[1],
+                         "Authorization: Bearer {{token}}")
+
+    def test_a_run_reads_the_tokens_from_the_run_store_when_the_environment_has_none(self):
+        import common
+        for name in ("DEEP_QA_ALICE_TOKEN", "DEEP_QA_BOB_TOKEN"):
+            common.write_role_token(self.run_dir, name, TOKENS[name])
+            os.environ.pop(name)
+        code, summary = self.run_cells()
+        self.assertEqual(code, 0, summary)
+        self.assertEqual({c["role"] for c in self.target.calls}, {"alice", "bob", None})
+        self.assertTrue(summary["ran"])
+
+    def test_a_run_without_a_token_anywhere_says_to_log_in(self):
+        os.environ.pop("DEEP_QA_BOB_TOKEN")
+        code, out = self.run_cells()
+        self.assertEqual(code, 2)
+        self.assertEqual(self.target.calls, [])
+        self.assertIn("login", sys.stderr.getvalue())
+
+    def test_the_matrix_says_tokens_may_be_stale_when_every_cell_answered_401(self):
+        note = "every cell answered 401: tokens may be stale: run `api_cmd.py login --all`"
+        self.target.answer = lambda method, path, role: 401
+        code, summary = self.run_cells()
+        self.assertEqual(code, 0, summary)
+        self.assertIn(note, summary["notes"])
+        self.target.answer = lambda method, path, role: 401 if role == "bob" else FakeTarget.answer(self.target, method, path, role)
+        code, summary = self.run_cells()
+        self.assertNotIn(note, summary["notes"])                                                 # one cell was served: the tokens work
+        self.target.answer = lambda method, path, role: 401
+        anonymous = next(c for c in self.matrix()["cells"] if c["actor"] == "anonymous")
+        code, summary = self.run_cells("--cell", anonymous["id"])
+        self.assertEqual(code, 0, summary)
+        self.assertNotIn(note, summary["notes"])                                                 # a 401 to anonymous is the right answer, not a stale token
 
 
 class Plain(Running):

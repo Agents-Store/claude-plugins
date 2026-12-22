@@ -102,6 +102,7 @@ for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
     if str(_folder) not in sys.path:
         sys.path.insert(0, str(_folder))
 
+import common  # noqa: E402
 from common import GUARD_CODES, loads_bounded, read_bounded_json, role_token, write_json_atomic  # noqa: E402
 import api_cmd  # noqa: E402
 import api_results  # noqa: E402
@@ -157,6 +158,7 @@ _CELL_KEYS = frozenset(("id", "operation", "actor", "object", "owner", "expect")
 _TOP_KEYS = frozenset(("schema", "operations", "roles", "privileged", "owners", "cells"))
 DRAFT_KEYS = frozenset(("spec_kind", "spec_security"))        # present together, only for a matrix built from a skeleton drafted from the app model
 SPEC_DRAFTED = api_cmd.SPEC_KIND_DRAFTED
+STALE_NOTE = "every cell answered 401: tokens may be stale: run `api_cmd.py login --all`"
 DRAFT_SECURITY = tuple(api_results.DRAFT_SECURITY_NOTES)       # `declared by the tester` or `none`: the one set `api_results` words its candidates by (a drift would drop the label silently)
 DRAFT_NOTE = "the spec is drafted from the app model: no response schemas, so responses are not checked; an operation never seen is not tested"
 
@@ -618,15 +620,17 @@ def concrete_path(row: Mapping[str, Any], owner_id: str) -> str:
     return _PARAM_RE.sub(lambda _found: owner_id, row["path"])
 
 
-def cell_request(row: Mapping[str, Any], owner_id: str, actor: str, body: Optional[str] = None) -> Tuple[str, Optional[str]]:
-    """`(Hurl file text, role)` of one cell: the request on the owner's object, the credential as `{{token}}` unless the actor is
+def cell_request(row: Mapping[str, Any], owner_id: str, actor: str, body: Optional[str] = None,
+                 scheme: str = "Bearer") -> Tuple[str, Optional[str]]:
+    """`(Hurl file text, role)` of one cell: the request on the owner's object, the credential as `{{token}}` after the scheme word
+    (`Bearer`, or the `JWT` of the actor's login recipe: `common.auth_header`) unless the actor is
     `anonymous` (no Authorization line, and the role is None, so the run has no `--role` and no secrets file), `HTTP *` and a
     capture of the status. A body is sent only when `--body` named one for the operation (`body` is its compact JSON text, one
     line); the matrix invents none."""
     role = None if actor == ANONYMOUS else actor
     lines = ["%s {{base_url}}%s" % (row["method"], concrete_path(row, owner_id))]
     if role is not None:
-        lines.append("Authorization: Bearer {{token}}")
+        lines.append(common.auth_header(None, role, {}, token="{{token}}", scheme=scheme))
     if body is not None:
         lines += ["Content-Type: application/json", body]
     lines += ["HTTP *", "[Captures]", "status: status"]
@@ -805,7 +809,7 @@ class _Cells:
         scope = cmdkit.need_scope(self.root)
         for name in self.roles_needed(cells):
             try:
-                role_token(scope, name, self.environ)
+                role_token(scope, name, self.environ, self.root, self.run_id)       # the environment first, then the token a login stored
             except ValueError as exc:
                 raise Stop(2, plain_text(str(exc), 200))
 
@@ -814,7 +818,8 @@ class _Cells:
         `excerpt`, `folder` (the Hurl run, relative to the run) and `guard` (the guard's own exit code, when it did not run the
         tool); `reset_failed` carries the reason when the reset after a write did not succeed."""
         row = self.row_of(cell)
-        text, role = cell_request(row, self.object_id(cell), cell["actor"], self.bodies.get(cell["operation"]))
+        text, role = cell_request(row, self.object_id(cell), cell["actor"], self.bodies.get(cell["operation"]),
+                                  common.auth_scheme(self.run_dir, cell["actor"]))
         try:
             kind = api_cmd.check_hurl(text)
         except api_cmd.Refused as exc:
@@ -1296,6 +1301,9 @@ def cmd_run(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
     notes = []
     if len(matrix["roles"]) < 3:
         notes.append("fewer than two roles in scope.yml: no foreign role was tested, only anonymous cells can leak")
+    answered = [row for row in done.rows.values() if row.get("status") is not None]
+    if answered and all(row["status"] == 401 for row in answered) and any(row["actor"] != ANONYMOUS for row in answered):
+        notes.append(STALE_NOTE)           # anonymous always gets 401 on a secured route: only a role's cell says its token is no good
     label = label_of(matrix)
     notes += label.pop("spec_notes", [])
     summary: Dict[str, Any] = {

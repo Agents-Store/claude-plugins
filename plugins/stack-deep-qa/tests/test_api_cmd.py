@@ -1635,8 +1635,10 @@ class RoleToken(unittest.TestCase):
         self.assertEqual(common.auth_scheme(self.run_dir, "bob"), "Bearer")
         self.assertEqual(common.auth_header(self.scope, "alice", env, self.root, RUN), "Authorization: JWT tok-alice-0001")
         self.assertEqual(common.auth_header(self.scope, "alice", env, self.root, RUN, token="{{token}}"), "Authorization: JWT {{token}}")
-        for bad in ("two words", "Bear\nXX", "", "9x", "x" * 40):
+        for bad in ("two words", "Bear\nXX", "", "9x", "x" * 40, "Custom", "bearer", "jwt"):
             self.assertFalse(common.valid_scheme(bad), bad)
+        for good in common.SCHEMES:
+            self.assertTrue(common.valid_scheme(good), good)
         common.write_login(self.run_dir, "alice", {"scheme": "bad scheme"})                                      # a damaged recipe falls back, it never builds a header
         self.assertEqual(common.auth_scheme(self.run_dir, "alice"), "Bearer")
 

@@ -48,7 +48,7 @@ The tokens a login made are not here: they live in `runs/<run>/secrets/role-toke
   `api_cmd.py login` sends the keys named by `--fields` as a JSON body to `--path` (one guarded Hurl run, class `mutate`: a login creates a session, so on the sandbox the guard
   allows it as it allows any POST, and anywhere else the human's approval decides), reads the token the app answered with (`--token-field`, default `token`; a dotted path such as
   `data.token` works) and keeps it in the run's own store under the role's `token: ${VAR}` name. Every tool and the role matrix then read it through `common.role_token`: the
-  environment first, the run's store second. The word before the token in the header is `Bearer`, or the `--scheme` of the login (`JWT` for a framework that expects it), for every
+  environment first, the run's store second. The word before the token in the header is `Bearer`, or the `--scheme` of the login (`JWT` or `Token`, for a framework that expects it; no other word), for every
   tool. The command prints `{"role", "status", "bytes", "expires"}` and never the token (`expires` is the JWT's `exp` claim and nothing else of it). A login the app refuses (any
   status outside 200-299, or no usable token in the answer) exits 4 with the status, never the body, and writes nothing: the previous token stays. A cookie-only app (a session
   cookie, no token in the answer) is out of scope: use a Hurl flow that carries the cookie instead.
