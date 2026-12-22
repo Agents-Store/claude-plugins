@@ -950,13 +950,14 @@ def _beside_inside(folder: Path, target: Path) -> bool:
     return True
 
 
-def drop_stored_bodies(folder: Path) -> int:
-    """Delete the response bodies Hurl stored under `folder`: the files `report.json` points at (any call, request or response) and the files
-    of its `store/` folder, then `store/` itself when it is empty (a `store` that is a link is removed as a link, never followed). Nothing is
-    touched unless the folder that holds it resolves to `folder` or below. `report.json` is left as it is (see `reduce_to_status`). Only
-    `api_cmd.py login` calls it: a 2xx body may hold a live credential under a key nobody can name (`jwt`, a refresh token), which the scrub's
-    shapes do not hide, so it must not stay under `api/` for `remote.py pull` to copy. Returns how many files were removed; an error on one
-    file is ignored (the scrub still runs)."""
+class NotCleaned(OSError):
+    """`reduce_to_status` could not leave the status line only: `report.json` (with the response headers) or a stored body is still in the folder.
+    The message names how many files, never one of their names or a byte of them."""
+
+
+def _drop_stored_bodies(folder: Path) -> Tuple[int, List[str]]:
+    """`drop_stored_bodies` and the names (inside `folder`) that are still there afterwards, whatever the reason: an error on a file is not
+    an answer to "is it gone?", looking is."""
     folder = Path(folder)
     names = set()
     path = folder / "report.json"
@@ -982,6 +983,7 @@ def drop_stored_bodies(folder: Path) -> int:
             names.update("store/" + e.name for e in os.scandir(str(store)))
     except OSError:
         pass
+    left = ["store"] if store.is_symlink() else []
     for name in sorted(names):
         target = folder / name
         try:
@@ -989,34 +991,61 @@ def drop_stored_bodies(folder: Path) -> int:
                 target.unlink()
                 removed += 1
         except OSError:
-            continue
+            pass
+        if name != "report.json" and _beside_inside(folder, target) and os.path.lexists(str(target)):
+            left.append(name)
     try:
         store.rmdir()
     except OSError:
         pass
-    return removed
+    return removed, left
+
+
+def drop_stored_bodies(folder: Path) -> int:
+    """Delete the response bodies Hurl stored under `folder`: the files `report.json` points at (any call, request or response) and the files
+    of its `store/` folder, then `store/` itself when it is empty (a `store` that is a link is removed as a link, never followed). Nothing is
+    touched unless the folder that holds it resolves to `folder` or below. `report.json` is left as it is (see `reduce_to_status`). Only
+    `api_cmd.py login` calls it: a 2xx body may hold a live credential under a key nobody can name (`jwt`, a refresh token), which the scrub's
+    shapes do not hide, so it must not stay under `api/` for `remote.py pull` to copy. Returns how many files were removed; an error on one
+    file is ignored here (`reduce_to_status` checks that nothing is left)."""
+    return _drop_stored_bodies(folder)[0]
+
+
+def _status_line(status: int) -> str:
+    return json.dumps([{"entries": [{"calls": [{"response": {"status": status}}]}]}]) + "\n"
 
 
 def reduce_to_status(folder: Path, status: Optional[int]) -> None:
     """Leave the status line of a login's own folder and nothing else of the app's answer: the stored bodies are deleted (`drop_stored_bodies`) and
     `report.json` is rewritten to the one status (Hurl's report also records the response headers, so a `Set-Cookie` or `X-Auth-Token` with a
-    session token would stay), or removed when the run got no response. Only `api_cmd.py login` calls it, on every path."""
+    session token would stay), or removed when the run got no response. Only `api_cmd.py login` calls it, on every path.
+
+    It fails closed: it looks at the folder afterwards, and raises `NotCleaned` when a stored body is still there or `report.json` is not
+    the status line (or still there when there is no status), whatever the reason (a permission error, a patched file system)."""
     folder = Path(folder)
-    drop_stored_bodies(folder)
+    _removed, left = _drop_stored_bodies(folder)
     path = folder / "report.json"
     try:
         if status is None:
             if path.is_symlink() or path.exists():
                 path.unlink()
-            return
-        if path.is_symlink():
-            path.unlink()
-        _write_text(path, json.dumps([{"entries": [{"calls": [{"response": {"status": status}}]}]}]) + "\n")
+        else:
+            if path.is_symlink():
+                path.unlink()
+            _write_text(path, _status_line(status))
     except (OSError, ValueError):
         try:
             path.unlink()                                           # a status line that cannot be written is better missing than the answer's headers
         except OSError:
             pass
+    try:
+        if os.path.lexists(str(path)):
+            if status is None or path.is_symlink() or path.read_text(encoding="utf-8") != _status_line(status):
+                left.append("report.json")
+    except (OSError, ValueError):
+        left.append("report.json")
+    if left:
+        raise NotCleaned("%d file%s of the login folder still hold%s the app's answer" % (len(left), "" if len(left) == 1 else "s", "s" if len(left) == 1 else ""))
 
 
 # ---------------------------------------------------------------- invocation.json

@@ -20,7 +20,7 @@ from `sandbox.py ports`). One run keeps its API files in `.deep-qa/runs/<run>/ap
 |---|---|
 | `<tool>/<n>/` | one tool run (`schemathesis`, `cats`, `hurl`): `invocation.json` (`service` and `port`, or `target`), the tool's own output, a masked `run.log` |
 | `hurl/<n>/in/` | the Hurl files exactly as they were checked and run |
-| `login/<n>/` | one login (`api_cmd.py login`): the generated Hurl file, `invocation.json`, a masked `run.log` and `report.json` cut down to the status line: the app's answer (body, response headers, cookies) is deleted as soon as it was read, because the token may sit in a place no mask knows, and `remote.py pull` copies this folder |
+| `login/<n>/` | one login (`api_cmd.py login`): the generated Hurl file, `invocation.json`, a masked `run.log` and `report.json` cut down to the status line: the app's answer (body, response headers, cookies) is deleted as soon as it was read, because the token may sit in a place no mask knows, and `remote.py pull` copies this folder; a login that cannot remove the answer exits 4 and names the folder: delete it before any `pull` |
 | `logins.json` | how each role logs in (path, field names, token field, scheme word; no secret) |
 | `replay/<id>.hurl` | a replay of one candidate |
 | `matrix/` | the role matrix (`matrix.json`), its cell files (`hurl/<cell>.hurl`) and what `run` found (`results.json`) |

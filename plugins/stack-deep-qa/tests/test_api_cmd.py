@@ -1835,6 +1835,73 @@ class Login(LoginBase):
         self.assertEqual({f.name: f.read_text() for f in outside.iterdir()}, before)
         self.assertEqual(list((self.run_dir / "api/login/2").glob("store/*")), [])
 
+    # ---- B5b: the answer's removal is part of the login, on every path, and a failure to remove it is a failure of the login
+    def login_folder_files(self, number=1):
+        folder = self.run_dir / ("api/login/%d" % number)
+        return sorted(p.relative_to(folder).as_posix() for p in folder.rglob("*") if p.is_file() or p.is_symlink())
+
+    def test_a_hurl_answer_that_raises_still_leaves_no_report_and_no_stored_body(self):               # B5b item 2
+        token = self.tokens["alice@example.test"]
+        with mock.patch.object(api_results, "hurl_answer", side_effect=RuntimeError("boom")):
+            rc, out = self.login()
+        self.assertEqual(rc, 4)                                                                       # the login left no answer
+        files = self.login_folder_files()
+        self.assertNotIn("report.json", files)                                                        # no status is known, so none is written
+        self.assertEqual([n for n in files if n.startswith("store")], [])
+        self.assertFalse((self.run_dir / "api/login/1/store").exists())
+        self.assertEqual(self.kept_anywhere(token, out), [])
+        self.assertFalse(self.store.exists())
+
+    def test_an_answer_that_cannot_be_removed_fails_the_login_with_exit_4_and_names_the_folder_only(self):     # B5b item 3
+        token, password = self.tokens["alice@example.test"], LOGIN_ENV["QA_ALICE_PASSWORD"]
+        self.headers = [{"name": "Set-Cookie", "value": "session=%s" % demo_jwt("cookie-9")}]
+        folder = self.run_dir / "api/login/1"
+        for label, patches in (("report that cannot be rewritten or removed", "report"), ("a stored body that cannot be deleted", "body")):
+            with self.subTest(label):
+                real = Path.unlink
+                refuse = (lambda path: path.name == "report.json") if patches == "report" else (lambda path: path.name.endswith("_response.json"))
+
+                def unlink(path, *a, **kw):
+                    if folder.parent in path.parents and refuse(path):
+                        raise PermissionError(13, "demo: not allowed")
+                    return real(path, *a, **kw)
+                with mock.patch.object(Path, "unlink", unlink), \
+                        mock.patch.object(api_results, "_write_text", side_effect=PermissionError(13, "demo: not allowed")):
+                    rc, out = self.login()
+                self.assertEqual(rc, 4, sys.stderr.getvalue())
+                message = sys.stderr.getvalue()
+                self.assertIn("api/login/", message)
+                self.assertIn("delete", message)
+                self.assertIn("remote.py pull", message)
+                for value in (token, password, LOGIN_ENV["QA_ALICE_EMAIL"], "cookie-9", "session="):
+                    self.assertNotIn(value, message + out)
+                folder = self.run_dir / ("api/login/%d" % (folder.name.isdigit() and int(folder.name) + 1))
+                sys.stderr.seek(0)
+                sys.stderr.truncate()
+
+    def test_a_clean_login_does_not_say_the_folder_must_be_deleted(self):
+        self.assertEqual(self.login()[0], 0)
+        self.assertNotIn("remote.py pull", sys.stderr.getvalue())
+
+    def test_a_report_body_through_a_linked_intermediate_folder_is_neither_read_nor_followed(self):    # B5b item 4
+        outside = Path(tempfile.mkdtemp(prefix="deep-qa-outside-"))
+        self.addCleanup(lambda: [f.unlink() for f in outside.iterdir()] and outside.rmdir() if outside.exists() else None)
+        (outside / "y.json").write_text(json.dumps({"token": "not-ours-0002"}))
+        (outside / "z.json").write_text("not ours either")
+        before = {f.name: f.read_bytes() for f in outside.iterdir()}
+
+        def tool(argv):
+            mounts = {w.split(":")[1]: w.split(":")[0] for w in argv if w.endswith((":ro", ":rw")) and w.count(":") == 2}
+            out = Path(mounts["/out"])
+            (out / "x").symlink_to(outside)                                                       # `x` is a link to a folder outside the login folder
+            (out / "report.json").write_text(json.dumps([{"entries": [{"calls": [{"response": {"status": 200, "body": "x/y.json"}}]}]}]))
+        self.runner_hook = tool
+        rc, out = self.login()
+        self.assertEqual(rc, 4, sys.stderr.getvalue())                                            # the answer behind the link is not read: no token
+        self.assertEqual({f.name: f.read_bytes() for f in outside.iterdir()}, before)             # byte for byte
+        self.assertTrue((self.run_dir / "api/login/1/x").is_symlink())                            # the link itself was not followed, nor was it made to delete anything
+        self.assertFalse(self.store.exists())
+
     def test_a_refresh_token_next_to_the_stored_one_is_not_kept_either(self):                      # fix round 1
         token, refresh = self.tokens["alice@example.test"], demo_jwt("refresh-9")
         self.answer = lambda body: json.dumps({"token": token, "refresh": refresh, "exp": 1790000000})

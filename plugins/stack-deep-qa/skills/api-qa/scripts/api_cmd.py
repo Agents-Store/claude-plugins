@@ -977,12 +977,16 @@ def _login_role(args: argparse.Namespace, root: Path, environ: Mapping[str, str]
         """Read the answer before the folder is scrubbed: the status, then the token at `--token-field`; write the store and the recipe. Whatever
         happens, the folder is then cut down to the status line (no body, no response header: a session token may sit in either)."""
         import api_results
-        answer = api_results.hurl_answer(folder)
-        status = answer["status"]
+        status: Optional[int] = None                                # unknown until the answer is read: a read that raises leaves no report, not the old one
         try:
+            answer = api_results.hurl_answer(folder)
+            status = answer["status"]
             _harvest_answer(code, status, answer["body"])
         finally:
-            api_results.reduce_to_status(folder, status)
+            try:
+                api_results.reduce_to_status(folder, status)
+            except api_results.NotCleaned:
+                result["uncleaned"] = str(folder)                   # the login fails closed below; the folder is named, nothing of its content is
 
     def _harvest_answer(code: int, status: Optional[int], text: str) -> None:
         result["status"] = status
@@ -1015,6 +1019,9 @@ def _login_role(args: argparse.Namespace, root: Path, environ: Mapping[str, str]
                       guard_target=aim.base + "/")
     if args.dry_run:
         return code
+    if "uncleaned" in result:
+        raise Stop(4, "the login of role %s left the app's answer in %s and could not remove it: delete that folder before remote.py pull "
+                   "(it holds response headers or a stored body, which pull would copy)" % (role, plain_text(str(result["uncleaned"]), 300)))
     if code != 0:
         return code
     if "error" in result or "role" not in result:
