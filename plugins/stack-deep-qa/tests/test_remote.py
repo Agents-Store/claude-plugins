@@ -21,6 +21,7 @@ import envfile
 import lease
 import ledger
 import remote
+from masking import mask_text
 import secrets_scrub
 import state
 from cmdkit import Stop
@@ -1141,6 +1142,24 @@ class ExecJson(RemoteBase):
             self.assertEqual(done.returncode, 0, done.stderr)
             self.assertNotIn("hunter2hunter2", done.stdout, (index, done.stdout))
             self.assertTrue(done.stdout.endswith("\n" + tail), (index, done.stdout))
+
+    T5C = (                                                                                              # T5c: `mask_text` hides each marker; two classes that printed it
+        ("curl -sb \\\na=Zq9z\nplain\n", ("Zq9z",), "plain\n"), ("-sb Zq1z\\\nsid=abc\nplain\n", ("Zq1z", "sid=abc"), "plain\n"), ("curl -Lsb \\\na=Zq9z\nplain\n", ("Zq9z",), "plain\n"),
+        ("db_auth_check: pass Zq1z\nplain\n", ("Zq1z",), "plain\n"), ("session_check: ok Zq1z\nplain\n", ("Zq1z",), "plain\n"), ("cookie_check: passed; Zq1z\nplain\n", ("Zq1z",), "plain\n"),
+        ("my_auth: pass\\\nZq0z\nplain\n", ("Zq0z",), "plain\n"), ("object_level_authorization: passed\nplain\n", (), "object_level_authorization: passed\nplain\n"),
+    )
+
+    def test_a_grouped_cookie_flag_before_a_backslash_and_a_check_name_with_a_tail_are_hidden_under_exec(self):          # T5c, both classes
+        for index, (document, markers, tail) in enumerate(self.T5C):
+            for ending in ("\n", "\r\n"):
+                text = document.replace("\n", ending)
+                (self.home / "probe.txt").write_bytes(text.encode())
+                done = self.exec_("cat", str(self.home / "probe.txt"))
+                self.assertEqual(done.returncode, 0, done.stderr)
+                for marker in markers:
+                    if marker not in mask_text(text):                                                       # CRLF: the text masker keeps some of them, and so may the output
+                        self.assertNotIn(marker, done.stdout, (index, ending, done.stdout))
+                self.assertTrue(done.stdout.replace("\r", "").endswith(tail), (index, ending, done.stdout))
 
     def test_a_continued_line_outside_a_bracket_counts_its_own_openers_under_exec(self):
         for index, (document, secret) in enumerate((

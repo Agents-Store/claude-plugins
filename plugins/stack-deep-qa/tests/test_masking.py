@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import random
 import re
 import time
+from typing import List
 
 from helpers import *  # noqa: F401,F403
 import json
@@ -842,6 +844,54 @@ class StructuredMode(unittest.TestCase):
         self.assertEqual(masked["paths"]["/notes/{id}"]["get"]["summary"], "Read one note; spider route /api/session:")
         self.assertEqual(masked["security"], [{"bearerAuth": []}])
 
+    # T5c. Two classes of the round-3 re-review that already leaked at T5. In each document below `mask_text` hides the markers, and every feed of the structured mode must hide them too.
+    COOKIE_FLAG_BREAKS = (                                                                                 # a grouped cookie flag whose cookie is on, or glued to, the line that ends in a backslash
+        (["curl -sb \\", "a=Zq9z"], ("Zq9z",)), (["-sb Zq1z\\", "sid=abc"], ("Zq1z", "sid=abc")), (["curl -Lsb \\", "a=Zq9z"], ("Zq9z",)),
+        (["curl -sb \\", "a=Zq9z", "plain"], ("Zq9z",)), (["curl -vsb \\", '"a=Zq9z"'], ("Zq9z",)), (["curl -4sb Zq1z\\", "sid=Zq2z", "plain"], ("Zq1z", "Zq2z")),
+        (["curl -#sb \\", "a=Zq9z \\", "b=Zq8z"], ("Zq9z",)), (["  curl -Lb \\", "sid=Zq9z"], ("Zq9z",)), (["curl -LSsvkfsb \\", "a=Zq9z"], ("Zq9z",)),
+        (["curl -sb Zq1z\\", "x=y", "sid=Zq3z"], ("Zq1z",)), (["secret: [", "  curl -sb \\", "a=Zq9z", "]"], ("Zq9z",)), (["{", "curl -sb \\", "a=Zq9z", "}"], ("Zq9z",)),
+    )
+
+    def test_a_grouped_cookie_flag_before_a_backslash_line_break_hides_the_cookie_on_the_next_line(self):          # T5c, class 1
+        for lines, markers in self.COOKIE_FLAG_BREAKS:
+            for ending in ("\n", "\r\n"):
+                hidden = [m for m in markers if m not in mask_text(ending.join(lines) + ending)]
+                if ending == "\n":
+                    self.assertEqual(hidden, list(markers), (lines, "the text masker hides the cookie"))
+                for how, shown in self.every_feed(lines, ending).items():
+                    for marker in hidden:
+                        self.assertNotIn(marker, shown, (lines, ending, how, shown))
+
+    def test_a_grouped_cookie_flag_hides_only_what_can_be_its_cookie(self):                                # the open end reads only a line that ends in an unescaped backslash
+        for text in ("tar -xvb 20\nplain", "curl -sb\nplain", "curl -sb \nplain", "curl -sb Zq1z", "ls -lb \\\\"):
+            self.assertEqual(self.piecewise(text)[0], text + "\n", text)                                    # nothing to hide, nothing hidden
+        self.assertEqual(self.piecewise("curl -sb Zq1z\nplain")[0], "curl -sb Zq1z\nplain\n")                  # no backslash: nothing to read on a next line
+        self.assertEqual(self.piecewise("ls -lb \\\\\nplain")[0], "ls -lb \\\\\nplain\n")                      # an even run of backslashes ends the line
+        self.assertEqual(self.piecewise("curl -sb a b\\\nplain")[0], "curl -sb a b\\\nplain\n")                # `a b`: the cookie word is `a`, which is no cookie: the base keeps it too
+        self.assertEqual(mask_text("curl -sb a b\\\nplain\n"), "curl -sb a b\\\nplain\n")
+        self.assertEqual(self.piecewise("curl -sb a=1\nplain")[0], "curl -sb ***\nplain\n")
+
+    CHECK_STATUS_TAILS = (                                                                                 # T5c, class 2: the status word is the whole value, or the value is hidden
+        (["db_auth_check: pass Zq1z"], ("Zq1z",)), (["session_check: ok Zq1z"], ("Zq1z",)), (["cookie_check: passed; Zq1z"], ("Zq1z",)), (["my_auth: pass\\", "Zq0z"], ("Zq0z",)),
+        (["db_auth_check: pass,Zq1z"], ("Zq1z",)), (["a_session_check: failed Zq1z Zq2z", "b_session_check: skipped"], ("Zq1z", "Zq2z")), (["x = 1; db_auth_check: pass Zq1z"], ("Zq1z",)),
+        (["  - cookie_flags: passed # Zq1z"], ("Zq1z",)), (["auth_bypass: blocked\\", "  Zq1z"], ("Zq1z",)), (["auth_check:ok Zq1z"], ("Zq1z",)), (["session_check: ok\tZq1z"], ("Zq1z",)),
+        (["secret: [", "  db_auth_check: pass Zq1z", "]"], ("Zq1z",)), (["db_auth_check: pass \\", "Zq1z"], ("Zq1z",)),
+    )
+
+    def test_a_check_name_with_anything_after_its_status_word_hides_the_value(self):                          # T5c, class 2
+        for lines, markers in self.CHECK_STATUS_TAILS:
+            for ending in ("\n", "\r\n"):
+                hidden = [m for m in markers if m not in mask_text(ending.join(lines) + ending)]
+                self.assertEqual(hidden, list(markers), (lines, ending, "the text masker hides the marker"))
+                for how, shown in self.every_feed(lines, ending).items():
+                    for marker in hidden:
+                        self.assertNotIn(marker, shown, (lines, ending, how, shown))
+        for line in ("object_level_authorization: passed", "broken-authentication:failed", "session_fixation: skipped", "auth_bypass: blocked", "  - cookie_flags:pending", "cookie_flags: passed   ",
+                     "db_auth_check: pass\t"):
+            for ending in ("\n", "\r\n"):
+                self.assertEqual(mask_text_structured(line + ending), line + ending, line)                  # the bare status word, with blanks after it, is still a check and its status
+                self.assertEqual(self.per_call([line, "plain"], 1, ending), line + ending + "plain" + ending)
+
     def test_the_result_is_a_fixed_point(self):
         for text in (self.DOC.read_text(), "Authorization: Bearer abc123456", 'x "password": "abc", y', "token_budget: 5\nsecret: hunter2hunter2\n", '{"route": "GET /session:", "k": "token: v"}'):
             once = mask_text_structured(text)
@@ -872,7 +922,9 @@ class StructuredMode(unittest.TestCase):
                          "token=\\\n\"api_keys\": [\n  \"k2k2k2k2\"\n]\\\n" * (size // 30),
                          "token=\\\n]\n" * (size // 10), "token=\\\n  \"\n" * (size // 12), "\"password: {x\"\n" * (size // 14), "{\"a\": \"token: [x\"}\n" * (size // 19), "x\n" + "token: abc\\\n]]'\"\n" * (size // 18),
                          "Bearer \n" * (size // 8), "Bearer " + " " * size + "x", "token: [\n" + "  Bearer\n  x\n" * (size // 14), "token: [\n" + "  Bearer x ]\n" * (size // 14), "x://" + "a" * size + "\\\n", "a://" * (size // 4) + "\\\n",
-                         '-b "a \\\n' * (size // 8), '-b "' * (size // 4) + "\\\n", "token: [\n]" + ', "secret": {' * (size // 13) + "\n", "token: [\n" + '  "a", "secret": {\n' * (size // 20), "x" * size + "\n", "Basic\t" * (size // 6) + "\n")                          # fix round 1 of T5b: a continued line that opens an entry
+                         '-b "a \\\n' * (size // 8), '-b "' * (size // 4) + "\\\n", "token: [\n]" + ', "secret": {' * (size // 13) + "\n", "token: [\n" + '  "a", "secret": {\n' * (size // 20), "x" * size + "\n", "Basic\t" * (size // 6) + "\n",
+                         "curl -sb \\\n" * (size // 10), "curl -sb " + "a" * size + "\\\n", "-sb a\\\n" * (size // 7), "-sb " * (size // 4) + "\\\n", "-sb " + "\\ " * (size // 2) + "\\\n", "-Lsb \\\n" + "a=1 \\\n" * (size // 7),
+                         "db_auth_check: pass x\n" * (size // 22), "db_auth_check: " + "pass " * (size // 5) + "\n", "db_auth_check: pass\\\n" * (size // 21), "a_check: ok" + " " * size + "x\n")       # fix round 1 of T5b: a continued line that opens an entry; T5c: a cookie flag before a backslash, a status word with a tail
         for text in shapes + opener_quotes:
             start = time.process_time()
             mask_text_structured(text)
@@ -883,6 +935,208 @@ class StructuredMode(unittest.TestCase):
             for line in text.split("\n"):
                 mask_text_structured(line + "\n", state)
             self.assertLess(time.process_time() - start, 10.0, text[:16])
+
+
+class Differential(unittest.TestCase):
+    """A bounded, seeded differential: the oracle is this module's own text masker (`mask_text`). Each generated document is fed to `mask_text_structured` whole (with and without the last line break) and at one, two and three
+    lines per call with one shared state, LF and CRLF; a marker `Zq<n>z` that `mask_text` hides and a feed prints is a leak (the rule of T5: over-hiding is the permitted direction). The families are the shapes the four review
+    probes of `remote.py exec` used. `probe()` is the same generator with a larger count and an oracle of the caller's choice (the report of T5c ran it against `mask_text` at 56fbd048)."""
+    SEEDS = (20261201, 20261202, 20261203)
+    DOCUMENTS = 1200                                                                                       # per seed: 3,600 documents of the families below plus the 11 fixed ones, five feeds each; about 6 s of CPU on the build host (python3.12, root)
+    SECRET_NAMES = ("secret", "api_keys", "tokens", "password", "passwd", "api_key", '"api_keys"', "'secret'", '"tokens"', "private_key", "credentials", "session")
+    CHECK_NAMES = ("db_auth_check", "session_check", "cookie_check", "my_auth", "object_level_authorization", "broken-authentication", "session_fixation", "auth_bypass", "cookie_flags", "a.session-check")
+    STATUS = ("pass", "passed", "fail", "failed", "skip", "ok", "error", "unknown", "new", "muted", "blocked", "pending")
+
+    @staticmethod
+    def family_entry(rnd, mark):
+        """A secret-named bracket: closers, quotes and comments inside it, on the opener line and after it."""
+        name, sep = rnd.choice(Differential.SECRET_NAMES), rnd.choice((": ", " = ", ":", "="))
+        tail = rnd.choice(("", "", " it's", ' "', " // don't", " # x'", " x ]", " 'a'", " [", " {", " // we don't log", " \\", " ]\\"))
+        lines = [name + sep + rnd.choice("[{") + tail]
+        for _ in range(rnd.randint(1, 5)):
+            lines.append(rnd.choice(("  %s" % mark(), '  "%s"' % mark(), "  pw: %s" % mark(), '  "k": "%s",' % mark(), "  ]", "  }", "  x ]", "  y }", "  it's", '  "', "  [", "  {", "  // c '", "  a: [", "]", "}",
+                                     "]\\", "  foo \\", '  {"a": "%s"}' % mark(), '  ["%s", 1]' % mark(), "  note \"[x]\" %s" % mark(), "  Bearer %s]" % mark(), "  --token %s]" % mark())))
+        lines += rnd.choice(([], ["]"], ["}"], ["]", "plain"], ["]\\", "%s" % mark()], ["  %s" % mark()]))
+        return lines
+
+    @staticmethod
+    def family_scheme(rnd, mark):
+        """`Bearer` and `Basic` values, including a scheme word that ends a line."""
+        scheme = rnd.choice(("Bearer", "Basic", "bearer", "BASIC"))
+        return rnd.choice((["Authorization: %s %s" % (scheme, mark())], ["x: %s " % scheme, mark() + " z"], ["see the %s" % scheme, "", "  ", mark()], ["%s %s]" % (scheme, mark()), "plain"],
+                           ["secret: [", "%s " % scheme, mark(), "]", mark()], ["  Authorization: %s %s \\" % (scheme, mark()), "#fff %s" % mark()], ["curl -H 'Authorization: %s %s' u" % (scheme, mark())],
+                           ["%s \\" % scheme, "%s %s" % (mark(), scheme), mark()], ['{"a": "%s %s", "b": 1}' % (scheme, mark())], ["Proxy-Authorization: %s %s = more %s" % (scheme, mark(), mark())]))
+
+    @staticmethod
+    def family_flags(rnd, mark):
+        """Secret flags with and without a backslash line break."""
+        flag = rnd.choice(("--token", "--password", "--pass", "--api-key", "--secret", "--cookie", "-u", "-b", "-sb", "-Lb", "-Lsb", "-vsb", "-4sb", "-#sb", "-LSsvkfsb"))
+        value = rnd.choice(("%s" % mark(), "sid=%s" % mark(), "user:%s" % mark(), '"a=%s"' % mark(), "a=%s \\" % mark()))
+        sep = rnd.choice((" ", " ", "=", " \\"))
+        prefix = rnd.choice(("curl ", "", "  curl -s ", "wget "))
+        if sep == " \\":
+            return [prefix + flag + " \\", value] + rnd.choice(([], ["plain"], [mark()], ["x=%s" % mark()]))
+        if flag in ("-sb", "-Lb", "-Lsb", "-vsb", "-4sb", "-#sb", "-LSsvkfsb") and rnd.random() < .5:
+            return [prefix + flag + " " + mark() + "\\", rnd.choice(("sid=%s" % mark(), "x=y", "a=%s" % mark(), "plain"))] + rnd.choice(([], ["plain"]))
+        if flag == "-b" and rnd.random() < .3:
+            return [prefix + '-b"a=%s"' % mark(), "plain"]
+        return [prefix + flag + sep + value] + rnd.choice(([], ["plain"], [mark()]))
+
+    @staticmethod
+    def family_check(rnd, mark):
+        """Check names with a status word: the status is kept only when it is the whole value."""
+        name, status = rnd.choice(Differential.CHECK_NAMES), rnd.choice(Differential.STATUS)
+        tail = rnd.choice(("", "", " " + mark(), "; " + mark(), "," + mark(), " # " + mark(), "\\", " \\", "\t" + mark(), "   ", " (" + mark() + ")"))
+        sep = rnd.choice((": ", ":", " = ", "="))
+        lines = [rnd.choice(("", "  - ", "x = 1; ")) + name + sep + status + tail]
+        if tail.endswith("\\"):
+            lines.append(rnd.choice((mark(), "  " + mark() + " z", "plain")))
+        if rnd.random() < .2:
+            lines.insert(0, rnd.choice(Differential.SECRET_NAMES) + ": [")
+            lines.append("]")
+        if rnd.random() < .2:
+            lines = ['{"%s": "%s %s", "n": 1}' % (name, status, mark())]
+        return lines
+
+    @staticmethod
+    def family_block(rnd, mark):
+        """A block scalar under a secret key."""
+        head = rnd.choice(("password: |", "secret: >-", "token: |+", "api_key: >", 'secret: |-', "password: |  # note", "key: >2"))
+        body = ["  " + rnd.choice((mark(), "line %s" % mark(), "  deeper %s" % mark(), "", "it's %s" % mark(), "] %s" % mark()))for _ in range(rnd.randint(1, 4))]
+        return [head] + body + rnd.choice(([], ["plain: x"], ["tail %s" % mark()], ["  " + mark() + " \\", mark()]))
+
+    @staticmethod
+    def family_netrc(rnd, mark):
+        """Records of the `machine ... login ... password ...` kind."""
+        return rnd.choice((["machine h.example login u password %s" % mark()], ["machine h.example", "  login u", "  password %s" % mark()], ["default login u password %s \\" % mark(), mark()],
+                           ["machine h.example login u password '%s' account a" % mark(), "plain"]))
+
+    @staticmethod
+    def family_export(rnd, mark):
+        """`export NAME=` and `NAME="..."` with a secret name."""
+        name = rnd.choice(("API_TOKEN", "DB_PASSWORD", "SECRET_KEY", "session_id", "AUTH", "cookie", "MY_KEY"))
+        value = rnd.choice((mark(), '"%s"' % mark(), "'%s'" % mark(), '"a %s b"' % mark(), "%s\\" % mark(), '"%s' % mark(), "$(echo %s)" % mark()))
+        lines = [rnd.choice(("export ", "", "  ", "set ")) + name + rnd.choice(("=", " = ", ": ")) + value]
+        if value.endswith("\\"):
+            lines.append(rnd.choice((mark(), "  %s" % mark(), "plain")))
+        return lines + rnd.choice(([], ["plain"]))
+
+    @staticmethod
+    def family_connection(rnd, mark):
+        """Connection strings with user-info, and secret query parameters."""
+        return rnd.choice((["postgres://user:%s@db.example/app" % mark()], ["https://h.example/x?token=%s&a=b" % mark()], ["GET /x?a=1&key=%s HTTP/1.1" % mark()], ["redis://:%s@h.example:6379/0" % mark(), "plain"],
+                           ["amqp://u:%s\\" % mark(), "@h.example/v"], ["mongodb://u:p%s\\" % mark(), "%s@h.example" % mark()], ["https://h.example/x?a=1&session=%s;x=1" % mark()],
+                           ["curl 'https://h.example/y?api_key=%s&b=%s'" % (mark(), mark())], ["http://u:%s@h.example/a" % mark(), "?token=%s" % mark()]))
+
+    @staticmethod
+    def family_cookie(rnd, mark):
+        """`Cookie` and `Set-Cookie` headers."""
+        return rnd.choice((["Cookie: sid=%s; b=%s" % (mark(), mark())], ["Set-Cookie: sid=%s; Path=/; HttpOnly" % mark()], ["  -H 'Cookie: sid=%s' https://h.example" % mark()], ["Cookie: a=%s \\" % mark(), "b=%s" % mark()],
+                           ["Set-Cookie: session=%s\\" % mark(), "  ; Secure %s" % mark()], ['{"Cookie": "sid=%s"}' % mark(), "plain"], ["cookie: a=1", "cookie: b=%s" % mark()], ["-H 'Set-Cookie: s=%s' \\" % mark(), "x"]))
+
+    @staticmethod
+    def family_json(rnd, mark):
+        """JSON strings with escaped quotes and `\\n`, secret arrays and records."""
+        return rnd.choice((['{"password": "a\\"%s", "n": 1}' % mark()], ['{"token": "x\\n%s", "ok": true}' % mark()], ['{"a": "q\\"", "secret": ["%s", "b\\"c"]}' % mark()], ['"api_keys": ["%s",' % mark(), '  "b\\"%s"' % mark(), "]"],
+                           ['{', '  "secret": {', '    "a": "%s", "b": ["x\\"y"]' % mark(), "  },", '  "n": 1', "}"], ['{"note": "Authorization: Bearer %s ok"}' % mark()], ['{"x": "pass\\"%s"}' % mark()], ['"cookies": [{"name": "%s"}]' % mark(), "plain"],
+                           ['{"note": "api_keys: [ a"}', mark(), '{"x": 1}'], ['{"db_auth_check": "pass %s"}' % mark()], ['"secret: [ "', mark(), "after"], ['{"curl": "-sb \\\\", "x": "%s"}' % mark()]))
+
+    @staticmethod
+    def family_misc(rnd, mark):
+        """A long single token, Unicode, and a secret name split across a line break."""
+        return rnd.choice((["token: " + "a" * 300 + mark()], ["pässword: %s" % mark(), "密码: x", "secret: %s é" % mark()], ["api_", "key: %s" % mark()], ["pass", "word: %s" % mark()], ["tok\\", "en: %s" % mark()],
+                           ["secret: " + "x" * 5000 + mark()], ["秘密 token: %s ☃" % mark()], ["TOKEN=%s" % ("é" * 4 + mark())], ["session\\", "_id=%s" % mark()]))
+
+    POOL = ("secret:", "api_keys:", "token=", "password:", "tokens: [", "secret = {", "[", "{", "]", "}", "'", '"', "it's", "//", "#", "/*", "\\", " \\", "Bearer", "Basic", "Authorization:", "curl", "-sb", "-Lsb", "-b", "-u",
+            "--token", "--cookie", "-H", "pass", "ok", "failed", "x_check:", "db_auth_check:", "my_auth:", "session_check:", "cookie_flags:", "Set-Cookie:", "Cookie:", "machine", "login", "password", "export", "API_TOKEN=",
+            "postgres://u:", "@h", "?token=", "&key=", "a=", "sid=", "|", ">-", ":", "=", ",", ";", "\u00e9", "plain", "x", "pw:", "\t")
+
+    @staticmethod
+    def family_pool(rnd, mark):
+        """Lines of random pieces: names, flags, status words, closers, quotes and backslashes, glued with or without a blank."""
+        lines = []
+        for _ in range(rnd.randint(1, 6)):
+            parts = [mark() if rnd.random() < .22 else rnd.choice(Differential.POOL) for _ in range(rnd.randint(1, 6))]
+            lines.append(rnd.choice((" ", " ", "")).join(parts) + rnd.choice(("", "", "", "\\", " \\")))
+        return lines
+
+    FAMILIES = ("entry", "scheme", "flags", "check", "block", "netrc", "export", "connection", "cookie", "json", "misc", "pool")
+    FIXED = (                                                                                              # the review probes of T5 to T5c, verbatim
+        ["api_keys: [ it's", "  foo ]", '  "k2k2k2k2"', "]"], ["secret = { don't", "  a: [", "  b ]", "  c ]", "  pw: hunter2hunter2", "}"], ["curl -sb \\", "a=Zq9z"], ["-sb Zq1z\\", "sid=abc"], ["curl -Lsb \\", "a=Zq9z"],
+        ["db_auth_check: pass Zq1z"], ["session_check: ok Zq1z"], ["cookie_check: passed; Zq1z"], ["my_auth: pass\\", "Zq0z"], ["secret: [", "Bearer x]", "Zq0z"], ["x: Bearer ", "Zq0z z"],
+    )
+
+    @classmethod
+    def document(cls, rnd, counter):
+        def mark():
+            counter[0] += 1
+            return "Zq%dz" % counter[0]
+        lines: List[str] = []
+        for _ in range(rnd.choice((1, 1, 2, 2, 3))):
+            lines += getattr(cls, "family_" + rnd.choice(cls.FAMILIES))(rnd, mark)
+            lines += rnd.choice(([], [], ["plain: line"], [""], ["// note it's"]))
+        return lines
+
+    @staticmethod
+    def feeds(lines, ending):
+        """What `remote.py exec` can print for the document: whole (with and without the last line break), and one, two and three lines per call with one state."""
+        joined = ending.join(lines)
+        fed = {"whole": (mask_text_structured(joined), joined), "whole+": (mask_text_structured(joined + ending), joined + ending)}
+        for per in (1, 2, 3):
+            state, out = [], []
+            for start in range(0, len(lines), per):
+                out.append(mask_text_structured(ending.join(lines[start:start + per]) + ending, state))
+            fed[str(per)] = ("".join(out), joined + ending)
+        return fed
+
+    @classmethod
+    def leaks(cls, lines, ending, oracle):
+        """`(feed name, marker, printed)` for every marker that `oracle` hides in a text and a feed prints."""
+        found = []
+        markers = re.findall(r"Zq\d+z|k2k2k2k2|hunter2hunter2", "\n".join(lines))
+        for how, (shown, source) in cls.feeds(lines, ending).items():
+            hidden_by_base = oracle(source)
+            for marker in markers:
+                if marker not in hidden_by_base and marker in shown:
+                    found.append((how, marker, shown))
+        return found
+
+    @classmethod
+    def probe(cls, family, seed, count, oracle=mask_text):
+        """The leaks of `count` generated documents of one `family` (one of `FAMILIES`, or "mix" for several of them): `[(lines, ending, how, marker)]`."""
+        rnd = random.Random(seed)
+        counter = [0]
+        found = []
+        for _ in range(count):
+            ending = "\r\n" if rnd.random() < .15 else "\n"
+            if family == "mix":
+                lines = cls.document(rnd, counter)
+            else:
+                def mark() -> str:
+                    counter[0] += 1
+                    return "Zq%dz" % counter[0]
+                lines = getattr(cls, "family_" + family)(rnd, mark)
+            for how, marker, _shown in cls.leaks(lines, ending, oracle):
+                found.append((lines, ending, how, marker))
+        return found
+
+    def test_no_marker_that_the_text_masker_hides_is_printed(self):
+        start = time.process_time()
+        total = 0
+        for lines in self.FIXED:
+            for ending in ("\n", "\r\n"):
+                self.assertEqual(self.leaks(lines, ending, mask_text), [], (lines, ending))
+        for seed in self.SEEDS:
+            rnd = random.Random(seed)
+            counter = [0]
+            for _ in range(self.DOCUMENTS):
+                lines = self.document(rnd, counter)
+                ending = "\r\n" if rnd.random() < .15 else "\n"
+                total += 1
+                found = self.leaks(lines, ending, mask_text)
+                self.assertEqual(found[:1], [], (seed, lines, ending))
+        self.assertEqual(total, len(self.SEEDS) * self.DOCUMENTS)
+        self.assertLess(time.process_time() - start, 10.0)
 
 
 class MaskJson(unittest.TestCase):

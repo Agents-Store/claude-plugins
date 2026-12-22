@@ -193,9 +193,14 @@ def _check_status_name(name: str) -> bool:
     return _CHECK_NAME_RE.fullmatch(name) is not None and _NAME_RE.search(_CHECK_TOPIC_RE.sub("", name)) is None
 
 
+_STATUS_TAIL_RE = re.compile(r"[ \t]*\r?(?:\n|\Z)")
+
+
 def _is_check_status(name: str, text: str, start: int) -> bool:
-    """Whether `name` is a check name (`_check_status_name`) and `text` has one bare word of `STATUS_WORDS` at `start`."""
-    return _check_status_name(name) and _STATUS_RE.match(text, start) is not None
+    """Whether `name` is a check name (`_check_status_name`) and the rest of its line at `start` is one bare word of `STATUS_WORDS`, and blanks at most: anything after the word (`pass Zq1z`, `ok; x`, a backslash that
+    continues the line) makes the value a value, because `mask_text` hides all of it and the word is only a prefix."""
+    status = _STATUS_RE.match(text, start)
+    return status is not None and _check_status_name(name) and _STATUS_TAIL_RE.match(text, status.end()) is not None
 
 
 def _eol(text: str, start: int) -> int:
@@ -367,8 +372,10 @@ def cookie_flag(word: str) -> Optional[Tuple[str, int]]:
     return ("attached", start)
 
 
-def _cookie_shaped(text: str, pos: int) -> bool:
-    """Whether a value starts at `pos` that looks like a cookie: a quote, or a name (anything but whitespace) followed by `=`."""
+def _cookie_shaped(text: str, pos: int, open_from: int = -1) -> bool:
+    """Whether a value starts at `pos` that looks like a cookie: a quote, or a name (anything but whitespace) followed by `=`. `mask_text` reads the name across a backslash line break (`-sb \\` and `a=VALUE` on the next line).
+    `open_from` is for a text whose next line is not known (the line by line mode of `mask_text_structured`): it is the index of the line break that ends the text, and a name that runs up to it (a backslash is the last character before it) counts as a cookie,
+    because the line that follows may complete it; -1 reads the text as it is."""
     if pos >= len(text):
         return False
     if text[pos] in "\"'":
@@ -376,14 +383,19 @@ def _cookie_shaped(text: str, pos: int) -> bool:
     end = pos
     while end < len(text) and text[end] != "=" and not text[end].isspace():
         end += 2 if text[end] == "\\" else 1                    # `a\ b=VALUE`: an escaped space is part of the name
+    if open_from >= 0 and end > pos and end >= open_from:
+        return True
     return end > pos and end < len(text) and text[end] == "="
 
 
-def _mask_grouped_cookie_flags(text: str, refs: bool = False) -> str:
+def _mask_grouped_cookie_flags(text: str, refs: bool = False, open_end: bool = False) -> str:
     """Mask the cookie of `curl -sb VALUE`, `-sbNAME=VALUE`, `-Lb"NAME=VALUE"` and `-vsb=VALUE` (`cookie_flag`); the next word counts only when it
-    looks like a cookie, so `ls -lb x` stays. One pass: each flag token is read once."""
+    looks like a cookie, so `ls -lb x` stays. One pass: each flag token is read once. `open_end`: the text is one line whose next line is not known; when it ends in an unescaped backslash, a cookie that
+    runs up to that backslash is masked (`_cookie_shaped`), as the base masks it when the next line completes it."""
     out: List[str] = []
     pos = 0
+    tail = text.rstrip("\r\n")
+    open_from = len(tail) if open_end and _continues(tail) else -1
     for token in _FLAG_TOKEN_RE.finditer(text):
         if token.start() < pos:
             continue
@@ -397,7 +409,7 @@ def _mask_grouped_cookie_flags(text: str, refs: bool = False) -> str:
             start = token.end()
             while start < len(text) and text[start] in " \t":
                 start += 1
-            if start == token.end() or not _cookie_shaped(text, start):
+            if start == token.end() or not _cookie_shaped(text, start, open_from):
                 continue
         value = _FLAG_VALUE_RE.match(text, start)
         if value is None or value.end() == start or (refs and _is_ref_value(text[start:value.end()])):
@@ -409,18 +421,18 @@ def _mask_grouped_cookie_flags(text: str, refs: bool = False) -> str:
     return "".join(out)
 
 
-def _first_passes(text: str, refs: bool = False, json_text: bool = False) -> str:
+def _first_passes(text: str, refs: bool = False, json_text: bool = False, open_end: bool = False) -> str:
     """The passes of `_mask_once` that read a credential by its own shape and run before any bracket is counted: URL userinfo, `Bearer`/`Basic`, secret query values, secret flags and grouped cookie flags. What they hide
     can hold a `]`, a `}` or a quote (`Bearer x]` is one credential), so a bracket scan that reads their output sees fewer of those characters than the text has."""
     text = _redact(text, refs, json_text)
     text = _LONG_FLAG_RE.sub(lambda m: _mask_flag(m, refs), text)
     text = _SHORT_FLAG_RE.sub(lambda m: _mask_flag(m, refs), text)
     text = _WORD_FLAG_RE.sub(lambda m: _mask_flag(m, refs), text)
-    return _mask_grouped_cookie_flags(text, refs)
+    return _mask_grouped_cookie_flags(text, refs, open_end)
 
 
-def _mask_once(text: str, refs: bool = False, structured: bool = False, opened: Optional[List[Tuple[int, str]]] = None, json_text: bool = False) -> str:
-    return _mask_pairs(_first_passes(text, refs, json_text), refs, structured, opened)
+def _mask_once(text: str, refs: bool = False, structured: bool = False, opened: Optional[List[Tuple[int, str]]] = None, json_text: bool = False, open_end: bool = False) -> str:
+    return _mask_pairs(_first_passes(text, refs, json_text, open_end), refs, structured, opened)
 
 
 def mask_text(text: str) -> str:
@@ -682,10 +694,10 @@ def _continues_in_base(body: str) -> bool:
 
 def _mask_block(block: Sequence[str], stack: List[bool], more: bool = False) -> str:
     """The text lines of `block` masked as text; `more` is true when a line follows the block in the text (its line break is part of what is masked, as in the whole text). A secret-named bracket that the block leaves open is pushed on `stack` (once per bracket still open), so the lines that follow are hidden until it closes; a quote
-    that the block leaves open inside it is carried to the next line as an entry of its own on top of those, as `_hide_text_line` carries one. When the last line of the block ends in a backslash and something in the block was masked (`api_keys: [ x ]\\`, `token: abc\\`, `Authorization: Bearer x \\`), the next line is hidden as well: `mask_text` reads it as part of the same value, and where the backslash stays in the output the text masker may still hide the next line. A last line that ends in `Bearer` or `Basic` pushes a `_SCHEME` entry. A last line that ends in a backslash and either holds an unclosed double quote that a flag value could take or ends in `://` and userinfo characters hides the rest of the output (`_reads_into_the_next_line`): the credential can end on the next line and take the text before it along."""
+    that the block leaves open inside it is carried to the next line as an entry of its own on top of those, as `_hide_text_line` carries one. When the last line of the block ends in a backslash and something in the block was masked (`api_keys: [ x ]\\`, `token: abc\\`, `Authorization: Bearer x \\`), the next line is hidden as well: `mask_text` reads it as part of the same value, and where the backslash stays in the output the text masker may still hide the next line. A last line that ends in a backslash after curl's grouped cookie flag (`curl -sb \\`, `-sb value\\`) has the cookie masked on the strength of the next line, which this function does not see (`_cookie_shaped`, `open_from`), and the next line is hidden. A last line that ends in `Bearer` or `Basic` pushes a `_SCHEME` entry. A last line that ends in a backslash and either holds an unclosed double quote that a flag value could take or ends in `://` and userinfo characters hides the rest of the output (`_reads_into_the_next_line`): the credential can end on the next line and take the text before it along."""
     opened: List[Tuple[int, str]] = []
     joined = "\n".join(block) + ("\n" if more else "")
-    out = _stable(lambda text: _mask_once(text, False, True, opened), joined)
+    out = _stable(lambda text: _mask_once(text, False, True, opened, False, True), joined)
     if more and out.endswith("\n"):
         out = out[:-1]                              # the line break between the block and the next line is the caller's
     carried = False
