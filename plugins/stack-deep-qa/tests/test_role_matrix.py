@@ -1873,6 +1873,10 @@ class BodyHint(NotesApi):
                 self.assertEqual(outcome, "inconclusive", (status, takes))
                 self.assertEqual("--body" in reason, takes, (status, takes, reason))
         self.assertEqual(role_matrix.judge_write(deny, 422, 200, True, no_body=False)[0], "ok")   # a body was sent: as before
+        # the contract: `needs_body` only picks the wording of a no-body rejection, so on its own (a body was sent) it changes nothing
+        self.assertEqual(role_matrix.judge_write(deny, 422, 200, True, needs_body=True, no_body=False)[0], "ok")
+        self.assertIn("needs_body", role_matrix.judge_write.__doc__)
+        self.assertIn("only when `no_body`", role_matrix.judge_write.__doc__)
 
     def test_an_owner_delete_answered_422_does_not_ask_for_a_body_either(self):
         self.target.served[("DELETE", "/notes/n1", "alice")] = 422
@@ -2017,6 +2021,38 @@ class DraftedBuild(Project):
         self.own("bob", "GET /api/notes/{id}", "n2")
         self.assertEqual({c["expect"] for c in self.matrix()["cells"]}, {"allow"})
 
+    def write_draft(self, name, **changes):
+        document = json.loads(drafted(secure_all=changes.pop("secure_all", False)))
+        document.update(changes)
+        (self.root / name).write_text(json.dumps(document), encoding="utf-8")
+        return name
+
+    def test_the_security_statement_is_derived_from_the_parsed_operations_and_not_from_the_files_text(self):       # plan 6, B5 (B6 minor)
+        lying = self.write_draft("api/says-secured.json", **{"x-deep-qa-security": "declared by the tester"})       # no operation requires a credential
+        summary = self.build(lying)
+        self.assertEqual((summary["spec"], summary["spec_security"]), ("drafted", "none"))
+        self.assertIn("no leak can be found", " ".join(summary["spec_notes"]))
+        self.assertEqual(self.matrix()["spec_security"], "none")
+        modest = self.write_draft("api/says-none.json", secure_all=True, **{"x-deep-qa-security": "none"})        # every operation requires one
+        summary = self.build(modest)
+        self.assertEqual((summary["spec"], summary["spec_security"]), ("drafted", "declared by the tester"))
+        self.assertEqual(self.matrix()["spec_security"], "declared by the tester")
+
+    def test_drafted_of_reads_the_secured_flags_of_the_rows_and_one_secured_row_is_enough(self):
+        document = {"x-deep-qa-draft": True, "x-deep-qa-security": "whatever"}
+        rows = [{"secured": False}, {"secured": True}]
+        self.assertEqual(role_matrix.drafted_of(document, rows), {"spec_kind": "drafted", "spec_security": "declared by the tester"})
+        self.assertEqual(role_matrix.drafted_of(document, [{"secured": False}])["spec_security"], "none")
+        self.assertEqual(role_matrix.drafted_of(document, [])["spec_security"], "none")
+        self.assertIsNone(role_matrix.drafted_of({"paths": {}}, rows))
+        self.assertIsNone(role_matrix.drafted_of({"x-deep-qa-draft": "true"}, rows))
+        self.assertIsNone(role_matrix.drafted_of([], rows))
+
+    def test_the_two_value_sets_of_the_security_statement_are_one(self):                  # plan 6, B5 (B6 minor): a drift would drop the label silently
+        self.assertEqual(set(role_matrix.DRAFT_SECURITY), set(api_results.DRAFT_SECURITY_NOTES))
+        self.assertEqual(set(role_matrix.DRAFT_SECURITY), {app_model.DRAFT_SECURITY_TESTER, app_model.DRAFT_SECURITY_NONE})
+        self.assertEqual(len(role_matrix.DRAFT_SECURITY), 2)
+
     def test_a_matrix_whose_spec_label_is_damaged_is_refused(self):
         self.export("--secure-all")
         self.build(DRAFT_PATH)
@@ -2067,6 +2103,18 @@ class DraftedRunning(Running):
             code = role_matrix.main(["--root", str(self.root), "check", "--run", RUN, "--base", BASE, "--cell", cell])
         result = json.loads(out.getvalue())
         self.assertEqual((code, result["reproduced"], result["spec"], result["spec_security"]), (0, True, "drafted", "declared by the tester"))
+
+    def test_results_json_of_a_green_run_on_a_drafted_spec_still_says_drafted(self):               # plan 6, B5 (B6 minor)
+        for path in ("/api/notes/n1", "/api/notes/n2"):
+            for role in ("alice", "bob", None):
+                self.target.served[("GET", path, role)] = 200 if (role, path) in (("alice", "/api/notes/n1"), ("bob", "/api/notes/n2")) else 403
+        code, summary = self.run_cells()
+        self.assertEqual(code, 0, summary)
+        self.assertEqual(self.candidates(), [])                                                    # nothing leaked: the run is green
+        results = self.results()
+        self.assertEqual((results["spec"], results["spec_security"]), ("drafted", "declared by the tester"))
+        self.assertEqual(results["schema"], "deep-qa/role-matrix-results@1")
+        self.assertFalse({"spec_kind", "spec_notes"} & set(results))                              # the same two keys the other outputs carry, no more
 
     def test_a_candidate_on_a_drafted_spec_says_that_the_security_requirement_is_the_testers_claim(self):
         code, summary = self.run_cells()
@@ -2129,6 +2177,8 @@ class Plain(Running):
         self.assertNotIn("spec", document)
         self.assertTrue(document["candidates"])
         self.assertTrue(all("spec_kind" not in c["invocation"] for c in document["candidates"]))
+        results = self.results()
+        self.assertFalse({"spec", "spec_security"} & set(results))                          # a real spec: results.json carries no label
 
 
 if __name__ == "__main__":

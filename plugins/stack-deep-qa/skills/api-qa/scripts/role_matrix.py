@@ -31,7 +31,7 @@ stale after a reset is not sent (`skipped`).
 - `ok`: the answer is what `expect` says. `failed`: no response. `blocked`: the guard refused an earlier cell of the class.
   `skipped`: a write cell that may not run here.
 
-`results.json` (schema `deep-qa/role-matrix-results@1`) holds one row per cell and the counts. Every run merges into the previous
+`results.json` (schema `deep-qa/role-matrix-results@1`) holds one row per cell and the counts, and, for a matrix built from a drafted skeleton, `spec` and `spec_security`. Every run merges into the previous
 file: a cell's row and candidate are replaced only by a real judgement (`ok`, `leak`, `inconclusive`), so a rerun that sent nothing
 (`skipped`, `blocked`, `failed`) keeps the earlier result and records `last_attempt`. `check --base URL --cell M-...` runs the actor and the owner of one leak again and prints
 `{"reproduced": bool, ...}`: true when the actor is served again (for a write, right after a passed existence check; the owner's
@@ -157,7 +157,7 @@ _CELL_KEYS = frozenset(("id", "operation", "actor", "object", "owner", "expect")
 _TOP_KEYS = frozenset(("schema", "operations", "roles", "privileged", "owners", "cells"))
 DRAFT_KEYS = frozenset(("spec_kind", "spec_security"))        # present together, only for a matrix built from a skeleton drafted from the app model
 SPEC_DRAFTED = api_cmd.SPEC_KIND_DRAFTED
-DRAFT_SECURITY = ("declared by the tester", "none")           # what `x-deep-qa-security` of the skeleton says
+DRAFT_SECURITY = tuple(api_results.DRAFT_SECURITY_NOTES)       # `declared by the tester` or `none`: the one set `api_results` words its candidates by (a drift would drop the label silently)
 DRAFT_NOTE = "the spec is drafted from the app model: no response schemas, so responses are not checked; an operation never seen is not tested"
 
 
@@ -322,14 +322,15 @@ def assemble(operations: Sequence[dict], roles: Sequence[str], owners: Sequence[
     return matrix
 
 
-def drafted_of(document: object) -> Optional[Dict[str, str]]:
+def drafted_of(document: object, operations: Sequence[Mapping[str, Any]]) -> Optional[Dict[str, str]]:
     """`{"spec_kind", "spec_security"}` when the OpenAPI document is a skeleton drafted from the app model (`x-deep-qa-draft` is true
-    at its top level), else None. The security statement is the one the skeleton carries (`declared by the tester` or `none`); a
-    marker with any other statement is read as `none`, the safer claim."""
+    at its top level), else None. The security statement is read from the parsed rows, never from the file's own `x-deep-qa-security`
+    text: `declared by the tester` when at least one operation row is `secured`, else `none` (no operation asks for a credential, so no
+    cell denies anyone). A file that says one and holds the other is therefore labelled by what it holds."""
     if not isinstance(document, dict) or document.get(api_cmd.DRAFT_MARKER) is not True:
         return None
-    said = document.get("x-deep-qa-security")
-    return {"spec_kind": SPEC_DRAFTED, "spec_security": said if said in DRAFT_SECURITY else "none"}
+    declared = any(row.get("secured") is True for row in operations)
+    return {"spec_kind": SPEC_DRAFTED, "spec_security": DRAFT_SECURITY[0] if declared else DRAFT_SECURITY[1]}
 
 
 def label_of(matrix: Mapping[str, Any]) -> Dict[str, Any]:
@@ -496,7 +497,7 @@ def cmd_build(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) 
     spec = cmdkit.file_arg(root, args.spec, "--spec", app_model.MAX_SPEC_BYTES)
     document = read_spec(spec, args.run)
     operations, counts = operations_of(document)
-    draft = drafted_of(document)
+    draft = drafted_of(document, operations)
     path = matrix_path(run_dir)
     with locking.locked(path, LOCK_TIMEOUT_S):
         before = load(run_dir, required=False)
@@ -692,7 +693,9 @@ def judge_write(cell: Mapping[str, Any], status: int, existence: Optional[int], 
     `leak`; a 5xx is no denial; a 404 or 410 is a denial only after a passed existence check (without one the object may never
     have been there, so it stays `inconclusive`); a 400 or 422 on a write sent with no body (`no_body`) is not a denial either, since
     validation may run before the access check: it says to give a body only when the operation takes one (`needs_body`); any other
-    answer is `ok`. With `expect` `allow` it is as `judge` says. HTTP 429 from the write or
+    answer is `ok`. The two flags are not independent: `needs_body` is `no_body` and the operation takes a body (`_Cells.needs_body`),
+    and it only picks the wording of a no-body rejection, so it matters only when `no_body` is set (a write sent with a body is
+    judged as before whatever `needs_body` says). With `expect` `allow` it is as `judge` says. HTTP 429 from the write or
     from the existence read is `inconclusive` for the rate limit, before the "gone" reason: a read that was refused says nothing about
     the object."""
     if status == RATE_LIMITED or existence == RATE_LIMITED:
@@ -1149,8 +1152,9 @@ def _write_outputs(run_dir: Path, matrix: Mapping[str, Any], done: _Execution, b
         merged = _merge_rows([r for r in _read_results(results_path) if r["cell"] in ids], done.rows)
         rows = [merged[i] for i in ids if i in merged]
         counts = {name: sum(1 for r in rows if r["outcome"] == name) for name in OUTCOMES}
+        label = {key: value for key, value in label_of(matrix).items() if key in ("spec", "spec_security")}     # a green run on a drafted spec still says so
         write_json_atomic(results_path, secrets_scrub.scrub_json(
-            {"schema": RESULTS_SCHEMA, "base": base, "writes": writes, "counts": counts, "cells": rows}))
+            {"schema": RESULTS_SCHEMA, **label, "base": base, "writes": writes, "counts": counts, "cells": rows}))
     built = api_results.matrix_candidates(run_dir, done.hits, cells=len(done.rows), spec_kind=matrix.get("spec_kind"),
                                          spec_security=matrix.get("spec_security"))
     path = run_dir / "candidates" / CANDIDATES_NAME
