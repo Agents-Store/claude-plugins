@@ -31,7 +31,7 @@ stale after a reset is not sent (`skipped`).
 - `ok`: the answer is what `expect` says. `failed`: no response. `blocked`: the guard refused an earlier cell of the class.
   `skipped`: a write cell that may not run here.
 
-`results.json` (schema `deep-qa/role-matrix-results@1`) holds one row per cell and the counts. Every run merges into the previous
+`results.json` (schema `deep-qa/role-matrix-results@1`) holds one row per cell and the counts, and, for a matrix built from a drafted skeleton, `spec` and `spec_security`. Every run merges into the previous
 file: a cell's row and candidate are replaced only by a real judgement (`ok`, `leak`, `inconclusive`), so a rerun that sent nothing
 (`skipped`, `blocked`, `failed`) keeps the earlier result and records `last_attempt`. `check --base URL --cell M-...` runs the actor and the owner of one leak again and prints
 `{"reproduced": bool, ...}`: true when the actor is served again (for a write, right after a passed existence check; the owner's
@@ -102,6 +102,7 @@ for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
     if str(_folder) not in sys.path:
         sys.path.insert(0, str(_folder))
 
+import common  # noqa: E402
 from common import GUARD_CODES, loads_bounded, read_bounded_json, role_token, write_json_atomic  # noqa: E402
 import api_cmd  # noqa: E402
 import api_results  # noqa: E402
@@ -157,7 +158,8 @@ _CELL_KEYS = frozenset(("id", "operation", "actor", "object", "owner", "expect")
 _TOP_KEYS = frozenset(("schema", "operations", "roles", "privileged", "owners", "cells"))
 DRAFT_KEYS = frozenset(("spec_kind", "spec_security"))        # present together, only for a matrix built from a skeleton drafted from the app model
 SPEC_DRAFTED = api_cmd.SPEC_KIND_DRAFTED
-DRAFT_SECURITY = ("declared by the tester", "none")           # what `x-deep-qa-security` of the skeleton says
+STALE_NOTE = "every cell answered 401: tokens may be stale: run `api_cmd.py login --all`"
+DRAFT_SECURITY = tuple(api_results.DRAFT_SECURITY_NOTES)       # `declared by the tester` or `none`: the one set `api_results` words its candidates by (a drift would drop the label silently)
 DRAFT_NOTE = "the spec is drafted from the app model: no response schemas, so responses are not checked; an operation never seen is not tested"
 
 
@@ -322,14 +324,15 @@ def assemble(operations: Sequence[dict], roles: Sequence[str], owners: Sequence[
     return matrix
 
 
-def drafted_of(document: object) -> Optional[Dict[str, str]]:
+def drafted_of(document: object, operations: Sequence[Mapping[str, Any]]) -> Optional[Dict[str, str]]:
     """`{"spec_kind", "spec_security"}` when the OpenAPI document is a skeleton drafted from the app model (`x-deep-qa-draft` is true
-    at its top level), else None. The security statement is the one the skeleton carries (`declared by the tester` or `none`); a
-    marker with any other statement is read as `none`, the safer claim."""
+    at its top level), else None. The security statement is read from the parsed rows, never from the file's own `x-deep-qa-security`
+    text: `declared by the tester` when at least one operation row is `secured`, else `none` (no operation asks for a credential, so no
+    cell denies anyone). A file that says one and holds the other is therefore labelled by what it holds."""
     if not isinstance(document, dict) or document.get(api_cmd.DRAFT_MARKER) is not True:
         return None
-    said = document.get("x-deep-qa-security")
-    return {"spec_kind": SPEC_DRAFTED, "spec_security": said if said in DRAFT_SECURITY else "none"}
+    declared = any(row.get("secured") is True for row in operations)
+    return {"spec_kind": SPEC_DRAFTED, "spec_security": DRAFT_SECURITY[0] if declared else DRAFT_SECURITY[1]}
 
 
 def label_of(matrix: Mapping[str, Any]) -> Dict[str, Any]:
@@ -496,7 +499,7 @@ def cmd_build(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) 
     spec = cmdkit.file_arg(root, args.spec, "--spec", app_model.MAX_SPEC_BYTES)
     document = read_spec(spec, args.run)
     operations, counts = operations_of(document)
-    draft = drafted_of(document)
+    draft = drafted_of(document, operations)
     path = matrix_path(run_dir)
     with locking.locked(path, LOCK_TIMEOUT_S):
         before = load(run_dir, required=False)
@@ -617,15 +620,17 @@ def concrete_path(row: Mapping[str, Any], owner_id: str) -> str:
     return _PARAM_RE.sub(lambda _found: owner_id, row["path"])
 
 
-def cell_request(row: Mapping[str, Any], owner_id: str, actor: str, body: Optional[str] = None) -> Tuple[str, Optional[str]]:
-    """`(Hurl file text, role)` of one cell: the request on the owner's object, the credential as `{{token}}` unless the actor is
+def cell_request(row: Mapping[str, Any], owner_id: str, actor: str, body: Optional[str] = None,
+                 scheme: str = "Bearer") -> Tuple[str, Optional[str]]:
+    """`(Hurl file text, role)` of one cell: the request on the owner's object, the credential as `{{token}}` after the scheme word
+    (`Bearer`, or the `JWT` of the actor's login recipe: `common.auth_header`) unless the actor is
     `anonymous` (no Authorization line, and the role is None, so the run has no `--role` and no secrets file), `HTTP *` and a
     capture of the status. A body is sent only when `--body` named one for the operation (`body` is its compact JSON text, one
     line); the matrix invents none."""
     role = None if actor == ANONYMOUS else actor
     lines = ["%s {{base_url}}%s" % (row["method"], concrete_path(row, owner_id))]
     if role is not None:
-        lines.append("Authorization: Bearer {{token}}")
+        lines.append(common.auth_header(None, role, {}, token="{{token}}", scheme=scheme))
     if body is not None:
         lines += ["Content-Type: application/json", body]
     lines += ["HTTP *", "[Captures]", "status: status"]
@@ -692,7 +697,9 @@ def judge_write(cell: Mapping[str, Any], status: int, existence: Optional[int], 
     `leak`; a 5xx is no denial; a 404 or 410 is a denial only after a passed existence check (without one the object may never
     have been there, so it stays `inconclusive`); a 400 or 422 on a write sent with no body (`no_body`) is not a denial either, since
     validation may run before the access check: it says to give a body only when the operation takes one (`needs_body`); any other
-    answer is `ok`. With `expect` `allow` it is as `judge` says. HTTP 429 from the write or
+    answer is `ok`. The two flags are not independent: `needs_body` is `no_body` and the operation takes a body (`_Cells.needs_body`),
+    and it only picks the wording of a no-body rejection, so it matters only when `no_body` is set (a write sent with a body is
+    judged as before whatever `needs_body` says). With `expect` `allow` it is as `judge` says. HTTP 429 from the write or
     from the existence read is `inconclusive` for the rate limit, before the "gone" reason: a read that was refused says nothing about
     the object."""
     if status == RATE_LIMITED or existence == RATE_LIMITED:
@@ -802,7 +809,7 @@ class _Cells:
         scope = cmdkit.need_scope(self.root)
         for name in self.roles_needed(cells):
             try:
-                role_token(scope, name, self.environ)
+                role_token(scope, name, self.environ, self.root, self.run_id)       # the environment first, then the token a login stored
             except ValueError as exc:
                 raise Stop(2, plain_text(str(exc), 200))
 
@@ -811,7 +818,8 @@ class _Cells:
         `excerpt`, `folder` (the Hurl run, relative to the run) and `guard` (the guard's own exit code, when it did not run the
         tool); `reset_failed` carries the reason when the reset after a write did not succeed."""
         row = self.row_of(cell)
-        text, role = cell_request(row, self.object_id(cell), cell["actor"], self.bodies.get(cell["operation"]))
+        text, role = cell_request(row, self.object_id(cell), cell["actor"], self.bodies.get(cell["operation"]),
+                                  common.auth_scheme(self.run_dir, cell["actor"]))
         try:
             kind = api_cmd.check_hurl(text)
         except api_cmd.Refused as exc:
@@ -1149,8 +1157,9 @@ def _write_outputs(run_dir: Path, matrix: Mapping[str, Any], done: _Execution, b
         merged = _merge_rows([r for r in _read_results(results_path) if r["cell"] in ids], done.rows)
         rows = [merged[i] for i in ids if i in merged]
         counts = {name: sum(1 for r in rows if r["outcome"] == name) for name in OUTCOMES}
+        label = {key: value for key, value in label_of(matrix).items() if key in ("spec", "spec_security")}     # a green run on a drafted spec still says so
         write_json_atomic(results_path, secrets_scrub.scrub_json(
-            {"schema": RESULTS_SCHEMA, "base": base, "writes": writes, "counts": counts, "cells": rows}))
+            {"schema": RESULTS_SCHEMA, **label, "base": base, "writes": writes, "counts": counts, "cells": rows}))
     built = api_results.matrix_candidates(run_dir, done.hits, cells=len(done.rows), spec_kind=matrix.get("spec_kind"),
                                          spec_security=matrix.get("spec_security"))
     path = run_dir / "candidates" / CANDIDATES_NAME
@@ -1292,6 +1301,9 @@ def cmd_run(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
     notes = []
     if len(matrix["roles"]) < 3:
         notes.append("fewer than two roles in scope.yml: no foreign role was tested, only anonymous cells can leak")
+    answered = [row for row in done.rows.values() if row.get("status") is not None]
+    if answered and all(row["status"] == 401 for row in answered) and any(row["actor"] != ANONYMOUS for row in answered):
+        notes.append(STALE_NOTE)           # anonymous always gets 401 on a secured route: only a role's cell says its token is no good
     label = label_of(matrix)
     notes += label.pop("spec_notes", [])
     summary: Dict[str, Any] = {

@@ -13,11 +13,12 @@ sys.dont_write_bytecode = True
 import json
 import os
 import re
+import stat
 import subprocess
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, List, Mapping, Optional, Sequence
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
 GUARD_SCRIPTS = Path(__file__).resolve().parents[2] / "qa-guard" / "scripts"
 MAX_JSON_BYTES = 16 * 1024 * 1024
@@ -158,11 +159,175 @@ def pace_for(scope: object, url: str) -> Pace:
 
 _ROLE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}", re.ASCII)
 _VAR_REF_RE = re.compile(r"\$\{([A-Z_][A-Z0-9_]*)\}", re.ASCII)
+_VAR_NAME_RE = re.compile(r"[A-Z_][A-Z0-9_]*", re.ASCII)
+
+# ---------------------------------------------------------------- the role tokens a run made at run time (plan 6, B5)
+SECRETS_FOLDER = "secrets"                    # `runs/<run>/secrets/`, mode 0700: the run's own secrets, left out of every copy
+ROLE_TOKENS_FILE = "role-tokens.env"          # `VAR=value` lines, mode 0600: `VAR` is the name of the role's own `token: ${VAR}`
+LOGINS_FILE = "logins.json"                   # `runs/<run>/api/logins.json`: how each role logs in (names only, no secret)
+LOGINS_SCHEMA = "deep-qa/api-logins@1"
+MAX_ROLE_TOKEN_BYTES = 8192
+MAX_STORE_BYTES = 1024 * 1024
+DEFAULT_SCHEME = "Bearer"
+SCHEMES = ("Bearer", "JWT", "Token")      # the words the masker lets stand before a `{{token}}` reference (qa-guard `masking.py`)
 
 
-def role_token(scope: object, name: str, environ: Mapping[str, str]) -> str:
-    """The token of the role `name`: the `${VAR}` reference is read from the scope, the value from `environ`.
-    ValueError (the command layers turn it into a usage error) names the role and the variable, never a value."""
+def secrets_dir(run_dir: Path) -> Path:
+    """`runs/<run>/secrets/`: where the tokens a login made are kept (never copied, pulled, reported or published)."""
+    return Path(run_dir) / SECRETS_FOLDER
+
+
+def role_tokens_path(run_dir: Path) -> Path:
+    return secrets_dir(run_dir) / ROLE_TOKENS_FILE
+
+
+def token_problem(value: object) -> Optional[str]:
+    """Why `value` cannot be a role token, or None when it can: not empty, at most 8 KiB, no white space, line break or other
+    control character (no header, file or `VAR=value` line can carry one). The reason names the rule, never the value."""
+    if not isinstance(value, str) or not value:
+        return "the token is empty"
+    if len(value.encode("utf-8", "replace")) > MAX_ROLE_TOKEN_BYTES:
+        return "the token is longer than %d bytes" % MAX_ROLE_TOKEN_BYTES
+    if any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in value):
+        return "the token holds white space, a line break or a control character"
+    return None
+
+
+def _read_plain(path: Path, limit: int) -> Optional[bytes]:
+    """The bytes of a regular file that is not a link (at most `limit`), None when there is none or it cannot be read."""
+    try:
+        fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        return os.read(fd, limit + 1)[:limit + 1]
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def parse_role_tokens(data: bytes) -> Dict[str, str]:
+    """`{VAR: token}` of a store file: a line that is not `NAME=value` with a valid token is ignored; a later line wins."""
+    found: Dict[str, str] = {}
+    for line in data.decode("utf-8", "replace").splitlines():
+        name, sep, value = line.partition("=")
+        if sep and _VAR_NAME_RE.fullmatch(name) is not None and token_problem(value) is None:
+            found[name] = value
+    return found
+
+
+def read_role_tokens(run_dir: Path) -> Dict[str, str]:
+    """The tokens the run's store holds, by variable name; empty when there is no store, it is a link, or it is larger than 1 MiB."""
+    data = _read_plain(role_tokens_path(run_dir), MAX_STORE_BYTES)
+    return {} if data is None or len(data) > MAX_STORE_BYTES else parse_role_tokens(data)
+
+
+def _write_private_atomic(path: Path, data: bytes) -> None:
+    """`data` into `path` (mode 0600) by a temporary file in the same folder that is renamed over it: a reader sees the old file or the new one."""
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, str(path))
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def write_role_token(run_dir: Path, var: str, token: str) -> None:
+    """Keep `token` as `var` in the run's store (folder 0700, file 0600, written whole and renamed into place, under the folder's lock).
+    ValueError, naming the rule and no value, for a variable name or a token that is not valid; the store is then untouched."""
+    if not isinstance(var, str) or _VAR_NAME_RE.fullmatch(var) is None:
+        raise ValueError("the variable name of a role token is capital letters, digits and '_'")
+    problem = token_problem(token)
+    if problem is not None:
+        raise ValueError(problem)
+    folder = secrets_dir(run_dir)
+    os.makedirs(str(folder), mode=0o700, exist_ok=True)
+    os.chmod(str(folder), 0o700)
+    import locking
+    with locking.locked(role_tokens_path(run_dir), 10.0):          # `role-tokens.env.lock` beside it
+        tokens = read_role_tokens(run_dir)
+        tokens[var] = token
+        _write_private_atomic(role_tokens_path(run_dir), "".join("%s=%s\n" % item for item in sorted(tokens.items())).encode("utf-8"))
+
+
+def logins_path(run_dir: Path) -> Path:
+    return Path(run_dir) / "api" / LOGINS_FILE
+
+
+def read_logins(run_dir: Path) -> Dict[str, Dict[str, Any]]:
+    """`{role: recipe}` of the run's `api/logins.json`; empty when there is none or it is not readable."""
+    data = _read_plain(logins_path(run_dir), MAX_STORE_BYTES)
+    if data is None or len(data) > MAX_STORE_BYTES:
+        return {}
+    try:
+        document = json.loads(data.decode("utf-8"))
+    except (ValueError, RecursionError):
+        return {}
+    roles = document.get("roles") if isinstance(document, dict) and document.get("schema") == LOGINS_SCHEMA else None
+    return {name: dict(item) for name, item in roles.items() if isinstance(name, str) and isinstance(item, dict)} if isinstance(roles, dict) else {}
+
+
+def write_login(run_dir: Path, role: str, recipe: Mapping[str, Any]) -> None:
+    """Record how `role` logs in (`recipe`: the path, field names, token field, scheme and where; names only) in the run's `api/logins.json`."""
+    logins = read_logins(run_dir)
+    logins[role] = dict(recipe)
+    path = logins_path(run_dir)
+    os.makedirs(str(path.parent), exist_ok=True)
+    write_json_atomic(path, {"schema": LOGINS_SCHEMA, "roles": logins})
+
+
+def valid_scheme(word: object) -> bool:
+    """Whether `word` is one of `SCHEMES` (`Bearer`, `JWT`, `Token`), spelled so: the first word of an Authorization header value. A closed list, not a
+    pattern: the word sits next to a `{{token}}` reference in files the masker has to leave alone, and an arbitrary word there could be a credential."""
+    return isinstance(word, str) and word in SCHEMES
+
+
+def auth_scheme(run_dir: Optional[Path], role: str) -> str:
+    """The scheme word `role` logs in with: the one its recipe in the run holds, `Bearer` when there is none (or it is not valid)."""
+    if run_dir is None:
+        return DEFAULT_SCHEME
+    word = read_logins(run_dir).get(role, {}).get("scheme")
+    return word if valid_scheme(word) else DEFAULT_SCHEME
+
+
+def auth_value(scheme: str, token: str) -> str:
+    """`<scheme> <token>`: the value of an Authorization header; a scheme that is not a plain word is replaced by `Bearer`."""
+    return "%s %s" % (scheme if valid_scheme(scheme) else DEFAULT_SCHEME, token)
+
+
+def auth_header_value(scope: object, role: str, environ: Mapping[str, str], root: Optional[Path] = None, run: Optional[str] = None,
+                      token: Optional[str] = None, scheme: Optional[str] = None) -> str:
+    """`<scheme> <token>` for `role`: the token from `role_token` (or `token` when the caller holds a placeholder such as `{{token}}`),
+    the scheme word from the run's recipe (`Bearer` without one; `scheme` is a word the caller already read from it). The value of the
+    header, for a tool that names the header itself."""
+    run_dir = paths.run_dir(Path(root), run) if root is not None and run is not None else None
+    value = token if token is not None else role_token(scope, role, environ, root, run)
+    return auth_value(scheme if scheme is not None else auth_scheme(run_dir, role), value)
+
+
+def auth_header(scope: object, role: str, environ: Mapping[str, str], root: Optional[Path] = None, run: Optional[str] = None,
+                token: Optional[str] = None, scheme: Optional[str] = None) -> str:
+    """`Authorization: <scheme> <token>` for `role` (`auth_header_value` after the header name). Every place that builds the header calls
+    this or `auth_header_value`, so the scheme word of a run's login recipe reaches every tool."""
+    return "Authorization: " + auth_header_value(scope, role, environ, root, run, token, scheme)
+
+
+def role_token(scope: object, name: str, environ: Mapping[str, str], root: Optional[Path] = None, run: Optional[str] = None) -> str:
+    """The token of the role `name`: the `${VAR}` reference is read from the scope, the value from `environ`; when `environ` does not
+    set it and the project `root` and the run `run` are given, from the token the run's login stored under that variable
+    (`write_role_token`): the environment wins. ValueError (the command layers turn it into a usage error) names the role and the
+    variable, never a value."""
     if _ROLE_RE.fullmatch(name) is None:
         raise ValueError("a role name holds letters, digits, '.', '_' and '-' only")
     role = next((r for r in scope.roles if r.get("name") == name), None)  # type: ignore[attr-defined]
@@ -172,11 +337,20 @@ def role_token(scope: object, name: str, environ: Mapping[str, str]) -> str:
     found = _VAR_REF_RE.fullmatch(reference) if isinstance(reference, str) else None
     if found is None:
         raise ValueError("role %s has no token: add token: ${VAR} to it in scope.yml" % name)
-    value = environ.get(found.group(1), "")
+    var = found.group(1)
+    value = environ.get(var, "")
+    if not value and root is not None and run is not None:
+        try:
+            value = read_role_tokens(paths.run_dir(Path(root), run)).get(var, "")
+        except ValueError:
+            value = ""
+        if not value:
+            raise ValueError("role %s: the environment variable %s is not set and no login of this run stored a token for it "
+                             "(api_cmd.py login --run %s --role %s)" % (name, var, run, name))
     if not value:
-        raise ValueError("role %s: the environment variable %s is not set" % (name, found.group(1)))
+        raise ValueError("role %s: the environment variable %s is not set" % (name, var))
     if any(c in value for c in "\r\n\x00"):
-        raise ValueError("role %s: %s holds a line break, which no header or file can carry" % (name, found.group(1)))
+        raise ValueError("role %s: %s holds a line break, which no header or file can carry" % (name, var))
     return value
 
 

@@ -175,8 +175,11 @@ under the plugin root and only in the plain forms `python3 [-B] <importer> ...` 
 or `NAME=value` prefix, or a python flag that takes a value such as `-W` and `-X` is judged like any other command): a script of the same name anywhere else is judged like any other command, and `--tool nuclei` after
 `dast_import.py` is a label and not a scanner. The README's residual risks list what the hook and the class rule still miss.
 The guard also does not know what an action really does: the class is the one the agent declares, and
-it is checked only for the tools in the guard's table, so `run --class observe -- curl -X DELETE <a
-staging URL>` is allowed. A tool outside the table runs at the declared class. Where the hook does not
+it is checked only for the tools in the guard's table. `curl`, `wget` and the httpie family (`http`, `https`, `xh`, `xhs`, `httpie`) are in the table: they read as `observe` unless the words after them
+write, and then they need `mutate` (`run --class observe -- curl -X DELETE <a staging URL>` is refused with `class-too-low`). A write is a method other than GET, HEAD and OPTIONS (`-X`, `--request`, `--method`,
+a bare method word of httpie, or no method word and no `--ignore-stdin`, since the client then POSTs what it finds on standard input), a body (`-d`, `--data*`, `--json`, `-F`, `--form*`, `-T`, `--post-data`, `--post-file`, `--body-data`, `--body-file`, a data item such as `name=value` or `name:=json`) or a
+configuration file the guard cannot read (`-K`, `--config`). A command it cannot read is `mutate`, never lower. A wrong-method probe against a production target therefore needs a class above `observe`, and
+production refuses that class without an approval. Another tool outside the table runs at the declared class. Where the hook does not
 run, the agent can write every file under `.deep-qa/`, including the ownership cache, the rate-limit
 buckets and the plan. Whether Claude Code honours the hook's `ask` depends on its permission mode
 (bypass, auto, headless), which was not checked in this version. The hook's path reading also misses

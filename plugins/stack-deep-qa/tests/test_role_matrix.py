@@ -23,6 +23,7 @@ import role_matrix
 import sandbox
 import scanrun
 import secrets_scrub
+from masking import mask_text_keep_refs
 
 RUN = "20261209-110000-abcd"
 TOKENS = {"DEEP_QA_ALICE_TOKEN": "tok-alice-example-1234", "DEEP_QA_BOB_TOKEN": "tok-bob-example-5678"}
@@ -1910,6 +1911,10 @@ class BodyHint(NotesApi):
                 self.assertEqual(outcome, "inconclusive", (status, takes))
                 self.assertEqual("--body" in reason, takes, (status, takes, reason))
         self.assertEqual(role_matrix.judge_write(deny, 422, 200, True, no_body=False)[0], "ok")   # a body was sent: as before
+        # the contract: `needs_body` only picks the wording of a no-body rejection, so on its own (a body was sent) it changes nothing
+        self.assertEqual(role_matrix.judge_write(deny, 422, 200, True, needs_body=True, no_body=False)[0], "ok")
+        self.assertIn("needs_body", role_matrix.judge_write.__doc__)
+        self.assertIn("only when `no_body`", role_matrix.judge_write.__doc__)
 
     def test_an_owner_delete_answered_422_does_not_ask_for_a_body_either(self):
         self.target.served[("DELETE", "/notes/n1", "alice")] = 422
@@ -2054,6 +2059,38 @@ class DraftedBuild(Project):
         self.own("bob", "GET /api/notes/{id}", "n2")
         self.assertEqual({c["expect"] for c in self.matrix()["cells"]}, {"allow"})
 
+    def write_draft(self, name, **changes):
+        document = json.loads(drafted(secure_all=changes.pop("secure_all", False)))
+        document.update(changes)
+        (self.root / name).write_text(json.dumps(document), encoding="utf-8")
+        return name
+
+    def test_the_security_statement_is_derived_from_the_parsed_operations_and_not_from_the_files_text(self):       # plan 6, B5 (B6 minor)
+        lying = self.write_draft("api/says-secured.json", **{"x-deep-qa-security": "declared by the tester"})       # no operation requires a credential
+        summary = self.build(lying)
+        self.assertEqual((summary["spec"], summary["spec_security"]), ("drafted", "none"))
+        self.assertIn("no leak can be found", " ".join(summary["spec_notes"]))
+        self.assertEqual(self.matrix()["spec_security"], "none")
+        modest = self.write_draft("api/says-none.json", secure_all=True, **{"x-deep-qa-security": "none"})        # every operation requires one
+        summary = self.build(modest)
+        self.assertEqual((summary["spec"], summary["spec_security"]), ("drafted", "declared by the tester"))
+        self.assertEqual(self.matrix()["spec_security"], "declared by the tester")
+
+    def test_drafted_of_reads_the_secured_flags_of_the_rows_and_one_secured_row_is_enough(self):
+        document = {"x-deep-qa-draft": True, "x-deep-qa-security": "whatever"}
+        rows = [{"secured": False}, {"secured": True}]
+        self.assertEqual(role_matrix.drafted_of(document, rows), {"spec_kind": "drafted", "spec_security": "declared by the tester"})
+        self.assertEqual(role_matrix.drafted_of(document, [{"secured": False}])["spec_security"], "none")
+        self.assertEqual(role_matrix.drafted_of(document, [])["spec_security"], "none")
+        self.assertIsNone(role_matrix.drafted_of({"paths": {}}, rows))
+        self.assertIsNone(role_matrix.drafted_of({"x-deep-qa-draft": "true"}, rows))
+        self.assertIsNone(role_matrix.drafted_of([], rows))
+
+    def test_the_two_value_sets_of_the_security_statement_are_one(self):                  # plan 6, B5 (B6 minor): a drift would drop the label silently
+        self.assertEqual(set(role_matrix.DRAFT_SECURITY), set(api_results.DRAFT_SECURITY_NOTES))
+        self.assertEqual(set(role_matrix.DRAFT_SECURITY), {app_model.DRAFT_SECURITY_TESTER, app_model.DRAFT_SECURITY_NONE})
+        self.assertEqual(len(role_matrix.DRAFT_SECURITY), 2)
+
     def test_a_matrix_whose_spec_label_is_damaged_is_refused(self):
         self.export("--secure-all")
         self.build(DRAFT_PATH)
@@ -2104,6 +2141,18 @@ class DraftedRunning(Running):
             code = role_matrix.main(["--root", str(self.root), "check", "--run", RUN, "--base", BASE, "--cell", cell])
         result = json.loads(out.getvalue())
         self.assertEqual((code, result["reproduced"], result["spec"], result["spec_security"]), (0, True, "drafted", "declared by the tester"))
+
+    def test_results_json_of_a_green_run_on_a_drafted_spec_still_says_drafted(self):               # plan 6, B5 (B6 minor)
+        for path in ("/api/notes/n1", "/api/notes/n2"):
+            for role in ("alice", "bob", None):
+                self.target.served[("GET", path, role)] = 200 if (role, path) in (("alice", "/api/notes/n1"), ("bob", "/api/notes/n2")) else 403
+        code, summary = self.run_cells()
+        self.assertEqual(code, 0, summary)
+        self.assertEqual(self.candidates(), [])                                                    # nothing leaked: the run is green
+        results = self.results()
+        self.assertEqual((results["spec"], results["spec_security"]), ("drafted", "declared by the tester"))
+        self.assertEqual(results["schema"], "deep-qa/role-matrix-results@1")
+        self.assertFalse({"spec_kind", "spec_notes"} & set(results))                              # the same two keys the other outputs carry, no more
 
     def test_a_candidate_on_a_drafted_spec_says_that_the_security_requirement_is_the_testers_claim(self):
         code, summary = self.run_cells()
@@ -2156,6 +2205,64 @@ class DraftedRunning(Running):
         self.assertEqual(self.candidates(), [])
 
 
+class LoginTokens(Running):
+    """Plan 6, B5: the tokens of a run that logs in (a store and a recipe) reach the cells and the stale-token note."""
+
+    def recipe(self, role, scheme):
+        import common
+        common.write_login(self.run_dir, role, {"path": "/api/users/login", "fields": ["email", "password"], "token_field": "token", "scheme": scheme})
+
+    def test_the_scheme_word_of_the_recipe_is_used_by_matrix_cells(self):
+        self.recipe("alice", "JWT")
+        code, summary = self.run_cells()
+        self.assertEqual(code, 0, summary)
+        by_role = {}
+        for call in self.target.calls:
+            by_role.setdefault(call["role"], set()).add([l for l in call["text"].splitlines() if l.startswith("Authorization")][0] if call["role"] else None)
+        self.assertEqual(by_role["alice"], {"Authorization: JWT {{token}}"})
+        self.assertEqual(by_role["bob"], {"Authorization: Bearer {{token}}"})                    # bob has no recipe
+        self.assertEqual(by_role[None], {None})                                                  # anonymous carries none
+        for call in self.target.calls:
+            self.assertEqual(api_cmd.check_hurl(call["text"]), "observe")
+            self.assertEqual(mask_text_keep_refs(call["text"]), call["text"])
+        self.assertEqual(role_matrix.cell_request({"method": "GET", "path": "/orders/{id}", "params": ["id"]}, "1", "alice", scheme="JWT")[0].splitlines()[1],
+                         "Authorization: JWT {{token}}")
+        self.assertEqual(role_matrix.cell_request({"method": "GET", "path": "/orders/{id}", "params": ["id"]}, "1", "alice")[0].splitlines()[1],
+                         "Authorization: Bearer {{token}}")
+
+    def test_a_run_reads_the_tokens_from_the_run_store_when_the_environment_has_none(self):
+        import common
+        for name in ("DEEP_QA_ALICE_TOKEN", "DEEP_QA_BOB_TOKEN"):
+            common.write_role_token(self.run_dir, name, TOKENS[name])
+            os.environ.pop(name)
+        code, summary = self.run_cells()
+        self.assertEqual(code, 0, summary)
+        self.assertEqual({c["role"] for c in self.target.calls}, {"alice", "bob", None})
+        self.assertTrue(summary["ran"])
+
+    def test_a_run_without_a_token_anywhere_says_to_log_in(self):
+        os.environ.pop("DEEP_QA_BOB_TOKEN")
+        code, out = self.run_cells()
+        self.assertEqual(code, 2)
+        self.assertEqual(self.target.calls, [])
+        self.assertIn("login", sys.stderr.getvalue())
+
+    def test_the_matrix_says_tokens_may_be_stale_when_every_cell_answered_401(self):
+        note = "every cell answered 401: tokens may be stale: run `api_cmd.py login --all`"
+        self.target.answer = lambda method, path, role: 401
+        code, summary = self.run_cells()
+        self.assertEqual(code, 0, summary)
+        self.assertIn(note, summary["notes"])
+        self.target.answer = lambda method, path, role: 401 if role == "bob" else FakeTarget.answer(self.target, method, path, role)
+        code, summary = self.run_cells()
+        self.assertNotIn(note, summary["notes"])                                                 # one cell was served: the tokens work
+        self.target.answer = lambda method, path, role: 401
+        anonymous = next(c for c in self.matrix()["cells"] if c["actor"] == "anonymous")
+        code, summary = self.run_cells("--cell", anonymous["id"])
+        self.assertEqual(code, 0, summary)
+        self.assertNotIn(note, summary["notes"])                                                 # a 401 to anonymous is the right answer, not a stale token
+
+
 class Plain(Running):
     def test_a_matrix_from_a_real_spec_is_not_labelled(self):
         self.target.served[("GET", "/orders/1001", "bob")] = 200
@@ -2166,6 +2273,8 @@ class Plain(Running):
         self.assertNotIn("spec", document)
         self.assertTrue(document["candidates"])
         self.assertTrue(all("spec_kind" not in c["invocation"] for c in document["candidates"]))
+        results = self.results()
+        self.assertFalse({"spec", "spec_security"} & set(results))                          # a real spec: results.json carries no label
 
 
 if __name__ == "__main__":

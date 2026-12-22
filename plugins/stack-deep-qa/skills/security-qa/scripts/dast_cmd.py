@@ -68,6 +68,7 @@ for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
     if str(_folder) not in sys.path:
         sys.path.insert(0, str(_folder))
 
+import common  # noqa: E402
 from common import GUARD_SLACK, Pace, guarded, image_present, pace_for, role_token, write_json_atomic  # noqa: E402
 from masking import plain_text  # noqa: E402
 import cmdkit  # noqa: E402
@@ -122,6 +123,7 @@ class Plan:
     template: Optional[str] = None
     role: Optional[str] = None
     fallback: Optional[str] = None            # why an XSS candidate is not confirmed by dalfox
+    passive: bool = False                     # a ZAP replay of a passive rule: a plan with no active scan job (`zap_cmd.PASSIVE_RULES`)
 
 
 def _is_reflected_xss(oracle: str, template: Optional[str]) -> bool:
@@ -193,7 +195,7 @@ def plan_replay(candidate: Mapping[str, Any], evidence: Optional[Mapping[str, An
         if scanner == DALFOX_TOOL:
             raise Cannot("a dalfox candidate is replayed by dalfox, and %s" % fallback)
     if scanner == "zap":
-        return Plan(tool="zap", plugin=plugin, fallback=fallback, **base)
+        return Plan(tool="zap", plugin=plugin, fallback=fallback, passive=zap_cmd.is_passive_rule(plugin), **base)
     if scanner == "nuclei":
         return Plan(tool="nuclei", template=template, fallback=fallback, **base)
     raise Cannot("a dalfox candidate is replayed by dalfox on a parameter of the query string")
@@ -255,10 +257,10 @@ def dalfox_argv(*, url: str, param: str, rate: Pace, proxy: Optional[str], confi
     return args + ["-o", cmdkit.container_path(out, "the output file")]
 
 
-def dalfox_config(token: str) -> bytes:
+def dalfox_config(token: str, scheme: str = "Bearer") -> bytes:
     """The private config file of a role run: dalfox reads a `headers` list under `[scan]` (JSON is accepted for a `.json` path),
     so the token travels in a file and not on the command line. JSON strings keep any character of a token as one string."""
-    return (json.dumps({"scan": {"headers": ["Authorization: Bearer %s" % token]}}) + "\n").encode("utf-8")
+    return (json.dumps({"scan": {"headers": ["Authorization: %s" % common.auth_value(scheme, token)]}}) + "\n").encode("utf-8")
 
 
 def _zap_unknown_rule(plugin: Optional[str]) -> str:
@@ -268,21 +270,20 @@ def _zap_unknown_rule(plugin: Optional[str]) -> str:
 
 
 def zap_plan_reasons(folder: Path, plugin: Optional[str]) -> List[str]:
-    """Why a ZAP replay that exited 0 or 2 is not a completed attempt: its report holds a plan error, or a plan warning other than
-    `_zap_unknown_rule`. Exit 2 is only 'warnings': a replay with any other warning (a job that did not run, a rule that was not
-    set) may not have looked at what it was asked to look at, so it is not counted as a non-reproduction. The caller is inside
-    `secrets_scrub.active`."""
+    """Why a ZAP replay that exited 0 or 2 is not a completed attempt: its report holds a plan error or a plan warning. Exit 2 is only 'warnings',
+    but a replay with a warning (a job that did not run, a rule that was not set, a rule id the active scan policy does not know) may not have
+    looked at what it was asked to look at, so it is not counted, either as a reproduction or as a non-reproduction. The warning for an id the
+    active policy does not know is the one a passive rule gets when the replay was given an active plan (`zap_cmd.PASSIVE_RULES` lacks it): the
+    reason says so. The caller is inside `secrets_scrub.active`."""
     reasons: List[str] = []
     for note in dast_import.plan_notes("zap", folder):
         kind, _colon, text = note.partition(": ")
         if kind == "warning" and text == _zap_unknown_rule(plugin):
+            reasons.append("ZAP does not know rule %s as an active scan rule: the replay did not run it (a passive rule that "
+                           "zap_cmd.PASSIVE_RULES lacks, or no rule at all)" % plugin)
             continue
         reasons.append("ZAP %s in its plan: %s" % ("reported an error" if kind == "error" else "warned", text[:120]))
     return reasons[:3]
-
-
-def _zap_unknown_rule_warned(folder: Path, plugin: Optional[str]) -> bool:
-    return any(note == "warning: " + _zap_unknown_rule(plugin) for note in dast_import.plan_notes("zap", folder))
 
 
 # ---------------------------------------------------------------- one job, whatever the tool
@@ -310,12 +311,13 @@ class Job:
 
 def _make_job(plan: Plan, *, root: Path, run_id: str, lock: dict, rate: Pace, route: scanrun.Route, folder: Path, minutes: int,
               flow: Optional[str],
-              token: Optional[str], environ: Mapping[str, str], dry: bool) -> Job:
+              token: Optional[str], environ: Mapping[str, str], dry: bool, scheme: str = "Bearer") -> Job:
     host = cmdkit.origin_of(plan.target, "the target")[1]
     labels = scanrun.labels(run_id, plan.tool)
     if plan.tool == "zap":
         try:
-            text = zap_cmd.replay_plan_yaml(plan.url, plan.plugin, rate=rate, auth=token is not None, proxy=route.proxy, minutes=minutes)
+            text = zap_cmd.replay_plan_yaml(plan.url, plan.plugin, rate=rate, auth=token is not None, proxy=route.proxy, minutes=minutes,
+                                            passive=plan.passive)
         except ValueError as exc:
             raise Stop(2, str(exc))
         mounts = [Mount(folder, zap_cmd.WORK_DIR, "rw")]
@@ -327,7 +329,7 @@ def _make_job(plan: Plan, *, root: Path, run_id: str, lock: dict, rate: Pace, ro
             return guarded(root, plan.target, SCANNER_CLASS, run_id, SURFACE, timeout, command, flow)
 
         return Job(tool="zap", label="ZAP", action_class=SCANNER_CLASS, files={zap_cmd.PLAN_NAME: text}, ok_codes=(0, 2), build=build_zap,
-                   private=zap_cmd.auth_env(token, host) if token is not None else None, private_suffix=".env", timeout=timeout,
+                   private=zap_cmd.auth_env(token, host, scheme) if token is not None else None, private_suffix=".env", timeout=timeout,
                    reported=lambda where, log: (where / (zap_cmd.JSON_REPORT + ".json")).is_file(),
                    missing_text="no report file %s.json" % zap_cmd.JSON_REPORT,
                    timeout_note="zap timed out (exit 124): its container was removed",
@@ -348,7 +350,7 @@ def _make_job(plan: Plan, *, root: Path, run_id: str, lock: dict, rate: Pace, ro
             return guarded(root, plan.target, SCANNER_CLASS, run_id, SURFACE, timeout, command, flow)
 
         return Job(tool="nuclei", label="Nuclei", action_class=SCANNER_CLASS, files={}, ok_codes=nuclei_cmd.RUN_EXIT_CODES, build=build_nuclei,
-                   private=nuclei_cmd.secrets_yaml(token, plan.target) if token is not None else None, private_suffix=".yaml",
+                   private=nuclei_cmd.secrets_yaml(token, plan.target, scheme) if token is not None else None, private_suffix=".yaml",
                    timeout=timeout, reported=nuclei_cmd._reported, missing_text="no output file %s" % nuclei_cmd.JSONL,
                    timeout_note="nuclei timed out (exit 124, the budget was %d minutes): its container was removed" % minutes,
                    log_reasons=nuclei_cmd.log_reasons, count=nuclei_cmd._count)
@@ -365,7 +367,7 @@ def _make_job(plan: Plan, *, root: Path, run_id: str, lock: dict, rate: Pace, ro
         return guarded(root, plan.target, DALFOX_CLASS, run_id, SURFACE, timeout, command, flow)
 
     return Job(tool=DALFOX_TOOL, label="dalfox", action_class=DALFOX_CLASS, files={}, ok_codes=(0, 1), build=build_dalfox,
-               private=dalfox_config(token) if token is not None else None, private_suffix=".json", timeout=timeout,
+               private=dalfox_config(token, scheme) if token is not None else None, private_suffix=".json", timeout=timeout,
                reported=lambda where, log: (where / dast_import.DALFOX_JSON).is_file(),
                missing_text="no output file %s" % dast_import.DALFOX_JSON,
                timeout_note="dalfox timed out (exit 124, the budget was %d minutes): its container was removed" % minutes,
@@ -437,7 +439,7 @@ def prepare(root: Path, run_id: str, candidate: Mapping[str, Any], environ: Mapp
     token = None
     if plan.role is not None:
         try:
-            token = role_token(scope, plan.role, environ)
+            token = role_token(scope, plan.role, environ, root, run_id)
         except ValueError as exc:
             raise Stop(2, plain_text(str(exc), 200))
     action_class = DALFOX_CLASS if plan.tool == DALFOX_TOOL else SCANNER_CLASS
@@ -447,7 +449,8 @@ def prepare(root: Path, run_id: str, candidate: Mapping[str, Any], environ: Mapp
     n, folder = cmdkit.out_dir(run_dir / "dast" / plan.tool, create=not dry)
     try:
         job = _make_job(plan, root=root, run_id=run_id, lock=lock, rate=rate, route=route, folder=folder, minutes=budget, flow=flow,
-                        token=token, environ=environ, dry=dry)
+                        token=token, environ=environ, dry=dry,
+                        scheme=common.auth_scheme(run_dir, plan.role) if plan.role else "Bearer")
     except BaseException:
         if not dry:
             with contextlib.suppress(OSError):
@@ -484,14 +487,19 @@ def cmd_replay(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
     if args.dry_run:
         sys.stdout.write(json.dumps(_shown(prepared)) + "\n")
         return 0
-    n, folder = prepared.n, prepared.folder
-    for name, text in job.files.items():
-        (folder / name).write_text(text, encoding="utf-8")
-    write_json_atomic(folder / "invocation.json", {
-        "schema": INVOCATION_SCHEMA, "tool": plan.tool, "mode": "replay", "target": plan.target, "route": route.kind,
-        "role": plan.role, "candidate": plan.candidate, "minutes": prepared.minutes, "rate_per_minute": prepared.rate.per_minute})
+    folder = prepared.folder
     started = time.monotonic()
-    with scanrun.session(root, args.run, route, lock=prepared.lock, runner=RUNNER, tool=job.tool) as live:
+    with contextlib.ExitStack() as held:
+        try:
+            live = held.enter_context(scanrun.session(root, args.run, route, lock=prepared.lock, runner=RUNNER, tool=job.tool))
+        except BaseException:
+            cmdkit.drop_empty_folder(folder)                  # refused (a second heavy scanner, no proxy): the folder `prepare` reserved goes again
+            raise
+        for name, text in job.files.items():
+            (folder / name).write_text(text, encoding="utf-8")
+        write_json_atomic(folder / "invocation.json", {
+            "schema": INVOCATION_SCHEMA, "tool": plan.tool, "mode": "replay", "target": plan.target, "route": route.kind,
+            "role": plan.role, "candidate": plan.candidate, "minutes": prepared.minutes, "rate_per_minute": prepared.rate.per_minute})
         with contextlib.ExitStack() as stack:
             secret = stack.enter_context(private_file(job.private, suffix=job.private_suffix)) if job.private is not None else None
             argv = job.build(secret, live.network)
@@ -500,7 +508,7 @@ def cmd_replay(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
     seconds = round(time.monotonic() - started, 1)
 
     def after(ran: bool) -> Dict[str, object]:
-        return _outcome(run_dir, candidate, plan, folder, n, ran)
+        return _outcome(run_dir, candidate, plan, folder, ran, code)
 
     return scanrun.finish(
         root, args.run, tool=job.tool, label=job.label, surface=SURFACE, folder=folder, code=code, out=out, err=err, seconds=seconds,
@@ -510,32 +518,53 @@ def cmd_replay(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
         log_reasons=job.log_reasons, notes=job.notes, note_fields={"replay": True, "candidate": plan.candidate}, after=after)
 
 
-def _outcome(run_dir: Path, original: Mapping[str, Any], plan: Plan, folder: Path, n: int, ran: bool) -> Dict[str, object]:
+def _attempt_file(run_dir: Path, candidate: str) -> Path:
+    """The next `verify/<candidate>-<n>.json`, where `n` is the attempt number of that candidate: one more than the highest number already
+    there (1 for the first). The file is claimed with an exclusive create, so two replays that finish together never share a number; the
+    caller writes the document over it. A replay that did not complete writes no file and takes no number."""
+    folder = run_dir / "verify"
+    folder.mkdir(parents=True, exist_ok=True)
+    pattern = re.compile(re.escape(candidate) + r"-([0-9]+)\.json", re.ASCII)
+    taken = [int(m.group(1)) for m in (pattern.fullmatch(p.name) for p in folder.iterdir()) if m]
+    n = max(taken, default=0) + 1
+    while True:
+        path = folder / ("%s-%d.json" % (candidate, n))
+        try:
+            os.close(os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644))
+            return path
+        except FileExistsError:
+            n += 1
+
+
+def _outcome(run_dir: Path, original: Mapping[str, Any], plan: Plan, folder: Path, ran: bool, code: int) -> Dict[str, object]:
     """`completed`, `reproduced` and `candidates_file` of one attempt: the new output read by `dast_import` (the folder is clean
-    by now), written to `verify/<candidate>-<n>.json`, and compared with the candidate."""
+    by now), written to `verify/<candidate>-<n>.json` (`n` is the attempt number, see `_attempt_file`), and compared with the candidate.
+    A ZAP attempt counts only when ZAP ended normally (exit 0): its exit code and plan notes are in the answer and in the file's `attempt`."""
+    kind = ("passive" if plan.passive else "active") if plan.tool == "zap" else None
     if not ran:
         return {"completed": False, "reproduced": False}
     state = dast_import.run_state(plan.tool, folder)
+    notes = dast_import.plan_notes(plan.tool, folder)
+    shown: Dict[str, object] = {"plan": kind} if kind else {}
+    if plan.tool == "zap" and code != 0:
+        return {"completed": False, "reproduced": False, **shown,
+                "why": "ZAP did not end normally (exit %d: %s), so nothing it saw counts either way" % (
+                    code, "warnings in its plan" if code == 2 else "an error in its plan")}
     try:
         found = dast_import.candidates(plan.tool, folder, run_dir=run_dir, keep_evidence=True)
     except ValueError:
-        return {"completed": False, "reproduced": False}
+        return {"completed": False, "reproduced": False, **shown}
     matching = [c for c in found["candidates"] if same_issue(original, c, plan.tool)]
     reproduced = bool(matching)
     if not reproduced and state is not None and state["incomplete"]:
         # dalfox found nothing and says it did not look at everything: that is no clean result
         return {"completed": False, "reproduced": False, "why": "dalfox says its run was incomplete (%d failed requests)"
                                                               % state["failed_requests"]}
-    if not reproduced and plan.tool == "zap" and _zap_unknown_rule_warned(folder, plan.plugin):
-        # a passive rule id and an id this ZAP does not know give the same warning: only an alert proves the rule exists, so
-        # silence from a rule ZAP may not have is no non-reproduction
-        return {"completed": False, "reproduced": False, "why": "ZAP does not know rule %s as an active scan rule and its passive "
-                                                              "scan did not raise it: nothing shows that the rule ran" % plan.plugin}
-    out_dir = run_dir / "verify"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    out = out_dir / ("%s-%d.json" % (plan.candidate, n))
+    out = _attempt_file(run_dir, plan.candidate)
+    if kind:
+        found = {**found, "attempt": {"plan": kind, "zap_exit": code, "plan_notes": notes}}
     write_json_atomic(out, found)
-    answer: Dict[str, object] = {"completed": True, "reproduced": reproduced, "candidates_file": str(out)}
+    answer: Dict[str, object] = {"completed": True, "reproduced": reproduced, "candidates_file": str(out), **shown}
     if reproduced:
         answer["reproduced_by"] = matching[0]["oracle"]               # the oracle that fired again: the finding records it (findings.py add --reproduced-by)
     return answer

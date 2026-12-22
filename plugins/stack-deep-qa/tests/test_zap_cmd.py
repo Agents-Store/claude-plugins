@@ -19,6 +19,7 @@ import scope_yaml
 import tools
 import zap_cmd
 
+FIXTURES = Path(__file__).resolve().parent / "fixtures" / "zap"
 RUN = "20261209-101500-abcd"
 PORT = 49153
 BASE = "http://127.0.0.1:%d" % PORT
@@ -291,6 +292,25 @@ class ReplayPlan(unittest.TestCase):
             with self.assertRaises(ValueError, msg=repr(bad)):
                 self.y(minutes=bad)
 
+    def test_a_passive_rule_gets_a_plan_with_no_active_scan_job_and_no_policy(self):          # plan 6, T4: gap 83
+        y = self.y(plugin="10096", passive=True)
+        doc = plan(y)
+        self.assertEqual([j["type"] for j in doc["jobs"]], ["requestor", "passiveScan-wait", "report", "report"])
+        self.assertNotIn("activeScan", y)
+        self.assertNotIn("policyDefinition", y)
+        self.assertEqual(jobs(y, "requestor")[0]["requests"], [{"url": self.URL, "method": "GET"}])         # the request is the same
+        self.assertEqual(doc["env"]["contexts"][0]["urls"], ["http://shop.example.test/rest/products/search"])
+        self.assertEqual(doc["env"]["parameters"]["maxDuration"], (5 + zap_cmd.PLAN_MARGIN_MINUTES) * 60)
+        self.assertEqual([j["type"] for j in plan(self.y())["jobs"]], ["requestor", "passiveScan-wait", "activeScan", "report", "report"])   # the default is unchanged
+
+    def test_the_list_of_passive_rules_is_the_pinned_zap_docs_and_holds_no_active_rule(self):
+        for passive in ("2", "3", "10020", "10038", "10096", "90004"):
+            self.assertTrue(zap_cmd.is_passive_rule(passive), passive)
+        for active in ("0", "6", "7", "40012", "40014", "40018", "40026", "90019", "90020", "90021", "90023", "99999", "", None, "x"):
+            self.assertFalse(zap_cmd.is_passive_rule(active), active)
+        self.assertEqual(list(zap_cmd.PASSIVE_RULES), sorted(set(zap_cmd.PASSIVE_RULES)))
+        self.assertTrue(all(isinstance(n, int) and 0 < n < 10 ** 9 for n in zap_cmd.PASSIVE_RULES))
+
     def test_it_reports_twice_in_the_two_formats_the_importer_reads(self):
         reports = jobs(self.y(), "report")
         self.assertEqual(sorted(r["parameters"]["template"] for r in reports), ["sarif-json", "traditional-json-plus"])
@@ -350,11 +370,12 @@ class Zap(unittest.TestCase):
                 self.plan_text = (folder / "plan.yaml").read_text() if (folder / "plan.yaml").exists() else None
                 if self.report is not None and self.guard_status in (0, 1, 2):
                     (folder / "report.json").write_text(self.report)
-            return self.guard_status, "out", "err"
+            return self.guard_status, self.out_text, "err"
         return 0, "", ""
 
     image = True
     explode = False
+    out_text = "out"
 
     def main(self, *args, env=None, dry=False):
         out = io.StringIO()
@@ -522,6 +543,21 @@ class Zap(unittest.TestCase):
         self.assertEqual(self.main(*self.zap("--role", "alice"), env={"DEEP_QA_ALICE_TOKEN": ""})[0], 2)
         self.assertEqual(self.private, {})
 
+    def test_the_scheme_word_of_the_login_recipe_is_the_word_zap_sends_and_without_one_it_is_bearer(self):          # plan 6, B5
+        self.assertEqual(zap_cmd.auth_env("tok", "h.example.test", "JWT").decode(), "ZAP_AUTH_HEADER_VALUE=JWT tok\nZAP_AUTH_HEADER_SITE=h.example.test\n")
+        self.assertEqual(zap_cmd.auth_env("tok", "h.example.test").decode(), "ZAP_AUTH_HEADER_VALUE=Bearer tok\nZAP_AUTH_HEADER_SITE=h.example.test\n")
+        common.write_login(self.run_dir, "alice", {"path": "/api/login", "fields": ["email"], "token_field": "token", "scheme": "JWT"})
+        self.assertEqual(self.main(*self.zap("--role", "alice"))[0], 0)
+        self.assertIn("ZAP_AUTH_HEADER_VALUE=JWT tok-alice-example\n", self.private["env"][1])
+        self.private.clear()
+        self.assertEqual(self.main(*self.zap("--role", "bob"))[0], 0)                                           # bob has no recipe
+        self.assertIn("ZAP_AUTH_HEADER_VALUE=Bearer tok-bob-example\n", self.private["env"][1])
+
+    def test_a_token_a_login_stored_reaches_zap_when_the_environment_has_none(self):
+        common.write_role_token(self.run_dir, "DEEP_QA_ALICE_TOKEN", "stored-alice-token-0001")
+        self.assertEqual(self.main(*self.zap("--role", "alice"), env={"DEEP_QA_ALICE_TOKEN": ""})[0], 0)
+        self.assertIn("ZAP_AUTH_HEADER_VALUE=Bearer stored-alice-token-0001\n", self.private["env"][1])
+
     def test_without_a_role_no_credential_file_exists(self):
         self.main(*self.zap())
         self.assertNotIn("env", self.private)
@@ -663,6 +699,171 @@ class Zap(unittest.TestCase):
             rc, _ = self.main(*self.zap(target="http://shop.example.test/"))
         self.assertEqual(rc, 5)                                       # an OSError of the runner is a state error
         self.assertEqual(self.order, ["rm", "stop"])
+
+    def hold_scanner(self, tool="nuclei"):
+        """Another heavy scanner of this run, in this process: a second open file description of the same lock file is refused like another process.
+        Returns the function that lets go (once)."""
+        fd = scanrun._hold_scanner(self.root, RUN, tool)
+        state = [fd]
+
+        def let_go():
+            if state:
+                scanrun.locking.release(state.pop())
+        self.addCleanup(let_go)
+        return let_go
+
+    def test_a_second_heavy_scanner_on_the_sandbox_route_is_refused_with_the_holder_named(self):          # plan 6, T8 (62)
+        with mock.patch.object(scanrun, "_clock_hhmm", lambda: "17:05"):
+            let_go = self.hold_scanner("nuclei")
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err):
+            rc, _ = self.main(*self.zap())                                                # the sandbox route: a loopback port of the run
+        self.assertEqual(rc, 4)
+        self.assertIn("another scanner (nuclei, started 17:05) holds this run; wait or stop it", err.getvalue())
+        self.assertEqual([a for a in self.seen if a[:3] != ["docker", "image", "inspect"]], [])      # nothing was started and nothing removed
+        self.assertEqual(self.notes, [])                                                  # a refused start is not an attempt of ZAP
+        self.assertEqual(self.main(*self.zap(), dry=True)[0], 0)                          # a dry run takes no lock and starts nothing
+        let_go()
+        self.assertEqual(self.main(*self.zap())[0], 0)                                    # the holder let go: the run goes ahead
+
+    def test_the_lock_is_released_when_the_wrapper_ends_even_after_a_failure(self):                      # plan 6, T8 (62)
+        for how in ("a guard refusal", "a runner that raises", "a timeout"):
+            self.explode = how == "a runner that raises"
+            self.guard_status = {"a guard refusal": 125, "a timeout": 124}.get(how, 0)
+            rc, _ = self.main(*self.zap())
+            self.assertNotEqual(rc, 0, how)
+            fd = scanrun._hold_scanner(self.root, RUN, "nuclei")                         # free again: a second scanner can take it
+            scanrun.locking.release(fd)
+        self.explode = False
+        self.guard_status = 0
+        self.assertEqual(self.main(*self.zap())[0], 0)
+
+    # ---- a scan that was cut short by its cap is not a clean one (plan 6, T4: 63, 86)
+
+    def last_summary(self, out):
+        return json.loads(out.strip().splitlines()[-1])
+
+    def test_zap_active_phase_that_hit_its_cap_is_marked_cut(self):
+        self.report = json.dumps({"site": []})
+        self.out_text = (FIXTURES / "log-active-cap.txt").read_text()
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err):
+            rc, out = self.main(*self.zap("--max-minutes", "30"))
+        self.assertEqual(rc, 0)                                                   # the scan ran: the exit code stays 0
+        summary = self.last_summary(out)
+        self.assertEqual((summary["status"], summary["complete"], summary["cut_by"]), ("ran", False, "max-minutes"))
+        self.assertEqual(summary["cut"], [{"phase": "active", "used_minutes": 21.0, "cap_minutes": 21}])
+        self.assertIn("active scan used 21.0 of its 21 minutes", err.getvalue())
+        self.assertIn("not complete", err.getvalue())
+        self.assertEqual(set(self.notes[-1]), {"scanner", "status", "exit", "results", "seconds"})       # the ledger note keeps its fields
+        state = json.loads((self.run_dir / "dast/zap/1/scan-status.json").read_text())
+        self.assertEqual((state["complete"], state["cut_by"]), (False, "max-minutes"))
+
+    def test_zap_run_that_finished_early_is_complete(self):
+        self.out_text = (FIXTURES / "log-finished-early.txt").read_text()
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err):
+            rc, out = self.main(*self.zap("--max-minutes", "30"))
+        summary = self.last_summary(out)
+        self.assertEqual((rc, summary["complete"], summary["cut_by"], summary["cut"]), (0, True, None, []))
+        self.assertNotIn("not complete", err.getvalue())
+
+    def test_a_phase_whose_log_says_it_was_stopped_is_cut_whatever_its_time(self):
+        self.out_text = (FIXTURES / "log-active-stopped.txt").read_text()               # 20 of 21 minutes is under 95 percent: the log says stopped
+        summary = self.last_summary(self.main(*self.zap("--max-minutes", "30"))[1])
+        self.assertEqual((summary["complete"], summary["cut_by"]), (False, "max-minutes"))
+        self.assertEqual([c["phase"] for c in summary["cut"]], ["active"])
+
+    def test_the_summary_says_how_many_active_minutes_zap_was_given_and_whether_it_stopped_on_time(self):      # gap 86
+        self.out_text = (FIXTURES / "log-active-cap.txt").read_text()
+        active = self.last_summary(self.main(*self.zap("--max-minutes", "30"))[1])["active_scan"]
+        self.assertEqual((active["given_minutes"], active["used_minutes"], active["stopped_on_time"]), (21, 21.0, True))
+        self.out_text = (FIXTURES / "log-active-cap.txt").read_text().replace("00:21:02.4", "00:27:30.0")
+        summary = self.last_summary(self.main(*self.zap("--max-minutes", "30"))[1])
+        self.assertEqual((summary["active_scan"]["stopped_on_time"], summary["complete"]), (False, False))     # it ran past its cap
+        self.out_text = "nothing the plan printed"
+        summary = self.last_summary(self.main(*self.zap("--max-minutes", "30"))[1])
+        self.assertEqual((summary["active_scan"]["given_minutes"], summary["active_scan"]["used_minutes"],
+                          summary["active_scan"]["stopped_on_time"]), (21, None, None))                         # unknown is said as unknown
+        baseline = self.last_summary(self.main(*self.zap("--mode", "baseline"))[1])
+        self.assertNotIn("active_scan", baseline)                                                               # no active scan was asked for
+
+    def test_a_log_with_no_job_times_cannot_prove_a_cut_and_says_so(self):
+        self.out_text = "out"
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err):
+            summary = self.last_summary(self.main(*self.zap())[1])
+        self.assertEqual((summary["complete"], summary["cut_by"], summary["cut"]), (None, None, []))       # not proven either way: never True
+        self.assertEqual(summary["phases_timed"], 0)
+        self.assertIn("no job time", summary["unverified"])
+        self.assertIn("not verified", err.getvalue())                                                      # and a line on standard error says so
+        state = json.loads((self.run_dir / "dast/zap/1/scan-status.json").read_text())
+        self.assertEqual((state["complete"], state["unverified"]), (None, summary["unverified"]))
+
+    def test_complete_is_true_only_when_the_active_phase_was_timed_and_the_scan_ended_normally(self):
+        self.out_text = (FIXTURES / "log-finished-early.txt").read_text()
+        self.assertEqual(self.last_summary(self.main(*self.zap())[1])["complete"], True)
+        self.out_text = "\n".join(l for l in (FIXTURES / "log-finished-early.txt").read_text().splitlines() if "activeScan" not in l)     # the spider and the wait are timed, the active scan is not
+        summary = self.last_summary(self.main(*self.zap())[1])
+        self.assertEqual((summary["complete"], summary["phases_timed"]), (None, 2))
+        self.assertIn("activeScan", summary["unverified"])
+        baseline = self.last_summary(self.main(*self.zap("--mode", "baseline"))[1])                         # a baseline has no active phase: a timed phase is enough
+        self.assertEqual(baseline["complete"], True)
+        self.out_text = "nothing the plan printed"
+        self.assertEqual(self.last_summary(self.main(*self.zap("--mode", "baseline"))[1])["complete"], None)
+
+    def test_a_guard_exit_is_not_a_complete_scan_whatever_the_log_says(self):
+        self.out_text = (FIXTURES / "log-finished-early.txt").read_text()                                   # a log that would read as complete
+        for code in (125, 126, 127):
+            self.guard_status = code
+            err = io.StringIO()
+            with mock.patch("sys.stderr", err):
+                rc, out = self.main(*self.zap())
+            summary = self.last_summary(out)
+            self.assertEqual((rc, summary["complete"], summary["cut_by"]), (code, False, None), code)
+            self.assertIn("exit %d" % code, summary["unverified"])
+            state = json.loads((self.run_dir / "dast/zap/1/scan-status.json").read_text()) if (self.run_dir / "dast/zap/1/scan-status.json").exists() else None
+            self.assertTrue(state is None or state["complete"] is False, code)
+            self.assertIn("not complete", err.getvalue())
+
+    def test_a_plan_error_exit_is_not_a_complete_scan(self):
+        self.out_text = (FIXTURES / "log-finished-early.txt").read_text()
+        self.report = json.dumps({"site": [], "afPlanErrors": ["Job openapi failed: no spec"], "afPlanWarns": []})
+        self.guard_status = 1
+        summary = self.last_summary(self.main(*self.zap())[1])
+        self.assertEqual((summary["status"], summary["complete"]), ("ran", False))
+        self.assertIn("exit 1", summary["unverified"])
+        self.guard_status = 2                                                                               # warnings only: the plan ran to its end
+        self.assertEqual(self.last_summary(self.main(*self.zap())[1])["complete"], True)
+        self.guard_status = 137                                                                             # not a code ZAP uses for a finished plan
+        summary = self.last_summary(self.main(*self.zap())[1])
+        self.assertEqual((summary["status"], summary["complete"]), ("failed", False))
+
+    def test_a_guard_timeout_is_not_a_complete_scan(self):
+        self.guard_status = 124
+        summary = self.last_summary(self.main(*self.zap())[1])
+        self.assertEqual((summary["status"], summary["complete"], summary["cut_by"]), ("timeout", False, "timeout"))
+
+    def test_the_wrapper_reads_the_job_times_of_the_log(self):
+        times = zap_cmd.job_seconds((FIXTURES / "log-active-cap.txt").read_text())
+        self.assertEqual(times["spider"], 41.3)
+        self.assertEqual(times["activeScan"], 1262.4)
+        self.assertEqual(zap_cmd.job_seconds("Job spider finished, time taken: 1:02:03"), {"spider": 3723.0})
+        self.assertEqual(zap_cmd.job_seconds("Job spider finished, time taken: soon"), {})
+
+    # ---- a refused second scanner leaves no numbered folder behind (plan 6, T4, carried from T8)
+
+    def test_a_refused_second_scanner_leaves_no_new_numbered_folder(self):
+        self.assertEqual(self.main(*self.zap())[0], 0)
+        self.assertEqual(sorted(p.name for p in (self.run_dir / "dast/zap").iterdir()), ["1"])
+        fd = scanrun._hold_scanner(self.root, RUN, "nuclei")
+        try:
+            self.assertEqual(self.main(*self.zap())[0], 4)
+        finally:
+            scanrun.locking.release(fd)
+        self.assertEqual(sorted(p.name for p in (self.run_dir / "dast/zap").iterdir()), ["1"])      # no empty 2/ and no half-written one
+        self.assertEqual(self.main(*self.zap())[0], 0)
+        self.assertEqual(sorted(p.name for p in (self.run_dir / "dast/zap").iterdir()), ["1", "2"])
 
     def test_a_normal_staging_run_removes_no_container_but_stops_the_proxy(self):
         judge = mock.Mock()

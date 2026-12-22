@@ -988,6 +988,41 @@ TG section 11 and the carries to task 20, one row each (`settled` = answered and
 - **A test that was not run bit later:** changing which network a helper container may join broke an older refusal test in another module that only a full run showed. Run the modules that mention the touched admission rule, not only the ones of the changed feature.
 - **Still open (UNVERIFIED):** the Inspector through the forwarder against a real server (each request closes its connection; a long streamed answer is piped but not seen), and an HTTP SSRF probe against a real service.
 
+## 2026-12-21 — qa-guard: the guard reads the method of an HTTP client and every URL scheme
+
+**Problem:** `run --class observe -- curl -X DELETE <url>` was allowed (no HTTP client had a row), an `ftp://` or `sftp://` word of a command was never judged against the scope, and a refused encoded slash only said that the target was unparseable.
+**Fix:**
+- `curl`, `wget`, `http`, `https`, `xh`, `xhs` and `httpie` have rows with the floor `observe` and a reader (`tools.http_client_class`) that raises the class to `mutate` for a write method, a body, a configuration file or a command it cannot read. The names are not in the hook's `DEV_TOOLS` (the hook must not ask about a plain `curl`), so the guard's table is the hook's two sets plus `tools.HTTP_CLIENTS`; `docker run <shell> curl ...` stays a shell (the `_docker` exception covers the client names).
+- Any `scheme://host` word is judged by its host like an `http://` URL; `file:` is refused for every command, except as the value of `--tool-args-json` or `--tool-arg` of an MCP Inspector call (the Inspector must be the program of the command, never a word after another program); `file:name` counts too (the path-traversal probe passes a `file://` canary there); a program outside the table still reads any file whatever its words say; a URL with no host is not judged. Keep the generic start rule linear (it is tried once per run of scheme characters).
+- `target-unparseable` carries a `detail` (a fixed phrase naming the cause), and an `argv-out-of-scope` refusal carries it as `argument_detail`. Never put the target's own text in it.
+- The IPv6 loopback needed no code: a `host` target `::1` already matches `http://[::1]:PORT/`; only the scope line was undocumented.
+- Ruling D1: `observe` refuses a write over a plain client, so a wrong-method probe against production needs a class above `observe`, which production refuses without approval.
+**Root cause:** The class check covered only the tools in the table, and the table held scanners and developer tools, not the clients an agent reaches for first.
+**Severity:** Major
+
+## 2026-12-21 — plan 6 task 11, T8: sandbox rate defaults, one heavy scanner per run, attempts that do not reset by themselves
+
+**Problem:** A first pilot on a sandbox ran scanners at the guard's default of 2 requests a second (too slow to finish), started two heavy scanners in one run (they competed and each saw the other's load), and a flow retried with `--attempts` reset the sandbox between attempts without being asked, which also removed the tool containers of a scanner that was running.
+**Fix:**
+- `scope draft` writes `rate: {rps: 5, burst: 10}` on every `env: local` host and url target (not on app, bot, mcp or cli targets); the header says a sandbox may go up to 10 a second and that a human who edits `env` lowers the rate with it. A target with no `rate` keeps 2 and 5. The doctor's `scope_rate` row names a local target that has none. The dumper gained a `FlowMap` so the draft writes the rate on one line, as a human does.
+- The pace flags of ZAP, Nuclei and Schemathesis already came from one function (`common.pace_for`); a test now pins that the number in each command line is the guard's bucket for the same target, at 2, 5 and 10 a second. The "120 a minute against 2 a second" of the first pilot was the same rate read in two units, not two rates.
+- ZAP, Nuclei, Schemathesis, CATS and dalfox (and a replay that starts one) take `runs/<run>/scanner.lock` for their whole run on every route. It is a kernel `flock` taken in `scanrun.session` before the proxy lock: a killed wrapper frees it, a leftover file is not a holder, a refusal shows only a tool name and a time read from the file in a fixed shape, and it is per run so two runs can still scan in parallel. Hurl, the role matrix and `curl` are light and take none; a dry run takes none.
+- `pw_project.py test --attempts N` above 1 on a flow above `observe` warns "attempts share state" and resets nothing; `--reset-between` resets before every later attempt and says the reset removes every tool container of the run, which the orchestrating session owns; it first probes `scanner.lock` and refuses with exit 4 while a heavy scanner holds it. The verifier passes it for a flow above `observe` (the 2-of-3 bar means a clean state), and waits or reports that it could not verify when the run is busy.
+**Root cause:** The defaults were tuned for production hosts and applied to a project's own sandbox; "one at a time" was enforced for the staging proxy only, so the sandbox route had no check at all; and a reset was a side effect of a retry count.
+**Lessons:**
+- A lock added to a shared session broke older tests that ran a second tool in the same run to prove the proxy lock; they now use a light tool as the second one. When you add a lock around a shared entry point, look for tests that nest two sessions.
+- A pace test that already passes proves the tool's flag, not the fix: say which part was already right instead of inventing a failing case.
+**Severity:** Major
+
+## 2026-12-22 — plan 6 task 11, T4: a refused or unfilled probe is not a clean one
+
+- Six checks passed or failed for a reason that was not the target's: a scan that ran into its own cap, a flag parser that found nothing, a refused run listed as a failure, an SSRF probe whose every URL was turned away by the scheme, a limits probe whose other required parameters were invalid, and a conformance run that met a 401.
+- Each now says what it did not measure: `cut_by` and `partial_results` for the scanners, `reason` and `complete: false` for zero parsed flags, a `refused` list apart from the failed runs, `not_run` with the parameter named, and `not_scored` for a run that carried a 401 or the wrong era.
+- **Root cause:** a verdict took "no hit" for "no problem" without asking whether the call could have hit anything.
+- **Lesson:** for every pass, ask what the same call returns when the thing it looks for is absent and when it is blocked before it starts, and make the second case a different word.
+- **Not seen yet (UNVERIFIED):** the finished-job and `stopped` lines of the ZAP log, and the text form of the Nuclei stats line; both are read from documentation.
+- **Severity:** Major
+
 ## 2026-12-21 — plan 6 task 12, batch B1: install by the project's own lockfile
 
 - **What it is:** `build_app.py` ran only `npm ci`, so an app locked by pnpm or yarn classic had its versions chosen again at build time. The install step now follows the lockfile of the commit that is built (`npm ci`, `pnpm install --frozen-lockfile` or `yarn install --frozen-lockfile`, always `--ignore-scripts`), the plugin never makes a lockfile, and pnpm and yarn classic are pinned tools like any npm tool. Not run against a real app: every test fakes the manager.
@@ -1070,3 +1105,11 @@ TG section 11 and the carries to task 20, one row each (`settled` = answered and
 - **Print a document by its structure.** The summary goes through the structural scrub: the text masker turns a name that ends in a colon into a broken line.
 - **Two small fixes rode along:** a sizing option given as `0` counts as given (`0 == False` hid it), and the value pass of every file writer masks a bare number that is a known value.
 - **Still open (UNVERIFIED until the first live session):** the emulator surviving the end of an `exec` session on Ubuntu 24.04, the free disk of the chosen offer, the memory of a machine that also runs the sandbox, and every apt package name of the libraries script on a real image.
+
+## 2026-12-22 — plan 6 task 12, batch B5: log in as a role at run time
+
+- **What it is:** a JWT app has no fixed token, so `api_cmd.py login` signs in as a role (the role's keys named by `--fields`, sent as a JSON body in one guarded Hurl run at class `mutate`), keeps the token in the run's own 0600 store and remembers how it logged in (`api/logins.json`, no secret). Every tool reads the token from the environment first and the store second, and writes the recipe's scheme word before it.
+- **A value found at run time must be known to the scrub:** `secrets_scrub.values_for` now includes the run store's tokens, so a value the app echoed (a password in a 401 body, the token in a file) is hidden by value. A test that mutates the scrub's value source and watches the no-leak test fail is the proof it is wired.
+- **A closed list of scheme words:** the masker leaves the word next to a `{{token}}` reference alone, so an arbitrary word there could be a credential. `Bearer`, `JWT` and `Token` only; add a word in `common.SCHEMES` and `masking.py` together.
+- **The answer is read before the folder is scrubbed:** the login harvests the token from the stored response body inside the run, then the folder is scrubbed. Reading it through Hurl's own capture into a second private file was left out for one less file holding a secret.
+- **Still open (UNVERIFIED until a live session):** that a real Hurl run stores the login response body where the harvest looks (`store/…`, as the fixture shape does); that Nuclei accepts the `header` secret type as written; that a framework that answers the token in a cookie only is refused clearly.

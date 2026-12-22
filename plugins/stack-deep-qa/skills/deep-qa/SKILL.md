@@ -71,6 +71,7 @@ SKILLS="$(cd "${CLAUDE_SKILL_DIR}/.." && pwd)"
 1. **Doctor.** What this machine can test and which pinned tools are missing. Say what cannot run and why; every
    surface that cannot run becomes a skipped task with its reason. When the Scaleway keys are set, its row `leases_remote` also lists machines that an
    earlier run left behind (with `--probe` it also counts the Namespace instances labelled `app=deep-qa`, and says so when it could not check them): say so before anything new is rented (step 4a).
+   Its row `scope_rate` warns about a `local` target of an existing scope with no `rate`: the guard's default of 2 a second makes scanner runs slow, so add `rate: {rps: 5, burst: 10}` to it (a sandbox may go up to 10 a second).
 
 ```bash
 python3 "${CLAUDE_SKILL_DIR}/scripts/doctor.py" --save --format text
@@ -162,8 +163,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" seed --run "$RUN" --service web
    (`<Dockerfile>.dockerignore`, else `<context>/.dockerignore`): `up` runs a probe build (BuildKit's own answer, no hand-written reading of the ignore rules) and exits 4 and names the line when the folder would still be in the image. Tell a first-time user this when the
    project builds an image from its root.
 
-   A project without a Compose file has no sandbox: `sandbox.py up` exits 2, Schemathesis and CATS exit 4 with `--service` and `--port`, and flows are not reset
-   between attempts. Still possible: the web surface and Hurl against a running target that the scope lists, Schemathesis and CATS with `--target`
+   A project without a Compose file has no sandbox: `sandbox.py up` exits 2, Schemathesis and CATS exit 4 with `--service` and `--port`, and `--reset-between` has nothing to reset. Still possible: the web surface and Hurl against a running target that the scope lists, Schemathesis and CATS with `--target`
    against a host the guard allows (through the egress proxy), and the static scanners.
    Say so in the plan and skip the tasks that need the sandbox, with that reason.
 
@@ -288,7 +288,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" down --run "$RUN"
 
 **In Claude Code**, steps 6 to 9 use the plugin's agents. Dispatch one `explorer` for web and one for api in parallel, and when
 step 8 applies one for security after the web and api explorers have finished: a second start of the egress proxy would replace the
-first, so the wrapper refuses it (exit 4, a lock on the run), and everything that goes through the run's egress proxy (`api_cmd.py`, `zap_cmd.py`, `nuclei_cmd.py`, `dast_cmd.py`, and the role matrix, which sends its cells through `api_cmd.py`'s Hurl run) runs one at a time per run, and a ZAP full scan changes the state that web flows reset between attempts. The web explorer and verifier do not use the proxy. Each explorer gets `ROOT` (the project root), `RUN`, `SKILLS`, its `SURFACE` and that surface's facts (the base URL;
+first, so the wrapper refuses it (exit 4, a lock on the run), and everything that goes through the run's egress proxy (`api_cmd.py`, `zap_cmd.py`, `nuclei_cmd.py`, `dast_cmd.py`, and the role matrix, which sends its cells through `api_cmd.py`'s Hurl run) runs one at a time per run, and a ZAP full scan changes the state that web flows share between attempts. Every heavy scanner (ZAP, Nuclei, Schemathesis, CATS, dalfox), on the sandbox route too, also holds `runs/<run>/scanner.lock`: a second one exits 4 and names the holder, so the explorers start them one after the other. The web explorer and verifier do not use the proxy. Each explorer gets `ROOT` (the project root), `RUN`, `SKILLS`, its `SURFACE` and that surface's facts (the base URL;
 for api the service, its container port, the spec and the roles; for security the target `BASE`, the spec or the URL list and the
 roles; for `android` or `ios` the device backend `DEVICE`, the origins the app talks to `BACKEND`, the app's id `APP_ID` and the built file `APK`). A mobile explorer starts only when
 the device is up, and one at a time: a run has one device. The `mcp` explorer gets `MCP_TARGET` (`mcp:<name>`) and, after an `era_mismatch`, `ERA` (`legacy` or `modern`); the `cli` explorer gets `CLI_TARGET` (`cli:<name>`)

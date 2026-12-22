@@ -15,8 +15,27 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/dast_import.py" --root "$ROOT" candidates -
 
 Install needs the human's yes. `--dry-run` prints the guard command and creates nothing. Each run writes
 `runs/<run>/dast/zap/<n>/` (the plan, `invocation.json`, the two reports, `run.log`), one ledger note
-`{"scanner": "zap", "status", "exit", "results", "seconds"}`, and prints the same as JSON. `candidates` turns the report into
-`DAST-` candidates (`candidates/dast-zap.json`) with evidence under `evidence/dast/zap/`.
+`{"scanner": "zap", "status", "exit", "results", "seconds"}`, and prints the same as JSON plus `complete`, `cut_by`, `cut`, `phases_timed`
+and (full mode) `active_scan` (see "A scan that a cap ended"). `candidates` turns the report into
+`DAST-` candidates (`candidates/dast-zap.json`) with evidence under `evidence/dast/zap/`, and repeats `complete` in its own summary.
+
+## A scan that a cap ended
+
+`--max-minutes` is split between the phases (the spider and the AJAX spider a fifth each, the passive-scan wait a tenth up to 5 minutes, the
+active scan the rest), and each phase has its own cap. A phase that used **95 % or more of its cap**, or whose job line in the log says it was
+stopped, was cut by the cap: the printed JSON then says `"complete": false, "cut_by": "max-minutes"`, `cut` lists the phase with the minutes it
+used and its cap (`{"phase": "active", "used_minutes": 21.0, "cap_minutes": 21}`), and a line on standard error says so. The exit code stays 0
+(the scan ran), the ledger note keeps its five fields, and the same answer is kept in `scan-status.json` of the run's folder, which
+`dast_import.py candidates` repeats in its summary and in the candidates file (`scan`). A run with no finding that was cut is not a pass: the
+phase did not look at everything it was given time for.
+
+The times come from the log's `Job <name> finished, time taken: H:MM:SS` lines (`phases_timed` says how many phases had one).
+`complete` has three values: **true** only when the scan ended normally (exit 0 or 2) and the active phase of a full run (any phase of a baseline) has a time in the log;
+**false** for a cut, a guard timeout, a guard exit (125 to 127), a crash and a plan error (exit 1); **null** when the log gives no time to decide, with `unverified`
+saying why and a line on standard error. A null is not a pass: the wording of the log is the documented one and has not been seen on a live run. A full run also prints `active_scan`: `given_minutes` (what the plan gave the active scan), `used_minutes`
+and `stopped_on_time` (it stopped within a minute of its cap; false when ZAP ran past it, null when the log has no time for it). A run the guard
+stopped (exit 124) is `complete: false, cut_by: "timeout"`. The log wording is the pinned 2.17.1's; a version that prints other lines gives
+`phases_timed: 0` and `complete: null`, never a false "cut" and never a false "complete".
 
 | Option | Meaning |
 |---|---|
@@ -25,7 +44,7 @@ Install needs the human's yes. `--dry-run` prints the guard command and creates 
 | `--mode full` | the same plus an active scan (the default) |
 | `--openapi FILE` or `URL` | an OpenAPI file inside the project (a file elsewhere is refused with exit 2: copy it into the project first, for example under `.deep-qa/`; it is mounted read-only) or a URL on the target's origin. The import's `targetUrl` is the target: the spec's own `servers` are ignored |
 | `--graphql URL` | a GraphQL endpoint on the target's origin (introspection) |
-| `--role ROLE` | the role's token goes to ZAP as `Authorization: Bearer ...`, for the target host only |
+| `--role ROLE` | the role's token goes to ZAP as `Authorization: Bearer ...` (or the scheme word of the role's login recipe, as `JWT`), for the target host only |
 | `--ajax` | add the AJAX spider (Firefox in the image: the doctor's `zap` row says whether the pinned image has it, from a no-network `firefox-esr --version` run, so pass `--ajax` only when it does); off by default, because it is slow and a plain crawl is enough for most APIs. It makes ZAP's home folder executable for that run (see below) |
 | `--max-minutes N` | time budget, 1 to 240 (baseline 10, full 30); every job is capped and the plan has a hard stop after them. Every job is capped at one minute at least, so a budget below the jobs' floor is refused with exit 2 and a message naming the floor (baseline 2, full 3, one more with `--ajax`): the plan would otherwise spend the floor, not the minutes you asked for |
 
@@ -40,6 +59,8 @@ that the guard does not allow, is refused with exit 4 before anything starts. Th
 the run ends, even when it fails. A run that the guard stops at its timeout (exit 124) also removes the run's ZAP container, by
 the labels `deep-qa.run=<run>` and `deep-qa.tool=zap`, never by name or without a filter.
 
+ZAP is a heavy scanner: it holds `runs/<run>/scanner.lock` for the whole run, on the sandbox route too, so a second heavy scanner of the run (Nuclei, Schemathesis, CATS, dalfox, another ZAP) exits 4 with `another scanner (zap, started 17:05) holds this run; wait or stop it`. The lock is per run, and a dry run takes none.
+
 ## Facts checked at the pin
 
 | What | Value |
@@ -53,7 +74,7 @@ the labels `deep-qa.run=<run>` and `deep-qa.tool=zap`, never by name or without 
 | Exit codes | with `-cmd -autorun`: 0 clean, 1 an error in the plan, 2 warnings. Plan health, not findings; the plan has no `exitStatus` job. The report's `afPlanErrors` and `afPlanWarns` say which |
 | Authentication | ZAP reads `ZAP_AUTH_HEADER_VALUE` and `ZAP_AUTH_HEADER_SITE` (the header goes only to hosts whose name contains it) from the process environment, not from the plan: they are written to a mode-0600 file that `docker run --env-file` reads, removed after the run (also when the wrapper is stopped with SIGTERM or SIGHUP, which unwind it like a failure; only SIGKILL leaves the file in the temporary folder until the system removes it) ; the live suite proves it reaches the target: a server in the sandbox that logs only the presence, scheme and length of the header saw it on every request of a `--role` run and on none of a run without one |
 | Duration keys | Every key checked in the add-on source at its tag (`zap-extensions`, paths under `addOns/`). `env.parameters.maxDuration` is in **seconds**: `automation/src/main/java/org/zaproxy/addon/automation/ExtensionAutomation.java` lines 589-608 at `automation-v0.62.0` schedule the plan's stop with `TimeUnit.SECONDS` (the plan, reports included, ends there, so it is set after the sum of the job caps). `spider` `maxDuration` is in **minutes**: `spider/.../automation/SpiderJob.java` lines 245-249 at `spider-v0.20.0` (`TimeUnit.MINUTES`). `spiderAjax` `maxDuration` is in minutes: `spiderAjax/.../automation/AjaxSpiderJob.java` lines 353-357 at `spiderAjax-v23.33.0`. `passiveScan-wait` `maxDuration` is in minutes: `pscan/.../automation/jobs/PassiveScanWaitJob.java` lines 80-82 at `pscan-v0.6.0`. `activeScan` `maxScanDurationInMins` is in minutes, with 5 seconds of leeway before the job stops the scan: `automation/.../jobs/ActiveScanJob.java` lines 261-268 at `automation-v0.62.0`; `maxRuleDurationInMins` is a field of the same parameters object, applied to the scanner options by name (`OPTIONS_METHOD_NAME`, line 55). A key ZAP does not know is a plan warning (exit 2), and every live plan exited 0 with no `afPlanWarns`, so none of the keys is ignored. The guard's `--timeout` stays the hard limit: it is the plan's stop plus 150 seconds, and the runner's is 30 seconds after that |
-| Pace | the active scan's `threadPerHost` (1 for a scope rate under 2 requests a second, else 2) and `delayInMs` (`threads * 60000 / requests a minute`, rounded up), plus the Network add-on's per-host cap, `network.ratelimit.rules.rule(0)` through `-config` (whole requests per second, at least 1), which also holds the spiders and the OpenAPI import (they have no delay setting). A scope rate under 1 request a second cannot be held by the cap, so `zap_cmd.py` refuses it (exit 4, ledger note with status `refused`): raise the target's rate in scope.yml or use Nuclei. The cap works in windows, so one clock second can hold up to twice the rate at a window edge, within the scope's burst; the average holds |
+| Pace | the same number as the guard's bucket for the target, from `common.pace_for` (the scope's requests per second times 60: `rate_per_minute` 120 in `invocation.json` is the default 2 a second, 300 a drafted sandbox rate of 5, 600 the owner's ceiling of 10; `reqsPerSec` is that rate in whole seconds and the threads and the delay give the same per-minute figure). The active scan's `threadPerHost` (1 for a scope rate under 2 requests a second, else 2) and `delayInMs` (`threads * 60000 / requests a minute`, rounded up), plus the Network add-on's per-host cap, `network.ratelimit.rules.rule(0)` through `-config` (whole requests per second, at least 1), which also holds the spiders and the OpenAPI import (they have no delay setting). A scope rate under 1 request a second cannot be held by the cap, so `zap_cmd.py` refuses it (exit 4, ledger note with status `refused`): raise the target's rate in scope.yml or use Nuclei. The cap works in windows, so one clock second can hold up to twice the rate at a window edge, within the scope's burst; the average holds |
 | AJAX spider | the spider unpacks a browser driver into ZAP's home folder and runs it from there. With the memory folder `noexec` that every container gets, it starts, finds 0 URLs and reports no error (live check, 2026-12-09); with `--ajax` the home folder is mounted `exec` (never `suid`), and the same page gives its links |
 | Mount folder | `/zap/work`, not `/zap/wrk`: the guard reads the word `wrk` in a command line as the load tool of that name and refuses the run as mixed |
 

@@ -88,8 +88,8 @@ class GuardCase(unittest.TestCase):
     def guard(self, *args, env=None):                                              # S5: the guard's own `main` in this process (the same code, the same exit codes and streams)
         return run_main(qa_guard, "--root", str(self.root), *args, cwd=self.root, env=env)
 
-    def guard_process(self, *args, env=None):                                      # the real script, for a test whose subject is the process (its exit codes, its time limit, its process group)
-        return run_py(GUARD_PY, "--root", str(self.root), *args, cwd=self.root, env=env)
+    def guard_process(self, *args, env=None, stdin=None):                          # the real script, for a test whose subject is the process (its exit codes, its time limit, its process group)
+        return run_py(GUARD_PY, "--root", str(self.root), *args, cwd=self.root, env=env, stdin=stdin)
 
     def events(self):
         return [e["event"] for e in ledger.read(self.ledger_path)]
@@ -318,6 +318,26 @@ class Run(GuardCase):
         r = self.run_tool("http://localhost/", sys.executable, "-c", "import sys; sys.exit(7)")
         self.assertEqual(r.returncode, 7)
         self.assertEqual(ledger.read(self.ledger_path)[-1]["exit_code"], 7)
+
+    def reader(self, name):
+        """An executable named `name` that prints how many bytes it finds on standard input, in a folder of its own."""
+        folder = self.root / "reader-bin"
+        folder.mkdir(exist_ok=True)
+        path = folder / name
+        path.write_text("#!%s\nimport sys\nprint('stdin=%%d' %% len(sys.stdin.read()))\n" % sys.executable)
+        path.chmod(0o755)
+        return str(path)
+
+    def test_an_httpie_client_gets_no_standard_input_and_any_other_program_keeps_it(self):        # fix round 1, I-2: the client sends what it finds there as the request body
+        for name in ("http", "https", "xh", "xhs"):
+            r = self.guard_process("run", "--target", "http://localhost/", *OBSERVE, "--", self.reader(name), "--ignore-stdin", "http://localhost:8080/notes/1", stdin="a=b\n")
+            self.assertEqual((r.returncode, r.stdout.strip()), (0, "stdin=0"), (name, r.stderr))
+        r = self.guard_process("run", "--target", "http://localhost/", *OBSERVE, "--", self.reader("cat-like"), stdin="a=b\n")
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "stdin=4"), r.stderr)              # a program that is no httpie client is not touched
+        r = self.guard_process("run", "--target", "http://localhost/", *OBSERVE, "--", "env", "A=1", self.reader("xh"), "-I", "http://localhost:8080/notes/1", stdin="a=b\n")
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "stdin=0"), r.stderr)              # also behind a wrapper
+        r = self.guard_process("run", "--target", "http://localhost/", *OBSERVE, "--", self.reader("http"), "http://localhost:8080/notes/1", stdin="a=b\n")
+        self.assertEqual((r.returncode, json.loads(r.stderr)["reason"]), (125, "class-too-low"))   # without `--ignore-stdin` the client may still POST an empty body: `mutate`
 
     def fake(self, name, code):
         """An executable named `name` that exits with `code`, in a folder of its own."""
@@ -1548,3 +1568,177 @@ class Plan5Gate(unittest.TestCase):                                             
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class GateHelpers(GuardCase):                                                     # plan 6, task 11 A3 T1: the real gate, no fake judge
+    NOTES = "http://localhost:8080/notes/1"
+
+    def judge(self):
+        return qa_guard.Judge(self.root, qa_guard.load_state(self.root), RUN, None)
+
+    def gate(self, cmd, cls, target="http://localhost/"):
+        return qa_guard._gate(self.judge(), cmd, target, cls)[0]
+
+    def scope_judge(self, targets):
+        import scope_yaml
+        from scope import _DRAFT_HEADER
+        doc = {"version": 1, "project": "acme-shop", "capability_level": "L0", "lease_budget_eur": 0, "third_party": [], "roles": [], "targets": targets}
+        root = make_project(self, {".deep-qa/scope.yml": _DRAFT_HEADER + "\n" + scope_yaml.dumps(doc)})
+        return qa_guard.Judge(root, qa_guard.load_state(root), None, None)
+
+class HttpClientGate(GateHelpers):
+    """A plain HTTP client is `observe` only when it reads. A write method or a body needs `mutate` (gap 34, ruling D1: on a production target that is a class above
+    `observe`, which production refuses without approval)."""
+
+    def test_curl_write_methods_at_observe_are_refused_with_a_class_reason(self):
+        for words in (["-X", "PUT"], ["-X", "DELETE"], ["-X", "PATCH"], ["-XPUT"], ["--request=delete"], ["-d", "a=b"], ["-F", "a=b"], ["-K", "curlrc"]):
+            r = self.run_tool("http://localhost/", "curl", *words, self.NOTES)
+            body = json.loads(r.stderr)
+            self.assertEqual((r.returncode, body["reason"], body["required_class"], body["tool"]), (125, "class-too-low", "mutate", "curl"), words)
+            self.assertEqual(ledger.read(self.ledger_path)[-1]["reason"], "class-too-low")
+        for words in (["-X", "GET"], ["-I"], ["-X", "OPTIONS"], []):
+            self.assertIsNone(self.gate(["curl"] + words + [self.NOTES], "observe"), words)
+        self.assertIsNone(self.gate(["curl", "-X", "PUT", self.NOTES], "mutate"))
+        self.assertIsNone(self.gate(["wget", "--post-data=x", self.NOTES], "mutate"))
+        self.assertEqual(self.gate(["wget", "--method=DELETE", self.NOTES], "observe")["required_class"], "mutate")
+        self.assertEqual(self.gate(["http", "PUT", self.NOTES], "observe")["required_class"], "mutate")
+        self.assertIsNone(self.gate(["http", "-I", self.NOTES, "a==b"], "observe"))
+        self.assertEqual(self.gate(["http", self.NOTES, "a==b"], "observe")["required_class"], "mutate")          # no `--ignore-stdin`: the client may POST standard input
+
+    def test_a_url_scheme_that_carries_a_command_is_refused_at_observe(self):          # fix round 1, I-1: `gopher://host/_FLUSHALL` is a write whatever the flags say
+        for url in ("gopher://localhost/_FLUSHALL", "dict://localhost/flushall", "smtp://localhost/", "imap://localhost/INBOX", "telnet://localhost", "tftp://localhost/x"):
+            for client in ("curl", "wget"):
+                refusal = self.gate([client, url], "observe")
+                self.assertEqual((refusal["reason"], refusal["required_class"]), ("class-too-low", "mutate"), (client, url))
+            refusal = self.gate(["curl", "-s", "-I", "-X", "GET", url], "observe")
+            self.assertEqual(refusal["reason"], "class-too-low", url)
+        for url in (self.NOTES, "https://localhost:8443/", "ftp://localhost/a", "wss://localhost/s"):
+            self.assertIsNone(self.gate(["curl", "-s", url], "observe"), url)
+
+    def test_a_proxy_flag_that_is_the_value_of_another_option_is_refused_at_observe(self):      # fix round 2
+        gopher = "gopher://localhost/_FLUSHALL"
+        for words in (["-H", "-x", gopher], ["-A", "-x", gopher], ["-o", "-x", gopher], ["-e", "-x", gopher], ["-u", "-x", gopher], ["-b", "-x", gopher], ["-H", "--proxy", gopher]):
+            refusal = self.gate(["curl"] + words, "observe")
+            self.assertEqual((refusal["reason"], refusal["required_class"]), ("class-too-low", "mutate"), words)
+        self.assertIsNone(self.gate(["curl", "-x", "http://localhost", self.NOTES], "observe"))             # the proxy is a host the scope judges like any other
+
+    def test_a_wrong_method_probe_at_a_production_target_needs_a_class_above_observe(self):    # ruling D1
+        prod = "https://shop.example.test/notes/1"
+        refusal = self.gate(["curl", "-X", "DELETE", prod], "observe", target="https://shop.example.test/")
+        self.assertEqual((refusal["reason"], refusal["required_class"]), ("class-too-low", "mutate"))
+        self.assertIsNone(self.gate(["curl", "-I", prod], "observe", target="https://shop.example.test/"))
+        asked = self.gate(["curl", "-X", "DELETE", prod], "mutate", target="https://shop.example.test/")
+        self.assertEqual((asked["verdict"], asked["reason"]), ("ask", "approval-required"))          # production: a human's approval, as for any other write
+
+class UrlSchemeGate(GateHelpers):
+    """Any `scheme://host` word of the argv is a target, a `file://` word is refused unless it is the tool argument of an MCP Inspector call, the IPv6 loopback literal follows the documented scope line, and a refused target path names its cause."""
+
+    def test_an_ftp_url_outside_the_scope_is_refused_like_an_http_one(self):
+        for aimed in ("ftp://other.test/a", "sftp://other.test/a", "gopher://other.test/", "ldap://other.test/dc=x", "smb://other.test/share", "FTP://other.test/a",
+                      "--from-url=ftp://other.test/a", "-uftp://other.test/a", "x=y=sftp://other.test:2222/b"):
+            refusal = self.gate([sys.executable, "-c", "pass", "--from-url", aimed], "observe")
+            self.assertEqual(refusal["reason"], "argv-out-of-scope", aimed)
+        refusal = self.gate(["curl", "ftp://other.test/a"], "observe")
+        self.assertEqual((refusal["reason"], refusal["argument"], refusal["argument_reason"]), ("argv-out-of-scope", "ftp://other.test/a", "out-of-scope"))
+        for fine in ("ftp://localhost/a", "sftp://localhost/b", "ldap://localhost/dc=x", "see:ftp://localhost/a,ftp://localhost/b", "plain/text//with//slashes", "a=b", "mailto:jane@example.test", "C:/dir"):
+            self.assertIsNone(self.gate([sys.executable, "-c", "pass", "--from-url", fine], "observe"), fine)
+        for evil in ("ftp://localhost/a;ftp://other.test/b", "ftp://localhost/a,ftp://other.test/b", "ftp://localhost/a/ftp://other.test/b", "http://localhost/?next=sftp://other.test/b"):
+            refusal = self.gate([sys.executable, "-c", "pass", evil], "observe")
+            self.assertEqual((refusal or {}).get("reason"), "argv-out-of-scope", evil)
+
+    FILE_ROOT = "file://" + "/"                                                      # built in two pieces: the scrub reads a literal absolute path in a test as a leak
+
+    def test_a_file_url_is_refused_for_every_command(self):                       # fix round 1, I-3: any program that reads a URL can read this machine's files
+        folder = self.FILE_ROOT
+        for argv in (["curl", folder + "tmp/x"], ["chromium", folder + "etc/passwd"], ["git", "clone", folder + "tmp/x"], ["ffmpeg", "-i", folder + "tmp/x.mp4"],
+                     ["playwright-cli", "goto", folder + "tmp/x"], [sys.executable, "-c", "import urllib.request as u; u.urlopen('%stmp/x')" % folder],
+                     ["xh", "-I", folder + "tmp/x"], ["ssh", "demo-host", "curl " + folder + "tmp/x"], ["wget", "--input-file=" + folder + "tmp/list"], ["tool", "--url=" + folder + "tmp/x"],
+                     ["tool", "-xfile://localhost/tmp/x"], ["tool", "A=1", folder.upper() + "tmp/x"], ["curl", "--url=" + folder + "tmp/x"], ["curl", "-x" + folder + "tmp/x", self.NOTES]):
+            cls = "mutate" if argv[0] in ("curl", "wget") or "curl" in argv[-1] else "observe"           # `curl file:` is a write class since the scheme rule: the scheme refusal shows at `mutate`
+            refusal = self.gate(argv, cls)
+            self.assertEqual((refusal["reason"], refusal["argument_reason"]), ("argv-out-of-scope", "unsupported-scheme"), argv)
+        refusal = self.gate(["chromium", "file:/tmp/x"], "observe")                  # one slash is the same URL
+        self.assertEqual((refusal["reason"], refusal["argument_reason"]), ("argv-out-of-scope", "unsupported-scheme"))
+        self.assertIsNone(self.gate(["tool", "profile:/x", "pre-file:/x"], "observe"))                  # a longer word that ends in `file:` is no scheme
+
+    def test_a_file_url_is_data_only_as_the_tool_argument_of_the_mcp_inspector(self):         # the MCP path-traversal probe sends one to the server under test
+        wrapped = ["inspector", "--cli", "--transport", "http", "--server-url", self.NOTES, "--method", "tools/list"]
+        canary = self.FILE_ROOT + "scratch/qa-demo.canary"
+        for tail in (["--tool-args-json", json.dumps({"path": canary})], ["--tool-args-json=" + json.dumps({"path": canary})], ["--tool-arg", "path=" + canary], ["--tool-arg=path=" + canary]):
+            self.assertIsNone(self.gate(wrapped + tail, "observe"), tail)
+        for tail in (["--uri", canary], ["--header", "X: " + canary], ["--tool-arg", "a=b", "curl", canary]):
+            refusal = self.gate(wrapped + tail, "mutate")
+            self.assertEqual((refusal["reason"], refusal["argument_reason"]), ("argv-out-of-scope", "unsupported-scheme"), tail)
+        refusal = self.gate(["chromium", "--tool-args-json", json.dumps({"path": canary})], "observe")      # the same word for a program that is no Inspector
+        self.assertEqual(refusal["argument_reason"], "unsupported-scheme")
+        refusal = self.gate(["inspector", "--transport", "http", "--cli", "--tool-args-json", json.dumps({"path": canary})], "mutate")       # `--cli` is not first: the web interface
+        self.assertEqual(refusal["argument_reason"], "unsupported-scheme")
+        refusal = self.gate(wrapped + ["--tool-args-json", json.dumps({"path": canary, "url": "http://other.test/x"})], "observe")           # a URL of another host in the same word is still judged
+        self.assertEqual((refusal["reason"], refusal["argument"]), ("argv-out-of-scope", "http://other.test/x"))
+
+    def test_the_inspector_exemption_needs_the_inspector_as_the_program(self):                  # fix round 2: decoy words after another program
+        canary = self.FILE_ROOT + "scratch/qa-demo.canary"
+        tail = ["--cli", "--tool-args-json", json.dumps({"path": canary})]
+        for argv in (["chromium", "inspector"] + tail, ["curl", "inspector"] + tail, ["ffmpeg", "-i", "inspector", "--cli", "--tool-arg", "a=" + canary],
+                     ["git", "clone", "inspector", "--cli", "--tool-arg", "x=" + canary], ["docker", "run", "--rm", "img", "chromium", "inspector"] + tail):
+            refusal = self.gate(argv, "mutate")
+            self.assertEqual((refusal["reason"], refusal["argument_reason"]), ("argv-out-of-scope", "unsupported-scheme"), argv)
+        launched = ["inspector", "--cli", "--transport", "http", "--server-url", self.NOTES, "--method", "tools/list", "--tool-args-json", json.dumps({"path": canary})]
+        for argv in (launched, ["env", "A=1"] + launched, ["npx", "@modelcontextprotocol/inspector@2.19.0"] + launched[1:], ["docker", "run", "--rm", "img"] + launched):
+            self.assertIsNone(self.gate(argv, "observe"), argv)
+
+    def test_a_container_entrypoint_decoy_is_refused_for_the_inspector_exemption(self):         # fix round 3
+        canary = self.FILE_ROOT + "scratch/qa-demo.canary"
+        tail = ["--cli", "--tool-args-json", json.dumps({"path": canary})]
+        script = "/o/node_modules/.bin/inspector"
+        for entry in (["--entrypoint", "chromium"], ["--entrypoint=chromium"], ["--entrypoint", "sh"], ["--entrypoint", "python3"], ["--entrypoint=curl"]):
+            for command in (["inspector"], ["node", script]):
+                for engine in (["docker", "run"], ["podman", "run"], ["docker", "compose", "run"]):
+                    argv = engine + ["--rm"] + entry + ["img"] + command + tail
+                    refusal = self.gate(argv, "mutate")
+                    if refusal["reason"] == "shell-wrapper":                                       # a shell as the entrypoint may be refused earlier still
+                        self.assertTrue(entry[-1].endswith("sh"), argv)
+                        continue
+                    self.assertEqual((refusal["reason"], refusal.get("argument_reason")), ("argv-out-of-scope", "unsupported-scheme"), argv)
+        refusal = self.gate(["docker", "run", "--entrypoint", "inspector", "img"] + tail, "mutate")
+        self.assertEqual(refusal["argument_reason"], "unsupported-scheme")
+        self.assertIsNone(self.gate(["docker", "run", "--rm", "img", "inspector", "--cli", "--method", "tools/list", "--tool-args-json", json.dumps({"path": canary})], "observe"))
+
+    def test_a_file_url_without_slashes_is_refused_and_a_longer_word_is_not_one(self):          # fix round 2: `file:name` is `file:///name` for a browser
+        for argv in (["chromium", "file:etc/passwd"], ["curl", "file:etc/passwd"], ["git", "clone", "file:repo"], ["tool", "--url=file:x"], ["tool", "FILE:x"], [sys.executable, "-c", "u('file:x')"]):
+            refusal = self.gate(argv, "mutate")
+            self.assertEqual((refusal["reason"], refusal["argument_reason"]), ("argv-out-of-scope", "unsupported-scheme"), argv)
+        for argv in (["tool", "profile:x"], ["tool", "--file:x"], ["tool", "file:"], ["tool", "see", "file:", "x"], ["tool", "a.file:x"], ["tool", "mailto:jane@example.test"]):
+            self.assertIsNone(self.gate(argv, "observe"), argv)
+
+    def test_a_scheme_without_a_host_names_no_host(self):                          # a local socket or an empty authority reaches no network host: nothing to judge, and `file://` is the one refused
+        for aimed in ("ftp://", "unix:///var/run/docker.sock", "sftp:///x"):
+            self.assertIsNone(self.gate([sys.executable, "-c", "pass", aimed], "observe"), aimed)
+
+    def test_ipv6_loopback_literal_follows_the_documented_scope_line(self):       # gap 20: `kind: host`, `match: "::1"` (brackets optional); `http://[::1]:PORT/` matches it
+        with_line = self.scope_judge([{"id": "loop6", "kind": "host", "match": "::1", "env": "local", "classes": ["observe"]}])
+        for argv in (["curl", "http://[::1]:8080/"], ["curl", "http://[::1]/"], ["curl", "--url=http://[::1]:8080/notes/1"], ["curl", "[::1]"]):
+            self.assertIsNone(qa_guard._gate(with_line, argv, "http://[::1]:8080/", "observe")[0], argv)
+        bracketed = self.scope_judge([{"id": "loop6", "kind": "host", "match": "[::1]", "env": "local", "classes": ["observe"]}])
+        self.assertIsNone(qa_guard._gate(bracketed, ["curl", "http://[::1]:8080/"], "http://[::1]:8080/", "observe")[0])
+        without = self.scope_judge([{"id": "loop4", "kind": "host", "match": "127.0.0.1", "env": "local", "classes": ["observe"]}])
+        refusal = qa_guard._gate(without, ["curl", "http://[::1]:8080/"], "http://127.0.0.1/", "observe")[0]
+        self.assertEqual((refusal["reason"], refusal["argument"]), ("argv-out-of-scope", "http://[::1]:8080/"))
+        self.assertEqual(qa_guard._gate(without, ["curl", "-I", "http://[::1]:8080/"], "http://[::1]:8080/", "observe")[0]["reason"], "out-of-scope")
+
+    def test_encoded_slash_refusal_names_its_cause(self):                          # gap 74: the message only
+        for path, words in (("/a%2fb", "encoded separators"), ("/a%2Fb", "encoded separators"), ("/a%5cb", "encoded separators"), ("/a/../b", "dot segments"), ("/a/%2e%2e/b", "dot segments"),
+                            ("/a;jsessionid=1", "`;`"), ("/a%25b", "encoded percent signs")):
+            r = self.guard("check", "--target", "http://localhost" + path, "--class", "observe")
+            body = json.loads(r.stdout)
+            self.assertEqual((r.returncode, body["verdict"], body["reason"]), (4, "deny", "target-unparseable"), path)
+            self.assertIn(words, body["detail"], path)
+        r = self.guard("check", "--target", "ftp://localhost/a", "--class", "observe")
+        self.assertEqual((json.loads(r.stdout)["reason"], json.loads(r.stdout)["detail"]), ("target-unparseable", "unsupported scheme"))
+        ok = json.loads(self.guard("check", "--target", "http://localhost/a/b", "--class", "observe").stdout)
+        self.assertNotIn("detail", ok)                                             # a decision that is not an unparseable target carries none
+        refusal = self.gate([sys.executable, "-c", "pass", "http://localhost/a%2fb"], "observe")
+        self.assertEqual((refusal["reason"], refusal["argument_reason"]), ("argv-out-of-scope", "target-unparseable"))
+        self.assertIn("encoded separators", refusal["argument_detail"])
+        r = self.run_tool("http://localhost/a%2fb", "curl", self.NOTES)
+        self.assertEqual((r.returncode, json.loads(r.stderr)["reason"], "encoded separators" in json.loads(r.stderr)["detail"]), (125, "target-unparseable", True))

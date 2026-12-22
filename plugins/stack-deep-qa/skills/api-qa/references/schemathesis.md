@@ -17,6 +17,8 @@ sandbox's published ports takes the route above. Any other host goes through `sc
 egress proxy for exactly that `host:port`, and the container joins `qa-<run>_egress_in` with `--proxy http://qa-<run>-egress:3128`. The
 schema fetched by `--spec-path` goes through the same proxy. The proxy and its two networks are removed when the run ends, after the
 tool's container. `--dry-run` shows the command and starts nothing.
+
+Schemathesis (and CATS) is a heavy scanner: it holds `runs/<run>/scanner.lock` for the whole run, on the sandbox route too, so a second heavy scanner of the run exits 4 with `another scanner (zap, started 17:05) holds this run; wait or stop it` (exit 4 and no container). Hurl and the role matrix are light and never take it; a scanner and a role run on one key share that key's rate limit. A dry run takes no lock.
 `--spec` names a file inside the project (a file elsewhere is refused with exit 2: copy it into the project first, for example under `.deep-qa/`): it is mounted read-only and
 `invocation.json` records its path relative to the project, which a later `--spec` resolves to the same file. `--spec-path` is where the app serves
 its schema (`/openapi.json`) and is recorded as `spec_path`, never beside `spec`.
@@ -30,7 +32,7 @@ its schema (`/openapi.json`) and is recorded as `spec_path`, never beside `spec`
 | `-u/--url` | the sandbox's loopback base URL, or the `--target` origin | `cli/options.py` BASE_URL |
 | `--proxy URL` | only for a staging host: `http://qa-<run>-egress:3128`. "Set the proxy for all network requests"; the schema fetch (`schema_request_kwargs`, `proxies`) and every test request take it, so no request leaves outside the proxy | `cli/options.py` `PROXY`; `config/_projects.py` `schema_request_kwargs`, `proxy_for` (read at the tag `v4.34.4`) |
 | `--report json,ndjson,junit` and `--report-dir /out` | the report files; the NDJSON is the one `api_results.py` reads | `cli/options.py`; `config/_report.py` (`ReportFormat`, files are `<format>-<timestamp>.<ext>`) |
-| `--rate-limit N/m` | `N` is the scope target's requests per second times 60; the slowest covering target wins, the default rate when none covers it | `cli/options.py`; `core/rate_limit.py` |
+| `--rate-limit N/m` | `N` is the scope target's requests per second times 60; the slowest covering target wins, the default rate when none covers it (`common.pace_for`: 2 a second is `120/m`, a drafted sandbox rate of 5 is `300/m`, the owner's ceiling of 10 is `600/m`; the same number as the guard's bucket for the target) | `cli/options.py`; `core/rate_limit.py` |
 | `--auth-wfc FILE`, `--auth-wfc-user NAME` | the role's token as a `Bearer` header in a private mode-0600 JSON file mounted at `/cfg/auth.json`; the user is `--role` | `cli/options.py`; `docs/guides/auth.md` |
 | `[auth.wfc] path, peers` in `schemathesis.toml` | the peers of the BOLA check; at least two; only a TOML file can set it | `config/_auth.py`; `docs/guides/object-level-authorization.md` |
 | `--phases` | any of `examples`, `coverage`, `fuzzing`, `stateful` | `cli/commands/run/__init__.py` |

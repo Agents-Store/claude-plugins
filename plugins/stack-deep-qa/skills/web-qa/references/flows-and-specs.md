@@ -121,6 +121,8 @@ through `qa_guard.py run` at the flow's class, with `DEEP_QA_POLICY`, `DEEP_QA_B
 environment. Reports are `project/results/<flow>-<n>.json` and logs `<flow>-<n>.log`; screenshots of failures
 are in `project/test-results/`. It exits 0 when the attempts ran, whatever their result; 3, 4 and 125 come from the guard
 and stop the loop (3: it asks for an approval, 4: denied, 125: it did not start); 4 is also a missing tool, a base URL
-outside the scope or a failed `sandbox.py reset`; 5 is bad state. When the run has a sandbox, a flow above `observe` is
-reset between attempts, so every attempt starts from the same state; without a sandbox the attempts share state and the
-reproduction count means less. Afterwards `flows.py set --status passed|failed --result "..."` records the outcome.
+outside the scope or a failed `sandbox.py reset`; 5 is bad state. The attempts of a flow above `observe` share the sandbox's
+state, and `test` warns "attempts share state": the reproduction count means less, and nothing resets the sandbox by itself.
+`--attempts N --reset-between` runs `sandbox.py reset` before every attempt after the first so each starts from the same state;
+the reset removes every tool container of the run (the orchestrator owns them), so it needs a run in which no scanner is
+running (while a heavy scanner holds `scanner.lock` it refuses with exit 4, names the holder and changes nothing; otherwise it holds the lock itself from before the first reset to the last attempt, released on every exit path, so a scanner cannot start meanwhile), and it needs a sandbox (without one it says so and the attempts share state). Afterwards `flows.py set --status passed|failed --result "..."` records the outcome.

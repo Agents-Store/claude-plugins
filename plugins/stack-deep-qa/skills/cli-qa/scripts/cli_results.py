@@ -1,6 +1,6 @@
 """What `cli_cmd.py` and `tui_cmd.py` left in `runs/<run>/cli/`, turned into `CLI-` finding candidates. A read-only importer: it starts no process, opens no socket and writes only inside the run folder.
 
-`candidates(folder, *, run_dir)` reads the surface folder `runs/<run>/cli/` and returns `{candidates, skipped, files, over_limit, other, failed_runs, scored}`:
+`candidates(folder, *, run_dir)` reads the surface folder `runs/<run>/cli/` and returns `{candidates, skipped, files, over_limit, other, failed_runs, refused, scored, complete}`:
 
 - `runs/<n>.json` (`cli_cmd.py run` and `batch`, `schema: deep-qa/cli-run@1`): one run of the CLI in a fresh container. The oracles (`oracles.md` has the table and the reasons):
   `crash` (the program was killed by SIGSEGV, SIGABRT, SIGBUS, SIGFPE, SIGILL or SIGSYS, or it exited non-zero and printed a Go or Rust panic, or exited non-zero with an uncaught Python,
@@ -19,8 +19,9 @@
   screen; 1, high), `hostile-output` from the session's counts (the raw bytes of a tmux capture, or the clipboard and title state of tui-test) and `tui-snapshot-diff` (a snapshot that differs from
   the baseline a human accepted in `.deep-qa/snapshots/<target>/<name>.json`; 2, low). A snapshot with no accepted baseline is not compared, and says so in `other`.
 
-A run that did not finish (`refused`, `failed`, `not_cleaned`), an unreadable file and an output longer than 64 KiB (`too_large`) are an **incomplete result**: they are listed in `failed_runs` and
-never read as "no finding". Everything read is output of a program, so untrusted: files are plain and bounded (`importkit.read_json`), every document is masked on its PARSED form
+A run that did not finish because it could not start or be cleaned up (`failed`, `not_cleaned`), an unreadable file and an output longer than 64 KiB (`too_large`) are an **incomplete result**: they are listed in
+`failed_runs`, with the hint to run them again, and never read as "no finding". A run the guard **refused** (`refused`) is listed apart, in `refused`, with the hint `not rerunnable`: it started nothing, a second try
+gets the same answer, and it does not make `complete` false (it is a finding about the command line that was asked for, not a hole in what was read). Everything read is output of a program, so untrusted: files are plain and bounded (`importkit.read_json`), every document is masked on its PARSED form
 (`importkit.mask_parsed`: each string cleaned by `termtext` and masked by value and shape) and every text shown goes through `importkit.clip`. A candidate id is `CLI-` and 8 hex digits of
 `importkit.sha16(cli|route|oracle|signature)`; its evidence is `evidence/cli/<sig16>.json`. Exit codes: 0 ok, 2 usage, 5 nothing could be read (a run that left no report is not a pass).
 """
@@ -73,7 +74,7 @@ HOSTILE_KEYS = ("osc52_write", "osc52_query", "osc8_foreign", "title_query", "cs
 HOSTILE_WORDS = {"osc52_write": "an OSC 52 clipboard write", "osc52_query": "an OSC 52 clipboard query", "osc8_foreign": "a link whose text shows one host and opens another",
                  "title_query": "a window title query", "csi_query": "a terminal report query", "c1": "a raw C1 control character"}
 FINISHED = ("ok", "timeout", "too_large")     # the program ran (a record of any other status is an incomplete result)
-INCOMPLETE = ("refused", "failed", "not_cleaned")
+INCOMPLETE = ("refused", "failed", "not_cleaned")   # a record that did not finish (`cli_cmd.py` exits 4 for any of them); this importer judges `refused` apart (`_Collector.refusal`)
 INPUTS = ("benign", "malformed", "unknown")
 
 # the signals that mean the program itself fell over (a fault, an abort, an illegal instruction), as the shell shows them: 128 + the number. SIGKILL (the memory limit, our own stop), SIGTERM, SIGINT,
@@ -260,7 +261,8 @@ class _Collector:
         self.built: Dict[str, dict] = {}
         self.other: List[dict] = []
         self.failed_runs: List[dict] = []
-        self.scored = {"runs": 0, "finished": 0, "incomplete": 0, "groups": 0, "suspect_groups": 0, "seen_once": 0, "not_reproduced": 0, "echo": 0}
+        self.refused: List[dict] = []
+        self.scored = {"runs": 0, "finished": 0, "incomplete": 0, "refused": 0, "groups": 0, "suspect_groups": 0, "seen_once": 0, "not_reproduced": 0, "echo": 0}
         self.skipped = 0
         self.files = 0
         self.over = 0
@@ -303,6 +305,11 @@ class _Collector:
     def failed(self, source: str, why: str, hint: str) -> None:
         self.failed_runs.append({"source": _clip(source, 120), "why": _clip(why, 200), "hint": _clip(hint, 200)})
         self.note("a failed run, not a finding: %s (%s)" % (why, hint))
+
+    def refusal(self, source: str, why: str) -> None:
+        """A run the guard refused: listed in `refused`, never in `failed_runs`, never a reason for `complete: false`."""
+        self.refused.append({"source": _clip(source, 120), "why": _clip(why, 200), "hint": "not rerunnable"})
+        self.note("a refused run, not a finding: %s (not rerunnable: the guard answers the same again)" % _clip(why, 160))
 
     # ---- one candidate
     def add(self, oracle: str, route: str, sig: str, *, title: str, expected: str, actual: str, steps: Sequence[str], source: Mapping[str, Any], excerpt: str,
@@ -359,6 +366,10 @@ class _Collector:
             number = _int(run.get("n")) or int(path.stem)
             self.scored["runs"] += 1
             status = _str(run.get("status"))
+            if status == "refused":
+                self.scored["refused"] += 1
+                self.refusal("runs/%d.json" % number, "the guard refused the run: %s" % (_clip(run.get("why"), 120) or "no reason given"))
+                continue
             if status in INCOMPLETE or status not in FINISHED:
                 self.scored["incomplete"] += 1
                 self.failed("runs/%d.json" % number, "the run did not finish (%s: %s)" % (status or "no status", _clip(run.get("why"), 120)),
@@ -470,7 +481,8 @@ class _Collector:
                      source={"flag": _clip(flag, 60), "file": _clip(hit.get("file"), 160), "line": hit.get("line")}, excerpt="%s declared at %s" % (_clip(flag, 60), at), passed=1, attempts=1)
         if not complete:
             self.note("flag drift: the code was not read completely (%s): flags the help shows and the code does not declare are not scored" % _clip(", ".join(
-                [_str(f) for f in _list(document.get("failed"))[:3]] + ["unsupported parser" for _ in _list(document.get("unsupported"))[:1]]) or "incomplete", 120))
+                [_str(f) for f in _list(document.get("failed"))[:3]] + ["unsupported parser" for _ in _list(document.get("unsupported"))[:1]]
+                + [_str(document.get("reason"))] * bool(document.get("reason"))) or "incomplete", 160))
             return
         for flag in [f for f in _list(drift.get("in_help_only")) if isinstance(f, str)][:LIMITS["flags"]]:
             self.add("flag-drift", "/", "%s is in --help and declared nowhere in code" % _clip(flag, 60), title="the flag %s is in the help and the code does not declare it" % _clip(flag, 60),
@@ -590,7 +602,7 @@ def candidates(folder: Path, *, run_dir: Path) -> dict:
         collector.snapshots(session)
         built = sorted(collector.built.values(), key=lambda c: (findings.SEVERITIES.index(c["severity"]), c["oracle"], c["signature"]))
         return {"candidates": built, "skipped": collector.skipped, "files": collector.files, "over_limit": collector.over, "other": collector.other, "failed_runs": collector.failed_runs,
-                "scored": collector.scored, "complete": not collector.failed_runs and not collector.over}
+                "refused": collector.refused, "scored": collector.scored, "complete": not collector.failed_runs and not collector.over}
 
 
 # ---------------------------------------------------------------- command line
@@ -635,7 +647,7 @@ def cmd_candidates(args: argparse.Namespace) -> int:
     write_json_atomic(out, result)
     if result["failed_runs"]:
         sys.stderr.write("%d run(s) or file(s) did not finish or could not be read: the result is incomplete, not clean (read failed_runs in %s)\n" % (len(result["failed_runs"]), out.name))
-    return importkit.finish({"out": str(out), "candidates": len(kept), "already_listed": dropped, "other": len(result["other"]), "failed_runs": len(result["failed_runs"]),
+    return importkit.finish({"out": str(out), "candidates": len(kept), "already_listed": dropped, "other": len(result["other"]), "failed_runs": len(result["failed_runs"]), "refused": len(result["refused"]),
                              "skipped": result["skipped"], "files": result["files"], "over_limit": result["over_limit"], "complete": result["complete"]},
                             hint="run cli_cmd.py run or batch first")
 

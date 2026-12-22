@@ -58,7 +58,7 @@ The plugin drafts `scope.yml` from the surfaces found; the human edits it and sa
 
 An ephemeral Docker Compose project for the target (`sandbox.py up --run "$RUN"`; `ports` prints where each
 service answers, `reset` rebuilds it between attempts and `down` removes it), or the URL the human gave. Never a
-shared dev database or a production database. Sessions and databases are reset between flows. Ports are
+shared dev database or a production database. Sessions and databases are reset between flows, not between the attempts of one flow, unless `pw_project.py test --reset-between` asks for it (the reset removes every tool container of the run). Ports are
 published as `127.0.0.1::PORT` and the run removes only what it created.
 
 When the engine is not on this machine, the whole run moves to a leased Docker host: the environment, the execution and the verification run there through `remote.py exec` (the steps RS1 to RS6 of the orchestrator), the run is pulled back before the report, and this server opens no port ([remote](remote.md)).
@@ -82,10 +82,13 @@ The surface skills run the flows under the roles in `scope.yml`. Every action ab
 through `qa_guard.py run`; actions outside it (browser, device, bot) are counted with
 `ledger append --event actions`. Evidence goes under `evidence/` of the run.
 
+**One heavy scanner per run.** ZAP, Nuclei, Schemathesis, CATS and dalfox (and `dast_cmd.py replay` when it starts one of them) take an exclusive lock on `runs/<run>/scanner.lock` for the whole of their run, on every route, the sandbox included. A second heavy scanner of the same run exits 4 with `another scanner (zap, started 17:05) holds this run; wait or stop it` and starts nothing, so the explorers run them one after the other. The lock is the kernel's (`flock`): it is per run, so two runs on one machine can scan in parallel, a wrapper killed by any signal frees it, and a leftover file with no live lock is not a holder. Hurl, the role matrix and `curl` are light and never take it; a heavy scanner and a role run on one key share that key's rate limit, so read the share of `429` answers before you raise a rate. A dry run takes no lock.
+
 ## 7. Verification
 
 A finding is accepted after it reproduces from a clean state at least 2 times out of 3 and after an
 independent look at its evidence. Static-tool findings count at 1. See [findings-format](findings-format.md).
+The verification of a web flow above `observe` runs `pw_project.py test --attempts 3 --reset-between` (the reset is what makes the state clean), so it runs when no heavy scanner of the run is running (it holds the run's `scanner.lock` for the whole series, so none can start meanwhile): on the refusal (exit 4) the verifier waits for the scanner to end, or reports that it could not verify from a clean state, and never verifies without the reset.
 Where subagents exist, a separate verifier without access to the explorer's reasoning does the second
 look; elsewhere the same agent re-reads the evidence in a second pass.
 

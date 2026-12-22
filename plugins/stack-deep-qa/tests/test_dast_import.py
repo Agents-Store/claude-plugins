@@ -316,10 +316,10 @@ class PlanNotes(Project):
         self.put(source=LIVE / "replay-passive.json")
         self.assertEqual(self.notes(), ["warning: Unrecognised active scan rule ID for job activeScan : 10038"])
         with secrets_scrub.active(self.root):
-            self.assertEqual(dast_cmd.zap_plan_reasons(self.folder, "10038"), [])             # the replay still counts as completed
-            self.assertEqual(len(dast_cmd.zap_plan_reasons(self.folder, "40014")), 1)         # a warning about another rule does not
-            self.assertTrue(dast_cmd._zap_unknown_rule_warned(self.folder, "10038"))
-            self.assertFalse(dast_cmd._zap_unknown_rule_warned(self.folder, "40014"))
+            # plan 6, T4 (gap 83): a passive rule is replayed with a passive plan now, so this warning means the replay did not run the rule
+            self.assertEqual(len(dast_cmd.zap_plan_reasons(self.folder, "10038")), 1)
+            self.assertIn("does not know rule 10038 as an active scan rule", dast_cmd.zap_plan_reasons(self.folder, "10038")[0])
+            self.assertIn("warned in its plan", dast_cmd.zap_plan_reasons(self.folder, "40014")[0])           # a warning about another rule says what it is
 
     def test_a_report_without_notes_or_without_a_report_has_none(self):
         self.put()
@@ -536,6 +536,34 @@ class CommandLine(Project):
         cid = listed["candidates"][0]["id"]
         self.assertEqual(findings.find_candidate(self.run_dir, cid)["id"], cid)
         self.assertNotIn(TOKEN, out.read_text())
+
+    def test_the_summary_repeats_a_cut_scan_and_says_nothing_of_a_folder_without_a_status(self):          # plan 6, T4 (63)
+        self.put()
+        done = self.cli("candidates", "--run", RUN, "--tool", "zap", "--dir", str(self.folder))
+        self.assertNotIn("complete", json.loads(done.stdout))                      # an older run folder has no scan status: nothing is claimed
+        state = {"schema": "deep-qa/scan-status@1", "complete": False, "cut_by": "max-minutes", "phases_timed": 4,
+                 "cut": [{"phase": "active", "used_minutes": 21.0, "cap_minutes": 21}]}
+        (self.folder / "scan-status.json").write_text(json.dumps(state))
+        done = self.cli("candidates", "--run", RUN, "--tool", "zap", "--dir", str(self.folder))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        summary = json.loads(done.stdout)
+        self.assertEqual((summary["complete"], summary["cut_by"]), (False, "max-minutes"))
+        self.assertEqual(summary["cut"], state["cut"])
+        self.assertIn("not complete", done.stderr)
+        listed = json.loads((self.run_dir / "candidates" / "dast-zap.json").read_text())
+        self.assertEqual(listed["scan"]["complete"], False)
+        (self.folder / "scan-status.json").write_text(json.dumps({**state, "complete": True, "cut_by": None, "cut": []}))
+        done = self.cli("candidates", "--run", RUN, "--tool", "zap", "--dir", str(self.folder))
+        self.assertEqual((json.loads(done.stdout)["complete"], "not complete" in done.stderr), (True, False))
+        (self.folder / "scan-status.json").write_text(json.dumps({**state, "complete": None, "cut_by": None, "cut": [], "unverified": "no job time in the log"}))
+        done = self.cli("candidates", "--run", RUN, "--tool", "zap", "--dir", str(self.folder))
+        summary = json.loads(done.stdout)                                           # not proven is repeated as it is, never as a pass
+        self.assertEqual((summary["complete"], summary["unverified"]), (None, "no job time in the log"))
+        self.assertIn("not verified", done.stderr)
+        (self.folder / "scan-status.json").write_text("{not json")                  # a damaged status is not trusted and not fatal
+        done = self.cli("candidates", "--run", RUN, "--tool", "zap", "--dir", str(self.folder))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertNotIn("complete", json.loads(done.stdout))
 
     def test_a_relative_folder_and_a_confined_out(self):
         self.put()

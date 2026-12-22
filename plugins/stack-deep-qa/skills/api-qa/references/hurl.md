@@ -7,7 +7,7 @@ Hurl 8.1.0 (tag `8.1.0` of `Orange-OpenSource/hurl`, pinned in `tools.lock.json`
 python3 "${CLAUDE_SKILL_DIR}/scripts/api_cmd.py" --root "$ROOT" hurl --run "$RUN" --target "$BASE" --file flows/orders.hurl --file flows/refunds.hurl --role alice
 ```
 
-The guard class follows the methods in the files: `observe` for GET, HEAD and OPTIONS only, otherwise `mutate` (TRACE too: it is allowed only so that a replay can send the TRACE request that made a Schemathesis check fail; CONNECT and every other method stay refused). The target must be
+The guard class follows the methods in the files: `observe` for GET, HEAD and OPTIONS only, otherwise `mutate` (TRACE too: it is allowed only so that a replay can send the TRACE request that made a Schemathesis check fail; CONNECT and every other method stay refused; a write that you send by hand over a plain client, such as `curl -X PUT` or `http POST`, needs `mutate` too). The target must be
 a plain http(s) origin. A port of the run's sandbox joins the run's forwarder network. Any other host must be one the guard allows for the
 files' class (a host that is in the scope, or a third-party origin of the scope for `observe` reads only: the guard allows nothing else on it): the run starts its egress proxy for that `host:port`,
 the container joins `qa-<run>_egress_in` and Hurl gets `--proxy http://qa-<run>-egress:3128`. Hurl never gets the `bridge` network, and a

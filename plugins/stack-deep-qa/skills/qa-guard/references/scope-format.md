@@ -79,6 +79,10 @@ roles:
     secret: ${QA_ADMIN_PASSWORD}
   - name: api-user
     token: ${QA_USER_TOKEN}
+  - name: alice
+    email: ${QA_ALICE_EMAIL}
+    password: ${QA_ALICE_PASSWORD}
+    token: ${QA_ALICE_TOKEN}
 ```
 
 ## Keys
@@ -96,6 +100,8 @@ roles:
 A role may carry `token: ${VAR}`, a bearer token that `mcp_cmd.py` and `mcp_probe.py` present to an http MCP target with `--role NAME` (the value is read from the environment of the process that runs the
 command and is never a word of a command line, host or container; [mcp-qa](../../mcp-qa/SKILL.md)). The server's own OAuth flow is not reached: the token is one the human obtained.
 
+A role may carry any other keys as `${VAR}` references (`email`, `password`, `otp`): the scope format does not interpret them. `api_cmd.py login --fields email,password` sends the keys it is told to as a JSON login body, and the token the app answers with is stored for the variable the role's `token:` names, when the environment does not set it ([api-qa](../../api-qa/SKILL.md)).
+
 Credentials are never literal values: a role value that is not `${NAME}` makes the scope invalid.
 `scope show` prints the references, never the values they resolve to.
 
@@ -108,7 +114,7 @@ A target has these keys, and no others:
 | `match` | what the target covers; may contain `${VAR}`, resolved from the environment (an unset variable drops the target) |
 | `env` | `local`, `staging` or `production`; `local` is read from the address: a loopback, private (RFC 1918, link-local, unique-local) or reserved-name (`.test`, `.example`, `.invalid`, `.localhost`, `.local`, `.internal`, `.home.arpa`, and the one bare name `deep-qa-canary`, below) match, or a prefix kind, otherwise the target is dropped and the scope is invalid; the cloud metadata addresses `169.254.169.254` and `fd00:ec2::254`, and a CIDR that contains one, are never local |
 | `classes` | non-empty list of the classes the target allows |
-| `rate` | optional `{rps, burst}`: tokens per second and bucket size; default `2` and `5` |
+| `rate` | optional `{rps, burst}`: tokens per second and bucket size; default `2` and `5`. `scope draft` writes `rate: {rps: 5, burst: 10}` on every `local` `host` and `url` target (see below) |
 | `ownership` | optional `{method, token}`; method `well-known` or `dns`, token at least 8 characters |
 | `platform` | `app` targets only, optional: `android` or `ios` |
 | `backends` | `app` targets only, optional: the origins the app talks to (`scheme://host[:port]`, nothing else, kept without a trailing slash; `${VAR}` allowed). Each must be covered by a `host` target of the scope (any scheme and port of that host) or share the scheme, host and port of a `url` target, else the app target is dropped and the scope is invalid |
@@ -120,13 +126,17 @@ A target has these keys, and no others:
 | `port` | `mcp` targets with `transport: http` only, required: the port the service listens on inside the sandbox, 1 to 65535 |
 | `path` | `mcp` targets with `transport: http` only: the URL path of the endpoint, default `/mcp` |
 
+**The drafted rate.** At the default of 2 requests a second and a burst of 5 a scanner run on a sandbox is slow, and the sandbox is the project's own copy, so `scope draft` writes `rate: {rps: 5, burst: 10}` on every `env: local` `host` and `url` target (the host targets for a web or API surface and the loopback target of an Android surface; an `app`, `bot`, `mcp` or `cli` target gets none). The number is provisional. The owner's ceiling for a sandbox is **10 requests a second**: raise `rps` up to 10 for a sandbox that can take it, and read the share of `429` answers in the API results before you do (an app with a limit per key answers more of them as the rate grows; a scanner and a role run on one key share that key's limit). The header of the draft says this too. A target without a `rate` keeps `2` and `5`, and the doctor's `scope_rate` row names a `local` target that has none. The rate belongs to the target, not to the draft: a human who changes `env` to `staging` or `production` must also lower the rate to `2` or less, and a staging or production host is never drafted with a rate above the default. `scope confirm` re-reads `env` and the rate with the rest of the file.
+
+Every scanner derives its own pace flag from the target's rate through `common.pace_for`, so the number in its command line is the guard's bucket for that target: 2 a second is ZAP's `reqsPerSec=2` (two threads), Nuclei's `-rl 2` and Schemathesis's `--rate-limit 120/m`.
+
 A draft that detects an MCP endpoint served by a route of a web app writes `transport: http`, the route's `path`, and `service: CHANGE-ME` and `port: CHANGE-ME` (a dynamic route folder becomes a `CHANGE-ME` path segment). `CHANGE-ME` in `service`, `port` or `path` is refused by name (`port still holds CHANGE-ME`), so the scope stays invalid until a human fills it in.
 
 ## Kinds and matching
 
 The guard judges the host a client would really reach. A target string is normalised first: host
 in lower case, a trailing dot dropped, IDNA converted, IPv4-mapped IPv6 unwrapped. It is refused
-(`target-unparseable`) when it holds a backslash, whitespace or a control character, a path with
+(`target-unparseable`; the decision carries a `detail` that names the cause) when it holds a backslash, whitespace or a control character, a path with
 dot segments, encoded separators, a `;` or an encoded percent sign (`%25`), or a numeric host that is not a plain IP address. Userinfo
 (`https://good.example.test@evil.example.test`) is ignored when choosing the host.
 
@@ -134,7 +144,7 @@ dot segments, encoded separators, a `;` or an encoded percent sign (`%25`), or a
   continue it at a `/` boundary (`/api` covers `/api/orders`, not `/apix`). No query, fragment or
   credentials in the match.
 - `host`: the exact host name, any scheme and port; `*.example.test` covers subdomains only, never
-  the bare domain and never an IP address.
+  the bare domain and never an IP address. The IPv6 loopback is a host target too: `match: "::1"` (or `"[::1]"`) covers `http://[::1]:8080/` and every other port.
 - `cidr`: IP literals inside the range (IPv4 or IPv6).
 - `app`, `bot`, `mcp`, `cli`: written as `app:com.example.shop`, `bot:@shopbot`, `mcp:name`,
   `cli:name` in a target argument; a bot name starts with `@` and compares without case. For an `app` the

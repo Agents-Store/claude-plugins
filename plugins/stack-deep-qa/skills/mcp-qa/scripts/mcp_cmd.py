@@ -11,7 +11,7 @@
 
 `runs/<run>/mcp/endpoint.json` is `{url, transport, container}`: the URL the tools are given and the container whose namespace they join.
 
-`--role NAME` (`inventory`, `call`, and `mcp_probe.py run`; an http target only) presents the bearer token of the scope role NAME (`token: ${VAR}`). The Inspector's own `--header` is a word of its
+`--role NAME` (`inventory`, `call`, `conformance`, and `mcp_probe.py run`; an http target only) presents the bearer token of the scope role NAME (`token: ${VAR}`). The Inspector's own `--header` is a word of its
 command line, which every process of the machine can read, so the token never goes there: `role_session` starts `header_proxy.py` in `python-slim` as `qa-<run>-authproxy` in the endpoint's namespace
 (`docker run -e VAR`, the name only; Docker takes the value from the environment of the guard child), points the Inspector at its loopback port (`Ctx.call_url`) and removes it when the command ends.
 Exit 2 for a stdio target, a role the scope lacks, a role with no `token`, a variable that is not set and a value that cannot be a bearer token (the message names the role and the variable, never the value).
@@ -1086,15 +1086,33 @@ def _count_checks(folder: Path) -> int:
     return total
 
 
+NEEDS_CREDENTIAL = "the endpoint needs a credential: pass --role"
+
+
 def cmd_conformance(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     ctx = _prepare(args, root, environ)
+    with role_session(ctx):                                  # `--role`: the header forwarder stands for the length of the suite and is removed after it
+        return _conformance(args, ctx)
+
+
+def _conformance(args: argparse.Namespace, ctx: Ctx) -> int:
     assert ctx.endpoint is not None
+    root = ctx.root
     run_dir = ctx.run_dir
     requirements = args.requirements
     try:
-        words = conformance_argv(ctx.endpoint.url, requirements, args.scenario)
+        words = conformance_argv(ctx.call_url, requirements, args.scenario)       # the endpoint's own URL, or the forwarder's when a role is bound: the suite sends the token without holding it
     except ValueError as exc:
         raise Stop(2, str(exc))
+    if not ctx.dry and ctx.role is None and ctx.endpoint.transport == "http":
+        started = time.monotonic()
+        first = run_inspector(ctx, inspector_argv(ctx.call_url, "initialize", era=era_of(requirements)), era=era_of(requirements), method="initialize")
+        if first.status == "auth":                           # a 401 on `initialize`: every check would be the suite's, not the server's, so the suite does not run
+            cmdkit.ledger_note(root, ctx.run_id, {"scanner": CONFORMANCE, "status": "failed", "exit": first.exit, "results": 0, "seconds": round(time.monotonic() - started, 3),
+                                                   "error": NEEDS_CREDENTIAL}, surface=SURFACE)
+            sys.stdout.write(json.dumps({"tool": CONFORMANCE, "status": "not_run", "reason": NEEDS_CREDENTIAL, "call": first.n}) + "\n")
+            warn(NEEDS_CREDENTIAL)
+            return 4
     base = ctx.surface_dir / "conformance"
     base.mkdir(parents=True, exist_ok=True)
     number, folder = cmdkit.out_dir(base, create=not ctx.dry)
@@ -1115,7 +1133,7 @@ def cmd_conformance(args: argparse.Namespace, root: Path, environ: Mapping[str, 
     if known is not None and era_of(requirements) != known["era"]:
         warn("the inventory found the %s era (%s); a run under %s can only be scored if the server speaks both" % (known["era"], known["protocol_version"], requirements))
     document = {"schema": INVOCATION_SCHEMA, "tool": CONFORMANCE, "requirements": requirements, "scenario": args.scenario, "era": era_of(requirements),
-                "transport": ctx.endpoint.transport, "bridged": ctx.endpoint.transport == "stdio"}
+                "transport": ctx.endpoint.transport, "bridged": ctx.endpoint.transport == "stdio", "role": ctx.role}
     write_json_atomic(folder / "invocation.json", document)
     _image_missing(ctx, provision.NODE_IMAGE)
     tool_label = "node-" + CONFORMANCE
@@ -1171,7 +1189,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--cursor")
     p.set_defaults(func=cmd_call)
     p = sub.add_parser("conformance", help="run the official suite against the endpoint (active-scan)", allow_abbrev=False)
-    common_args(p)
+    common_args(p, role=True)
     p.add_argument("--target", metavar="mcp:NAME", help="the mcp target (default: the only one of the scope)")
     p.add_argument("--requirements", required=True, choices=REQUIREMENTS, help="the requirement set, which also fixes the wire")
     p.add_argument("--scenario", help="refused: the suite does not take one scenario together with a requirement set (kept so that the refusal has a name)")

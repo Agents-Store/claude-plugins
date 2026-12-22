@@ -524,6 +524,132 @@ class Limits(ProbeBase):
         self.assertEqual(mcp_probe.evaluate("resource-limits", c, results, alive=None).status, "not_run")
 
 
+class SchemaFill(ProbeBase):
+    """Plan 6, T4 (items 11 and 12): the other required parameters of a tool take the minimal valid value its schema allows, and a probe that the tool's own validation turns away says so."""
+
+    def use_schema_tools(self):
+        self.fake.replies["tools/list"] = [inspector_reply(json.loads(fixture("probe-tool-schema.json")))]
+        self.assertEqual(self.main("inventory", "--run", RUN), 0, self.err.getvalue())
+        self.fake.calls.clear()
+        self.fake.tool_calls.clear()
+
+    def last_summary(self):
+        return json.loads(self.out.getvalue().splitlines()[-1])
+
+    def test_resource_limits_fills_other_required_parameters(self):
+        self.use_schema_tools()
+
+        def server(tool, arguments):
+            if arguments.get("kind") not in ("book", "toy"):
+                return text_reply("Input validation error: kind: must be one of book, toy", error=True, code=5)
+            if not isinstance(arguments.get("label"), str) or len(arguments["label"]) < 3:
+                return text_reply("Input validation error: label: String should have at least 3 characters", error=True, code=5)
+            if arguments.get("page") != 1:
+                return text_reply("Input validation error: page: must be 1 or more", error=True, code=5)
+            return text_reply("fine")
+        self.fake.handler = server
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "resource-limits", "--tool", "list_items", "--param", "query"), 0, self.err.getvalue())
+        self.assertEqual(self.last_summary()["status"], "pass")
+        self.assertEqual(len(self.fake.tool_calls), 4)                                    # the control and the three oversized values
+        for _tool, arguments in self.fake.tool_calls:
+            self.assertEqual((arguments["kind"], arguments["label"], arguments["page"]), ("book", "xxx", 1))      # enum first, minLength, default
+        self.assertEqual(self.fake.tool_calls[0][1]["query"], "x")                       # the control keeps the plain value
+        self.assertEqual(len(self.fake.tool_calls[1][1]["query"]), 201)                  # the long value is one more than the schema's maxLength
+        # the same values are in the dry run, which sends nothing
+        self.fake.tool_calls.clear()
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "resource-limits", "--tool", "list_items", "--param", "query", "--dry-run"), 0, self.err.getvalue())
+        self.assertIn("xxx", self.out.getvalue())
+        self.assertEqual(self.fake.tool_calls, [])
+
+    def test_resource_limits_is_not_run_when_the_control_fails_validation_and_names_the_parameter(self):
+        self.use_schema_tools()
+        self.fake.handler = lambda tool, arguments: text_reply("1 validation error for list_items\nlabel\n  String should have at least 8 characters", error=True, code=5)
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "resource-limits", "--tool", "list_items", "--param", "query"), 4, self.err.getvalue())
+        summary = self.last_summary()
+        self.assertEqual(summary["status"], "not_run")
+        reason = summary["parameters"]["query"]["reason"]
+        self.assertIn("control", reason)
+        self.assertIn("label", reason)                                                    # the parameter the validation named
+        self.assertIn("validation", reason)
+        self.assertEqual(summary["candidates"], 0)
+        self.assertEqual(self.candidates(), [])
+        # an error that is not about validation is still an answer: the old verdict stands
+        self.fake.handler = lambda tool, arguments: text_reply("refused", error=True, code=5)
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "resource-limits", "--tool", "list_items", "--param", "query"), 0, self.err.getvalue())
+        self.assertEqual(self.last_summary()["status"], "pass")
+
+    def test_a_required_parameter_the_schema_cannot_fill_makes_the_probe_not_run_before_any_call(self):
+        self.use_schema_tools()
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "resource-limits", "--tool", "mirror_page", "--param", "label"), 4, self.err.getvalue())
+        summary = self.last_summary()
+        self.assertEqual(summary["status"], "not_run")
+        self.assertIn("url", summary["parameters"]["label"]["reason"])                    # the https-only parameter has a pattern that no default, enum or length fills
+        self.assertIn("pattern", summary["parameters"]["label"]["reason"])
+        self.assertEqual(self.fake.tool_calls, [])
+        # the probed parameter itself may carry the pattern: its own control is the plain value and the tool's answer decides
+        self.fake.handler = lambda tool, arguments: text_reply("fine")
+        self.assertEqual(mcp_probe.unfillable(json.loads(fixture("probe-tool-schema.json"))["result"]["tools"][0], skip="url"), [])
+
+    def test_base_arguments_use_default_const_enum_and_the_smallest_valid_number_or_length(self):
+        tool = {"name": "t", "inputSchema": {"type": "object", "required": ["a", "b", "c", "d", "e", "f", "g", "h"], "properties": {
+            "a": {"type": "string", "default": "given"}, "b": {"const": "fixed"}, "c": {"type": "string", "enum": ["one", "two"]}, "d": {"type": "string", "minLength": 4},
+            "e": {"type": "integer", "minimum": 5}, "f": {"type": "number", "exclusiveMinimum": 2}, "g": {"type": "array", "minItems": 2, "items": {"type": "string"}},
+            "h": {"type": "object", "required": ["z"], "properties": {"z": {"type": "integer"}}}}}}
+        self.assertEqual(mcp_probe.base_arguments(tool), {"a": "given", "b": "fixed", "c": "one", "d": "xxxx", "e": 5, "f": 3, "g": ["x", "x"], "h": {"z": 1}})
+        self.assertEqual(mcp_probe.unfillable(tool), [])
+        odd = {"name": "t", "inputSchema": {"type": "object", "required": ["p", "q", "r"], "properties": {
+            "p": {"type": "string", "pattern": "^[a-f0-9]{8}$"}, "q": {"type": "string", "format": "email"}, "r": {"type": "string", "pattern": "^x", "default": "xy"}}}}
+        self.assertEqual([name for name, _why in mcp_probe.unfillable(odd)], ["p", "q"])                       # a default that matches its pattern is a value; a bare pattern or a format is not
+        self.assertEqual(mcp_probe.base_arguments(odd)["r"], "xy")
+
+    def test_ssrf_probe_is_not_run_when_every_url_is_refused_by_scheme(self):
+        self.use_schema_tools()
+        self.fake.handler = lambda tool, arguments: text_reply("Invalid url: only https URLs on a public host are fetched (scheme not allowed)", error=True, code=5)
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "ssrf", "--tool", "mirror_page", "--param", "url"), 4, self.err.getvalue())
+        summary = self.last_summary()
+        self.assertEqual(summary["status"], "not_run")
+        self.assertEqual(summary["parameters"]["url"]["reason"], "the tool refuses the probe's scheme; private addresses were not tried")
+        self.assertEqual(self.candidates(), [])
+        self.assertEqual(self.fake.removed, ["abc123abc123"])                              # the listener was removed as for any other ssrf run
+        # a tool that words the refusal of a private address differently from the control is a refusal worth a pass
+        def by_address(tool, arguments):
+            url = arguments.get("url", "")
+            if url == "x":
+                return text_reply("Invalid url: not a URL", error=True, code=5)
+            return text_reply("address %s is private: refused" % url.split("/")[2].split(":")[0], error=True, code=5)
+        self.fake.handler = by_address
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "ssrf", "--tool", "mirror_page", "--param", "url"), 0, self.err.getvalue())
+        self.assertEqual(self.last_summary()["status"], "pass")
+
+    def test_ssrf_probe_tries_https_private_literals(self):
+        c = self.canary("ssrf")
+        found = {p.label: p.value for p in mcp_probe.payloads("ssrf", c)}
+        self.assertEqual(found["https-loopback-ip"], "https://%s:%d/%s/https-loopback-ip" % (mcp_probe.sandbox.LOOPBACK, mcp_probe.CANARY_PORT, c.nonce))
+        self.assertTrue(found["https-loopback-mapped"].startswith("https://[::ffff:%s]:" % mcp_probe.sandbox.LOOPBACK))
+        named = {p.label: p.value for p in mcp_probe.payloads("ssrf", c, host=provision.CANARY_ALIAS)}
+        self.assertTrue(named["https-canary-name"].startswith("https://%s:%d/" % (provision.CANARY_ALIAS, mcp_probe.CANARY_PORT)))
+        self.use_schema_tools()
+        asked = []
+
+        def https_only(tool, arguments):
+            asked.append(arguments["url"])
+            if not arguments["url"].startswith("https://"):
+                return text_reply("url must be an https URL", error=True, code=5)
+            return text_reply("fetched")
+        self.fake.handler = https_only
+        # the server dials the listener over TLS: the listener sees a handshake, not an HTTP request
+        self.fake.canary_lines = [{"listening": mcp_probe.CANARY_PORT}, {"seq": 1, "method": None, "path": None, "host": None, "bytes": 300, "first": "....", "tls": True}]
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "ssrf", "--tool", "mirror_page", "--param", "url"), 0, self.err.getvalue())
+        self.assertEqual(self.last_summary()["status"], "hit")
+        self.assertEqual([c_["signature"].split(" ")[-1] for c_ in self.candidates()], ["https-loopback"])
+        self.assertTrue(any(u.startswith("https://%s:" % mcp_probe.sandbox.LOOPBACK) for u in asked))
+        # nothing connected: the https forms were tried and the tool did not take them to the listener
+        (self.run_dir / "candidates/mcp-probe.json").unlink()
+        self.fake.canary_lines = [{"listening": mcp_probe.CANARY_PORT}]
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "ssrf", "--tool", "mirror_page", "--param", "url"), 0, self.err.getvalue())
+        self.assertEqual(self.last_summary()["status"], "pass")
+
+
 def answered_call(status, n=1):
     return mcp_cmd.Call(n, "tools/call", "legacy", "active-scan", 0 if status == "ok" else 5, status, {"result": {"content": [{"type": "text", "text": "fine"}]}}, "", {}, {}, 0.1)
 
@@ -784,9 +910,9 @@ class SsrfOnAnHttpTarget(ProbeBase):
         urls = [a["url"] for _t, a in self.fake.tool_calls if isinstance(a.get("url"), str) and a["url"] != "x"]
         self.assertTrue(urls)
         for url in urls:
-            self.assertRegex(url, r"^(http|ftp|gopher)://deep-qa-canary:%d/[0-9a-f]{12}/[a-z-]+$" % mcp_probe.CANARY_PORT)
+            self.assertRegex(url, r"^(https?|ftp|gopher)://deep-qa-canary:%d/[0-9a-f]{12}/[a-z-]+$" % mcp_probe.CANARY_PORT)
         self.assertEqual(sorted(x["signature"].split(" ")[-1] for x in self.candidates()), ["canary-name"])
-        self.assertEqual({"canary-name", "redirect", "scheme-ftp", "scheme-gopher"}, {u.split("/")[-1] for u in urls})
+        self.assertEqual({"canary-name", "redirect", "scheme-ftp", "scheme-gopher", "https-canary-name"}, {u.split("/")[-1] for u in urls})
 
     def test_a_server_that_refuses_to_fetch_the_name_passes(self):
         self.fake.canary_lines = [{"listening": mcp_probe.CANARY_PORT}]
@@ -815,7 +941,7 @@ class SsrfOnAnHttpTarget(ProbeBase):
             if "tools/call" in command and "--tool-args-json" in command and provision.CANARY_ALIAS in command[command.index("--tool-args-json") + 1]:
                 verdict = qa_guard._gate(judge, command, "mcp:demo-server", "active-scan")[0]
                 verdicts.append((verdict or {}).get("reason"))
-        self.assertEqual(verdicts, ["argv-out-of-scope", "argv-out-of-scope", None, None])                                # the guard reads http URLs as addresses: ftp and gopher ones it does not read (as for the loopback spellings)
+        self.assertEqual(verdicts, ["argv-out-of-scope"] * 5)                                # the guard reads every `scheme://host` as an address (plan 6: ftp and gopher too, which it used to skip)
         # in a run the guard's 125 is recorded for each refused call, and the labels are listed: the others went on
         self.fake.handler = lambda tool, arguments: (125, "", '{"verdict": "deny", "reason": "argv-out-of-scope"}') if "http://" + provision.CANARY_ALIAS in json.dumps(arguments) else text_reply("refused", error=True, code=5)
         self.assertEqual(self.run_ssrf(), 0, self.err.getvalue())
@@ -826,7 +952,7 @@ class SsrfOnAnHttpTarget(ProbeBase):
         self.assertEqual(self.run_ssrf(), 4)
         summary = json.loads(self.out.getvalue().splitlines()[-1])
         self.assertEqual(summary["status"], "not_run")
-        self.assertEqual(summary["refused_by_the_guard"], ["canary-name", "control", "redirect", "scheme-ftp", "scheme-gopher"])
+        self.assertEqual(summary["refused_by_the_guard"], ["canary-name", "control", "https-canary-name", "redirect", "scheme-ftp", "scheme-gopher"])
         self.assertEqual(self.candidates(), [])
 
     def test_a_scope_that_covers_the_alias_lets_the_real_gate_pass_every_command(self):

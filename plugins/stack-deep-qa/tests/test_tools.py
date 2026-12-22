@@ -33,6 +33,8 @@ BRIEF_TABLE = {
     # plan 5, task 6 (rulings PF-22 and PF-23): the names are the `bin` maps of the pinned packages; `tmux` and `tui-test` are `observe` like `adb`, their readers raise the class
     "inspector": "observe", "mcp-inspector": "observe", "mcpdo": "mutate", "conformance": "active-scan", "mcp-proxy": "mutate",
     "tui-test": "observe", "tmux": "observe", "bats": "mutate",
+    # plan 6, task 11 A3 T1 (gap 34): the HTTP clients; the floor is `observe`, `http_client_class` reads the method and the body
+    **{t: "observe" for t in ("curl", "wget", "http", "https", "xh", "xhs", "httpie")},
 }
 
 
@@ -565,7 +567,6 @@ class Tools(unittest.TestCase):
     def test_harmless_argvs_keep_their_class(self):
         for argv in (["setsid", "echo", "hi"], ["xargs", "wc", "-l"], ["find", ".", "-name", "*.py"],
                      ["ls", "nuclei-templates"], ["cat", "nmap-notes.txt"], ["echo", "run a scan later"],
-                     ["curl", "https://nmap.example.test/nuclei"], ["curl", "-u=https://nmap.example.test/", "x"],
                      ["su", "-c", "echo https://nmap.example.test/x"], ["tool", "--url=http://k6.example.test/"], []):
             self.assertIsNone(required_class(argv), argv)
         self.assertEqual(required_class(["nuclei", "-u", "https://nmap.example.test/"]), "active-scan")
@@ -1061,7 +1062,7 @@ print(json.dumps({"ran": ran, "failed": failed, "violations": violations}))
                          ["st", "cats"])
         self.assertEqual(command_names([]), [])
         self.assertEqual(tools.AMBIGUOUS_NAMES, frozenset(
-            ("st", "cats", "zap", "k6", "siege", "locust", "hydra", "shannon", "strix", "wrk", "vegeta", "emulator", "inspector", "conformance", "tmux", "bats")))
+            ("st", "cats", "zap", "k6", "siege", "locust", "hydra", "shannon", "strix", "wrk", "vegeta", "emulator", "inspector", "conformance", "tmux", "bats", "http", "https", "xh", "xhs", "httpie")))
 
     def test_ambiguous_names_are_all_in_the_table(self):
         self.assertTrue(tools.AMBIGUOUS_NAMES <= set(TOOL_MIN_CLASS))
@@ -1729,12 +1730,12 @@ class Plan5Classes(unittest.TestCase):
             self.assertEqual(TOOL_MIN_CLASS[name], cls, name)
             self.assertEqual(BRIEF_TABLE[name], cls, name)
         self.assertEqual(TOOL_MIN_CLASS, BRIEF_TABLE)
-        self.assertEqual(guard.ATTACK_TOOLS | guard.DEV_TOOLS, frozenset(TOOL_MIN_CLASS))
+        self.assertEqual(guard.ATTACK_TOOLS | guard.DEV_TOOLS | tools.HTTP_CLIENTS, frozenset(TOOL_MIN_CLASS))
         self.assertFalse(guard.ATTACK_TOOLS & guard.DEV_TOOLS)
         self.assertIn("conformance", guard.ATTACK_TOOLS)
         self.assertEqual(guard.DEV_TOOLS - guard.ATTACK_TOOLS, tools.DEV_TOOLS)
         self.assertTrue({"inspector", "mcp-inspector", "mcpdo", "mcp-proxy", "tui-test", "tmux", "bats"} <= guard.DEV_TOOLS)
-        self.assertEqual(guard.AMBIGUOUS_NAMES, tools.AMBIGUOUS_NAMES)
+        self.assertEqual(guard.AMBIGUOUS_NAMES | tools.HTTP_AMBIGUOUS, tools.AMBIGUOUS_NAMES)
         self.assertTrue({"inspector", "conformance", "tmux", "bats"} <= tools.AMBIGUOUS_NAMES)
         self.assertFalse({"mcp-proxy", "tui-test", "mcp-inspector", "mcpdo"} & tools.AMBIGUOUS_NAMES)         # the distinctive names count anywhere
         self.assertEqual(guard.PLAN5_NAMES if hasattr(guard, "PLAN5_NAMES") else guard._PLAN5_NAMES, tools.PLAN5_NAMES)
@@ -2367,3 +2368,296 @@ class SharedReads(unittest.TestCase):
                                ("x;" * 30 + "inspector --cli --method tools/call;" * 3, "mutate"), ("x;" * 30 + "nsc create;" * 3, "mutate")):
             self.assertEqual(required_class(["bash", "-c", text]), expected, text)
             self.assertEqual(required_class(["ssh", "h", text]), expected, text)
+
+
+# ---------------------------------------------------------------- plan 6, task 11 A3 T1: the method an HTTP client sends (gap 34, ruling D1)
+
+NOTES = "http://localhost:8080/notes/1"        # the demo notes API
+
+
+class HttpClients(unittest.TestCase):
+    """`curl`, `wget` and the httpie family are table tools with the floor `observe`; `http_client_class` reads the words after one and raises the class to `mutate` for a write method,
+    a body, a configuration file or anything it cannot read. The four httpie names are ordinary words: they count where a command starts."""
+
+    def curl(self, *words):
+        return required_class(["curl"] + list(words))
+
+    def test_the_table_rows_and_the_ambiguous_names(self):
+        for name in ("curl", "wget", "http", "https", "xh", "xhs", "httpie"):
+            self.assertEqual(TOOL_MIN_CLASS[name], "observe", name)
+            self.assertIn(name, tools.HTTP_CLIENTS)
+            self.assertNotIn(name, tools.DEV_TOOLS)                       # DEV_TOOLS is the hook's second set: the hook must not ask about a plain `curl`
+        for name in ("http", "https", "xh", "xhs", "httpie"):
+            self.assertIn(name, tools.AMBIGUOUS_NAMES)
+        for name in ("curl", "wget"):
+            self.assertNotIn(name, tools.AMBIGUOUS_NAMES)
+
+    def test_the_demo_lines_of_the_fixture_read_as_their_class(self):
+        import json as _json
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "guard", "http-client-lines.json")
+        with open(path, encoding="utf-8") as handle:
+            lines = _json.load(handle)["lines"]
+        self.assertGreaterEqual(len(lines), 15)
+        for line in lines:
+            self.assertEqual(tools.required_class(line["argv"]), line["class"], line["argv"])
+
+    def test_curl_put_delete_patch_need_mutate(self):
+        for words in (["-X", "PUT"], ["-X", "DELETE"], ["-X", "PATCH"], ["-X", "POST"], ["-XPUT"], ["--request=delete"], ["--request", "PUT"], ["-sS", "-XPUT"], ["-sXDELETE"],
+                      ["-X", "put"], ["-X", "PROPFIND"], ["--req=PUT"], ["-X", ""], ["-iXPATCH"], ["-X", "GET", "-X", "DELETE"]):
+            self.assertEqual(self.curl(*words, NOTES), "mutate", words)
+            self.assertEqual(tools.http_client_class(list(words) + [NOTES], "curl"), "mutate", words)
+
+    def test_curl_get_head_options_stay_observe(self):
+        for words in ([], ["-X", "GET"], ["-XGET"], ["--request=get"], ["-I"], ["--head"], ["-X", "OPTIONS"], ["-X", "HEAD"], ["-s", "-S", "-L", "-k"], ["-H", "Accept: application/json"],
+                      ["-H", "X-Note: -d"], ["-o", "out.json"], ["-w", "%{http_code}"], ["--max-time", "5"], ["-A", "-X"], ["-u", "user:pass", "-X", "GET"], ["--url", NOTES]):
+            self.assertEqual(self.curl(*words, NOTES), "observe", words)
+        self.assertEqual(tools.http_client_class([NOTES], "curl"), "observe")
+
+    def test_curl_body_flags_need_mutate_unless_get_is_forced(self):
+        for words in (["-d", "a=b"], ["--data", "a=b"], ["--data-binary", "@f"], ["--data-raw", "x"], ["--data-urlencode", "a=b"], ["--data-ascii=x"], ["--json", "{}"], ["--json={}"],
+                      ["-F", "a=b"], ["--form", "a=@f"], ["--form-string", "a=b"], ["-T", "f"], ["--upload-file", "f"], ["-da=b"], ["-sd", "a=b"], ["--expand-data", "a"], ["--expand-json", "{}"],
+                      ["--dat", "x"], ["--jso", "{}"], ["-F", "a=b", "-G"], ["-G", "-T", "f"]):
+            self.assertEqual(self.curl(*words, NOTES), "mutate", words)
+        for words in (["-G", "-d", "a=b"], ["--get", "--data", "a=b"], ["-d", "a=b", "-G"], ["-Gd", "a=b"], ["--get", "--data-urlencode", "q=x y"], ["-G", "--json", "{}"]):
+            self.assertEqual(self.curl(*words, NOTES), "observe", words)
+
+    def test_curl_config_file_and_unreadable_forms_are_mutate(self):
+        for words in (["-K", "curlrc"], ["--config", "curlrc"], ["--config=curlrc"], ["-sK", "curlrc"], ["-Kcurlrc"], ["-X"], ["--request"], ["-d"]):
+            self.assertEqual(self.curl(*words, NOTES), "mutate", words)
+        for text in ("curl $(echo -X PUT) http://localhost:8080/notes/1", "curl -X $METHOD http://localhost:8080/notes/1", "curl `echo -d x` http://localhost:8080/notes/1",
+                     "true; curl -X PUT http://localhost:8080/notes/1", "curl -d x http://localhost:8080/notes/1 && true", "curl -X\\ PUT http://localhost:8080/notes/1"):
+            self.assertEqual(required_class(["ssh", "host", text]), "mutate", text)
+        self.assertEqual(required_class(["ssh", "host", "curl -s http://localhost:8080/notes/1 | jq ."]), "observe")
+        self.assertEqual(required_class(["ssh", "host", "curl -s http://localhost:8080/notes/1; echo done"]), "observe")
+        self.assertEqual(required_class(["ssh", "host", "echo curl -X PUT done"]), "observe")           # prose: `curl` is not a command here, and the name is a table name
+        self.assertEqual(tools.http_client_class(["-X", ";", NOTES], "curl"), "mutate")
+        self.assertEqual(tools.http_client_class(["-H"], "curl"), "mutate")                           # an option with no value: the line cannot be read
+
+    def test_curl_segments_after_next_are_read_each(self):
+        self.assertEqual(self.curl(NOTES, "--next", "-X", "DELETE", NOTES), "mutate")
+        self.assertEqual(self.curl("-X", "DELETE", NOTES, "--next", NOTES), "mutate")
+        self.assertEqual(self.curl(NOTES, "--next", NOTES), "observe")
+        self.assertEqual(self.curl(NOTES, "-:", "-d", "a=b", NOTES), "mutate")
+        self.assertEqual(self.curl("-G", NOTES, "--next", "-d", "a=b", NOTES), "mutate")              # `-G` of the first request does not belong to the second
+        self.assertEqual(self.curl("-d", "a=b", "--next", "-G", "-d", "a=b", NOTES), "mutate")
+
+    def test_curl_is_found_behind_the_usual_wrappers(self):
+        for argv in (["env", "A=1", "curl", "-X", "PUT", NOTES], ["timeout", "5", "curl", "-XPUT", NOTES], ["nice", "-n", "5", "curl", "-d", "x", NOTES], ["./bin/CURL.exe", "-X", "PUT", NOTES],
+                     ["find", ".", "-exec", "curl", "-X", "PUT", NOTES, ";"], ["xargs", "-n1", "curl", "-X", "PUT"], ["env", "-S", "curl -X PUT http://localhost:8080/notes/1"],
+                     ["docker", "run", "--rm", "curlimages/curl:8.5.0", "-X", "PUT", NOTES], ["docker", "run", "--rm", "--entrypoint=curl", "img", "-X", "PUT", NOTES],
+                     ["docker", "run", "--rm", "--entrypoint", "curl", "img", "-d", "x", NOTES], ["docker", "run", "--rm", "alpine", "curl", "-X", "PUT", NOTES],
+                     ["ssh", "host", "curl -X PUT http://localhost:8080/notes/1"], ["ssh", "host", "env A=1 timeout 5 curl -d x http://localhost:8080/notes/1"]):
+            self.assertEqual(required_class(argv), "mutate", argv)
+        for argv in (["env", "A=1", "curl", NOTES], ["docker", "run", "--rm", "curlimages/curl:8.5.0", "-I", NOTES], ["docker", "run", "--rm", "--entrypoint=curl", "img", NOTES], ["ssh", "host", "curl -I " + NOTES]):
+            self.assertEqual(required_class(argv), "observe", argv)
+
+    def test_a_shell_wrapped_curl_stays_a_shell(self):                    # no change: the guard refuses the shell itself
+        for argv in (["bash", "-c", "curl -X PUT " + NOTES], ["docker", "run", "bash", "curl", "-X", "PUT", NOTES], ["docker", "run", "--rm", "bash", "curl", NOTES]):
+            self.assertEqual(tool_of(argv), "bash", argv)
+        self.assertEqual(tool_of(["docker", "run", "alpine", "curl", NOTES]), "curl")
+
+    def test_wget_and_httpie_methods_are_read(self):
+        for argv in (["wget", "--method=PUT", NOTES], ["wget", "--method", "DELETE", NOTES], ["wget", "--post-data=x", NOTES], ["wget", "--post-data", "x", NOTES], ["wget", "--post-file=f", NOTES],
+                     ["wget", "--body-data=x", NOTES], ["wget", "--body-file", "f", NOTES], ["wget", "--method=OPTIONS", NOTES], ["wget", "--method"], ["wget", "--config=wgetrc", NOTES],
+                     ["wget", "-e", "post_data=x", NOTES], ["wget", "-epost-data=x", NOTES], ["wget", "--execute", "method=PUT", NOTES], ["wget", "--post-d=x", NOTES],
+                     ["http", "POST", NOTES], ["http", "PUT", NOTES], ["http", NOTES, "a=b"], ["http", "GET", NOTES, "a=b"], ["http", NOTES, "a:=1"], ["http", NOTES, "a=@f"], ["http", NOTES, "@f"],
+                     ["http", NOTES, "f@upload"], ["http", "--form", "DELETE", NOTES], ["https", "DELETE", "localhost:8080/notes/1"], ["xh", "PATCH", NOTES], ["httpie", "put", NOTES],
+                     ["http", "--raw=x", NOTES], ["http", "--unknown-flag", NOTES], ["http", "-a", "u:p", "POST", NOTES], ["xh", "post", NOTES]):
+            self.assertEqual(required_class(argv), "mutate", argv)
+        for argv in (["wget", NOTES], ["wget", "-q", "-O", "-", NOTES], ["wget", "--method=GET", NOTES], ["wget", "--method", "HEAD", NOTES], ["wget", "--spider", NOTES], ["wget", "-e", "robots=off", NOTES],
+                     ["http", "-I", NOTES], ["http", "--ignore-stdin", NOTES, "a==b"], ["http", "-I", NOTES, "Accept:application/json"], ["http", "GET", NOTES], ["http", "HEAD", NOTES], ["http", "OPTIONS", NOTES],
+                     ["http", "--follow", "--verify=no", "--ignore-stdin", "-a", "u:p", NOTES, "a==b", "X-Note:x"], ["http", "--print=hb", "get", NOTES], ["xh", "-I", "--headers", NOTES], ["https", "-I", "localhost:8080/notes/1"],
+                     ["http", "-I", NOTES, "a==@f"], ["http", "-I", NOTES, "X-Empty;"], ["httpie", "GET", NOTES, "q==x:=y"], ["http", "-v", "HEAD", NOTES]):
+            self.assertEqual(required_class(argv), "observe", argv)
+
+    def test_http_word_in_prose_is_not_a_client(self):
+        self.assertEqual(tools.command_names(["echo", "http", "PUT", "done"]), ["echo"])
+        self.assertEqual(required_class(["echo", "http", "PUT", "done"]), None)                       # a bare `http` word is no floor either: only a command position names the client
+        self.assertEqual(required_class(["ssh", "host", "echo http PUT done"]), None)
+        self.assertEqual(required_class(["ssh", "host", "echo the https GET said"]), None)
+        self.assertEqual(required_class(["git", "commit", "-m", "note that xh DELETE is a method"]), None)
+        self.assertEqual(required_class(["ssh", "host", "http PUT " + NOTES]), "mutate")               # at the start of a command it is the client
+        self.assertEqual(required_class(["ssh", "host", "echo hi; xh DELETE " + NOTES]), "mutate")
+        self.assertEqual(required_class(["env", "http", "PUT", NOTES]), "mutate")
+        self.assertEqual(required_class(["sudo", "-n", "https", "DELETE", NOTES]), "mutate")
+
+    def test_httpie_method_and_item_forms(self):
+        read = lambda *words: tools.http_client_class(list(words), "http")                            # noqa: E731
+        self.assertEqual(read("-I", "localhost:8080/notes/1"), "observe")
+        self.assertEqual(read("localhost:8080/notes/1"), "mutate")                                       # no method word and no `--ignore-stdin`: the client may POST what it finds on standard input
+        self.assertEqual(read("localhost", "a=b"), "mutate")                                             # httpie reads a first word of letters only as the method, so this is a method and an item at best
+        self.assertEqual(read("-I", "localhost"), "observe")
+        self.assertEqual(read("delete", NOTES), "mutate")
+        self.assertEqual(read("--auth-type", "bearer", "-a", "tok", "GET", NOTES), "observe")
+        self.assertEqual(read("--auth-type=bearer", "-a", "tok", "PUT", NOTES), "mutate")
+        self.assertEqual(read("-I", NOTES, "a\\=b==c"), "observe")                                            # an escaped separator belongs to the name: `a=b` is the query name
+        self.assertEqual(read(NOTES, "a\\==b"), "mutate")                                              # `a=` then `=b`: the first separator is a plain `=`
+
+    def test_a_url_scheme_that_carries_a_command_needs_mutate(self):                      # `gopher://host/_FLUSHALL` and `dict://host/flushall` are writes whatever the flags say
+        for url in ("gopher://localhost/_FLUSHALL", "dict://localhost/flushall", "smtp://localhost/", "imap://localhost/INBOX", "telnet://localhost", "tftp://localhost/x",
+                    "GOPHER://localhost/_x", "ldap://localhost/dc=x", "smb://localhost/share", "sftp://localhost/x", "mqtt://localhost/t", "rtsp://localhost/s"):
+            for client in ("curl", "wget"):
+                self.assertEqual(required_class([client, url]), "mutate", (client, url))
+                self.assertEqual(required_class([client, "-I", "-s", url]), "mutate", (client, url))
+                self.assertEqual(tools.http_client_class([url], client), "mutate", (client, url))
+            self.assertEqual(required_class(["curl", "--url=" + url]), "mutate", url)
+            self.assertEqual(required_class(["curl", "-G", "-X", "GET", "--url", url]), "mutate", url)
+            self.assertEqual(required_class(["curl", NOTES, "--next", url]), "mutate", url)
+            self.assertEqual(required_class(["env", "A=1", "curl", url]), "mutate", url)
+            self.assertEqual(required_class(["bash", "-c", "curl -s %s" % url]), "mutate", url)       # the string of a shell is read like the argv
+
+    def test_a_proxy_flag_that_is_the_value_of_another_option_hides_nothing(self):               # fix round 2: `-x` after `-H` is the header, and the URL after it is fetched
+        gopher = "gopher://localhost/_FLUSHALL"
+        for words in (["-H", "-x", gopher], ["-A", "-x", gopher], ["-o", "-x", gopher], ["-e", "-x", gopher], ["-u", "-x", gopher], ["-b", "-x", gopher], ["--proxy-header", "-x", gopher],
+                      ["-H", "--proxy", gopher], ["-H", "--preproxy", gopher], ["-X", gopher], ["-x", gopher], ["--proxy", gopher], ["--proxy=" + gopher], ["-x" + gopher], ["-xsocks5://localhost", gopher],
+                      ["-H", "-X", gopher], ["-sx", gopher], ["-xtftp://localhost/x"], ["-sSxdict://localhost/flushall"], ["-Hx", "-x", "gopher://localhost/_x"]):
+            self.assertEqual(self.curl(*words), "mutate", words)
+        self.assertEqual(required_class(["wget", "-Ogopher://localhost/_x", NOTES]), "mutate")
+        self.assertEqual(required_class(["wget", "-x", gopher]), "mutate")                          # `-x` of wget is `--force-directories` and takes no value
+        self.assertEqual(required_class(["wget", "-x", NOTES]), "observe")
+        for words in (["-x", "http://proxy.example.test:3128", NOTES], ["--proxy", "https://proxy.example.test", NOTES], ["-x", "socks5h://localhost", NOTES], ["-x", "socks4://localhost", NOTES],
+                      ["--preproxy", "socks5://localhost", NOTES], ["--proxy=socks4a://localhost", NOTES], ["-xsocks5://localhost", NOTES], ["-sSx", "socks5://localhost", NOTES]):
+            self.assertEqual(self.curl(*words), "observe", words)                                  # a real proxy stays a read; its scheme is read like every other word's
+
+    def test_the_lines_of_the_review_need_mutate(self):
+        port = ":" + "6379"                                                                                 # a port beside a host name is a deployment's in the scrub, so it is built here
+        self.assertEqual(required_class(["curl", "gopher://localhost" + port + "/_FLUSHALL"]), "mutate")
+        self.assertEqual(required_class(["curl", "dict://localhost" + port + "/flushall"]), "mutate")
+
+    def test_a_file_url_in_a_client_needs_mutate_too(self):
+        self.assertEqual(required_class(["curl", "file:///tmp/x"]), "mutate")
+        self.assertEqual(required_class(["curl", "FILE:///tmp/x"]), "mutate")
+
+    def test_the_web_schemes_and_a_proxy_scheme_stay_observe(self):
+        for url in (NOTES, "https://localhost:8443/", "HTTP://localhost/", "ftp://localhost/a", "ftps://localhost/a", "ws://localhost:8080/s", "wss://localhost/s", "localhost:8080/notes/1"):
+            for client in ("curl", "wget"):
+                self.assertEqual(required_class([client, url]), "observe", (client, url))
+        for words in (["-x", "socks5://localhost"], ["--proxy", "socks5h://localhost"], ["--proxy=socks5://localhost"], ["-xsocks5://localhost"], ["--preproxy", "socks5://localhost"]):
+            self.assertEqual(self.curl(*words, NOTES), "observe", words)                   # the scheme of a proxy names how to reach the host, not a command to run
+        self.assertEqual(self.curl("-x", "socks5://localhost", "gopher://localhost/_x"), "mutate")
+
+    def test_httpie_family_without_ignore_stdin_sends_a_body_when_stdin_is_not_a_tty(self):      # fix round 1, I-2: `http URL` is a POST when stdin is a pipe or /dev/null (httpie 3, `--offline`)
+        for client in ("http", "https", "xh", "xhs"):
+            for words in ([NOTES], [NOTES, "a==b"], [NOTES, "Accept:text/html"], ["--follow", NOTES]):
+                self.assertEqual(required_class([client] + words), "mutate", (client, words))
+            for flag in ("--ignore-stdin", "-I", "-vI", "--offline"):
+                self.assertEqual(required_class([client, flag, NOTES]), "observe", (client, flag))
+                self.assertEqual(required_class([client, NOTES, flag]), "observe", (client, flag))
+                self.assertEqual(required_class([client, flag, NOTES, "a=b"]), "mutate", (client, flag))
+            for words in (["GET", NOTES], ["HEAD", NOTES], ["OPTIONS", NOTES], ["get", NOTES]):
+                self.assertEqual(required_class([client] + words), "observe", (client, words))          # a method that reads does not become a write by a body
+        self.assertEqual(required_class(["env", "A=1", "xhs", NOTES]), "mutate")
+        self.assertEqual(required_class(["bash", "-c", "xhs --ignore-stdin %s" % NOTES]), "observe")
+        self.assertEqual(required_class(["echo", "xhs", "done"]), None)                                  # `xhs` is an ordinary word: prose at an argument position
+
+    def test_names_httpie_client_finds_the_family_at_a_command_position(self):
+        for argv in (["http", NOTES], ["xhs", NOTES], ["xh", NOTES], ["https", NOTES], ["/usr/bin/http", NOTES], ["env", "A=1", "http", NOTES], ["timeout", "5", "xh", NOTES],
+                     ["docker", "run", "--rm", "img", "http", NOTES], ["ssh", "demo-host", "http " + NOTES], ["sh", "-c", "echo a; xhs " + NOTES]):
+            self.assertTrue(tools.names_httpie_client(argv), argv)
+        for argv in (["curl", NOTES], ["echo", "http"], ["tool", "--transport", "http"], ["python3", "-c", "pass"], ["wget", NOTES], ["cat", "xh"]):
+            self.assertFalse(tools.names_httpie_client(argv), argv)
+
+    def test_a_url_stays_a_url_for_the_floor(self):
+        for argv in (["curl", "https://nmap.example.test/nuclei"], ["curl", "-u=https://nmap.example.test/", "x"]):
+            self.assertEqual(required_class(argv), "observe", argv)               # the reader names a client; the URL still names no scanner
+        self.assertEqual(required_class(["nuclei", "-u", "https://nmap.example.test/"]), "active-scan")
+
+    def test_the_load_class_does_not_cover_a_plain_client(self):
+        self.assertFalse(class_covers("load", required_class(["curl", NOTES])))                          # `load` stands alone; a client under `--class load` is refused (documented)
+
+    def test_curl_combined_with_a_scanner_takes_the_stricter_class(self):
+        self.assertEqual(required_class(["env", "curl", "-X", "PUT", NOTES, "nuclei"]), "active-scan")
+        self.assertEqual(required_class(["curl", "-X", "PUT", NOTES, ";", "adb", "devices"]), "mutate")
+
+    def hostile_clients(self, size):
+        count = max(size // 8, 8)
+        return {"many words": ["-X"] * count, "many nexts": ["--next", "-d", "a"] * (count // 3), "long header": ["-H", "x" * size], "long cluster": ["-" + "s" * size, "-XGET"],
+                "many gets": ["-G", "-d", "a=b"] * (count // 3), "many items": ["a==b"] * count, "many curl words": ["curl", "-d"] * (count // 2),
+                "many urls": [NOTES] * count, "prefixes": ["--re" + "q" * size], "equals": ["--" + "a=" * (size // 2)]}
+
+    def read_clients(self, words):
+        return (tools.http_client_class(words, "curl"), tools.http_client_class(words, "wget"), tools.http_client_class(words, "http"), required_class(["curl"] + words),
+                required_class(["wget"] + words), required_class(["http"] + words), required_class(["bash", "-c", "curl " + " ".join(words)]),
+                required_class(["docker", "run", "--entrypoint=curl", "img"] + words), required_class(["ssh", "h", "curl " + " ".join(words)]))
+
+    def test_reader_is_linear_on_a_long_curl_line(self):
+        def cases(size):
+            return {"%s | %d" % (name, index): (words, index) for name, words in self.hostile_clients(size).items() for index in range(9)}
+        assert_linear(self, cases, lambda case: self.read_clients(case[0])[case[1]], small=LINEAR_SMALL, bound=5.0, floor=LINEAR_FLOOR)
+
+    def test_a_hundred_thousand_word_line_is_read_once(self):
+        words = ["-H", "A: b"] * 50000
+        self.assertEqual(self.curl(*words, NOTES), "observe")
+        self.assertEqual(self.curl(*(words + ["-d", "x"]), NOTES), "mutate")
+        self.assertEqual(required_class(["env"] + ["A=1"] * 100000 + ["curl", "-X", "PUT", NOTES]), "mutate")
+
+
+class InspectorData(unittest.TestCase):
+    """Fix round 1, I-3: `inspector_data_indexes` finds the words that are the data of an Inspector call (the value of `--tool-args-json` and `--tool-arg`), the one place where a `file://` word is not refused."""
+    SERVER = ["--cli", "--transport", "http", "--server-url", NOTES, "--method", "tools/call", "--tool-name", "read_file"]
+    FILE = "file://" + "/scratch/qa-demo.canary"
+
+    def indexes(self, argv):
+        return sorted(tools.inspector_data_indexes(argv))
+
+    def test_the_value_of_the_two_data_flags_is_data(self):
+        argv = ["inspector"] + self.SERVER + ["--tool-args-json", '{"path":"%s"}' % self.FILE]
+        self.assertEqual(self.indexes(argv), [len(argv) - 1])
+        argv = ["inspector"] + self.SERVER + ["--tool-args-json={\"path\":\"%s\"}" % self.FILE]
+        self.assertEqual(self.indexes(argv), [len(argv) - 1])
+        argv = ["mcp-inspector"] + self.SERVER + ["--tool-arg", "path=" + self.FILE, "mode=r", "--strict"]
+        self.assertEqual(self.indexes(argv), [len(argv) - 3, len(argv) - 2])
+        argv = ["inspector"] + self.SERVER + ["--tool-arg=path=" + self.FILE]
+        self.assertEqual(self.indexes(argv), [len(argv) - 1])
+
+    def test_the_program_may_stand_behind_a_node_launcher_or_a_container(self):
+        root = "/" + "opt/"                                                                                  # two pieces: the scrub reads a literal absolute path in a test as a leak
+        folder = ["docker", "run", "--rm", "img@sha256:" + "0" * 64, root + "node/bin/node", root + "inspector/node_modules/.bin/inspector"]
+        argv = folder + self.SERVER + ["--tool-args-json", '{"path":"%s"}' % self.FILE]
+        self.assertEqual(self.indexes(argv), [len(argv) - 1])
+        argv = ["npx", "@modelcontextprotocol/inspector@2.19.0"] + self.SERVER + ["--tool-args-json", '{"p":"%s"}' % self.FILE]
+        self.assertEqual(self.indexes(argv), [len(argv) - 1])
+
+    def test_everything_else_is_not_data(self):
+        for argv in (["inspector"] + self.SERVER + ["--uri", self.FILE],                                        # another flag of the same program
+                     ["inspector"] + self.SERVER + ["--header", "X: " + self.FILE],
+                     ["inspector", "--transport", "http", "--cli"] + self.SERVER[1:] + ["--tool-args-json", '{"p":"%s"}' % self.FILE],   # `--cli` is not the first word: the web interface starts
+                     ["chromium", "--tool-args-json", '{"p":"%s"}' % self.FILE],                                  # no Inspector
+                     ["python3", "-c", "pass", "--tool-args-json", self.FILE],
+                     ["inspector"],
+                     ["inspector", "--cli", "--tool-args-json"]):
+            self.assertEqual(self.indexes(argv), [], argv)
+        argv = ["inspector"] + self.SERVER + ["--tool-arg", "a=b", "curl", self.FILE]                         # a stdio target's command words are no pairs: only the pair is data
+        self.assertEqual(self.indexes(argv), [argv.index("a=b")])
+
+    def test_the_inspector_must_be_the_program_of_the_command(self):                            # fix round 2: a decoy word `inspector --cli` after another program is no exemption
+        data = ["--tool-args-json", '{"p":"%s"}' % self.FILE]
+        for decoy in (["chromium", "inspector", "--cli"] + data, ["curl", "inspector", "--cli"] + data, ["ffmpeg", "-i", "inspector", "--cli", "--tool-arg", "a=" + self.FILE],
+                      ["git", "clone", "inspector", "--cli", "--tool-arg", "x=" + self.FILE], ["docker", "run", "--rm", "img", "chromium", "inspector", "--cli"] + data,
+                      ["bash", "-c", "inspector --cli --tool-args-json " + self.FILE], ["python3", "-c", "pass", "inspector", "--cli"] + data, ["echo", "mcp-inspector", "--cli"] + data,
+                      ["node", "server.js", "inspector", "--cli"] + data, ["env", "A=1", "chromium", "inspector", "--cli"] + data):
+            self.assertEqual(self.indexes(decoy), [], decoy)
+
+    def test_a_container_entrypoint_that_is_not_the_inspector_exempts_nothing(self):             # fix round 3: `--entrypoint chromium IMG inspector --cli ...` runs chromium
+        data = ["--cli", "--tool-args-json", '{"p":"%s"}' % self.FILE]
+        script = "/o/node_modules/.bin/inspector"
+        for engine in ("docker", "podman", "nerdctl"):
+            for entry in (["--entrypoint", "chromium"], ["--entrypoint=chromium"], ["--entrypoint", "sh"], ["--entrypoint", "python3"], ["--entrypoint=curl"], ["--entrypoint", "node"], ["--entrypoint=/usr/bin/chromium"]):
+                for command in (["inspector"], ["node", script], [script]):
+                    argv = [engine, "run", "--rm"] + entry + ["img"] + command + data
+                    self.assertEqual(self.indexes(argv), [], argv)
+        compose = ["docker", "compose", "run", "--rm", "--entrypoint", "chromium", "svc", "inspector"] + data
+        self.assertEqual(self.indexes(compose), [], compose)
+        self.assertEqual(self.indexes(["docker", "run", "--entrypoint", "inspector", "img"] + data), [])         # the plugin never builds this shape: refused, as before
+        self.assertEqual(self.indexes(["docker", "run", "--rm", "img", "inspector"] + data), [len(data) + 4])      # no entrypoint: the image command is the program
+
+    def test_the_program_shapes_the_plugin_builds_and_the_usual_launchers_count(self):
+        data = ["--cli", "--method", "tools/list", "--tool-args-json", '{"p":"%s"}' % self.FILE]
+        for argv in (["inspector"] + data, ["env", "A=1", "inspector"] + data, ["sudo", "-n", "mcp-inspector"] + data, ["timeout", "5", "inspector"] + data, ["xargs", "inspector"] + data,
+                     ["npx", "@modelcontextprotocol/inspector@2.19.0"] + data, ["pnpm", "dlx", "@modelcontextprotocol/inspector"] + data, ["docker", "run", "--rm", "img", "inspector"] + data,
+                     ["docker", "run", "--rm", "img", "node", "/o/node_modules/.bin/inspector"] + data, ["timeout", "5", "node", "/o/node_modules/.bin/inspector"] + data):
+            self.assertEqual(self.indexes(argv), [len(argv) - 1], argv)
+
+    def test_a_long_line_is_read_once(self):
+        argv = ["inspector"] + self.SERVER + ["--tool-arg"] + ["a=b"] * 100000
+        self.assertEqual(len(self.indexes(argv)), 100000)

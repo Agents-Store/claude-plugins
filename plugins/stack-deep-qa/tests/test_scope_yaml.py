@@ -48,6 +48,14 @@ class Dumps(unittest.TestCase):
         self.assertEqual(loads(text), {"a": "true", "b": "1", "c": "on", "d": "", "e": "${X}", "f": "yes"})
         self.assertIn('c: "on"', text)
 
+    def test_a_flow_map_is_written_on_one_line_and_reads_back(self):                     # plan 6, T8: `rate: {rps: 5, burst: 10}`
+        import scope_yaml
+        data = {"targets": [{"id": "x", "rate": scope_yaml.FlowMap(rps=5, burst=10), "classes": ["observe"]}]}
+        text = dumps(data)
+        self.assertIn("    rate: {rps: 5, burst: 10}\n", text)
+        self.assertEqual(loads(text), {"targets": [{"id": "x", "rate": {"rps": 5, "burst": 10}, "classes": ["observe"]}]})
+        self.assertEqual(dumps({"rate": scope_yaml.FlowMap()}), "rate: {}\n")
+
     def test_an_empty_top_level_round_trips(self):
         for data in ({}, []):
             with self.subTest(data=data):

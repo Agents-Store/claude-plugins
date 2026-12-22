@@ -18,7 +18,8 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/dast_import.py" --root "$ROOT" candidates -
 Install needs the human's yes (an image by digest, and a 10 MB archive that is checked against its sha256 and unpacked once).
 `--dry-run` prints the guard command and creates nothing. Each run writes `runs/<run>/dast/nuclei/<n>/` (the input Nuclei read,
 `invocation.json`, `nuclei.jsonl`, `run.log`), one ledger note `{"scanner": "nuclei", "status", "exit", "results", "seconds"}`,
-and prints the same as JSON plus `input`, `urls`, `dropped` and `other_origins`. `candidates` turns the file into `DAST-`
+and prints the same as JSON plus `input`, `urls`, `dropped` and `other_origins`, and the last counts of the run: `templates`, `requests`
+(sent) and `errors` (see "What the run says about itself"). `candidates` turns the file into `DAST-`
 candidates (`candidates/dast-nuclei.json`) with evidence under `evidence/dast/nuclei/`.
 
 | Option | Meaning |
@@ -26,8 +27,8 @@ candidates (`candidates/dast-nuclei.json`) with evidence under `evidence/dast/nu
 | `--target URL` | the one origin to scan; the guard is asked about exactly this URL |
 | `--openapi FILE` | an OpenAPI 3 or Swagger 2 file inside the project (JSON, or YAML, which the pinned yq reads). Nuclei is given a copy that it can send: its servers are the target and nothing else (the servers of the file, of its paths and of its operations are removed), every parameter has a placeholder value (a required parameter with none ends the run), and `security` is removed (see below). The project's own file is not changed |
 | `--urls FILE` | URLs inside the project, one per line, with their query strings (an app model's pages and requests). Only URLs on the target's own origin are scanned; the others are dropped, counted, and their origins printed so that another run can take them as its `--target` |
-| `--role ROLE` | the role's token goes to Nuclei in a private secrets file, as `Authorization: Bearer ...`, for the target's host and port only |
-| `--max-minutes N` | time budget, 1 to 240 (default 20); the guard stops the container after it (exit 124, a `failed` note with 0 results; what Nuclei wrote before that stays in `nuclei.jsonl` and `candidates` can still read it) |
+| `--role ROLE` | the role's token goes to Nuclei in a private secrets file, as `Authorization: Bearer ...` (or the scheme word of the role's login recipe), for the target's host and port only |
+| `--max-minutes N` | time budget, 1 to 240 (default 20); the guard stops the container after it (exit 124, a `failed` note with 0 results; what Nuclei wrote before that stays in `nuclei.jsonl` and `candidates` can still read it). The printed JSON of a timeout has `partial_results`: the number of lines in `nuclei.jsonl` then (0 is said as 0), so a timed-out run is never mistaken for an empty one |
 
 A `#fragment` in the list is cut off and counted in `fragments` (an app's `/#/basket` is one request, `/`); a line that is not a plain
 http(s) URL (user-info, a space or a double quote) is a usage error that names the line.
@@ -35,6 +36,20 @@ http(s) URL (user-info, a space or a double quote) is a usage error that names t
 Exactly one of `--openapi` and `--urls` is required. A project with no spec feeds the list from its app model; HAR is not an input
 at 3.11.1 (see the table below).
 
+
+## What the run says about itself
+
+The wrapper reads the log of the run (`-stats` lines, `Templates loaded for current scan`) and prints three numbers next to the result count, and one
+line on standard error (`nuclei: 55 templates, 331 requests, 2 errors, 5 results`):
+
+| Key | Meaning |
+|---|---|
+| `templates` | the templates loaded, from the last statistics line, else from `Templates loaded for current scan: N`; null when the log has neither |
+| `requests` | the requests Nuclei had sent at its last statistics line (not the total it planned); null without a statistics line, which is not 0 |
+| `errors` | the request errors at its last statistics line; null without one |
+| `partial_results` | only for a timeout (exit 124): the lines `nuclei.jsonl` held when the budget ended, 0 included. They are real results Nuclei had found, and `candidates` reads them; the scan did not finish |
+
+A run with `requests` far below what the input needs, or many `errors`, did not test what it was given: read them before calling a clean result a pass.
 ## Where the traffic goes
 
 A loopback target must be one of the ports the run's sandbox publishes (`sandbox.py up` first); the container then shares the
@@ -44,6 +59,8 @@ container joins `qa-<run>_egress_in` and Nuclei's `-proxy` is `http://qa-<run>-e
 when the run ends, even when it fails; a guard timeout also removes the run's Nuclei container, by the labels `deep-qa.run=<run>`
 and `deep-qa.tool=nuclei`, before the proxy. A host that is an IP literal, or that the guard does not allow, is refused with
 exit 4 before anything starts.
+
+Nuclei is a heavy scanner: it holds `runs/<run>/scanner.lock` for the whole run, on the sandbox route too, so a second heavy scanner of the run exits 4 with `another scanner (nuclei, started 17:05) holds this run; wait or stop it` (the name and the time are the holder's). The lock is per run, and a dry run takes none.
 
 The other protocols of Nuclei (DNS, TCP, SSL, WHOIS, code, JavaScript) do not use an HTTP proxy, so `-pt http` runs HTTP templates
 only; `-ni` removes the interactsh callback server, so no out-of-band request is sent.
@@ -68,6 +85,7 @@ machine (2026-12-09).
 | Rate | `-rl N` is N requests per `-rld` (default one second; lines 422-425). `runner.go` lines 406-418: `-rlm` (deprecated) overrides both, a zero duration becomes a second, `GetRateLimiter(rate, duration)` builds the limiter. The limiter is `projectdiscovery/ratelimit` v0.0.88 (`go.mod`): "allows a burst of request during the defined duration", a window that is refilled every `duration` tick. So a whole number of requests a second is `-rl N`, and a slower pace is one request per window, `-rl 1 -rld <ms>ms`, which is never faster than the scope. Measured below |
 | Concurrency | `-c 5 -bulk-size 5 -pc 5 -timeout 10 -retries 1` (lines 426-437). The long spelling of bulk size is deliberate: the guard's ledger hides the word after `-b` (curl's cookie flag), so `-bs 5` was written as `-b*** 5` |
 | Severity | `-s low,medium,high,critical` (line 321) |
+| Statistics | `-stats -si 20` (`STATISTICS` of `nuclei -h`): one text line on stderr every 20 seconds, `[0:00:40] \| Templates: 55 \| Hosts: 4 \| RPS: 8 \| Matched: 3 \| Errors: 2 \| Requests: 331/340 (97%)`, which lands in `run.log`. No JSON mode (`-sj`) and no metrics port (`-mp`) are used. UNVERIFIED live at the pin: the line shape is read from the source of the dev branch and may differ at 3.11.1; a log with no such line gives `requests` and `errors` as null |
 | Output | `-jsonl` (line 334) with `-o FILE`; raw request and response stay in it (`-omit-raw` is not passed) |
 | Exit code | 0 when the scan finished, with or without results; a fatal error exits 1 (`options.Logger.Fatal`). Seen: 0 on all runs, 124 (the guard) when the budget ended a run |
 | Home | Nuclei writes its config and cache under `$HOME/.config/nuclei` and `$HOME/.cache/nuclei`: the lock gives it `home: /nuclei-home`, a memory folder owned by the container user (the publication gate refuses a path in a user's home folder). `-version` prints `Nuclei Config Directory: /nuclei-home/.config/nuclei` |
@@ -110,6 +128,10 @@ removed when the run ends. The token is on no command line, in no input file, an
 told to stop with SIGTERM or SIGHUP unwinds like one that failed (exit 143 or 129) and removes the file and the run's container
 and proxy; only SIGKILL leaves the file in the temporary folder until the system removes it, the one case the wrapper cannot clean up.
 
+A role whose login recipe has another scheme word (`api_cmd.py login --scheme JWT`) gets a `header` secret instead, because `bearertoken` can only say `Bearer`:
+`type: header`, the same `domains`, and `headers: [{key: "Authorization", value: "JWT <token>"}]` (the `header` type of the same `authx` file format, from the documentation of the
+secrets file; not yet checked against a live Nuclei run). The token itself comes from the environment or from the run's login store.
+
 Live proof that the header is delivered (a server in the sandbox that prints, per request, only whether `Authorization` came, its
 scheme and its length): a list run without a role sent 300 requests, none with a credential; the same list with `--role` sent 300,
 every one `Authorization: Bearer` of the token's length. The token is in no line of the server's log and in no file of the run,
@@ -117,7 +139,7 @@ and Nuclei's own `nuclei.jsonl` shows `Authorization: ***` in each request.
 
 ## Pace, measured
 
-The scope's rate for the target sets the limiter. With the header-logging server as the target and the run ended by its
+The scope's rate for the target sets the limiter, through `common.pace_for` and nothing else, so `-rl N` is the guard's bucket for the target (2 a second is `-rl 2`, a drafted sandbox rate of 5 is `-rl 5`, the owner's ceiling of 10 is `-rl 10`). With the header-logging server as the target and the run ended by its
 one-minute budget (the DAST templates send far more than a minute allows), the requests the server saw, by the engine's log
 timestamps:
 

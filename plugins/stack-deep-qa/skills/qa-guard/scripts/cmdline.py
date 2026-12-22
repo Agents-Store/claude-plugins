@@ -15,6 +15,13 @@ from masking import SECRET_FLAGS_LONG, SECRET_FLAGS_SHORT, _NAME_RE, cookie_flag
 
 _ASSIGN_RE = re.compile(r"(-{0,2}[A-Za-z_][A-Za-z0-9_.-]*)=(.*)", re.DOTALL)
 _URL_START_RE = re.compile(r"(?:https?|wss?)://", re.IGNORECASE)
+# Any other scheme (`ftp://`, `sftp://`, `gopher://`, `ldap://`, `smb://`, `file://`) starts a URL too (plan 6: curl and the like speak them). A scheme is a letter and then letters, digits, `+`, `.`
+# or `-`, and it starts where no such character stands before it, so the pattern is tried once per run of those characters (linear). A scheme that ends in `http`, `https`, `ws` or `wss`
+# (`xhttp://`) is left to `_URL_START_RE`, which finds the start inside it, as before.
+_SCHEME_START_RE = re.compile(r"(?<![A-Za-z0-9+.-])([A-Za-z][A-Za-z0-9+.-]*)://")
+_FILE_SHORT_RE = re.compile(r"(?<![A-Za-z0-9+.-])file:(?!//)(?=.)", re.IGNORECASE)      # `file:/path` and `file:name` are `file:///...` for the programs that read one (`file://` is the generic rule's); a bare `file:` is prose
+_GLUED_SCHEME_RE = re.compile(r"-[A-Za-z]([A-Za-z][A-Za-z0-9+.-]*)://")      # a short option with its value glued on: `-xsocks5://proxy`, `-uftp://host`
+_HTTP_ENDINGS = ("http", "https", "ws", "wss")
 _IP4_PORT_RE = re.compile(r"([0-9]{1,3}(?:\.[0-9]{1,3}){3}):[0-9]{1,5}")
 _IP6_PORT_RE = re.compile(r"\[([0-9A-Fa-f:.]+)\]:[0-9]{1,5}")
 
@@ -93,7 +100,8 @@ _IP_LITERAL_CHARS = 64          # an IP literal with a port is shorter than this
 def candidates(arg: str) -> List[str]:
     """The URLs an argument names, each cut at the next one.
 
-    A URL starts at every `http://`, `https://`, `ws://` or `wss://` (any case) anywhere in the argument. A
+    A URL starts at every `http://`, `https://`, `ws://` or `wss://` (any case) anywhere in the argument, and at every other `scheme://` (`ftp://`, `sftp://`, `file://`, ...) that
+    no letter, digit, `+`, `.` or `-` stands before. A
     scheme-relative `//host` counts only at the start of the whole argument or right after its first `=`, and
     only when a letter, a digit or `[` follows the slashes, so `7 // 2` and `--sep=//` name nothing. A URL runs
     to the next white space, quote or comma, or to where the next URL starts, so each character is read once:
@@ -109,6 +117,11 @@ def candidates(arg: str) -> List[str]:
     for piece in _CHUNK_RE.finditer(arg):
         chunk = piece.group()
         starts = {m.start() for m in _URL_START_RE.finditer(chunk)}
+        starts.update(m.start() for m in _SCHEME_START_RE.finditer(chunk) if not m.group(1).lower().endswith(_HTTP_ENDINGS))
+        starts.update(m.start() for m in _FILE_SHORT_RE.finditer(chunk))
+        glued = _GLUED_SCHEME_RE.match(chunk)
+        if glued is not None and not glued.group(1).lower().endswith(_HTTP_ENDINGS):
+            starts.add(2)
         starts.update(at - piece.start() for at in relative if piece.start() <= at < piece.end())
         ordered = sorted(starts)
         for k, start in enumerate(ordered):

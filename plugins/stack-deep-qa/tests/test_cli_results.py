@@ -226,7 +226,7 @@ class Hostile(Base):
 
 class Incomplete(Base):
     def test_a_run_that_did_not_finish_is_an_incomplete_result_never_no_finding(self):
-        for status in ("refused", "failed", "not_cleaned"):
+        for status in ("failed", "not_cleaned"):                                          # a guard refusal is a different thing (plan 6, T4): see the tests below
             self.setUp()
             self.runs(record(status=status, exit=None, why="the engine said no"))
             done = self.result()
@@ -239,6 +239,43 @@ class Incomplete(Base):
         self.setUp()                                                                                                                # a finished clean run is complete
         self.runs(record())
         self.assertTrue(self.result()["complete"])
+
+    def test_a_guard_refusal_is_listed_as_refused_and_does_not_make_the_result_incomplete(self):          # plan 6, T4, item 21
+        self.runs(record(status="refused", exit=None, why="the guard refused: class-too-low", argv=["nmap"]))
+        done = self.result()
+        self.assertEqual(done["candidates"], [])
+        self.assertEqual(done["failed_runs"], [])
+        self.assertTrue(done["complete"])
+        self.assertEqual(len(done["refused"]), 1)
+        self.assertEqual(done["refused"][0]["source"], "runs/1.json")
+        self.assertIn("class-too-low", done["refused"][0]["why"])
+        self.assertEqual(done["refused"][0]["hint"], "not rerunnable")                             # nothing to try again: the guard will answer the same
+        self.assertEqual((done["scored"]["refused"], done["scored"]["incomplete"]), (1, 0))
+        self.assertTrue(any("refused" in o["message"] and "not a finding" in o["message"] for o in done["other"]))
+        self.assertNotIn("run it again", json.dumps(done["refused"]))
+        self.assertEqual(cli_results.suspects(record(status="refused", exit=139, stderr="panic: x")), [])      # whatever it carries is still not judged
+        # beside a clean run the clean run is scored and the refusal stays listed
+        self.setUp()
+        self.runs(record(), record(status="refused", exit=None, why="the guard refused", group="g2"))
+        done = self.result()
+        self.assertTrue(done["complete"])
+        self.assertEqual((len(done["refused"]), done["scored"]["finished"]), (1, 1))
+
+    def test_a_run_that_started_and_failed_keeps_complete_false_and_the_rerun_hint(self):
+        for status in ("failed", "not_cleaned"):
+            self.setUp()
+            self.runs(record(status=status, exit=None, why="the container did not start"))
+            done = self.result()
+            self.assertFalse(done["complete"], status)
+            self.assertEqual(done["refused"], [], status)
+            self.assertEqual(len(done["failed_runs"]), 1, status)
+            self.assertIn("run it again", done["failed_runs"][0]["hint"], status)
+            self.assertNotIn("not rerunnable", json.dumps(done["failed_runs"]))
+        self.setUp()
+        self.runs(record(status="refused", exit=None, why="refused"), record(status="failed", exit=None, why="no start", group="g2"))
+        done = self.result()
+        self.assertFalse(done["complete"])
+        self.assertEqual((len(done["refused"]), len(done["failed_runs"])), (1, 1))
 
     def test_an_oversize_stream_is_incomplete_and_its_first_part_is_still_judged(self):
         self.twice(status="too_large", exit=None, truncated={"stdout": True, "stderr": False}, counts={"osc52_write": 1})
@@ -336,6 +373,17 @@ class FlagDrift(Base):
         self.assertEqual([(c["oracle"], c["severity"], c["oracle_level"], c["reproductions"]) for c in found], [("flag-drift", "low", 2, {"passed": 1, "attempts": 1})] * 2)
         self.assertEqual(sorted(c["signature"] for c in found), ["--legacy is in --help and declared nowhere in code", "--secret-mode is declared in code and absent from --help"])
         self.assertIn("flag-drift", findings.STATIC_ORACLES)
+
+    def test_no_flag_drift_candidates_when_flags_were_not_read(self):                    # plan 6, T4, item 28
+        reason = "no flag was parsed: the source may use a parser this rule does not read"
+        self.flags(hits=[], complete=False, reason=reason, drift={"in_code_only": [], "in_help_only": ["--verbose", "--limit"]})
+        found = self.result()
+        self.assertEqual(found["candidates"], [])
+        self.assertTrue(any("not scored" in o["message"] and "no flag was parsed" in o["message"] for o in found["other"]))
+        # the same help against a code read that did parse them is scored as before
+        self.flags(hits=[{"flag": "--verbose", "aliases": [], "parser": "argparse", "file": "src/app.py", "line": 3, "confidence": "medium"}], complete=True, reason=None,
+                   drift={"in_code_only": [], "in_help_only": ["--limit"]})
+        self.assertEqual([c["signature"] for c in self.result()["candidates"]], ["--limit is in --help and declared nowhere in code"])
 
     def test_a_code_read_that_failed_does_not_score_the_flags_it_could_not_see(self):
         self.flags(complete=False, failed=["argparse-flags: exit 2"])

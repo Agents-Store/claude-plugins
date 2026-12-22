@@ -35,6 +35,7 @@ if _HERE not in sys.path:
 from common import guard_argv, paths, read_json, write_json_atomic  # noqa: E402
 from masking import MIN_SECRET_LEN  # noqa: E402
 from scope import VAR_RE, ScopeError, parse_scope  # noqa: E402
+import scope_yaml  # noqa: E402
 import lease  # noqa: E402
 import provision  # noqa: E402
 import sandbox  # noqa: E402
@@ -67,7 +68,7 @@ SKILL_OF = {"web": "web-qa", "android": "mobile-qa", "ios": "mobile-qa", "api": 
             "cli": "cli-qa", "telegram": "telegram-qa", "security-static": "security-qa", "security-dynamic": "security-qa"}
 MAX_MISSING_TOOLS = 10
 CHECK_IDS = ("python", "tools_python", "node", "java", "docker", "compose", "uv", "tools", "gateway_isolation", "zap", "nuclei",
-             "dalfox", "egress", "inspector", "conformance", "mcp_proxy", "tui_test", "bats", "telethon", "hypothesis", "tma_node", "telegram_creds", "mobile_toolchain", "adb", "android_sdk", "android_build", "aapt2", "maestro", "kvm", "disk", "memory", "browser_libs", "cpu_features", "mac_ssh", "mac_ios", "namespace", "kvm_ssh", "kvm_adb", "scaleway", "lease_ssh_key", "docker_host", "no_open_port", "git", "state", "guard", "leases",
+             "dalfox", "egress", "inspector", "conformance", "mcp_proxy", "tui_test", "bats", "telethon", "hypothesis", "tma_node", "telegram_creds", "mobile_toolchain", "adb", "android_sdk", "android_build", "aapt2", "maestro", "kvm", "disk", "memory", "browser_libs", "cpu_features", "mac_ssh", "mac_ios", "namespace", "kvm_ssh", "kvm_adb", "scaleway", "lease_ssh_key", "docker_host", "no_open_port", "git", "state", "guard", "scope_rate", "leases",
              "leases_remote", "scrub")
 # the rows of the dynamic scanners and the pinned tools of the lock each needs (the images are listed once, see `run_checks`)
 DYNAMIC_TOOLS = {"zap": ("zap",), "nuclei": ("nuclei", "nuclei-templates"), "dalfox": ("dalfox",), "egress": (provision.EGRESS_TOOL,)}
@@ -1119,6 +1120,30 @@ def _scrub_check(root: Path, environ: Mapping[str, str]) -> Check:
     return _check("warn", "%s%s: value under %d characters, not scrubbed" % (shown, more, MIN_SECRET_LEN))
 
 
+def _scope_rate_check(root: Path, environ: Mapping[str, str]) -> Check:
+    """A `local` request target (host or url) with no `rate` key runs at the guard's default of 2 a second and a burst of 5: a scanner
+    run on a sandbox is slow. Names the targets by id; staging and production targets are slow on purpose and never named."""
+    try:
+        paths.check_state_dir(root)
+        raw = paths.scope_file(root).read_bytes()[:MAX_SCOPE_BYTES + 1]
+    except (paths.StateDirError, OSError):
+        return _check("ok", "no scope to check")
+    try:
+        text = raw.decode("utf-8")
+        scope = parse_scope(text, environ)
+        entries = scope_yaml.loads(text).get("targets") or []
+    except (ScopeError, scope_yaml.YamlSubsetError, UnicodeDecodeError, RecursionError, AttributeError):
+        return _check("warn", "the scope cannot be read, so its rates cannot be checked")
+    with_rate = {e.get("id") for e in entries if isinstance(e, dict) and "rate" in e}
+    bare = [_scrub_name(t.id) for t in scope.targets if t.env == "local" and t.kind in ("host", "url") and t.id not in with_rate]
+    if not bare:
+        return _check("ok", "every local target has a rate (or there is none)")
+    shown = ", ".join(bare[:MAX_LEASE_IDS])
+    more = " and %d more" % (len(bare) - MAX_LEASE_IDS) if len(bare) > MAX_LEASE_IDS else ""
+    return _check("warn", "local target %s%s has no rate: the default of 2 a second makes scanner runs slow; add rate: {rps: 5, burst: 10} to it in scope.yml "
+                  "(a sandbox may go up to 10 a second)" % (shown, more))
+
+
 def run_checks(root: Path, environ: Mapping[str, str], *, which: Callable[[str], Optional[str]] = shutil.which,
                runner: Runner = run_cmd, host: Optional[Host] = None, skills_dir: Path = DEFAULT_SKILLS_DIR,
                probe: bool = False, surfaces: Optional[Set[str]] = None) -> dict:
@@ -1165,6 +1190,7 @@ def run_checks(root: Path, environ: Mapping[str, str], *, which: Callable[[str],
         "git": _check("ok", "git found") if which("git") else _check("missing", "git not found"),
         "state": _state_check(root),
         "guard": guard_check,
+        "scope_rate": _scope_rate_check(root, environ),
         "leases": _leases_check(root, environ),
         "leases_remote": _leases_remote_check(root, environ, probe),
         "scrub": _scrub_check(root, environ),

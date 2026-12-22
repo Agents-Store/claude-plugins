@@ -1,0 +1,28 @@
+{
+  "note": "Demo command lines of the plain HTTP clients against a demo notes API, with the class the guard reads from each (plan 6, task 11 A3 T1).",
+  "lines": [
+    {"argv": ["curl", "http://localhost:8080/notes/1"], "class": "observe"},
+    {"argv": ["curl", "-I", "http://localhost:8080/notes/1"], "class": "observe"},
+    {"argv": ["curl", "-X", "OPTIONS", "http://localhost:8080/notes/1"], "class": "observe"},
+    {"argv": ["curl", "-X", "PUT", "-d", "{\"title\":\"x\"}", "http://localhost:8080/notes/1"], "class": "mutate"},
+    {"argv": ["curl", "-XDELETE", "http://localhost:8080/notes/1"], "class": "mutate"},
+    {"argv": ["curl", "--request=patch", "http://localhost:8080/notes/1"], "class": "mutate"},
+    {"argv": ["curl", "-G", "-d", "q=a", "http://localhost:8080/notes"], "class": "observe"},
+    {"argv": ["curl", "-K", "curlrc", "http://localhost:8080/notes"], "class": "mutate"},
+    {"argv": ["curl", "http://localhost:8080/notes/1", "--next", "-X", "POST", "http://localhost:8080/notes"], "class": "mutate"},
+    {"argv": ["wget", "-qO-", "http://localhost:8080/notes/1"], "class": "observe"},
+    {"argv": ["wget", "--method=PUT", "http://localhost:8080/notes/1"], "class": "mutate"},
+    {"argv": ["wget", "--post-data=a=b", "http://localhost:8080/notes"], "class": "mutate"},
+    {"argv": ["http", "--ignore-stdin", "http://localhost:8080/notes/1"], "class": "observe"},
+    {"argv": ["http", "http://localhost:8080/notes/1"], "class": "mutate"},
+    {"argv": ["http", "-I", "http://localhost:8080/notes", "q==a"], "class": "observe"},
+    {"argv": ["http", "POST", "http://localhost:8080/notes", "title=x"], "class": "mutate"},
+    {"argv": ["xh", "DELETE", "http://localhost:8080/notes/1"], "class": "mutate"},
+    {"argv": ["echo", "http", "PUT", "done"], "class": null},
+    {"argv": ["ssh", "demo-host", "curl -X PUT http://localhost:8080/notes/1"], "class": "mutate"},
+    {"argv": ["docker", "run", "--rm", "curlimages/curl:8.5.0", "-d", "a=b", "http://localhost:8080/notes"], "class": "mutate"},
+    {"argv": ["curl", "gopher://localhost/_FLUSHALL"], "class": "mutate"},
+    {"argv": ["curl", "-s", "dict://localhost/flushall"], "class": "mutate"},
+    {"argv": ["curl", "-x", "socks5://localhost", "http://localhost:8080/notes/1"], "class": "observe"}
+  ]
+}

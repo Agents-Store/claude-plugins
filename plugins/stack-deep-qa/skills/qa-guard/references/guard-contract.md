@@ -114,6 +114,21 @@ writes an `action.refused` entry, when:
   names the tool anywhere. `inspector`, `conformance`, `tmux` and `bats` are also ordinary words (`AMBIGUOUS_NAMES`): they count at a command position and as a whole argv word, and a
   longer string or a path with a trailing slash (`tests/conformance/`) is prose. A wrapper of the plugin never names `mcp-proxy` or `tui-test` as an argument value, because a distinctive name
   counts anywhere;
+- the plain HTTP clients (plan 6): `curl`, `wget`, `http`, `https`, `xh`, `xhs` and `httpie` have rows with the floor `observe` (`tools.TOOL_MIN_CLASS`; they are not in the hook's sets, so the hook asks nothing for a plain `curl`),
+  and `tools.http_client_class` raises the class from the words after the program. `http`, `https`, `xh`, `xhs` and `httpie` are ordinary words (`AMBIGUOUS_NAMES`): they count at a command position, so `echo http PUT done` is prose.
+  `curl` is `mutate` for `-X` or `--request` (also glued, `-XPUT`, or `--request=PUT`, in any case) with a method other than GET, HEAD and OPTIONS; for a body flag (`-d`, `--data*`, `--json`, `-F`, `--form*`, `-T`,
+  `--upload-file`, an abbreviated long flag) unless `-G` or `--get` is also given, which turns `-d`, `--data*` and `--json` into a query string and never `-F` or `-T`; for `-K` or `--config` (the file cannot be read);
+  and for `-Q`, `--quote` and the mail options. Each `--next` (or `-:`) segment is read alone. For `curl` and `wget` a URL of a scheme other than `http`, `https`, `ftp`, `ftps`, `ws` and `wss` is `mutate` whatever the
+  flags say (`gopher://host:6379/_FLUSHALL`, `dict://host/flushall`, `smtp://`, `imap://`, `telnet://`, `tftp://`, `ldap://`, `smb://`, `sftp://` and `file:`): the URL itself carries the payload. Every word is read, the value of an option too (`curl -H -x gopher://host/_x` fetches the gopher URL: `-x` is the header there); only the proxy schemes `socks4`, `socks4a`, `socks5` and
+  `socks5h` are let through besides the web ones (`-x socks5://host:1080`), since curl cannot fetch them. The same holds for a value glued to a short option (`-xgopher://host/_x`). `wget` is `mutate` for `--method` other than GET and HEAD, `--post-data`, `--post-file`, `--body-data`, `--body-file`, `--config`
+  and an `-e` command that sets one of them. The httpie family is `mutate` for the first word when it is an upper-case method other than GET, HEAD and OPTIONS (a lower-case first word is a method only when a URL follows
+  it), for a data item (`name=value`, `name:=json`, `name=@file`, `name@file`, `@file`), for `--raw` and for an option the reader does not know; `name==value` (a query item) and `Header:value` stay `observe`.
+  A command with no method word and without `--ignore-stdin` (`-I`, or `--offline`) is `mutate` too: the client sends a body, and so a `POST`, whenever standard input is not a terminal, and a pipe, a file and `/dev/null` are
+  not (`http --offline URL < /dev/null` prints `POST` with `Content-Length: 0`, httpie 3). A method that reads (`GET`, `HEAD`, `OPTIONS`) stays `observe`. `run` also starts a command that names one of the family at a
+  command position (behind the wrappers, in a container, in a string) with standard input `/dev/null`, so that what the caller pipes is never sent as a body. A command
+  the reader cannot read (an option with no value, a lone `\`, a command that a `$`, a backtick or `(` ends inside a string) is `mutate`, never lower. The reader finds the client behind the usual wrappers, inside a string,
+  after `find -exec`, `xargs`, `env -S`, as a container image (`curlimages/curl:8.5.0`) or `--entrypoint`. Ruling D1: `observe` therefore refuses a write method or a body over a plain client, and a wrong-method probe
+  against a production target needs a class above `observe`, which production refuses without an approval. A declared `load` class does not cover the `observe` floor, so `run --class load -- curl ...` is `class-too-low`;
 - the decision is not allow (its own reason, `verdict` ask or deny);
 - the command line names a host that an `adb` command reaches, also inside a string argument (`ssh h "adb -H HOST devices"`; every command of the string is read) (`-H HOST` and
   `-HHOST`, `-L tcp:HOST:PORT` and `-Ltcp:HOST:PORT`, a `-s` serial that holds a dot or a colon, the word after `connect`, `disconnect` and `pair`, an inline
@@ -125,8 +140,13 @@ writes an `action.refused` entry, when:
   or name nobody listed ends nothing, and `wait-for-*` is a subcommand like any other. Also named: an inline `ANDROID_SERIAL=` (when it holds a dot or a colon) and `ADB_SERVER_SOCKET=tcp:HOST:PORT` (a `tcp:[` value is always a target: everything up to the closing bracket is the host, a zone id such as `%eth0` included, and a value with no closing bracket counts as a target too) (the names
   that adb's own binary holds). Inside a string argument a `-H` value and a `connect`, `disconnect` or `pair` word count only when they read like a host (a dot, a colon, `localhost`, a number of 8 or more digits, a `0x` word), so `--title "adb connect flow"` names none;
 - the command line names a URL or an IP literal that scope does not allow for the declared class
-  (`argv-out-of-scope`; the refusal names `argument`, redacted, and `argument_reason`). A URL starts at
-  `http://`, `https://`, `ws://` or `wss://`, in any case, anywhere in an argument (`-uhttp://host` too);
+  (`argv-out-of-scope`; the refusal names `argument`, redacted, `argument_reason` and, when the reason is `target-unparseable`, `argument_detail`). A URL starts at
+  `http://`, `https://`, `ws://` or `wss://`, in any case, anywhere in an argument (`-uhttp://host` too), and since plan 6 at any other `scheme://` that no letter, digit, `+`, `.` or `-` stands before
+  (`ftp://`, `sftp://`, `gopher://`, `ldap://`, `smb://`; also glued to a short option, `-xsocks5://host`): such a URL is judged by its host and port, as the `http://` URL with the same host and port
+  is, so `curl ftp://other.example.test/a` is `argv-out-of-scope` unless the scope covers `other.example.test`. `file:` (`file:///path`, `file:/path` and `file:name`, at the start of a word or after `=`; `profile:x`, `--file:x` and a bare `file:` are not one) is refused whatever the scope says, for every command (`argument_reason` `unsupported-scheme`): any program that reads a URL reads this machine's files.
+  The one exception is the tool argument of an MCP Inspector call: the value of `--tool-args-json` and the `key=value` words of `--tool-arg` of an `inspector` or `mcp-inspector` command that has `--cli` as its first word and is the program of the command (behind `env`, `sudo`, `timeout` and the like, an `npx` or `pnpm dlx` launcher,
+  a container's image command, or `node .../.bin/inspector`; `chromium inspector --cli ...` is an argument of `chromium` and exempts nothing; a container run whose `--entrypoint` is not the Inspector, `docker run --entrypoint chromium IMG inspector --cli ...`, exempts nothing on any route) (`tools.inspector_data_indexes`), where the plugin's MCP path-traversal probe sends a `file://` canary to the server under test; any other flag of the same command (`--uri`, `--header`) and any other program is refused. A program outside the table can still read any file whatever its words say. A URL with no host (`unix:///path`, `ftp://`) names no network host and is not judged. An IPv6 loopback literal is written in the scope as a `host` target
+  with `match: "::1"` (the brackets are optional, `"[::1]"` also works) and is matched by the argument `http://[::1]:PORT/`; without that line the argument is `argv-out-of-scope`;
   a scheme-relative `//host` counts at the start of an argument or right after an `=`. It runs to the
   next white space, quote or comma, or to where the next URL starts, and a candidate that does not
   parse is refused. An IP literal, with or without a port, counts as a whole argument or after an `=`. One URL is never read as a
@@ -174,7 +194,7 @@ The PreToolUse hook reads command text only; it is a second layer, not a sandbox
 | `scope-missing` | deny | there is no `scope.yml` |
 | `scope-invalid` | deny | `scope.yml` has errors |
 | `unknown-class` | deny | not `observe`, `mutate`, `active-scan`, `exploit` or `load` |
-| `target-unparseable` | deny | the target string cannot be judged |
+| `target-unparseable` | deny | the target string cannot be judged; the decision carries `detail`, the cause as a fixed phrase (an encoded separator `%2f` or `%5c`, a dot segment, a `;`, an encoded percent sign `%25`, an unsupported scheme, an empty or invalid host, an invalid port). Allowing an encoded slash for a traversal check stays refused |
 | `out-of-scope` | deny | no target and no third-party origin covers it |
 | `third-party-observe-only` | deny | a third-party origin allows `observe` only |
 | `class-not-allowed` | deny | the target does not list the class |

@@ -21,7 +21,7 @@ import shutil
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Tuple
+from typing import Any, Dict, FrozenSet, List, NamedTuple, Optional, Sequence, Tuple
 
 _HERE = str(Path(__file__).resolve().parent)
 if _HERE not in sys.path:
@@ -468,6 +468,25 @@ def _mitm_context(judge: Judge) -> Optional[tools.MitmContext]:
     return tools.MitmContext(str(judge.root), judge.run_id, _scope_origins(scope))
 
 
+_SCHEME_WORD_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*)://(.*)", re.DOTALL)
+_SCOPE_SCHEMES = ("http", "https", "ws", "wss")
+
+
+def _judged_candidate(candidate: str) -> Tuple[Optional[str], Optional[str]]:
+    """`(the text to judge, a refusal reason)` for one URL of the command line. A URL of another scheme (`ftp://`, `sftp://`, `ldap://`, `smb://`, ...) is judged by its host, as an `http://` URL
+    with the same host and port is; `file:` is refused for every command (`unsupported-scheme`: any program that reads a URL reads this machine's files, which no scope line covers; `_gate` lets the
+    tool argument of an MCP Inspector call through before it asks); a URL with no host (`unix:///path`, `ftp://`) names no network host and is not judged."""
+    if candidate[:5].lower() == "file:":
+        return None, "unsupported-scheme"
+    found = _SCHEME_WORD_RE.fullmatch(candidate)
+    if found is None or found.group(1).lower() in _SCOPE_SCHEMES:
+        return candidate, None
+    rest = found.group(2)
+    if not rest or rest[0] in "/?#":
+        return None, None
+    return "http://" + rest, None
+
+
 def _gate(judge: Judge, cmd: Sequence[str], target: str, cls: str) -> Tuple[Optional[Dict[str, Any]], Optional[Decision]]:
     """`(refusal, None)` when the command may not start, else `(None, the allowing decision)`."""
     if cls not in CLASSES:
@@ -486,13 +505,28 @@ def _gate(judge: Judge, cmd: Sequence[str], target: str, cls: str) -> Tuple[Opti
     if decision.verdict != "allow":
         return decision.to_json(), None
     own_proxy = _own_egress_proxy(judge.run_id)
+    inspector_data: Optional[FrozenSet[int]] = None
     for index, candidate in _argv_targets(cmd):
         if candidate in own_proxy:               # the run's own proxy is infrastructure the wrapper started, not a target
             continue
-        inner = judge.decide(candidate, cls)
-        if inner.verdict != "allow":
+        if candidate[:5].lower() == "file:":
+            if inspector_data is None:
+                inspector_data = tools.inspector_data_indexes(cmd)
+            if index in inspector_data:          # the MCP path-traversal probe sends a `file://` canary to the server under test as a tool argument
+                continue
+        judged, why = _judged_candidate(candidate)
+        if why is not None:
             return {"verdict": "deny", "reason": "argv-out-of-scope", "argument": redact_text(candidate),
-                    "argument_index": index, "argument_reason": inner.reason}, None
+                    "argument_index": index, "argument_reason": why}, None
+        if judged is None:
+            continue
+        inner = judge.decide(judged, cls)
+        if inner.verdict != "allow":
+            refusal = {"verdict": "deny", "reason": "argv-out-of-scope", "argument": redact_text(candidate),
+                       "argument_index": index, "argument_reason": inner.reason}
+            if inner.detail is not None:
+                refusal["argument_detail"] = inner.detail
+            return refusal, None
     return None, decision
 
 
@@ -537,7 +571,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     approval_id = judge.approval_ids.get((decision.target_id or "", cls))
     start = log(run_dir, "action.start", approval=approval_id, target_id=decision.target_id, **base)
     began = time.monotonic()
-    code, extra = _execute(cmd, timeout)
+    code, extra = _execute(cmd, timeout, no_stdin=tools.names_httpie_client(cmd))      # an httpie-family client sends what it finds on standard input as the body of the request
     reported = code
     if code in GUARD_RANGE and not extra.get("timed_out") and not extra.get("error"):
         # The command itself exited with a number the guard keeps for its own answers: `docker run` exits 125 for an engine error

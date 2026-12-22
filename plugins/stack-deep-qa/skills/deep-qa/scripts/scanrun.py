@@ -27,6 +27,8 @@ sys.dont_write_bytecode = True
 import contextlib
 import json
 import os
+import re
+import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence
 
@@ -92,7 +94,48 @@ def choose_route(root: Path, run_id: str, scope: object, urls: Sequence[str], ac
     return Route("staging", egress.network_in(run_id), "http://%s:%d" % (egress.proxy_name(run_id), egress.PORT), allowed)
 
 
+SCANNER_LOCK = "scanner.lock"       # `runs/<run>/scanner.lock`: held by a heavy scanner for the whole of its run, on every route
+HEAVY_TOOLS = frozenset(("zap", "nuclei", "schemathesis", "cats", "dalfox"))   # Hurl, the role matrix and `curl` are light: they never take it
+_HOLDER_RE = re.compile(r"([a-z][a-z0-9-]{0,30}) ([0-2][0-9]:[0-5][0-9])\n?", re.ASCII)
 PROXY_LOCK = "egress.lock"          # `runs/<run>/egress.lock`: held for the whole of a staging session
+
+
+def _clock_hhmm() -> str:
+    """The time of day in UTC, `HH:MM`: what a holder writes next to its tool name, and what a refusal shows."""
+    return time.strftime("%H:%M", time.gmtime())
+
+
+def _busy_text(path: Path) -> str:
+    """The refusal of a run whose scanner lock is held: only a tool name and a time are ever shown, whatever the file holds."""
+    found = _HOLDER_RE.fullmatch(locking.read_holder(path))
+    who = "%s, started %s" % found.groups() if found else "unknown"
+    return "another scanner (%s) holds this run; wait or stop it" % who
+
+
+def _hold_scanner(root: Path, run_id: str, tool: str) -> int:
+    """The run's scanner lock, held by the calling process: an exclusive non-blocking `fcntl.flock` on `runs/<run>/scanner.lock`, which the
+    kernel drops with the process whatever ends it, so a wrapper killed by any signal frees it and a leftover file with no live lock is not a
+    holder. The file holds `<tool> <HH:MM>` (UTC) for the refusal that names it. The lock is per run, never per machine. Stop 4 when another
+    heavy scanner of this run holds it ("another scanner (zap, started 17:05) holds this run; wait or stop it")."""
+    run_dir = paths.run_dir(root, run_id)
+    if not run_dir.is_dir():
+        raise Stop(4, "no such run: %s" % plain_text(run_id, 80))
+    path = run_dir / SCANNER_LOCK
+    try:
+        fd = locking.try_hold(path)
+    except (locking.LockUnsafe, OSError) as exc:
+        raise Stop(4, "the scanner lock file of this run cannot be used: %s" % plain_text(str(exc), 200))
+    if fd is None:
+        raise Stop(4, _busy_text(path))
+    try:
+        os.ftruncate(fd, 0)
+        os.pwrite(fd, ("%s %s\n" % (tool, _clock_hhmm())).encode("ascii", "replace"), 0)
+    except OSError:
+        pass                                         # the lock is held; only the name of the holder could not be written
+    return fd
+
+
+hold_scanner = _hold_scanner      # for a caller that is not a scanner but must keep the run free of one (`pw_project.py test --reset-between`)
 
 
 def _hold_proxy(root: Path, run_id: str, tool: str) -> int:
@@ -128,6 +171,19 @@ class Session:
 
 @contextlib.contextmanager
 def session(root: Path, run_id: str, route: Route, *, lock: dict, runner: Any, tool: str) -> Iterator[Session]:
+    """`_session`, with the run's scanner lock held around it when `tool` is a heavy scanner (`HEAVY_TOOLS`), on every route, sandbox included:
+    a second heavy scanner of the run exits 4 before anything starts (`_hold_scanner`), and the lock goes last, whatever the result."""
+    scanner = _hold_scanner(root, run_id, tool) if tool in HEAVY_TOOLS else None
+    try:
+        with _session(root, run_id, route, lock=lock, runner=runner, tool=tool) as current:
+            yield current
+    finally:
+        if scanner is not None:
+            locking.release(scanner)
+
+
+@contextlib.contextmanager
+def _session(root: Path, run_id: str, route: Route, *, lock: dict, runner: Any, tool: str) -> Iterator[Session]:
     """Start the egress proxy of a staging route (Stop 4 when it does not start), yield a `Session`, and clean up.
 
     When the block ends without a result (`session.code` is None: the runner raised) or with the guard's timeout (124) the

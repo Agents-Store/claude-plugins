@@ -417,6 +417,21 @@ class Replays(Base):
         text = Path(api_results.replay(self.cand(oracle="ignored-auth"), run_dir=self.run_dir)["hurl"]).read_text()
         self.assertNotIn("Authorization", text)
 
+    def test_a_bola_replay_uses_the_scheme_word_of_the_actors_login_recipe(self):                      # plan 6, B5
+        import common
+        both = {"peers": ["alice", "bob"]}
+        text = Path(api_results.replay(self.cand(oracle="bola", invocation=both, actor="bob"), run_dir=self.run_dir)["hurl"]).read_text()
+        self.assertIn("Authorization: Bearer {{token}}\n", text)                                   # no recipe: as before
+        common.write_login(self.run_dir, "bob", {"path": "/api/login", "fields": ["email"], "token_field": "token", "scheme": "JWT"})
+        out = api_results.replay(self.cand(oracle="bola", invocation=both, actor="bob"), run_dir=self.run_dir)
+        text = Path(out["hurl"]).read_text()
+        self.assertIn("Authorization: JWT {{token}}\n", text)
+        self.assertNotIn("Bearer", text)
+        self.assertEqual(api_cmd.check_hurl(text), "observe")                                       # the gate takes the other word
+        self.assertEqual(api_results.mask_text_keep_refs(text), text)                               # and the masker leaves the reference alone
+        other = Path(api_results.replay(self.cand(oracle="bola", invocation=both, actor="alice"), run_dir=self.run_dir)["hurl"]).read_text()
+        self.assertIn("Authorization: Bearer {{token}}\n", other)                                  # alice has no recipe
+
     def test_a_post_replay_is_a_mutate_file_for_the_gate(self):
         out = api_results.replay(self.cand(route="POST /orders", location={"method": "POST", "uri": "http://h.example.test/orders"}),
                                  run_dir=self.run_dir)

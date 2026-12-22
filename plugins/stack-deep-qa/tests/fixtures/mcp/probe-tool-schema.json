@@ -1,0 +1,61 @@
+{
+  "result": {
+    "tools": [
+      {
+        "name": "mirror_page",
+        "description": "Mirror one page of the demo site.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "url": {
+              "type": "string",
+              "format": "uri",
+              "pattern": "^https://",
+              "maxLength": 2048,
+              "description": "The page to mirror. Only https URLs are accepted."
+            },
+            "label": {
+              "type": "string",
+              "minLength": 3,
+              "description": "A name for the copy."
+            }
+          },
+          "required": ["url", "label"]
+        },
+        "annotations": {
+          "readOnlyHint": true
+        }
+      },
+      {
+        "name": "list_items",
+        "description": "List the items of the demo shop.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": ["book", "toy"]
+            },
+            "label": {
+              "type": "string",
+              "minLength": 3
+            },
+            "page": {
+              "type": "integer",
+              "minimum": 1,
+              "default": 1
+            },
+            "query": {
+              "type": "string",
+              "maxLength": 200
+            }
+          },
+          "required": ["kind", "label", "page", "query"]
+        },
+        "annotations": {
+          "readOnlyHint": true
+        }
+      }
+    ]
+  }
+}

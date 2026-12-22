@@ -161,7 +161,7 @@ python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/provision.py" install --tool squ
    IP literal and a host outside the scope are refused with exit 4 before anything starts. One scan names one origin, so another
    origin is another run, and a wrapper never aims at a host it reads from a spec or from tool output. Everything that goes through the egress
    proxy (`api_cmd.py`, `zap_cmd.py`, `nuclei_cmd.py`, `dast_cmd.py`) runs one at a time per run: `scanrun.session` holds a lock on `runs/<run>/egress.lock`, and a
-   second wrapper started while another holds it exits 4 and names the other tool (a second start would replace the first proxy under a running scanner), and the `security` explorer starts only after the web and api explorers have finished. The two routes and what
+   second wrapper started while another holds it exits 4 and names the other tool (a second start would replace the first proxy under a running scanner), and the `security` explorer starts only after the web and api explorers have finished. On every route, the sandbox included, a heavy scanner (ZAP, Nuclei, Schemathesis, CATS, dalfox, and a replay that starts one) also holds `runs/<run>/scanner.lock` for its whole run: a second one exits 4 with `another scanner (zap, started 17:05) holds this run; wait or stop it`, and the lock is per run, so two runs may scan in parallel. The two routes and what
    holds them: [network](references/network.md).
 3. **ZAP.** Start with `baseline` (no active scan), then `full`. `--openapi` takes a spec inside the project, `--role` a role of
    `scope.yml` (its token goes to the target host only), `--dry-run` prints the guarded command and starts nothing:
@@ -239,14 +239,20 @@ python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/remote.py" get --lease "$LEASE" 
 |---|---|---|---|---|---|
 | `static_scan.py` | done | usage, unknown scanner, no such run | `update-db` without `--yes` | image or database missing, download failed | bad state |
 | `static_import.py` | written or stored | usage, a bad decision | | | no scanner output could be read, state unwritable |
-| `zap_cmd.py` | the run finished (its own exit code and `status` are in the printed JSON) | usage, a spec outside the project, a time budget below the floor of the jobs | | no route to the target (a loopback address that is not a sandbox port, an IP literal, a host the guard does not allow), an image missing, a scope rate under 1 request a second, the egress proxy did not start | bad state, or a file that could not be cleaned of a secret |
-| `nuclei_cmd.py` | the run finished | usage, a bad URL list or spec | | no route, an image or the templates missing | bad state, or a file that could not be cleaned of a secret |
+| `zap_cmd.py` | the run finished (its own exit code and `status` are in the printed JSON) | usage, a spec outside the project, a time budget below the floor of the jobs | | no route to the target (a loopback address that is not a sandbox port, an IP literal, a host the guard does not allow), an image missing, a scope rate under 1 request a second, the egress proxy did not start, another heavy scanner holds the run (`scanner.lock`) | bad state, or a file that could not be cleaned of a secret |
+| `nuclei_cmd.py` | the run finished | usage, a bad URL list or spec | | no route, an image or the templates missing, another heavy scanner holds the run | bad state, or a file that could not be cleaned of a secret |
 | `dast_import.py` | written | usage (a bad run, tool or folder) | | | no report could be read, state unwritable |
-| `dast_cmd.py` | the attempt ran: read `completed` and `reproduced` | usage | | the candidate cannot be replayed (a request that is not a GET, no evidence file), no route, an image missing | bad state, or a file that could not be cleaned of a secret |
+| `dast_cmd.py` | the attempt ran: read `completed` and `reproduced` | usage | | the candidate cannot be replayed (a request that is not a GET, no evidence file), no route, an image missing, another heavy scanner holds the run | bad state, or a file that could not be cleaned of a secret |
 
 `zap_cmd.py`, `nuclei_cmd.py` and `dast_cmd.py` also pass on the guard's own codes: 124 the time budget ended and the container was
 removed, 125 the guard refused to start (on a refusal line with `"verdict": "ask"` ask the human as [qa-guard](../qa-guard/SKILL.md)
 says, with `"verdict": "deny"` stop and report it), 126 and 127 the tool could not start.
+
+A scan that ran but was cut short is not a clean one either, though its exit code is 0: ZAP's printed JSON has `complete` (false, `cut_by: "max-minutes"`, when a
+phase used 95 % or more of its time cap or the log says it was stopped; null, with `unverified`, when the log has no time for the active phase; true only for a
+normal end with that time; [zap](references/zap.md)), Nuclei's has `templates`, `requests` and `errors`, and
+`partial_results` after a timeout ([nuclei](references/nuclei.md)); `dast_import.py candidates` repeats `complete` in its summary. Read them before calling
+a run with no candidate a pass. A refused second heavy scanner leaves no new numbered folder behind.
 
 A scanner's own exit code is in the ledger note (`exit`); most tools exit 1 when they found something. An exit outside 0 and 1
 (a crash, a timeout, a container the engine refused) or a missing report file makes the note `"status": "failed"` with the masked

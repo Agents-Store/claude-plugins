@@ -1,0 +1,10 @@
+Job spider started
+Job spider finished, time taken: 00:00:41.3
+Job passiveScan-wait started
+Job passiveScan-wait finished, time taken: 00:00:12.8
+Job activeScan started
+Job activeScan finished, time taken: 00:02:10.0
+Job report started
+Job report generated report /zap/work/report.json
+Job report finished, time taken: 00:00:01.1
+Automation plan succeeded!

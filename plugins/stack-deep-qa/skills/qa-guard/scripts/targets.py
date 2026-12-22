@@ -136,11 +136,17 @@ def norm_host(host: str) -> Tuple[str, Any]:
 
 
 def check_path(path: str) -> None:
+    """Refuses a path that holds a dot segment, an encoded separator, an encoded percent sign or a `;`, and says which one (the cause is a fixed phrase, never the path)."""
     for seg in path.split("/"):
         low = seg.lower()
-        if seg in (".", "..") or "%2e" in low or "%2f" in low or "%5c" in low or "%25" in low or ";" in seg:
-            raise TargetError("dot segments, encoded separators, `;` and encoded percent signs are not allowed "
-                              "in a path")
+        if seg in (".", "..") or "%2e" in low:
+            raise TargetError("dot segments (also encoded, `%2e`) are not allowed in a path")
+        if "%2f" in low or "%5c" in low:
+            raise TargetError("encoded separators (`%2f`, `%5c`) are not allowed in a path")
+        if "%25" in low:
+            raise TargetError("encoded percent signs (`%25`) are not allowed in a path")
+        if ";" in seg:
+            raise TargetError("a `;` is not allowed in a path")
 
 
 def parse_url(text: str, scheme: str) -> Parsed:

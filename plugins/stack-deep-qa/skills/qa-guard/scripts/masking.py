@@ -35,7 +35,7 @@ _SCHEME_AUTH_RE = re.compile(r"\b(Bearer|Basic)(\s+)((?:\\\r?\n|[^\s\"',;])+)", 
 _REF = r"(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\{\{[A-Za-z_][A-Za-z0-9_.-]*\}\})"
 _REF_RE = re.compile(_REF)
 _REF_USERINFO_RE = re.compile(r"%s(?::%s)?" % (_REF, _REF))
-_REF_VALUE_RE = re.compile(r"(?:(?:bearer|basic|token|digest)[ \t]+)?%s" % _REF, re.IGNORECASE)
+_REF_VALUE_RE = re.compile(r"(?:(?:bearer|basic|token|digest|jwt)[ \t]+)?%s" % _REF, re.IGNORECASE)
 # `redact_text` also runs on agent-written text of up to a megabyte, so every pattern below starts only
 # where a run of its characters starts and scans each run once (linear time on hostile input).
 # One backslash escape: `\\ ` is a space inside the word, `\\"` a quote, and a backslash before a line break (`\\` then LF or CR LF) continues the word.

@@ -9,6 +9,7 @@ from unittest import mock
 from helpers import *  # noqa: F401,F403
 import ledger
 import pw_project
+import scanrun
 import secrets_scrub
 
 RUN = "20261204-101500-abcd"
@@ -119,12 +120,186 @@ class Project(ProjectCase):
         attempts = json.loads(out.getvalue())["attempts"]
         self.assertEqual([(a["n"], a["exit"], a["report"] is not None) for a in attempts], [(1, 1, False), (2, 1, True)])
 
-    def test_mutate_flows_reset_between_attempts(self):
+    def run_attempts(self, cls, *extra, sandbox=True):
+        """`test --attempts 3` on a flow of class `cls`; returns (exit code, the resets the runner saw, what went to stderr)."""
+        self.write_flow(cls)
+        env_file = self.root / ".deep-qa/runs" / RUN / "env.json"
+        if sandbox:
+            env_file.write_text(json.dumps({"schema": "deep-qa/env@1"}))
+        elif env_file.exists():
+            env_file.unlink()
+        err = io.StringIO()
+        with mock.patch.object(pw_project, "RUNNER", self.fake), mock.patch.dict(os.environ, self.env), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            code = pw_project.main(["--root", str(self.root), "test", "--run", RUN, "--flow", "checkout", "--attempts", "3", *extra])
+        resets = [a for a, _ in self.calls if "sandbox.py" in " ".join(a) and "reset" in a]
+        specs = [a for a, _ in self.calls if "qa_guard.py" in " ".join(a)]
+        return code, resets, specs, err.getvalue()
+
+    def test_attempts_above_one_do_not_reset_by_default_and_warn(self):                       # plan 6, T8 (40): the first pilot's flow attempts reset shared state
+        for cls in ("mutate", "active-scan"):
+            self.calls.clear()
+            code, resets, specs, err = self.run_attempts(cls)
+            self.assertEqual((code, resets, len(specs)), (0, [], 3), cls)                     # three attempts ran, none of them reset anything
+            self.assertIn("attempts share state", err, cls)
+            self.assertIn("--reset-between", err, cls)                                        # and the warning says how to ask for a reset
+        self.calls.clear()
+        _code, resets, _specs, err = self.run_attempts("mutate", sandbox=False)               # the same without a sandbox
+        self.assertEqual(resets, [])
+        self.assertIn("attempts share state", err)
+
+    def test_reset_between_attempts_needs_the_flag_and_names_the_cost(self):                  # plan 6, T8 (40)
+        code, resets, specs, err = self.run_attempts("mutate", "--reset-between")
+        self.assertEqual((code, len(resets), len(specs)), (0, 2, 3))                          # one reset between each pair of attempts
+        self.assertIn("removes every tool container of the run", err)                        # the cost, and who owns it
+        self.assertIn("the orchestrator", err)
+        self.assertNotIn("attempts share state", err)                                        # state is reset, so nothing is shared
+        for reset in resets:
+            self.assertEqual(reset[reset.index("reset") + 1:], ["--run", RUN])
+
+    def test_the_reset_flag_changes_nothing_for_an_observe_flow_or_one_attempt_or_a_run_without_a_sandbox(self):
+        self.calls.clear()
+        _code, resets, _specs, err = self.run_attempts("observe", "--reset-between")
+        self.assertEqual(resets, [])
+        self.assertNotIn("share state", err)
+        self.assertNotIn("removes every tool container", err)
+        self.calls.clear()
         self.write_flow("mutate")
         (self.root / ".deep-qa/runs" / RUN / "env.json").write_text(json.dumps({"schema": "deep-qa/env@1"}))
-        self.main("test", "--run", RUN, "--flow", "checkout", "--attempts", "3")
-        resets = [a for a, _ in self.calls if "sandbox.py" in " ".join(a) and "reset" in a]
-        self.assertEqual(len(resets), 2)
+        err = io.StringIO()
+        with mock.patch.object(pw_project, "RUNNER", self.fake), mock.patch.dict(os.environ, self.env), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            pw_project.main(["--root", str(self.root), "test", "--run", RUN, "--flow", "checkout", "--attempts", "1", "--reset-between"])
+        self.assertEqual([a for a, _ in self.calls if "sandbox.py" in " ".join(a)], [])
+        self.assertNotIn("share state", err.getvalue())
+        self.calls.clear()
+        _code, resets, _specs, err = self.run_attempts("mutate", "--reset-between", sandbox=False)
+        self.assertEqual(resets, [])
+        self.assertIn("no sandbox", err)                                                      # nothing to reset: said, and the attempts share state
+        self.assertIn("attempts share state", err)
+
+    def hold_scanner(self, tool="zap"):
+        """Another heavy scanner of this run, in this process (a second open file description of the lock is refused like another process).
+        Returns the function that lets go, once."""
+        fd = scanrun._hold_scanner(self.root, RUN, tool)
+        state = [fd]
+
+        def let_go():
+            if state:
+                scanrun.locking.release(state.pop())
+        self.addCleanup(let_go)
+        return let_go
+
+    def test_reset_between_is_refused_while_a_heavy_scanner_holds_the_run_and_resets_nothing(self):           # plan 6, T8 fix round 1
+        self.write_flow("mutate")
+        (self.root / ".deep-qa/runs" / RUN / "env.json").write_text(json.dumps({"schema": "deep-qa/env@1"}))
+        with mock.patch.object(scanrun, "_clock_hhmm", lambda: "17:05"):
+            self.hold_scanner("zap")
+        self.calls.clear()
+        err = io.StringIO()
+        with mock.patch.object(pw_project, "RUNNER", self.fake), mock.patch.dict(os.environ, self.env), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            code = pw_project.main(["--root", str(self.root), "test", "--run", RUN, "--flow", "checkout", "--attempts", "3", "--reset-between"])
+        self.assertEqual(code, 4)
+        self.assertIn("another scanner (zap, started 17:05) holds this run; wait or stop it", err.getvalue())
+        self.assertEqual(self.calls, [])                                                       # not an attempt, not a reset
+        # without the flag the attempts still run: the lock only guards the reset
+        self.calls.clear()
+        code, resets, specs, _err = self.run_attempts("mutate")
+        self.assertEqual((code, resets, len(specs)), (0, [], 3))
+
+    def test_reset_between_with_a_leftover_lock_file_and_no_live_holder_resets_as_before(self):
+        self.write_flow("mutate")
+        (self.root / ".deep-qa/runs" / RUN / "scanner.lock").write_text("zap 17:05\n")           # a dead scanner's file: no live lock
+        code, resets, specs, err = self.run_attempts("mutate", "--reset-between")
+        self.assertEqual((code, len(resets), len(specs)), (0, 2, 3))
+        self.assertNotIn("holds this run", err)
+
+    def run_series(self, *extra, runner=None):
+        """`test --attempts 3` on a mutate flow with a sandbox, the runner being `runner` (default: the recording fake)."""
+        self.write_flow("mutate")
+        (self.root / ".deep-qa/runs" / RUN / "env.json").write_text(json.dumps({"schema": "deep-qa/env@1"}))
+        err = io.StringIO()
+        with mock.patch.object(pw_project, "RUNNER", runner or self.fake), mock.patch.dict(os.environ, self.env), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            code = pw_project.main(["--root", str(self.root), "test", "--run", RUN, "--flow", "checkout", "--attempts", "3", *extra])
+        return code, err.getvalue()
+
+    def spy(self, seen, on_attempt=None):
+        """A runner that records, at the start of every call, what a second holder of the scanner lock gets."""
+        def runner(argv, **kw):
+            self.calls.append((list(argv), {}))
+            try:
+                fd = scanrun._hold_scanner(self.root, RUN, "nuclei")
+            except scanrun.Stop as exc:
+                seen.append(exc.message)
+            else:
+                scanrun.locking.release(fd)
+                seen.append(None)
+            return on_attempt(argv) if on_attempt else (0, "", "")
+        return runner
+
+    def test_reset_between_holds_the_scanner_lock_for_every_attempt(self):                                   # plan 6, T8 fix round 1, part 2
+        seen = []
+        with mock.patch.object(scanrun, "_clock_hhmm", lambda: "17:05"):
+            code, _err = self.run_series("--reset-between", runner=self.spy(seen))
+        self.assertEqual(code, 0)
+        self.assertEqual(len(seen), 5)                                                         # two resets and three attempts, each seen with the lock held
+        self.assertEqual(set(seen), {"another scanner (pw-project-reset, started 17:05) holds this run; wait or stop it"})
+        self.free()                                                                            # and it is let go when the series ends
+
+    def free(self):
+        fd = scanrun._hold_scanner(self.root, RUN, "zap")
+        scanrun.locking.release(fd)
+
+    def test_reset_between_releases_the_lock_after_a_failed_attempt(self):
+        seen = []
+        code, _err = self.run_series("--reset-between", runner=self.spy(seen, lambda argv: (3, "", "approval needed") if "qa_guard.py" in " ".join(argv) else (0, "", "")))
+        self.assertEqual(code, 3)                                                              # the guard's refusal stopped the series
+        self.free()
+        def raising(argv, **kw):
+            raise RuntimeError("boom")
+        with self.assertRaises(RuntimeError):
+            self.run_series("--reset-between", runner=raising)
+        self.free()                                                                            # an exception frees it too
+        def failing_reset(argv, **kw):
+            return (1, "", "compose broke") if "sandbox.py" in " ".join(argv) else (0, "", "")
+        self.assertEqual(self.run_series("--reset-between", runner=failing_reset)[0], 4)
+        self.free()
+
+    def test_a_heavy_scanner_started_during_reset_between_attempts_is_refused(self):
+        outcome = []
+
+        def runner(argv, **kw):
+            try:
+                with scanrun.session(self.root, RUN, scanrun.Route("sandbox", "container:qa-%s-fwd" % RUN, None), lock={}, runner=None, tool="zap"):
+                    outcome.append("started")
+            except scanrun.Stop as exc:
+                outcome.append((exc.code, exc.message))
+            return 0, "", ""
+        with mock.patch.object(scanrun, "_clock_hhmm", lambda: "17:05"):
+            self.run_series("--reset-between", runner=runner)
+        self.assertEqual(set(map(str, outcome)), {str((4, "another scanner (pw-project-reset, started 17:05) holds this run; wait or stop it"))})
+
+    def test_attempts_without_reset_between_take_no_lock(self):
+        seen = []
+        with mock.patch.object(scanrun, "hold_scanner") as taken:
+            code, _err = self.run_series(runner=self.spy(seen))
+        self.assertEqual(code, 0)
+        self.assertEqual(seen, [None, None, None])                                             # a second holder is never refused
+        taken.assert_not_called()                                                              # nothing in `pw_project.py` took or probed the lock
+
+    def test_a_failed_reset_still_stops_the_attempts_with_exit_4(self):
+        self.write_flow("mutate")
+        (self.root / ".deep-qa/runs" / RUN / "env.json").write_text(json.dumps({"schema": "deep-qa/env@1"}))
+
+        def runner(argv, **kw):
+            self.calls.append((list(argv), {}))
+            return (1, "", "compose broke") if "sandbox.py" in " ".join(argv) else (0, "", "")
+        with mock.patch.object(pw_project, "RUNNER", runner), mock.patch.dict(os.environ, self.env), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            code = pw_project.main(["--root", str(self.root), "test", "--run", RUN, "--flow", "checkout", "--attempts", "3", "--reset-between"])
+        self.assertEqual(code, 4)
 
     def test_observe_flows_never_reset(self):
         self.write_flow("observe")

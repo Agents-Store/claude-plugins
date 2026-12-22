@@ -20,6 +20,7 @@ import ownership
 import paths
 import provision
 import scanrun
+import secrets_scrub
 import tools
 
 # the folders a faked CATS install stands for: a mount source is a folder that exists (`provision._check_mount`), so they are made once, in a folder of their own that is removed at exit
@@ -65,6 +66,7 @@ def allow_all():
 
 class ApiBase(unittest.TestCase):
     scope = SCOPE
+    runner_hook = None
 
     def setUp(self):
         self.root = make_project(self, {".deep-qa/scope.yml": self.scope,
@@ -99,6 +101,8 @@ class ApiBase(unittest.TestCase):
                     for name in ("auth.json", "secrets.env", "schemathesis.toml"):
                         if word.endswith("/" + name + ":ro") and src.exists():
                             self.private[name] = (stat.S_IMODE(src.stat().st_mode), src.read_text(), src)
+            if self.runner_hook is not None and "--" in argv:    # the tool's own files, as it would write them (a test that stands for its answer)
+                self.runner_hook(argv)
             return (image if argv[:3] == ["docker", "image", "inspect"] else status), "", ""
         def fake_start(root, run_id, allowed, **kw):
             self.egress_calls.append(("start", run_id, list(allowed)))
@@ -451,6 +455,30 @@ class Api(ApiBase):
         rc, printed, err = self.run_writing("")                         # a report that holds no answer is not a full one
         self.assertEqual((printed["answers"]["total"], printed["coverage"]), (0, "reduced"))
 
+    def test_a_tally_reader_that_raises_prints_no_tally_and_still_leaves_run_log_and_the_tools_exit_code(self):       # plan 6, B5 (T3 minor)
+        events = (PLUGIN / "tests/fixtures/schemathesis/events.ndjson").read_text()
+        for broken in (ValueError("the ndjson is damaged"), OSError("unreadable"), RecursionError()):
+            with self.subTest(broken=type(broken).__name__):
+                def runner(argv, **kw):
+                    if argv[:3] == ["docker", "image", "inspect"] or "--" not in argv:
+                        return 0, "", ""
+                    mounts = {w.split(":")[1]: w.split(":")[0] for w in argv if w.endswith((":ro", ":rw")) and w.count(":") == 2}
+                    (Path(mounts["/out"]) / "ndjson-1764900000.ndjson").write_text(events, encoding="utf-8")
+                    return 1, "tool said hello\n", ""                    # the tool's own code: failures found
+
+                out, err = io.StringIO(), io.StringIO()
+                with mock.patch.object(api_cmd, "RUNNER", runner), mock.patch.object(api_results, "answer_tally", side_effect=broken), \
+                        mock.patch("sys.stdout", out), mock.patch("sys.stderr", err), mock.patch.dict(os.environ, TOKENS):
+                    rc = api_cmd.main(["--root", str(self.root), *self.st()])
+                printed = json.loads(out.getvalue().strip().splitlines()[-1])
+                folder = self.run_dir / "api/schemathesis" / str(max(int(p.name) for p in (self.run_dir / "api/schemathesis").iterdir()))
+                self.assertEqual((rc, printed["exit"]), (0, 1))                       # the tool's exit code is in the printed line, as ever
+                self.assertNotIn("answers", printed)                                  # nothing is claimed that was not read
+                self.assertNotIn("coverage", printed)
+                self.assertIn("answer tally is unavailable", err.getvalue())          # one stderr line says so
+                self.assertEqual(err.getvalue().count("tally"), 1)
+                self.assertIn("tool said hello", (folder / "run.log").read_text())    # the run log was still written
+
     def test_invocation_spec_replays_to_the_same_file(self):                   # T10-c5
         outside = make_project(self, {"elsewhere/openapi.json": (API / "openapi.json").read_text()})
         far = str(outside / "elsewhere/openapi.json")
@@ -518,6 +546,55 @@ class Api(ApiBase):
                 self.assertEqual((rc, json.loads(out)["exit"]), (0, code), (command[0], code))
         for command in (hurl, self.st()):
             self.assertEqual(self.main(*command, status=125)[0], 125, command[0])
+
+    def hold_scanner(self, tool="zap"):
+        fd = scanrun._hold_scanner(self.root, RUN, tool)
+        state = [fd]
+
+        def let_go():
+            if state:
+                scanrun.locking.release(state.pop())
+        self.addCleanup(let_go)
+        return let_go
+
+    def cats(self, *extra):
+        return ("cats", "--run", RUN, "--service", "web", "--port", "3000", "--spec", "openapi.json", *extra)
+
+    def test_a_second_heavy_scanner_on_the_sandbox_route_is_refused_with_the_holder_named(self):          # plan 6, T8 (62): Schemathesis and CATS
+        with mock.patch.object(scanrun, "_clock_hhmm", lambda: "17:05"):
+            let_go = self.hold_scanner("zap")
+        with mock.patch.object(api_cmd.provision, "release_path", lambda *a, **k: CATS_BIN):
+            for command in (self.st(), self.cats()):
+                err = io.StringIO()
+                self.seen.clear()
+                with mock.patch("sys.stderr", err):
+                    rc, _ = self.main(*command)
+                self.assertEqual(rc, 4, command[0])
+                self.assertIn("another scanner (zap, started 17:05) holds this run; wait or stop it", err.getvalue(), command[0])
+                self.assertEqual([a for a in self.seen if any(w.endswith("qa_guard.py") for w in a[:3])], [], command[0])
+                self.assertEqual(self.main(*command, "--dry-run")[0], 0, command[0])         # a dry run takes no lock
+            let_go()
+            for command in (self.st(), self.cats()):
+                self.assertEqual(self.main(*command)[0], 0, command[0])
+
+    def test_the_lock_is_released_when_the_wrapper_ends_even_after_a_failure(self):                      # plan 6, T8 (62)
+        with mock.patch.object(api_cmd.provision, "release_path", lambda *a, **k: CATS_BIN):
+            for command in (self.st(), self.cats()):
+                for status in (125, 124, 3):
+                    self.main(*command, status=status)
+                    fd = scanrun._hold_scanner(self.root, RUN, "zap")                        # free again after a refusal, a timeout and a result
+                    scanrun.locking.release(fd)
+                with mock.patch.object(api_cmd, "_launch", side_effect=OSError("the runner broke")):
+                    self.assertEqual(self.main(*command)[0], 5)
+                fd = scanrun._hold_scanner(self.root, RUN, "zap")
+                scanrun.locking.release(fd)
+
+    def test_hurl_runs_while_a_scanner_holds_the_lock(self):                                       # plan 6, T8 (62): Hurl and the matrix are light
+        self.hold_scanner("zap")
+        rc, out = self.main("hurl", "--run", RUN, "--target", BASE + "/", "--file", "ok.hurl")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(json.loads(out)["exit"], 0)
+        self.assertTrue([a for a in self.seen if any(w.endswith("qa_guard.py") for w in a[:3])])      # it reached the guard: nothing refused it
 
     def test_cats_skips_payload_bomb_fuzzers_and_masks_auth(self):
         argv = self.dry("cats", "--run", RUN, "--service", "web", "--port", "3000", "--spec", "openapi.json",
@@ -1504,6 +1581,475 @@ class Staging(ApiBase):
             labels = [tail[i + 1] for i, w in enumerate(tail) if w == "--label"]
             self.assertIn("deep-qa.run=" + RUN, labels)
             self.assertIn("deep-qa.tool=" + tool, labels)
+
+
+# ---------------------------------------------------------------- log in as a role at run time (plan 6, B5)
+
+LOGIN = PLUGIN / "tests/fixtures/notes-login"
+LOGIN_SCOPE = (LOGIN / "scope.yml").read_text()
+LOGIN_ENV = {"QA_ALICE_EMAIL": "alice@example.test", "QA_ALICE_PASSWORD": "Sh0p-demo-pass-77",
+             "QA_BOB_EMAIL": "bob@example.test", "QA_BOB_PASSWORD": "Bob-demo-pass-2468"}
+
+
+def forms_of_value(value):
+    """The spellings a target may echo a value in: as it is, URL-encoded and base64 (standard and URL-safe, with and without padding)."""
+    import base64
+    import urllib.parse
+    raw = value.encode()
+    return {value, urllib.parse.quote(value, safe=""), urllib.parse.quote_plus(value), base64.b64encode(raw).decode(),
+            base64.b64encode(raw).decode().rstrip("="), base64.urlsafe_b64encode(raw).decode()}
+
+
+def b64url(document):
+    import base64
+    return base64.urlsafe_b64encode(json.dumps(document, separators=(",", ":")).encode()).decode().rstrip("=")
+
+
+def demo_jwt(subject="demo-user-1", exp=1790000000):
+    """A demo JWT built at run time (no credential-shaped text in a file of the tests): the payload also holds an email and a scope, which no output may show."""
+    return ".".join((b64url({"alg": "HS256", "typ": "JWT"}),
+                     b64url({"sub": subject, "exp": exp, "email": "alice@example.test", "scope": "notes:read"}), "demo-signature-0001"))
+
+
+class RoleToken(unittest.TestCase):
+    """`common.role_token`: the environment first, the run's store second."""
+
+    def setUp(self):
+        import common
+        import scope as scope_module
+        self.common = common
+        self.root = make_project(self, {".deep-qa/scope.yml": LOGIN_SCOPE})
+        self.run_dir = self.root / ".deep-qa/runs" / RUN
+        self.run_dir.mkdir(parents=True)
+        self.scope = scope_module.parse_scope(LOGIN_SCOPE, LOGIN_ENV)
+
+    def test_role_token_prefers_the_environment_and_falls_back_to_the_run_store(self):
+        common = self.common
+        with self.assertRaises(ValueError) as caught:                       # nothing set, no store
+            common.role_token(self.scope, "alice", LOGIN_ENV, self.root, RUN)
+        self.assertIn("QA_ALICE_TOKEN", str(caught.exception))
+        self.assertIn("login", str(caught.exception))                       # it says what to do
+        common.write_role_token(self.run_dir, "QA_ALICE_TOKEN", "stored-token-0001")
+        self.assertEqual(common.role_token(self.scope, "alice", LOGIN_ENV, self.root, RUN), "stored-token-0001")
+        env = {**LOGIN_ENV, "QA_ALICE_TOKEN": "from-the-environment-0002"}
+        self.assertEqual(common.role_token(self.scope, "alice", env, self.root, RUN), "from-the-environment-0002")      # the environment wins
+        with self.assertRaises(ValueError) as caught:                       # the old three-argument call never looks at a store
+            common.role_token(self.scope, "alice", LOGIN_ENV)
+        self.assertEqual(str(caught.exception), "role alice: the environment variable QA_ALICE_TOKEN is not set")
+        with self.assertRaises(ValueError):                                 # another role's variable is not alice's token
+            common.role_token(self.scope, "bob", LOGIN_ENV, self.root, RUN)
+        other = "20261204-101500-ffff"
+        (self.root / ".deep-qa/runs" / other).mkdir()
+        with self.assertRaises(ValueError):                                 # another run's store is not this run's
+            common.role_token(self.scope, "alice", LOGIN_ENV, self.root, other)
+
+    def test_the_store_has_modes_0700_and_0600_and_holds_one_line_per_variable(self):
+        common = self.common
+        common.write_role_token(self.run_dir, "QA_ALICE_TOKEN", "stored-token-0001")
+        common.write_role_token(self.run_dir, "QA_BOB_TOKEN", "stored-token-0003")
+        common.write_role_token(self.run_dir, "QA_ALICE_TOKEN", "stored-token-0004")                           # replaces, never appends
+        folder, store = self.run_dir / "secrets", self.run_dir / "secrets/role-tokens.env"
+        self.assertEqual((stat.S_IMODE(folder.stat().st_mode), stat.S_IMODE(store.stat().st_mode)), (0o700, 0o600))
+        self.assertEqual(store.read_text(), "QA_ALICE_TOKEN=stored-token-0004\nQA_BOB_TOKEN=stored-token-0003\n")
+        self.assertEqual([p.name for p in folder.iterdir() if not p.name.endswith(".lock")], ["role-tokens.env"])          # no temporary file is left
+
+    def test_a_token_with_a_line_break_whitespace_or_over_8_kib_is_refused(self):
+        common = self.common
+        for bad in ("two\nlines", "has space", "tab\there", "cr\rhere", "nul\x00here", "\x7f", "", "x" * 8193, " leading", "trailing "):
+            with self.subTest(bad=repr(bad)[:20]):
+                self.assertIsNotNone(common.token_problem(bad))
+                with self.assertRaises(ValueError) as caught:
+                    common.write_role_token(self.run_dir, "QA_ALICE_TOKEN", bad)
+                self.assertNotIn(bad.strip() or "~", str(caught.exception).replace("the token", ""))          # the rule is named, never the value
+        self.assertFalse((self.run_dir / "secrets").exists())                                                   # nothing was written, not even the folder
+        self.assertIsNone(common.token_problem("x" * 8192))                                                     # the cap is inclusive
+        common.write_role_token(self.run_dir, "QA_ALICE_TOKEN", "kept-token-0001")
+        with self.assertRaises(ValueError):
+            common.write_role_token(self.run_dir, "QA_ALICE_TOKEN", "bad token")
+        self.assertEqual(common.read_role_tokens(self.run_dir), {"QA_ALICE_TOKEN": "kept-token-0001"})           # the old token stays
+        for name in ("lower", "1BAD", "A B", "", "A=B"):
+            with self.assertRaises(ValueError):
+                common.write_role_token(self.run_dir, name, "fine-token-0001")
+
+    def test_without_a_recipe_the_scheme_is_bearer_and_the_header_line_holds_it(self):
+        common = self.common
+        self.assertEqual(common.auth_scheme(self.run_dir, "alice"), "Bearer")
+        self.assertEqual(common.auth_scheme(None, "alice"), "Bearer")
+        env = {**LOGIN_ENV, "QA_ALICE_TOKEN": "tok-alice-0001"}
+        self.assertEqual(common.auth_header(self.scope, "alice", env, self.root, RUN), "Authorization: Bearer tok-alice-0001")
+        common.write_login(self.run_dir, "alice", {"path": "/api/login", "fields": ["email", "password"], "token_field": "token", "scheme": "JWT"})
+        self.assertEqual(common.auth_scheme(self.run_dir, "alice"), "JWT")
+        self.assertEqual(common.auth_scheme(self.run_dir, "bob"), "Bearer")
+        self.assertEqual(common.auth_header(self.scope, "alice", env, self.root, RUN), "Authorization: JWT tok-alice-0001")
+        self.assertEqual(common.auth_header(self.scope, "alice", env, self.root, RUN, token="{{token}}"), "Authorization: JWT {{token}}")
+        for bad in ("two words", "Bear\nXX", "", "9x", "x" * 40, "Custom", "bearer", "jwt"):
+            self.assertFalse(common.valid_scheme(bad), bad)
+        for good in common.SCHEMES:
+            self.assertTrue(common.valid_scheme(good), good)
+        common.write_login(self.run_dir, "alice", {"scheme": "bad scheme"})                                      # a damaged recipe falls back, it never builds a header
+        self.assertEqual(common.auth_scheme(self.run_dir, "alice"), "Bearer")
+
+
+class LoginBase(ApiBase):
+    """The demo notes app: `alice` and `bob` log in with an email and a password; the fake tool answers as the app would (status and body)."""
+    scope = LOGIN_SCOPE
+
+    def setUp(self):
+        super().setUp()
+        patch = mock.patch.dict(os.environ, LOGIN_ENV)
+        patch.start()
+        self.addCleanup(patch.stop)
+        secrets_scrub.clear_cache()
+        self.addCleanup(secrets_scrub.clear_cache)
+        self.tokens = {"alice@example.test": demo_jwt("alice-1"), "bob@example.test": demo_jwt("bob-2")}
+        self.status = 200                      # what the app answers: 401 echoes the submitted password
+        self.sent = []                         # the JSON bodies the app received, as the secrets file carried them
+        self.runner_hook = self.app_answers
+
+    def app_answers(self, argv):
+        mounts = {w.split(":")[1]: w.split(":")[0] for w in argv if w.endswith((":ro", ":rw")) and w.count(":") == 2}
+        out = Path(mounts["/out"])
+        line = self.private["secrets.env"][1].splitlines()[0]
+        self.assertTrue(line.startswith("login_body="), "the body travels as a variable of the secrets file")
+        body = json.loads(line.split("=", 1)[1])
+        self.sent.append(body)
+        if self.status == 200:
+            text = (LOGIN / "answer-ok.json").read_text().replace("@TOKEN@", self.tokens[body["email"]])
+        else:
+            text = (LOGIN / "answer-401.json").read_text().replace("@EMAIL@", body["email"]).replace("@PASSWORD@", body["password"])
+        (out / "store").mkdir(exist_ok=True)
+        (out / "store/0001_response.json").write_text(text)
+        (out / "report.json").write_text(json.dumps([{"filename": "/in/login.hurl", "entries": [{"index": 1, "line": 1, "calls": [{
+            "request": {"method": "POST", "url": BASE + "/api/users/login"},
+            "response": {"status": self.status, "body": "store/0001_response.json"}}], "captures": [], "asserts": []}]}]))
+
+    def login(self, *extra, role="alice", status=0):
+        rc, out = self.main("login", "--run", RUN, "--role", role, "--service", "web", "--port", "3000", "--path", "/api/users/login",
+                            "--fields", "email,password", *extra, status=status)
+        return rc, out
+
+    def guard_runs(self):
+        return [a for a in self.seen if "--" in a and a[a.index("--") + 1:a.index("--") + 3] == ["docker", "run"]]
+
+    @property
+    def store(self):
+        return self.run_dir / "secrets/role-tokens.env"
+
+    def everything(self):
+        """Every file the plugin kept under `.deep-qa` except the scope and the run's secrets store: name -> text (binary read leniently)."""
+        found = {}
+        for path in sorted((self.root / ".deep-qa").rglob("*")):
+            if path.is_file() and path.name != "scope.yml" and self.run_dir / "secrets" not in path.parents:
+                found[path.relative_to(self.root).as_posix()] = path.read_bytes().decode("utf-8", "replace")
+        return found
+
+
+class Login(LoginBase):
+    def test_login_sends_the_listed_role_fields_to_the_path_through_one_guarded_hurl_run_at_class_mutate(self):
+        rc, out = self.login()
+        self.assertEqual(rc, 0, sys.stderr.getvalue())
+        runs = self.guard_runs()
+        self.assertEqual(len(runs), 1)                                            # one guarded run, no other network action
+        argv = runs[0]
+        cut = argv.index("--")
+        self.assertEqual(argv[argv.index("--class") + 1], "mutate")               # a login creates a session: a write
+        self.assertEqual(argv[argv.index("--surface") + 1], "api")
+        self.assertEqual(argv[argv.index("--target") + 1], BASE + "/")
+        tail = argv[cut + 1:]
+        self.assertIn("--secrets-file", tail)
+        self.assertEqual(self.sent, [{"email": LOGIN_ENV["QA_ALICE_EMAIL"], "password": LOGIN_ENV["QA_ALICE_PASSWORD"]}])      # the role keys, as the listed fields
+        mode, text, _src = self.private["secrets.env"]
+        self.assertEqual(mode, 0o600)
+        written = (self.run_dir / "api/login/1/in/login-alice.hurl").read_text()
+        self.assertTrue(written.startswith("POST {{base_url}}/api/users/login\n"), written)
+        self.assertIn("{{login_body}}", written)
+        self.assertEqual(api_cmd.check_hurl(written), "mutate")                  # the same gate as every Hurl file
+        for value in LOGIN_ENV.values():                                          # no value in a file the plugin kept, none in any argv
+            self.assertNotIn(value, written)
+            self.assertEqual([w for a in self.seen for w in a if value in w], [], value)
+        recipe = json.loads((self.run_dir / "api/logins.json").read_text())["roles"]["alice"]
+        self.assertEqual((recipe["path"], recipe["fields"], recipe["token_field"], recipe["scheme"]), ("/api/users/login", ["email", "password"], "token", "Bearer"))
+        self.assertEqual((recipe["service"], recipe["port"]), ("web", 3000))
+        for value in list(LOGIN_ENV.values()) + [self.tokens["alice@example.test"]]:
+            self.assertNotIn(value, json.dumps(recipe))
+
+    def test_login_stores_the_token_under_the_roles_variable_name_with_modes_0700_and_0600_and_prints_no_token(self):
+        rc, out = self.login()
+        self.assertEqual(rc, 0, sys.stderr.getvalue())
+        token = self.tokens["alice@example.test"]
+        self.assertEqual(self.store.read_text(), "QA_ALICE_TOKEN=%s\n" % token)
+        self.assertEqual((stat.S_IMODE(self.store.stat().st_mode), stat.S_IMODE(self.store.parent.stat().st_mode)), (0o600, 0o700))
+        printed = json.loads(out.strip().splitlines()[-1])
+        self.assertEqual(printed, {"role": "alice", "status": 200, "bytes": len(token), "expires": 1790000000})
+        self.assertEqual(len(out.strip().splitlines()), 1)                        # the nested Hurl run prints no second line
+        for stream in (out, sys.stderr.getvalue()):
+            self.assertNotIn(token, stream)
+            for part in token.split("."):
+                self.assertNotIn(part, stream)
+
+    def test_no_output_ledger_log_or_invocation_file_holds_the_token_or_the_password_even_when_the_app_echoes_the_password_in_a_401_body(self):
+        self.status = 401
+        rc, out = self.login()
+        self.assertEqual(rc, 4)
+        every = self.everything()
+        self.assertTrue(every)
+        names = [n for n in every if n.endswith(("report.json", "0001_response.json"))]
+        self.assertEqual(len(names), 2, list(every))                              # the app's answer is kept, with the echo hidden
+        pool = dict(every, stdout=out, stderr=sys.stderr.getvalue())
+        for value in (LOGIN_ENV["QA_ALICE_PASSWORD"], LOGIN_ENV["QA_ALICE_EMAIL"], self.tokens["alice@example.test"]):
+            for form in forms_of_value(value):
+                for name, text in pool.items():
+                    self.assertNotIn(form, text, name)
+        self.assertIn("401", sys.stderr.getvalue())                               # the status is named
+        self.status = 200
+        rc, out = self.login()                                                     # and when it works
+        self.assertEqual(rc, 0)
+        pool = dict(self.everything(), stdout=out, stderr=sys.stderr.getvalue())
+        for value in (LOGIN_ENV["QA_ALICE_PASSWORD"], LOGIN_ENV["QA_ALICE_EMAIL"], self.tokens["alice@example.test"]):
+            for name, text in pool.items():
+                self.assertNotIn(value, text, name)
+        self.assertEqual(self.store.read_text().count("QA_ALICE_TOKEN="), 1)
+
+    def test_a_failed_login_exits_4_names_the_status_keeps_the_old_token_and_writes_nothing(self):
+        import common
+        self.status = 401
+        rc, out = self.login()
+        self.assertEqual((rc, out), (4, ""))
+        self.assertIn("alice", sys.stderr.getvalue())
+        self.assertIn("401", sys.stderr.getvalue())
+        self.assertNotIn(LOGIN_ENV["QA_ALICE_PASSWORD"], sys.stderr.getvalue())
+        self.assertFalse((self.run_dir / "secrets").exists())                     # nothing was written
+        self.assertFalse((self.run_dir / "api/logins.json").exists())
+        self.status = 200
+        self.assertEqual(self.login()[0], 0)
+        kept = self.store.read_text()
+        recipe = (self.run_dir / "api/logins.json").read_text()
+        self.status = 401
+        self.assertEqual(self.login()[0], 4)
+        self.assertEqual((self.store.read_text(), (self.run_dir / "api/logins.json").read_text()), (kept, recipe))     # the old token and recipe stay
+        self.status = 500
+        self.assertEqual(self.login()[0], 4)
+        self.assertIn("500", sys.stderr.getvalue())
+        self.assertEqual(common.read_role_tokens(self.run_dir), {"QA_ALICE_TOKEN": self.tokens["alice@example.test"]})
+
+    def test_a_token_with_a_line_break_whitespace_or_over_8_kib_is_refused_by_the_login_and_nothing_is_stored(self):
+        for bad in ("two\nlines", "has space", "x" * 8193, ""):
+            with self.subTest(bad=len(bad)):
+                self.tokens["alice@example.test"] = bad
+                rc, out = self.login()
+                self.assertEqual((rc, out), (4, ""))
+                self.assertIn("token", sys.stderr.getvalue())
+                self.assertFalse((self.run_dir / "secrets").exists())
+        self.tokens["alice@example.test"] = "x" * 8192                              # the limit itself is fine
+        self.assertEqual(self.login()[0], 0, sys.stderr.getvalue())
+
+    def test_the_token_field_may_be_nested_and_a_missing_one_is_named(self):
+        rc, out = self.login("--token-field", "data.token")
+        self.assertEqual(rc, 4)
+        self.assertIn("data.token", sys.stderr.getvalue())
+        self.assertFalse((self.run_dir / "secrets").exists())
+
+    def test_expires_shows_only_the_exp_claim_of_a_jwt_and_nothing_else_of_it(self):
+        for token, expected in ((demo_jwt(exp=1790000123), 1790000123), ("opaque-session-token-0001", None),
+                                (".".join((b64url({"alg": "none"}), b64url({"exp": "soon"}), "sig-0001")), None),
+                                (".".join((b64url({"alg": "none"}), b64url({"exp": True}), "sig-0002")), None),
+                                (".".join((b64url({"alg": "none"}), "not-base64-json!!", "sig-0003")), None),
+                                (".".join((b64url({"alg": "none"}), b64url({"exp": 10 ** 30}), "sig-0004")), None)):
+            self.tokens["alice@example.test"] = token
+            rc, out = self.login()
+            self.assertEqual(rc, 0, sys.stderr.getvalue())
+            printed = json.loads(out.strip().splitlines()[-1])
+            self.assertEqual(set(printed), {"role", "status", "bytes", "expires"})
+            self.assertEqual(printed["expires"], expected, token[:12])
+            for claim in ("demo-user-1", "alice@example.test", "notes:read", "HS256"):
+                self.assertNotIn(claim, out)
+
+    def test_login_all_replays_each_recipe_and_replaces_the_stored_tokens(self):
+        self.assertEqual(self.login()[0], 0)
+        self.assertEqual(self.login(role="bob", status=0)[0], 0)
+        first = self.store.read_text()
+        self.tokens = {"alice@example.test": demo_jwt("alice-3", 1790000999), "bob@example.test": demo_jwt("bob-4", 1790001999)}
+        before = len(self.guard_runs())
+        rc, out = self.main("login", "--run", RUN, "--all")
+        self.assertEqual(rc, 0, sys.stderr.getvalue())
+        self.assertEqual(len(self.guard_runs()) - before, 2)                       # one guarded run per recipe
+        lines = [json.loads(line) for line in out.strip().splitlines()]
+        self.assertEqual(sorted(l["role"] for l in lines), ["alice", "bob"])
+        self.assertEqual({l["role"]: l["expires"] for l in lines}, {"alice": 1790000999, "bob": 1790001999})
+        text = self.store.read_text()
+        self.assertNotEqual(text, first)
+        self.assertEqual(sorted(text.splitlines()), sorted(["QA_ALICE_TOKEN=" + self.tokens["alice@example.test"], "QA_BOB_TOKEN=" + self.tokens["bob@example.test"]]))
+        for token in self.tokens.values():
+            self.assertNotIn(token, out)
+        self.assertEqual(self.sent[-2:], [{"email": LOGIN_ENV["QA_ALICE_EMAIL"], "password": LOGIN_ENV["QA_ALICE_PASSWORD"]},
+                                          {"email": LOGIN_ENV["QA_BOB_EMAIL"], "password": LOGIN_ENV["QA_BOB_PASSWORD"]}])
+
+    def test_login_all_goes_on_after_a_failure_exits_4_and_says_which_role_failed(self):
+        self.assertEqual(self.login()[0], 0)
+        self.assertEqual(self.login(role="bob")[0], 0)
+        old = self.store.read_text()
+        real = self.app_answers
+        def only_alice_works(argv):
+            self.status = 200 if "alice" in self.private["secrets.env"][1] else 401
+            real(argv)
+        self.runner_hook = only_alice_works
+        self.tokens = {"alice@example.test": demo_jwt("alice-5"), "bob@example.test": demo_jwt("bob-6")}
+        rc, out = self.main("login", "--run", RUN, "--all")
+        self.assertEqual(rc, 4)
+        self.assertEqual([json.loads(l)["role"] for l in out.strip().splitlines()], ["alice"])
+        self.assertIn("bob", sys.stderr.getvalue())
+        self.assertIn("401", sys.stderr.getvalue())
+        kept = dict(line.split("=", 1) for line in self.store.read_text().splitlines())
+        self.assertEqual(kept["QA_ALICE_TOKEN"], self.tokens["alice@example.test"])
+        self.assertEqual(kept["QA_BOB_TOKEN"], dict(line.split("=", 1) for line in old.splitlines())["QA_BOB_TOKEN"])       # bob keeps the old one
+
+    def test_login_all_without_a_recipe_is_a_usage_error_and_a_dry_run_runs_nothing(self):
+        rc, out = self.main("login", "--run", RUN, "--all")
+        self.assertEqual((rc, out, len(self.guard_runs())), (2, "", 0))
+        rc, out = self.login("--dry-run")
+        self.assertEqual(rc, 0)
+        shown = json.loads(out)
+        self.assertIn("--", shown)
+        self.assertNotIn(LOGIN_ENV["QA_ALICE_PASSWORD"], out)
+        self.assertFalse((self.run_dir / "api").exists() and (self.run_dir / "api/login").exists())
+        self.assertFalse((self.run_dir / "secrets").exists())
+        self.assertEqual(self.guard_runs(), [])
+
+    def test_the_options_are_checked_before_anything_runs(self):
+        base = ("login", "--run", RUN, "--role", "alice", "--service", "web", "--port", "3000", "--path", "/api/users/login", "--fields", "email,password")
+        cases = {"no such role": ("--role", "nobody"), "no fields": ("--fields", ""), "a field the role lacks": ("--fields", "email,otp"),
+                 "token as a field": ("--fields", "email,token"), "bad path": ("--path", "api/users/login"), "path with a host": ("--path", "//evil.example.test/x"),
+                 "path with a space": ("--path", "/a b"), "bad token field": ("--token-field", "a b"), "bad scheme": ("--scheme", "two words"),
+                 "field repeated": ("--fields", "email,email"), "base_url as a field": ("--fields", "base_url")}
+        for label, (flag, value) in cases.items():
+            with self.subTest(label):
+                argv = list(base)
+                if flag in argv:
+                    argv[argv.index(flag) + 1] = value
+                else:
+                    argv += [flag, value]
+                rc, out = self.main(*argv)
+                self.assertEqual((rc, out), (2, ""), label)
+        self.assertEqual(self.main(*base, "--all")[0], 2)                           # --all takes the recipes, not options of one login
+        self.assertEqual(self.main("login", "--run", RUN, "--role", "alice")[0], 2)  # a login needs where, path and fields
+        self.assertEqual(self.guard_runs(), [])
+
+    def test_a_target_off_the_sandbox_goes_through_the_same_route_and_is_recorded_in_the_recipe(self):
+        rc, out = self.main("login", "--run", RUN, "--role", "alice", "--target", BASE, "--path", "/api/users/login", "--fields", "email,password")
+        self.assertEqual(rc, 0, sys.stderr.getvalue())
+        recipe = json.loads((self.run_dir / "api/logins.json").read_text())["roles"]["alice"]
+        self.assertEqual((recipe["target"], recipe.get("service")), (BASE, None))
+
+
+class LoginScheme(LoginBase):
+    """The word before the token (`Bearer` or the recipe's `JWT`) in what Schemathesis and CATS send; the matrix, ZAP, Nuclei and dast have their own tests."""
+
+    def logged_in(self, scheme=None):
+        extra = ("--scheme", scheme) if scheme else ()
+        self.assertEqual(self.login(*extra)[0], 0, sys.stderr.getvalue())
+        self.assertEqual(self.login(*extra, role="bob")[0], 0, sys.stderr.getvalue())
+        self.runner_hook = None                                                       # the tools below answer nothing
+        return self.tokens["alice@example.test"], self.tokens["bob@example.test"]
+
+    def test_the_scheme_word_of_the_recipe_is_used_by_schemathesis_and_cats(self):
+        alice, bob = self.logged_in("JWT")
+        rc, _out = self.main(*self.st("--peers", "alice,bob", "--checks", "object_level_authorization"))
+        self.assertEqual(rc, 0, sys.stderr.getvalue())
+        auth = json.loads(self.auth[1])["auth"]
+        self.assertEqual([(a["name"], a["fixedHeaders"]) for a in auth],
+                         [("alice", [{"name": "Authorization", "value": "JWT " + alice}]), ("bob", [{"name": "Authorization", "value": "JWT " + bob}])])
+        with mock.patch.object(api_cmd.provision, "release_path", lambda *a, **k: CATS_BIN):
+            rc, _out = self.main("cats", "--run", RUN, "--service", "web", "--port", "3000", "--spec", "openapi.json", "--role", "alice")
+        self.assertEqual(rc, 0, sys.stderr.getvalue())
+        self.assertEqual(self.kw["env"]["DQ_AUTH"], "JWT " + alice)
+        for token in (alice, bob):
+            self.assertNotIn(token, json.dumps(self.seen))                             # no argv holds a token
+
+    def test_without_a_recipe_schemathesis_and_cats_still_send_bearer(self):
+        import common
+        self.runner_hook = None
+        common.write_role_token(self.run_dir, "QA_ALICE_TOKEN", "stored-alice-token-0001")      # a token in the store, no recipe: the word is Bearer
+        rc, _out = self.main(*self.st("--role", "alice"))
+        self.assertEqual(rc, 0, sys.stderr.getvalue())
+        self.assertEqual(json.loads(self.auth[1])["auth"][0]["fixedHeaders"], [{"name": "Authorization", "value": "Bearer stored-alice-token-0001"}])
+        with mock.patch.object(api_cmd.provision, "release_path", lambda *a, **k: CATS_BIN):
+            self.main("cats", "--run", RUN, "--service", "web", "--port", "3000", "--spec", "openapi.json", "--role", "alice")
+        self.assertEqual(self.kw["env"]["DQ_AUTH"], "Bearer stored-alice-token-0001")
+        rc, _out = self.main(*self.st("--role", "bob"))                                    # no token anywhere: a usage error that says what to do
+        self.assertEqual(rc, 2)
+        self.assertIn("login", sys.stderr.getvalue())
+
+
+FAKE_DOCKER = """#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+if args[:2] == ["image", "inspect"]:
+    sys.exit(0)
+if args[:1] != ["run"]:
+    sys.exit(0)
+mounts = {}
+for word in args:
+    parts = word.split(":")
+    if len(parts) == 3 and parts[2] in ("ro", "rw"):
+        mounts[parts[1]] = parts[0]
+body = json.loads(open(mounts["/cfg/secrets.env"]).read().splitlines()[0].split("=", 1)[1])
+out = mounts["/out"]
+text = json.dumps({"token": os.environ["FAKE_TOKEN"], "echo": body})
+os.makedirs(out + "/store", exist_ok=True)
+open(out + "/store/0001_response.json", "w").write(text)
+open(out + "/report.json", "w").write(json.dumps([{"filename": "/in/login.hurl", "entries": [{"index": 1, "line": 1, "calls": [{
+    "request": {"method": "POST", "url": "x"}, "response": {"status": 200, "body": "store/0001_response.json"}}], "captures": [], "asserts": []}]}]))
+sys.stdout.write("hurl said: " + text + "\\n")           # a misbehaving tool that prints the answer
+sys.stderr.write("hurl also said: " + body["password"] + "\\n")
+"""
+
+
+class LoginLedger(unittest.TestCase):
+    """The real guard runs the login (a fake `docker` stands for the tool): what its ledger kept is command names, not values."""
+
+    def setUp(self):
+        self.root = make_project(self, {".deep-qa/scope.yml": LOGIN_SCOPE})
+        self.run_dir = self.root / ".deep-qa/runs" / RUN
+        self.run_dir.mkdir(parents=True)
+        (self.run_dir / "env.json").write_text(json.dumps({"schema": "deep-qa/env@1", "project": "qa-" + RUN, "compose_files": ["compose.yaml"],
+                                                           "seeds": [], "services": {"web": {"3000": PORT}}}))
+        confirm_scope(self.root, RUN)
+        self.bin = Path(tempfile.mkdtemp(prefix="deep-qa-fake-docker-"))
+        self.addCleanup(lambda: [f.unlink() for f in self.bin.iterdir()] and self.bin.rmdir() if self.bin.exists() else None)
+        fake = self.bin / "docker"
+        fake.write_text(FAKE_DOCKER.replace("\\\\n", "\\n"))
+        fake.chmod(0o755)
+        self.token = demo_jwt("ledger-user-9")
+        env = {**LOGIN_ENV, "FAKE_TOKEN": self.token, "PATH": "%s:%s" % (self.bin, os.environ["PATH"])}
+        patch = mock.patch.dict(os.environ, env)
+        patch.start()
+        self.addCleanup(patch.stop)
+        secrets_scrub.clear_cache()
+        self.addCleanup(secrets_scrub.clear_cache)
+
+    def test_the_guard_ledger_of_a_login_holds_command_names_only(self):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+            rc = api_cmd.main(["--root", str(self.root), "login", "--run", RUN, "--role", "alice", "--service", "web", "--port", "3000",
+                               "--path", "/api/users/login", "--fields", "email,password"])
+        self.assertEqual(rc, 0, err.getvalue())
+        text = (self.run_dir / "ledger.jsonl").read_text(encoding="utf-8")
+        entries = [json.loads(line) for line in text.splitlines()]
+        self.assertTrue(entries)
+        self.assertEqual([e.get("event") for e in entries], ["action.start", "action.end"])
+        self.assertEqual((entries[0]["class"], entries[0]["tool"], entries[0]["surface"], entries[1]["exit_code"]), ("mutate", "hurl", "api", 0))
+        for value in list(LOGIN_ENV.values()) + [self.token] + self.token.split("."):
+            for form in forms_of_value(value):
+                self.assertNotIn(form, text, "the ledger holds a value")
+        self.assertIn("hurl", text)                                                  # the command's name is there
+        self.assertEqual((self.run_dir / "secrets/role-tokens.env").read_text(), "QA_ALICE_TOKEN=%s\n" % self.token)
+        for stream in (out.getvalue(), err.getvalue(), (self.run_dir / "api/login/1/run.log").read_text()):
+            for value in [LOGIN_ENV["QA_ALICE_PASSWORD"], self.token]:
+                self.assertNotIn(value, stream)
+        for path in (self.run_dir / "api/login/1").rglob("*"):
+            if path.is_file():
+                for value in [LOGIN_ENV["QA_ALICE_PASSWORD"], LOGIN_ENV["QA_ALICE_EMAIL"], self.token]:
+                    self.assertNotIn(value, path.read_text(errors="replace"), path.name)
 
 
 if __name__ == "__main__":

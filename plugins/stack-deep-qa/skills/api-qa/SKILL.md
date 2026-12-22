@@ -20,9 +20,13 @@ from `sandbox.py ports`). One run keeps its API files in `.deep-qa/runs/<run>/ap
 |---|---|
 | `<tool>/<n>/` | one tool run (`schemathesis`, `cats`, `hurl`): `invocation.json` (`service` and `port`, or `target`), the tool's own output, a masked `run.log` |
 | `hurl/<n>/in/` | the Hurl files exactly as they were checked and run |
+| `login/<n>/` | one login (`api_cmd.py login`): the generated Hurl file, `invocation.json`, the app's answer with every secret value hidden |
+| `logins.json` | how each role logs in (path, field names, token field, scheme word; no secret) |
 | `replay/<id>.hurl` | a replay of one candidate |
 | `matrix/` | the role matrix (`matrix.json`), its cell files (`hurl/<cell>.hurl`) and what `run` found (`results.json`) |
 | `openapi-from-har.yml` | the draft spec that `har2openapi` wrote |
+
+The tokens a login made are not here: they live in `runs/<run>/secrets/role-tokens.env` (folder 0700, file 0600), which `remote.py pull`, the report and the publisher never copy.
 
 ## Rules
 
@@ -40,6 +44,14 @@ from `sandbox.py ports`). One run keeps its API files in `.deep-qa/runs/<run>/ap
 - **A role is a `token: ${VAR}` reference in `scope.yml`.** The value is read from the environment and reaches a tool in
   a private file or in the guard child's environment, never on a command line, in a Hurl file or in a log. A Hurl file
   writes the credential as `{{token}}`.
+- **A JWT app: log in as the role at run time.** A role that signs in with credentials has `email: ${VAR}`, `password: ${VAR}` and a `token: ${VAR}` key whose variable is not set:
+  `api_cmd.py login` sends the keys named by `--fields` as a JSON body to `--path` (one guarded Hurl run, class `mutate`: a login creates a session, so on the sandbox the guard
+  allows it as it allows any POST, and anywhere else the human's approval decides), reads the token the app answered with (`--token-field`, default `token`; a dotted path such as
+  `data.token` works) and keeps it in the run's own store under the role's `token: ${VAR}` name. Every tool and the role matrix then read it through `common.role_token`: the
+  environment first, the run's store second. The word before the token in the header is `Bearer`, or the `--scheme` of the login (`JWT` or `Token`, for a framework that expects it; no other word), for every
+  tool. The command prints `{"role", "status", "bytes", "expires"}` and never the token (`expires` is the JWT's `exp` claim and nothing else of it). A login the app refuses (any
+  status outside 200-299, or no usable token in the answer) exits 4 with the status, never the body, and writes nothing: the previous token stays. A cookie-only app (a session
+  cookie, no token in the answer) is out of scope: use a Hurl flow that carries the cookie instead.
 - **BOLA needs two roles.** `--peers alice,bob` makes Schemathesis check that one role cannot read what the other owns.
   With fewer than two roles that check does not run, and the answer must say so instead of calling the API safe. The role matrix
   has the same limit: with one role its only foreign actor is `anonymous`.
@@ -63,6 +75,18 @@ python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/sandbox.py" --root "$ROOT" up --
 python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/sandbox.py" --root "$ROOT" ports --run "$RUN"
 python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/provision.py" install --tool schemathesis --yes
 ```
+
+   **Roles that log in.** After the sandbox is up (and again after `sandbox.py reset`, which re-creates the users, or when `expires` has passed) log in once per role; then the order
+   is login, then the matrix and the tools. The role's `email` and `password` values come from the environment like any role value:
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/scripts/api_cmd.py" --root "$ROOT" login --run "$RUN" --role alice --service "$SERVICE" --port 3000 --path /api/users/login --fields email,password
+python3 "${CLAUDE_SKILL_DIR}/scripts/api_cmd.py" --root "$ROOT" login --run "$RUN" --role bob --service "$SERVICE" --port 3000 --path /api/users/login --fields email,password --scheme JWT
+python3 "${CLAUDE_SKILL_DIR}/scripts/api_cmd.py" --root "$ROOT" login --run "$RUN" --all
+```
+
+   `login --all` replays every recipe the run holds (`api/logins.json`) and goes on after a failure (exit 4 at the end, the role named). `role_matrix.py run` says "tokens may be stale" when every cell
+   answered 401. A hand-written Hurl file that uses `--role` writes the scheme word itself (`Authorization: JWT {{token}}`); the generated files and the tools follow the recipe.
 
 3. **Schemathesis.** Start with a short, seeded run on one role, then widen. Details and flags:
    [schemathesis](references/schemathesis.md).
@@ -217,7 +241,7 @@ python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/remote.py" get --lease "$LEASE" 
 
 | Script | 0 | 2 | 3 | 4 | 5 | 125 |
 |---|---|---|---|---|---|---|
-| `api_cmd.py` | the tool ran (its own exit code is in the printed JSON) | usage, bad role or file, bad `--target` | the guard asks for an approval | no route to the target (not a sandbox port, the guard does not allow the host, an IP literal), a tool with no proxy option for a staging host, tool or image missing, a refused Hurl file, the egress proxy did not start, `cats` given a drafted skeleton, `cats` that exited non-zero and wrote no report (the message names the first failing log line) | bad state | the guard refused to start |
+| `api_cmd.py` | the tool ran (its own exit code is in the printed JSON) | usage, bad role or file, bad `--target` | the guard asks for an approval | no route to the target (not a sandbox port, the guard does not allow the host, an IP literal), a tool with no proxy option for a staging host, tool or image missing, a refused Hurl file, a login the app refused or answered with no usable token (the status is named, nothing is stored), the egress proxy did not start, another heavy scanner (`schemathesis` or `cats`) holds the run, `cats` given a drafted skeleton, `cats` that exited non-zero and wrote no report (the message names the first failing log line) | bad state | the guard refused to start |
 | `api_results.py candidates` | written | usage, folder outside `api/` | | | no input could be read (for `--tool cats`: and no file is written) | |
 | `api_results.py replay` | printed | usage, a candidate that cannot be replayed safely | | | | |
 | `role_matrix.py` | built, recorded, shown, run, checked | usage, no cell, a base or role that cannot be used | | a failed reset, a missing image, a write check off the sandbox | a damaged matrix | the guard's code for a cell (124-127) |

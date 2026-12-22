@@ -2,7 +2,10 @@
 
 `init` writes the browser policy, copies the fixture, the policy module and the config from `assets/` and links
 `node_modules` to the provisioned `web-node` install. `test` runs one flow's spec through the guard at the
-flow's class, up to N attempts; a flow above observe gets `sandbox.py reset` between attempts. It prints
+flow's class, up to N attempts. The attempts of a flow above observe share the sandbox's state and it warns; only `--reset-between` runs
+`sandbox.py reset` between them (it removes every tool container of the run, which the orchestrator owns), and it refuses with exit 4 while a
+heavy scanner of the run holds `scanner.lock`, before it resets or runs anything, and otherwise holds that lock itself for the whole series
+(named `pw-project-reset`; released on every exit path). It prints
 `{"attempts": [{"n", "exit", "report", "log"}]}` and exits 0 when the attempts ran, whatever their result. Before it
 runs anything it refuses (exit 2) a spec, or a helper under `specs/`, whose code reaches around the browser
 policy: it takes `request`, `browser` or `playwright` from the test arguments, or uses `.request`, `.browser()`,
@@ -42,6 +45,7 @@ from common import guard_argv, paths, read_json, write_json_atomic  # noqa: E402
 import flows  # noqa: E402
 import origins  # noqa: E402
 import provision  # noqa: E402
+import scanrun  # noqa: E402
 import secrets_scrub  # noqa: E402
 
 ASSETS = _HERE.parent / "assets"
@@ -50,6 +54,7 @@ META_SCHEMA = "deep-qa/web-project@1"
 META_FILE = "project.json"
 DEFAULT_ATTEMPTS = 3
 MAX_ATTEMPTS = 10
+RESET_HOLDER = "pw-project-reset"           # what the scanner lock names while `test --reset-between` runs (a tool name in the shape `scanrun` shows)
 ATTEMPT_TIMEOUT = 1800.0
 MAX_LOG_BYTES = 262144
 MAX_SPEC_BYTES = 2097152
@@ -580,45 +585,63 @@ def cmd_test(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
         raise Refused("this run has no browser policy: run pw_project.py init first")
     cls, base = flow["class"], meta["base_url"]
     sandboxed = (run_dir / "env.json").exists()
-    if cls != "observe" and attempts > 1 and not sandboxed:
-        _warn("warning: flow %s is %s and the run has no sandbox: its attempts share state" % (args.flow, cls))
+    shared = cls != "observe" and attempts > 1
+    resetting = shared and args.reset_between and sandboxed
+    held: Optional[int] = None
+    if resetting:                                  # the series holds the run's scanner lock from before the first reset to the last attempt
+        try:
+            held = scanrun.hold_scanner(root, args.run, RESET_HOLDER)
+        except scanrun.Stop as exc:
+            raise Refused("%s: --reset-between would remove its container, and nothing was reset or run; verify when it has ended" % exc.message, 4)
+    if shared and args.reset_between and not sandboxed:
+        _warn("warning: --reset-between has nothing to reset: the run has no sandbox")
+    if shared and not resetting:
+        _warn("warning: flow %s is %s: its attempts share state%s" % (
+            args.flow, cls, "" if args.reset_between else " (the sandbox is not reset between them; add --reset-between to reset it)"))
+    if resetting:
+        _warn("warning: --reset-between runs sandbox.py reset before every attempt after the first: it removes every tool container of the run "
+              "(a scanner, a canary, a proxy: the orchestrator owns them) and brings the sandbox up again")
     reset = [sys.executable, "-B", str(Path(provision.__file__).resolve().with_name("sandbox.py")),
              "--root", str(root), "reset", "--run", args.run]
-    done: List[Dict[str, object]] = []
-    code = 0
-    for n in range(1, attempts + 1):
-        if n > 1 and cls != "observe" and sandboxed:
-            reset_code, _out, err = RUNNER(reset, env=dict(environ), cwd=str(root), timeout=ATTEMPT_TIMEOUT)
-            if reset_code != 0:
-                _warn("sandbox reset failed (exit %d): %s" % (reset_code, secrets_scrub.scrub(err.strip()[-300:])))
-                code = 4
+    try:
+        done: List[Dict[str, object]] = []
+        code = 0
+        for n in range(1, attempts + 1):
+            if n > 1 and resetting:
+                reset_code, _out, err = RUNNER(reset, env=dict(environ), cwd=str(root), timeout=ATTEMPT_TIMEOUT)
+                if reset_code != 0:
+                    _warn("sandbox reset failed (exit %d): %s" % (reset_code, secrets_scrub.scrub(err.strip()[-300:])))
+                    code = 4
+                    break
+            report = project / "results" / ("%s-%d.json" % (args.flow, n))
+            env = dict(environ)
+            env.update({"DEEP_QA_POLICY": str(policy_file), "DEEP_QA_BASE_URL": base,
+                        "PLAYWRIGHT_BROWSERS_PATH": str(browsers), "PLAYWRIGHT_JSON_OUTPUT_FILE": str(report)})
+            argv = guard_argv("--root", str(root), "run", "--target", base, "--class", cls, "--run", args.run,
+                              "--flow", args.flow, "--surface", "web", "--", str(install / NODE_BIN), "test", _spec_filter(spec),
+                              "--config", str(project / "playwright.config.ts"),
+                              # Playwright empties its output folder at the start of a run: one folder per flow and attempt keeps
+                              # the screenshot of a failed spec until `pw_results.py` has copied it
+                              "--output", str(project / "test-results" / ("%s-%d" % (args.flow, n))))
+            status, out, err = RUNNER(argv, env=env, cwd=str(project), timeout=ATTEMPT_TIMEOUT)
+            log = project / "results" / ("%s-%d.log" % (args.flow, n))
+            _save_log(log, out, err)
+            cleaned = scrub_attempt(project, args.flow, n, root, args.run)
+            done.append({"n": n, "exit": status, "report": str(report) if report.is_file() else None, "log": str(log),
+                         **cleaned.to_json()})
+            if not cleaned.ok:
+                _warn("could not hide a secret value in %s: stopping" % ", ".join(cleaned.failed[:3]))
+                code = 5
                 break
-        report = project / "results" / ("%s-%d.json" % (args.flow, n))
-        env = dict(environ)
-        env.update({"DEEP_QA_POLICY": str(policy_file), "DEEP_QA_BASE_URL": base,
-                    "PLAYWRIGHT_BROWSERS_PATH": str(browsers), "PLAYWRIGHT_JSON_OUTPUT_FILE": str(report)})
-        argv = guard_argv("--root", str(root), "run", "--target", base, "--class", cls, "--run", args.run,
-                          "--flow", args.flow, "--surface", "web", "--", str(install / NODE_BIN), "test", _spec_filter(spec),
-                          "--config", str(project / "playwright.config.ts"),
-                          # Playwright empties its output folder at the start of a run: one folder per flow and attempt keeps
-                          # the screenshot of a failed spec until `pw_results.py` has copied it
-                          "--output", str(project / "test-results" / ("%s-%d" % (args.flow, n))))
-        status, out, err = RUNNER(argv, env=env, cwd=str(project), timeout=ATTEMPT_TIMEOUT)
-        log = project / "results" / ("%s-%d.log" % (args.flow, n))
-        _save_log(log, out, err)
-        cleaned = scrub_attempt(project, args.flow, n, root, args.run)
-        done.append({"n": n, "exit": status, "report": str(report) if report.is_file() else None, "log": str(log),
-                     **cleaned.to_json()})
-        if not cleaned.ok:
-            _warn("could not hide a secret value in %s: stopping" % ", ".join(cleaned.failed[:3]))
-            code = 5
-            break
-        if status in PW_EXIT_CODES:
-            _warn("the guard did not run the spec (exit %d): %s" % (status, secrets_scrub.scrub(err.strip()[-300:])))
-            code = status
-            break
-    sys.stdout.write(json.dumps({"attempts": done}, indent=2) + "\n")
-    return code
+            if status in PW_EXIT_CODES:
+                _warn("the guard did not run the spec (exit %d): %s" % (status, secrets_scrub.scrub(err.strip()[-300:])))
+                code = status
+                break
+        sys.stdout.write(json.dumps({"attempts": done}, indent=2) + "\n")
+        return code
+    finally:
+        if held is not None:
+            scanrun.locking.release(held)
 
 
 # ---------------------------------------------------------------- command line
@@ -635,6 +658,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--run", required=True)
     p.add_argument("--flow", required=True)
     p.add_argument("--attempts", type=int, default=DEFAULT_ATTEMPTS, metavar="N")
+    p.add_argument("--reset-between", action="store_true",
+                   help="reset the run's sandbox between attempts of a flow above observe (sandbox.py reset: it removes every tool container "
+                        "of the run, which the orchestrator owns); without it the attempts share state and it warns")
     p.set_defaults(func=cmd_test)
     return parser
 

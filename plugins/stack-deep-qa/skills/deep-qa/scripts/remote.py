@@ -32,6 +32,7 @@ The remote layout is `~/deep-qa-run/<lease>/{project,plugin,secrets.env}` under 
   which reads the file itself), and the command is not run (exit 98) when that file is missing. All that the target and the remote machine print is untrusted: each line goes through `termtext.clean`, and one longer than 64 KiB is replaced by a marker line that says to fetch the file with `get`. The output is masked in the structured mode (`secrets_scrub.scrub(..., structured=True)`): a line that is JSON stays JSON, every string under a secret-sounding key is hidden, and a number in JSON syntax is kept.
   `--timeout S` (default 3600, `0` = none) runs the command under `timeout -k 30 S` on the machine; this side stops waiting S + 120 s after it; a cut command exits 124 and the last line on standard error says so. A reader that went away (`| head`) ends the command quietly with exit 141. The note about a role's variable that is not set is printed only with `--with-secrets`.
 - `pull` leaves the derived folders of the run out at the source (`DERIVED_FOLDERS`: the web project's `node_modules` is a link to the provisioned install, made by `pw_project.py init`),
+  and the run's `secrets/` folder (`SECRET_FOLDERS`, matched by its path below the run folder: the role tokens `api_cmd.py login` made on the machine; a token dies with the lease and is never copied),
   unpacks with explicit member checks (absolute and `..` paths, names twice and the size caps are refused; a link, a device or another entry that is not a plain file or folder is skipped, never
   created), into a new folder that must not exist, and verifies the pulled ledger with the guard's own `ledger.verify`. Its summary names what was left out and what was skipped. A chain that does not verify writes `incomplete.json`
   beside the run and exits 5.
@@ -140,6 +141,7 @@ NO_KVM_CODE, NO_FLAG_CODE, NO_DISK_CODE = 11, 12, 13   # the exit codes of the v
 # Folders the plugin derives on the machine, never results: `pw_project.py init` links `web/project/node_modules` to the provisioned `web-node` install (a link out of the run folder, and an install if
 # it were a copy). `pull` leaves a folder of this name out of the archive at the source and names it in its summary.
 DERIVED_FOLDERS = ("node_modules",)
+SECRET_FOLDERS = ("secrets",)          # plan 6, B5: `runs/<run>/secrets/` holds the role tokens a login made on this machine; matched by path below the run folder, never copied
 MAX_LISTED = 50                                # of what a pull left out or skipped, this many are named in its summary (the total is given too)
 
 _NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}", re.ASCII)
@@ -856,13 +858,15 @@ def _download(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str], co
 
 def _pull_command(lease_id: str, run_id: str) -> str:
     """The remote command that writes the run folder as a tar archive on standard output, without the derived folders (`tar` matches a name below any folder, `--no-anchored`)."""
-    excluded = " ".join("--exclude=%s" % shlex.quote(name) for name in DERIVED_FOLDERS)
+    excluded = " ".join(["--exclude=%s" % shlex.quote(name) for name in DERIVED_FOLDERS]
+                        + ["--exclude=%s" % shlex.quote("%s/%s" % (run_id, name)) for name in SECRET_FOLDERS])
     return "cd {b}/{p}/.deep-qa/runs && tar -cf - {x} -- {r}".format(b=_base(lease_id), p=PROJECT, x=excluded, r=run_id)
 
 
 def _left_out(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str], lease_id: str, run_id: str) -> List[str]:
     """What `_pull_command` leaves out of the run folder, as paths below it (what the machine says is data: only a path that starts with the run id is kept, cleaned and cut)."""
-    names = " -o ".join("-name %s" % shlex.quote(name) for name in DERIVED_FOLDERS)
+    names = " -o ".join(["-name %s" % shlex.quote(name) for name in DERIVED_FOLDERS]
+                        + ["-path %s" % shlex.quote("%s/%s" % (run_id, name)) for name in SECRET_FOLDERS])
     command = "cd {b}/{p}/.deep-qa/runs 2>/dev/null && find {r} \\( {n} \\) -prune -print 2>/dev/null; true".format(b=_base(lease_id), p=PROJECT, r=run_id, n=names)
     found: List[str] = []
     for line in _step(root, rec, environ, command, "listing the derived folders of the run").decode("utf-8", "replace").splitlines():

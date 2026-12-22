@@ -1949,10 +1949,35 @@ class Pull(RemoteBase):
         shown = json.loads(self.pull(run).stdout)
         self.assertEqual((shown["left_out"], shown["left_out_total"], shown["skipped"], shown["skipped_total"]), ([], 0, [], 0))
 
-    def test_the_pull_command_leaves_out_only_the_derived_folders_by_name(self):
+    def test_the_pull_command_leaves_out_only_the_derived_folders_by_name_and_the_runs_secrets_folder_by_path(self):       # plan 6, B5
         command = remote._pull_command(LEASE, self.run_id)
-        self.assertIn("tar -cf - --exclude=node_modules -- %s" % self.run_id, command)
+        self.assertIn("tar -cf - --exclude=node_modules --exclude=%s/secrets -- %s" % (self.run_id, self.run_id), command)
         self.assertEqual(remote.DERIVED_FOLDERS, ("node_modules",))
+        self.assertEqual(remote.SECRET_FOLDERS, ("secrets",))
+
+    def test_pull_report_and_publish_leave_the_secrets_folder_out(self):            # plan 6, B5: the run-time role tokens never leave the machine they were made on
+        run, folder = self.make_remote_run()
+        (folder / "secrets").mkdir()
+        os.chmod(str(folder / "secrets"), 0o700)
+        (folder / "secrets/role-tokens.env").write_text("QA_ALICE_TOKEN=stored-jwt-value-0001\n")
+        (folder / "evidence/secrets").mkdir()                                       # a folder that merely has the name elsewhere is a result, not the store
+        (folder / "evidence/secrets/note.txt").write_text("kept\n")
+        done = self.pull(run)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        shown = json.loads(done.stdout)
+        pulled = self.pulled(run)
+        self.assertFalse(os.path.lexists(str(pulled / "secrets")))
+        self.assertEqual((pulled / "evidence/secrets/note.txt").read_text(), "kept\n")
+        self.assertEqual(shown["left_out"], ["secrets"])                            # named, as the derived folders are
+        self.assertNotIn("stored-jwt-value-0001", "".join(p.read_text() for p in pulled.rglob("*") if p.is_file()))
+        self.assertNotIn("stored-jwt-value-0001", done.stdout + done.stderr)
+        # the report and the sandbox publisher read named files, never the run folder as a whole: the store is not among them
+        import report
+        import publish
+        for module in (report, publish):
+            source = Path(module.__file__).read_text(encoding="utf-8")
+            self.assertNotIn("role-tokens", source)
+            self.assertNotIn("rglob(", source)
 
     def test_the_names_the_summary_lists_come_from_the_machine_only_when_they_are_below_the_run_folder(self):
         run, folder = self.make_remote_run()

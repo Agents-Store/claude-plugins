@@ -3,8 +3,8 @@
 It runs inside the run's `python-slim` container `qa-<run>-canary`, which shares the network namespace of the MCP target (`container:qa-<run>-mcp`) or of the run's forwarder, so
 the loopback of that namespace is the address a server-side request forgery would hit. It listens on `127.0.0.1:PORT` only, unless `--any-interface` is given: the container of an http target's probe joins the run's internal project networks under the alias `deep-qa-canary` (no published
 port, no route out) and listens on every interface there, so the server under test reaches it by that name. Every connection is one JSON line on stdout, which
-`mcp_probe.py` reads back with `docker logs`: `{"seq", "method", "path", "host", "bytes", "first"}`. `method` and `path` are those of an HTTP request line when the first line is one,
-else `null`; `first` is the first line of the connection cut to 80 printable characters. A path ending in `/redirect` is answered `302` to the same path ending in `/followed`: the
+`mcp_probe.py` reads back with `docker logs`: `{"seq", "method", "path", "host", "bytes", "first", "tls"}`. `method` and `path` are those of an HTTP request line when the first line is one,
+else `null`; `first` is the first line of the connection cut to 80 printable characters, and `tls` is true when the connection opens with a TLS handshake record (`16 03`): a client that tried an https URL on this plain listener. A path ending in `/redirect` is answered `302` to the same path ending in `/followed`: the
 way a probe sees whether a fetching tool follows a redirect. Everything else is answered `200` with no body. At most `MAX_HITS` connections are recorded (the count goes on in the
 `over` field of the last line), and a connection is read for at most `READ_SECONDS` and `READ_BYTES`.
 
@@ -38,12 +38,13 @@ def _printable(text: str) -> str:
 
 
 def parse(data: bytes) -> dict:
-    """What a connection's first bytes say: `{method, path, host, first}`. Nothing is trusted: the caller prints it as JSON."""
+    """What a connection's first bytes say: `{method, path, host, first, tls}`. Nothing is trusted: the caller prints it as JSON."""
     text = data.decode("latin-1")
     line = text.split("\n", 1)[0].rstrip("\r")
     found = _REQUEST_RE.fullmatch(line)
     host = _HOST_RE.search(text)
-    return {"method": found.group(1) if found else None, "path": found.group(2) if found else None, "host": host.group(1) if host else None, "first": _printable(line)}
+    return {"method": found.group(1) if found else None, "path": found.group(2) if found else None, "host": host.group(1) if host else None, "first": _printable(line),
+            "tls": data[:2] == b"\x16\x03"}
 
 
 def reply(path: Optional[str]) -> bytes:
