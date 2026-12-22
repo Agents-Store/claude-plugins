@@ -1663,12 +1663,13 @@ def _ast_runner() -> Any:
 NO_FLAG_PARSED = "no flag was parsed: the source may use a parser this rule does not read"
 _MANIFEST_NAMES = {"npm": ("package.json",), "py": ("pyproject.toml", "requirements.txt", "Pipfile", "setup.cfg", "setup.py"), "go": ("go.mod",), "cargo": ("Cargo.toml",)}
 _MANIFEST_DEPTH = 3
-_MANIFEST_SKIP = {"vendor", "node_modules", ".git", "target", "dist", "build", "__pycache__"}
+_MANIFEST_SKIP = {"vendor", "node_modules", ".git", ".deep-qa", "target", "dist", "build", "__pycache__"}
+_MANIFEST_FOLDERS = 2000
 
 
 def framework_manifest_warning(source: Path, framework: Optional[str]) -> Optional[str]:
     """Why `--framework` may be the wrong one for `source`: None when the framework has no dependency to look for (argparse, a script) or when a manifest of the source (below it, three
-    levels at most, `vendor` and `node_modules` skipped, a link never followed) names its dependency; else a sentence naming the dependency and the manifest that lacks it. A hint, never a stop."""
+    levels at most, `vendor`, `node_modules` and the run folder `.deep-qa` skipped, a link never followed) names its dependency; else a sentence naming the dependency and the manifest that lacks it. A hint, never a stop."""
     if framework is None:
         return None
     families = (("npm", detect.NPM_SIGNALS), ("py", detect.PY_SIGNALS), ("go", detect.GO_SIGNALS), ("cargo", detect.CARGO_SIGNALS))
@@ -1678,7 +1679,9 @@ def framework_manifest_warning(source: Path, framework: Optional[str]) -> Option
     seen: Set[str] = set()
     for family, name in wanted:
         names = _MANIFEST_NAMES[family]
-        for folder, dirs, files in os.walk(str(source)):
+        for visited, (folder, dirs, files) in enumerate(os.walk(str(source))):
+            if visited >= _MANIFEST_FOLDERS:
+                break
             depth = len(Path(folder).relative_to(source).parts)
             dirs[:] = sorted(d for d in dirs if d not in _MANIFEST_SKIP and not os.path.islink(os.path.join(folder, d))) if depth < _MANIFEST_DEPTH else []
             for file in sorted(files):
