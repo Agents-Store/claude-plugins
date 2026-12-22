@@ -224,6 +224,15 @@ walk, and only the roles that were given. Say that in the report.
 
 Flags, licences and what is unverified: [scanners](references/scanners.md).
 
+## On a leased Docker host
+
+The scanners run on a lease through `remote.py exec`, inside the guard there, and `exec --timeout SECONDS` (default 3600) stops one that runs too long (exit 124) ([remote](../deep-qa/references/remote.md)). A report or a served document that must stay byte for byte, a ZAP or Nuclei JSON for one, is written into the run folder on the machine and brought back with `get`; its bytes are not masked again, and `exec` output is, line by line:
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/remote.py" exec --lease "$LEASE" --timeout 1800 -- python3 {PLUGIN}/skills/security-qa/scripts/dast_cmd.py --root . replay --run "$REMOTE_RUN" --candidate "$ID" --dry-run
+python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/remote.py" get --lease "$LEASE" --path ".deep-qa/runs/$REMOTE_RUN/dast/zap/1/report.json"
+```
+
 ## Exit codes
 
 | Script | 0 | 2 | 3 | 4 | 5 |

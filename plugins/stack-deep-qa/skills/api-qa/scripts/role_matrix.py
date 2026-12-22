@@ -471,7 +471,7 @@ def read_spec(path: Path, run: str) -> object:
 
 
 def _say(payload: object) -> None:
-    sys.stdout.write(secrets_scrub.scrub(json.dumps(payload, indent=2)) + "\n")
+    sys.stdout.write(secrets_scrub.scrub_document(payload) + "\n")                # the parsed form: a path that ends in `:` or a number under a key named `token_budget` stays what it is
 
 
 # ---------------------------------------------------------------- commands

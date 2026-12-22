@@ -3383,6 +3383,20 @@ class RemoteExec(unittest.TestCase):                                            
                 self.assertEqual(permission(out), "deny", command)
                 self.assertEqual(reason(out), DENY_MESSAGE.format(tool), command)
 
+    def test_remote_exec_with_a_timeout_is_read_to_its_command(self):             # plan 6, task 11 (A3-T5): `--timeout N` takes a value; read as a flag it made `N` the program and left the scanner unread
+        for entry in self.ENTRIES:
+            for args, tool in (("exec --lease L1 --timeout 600 -- nuclei -u https://staging.example.test", "nuclei"), ("exec --timeout 5 --lease L1 --with-secrets -- sqlmap -u x", "sqlmap"),
+                               ("--root . exec --lease L1 --timeout 0 k6 run x.js", "k6"), ("exec --lease=L1 --timeout=60 -- cats -u x", "cats"),
+                               ("exec --lease L1 --timeout 30 -- sh -c 'echo hi; nuclei -u x'", "nuclei")):
+                command = entry + " " + args
+                self.parses(shlex.split(args))
+                out = decide_bash(command)
+                self.assertEqual(permission(out), "deny", command)
+                self.assertEqual(reason(out), DENY_MESSAGE.format(tool), command)
+        for entry in self.ENTRIES[:3]:
+            command = entry + " exec --lease L1 --timeout 600 -- python3 {PLUGIN}/skills/qa-guard/scripts/qa_guard.py --help"
+            self.assertNotEqual(permission(decide_bash(command)), "deny", command)
+
     def test_remote_exec_of_a_guard_run_is_allowed(self):         # a regression guard, green at 5df24974 too: the guard's own wrapper stays silent through the launcher
         for entry in self.ENTRIES:
             for inner in (self.GUARD + " --root . run --class active-scan --target t --run R -- nuclei -u https://staging.example.test",

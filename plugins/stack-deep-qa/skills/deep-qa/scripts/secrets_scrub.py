@@ -13,7 +13,12 @@ scope's roles and of a target's `ownership.token`, each in its URL-encoded, base
 - Plan 6 (B5) adds the role tokens a login made at run time (`api_cmd.py login`): `run_store_values(root)` reads every `runs/<run>/secrets/role-tokens.env` of the project (a link or an oversized file adds nothing; read again when its size, time or inode changes)
   and `values_for` includes them with their forms, so a token a target echoes is hidden like a role value; the scope's "`${VAR}` is not set" warning is not said for a variable the store holds.
 - `scrub(text, root)` is `mask_text` plus `mask_values`; `scrub_values` is the value pass alone (for text whose shape matters, such as
-  a Markdown report); `scrub_json` is the value pass over every string of a JSON document.
+  a Markdown report); `scrub_json` is the value pass over every string of a JSON document. `scrub(text, root, structured=True)` reads the text as output that may be JSON
+  (`masking.mask_text_structured`: a line that is JSON stays JSON, a number after a quoted secret-named key is kept, every string inside a secret-named array or object is hidden; used by `remote.py exec` and by nothing else), and `scrub_document(value, root)` is the JSON
+  text of a parsed value with each string masked on its own (`masking.mask_json`), for a document that is printed after a scrub.
+- The note `the scope names ${NAME} but it is not set` (a role's variable that this process does not have) is the one warning with a switch: `unset_note(False)` turns it off for a block, and the
+  environment variable `DEEP_QA_SCRUB_UNSET_NOTE=0` for a whole process. `remote.py` turns it off for its own process (it holds no role values by design), and `exec` sets the variable on the machine
+  unless `--with-secrets` was given.
 - Which project's values apply is never guessed. A call with an explicit `root` uses that project (a project with no scope or no
   roles has no values, so `scrub` is `mask_text` alone, as it should be). A call without `root` uses the innermost `active(root)`
   block, so a writer deep in a parser needs no extra argument; with neither, it raises `NoProject` (a `ValueError`: the
@@ -40,6 +45,7 @@ import sys
 sys.dont_write_bytecode = True
 
 import contextlib
+import functools
 import hashlib
 import json
 import os
@@ -52,7 +58,7 @@ from typing import Any, Dict, FrozenSet, Iterable, Iterator, List, Mapping, Opti
 
 from common import ROLE_TOKENS_FILE, SECRETS_FOLDER, guard_argv, parse_role_tokens, paths  # noqa: E402  (also puts the guard's scripts on sys.path)
 import masking  # noqa: E402
-from masking import MASK, MIN_SECRET_LEN, mask_text, mask_text_keep_refs, mask_values  # noqa: E402,F401
+from masking import MASK, MIN_SECRET_LEN, mask_text, mask_text_keep_refs, mask_text_structured, mask_values  # noqa: E402,F401
 from scope import ScopeError, parse_scope  # noqa: E402
 
 MAX_SCRUB_BYTES = 64 * 1024 * 1024        # a raw file larger than this is removed, never kept unscrubbed
@@ -65,6 +71,8 @@ _cache: Dict[str, Tuple[str, Tuple[str, ...], Tuple[Optional[str], ...], FrozenS
 _stack: List[FrozenSet[str]] = []
 _extra: List[FrozenSet[str]] = []         # values `hide` added for the length of one command: a per-run key that no scope names
 _warned: set = set()                      # (project, reason) of the warnings already printed: one line per run, not one per call
+UNSET_NOTE_ENV = "DEEP_QA_SCRUB_UNSET_NOTE"   # `0`: this process does not print the note about a role's variable that is not set
+_unset_note: List[bool] = [True]          # the in-process switch of `unset_note`
 
 
 # ---------------------------------------------------------------- the values
@@ -72,6 +80,20 @@ _warned: set = set()                      # (project, reason) of the warnings al
 def values_of(scope: Any, environ: Mapping[str, str]) -> FrozenSet[str]:
     """The secret values of a scope with their forms: the guard's `masking.secret_values`, nothing added here."""
     return masking.secret_values(scope, environ)
+
+
+@contextlib.contextmanager
+def unset_note(on: bool) -> Iterator[None]:
+    """For the length of the block the note `the scope names ${NAME} but it is not set` is printed (`on`) or not. It is the only warning that has a switch: a scope that cannot be read or parsed is always said."""
+    _unset_note.append(bool(on))
+    try:
+        yield
+    finally:
+        _unset_note.pop()
+
+
+def _unset_note_wanted() -> bool:
+    return _unset_note[-1] and os.environ.get(UNSET_NOTE_ENV) != "0"
 
 
 def _warn_once(key: Tuple[str, str], text: str) -> None:
@@ -276,7 +298,7 @@ def scope_values(root: Path, environ: Optional[Mapping[str, str]] = None) -> Fro
         return frozenset()
     stored = run_store_names(Path(root))
     unset = [name for name in _unset_names(scope, environ) if name not in stored]       # a token the run's login stored is known
-    if unset:
+    if unset and _unset_note_wanted():
         _warn_once((key, "unset:" + ",".join(unset)), "the scope names %s but %s not set: %s value is not hidden"
                    % (", ".join("${%s}" % n for n in unset), "it is" if len(unset) == 1 else "they are",
                       "its" if len(unset) == 1 else "their"))
@@ -355,14 +377,16 @@ def _values(root: Optional[Path]) -> FrozenSet[str]:
 
 # ---------------------------------------------------------------- text
 
-def scrub(text: str, root: Optional[Path] = None, *, keep_refs: bool = False) -> str:
+def scrub(text: str, root: Optional[Path] = None, *, keep_refs: bool = False, structured: bool = False, state: Optional[List[bool]] = None) -> str:
     """`text` with every secret value, then every credential shape, replaced by `***`.
 
     `root` is the project; without it the project of the innermost `active` block (none: shapes only). `keep_refs` leaves a
-    sensitive value that is exactly one `${NAME}` or `{{name}}` reference visible, as `masking.mask_text_keep_refs` does."""
+    sensitive value that is exactly one `${NAME}` or `{{name}}` reference visible, as `masking.mask_text_keep_refs` does. `structured` reads the text as output that may be JSON
+    (`masking.mask_text_structured`): the values of the project are hidden first as always, and a line that is JSON is JSON after the scrub. `state` (an empty list kept by the caller)
+    carries the open brackets from one call to the next, for a document that is scrubbed line by line."""
     values = _values(root)
     text = mask_values(text, values)
-    text = (mask_text_keep_refs if keep_refs else mask_text)(text)
+    text = (functools.partial(mask_text_structured, state=state) if structured else mask_text_keep_refs if keep_refs else mask_text)(text)
     return mask_values(text, values) if values else text
 
 
@@ -374,6 +398,12 @@ def scrub_values(text: str, root: Optional[Path] = None) -> str:
 def scrub_json(value: Any, root: Optional[Path] = None) -> Any:
     """A copy of a JSON value with the value pass applied to every string, keys included (`masking.mask_values_deep`)."""
     return masking.mask_values_deep(value, _values(root))
+
+
+def scrub_document(value: Any, root: Optional[Path] = None, *, indent: Optional[int] = 2) -> str:
+    """The JSON text of a parsed `value` (default: indented by 2) with every string masked on its own, by the project's values and by shape (`masking.mask_json`): a number, `true`, `false` and `null` are
+    kept unless the number IS a known value (it becomes `"***"`), and every string under a secret-named key is hidden at any depth, so what is printed is valid JSON with the shape the document had. The one way to print or write a document after a scrub; `scrub(json.dumps(value))` is not (it reads the text as text)."""
+    return json.dumps(masking.mask_json(value, _values(root)), indent=indent)
 
 
 def holds_value(text: str, root: Optional[Path] = None) -> bool:

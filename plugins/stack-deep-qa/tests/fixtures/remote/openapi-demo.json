@@ -1,0 +1,76 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Acme notes API",
+    "version": "1.0.0",
+    "description": "Every call needs the header Authorization: Bearer demo-bearer-value-abc123 and the value of QA_USER_TOKEN is that credential. Send it on each request; the key: use it once."
+  },
+  "servers": [
+    {
+      "url": "https://notes.example.test"
+    }
+  ],
+  "security": [
+    {
+      "bearerAuth": []
+    }
+  ],
+  "paths": {
+    "/notes/{id}": {
+      "get": {
+        "operationId": "getNote",
+        "summary": "Read one note; spider route /api/session:",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The note",
+            "content": {
+              "application/json": {
+                "example": {
+                  "id": 7,
+                  "api_key": "demo-key-value-1234",
+                  "token_budget": 12000,
+                  "revoked": false,
+                  "owner": null
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer"
+      }
+    }
+  },
+  "x-limits": {
+    "token_budget": 12000,
+    "session_ttl": 3600,
+    "cookie_secure": true,
+    "password_hint": null
+  },
+  "x-checks": {
+    "object_level_authorization": "passed",
+    "broken-authentication": "failed",
+    "session_fixation": "skipped"
+  }
+}

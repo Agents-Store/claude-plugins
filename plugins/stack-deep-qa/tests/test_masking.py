@@ -1,9 +1,14 @@
 from __future__ import annotations
 
+import random
+import re
 import time
+from typing import List
 
 from helpers import *  # noqa: F401,F403
-from masking import mask_text, mask_text_keep_refs, mask_values, mask_values_deep, plain_text, value_forms
+import json
+
+from masking import mask_json, mask_text, mask_text_keep_refs, mask_text_structured, mask_values, mask_values_deep, plain_text, value_forms
 
 
 class ObjectValues(unittest.TestCase):                                         # triage 238
@@ -373,3 +378,791 @@ class AttachedCookieFlag(unittest.TestCase):                                  # 
             mask_text(text)
             self.assertLess(time.process_time() - start, 10.0, text[:12])
 
+
+
+class StructuredMode(unittest.TestCase):
+    """`mask_text_structured`: the mode the output of `remote.py exec` is cleaned with. The default `mask_text` stays as it was (it hides a number, an object and the rest of a line);
+    the structured mode never breaks the shape of a JSON document: only the inside of a string is masked."""
+    DOC = FIXTURES / "remote/openapi-demo.json"
+
+    def test_numbers_booleans_and_null_after_a_sensitive_key_are_kept_in_exec_output_only(self):
+        numbers = ('"token_budget": 12000,', '  "token_budget": 12000', '"token_budget": -1.5e3,', '{"token_budget": 8000000, "x": y}', '{"x": 1, "max_tokens": -3, "y": z}')      # JSON syntax: a double-quoted key, a colon, a bare number
+        for line in numbers:
+            self.assertEqual(mask_text_structured(line), line, line)
+            self.assertNotEqual(mask_text(line), line, line)                  # the default mode is unchanged: it masks the same line
+        for line, want in (("export TOKEN=12345678901234", "export TOKEN=***"), ("TOKEN_BUDGET=8000000", "TOKEN_BUDGET=***"), ("token_budget: 12000", "token_budget: ***"),
+                           ("token_budget = 12000", "token_budget = ***"), ("max_tokens=-3", "max_tokens=***"), ("pin: 123456\nsecret: 99999999", "pin: 123456\nsecret: ***"),
+                           ("session_ttl: 3600,", "session_ttl: ***")):
+            self.assertEqual(mask_text_structured(line), want, line)           # in text, a number after a secret-named name is a value, as it always was
+        for line in ('"cookie_secure": true,', '"password_hint": null', '"secret_flag": false'):
+            self.assertEqual(mask_text_structured(line), line, line)
+        self.assertEqual(mask_text('"token_budget": 12000,'), '"token_budget": ***,')               # the pinned default
+        self.assertEqual(mask_text_structured('"token_budget": "12000",'), '"token_budget": "***",')       # a quoted number is a string: masked
+        self.assertEqual(mask_text_structured("token_budget: 12000abc"), "token_budget: ***")
+
+    def test_a_masked_json_string_stays_a_quoted_string(self):
+        for raw, want in (('  "api_key": "demo-key-value-1234",', '  "api_key": "***",'),
+                          ('{"password": "a\\"b", "n": 1}', '{"password": "***", "n": 1}'),
+                          ('{"token": "", "x": "y"}', '{"token": "***", "x": "y"}'),
+                          ('{"a": {"secret": "s3cr3tvalue"}, "b": ["x", "y"]}', '{"a": {"secret": "***"}, "b": ["x", "y"]}')):
+            self.assertEqual(mask_text_structured(raw), want, raw)
+            if want.startswith("{"):
+                json.loads(want)
+
+    def test_every_string_inside_a_secret_named_array_or_object_is_masked_across_lines(self):
+        text = '{\n  "bearerAuth": {\n    "type": "http",\n    "password": "hunter2hunter2"\n  },\n  "cookies": [\n    {"sessionid": "abc"}\n  ],\n  "auth": []\n}\n'
+        out = mask_text_structured(text)
+        self.assertEqual(json.loads(out), {"bearerAuth": {"type": "***", "password": "***"}, "cookies": [{"sessionid": "***"}], "auth": []})
+        self.assertNotIn("hunter2", out)
+        self.assertEqual(mask_text('"bearerAuth": {"type": "http"}'), '"bearerAuth": ***')
+        for text in ("auth: []", "auth: {}"):                                                               # an empty one holds nothing
+            self.assertEqual(mask_text_structured(text), text.replace("[]", "***").replace("{}", "***"))
+        self.assertEqual(mask_text_structured("api_keys: [sk-demo-aaaa, sk-demo-bbbb] tail"), "api_keys: ***")             # a list on the line itself is a value
+
+    def test_a_number_after_a_single_quoted_key_is_a_value(self):                                        # re-review of T5, I-C
+        for line, want in (("{'token': 12345678901234, 'x': 1}", "{'token': ***, 'x': 1}"), ("'password': 998877", "'password': ***"), ("{'max_tokens': -3, 'x': y}", "{'max_tokens': ***, 'x': y}"),
+                           ("{'token_budget': 8000000}", "{'token_budget': ***}")):
+            self.assertEqual(mask_text_structured(line), want, line)
+            self.assertEqual(mask_text_structured(line), mask_text(line), line)                            # the same as the default mode
+        self.assertEqual(mask_text_structured('"token_budget": 8000000,'), '"token_budget": 8000000,')
+
+    PROBES = {
+        "tokens": ('tokens: [\n  "k1k1k1k1",\n  "k2k2k2k2"\n]', ("k1k1", "k2k2")),
+        "api_keys": ('api_keys: [\n  "k1k1k1k1"\n]', ("k1k1",)),
+        "secret =": ('secret = {\n "user": "bobbob",\n "pw": "hunter2hunter2"\n}', ("bobbob", "hunter2")),
+        "label": ("session cookies: " + json.dumps([{"name": "sidsid", "value": "s3cr3tvalue"}], indent=2), ("sidsid", "s3cr3tvalue")),
+        "jsonc": ('"api_keys": [ // secrets\n  "k1k1k1k1",\n  "k2k2k2k2"\n],', ("k1k1", "k2k2")),
+        "arrow": ('"api_keys": [ <- list\n  "k1k1k1k1"\n]', ("k1k1",)),
+        "known number": ('"token_list": [***,\n  "k1k1k1k1"\n]', ("k1k1",)),                                 # `[482913,` after the value pass: a text line
+        "comment line inside": ('api_keys: [\n  "k1k1k1k1",\n  // a note about it, do not print it\n  "k2k2k2k2"\n]', ("k1k1", "k2k2", "note")),
+    }
+
+    def test_a_text_line_that_opens_a_secret_named_bracket_hides_the_lines_that_follow_it(self):         # re-review of T5, C-A
+        for name, (opener, secrets) in self.PROBES.items():
+            document = opener + "\nafter: plain line\n" + json.dumps({"x": "plain"})
+            out = mask_text_structured(document)
+            for leaked in secrets:
+                self.assertNotIn(leaked, out, name)
+            self.assertTrue(out.endswith('\nafter: plain line\n{"x": "plain"}'), (name, out))              # outside the bracket, a line still prints
+            lines, state, shown = document.split("\n"), [], []                                           # one line at a time with one state, as `remote.py exec` does
+            for line in lines:
+                shown.append(mask_text_structured(line, state))
+            piecewise = "\n".join(shown)
+            for leaked in secrets:
+                self.assertNotIn(leaked, piecewise, name)
+            self.assertTrue(piecewise.endswith('\nafter: plain line\n{"x": "plain"}'), (name, piecewise))
+            self.assertEqual(state, [], name)                                                            # every bracket was closed
+            self.assertEqual(mask_text_structured(out), out, name)                                       # a fixed point
+
+    def test_a_text_line_inside_a_secret_bracket_prints_no_word_and_a_quote_that_does_not_close_stays_inside(self):
+        def line_by_line(text):                                                                           # what `remote.py exec` does: one line at a time, one state
+            state = []
+            return "\n".join(mask_text_structured(line, state) for line in text.split("\n")), state
+        out, state = line_by_line('api_keys: [\n  sk-demo-aaaa1111, "unclosed ]\n  sk-demo-bbbb2222\n]\nplain')
+        self.assertNotIn("sk-demo", out)
+        self.assertEqual((out, state), ('api_keys: ***\n  ***\n  ***\n***\n***', [True, 3]))          # the quote is carried to the next lines (as `mask_text` does): nothing after it is printed
+        out, state = line_by_line('secret = {\n  a = [1, 2]  # note ]\n  b = c\n}\nplain')
+        self.assertEqual((out, state), ('secret = ***\n  ***[]\n  ***\n}\nplain', []))
+        out, state = line_by_line('api_keys: [\n  "x"\n  more')                                          # never closed: everything after it stays hidden
+        self.assertEqual((out, state), ('api_keys: ***\n  "***"\n  ***', [True]))
+
+    OPENERS = {                                                                                          # re-review of T5 round 2: an opener behind a comment, a quote or an apostrophe
+        "hex colour": ("secret = {\n  color: #fff, list: [\n    \"k1k1k1k1\"\n  ]\n  \"pw\": \"hunter2hunter2\"\n}", ("k1k1", "hunter2")),
+        "url": ("secret = {\n  url: http://x, list: [\n    \"k1k1k1k1\"\n  ]\n  \"pw\": \"hunter2hunter2\"\n}", ("k1k1", "hunter2")),
+        "apostrophe": ("secret = {\n  it's: [\n    \"k1k1k1k1\"\n  ]\n  \"pw\": \"hunter2hunter2\"\n}", ("k1k1", "hunter2")),
+        "apostrophe in a list": ('api_keys: [\n  it\'s here [\n  "k1k1k1k1"\n  ]\n  "k2k2k2k2"\n]', ("k1k1", "k2k2")),
+        "apostrophe then quote": ('api_keys: [\n  it\'s here [ and \'more\'\n  "k1k1k1k1"\n  ]\n  "k2k2k2k2"\n]', ("k1k1", "k2k2")),
+        "block comment": ('secret = {\n  /* keep */ list: [\n    "k1k1k1k1"\n  ]\n  "pw": "hunter2hunter2"\n}', ("k1k1", "hunter2")),
+        "comment then opener": ('secret = {\n  a = 1 // note\n  list: { # and [\n    "k1k1k1k1"\n  }\n  "pw": "hunter2hunter2"\n}', ("k1k1", "hunter2")),
+        "quoted brackets": ('api_keys: [\n  note "[x]" here\n  "k1k1k1k1"\n]', ("k1k1",)),
+        "quoted brackets, closer inside": ('api_keys: [\n  note "[x]" and "]" here\n  "k1k1k1k1"\n  ]\n  "k2k2k2k2"\n]', ("k1k1", "k2k2")),
+        "double quote in prose": ('api_keys: [\n  say "hi [ there\n  "k1k1k1k1"\n  ]\n  "k2k2k2k2"\n]', ("k1k1", "k2k2")),
+    }
+
+    PRINTS_AFTER = ("hex colour", "url", "block comment", "quoted brackets, closer inside")                                                # a line after the entry prints only when no quote or counted-out closer is left over
+
+    @staticmethod
+    def piecewise(text, ending="\n"):
+        """What `remote.py exec` does: each line with its newline through one `state`, and the newline put back when the scrub took it with an unclosed bracket."""
+        state, out = [], []
+        for line in text.split(ending):
+            piece = mask_text_structured(line + ending, state)
+            out.append(piece if piece.endswith("\n") else piece + "\n")
+        return "".join(out), state
+
+    def test_an_opener_behind_a_comment_a_colour_a_url_or_an_apostrophe_still_opens_a_level(self):
+        for name, (document, secrets) in self.OPENERS.items():
+            out, state = self.piecewise(document + "\nafter: plain line\n" + json.dumps({"x": "plain"}))
+            for leaked in secrets:
+                self.assertNotIn(leaked, out, name)
+            if name in self.PRINTS_AFTER:
+                self.assertTrue(out.endswith('\nafter: plain line\n{"x": "plain"}\n'), (name, out))
+                self.assertEqual(state, [], name)
+            else:                                                                                        # an opener in a quote or a comment counts, its closer does not, an open quote is carried: more is hidden, never less
+                self.assertNotIn("plain line", out, name)
+
+    def test_a_closer_counts_only_outside_a_quote_and_before_a_comment_marker(self):
+        out, state = self.piecewise('api_keys: [\n  a "]" b\n  "k1k1k1k1"\n]\nplain')                 # the `]` in the quote closes nothing: "k1k1k1k1" is still inside
+        self.assertNotIn("k1k1", out)
+        self.assertEqual(state, [])
+        out, state = self.piecewise('api_keys: [\n  a "[" b\n  "k1k1k1k1"\n]\nplain')                 # an opener in a quote counts, so the one `]` closes only one of two levels
+        self.assertEqual((state, "plain" in out.replace("plain\n", "", 1)), ([True], False))
+        out, state = self.piecewise('api_keys: [\n  http://x ]\n  "k1k1k1k1"\n]\n')                      # a `//` ends what is counted on that line: the `]` after it stays open
+        self.assertNotIn("k1k1", out)
+        out, state = self.piecewise('secret = {\n  a = [1, 2]\n  "k1k1k1k1"\n}\nplain')               # a bracket pair on one line opens and closes one level
+        self.assertEqual((state, "k1k1" in out), ([], False))
+        self.assertTrue(out.endswith("}\nplain\n"))
+
+    OPENER_QUOTES = ("api_keys: [ it's", "secret = { don't", '"api_keys": [ // we don\'t log', 'secret = { "', "tokens: [ // don't")        # re-review of T5 round 3: a quote left open on the opener line
+    CLOSER_LINES = ("  x ]", "]", "  y }", "}")
+    SECRET_LINES = ('  "k2k2k2k2"', "  pw: hunter2hunter2", '  "pw": "hunter2hunter2"')
+    MARKERS = ("k2k2k2k2", "hunter2hunter2")
+
+    def carried_documents(self):
+        yield "review probe 1", ["api_keys: [ it's", "  foo ]", '  "k2k2k2k2"', "]"]
+        yield "review probe 2", ["secret = { don't", "  a: [", "  b ]", "  c ]", "  pw: hunter2hunter2", "}"]
+        for opener in self.OPENER_QUOTES:                                                                # each opener is followed by an unbalanced closer line and then a secret line
+            for closer in self.CLOSER_LINES:
+                for secret in self.SECRET_LINES:
+                    yield "%s | %s | %s" % (opener, closer, secret), [opener, closer, secret, "]", "}", "after: plain line"]
+
+    def test_an_open_quote_on_the_opener_line_is_carried(self):
+        for name, lines in self.carried_documents():
+            text = "\n".join(lines)
+            by_line_state = []
+            shown_by = {"whole text": mask_text_structured(text), "line + newline": self.piecewise(text)[0],
+                        "line": "\n".join(mask_text_structured(line, by_line_state) for line in lines)}      # one state, the line with and without its newline
+            for how, shown in shown_by.items():
+                for marker in self.MARKERS:
+                    self.assertNotIn(marker, shown, (name, how, shown))
+            self.assertEqual(mask_text_structured(shown_by["whole text"]), shown_by["whole text"], name)       # a fixed point
+
+    def test_the_opener_line_pushes_its_open_quote_on_top_of_its_brackets(self):
+        for opener, want in (("api_keys: [ it's", [True, 2]), ('secret = { "', [True, 3]), ("tokens: [ // don't", [True, 2]), ("secret = { [ it's", [True, True, 2]),
+                             ('"api_keys": [ // we don\'t log', [True, 2])):
+            for text in (opener, opener + "\n"):
+                state = []
+                mask_text_structured(text, state)
+                self.assertEqual(state, want, text)
+        for text, want in (("secret = {", [True]), ("api_keys: [ 'a' ] and 'b'\n", []), ("it's a note\nplain\n", [])):          # no quote left open, or no secret-named bracket: nothing is carried
+            state = []
+            mask_text_structured(text, state)
+            self.assertEqual(state, want, text)
+
+    def test_a_hidden_line_prints_one_mask_not_two(self):
+        out, state = self.piecewise("api_keys: [ it's\n  foo\n  bar baz\n  qux")
+        self.assertEqual((out, state), ("api_keys: ***\n  ***\n  ***\n  ***\n", [True, 2]))
+        for stack in ([True, 2], [True, 3], [True, True, 2]):                                                 # a carried quote on top: the empty piece after the newline prints nothing
+            state = list(stack)
+            self.assertEqual(mask_text_structured("  a b\n", state), "  ***\n", stack)
+            self.assertEqual(state, stack)
+            self.assertEqual(mask_text_structured("\n", list(stack)), "***\n", stack)                          # a blank line inside the quote is one hidden line
+        out, state = self.piecewise('api_keys: [\n  "x"\n  it\'s here\n  more\n  stuff\n]\nplain')
+        self.assertEqual(out, 'api_keys: ***\n  "***"\n  ***\n  ***\n  ***\n***\n***\n')                         # one output line for each of the seven input lines; the quote stays open to the end
+
+    def test_a_continued_closing_line_hides_the_next_line(self):
+        for name, lines, want in (
+            ("closing line", ["api_keys: [", '  "a"', "]\\", "  pw: hunter2hunter2", "plain"], "plain"),
+            ("closing line with a comment", ["api_keys: [", "  foo", "  x ] // done \\", "  pw: hunter2hunter2", "plain"], "plain"),
+            ("a chain", ["api_keys: [", "  foo", "]\\", "  a \\", "  pw: hunter2hunter2", "plain"], "plain"),
+            ("opener and closer on one line", ["api_keys: [ x ]\\", "  pw: hunter2hunter2", "plain"], "plain"),
+            ("opener and closer on one line, then a chain", ["api_keys: { x: 1 } \\", "  a \\", "  pw: hunter2hunter2", "plain"], "plain"),
+            ("a nested entry", ["secret = {", "  inner: [", "    foo", "  ]\\", "  pw: hunter2hunter2", "}", "plain"], "plain"),
+            ("a hidden line inside the entry", ["api_keys: [", "  foo \\", "  pw: hunter2hunter2", "]", "plain"], "plain"),
+            ("an even run is no continuation", ["api_keys: [", "  foo", "]\\\\", "  visible: yes", "plain"], "  visible: yes\nplain"),
+            ("a blank line ends the chain", ["api_keys: [", "  foo", "]\\", "", "plain"], "plain"),
+        ):
+            for ending in ("\n", "\r\n"):
+                shown, state = self.piecewise(ending.join(lines), ending)
+                self.assertNotIn("hunter2hunter2", shown, (name, ending, shown))
+                self.assertTrue(shown.replace("\r", "").endswith("\n" + want + "\n"), (name, ending, shown))
+                self.assertEqual(state, [], (name, ending))
+            whole = mask_text_structured("\n".join(lines))
+            self.assertNotIn("hunter2hunter2", whole, name)
+            self.assertTrue(whole.endswith("\n" + want), (name, whole))
+
+    CONTINUED_OPENERS = (                                                                                  # fix round 1 of T5b: the continued line opens an entry of its own
+        ("token=\\", '"api_keys": [', '  "k2k2k2k2"', "]"),
+        ("TOKEN=\\", "'secret': {", '  "pw": "hunter2hunter2"', "}"),
+        ("api_keys: [", '  "a"', "]\\", "secret = {", "  pw: hunter2hunter2", "}"),
+        ("api_keys: [", "]\\", "api_keys: [", '  "k2k2k2k2"', "]"),
+        ("api_keys: [", "]\\", "'tokens': [", '  "k2k2k2k2"', "]"),
+        ("api_keys: [", "]\\", '"secret": {', '  "pw": "k2k2k2k2"', "}"),
+        ("api_keys: [", "]\\", '"k": "v", "api_keys": [', '  "k2k2k2k2"', "]"),
+        ("api_keys: [", "] // c \\", '"api_keys": [', '  "k2k2k2k2"', "]"),
+        ("api_keys: [", "x ]\\", '"api_keys": [', '  "k2k2k2k2"', "]"),
+        ("api_keys: [ x ]\\", "tokens: [", "  k2k2k2k2", "]"),
+    )
+
+    @staticmethod
+    def per_call(lines, per, ending="\n"):
+        """Several lines per call with one shared `state`: how a pipe may cut the output."""
+        state, out = [], []
+        for start in range(0, len(lines), per):
+            chunk = ending.join(lines[start:start + per]) + ending
+            out.append(mask_text_structured(chunk, state))
+        return "".join(out)
+
+    def test_a_continued_line_outside_a_bracket_counts_its_own_openers(self):
+        for lines in self.CONTINUED_OPENERS:
+            for ending in ("\n", "\r\n"):
+                text = ending.join(lines)
+                for how, shown in (("whole", mask_text_structured(text)), ("1", self.per_call(lines, 1, ending)),
+                                   ("2", self.per_call(lines, 2, ending)), ("3", self.per_call(lines, 3, ending))):
+                    for leaked in ("k2k2k2k2", "hunter2hunter2"):
+                        self.assertNotIn(leaked, shown, (lines, ending, how, shown))
+            shown, state = self.piecewise("\n".join(lines) + "\nafter: plain line\n{\"x\": \"plain\"}")       # a continued line that opens a bracket outside an entry hides what follows (fix round 2)
+            for leaked in ("k2k2k2k2", "hunter2hunter2"):
+                self.assertNotIn(leaked, shown, lines)
+
+    CONTINUED_QUOTES = (                                                                                   # the differential of fix round 1: a quote left open on a continued line outside an entry
+        ["'tokens': [ x", "after: plain", "}\\", "  it's here", '"secret": {', "  it's here", '], {"a": "k8k8k8k8"}', "[1, 2]", "[1, 2] k8k8k8k8"],
+        ["TOKEN=\\", 'secret = [ "', 'secret = [ " here', "plain", "  x \\", "} y", "x ] z", "} k8k8k8k8", 'secret = [ "'],
+        ["token=\\", "  it's here", "password: (", "}\\", "tokens: [ it's", "token: abc\\", "} k8k8k8k8", "#fff k8k8k8k8"],
+    )
+
+    def test_a_quote_left_open_on_a_continued_line_outside_an_entry_hides_the_rest(self):                   # the base may or may not read it as inside an entry: the safe side is to hide what follows
+        for lines in self.CONTINUED_QUOTES:
+            for ending in ("\n", "\r\n"):
+                for how, shown in (("whole", mask_text_structured(ending.join(lines))), ("1", self.per_call(lines, 1, ending)),
+                                   ("2", self.per_call(lines, 2, ending)), ("3", self.per_call(lines, 3, ending))):
+                    self.assertNotIn("k8k8k8k8", shown, (lines, ending, how, shown))
+
+    ROUND2 = {                                                                                             # fix round 2 of T5b: every document is hidden by `mask_text` at 56fbd048
+        "continued quote inside a non-secret brace": (["{", "token: abc\\", "  it's", "secret: [ ' ]", "hunter2hunter2"], "hunter2hunter2"),
+        "continued quote inside a non-secret bracket": (["[", "token: abc\\", "  it's", "secret: [ ' ]", "hunter2hunter2"], "hunter2hunter2"),
+        "continued quote inside a non-secret object with a pair": (["{", '  "a": 1,', "token: abc\\", "  it's", "secret: [ ' ]", "hunter2hunter2"], "hunter2hunter2"),
+        "continued line that is no opener but holds a brace": (["TOKEN=\\", "{", '] "', 'secret = { "', "]]", "hunter2hunter2"], "hunter2hunter2"),
+        "closing line that leaves a quote open": (["api_keys: [ Zq0x646Y", "] 'Zq1x871Y", "api_keys: [ it's ]Zq2x517Y", "name: Zq6x444Y"], "Zq6x444Y"),
+        "closing line with a quote after a nested record": (["secret = {", '  { "pw": "Zq3x159Y" }', ']  "Zq4x921Y', 'secret = [ " ]Zq7x711Y', "  pw: Zq8x508Y"], "Zq8x508Y"),
+        "a header whose backslash stays in the output": (["Authorization: Bearer abc123abc123\\", "#fff hunter2hunter2"], "hunter2hunter2"),
+        "a continued line after the opener holds the closer": (['secret = {\\', '] "Zq1z', "  // it's Zq2z", 'secret = [ " ]Zq3z', '} "Zq4z"', "  'Zq5z"], "Zq5z"),
+        "a continued line after the opener holds a quote": (['token: [\\', "] 'Zq1z", '  {', "tokens: [ it's", 'x ]', ']', 'plain Zq6z', '], Zq7z', '  -d Zq8z \\'], "Zq8z"),
+        "a credential line inside the entry before a continued closer": (['secret: [ # c', 'Authorization: Bearer Zq2z\\', ']]', '  "a": ["Zq4z"]', "x ] ' Zq5z", "token: 'Zq6z", '} Zq7z'], "Zq4z"),
+        "a continued line with an even run of backslashes": (['Authorization: Bearer Zq0z\\', ']\\\\', '} Zq2z', '', '}\\', ' Zq5z'], "Zq2z"),
+        "a credential line after the opener, then a continued closer": (['token: [\\', 'Authorization: Bearer Zq1z\\', '} Zq2z', '  "a": [', '} Zq4z', ']\\\\'], "Zq4z"),
+        "a JSON string that opens an entry as text": (['"password: {token: ( "', ')plainZq0zAuthorization: Bearer: '], "Zq0z"),
+        "a JSON string that opens an entry, then plain lines": (['"secret: [ "', 'Zq0z', 'after: plain'], "Zq0z"),
+        "a JSON record whose string opens an entry": (['{"note": "api_keys: [ a"}', 'Zq0z', '{"x": 1}'], "Zq0z"),
+        "a header with a space before the backslash": (["authorization: Bearer abc123abc123 \\", "#fff hunter2hunter2", "plain"], "hunter2hunter2"),
+    }
+
+    def every_feed(self, lines, ending="\n"):
+        """The document whole (with and without the last line break) and 1, 2 and 3 lines per call, with one state."""
+        fed = {"whole": mask_text_structured(ending.join(lines)), "whole+": mask_text_structured(ending.join(lines) + ending)}
+        for per in (1, 2, 3):
+            fed[str(per)] = self.per_call(lines, per, ending)
+        return fed
+
+    def test_a_state_that_may_differ_from_the_base_hides_the_rest_of_the_output(self):
+        for name, (lines, marker) in self.ROUND2.items():
+            for ending in ("\n", "\r\n"):
+                fed = self.every_feed(lines, ending)
+                for how, shown in fed.items():
+                    self.assertNotIn(marker, shown, (name, ending, how, shown))
+
+    def test_the_output_does_not_depend_on_how_the_text_is_cut_into_pieces(self):
+        for name, (lines, _marker) in self.ROUND2.items():
+            for ending in ("\n", "\r\n"):
+                fed = self.every_feed(lines, ending)
+                for how in ("1", "2", "3"):
+                    self.assertEqual(fed[how], fed["whole+"], (name, ending, how))
+        import random
+        rnd = random.Random(20261222)
+        pool = ["api_keys: [", "secret = {", "token=\\", "token: abc\\", "{", "[", '  "x"', "  pw: hunter2", "  it's", "]", "}", "]\\", "] 'q", '} "q', "plain", "", "#fff x", "Authorization: Bearer abc123abc123\\",
+                "'tokens': [ it's", 'secret = [ "', '{"a": 1}', '{"a": ["b"]}', "x = [ 1 ]", "  ]\\"]
+        for _ in range(400):
+            lines = [rnd.choice(pool) for _ in range(rnd.randint(2, 8))]
+            for ending in ("\n", "\r\n"):
+                fed = self.every_feed(lines, ending)
+                for how in ("1", "2", "3"):
+                    self.assertEqual(fed[how], fed["whole+"], (lines, ending, how))
+
+    # Round 3. A credential that the first passes of `mask_text` hide (`Bearer`, `Basic`, a secret flag, userinfo, a secret query value) can swallow the closer that is next to it, and then the base keeps the entry open to the end of the text.
+    # Every marker `Zq<n>z` in these documents that `mask_text` at 56fbd048 hides must stay hidden in every feed; the tests check that the base does hide it (the rule is the base's, not a list of outputs).
+    SWALLOWED_CLOSERS = (
+        ["secret: [", "Bearer x]", "Zq0z"], ["api_keys: [", "  Basic dXNlcjpwYXNz]", "Zq0z"], ["secret: [", "  curl --token abcdef]", "Zq0z"], ["secret: [", "  --password=abcdef]]", "Zq0z"],
+        ["secret: [", "  --cookie sid=abcdef]", "Zq0z"], ["secret: [", "  -u user:pass]", "Zq0z"], ["secret: {", "  Bearer abc}", "Zq0z"], ["secret: [", "--api-key abc]", "Zq0z"],
+        ["token = {", "  -b sid=abc}", "Zq0z"], ["secret: [", "  ?token=abc]", "Zq0z"], ["secret: [", "  1,", "  Bearer abc]", "Zq0z"],
+        ["secret: [", '  ["Bearer x"]', "Zq0z"], ["secret: [", '  ["--token abc"]', "Zq0z"], ["secret: [", "  Bearer x'", "  ]", "Zq0z"], ["secret: [[", "  Bearer x]]", "Zq0z"],
+        ["secret: [", "  Bearer x]", "  Zq0z", "x Zq1z"], ["secret: [", "  Bearer x]", "Zq0z ]", "} Zq1z"])
+    # What the base closes (or leaves alone): the same rule, and these must not start to leak either.
+    CLOSED_BY_THE_BASE = (["secret: [", "pw: abc]", "Zq0z"], ["secret: [", "token=abc]", "Zq0z"], ["secret: [", "  -p abcdef]", "Zq0z"], ["secret: [", "--api-key abc ]", "Zq0z"], ["secret: [", "Bearer x ]", "Zq0z"], ["secret: [", "  https://u:p@host]", "Zq0z"])
+    # A line that ends in a scheme word: `mask_text` reads the credential from the first token of the next line that is not blank (`\s+` crosses line breaks).
+    TRAILING_SCHEME = (
+        ["x: Bearer ", "Zq0z z"], ["Basic", "", "Zq0z"], ["Authorization: Bearer", "Zq0z"], ["see the Bearer", "  ", "\t", "Zq0z and more"], ["secret: [", "Bearer ", "Zq0z", "Zq1z"],
+        ["secret: [", "  ]", "Basic ", "Zq0z]", "Zq1z"], ["x: Bearer", "Zq0z]", "Zq1z"], ["Bearer", "Zq0z}", "plain Zq1z"], ["api_keys: [", "  1,", "  Basic", "Zq0z]", "Zq1z"],
+        ["Bearer \\", "Zq0z Bearer", "Zq1z"], ["BEARER\t", "Zq0z"], ["a: [", "b Basic", "Zq0z ]", "c: {", "Zq1z", "Zq2z"], ["secret: [", "  x Bearer", "Zq0z ]", "Zq1z"])
+
+    def assert_the_base_hides_stay_hidden(self, lines):
+        markers = [m for m in re.findall(r"Zq\d+z", "\n".join(lines))]
+        hidden = [m for m in markers if m not in mask_text("\n".join(lines) + "\n")]
+        for ending in ("\n", "\r\n"):
+            for how, shown in self.every_feed(lines, ending).items():
+                for marker in hidden:
+                    self.assertNotIn(marker, shown, (lines, ending, how, marker, shown))
+        return hidden
+
+    def test_a_credential_that_swallows_the_closer_keeps_the_entry_open(self):                                    # round 3, finding 1
+        for lines in self.SWALLOWED_CLOSERS:
+            self.assertIn("Zq0z", self.assert_the_base_hides_stay_hidden(lines), lines)                            # the base does hide the marker: it is the rule
+        for lines in self.CLOSED_BY_THE_BASE:
+            self.assert_the_base_hides_stay_hidden(lines)
+
+    EVEN_RUN_AFTER_A_CREDENTIAL = (['password: [', 'Bearer \\\\', 'pw]', 'Zq0z'], ['password: [', '  Basic \\\\', 'x]', 'Zq0z', 'Zq1z'])
+
+    def test_an_even_run_of_backslashes_after_a_credential_continues_it(self):                                       # found by the fuzz with credential shapes in its tokens
+        for lines in self.EVEN_RUN_AFTER_A_CREDENTIAL:
+            self.assertIn("Zq0z", self.assert_the_base_hides_stay_hidden(lines), lines)
+
+    ESCAPED_APOSTROPHE = (["Bearer x\\'tokens':Zq0z"], [" Bearer \\'tokens': [Zq0z"], ["secret = Bearer x\\'password': Zq0z"], ["Basic ab\\'secret' = Zq0z", "Zq1z"], ['Basic dXNlcg==\\"secret": [ ', "Zq0z"], ['Bearer x\\"token": {', "Zq0z", "Zq1z"], ['a Bearer x\\"api_keys = [', "  Zq0z"])
+
+    def test_a_credential_in_a_text_line_does_not_take_an_escaped_quote_and_the_name_after_it(self):                        # found by the fuzz with credential shapes in its tokens
+        for lines in self.ESCAPED_APOSTROPHE:
+            self.assertIn("Zq0z", self.assert_the_base_hides_stay_hidden(lines), lines)
+
+    # A continued line whose credential closes on the next line: the base hides what stands before it on the line too (a quote that a flag value opens, userinfo that the next line ends with `@`).
+    CROSS_LINE_CREDENTIALS = (['-b s=a"tok = x Zq0z \\', 'b" y'], ['--token a"b Zq0z \\', 'c" y'], ['http://user:Zq0z\\', '@host'], ['x --password=a"b Zq0z \\', 'c"'], ['ok', '--cookie s="a Zq0z \\', 'b"', 'Zq1z'])
+    # An entry that closes in the middle of a JSON-looking line and a secret-named pair that opens another after the closer: `mask_text` reads the rest of the line as text.
+    OPENED_AFTER_THE_CLOSER = (['api_keys: [', '], "secret": {', 'Zq0z'], ['api_keys: [', '], "x_token": [', 'Zq0z'], ['api_keys: {', '}, "a": {"secret": [', 'Zq0z'], ['api_keys: [', '], "n": 1, "password": {"a": 1', 'Zq0z', 'Zq1z'])
+
+    def test_a_credential_that_ends_on_the_next_line_hides_what_stands_before_it(self):                            # found by the fuzz with credential shapes in its tokens
+        for lines in self.CROSS_LINE_CREDENTIALS:
+            self.assertIn("Zq0z", self.assert_the_base_hides_stay_hidden(lines), lines)
+
+    def test_a_pair_that_opens_an_entry_after_the_closer_of_another_hides_the_rest(self):                         # found by the fuzz with credential shapes in its tokens
+        for lines in self.OPENED_AFTER_THE_CLOSER:
+            self.assertIn("Zq0z", self.assert_the_base_hides_stay_hidden(lines), lines)
+        self.assertEqual(self.per_call(["api_keys: [", "  \"a\",", "], \"name\": [1]", "plain"], 1), "api_keys: ***\n  \"***\",\n], \"***\": [1]\nplain\n")      # no secret-named pair after the closer: nothing more is hidden
+
+    def test_a_line_that_ends_in_a_scheme_word_hides_the_first_token_of_the_next_line(self):                       # round 3, finding 3
+        for lines in self.TRAILING_SCHEME:
+            self.assertIn("Zq0z", self.assert_the_base_hides_stay_hidden(lines), lines)
+        self.assertEqual(mask_text_structured("Bearer"), "Bearer")                                                   # nothing follows: nothing to hide
+        self.assertEqual(mask_text_structured("Bearer\nplain\n"), "Bearer\n***\n")
+        self.assertEqual(self.per_call(["a Bearer ", "", "tok", "ok"], 1), "a Bearer \n\n***\nok\n")                 # a blank line does not end the wait; the line after the hidden one is read as usual
+
+    AUTHORIZATION_LINES = (                                                                                # `mask_text` hides an Authorization value to the end of the line, whichever separator follows the name
+        "Authorization: Bearer abcdef1234 = k9k9k9k9", "Authorization: Bearer = k9k9k9k9", "Authorization = Bearer abcdef1234 k9k9k9k9", "Authorization=Bearer abcdef1234, k9k9k9k9",
+        "Proxy-Authorization: Bearer abcdef1234 = k9k9k9k9", "Proxy-Authorization = Basic abcdef1234 k9k9k9k9", "Proxy-Authorization=Bearer = k9k9k9k9", "authorization:Bearer abcdef1234 ; k9k9k9k9",
+        "-H 'Authorization: Bearer abcdef1234 k9k9k9k9' http://x", '-H "Authorization: Bearer abcdef1234 k9k9k9k9" -d y', "Authorization : Bearer abcdef1234 k9k9k9k9",
+        "AUTHORIZATION: Basic abcdef1234 k9k9k9k9", "Authorization: Bearer *** k9k9k9k9", "Proxy-Authorization = Basic *** k9k9k9k9", "Authorization: *** k9k9k9k9")
+
+    def test_an_authorization_value_is_hidden_to_the_end_of_the_line(self):                                    # fix round 2 addendum of T5b
+        for line in self.AUTHORIZATION_LINES:
+            for lines in ([line], ["before", line, "after"], [line, "after"]):
+                for ending in ("\n", "\r\n"):
+                    for how, shown in self.every_feed(lines, ending).items():
+                        self.assertNotIn("k9k9k9k9", shown, (line, lines, ending, how, shown))
+        self.assertEqual(mask_text_structured("Authorization: Bearer abcdef1234"), "Authorization: Bearer ***")       # a lone credential keeps its scheme word
+        self.assertEqual(mask_text_structured("Authorization: Bearer *** \nplain"), "Authorization: Bearer *** \nplain")
+
+    def test_a_json_line_that_closes_the_entry_keeps_no_string_after_the_closer(self):                   # the text masker hides the rest of the closing line
+        out, state = self.piecewise('api_keys: [\n  "a"\n], {"x": "k3k3k3k3", "n": 5}\n{"y": "plain"}')
+        self.assertEqual((out, state), ('api_keys: ***\n  "***"\n], {"***": "***", "***": 5}\n{"y": "plain"}\n', []))        # keys too, a number stays
+        out, state = self.piecewise('{\n  "api_keys": [\n    "a"\n  ], "b": "k3k3k3k3"\n}')
+        self.assertEqual(json.loads(out), {"api_keys": ["***"], "***": "***"})                              # a closer on a later line than its opener: still valid JSON
+        self.assertEqual(mask_text_structured('{"api_keys": ["a"], "b": "plain"}'), '{"api_keys": ["***"], "b": "plain"}')        # a bracket that the line itself opens and closes: what follows stays
+
+    def test_text_without_a_secret_entry_prints_as_before(self):                                          # no secret-named bracket: a quote or a backslash hides nothing
+        for text in ("items: [\n  it's \\\n  next\n]\nplain", "echo hello \\\n  world", "a: 1\\\\\nb: 2", "name: x\\\nlabel: y", "say \"hi\nthere's\n[\n]", '{"a": ["b"]}\n  ],\nplain \\'):
+            shown, state = self.piecewise(text)
+            self.assertEqual(shown, text + "\n", text)
+            self.assertEqual(mask_text_structured(text), text, text)
+        self.assertEqual(self.piecewise("token: [\n  a\n]\nafter\nmore")[0], "token: ***\n  ***\n]\nafter\nmore\n")      # the same document with a secret-named opener: the lines after the entry print
+
+    def test_a_pretty_printed_document_hides_lists_and_records_under_a_secret_key(self):                       # review of T5, Critical 2
+        document = {"api_keys": ["sk-demo-aaaa1111", "sk-demo-bbbb2222"], "auth": {"token_list": ["tok-demo-1111", "tok-demo-2222"], "data": {"deep": ["deep-demo-3333"]}},
+                    "cookies": [{"name": "sid", "value": "s3cr3tvalue", "httpOnly": True, "maxAge": 300}], "route": "GET /api/session:", "token_budget": 12000,
+                    "x-checks": {"object_level_authorization": "passed"}, "items": ["plain", {"label": "kept"}]}
+        for indent in (2, 4, None):
+            out = mask_text_structured(json.dumps(document, indent=indent))
+            for leaked in ("sk-demo", "tok-demo", "deep-demo", "s3cr3tvalue", '"sid"'):
+                self.assertNotIn(leaked, out, (indent, leaked))
+            self.assertEqual(json.loads(out), {"api_keys": ["***", "***"], "auth": {"token_list": ["***", "***"], "data": {"deep": ["***"]}},
+                                               "cookies": [{"name": "***", "value": "***", "httpOnly": True, "maxAge": 300}], "route": "GET /api/session:", "token_budget": 12000,
+                                               "x-checks": {"object_level_authorization": "passed"}, "items": ["plain", {"label": "kept"}]}, indent)
+        self.assertEqual(mask_text_structured(json.dumps(document, indent=2) + "\nplain line\n" + json.dumps({"after": "text"})),
+                         mask_text_structured(json.dumps(document, indent=2)) + "\nplain line\n" + json.dumps({"after": "text"}))         # the brackets are closed: what follows is not inside
+
+    def test_a_route_that_ends_in_a_colon_keeps_the_json_valid(self):
+        for raw in ('{"route": "GET /api/session:", "n": 1}', '{"route": "GET /session:", "next": "x"}', '{"route": "GET /api/auth:", "n": 2}', '{"summary": "token: ", "b": 1}', '{"a": "key=", "b": 1}',
+                    '{"path": "/v1/things/{id}:cancel", "n": 1}'):
+            self.assertEqual(len(json.loads(mask_text_structured(raw))), len(json.loads(raw)), raw)
+        for raw in ('  "route": "GET /api/session:",', '  "route": "GET /api/auth:"', '  "summary": "token: ",'):
+            self.assertEqual(mask_text_structured(raw), raw, raw)
+        self.assertEqual(json.loads(mask_text_structured('{"path": "/v1/session:cancel", "n": 1}'))["path"], "/v1/session:***")      # a value after the colon is still a value, inside its string
+        self.assertEqual(mask_text_structured('  "route": "GET /api/session:",'), '  "route": "GET /api/session:",')
+        self.assertEqual(mask_text_structured('{"route": "GET /session:", "next": "x"}'), '{"route": "GET /session:", "next": "x"}')
+
+    def test_prose_bearer_loses_only_the_credential(self):
+        self.assertEqual(mask_text_structured("Send the header Authorization: Bearer demo-bearer-value-abc123 and retry."),
+                         "Send the header Authorization: ***")                                # an Authorization value runs to the end of the line, as in `mask_text`
+        self.assertEqual(mask_text_structured('  "description": "Use Authorization: Bearer demo-bearer-value-abc123 on every call.",'),
+                         '  "description": "Use Authorization: ***",')
+        self.assertEqual(mask_text_structured("Authorization: Basic dXNlcjpwYXNzd29yZA=="), "Authorization: Basic ***")
+        self.assertEqual(mask_text_structured("curl -H 'Authorization: Bearer demo-bearer-value-abc123' https://notes.example.test/notes/7"),
+                         "curl -H 'Authorization: Bearer ***' https://notes.example.test/notes/7")
+        self.assertEqual(mask_text_structured('Authorization: Digest username="u", response="r"'), "Authorization: ***")
+        self.assertEqual(mask_text("Send the header Authorization: Bearer demo-bearer-value-abc123 and retry."), "Send the header Authorization: ***")      # the default is unchanged
+
+    def test_a_name_that_holds_a_secret_stem_is_never_a_check(self):                                      # review of T5, Important 2
+        for line, want in (("db_password: pass", "db_password: ***"), ("api_key: failed", "api_key: ***"), ("auth_token: passed", "auth_token: ***"), ("session_secret: ok", "session_secret: ***"),
+                           ("db-passw: new", "db-passw: ***"), ("access_key: done", "access_key: ***"), ("auth_key: unknown", "auth_key: ***"),
+                           ('{"db_password": "pass", "n": 1}', '{"db_password": "***", "n": 1}'), ("object_level_authorization: passed", "object_level_authorization: passed")):
+            self.assertEqual(mask_text_structured(line), want, line)
+        for doc in ({"db_password": "pass", "api_key": "failed", "auth_token": "passed", "object_level_authorization": "passed", "broken-authentication": "failed"},):
+            self.assertEqual(mask_json(doc), {"db_password": "***", "api_key": "***", "auth_token": "***", "object_level_authorization": "passed", "broken-authentication": "failed"})
+            self.assertEqual(json.loads(mask_text_structured(json.dumps(doc, indent=2))), mask_json(doc))
+
+    def test_a_check_name_with_a_status_after_a_colon_is_not_masked(self):
+        for line in ("object_level_authorization: passed", "broken-authentication:failed", "session_fixation: skipped", "auth_bypass: blocked", "  - cookie_flags:pending", '"object_level_authorization": "passed",'):
+            self.assertEqual(mask_text_structured(line), line, line)
+            self.assertNotEqual(mask_text(line), line, line)
+        for line, want in (("password: failed", "password: ***"), ("api_secret_key: hunter2hunter2", "api_secret_key: ***"), ("session_fixation: abc123def456", "session_fixation: ***"),
+                           ("session_fixation: passed-but-not-bare", "session_fixation: ***"), ("session_fixation=passed", "session_fixation=***")):
+            self.assertEqual(mask_text_structured(line), want, line)
+
+    def test_known_secret_values_are_still_masked_in_structured_mode(self):
+        value = "demo-pin-481516"
+        for text in ('{"note": "the pin is %s ok", "pin": 7}' % value, 'pin: %s' % value, '"x": %s,' % value, "Bearer %s" % value):
+            masked = mask_text_structured(mask_values(text, value_forms(value)))                    # the value pass stays first
+            self.assertNotIn(value, masked, text)
+        self.assertEqual(json.loads(mask_text_structured(mask_values('{"note": "the pin is %s ok", "pin": 7}' % value, value_forms(value)))), {"note": "the pin is *** ok", "pin": 7})
+
+    def test_the_demo_document_stays_valid_json_and_keeps_what_is_not_secret(self):
+        masked = json.loads(mask_text_structured(self.DOC.read_text()))
+        self.assertEqual(masked["components"]["securitySchemes"]["bearerAuth"], {"type": "***", "scheme": "***"})              # everything under a secret-named key is hidden
+        self.assertEqual(masked["x-limits"]["token_budget"], 12000)
+        self.assertIs(masked["x-limits"]["cookie_secure"], True)
+        self.assertIsNone(masked["x-limits"]["password_hint"])
+        example = masked["paths"]["/notes/{id}"]["get"]["responses"]["200"]["content"]["application/json"]["example"]
+        self.assertEqual((example["api_key"], example["token_budget"], example["revoked"], example["owner"]), ("***", 12000, False, None))
+        self.assertIn("the header Authorization: ***", masked["info"]["description"])
+        self.assertNotIn("demo-bearer-value-abc123", json.dumps(masked))
+        self.assertEqual(masked["x-checks"], {"object_level_authorization": "passed", "broken-authentication": "failed", "session_fixation": "skipped"})
+        self.assertEqual(masked["paths"]["/notes/{id}"]["get"]["summary"], "Read one note; spider route /api/session:")
+        self.assertEqual(masked["security"], [{"bearerAuth": []}])
+
+    # T5c. Two classes of the round-3 re-review that already leaked at T5. In each document below `mask_text` hides the markers, and every feed of the structured mode must hide them too.
+    COOKIE_FLAG_BREAKS = (                                                                                 # a grouped cookie flag whose cookie is on, or glued to, the line that ends in a backslash
+        (["curl -sb \\", "a=Zq9z"], ("Zq9z",)), (["-sb Zq1z\\", "sid=abc"], ("Zq1z", "sid=abc")), (["curl -Lsb \\", "a=Zq9z"], ("Zq9z",)),
+        (["curl -sb \\", "a=Zq9z", "plain"], ("Zq9z",)), (["curl -vsb \\", '"a=Zq9z"'], ("Zq9z",)), (["curl -4sb Zq1z\\", "sid=Zq2z", "plain"], ("Zq1z", "Zq2z")),
+        (["curl -#sb \\", "a=Zq9z \\", "b=Zq8z"], ("Zq9z",)), (["  curl -Lb \\", "sid=Zq9z"], ("Zq9z",)), (["curl -LSsvkfsb \\", "a=Zq9z"], ("Zq9z",)),
+        (["curl -sb Zq1z\\", "x=y", "sid=Zq3z"], ("Zq1z",)), (["secret: [", "  curl -sb \\", "a=Zq9z", "]"], ("Zq9z",)), (["{", "curl -sb \\", "a=Zq9z", "}"], ("Zq9z",)),
+    )
+
+    def test_a_grouped_cookie_flag_before_a_backslash_line_break_hides_the_cookie_on_the_next_line(self):          # T5c, class 1
+        for lines, markers in self.COOKIE_FLAG_BREAKS:
+            for ending in ("\n", "\r\n"):
+                hidden = [m for m in markers if m not in mask_text(ending.join(lines) + ending)]
+                if ending == "\n":
+                    self.assertEqual(hidden, list(markers), (lines, "the text masker hides the cookie"))
+                for how, shown in self.every_feed(lines, ending).items():
+                    for marker in hidden:
+                        self.assertNotIn(marker, shown, (lines, ending, how, shown))
+
+    def test_a_grouped_cookie_flag_hides_only_what_can_be_its_cookie(self):                                # the open end reads only a line that ends in an unescaped backslash
+        for text in ("tar -xvb 20\nplain", "curl -sb\nplain", "curl -sb \nplain", "curl -sb Zq1z", "ls -lb \\\\"):
+            self.assertEqual(self.piecewise(text)[0], text + "\n", text)                                    # nothing to hide, nothing hidden
+        self.assertEqual(self.piecewise("curl -sb Zq1z\nplain")[0], "curl -sb Zq1z\nplain\n")                  # no backslash: nothing to read on a next line
+        self.assertEqual(self.piecewise("ls -lb \\\\\nplain")[0], "ls -lb \\\\\nplain\n")                      # an even run of backslashes ends the line
+        self.assertEqual(self.piecewise("curl -sb a b\\\nplain")[0], "curl -sb a b\\\nplain\n")                # `a b`: the cookie word is `a`, which is no cookie: the base keeps it too
+        self.assertEqual(mask_text("curl -sb a b\\\nplain\n"), "curl -sb a b\\\nplain\n")
+        self.assertEqual(self.piecewise("curl -sb a=1\nplain")[0], "curl -sb ***\nplain\n")
+
+    CHECK_STATUS_TAILS = (                                                                                 # T5c, class 2: the status word is the whole value, or the value is hidden
+        (["db_auth_check: pass Zq1z"], ("Zq1z",)), (["session_check: ok Zq1z"], ("Zq1z",)), (["cookie_check: passed; Zq1z"], ("Zq1z",)), (["my_auth: pass\\", "Zq0z"], ("Zq0z",)),
+        (["db_auth_check: pass,Zq1z"], ("Zq1z",)), (["a_session_check: failed Zq1z Zq2z", "b_session_check: skipped"], ("Zq1z", "Zq2z")), (["x = 1; db_auth_check: pass Zq1z"], ("Zq1z",)),
+        (["  - cookie_flags: passed # Zq1z"], ("Zq1z",)), (["auth_bypass: blocked\\", "  Zq1z"], ("Zq1z",)), (["auth_check:ok Zq1z"], ("Zq1z",)), (["session_check: ok\tZq1z"], ("Zq1z",)),
+        (["secret: [", "  db_auth_check: pass Zq1z", "]"], ("Zq1z",)), (["db_auth_check: pass \\", "Zq1z"], ("Zq1z",)),
+    )
+
+    def test_a_check_name_with_anything_after_its_status_word_hides_the_value(self):                          # T5c, class 2
+        for lines, markers in self.CHECK_STATUS_TAILS:
+            for ending in ("\n", "\r\n"):
+                hidden = [m for m in markers if m not in mask_text(ending.join(lines) + ending)]
+                self.assertEqual(hidden, list(markers), (lines, ending, "the text masker hides the marker"))
+                for how, shown in self.every_feed(lines, ending).items():
+                    for marker in hidden:
+                        self.assertNotIn(marker, shown, (lines, ending, how, shown))
+        for line in ("object_level_authorization: passed", "broken-authentication:failed", "session_fixation: skipped", "auth_bypass: blocked", "  - cookie_flags:pending", "cookie_flags: passed   ",
+                     "db_auth_check: pass\t"):
+            for ending in ("\n", "\r\n"):
+                self.assertEqual(mask_text_structured(line + ending), line + ending, line)                  # the bare status word, with blanks after it, is still a check and its status
+                self.assertEqual(self.per_call([line, "plain"], 1, ending), line + ending + "plain" + ending)
+
+    def test_the_result_is_a_fixed_point(self):
+        for text in (self.DOC.read_text(), "Authorization: Bearer abc123456", 'x "password": "abc", y', "token_budget: 5\nsecret: hunter2hunter2\n", '{"route": "GET /session:", "k": "token: v"}'):
+            once = mask_text_structured(text)
+            self.assertEqual(mask_text_structured(once), once, text[:40])
+
+    def test_the_open_brackets_can_be_carried_by_the_caller_and_are_bounded(self):
+        state = []
+        lines = json.dumps({"api_keys": ["sk-demo-aaaa1111"], "after": ["plain"]}, indent=2).splitlines()
+        out = [mask_text_structured(line + "\n", state) for line in lines]                       # what `remote.py exec` does: one line at a time, one list
+        self.assertEqual(json.loads("".join(out)), {"api_keys": ["***"], "after": ["plain"]})
+        self.assertEqual(state, [])
+        deep = ['"a": ['] * 20000 + ['"sk-demo-aaaa1111"']
+        masked = mask_text_structured("\n".join(deep))
+        self.assertNotIn("sk-demo", masked)                                                        # more brackets than `MAX_OPEN_BRACKETS`: the safe side
+
+    def test_structured_mode_is_linear_on_a_megabyte_of_hostile_text(self):
+        size = 1 << 20
+        shapes = ('"a": ' * (size // 5), '"token": "' * (size // 10), '{"' * (size // 2), '\\"' * (size // 2), "token: " * (size // 7), '"token": 1,\n' * (size // 13),
+                  '"' * size, "\\" * size, "[" * size, "Bearer " * (size // 7), '"x": "' + "\\" * (size - 10), "auth:passed " * (size // 12), ('"k": "' + "a" * 50 + '", ') * (size // 60),
+                  '{"token": "' + '\\"' * (size // 2), "-b " * (size // 3), '"token":' + " " * size + "1",
+                  "token: [\n\"x\"\n" * (size // 12), "token: [\n" + "  word word ]\n" * (size // 14), "token: [\n" + "  \"a\n" * (size // 6),
+                  "token: [\n" + "  it's [\n" * (size // 10), "token: [\n" + "  # [ {\n" * (size // 9), "token: [\n" + "  \"[x]\" ]\n" * (size // 11), "token: [\n" + "  http://x [ ' ]\n" * (size // 16),
+                  "token: [\n" + "  /* [ */ } \" ]\n" * (size // 16), "token: [\n" + "  ] \"x\"\n" * (size // 9))
+        opener_quotes = ("token: [ it's\n" + "  x ]\n" * (size // 7), "token: [ \"\n" + "  \"a\" ]\n" * (size // 10), "token: [ // don't\n" * (size // 18), "secret = { \"\n" * (size // 14),
+                         "token: [ it's\n" + "  y }\n  \"k2k2k2k2\"\n" * (size // 22), "token: [ x ]\\\n" * (size // 14), "token: [\n" + "  ]\\\n" * (size // 5), "token: [\n]\\\n" + "  a \\\n" * (size // 6),
+                         "token: [ it's \\\n" * (size // 16), "x: 1\n" + "token: abc\\\n" * (size // 13), "token: [\n" + "  a \\\n" * (size // 6),
+                         "token=\\\n'k': {\n" * (size // 15), "token: [\n]\\\ntoken: [\n" * (size // 20), "token=\\\n" + "[[[[[[[[\n" * (size // 9), "token: [ x ]\\\n  [ it's \\\n" * (size // 22),
+                         "token=\\\n\"api_keys\": [\n  \"k2k2k2k2\"\n]\\\n" * (size // 30),
+                         "token=\\\n]\n" * (size // 10), "token=\\\n  \"\n" * (size // 12), "\"password: {x\"\n" * (size // 14), "{\"a\": \"token: [x\"}\n" * (size // 19), "x\n" + "token: abc\\\n]]'\"\n" * (size // 18),
+                         "Bearer \n" * (size // 8), "Bearer " + " " * size + "x", "token: [\n" + "  Bearer\n  x\n" * (size // 14), "token: [\n" + "  Bearer x ]\n" * (size // 14), "x://" + "a" * size + "\\\n", "a://" * (size // 4) + "\\\n",
+                         '-b "a \\\n' * (size // 8), '-b "' * (size // 4) + "\\\n", "token: [\n]" + ', "secret": {' * (size // 13) + "\n", "token: [\n" + '  "a", "secret": {\n' * (size // 20), "x" * size + "\n", "Basic\t" * (size // 6) + "\n",
+                         "curl -sb \\\n" * (size // 10), "curl -sb " + "a" * size + "\\\n", "-sb a\\\n" * (size // 7), "-sb " * (size // 4) + "\\\n", "-sb " + "\\ " * (size // 2) + "\\\n", "-Lsb \\\n" + "a=1 \\\n" * (size // 7),
+                         "db_auth_check: pass x\n" * (size // 22), "db_auth_check: " + "pass " * (size // 5) + "\n", "db_auth_check: pass\\\n" * (size // 21), "a_check: ok" + " " * size + "x\n")       # fix round 1 of T5b: a continued line that opens an entry; T5c: a cookie flag before a backslash, a status word with a tail
+        for text in shapes + opener_quotes:
+            start = time.process_time()
+            mask_text_structured(text)
+            self.assertLess(time.process_time() - start, 10.0, text[:16])
+        for text in opener_quotes:                                                                     # and line by line, as `remote.py exec` feeds it: one state, the line with its line break
+            start = time.process_time()
+            state = []
+            for line in text.split("\n"):
+                mask_text_structured(line + "\n", state)
+            self.assertLess(time.process_time() - start, 10.0, text[:16])
+
+
+class Differential(unittest.TestCase):
+    """A bounded, seeded differential: the oracle is this module's own text masker (`mask_text`). Each generated document is fed to `mask_text_structured` whole (with and without the last line break) and at one, two and three
+    lines per call with one shared state, LF and CRLF; a marker `Zq<n>z` that `mask_text` hides and a feed prints is a leak (the rule of T5: over-hiding is the permitted direction). The families are the shapes the four review
+    probes of `remote.py exec` used. `probe()` is the same generator with a larger count and an oracle of the caller's choice (the report of T5c ran it against `mask_text` at 56fbd048)."""
+    SEEDS = (20261201, 20261202, 20261203)
+    DOCUMENTS = 1200                                                                                       # per seed: 3,600 documents of the families below plus the 11 fixed ones, five feeds each; about 6 s of CPU on the build host (python3.12, root)
+    SECRET_NAMES = ("secret", "api_keys", "tokens", "password", "passwd", "api_key", '"api_keys"', "'secret'", '"tokens"', "private_key", "credentials", "session")
+    CHECK_NAMES = ("db_auth_check", "session_check", "cookie_check", "my_auth", "object_level_authorization", "broken-authentication", "session_fixation", "auth_bypass", "cookie_flags", "a.session-check")
+    STATUS = ("pass", "passed", "fail", "failed", "skip", "ok", "error", "unknown", "new", "muted", "blocked", "pending")
+
+    @staticmethod
+    def family_entry(rnd, mark):
+        """A secret-named bracket: closers, quotes and comments inside it, on the opener line and after it."""
+        name, sep = rnd.choice(Differential.SECRET_NAMES), rnd.choice((": ", " = ", ":", "="))
+        tail = rnd.choice(("", "", " it's", ' "', " // don't", " # x'", " x ]", " 'a'", " [", " {", " // we don't log", " \\", " ]\\"))
+        lines = [name + sep + rnd.choice("[{") + tail]
+        for _ in range(rnd.randint(1, 5)):
+            lines.append(rnd.choice(("  %s" % mark(), '  "%s"' % mark(), "  pw: %s" % mark(), '  "k": "%s",' % mark(), "  ]", "  }", "  x ]", "  y }", "  it's", '  "', "  [", "  {", "  // c '", "  a: [", "]", "}",
+                                     "]\\", "  foo \\", '  {"a": "%s"}' % mark(), '  ["%s", 1]' % mark(), "  note \"[x]\" %s" % mark(), "  Bearer %s]" % mark(), "  --token %s]" % mark())))
+        lines += rnd.choice(([], ["]"], ["}"], ["]", "plain"], ["]\\", "%s" % mark()], ["  %s" % mark()]))
+        return lines
+
+    @staticmethod
+    def family_scheme(rnd, mark):
+        """`Bearer` and `Basic` values, including a scheme word that ends a line."""
+        scheme = rnd.choice(("Bearer", "Basic", "bearer", "BASIC"))
+        return rnd.choice((["Authorization: %s %s" % (scheme, mark())], ["x: %s " % scheme, mark() + " z"], ["see the %s" % scheme, "", "  ", mark()], ["%s %s]" % (scheme, mark()), "plain"],
+                           ["secret: [", "%s " % scheme, mark(), "]", mark()], ["  Authorization: %s %s \\" % (scheme, mark()), "#fff %s" % mark()], ["curl -H 'Authorization: %s %s' u" % (scheme, mark())],
+                           ["%s \\" % scheme, "%s %s" % (mark(), scheme), mark()], ['{"a": "%s %s", "b": 1}' % (scheme, mark())], ["Proxy-Authorization: %s %s = more %s" % (scheme, mark(), mark())]))
+
+    @staticmethod
+    def family_flags(rnd, mark):
+        """Secret flags with and without a backslash line break."""
+        flag = rnd.choice(("--token", "--password", "--pass", "--api-key", "--secret", "--cookie", "-u", "-b", "-sb", "-Lb", "-Lsb", "-vsb", "-4sb", "-#sb", "-LSsvkfsb"))
+        value = rnd.choice(("%s" % mark(), "sid=%s" % mark(), "user:%s" % mark(), '"a=%s"' % mark(), "a=%s \\" % mark()))
+        sep = rnd.choice((" ", " ", "=", " \\"))
+        prefix = rnd.choice(("curl ", "", "  curl -s ", "wget "))
+        if sep == " \\":
+            return [prefix + flag + " \\", value] + rnd.choice(([], ["plain"], [mark()], ["x=%s" % mark()]))
+        if flag in ("-sb", "-Lb", "-Lsb", "-vsb", "-4sb", "-#sb", "-LSsvkfsb") and rnd.random() < .5:
+            return [prefix + flag + " " + mark() + "\\", rnd.choice(("sid=%s" % mark(), "x=y", "a=%s" % mark(), "plain"))] + rnd.choice(([], ["plain"]))
+        if flag == "-b" and rnd.random() < .3:
+            return [prefix + '-b"a=%s"' % mark(), "plain"]
+        return [prefix + flag + sep + value] + rnd.choice(([], ["plain"], [mark()]))
+
+    @staticmethod
+    def family_check(rnd, mark):
+        """Check names with a status word: the status is kept only when it is the whole value."""
+        name, status = rnd.choice(Differential.CHECK_NAMES), rnd.choice(Differential.STATUS)
+        tail = rnd.choice(("", "", " " + mark(), "; " + mark(), "," + mark(), " # " + mark(), "\\", " \\", "\t" + mark(), "   ", " (" + mark() + ")"))
+        sep = rnd.choice((": ", ":", " = ", "="))
+        lines = [rnd.choice(("", "  - ", "x = 1; ")) + name + sep + status + tail]
+        if tail.endswith("\\"):
+            lines.append(rnd.choice((mark(), "  " + mark() + " z", "plain")))
+        if rnd.random() < .2:
+            lines.insert(0, rnd.choice(Differential.SECRET_NAMES) + ": [")
+            lines.append("]")
+        if rnd.random() < .2:
+            lines = ['{"%s": "%s %s", "n": 1}' % (name, status, mark())]
+        return lines
+
+    @staticmethod
+    def family_block(rnd, mark):
+        """A block scalar under a secret key."""
+        head = rnd.choice(("password: |", "secret: >-", "token: |+", "api_key: >", 'secret: |-', "password: |  # note", "key: >2"))
+        body = ["  " + rnd.choice((mark(), "line %s" % mark(), "  deeper %s" % mark(), "", "it's %s" % mark(), "] %s" % mark()))for _ in range(rnd.randint(1, 4))]
+        return [head] + body + rnd.choice(([], ["plain: x"], ["tail %s" % mark()], ["  " + mark() + " \\", mark()]))
+
+    @staticmethod
+    def family_netrc(rnd, mark):
+        """Records of the `machine ... login ... password ...` kind."""
+        return rnd.choice((["machine h.example login u password %s" % mark()], ["machine h.example", "  login u", "  password %s" % mark()], ["default login u password %s \\" % mark(), mark()],
+                           ["machine h.example login u password '%s' account a" % mark(), "plain"]))
+
+    @staticmethod
+    def family_export(rnd, mark):
+        """`export NAME=` and `NAME="..."` with a secret name."""
+        name = rnd.choice(("API_TOKEN", "DB_PASSWORD", "SECRET_KEY", "session_id", "AUTH", "cookie", "MY_KEY"))
+        value = rnd.choice((mark(), '"%s"' % mark(), "'%s'" % mark(), '"a %s b"' % mark(), "%s\\" % mark(), '"%s' % mark(), "$(echo %s)" % mark()))
+        lines = [rnd.choice(("export ", "", "  ", "set ")) + name + rnd.choice(("=", " = ", ": ")) + value]
+        if value.endswith("\\"):
+            lines.append(rnd.choice((mark(), "  %s" % mark(), "plain")))
+        return lines + rnd.choice(([], ["plain"]))
+
+    @staticmethod
+    def family_connection(rnd, mark):
+        """Connection strings with user-info, and secret query parameters."""
+        return rnd.choice((["postgres://user:%s@db.example/app" % mark()], ["https://h.example/x?token=%s&a=b" % mark()], ["GET /x?a=1&key=%s HTTP/1.1" % mark()], ["redis://:%s@h.example:6379/0" % mark(), "plain"],
+                           ["amqp://u:%s\\" % mark(), "@h.example/v"], ["mongodb://u:p%s\\" % mark(), "%s@h.example" % mark()], ["https://h.example/x?a=1&session=%s;x=1" % mark()],
+                           ["curl 'https://h.example/y?api_key=%s&b=%s'" % (mark(), mark())], ["http://u:%s@h.example/a" % mark(), "?token=%s" % mark()]))
+
+    @staticmethod
+    def family_cookie(rnd, mark):
+        """`Cookie` and `Set-Cookie` headers."""
+        return rnd.choice((["Cookie: sid=%s; b=%s" % (mark(), mark())], ["Set-Cookie: sid=%s; Path=/; HttpOnly" % mark()], ["  -H 'Cookie: sid=%s' https://h.example" % mark()], ["Cookie: a=%s \\" % mark(), "b=%s" % mark()],
+                           ["Set-Cookie: session=%s\\" % mark(), "  ; Secure %s" % mark()], ['{"Cookie": "sid=%s"}' % mark(), "plain"], ["cookie: a=1", "cookie: b=%s" % mark()], ["-H 'Set-Cookie: s=%s' \\" % mark(), "x"]))
+
+    @staticmethod
+    def family_json(rnd, mark):
+        """JSON strings with escaped quotes and `\\n`, secret arrays and records."""
+        return rnd.choice((['{"password": "a\\"%s", "n": 1}' % mark()], ['{"token": "x\\n%s", "ok": true}' % mark()], ['{"a": "q\\"", "secret": ["%s", "b\\"c"]}' % mark()], ['"api_keys": ["%s",' % mark(), '  "b\\"%s"' % mark(), "]"],
+                           ['{', '  "secret": {', '    "a": "%s", "b": ["x\\"y"]' % mark(), "  },", '  "n": 1', "}"], ['{"note": "Authorization: Bearer %s ok"}' % mark()], ['{"x": "pass\\"%s"}' % mark()], ['"cookies": [{"name": "%s"}]' % mark(), "plain"],
+                           ['{"note": "api_keys: [ a"}', mark(), '{"x": 1}'], ['{"db_auth_check": "pass %s"}' % mark()], ['"secret: [ "', mark(), "after"], ['{"curl": "-sb \\\\", "x": "%s"}' % mark()]))
+
+    @staticmethod
+    def family_misc(rnd, mark):
+        """A long single token, Unicode, and a secret name split across a line break."""
+        return rnd.choice((["token: " + "a" * 300 + mark()], ["pässword: %s" % mark(), "密码: x", "secret: %s é" % mark()], ["api_", "key: %s" % mark()], ["pass", "word: %s" % mark()], ["tok\\", "en: %s" % mark()],
+                           ["secret: " + "x" * 5000 + mark()], ["秘密 token: %s ☃" % mark()], ["TOKEN=%s" % ("é" * 4 + mark())], ["session\\", "_id=%s" % mark()]))
+
+    POOL = ("secret:", "api_keys:", "token=", "password:", "tokens: [", "secret = {", "[", "{", "]", "}", "'", '"', "it's", "//", "#", "/*", "\\", " \\", "Bearer", "Basic", "Authorization:", "curl", "-sb", "-Lsb", "-b", "-u",
+            "--token", "--cookie", "-H", "pass", "ok", "failed", "x_check:", "db_auth_check:", "my_auth:", "session_check:", "cookie_flags:", "Set-Cookie:", "Cookie:", "machine", "login", "password", "export", "API_TOKEN=",
+            "postgres://u:", "@h", "?token=", "&key=", "a=", "sid=", "|", ">-", ":", "=", ",", ";", "\u00e9", "plain", "x", "pw:", "\t")
+
+    @staticmethod
+    def family_pool(rnd, mark):
+        """Lines of random pieces: names, flags, status words, closers, quotes and backslashes, glued with or without a blank."""
+        lines = []
+        for _ in range(rnd.randint(1, 6)):
+            parts = [mark() if rnd.random() < .22 else rnd.choice(Differential.POOL) for _ in range(rnd.randint(1, 6))]
+            lines.append(rnd.choice((" ", " ", "")).join(parts) + rnd.choice(("", "", "", "\\", " \\")))
+        return lines
+
+    FAMILIES = ("entry", "scheme", "flags", "check", "block", "netrc", "export", "connection", "cookie", "json", "misc", "pool")
+    FIXED = (                                                                                              # the review probes of T5 to T5c, verbatim
+        ["api_keys: [ it's", "  foo ]", '  "k2k2k2k2"', "]"], ["secret = { don't", "  a: [", "  b ]", "  c ]", "  pw: hunter2hunter2", "}"], ["curl -sb \\", "a=Zq9z"], ["-sb Zq1z\\", "sid=abc"], ["curl -Lsb \\", "a=Zq9z"],
+        ["db_auth_check: pass Zq1z"], ["session_check: ok Zq1z"], ["cookie_check: passed; Zq1z"], ["my_auth: pass\\", "Zq0z"], ["secret: [", "Bearer x]", "Zq0z"], ["x: Bearer ", "Zq0z z"],
+    )
+
+    @classmethod
+    def document(cls, rnd, counter):
+        def mark():
+            counter[0] += 1
+            return "Zq%dz" % counter[0]
+        lines: List[str] = []
+        for _ in range(rnd.choice((1, 1, 2, 2, 3))):
+            lines += getattr(cls, "family_" + rnd.choice(cls.FAMILIES))(rnd, mark)
+            lines += rnd.choice(([], [], ["plain: line"], [""], ["// note it's"]))
+        return lines
+
+    @staticmethod
+    def feeds(lines, ending):
+        """What `remote.py exec` can print for the document: whole (with and without the last line break), and one, two and three lines per call with one state."""
+        joined = ending.join(lines)
+        fed = {"whole": (mask_text_structured(joined), joined), "whole+": (mask_text_structured(joined + ending), joined + ending)}
+        for per in (1, 2, 3):
+            state, out = [], []
+            for start in range(0, len(lines), per):
+                out.append(mask_text_structured(ending.join(lines[start:start + per]) + ending, state))
+            fed[str(per)] = ("".join(out), joined + ending)
+        return fed
+
+    @classmethod
+    def leaks(cls, lines, ending, oracle):
+        """`(feed name, marker, printed)` for every marker that `oracle` hides in a text and a feed prints."""
+        found = []
+        markers = re.findall(r"Zq\d+z|k2k2k2k2|hunter2hunter2", "\n".join(lines))
+        for how, (shown, source) in cls.feeds(lines, ending).items():
+            hidden_by_base = oracle(source)
+            for marker in markers:
+                if marker not in hidden_by_base and marker in shown:
+                    found.append((how, marker, shown))
+        return found
+
+    @classmethod
+    def probe(cls, family, seed, count, oracle=mask_text):
+        """The leaks of `count` generated documents of one `family` (one of `FAMILIES`, or "mix" for several of them): `[(lines, ending, how, marker)]`."""
+        rnd = random.Random(seed)
+        counter = [0]
+        found = []
+        for _ in range(count):
+            ending = "\r\n" if rnd.random() < .15 else "\n"
+            if family == "mix":
+                lines = cls.document(rnd, counter)
+            else:
+                def mark() -> str:
+                    counter[0] += 1
+                    return "Zq%dz" % counter[0]
+                lines = getattr(cls, "family_" + family)(rnd, mark)
+            for how, marker, _shown in cls.leaks(lines, ending, oracle):
+                found.append((lines, ending, how, marker))
+        return found
+
+    def test_no_marker_that_the_text_masker_hides_is_printed(self):
+        start = time.process_time()
+        total = 0
+        for lines in self.FIXED:
+            for ending in ("\n", "\r\n"):
+                self.assertEqual(self.leaks(lines, ending, mask_text), [], (lines, ending))
+        for seed in self.SEEDS:
+            rnd = random.Random(seed)
+            counter = [0]
+            for _ in range(self.DOCUMENTS):
+                lines = self.document(rnd, counter)
+                ending = "\r\n" if rnd.random() < .15 else "\n"
+                total += 1
+                found = self.leaks(lines, ending, mask_text)
+                self.assertEqual(found[:1], [], (seed, lines, ending))
+        self.assertEqual(total, len(self.SEEDS) * self.DOCUMENTS)
+        self.assertLess(time.process_time() - start, 10.0)
+
+
+class MaskJson(unittest.TestCase):
+    """`mask_json`: the parsed form. A string is masked on its own, a number, a boolean and null never are, and the shape of the document is the one it had."""
+
+    def test_only_strings_are_masked_and_the_shape_stays(self):
+        node = {"token_budget": 12000, "api_key": "demo-key-value-1234", "ok": True, "none": None, "route": "GET /session:", "tokens": ["a1", "b2"], "bearerAuth": {"type": "http"},
+                "note": "send Authorization: Bearer demo-bearer-value-abc123 now", "object_level_authorization": "passed", "n": [1, 2.5, {"password": "x1y2z3w4"}]}
+        out = mask_json(node)
+        self.assertEqual(out, {"token_budget": 12000, "api_key": "***", "ok": True, "none": None, "route": "GET /session:", "tokens": ["***", "***"], "bearerAuth": {"type": "***"},
+                               "note": "send Authorization: ***", "object_level_authorization": "passed", "n": [1, 2.5, {"password": "***"}]})
+        self.assertEqual(mask_json(out), out)
+        self.assertEqual(node["api_key"], "demo-key-value-1234")                                   # the input is not changed
+
+    def test_every_string_under_a_secret_named_key_is_masked_at_any_depth(self):                  # review of T5, Critical 2
+        node = {"cookies": [{"name": "sid", "value": "s3cr3tvalue", "secure": True, "maxAge": 300}], "auth": {"data": {"deep": ["deep-demo-3333", 7]}, "ok_flag": None},
+                "other": [{"name": "kept", "n": 1}], "object_level_authorization": "passed", "session": {"object_level_authorization": "passed", "id": "abc"}}
+        self.assertEqual(mask_json(node), {"cookies": [{"name": "***", "value": "***", "secure": True, "maxAge": 300}], "auth": {"data": {"deep": ["***", 7]}, "ok_flag": None},
+                                           "other": [{"name": "kept", "n": 1}], "object_level_authorization": "passed", "session": {"object_level_authorization": "passed", "id": "***"}})
+
+    def test_a_number_that_is_a_known_value_is_masked_and_other_numbers_stay(self):                # review of T5, Critical 1
+        doc = {"otp": 482913, "code": "482913", "list": [482913, 7], "k": {"a": 482913, "b": 1.5}, "flag": True}
+        self.assertEqual(mask_json(doc, {"482913"}), {"otp": "***", "code": "***", "list": ["***", 7], "k": {"a": "***", "b": 1.5}, "flag": True})
+        self.assertEqual(mask_json(doc), doc)                                                      # no known value: numbers are numbers
+        self.assertEqual(mask_json({"pin": 1.5, "n": 15}, {"1.5"}), {"pin": "***", "n": 15})
+
+    def test_the_values_pass_comes_first(self):
+        value = "demo-pin-481516"
+        self.assertEqual(mask_json({"msg": "pin %s here" % value, "k": ["x", value]}, value_forms(value)), {"msg": "pin *** here", "k": ["x", "***"]})
