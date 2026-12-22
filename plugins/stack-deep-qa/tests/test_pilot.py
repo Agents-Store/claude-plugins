@@ -798,6 +798,15 @@ class CompareTests(Base):
         self.assertEqual(json.loads((pulled / "compare.json").read_text(encoding="utf-8"))["counts"], json.loads(out)["counts"])
         self.assertFalse((self.run_dir / "compare.json").exists())                               # the project's own run is not the one that was compared
 
+    def test_compare_writes_into_a_numbered_copy_of_a_pulled_run_and_not_into_a_look_alike(self):
+        for name, ok in ((RUN + ".3", True), (RUN + ".notes", False), (RUN + ".1", False), (RUN + ".03", False)):
+            pulled = self.root / ".deep-qa/remote" / LEASE / "runs" / name
+            pulled.mkdir(parents=True)
+            shutil.copy(str(self.findings), str(pulled / "findings.jsonl"))
+            code, out, err = call("--root", str(self.root), "compare", "--findings", str(pulled / "findings.jsonl"), "--baseline", str(self.baseline))
+            self.assertEqual(code, 0 if ok else 2, (name, err))
+            self.assertEqual((pulled / "compare.json").exists(), ok, name)
+
     def test_one_shared_word_is_no_match_and_a_path_of_one_slash_is_none(self):
         (self.baseline / "e2e.md").write_text("- Checkout was fine, see / for the start\n- The banner says nothing useful\n", encoding="utf-8")
         (self.root / ".deep-qa/runs" / RUN / "findings.jsonl").write_text(json.dumps({"id": "F9", "title": "Checkout banner flickers", "route": "/"}) + "\n", encoding="utf-8")

@@ -328,6 +328,10 @@ def read_baseline(folder: Path) -> List[Dict[str, Any]]:
     return items
 
 
+# a pulled run folder: the run id, or the run id and `.N` (N of 2 or more) for a `remote.py pull --numbered` copy
+_PULLED_RE = re.compile(r"\d{8}-\d{6}-[0-9a-f]{4}(?:\.[2-9]|\.[1-9][0-9]{1,5})?", re.ASCII)
+
+
 def _run_of(root: Path, path: Path) -> Optional[Path]:
     """The run folder that `path` lies in: the run folder of the project, or a pulled one below `.deep-qa/remote`; None for any other place."""
     try:
@@ -337,7 +341,7 @@ def _run_of(root: Path, path: Path) -> Optional[Path]:
     base = Path(os.path.realpath(str(paths.state_dir(root))))
     if len(parts) >= 3 and parts[0] == "runs" and paths.RUN_ID_RE.fullmatch(parts[1]):
         return base.joinpath(*parts[:2])
-    if len(parts) >= 5 and parts[0] == "remote" and parts[2] == "runs" and paths.RUN_ID_RE.fullmatch(parts[3]):
+    if len(parts) >= 5 and parts[0] == "remote" and parts[2] == "runs" and _PULLED_RE.fullmatch(parts[3]):
         return base.joinpath(*parts[:4])
     return None
 
