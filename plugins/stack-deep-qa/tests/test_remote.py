@@ -2015,6 +2015,225 @@ class Pull(RemoteBase):
         self.assertEqual(len(self.spawns), count)
         self.assertEqual({p: p.read_bytes() for p in self.pulled(run).rglob("*") if p.is_file()}, before)
 
+    # ---- the numbered pull and the age of the newest earlier copy (plan 6, task 11, A3-T6)
+
+    def numbered(self, run):
+        return self.remote("pull", "--lease", LEASE, "--run", run, "--numbered")
+
+    def test_numbered_pull_never_overwrites_and_numbers_the_copies(self):
+        run, folder = self.make_remote_run()
+        first = self.numbered(run)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        (folder / "evidence/later.txt").write_text("written after the first copy\n")
+        second = self.numbered(run)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        (folder / "report.md").write_text("# report, longer\n")
+        third = self.numbered(run)
+        self.assertEqual(third.returncode, 0, third.stderr)
+        shown = [json.loads(done.stdout) for done in (first, second, third)]
+        base = ".deep-qa/remote/%s/runs/" % LEASE
+        self.assertEqual([s["dir"] for s in shown], [base + run, base + run + ".2", base + run + ".3"])      # the summary names the folder
+        self.assertEqual([(s["run"], s["complete"], s["ledger"]["ok"]) for s in shown], [(run, True, True)] * 3)   # each copy has its own verdict
+        parent = self.pulled(run).parent
+        self.assertEqual(sorted(os.listdir(str(parent))), [run, run + ".2", run + ".3"])                   # no staging folder is left
+        for name in (run, run + ".2", run + ".3"):
+            self.assertTrue(ledger.verify(parent / name / "ledger.jsonl").ok, name)
+            self.assertEqual(stat.S_IMODE(os.stat(str(parent / name)).st_mode), 0o700, name)
+        self.assertFalse((parent / run / "evidence/later.txt").exists())                                   # the first copy is as it was: never overwritten
+        self.assertEqual((parent / (run + ".2") / "evidence/later.txt").read_text(), "written after the first copy\n")
+        self.assertEqual((parent / run / "report.md").read_text(), "# report\n")
+        self.assertEqual((parent / (run + ".2") / "report.md").read_text(), "# report\n")
+        self.assertEqual((parent / (run + ".3") / "report.md").read_text(), "# report, longer\n")
+        notes = [e["detail"] for e in ledger.read(self.root / ".deep-qa/runs" / self.run_id / "ledger.jsonl") if e["event"] == "note" and e["detail"].get("remote") == "pull"]
+        self.assertEqual([n["complete"] for n in notes], [True, True, True])
+
+    def test_a_numbered_pull_goes_on_after_the_highest_number_even_when_a_copy_was_moved_away(self):
+        run, _folder = self.make_remote_run()
+        self.assertEqual(self.numbered(run).returncode, 0)
+        self.assertEqual(self.numbered(run).returncode, 0)
+        parent = self.pulled(run).parent
+        shutil.move(str(parent / run), str(self.home / "moved-away"))
+        done = self.numbered(run)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads(done.stdout)["dir"], ".deep-qa/remote/%s/runs/%s.3" % (LEASE, run))     # a number is not used twice
+        self.assertEqual(sorted(os.listdir(str(parent))), [run + ".2", run + ".3"])
+
+    def test_a_numbered_pull_leaves_a_name_of_its_own_alone(self):
+        run, _folder = self.make_remote_run()
+        parent = self.pulled(run).parent
+        parent.mkdir(parents=True)
+        (parent / (run + ".notes")).mkdir()
+        (parent / (run + ".2x")).mkdir()
+        done = self.numbered(run)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads(done.stdout)["dir"], ".deep-qa/remote/%s/runs/%s" % (LEASE, run))       # only `<run>` and `<run>.<number>` count as copies
+
+    def test_a_plain_pull_still_refuses_an_existing_copy(self):
+        run, _folder = self.make_remote_run()
+        self.assertEqual(self.numbered(run).returncode, 0)
+        count = len(self.spawns)
+        done = self.pull(run)
+        self.assertEqual(done.returncode, 2, done.stderr)
+        self.assertIn("never overwritten", done.stderr)
+        self.assertIn("--numbered", done.stderr)                                                           # the refusal says how to take one more copy
+        self.assertEqual(sorted(os.listdir(str(self.pulled(run).parent))), [run])                          # no `.2` was made by a plain pull
+        self.assertEqual(len(self.spawns), count)
+
+    def test_a_numbered_pull_that_fails_leaves_no_copy_and_no_number_used(self):
+        run, _folder = self.make_remote_run()
+        self.assertEqual(self.numbered(run).returncode, 0)
+        path = self.home / "crafted.tar"
+        path.write_bytes(self.archive_of([(run + "/", tarfile.DIRTYPE, None), (run + "/../escape.txt", tarfile.REGTYPE, b"bad")], run))
+        self.spawn_hook = lambda command: "cat %s" % path if "tar -cf -" in command else None
+        done = self.numbered(run)
+        self.assertEqual(done.returncode, 4, done.stderr)
+        self.assertEqual(os.listdir(str(self.pulled(run).parent)), [run])
+        self.spawn_hook = None
+        self.assertEqual(json.loads(self.numbered(run).stdout)["dir"], ".deep-qa/remote/%s/runs/%s.2" % (LEASE, run))
+
+    def test_a_numbered_pull_asks_the_machine_for_exactly_what_a_plain_pull_asks(self):
+        """Every copy is built by the one archive code path, so what a plain pull leaves out at the source (the derived folders, and whatever is added to that list) is left out of `<run>.2` too."""
+        run, folder = self.make_remote_run()
+        self.web_project(folder)
+        seen = []
+        self.spawn_hook = lambda command: seen.append(command.replace(self.base.as_posix(), "BASE")) or None
+        self.assertEqual(self.pull(run).returncode, 0)
+        plain = list(seen)
+        del seen[:]
+        shutil.rmtree(str(self.pulled(run)))
+        self.assertEqual(self.numbered(run).returncode, 0)
+        self.assertEqual(seen, plain)
+        self.assertTrue(any("tar -cf -" in command and "--exclude=node_modules" in command for command in seen))
+        seen.clear()
+        done = self.numbered(run)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(seen, plain)                                                                       # the second copy too
+        self.assertFalse(os.path.lexists(str(self.pulled(run).parent / (run + ".2") / "web/project/node_modules")))
+
+    def test_a_numbered_pull_moves_on_when_another_pull_took_its_number_meanwhile(self):
+        run, _folder = self.make_remote_run()
+        self.assertEqual(self.numbered(run).returncode, 0)
+        parent = self.pulled(run).parent
+
+        def other_pull(command):
+            if "tar -cf -" in command and not (parent / (run + ".2")).exists():
+                (parent / (run + ".2")).mkdir()
+                (parent / (run + ".2") / "theirs.txt").write_text("another pull\n")
+            return None
+
+        self.spawn_hook = other_pull
+        done = self.numbered(run)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads(done.stdout)["dir"], ".deep-qa/remote/%s/runs/%s.3" % (LEASE, run))
+        self.assertEqual((parent / (run + ".2") / "theirs.txt").read_text(), "another pull\n")                # their copy is untouched
+        self.assertEqual(sorted(os.listdir(str(parent))), [run, run + ".2", run + ".3"])
+
+    def break_ledger(self, folder):
+        """The remote ledger with one entry changed after it was chained (what a pull of a live run may read as a torn tail); returns the text that puts it right."""
+        text = (folder / "ledger.jsonl").read_text()
+        (folder / "ledger.jsonl").write_text(text.replace('"quick"', '"deep"', 1))
+        return text
+
+    def test_a_copy_that_failed_verification_is_not_the_earlier_copy_a_loop_counts_on(self):
+        run, folder = self.make_remote_run()
+        parent = self.pulled(run).parent
+        self.assertEqual(self.numbered(run).returncode, 0)                                                  # <run>: complete
+        os.utime(str(parent / run), (time.time() - 3600, time.time() - 3600))
+        good = self.break_ledger(folder)
+        torn = self.numbered(run)
+        self.assertEqual(torn.returncode, 5, torn.stderr)                                                   # <run>.2: kept, marked incomplete, and the newest by time
+        self.assertTrue((parent / (run + ".2") / "incomplete.json").is_file())
+        self.assertEqual(json.loads(torn.stdout)["earlier_copy"]["dir"], ".deep-qa/remote/%s/runs/%s" % (LEASE, run))
+        (folder / "ledger.jsonl").write_text(good)
+        third = json.loads(self.numbered(run).stdout)                                                       # <run>.3
+        self.assertEqual(third["dir"], ".deep-qa/remote/%s/runs/%s.3" % (LEASE, run))
+        self.assertEqual(third["earlier_copy"]["dir"], ".deep-qa/remote/%s/runs/%s" % (LEASE, run))          # the complete copy, not the newer incomplete one
+        self.assertTrue(3500 <= third["earlier_copy"]["age_seconds"] <= 3800, third["earlier_copy"])
+        self.assertTrue(third["earlier_copy"]["complete"])
+        self.assertEqual(third["earlier_incomplete"], 1)                                                    # and the summary says one copy is not to be trusted
+
+    def test_when_every_earlier_copy_failed_verification_there_is_no_earlier_copy(self):
+        run, folder = self.make_remote_run()
+        self.break_ledger(folder)
+        self.assertEqual(self.numbered(run).returncode, 5)
+        again = self.numbered(run)
+        self.assertEqual(again.returncode, 5)
+        shown = json.loads(again.stdout)
+        self.assertIsNone(shown["earlier_copy"])
+        self.assertEqual(shown["earlier_incomplete"], 1)
+
+    def test_the_ledger_note_of_a_pull_names_the_copy(self):
+        run, _folder = self.make_remote_run()
+        for _ in range(2):
+            self.assertEqual(self.numbered(run).returncode, 0)
+        notes = [e["detail"] for e in ledger.read(self.root / ".deep-qa/runs" / self.run_id / "ledger.jsonl") if e["event"] == "note" and e["detail"].get("remote") == "pull"]
+        self.assertEqual([(n["dir"], n["copy"]) for n in notes],
+                         [(".deep-qa/remote/%s/runs/%s" % (LEASE, run), 1), (".deep-qa/remote/%s/runs/%s.2" % (LEASE, run), 2)])
+
+    def test_a_staging_folder_of_a_pull_in_progress_is_not_a_copy(self):
+        run, _folder = self.make_remote_run()
+        parent = self.pulled(run).parent
+        parent.mkdir(parents=True)
+        (parent / (".pull-%s-abc123" % run)).mkdir()                                                        # another pull's staging folder, the newest folder there
+        (parent / (".pull-%s-abc123" % run) / "run").mkdir()
+        first = json.loads(self.numbered(run).stdout)
+        self.assertEqual((first["dir"], first["earlier_copy"]), (".deep-qa/remote/%s/runs/%s" % (LEASE, run), None))
+        second = json.loads(self.numbered(run).stdout)
+        self.assertEqual(second["dir"], ".deep-qa/remote/%s/runs/%s.2" % (LEASE, run))
+        self.assertEqual(second["earlier_copy"]["dir"], ".deep-qa/remote/%s/runs/%s" % (LEASE, run))
+        self.assertTrue((parent / (".pull-%s-abc123" % run)).is_dir())                                       # and it is left alone
+
+    def test_the_last_free_number_is_bounded_and_a_longer_number_is_not_a_copy(self):
+        run, _folder = self.make_remote_run()
+        parent = self.pulled(run).parent
+        parent.mkdir(parents=True)
+        (parent / (run + ".1000000")).mkdir()                                                               # beyond the grammar: no copy, no number taken
+        done = self.numbered(run)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads(done.stdout)["dir"], ".deep-qa/remote/%s/runs/%s" % (LEASE, run))
+        (parent / (run + ".999999")).mkdir()
+        count = len(self.spawns)
+        done = self.numbered(run)
+        self.assertEqual(done.returncode, 4, done.stderr)
+        self.assertIn("no free copy number", done.stderr)
+        self.assertEqual(len(self.spawns), count)                                                           # refused before the machine was asked for anything
+
+    def test_remote_and_pilot_share_one_copy_grammar(self):
+        import pilot
+        self.assertEqual(remote.MAX_COPY_NUMBER, pilot.MAX_COPY_NUMBER)
+        run = self.run_id
+        parent = self.home / "copies"
+        parent.mkdir()
+        names = [run, run + ".2", run + ".999999", run + ".1", run + ".02", run + ".1000000", run + ".notes", ".pull-" + run + "-x", "other"]
+        for name in names:
+            (parent / name).mkdir()
+        self.assertEqual([name for _number, name in remote._copies_of(parent, run)], [run, run + ".2", run + ".999999"])
+        self.assertEqual([pilot.copy_parts(name) for name in (run, run + ".2", run + ".999999")], [(run, 1), (run, 2), (run, 999999)])
+
+    def test_pull_prints_the_age_of_the_newest_earlier_copy(self):
+        run, _folder = self.make_remote_run()
+        first = json.loads(self.numbered(run).stdout)
+        self.assertIsNone(first["earlier_copy"])                                                           # nothing earlier: said, not left out
+        parent = self.pulled(run).parent
+        old = time.time() - 7200
+        os.utime(str(parent / run), (old, old))
+        second = json.loads(self.numbered(run).stdout)
+        self.assertEqual(second["earlier_copy"]["dir"], ".deep-qa/remote/%s/runs/%s" % (LEASE, run))
+        self.assertTrue(7195 <= second["earlier_copy"]["age_seconds"] <= 7400, second["earlier_copy"])
+        third = json.loads(self.numbered(run).stdout)                                                      # the newest copy is the one that counts, not the oldest
+        self.assertEqual(third["earlier_copy"]["dir"], ".deep-qa/remote/%s/runs/%s.2" % (LEASE, run))
+        self.assertTrue(0 <= third["earlier_copy"]["age_seconds"] <= 120, third["earlier_copy"])
+        self.assertIsInstance(third["earlier_copy"]["age_seconds"], int)
+
+    def test_a_pulled_copy_is_dated_by_the_pull_not_by_the_run_on_the_machine(self):
+        run, folder = self.make_remote_run()
+        old = time.time() - 86400
+        for path in [folder] + list(folder.rglob("*")):
+            os.utime(str(path), (old, old))
+        self.assertEqual(self.numbered(run).returncode, 0)
+        second = json.loads(self.numbered(run).stdout)
+        self.assertLessEqual(second["earlier_copy"]["age_seconds"], 120, second["earlier_copy"])
+
     def web_project(self, folder):
         """The layout `pw_project.py init` leaves in a run: `web/project` with its specs and results, and `node_modules` as a link to the provisioned install (outside the run folder)."""
         install = self.home / "tools/web-node/node_modules"
@@ -2507,6 +2726,59 @@ class Process(RemoteBase):
             self.assertIn(word, done.stdout)
         failed = run_py(DEEPQA / "remote.py", "--root", str(self.root), "status", "--lease", "lease-unknown", cwd=self.root)
         self.assertEqual(failed.returncode, 2, failed.stderr)
+
+
+class NumberedPullDocs(unittest.TestCase):
+    """The documented last pull of a run with a periodic copy must be one that works (a plain pull of an existing copy exits 2)."""
+
+    def test_the_final_pull_of_the_scenario_after_the_loop_is_numbered(self):
+        text = (PLUGIN / "skills/examples/references/scenarios/remote-run.md").read_text(encoding="utf-8")
+        section = text[text.index("## 5. RS5"):text.index("## 6. RS6")]
+        self.assertIn("/loop 30m", section)
+        commands = [line for line in section.splitlines() if "remote.py\" pull" in line and line.startswith("$")]
+        self.assertTrue(commands)
+        for line in commands:
+            self.assertIn("--numbered", line)                                                              # after the loop, a plain pull would exit 2
+        self.assertIn("already exists", section)
+
+    def pull_lines(self, section):
+        return [line for line in section.splitlines() if "remote.py\"" in line and " pull " in line and "--lease" in line]
+
+    def test_the_orchestrators_rs5_pulls_numbered_and_says_how_to_find_the_copy(self):
+        text = (PLUGIN / "skills/deep-qa/SKILL.md").read_text(encoding="utf-8")
+        section = text[text.index("### RS5."):text.index("### RS6.")]
+        flat = " ".join(section.split())
+        commands = self.pull_lines(section)
+        self.assertTrue(commands)
+        for line in commands:
+            self.assertIn("--numbered", line)                                                              # after the loop's first copy a plain pull exits 2
+        for words in ("/loop 30m", "exits 2", "a pull that is repeated after a failure is `--numbered` too", "the folder the summary names (`dir`)", "plain `pull`", "[remote](references/remote.md)"):
+            self.assertIn(words, flat)
+
+    def test_the_pilot_protocol_pulls_numbered_and_reads_the_copy_its_summary_names(self):
+        text = (PLUGIN / "skills/deep-qa/references/pilots.md").read_text(encoding="utf-8")
+        flat = " ".join(text.split())
+        step = flat[flat.index("**Pull.**"):flat.index("**Compare.**")]
+        for words in ("--numbered", "A pull that is repeated after a failure is `--numbered` too", "the folder the summary names (`dir`)", "`$PULLED`", "newest complete copy", "no periodic copy"):
+            self.assertIn(words, step)
+        block = text.split("```bash\n", 1)[1].split("```", 1)[0]
+        commands = self.pull_lines(block)
+        self.assertEqual(len(commands), 1)
+        self.assertIn("--numbered", commands[0])
+        readers = [line for line in block.splitlines() if "pilot.py\" --root" in line]
+        self.assertEqual(len(readers), 3)                                                                  # compare, calibrate and audit read the copy the summary names, never the first one
+        for line in readers:
+            self.assertIn('"$PULLED', line)
+            self.assertNotIn("runs/$REMOTE_RUN", line)
+        self.assertIn("`$PULLED` is", flat)
+
+    def test_the_reference_says_what_the_last_pull_is_and_what_the_age_is(self):
+        text = (PLUGIN / "skills/deep-qa/references/remote.md").read_text(encoding="utf-8")
+        for words in ("The last pull of such a run is `--numbered` too", "does not let this pull be skipped", "`earlier_incomplete`", "refuse (exit 2) a copy that holds `incomplete.json`"):
+            self.assertIn(words, text)
+        self.assertNotIn("can skip the next one", text)
+        for line in self.pull_lines(text.split("```bash\n", 1)[1].split("```", 1)[0]):               # the sequence of commands at the top: its pull is the final one
+            self.assertIn("--numbered", line)
 
 
 if __name__ == "__main__":

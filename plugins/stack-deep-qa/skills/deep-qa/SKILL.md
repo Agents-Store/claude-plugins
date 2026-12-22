@@ -391,8 +391,10 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/remote.py" exec --lease "$LEASE" -- python3
 
 `pull` fetches the run folder into `.deep-qa/remote/<lease>/` and verifies its ledger with the guard's own check. The derived folders (the web project's `node_modules` link) stay on the machine and a link or device in the archive is skipped, never created; the summary names both (`left_out`, `skipped`). A ledger that does not verify writes `incomplete.json` beside the run and exits 5: its findings are not to be trusted, and the files stay as evidence. Build the report from the pulled run only after the pull exited 0.
 
+A long run is also copied while it goes on, from the controller's own loop (the plugin has no scheduler): `/loop 30m` running this same command ([remote](references/remote.md)). A plain `pull` of a run that already has a copy exits 2, so this command is `--numbered`: the first copy is `<run>`, the next ones `<run>.2`, `<run>.3`, each verified on its own. The final pull is `--numbered`, and a pull that is repeated after a failure is `--numbered` too; the report is built from the folder the summary names (`dir`), the newest complete copy when that pull exited 0. A run that never had a copy may use the plain `pull`.
+
 ```bash
-python3 "${CLAUDE_SKILL_DIR}/scripts/remote.py" pull --lease "$LEASE" --run "$REMOTE_RUN"
+python3 "${CLAUDE_SKILL_DIR}/scripts/remote.py" pull --lease "$LEASE" --run "$REMOTE_RUN" --numbered
 ```
 
 ### RS6. Delete the host and check that nothing is left
