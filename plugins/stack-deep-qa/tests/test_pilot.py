@@ -807,6 +807,55 @@ class CompareTests(Base):
             self.assertEqual(code, 0 if ok else 2, (name, err))
             self.assertEqual((pulled / "compare.json").exists(), ok, name)
 
+    def pulled_copies(self, **marked):
+        """Pulled copies `<run>`, `<run>.2`, ... in the folder of the pulled runs of a lease, each with the demo findings; `marked` maps a name suffix to True for a copy that holds `incomplete.json`."""
+        parent = self.root / ".deep-qa/remote" / LEASE / "runs"
+        made = {}
+        for number, name in enumerate((RUN, RUN + ".2", RUN + ".3")):
+            folder = parent / name
+            folder.mkdir(parents=True)
+            shutil.copy(str(self.findings), str(folder / "findings.jsonl"))
+            os.utime(str(folder), (START + number, START + number))
+            if marked.get(name[len(RUN):].lstrip(".") or "1"):
+                (folder / "incomplete.json").write_text("{}\n", encoding="utf-8")
+            made[name] = folder
+        return made
+
+    def compare_in(self, folder):
+        return call("--root", str(self.root), "compare", "--findings", str(folder / "findings.jsonl"), "--baseline", str(self.baseline))
+
+    def test_compare_refuses_a_copy_that_failed_verification_names_the_file_and_points_to_the_newest_complete_copy(self):
+        copies = self.pulled_copies(**{"3": True})
+        code, out, err = self.compare_in(copies[RUN + ".3"])
+        self.assertEqual(code, 2, err)
+        self.assertIn("incomplete.json", err)
+        self.assertIn(RUN + ".2", err)                                                          # the newest complete copy, not the oldest
+        self.assertIn("newest complete copy: " + RUN + ".2", err)
+        self.assertFalse((copies[RUN + ".3"] / "compare.json").exists())
+        code, out, err = self.compare_in(copies[RUN + ".2"])                                    # a complete copy still compares
+        self.assertEqual(code, 0, err)
+
+    def test_compare_of_an_incomplete_copy_with_no_complete_one_names_none(self):
+        copies = self.pulled_copies(**{"1": True, "2": True, "3": True})
+        code, out, err = self.compare_in(copies[RUN + ".2"])
+        self.assertEqual(code, 2, err)
+        self.assertIn("incomplete.json", err)
+        self.assertIn("no complete copy", err)
+
+    def test_audit_and_calibrate_refuse_an_incomplete_pulled_copy_by_its_dir(self):
+        copies = self.pulled_copies(**{"2": True})
+        for command in ("audit", "calibrate"):
+            code, out, err = call("--root", str(self.root), command, "--run", RUN, "--dir", str(copies[RUN + ".2"]))
+            self.assertEqual(code, 2, (command, err))
+            self.assertIn("incomplete.json", err)
+            self.assertIn("newest complete copy: " + RUN + ".3", err)
+            self.assertEqual(out, "")
+
+    def test_the_copy_grammar_is_one_and_built_on_the_run_id(self):
+        for name, wanted in ((RUN, (RUN, 1)), (RUN + ".2", (RUN, 2)), (RUN + ".999999", (RUN, 999999)), (RUN + ".1", None), (RUN + ".02", None), (RUN + ".1000000", None),
+                             (RUN + ".notes", None), (RUN + ".2x", None), (RUN + ".", None), ("x" + RUN, None), (RUN + "\n", None), (".pull-" + RUN + "-ab", None)):
+            self.assertEqual(pilot.copy_parts(name), wanted, name)
+
     def test_one_shared_word_is_no_match_and_a_path_of_one_slash_is_none(self):
         (self.baseline / "e2e.md").write_text("- Checkout was fine, see / for the start\n- The banner says nothing useful\n", encoding="utf-8")
         (self.root / ".deep-qa/runs" / RUN / "findings.jsonl").write_text(json.dumps({"id": "F9", "title": "Checkout banner flickers", "route": "/"}) + "\n", encoding="utf-8")

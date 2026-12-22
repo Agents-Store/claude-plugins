@@ -29,6 +29,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
@@ -60,9 +61,55 @@ MAX_TOTAL_NOTE_BYTES = 20 * 1024 ** 2
 OBSERVE = "observe"
 COMPARE_FILE = "compare.json"          # the one file `compare` writes, always at the top of the run folder of its findings
 SAFE_ENVS = ("local", "staging")
+INCOMPLETE_FILE = "incomplete.json"   # `remote.py pull` writes it beside a pulled run whose ledger did not verify
+
+# The names of the folders `remote.py pull` makes in the folder of the pulled runs of a lease: `<run>` is copy 1, `pull --numbered` makes `<run>.2`, `<run>.3`, ... up to `MAX_COPY_NUMBER`. This is the one place of the grammar
+# (`remote.py` takes it from here), and the run id's own shape is `paths.RUN_ID_RE`'s.
+COPY_NUMBER_RE = re.compile(r"[2-9]|[1-9][0-9]{1,5}", re.ASCII)
+MAX_COPY_NUMBER = 999999
 
 
 # ---------------------------------------------------------------- shared
+
+def copy_parts(name: str) -> Optional[Tuple[str, int]]:
+    """`(run id, copy number)` of the name of a pulled run folder (`<run>` is copy 1, `<run>.<N>` copy N), or None for any other name: a staging folder, `<run>.1`, `<run>.02`, `<run>.notes`, a number past `MAX_COPY_NUMBER`."""
+    run_id, dot, tail = name.partition(".")
+    if paths.RUN_ID_RE.fullmatch(run_id) is None:
+        return None
+    if not dot:
+        return run_id, 1
+    return (run_id, int(tail)) if COPY_NUMBER_RE.fullmatch(tail) else None
+
+
+def _refuse_incomplete(folder: Path) -> None:
+    """Stop 2 for a pulled copy that holds `incomplete.json` (its ledger did not verify, so its findings are not to be trusted); the message names the file and the newest complete copy of the same run beside it, if there is one."""
+    try:
+        os.lstat(str(folder / INCOMPLETE_FILE))
+    except OSError:
+        return
+    parts = copy_parts(folder.name)
+    best: Optional[Tuple[float, str]] = None
+    if parts is not None:
+        try:
+            siblings = [entry.name for entry in os.scandir(str(folder.parent))]
+        except OSError:
+            siblings = []
+        for name in siblings:
+            other = copy_parts(name)
+            if other is None or other[0] != parts[0] or name == folder.name:
+                continue
+            sibling = folder.parent / name
+            try:
+                info = os.lstat(str(sibling))
+            except OSError:
+                continue
+            if not stat.S_ISDIR(info.st_mode) or os.path.lexists(str(sibling / INCOMPLETE_FILE)):
+                continue
+            if best is None or info.st_mtime > best[0]:
+                best = (info.st_mtime, name)
+    hint = "newest complete copy: %s" % best[1] if best is not None else "no complete copy of this run is here: pull it again (`remote.py pull --numbered`)"
+    raise Stop(2, "%s holds %s: its pulled ledger did not verify, so its findings are not to be trusted (%s)" % (importkit.clip(folder.name, 80), INCOMPLETE_FILE, hint))
+
 
 def _run_folder(root: Path, run_id: str, folder: Optional[str]) -> Path:
     """The run's folder: `--dir` when given (a pulled run is kept below `.deep-qa/remote`), else the run's own folder of the project. Stop 2 when there is none."""
@@ -71,6 +118,7 @@ def _run_folder(root: Path, run_id: str, folder: Optional[str]) -> Path:
     path = Path(os.path.abspath(folder)) if folder else paths.run_dir(root, run_id)
     if not path.is_dir() or path.is_symlink():
         raise Stop(2, "no such run")
+    _refuse_incomplete(path)
     return path
 
 
@@ -328,10 +376,6 @@ def read_baseline(folder: Path) -> List[Dict[str, Any]]:
     return items
 
 
-# a pulled run folder: the run id, or the run id and `.N` (N of 2 or more) for a `remote.py pull --numbered` copy
-_PULLED_RE = re.compile(r"\d{8}-\d{6}-[0-9a-f]{4}(?:\.[2-9]|\.[1-9][0-9]{1,5})?", re.ASCII)
-
-
 def _run_of(root: Path, path: Path) -> Optional[Path]:
     """The run folder that `path` lies in: the run folder of the project, or a pulled one below `.deep-qa/remote`; None for any other place."""
     try:
@@ -341,7 +385,7 @@ def _run_of(root: Path, path: Path) -> Optional[Path]:
     base = Path(os.path.realpath(str(paths.state_dir(root))))
     if len(parts) >= 3 and parts[0] == "runs" and paths.RUN_ID_RE.fullmatch(parts[1]):
         return base.joinpath(*parts[:2])
-    if len(parts) >= 5 and parts[0] == "remote" and parts[2] == "runs" and _PULLED_RE.fullmatch(parts[3]):
+    if len(parts) >= 5 and parts[0] == "remote" and parts[2] == "runs" and copy_parts(parts[3]) is not None:
         return base.joinpath(*parts[:4])
     return None
 
@@ -368,6 +412,7 @@ def cmd_compare(args: argparse.Namespace, root: Path, environ: Mapping[str, str]
     run = _run_of(root, findings_path)
     if run is None:
         raise Stop(2, "--findings must lie in a run folder of the project, or in a pulled one below .deep-qa/remote")
+    _refuse_incomplete(run)
     out = run / COMPARE_FILE
     baseline = Path(os.path.abspath(args.baseline))
     if not baseline.is_dir() or baseline.is_symlink():
