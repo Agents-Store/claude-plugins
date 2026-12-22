@@ -266,6 +266,20 @@ def _value_span(text: str, j: int, sep: str, quoted_name: bool, wrapper: str,
     return (token.end(), MASK) if token else None
 
 
+def _scheme_done(text: str, name: str, after: "re.Match[str]", start: int) -> bool:
+    """Whether the value after `name` is a `Bearer ***` or `Basic ***` that an earlier pass made, with nothing after it: the credential is hidden already and the line is kept as it is. A header value (an `Authorization`
+    name, or any name before a colon, unquoted) runs to the end of the line in `mask_text`, so what follows `Bearer ***` on the line (`= x`, `, y`, a second word, a backslash line break) is part of the value and is
+    hidden with it: this returns False and the value is masked to the end of the line."""
+    done = _SCHEME_DONE_RE.match(text, after.end())
+    if done is None:
+        return False
+    if after.group(1) != "" or not (after.group(2) == ":" or name.lower().endswith("authorization")):
+        return True
+    wrapper = text[start - 1] if start > 0 and text[start - 1] in "\"'" else ""
+    end = _WRAPPED_RES[wrapper].match(text, done.end()).end() if wrapper else _eol(text, done.end())     # type: ignore[union-attr]
+    return text[done.end():end].strip(" \t") == ""
+
+
 def _mask_pairs(text: str, refs: bool = False, structured: bool = False, opened: Optional[List[Tuple[int, str]]] = None) -> str:
     """Mask the value after every secret-named `NAME=value`, `NAME: value` and `"name": "value"`. `structured` is the mode of `mask_text_structured`. `opened` (structured mode) collects `(left, quote)` for every
     secret-named `{` or `[` that is masked: `left` is how many brackets are still open at the end of `text` (0 when it closed) and `quote` the quote character that is still open there (or ""): when a bracket
@@ -278,7 +292,7 @@ def _mask_pairs(text: str, refs: bool = False, structured: bool = False, opened:
         after = _AFTER_NAME_RE.match(text, m.end())
         if after is None:
             continue
-        if structured and (_SCHEME_DONE_RE.match(text, after.end()) is not None
+        if structured and (_scheme_done(text, m.group(0), after, m.start())
                            or (after.group(2) == ":" and _is_check_status(m.group(0), text, after.end()))):
             continue                                       # `Authorization: Bearer ***` has lost its credential already; `check_name: passed` is a name and a status
         wrapper = text[m.start() - 1] if m.start() > 0 and text[m.start() - 1] in "\"'" else ""

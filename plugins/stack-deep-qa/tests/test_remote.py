@@ -1023,7 +1023,7 @@ class ExecJson(RemoteBase):
         self.assertEqual(shown["x-checks"], original["x-checks"])                                   # `check_name: status` is a check
         want = json.loads(self.DOC.read_text())
         want["components"]["securitySchemes"]["bearerAuth"] = {"type": "***", "scheme": "***"}
-        want["info"]["description"] = "Every call needs the header Authorization: Bearer *** and the value of QA_USER_TOKEN is that credential. Send it on each request; the key: ***"
+        want["info"]["description"] = "Every call needs the header Authorization: ***"
         want["paths"]["/notes/{id}"]["get"]["responses"]["200"]["content"]["application/json"]["example"]["api_key"] = "***"
         self.assertEqual(shown, want)                                                                  # the document the command printed: its two secrets and what is under `bearerAuth` are hidden
         self.assertNotIn("demo-bearer-value-abc123", done.stdout)
@@ -1152,6 +1152,15 @@ class ExecJson(RemoteBase):
             done = self.exec_("cat", str(self.home / "probe.txt"))
             self.assertEqual(done.returncode, 0, done.stderr)
             self.assertNotIn(marker, done.stdout, (index, done.stdout))
+
+    def test_an_authorization_value_is_hidden_to_the_end_of_the_line_under_exec(self):                          # fix round 2 addendum of T5b
+        document = ("Authorization: Bearer abcdef1234 = k9k9k9k9\nProxy-Authorization = Basic abcdef1234 k9k9k9k9\nAuthorization=Bearer = k9k9k9k9\n"
+                    "authorization:Bearer abcdef1234 ; k9k9k9k9\nplain\n")
+        (self.home / "probe.txt").write_text(document)
+        done = self.exec_("cat", str(self.home / "probe.txt"))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertNotIn("k9k9k9k9", done.stdout, done.stdout)
+        self.assertTrue(done.stdout.endswith("\nplain\n"), done.stdout)
 
     def test_a_known_number_inside_a_secret_named_array_keeps_the_array_open_under_exec(self):               # re-review of T5, M-A
         state.init_state(self.root)

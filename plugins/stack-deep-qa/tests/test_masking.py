@@ -675,6 +675,21 @@ class StructuredMode(unittest.TestCase):
                 for how in ("1", "2", "3"):
                     self.assertEqual(fed[how], fed["whole+"], (lines, ending, how))
 
+    AUTHORIZATION_LINES = (                                                                                # `mask_text` hides an Authorization value to the end of the line, whichever separator follows the name
+        "Authorization: Bearer abcdef1234 = k9k9k9k9", "Authorization: Bearer = k9k9k9k9", "Authorization = Bearer abcdef1234 k9k9k9k9", "Authorization=Bearer abcdef1234, k9k9k9k9",
+        "Proxy-Authorization: Bearer abcdef1234 = k9k9k9k9", "Proxy-Authorization = Basic abcdef1234 k9k9k9k9", "Proxy-Authorization=Bearer = k9k9k9k9", "authorization:Bearer abcdef1234 ; k9k9k9k9",
+        "-H 'Authorization: Bearer abcdef1234 k9k9k9k9' http://x", '-H "Authorization: Bearer abcdef1234 k9k9k9k9" -d y', "Authorization : Bearer abcdef1234 k9k9k9k9",
+        "AUTHORIZATION: Basic abcdef1234 k9k9k9k9", "Authorization: Bearer *** k9k9k9k9", "Proxy-Authorization = Basic *** k9k9k9k9", "Authorization: *** k9k9k9k9")
+
+    def test_an_authorization_value_is_hidden_to_the_end_of_the_line(self):                                    # fix round 2 addendum of T5b
+        for line in self.AUTHORIZATION_LINES:
+            for lines in ([line], ["before", line, "after"], [line, "after"]):
+                for ending in ("\n", "\r\n"):
+                    for how, shown in self.every_feed(lines, ending).items():
+                        self.assertNotIn("k9k9k9k9", shown, (line, lines, ending, how, shown))
+        self.assertEqual(mask_text_structured("Authorization: Bearer abcdef1234"), "Authorization: Bearer ***")       # a lone credential keeps its scheme word
+        self.assertEqual(mask_text_structured("Authorization: Bearer *** \nplain"), "Authorization: Bearer *** \nplain")
+
     def test_a_json_line_that_closes_the_entry_keeps_no_string_after_the_closer(self):                   # the text masker hides the rest of the closing line
         out, state = self.piecewise('api_keys: [\n  "a"\n], {"x": "k3k3k3k3", "n": 5}\n{"y": "plain"}')
         self.assertEqual((out, state), ('api_keys: ***\n  "***"\n], {"***": "***", "***": 5}\n{"y": "plain"}\n', []))        # keys too, a number stays
@@ -715,9 +730,9 @@ class StructuredMode(unittest.TestCase):
 
     def test_prose_bearer_loses_only_the_credential(self):
         self.assertEqual(mask_text_structured("Send the header Authorization: Bearer demo-bearer-value-abc123 and retry."),
-                         "Send the header Authorization: Bearer *** and retry.")
+                         "Send the header Authorization: ***")                                # an Authorization value runs to the end of the line, as in `mask_text`
         self.assertEqual(mask_text_structured('  "description": "Use Authorization: Bearer demo-bearer-value-abc123 on every call.",'),
-                         '  "description": "Use Authorization: Bearer *** on every call.",')
+                         '  "description": "Use Authorization: ***",')
         self.assertEqual(mask_text_structured("Authorization: Basic dXNlcjpwYXNzd29yZA=="), "Authorization: Basic ***")
         self.assertEqual(mask_text_structured("curl -H 'Authorization: Bearer demo-bearer-value-abc123' https://notes.example.test/notes/7"),
                          "curl -H 'Authorization: Bearer ***' https://notes.example.test/notes/7")
@@ -756,7 +771,7 @@ class StructuredMode(unittest.TestCase):
         self.assertIsNone(masked["x-limits"]["password_hint"])
         example = masked["paths"]["/notes/{id}"]["get"]["responses"]["200"]["content"]["application/json"]["example"]
         self.assertEqual((example["api_key"], example["token_budget"], example["revoked"], example["owner"]), ("***", 12000, False, None))
-        self.assertIn("Authorization: Bearer *** and the value", masked["info"]["description"])
+        self.assertIn("the header Authorization: ***", masked["info"]["description"])
         self.assertNotIn("demo-bearer-value-abc123", json.dumps(masked))
         self.assertEqual(masked["x-checks"], {"object_level_authorization": "passed", "broken-authentication": "failed", "session_fixation": "skipped"})
         self.assertEqual(masked["paths"]["/notes/{id}"]["get"]["summary"], "Read one note; spider route /api/session:")
@@ -811,7 +826,7 @@ class MaskJson(unittest.TestCase):
                 "note": "send Authorization: Bearer demo-bearer-value-abc123 now", "object_level_authorization": "passed", "n": [1, 2.5, {"password": "x1y2z3w4"}]}
         out = mask_json(node)
         self.assertEqual(out, {"token_budget": 12000, "api_key": "***", "ok": True, "none": None, "route": "GET /session:", "tokens": ["***", "***"], "bearerAuth": {"type": "***"},
-                               "note": "send Authorization: Bearer *** now", "object_level_authorization": "passed", "n": [1, 2.5, {"password": "***"}]})
+                               "note": "send Authorization: ***", "object_level_authorization": "passed", "n": [1, 2.5, {"password": "***"}]})
         self.assertEqual(mask_json(out), out)
         self.assertEqual(node["api_key"], "demo-key-value-1234")                                   # the input is not changed
 
