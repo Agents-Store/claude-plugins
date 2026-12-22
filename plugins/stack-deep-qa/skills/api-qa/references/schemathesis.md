@@ -133,7 +133,7 @@ in the line it prints:
 - **Declared 5xx.** A `not_a_server_error` failure whose status the run's OpenAPI document lists for that operation (`501`, or
   `5XX`; `default` declares nothing) is the contract, not a bug: it is no candidate and is counted in `declared_5xx` (distinct
   route and status pairs). The reader takes the document from `openapi.json` in the tool folder. `api_cmd.py schemathesis` copies a
-  JSON `--spec` there when the folder has none; a YAML spec and a `--spec-path` served by the target are not copied, and then
+  JSON `--spec` there (at most 16 MiB, the reader's own cap; a copy that was already in the folder is replaced, never kept); a YAML spec, a spec over the cap and a `--spec-path` served by the target are not copied (and leave no old copy), and then
   `openapi_document` says `not recorded` (`read` and `unreadable` are the other values) and nothing is declared. An undeclared 5xx
   is a high candidate as before.
 - Only Schemathesis has the tally; the CATS and Hurl results carry none.

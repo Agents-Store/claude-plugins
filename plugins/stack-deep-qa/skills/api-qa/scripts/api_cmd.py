@@ -602,24 +602,33 @@ def cmd_schemathesis(args: argparse.Namespace, root: Path, environ: Mapping[str,
     if not dry:
         _need_image(root, SCHEMATHESIS_TOOL, lock, environ)
         _write_invocation(folder, SCHEMATHESIS_TOOL, **aim.names, **where, role=args.role, peers=peers)
-        if args.spec is not None:
-            _record_document(spec, folder)
+        _record_document(spec if args.spec is not None else None, folder)
     return _dispatch(_Run(root, args, SCHEMATHESIS_TOOL, folder, _guard_env(environ), SCAN_TIMEOUT, _schemathesis_summary(args)),
                      mounts, private, build, aim.route, lock)
 
 
-def _record_document(spec: Path, folder: Path) -> None:
-    """Keep a JSON spec the run ran against as `openapi.json` in its tool folder (unless the folder has one), so that
-    `api_results.py candidates` can tell a 5xx the document declares from a failure. A YAML spec is not converted and one the target
-    serves (`--spec-path`) is not fetched: the reader then says `openapi_document: not recorded` and declares nothing."""
-    if spec.suffix.lower() != ".json":
-        return
+def _record_document(spec: Optional[Path], folder: Path) -> None:
+    """Keep a JSON spec the run ran against as `openapi.json` in its tool folder, so that `api_results.py candidates` can tell a 5xx the
+    document declares from a failure. A copy that is already there is replaced, never kept: it is a document that some other run used,
+    and `declared_5xx` would read it as this run's. A YAML spec is not converted, one the target serves (`--spec-path`, `spec` None)
+    is not fetched and a JSON one over `MAX_SPEC_BYTES` is not copied: the folder then holds no `openapi.json`, and the reader says
+    `openapi_document: not recorded` and declares nothing. The spec is read with the same byte cap as the reader."""
+    target = folder / "openapi.json"
     try:
-        fd = os.open(str(folder / "openapi.json"), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
-    except FileExistsError:                           # the folder already holds one (a file or a link): it is kept as it is
+        os.unlink(str(target))                        # a file or a link (the link, not what it points at)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return                                        # a folder or a file that cannot be removed: the reader says `unreadable`
+    if spec is None or spec.suffix.lower() != ".json":
         return
+    with open(str(spec), "rb") as source:
+        data = source.read(MAX_SPEC_BYTES + 1)
+    if len(data) > MAX_SPEC_BYTES:
+        return
+    fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
     with os.fdopen(fd, "wb") as handle:
-        handle.write(spec.read_bytes())
+        handle.write(data)
 
 
 def _schemathesis_summary(args: argparse.Namespace):

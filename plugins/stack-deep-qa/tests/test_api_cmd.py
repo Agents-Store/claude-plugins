@@ -337,6 +337,47 @@ class Api(ApiBase):
         self.assertEqual(rc, 0, out)
         self.assertFalse((Path(json.loads(out)["out"]) / "openapi.json").exists())
 
+    def test_a_seeded_replay_whose_report_holds_no_answer_is_inconclusive_and_not_an_attempt(self):      # T3 minor: the command line, not only the function
+        rc, printed, err = self.run_writing("", "--seed", "42")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual((printed["verdict"], printed["counts_as_attempt"], printed["failure_recorded"]),
+                         ("inconclusive: no answer recorded", False, False))
+        self.assertEqual(printed["answers"]["total"], 0)
+        self.assertEqual(printed["coverage"], "reduced")
+
+    def test_the_recorded_document_is_read_with_the_readers_byte_cap(self):
+        folder = self.run_dir / "api/schemathesis/9"
+        folder.mkdir(parents=True)
+        spec = self.root / "big.json"
+        spec.write_text(json.dumps({"openapi": "3.0.3", "paths": {}, "x-padding": "x" * 300}))
+        with mock.patch.object(api_cmd, "MAX_SPEC_BYTES", 100):                         # the file grew after the size check, as far as this function can tell
+            api_cmd._record_document(spec, folder)
+        self.assertFalse((folder / "openapi.json").exists())                            # over the cap: not recorded, and not read whole
+        api_cmd._record_document(spec, folder)
+        self.assertEqual((folder / "openapi.json").read_bytes(), spec.read_bytes())
+
+    def test_a_stale_openapi_json_is_replaced_by_this_runs_document_or_removed(self):
+        folder = self.run_dir / "api/schemathesis/9"
+        folder.mkdir(parents=True)
+        stale = folder / "openapi.json"
+        stale.write_text('{"paths": {"/old": {"get": {"responses": {"501": {}}}}}}')   # a document some other run used
+        spec = self.root / "now.json"
+        spec.write_text('{"openapi": "3.0.3", "paths": {}}')
+        api_cmd._record_document(spec, folder)
+        self.assertEqual(stale.read_text(), spec.read_text())
+        (self.root / "now.yaml").write_text("openapi: 3.0.3\npaths: {}\n")
+        api_cmd._record_document(self.root / "now.yaml", folder)                        # a YAML spec is not recorded: the old copy may not stand in for it
+        self.assertFalse(stale.exists())
+        stale.write_text("{}")
+        api_cmd._record_document(None, folder)                                          # a schema the target serves (--spec-path)
+        self.assertFalse(stale.exists())
+        (folder / "elsewhere.json").write_text("{}")
+        stale.symlink_to(folder / "elsewhere.json")
+        api_cmd._record_document(spec, folder)                                          # a link is replaced by a file, never written through
+        self.assertFalse(stale.is_symlink())
+        self.assertEqual((folder / "elsewhere.json").read_text(), "{}")
+        self.assertEqual(stale.read_text(), spec.read_text())
+
     def test_a_run_that_wrote_no_ndjson_prints_no_tally(self):
         rc, printed, err = self.run_writing(None)
         self.assertEqual((rc, err), (0, ""))
