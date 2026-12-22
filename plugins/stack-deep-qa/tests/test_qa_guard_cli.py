@@ -1711,6 +1711,17 @@ class UrlSchemeGate(GateHelpers):
         for argv in (["tool", "profile:x"], ["tool", "--file:x"], ["tool", "file:"], ["tool", "see", "file:", "x"], ["tool", "a.file:x"], ["tool", "mailto:jane@example.test"]):
             self.assertIsNone(self.gate(argv, "observe"), argv)
 
+    def test_the_file_scheme_rule_fires_anywhere_except_after_a_word_character_and_the_contract_says_so(self):     # the doc and `cmdline._FILE_SHORT_RE` say the same
+        for argv in (["tool", "docs/file:x"], ["tool", "a:file:x"], ["tool", "see file:line"], ["tool", "x=file:y"]):
+            refusal = self.gate(argv, "mutate")
+            self.assertEqual((refusal["reason"], refusal["argument_reason"]), ("argv-out-of-scope", "unsupported-scheme"), argv)
+        for argv in (["tool", "profile:x"], ["tool", "a+file:x"], ["tool", "a.file:x"], ["tool", "a-file:x"], ["tool", "9file:x"]):
+            self.assertIsNone(self.gate(argv, "observe"), argv)
+        contract = " ".join((PLUGIN / "skills/qa-guard/references/guard-contract.md").read_text(encoding="utf-8").split())
+        self.assertIn("anywhere in a word except directly after a letter, a digit, `+`, `.` or `-`", contract)
+        self.assertIn("`docs/file:x`, `a:file:x`", contract)
+        self.assertNotIn("at the start of a word or after `=`", contract)
+
     def test_a_scheme_without_a_host_names_no_host(self):                          # a local socket or an empty authority reaches no network host: nothing to judge, and `file://` is the one refused
         for aimed in ("ftp://", "unix:///var/run/docker.sock", "sftp:///x"):
             self.assertIsNone(self.gate([sys.executable, "-c", "pass", aimed], "observe"), aimed)
