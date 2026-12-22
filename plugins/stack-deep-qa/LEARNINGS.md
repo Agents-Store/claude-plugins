@@ -1164,3 +1164,12 @@ TG section 11 and the carries to task 20, one row each (`settled` = answered and
 - **A copy that failed verification is a copy, not the newest good one.** A pull of a live run can read a torn ledger tail and exit 5 with `incomplete.json`; the age a loop reads must come from the newest complete copy (`earlier_copy.complete`, `earlier_incomplete`), and `pilot.py compare`, `audit --dir` and `calibrate --dir` refuse an incomplete copy and name the newest complete one.
 - **One grammar for names two scripts read.** The copy names live in `pilot.copy_parts` (built on the run-id pattern, numbers 2 to 999999); `remote.py` takes them from there, so what is written and what is read cannot drift, and a number past the bound is refused instead of looping.
 - **Still open (UNVERIFIED):** the rescue timer (part 3) was left out of this batch by the controller's ruling; a controller that never returns still loses the last copy interval.
+
+## 2026-12-22 — plan 6 task 11, batch A3, T6 part 3: a timer that copies must never be able to delay the one that deletes
+
+- **What it is:** a Docker host gets a second transient timer, 20 minutes before the deletion deadline, that copies every run folder of the machine into the user's state home through the same code as `pull`. It is armed in the same critical section as the deadline and fails alone.
+- **Separate units, separate fates.** The copy is a unit of its own with a hard cap in the unit and in the script; the deadline's name, time and command line are asserted byte for byte with and without it, so a change to one cannot move the other.
+- **Reuse the checked path, do not copy it.** The copy goes through the one function that `pull` uses (archive checks, secrets folder left out, no link), so a rule added to `pull` reaches the rescue by construction.
+- **A job that runs without the project reads the state home only.** The machine's address, login and key path are lines of the key file, and the host key is a copy beside it; a project file can be written by the app under test.
+- **A copy that may be the only one is kept.** Deleting the lease removes the rescue folder only when it is empty, and an old copy goes only when the project holds a complete pulled copy of the same run.
+- **Still open (UNVERIFIED until the first live session):** that the transient timer fires and the copy reaches a real machine on the lease's image; only the fake `systemd-run` and a local shell stand in for them in the tests.

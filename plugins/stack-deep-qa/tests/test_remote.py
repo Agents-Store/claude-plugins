@@ -2559,6 +2559,241 @@ class Pull(RemoteBase):
         self.assertIn("larger", done.stderr)
 
 
+class Rescue(RemoteBase):
+    """Plan 6, task 11, A3-T6 part 3 (ruling D2): `remote.py rescue`, the command of the rescue timer. It reads the deadline's key file in the state home (no project), copies every run folder of the machine
+    into `<state home>/deep-qa/rescue/<lease>/` through the very code of `pull`, and stops at its cap. The fake machine is the same local shell as above; the state home is a folder of its own."""
+
+    make_remote_run = Pull.make_remote_run
+    archive_of = Pull.archive_of
+    SECRET = "SCW-SECRET-DEMO-0042"
+
+    def setUp(self):
+        super().setUp()
+        self.state_home = Path(tempfile.mkdtemp(prefix="rescue-state-"))
+        self.addCleanup(shutil.rmtree, str(self.state_home), True)
+        self.elsewhere = Path(tempfile.mkdtemp(prefix="rescue-cwd-"))                          # the unit starts in a folder that is no project
+        self.addCleanup(shutil.rmtree, str(self.elsewhere), True)
+        self.key_path = self.elsewhere / KEY                                                   # the ssh key file's path (never read: ssh is the fake), not in the project
+        self.state_environ = {"XDG_STATE_HOME": str(self.state_home), "DEEP_QA_SSH_KEY": str(self.key_path), "HOME": str(self.state_home)}
+        self.write_key_file()
+
+    def write_key_file(self, **changes):
+        record = {"id": LEASE, "kind": lease.KIND_METAL, "zone": "fr-par-2", "run_id": self.run_id, "name": "deepqa-%s-abcd" % self.run_id, "server_id": "srv-1",
+                  "price_per_hour": 0.077, "fee": 0.0, "created_at": "2026-12-18T10:00:00Z", "deadline_at": lease.iso(time.time() + 3600), "min_hours": 1, "trusted_id": False,
+                  "ip": self.rec["ip"], "ssh_user": self.rec["ssh_user"]}
+        record.update(changes)
+        self.key_file = lease.write_env_file(self.root, record, self.SECRET, "project-demo", self.state_environ)
+        return self.key_file
+
+    def rescue(self, *extra, lease_id=LEASE, key_file=None, env=None):
+        merged = {**self.state_environ, **(env or {})}
+        return run_main(remote, "rescue", "--lease", lease_id, "--env-file", str(key_file or self.key_file), *extra, cwd=self.elsewhere, env=merged)
+
+    def rescued(self, run=None):
+        base = self.state_home / "deep-qa" / "rescue" / LEASE
+        return base / run if run else base
+
+    def another_run(self, run):
+        """A second run folder on the machine: a copy of the first (the ledger chain does not name its folder)."""
+        source = self.base / "project/.deep-qa/runs" / self.run_of_first
+        shutil.copytree(str(source), str(source.parent / run))
+
+    def two_runs(self):
+        first, folder = self.make_remote_run()
+        self.run_of_first = first
+        other = "20261219-120000-beef"
+        self.another_run(other)
+        return first, other, folder
+
+    def test_rescue_copies_every_run_folder_into_the_state_home_and_not_into_the_project(self):
+        first, other, _folder = self.two_runs()
+        before = self.tree(self.root)
+        done = self.rescue()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        shown = json.loads(done.stdout)
+        self.assertEqual(shown["schema"], "deep-qa/remote-rescue@1")
+        self.assertEqual(sorted(r["run"] for r in shown["runs"]), sorted([first, other]))
+        self.assertTrue(all(r["complete"] for r in shown["runs"]), shown)
+        for run in (first, other):
+            copy = self.rescued(run)
+            self.assertTrue(ledger.verify(copy / "ledger.jsonl").ok, run)
+            self.assertEqual((copy / "report.md").read_text(), "# report\n")
+            self.assertEqual(stat.S_IMODE(os.stat(str(copy)).st_mode), 0o700, run)
+            self.assertEqual(stat.S_IMODE(os.stat(str(copy / "report.md")).st_mode), 0o600, run)
+            self.assertEqual(stat.S_IMODE(os.stat(str(copy / "evidence")).st_mode), 0o700, run)
+        for level in (self.rescued(), self.rescued().parent, self.rescued().parent.parent):    # rescue/<lease>, rescue, deep-qa: ours, private
+            self.assertEqual(stat.S_IMODE(os.stat(str(level)).st_mode), 0o700, str(level))
+        self.assertEqual(sorted(os.listdir(str(self.rescued()))), sorted([first, other]))        # no staging folder is left
+        self.assertEqual(self.tree(self.root), before)                                          # nothing, not even a folder, was made in the project
+        self.assertFalse((self.root / ".deep-qa/remote").exists())
+        self.assertEqual(os.listdir(str(self.elsewhere)), [])                                   # and none in the folder the unit started in
+        for run in shown["runs"]:
+            self.assertEqual(run["dir"], "deep-qa/rescue/%s/%s" % (LEASE, run["run"]))          # relative to the state home: the summary names no host and no absolute path
+
+    def test_a_rescue_copy_leaves_the_runs_secrets_folder_out(self):
+        first, folder = self.make_remote_run()
+        (folder / "secrets").mkdir()
+        os.chmod(str(folder / "secrets"), 0o700)
+        (folder / "secrets/role-tokens.env").write_text("QA_ALICE_TOKEN=stored-jwt-value-0003\n")
+        (folder / "evidence/secrets").mkdir()                                                   # a folder that merely has the name elsewhere is a result
+        (folder / "evidence/secrets/note.txt").write_text("kept\n")
+        done = self.rescue()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        copy = self.rescued(first)
+        self.assertFalse(os.path.lexists(str(copy / "secrets")))
+        self.assertEqual((copy / "evidence/secrets/note.txt").read_text(), "kept\n")
+        self.assertEqual(json.loads(done.stdout)["runs"][0]["left_out"], ["secrets"])
+        self.assertNotIn("stored-jwt-value-0003", "".join(p.read_text() for p in self.rescued().rglob("*") if p.is_file()))
+        self.assertNotIn("stored-jwt-value-0003", done.stdout + done.stderr)
+        self.assertTrue((folder / "secrets/role-tokens.env").is_file())                         # the machine's own file is untouched
+
+    def test_rescue_uses_the_same_remote_commands_as_a_plain_pull(self):
+        first, _folder = self.make_remote_run()
+        count = len(self.spawns)
+        self.assertEqual(self.pull_of(first).returncode, 0)
+        pulled = [a[-1] for a in self.spawns[count:]]
+        count = len(self.spawns)
+        self.assertEqual(self.rescue().returncode, 0)
+        rescued = [a[-1] for a in self.spawns[count:]]
+        for command in pulled:                                                                  # the exclusion lists and the archive command are `pull`'s, word for word
+            self.assertIn(command, rescued)
+
+    def pull_of(self, run):
+        return self.remote("pull", "--lease", LEASE, "--run", run)
+
+    def test_rescue_reaches_the_machine_only_with_the_key_files_facts_and_a_pinned_host_key(self):
+        self.make_remote_run()
+        self.spawns.clear()
+        done = self.rescue()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue(self.spawns)
+        for argv in self.spawns:
+            self.assertEqual(argv[0], "ssh")
+            self.assertEqual(argv[argv.index("-i") + 1], str(self.key_path))
+            self.assertEqual(argv[argv.index("-l") + 1], self.rec["ssh_user"])
+            self.assertEqual(argv[argv.index("--") + 1], self.rec["ip"])
+            self.assertIn("UserKnownHostsFile=%s" % self.key_file.with_name(LEASE + ".known_hosts"), argv)
+            self.assertEqual(argv[1:3], ["-F", os.devnull])
+            joined = " ".join(argv)
+            self.assertNotIn(str(self.root), joined)                                           # the project is no part of it
+            self.assertNotIn(self.SECRET, joined)                                              # and neither is the key of the deadline
+        self.assertNotIn(self.SECRET, done.stdout + done.stderr)
+        self.assertNotIn(self.rec["ip"], done.stdout + done.stderr)
+
+    def test_rescue_stops_at_its_cap_and_leaves_the_machine_and_its_other_copies_alone(self):
+        self.assertEqual((remote.RESCUE_CAP_S, lease.RESCUE_CAP_S), (600, 600))                 # the hard cap is ten minutes, and the timer's unit says the same
+        first, other, _folder = self.two_runs()
+        self.spawn_hook = lambda command: "exec sleep 30" if "tar -cf -" in command else None  # a pull that never ends
+        begun = time.monotonic()
+        with mock.patch.object(remote, "RESCUE_CAP_S", 2.0):
+            done = self.rescue()
+        self.assertLess(time.monotonic() - begun, 20)                                           # cut by the cap, not by the 30 seconds of the fake
+        self.assertEqual(done.returncode, 4, done.stderr)
+        self.assertIn("cap", done.stderr)
+        shown = json.loads(done.stdout)
+        self.assertEqual([r["run"] for r in shown["runs"] if r.get("complete")], [])
+        self.assertTrue(shown["cut"])
+        self.assertEqual(os.listdir(str(self.rescued())), [])                                    # no half copy and no staging folder
+        self.assertTrue((self.base / "project/.deep-qa/runs" / first / "ledger.jsonl").is_file())      # the machine's folders are only read
+
+    def test_rescue_refuses_an_archive_that_does_not_unpack_safely_and_still_copies_the_other_runs(self):
+        first, other, _folder = self.two_runs()
+        outside = self.state_home / "escaped.txt"
+        crafted = self.home / "crafted.tar"
+        crafted.write_bytes(self.archive_of([(other + "/", tarfile.DIRTYPE, None), (other + "/ok.txt", tarfile.REGTYPE, b"fine"), (other + "/../../../escaped.txt", tarfile.REGTYPE, b"bad")], other))
+        self.spawn_hook = lambda command: "cat %s" % crafted if "tar -cf -" in command and command.rstrip().endswith(other) else None
+        done = self.rescue()
+        self.assertEqual(done.returncode, 4, done.stderr)
+        self.assertFalse(outside.exists())
+        self.assertFalse(self.rescued(other).exists())
+        self.assertEqual(os.listdir(str(self.rescued())), [first])                                # the other run is copied: one bad folder does not cost the rest
+        shown = json.loads(done.stdout)
+        failed, = [r for r in shown["runs"] if r["run"] == other]
+        self.assertFalse(failed["copied"])
+        self.assertIn("refused", failed["error"])
+
+    def test_a_second_rescue_never_overwrites_the_first(self):
+        first, _folder = self.make_remote_run()
+        self.assertEqual(self.rescue().returncode, 0)
+        (self.rescued(first) / "mine.txt").write_text("keep me\n")
+        done = self.rescue()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(sorted(os.listdir(str(self.rescued()))), [first, first + ".2"])
+        self.assertEqual((self.rescued(first) / "mine.txt").read_text(), "keep me\n")
+
+    def test_a_copy_whose_ledger_does_not_verify_is_kept_and_marked(self):
+        first, folder = self.make_remote_run()
+        (folder / "ledger.jsonl").write_text((folder / "ledger.jsonl").read_text().replace('"quick"', '"deep"', 1))
+        done = self.rescue()
+        self.assertEqual(done.returncode, 5, done.stderr)                                       # a torn ledger of a live run: better a marked copy than none
+        self.assertTrue((self.rescued(first) / "incomplete.json").is_file())
+        self.assertFalse(json.loads(done.stdout)["runs"][0]["complete"])
+
+    def test_rescue_does_nothing_for_a_lease_that_is_gone_or_past_its_deadline(self):
+        self.make_remote_run()
+        self.spawns.clear()
+        self.key_file.unlink()
+        done = self.rescue()
+        self.assertEqual(done.returncode, 0, done.stderr)                                        # the key file went with the machine: nothing to do, and no ssh
+        self.assertEqual(self.spawns, [])
+        self.assertFalse(self.rescued().exists())
+        self.write_key_file(deadline_at=lease.iso(time.time() - 5))
+        done = self.rescue()
+        self.assertEqual(done.returncode, 0, done.stderr)                                        # past the deadline the machine is being deleted: the rescue never starts a copy then
+        self.assertEqual(self.spawns, [])
+        self.assertIn("deadline", json.loads(done.stdout)["skipped"])
+
+    def test_rescue_needs_the_facts_the_key_file_of_an_older_lease_lacks(self):
+        self.make_remote_run()
+        self.spawns.clear()
+        text = self.key_file.read_text()
+        self.key_file.write_text("".join(l + "\n" for l in text.splitlines() if not l.startswith(("DEEP_QA_LEASE_ADDRESS", "DEEP_QA_LEASE_LOGIN", "DEEP_QA_LEASE_SSH_KEY"))))
+        os.chmod(str(self.key_file), 0o600)
+        done = self.rescue()
+        self.assertEqual(done.returncode, 4, done.stderr)
+        self.assertEqual(self.spawns, [])
+        self.assertIn("address", done.stderr)
+
+    def test_rescue_refuses_a_key_file_that_is_not_the_leases_own_or_not_private(self):
+        self.make_remote_run()
+        self.spawns.clear()
+        stray = self.root / (LEASE + ".env")
+        stray.write_text(self.key_file.read_text())
+        os.chmod(str(stray), 0o600)
+        self.assertEqual(self.rescue(key_file=stray).returncode, 2)                              # a file in the project is not the key file
+        self.assertEqual(self.rescue(lease_id="lease-ffffffff").returncode, 2)                    # a lease id the file is not named for
+        os.chmod(str(self.key_file), 0o644)
+        done = self.rescue()
+        self.assertEqual(done.returncode, 5, done.stderr)                                        # it holds the key: not mode 0600, not read
+        self.assertEqual(self.spawns, [])
+
+    def test_rescue_refuses_a_state_home_that_is_inside_the_project_the_key_file_names(self):
+        first, _folder = self.make_remote_run()
+        self.spawns.clear()
+        text = self.key_file.read_text()
+        inside = Path(tempfile.mkdtemp(prefix="rescue-project-"))
+        self.addCleanup(shutil.rmtree, str(inside), True)
+        home = inside / "state"
+        shutil.copytree(str(self.state_home), str(home))
+        lines = [("DEEP_QA_LEASE_ROOT=%s" % os.fsencode(str(inside)).hex()) if l.startswith("DEEP_QA_LEASE_ROOT=") else l for l in text.splitlines()]
+        key = home / "deep-qa/leases" / self.key_file.parent.name / (LEASE + ".env")
+        key.write_text("\n".join(lines) + "\n")
+        os.chmod(str(key), 0o600)
+        done = self.rescue(key_file=key, env={"XDG_STATE_HOME": str(home)})
+        self.assertEqual(done.returncode, 4, done.stderr)
+        self.assertIn("project", done.stderr)
+        self.assertEqual(self.spawns, [])
+        self.assertFalse((home / "deep-qa/rescue").exists())
+
+    def test_the_rescue_subcommand_needs_no_project_and_the_real_script_runs_it(self):
+        self.key_file.unlink()
+        env = {**self.state_environ, "PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+        done = run_py(Path(remote.__file__), "rescue", "--lease", LEASE, "--env-file", str(self.key_file), cwd=self.elsewhere, env=env)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(os.listdir(str(self.elsewhere)), [])                                    # no `.deep-qa` was made where the unit started
+        self.assertTrue(json.loads(done.stdout)["skipped"].startswith("no key file"))
+
+
 class Hop(RemoteBase):
     """plan 6, B7: `remote.py authorize-hop` and `revoke-hop` put one restricted, marker-tagged line into the login's `authorized_keys` of a Docker host and take it out again. The remote shell is a local bash in a
     temp home folder, so the script that edits the file runs for real; the sandbox's ports are read by the plugin's own `sandbox.py ports` from a planted `env.json`."""
@@ -2802,3 +3037,40 @@ class NumberedPullDocs(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RescueDocs(unittest.TestCase):
+    """What the docs say about the rescue timer is what the code does: the commands parse, the numbers are the constants, and the ns/KVM note and the copies' place are written down."""
+
+    def read(self, name):
+        return " ".join((PLUGIN / name).read_text(encoding="utf-8").split())
+
+    def test_remote_md_documents_the_command_its_exits_and_where_a_copy_is_found(self):
+        flat = self.read("skills/deep-qa/references/remote.md")
+        section = flat[flat.index("## `rescue`"):flat.index("## One lease for the server half and Android")]
+        for words in ("needs **no project**", "deep-qa/rescue/<lease>/<run>", "mode 0700", "It is `pull`", "secrets/` folder", "never overwrites the first", "`<run>.2`", "600 seconds", "RuntimeMaxSec",
+                      "never in the last minute", "Exit codes", "move it into the project by hand", "armed only for a Docker host"):
+            self.assertIn(words, section)
+        self.assertIn("--env-file", build_rescue_example(self))
+        parsed = remote.build_parser().parse_args(["rescue", "--lease", LEASE, "--env-file", "/state/deep-qa/leases/" + "a" * 32 + "/" + LEASE + ".env"])
+        self.assertEqual((parsed.command_name, parsed.lease), ("rescue", LEASE))
+        self.assertEqual((remote.RESCUE_CAP_S, lease.RESCUE_LEAD_S // 60, lease.RESCUE_MIN_LEASE_S // 60, lease.RESCUE_KEEP_DAYS), (600, 20, 40, 14))
+
+    def test_leases_md_documents_the_timer_the_three_lines_and_the_other_leases(self):
+        flat = self.read("skills/deep-qa/references/leases.md")
+        section = flat[flat.index("### The rescue timer"):flat.index("What each survives:")]
+        for words in ("`deepqa-rescue-<lease id>`", "20 minutes before the deletion deadline", "RuntimeMaxSec=600", "never waits for the rescue", "less than 40 minutes", "DEEP_QA_LEASE_ADDRESS", "DEEP_QA_LEASE_LOGIN",
+                      "DEEP_QA_LEASE_SSH_KEY", "never its content", "<lease>.known_hosts", "deep-qa/rescue/<lease id>/<run>", "only when it is empty", "older than 14 days",
+                      "complete pulled copy of the same run", "Namespace lease", "behave exactly as before"):
+            self.assertIn(words, section)
+
+    def test_the_scenario_and_the_readme_name_the_rescue_and_its_limit(self):
+        self.assertIn("rescue timer", self.read("skills/examples/references/scenarios/remote-run.md"))
+        self.assertIn("still loses the last 20 minutes", self.read("README.md"))
+
+
+def build_rescue_example(test):
+    text = (PLUGIN / "skills/deep-qa/references/remote.md").read_text(encoding="utf-8")
+    lines = [line for line in text.split("```bash\n", 1)[1].split("```", 1)[0].splitlines() if 'remote.py" rescue' in line]
+    test.assertEqual(len(lines), 1)
+    return lines[0]
