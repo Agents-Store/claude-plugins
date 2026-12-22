@@ -45,8 +45,8 @@ A run with no leak says nothing about any of these, and with fewer than two role
 
 `run --base URL [--cell M-...]... [--writes]` sends one guarded Hurl run per cell through `api_cmd.py hurl`'s own code (the same
 route, the role token in a private file, the scrub, the guard's rate limits and approvals): class `observe` for GET, HEAD and
-OPTIONS, `mutate` for a write. The Hurl file is the operation's method and path with the owner's id, an `Authorization: Bearer
-{{token}}` line unless the actor is `anonymous`, `HTTP *` and a capture of the status. An anonymous cell has no Authorization line,
+OPTIONS, `mutate` for a write. The Hurl file is the operation's method and path with the owner's id, an `Authorization: <scheme>
+{{token}}` line (the scheme word of the actor's login recipe, Bearer by default) unless the actor is `anonymous`, `HTTP *` and a capture of the status. An anonymous cell has no Authorization line,
 no `--role` and no secrets file.
 
 **Roles that log in.** The word before `{{token}}` is `Bearer`, or the scheme of the actor's login recipe (`api_cmd.py login --scheme JWT`). A role's token comes from the

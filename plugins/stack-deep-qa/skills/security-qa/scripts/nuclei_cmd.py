@@ -594,7 +594,7 @@ def build_parser() -> argparse.ArgumentParser:
                                                          "yq); its servers are replaced by the target")
     group.add_argument("--urls", metavar="FILE", help="a list of URLs inside the project, one per line, with their query strings; "
                                                       "only the target's own origin is scanned")
-    p.add_argument("--role", help="a role of scope.yml: Nuclei sends its token as a Bearer header to the target's host only")
+    p.add_argument("--role", help="a role of scope.yml: Nuclei sends its token as an Authorization header (the scheme word of the login recipe, Bearer by default) to the target's host only")
     p.add_argument("--max-minutes", type=int, default=DEFAULT_MINUTES, metavar="N",
                    help="time budget, 1 to %d (default %d); the guard stops the container after it" % (MAX_MINUTES, DEFAULT_MINUTES))
     p.add_argument("--flow", metavar="FLOW", help="the flow whose human approval lets a production target run (`qa_guard.py approve grant --flow`); without a granted one a production run stays refused")

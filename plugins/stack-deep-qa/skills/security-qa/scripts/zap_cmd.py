@@ -27,7 +27,7 @@ a target whose scope rate is under 1 a second is refused: exit 4, a ledger note 
 "skipped": reason}`, no plan and no container. Raise the rate of that target in scope.yml, or use Nuclei.
 
 Secrets: ZAP reads its authentication header only from its process environment. `--role ROLE` puts
-`ZAP_AUTH_HEADER_VALUE=Bearer <token>` and `ZAP_AUTH_HEADER_SITE=<target host>` into a private file (mode 0600, outside
+`ZAP_AUTH_HEADER_VALUE=<scheme> <token>` (the scheme word of the login recipe, Bearer by default) and `ZAP_AUTH_HEADER_SITE=<target host>` into a private file (mode 0600, outside
 `.deep-qa/`) that `docker run --env-file` reads; the file is removed when the run ends, SIGTERM and SIGHUP included (`cmdkit.run_main` unwinds on them; only SIGKILL
 leaves it). Nothing secret is on a command line,
 in the plan or in `invocation.json`. What the target echoed (a token in a response body) is hidden by value in the run's
@@ -574,7 +574,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--target", required=True, metavar="URL", help="the origin to scan; the guard sees exactly this")
     p.add_argument("--openapi", metavar="FILE|URL", help="an OpenAPI file of the project, or a URL on the target's origin")
     p.add_argument("--graphql", metavar="URL", help="the GraphQL endpoint, on the target's origin")
-    p.add_argument("--role", help="a role of scope.yml: ZAP sends its token as a Bearer header to the target host only")
+    p.add_argument("--role", help="a role of scope.yml: ZAP sends its token as an Authorization header (the scheme word of the login recipe, Bearer by default) to the target host only")
     p.add_argument("--mode", choices=MODES, default="full", help="baseline: no active scan; full (default): with one")
     p.add_argument("--ajax", action="store_true", help="also run the AJAX spider (needs Firefox in the image)")
     p.add_argument("--max-minutes", type=int, metavar="N",

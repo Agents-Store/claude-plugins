@@ -8,7 +8,7 @@ flag. `show` prints what the file holds and which operations got no cells. `buil
 
 `run --base URL [--cell M-...]... [--writes] [--body OPERATION_ID=FILE]...` sends the cells. Every cell is one guarded Hurl run (`api_cmd.cmd_hurl`, called in
 this process, so its route, role-token file, scrub and ledger rules are the ones of `api_cmd.py hurl`): the file is
-`METHOD {{base_url}}/path/<owner's id>`, `Authorization: Bearer {{token}}` unless the actor is `anonymous`, `HTTP *` and a capture of the
+`METHOD {{base_url}}/path/<owner's id>`, `Authorization: <scheme> {{token}}` (the scheme word of the actor's login recipe, Bearer by default) unless the actor is `anonymous`, `HTTP *` and a capture of the
 status. The class is `observe` for GET, HEAD and OPTIONS and `mutate` for a write, so the guard's rate limits and approvals apply per
 cell. An anonymous cell has no Authorization line, no `--role` and no secrets file. No body is invented: a write cell carries one only
 when `--body OPERATION_ID=FILE` names a JSON file of the run folder for its operation (it goes through the Hurl gate, and a literal
