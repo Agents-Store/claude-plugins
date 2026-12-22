@@ -428,6 +428,24 @@ class EnvOptionTests(Base):
         self.assertEqual(self.env("--force", "--set", "EXTRA_SWITCH=on")[0], 0)
         self.assertEqual(read_env_file(self.target)["EXTRA_SWITCH"], "on")
 
+    def test_a_reference_in_a_compose_comment_is_no_variable(self):                                    # addendum 9
+        commented = COMPOSE.replace("      NODE_ENV: ${NODE_ENV:-development}\n",
+                                    "      # DEBUG_FLAG: ${COMMENTED_ONLY_NAME}\n      NODE_ENV: ${NODE_ENV:-development}  # was ${ALSO_COMMENTED_NAME:-x}\n"
+                                    "      QUOTED_HASH: \"a #b ${QUOTED_HASH_NAME:-kept}\"\n")
+        defaults, names = pilot_env.compose_names(commented)
+        self.assertNotIn("COMMENTED_ONLY_NAME", names)
+        self.assertNotIn("ALSO_COMMENTED_NAME", names)
+        self.assertIn("NODE_ENV", names)                                                                 # the real reference on a line that also has a comment stays
+        self.assertEqual(defaults["NODE_ENV"], "development")
+        self.assertIn("QUOTED_HASH_NAME", names)                                                         # a # inside a quoted value starts no comment
+        self.assertIn("JWT_SECRET", names)
+        self.project(compose=commented)
+        self.assertEqual(self.env()[0], 0)
+        written = read_env_file(self.target)
+        self.assertNotIn("COMMENTED_ONLY_NAME", written)
+        self.assertNotIn("ALSO_COMMENTED_NAME", written)
+        self.assertIn("NODE_ENV", written)
+
     def test_a_live_looking_default_of_a_name_that_is_not_written_is_not_a_refusal(self):
         value = live_values()["stripe"]
         self.project(example=ENV_EXAMPLE + "UNUSED_KEY=%s\n" % value)

@@ -7,7 +7,7 @@ It writes a file, so it is not an importer of results and not listed in `tools.I
 - `--compose` must be a `.yml` or `.yaml` file whose name does not start with `.env`.
 - It writes the names that the Compose file reads and the names that `--set`, `--generate` or `--shape` give: nothing else. `.env.example` or `.env.sample` (next to the Compose file and in the project root) only
   supplies the defaults of names that Compose reads; a name that is in the example but neither read nor given is not written. **Never** the project's own `.env` or `.env.*` is read. Compose is read as text only:
-  `${NAME}`, `${NAME:-default}` and `$NAME` are found; `include`, `extends` and `env_file` are not followed.
+  `${NAME}`, `${NAME:-default}` and `$NAME` are found, except in a comment (a whole line or the part after ` #`); `include`, `extends` and `env_file` are not followed.
 - A secret gets `secrets.token_urlsafe(32)`; a URL or host gets the name of the Compose service on the sandbox's network (the service whose name or image fits the variable or the URL's scheme; a
   password inside the URL is the generated password of that service); a third party's key (a vendor's name in the variable's name, or `API_KEY`, `BOT_TOKEN`, `CLIENT_SECRET`...) stays empty; any
   other name takes the default of the project's example or the process environment's value.
@@ -110,9 +110,23 @@ def example_defaults(text: str) -> Dict[str, str]:
     return found
 
 
+def _without_comment(line: str) -> str:
+    """`line` up to its YAML comment: a `#` at the start of the line or after a blank, outside a single or double quoted value, starts it."""
+    quote = ""
+    for index, char in enumerate(line):
+        if quote:
+            if char == quote:
+                quote = ""
+        elif char in "\"'":
+            quote = char
+        elif char == "#" and (index == 0 or line[index - 1] in " \t"):
+            return line[:index]
+    return line
+
+
 def compose_names(text: str) -> Tuple[Dict[str, str], List[str]]:
-    """`(defaults, names)` of a Compose file read as text: every `${NAME}`, `${NAME:-default}` and `$NAME` outside a `$$` escape. A default that holds another reference is no default."""
-    flat = text.replace("$$", "")
+    """`(defaults, names)` of a Compose file read as text: every `${NAME}`, `${NAME:-default}` and `$NAME` outside a `$$` escape and outside a comment (a whole-line one, or the part of a line after ` #`). A default that holds another reference is no default."""
+    flat = "\n".join(_without_comment(line) for line in text.splitlines()).replace("$$", "")
     defaults: Dict[str, str] = {}
     names: List[str] = []
     for match in _BRACED.finditer(flat):
