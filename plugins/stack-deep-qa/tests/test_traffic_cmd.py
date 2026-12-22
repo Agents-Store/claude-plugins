@@ -1668,6 +1668,7 @@ class SessionFolderIsNeverWalked(unittest.TestCase):
         ('deep-qa/scripts/remote.py', 'for here, dirs, files in os.walk(str(folder), followlinks=False):'): (1, "the plugin's own folder, when it was installed without git (`_plugin_files`: regular files only, a link is refused)"),
         ('deep-qa/scripts/report.py', 'for path in sorted(folder.glob("web-*.json"))[:MAX_CANDIDATE_FILES]:'): (1, '`<run>/candidates`'),
         ('deep-qa/scripts/secrets_scrub.py', 'for here, dirs, files in os.walk(str(base), followlinks=False):'): (1, "the folder a caller names to `scrub_tree` (a tool's own output folder)"),
+        ('deep-qa/scripts/secrets_scrub.py', 'names = sorted(entry.name for entry in os.scandir(str(folder)) if entry.is_dir(follow_symlinks=False))'): (1, "the names of `runs/` (run ids); then only `<run>/secrets/role-tokens.env` is opened, as a plain file without a link (`_run_store_tokens`), never the traffic folder"),
         ('deep-qa/scripts/state.py', 'ids = sorted((p.name for p in runs.iterdir() if p.is_dir() and paths.RUN_ID_RE.fullmatch(p.name)), reverse=True)'): (1, 'the names of `runs/` (run ids)'),
         ('mobile-qa/scripts/build_app.py', 'names = os.listdir(str(android_home / "build-tools"))'): (1, "the Android SDK / the app's source folders"),
         ('mobile-qa/scripts/build_app.py', 'platforms = {int(m.group(1)) for m in (_PLATFORM_RE.fullmatch(n) for n in os.listdir(str(home / "platforms"))) if m}'): (1, "the Android SDK / the app's source folders"),
