@@ -17,6 +17,10 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" prepare --run "$RUN" --lease "$LE
 python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" offers --purpose docker-host
 python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" create --run "$RUN" --purpose docker-host --yes
 python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" prepare --run "$RUN" --lease "$LEASE" --purpose docker-host
+# the server half and the Android emulator on one machine, under the owner's cap (EUR 0.2 an hour is the standing example)
+python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" offers --purpose docker-host --with-android --max-hourly-eur 0.2
+python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" create --run "$RUN" --purpose docker-host --with-android --max-hourly-eur 0.2
+python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" create --run "$RUN" --purpose docker-host --with-android --max-hourly-eur 0.2 --min-memory-gb 32 --yes
 python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" delete --lease "$LEASE"
 python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" status
 python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" sweep
@@ -74,12 +78,33 @@ Values come from the environment only. No value is printed, written to `leases.j
    name until 90 seconds have passed by the clock (each look is one attempt with a 10-second timeout, so retries cannot stretch the bound), because a machine just ordered can be listed
    late. A machine found is deleted. When none is found, the deadline that looks for it by name deletes it if it appears late. The message of the command says which of these holds.
 
+## Sizing: the profiles, the floors and the cap
+
+Three profiles of an Elastic Metal machine (`offers` and `create` take the same options; every profile is x86, has no GPU, is billed hourly and runs Ubuntu 24.04):
+
+| Profile | Command | Floor | Disks | Terms shown at create | Ledger surface |
+|---|---|---|---|---|---|
+| Docker host | `--purpose docker-host` | 4 cores, 16 GB | SSD or NVMe | none | `security` |
+| Docker host with the emulator | `--purpose docker-host --with-android` | 4 cores, **8 hardware threads**, 24 GB | SSD, NVMe or SATA (an SSD or NVMe offer wins at the same price) | the Android SDK terms, as for the Android purpose | `android` |
+| Android | `--purpose android` (the default) | 6 cores, 32 GB | SSD or NVMe | the Android SDK terms | `android` |
+
+- **Threads, not cores, for the emulator.** The emulator's vCPUs are hardware threads, so `--with-android` counts the offers' `thread_count` (an offer that does not report it is not a candidate). `--min-threads N` raises that floor; `--min-cores N` still counts physical cores and `--min-memory-gb N` memory.
+  A value below the profile's floor is exit 2; without the options the pick is the profile's floor, so a plain Docker host is what it was.
+- **The cap.** `--max-hourly-eur X` (every profile, `elastic-metal` only) drops every offer whose `price_per_hour` is above X; the one-off fee is shown and not capped. The owner's standing cap for a Docker-host lease is **EUR 0.2 an hour**: pass `--max-hourly-eur 0.2`.
+  When offers of the size exist but all cost more, `create` exits 4, orders nothing and says what the size costs: `the cheapest offer with 4 cores, 8 threads and 24 GB costs EUR 0.31 an hour, over your cap EUR 0.20`. The cap is checked before the run's budget; the budget (`lease_budget_eur`, cumulative per run) still decides after it, and either refusal orders nothing.
+  The plan prints a `price cap` line. The plugin never remembers a price: stock and prices change, so read `offers` again before each `create`.
+- **`offers` with a sizing option** keeps its keys and adds `floor`, `meeting_size` (the first five rows that meet the size: name, zone, stock, `eur_per_hour`, fee, cores, threads, `memory_gb`, disk and `over_cap`), `cap_eur_per_hour` and, when nothing is chosen, `result` (`none under the cap`, or `no offer in stock meets the size`) with `cheapest_over_cap`. Exit 4 when there is no pick. It is read only and free: the controller reads it before it asks for a yes.
+- **A combined lease.** `create --purpose docker-host --with-android` shows the price and the Android SDK licence plan exactly as the Android purpose does and exits 3 until `--yes`; that `--yes` is the human's consent to the price **and** the licence. The record carries `"purpose": "docker-host"`, `"engine": "ssh"` (so `remote.py` accepts it unchanged), `"android": true`, `"licence_plan_shown": true` and `"licence_sha256"`, and the cost is booked under the `android` surface.
+  The whole ttl is paid for the one machine, so it costs more than a plain Docker host for the same run; the plan text shows the reserve. `prepare --purpose docker-host` runs the Docker script as before and prints `next: remote.py push ... then remote.py prepare-android`.
+  The plugin then runs on the lease (`remote.py exec -- python3 {PLUGIN}/skills/mobile-qa/scripts/device.py up --run R --backend local-kvm`), so the run, the guard, the sandbox's loopback ports and the emulator share one machine: no tunnel and no port here. Choosing a CPU with AVX2 is a separate, later change.
+  Not yet seen on a live machine: the emulator surviving the end of one `remote.py exec` session on Ubuntu 24.04, the free disk of the chosen offer for the SDK, the image, the Docker images and the builds, and the memory of a machine that also runs the sandbox.
+
 ## A Docker host (`--purpose docker-host`)
 
 An Elastic Metal machine can be rented as a Docker host instead of an Android machine: the engine runs there, and this machine reaches it over ssh. Nothing heavy runs on the agent's machine and no port opens on it.
 
 - **The machine.** `pick_offer` uses the minimums of the purpose (`PURPOSE_MINIMUMS`): the Android purpose keeps 6 cores, 32 GB and SSD or NVMe disks; a Docker host needs 4 cores and 16 GB, with the same disks, x86, no GPU, hourly billing and Ubuntu 24.04. Elastic Metal is bare metal, so KVM is there whichever purpose asks. `lease.py offers --purpose docker-host` shows the pick.
-- **Consent.** `create --purpose docker-host` prints the price and the deadline, then exits 3 until `--yes`. It shows no licence plan and does not mention the Android SDK terms: they are not part of this lease. `--yes` is the human's consent to the price. `--purpose` belongs to `--kind elastic-metal` and replaces `--surface`.
+- **Consent.** `create --purpose docker-host` prints the price and the deadline, then exits 3 until `--yes`. It shows no licence plan and does not mention the Android SDK terms: they are not part of this lease (with `--with-android` they are: see Sizing). `--yes` is the human's consent to the price. `--purpose` belongs to `--kind elastic-metal` and replaces `--surface`.
 - **The record.** The lease record carries `"purpose": "docker-host"` and `"engine": "ssh"` (an Android record has neither) and `"surface": "security"`, an existing ledger surface, which is where `lease.created` and `lease.deleted` are booked. It has no `licence_plan_shown` and no `licence_sha256`.
 - **Money, deadline, sweep and delete are the Android lease's, unchanged.** The same tags, the same reservation (`ceil(ttl / 60)` started hours plus the fee), the same independent deadline armed before anything waits, the same key file outside the project, the same `sweep` and `delete`. The tests run the deadline's unit and the sweep over a Docker host.
 - **`prepare --purpose docker-host`** replaces `--surface` (exactly one of the two; a lease takes the one that matches its purpose, else exit 2 with nothing copied and nothing deleted). It copies **one file**, `assets/lease/prepare-docker.sh`, with `tar | ssh` through the same `ssh_options` as the Android purpose, and runs it. It never copies the plugin: `remote.py push` is the only plugin copy. Then it opens a **new** ssh session and runs `docker version` and `docker compose version` without `sudo`, which proves the `docker` group. A failed `prepare` deletes the machine.

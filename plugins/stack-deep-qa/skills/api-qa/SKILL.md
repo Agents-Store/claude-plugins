@@ -204,6 +204,15 @@ output (`removed`). A query parameter that carries the caller's credential (`tok
 (`api_cmd.py hurl --role`), never as `***`; any other parameter with a secret-sounding name (`sort_key`) stays `***` and its
 candidate is not replayed, because a role token in it would not reproduce the request.
 
+## On a leased Docker host
+
+The same scripts run on a lease through `remote.py exec` ([remote](../deep-qa/references/remote.md)). A spec of yours goes there with `put` (one plain file, at most 1 MiB, no secret in it); a document the target serves is fetched on the machine into the run folder with a guarded `curl -o` at `observe` and brought back byte for byte with `get`, not printed through `exec`, whose output is masked:
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/remote.py" put --lease "$LEASE" --file api/openapi.json --to openapi.json
+python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/remote.py" get --lease "$LEASE" --path ".deep-qa/runs/$REMOTE_RUN/api/served.json" --out served.json
+```
+
 ## Exit codes
 
 | Script | 0 | 2 | 3 | 4 | 5 | 125 |

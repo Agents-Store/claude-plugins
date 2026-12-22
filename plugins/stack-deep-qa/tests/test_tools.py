@@ -277,6 +277,13 @@ REMOTE_EXEC_ARGS = (
     (["--root", ".", "exec", "--lease", "L1", "--", "nuclei"], 6),
     (["--root=.", "exec", "--lease", "L1", "--", "nuclei"], 5),
     (["--root", ".", "exec", "--lease=L1", "nuclei"], 4),
+    # plan 6, task 11 (A3-T5): `--timeout SECONDS` takes a value as `--lease` does; read as a flag it left the number as the program and the scanner after `--` unread
+    (["exec", "--lease", "L1", "--timeout", "5", "--", "nuclei", "-u", "x"], 6),
+    (["exec", "--timeout", "5", "--lease", "L1", "--", "nuclei"], 6),
+    (["exec", "--lease", "L1", "--timeout", "0", "nuclei", "-u", "x"], 5),
+    (["exec", "--lease", "L1", "--timeout=5", "--", "nuclei"], 5),
+    (["exec", "--lease", "L1", "--with-secrets", "--timeout", "30", "--", "nuclei"], 7),
+    (["--root", ".", "exec", "--timeout", "9", "--lease=L1", "--", "nuclei"], 7),
 )
 # what bash's `exec` can take before the program (`exec [-cl] [-a NAME] [--] COMMAND`): the words `cmd_exec` hands over after the one `--` it drops, and the index of the program in them.
 # remote.py once built `exec <words>`, so `-c nuclei` ran nuclei with an empty environment; it builds `exec -- <words>` now, and the readers read past the options all the same
@@ -440,6 +447,9 @@ class Tools(unittest.TestCase):
             self.assertIsNone(tools._remote_exec_start(args), args)
         for args in ([], ["exec"], ["exec", "--lease", "L1"], ["exec", "--lease", "L1", "--"], ["--root", "exec"], ["status", "exec", "x"], ["execute", "nuclei"], ["EXEC", "nuclei"]):
             self.assertIsNone(tools._remote_exec_start(args), args)
+        for args, start in ((["exec", "--timeout", "nuclei", "-u", "x"], 2), (["exec", "--timeout", "--", "nuclei"], 3), (["exec", "--lease", "L1", "--timeout", "--lease", "L2", "nuclei"], 6),
+                            (["exec", "--timeout", "-5", "nuclei"], 3), (["exec", "--timeout", "\u0665", "nuclei"], 2), (["exec", "--timeout"], None)):
+            self.assertEqual(tools._remote_exec_start(args), start, args)          # a `--timeout` without a number is read as it was: the script refuses it, and the word after it is never skipped
 
     def test_remote_exec_reads_past_the_options_of_exec_to_the_program(self):           # RED at 5df24974/6bd7fa0a: `-c nuclei` named `-c`, and nothing denied the scanner the remote shell runs
         for lead in (["exec", "--lease", "L1", "--"], ["--root", ".", "exec", "--lease", "L1", "--with-secrets", "--"]):

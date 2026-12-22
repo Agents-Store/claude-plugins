@@ -17,6 +17,10 @@ only the backends whose parts are all there.
 `up` checks it, `emulator -accel-check`, memory, disk, the two ports and the installed image, and names every part that is missing. The
 server of the agent is not an emulator machine: use it only when it has KVM, and keep the emulator off the machine that holds other work.
 
+### local-kvm on a lease
+
+A Docker-host lease rented with `lease.py create --purpose docker-host --with-android` is bare metal with KVM, so `local-kvm` can run **on the lease**: the plugin runs there too (`remote.py exec -- python3 {PLUGIN}/skills/mobile-qa/scripts/device.py up --run R --backend local-kvm`), and the run, the guard, the sandbox's loopback ports and the emulator share one machine. `up` forwards the sandbox with `adb reverse` from the run's own `env.json`, so no tunnel and no port on this server is needed. The emulator starts in its own session with no stdin, which is what lets it outlive the one ssh session of an `exec`; that has not been seen on a live Ubuntu 24.04 machine yet. Sizing and the price cap: [leases](../../deep-qa/references/leases.md).
+
 ## remote-kvm
 
 The adb server runs on the host. This machine forwards its own adb port to it with one ssh tunnel, so no adb server may run here: `up`

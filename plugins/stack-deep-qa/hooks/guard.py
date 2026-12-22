@@ -737,8 +737,8 @@ def _pm_bin(words: List[str], i: int, name: str) -> Optional[Tuple[int, bool]]:
 
 
 def _remote_exec_start(args: Sequence[str]) -> Optional[int]:
-    """For the words after `remote.py` (`[--root DIR] exec --lease ID [--with-secrets] [--] COMMAND...`): the index of the first word of COMMAND, or None when the subcommand is not `exec` or
-    no command follows. The word after `--lease` is its value, `--lease=ID` and `--with-secrets` are options, and `--` ends them; without `--` the first word that is no option starts COMMAND, as
+    """For the words after `remote.py` (`[--root DIR] exec --lease ID [--timeout SECONDS] [--with-secrets] [--] COMMAND...`): the index of the first word of COMMAND, or None when the subcommand is not `exec` or
+    no command follows. The word after `--lease` is its value, and so is the word after `--timeout` when it is a number (what is not a number is no value: the script refuses it, and the reader keeps reading from it as before), `--lease=ID`, `--timeout=N` and `--with-secrets` are options, and `--` ends them; without `--` the first word that is no option starts COMMAND, as
     `argparse` takes it for `remote.py`. Any other word that starts with `-` is no option of the script (it refuses it), and is skipped so that what follows is still read. Mirrors `tools._remote_exec_start`."""
     k = 0
     while k < len(args) and (args[k] == "--root" or args[k].startswith("--root=")):
@@ -750,7 +750,7 @@ def _remote_exec_start(args: Sequence[str]) -> Optional[int]:
         word = args[k]
         if word == "--":
             return k + 1 if k + 1 < len(args) else None
-        if word == "--lease":
+        if word == "--lease" or (word == "--timeout" and k + 1 < len(args) and args[k + 1].isascii() and args[k + 1].isdigit()):
             k += 2
         elif word.startswith("-") and len(word) > 1:
             k += 1

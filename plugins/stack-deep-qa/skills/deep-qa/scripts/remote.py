@@ -6,7 +6,9 @@ and the sandbox all run on the lease, so every port stays there.
 
     remote.py push    --lease ID --project DIR [--state]     the project's `git archive HEAD` and the plugin (`git archive HEAD`, or its regular files when installed without git), through `tar | ssh`
     remote.py secrets --lease ID (--names A,B | --env-file F) [--yes]   the named variables of THIS command's environment, or the values of a file in `.deep-qa/env/`, into `secrets.env` (mode 0600) over ssh stdin
-    remote.py exec    --lease ID [--with-secrets] -- CMD...   CMD ({PLUGIN}, {SECRETS} words replaced) in the remote project, stdin closed, every output line cleaned, the exit code passed through
+    remote.py exec    --lease ID [--timeout S] [--with-secrets] -- CMD...   CMD ({PLUGIN}, {SECRETS} words replaced) in the remote project, stdin closed, every output line cleaned, the exit code passed through
+    remote.py put     --lease ID --file LOCAL --to NAME       one small plain file (at most 1 MiB, no credential in it) to `.deep-qa/inputs/NAME` of the remote project
+    remote.py get     --lease ID --path REL [--out NAME]      one file below `.deep-qa/runs/<run>/` or directly in `.deep-qa/inputs/` (at most 64 MiB) into `.deep-qa/remote/<lease>/files/`, bytes unchanged
     remote.py pull    --lease ID --run RUN                    the run folder, into a new folder of the project's `.deep-qa/remote/<lease>`, safely unpacked, its ledger verified
     remote.py status  --lease ID                              the lease record, the remote disk and the count of labelled containers
 
@@ -26,14 +28,18 @@ The remote layout is `~/deep-qa-run/<lease>/{project,plugin,secrets.env}` under 
   `NAME=value` or `NAME='value'`, `#` starts a comment) instead of the environment; the same refusals and the same `--yes` apply, and `--names` and `--env-file` exclude each other.
 - `exec` takes an argument list and quotes every word with `shlex.quote`; it never hands a raw string to the remote shell. The word `{PLUGIN}` inside an argument is replaced by the
   remote plugin's path first (`DEEP_QA_PLUGIN` holds it too); the word `{SECRETS}` is replaced by the absolute path of the lease's `secrets.env` (a path, never a value: for `sandbox.py up --env-file {SECRETS}`,
-  which reads the file itself), and the command is not run (exit 98) when that file is missing. All that the target and the remote machine print is untrusted: each line goes through `termtext.clean`, and one longer than 64 KiB is replaced by a marker line.
+  which reads the file itself), and the command is not run (exit 98) when that file is missing. All that the target and the remote machine print is untrusted: each line goes through `termtext.clean`, and one longer than 64 KiB is replaced by a marker line that says to fetch the file with `get`. The output is masked in the structured mode (`secrets_scrub.scrub(..., structured=True)`): a line that is JSON stays JSON, every string under a secret-sounding key is hidden, and a number in JSON syntax is kept.
+  `--timeout S` (default 3600, `0` = none) runs the command under `timeout -k 30 S` on the machine; this side stops waiting S + 120 s after it; a cut command exits 124 and the last line on standard error says so. A reader that went away (`| head`) ends the command quietly with exit 141. The note about a role's variable that is not set is printed only with `--with-secrets`.
 - `pull` leaves the derived folders of the run out at the source (`DERIVED_FOLDERS`: the web project's `node_modules` is a link to the provisioned install, made by `pw_project.py init`),
   unpacks with explicit member checks (absolute and `..` paths, names twice and the size caps are refused; a link, a device or another entry that is not a plain file or folder is skipped, never
   created), into a new folder that must not exist, and verifies the pulled ledger with the guard's own `ledger.verify`. Its summary names what was left out and what was skipped. A chain that does not verify writes `incomplete.json`
   beside the run and exits 5.
 
+- `put` and `get` move one file each, over the same ssh call. `put` refuses (exit 2) a link, a file over 1 MiB, one under `.deep-qa/env/`, and text that has a live-credential shape or holds a secret value of the project; the content travels on standard input. `get` takes only a path of plain names below `.deep-qa/runs/<run>/`
+  or directly in `.deep-qa/inputs/` (exit 2 otherwise); the machine refuses a link on the path, a folder, a missing file and one over 64 MiB (exit 4). The saved file is not masked again.
+
 Exit codes: 0 ok; 2 bad input or a lease that is refused; 3 `secrets` without `--yes`; 4 a refusal (deleted or expired lease, an unsafe archive) or a failed remote step; 5 unreadable state or a
-ledger that does not verify. `exec` returns the remote command's own code instead (255 is ssh's own failure; 97 and 98 are this script's: no project folder, no `secrets.env`).
+ledger that does not verify. `exec` returns the remote command's own code instead (255 is ssh's own failure; 97 and 98 are this script's: no project folder, no `secrets.env`; 124 a command that `--timeout` stopped; 141 the output's reader went away).
 """
 from __future__ import annotations
 
@@ -55,6 +61,7 @@ import subprocess
 import tarfile
 import tempfile
 import threading
+import time
 import unicodedata
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -98,6 +105,15 @@ PUSH_TIMEOUT_S = 900.0
 PULL_TIMEOUT_S = 1800.0
 SMALL_TIMEOUT_S = 120.0
 LINE_CAP = 64 * 1024                           # `exec` reads its output in lines of at most this many bytes
+DEFAULT_TIMEOUT_S = 3600                       # `exec --timeout`: the limit a command gets unless it names its own (0 = none)
+MAX_TIMEOUT_S = 7 * 24 * 3600
+KILL_AFTER_S = 30                              # the machine's `timeout -k`: the time between the stop signal and the kill
+GRACE_S = 120.0                                # the controller stops waiting this long after the limit (a machine whose `timeout` never fired)
+CUT_CODE = 124                                 # `timeout`'s own exit code for a command it stopped
+MAX_PUT_BYTES = 1024 * 1024                    # `put`: the biggest file that is sent
+MAX_GET_BYTES = 64 * 1024 ** 2                 # `get`: the biggest file that is fetched
+INPUTS_FOLDER = "inputs"                       # `.deep-qa/inputs/` of the remote project: where `put` leaves a file
+FILES_FOLDER = "files"                         # `.deep-qa/remote/<lease>/files/`: where `get` saves a file
 CHUNK = 1024 * 1024
 ERROR_CAP = 64 * 1024                          # of a failed step's standard error, this much is kept
 # Folders the plugin derives on the machine, never results: `pw_project.py init` links `web/project/node_modules` to the provisioned `web-node` install (a link out of the run folder, and an install if
@@ -115,6 +131,11 @@ MAX_ENV_FILES = 50                             # `push --state`: the most files 
 ENV_FOLDER = "env"
 PILOT_ENV = "pilot.env"                        # written by pilot_env.py; reaches the machine only through `secrets --env-file`
 _ENV_FILE_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}", re.ASCII)
+_FILE_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}", re.ASCII)                     # `put --to` and `get --out`: one plain file name
+_GET_PART_RE = re.compile(r"[A-Za-z0-9._][A-Za-z0-9._-]{0,99}", re.ASCII)                    # one component of `get --path`
+MAX_GET_PATH_CHARS = 1000
+# the one line of the plugin's own scripts that says a role's variable is not set: it names variables and holds no value, so `exec` relays it as it is
+_UNSET_NOTE_RE = re.compile(r"secrets_scrub: the scope names (?:\$\{[A-Za-z_][A-Za-z0-9_]{0,63}\}(?:, )?){1,50} but (?:it is|they are) not set: (?:its|their) value is not hidden\n?", re.ASCII)
 # A secret is sourced with `set -a` into the one command that asks for it, so a name that changes how that command runs is a way to run something else (the list is `envfile`'s, shared with
 # `sandbox.py up --env-file`); the key of the lease's own ssh login is refused here too.
 REFUSED_NAME_PREFIXES = envfile.REFUSED_NAME_PREFIXES
@@ -601,18 +622,22 @@ def _word(text: str, plugin: str, secrets: str = "") -> str:
     return shlex.quote(text.replace(PLACEHOLDER, plugin).replace(SECRETS_PLACEHOLDER, secrets))
 
 
-def exec_command(lease_id: str, home: str, argv: Sequence[str], with_secrets: bool) -> str:
-    """The one command line the remote shell gets for `exec`: the plugin's path put into the words that name it, then every word quoted, behind `exec --` so that no word of `argv` is read as an option of `exec`. Nothing of `argv` is ever left for the shell to read."""
+def exec_command(lease_id: str, home: str, argv: Sequence[str], with_secrets: bool, timeout: int = 0) -> str:
+    """The one command line the remote shell gets for `exec`: the plugin's path put into the words that name it, then every word quoted, behind `exec --` so that no word of `argv` is read as an option of `exec`. Nothing of `argv` is ever left for the shell to read.
+    With a `timeout` (seconds) the command runs under `timeout -k KILL_AFTER_S timeout`; without `--with-secrets` the machine's scripts are told not to print the note about a role's variable that is not set (there is no value to hide: none was loaded)."""
     base = "%s/%s" % (home, _base(lease_id))
     plugin = "%s/%s" % (base, PLUGIN)
     parts = ["%s=%s; export %s" % (PLUGIN_VAR, shlex.quote(plugin), PLUGIN_VAR), "cd %s || exit 97" % shlex.quote("%s/%s" % (base, PROJECT))]
+    if not with_secrets:
+        parts.insert(1, "%s=0; export %s" % (secrets_scrub.UNSET_NOTE_ENV, secrets_scrub.UNSET_NOTE_ENV))
     secrets_path = "%s/%s" % (base, SECRETS_FILE)
     secrets = shlex.quote(secrets_path)
     if with_secrets:
         parts.append("[ -r %s ] || exit 98; set -a; . %s; set +a" % (secrets, secrets))
     elif any(SECRETS_PLACEHOLDER in w for w in argv):
         parts.append("[ -r %s ] || exit 98" % secrets)                    # a command that is given the file's path needs the file; its own error would not say which one is missing
-    parts.append("exec -- " + " ".join(_word(w, plugin, secrets_path) for w in argv))      # `--` first: bash's `exec` takes options (`-c`, `-l`, `-a NAME`), and a command word that starts with `-` must never be read as one
+    limit = "timeout -k %d %d " % (KILL_AFTER_S, timeout) if timeout > 0 else ""
+    parts.append("exec -- " + limit + " ".join(_word(w, plugin, secrets_path) for w in argv))      # `--` first: bash's `exec` takes options (`-c`, `-l`, `-a NAME`), and a command word that starts with `-` must never be read as one
     return "; ".join(parts)
 
 
@@ -624,9 +649,11 @@ def _remote_home(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str])
     return home
 
 
-def _pump(pipe: Any, sink: Any, lock: threading.Lock, root: Path, stream: str = "stdout") -> None:
-    """Copy `pipe` to `sink` line by line: each line cleaned of escape sequences and with the project's secret values hidden. A line is cleaned and scrubbed whole: one longer than `LINE_CAP`
-    is never printed in pieces (a value or an escape sequence could straddle the cut), it is read to its end and replaced by one marker line that says how much was dropped."""
+def _pump(pipe: Any, sink: Any, lock: threading.Lock, root: Path, stream: str = "stdout", on_broken: Optional[Callable[[], None]] = None) -> None:
+    """Copy `pipe` to `sink` line by line: each line cleaned of escape sequences and with the project's secret values hidden (`secrets_scrub.scrub(..., structured=True, state=...)`: a line that is JSON is JSON
+    after it, a document printed over many lines is read as one, and every string under a secret-sounding key is hidden). A line is cleaned and scrubbed whole: one longer than `LINE_CAP` is never printed in pieces (a value or an escape sequence could
+    straddle the cut), it is read to its end and replaced by one marker line that says how much was dropped and how to fetch the file. A reader that has gone away (`| head`) ends the copy: `on_broken` is called."""
+    state: List[bool] = []                     # the open brackets of the JSON that was printed so far: a secret-named array that opens on one line is still one on the next
     while True:
         chunk = pipe.readline(LINE_CAP)
         if not chunk:
@@ -640,14 +667,43 @@ def _pump(pipe: Any, sink: Any, lock: threading.Lock, root: Path, stream: str = 
                 dropped += len(more) - (1 if more.endswith(b"\n") else 0)
                 if more.endswith(b"\n"):
                     break
-            text = "[deep-qa: a line of %s longer than %d bytes was dropped: %d bytes]\n" % (stream, LINE_CAP, dropped)
+            text = "[deep-qa: a line of %s longer than %d bytes was dropped: %d bytes; to read the file, fetch it with `remote.py get`]\n" % (stream, LINE_CAP, dropped)
         else:
-            text = secrets_scrub.scrub(termtext.clean(chunk).text, root)
+            text = termtext.clean(chunk).text
+            if _UNSET_NOTE_RE.fullmatch(text) is None:
+                text = secrets_scrub.scrub(text, root, structured=True, state=state)
             if not text.endswith("\n"):
                 text += "\n"
-        with lock:
-            sink.write(text)
-            sink.flush()
+        try:
+            with lock:
+                sink.write(text)
+                sink.flush()
+        except BrokenPipeError:
+            if on_broken is not None:
+                on_broken()
+            return
+
+
+def _silence(stream: Any) -> None:
+    """Point the descriptor of `stream` at /dev/null, so that the flush at the end of the process has nowhere to fail (a reader that closed the pipe)."""
+    try:
+        target = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(target, stream.fileno())
+        finally:
+            os.close(target)
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
+def _timeout_arg(text: str) -> int:
+    try:
+        value = int(text, 10) if re.fullmatch(r"[0-9]{1,12}", text, re.ASCII) else -1
+    except ValueError:
+        value = -1
+    if value < 0 or value > MAX_TIMEOUT_S:
+        raise argparse.ArgumentTypeError("--timeout is a whole number of seconds from 0 (no limit) to %d" % MAX_TIMEOUT_S)
+    return value
 
 
 def cmd_exec(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
@@ -657,18 +713,35 @@ def cmd_exec(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
         words = words[1:]
     if not words:
         raise Stop(2, "exec needs a command after --")
+    limit_s = int(args.timeout)
     home = _remote_home(root, rec, environ)
-    command = exec_command(args.lease, home, words, args.with_secrets)
+    command = exec_command(args.lease, home, words, args.with_secrets, limit_s)
+    started = time.monotonic()
     proc = SPAWN(_argv(root, rec, environ, command), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_ssh_env(environ))
     lock = threading.Lock()
-    pumps = [threading.Thread(target=_pump, args=(proc.stdout, sys.stdout, lock, root, "stdout"), daemon=True),
-             threading.Thread(target=_pump, args=(proc.stderr, sys.stderr, lock, root, "stderr"), daemon=True)]
+    broken = threading.Event()
+
+    def reader_gone() -> None:
+        broken.set()
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+
+    pumps = [threading.Thread(target=_pump, args=(proc.stdout, sys.stdout, lock, root, "stdout", reader_gone), daemon=True),
+             threading.Thread(target=_pump, args=(proc.stderr, sys.stderr, lock, root, "stderr", reader_gone), daemon=True)]
+    abandoned = False
     try:
         for thread in pumps:
             thread.start()
-        code = proc.wait()
+        try:
+            code = proc.wait(timeout=limit_s + GRACE_S if limit_s else None)
+        except subprocess.TimeoutExpired:
+            abandoned = True
+            proc.kill()
+            code = proc.wait()
         for thread in pumps:
-            thread.join()
+            thread.join(10.0 if (abandoned or broken.is_set()) else None)
     except BaseException:
         proc.kill()
         proc.wait()
@@ -676,9 +749,26 @@ def cmd_exec(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
     finally:
         for pipe in (proc.stdout, proc.stderr):
             if pipe is not None:
-                pipe.close()
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+    elapsed = time.monotonic() - started
     code = code if code >= 0 else 128 - code
-    _note(root, rec, {"remote": "exec", "lease": args.lease, "command": plain_text(os.path.basename(words[0].replace(PLACEHOLDER, "")), 60), "words": len(words), "secrets": bool(args.with_secrets), "exit": code})
+    cut = bool(limit_s) and elapsed >= limit_s - 1 and (abandoned or code == CUT_CODE or code == 137)       # `timeout` exits 124 for a command it stopped, 137 when it had to kill it
+    if broken.is_set():
+        code = 141
+        _silence(sys.stdout)
+        _silence(sys.stderr)
+    elif cut:
+        code = CUT_CODE
+        with lock:
+            sys.stderr.write("[deep-qa: the command was stopped after %d s]\n" % limit_s)
+            sys.stderr.flush()
+    detail = {"remote": "exec", "lease": args.lease, "command": plain_text(os.path.basename(words[0].replace(PLACEHOLDER, "")), 60), "words": len(words), "secrets": bool(args.with_secrets), "exit": code}
+    if cut and not broken.is_set():
+        detail["cut"] = True
+    _note(root, rec, detail)
     return code
 
 
@@ -695,9 +785,11 @@ def _ensure_private_dir(path: Path) -> None:
         raise Stop(5, "%s is a link or not a folder" % plain_text(path.name, 60))
 
 
-def _download(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str], command: str, target: Path) -> int:
-    """The standard output of `command` into `target`, at most `MAX_PULL_TOTAL_BYTES` + the archive's own overhead; the size, or Stop 4."""
-    limit = MAX_PULL_TOTAL_BYTES + MAX_PULL_MEMBERS * 1024
+def _download(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str], command: str, target: Path, *, limit: Optional[int] = None, what: str = "fetching the run folder",
+              too_big: Optional[str] = None, explain: Optional[Mapping[int, str]] = None) -> int:
+    """The standard output of `command` into `target`, at most `limit` bytes (default: `MAX_PULL_TOTAL_BYTES` + the archive's own overhead); the size, or Stop 4. `what` names the step in a failure,
+    `too_big` is the refusal for a stream over the limit, and `explain` gives a plain reason for the exit codes the command itself uses."""
+    limit = MAX_PULL_TOTAL_BYTES + MAX_PULL_MEMBERS * 1024 if limit is None else limit
     proc = SPAWN(_argv(root, rec, environ, command), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_ssh_env(environ))
     errors: List[bytes] = []
 
@@ -720,7 +812,7 @@ def _download(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str], co
                 total += len(block)
                 if total > limit:
                     proc.kill()
-                    raise Stop(4, "refused: the run folder on the machine is larger than %d MiB" % (MAX_PULL_TOTAL_BYTES >> 20))
+                    raise Stop(4, too_big or "refused: the run folder on the machine is larger than %d MiB" % (MAX_PULL_TOTAL_BYTES >> 20))
                 handle.write(block)
         code = proc.wait()
         reader.join()
@@ -735,7 +827,9 @@ def _download(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str], co
                 pipe.close()
     if code != 0:
         shown = _remote_text(errors[0] if errors else b"")
-        raise Stop(4, "fetching the run folder failed (exit %d)%s" % (code, ": " + shown if shown else ""))
+        if explain and code in explain:
+            raise Stop(4, "%s failed: %s" % (what, explain[code]))
+        raise Stop(4, "%s failed (exit %d)%s" % (what, code, ": " + shown if shown else ""))
     return total
 
 
@@ -919,6 +1013,104 @@ def _verify(content: Path) -> Dict[str, Any]:
     return {"ok": ok, "entries": entries, "message": message, "bad_seq": bad}
 
 
+# ---------------------------------------------------------------- put and get: one file across
+
+def _file_name(given: str, option: str) -> str:
+    if _FILE_NAME_RE.fullmatch(given or "") is None or given.endswith("."):
+        raise Stop(2, "%s is one plain file name: 1 to 100 letters, digits, dots, underscores or dashes, starting with a letter or a digit" % option)
+    return given
+
+
+def cmd_put(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
+    rec = _lease(root, args.lease)
+    name = _file_name(args.to, "--to")
+    given = os.path.abspath(args.file)
+    resolved = Path(os.path.realpath(os.path.dirname(given))) / os.path.basename(given)
+    env_folder = Path(os.path.realpath(str(root))) / paths.STATE_DIR / ENV_FOLDER
+    if resolved.parent == env_folder or env_folder in resolved.parents:
+        raise Stop(2, "refused: a file of .deep-qa/%s/ holds credentials and never travels in a file" % ENV_FOLDER)
+    try:
+        data = importkit.read_plain(Path(given), MAX_PUT_BYTES)
+    except importkit.Skip:
+        raise Stop(2, "--file is not a plain file of at most %d bytes (a link does not count)" % MAX_PUT_BYTES) from None
+    text = data.decode("utf-8", "replace")
+    label = secrets_scrub.production_shape(text)
+    if label is not None:
+        raise Stop(2, "refused: the file has the shape of a live credential (%s): no production secret goes to a rented machine" % label)
+    if secrets_scrub.scrub_values(text, root) != text:
+        raise Stop(2, "refused: the file holds a secret value of this project (a role's or a target's): a secret value never travels in a file")
+    base = _base(args.lease)
+    command = ("umask 077; cd {b}/{p} || exit 97; if [ -L .deep-qa ] || [ -L .deep-qa/{i} ]; then exit 91; fi; mkdir -p .deep-qa/{i} || exit 1; "
+               "t=$(mktemp .deep-qa/{i}/.put.XXXXXX) || exit 1; if cat > \"$t\" && chmod 600 \"$t\" && mv -f \"$t\" .deep-qa/{i}/{n}; then exit 0; fi; rm -f \"$t\"; exit 1"
+               ).format(b=base, p=PROJECT, i=INPUTS_FOLDER, n=shlex.quote(name))
+    _step(root, rec, environ, command, "putting the file", data=data)
+    shown = {"lease": args.lease, "path": ".deep-qa/%s/%s" % (INPUTS_FOLDER, name), "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+    _note(root, rec, {"remote": "put", "lease": args.lease, "name": name, "bytes": len(data)})
+    _emit(shown)
+    return 0
+
+
+def _get_parts(given: str) -> List[str]:
+    """The components of `--path` of `get`: a file directly in `.deep-qa/inputs/`, or one anywhere below `.deep-qa/runs/<run>/`; anything else (an absolute path, a `..`, an empty component, a name with a character outside the plain set) is Stop 2."""
+    parts = given.split("/") if isinstance(given, str) and 0 < len(given) <= MAX_GET_PATH_CHARS else []
+    if not parts or len(parts) > MAX_DEPTH or any(_GET_PART_RE.fullmatch(p) is None or p in (".", "..") for p in parts):
+        raise Stop(2, "--path is a relative path of plain names (letters, digits, dots, underscores, dashes) without `..`")
+    if parts[:2] == [paths.STATE_DIR, "runs"] and len(parts) >= 4 and paths.RUN_ID_RE.fullmatch(parts[2]) is not None:
+        return parts
+    if parts[:2] == [paths.STATE_DIR, INPUTS_FOLDER] and len(parts) == 3:
+        return parts
+    raise Stop(2, "--path must be a file below .deep-qa/runs/<run>/ or directly in .deep-qa/%s/ of the remote project" % INPUTS_FOLDER)
+
+
+_GET_EXPLAIN = {90: "a link on the path is not followed", 91: "the folder is not there", 92: "it is not a regular file (missing, a folder or a device)",
+                93: "the file is larger than %d MiB" % (MAX_GET_BYTES >> 20), 97: "the remote project folder is not there (run `push` first)"}
+
+
+def _get_command(lease_id: str, parts: Sequence[str]) -> str:
+    checks = []
+    for n in range(1, len(parts)):
+        folder = shlex.quote("/".join(parts[:n]))
+        checks.append("if [ -L {f} ]; then exit 90; fi; if [ ! -d {f} ]; then exit 91; fi;".format(f=folder))
+    target = shlex.quote("/".join(parts))
+    checks.append("if [ -L {t} ]; then exit 90; fi; if [ ! -f {t} ]; then exit 92; fi; if [ \"$(wc -c < {t})\" -gt {m} ]; then exit 93; fi;".format(t=target, m=MAX_GET_BYTES))
+    return "cd {b}/{p} || exit 97; {c} exec head -c {n} -- {t}".format(b=_base(lease_id), p=PROJECT, c=" ".join(checks), n=MAX_GET_BYTES + 1, t=target)
+
+
+def cmd_get(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
+    rec = _lease(root, args.lease)
+    parts = _get_parts(args.path)
+    name = _file_name(args.out if args.out is not None else parts[-1], "--out" if args.out is not None else "the file's own name (give --out)")
+    folder = paths.state_dir(root) / "remote"
+    files = folder / args.lease / FILES_FOLDER
+    for level in (folder, folder / args.lease, files):
+        _ensure_private_dir(level)
+    final = files / name
+    try:
+        if stat.S_ISDIR(os.lstat(str(final)).st_mode):
+            raise Stop(2, "%s is a folder: choose another --out" % name)
+    except FileNotFoundError:
+        pass
+    fd, temp = tempfile.mkstemp(prefix=".get-", dir=str(files))
+    os.close(fd)
+    try:
+        total = _download(root, rec, environ, _get_command(args.lease, parts), Path(temp), limit=MAX_GET_BYTES, what="fetching the file", explain=_GET_EXPLAIN,
+                          too_big="refused: the file on the machine is larger than %d MiB" % (MAX_GET_BYTES >> 20))
+        digest = hashlib.sha256()
+        with open(temp, "rb") as handle:
+            for block in iter(lambda: handle.read(CHUNK), b""):
+                digest.update(block)
+        os.replace(temp, str(final))                         # a link that stood at `final` is replaced by the file, never written through
+    finally:
+        try:
+            os.unlink(temp)                                  # what is left of a failed download; nothing stands there after a rename
+        except FileNotFoundError:
+            pass
+    shown = {"lease": args.lease, "path": os.path.relpath(str(final), str(root)), "bytes": total, "sha256": digest.hexdigest()}
+    _note(root, rec, {"remote": "get", "lease": args.lease, "path": plain_text("/".join(parts), 200), "bytes": total})
+    _emit(shown)
+    return 0
+
+
 # ---------------------------------------------------------------- status
 
 _STATUS_COMMAND = (
@@ -970,7 +1162,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--yes", action="store_true", help="the human's consent to put these values on the rented machine")
     p = add("exec", cmd_exec, "run a command in the remote project (the word {PLUGIN} is the remote plugin's path, {SECRETS} the path of the lease's secrets.env)")
     p.add_argument("--with-secrets", action="store_true", help="load the machine's secrets.env into the command's environment")
+    p.add_argument("--timeout", type=_timeout_arg, default=DEFAULT_TIMEOUT_S, metavar="SECONDS", help="stop the command after this many seconds (default %d; 0 = no limit): it runs under `timeout -k %d`, and a cut command exits %d" % (DEFAULT_TIMEOUT_S, KILL_AFTER_S, CUT_CODE))
     p.add_argument("command", nargs=argparse.REMAINDER, help="-- COMMAND [ARGS...]")
+    p = add("put", cmd_put, "send one small plain file (at most 1 MiB) to .deep-qa/inputs/NAME of the remote project")
+    p.add_argument("--file", required=True, help="the local file: a plain file, not a link, not under .deep-qa/env/, with no secret in it")
+    p.add_argument("--to", required=True, metavar="NAME", help="its one plain file name on the machine")
+    p = add("get", cmd_get, "fetch one file of a run folder or of .deep-qa/inputs/ of the remote project (at most 64 MiB) into .deep-qa/remote/<lease>/files/")
+    p.add_argument("--path", required=True, help="a file below .deep-qa/runs/<run>/ or directly in .deep-qa/inputs/, relative to the remote project")
+    p.add_argument("--out", metavar="NAME", help="the saved file's name (default: the file's own name)")
     p = add("pull", cmd_pull, "fetch a run folder into a new folder of .deep-qa/remote/<lease> and verify its ledger")
     p.add_argument("--run", required=True)
     add("status", cmd_status, "the lease record, the machine's disk and its labelled containers")
@@ -978,7 +1177,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    return cmdkit.run_main(build_parser, argv)
+    with secrets_scrub.unset_note(False):                 # this process holds no role values by design: the note that a variable is not set is the machine's to print, and only with --with-secrets
+        return cmdkit.run_main(build_parser, argv)
 
 
 if __name__ == "__main__":

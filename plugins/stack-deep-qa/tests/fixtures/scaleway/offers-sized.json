@@ -1,0 +1,692 @@
+{
+ "fr-par-2": {
+  "total_count": 8,
+  "offers": [
+   {
+    "id": "offer-sz-4c16g-ssd-fr-par-2",
+    "name": "SZ-4C16G-SSD",
+    "stock": "available",
+    "bandwidth": 1000000000,
+    "max_bandwidth": 1000000000,
+    "commercial_range": "beryllium",
+    "disks": [
+     {
+      "capacity": 1000000000000,
+      "type": "SSD"
+     },
+     {
+      "capacity": 1000000000000,
+      "type": "SSD"
+     }
+    ],
+    "enable": true,
+    "cpus": [
+     {
+      "name": "Demo x86 CPU",
+      "core_count": 4,
+      "thread_count": 8,
+      "frequency": 3000,
+      "benchmark": "1000"
+     }
+    ],
+    "memories": [
+     {
+      "capacity": 16000000000,
+      "type": "DDR4",
+      "frequency": 2400,
+      "is_ecc": true,
+      "ecc_type": "standard"
+     }
+    ],
+    "quota_name": "SZ_4C16G_SSD",
+    "price_per_hour": {
+     "currency_code": "EUR",
+     "units": 0,
+     "nanos": 80000000
+    },
+    "price_per_month": null,
+    "persistent_memories": [],
+    "raid_controllers": [],
+    "incompatible_os_ids": [
+     "os-incompatible-demo-1",
+     "os-incompatible-demo-2"
+    ],
+    "subscription_period": "hourly",
+    "operation_path": "",
+    "fee": {
+     "currency_code": "EUR",
+     "units": 0,
+     "nanos": 0
+    },
+    "options": [
+     {
+      "id": "option-demo-0",
+      "name": "Remote Access",
+      "price": {
+       "currency_code": "EUR",
+       "units": 0,
+       "nanos": 0
+      },
+      "enabled": false,
+      "subscription_period": "hourly",
+      "manageable": true,
+      "os_id": "00000000-0000-0000-0000-000000000000",
+      "remote_access": {},
+      "type": "remote_access"
+     }
+    ],
+    "private_bandwidth": 1000000000,
+    "shared_bandwidth": true,
+    "tags": [
+     "install-system-v2",
+     "cloud-init"
+    ],
+    "gpus": [],
+    "monthly_offer_id": "offer-sz-4c16g-ssd-monthly-fr-par-2",
+    "dual_attach": false,
+    "commitments_available": [],
+    "zone": "fr-par-2"
+   },
+   {
+    "id": "offer-sz-4c8t96g-sata-fr-par-2",
+    "name": "SZ-4C8T96G-SATA",
+    "stock": "available",
+    "bandwidth": 1000000000,
+    "max_bandwidth": 1000000000,
+    "commercial_range": "beryllium",
+    "disks": [
+     {
+      "capacity": 1000000000000,
+      "type": "HDD"
+     },
+     {
+      "capacity": 1000000000000,
+      "type": "HDD"
+     }
+    ],
+    "enable": true,
+    "cpus": [
+     {
+      "name": "Demo x86 CPU",
+      "core_count": 4,
+      "thread_count": 8,
+      "frequency": 3000,
+      "benchmark": "1000"
+     }
+    ],
+    "memories": [
+     {
+      "capacity": 96000000000,
+      "type": "DDR4",
+      "frequency": 2400,
+      "is_ecc": true,
+      "ecc_type": "standard"
+     }
+    ],
+    "quota_name": "SZ_4C8T96G_SATA",
+    "price_per_hour": {
+     "currency_code": "EUR",
+     "units": 0,
+     "nanos": 120000000
+    },
+    "price_per_month": null,
+    "persistent_memories": [],
+    "raid_controllers": [],
+    "incompatible_os_ids": [
+     "os-incompatible-demo-1",
+     "os-incompatible-demo-2"
+    ],
+    "subscription_period": "hourly",
+    "operation_path": "",
+    "fee": {
+     "currency_code": "EUR",
+     "units": 0,
+     "nanos": 0
+    },
+    "options": [
+     {
+      "id": "option-demo-0",
+      "name": "Remote Access",
+      "price": {
+       "currency_code": "EUR",
+       "units": 0,
+       "nanos": 0
+      },
+      "enabled": false,
+      "subscription_period": "hourly",
+      "manageable": true,
+      "os_id": "00000000-0000-0000-0000-000000000000",
+      "remote_access": {},
+      "type": "remote_access"
+     }
+    ],
+    "private_bandwidth": 1000000000,
+    "shared_bandwidth": true,
+    "tags": [
+     "install-system-v2",
+     "cloud-init"
+    ],
+    "gpus": [],
+    "monthly_offer_id": "offer-sz-4c8t96g-sata-monthly-fr-par-2",
+    "dual_attach": false,
+    "commitments_available": [],
+    "zone": "fr-par-2"
+   },
+   {
+    "id": "offer-sz-6c32g-ssd-fr-par-2",
+    "name": "SZ-6C32G-SSD",
+    "stock": "available",
+    "bandwidth": 1000000000,
+    "max_bandwidth": 1000000000,
+    "commercial_range": "beryllium",
+    "disks": [
+     {
+      "capacity": 1000000000000,
+      "type": "SSD"
+     },
+     {
+      "capacity": 1000000000000,
+      "type": "SSD"
+     }
+    ],
+    "enable": true,
+    "cpus": [
+     {
+      "name": "Demo x86 CPU",
+      "core_count": 6,
+      "thread_count": 12,
+      "frequency": 3000,
+      "benchmark": "1000"
+     }
+    ],
+    "memories": [
+     {
+      "capacity": 32000000000,
+      "type": "DDR4",
+      "frequency": 2400,
+      "is_ecc": true,
+      "ecc_type": "standard"
+     }
+    ],
+    "quota_name": "SZ_6C32G_SSD",
+    "price_per_hour": {
+     "currency_code": "EUR",
+     "units": 0,
+     "nanos": 150000000
+    },
+    "price_per_month": null,
+    "persistent_memories": [],
+    "raid_controllers": [],
+    "incompatible_os_ids": [
+     "os-incompatible-demo-1",
+     "os-incompatible-demo-2"
+    ],
+    "subscription_period": "hourly",
+    "operation_path": "",
+    "fee": {
+     "currency_code": "EUR",
+     "units": 0,
+     "nanos": 0
+    },
+    "options": [
+     {
+      "id": "option-demo-0",
+      "name": "Remote Access",
+      "price": {
+       "currency_code": "EUR",
+       "units": 0,
+       "nanos": 0
+      },
+      "enabled": false,
+      "subscription_period": "hourly",
+      "manageable": true,
+      "os_id": "00000000-0000-0000-0000-000000000000",
+      "remote_access": {},
+      "type": "remote_access"
+     }
+    ],
+    "private_bandwidth": 1000000000,
+    "shared_bandwidth": true,
+    "tags": [
+     "install-system-v2",
+     "cloud-init"
+    ],
+    "gpus": [],
+    "monthly_offer_id": "offer-sz-6c32g-ssd-monthly-fr-par-2",
+    "dual_attach": false,
+    "commitments_available": [],
+    "zone": "fr-par-2"
+   },
+   {
+    "id": "offer-sz-8c32g-ssd-fr-par-2",
+    "name": "SZ-8C32G-SSD",
+    "stock": "available",
+    "bandwidth": 1000000000,
+    "max_bandwidth": 1000000000,
+    "commercial_range": "beryllium",
+    "disks": [
+     {
+      "capacity": 1000000000000,
+      "type": "SSD"
+     },
+     {
+      "capacity": 1000000000000,
+      "type": "SSD"
+     }
+    ],
+    "enable": true,
+    "cpus": [
+     {
+      "name": "Demo x86 CPU",
+      "core_count": 8,
+      "thread_count": 16,
+      "frequency": 3000,
+      "benchmark": "1000"
+     }
+    ],
+    "memories": [
+     {
+      "capacity": 32000000000,
+      "type": "DDR4",
+      "frequency": 2400,
+      "is_ecc": true,
+      "ecc_type": "standard"
+     }
+    ],
+    "quota_name": "SZ_8C32G_SSD",
+    "price_per_hour": {
+     "currency_code": "EUR",
+     "units": 0,
+     "nanos": 170000000
+    },
+    "price_per_month": null,
+    "persistent_memories": [],
+    "raid_controllers": [],
+    "incompatible_os_ids": [
+     "os-incompatible-demo-1",
+     "os-incompatible-demo-2"
+    ],
+    "subscription_period": "hourly",
+    "operation_path": "",
+    "fee": {
+     "currency_code": "EUR",
+     "units": 0,
+     "nanos": 0
+    },
+    "options": [
+     {
+      "id": "option-demo-0",
+      "name": "Remote Access",
+      "price": {
+       "currency_code": "EUR",
+       "units": 0,
+       "nanos": 0
+      },
+      "enabled": false,
+      "subscription_period": "hourly",
+      "manageable": true,
+      "os_id": "00000000-0000-0000-0000-000000000000",
+      "remote_access": {},
+      "type": "remote_access"
+     }
+    ],
+    "private_bandwidth": 1000000000,
+    "shared_bandwidth": true,
+    "tags": [
+     "install-system-v2",
+     "cloud-init"
+    ],
+    "gpus": [],
+    "monthly_offer_id": "offer-sz-8c32g-ssd-monthly-fr-par-2",
+    "dual_attach": false,
+    "commitments_available": [],
+    "zone": "fr-par-2"
+   },
+   {
+    "id": "offer-sz-8c64g-nvme-fr-par-2",
+    "name": "SZ-8C64G-NVME",
+    "stock": "available",
+    "bandwidth": 1000000000,
+    "max_bandwidth": 1000000000,
+    "commercial_range": "beryllium",
+    "disks": [
+     {
+      "capacity": 1000000000000,
+      "type": "NVMe"
+     },
+     {
+      "capacity": 1000000000000,
+      "type": "NVMe"
+     }
+    ],
+    "enable": true,
+    "cpus": [
+     {
+      "name": "Demo x86 CPU",
+      "core_count": 8,
+      "thread_count": 16,
+      "frequency": 3000,
+      "benchmark": "1000"
+     }
+    ],
+    "memories": [
+     {
+      "capacity": 64000000000,
+      "type": "DDR4",
+      "frequency": 2400,
+      "is_ecc": true,
+      "ecc_type": "standard"
+     }
+    ],
+    "quota_name": "SZ_8C64G_NVME",
+    "price_per_hour": {
+     "currency_code": "EUR",
+     "units": 0,
+     "nanos": 190000000
+    },
+    "price_per_month": null,
+    "persistent_memories": [],
+    "raid_controllers": [],
+    "incompatible_os_ids": [
+     "os-incompatible-demo-1",
+     "os-incompatible-demo-2"
+    ],
+    "subscription_period": "hourly",
+    "operation_path": "",
+    "fee": {
+     "currency_code": "EUR",
+     "units": 0,
+     "nanos": 0
+    },
+    "options": [
+     {
+      "id": "option-demo-0",
+      "name": "Remote Access",
+      "price": {
+       "currency_code": "EUR",
+       "units": 0,
+       "nanos": 0
+      },
+      "enabled": false,
+      "subscription_period": "hourly",
+      "manageable": true,
+      "os_id": "00000000-0000-0000-0000-000000000000",
+      "remote_access": {},
+      "type": "remote_access"
+     }
+    ],
+    "private_bandwidth": 1000000000,
+    "shared_bandwidth": true,
+    "tags": [
+     "install-system-v2",
+     "cloud-init"
+    ],
+    "gpus": [],
+    "monthly_offer_id": "offer-sz-8c64g-nvme-monthly-fr-par-2",
+    "dual_attach": false,
+    "commitments_available": [],
+    "zone": "fr-par-2"
+   },
+   {
+    "id": "offer-sz-16c64g-nvme-fr-par-2",
+    "name": "SZ-16C64G-NVME",
+    "stock": "available",
+    "bandwidth": 1000000000,
+    "max_bandwidth": 1000000000,
+    "commercial_range": "beryllium",
+    "disks": [
+     {
+      "capacity": 1000000000000,
+      "type": "NVMe"
+     },
+     {
+      "capacity": 1000000000000,
+      "type": "NVMe"
+     }
+    ],
+    "enable": true,
+    "cpus": [
+     {
+      "name": "Demo x86 CPU",
+      "core_count": 16,
+      "thread_count": 32,
+      "frequency": 3000,
+      "benchmark": "1000"
+     }
+    ],
+    "memories": [
+     {
+      "capacity": 64000000000,
+      "type": "DDR4",
+      "frequency": 2400,
+      "is_ecc": true,
+      "ecc_type": "standard"
+     }
+    ],
+    "quota_name": "SZ_16C64G_NVME",
+    "price_per_hour": {
+     "currency_code": "EUR",
+     "units": 0,
+     "nanos": 310000000
+    },
+    "price_per_month": null,
+    "persistent_memories": [],
+    "raid_controllers": [],
+    "incompatible_os_ids": [
+     "os-incompatible-demo-1",
+     "os-incompatible-demo-2"
+    ],
+    "subscription_period": "hourly",
+    "operation_path": "",
+    "fee": {
+     "currency_code": "EUR",
+     "units": 0,
+     "nanos": 0
+    },
+    "options": [
+     {
+      "id": "option-demo-0",
+      "name": "Remote Access",
+      "price": {
+       "currency_code": "EUR",
+       "units": 0,
+       "nanos": 0
+      },
+      "enabled": false,
+      "subscription_period": "hourly",
+      "manageable": true,
+      "os_id": "00000000-0000-0000-0000-000000000000",
+      "remote_access": {},
+      "type": "remote_access"
+     }
+    ],
+    "private_bandwidth": 1000000000,
+    "shared_bandwidth": true,
+    "tags": [
+     "install-system-v2",
+     "cloud-init"
+    ],
+    "gpus": [],
+    "monthly_offer_id": "offer-sz-16c64g-nvme-monthly-fr-par-2",
+    "dual_attach": false,
+    "commitments_available": [],
+    "zone": "fr-par-2"
+   },
+   {
+    "id": "offer-sz-arm-8c32g-fr-par-2",
+    "name": "SZ-ARM-8C32G",
+    "stock": "available",
+    "bandwidth": 1000000000,
+    "max_bandwidth": 1000000000,
+    "commercial_range": "beryllium",
+    "disks": [
+     {
+      "capacity": 1000000000000,
+      "type": "SSD"
+     },
+     {
+      "capacity": 1000000000000,
+      "type": "SSD"
+     }
+    ],
+    "enable": true,
+    "cpus": [
+     {
+      "name": "Demo ARM CPU",
+      "core_count": 8,
+      "thread_count": 8,
+      "frequency": 3000,
+      "benchmark": "1000"
+     }
+    ],
+    "memories": [
+     {
+      "capacity": 32000000000,
+      "type": "DDR4",
+      "frequency": 2400,
+      "is_ecc": true,
+      "ecc_type": "standard"
+     }
+    ],
+    "quota_name": "SZ_ARM_8C32G",
+    "price_per_hour": {
+     "currency_code": "EUR",
+     "units": 0,
+     "nanos": 50000000
+    },
+    "price_per_month": null,
+    "persistent_memories": [],
+    "raid_controllers": [],
+    "incompatible_os_ids": [
+     "os-incompatible-demo-1",
+     "os-incompatible-demo-2"
+    ],
+    "subscription_period": "hourly",
+    "operation_path": "",
+    "fee": {
+     "currency_code": "EUR",
+     "units": 0,
+     "nanos": 0
+    },
+    "options": [
+     {
+      "id": "option-demo-0",
+      "name": "Remote Access",
+      "price": {
+       "currency_code": "EUR",
+       "units": 0,
+       "nanos": 0
+      },
+      "enabled": false,
+      "subscription_period": "hourly",
+      "manageable": true,
+      "os_id": "00000000-0000-0000-0000-000000000000",
+      "remote_access": {},
+      "type": "remote_access"
+     }
+    ],
+    "private_bandwidth": 1000000000,
+    "shared_bandwidth": true,
+    "tags": [
+     "arm64",
+     "install-system-v2"
+    ],
+    "gpus": [],
+    "monthly_offer_id": "offer-sz-arm-8c32g-monthly-fr-par-2",
+    "dual_attach": false,
+    "commitments_available": [],
+    "zone": "fr-par-2"
+   },
+   {
+    "id": "offer-sz-gpu-8c64g-fr-par-2",
+    "name": "SZ-GPU-8C64G",
+    "stock": "available",
+    "bandwidth": 1000000000,
+    "max_bandwidth": 1000000000,
+    "commercial_range": "beryllium",
+    "disks": [
+     {
+      "capacity": 1000000000000,
+      "type": "NVMe"
+     },
+     {
+      "capacity": 1000000000000,
+      "type": "NVMe"
+     }
+    ],
+    "enable": true,
+    "cpus": [
+     {
+      "name": "Demo x86 CPU",
+      "core_count": 8,
+      "thread_count": 16,
+      "frequency": 3000,
+      "benchmark": "1000"
+     }
+    ],
+    "memories": [
+     {
+      "capacity": 64000000000,
+      "type": "DDR4",
+      "frequency": 2400,
+      "is_ecc": true,
+      "ecc_type": "standard"
+     }
+    ],
+    "quota_name": "SZ_GPU_8C64G",
+    "price_per_hour": {
+     "currency_code": "EUR",
+     "units": 0,
+     "nanos": 40000000
+    },
+    "price_per_month": null,
+    "persistent_memories": [],
+    "raid_controllers": [],
+    "incompatible_os_ids": [
+     "os-incompatible-demo-1",
+     "os-incompatible-demo-2"
+    ],
+    "subscription_period": "hourly",
+    "operation_path": "",
+    "fee": {
+     "currency_code": "EUR",
+     "units": 0,
+     "nanos": 0
+    },
+    "options": [
+     {
+      "id": "option-demo-0",
+      "name": "Remote Access",
+      "price": {
+       "currency_code": "EUR",
+       "units": 0,
+       "nanos": 0
+      },
+      "enabled": false,
+      "subscription_period": "hourly",
+      "manageable": true,
+      "os_id": "00000000-0000-0000-0000-000000000000",
+      "remote_access": {},
+      "type": "remote_access"
+     }
+    ],
+    "private_bandwidth": 1000000000,
+    "shared_bandwidth": true,
+    "tags": [
+     "install-system-v2",
+     "cloud-init"
+    ],
+    "gpus": [
+     {
+      "name": "Demo GPU",
+      "vram": 24000000000
+     }
+    ],
+    "monthly_offer_id": "offer-sz-gpu-8c64g-monthly-fr-par-2",
+    "dual_attach": false,
+    "commitments_available": [],
+    "zone": "fr-par-2"
+   }
+  ]
+ }
+}
