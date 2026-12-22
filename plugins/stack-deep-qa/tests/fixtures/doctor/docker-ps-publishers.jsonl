@@ -1,0 +1,2 @@
+{"Names": "qa-20261217-100000-abcd-pub", "Labels": "deep-qa.run=20261217-100000-abcd,deep-qa.tool=publisher", "Ports": "@LOOP@:@PORT@->18000/tcp, @LOOP@:@PORT2@->18001/tcp"}
+{"Names": "qa-20261217-100000-abcd-fwd", "Labels": "deep-qa.run=20261217-100000-abcd,deep-qa.tool=forwarder", "Ports": ""}

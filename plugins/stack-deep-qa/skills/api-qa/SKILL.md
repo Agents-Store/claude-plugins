@@ -241,8 +241,8 @@ python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/remote.py" get --lease "$LEASE" 
 
 | Script | 0 | 2 | 3 | 4 | 5 | 125 |
 |---|---|---|---|---|---|---|
-| `api_cmd.py` | the tool ran (its own exit code is in the printed JSON) | usage, bad role or file, bad `--target` | the guard asks for an approval | no route to the target (not a sandbox port, the guard does not allow the host, an IP literal), a tool with no proxy option for a staging host, tool or image missing, a refused Hurl file, a login the app refused or answered with no usable token (the status is named, nothing is stored), the egress proxy did not start, another heavy scanner (`schemathesis` or `cats`) holds the run, `cats` given a drafted skeleton | bad state | the guard refused to start |
-| `api_results.py candidates` | written | usage, folder outside `api/` | | | no input could be read | |
+| `api_cmd.py` | the tool ran (its own exit code is in the printed JSON) | usage, bad role or file, bad `--target` | the guard asks for an approval | no route to the target (not a sandbox port, the guard does not allow the host, an IP literal), a tool with no proxy option for a staging host, tool or image missing, a refused Hurl file, a login the app refused or answered with no usable token (the status is named, nothing is stored), the egress proxy did not start, another heavy scanner (`schemathesis` or `cats`) holds the run, `cats` given a drafted skeleton, `cats` that exited non-zero and wrote no report (the message names the first failing log line) | bad state | the guard refused to start |
+| `api_results.py candidates` | written | usage, folder outside `api/` | | | no input could be read (for `--tool cats`: and no file is written) | |
 | `api_results.py replay` | printed | usage, a candidate that cannot be replayed safely | | | | |
 | `role_matrix.py` | built, recorded, shown, run, checked | usage, no cell, a base or role that cannot be used | | a failed reset, a missing image, a write check off the sandbox | a damaged matrix | the guard's code for a cell (124-127) |
 

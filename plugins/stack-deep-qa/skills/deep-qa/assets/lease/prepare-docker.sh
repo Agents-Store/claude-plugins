@@ -36,6 +36,7 @@ NODE_SHA256_X64='dde10a3a9dc4b3a942ecd0aef322dd9ed3ad869eebe7988cfba8101efd6ea93
 NODE_SHA256_ARM64='b6f6681e3560e4d61ffbcd6686e25640624276f4b6b28015647bbeee0fb9a5a8'
 NODE_HOME="/usr/local/lib/nodejs"
 NODE_BIN="/usr/local/bin"
+MARKER_FILE="/usr/local/lib/qa-docker-host"
 
 fail() {
   printf 'prepare-docker: %s\n' "$*" >&2
@@ -189,5 +190,8 @@ unexpected="$(printf '%s\n' "$listeners" | awk '
   $6 ~ /"systemd-resolve"/ && $4 ~ /^127\.0\.0\.5[34](%lo)?:53$/ { next }
   { print $4, ($6 == "" ? "(no process)" : $6) }')"
 [ -z "$unexpected" ] || fail "something other than sshd listens on a network address: $unexpected"
+
+# ---- the marker that tells the plugin's tool installer this machine is a prepared Docker host: only there does it install the browser's libraries through apt
+printf 'docker-host\n' | sudo -n tee "$MARKER_FILE" >/dev/null
 
 printf 'docker engine %s, compose %s, %s, node %s, npm %s, ssh the only open port; docker is ready\n' "$server" "$compose" "$(python3 -V)" "${NODE_VERSION}" "$npm_version"

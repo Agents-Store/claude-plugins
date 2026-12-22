@@ -3372,3 +3372,294 @@ class DockerEngineEntry(unittest.TestCase):
         self.assertIn("docker-engine", learnings)
         self.assertIn("download.docker.com", learnings)
         self.assertRegex((PLUGIN / "README.md").read_text(encoding="utf-8"), r"(?m)^\|\s*`docker-engine`[^|]*\|[^|]*\|\s*Apache-2\.0\s*\|")
+
+
+class Prerequisites(unittest.TestCase):
+    """Plan 6, task 11, T7: a pin may declare `requires: ["node"]` (the Node tools run on the pinned `node`). `status` shows such a tool as `blocked: node missing` instead of `installed`, and
+    `install --tool inspector` installs the pinned `node` first."""
+
+    NODE_TOOLS = ("inspector", "conformance", "mcp-proxy")
+
+    def setUp(self):
+        self.env = make_env(self)
+        for stream in ("stdout", "stderr"):
+            patcher = mock.patch("sys." + stream, io.StringIO())
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def npm(self, calls=None):
+        def run(argv, *, env=None, cwd=None, timeout=600.0):
+            if calls is not None:
+                calls.append(list(argv))
+            fake_npm_ci(cwd, LOCK["tools"][Path(cwd).parent.name])
+            return 0, "", ""
+        return run
+
+    def node_is(self, installed):
+        real = provision._file_state
+
+        def state(name, entry, lock, environ):
+            return (installed, "installed" if installed else "not installed") if name == "node" else real(name, entry, lock, environ)
+        return mock.patch.object(provision, "_file_state", state)
+
+    def test_the_node_tools_declare_the_pinned_node(self):
+        for tool in self.NODE_TOOLS:
+            self.assertEqual(LOCK["tools"][tool]["requires"], ["node"], tool)
+        for tool in ("tma-node", "web-node", "ast-grep", "hurl"):
+            self.assertNotIn("requires", LOCK["tools"][tool], tool)                                                        # only the tools that run on the pinned node declare it
+        self.assertEqual(LOCK["tools"]["playwright-chromium"]["requires"], "web-node")                                    # the browser keeps its own, older meaning: the npm tool whose `playwright` installs it
+
+    def test_status_marks_a_tool_blocked_when_its_required_node_is_missing(self):
+        self.assertEqual(provision.install("inspector", LOCK, self.env, self.npm(), True), 0)             # `install` itself does not pull the prerequisite: the CLI does (below)
+        with self.node_is(False):
+            rows = {r["name"]: r for r in provision.status(LOCK, self.env, lambda *a, **k: (0, "", ""))}
+        row = rows["inspector"]
+        self.assertFalse(row["installed"])
+        self.assertEqual((row["blocked"], row["detail"], row["requires"]), ("node missing", "blocked: node missing", ["node"]))
+        self.assertNotIn("blocked", rows["hurl"])                                                          # a tool with no `requires` has no new key
+        self.assertNotIn("requires", rows["hurl"])
+        self.assertFalse(rows["conformance"]["installed"])                                                  # never installed: plainly missing, and it says what it needs
+        self.assertNotIn("blocked", rows["conformance"])
+        self.assertIn("node", rows["conformance"]["detail"])
+        out = io.StringIO()
+        with self.node_is(False), mock.patch("sys.stdout", out):
+            self.assertEqual(provision.main(["status", "--surface", "mcp"], environ=self.env), 0)
+        line = [l for l in out.getvalue().splitlines() if l.startswith("inspector")][0]
+        self.assertIn("blocked", line)
+        self.assertIn("node missing", line)
+        self.assertNotIn(" installed ", line)
+        with self.node_is(True):
+            rows = {r["name"]: r for r in provision.status(LOCK, self.env, lambda *a, **k: (0, "", ""))}
+        self.assertTrue(rows["inspector"]["installed"])
+        self.assertNotIn("blocked", rows["inspector"])
+        self.assertEqual(rows["inspector"]["requires"], ["node"])
+
+    def spy(self, results=None):
+        order, real = [], provision.install
+
+        def install(name, lock, environ, runner, yes, packages=None):
+            order.append(name)
+            if results is not None and name in results:
+                return results[name]
+            return real(name, lock, environ, runner, yes, packages)
+        return order, mock.patch.object(provision, "install", install)
+
+    def test_install_inspector_installs_node_first(self):
+        order, spy = self.spy({"node": 0})
+        calls = []
+        with self.node_is(False), spy, mock.patch.object(provision, "RUNNER", self.npm(calls)):
+            self.assertEqual(provision.main(["install", "--tool", "inspector", "--yes"], environ=self.env), 0)
+        self.assertEqual(order, ["node", "inspector"])
+        self.assertEqual([c[:2] for c in calls], [["npm", "ci"]])
+        self.assertTrue(provision.bin_path("inspector", "mcp-inspector", LOCK, self.env).is_file())
+
+    def test_install_leaves_node_alone_when_it_is_there_and_stops_when_it_fails(self):
+        order, spy = self.spy()
+        with self.node_is(True), spy, mock.patch.object(provision, "RUNNER", self.npm()):
+            self.assertEqual(provision.main(["install", "--tool", "conformance", "--yes"], environ=self.env), 0)
+        self.assertEqual(order, ["conformance"])
+        order, spy = self.spy({"node": 4})
+        calls = []
+        with self.node_is(False), spy, mock.patch.object(provision, "RUNNER", self.npm(calls)):
+            self.assertEqual(provision.main(["install", "--tool", "mcp-proxy", "--yes"], environ=self.env), 4)
+        self.assertEqual((order, calls), (["node"], []))                                                   # the tool itself is not installed on top of a prerequisite that failed
+
+    def test_without_yes_the_plan_names_the_prerequisite_and_installs_nothing(self):
+        out = io.StringIO()
+        calls = []
+        with self.node_is(False), mock.patch("sys.stdout", out), mock.patch.object(provision, "RUNNER", self.npm(calls)):
+            self.assertEqual(provision.main(["install", "--tool", "inspector"], environ=self.env), 3)
+        self.assertIn("node", out.getvalue())
+        self.assertIn("first", out.getvalue())
+        self.assertEqual(calls, [])
+
+    def lock_with(self, tool, value):
+        lock = copy.deepcopy(provision.load_lock())
+        lock["tools"][tool]["requires"] = value
+        return lock
+
+    def test_a_damaged_requires_is_refused(self):
+        bad = {"a string": "node", "an empty list": [], "an unknown tool": ["nodejs"], "itself": ["inspector"], "twice": ["node", "node"], "a number": [3],
+               "a docker image": ["hurl"]}
+        for label, value in bad.items():
+            with self.subTest(label):
+                path = make_project(self, {"lock.json": json.dumps(self.lock_with("inspector", value))}) / "lock.json"
+                with self.assertRaises(provision.IntegrityError):
+                    provision.load_lock(path)
+        cycle = self.lock_with("inspector", ["conformance"])
+        cycle["tools"]["conformance"]["requires"] = ["inspector"]
+        path = make_project(self, {"lock.json": json.dumps(cycle)}) / "lock.json"
+        with self.assertRaises(provision.IntegrityError):
+            provision.load_lock(path)
+        good = make_project(self, {"lock.json": json.dumps(self.lock_with("inspector", ["node"]))}) / "lock.json"
+        self.assertEqual(provision.load_lock(good)["tools"]["inspector"]["requires"], ["node"])
+
+
+class BrowserLibraries(unittest.TestCase):
+    """Plan 6, task 11, T7 (pilot gaps 38 and 70): on a Docker-host lease `install --tool playwright-chromium` also installs the pinned Ubuntu libraries Chromium links against (their names
+    differ by series; the lock entry carries one list per series and an unknown series is refused). Everything here uses a fake runner and a fake os-release: no package is installed."""
+
+    APT_PREFIX = ["sudo", "-n", "env", "DEBIAN_FRONTEND=noninteractive", "NEEDRESTART_MODE=a", "LC_ALL=C", "apt-get", "-o", "DPkg::Lock::Timeout=300"]
+
+    def setUp(self):
+        self.tools_dir = make_project(self, {})
+        self.scratch = make_project(self, {})
+        self.env = {"DEEP_QA_TOOLS_DIR": str(self.tools_dir)}
+        for stream in ("stdout", "stderr"):
+            patcher = mock.patch("sys." + stream, io.StringIO())
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.calls = []
+
+    def host(self, series="noble", marker=True, os_id="ubuntu"):
+        (self.scratch / "os-release").write_text("ID=%s\nVERSION_CODENAME=%s\n" % (os_id, series))
+        if marker:
+            (self.scratch / "docker-host").write_text("docker-host\n")
+        return dict(self.env, DEEP_QA_OS_RELEASE=str(self.scratch / "os-release"),
+                    DEEP_QA_DOCKER_HOST_MARKER=str(self.scratch / ("docker-host" if marker else "no-such-marker")))
+
+    def runner(self, apt_exit=0):
+        def run(argv, *, env=None, cwd=None, timeout=600.0):
+            self.calls.append(list(argv))
+            if argv[:2] == ["npm", "ci"]:
+                for pkg, version in LOCK["tools"]["web-node"]["packages"].items():
+                    target = Path(cwd) / "node_modules" / pkg
+                    target.mkdir(parents=True, exist_ok=True)
+                    (target / "package.json").write_text(json.dumps({"name": pkg, "version": version}))
+                (Path(cwd) / "node_modules" / ".bin").mkdir(parents=True, exist_ok=True)
+                (Path(cwd) / "node_modules" / ".bin" / "playwright").write_text("")
+            elif "apt-get" in argv:
+                return (apt_exit, "", "E: unable to locate package") if apt_exit else (0, "", "")
+            elif argv[-2:] == ["install", "chromium"]:
+                (Path(env["PLAYWRIGHT_BROWSERS_PATH"]) / "chromium-1").mkdir(parents=True, exist_ok=True)
+            return 0, "", ""
+        return run
+
+    def install(self, environ, *words, apt_exit=0, node=True):
+        runner = self.runner(apt_exit)
+        if node:
+            with mock.patch.object(provision, "RUNNER", runner):
+                provision.main(["install", "--tool", "web-node", "--yes"], environ=environ)
+        self.calls.clear()
+        with mock.patch.object(provision, "RUNNER", runner):
+            return provision.main(["install", "--tool", "playwright-chromium", *words], environ=environ)
+
+    def apt_calls(self):
+        return [c for c in self.calls if "apt-get" in c]
+
+    def test_the_lock_carries_one_list_of_libraries_per_series(self):
+        libs = LOCK["tools"]["playwright-chromium"]["apt"]
+        self.assertEqual(sorted(libs), ["jammy", "noble"])
+        for series, names in libs.items():
+            self.assertEqual(names, sorted(set(names)), series)
+            self.assertTrue(all(re.fullmatch(r"[a-z0-9][a-z0-9+.\-]*", n) for n in names), series)
+        self.assertIn("libnss3", libs["noble"])
+        self.assertIn("libasound2t64", libs["noble"])                          # Ubuntu 24.04 renamed it ...
+        self.assertIn("libasound2", libs["jammy"])                             # ... and 22.04 still has the old name
+        self.assertNotIn("libasound2", libs["noble"])
+
+    def test_a_damaged_library_list_is_refused(self):
+        bad = {"an empty list": {"noble": []}, "not a list": {"noble": "libnss3"}, "a flag as a name": {"noble": ["--allow-unauthenticated"]},
+               "a shell word": {"noble": ["libnss3;rm"]}, "a repeat": {"noble": ["libnss3", "libnss3"]}, "a bad series": {"No ble": ["libnss3"]}, "no series": {}, "a string": "libnss3"}
+        for label, value in bad.items():
+            with self.subTest(label):
+                lock = copy.deepcopy(provision.load_lock())
+                lock["tools"]["playwright-chromium"]["apt"] = value
+                path = make_project(self, {"lock.json": json.dumps(lock)}) / "lock.json"
+                with self.assertRaises(provision.IntegrityError):
+                    provision.load_lock(path)
+
+    def test_chromium_install_adds_the_libraries_of_the_leases_series_and_refuses_an_unknown_series(self):
+        libs = LOCK["tools"]["playwright-chromium"]["apt"]
+        for series in ("noble", "jammy"):
+            with self.subTest(series):
+                self.tools_dir = make_project(self, {})
+                self.calls.clear()
+                env = self.host(series)
+                env["DEEP_QA_TOOLS_DIR"] = str(self.tools_dir)
+                self.assertEqual(self.install(env, "--yes"), 0)
+                updates = [c for c in self.apt_calls() if c[len(self.APT_PREFIX)] == "update"]
+                installs = [c for c in self.apt_calls() if c[len(self.APT_PREFIX)] == "install"]
+                self.assertEqual((len(updates), len(installs)), (1, 1))
+                self.assertEqual(installs[0][:len(self.APT_PREFIX)], self.APT_PREFIX)
+                self.assertEqual(installs[0][len(self.APT_PREFIX):len(self.APT_PREFIX) + 4], ["install", "-y", "-qq", "--no-install-recommends"])
+                self.assertEqual(installs[0][len(self.APT_PREFIX) + 4:], libs[series])           # exactly the pinned list of the series, nothing else
+                order = [("apt" if "apt-get" in c else "playwright" if c[-2:] == ["install", "chromium"] else "other") for c in self.calls]
+                self.assertEqual([o for o in order if o != "other"], ["apt", "apt", "playwright"])   # the libraries first, then the browser
+        # a series the lock has no list for: refused with exit 2, before anything runs, with or without --yes
+        for series, os_id in (("focal", "ubuntu"), ("noble", "debian"), ("", "ubuntu")):
+            with self.subTest(series=series, os_id=os_id):
+                self.tools_dir = make_project(self, {})
+                env = self.host(series, os_id=os_id)
+                env["DEEP_QA_TOOLS_DIR"] = str(self.tools_dir)
+                self.assertEqual(self.install(env, "--yes"), 2)
+                self.assertEqual(self.calls, [])
+                self.assertFalse(any(self.tools_dir.glob("playwright-chromium/*")))
+                self.assertEqual(self.install(env), 2)
+        text = sys.stderr.getvalue()
+        self.assertIn("noble", text)                                                                 # the message names the series it does support
+        self.assertIn("jammy", text)
+
+    def test_a_machine_that_is_not_a_docker_host_gets_no_apt_call(self):
+        env = self.host("focal", marker=False)                                 # this server, a Mac: the marker `prepare` writes is not there, so no series check and no apt
+        self.assertEqual(self.install(env, "--yes"), 0)
+        self.assertEqual(self.apt_calls(), [])
+        self.assertTrue(any(c[-2:] == ["install", "chromium"] for c in self.calls))
+
+    def test_the_libraries_come_even_when_the_browser_is_already_there(self):
+        env = self.host("noble", marker=False)
+        self.assertEqual(self.install(env, "--yes"), 0)                        # a browser installed before the machine was prepared
+        env = self.host("noble")
+        self.calls.clear()
+        with mock.patch.object(provision, "RUNNER", self.runner()):
+            self.assertEqual(provision.main(["install", "--tool", "playwright-chromium", "--yes"], environ=env), 0)
+        self.assertEqual(len(self.apt_calls()), 2)
+        self.assertFalse(any(c[-2:] == ["install", "chromium"] for c in self.calls))
+
+    def test_without_yes_the_plan_names_the_libraries_and_runs_nothing(self):
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out):
+            self.assertEqual(self.install(self.host("noble")), 3)
+        self.assertEqual(self.calls, [])
+        self.assertIn("libnss3", out.getvalue())
+        self.assertIn("noble", out.getvalue())
+
+    def test_a_failed_apt_stops_the_install_with_exit_4_and_no_browser(self):
+        self.assertEqual(self.install(self.host("noble"), "--yes", apt_exit=100), 4)
+        self.assertFalse(any(c[-2:] == ["install", "chromium"] for c in self.calls))
+        self.assertIn("libraries", sys.stderr.getvalue())
+
+    def test_web_node_missing_on_a_docker_host_is_exit_4_with_no_call(self):
+        self.assertEqual(self.install(self.host("noble"), "--yes", node=False), 4)
+        self.assertEqual(self.calls, [])
+
+    def test_a_held_package_lists_lock_is_waited_for_and_any_other_update_failure_is_not(self):
+        env = self.host("noble")
+        updates, sleeps = [], []
+        base = self.runner()
+
+        def run(argv, *, env=None, cwd=None, timeout=600.0):
+            if "apt-get" in argv and "update" in argv:
+                updates.append(list(argv))
+                if len(updates) < 3:
+                    return 100, "", "E: Could not get lock on the package lists. It is held by process 812"
+            return base(argv, env=env, cwd=cwd, timeout=timeout)
+        with mock.patch.object(provision, "RUNNER", run):
+            provision.main(["install", "--tool", "web-node", "--yes"], environ=env)
+            with mock.patch.object(provision, "SLEEP", sleeps.append):
+                self.assertEqual(provision.main(["install", "--tool", "playwright-chromium", "--yes"], environ=env), 0)
+        self.assertEqual((len(updates), sleeps), (3, [provision.APT_WAIT, provision.APT_WAIT]))
+        updates.clear()
+        sleeps.clear()
+        env = self.host("jammy", marker=True)
+        env["DEEP_QA_TOOLS_DIR"] = str(make_project(self, {}))
+
+        def broken(argv, *, env=None, cwd=None, timeout=600.0):
+            if "apt-get" in argv and "update" in argv:
+                updates.append(1)
+                return 100, "", "E: Failed to fetch http://archive.example.test/ubuntu/dists/jammy/InRelease  Temporary failure resolving"
+            return base(argv, env=env, cwd=cwd, timeout=timeout)
+        with mock.patch.object(provision, "RUNNER", broken), mock.patch.object(provision, "SLEEP", sleeps.append):
+            provision.main(["install", "--tool", "web-node", "--yes"], environ=env)
+            self.assertEqual(provision.main(["install", "--tool", "playwright-chromium", "--yes"], environ=env), 4)
+        self.assertEqual((len(updates), sleeps), (1, []))

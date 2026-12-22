@@ -6,7 +6,7 @@
 |---|---|---|
 | `local-kvm` | an emulator on this machine | KVM, the pinned SDK, Maestro and the pinned JDK, free ports 5554 and 5555 |
 | `remote-kvm` | an emulator on a host reached over ssh | the pinned adb (the platform-tools alone) and Maestro, no adb server, a host (below) |
-| `mac-ssh` | an iOS simulator on a Mac reached over ssh | ssh and a Mac (`DEEP_QA_MAC_SSH` or a Mac lease): no adb, no Maestro here; Xcode, the pinned Maestro and JDK on the Mac ([ios-mac.md](ios-mac.md)) |
+| `mac-ssh` | an iOS simulator on a Mac reached over ssh | ssh and a Mac (`DEEP_QA_MAC_SSH` or a Mac lease): no adb, no Maestro here; Xcode, the pinned Maestro and JDK on the Mac ([ios-mac.md](ios-mac.md)); with `--sandbox-lease` the Mac dials the sandbox on a Docker-host lease itself, so this machine opens no tunnel and no socket |
 
 Run `doctor.py` first: its rows `adb`, `android_sdk`, `aapt2`, `maestro`, `kvm` and `kvm_adb` say what is missing, and the `android` capability lists
 only the backends whose parts are all there.
@@ -14,12 +14,14 @@ only the backends whose parts are all there.
 ## local-kvm
 
 `/dev/kvm` must be readable and writable for the user that runs the emulator (on Ubuntu: the group `kvm`; add the user and log in again).
-`up` checks it, `emulator -accel-check`, memory, disk, the two ports and the installed image, and names every part that is missing. The
+`up` checks the CPU's virtualization flag, `/dev/kvm`, `emulator -accel-check`, memory, disk, the two ports and the installed image, and names every part that is missing. The
 server of the agent is not an emulator machine: use it only when it has KVM, and keep the emulator off the machine that holds other work.
+
+**`device.py preflight --backend local-kvm [--api N]`** runs exactly those checks and starts nothing (no emulator, no adb server, no AVD, no run needed): it prints `ok`, or exits 4 with every missing part on one line, so a machine that cannot run the emulator is known in seconds, before the SDK download. The first part it names is the CPU: a CPU with neither `vmx` (Intel) nor `svm` (AMD) in the `flags` line of `/proc/cpuinfo` cannot run the emulator, and the message says that instead of leaving the emulator to fail. Off Linux, or where the flags are not read (an Arm machine lists `Features`), that part is not applicable and nothing is claimed. `doctor.py` says the same in its `kvm` row.
 
 ### local-kvm on a lease
 
-A Docker-host lease rented with `lease.py create --purpose docker-host --with-android` is bare metal with KVM, so `local-kvm` can run **on the lease**: the plugin runs there too (`remote.py exec -- python3 {PLUGIN}/skills/mobile-qa/scripts/device.py up --run R --backend local-kvm`), and the run, the guard, the sandbox's loopback ports and the emulator share one machine. `up` forwards the sandbox with `adb reverse` from the run's own `env.json`, so no tunnel and no port on this server is needed. The emulator starts in its own session with no stdin, which is what lets it outlive the one ssh session of an `exec`; that has not been seen on a live Ubuntu 24.04 machine yet. Sizing and the price cap: [leases](../../deep-qa/references/leases.md).
+A Docker-host lease rented with `lease.py create --purpose docker-host --with-android` is bare metal with KVM, so `local-kvm` can run **on the lease**: the plugin runs there too (`remote.py exec -- python3 {PLUGIN}/skills/mobile-qa/scripts/device.py up --run R --backend local-kvm`), and the run, the guard, the sandbox's loopback ports and the emulator share one machine. `up` forwards the sandbox with `adb reverse` from the run's own `env.json`, so no tunnel and no port on this server is needed. The emulator starts in its own session with no stdin, which is what lets it outlive the one ssh session of an `exec`; that has not been seen on a live Ubuntu 24.04 machine yet. `device.py status` of a `local-kvm` device prints `emulator_alive`: `true` while the recorded `emulator_pid` is a process of the same user whose command line is our emulator (`-avd deepqa`), `false` when it is gone or is another program (no signal is sent), beside the `adb_state` that `adb get-state` gives (`unknown` when the emulator is gone). A device on `remote-kvm` has no such field: its process is on the host. Sizing and the price cap: [leases](../../deep-qa/references/leases.md).
 
 ## remote-kvm
 

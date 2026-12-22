@@ -24,6 +24,7 @@ import sys
 sys.dont_write_bytecode = True
 
 import os
+import platform
 import re
 import shlex
 import shutil
@@ -152,6 +153,9 @@ CLOCK: Callable[[], float] = time.monotonic
 PROC_ROOT: Path = Path("/proc")
 HOST_FACTS: Callable[[Path], Tuple[Optional[float], float]] = _host_facts
 KVM_DEVICE = "/dev/kvm"
+CPUINFO_PATH = Path("/proc/cpuinfo")                  # the CPU flags `virtualization` reads
+SYSTEM: Callable[[], str] = platform.system
+VIRTUALIZATION_FLAGS = ("vmx", "svm")                 # Intel VT-x and AMD-V: the emulator's acceleration (`-accel on`) needs one of them in the machine's own flags
 
 
 def run(argv: Sequence[str], env: Mapping[str, str], timeout: float, input: Optional[str] = None) -> Tuple[int, str, str]:
@@ -225,6 +229,23 @@ def check_adb(lock: dict, env: Mapping[str, str]) -> None:
 
 # ---------------------------------------------------------------- local preflight
 
+def virtualization() -> str:
+    """The CPU's virtualization flag from the `flags` line of `/proc/cpuinfo`: `vmx` or `svm` when one is there, `missing` when the flags are read and neither is, and `n/a` off Linux, or when the
+    file or its `flags` line is not there to read (an Arm machine lists `Features`): then nothing is known, and no problem is named."""
+    if SYSTEM() != "Linux":
+        return "n/a"
+    try:
+        text = Path(CPUINFO_PATH).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return "n/a"
+    for line in text.splitlines():
+        key, _sep, value = line.partition(":")
+        if key.strip() == "flags":
+            words = set(value.split())
+            return next((flag for flag in VIRTUALIZATION_FLAGS if flag in words), "missing")
+    return "n/a"
+
+
 def image_dir(api: int, lock: dict, environ: Mapping[str, str]) -> Path:
     entry, package = IMAGE_PACKAGES[api]
     return provision.sdk_package_dir(entry, package, lock, environ)
@@ -233,6 +254,8 @@ def image_dir(api: int, lock: dict, environ: Mapping[str, str]) -> Path:
 def local_preflight(api: int, lock: dict, environ: Mapping[str, str], env: Mapping[str, str], root: Path) -> None:
     """Everything `local-kvm` needs, checked before anything starts; Stop 4 names every part that is missing (never a value)."""
     problems: List[str] = []
+    if virtualization() == "missing":
+        problems.append("no `vmx`/`svm` flag in /proc/cpuinfo: this CPU cannot run the emulator (delete this machine and pick another offer)")
     if not os.access(KVM_DEVICE, os.R_OK | os.W_OK):
         problems.append("/dev/kvm is not readable and writable for this user (add the user to the group kvm and log in again)")
     code, _out, _err = run(["emulator", "-accel-check"], env, 60.0)
@@ -602,6 +625,19 @@ def process_state(pid: int, check: Callable[[Sequence[str]], bool]) -> str:
     if words is None:
         return "gone"
     return "ours" if check(words) else "foreign"
+
+
+def process_owned(pid: int) -> bool:
+    """Whether `PROC_ROOT/<pid>` belongs to the user that runs this script (a process of another user is never one this plugin started)."""
+    try:
+        return os.stat(str(Path(PROC_ROOT) / str(int(pid)))).st_uid == os.geteuid()
+    except (OSError, ValueError):
+        return False
+
+
+def emulator_alive(pid: Optional[int]) -> bool:
+    """Whether the recorded emulator process is still there: a process of this user whose command line is our emulator's (`is_our_emulator`). No signal is sent."""
+    return pid is not None and process_state(pid, is_our_emulator) == "ours" and process_owned(pid)
 
 
 def stop_process(pid: int, check: Callable[[Sequence[str]], bool]) -> bool:

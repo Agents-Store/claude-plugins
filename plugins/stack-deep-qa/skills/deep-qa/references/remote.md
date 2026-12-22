@@ -8,7 +8,7 @@ Every ssh call is built by `lease.ssh_argv` and the copy by `lease.PUSH`: the le
 
 The steps RS1 to RS6 of the orchestrator ([SKILL.md](../SKILL.md), "Remote session") are: rent (`lease.py create --purpose docker-host`, the price and the owner's yes first), prepare, `push` and `secrets`, the Run steps through `exec`, `pull`, then `lease.py delete` and `lease.py sweep`. The sandbox of a remote run is started, stopped and reset by `exec` ON the machine (`sandbox.py up`, `down` and `reset` through `exec`, never locally), and so is every scanner, inside the guard's `run` wrapper there.
 
-The doctor reads the session back without changing anything: `docker_host` (a Docker host can be rented when the Scaleway keys and `DEEP_QA_SSH_KEY` are set, and any open Docker-host lease is named by id) and `no_open_port` (no container labelled `deep-qa.*` publishes a port, no ssh forward of this plugin runs (no `ssh -L` process built with the `sshopts` option set), no publisher record of a local run is open). A run pulled into `.deep-qa/remote/` is not a record of this machine.
+The doctor reads the session back without changing anything: `docker_host` (a Docker host can be rented when the Scaleway keys and `DEEP_QA_SSH_KEY` are set, and any open Docker-host lease is named by id) and `no_open_port` (no container labelled `deep-qa.*` publishes a port, no ssh forward of this plugin runs (no `ssh -L` process built with the `sshopts` option set), no publisher record of a local run is open). A publisher that is bound to loopback only (the run's own `qa-<run>-pub`, published as `127.x.x.x:PORT`) is `ok` and the row says so; any other bind (all interfaces, a bare port, an address of the machine) stays a warning. A run pulled into `.deep-qa/remote/` is not a record of this machine.
 
 ## Commands
 
@@ -23,6 +23,10 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/remote.py" exec --lease "$LEASE" --timeout 
 python3 "${CLAUDE_SKILL_DIR}/scripts/remote.py" put --lease "$LEASE" --file api/openapi.json --to openapi.json
 python3 "${CLAUDE_SKILL_DIR}/scripts/remote.py" get --lease "$LEASE" --path ".deep-qa/runs/$REMOTE_RUN/api/served.json" --out served.json
 python3 "${CLAUDE_SKILL_DIR}/scripts/remote.py" status --lease "$LEASE"
+python3 "${CLAUDE_SKILL_DIR}/scripts/remote.py" prepare-android --lease "$LEASE"
+python3 "${CLAUDE_SKILL_DIR}/scripts/remote.py" exec --lease "$LEASE" -- python3 {PLUGIN}/skills/mobile-qa/scripts/device.py up --run "$REMOTE_RUN" --backend local-kvm
+python3 "${CLAUDE_SKILL_DIR}/scripts/remote.py" authorize-hop --lease "$LEASE" --run "$REMOTE_RUN" --ports 41001,41002 < "$HOP_PUBLIC_KEY_FILE"
+python3 "${CLAUDE_SKILL_DIR}/scripts/remote.py" revoke-hop --lease "$LEASE" --run "$REMOTE_RUN"
 python3 "${CLAUDE_SKILL_DIR}/scripts/remote.py" pull --lease "$LEASE" --run "$REMOTE_RUN"
 ```
 
@@ -30,11 +34,34 @@ Every subcommand takes `--lease ID` and refuses a lease that is not in this proj
 
 ## One lease for the server half and Android
 
-A Docker host rented with `lease.py create --purpose docker-host --with-android --max-hourly-eur 0.2` (sizing and cap: [leases](leases.md)) is bare metal with KVM, so one machine serves a project's server half (the sandbox's Docker containers) and its Android emulator. `remote.py` accepts the record as it is (`purpose` `docker-host`, `engine` `ssh`; `android` is extra), and nothing in it checks that the machine has no emulator.
+A Docker host rented with `lease.py create --purpose docker-host --with-android --max-hourly-eur 0.2` (sizing and cap: [leases](leases.md)) is bare metal with KVM, so one machine serves a project's server half (the sandbox's Docker containers) and its Android emulator. `remote.py` accepts the record as it is (`purpose` `docker-host`, `engine` `ssh`; `android` is extra).
 
-- **Everything runs on the lease.** The emulator is started by `device.py up --backend local-kvm` through `remote.py exec` (`-- python3 {PLUGIN}/skills/mobile-qa/scripts/device.py up --run "$REMOTE_RUN" --backend local-kvm`): the run, the guard and its ledger, the sandbox's loopback ports and the emulator are on one machine and `adb reverse` reaches the sandbox over its loopback. No tunnel, no port on this server, no change to how `device.py up` works.
-- **Evidence comes back with `pull`.** Preparing the Android parts on the lease (the emulator libraries and the `kvm` group, the pinned Android tools) is the job of the plugin's own command after `push`; a by-hand `apt` line never belongs in a run plan.
-- **Unverified until the first live session:** the emulator surviving the end of an `exec` session on Ubuntu 24.04, the free disk of the chosen offer, and the memory of a machine that also runs the sandbox.
+**The order on the lease:** `push` (the plugin must be on the machine) → `secrets` (the human's yes) → `prepare-android` → `exec ... device.py up --backend local-kvm` → the Run steps → `pull` → `lease.py delete`. `prepare-android` comes after `push` because it runs the plugin's own scripts from the copy there, and before the first `device.py up` because the emulator needs what it installs.
+
+- **Everything runs on the lease.** The emulator is started by `device.py up --backend local-kvm` through `remote.py exec` (`-- python3 {PLUGIN}/skills/mobile-qa/scripts/device.py up --run "$REMOTE_RUN" --backend local-kvm`): the run, the guard and its ledger, the sandbox's loopback ports and the emulator are on one machine and `adb reverse` reaches the sandbox over its loopback. No tunnel, no port on this server, no change to how `device.py up` works. The emulator is started detached (its own session, no standard input), so it outlives the `exec` that started it; if a login ever ends it, `device.py status` prints `emulator_alive: false` (the recorded process of this user is gone, or is not our emulator) and an `adb_state` of `unknown` (see [backends](../../mobile-qa/references/backends.md)).
+- **Evidence comes back with `pull`.** Preparing the Android parts on the lease is `prepare-android`; a by-hand `apt` line never belongs in a run plan.
+- **Unverified until the first live session:** the emulator surviving the end of an `exec` session on Ubuntu 24.04, the free disk of the chosen offer (the 40 GB floor is a guess), and the memory of a machine that also runs the sandbox.
+
+## `prepare-android`
+
+`remote.py prepare-android --lease ID` prepares the Android parts of a Docker host that was created with `--with-android`, from the plugin copy that `push` left on it. It takes no `--yes`: the human agreed at `lease.py create --yes`, which showed the price and the Android SDK licence plan.
+
+- **Refused first (exit 4, nothing run):** a record without `android: true`; a record whose licence plan was not shown, or whose `licence_sha256` is not the lock's (the test of `lease.py prepare --surface android`); a machine that does not hold the plugin (`push` first).
+- **The steps**, each one ssh command under `timeout`, in this order, and the first failure stops the rest:
+  1. `prepare-linux.sh`, the emulator's libraries and the `kvm` group (30 minutes). It can be run again: what is installed is left alone. It stops before any install when the home disk has less than 40 GB free.
+  2. In a **new** ssh session (the group is seen only by a session that starts after the script): `/dev/kvm` is readable and writable, the CPU flags hold `vmx` or `svm`, and the home disk has 40 GB free (`MIN_FREE_GB`). A machine that fails this stops here, before any download: `this machine has no usable virtualization: delete it and pick another offer`.
+  3. `provision.py install --tool T --yes` for each pinned tool of the android surface, in the order of `tools.lock.json` (60 minutes each). `--yes` is only on these installs.
+  4. `device.py preflight --backend local-kvm`, the emulator's own checks (CPU flag, `/dev/kvm`, acceleration, ports, memory, disk, the system image). It starts nothing.
+- **A failed step never deletes the machine.** It names the step and its exit code, shows what the step said (the machine's address and login hidden, the project's secret values hidden), exits 4 and says the machine is not deleted and its deadline stays armed. Deleting it (`lease.py delete`) or fixing the cause and running the command again is the controller's choice.
+- **The summary** (`deep-qa/remote-android-prepared@1`) and the run's ledger note hold the names of the tools, `kvm: rw` and `accel: ok`: no address, no login. It is printed through the structural scrub, so it stays valid JSON.
+
+## `authorize-hop` and `revoke-hop`
+
+These two serve an iOS simulator on a rented Mac that must reach a sandbox running on a Docker-host lease (`device.py up --backend mac-ssh --sandbox-lease`, [ios-mac](../../mobile-qa/references/ios-mac.md)). The Mac dials the lease with a key it made itself; this machine opens no tunnel, no socket and no port.
+
+- `authorize-hop --lease ID --run RUN --ports P,P` reads ONE `ssh-ed25519` public key from standard input (never from an argument) and adds one marker-tagged, restricted line to the login's `~/.ssh/authorized_keys`: the key's local forwards go to the named loopback ports only, and it has no pty, agent, X11 or command (the command is `/bin/false`); it may still request remote (`-R`) forwards, which sshd keeps on the machine's loopback (`GatewayPorts no`), and the machine is deleted after the session. What the line allows and when it goes is in [leases](leases.md). Input that is not exactly one such key (an RSA key, a line with options, two lines, a second word of comment) is exit 2 before any ssh call; so is a port that run's sandbox on the machine does not publish (read there with `sandbox.py ports --run RUN --json`). An older line with the same marker (`deepqa-hop-<run>-<lease>`) is replaced, every other line stays as it is.
+- `revoke-hop --lease ID --run RUN` removes the line that ends in that marker and nothing else; a second call finds nothing and still exits 0. The line also dies with the machine.
+- Neither is a consent step. The summary (`deep-qa/remote-hop@1`) and the ledger note name the lease, the run and the ports, never the key, the address or the login.
 
 ## The layout on the machine
 
@@ -109,7 +136,7 @@ Prints the lease record (without its address), the machine's free and total disk
 
 ## Exit codes
 
-0 ok; 2 bad input or a lease that is refused (a `--timeout` that is not a number of seconds, a `put` of a file that holds a credential or is not a plain small file, a `get` of a path that is not below a run folder or `inputs/`); 3 `secrets` without `--yes`; 4 a refusal (a deleted or expired lease, an unsafe archive, a link or a file over 64 MiB for `get`) or a failed remote step; 5 unreadable state or a ledger that does not verify. `exec` returns the remote command's code instead, except **124** (stopped by `--timeout`) and **141** (the reader of the output went away).
+0 ok; 2 bad input or a lease that is refused (a `--timeout` that is not a number of seconds, a `put` of a file that holds a credential or is not a plain small file, a `get` of a path that is not below a run folder or `inputs/`); 3 `secrets` without `--yes`; 4 a refusal (a deleted or expired lease, an unsafe archive, a link or a file over 64 MiB for `get`) or a failed remote step (`prepare-android` also: a lease without `--with-android`, a stale licence plan, the plugin not pushed, a machine without virtualization or free disk; `authorize-hop` and `revoke-hop` also: a run whose sandbox publishes no port on the machine, an ssh call that failed); 2 for `authorize-hop` also: input that is not one ed25519 key, bad ports, a port the sandbox does not publish; 5 unreadable state or a ledger that does not verify. `exec` returns the remote command's code instead, except **124** (stopped by `--timeout`) and **141** (the reader of the output went away).
 
 ## Not covered
 

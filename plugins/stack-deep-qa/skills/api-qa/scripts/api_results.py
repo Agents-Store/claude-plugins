@@ -1561,9 +1561,11 @@ def cmd_candidates(args: argparse.Namespace) -> int:
         result = candidates(args.tool, folder, run_dir=run_dir)
     except ValueError as exc:
         raise Exit(2, str(exc))
-    out.parent.mkdir(parents=True, exist_ok=True)
-    write_json_atomic(out, result)
-    summary = {"out": str(out), "candidates": len(result["candidates"]), "skipped": result["skipped"], "files": result["files"],
+    unread = result["files"] == 0 and args.tool == "cats"    # CATS failed before it wrote a report: an empty candidates file would read as a clean run
+    if not unread:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        write_json_atomic(out, result)
+    summary = {"out": None if unread else str(out), "candidates": len(result["candidates"]), "skipped": result["skipped"], "files": result["files"],
                "over_limit": result["over_limit"]}
     summary.update({key: result[key] for key in ("spec", "answers", "coverage", "unmapped_checks", "declared_5xx", "openapi_document") if key in result})
     sys.stdout.write(json.dumps(summary) + "\n")

@@ -95,7 +95,7 @@ Checks
   java              missing  java not found
   docker            missing  docker not found
   compose           missing  docker not found
-  uv                warn     uv not found, the Python scanners and Schemathesis need it; mitmproxy needs Python 3.12 (uv fetches it, else run provision.py with python3.12)
+  uv                warn     uv not found: mitmproxy, mitmproxy2swagger, mobsfscan install with it (mitmproxy needs Python 3.12; uv fetches it, else run provision.py with python3.12)
   tools             warn     18 of 18 provisioned tools not installed: web-node, playwright-chromium, ast-grep, mitmproxy2swagger, schemathesis, noir, osv-scanner, syft, trivy, zizmor and 8 more (provision.py install; DEEP_QA_TOOLS_DIR unset)
   gateway_isolation missing  docker not found
   zap               missing  docker not found
@@ -114,6 +114,8 @@ Checks
   kvm               missing  KVM not present
   disk              ok       245 GB free
   memory            ok       24.1 GB available
+  browser_libs      ok       playwright-chromium is not installed here: no browser, so no library to check
+  cpu_features      ok       the CPU has avx2, bmi1, bmi2, fma: CATS can run
   mac_ssh           missing  DEEP_QA_MAC_SSH not set
   kvm_ssh           missing  DEEP_QA_KVM_SSH not set
   scaleway          missing  keys not set

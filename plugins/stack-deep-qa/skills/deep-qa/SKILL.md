@@ -50,8 +50,8 @@ check, reading code. Any step that needs the network names `qa_guard.py check` o
 python3 "${CLAUDE_SKILL_DIR}/scripts/doctor.py" --save --format text
 ```
 
-It also checks Docker Compose (2.24.4 or newer, for the sandbox), `uv` (the Python scanners and Schemathesis
-run through it), Node (22.12 or newer, 24 recommended) and which pinned tools `provision.py` has installed. Tell
+It also checks Docker Compose (2.24.4 or newer, for the sandbox), `uv` (the Python scanners and mitmproxy
+install through it; Schemathesis does not need it), Node (22.12 or newer, 24 recommended) and which pinned tools `provision.py` has installed. Two rows name what a fresh Docker host or a small machine lacks: `browser_libs` (`ldd` on the installed Chromium names any shared library it cannot find) and `cpu_features` (when CATS is in the plan, a CPU without AVX2, BMI1, BMI2 or FMA, which CATS needs; "not applicable" off x86). Tell
 the human what cannot be checked from this machine and why (no emulator backend, no Mac, no Docker, a surface
 skill that is not installed, a tool that is not provisioned yet). Whatever cannot run becomes a skipped task with its reason
 and an explained row in the report, never a silent gap. Install nothing heavy (Android SDK, Xcode

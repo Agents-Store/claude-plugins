@@ -26,6 +26,10 @@ Inventory first, then the static reads, then the probes, then conformance. Nothi
 | 9 candidates | `mcp_results.py candidates` | none | what the calls and the suite left, as `MCP-` candidates |
 | 10 down | `mcp_cmd.py down` | none | removes the run's containers by label |
 
+## What it needs installed
+
+The Inspector, the conformance suite and the bridge run on the pinned `node`, a tool of its own in the lock (not the `node` of the machine): each of the three declares `requires: ["node"]`. `provision.py install --tool inspector` (or `conformance`, `mcp-proxy`) installs the pinned `node` first when it is missing, and `provision.py status` shows an installed Inspector as `blocked: node missing` while it is not there. A command that stops with exit 4 on a missing piece names the one to install (`provision.py install --tool node` when the node is the missing one); installing needs the human's yes as every install does.
+
 ## Paths and rules
 
 `${CLAUDE_SKILL_DIR}` is the folder of this file; other agents substitute its path. Run every script with `python3`. The examples write the run id as `"$RUN"`. One run keeps its MCP files in

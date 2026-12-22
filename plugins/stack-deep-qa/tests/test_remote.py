@@ -7,6 +7,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -77,7 +78,7 @@ class RemoteBase(unittest.TestCase):
     def setUpClass(cls):
         cls._tmp = tempfile.TemporaryDirectory()
         folder = Path(cls._tmp.name) / "plugin"
-        for sub in ("skills/qa-guard", "skills/deep-qa/scripts"):
+        for sub in ("skills/qa-guard", "skills/deep-qa/scripts", "skills/deep-qa/assets/lease", "skills/mobile-qa/scripts"):
             shutil.copytree(str(PLUGIN / sub), str(folder / sub), ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "evals"))
         (folder / "README.md").write_text("demo plugin\n")
         git(folder, "init", "-q")
@@ -1531,10 +1532,10 @@ class SecretsPlaceholder(ExecOptions):
 
 
 class Lease(RemoteBase):
-    COMMANDS = (("push", "--project"), ("secrets", "--names"), ("exec", None), ("pull", "--run"), ("status", None))
+    COMMANDS = (("push", "--project"), ("secrets", "--names"), ("exec", None), ("pull", "--run"), ("status", None), ("prepare-android", None))
 
     def argv(self, name, lease_id):
-        extra = {"push": ["--project", str(self.root)], "secrets": ["--names", "DEMO_TOKEN", "--yes"], "exec": ["--", "true"], "pull": ["--run", self.run_id], "status": []}[name]
+        extra = {"push": ["--project", str(self.root)], "secrets": ["--names", "DEMO_TOKEN", "--yes"], "exec": ["--", "true"], "pull": ["--run", self.run_id], "status": [], "prepare-android": []}[name]
         return [name, "--lease", lease_id, *extra]
 
     def assertRefused(self, code, **changes):
@@ -1619,6 +1620,317 @@ class Status(RemoteBase):
         with mock.patch.object(RemoteBase, "remote_env", lambda s: {**original(s), "PATH": "%s:%s" % (fake, os.environ.get("PATH", ""))}):
             shown = json.loads(self.remote("status", "--lease", LEASE).stdout)
         self.assertEqual(shown["containers"], {"run": 2, "tool": 0})
+
+
+@unittest.skipIf(shutil.which("bash") is None, "bash is needed")
+class LibrariesScript(unittest.TestCase):
+    """`assets/lease/prepare-linux.sh` on a fake machine: stand-ins for `sudo`, `apt-get`, `dpkg-query`, `getent`, `groupadd`, `usermod` and `df` that keep their state in a temp folder and log every call."""
+    SCRIPT = PLUGIN / "skills/deep-qa/assets/lease/prepare-linux.sh"
+    FREE_OK_KB = 40 * 1024 * 1024
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.folder = Path(self.tmp.name)
+        self.bin, self.state, self.home = self.folder / "bin", self.folder / "state", self.folder / "home"
+        for folder in (self.bin, self.state, self.home):
+            folder.mkdir()
+        self.log = self.folder / "calls.log"
+        self.log.write_text("")
+        fakes = {
+            "sudo": 'if [ "$1" = "-n" ]; then shift; fi\nexec "$@"\n',
+            "apt-get": 'echo "apt-get $*" >> "$FAKE_LOG"\nif [ "$1" = "install" ]; then for w in "$@"; do case "$w" in -*|install) ;; *) echo "$w" >> "$FAKE_STATE/installed";; esac; done; fi\n',
+            "dpkg-query": 'for w in "$@"; do pkg="$w"; done\nif grep -qx "$pkg" "$FAKE_STATE/installed" 2>/dev/null; then printf "install ok installed"; else printf "unknown ok not-installed"; exit 1; fi\n',
+            "getent": 'if [ -f "$FAKE_STATE/group" ]; then echo "kvm:x:993:$(paste -sd, "$FAKE_STATE/members" 2>/dev/null)"; else exit 2; fi\n',
+            "groupadd": 'echo "groupadd $*" >> "$FAKE_LOG"\n: > "$FAKE_STATE/group"\n',
+            "usermod": 'echo "usermod $*" >> "$FAKE_LOG"\nfor w in "$@"; do user="$w"; done\necho "$user" >> "$FAKE_STATE/members"\n',
+            "df": 'echo "Filesystem 1024-blocks Used Available Capacity Mounted on"\necho "/dev/demo 999999999 1 ${FAKE_FREE_KB} 1% /"\n',
+        }
+        for name, body in fakes.items():
+            path = self.bin / name
+            path.write_text("#!/bin/sh\n" + body)
+            path.chmod(0o755)
+
+    def run_script(self, free_kb=None):
+        env = {"PATH": "%s:/usr/bin:/bin" % self.bin, "HOME": str(self.home), "FAKE_LOG": str(self.log), "FAKE_STATE": str(self.state),
+               "FAKE_FREE_KB": str(self.FREE_OK_KB * 3 if free_kb is None else free_kb), "LANG": "C"}
+        return subprocess.run(["bash", str(self.SCRIPT)], env=env, capture_output=True, text=True, cwd=str(self.folder))
+
+    def calls(self):
+        return [line for line in self.log.read_text().splitlines() if line]
+
+    def test_the_libraries_script_is_idempotent_when_run_twice(self):
+        first = self.run_script()
+        self.assertEqual(first.returncode, 0, first.stderr)
+        calls = self.calls()
+        self.assertEqual([c.split()[0] for c in calls], ["apt-get", "apt-get", "groupadd", "usermod"], calls)
+        self.assertEqual(calls[0], "apt-get update -qq")
+        install = calls[1].split()
+        for package in ("libx11-xcb1", "libxcb-cursor0", "libasound2t64", "libgl1", "libegl1", "unzip", "python3-venv"):
+            self.assertIn(package, install)
+        self.assertTrue(calls[3].startswith("usermod -aG kvm "), calls[3])
+        self.log.write_text("")
+        second = self.run_script()
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertEqual(self.calls(), [], "a second run changes nothing: no apt-get, no groupadd, no usermod")
+
+    def test_a_package_that_is_missing_is_the_only_one_installed_on_a_rerun(self):
+        self.assertEqual(self.run_script().returncode, 0)
+        lines = (self.state / "installed").read_text().splitlines()
+        (self.state / "installed").write_text("\n".join(line for line in lines if line != "libnss3") + "\n")
+        self.log.write_text("")
+        self.assertEqual(self.run_script().returncode, 0)
+        calls = self.calls()
+        self.assertEqual([c.split()[:2] for c in calls], [["apt-get", "update"], ["apt-get", "install"]], calls)
+        self.assertEqual(calls[1].split()[-1], "libnss3")
+        self.assertNotIn("libgl1", calls[1].split())
+
+    def test_the_libraries_script_stops_on_a_small_disk_before_installing_anything(self):
+        done = self.run_script(free_kb=self.FREE_OK_KB - 1)
+        self.assertEqual(done.returncode, 20, done.stderr)
+        self.assertIn("40 GB", done.stderr)
+        self.assertIn("free", done.stderr)
+        self.assertEqual(self.calls(), [], "no package, no group")
+        self.assertEqual(self.run_script(free_kb=self.FREE_OK_KB).returncode, 0)                      # exactly the floor is enough
+
+    def test_remote_py_and_the_script_ask_for_the_same_floor(self):
+        self.assertEqual(remote.MIN_FREE_GB, 40)
+        self.assertIn("MIN_FREE_GB=40", self.SCRIPT.read_text(encoding="utf-8"))
+
+
+class FakeProc:
+    """What `remote.SPAWN` returns for one ssh call of the fake machine."""
+
+    def __init__(self, code, out=b"", err=b""):
+        self.returncode, self._out, self._err = code, out, err
+
+    def communicate(self, data=None, timeout=None):
+        return self._out, self._err
+
+    def kill(self):
+        pass
+
+    def wait(self, timeout=None):
+        return self.returncode
+
+
+class PrepareAndroid(RemoteBase):
+    """`remote.py prepare-android`: a fake machine that records every ssh command and answers by step. Step B (the virtualization check) can run for real against a fake `/proc/cpuinfo`, a fake `/dev/kvm`
+    and a floor the test sets. No ssh process starts and nothing is installed."""
+    LOCK = lease.load_lock()
+    TOOLS = lease.prepare_tools(LOCK, "android")
+    SDK_SHA = LOCK["tools"]["android-sdk"]["licence_sha256"]
+    ADDRESS, LOGIN = "203.0.113.9", "ubuntu"
+    FIXTURES = FIXTURES / "android"
+
+    def setUp(self):
+        super().setUp()
+        self.set_lease(android=True, licence_plan_shown=True, licence_sha256=self.SDK_SHA)
+        self.commands = []
+        self.replies = {}                                   # step key -> (code, stdout, stderr)
+        self.real_kvm_check = False
+        self.device_file = self.home / "fake-kvm"
+        self.device_file.write_text("")
+        patchers = [mock.patch.object(remote, "SPAWN", self.machine), mock.patch.object(remote, "KVM_DEVICE", str(self.device_file)),
+                    mock.patch.object(remote, "CPUINFO_PATH", str(self.FIXTURES / "cpuinfo-vmx.txt")),
+                    mock.patch.object(lease, "OPENER", self.no_cloud), mock.patch.object(lease, "RUNNER", self.no_cloud)]
+        for patcher in patchers:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        for name in ("delete_lease", "delete_or_shout"):
+            patcher = mock.patch.object(lease, name, self.no_cloud)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def no_cloud(*_args, **_kwargs):
+        raise AssertionError("prepare-android reached the provider or tried to delete the machine")
+
+    def step_of(self, command):
+        words = shlex.split(command)
+        if command.startswith("test -f"):
+            return "check"
+        if "provision.py" in command:
+            return "install:" + words[words.index("--tool") + 1]
+        if "prepare-linux.sh" in command:
+            return "libraries"
+        if "device.py" in command:
+            return "preflight"
+        return "kvm"
+
+    def machine(self, argv, **kwargs):
+        self.spawns.append(list(argv))
+        command = argv[-1]
+        self.commands.append(command)
+        key = self.step_of(command)
+        if key in self.replies:
+            code, out, err = self.replies[key]
+            return FakeProc(code, out, err)
+        if key == "kvm" and self.real_kvm_check:
+            done = subprocess.run(["/bin/bash", "-c", command], cwd=str(self.home), env=self.remote_env(), capture_output=True)
+            return FakeProc(done.returncode, done.stdout, done.stderr)
+        return FakeProc(0, b"ok\n" if key == "preflight" else b"", b"")
+
+    def run_prepare(self, *extra):
+        return self.remote("prepare-android", "--lease", LEASE, *extra)
+
+    def written_text(self):
+        text = []
+        for path in (self.root / ".deep-qa" / "runs").rglob("*"):                         # the run's own files; the lease record holds the address by design
+            if path.is_file():
+                text.append(path.read_bytes().decode("utf-8", "replace"))
+        return "\n".join(text)
+
+    def notes(self):
+        return [e["detail"] for e in ledger.read(self.root / ".deep-qa/runs" / self.run_id / "ledger.jsonl") if e["event"] == "note"]
+
+    def test_prepare_android_refuses_a_lease_without_android_true_or_with_a_stale_licence_hash_and_runs_nothing(self):
+        for changes, needle in (({"android": None}, "--with-android"), ({"android": False}, "--with-android"), ({"android": "yes"}, "--with-android"),
+                                ({"licence_plan_shown": None}, "licence"), ({"licence_plan_shown": False}, "licence"), ({"licence_sha256": None}, "licence"),
+                                ({"licence_sha256": "0" * 64}, "licence"), ({"licence_sha256": ""}, "licence")):
+            self.set_lease(android=True, licence_plan_shown=True, licence_sha256=self.SDK_SHA)
+            self.set_lease(**changes)
+            done = self.run_prepare()
+            self.assertEqual(done.returncode, 4, (changes, done.stderr))
+            self.assertIn(needle, done.stderr, changes)
+            self.assertEqual(done.stdout, "")
+            self.assertEqual((self.spawns, self.commands, self.pushes), ([], [], []), "nothing is run: %s" % (changes,))
+        self.assertEqual(self.notes(), [])
+
+    def test_prepare_android_refuses_before_any_step_when_the_plugin_is_not_on_the_machine(self):
+        self.replies["check"] = (1, b"", b"")
+        done = self.run_prepare()
+        self.assertEqual(done.returncode, 4, done.stderr)
+        self.assertIn("push", done.stderr)
+        self.assertEqual(len(self.commands), 1, "only the look for the plugin ran")
+        self.assertIn("test -f", self.commands[0])
+        self.assertNotIn("prepare-linux.sh --", self.commands[0])
+        self.assertEqual(done.stdout, "")
+
+    def test_prepare_android_does_not_blame_the_plugin_when_ssh_itself_fails(self):
+        self.replies["check"] = (255, b"", ("ssh: connect to host %s port 22: Connection refused" % self.ADDRESS).encode())
+        done = self.run_prepare()
+        self.assertEqual(done.returncode, 4, done.stderr)
+        self.assertNotIn(self.ADDRESS, done.stderr)
+        self.assertNotIn("push first", done.stderr)
+        self.assertEqual(len(self.commands), 1)
+
+    def test_prepare_android_runs_the_libraries_script_then_the_kvm_check_in_a_new_session_then_each_pinned_tool_in_lock_order_then_the_preflight(self):
+        done = self.run_prepare()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(len(self.commands), 1 + 1 + 1 + len(self.TOOLS) + 1)
+        check, libraries, kvm_check, *installs, preflight = self.commands
+        built = lease.ssh_argv(self.rec, self.environ, "x", self.root)
+        for argv in self.spawns:                                                         # every call is the lease's own ssh line, one process each: step B is a new session
+            self.assertEqual(argv[:-1], built[:-1])
+        self.assertEqual(len(self.spawns), len(set(map(id, self.spawns))))
+        plugin = "deep-qa-run/%s/plugin" % LEASE
+        self.assertEqual(shlex.split(libraries), ["timeout", "-k", "30", "1800", "bash", plugin + "/skills/deep-qa/assets/lease/prepare-linux.sh"])
+        words = shlex.split(kvm_check)
+        self.assertEqual(words[:6], ["timeout", "-k", "30", "120", "bash", "-c"])
+        for needle in (str(self.device_file), "vmx", "svm", "df"):
+            self.assertIn(needle, words[6])
+        self.assertEqual([shlex.split(c) for c in installs],
+                         [["timeout", "-k", "30", "3600", "python3", "-B", plugin + "/skills/deep-qa/scripts/provision.py", "install", "--tool", tool, "--yes"] for tool in self.TOOLS])
+        self.assertEqual(self.TOOLS, ["android-sdk", "temurin-jdk", "node", "maestro", "jadx", "mobsfscan", "mitmproxy", "pnpm-10", "pnpm-11", "yarn"])
+        self.assertEqual(shlex.split(preflight), ["timeout", "-k", "30", "600", "python3", "-B", plugin + "/skills/mobile-qa/scripts/device.py", "--root", "deep-qa-run/%s/project" % LEASE,
+                                              "preflight", "--backend", "local-kvm"])
+        for command in self.commands[1:]:
+            self.assertEqual(shlex.split(command)[0], "timeout", command)                # every step runs under `timeout`
+        self.assertEqual([c for c in self.commands if "--yes" in shlex.split(c)], installs, "--yes only on the installs: the licence was agreed at create")
+        shown = json.loads(done.stdout)
+        self.assertEqual(shown, {"schema": "deep-qa/remote-android-prepared@1", "lease": LEASE, "tools": self.TOOLS, "kvm": "rw", "accel": "ok"})
+        self.assertEqual(self.rec["deleted_at"], None)
+
+    def test_the_kvm_check_passes_with_either_flag_and_stops_without_one(self):
+        self.real_kvm_check = True
+        for name in ("cpuinfo-vmx.txt", "cpuinfo-svm.txt"):
+            with mock.patch.object(remote, "CPUINFO_PATH", str(self.FIXTURES / name)):
+                self.commands.clear()
+                done = self.run_prepare()
+                self.assertEqual(done.returncode, 0, (name, done.stderr))
+
+    def test_no_virtualization_flag_stops_before_the_first_install_and_says_to_pick_another_offer(self):
+        self.real_kvm_check = True
+        with mock.patch.object(remote, "CPUINFO_PATH", str(self.FIXTURES / "cpuinfo-no-virtualization.txt")):
+            done = self.run_prepare()
+        self.assertEqual(done.returncode, 4, done.stderr)
+        self.assertIn("this machine has no usable virtualization", done.stderr)
+        self.assertIn("delete it and pick another offer", done.stderr)
+        self.assertIn("`vmx`/`svm`", done.stderr)
+        self.assertFalse([c for c in self.commands[1:] if "provision.py" in c or "device.py" in c], "no download and no preflight")
+        self.assertEqual(len(self.commands), 3)                                           # the look, the libraries, the check
+        self.assertEqual(self.rec["deleted_at"], None)
+        self.real_kvm_check = True
+        self.commands.clear()
+        with mock.patch.object(remote, "KVM_DEVICE", str(self.home / "no-such-device")):    # a flag, but no usable /dev/kvm
+            done = self.run_prepare()
+        self.assertEqual(done.returncode, 4, done.stderr)
+        self.assertIn("this machine has no usable virtualization", done.stderr)
+        self.assertIn("no-such-device", done.stderr)                                       # the machine's device path, which the test pointed at a missing file
+        self.assertFalse([c for c in self.commands[1:] if "provision.py" in c])
+
+    def test_low_free_disk_stops_before_the_first_install(self):
+        self.real_kvm_check = True
+        with mock.patch.object(remote, "MIN_FREE_GB", 10 ** 9):
+            done = self.run_prepare()
+        self.assertEqual(done.returncode, 4, done.stderr)
+        self.assertIn("free disk", done.stderr)
+        self.assertIn("%d GB" % 10 ** 9, done.stderr)
+        self.assertNotIn("virtualization", done.stderr)
+        self.assertFalse([c for c in self.commands[1:] if "provision.py" in c or "device.py" in c])
+        self.assertEqual(self.rec["deleted_at"], None)
+
+    def test_a_failed_step_names_the_step_exits_4_and_does_not_delete_the_machine(self):
+        every = 3 + len(self.TOOLS) + 1                    # the look, the libraries, the machine check, each install, the preflight
+        cases = (("libraries", 20, "the libraries script", 2), ("kvm", 11, "the machine check", 3), ("install:temurin-jdk", 1, "installing temurin-jdk", 5), ("preflight", 4, "the preflight", every))
+        for key, code, name, ran in cases:
+            self.commands.clear()
+            self.replies = {key: (code, b"", b"demo failure line\n")}
+            done = self.run_prepare()
+            self.assertEqual(done.returncode, 4, (key, done.stderr))
+            self.assertIn(name, done.stderr, key)
+            self.assertIn("failed", done.stderr)
+            self.assertIn("not deleted", done.stderr)
+            self.assertIn("lease.py delete", done.stderr)
+            self.assertEqual(done.stdout, "")
+            self.assertEqual(len(self.commands), ran, (key, self.commands))                  # nothing after the failed step ran
+            self.assertEqual(lease.get_record(self.root, LEASE, need_server=True)["deleted_at"], None)
+            self.assertEqual(self.notes()[-1], {"remote": "prepare-android", "lease": LEASE, "failed": name})
+        self.replies = {"libraries": (255, b"", ("ssh: connect to host %s port 22: Connection timed out" % self.ADDRESS).encode())}
+        done = self.run_prepare()
+        self.assertEqual(done.returncode, 4)
+        self.assertNotIn(self.ADDRESS, done.stderr)
+
+    def test_the_summary_and_the_ledger_note_hold_names_only(self):
+        done = self.run_prepare()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.notes()[-1], {"remote": "prepare-android", "lease": LEASE, "tools": self.TOOLS, "kvm": "rw", "accel": "ok"})
+        self.replies = {"install:maestro": (1, b"", ("E: failed on %s as %s@%s\n" % (self.ADDRESS, self.LOGIN, self.ADDRESS)).encode())}
+        failed = self.run_prepare()
+        self.assertEqual(failed.returncode, 4)
+        self.assertEqual(self.notes()[-1], {"remote": "prepare-android", "lease": LEASE, "failed": "installing maestro"})
+        for text in (done.stdout, done.stderr, failed.stdout, failed.stderr, self.written_text()):
+            for needle in (self.ADDRESS, self.LOGIN, KEY, "srv-1"):
+                self.assertNotIn(needle, text, needle)
+
+    def test_the_summary_is_valid_json_when_a_name_ends_in_a_colon(self):             # the text masker turns `"GET /session:"` + `]` into `"GET /session:"***`
+        tools = ["android-sdk", "GET /session:"]
+        with mock.patch.object(lease, "prepare_tools", lambda lock, surface: tools):
+            done = self.run_prepare()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads(done.stdout)["tools"], tools)
+        text_masked = secrets_scrub.scrub(json.dumps({"tools": tools}, indent=2), self.root)
+        with self.assertRaises(ValueError):
+            json.loads(text_masked)
+        self.assertEqual(self.notes()[-1]["tools"], tools)
+
+    def test_the_command_has_no_consent_flag_and_is_a_plain_subcommand(self):
+        parsed = remote.build_parser().parse_args(["prepare-android", "--lease", LEASE])
+        self.assertEqual(parsed.func, remote.cmd_prepare_android)
+        self.assertFalse(hasattr(parsed, "yes"), "consent is `lease.py create --yes`, which showed the licence and the price")
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            remote.build_parser().parse_args(["prepare-android", "--lease", LEASE, "--yes"])
 
 
 class Pull(RemoteBase):
@@ -2007,6 +2319,184 @@ class Pull(RemoteBase):
             done = self.pull(self.run_id)
         self.assertEqual(done.returncode, 4, done.stderr)
         self.assertIn("larger", done.stderr)
+
+
+class Hop(RemoteBase):
+    """plan 6, B7: `remote.py authorize-hop` and `revoke-hop` put one restricted, marker-tagged line into the login's `authorized_keys` of a Docker host and take it out again. The remote shell is a local bash in a
+    temp home folder, so the script that edits the file runs for real; the sandbox's ports are read by the plugin's own `sandbox.py ports` from a planted `env.json`."""
+    HOP = FIXTURES / "hop"
+    RUN = "20261220-101500-abcd"
+    OTHER_RUN = "20261220-111500-ef01"
+    MARKER = "deepqa-hop-%s-%s" % (RUN, LEASE)
+    PORTS = {"web": {"3000": 41001}, "api": {"8080": 41002}}
+
+    def setUp(self):
+        super().setUp()
+        shutil.copytree(str(self.plugin_repo), str(self.base / "plugin"), ignore=shutil.ignore_patterns(".git"))
+        for run in (self.RUN, self.OTHER_RUN):
+            self.plant_sandbox(run, self.PORTS)
+        self.keys = self.home / ".ssh" / "authorized_keys"
+        self.keys.parent.mkdir(mode=0o700)
+        self.keys.write_text((self.HOP / "controller_authorized_keys").read_text())
+        os.chmod(str(self.keys), 0o600)
+        self.controller_line = (self.HOP / "controller_authorized_keys").read_text()
+
+    def plant_sandbox(self, run, services):
+        import sandbox
+        folder = self.base / "project" / ".deep-qa" / "runs" / run
+        folder.mkdir(parents=True, exist_ok=True)
+        env = {"schema": sandbox.ENV_SCHEMA, "project": "demo", "compose_files": [], "services": services, "seeds": [], "forwarder": None, "network": None}
+        (folder / "env.json").write_text(json.dumps(env))
+
+    def key_text(self, name="hop_ed25519.pub"):
+        return (self.HOP / name).read_text()
+
+    def key_blob(self, name="hop_ed25519.pub"):
+        return self.key_text(name).split()[1]
+
+    def authorize(self, stdin, ports="41001,41002", run=None, lease_id=LEASE):
+        return self.with_stdin("authorize-hop", lease_id, self.RUN if run is None else run, ports, stdin)
+
+    def with_stdin(self, command, lease_id, run, ports, stdin):
+        merged = dict(self.environ)
+        merged.update(GIT_ENV)
+        args = ["--root", str(self.root), command, "--lease", lease_id, "--run", run]
+        if ports is not None:
+            args += ["--ports", ports]
+        return run_main(remote, *args, cwd=self.root, env=merged, stdin=stdin)
+
+    def revoke(self, run=None, lease_id=LEASE):
+        return self.with_stdin("revoke-hop", lease_id, run or self.RUN, None, "")
+
+    def lines(self):
+        return self.keys.read_text().splitlines()
+
+    def restricted(self, key, ports=("41001", "41002"), marker=None):
+        opens = ",".join('permitopen="127.0.0.1:%s"' % p for p in ports)
+        return 'restrict,port-forwarding,%s,command="/bin/false" ssh-ed25519 %s %s' % (opens, key, marker or self.MARKER)
+
+    def test_authorize_hop_appends_one_restricted_line_with_one_permitopen_per_port_and_the_marker_and_keeps_the_controllers_own_line(self):
+        done = self.authorize(self.key_text())
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.lines(), [self.controller_line.strip(), self.restricted(self.key_blob())])
+        self.assertEqual(self.keys.read_text(), self.controller_line + self.restricted(self.key_blob()) + "\n")       # the controller's bytes first and unchanged
+        self.assertEqual(stat.S_IMODE(os.stat(str(self.keys)).st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(os.stat(str(self.keys.parent)).st_mode), 0o700)
+        shown = json.loads(done.stdout)
+        self.assertEqual(shown, {"schema": "deep-qa/remote-hop@1", "action": "authorize", "lease": LEASE, "run": self.RUN, "ports": [41001, 41002], "marker": self.MARKER, "replaced": False})
+        self.assertNotIn(self.key_blob(), done.stdout + done.stderr)                          # only the marker names the line: the key is not echoed
+        notes = [e["detail"] for e in ledger.read(self.root / ".deep-qa/runs" / self.run_id / "ledger.jsonl") if e["event"] == "note"]
+        self.assertEqual(notes[-1], {"remote": "authorize-hop", "lease": LEASE, "run": self.RUN, "ports": [41001, 41002], "replaced": False})
+        for argv in self.spawns:
+            self.assertNotIn(self.key_blob(), " ".join(argv))                                 # the key travels on standard input, never in an argument
+        self.assertFalse([w for argv in self.spawns for w in argv if w in ("-L", "-R", "-D")])
+
+    def test_a_key_with_a_comment_or_a_trailing_newline_is_taken_as_its_type_and_blob_only(self):
+        for text in (self.key_text("hop_ed25519_no_comment.pub"), self.key_text().rstrip("\n"), self.key_text() + "\n"):
+            self.keys.write_text(self.controller_line)
+            done = self.authorize(text)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(self.lines()[1], self.restricted(self.key_blob()))
+
+    def test_authorize_hop_refuses_an_rsa_key_a_key_with_options_two_lines_and_a_port_the_run_does_not_publish(self):
+        before = self.keys.read_bytes()
+        blob = self.key_blob()
+        for what, text in (("rsa", self.key_text("rsa.pub")), ("options", self.key_text("with_options.pub")), ("two lines", self.key_text("two_lines.pub")), ("empty", ""),
+                           ("a comment with a space", "ssh-ed25519 %s two words\n" % blob), ("a blob of another type", "ssh-ed25519 %s\n" % self.key_blob("rsa.pub")),
+                           ("a short blob", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5\n"), ("options in front", 'restrict ssh-ed25519 %s\n' % blob), ("a NUL", "ssh-ed25519 %s\x00\n" % blob),
+                           ("a blank line first", "\n" + self.key_text()), ("a carriage return", "ssh-ed25519 %s\r\n\r\n" % blob)):
+            self.spawns.clear()
+            done = self.authorize(text)
+            self.assertEqual(done.returncode, 2, "%s: %s" % (what, done.stderr))
+            self.assertEqual(self.spawns, [], what)                                           # a key that is refused costs no ssh call
+            self.assertEqual(self.keys.read_bytes(), before, what)
+        for ports in ("41003", "41001,41003", "22", "3000"):                                    # 3000 is the container's own port: only the published host port counts
+            done = self.authorize(self.key_text(), ports=ports)
+            self.assertEqual(done.returncode, 2, "%s: %s" % (ports, done.stderr))
+            self.assertIn("not published", done.stderr)
+            self.assertEqual(self.keys.read_bytes(), before, ports)
+        self.assertEqual(self.authorize(self.key_text()).returncode, 0)
+
+    def test_authorize_hop_refuses_bad_ports_a_bad_run_and_a_lease_that_is_not_usable(self):
+        before = self.keys.read_bytes()
+        for ports in ("", "abc", "0", "65536", "41001,,41002", "41001,41001", "-1", " 41001", ",".join(str(40000 + n) for n in range(17))):
+            self.spawns.clear()
+            done = self.authorize(self.key_text(), ports=ports)
+            self.assertEqual(done.returncode, 2, "%r: %s" % (ports, done.stderr))
+            self.assertEqual(self.spawns, [], ports)
+        for run in ("x", "../x", self.RUN + "/..", ""):
+            done = self.authorize(self.key_text(), run=run)
+            self.assertEqual(done.returncode, 2, run)
+        self.assertEqual(self.authorize(self.key_text(), lease_id="lease-unknown").returncode, 2)
+        self.set_lease(deleted_at="2026-12-20T10:00:00Z")
+        self.assertEqual(self.authorize(self.key_text()).returncode, 4)
+        self.assertEqual(self.keys.read_bytes(), before)
+
+    def test_a_run_without_a_sandbox_or_with_no_published_port_is_a_failure_that_changes_nothing(self):
+        before = self.keys.read_bytes()
+        done = self.authorize(self.key_text(), run="20261220-121500-0000")                      # no such run on the machine
+        self.assertEqual(done.returncode, 4, done.stderr)
+        self.assertEqual(self.keys.read_bytes(), before)
+        self.plant_sandbox(self.RUN, {})
+        done = self.authorize(self.key_text())
+        self.assertEqual(done.returncode, 4, done.stderr)
+        self.assertIn("publishes no port", done.stderr)
+        self.assertEqual(self.keys.read_bytes(), before)
+
+    def test_authorize_hop_replaces_an_older_line_with_the_same_marker(self):
+        self.assertEqual(self.authorize(self.key_text("hop_ed25519.pub")).returncode, 0)
+        other = self.authorize(self.key_text(), run=self.OTHER_RUN)                          # another run's line stays
+        self.assertEqual(other.returncode, 0, other.stderr)
+        newer = (self.HOP / "hop_ed25519.pub").read_text().replace(self.key_blob(), self.key_blob("hop_ed25519.pub")[:-4] + "ABCD")
+        done = self.authorize(newer, ports="41002")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue(json.loads(done.stdout)["replaced"])
+        other_marker = "deepqa-hop-%s-%s" % (self.OTHER_RUN, LEASE)
+        self.assertEqual(self.lines(), [self.controller_line.strip(), self.restricted(self.key_blob(), marker=other_marker), self.restricted(newer.split()[1], ports=("41002",))])
+        self.assertEqual(len([l for l in self.lines() if l.endswith(" " + self.MARKER)]), 1)
+
+    def test_revoke_hop_removes_the_marker_line_only_and_nothing_else(self):
+        self.authorize(self.key_text())
+        self.authorize(self.key_text(), run=self.OTHER_RUN)
+        self.keys.write_text(self.keys.read_text() + "# a comment that is not ours\n\nssh-ed25519 %s deepqa-hop-note\n" % self.key_blob())
+        kept = [l for l in self.keys.read_text().split("\n") if not l.endswith(" " + self.MARKER)]
+        done = self.revoke()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads(done.stdout), {"schema": "deep-qa/remote-hop@1", "action": "revoke", "lease": LEASE, "run": self.RUN, "marker": self.MARKER, "removed": True})
+        self.assertEqual(self.keys.read_text().split("\n"), kept)
+        self.assertEqual(stat.S_IMODE(os.stat(str(self.keys)).st_mode), 0o600)
+        self.assertEqual(self.controller_line.strip(), self.lines()[0])
+        again = self.revoke()                                                                # a second revoke finds nothing and is no failure
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertFalse(json.loads(again.stdout)["removed"])
+        self.assertEqual(self.keys.read_text().split("\n"), kept)
+        self.assertFalse([p for p in self.keys.parent.iterdir() if p.name != "authorized_keys"])        # no temporary file is left
+
+    def test_revoke_hop_without_an_authorized_keys_file_creates_none(self):
+        self.keys.unlink()
+        self.keys.parent.rmdir()
+        done = self.revoke()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertFalse(json.loads(done.stdout)["removed"])
+        self.assertFalse((self.home / ".ssh").exists())
+
+    def test_a_failed_ssh_call_names_the_step_and_never_the_address_or_the_login(self):
+        before = self.keys.read_bytes()
+        self.spawn_hook = lambda command: "echo 'ubuntu@203.0.113.9: Permission denied (publickey).' >&2; exit 255"
+        for call in (lambda: self.authorize(self.key_text()), self.revoke):
+            done = call()
+            self.assertEqual(done.returncode, 4, done.stderr)
+            for text in (done.stdout, done.stderr):
+                self.assertNotIn("203.0.113.9", text)
+                self.assertNotIn("ubuntu", text)
+        self.assertEqual(self.keys.read_bytes(), before)
+
+    def test_the_commands_are_plain_subcommands_of_the_script(self):
+        parser = remote.build_parser()
+        self.assertEqual(parser.parse_args(["authorize-hop", "--lease", "L1", "--run", self.RUN, "--ports", "1,2"]).command_name, "authorize-hop")
+        self.assertEqual(parser.parse_args(["revoke-hop", "--lease", "L1", "--run", self.RUN]).command_name, "revoke-hop")
+        for attr in ("yes", "names", "key", "key_file"):
+            self.assertFalse(hasattr(parser.parse_args(["authorize-hop", "--lease", "L1", "--run", self.RUN, "--ports", "1"]), attr), attr)      # the key comes on standard input, not from an option
 
 
 class Process(RemoteBase):

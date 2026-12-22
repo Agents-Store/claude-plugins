@@ -1723,7 +1723,8 @@ def cmd_flags(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) 
                 raise provision.NotInstalled("debian-slim: the image is missing: run provision.py install --tool debian-slim (the human must agree)")
             binary = provision.bin_path("ast-grep", "ast-grep", ctx.lock, environ)
         except provision.NotInstalled as exc:
-            raise Stop(4, plain_text(str(exc), 300))
+            hint = "" if "provision.py install" in str(exc) else " (run provision.py install --tool ast-grep; the human must agree)"
+            raise Stop(4, plain_text(str(exc), 300) + hint)
         for rule in parsers:
             parser = rule.split("-")[0]
             command = ast_command(ctx, rule, source, binary)

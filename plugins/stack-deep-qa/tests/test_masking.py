@@ -135,6 +135,19 @@ class ByValue(unittest.TestCase):                                              #
         self.assertIs(mask_values_deep(node, ()), node)
         self.assertEqual(node["k"][0], self.VALUE)                              # the input is not changed
 
+    def test_mask_values_deep_masks_a_bare_number_that_is_a_known_value_at_any_depth(self):       # plan 3 gap, closed in plan 6: mask_json already did, this walk did not
+        forms = value_forms("482913")
+        node = {"a": [{"otp": 482913, "n": 15, "f": 1.5, "t": True}, [482913, 7]], "482913": 482913, "ok": None}
+        out = mask_values_deep(node, forms)
+        self.assertEqual(out, {"a": [{"otp": "***", "n": 15, "f": 1.5, "t": True}, ["***", 7]], "***": "***", "ok": None})
+        self.assertEqual(mask_values_deep(out, forms), out)                                         # a fixed point
+        self.assertEqual(node["a"][0]["otp"], 482913)                                               # the input is not changed
+        self.assertEqual(mask_values_deep({"x": 1.5, "y": 1}, value_forms("1234.5")), {"x": 1.5, "y": 1})
+        self.assertEqual(mask_values_deep({"x": 1234.5, "y": 1}, value_forms("1234.5")), {"x": "***", "y": 1})
+        self.assertEqual(mask_values_deep({"x": True, "y": 1}, value_forms("True")), {"x": True, "y": 1})      # a bool is never a known value
+        self.assertEqual(mask_values_deep({"x": 12345}, value_forms("482913")), {"x": 12345})
+
+
 class EscapedSpaces(unittest.TestCase):                                       # final fix wave B1 (final M1, ledger L400)
     def test_a_secret_value_with_a_backslash_escaped_space_is_masked_whole(self):
         for raw, tail in ((r"curl -u user:pa\ ssSECRET u", "ssSECRET"), (r"tool --password my\ pass\ SECRET u", "SECRET"),

@@ -26,6 +26,7 @@ import re
 import shutil
 import stat
 import tarfile
+import time
 import types
 import urllib.error
 import urllib.request
@@ -268,7 +269,54 @@ def load_lock(path: Path = LOCK_PATH) -> dict:
             _check_apt_entry(name, entry)
         elif entry["source"] == "pypi" and "layout" in entry:
             _check_site_entry(name, entry)
+        elif entry["source"] == "playwright-browser":
+            _check_browser_entry(name, entry)
+    for name, entry in lock["tools"].items():
+        _check_requires(name, entry, lock)
     return lock
+
+
+_SERIES_RE = re.compile(r"[a-z]{3,20}")
+_DEB_NAME_RE = re.compile(r"[a-z0-9][a-z0-9+.\-]{1,80}")
+
+
+def _check_browser_entry(name: str, entry: dict) -> None:
+    """A browser entry's optional `apt`: one list per Ubuntu series (its codename) of the packages the browser's libraries come in, each a plain package name (never an option or a shell word), listed once. The names
+    differ by series (24.04 renamed several `lib...` packages with a `t64` suffix), so there is no list that fits all."""
+    if "apt" not in entry:
+        return
+    libraries = entry["apt"]
+    if not isinstance(libraries, dict) or not libraries:
+        raise IntegrityError("tools.lock.json: %s: apt is one list of packages per Ubuntu series" % name)
+    for series, packages in libraries.items():
+        if not isinstance(series, str) or not _SERIES_RE.fullmatch(series):
+            raise IntegrityError("tools.lock.json: %s: apt has a bad series name" % name)
+        if (not isinstance(packages, list) or not packages or len(set(map(str, packages))) != len(packages)
+                or not all(isinstance(p, str) and _DEB_NAME_RE.fullmatch(p) for p in packages)):
+            raise IntegrityError("tools.lock.json: %s: apt %s is a list of package names, each once" % (name, series))
+
+
+def _check_requires(name: str, entry: dict, lock: dict) -> None:
+    """`requires`: a non-empty list of other pinned tools (never an image, never itself, no repeats, no cycle) that must be installed before this one can run: `["node"]` on the Node tools. A
+    `playwright-browser` entry keeps its older `requires`, the name of the npm tool whose `playwright` installs the browser; the check of that one is `_install_browser`'s."""
+    if "requires" not in entry or entry["source"] == "playwright-browser":
+        return
+    wanted = entry["requires"]
+    if not isinstance(wanted, list) or not wanted or len(set(map(str, wanted))) != len(wanted):
+        raise IntegrityError("tools.lock.json: %s: requires is a list of other pinned tools, each once" % name)
+    for other in wanted:
+        if not isinstance(other, str) or other == name or other not in lock["tools"] or lock["tools"][other]["source"] == "docker":
+            raise IntegrityError("tools.lock.json: %s: requires names another pinned tool that is not an image: %r" % (name, other))
+    seen = {name}
+    pending = list(wanted)
+    while pending:                                                   # a cycle would never finish installing
+        current = pending.pop()
+        if current in seen:
+            raise IntegrityError("tools.lock.json: %s: requires leads back to itself through %s" % (name, current))
+        seen.add(current)
+        further = lock["tools"][current].get("requires")
+        if isinstance(further, list):
+            pending.extend(further)
 
 
 _GIT_REPO_RE = re.compile(r"https://[a-z0-9][a-z0-9.-]{0,100}/[A-Za-z0-9._-]{1,100}(/[A-Za-z0-9._-]{1,100}){0,3}", re.ASCII)
@@ -814,18 +862,34 @@ def _listed_state(entry: dict, listed: Optional[Sequence[str]]) -> Tuple[bool, s
     return False, "image not pulled"
 
 
+def unmet_requirements(name: str, lock: dict, environ: Mapping[str, str]) -> List[str]:
+    """The tools that `name` requires (a list `requires`) and that are not installed at their pin, in the order the entry lists them; none for a tool with no list `requires`."""
+    required = lock["tools"][name].get("requires")
+    if not isinstance(required, list):
+        return []
+    return [other for other in required if not _file_state(other, lock["tools"][other], lock, environ)[0]]
+
+
 def status(lock: dict, environ: Mapping[str, str], runner: Runner, listed: Optional[Sequence[str]] = None,
            use_listing: bool = False) -> List[dict]:
     """One row per pinned tool. A container image is read with one `docker image inspect` each, or, with `use_listing`, from
-    `listed` (an `image_listing`, None when the engine did not answer) with no further command."""
+    `listed` (an `image_listing`, None when the engine did not answer) with no further command. A tool with a list `requires` has that list in its row, and when a tool it needs is not installed
+    it is not `installed`: its row says `blocked` (`node missing`) when its own files are there, and names the missing prerequisite in its detail when they are not."""
     rows = []
     for name, entry in lock["tools"].items():
         if entry["source"] == "docker":
             installed, detail = _listed_state(entry, listed) if use_listing else _docker_state(name, entry, runner)
         else:
             installed, detail = _file_state(name, entry, lock, environ)
-        rows.append({"name": name, "version": entry["version"], "source": entry["source"],
-                     "installed": installed, "detail": detail})
+        row = {"name": name, "version": entry["version"], "source": entry["source"], "installed": installed, "detail": detail}
+        if isinstance(entry.get("requires"), list):
+            row["requires"] = list(entry["requires"])
+            unmet = unmet_requirements(name, lock, environ)
+            if unmet and installed:
+                row.update(installed=False, blocked="%s missing" % ", ".join(unmet), detail="blocked: %s missing" % ", ".join(unmet))
+            elif unmet:
+                row["detail"] = "%s; needs %s, which is not installed" % (detail, ", ".join(unmet))
+        rows.append(row)
     return rows
 
 
@@ -2180,6 +2244,70 @@ def _install_npm(name: str, entry: dict, lock: dict, environ: Mapping[str, str],
     return 0
 
 
+DOCKER_HOST_MARKER = "/usr/local/lib/qa-docker-host"      # `lease.py prepare --purpose docker-host` writes it: this machine is a leased Docker host the plugin may install libraries on
+SLEEP = time.sleep                                    # the seam of the wait between two `apt-get update` tries
+APT_TRIES, APT_WAIT = 5, 15.0
+
+
+def on_docker_host(environ: Mapping[str, str]) -> bool:
+    """True on a machine `prepare-docker.sh` set up: the marker file is there. The caller's own computer and this server never have it, so the library step is skipped there."""
+    return Path(environ.get("DEEP_QA_DOCKER_HOST_MARKER", DOCKER_HOST_MARKER)).is_file()
+
+
+def host_series(environ: Mapping[str, str]) -> Optional[str]:
+    """The Ubuntu series (`noble`, `jammy`) of this machine from its os-release, None when it is not Ubuntu or the file cannot be read."""
+    try:
+        text = Path(environ.get("DEEP_QA_OS_RELEASE", "/etc/os-release")).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    values = {}
+    for line in text.splitlines():
+        key, _, value = line.partition("=")
+        values[key.strip()] = value.strip().strip("\"'")
+    return values.get("VERSION_CODENAME") or None if values.get("ID") == "ubuntu" else None
+
+
+def browser_libraries(entry: dict, environ: Mapping[str, str]) -> Optional[Tuple[str, List[str]]]:
+    """`(series, packages)` to install for a browser entry on a Docker host, None when this machine is not one or the entry carries no list. ValueError (the message names the supported series)
+    when the machine's series has no list in the lock: a package name that is right for one series is wrong for the next, so nothing is guessed."""
+    libraries = entry.get("apt")
+    if not libraries or not on_docker_host(environ):
+        return None
+    series = host_series(environ)
+    if series not in libraries:
+        raise ValueError("this Docker host is Ubuntu %s; the lock has browser libraries for %s only" % (series or "of an unknown series", ", ".join(sorted(libraries))))
+    return series, list(libraries[series])
+
+
+def _install_browser_libraries(name: str, entry: dict, lock: dict, environ: Mapping[str, str], runner: Runner,
+                               libraries: Tuple[str, List[str]]) -> int:
+    """The pinned packages of the browser's shared libraries, with `sudo -n apt-get` (the script of `prepare` made the login user a passwordless sudoer), after `web-node` is known to be there.
+    The apt call is the one `prepare-docker.sh` makes: no questions, no restart prompt, English messages, a wait for the dpkg lock; a held package-lists lock is retried a few times."""
+    series, packages = libraries
+    required = entry["requires"]
+    try:
+        bin_path(required, "playwright", lock, environ)
+    except NotInstalled:
+        _warn("%s needs %s: run provision.py install --tool %s --yes first" % (name, required, required))
+        return 4
+    prefix = ["sudo", "-n", "env", "DEBIAN_FRONTEND=noninteractive", "NEEDRESTART_MODE=a", "LC_ALL=C", "apt-get", "-o", "DPkg::Lock::Timeout=300"]
+    env = _env(environ)
+    for attempt in range(APT_TRIES):
+        code, _out, err = runner(prefix + ["update", "-qq"], env=env, timeout=900.0)
+        if code == 0:
+            break
+        if attempt + 1 < APT_TRIES and "lock" in err.lower():
+            SLEEP(APT_WAIT)
+            continue
+        _warn("the browser libraries of Ubuntu %s were not installed: apt-get update failed: %s" % (series, mask_text(err.strip()[-300:])))
+        return 4
+    code, _out, err = runner(prefix + ["install", "-y", "-qq", "--no-install-recommends", *packages], env=env, timeout=1800.0)
+    if code != 0:
+        _warn("the browser libraries of Ubuntu %s were not installed: apt-get install failed: %s" % (series, mask_text(err.strip()[-300:])))
+        return 4
+    return 0
+
+
 def _install_browser(name: str, entry: dict, lock: dict, environ: Mapping[str, str], runner: Runner) -> int:
     required = entry["requires"]
     try:
@@ -2709,6 +2837,13 @@ def install(name: str, lock: dict, environ: Mapping[str, str], runner: Runner, y
         if not packages or unknown:
             _warn("--packages names packages of %s: %s" % (name, ", ".join(entry["packages"])))
             return 2
+    libraries = None
+    if entry["source"] == "playwright-browser":
+        try:
+            libraries = browser_libraries(entry, environ)
+        except ValueError as exc:             # an unknown series: refused before any command, with or without --yes
+            _warn("%s: %s" % (name, exc))
+            return 2
     if not yes:
         try:
             plan = _plan(name, entry, packages)
@@ -2716,9 +2851,15 @@ def install(name: str, lock: dict, environ: Mapping[str, str], runner: Runner, y
             _warn("%s: %s; release-binary tools (Opengrep, CATS) install on Linux hosts only" % (name, exc))
             return 4
         _say("would install %s %s: %s" % (name, entry["version"], plan))
+        if libraries is not None:
+            _say("this is a Docker host: first sudo apt-get install %d Ubuntu %s packages, the libraries the browser links against: %s" % (len(libraries[1]), libraries[0], " ".join(libraries[1])))
         _say("run again with --yes once the human has agreed")
         return 3
     source = entry["source"]
+    if libraries is not None:             # also when the browser is already there: a machine prepared after the browser was installed still lacks them
+        code = _install_browser_libraries(name, entry, lock, environ, runner, libraries)
+        if code != 0:
+            return code
     if source != "docker":
         ok, _detail = android_packages_state(name, packages, lock, environ) if packages else _file_state(name, entry, lock, environ)
         if ok:
@@ -2758,6 +2899,23 @@ def install(name: str, lock: dict, environ: Mapping[str, str], runner: Runner, y
     return code
 
 
+def install_with_requirements(name: str, lock: dict, environ: Mapping[str, str], runner: Runner, yes: bool, packages: Optional[Sequence[str]] = None) -> int:
+    """`install` for the command line: the tools a list `requires` names (the pinned `node` for the Node tools) are installed first, each by `install`, and the tool itself only when they all
+    succeeded. Without `--yes` the plan of the tool says which come first. A tool with no list `requires` goes straight to `install`."""
+    entry = _entry(name, lock)
+    needed = unmet_requirements(name, lock, environ) if isinstance(entry.get("requires"), list) else []
+    if not needed:
+        return install(name, lock, environ, runner, yes, packages)
+    if not yes:
+        _say("%s needs %s, which is not installed: --yes installs %s first" % (name, ", ".join(needed), "it" if len(needed) == 1 else "them"))
+    for other in needed:
+        code = install(other, lock, environ, runner, yes)
+        if code != 0 and yes:
+            _warn("%s: not installed, so %s was not installed either" % (other, name))
+            return code
+    return install(name, lock, environ, runner, yes, packages)
+
+
 # ---------------------------------------------------------------- command line
 
 def build_parser() -> argparse.ArgumentParser:
@@ -2773,7 +2931,7 @@ def build_parser() -> argparse.ArgumentParser:
     ins.add_argument("--packages", help="an android-sdk entry only: a comma-separated subset of its packages (the agent machine of remote-kvm needs platform-tools alone)")
     wh = sub.add_parser("which", help="print where an installed tool is; exit 4 when it is not installed")
     wh.add_argument("--tool", required=True)
-    wh.add_argument("--bin", help="the executable of an npm or Python tool")
+    wh.add_argument("--bin", help="the executable of an npm or Python tool: required for a tool with several (inspector: inspector, mcp-inspector, mcpdo); `status` lists the tools, the lock's `bins` the names")
     return parser
 
 
@@ -2788,7 +2946,7 @@ def _cmd_status(args: argparse.Namespace, lock: dict, environ: Mapping[str, str]
     else:
         for r in rows:
             _say("%-20s %-12s %-18s %-9s %s" % (r["name"], r["version"], r["source"],
-                                                "installed" if r["installed"] else "missing", r["detail"]))
+                                                "installed" if r["installed"] else "blocked" if r.get("blocked") else "missing", r["detail"]))
     return 0
 
 
@@ -2854,7 +3012,7 @@ def main(argv: Optional[Sequence[str]] = None, environ: Optional[Mapping[str, st
             return _cmd_status(args, lock, environ)
         if args.command == "install":
             chosen = [p for p in args.packages.split(",")] if args.packages is not None else None
-            return install(args.tool, lock, environ, RUNNER, args.yes, chosen)
+            return install_with_requirements(args.tool, lock, environ, RUNNER, args.yes, chosen)
         return _cmd_which(args, lock, environ)
     except ValueError as exc:
         _warn(str(exc))

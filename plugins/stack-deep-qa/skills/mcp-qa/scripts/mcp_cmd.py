@@ -515,6 +515,12 @@ def _launch(scope: Any, target: Optional[str], root: Path) -> "target_run.Launch
     return launch
 
 
+def _install_hint(exc: Exception, tool: str) -> str:
+    """The command that fixes a `NotInstalled` of a Node tool: the pinned `node` when that is what the message names (the tool itself may be installed), else the tool; both are `provision.py install --tool NAME`."""
+    missing = "node" if plain_text(str(exc), 200).startswith("node:") else tool
+    return "run provision.py install --tool %s; the human must agree" % missing
+
+
 def _image_missing(ctx: Ctx, tool: str) -> None:
     if not image_present(ctx.root, tool, ctx.lock, ctx.environ, RUNNER):
         raise Stop(4, "the %s image is missing: run provision.py install --tool %s (the human must agree)" % (tool, tool))
@@ -524,7 +530,7 @@ def _mounts_for(ctx: Ctx, wanted: Sequence[str]) -> List[Mount]:
     try:
         return provision.node_mounts(ctx.lock, ctx.environ, list(wanted))
     except provision.NotInstalled as exc:
-        raise Stop(4, "%s (run provision.py install --tool NAME for the pinned node and %s; the human must agree)" % (plain_text(str(exc), 200), ", ".join(wanted)))
+        raise Stop(4, "%s (%s)" % (plain_text(str(exc), 200), _install_hint(exc, wanted[0] if wanted else INSPECTOR)))
     except (provision.IntegrityError, ValueError) as exc:
         raise Stop(5, "the pinned tools are not usable: %s" % plain_text(str(exc), 200))
 
@@ -671,7 +677,7 @@ def run_inspector(ctx: Ctx, words: Sequence[str], *, era: str, method: str, cls:
         command = provision.node_argv(INSPECTOR, list(words), lock=ctx.lock, environ=ctx.environ, network=ctx.endpoint.netns,
                                       name=provision.node_name(ctx.run_id, INSPECTOR), env=fixed, env_names=sorted(named))
     except provision.NotInstalled as exc:
-        raise Stop(4, "%s (run provision.py install --tool %s; the human must agree)" % (plain_text(str(exc), 200), INSPECTOR))
+        raise Stop(4, "%s (%s)" % (plain_text(str(exc), 200), _install_hint(exc, INSPECTOR)))
     code, out, err, seconds = _run_guarded(ctx, cls, command, INSPECTOR_TIMEOUT, _guard_env(ctx, named))
     if code in GUARD_CODES:
         if code == 124:                                      # timed out: the Inspector's container may still stand
@@ -1122,7 +1128,7 @@ def _conformance(args: argparse.Namespace, ctx: Ctx) -> int:
         command = provision.node_argv(CONFORMANCE, words, lock=ctx.lock, environ=ctx.environ, network=ctx.endpoint.netns, name=provision.node_name(ctx.run_id, CONFORMANCE),
                                       mounts=mounts, workdir="/out", root=root)
     except provision.NotInstalled as exc:
-        raise Stop(4, "%s (run provision.py install --tool %s; the human must agree)" % (plain_text(str(exc), 200), CONFORMANCE))
+        raise Stop(4, "%s (%s)" % (plain_text(str(exc), 200), _install_hint(exc, CONFORMANCE)))
     except ValueError as exc:
         raise Stop(2, plain_text(str(exc), 300))
     guard = guarded(root, ctx.target, "active-scan", ctx.run_id, SURFACE, CONFORMANCE_TIMEOUT, command, ctx.flow)

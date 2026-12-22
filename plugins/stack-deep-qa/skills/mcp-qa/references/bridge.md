@@ -27,6 +27,8 @@ empty folders its mounts need, and for a `binary` target the run's own copy of t
 `qa-<run>-mcp` (the target), `qa-<run>-node-inspector` and `qa-<run>-node-conformance` (the Node tools) and, while a probe runs, `qa-<run>-canary` (the SSRF listener of [probes.md](probes.md)): the runner lets a container join `container:qa-<run>-mcp` only under
 a `node-<tool>` name, or the `python-slim` canary under its one exact name, never by image. `down` removes the run's target and Node tool containers by label and never prunes.
 
+The pinned Node is a tool of its own (`node` in `tools.lock.json`), and the Inspector, the conformance suite and `mcp-proxy` each declare `requires: ["node"]`: a missing `node` is exit 4 with `provision.py install --tool node` in the message, and `provision.py install --tool inspector` installs it first.
+
 A glibc loader is needed: the pinned Node is a glibc build. `up` first runs the pinned Node's version in the target's image; if that fails (a musl image such as Alpine) it
 stops with exit 4 and says so. The way out is `transport: http` from a Compose service, not spawning the server from the Inspector.
 
