@@ -224,6 +224,14 @@ class Values(unittest.TestCase):
         self.assertTrue(all(DEMO_TOKEN not in text for text in evidence))
         self.assertTrue(any("***" in text for text in evidence))
 
+    def test_scrub_json_masks_a_known_number_nested_in_a_list_inside_a_dict_and_keeps_other_numbers(self):
+        code = "482913"
+        with secrets_scrub.active(project(self)):
+            with secrets_scrub.hide(code):
+                out = secrets_scrub.scrub_json({"steps": [{"codes": [482913, 7, 1.5], "n": 12}], "ok": True, "none": None})
+        self.assertEqual(out, {"steps": [{"codes": ["***", 7, 1.5], "n": 12}], "ok": True, "none": None})
+        self.assertEqual(json.loads(json.dumps(out)), out)                                           # still JSON
+
     def test_deep_masking_is_one_function_in_the_guard(self):
         values = masking.value_forms(DEMO_PASS)
         node = {"a": ["x " + DEMO_PASS, {DEMO_PASS: 3}], "b": 1, "c": None}
