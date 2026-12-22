@@ -55,6 +55,24 @@ A Docker host rented with `lease.py create --purpose docker-host --with-android 
 - **Evidence comes back with `pull`.** Preparing the Android parts on the lease is `prepare-android`; a by-hand `apt` line never belongs in a run plan.
 - **Unverified until the first live session:** the emulator surviving the end of an `exec` session on Ubuntu 24.04, the free disk of the chosen offer (the 40 GB floor is a guess), and the memory of a machine that also runs the sandbox.
 
+## Building a mobile app in a remote session
+
+With the emulator on the same lease as the sandbox (one server for the backend and for Android), the app is built on that lease too, from the copy that `push` left, and `device.py up --backend local-kvm` finds the APK in the same run folder: no APK crosses the network. The order is `push`, `secrets`, `prepare-android`, then the build through `exec`, then the device:
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/scripts/remote.py" push --lease "$LEASE" --project "$PROJECT" --state
+python3 "${CLAUDE_SKILL_DIR}/scripts/remote.py" prepare-android --lease "$LEASE"
+python3 "${CLAUDE_SKILL_DIR}/scripts/remote.py" exec --lease "$LEASE" -- python3 {PLUGIN}/skills/deep-qa/scripts/detect.py --root . --write
+python3 "${CLAUDE_SKILL_DIR}/scripts/remote.py" exec --lease "$LEASE" -- python3 {PLUGIN}/skills/mobile-qa/scripts/build_app.py --root . preflight --run "$REMOTE_RUN"
+python3 "${CLAUDE_SKILL_DIR}/scripts/remote.py" exec --lease "$LEASE" --timeout 7200 -- python3 {PLUGIN}/skills/mobile-qa/scripts/build_app.py --root . build-android-debug --run "$REMOTE_RUN" --cleartext-sandbox
+python3 "${CLAUDE_SKILL_DIR}/scripts/remote.py" exec --lease "$LEASE" -- python3 {PLUGIN}/skills/mobile-qa/scripts/device.py up --run "$REMOTE_RUN" --backend local-kvm
+```
+
+- **What is built.** The copy has no `.git`, so `build_app.py` builds the copy's files: every regular file and folder of `project/` except `.deep-qa/`, copied into its scratch folder outside the project (the same scratch folder, allow-listed environment, pinned tools, step caps, `--build-var`, `--cleartext-sandbox`, APK check, `mobile/app.apk` and `build.json` as for a git build). It is the copy as pushed, which is `git archive HEAD` of the local project; a file edited by hand on the machine is built as it is, so change the project here and push again.
+- **Only on the evidence `push` wrote.** A folder counts as a pushed copy only when it is `<home>/deep-qa-run/<lease>/project`, not a link, and `pushed.json` stands beside it as a plain file this user owns that nobody else can write, naming that lease and folder and a commit (`lease.pushed_copy_sha`). A file of that name inside the project, or no such file, counts for nothing: the build keeps its refusal (`the project is not a git repository with a commit`). Outside a remote session nothing changes: a local git work tree is built as `git archive HEAD`, `--where lease:ID` ships `git archive HEAD` from a work tree, `--apk` skips the build.
+- **Links and other files.** A link is copied as a link only when it stays inside the copy (its target is resolved through every link on the way, and it may not be absolute or lead into `.deep-qa/`); one that leaves it, or a pipe, a socket or a device, stops the build (exit 4, nothing built, the path in the copy named). The copy is walked once, so the cost is linear in the number of files.
+- **The record.** `build.json` and the run's ledger line carry `"source": "pushed-copy"` and `"project_sha"` (the commit `push` sent); `dirty` is `null`, because there is no tree to compare. A git build has neither new field.
+
 ## `prepare-android`
 
 `remote.py prepare-android --lease ID` prepares the Android parts of a Docker host that was created with `--with-android`, from the plugin copy that `push` left on it. It takes no `--yes`: the human agreed at `lease.py create --yes`, which showed the price and the Android SDK licence plan.
@@ -86,11 +104,12 @@ These two serve an iOS simulator on a rented Mac that must reach a sandbox runni
 | `project/` | the project, as `git archive HEAD` made it |
 | `plugin/` | the plugin: `git archive HEAD` of its checkout, or, for an install without git, its regular files |
 | `secrets.env` | the values `secrets` wrote, mode 0600 |
+| `pushed.json` | what `push` writes last, beside `project/` and never inside it, mode 0600: the lease, the folder name and the pushed commit (`project_sha`). It is the only proof that `project/` is a pushed copy; a build reads it ([building a mobile app](#building-a-mobile-app-in-a-remote-session)). A second `push` removes it first and writes it again after the copy is whole |
 | `project/.deep-qa/` | the guard's state on the machine: the run, its ledger and its confirmation are made there |
 
 ## `push`
 
-- Sends the project and the plugin through `tar | ssh`, and prints `{"lease", "project_sha", "plugin_sha", "bytes", "ignore_lines"}` (plus `ignore_skipped` when there is something to list). The project needs a git work tree with a commit and is sent as `git archive HEAD`.
+- Sends the project and the plugin through `tar | ssh`, writes `pushed.json` beside the project copy on the machine (removed before the copy is replaced, written after it is whole: a half-sent copy has none), and prints `{"lease", "project_sha", "plugin_sha", "bytes", "ignore_lines"}` (plus `ignore_skipped` when there is something to list). The project needs a git work tree with a commit and is sent as `git archive HEAD`.
 - **The state folder stays out of images.** In the copy that goes to the machine (never in the local project), `.deep-qa/` becomes the last line of the root `.dockerignore` (made when the project has none) and of every `*.dockerignore` file, unless an ignore file already ends with that line, so a build there cannot copy `scope.yml` or `env/` into an image. `ignore_lines` lists the files changed or made, and the ledger note counts them. A link or an oversized file named like an ignore file is not followed or changed and is listed in `ignore_skipped`. A build context outside the project (`..`) or an additional context outside it stays a refusal of `sandbox.py up`.
 - **The plugin.** When the plugin's folder is its own git checkout, it is sent as `git archive HEAD` and `plugin_sha` is that commit. A plugin installed from a marketplace has no `.git`: then the plugin folder's regular files are sent (`.git`, `__pycache__` and `*.pyc` are skipped; a link, a device or a fifo anywhere in it is refused, exit 2, and nothing is sent) and `plugin_sha` is `sha256:<hex>` of a canonical listing: the JSON array of `[path, mode, sha256 of the content]` of every file, sorted by path, the mode being `0755` for an executable file and `0644` otherwise. The same content gives the same identity on every push.
 - **Only what git archives leaves.** A project with a file that is neither tracked nor ignored is refused (exit 2) and nothing is sent: commit it or ignore it. A tracked file that differs from `HEAD` is not sent in its edited form; the commit is what runs.

@@ -30,7 +30,7 @@ app. Anything else exits 4 and writes nothing.
 ```
 
 `where` is `local`, `lease:<id>` or `supplied` (`--apk`). `dirty` is true when `git status --porcelain` lists anything but `.deep-qa`: the build is of
-`git archive HEAD`, so uncommitted changes are not in it. `sdk`, `jdk` and `node` (only when a Node step ran) are each `user` or `pinned`, never a path. `build_vars` (only when `--build-var` was used) lists the names of the public build variables, never their values. `test_patches` (only when `--cleartext-sandbox` was used) is `["cleartext-loopback"]`. `manager` (Expo and React Native only) is the name of the package manager that installed the app's packages: `npm`, `pnpm` or `yarn`; for pnpm and yarn `manager_version` is the pinned version used and `manager_why` is `project-pin` (the project's own `packageManager` major is pinned and was used) or `fallback` (the newest pin that reads the lockfile and runs on the Node in use); `node_version` is the Node the build used, read where it runs (`node --version`: the Node on `PATH` locally, the lease's or the Mac's own there), left out when it could not be read; never a path. `variant` is `release` for Expo and React Native and `debug` for the others (an APK given with `--apk` has none). Flutter adds `flutter_version`. `warnings` holds
+`git archive HEAD`, so uncommitted changes are not in it. `sdk`, `jdk` and `node` (only when a Node step ran) are each `user` or `pinned`, never a path. `build_vars` (only when `--build-var` was used) lists the names of the public build variables, never their values. `test_patches` (only when `--cleartext-sandbox` was used) is `["cleartext-loopback"]`. `source` (`pushed-copy`) and `project_sha` appear only for a build inside a remote session's project copy (see "Where to build"), and then `dirty` is `null`. `manager` (Expo and React Native only) is the name of the package manager that installed the app's packages: `npm`, `pnpm` or `yarn`; for pnpm and yarn `manager_version` is the pinned version used and `manager_why` is `project-pin` (the project's own `packageManager` major is pinned and was used) or `fallback` (the newest pin that reads the lockfile and runs on the Node in use); `node_version` is the Node the build used, read where it runs (`node --version`: the Node on `PATH` locally, the lease's or the Mac's own there), left out when it could not be read; never a path. `variant` is `release` for Expo and React Native and `debug` for the others (an APK given with `--apk` has none). Flutter adds `flutter_version`. `warnings` holds
 the preflight's warnings and the Gradle wrapper warning. No host, address, login or path of a lease is ever written.
 
 ## The copy, and what runs in it
@@ -139,6 +139,16 @@ for the sandbox, and the owner's repository is not where this tool edits. `--cle
   finding about cleartext traffic in that APK is read as the patch's: the static candidates writer marks it (see [mobile-security.md](mobile-security.md)).
 - an explicit `android:usesCleartextTraffic="false"` in the manifest is left as it is, and a network security config overrides it on API 24 and later. An app that targets an API level below 28 allows cleartext
   by default, and the patch changes nothing there that matters.
+
+## Where to build: local, on a lease, or inside a remote session
+
+| Setup | Build with | The APK ends up |
+|---|---|---|
+| The emulator is on this machine and the project is a git work tree | `build-android-debug` (local) | in this run's `mobile/`, built from `git archive HEAD` |
+| The project is not trusted, or this machine has no Android tools | `build-android-debug --where lease:ID` (a prepared lease; the lease only builds) | fetched into this run's `mobile/` here |
+| The sandbox and the emulator are on one rented Docker host (a remote session, [remote](../../deep-qa/references/remote.md)) | `remote.py exec --lease ID -- python3 {PLUGIN}/skills/mobile-qa/scripts/build_app.py --root . build-android-debug --run "$REMOTE_RUN"` | in the run folder **on that lease**, where `device.py up --backend local-kvm` runs; `pull` brings it back |
+
+`--where lease:ID` run on your own machine does not reach a remote session: the APK comes back to the local run, and `device.py` of a `local-kvm` device runs on the lease. Inside a remote session the project is the copy that `remote.py push` made (`git archive HEAD`, no `.git`), and `build_app.py` builds that copy's files when `push`'s evidence stands beside it (`pushed.json`, outside the project; a marker inside the project counts for nothing, and a folder without the evidence is refused as before: `the project is not a git repository with a commit`). The scratch copy, the environment, the pinned tools, the step caps, `--build-var`, `--cleartext-sandbox`, the APK check and `mobile/app.apk` are the same; `.deep-qa/` is never copied; a link is copied only when it stays inside the copy, and a link that leaves it or a pipe, socket or device stops the build (exit 4). `build.json` and the ledger line then say `"source": "pushed-copy"` and `"project_sha"` (the commit that was pushed), and `dirty` is `null`.
 
 ## Local or on a lease
 

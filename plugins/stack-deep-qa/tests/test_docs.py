@@ -1521,6 +1521,25 @@ class RemoteSessionDocs(unittest.TestCase):                                  # p
         self.assertEqual(script.count("permitlisten"), script.count("no `permitlisten`"))                      # the script names permitlisten only to say that the line has none
         self.assertIn("remote -R forwards are not blocked", script)                                            # the argparse help says it too
 
+    def test_the_docs_say_how_a_remote_session_builds_a_mobile_app(self):                        # D-P2-1
+        remote = (self.DEEP / "references/remote.md").read_text(encoding="utf-8")
+        self.assertEqual(len(re.findall(r"^## Building a mobile app in a remote session$", remote, re.M)), 1)
+        part = remote.split("\n## Building a mobile app in a remote session\n")[1].split("\n## ")[0]
+        fence = " ".join(RE_FENCE.search(part).group(1).split())
+        order = [fence.index(word) for word in ("remote.py\" push", "prepare-android", "build_app.py --root . preflight", "build-android-debug", "device.py up")]
+        self.assertEqual(order, sorted(order))                                                           # push, prepare-android, the build through exec, then the device
+        flat_part = " ".join(part.split())
+        for needle in ("one server for the backend and for Android", "`pushed.json`", "A file of that name inside the project", "`\"source\": \"pushed-copy\"`", "`\"project_sha\"`", "linear in the number of files"):
+            self.assertIn(needle, flat_part)
+        self.assertIn("| `pushed.json` |", remote)
+        building = flat(self.DEEP.parent / "mobile-qa/references/building.md")
+        for needle in ("## Where to build: local, on a lease, or inside a remote session", "`--where lease:ID` run on your own machine does not reach a remote session", "`pushed.json`"):
+            self.assertIn(needle, building)
+        self.assertIn("Where to build, by setup", flat(self.DEEP.parent / "mobile-qa/SKILL.md"))
+        self.assertIn("build_app.py --root . build-android-debug", self.SCENARIO.read_text(encoding="utf-8"))
+        script = (self.DEEP / "scripts/remote.py").read_text(encoding="utf-8")
+        self.assertIn("pushed.json", script.split('"""')[1])
+
     def test_docs_never_suggest_a_port_or_tunnel_on_this_server(self):
         _skill, part = self.section()
         texts = {"SKILL.md (Remote session)": part, "references/remote.md": (self.DEEP / "references/remote.md").read_text(encoding="utf-8")}

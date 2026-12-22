@@ -110,6 +110,10 @@ RESCUE_FOLDER = Path("deep-qa") / "rescue"      # under the state home, outside 
 LEASE_FOLDER = "leases"
 SECRET_FOLDER = Path("deep-qa") / "leases"   # under the state home, outside every project
 REMOTE_DIR = "deep-qa-run"              # relative to the remote login's home
+PUSH_EVIDENCE = "pushed.json"           # `remote.py push` writes it beside the project copy (`~/deep-qa-run/<lease>/pushed.json`), never inside it: only what a push made says that a folder is a copy of a pushed project
+PUSH_EVIDENCE_SCHEMA = "deep-qa/pushed-copy@1"
+PUSH_PROJECT = "project"                # the copy's folder name in the lease's folder
+PUSH_EVIDENCE_BYTES = 4096
 PREPARE_SKIP = ("android-image-34", "android-build")    # the fallback system image and the parts a React Native build asks for are fetched on demand, not on every lease
 LEDGER_TIMEOUT_S = 60.0
 BAD_STATES = ("error", "out_of_stock", "locked")
@@ -547,6 +551,33 @@ def save_record(root: Path, record: Mapping[str, Any]) -> None:
         else:
             rows.append(dict(record))
         write_json_atomic(leases_file(root), rows)
+
+
+_PUSHED_SHA_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", re.ASCII)
+
+
+def pushed_copy_sha(root: Path) -> Optional[str]:
+    """The commit a remote session's copy of the project was pushed from, when `root` is that copy; None for every other folder (a local project, a folder that merely holds a file of that name).
+    The proof is outside the folder: `remote.py push` writes `PUSH_EVIDENCE` next to the copy, in the lease's own folder (`<home>/deep-qa-run/<lease>/{project,pushed.json}`), and nothing inside the project can
+    make it. `root` must be that folder itself (not a link), and the file a plain one that this user owns and nobody else can write, naming this lease and this folder, with a commit id. Anything else is None."""
+    try:
+        if not stat.S_ISDIR(os.lstat(str(root)).st_mode):
+            return None
+        real = Path(os.path.realpath(str(root)))
+        session = real.parent
+        if real.name != PUSH_PROJECT or _ID_RE.fullmatch(session.name) is None or session.parent.name != REMOTE_DIR:
+            return None
+        evidence = session / PUSH_EVIDENCE
+        info = os.lstat(str(evidence))
+        if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o022 or info.st_uid != os.geteuid():
+            return None
+        data = json.loads(importkit.read_plain(evidence, PUSH_EVIDENCE_BYTES).decode("utf-8"))
+    except (OSError, ValueError, importkit.Skip, AttributeError):
+        return None
+    if not isinstance(data, dict) or data.get("schema") != PUSH_EVIDENCE_SCHEMA or data.get("lease") != session.name or data.get("project") != PUSH_PROJECT:
+        return None
+    sha = data.get("project_sha")
+    return sha if isinstance(sha, str) and _PUSHED_SHA_RE.fullmatch(sha) is not None else None
 
 
 def get_record(root: Path, lease_id: str, need_server: bool = False) -> dict:

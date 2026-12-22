@@ -187,6 +187,36 @@ class Push(RemoteBase):
         self.assertEqual((notes[0]["detail"]["project_sha"], notes[0]["detail"]["plugin_sha"]), (self.project_sha, self.plugin_sha))
         self.assertEqual(notes[0]["detail"]["ignore_lines"], 1)
 
+    # ---- the evidence that a folder is a pushed copy (D-P2-1): beside `project/`, never inside it
+
+    def test_push_writes_the_evidence_beside_the_project_and_the_build_reads_it(self):
+        self.push_ok()
+        evidence = self.base / lease.PUSH_EVIDENCE
+        self.assertEqual(json.loads(evidence.read_text()), {"schema": lease.PUSH_EVIDENCE_SCHEMA, "lease": LEASE, "project": remote.PROJECT, "project_sha": self.project_sha})
+        self.assertEqual(os.stat(evidence).st_mode & 0o777, 0o600)
+        self.assertEqual(lease.PUSH_PROJECT, remote.PROJECT)
+        self.assertFalse(list((self.base / "project").rglob(lease.PUSH_EVIDENCE)))                    # nothing inside the copy: the app under test cannot make it
+        self.assertEqual([p.name for p in self.base.iterdir() if p.name.startswith("pushed")], [lease.PUSH_EVIDENCE])    # no half-written file is left
+        self.assertEqual(lease.pushed_copy_sha(self.base / "project"), self.project_sha)
+        self.assertIsNone(lease.pushed_copy_sha(self.root))                                            # a local project is no pushed copy
+
+    def test_a_second_push_replaces_the_evidence_with_the_new_commit(self):
+        self.push_ok()
+        (self.root / "app.py").write_text("print('v2')\n")
+        second = commit_all(self.root)
+        self.push_ok()
+        self.assertEqual(lease.pushed_copy_sha(self.base / "project"), second)
+
+    def test_a_project_transfer_that_fails_leaves_no_evidence_of_the_earlier_push(self):
+        self.push_ok()
+        (self.root / "app.py").write_text("print('v2')\n")
+        commit_all(self.root)
+        with mock.patch.object(lease, "PUSH", lambda tar_argv, ssh_argv, timeout, env: self.push(["printf", "not a tar archive"], ssh_argv, timeout, env)):
+            done = self.remote("push", "--lease", LEASE, "--project", str(self.root))
+        self.assertEqual(done.returncode, 4, done.stderr)
+        self.assertFalse((self.base / lease.PUSH_EVIDENCE).exists())                                  # the half-replaced copy is not "as pushed": a build there is refused
+        self.assertIsNone(lease.pushed_copy_sha(self.base / "project"))
+
     # ---- the `.deep-qa/` line of the ignore files of the copy (plan 6, task 11, A1-5)
 
     def commit_files(self, files, links=None):

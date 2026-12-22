@@ -133,5 +133,14 @@ $ python3 "${CLAUDE_SKILL_DIR}/scripts/remote.py" exec --lease lease-7d21b0e4 --
 ```
 
 The order matters: `push` first, because `prepare-android` runs the plugin's scripts from the copy on the machine, and `prepare-android` before `device.py up`, because the emulator needs the libraries, the `kvm` group and the SDK it installs. It asks for no second yes.
+The app is built on the same machine, inside the session, from the copy that `push` left (it has no git, and the evidence `push` wrote beside it lets the build read it), before `device.py up` installs it:
+
+```console
+$ python3 "${CLAUDE_SKILL_DIR}/scripts/remote.py" exec --lease lease-7d21b0e4 -- python3 {PLUGIN}/skills/deep-qa/scripts/detect.py --root . --write
+$ python3 "${CLAUDE_SKILL_DIR}/scripts/remote.py" exec --lease lease-7d21b0e4 --timeout 7200 -- python3 {PLUGIN}/skills/mobile-qa/scripts/build_app.py --root . build-android-debug --run "$REMOTE_RUN"
+...
+```
+
+`build.json` says `"source": "pushed-copy"` and the pushed commit. `--where lease:ID` run here would fetch the APK into the local run, where the emulator on the lease cannot see it.
 When a machine has no usable virtualization, `prepare-android` stops before any download and says so (`this machine has no usable virtualization: delete it and pick another offer`); it never deletes the machine itself, so the agent tells the human what the step said and
 chooses with them: `lease.py delete` and another offer, or a fix and another run. Any other failed step is reported the same way.

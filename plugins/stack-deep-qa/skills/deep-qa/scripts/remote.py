@@ -16,7 +16,8 @@ and the sandbox all run on the lease, so every port stays there.
     remote.py authorize-hop   --lease ID --run RUN --ports P,P   one restricted line (one key, standard input) in the login's `authorized_keys`, so a rented Mac can forward to the run's sandbox ports; no tunnel or socket here
     remote.py revoke-hop      --lease ID --run RUN            takes that one line out again (the line is found by its marker and nothing else is touched)
 
-The remote layout is `~/deep-qa-run/<lease>/{project,plugin,secrets.env}` under the login user.
+The remote layout is `~/deep-qa-run/<lease>/{project,plugin,secrets.env,pushed.json}` under the login user. `pushed.json` is the evidence of a pushed copy (`lease.pushed_copy_sha`): `push` removes it before the project is replaced
+and writes it after the copy is whole, beside `project/` and never inside it, so that `build_app.py` run through `exec` can build the copy without git, and only a copy that `push` made.
 
 - Every subcommand refuses a lease that is not in the local lease records, is not a Docker host, is deleted (exit 4) or is past its deadline (exit 4).
 - ssh is built only by `lease.ssh_argv` (and the tar copy by `lease.PUSH`): the same options as every other lease call, the lease's private known-hosts file, one key, no agent, no forward.
@@ -579,8 +580,10 @@ def cmd_push(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
         else:
             plugin_sha, plugin_size = _pack_plugin(PLUGIN_ROOT, plugin_tar)
             sent += plugin_size
-        _send(root, rec, environ, project_tar,
-              "mkdir -p {b}/{p} && find {b}/{p} -mindepth 1 -maxdepth 1 ! -name .deep-qa -exec rm -rf {{}} + && tar -xf - -C {b}/{p}".format(b=base, p=PROJECT), "the project")
+        proof = json.dumps({"schema": lease.PUSH_EVIDENCE_SCHEMA, "lease": args.lease, "project": PROJECT, "project_sha": project_sha}, sort_keys=True, separators=(",", ":"))
+        _send(root, rec, environ, project_tar,                           # the evidence of the old copy goes first and the new one is written last: a copy that was not sent whole has none (`lease.pushed_copy_sha`)
+              "mkdir -p {b}/{p} && rm -f {b}/{e} {b}/{e}.new && find {b}/{p} -mindepth 1 -maxdepth 1 ! -name .deep-qa -exec rm -rf {{}} + && tar -xf - -C {b}/{p}"
+              " && (umask 077 && printf %s {j} > {b}/{e}.new) && mv -f {b}/{e}.new {b}/{e}".format(b=base, p=PROJECT, e=lease.PUSH_EVIDENCE, j=shlex.quote(proof)), "the project")
         _send(root, rec, environ, plugin_tar, "rm -rf {b}/{g} && mkdir -p {b}/{g} && tar -xf - -C {b}/{g}".format(b=base, g=PLUGIN), "the plugin")
         if scope is not None:
             sent += _scope_tar(scope_tar, scope, env_files)

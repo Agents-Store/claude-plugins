@@ -2226,6 +2226,225 @@ class ApkEdges(Base):
 
 # ---------------------------------------------------------------- the real step runner and the helpers
 
+SESSION_LEASE = "lease-1a2b3c4d"
+PUSHED_SHA = "0123456789abcdef0123456789abcdef01234567"
+NOT_A_REPOSITORY = "the project is not a git repository with a commit"
+
+
+class PushedCopy(Base):
+    """A build inside the project copy that `remote.py push` leaves on a lease (`~/deep-qa-run/<lease>/project`, no `.git`, `pushed.json` next to it): the copy as pushed is built, and only on that evidence."""
+
+    def setUp(self):
+        super().setUp()
+        self.put(".deep-qa/scope.yml", SCOPE_LOOPBACK)
+        self.source = self.root                                                        # the git work tree the copy is made from
+        self.home = make_project(self, {})
+        self.make_copy()
+
+    def make_copy(self, parent=None, name="project", evidence=True):
+        """The copy as `push` makes it: `git archive HEAD` extracted into `<home>/<parent>/<lease>/<name>` (the plugin's `.deep-qa` state is sent beside it, on its own), the evidence next to it."""
+        self.session = self.home / (parent or lease.REMOTE_DIR) / SESSION_LEASE
+        shutil.rmtree(str(self.session), ignore_errors=True)
+        folder = self.session / name
+        folder.mkdir(parents=True)
+        archive = subprocess.run(["git", "-C", str(self.source), "archive", "HEAD"], capture_output=True, check=True).stdout
+        subprocess.run(["tar", "-x", "-C", str(folder)], input=archive, check=True)
+        shutil.copytree(str(self.source / ".deep-qa"), str(folder / ".deep-qa"))
+        self.root = folder
+        if evidence:
+            self.write_evidence()
+
+    def write_evidence(self, **changes):
+        data = {"schema": lease.PUSH_EVIDENCE_SCHEMA, "lease": SESSION_LEASE, "project": "project", "project_sha": PUSHED_SHA}
+        data.update(changes)
+        path = self.session / lease.PUSH_EVIDENCE
+        if path.is_symlink() or path.exists():
+            path.unlink()
+        path.write_text(json.dumps(data), encoding="utf-8")
+        path.chmod(0o600)
+        return path
+
+    def refused(self, text=NOT_A_REPOSITORY):
+        code, out, err = self.main("build-android-debug", "--run", self.run_id)
+        self.assertEqual(code, 4, out + err)
+        self.assertIn(text, err)
+        self.assertEqual(self.fake.steps(), [])
+        self.assertEqual(os.listdir(str(self.tmp)), [])
+        self.nothing_written()
+        return err
+
+    def test_preflight_finds_the_project_in_the_copy_and_asks_git_nothing(self):
+        text = self.preflight()
+        self.assertIn("ok", next(line for line in text.splitlines() if "project" in line))
+        self.assertEqual([argv for argv in self.fake.runs() if argv[0] == "git"], [])
+        self.assertEqual(self.fake.steps(), [])
+
+    def test_the_build_runs_its_steps_on_a_scratch_copy_of_the_files_of_the_copy_and_not_of_the_state_folder(self):
+        self.put("scratch.txt", "a file of the copy that git never saw")
+        self.put(".deep-qa/notes/leak.txt", "state of the run: it never reaches a build")
+        before = tree_digest(self.root)
+        self.build()
+        self.assertEqual(self.fake.copy_listing, ["app.json", "package-lock.json", "package.json", "scratch.txt"])
+        self.assertEqual(self.fake.steps()[0][:2], ["npm", "ci"])
+        self.assertEqual([e for e in self.fake.timeline if e[0] in ("pipe", "ssh", "fetch")], [])                 # no `git archive`, no lease
+        self.assertEqual([argv for argv in self.fake.runs() if argv[0] == "git"], [])
+        for cwd in self.fake.step_cwds:
+            self.assertTrue(Path(cwd).resolve().is_relative_to(self.tmp.resolve()), cwd)                         # outside the project, under TMPDIR
+            self.assertFalse(Path(cwd).resolve().is_relative_to(self.root.resolve()), cwd)
+        self.assertEqual(os.listdir(str(self.tmp)), [])
+        self.assertEqual(tree_digest(self.root), before)                                                         # the copy itself is untouched
+        self.assertFalse((self.root / "node_modules").exists())
+        self.assertEqual((self.mobile() / "app.apk").read_bytes(), APK_BYTES)
+
+    def test_build_json_and_the_ledger_name_the_pushed_copy_and_its_sha(self):
+        out, _err = self.build()
+        result = self.result()
+        self.assertEqual((result["source"], result["project_sha"], result["where"], result["dirty"]), ("pushed-copy", PUSHED_SHA, "local", None))
+        self.assertEqual(json.loads(out)["source"], "pushed-copy")
+        notes = [line for line in self.everything_written().splitlines() if '"android-debug"' in line]
+        self.assertTrue(notes)
+        self.assertTrue(all("pushed-copy" in line and PUSHED_SHA in line for line in notes), notes)
+
+    def test_a_git_work_tree_records_no_source_and_runs_git_as_before(self):
+        self.root = self.source
+        self.build()
+        self.assertNotIn("source", self.result())
+        self.assertNotIn("project_sha", self.result())
+        self.assertTrue([argv for argv in self.fake.runs() if argv[0] == "git"])
+        self.assertTrue([e for e in self.fake.timeline if e[0] == "pipe"])
+
+    def test_the_same_copy_without_the_evidence_is_refused_as_before(self):
+        (self.session / lease.PUSH_EVIDENCE).unlink()
+        self.refused()
+        self.assertIn(NOT_A_REPOSITORY, self.preflight(expect=4))
+
+    def test_a_marker_inside_the_project_folder_never_counts(self):
+        (self.session / lease.PUSH_EVIDENCE).unlink()
+        forged = json.dumps({"schema": lease.PUSH_EVIDENCE_SCHEMA, "lease": SESSION_LEASE, "project": "project", "project_sha": PUSHED_SHA})
+        for rel in (lease.PUSH_EVIDENCE, ".deep-qa/" + lease.PUSH_EVIDENCE, "sub/" + lease.PUSH_EVIDENCE):
+            self.put(rel, forged)
+        self.refused()
+        self.assertIn(NOT_A_REPOSITORY, self.preflight(expect=4))
+
+    def test_evidence_that_is_not_what_push_writes_beside_the_project_is_refused(self):
+        def bad_schema():
+            self.write_evidence(schema="deep-qa/pushed-copy@0")
+
+        def other_lease():
+            self.write_evidence(lease="lease-99999999")
+
+        def other_folder():
+            self.write_evidence(project="elsewhere")
+
+        def not_a_sha():
+            self.write_evidence(project_sha="not-a-commit")
+
+        def no_sha():
+            self.write_evidence(project_sha=None)
+
+        def not_json():
+            self.write_evidence().write_text("{broken", encoding="utf-8")
+
+        def a_link():
+            real = self.write_evidence()
+            elsewhere = self.home / "elsewhere.json"
+            real.rename(elsewhere)
+            real.symlink_to(elsewhere)
+
+        def group_writable():
+            self.write_evidence().chmod(0o664)
+
+        def a_folder():
+            (self.session / lease.PUSH_EVIDENCE).unlink()
+            (self.session / lease.PUSH_EVIDENCE).mkdir()
+
+        def too_big():
+            self.write_evidence(note="x" * 10_000)
+
+        def other_parent():
+            self.make_copy(parent="elsewhere")
+
+        def other_name():
+            self.make_copy(name="app-copy")
+            self.write_evidence(project="app-copy")
+
+        for case in (bad_schema, other_lease, other_folder, not_a_sha, no_sha, not_json, a_link, group_writable, a_folder, too_big, other_parent, other_name):
+            with self.subTest(case.__name__):
+                self.make_copy()
+                case()
+                self.refused()
+
+    def test_the_project_folder_itself_may_not_be_a_link(self):
+        real = self.session / "real"
+        (self.session / "project").rename(real)
+        (self.session / "project").symlink_to(real)
+        self.root = self.session / "project"
+        self.refused()
+
+    def test_a_link_that_stays_inside_the_copy_is_copied_as_a_link(self):
+        self.put("docs/real.txt", "text")
+        (self.root / "docs/link.txt").symlink_to("real.txt")
+        (self.root / "docs-link").symlink_to("docs")
+        seen = {}
+        original = self.fake.step
+
+        def spy(argv, env, cwd, timeout, log):
+            for rel in ("docs/link.txt", "docs-link"):
+                path = Path(cwd) / rel
+                if os.path.islink(str(path)):
+                    seen.setdefault(rel, os.readlink(str(path)))
+            return original(argv, env, cwd, timeout, log)
+        with mock.patch.object(build_app, "STEP", spy):
+            self.build()
+        self.assertEqual(seen, {"docs/link.txt": "real.txt", "docs-link": "docs"})
+        self.assertTrue((self.root / "docs/link.txt").is_symlink())
+
+    def test_a_link_that_leaves_the_copy_stops_the_build_before_any_step(self):
+        outside = self.home / "outside.txt"
+        outside.write_text("not part of the project", encoding="utf-8")
+        cases = {"relative": ("docs/out.txt", "../../outside.txt"), "absolute": ("abs.txt", str(outside)),
+                 "through a link up": ("through.txt", "up/../outside.txt"), "to the state folder": ("state.txt", ".deep-qa/scope.yml")}
+        self.put("docs/keep.txt", "x")
+        (self.root / "up").symlink_to(".")                                                                     # `up/..` is the folder above the copy, whatever the names say
+        for label, (rel, target) in cases.items():
+            with self.subTest(label):
+                (self.root / rel).symlink_to(target)
+                err = self.refused("a link that leaves the copy of the project")
+                self.assertIn(rel, err)
+                self.assertNotIn(str(self.home), err)                                                          # no path of the machine is shown
+                (self.root / rel).unlink()
+        self.assertEqual(os.listdir(str(self.tmp)), [])
+
+    def test_a_file_that_is_neither_regular_nor_a_folder_nor_a_link_stops_the_build(self):
+        os.mkfifo(str(self.root / "pipe"))
+        self.refused("is not a regular file")
+
+    def test_build_var_and_cleartext_sandbox_apply_as_they_do_to_a_git_build(self):
+        self.fake.manifest = manifest_fixture()
+        self.build("--build-var", URL_VAR, "--build-var", "EXPO_PUBLIC_FLAVOR=qa", "--cleartext-sandbox")
+        install, prebuild, gradle = self.fake.step_envs
+        self.assertNotIn("EXPO_PUBLIC_FLAVOR", install)
+        for env in (prebuild, gradle):
+            self.assertEqual((env["EXPO_PUBLIC_API_URL"], env["EXPO_PUBLIC_FLAVOR"]), ("http://127.0.0.1:8080", "qa"))
+        for env in self.fake.step_envs:
+            self.assertEqual(set(env) - ALLOWED_ENV - {"EXPO_PUBLIC_API_URL", "EXPO_PUBLIC_FLAVOR"}, set())
+        manifest_at = MANIFEST_DIR["expo"] + "/AndroidManifest.xml"
+        self.assertIn(ATTR, self.fake.seen[-1][1][manifest_at])                                                  # the patch is made in the scratch copy, after the prebuild
+        self.assertNotIn(".deep-qa", self.fake.seen[-1][1])
+        result = self.result()
+        self.assertEqual((result["build_vars"], result["test_patches"], result["source"]), (["EXPO_PUBLIC_API_URL", "EXPO_PUBLIC_FLAVOR"], ["cleartext-loopback"], "pushed-copy"))
+
+    def test_apk_and_where_lease_do_not_read_the_evidence(self):
+        self.put("debug/app-debug.apk", "x")
+        (self.root / "debug/app-debug.apk").write_bytes(APK_BYTES)
+        self.build("--apk", "debug/app-debug.apk")
+        self.assertEqual((self.result()["where"], "source" in self.result()), ("supplied", False))
+        self.plant_lease()
+        code, out, err = self.main("build-android-debug", "--run", self.run_id, "--where", "lease:lease-one")                  # a build on another lease ships `git archive HEAD`: a copy without git is refused, as before
+        self.assertEqual(code, 4, out + err)
+        self.assertIn(NOT_A_REPOSITORY, err)
+
+
 class RealSeams(unittest.TestCase):
     def test_a_step_past_its_timeout_is_killed_with_its_own_process_group_only(self):
         folder = make_project(self, {})

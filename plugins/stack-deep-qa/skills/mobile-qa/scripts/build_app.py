@@ -2,7 +2,7 @@
 `build_app.py build-ios-simulator`.
 
 The build never touches the owner's tree. `git archive HEAD` is extracted into a fresh mode-0700 folder outside the project (`.deep-qa` is
-removed from it before any build step), the target's own steps run there, and the folder is removed afterwards, on a failure too. The steps
+removed from it before any build step; in a remote session's project copy, which has no git and which `remote.py push` vouches for with a file beside it, `copy_pushed` copies the copy's files instead), the target's own steps run there, and the folder is removed afterwards, on a failure too. The steps
 are the target's own scripts with the network open: a local build runs the project's code as the user, with the user's files, so a repository
 you do not trust is built on a lease (`--where lease:ID`), a rented machine that is deleted afterwards. The environment of every step is an
 allow-list (`build_env`); the plugin's own secrets never reach it.
@@ -1256,6 +1256,7 @@ class Context:
     manager: Optional["Manager"] = None                                    # the package manager of the app, set by `collect_rows` (None until then, and for a project with no JavaScript packages)
     build_vars: Tuple[Tuple[str, str], ...] = ()                           # `--build-var`: the public variables of the bundling steps (`parse_build_vars`)
     cleartext_hosts: Tuple[str, ...] = ()                                  # `--cleartext-sandbox`: the loopback hosts to allow (empty: no patch)
+    pushed_sha: Optional[str] = None                                       # set when the project is the copy that `remote.py push` made (`use_pushed_copy`): the commit it was pushed from; the copy's files are built, no git is asked
     test_patches: List[str] = field(default_factory=list)                  # the patches made to the copy of the build, by name (`build.json`'s `test_patches`)
     warnings: List[str] = field(default_factory=list)
 
@@ -1336,13 +1337,45 @@ def has_commit(ctx: Context) -> bool:
     return _git(ctx, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")[0] == 0
 
 
+def use_pushed_copy(ctx: Context) -> None:
+    """Build the files of the folder, with no git, when it is the copy of a remote session (`lease.pushed_copy_sha`: the evidence `push` wrote beside it, never a file inside it). Not for `--where lease:ID`,
+    which ships `git archive HEAD` from a work tree, nor for any other folder: those keep asking git."""
+    if ctx.lease_id is None:
+        ctx.pushed_sha = lease.pushed_copy_sha(ctx.root)
+
+
+def copy_file(root: Path, rel: str) -> Optional[Path]:
+    """The regular file `rel` of a pushed copy, with no link on the way to it and none at the end (what `git show HEAD:./rel` reads of a commit); None when it is not one."""
+    here = root
+    parts = [part for part in rel.split("/") if part not in ("", ".")]
+    for index, part in enumerate(parts):
+        if part == "..":
+            return None
+        here = here / part
+        try:
+            mode = os.lstat(str(here)).st_mode
+        except (OSError, ValueError):
+            return None
+        if not (stat.S_ISDIR(mode) if index < len(parts) - 1 else stat.S_ISREG(mode)):
+            return None
+    return here if parts else None
+
+
 def head_text(ctx: Context, rel: str) -> str:
-    """A file as the commit that is built has it (`git show HEAD:./<path>`, relative to the project folder); empty when it is not there."""
+    """A file as the commit that is built has it (`git show HEAD:./<path>`, relative to the project folder); empty when it is not there. In a pushed copy: the file of the copy."""
+    if ctx.pushed_sha is not None:
+        path = copy_file(ctx.root, rel)
+        try:
+            return importkit.read_plain(path, 200_000, truncate=True).decode("utf-8", "replace") if path is not None else ""
+        except importkit.Skip:
+            return ""
     code, out = _git(ctx, "show", "HEAD:./" + rel)
     return out[:200_000] if code == 0 else ""
 
 
 def head_has(ctx: Context, rel: str) -> bool:
+    if ctx.pushed_sha is not None:
+        return copy_file(ctx.root, rel) is not None
     return _git(ctx, "cat-file", "-e", "HEAD:./" + rel)[0] == 0
 
 
@@ -1355,7 +1388,7 @@ def collect_rows(ctx: Context) -> Tuple[List[Row], Optional[Project], Optional[i
     """The preflight rows, the project and the compileSdk the rows were made for."""
     project: Optional[Project] = None
     error = ""
-    if not has_commit(ctx):
+    if ctx.pushed_sha is None and not has_commit(ctx):
         error = "the project is not a git repository with a commit: commit it (the build is of `git archive HEAD`), or build the APK yourself and pass it with --apk"
     else:
         try:
@@ -1481,13 +1514,56 @@ def patch_cleartext(ctx: Context, project: Project, src: Optional[Path]) -> None
              (CLEARTEXT_PATCH, ", ".join(ctx.cleartext_hosts), manifest_patch.CONFIG_NAME))
 
 
+def copy_pushed(root: Path, target: Path) -> None:
+    """Copy the files of a pushed copy of the project into `target` (the scratch folder), without its state folder: regular files, folders, and a link only when it stays inside the copy. The tree is
+    walked once, each entry looked at with `lstat` and a file opened with `O_NOFOLLOW`; nothing is followed. A link that is absolute, leaves the copy (its target is resolved the way the build would,
+    through every link on the way) or goes to the state folder, and anything that is not a file, a folder or a link (a pipe, a socket, a device), is `Stop(4)` with the path in the copy."""
+    real_root = os.path.realpath(str(root))
+    state = os.path.join(real_root, paths.STATE_DIR)
+    stack: List[Tuple[Path, Path, str]] = [(root, target, "")]
+    try:
+        while stack:
+            source, folder, rel = stack.pop()
+            with os.scandir(str(source)) as listing:
+                entries = list(listing)
+            for entry in entries:
+                if not rel and entry.name == paths.STATE_DIR:
+                    continue                                                     # the run's state (scope, roles, secrets of a sandbox) never reaches a build
+                here, there, shown = source / entry.name, folder / entry.name, rel + entry.name
+                mode = entry.stat(follow_symlinks=False).st_mode
+                if stat.S_ISLNK(mode):
+                    resolved = os.path.realpath(str(here))
+                    if os.path.isabs(os.readlink(str(here))) or not (resolved == real_root or resolved.startswith(real_root + os.sep)) or resolved == state or resolved.startswith(state + os.sep):
+                        raise Stop(4, "the copy of the project holds a link that leaves the copy of the project (%s): nothing was built; remove it, or build the APK yourself and pass it with --apk"
+                                   % plain_text(shown, 120))
+                    os.symlink(os.readlink(str(here)), str(there))
+                elif stat.S_ISDIR(mode):
+                    os.mkdir(str(there), 0o700)
+                    stack.append((here, there, shown + "/"))
+                elif stat.S_ISREG(mode):
+                    fd = os.open(str(here), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+                    with os.fdopen(fd, "rb") as handle:
+                        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                            raise Stop(4, "the copy of the project changed while it was copied (%s): nothing was built" % plain_text(shown, 120))
+                        with open(str(there), "xb") as out:
+                            shutil.copyfileobj(handle, out, 1 << 20)
+                    os.chmod(str(there), (mode & 0o777) | 0o600)
+                else:
+                    raise Stop(4, "the copy of the project holds a file that is not a regular file, a folder or a link (%s): nothing was built" % plain_text(shown, 120))
+    except OSError:
+        raise Stop(4, "the copy of the project could not be read: nothing was built") from None
+
+
 def build_locally(ctx: Context, project: Project, work: Path) -> Tuple[Path, Optional[str]]:
-    """Extract `git archive HEAD` into the scratch folder, run the steps, and return the one APK they left (and Flutter's version)."""
+    """Extract `git archive HEAD` into the scratch folder (a pushed copy: copy its files), run the steps, and return the one APK they left (and Flutter's version)."""
     src = work / "src"
     src.mkdir(mode=0o700)
-    code, message = PIPE(["git", "-c", "core.fsmonitor=false", "archive", "HEAD"], ["tar", "-x", "--no-same-owner", "-C", str(src)], ctx.env, str(ctx.root), COPY_TIMEOUT_S)
-    if code != 0:
-        raise Stop(124 if code == 124 else 4, "copying the project failed: %s" % message)
+    if ctx.pushed_sha is not None:
+        copy_pushed(ctx.root, src)
+    else:
+        code, message = PIPE(["git", "-c", "core.fsmonitor=false", "archive", "HEAD"], ["tar", "-x", "--no-same-owner", "-C", str(src)], ctx.env, str(ctx.root), COPY_TIMEOUT_S)
+        if code != 0:
+            raise Stop(124 if code == 124 else 4, "copying the project failed: %s" % message)
     _discard(src / ".deep-qa")                                           # before any build step: the state folder never reaches the build
     try:
         left = importkit.present(src / ".deep-qa")                       # `_discard` ignores errors; a folder that is still there, or that cannot be checked, is never built over
@@ -1633,12 +1709,15 @@ def finish(ctx: Context, run_dir: Path, source: Path, info: Mapping[str, Any]) -
             result["build_vars"] = list(info["build_vars"])          # the names of the `--build-var` options, never their values
         if info.get("test_patches"):
             result["test_patches"] = list(info["test_patches"])      # the patches made to the copy that was built (`cleartext-loopback`)
+        if info.get("source"):
+            result["source"] = info["source"]                        # `pushed-copy`: the files of a remote session's copy were built, no git; `project_sha` is the commit `remote.py push` sent. A git build has neither field
+            result["project_sha"] = info["project_sha"]
         os.replace(str(temp), str(run_dir / FOLDER / APK_FILE))
         write_json_atomic(run_dir / FOLDER / RESULT_FILE, result)
     finally:
         _discard(temp)
     cmdkit.ledger_note(ctx.root, ctx.run_id, {"build": "android-debug", "where": result["where"], "framework": result["framework"], "package": found,
-                                              "sha256": sha, "dirty": result["dirty"], **{k: result[k] for k in ("build_vars", "test_patches") if k in result}}, surface="android")
+                                              "sha256": sha, "dirty": result["dirty"], **{k: result[k] for k in ("build_vars", "test_patches", "source", "project_sha") if k in result}}, surface="android")
     sys.stdout.write(json.dumps(result, indent=2) + "\n")
     return 0
 
@@ -2077,6 +2156,7 @@ def cmd_preflight(args: argparse.Namespace, root: Path, environ: Mapping[str, st
     cmdkit.need_run(root, args.run)
     package = resolve_app(root, args.run, args.app)
     ctx = _context(root, args.run, package, environ, parse_where(args.where))
+    use_pushed_copy(ctx)
     rows, _project, _sdk = collect_rows(ctx)
     sys.stdout.write(render(rows))
     return 4 if any(row.status == "FAIL" for row in rows) else 0
@@ -2102,6 +2182,7 @@ def cmd_build(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) 
     if supplied is not None:
         need_aapt2(ctx.tc)
         return finish(ctx, run_dir, supplied, {"framework": None, "where": "supplied", "dirty": None, "sdk": None, "jdk": None})
+    use_pushed_copy(ctx)
     try:
         rows, project, _sdk = collect_rows(ctx)
         failed = [row for row in rows if row.status == "FAIL"]
@@ -2113,7 +2194,7 @@ def cmd_build(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) 
             if row.status == "WARN":
                 ctx.warn("%s: %s" % (row.name, row.detail))
                 cmdkit.warn("warning: %s: %s" % (row.name, row.detail))
-        dirty = is_dirty(ctx)
+        dirty = None if ctx.pushed_sha is not None else is_dirty(ctx)             # a pushed copy has no git: there is no tree to compare it with
         with scratch(environ) as work:
             if ctx.machine is not None:
                 source, version = build_remotely(ctx, project, work)
@@ -2124,7 +2205,8 @@ def cmd_build(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) 
                                                  "jdk": ctx.tc.jdk if local else "pinned", "flutter_version": version,
                                                  "node": (ctx.tc.node if local else "pinned") if project.framework in ("expo", "react-native") else None,
                                                  "variant": android_variant(project.framework), "build_vars": sorted(name for name, _value in build_vars),
-                                                 "test_patches": list(ctx.test_patches), **manager_record(ctx.manager)})
+                                                 "test_patches": list(ctx.test_patches), **manager_record(ctx.manager),
+                                                 **({"source": "pushed-copy", "project_sha": ctx.pushed_sha} if ctx.pushed_sha is not None else {})})
     finally:
         if ctx.machine is not None and ctx.machine.shipped:
             ctx.machine.remove()

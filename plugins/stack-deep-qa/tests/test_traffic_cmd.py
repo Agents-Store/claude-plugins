@@ -1680,6 +1680,7 @@ class SessionFolderIsNeverWalked(unittest.TestCase):
         ('mobile-qa/scripts/build_app.py', 'names = os.listdir(str(android_home / "build-tools"))'): (1, "the Android SDK / the app's source folders"),
         ('mobile-qa/scripts/build_app.py', 'platforms = {int(m.group(1)) for m in (_PLATFORM_RE.fullmatch(n) for n in os.listdir(str(home / "platforms"))) if m}'): (1, "the Android SDK / the app's source folders"),
         ('mobile-qa/scripts/build_app.py', 'found_apks = sorted(glob.glob(os.path.join(glob.escape(str(src / folder)), pattern)))'): (1, "the Android SDK / the app's source folders"),
+        ('mobile-qa/scripts/build_app.py', 'with os.scandir(str(source)) as listing:'): (1, "the project copy that `remote.py push` made, from its root (`copy_pushed`): `.deep-qa` is skipped at the top, no link is followed, never a run or the traffic folder"),
         ('mobile-qa/scripts/maestro_cmd.py', 'for here, dirs, files in os.walk(str(self.dst), followlinks=False):'): (1, 'its own copy of a flow folder / the output folder of one Maestro run'),
         ('mobile-qa/scripts/maestro_cmd.py', 'names = sorted(n for n in os.listdir(str(target)) if n.lower().endswith(_FLOW_SUFFIXES))'): (1, 'its own copy of a flow folder / the output folder of one Maestro run'),
         ('mobile-qa/scripts/maestro_cmd.py', 'for path in sorted(out.glob(pattern))[:LOG_FILES]:'): (1, 'its own copy of a flow folder / the output folder of one Maestro run'),
