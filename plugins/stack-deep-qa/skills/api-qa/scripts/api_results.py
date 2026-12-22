@@ -940,6 +940,50 @@ def hurl_answer(folder: Path) -> Dict[str, Any]:
     return {"status": _status(response.get("status")), "body": "" if data is None else data.decode("utf-8", "replace")}
 
 
+def drop_stored_bodies(folder: Path) -> int:
+    """Delete the response bodies Hurl stored under `folder`: the files `report.json` points at (any call, inside the folder, no link) and the files
+    of its `store/` folder, then `store/` itself when it is empty. `report.json` stays (status, URLs, no body). Only `api_cmd.py login` calls it,
+    when the app answered 2xx: that body may hold a live credential under a key nobody can name (`jwt`, a refresh token), which the scrub's shapes
+    do not hide, so it must not stay under `api/` for `remote.py pull` to copy. Returns how many files were removed; an error on one file
+    is ignored (the scrub still runs)."""
+    folder = Path(folder)
+    names = set()
+    path = folder / "report.json"
+    if _regular(path):
+        try:
+            document = read_bounded_json(path, LIMITS["hurl_bytes"], LIMITS["depth"])
+        except (ValueError, OSError, RecursionError):
+            document = []
+        for result in _list(document)[:LIMITS["hurl_files"]]:
+            for entry in _list(_dict(result).get("entries"))[:LIMITS["hurl_entries"]]:
+                for call in _list(_dict(entry).get("calls"))[:LIMITS["hurl_entries"]]:
+                    for side in ("request", "response"):
+                        name = _dict(_dict(call).get(side)).get("body")
+                        if isinstance(name, str) and name and len(name) <= 300 and not name.startswith("/") and ".." not in name.split("/") \
+                                and not _has_control(name):
+                            names.add(name)
+    store = folder / "store"
+    try:
+        if store.is_dir() and not store.is_symlink():
+            names.update("store/" + e.name for e in os.scandir(str(store)))
+    except OSError:
+        pass
+    removed = 0
+    for name in sorted(names):
+        target = folder / name
+        try:
+            if name != "report.json" and (target.is_symlink() or target.is_file()):          # a link is removed itself, never followed
+                target.unlink()
+                removed += 1
+        except OSError:
+            continue
+    try:
+        store.rmdir()
+    except OSError:
+        pass
+    return removed
+
+
 # ---------------------------------------------------------------- invocation.json
 
 def _plain(value: object, limit: int = 300) -> Optional[str]:

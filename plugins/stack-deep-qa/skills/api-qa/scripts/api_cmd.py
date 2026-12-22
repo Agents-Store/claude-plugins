@@ -980,6 +980,8 @@ def _login_role(args: argparse.Namespace, root: Path, environ: Mapping[str, str]
         if not 200 <= status < 300:
             result["error"] = "the app answered HTTP %d" % status
             return
+        # a 2xx body may hold a live credential under a key that no mask knows (`jwt`, a refresh token): once read it is not kept, whatever follows
+        api_results.drop_stored_bodies(folder)
         try:
             token = _token_at(json.loads(answer["body"]), args.token_field)
         except (ValueError, RecursionError):

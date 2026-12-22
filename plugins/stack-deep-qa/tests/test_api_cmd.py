@@ -1656,6 +1656,7 @@ class LoginBase(ApiBase):
         self.addCleanup(secrets_scrub.clear_cache)
         self.tokens = {"alice@example.test": demo_jwt("alice-1"), "bob@example.test": demo_jwt("bob-2")}
         self.status = 200                      # what the app answers: 401 echoes the submitted password
+        self.answer = None                     # a function of the received body that returns the answer text, when a test needs a shape of its own
         self.sent = []                         # the JSON bodies the app received, as the secrets file carried them
         self.runner_hook = self.app_answers
 
@@ -1666,7 +1667,9 @@ class LoginBase(ApiBase):
         self.assertTrue(line.startswith("login_body="), "the body travels as a variable of the secrets file")
         body = json.loads(line.split("=", 1)[1])
         self.sent.append(body)
-        if self.status == 200:
+        if self.answer is not None:
+            text = self.answer(body)
+        elif self.status == 200:
             text = (LOGIN / "answer-ok.json").read_text().replace("@TOKEN@", self.tokens[body["email"]])
         else:
             text = (LOGIN / "answer-401.json").read_text().replace("@EMAIL@", body["email"]).replace("@PASSWORD@", body["password"])
@@ -1739,6 +1742,46 @@ class Login(LoginBase):
             self.assertNotIn(token, stream)
             for part in token.split("."):
                 self.assertNotIn(part, stream)
+
+    def kept_anywhere(self, value, out):
+        """Where `value` (or one of its dot-separated parts, or an encoded form) still is: every file kept under `.deep-qa` except the store, and the output."""
+        pool = dict(self.everything(), stdout=out, stderr=sys.stderr.getvalue())
+        return sorted(name for name, text in pool.items() for form in list(forms_of_value(value)) + value.split(".") if form and form in text)
+
+    def test_a_2xx_answer_with_the_token_under_another_key_stores_nothing_and_leaves_no_copy_of_the_answer(self):    # fix round 1
+        token = self.tokens["alice@example.test"]
+        self.answer = lambda body: json.dumps({"jwt": token, "user": {"id": 7}})
+        rc, out = self.login()                                                     # the default --token-field is `token`: this app names its field `jwt`
+        self.assertEqual(rc, 4)
+        self.assertIn("holds no string at token", sys.stderr.getvalue())
+        self.assertIn("200", sys.stderr.getvalue())
+        self.assertFalse(self.store.exists())
+        self.assertEqual(self.kept_anywhere(token, out), [])
+        report = json.loads((self.run_dir / "api/login/1/report.json").read_text())
+        self.assertEqual(report[0]["entries"][0]["calls"][0]["response"]["status"], 200)       # the status line stays
+        self.assertEqual([n for n in self.everything() if "/store/" in n], [])
+        self.assertFalse((self.run_dir / "api/login/1/store").exists())
+
+    def test_a_token_the_login_refuses_to_store_is_not_kept_either(self):                          # fix round 1
+        token = self.tokens["alice@example.test"]
+        for label, bad in (("white space", token + " trailing words"), ("over 8 KiB", token + "A" * 9000)):
+            with self.subTest(label):
+                self.answer = lambda body, bad=bad: json.dumps({"data": {"t": bad}})
+                rc, out = self.login("--token-field", "data.t")
+                self.assertEqual(rc, 4)
+                self.assertIn("cannot be used", sys.stderr.getvalue())
+                self.assertFalse(self.store.exists())
+                self.assertEqual(self.kept_anywhere(token, out), [])
+                self.assertEqual([n for n in self.everything() if "/store/" in n], [])
+
+    def test_a_refresh_token_next_to_the_stored_one_is_not_kept_either(self):                      # fix round 1
+        token, refresh = self.tokens["alice@example.test"], demo_jwt("refresh-9")
+        self.answer = lambda body: json.dumps({"token": token, "refresh": refresh, "exp": 1790000000})
+        rc, out = self.login()
+        self.assertEqual(rc, 0, sys.stderr.getvalue())
+        self.assertEqual(self.store.read_text(), "QA_ALICE_TOKEN=%s\n" % token)
+        self.assertEqual(self.kept_anywhere(refresh, out), [])
+        self.assertEqual(self.kept_anywhere(token, out), [])
 
     def test_no_output_ledger_log_or_invocation_file_holds_the_token_or_the_password_even_when_the_app_echoes_the_password_in_a_401_body(self):
         self.status = 401

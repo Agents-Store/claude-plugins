@@ -1621,6 +1621,7 @@ class SessionFolderIsNeverWalked(unittest.TestCase):
     # (script, the line of the walker as written, white space folded) -> (how many times, where it starts). Never the run folder, `mobile/` or `mobile/traffic/`.
     WALKERS = {
         ('api-qa/scripts/api_results.py', 'with os.scandir(str(folder)) as entries:'): (1, 'one tool folder `api/<tool>/<n>`'),
+        ('api-qa/scripts/api_results.py', 'names.update("store/" + e.name for e in os.scandir(str(store)))'): (1, "the `store/` folder of one login run (`api/login/<n>/store`, made by Hurl itself; flat file names only, removed one by one without following a link)"),
         ('cli-qa/scripts/cli_cmd.py', 'taken = [int(p.stem) for p in folder.iterdir() if re.fullmatch(r"\\d{1,9}\\.json", p.name)]'): (1, 'the run files `<run>/cli/runs`'),
         ('cli-qa/scripts/cli_cmd.py', 'for name in sorted(os.listdir(source_fd)):'): (1, 'the project folder, open by descriptor with no link followed (the copy a regression run works in), never the run'),
         ('cli-qa/scripts/cli_cmd.py', 'for name in sorted(os.listdir(fd)):'): (1, 'the folder of `.bats` files: a folder of the project or `<run>/cli/bats/candidates`, opened part by part with O_NOFOLLOW'),
