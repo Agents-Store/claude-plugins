@@ -1326,6 +1326,17 @@ class Cli(unittest.TestCase):
         self.assertTrue((root / ".deep-qa/.gitignore").is_file())
         self.assertIn("web", run_py(DOCTOR_PY, "--root", str(root), "--format", "text", cwd=root).stdout)
 
+    def test_doctor_json_flag_is_the_format_json_alias(self):              # gap 8
+        root = make_project(self, {})
+        r = run_py(DOCTOR_PY, "--root", str(root), "--json", cwd=root)
+        self.assertEqual((r.returncode, json.loads(r.stdout)["schema"]), (0, "deep-qa/doctor@1"), r.stderr)
+        plain = run_py(DOCTOR_PY, "--root", str(root), "--format", "json", cwd=root)
+        self.assertEqual(sorted(json.loads(r.stdout)), sorted(json.loads(plain.stdout)))
+        self.assertEqual(run_py(DOCTOR_PY, "--root", str(root), "--json", "--format", "json", cwd=root).returncode, 0)   # the same thing twice is fine
+        clash = run_py(DOCTOR_PY, "--root", str(root), "--json", "--format", "text", cwd=root)
+        self.assertEqual(clash.returncode, 2)                              # two formats asked for
+        self.assertIn("--json", clash.stderr)
+
     def test_without_save_nothing_is_written(self):
         root = make_project(self, {})
         for fmt in ("json", "text"):
