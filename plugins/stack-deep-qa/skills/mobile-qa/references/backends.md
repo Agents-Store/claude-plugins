@@ -14,8 +14,10 @@ only the backends whose parts are all there.
 ## local-kvm
 
 `/dev/kvm` must be readable and writable for the user that runs the emulator (on Ubuntu: the group `kvm`; add the user and log in again).
-`up` checks it, `emulator -accel-check`, memory, disk, the two ports and the installed image, and names every part that is missing. The
+`up` checks the CPU's virtualization flag, `/dev/kvm`, `emulator -accel-check`, memory, disk, the two ports and the installed image, and names every part that is missing. The
 server of the agent is not an emulator machine: use it only when it has KVM, and keep the emulator off the machine that holds other work.
+
+**`device.py preflight --backend local-kvm [--api N]`** runs exactly those checks and starts nothing (no emulator, no adb server, no AVD, no run needed): it prints `ok`, or exits 4 with every missing part on one line, so a machine that cannot run the emulator is known in seconds, before the SDK download. The first part it names is the CPU: a CPU with neither `vmx` (Intel) nor `svm` (AMD) in the `flags` line of `/proc/cpuinfo` cannot run the emulator, and the message says that instead of leaving the emulator to fail. Off Linux, or where the flags are not read (an Arm machine lists `Features`), that part is not applicable and nothing is claimed. `doctor.py` says the same in its `kvm` row.
 
 ### local-kvm on a lease
 

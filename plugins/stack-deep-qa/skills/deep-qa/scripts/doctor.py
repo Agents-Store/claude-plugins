@@ -599,6 +599,20 @@ def _telegram_creds_check(environ: Mapping[str, str]) -> Check:
     return _check("ok", state + "; for information only: the public test-DC layer is parked, and live Telegram runs through the private add-on")
 
 
+def _lacks_virtualization_flag() -> bool:
+    """True when `/proc/cpuinfo` lists CPU flags and neither `vmx` (Intel) nor `svm` (AMD) is among them: the CPU cannot run the emulator's acceleration. False when a flag is there, and when the flags are not
+    read (no file, no `flags` line: an Arm machine lists `Features`), so that nothing is claimed without the evidence."""
+    try:
+        text = CPUINFO_PATH.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    for line in text.splitlines():
+        key, _sep, value = line.partition(":")
+        if key.strip() == "flags":
+            return not ({"vmx", "svm"} & set(value.split()))
+    return False
+
+
 def _kvm_check(host: Host) -> Check:
     if host.system != "Linux" or host.kvm == "n/a":
         return _check("n/a", "KVM is Linux only")
@@ -606,6 +620,8 @@ def _kvm_check(host: Host) -> Check:
         return _check("ok", "KVM readable and writable")
     if host.kvm == "no-access":
         return _check("warn", "KVM present but not accessible to this user")
+    if _lacks_virtualization_flag():
+        return _check("missing", "KVM not present: no `vmx`/`svm` flag: this CPU cannot run the emulator (on a rented machine: delete it and pick another offer)")
     return _check("missing", "KVM not present")
 
 

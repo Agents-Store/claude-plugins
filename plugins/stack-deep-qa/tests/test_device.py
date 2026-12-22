@@ -220,6 +220,8 @@ class Base(unittest.TestCase):
                     mock.patch.object(kvm, "CLOCK", self.fake.clock), mock.patch.object(kvm, "PROC_ROOT", self.fake.proc),
                     mock.patch.object(kvm, "HOST_FACTS", self.fake.host_facts),
                     mock.patch.object(kvm, "KVM_DEVICE", os.devnull),
+                    mock.patch.object(kvm, "CPUINFO_PATH", FIXTURES / "android/cpuinfo-vmx.txt"),          # a CPU with the flag, whatever machine the suite runs on
+                    mock.patch.object(kvm, "SYSTEM", lambda: "Linux"),
                     mock.patch.object(common, "subprocess", LedgerAppendInProcess()),
                     mock.patch.dict(os.environ, self.environ, clear=True)]
         for patcher in patchers:
@@ -1081,6 +1083,71 @@ class LocalKvm(Base):
         self.fake.taken = {5037}                                                             # a local adb server is fine for local-kvm
         self.up()
         self.assertEqual(self.device().adb_server, 5037)
+
+
+# ---------------------------------------------------------------- plan 6, B4: the preflight that starts nothing
+
+class Preflight(Base):
+    """`device.py preflight --backend local-kvm [--api N]` runs `kvm.local_preflight` and nothing else: `ok`, or every missing part. `local_preflight` names the virtualization flag."""
+    BACKEND = "local-kvm"
+
+    def preflight(self, *extra):
+        return self.main("preflight", "--backend", "local-kvm", *extra, environ={k: v for k, v in self.environ.items() if k != "DEEP_QA_KVM_SSH"})
+
+    def spawned_or_started(self):
+        return [e for e in self.fake.timeline if e[0] in ("spawn", "kill") or (e[0] == "run" and e[1][0] != "emulator")]
+
+    def test_device_preflight_lists_every_missing_part_and_starts_no_process(self):
+        self.fake.taken = {5554, 5555}
+        self.fake.accel = 1
+        self.fake.mem_gb, self.fake.disk_gb = 2.0, 3.0
+        shutil.rmtree(str(provision.sdk_package_dir("android-sdk", "system-image-35", LOCK, self.environ)))
+        with mock.patch.object(kvm, "KVM_DEVICE", str(self.root / "no-such-device")), mock.patch.object(kvm, "CPUINFO_PATH", FIXTURES / "android/cpuinfo-no-virtualization.txt"):
+            code, out, err = self.preflight()
+        self.assertEqual(code, 4, err)
+        self.assertEqual(out, "")
+        for needle in ("no `vmx`/`svm` flag", "/dev/kvm", "accel-check", "port 5554", "port 5555", "memory", "disk", "system image of API 35"):
+            self.assertIn(needle, err)                                                     # every part, not only the first
+        self.assertEqual(self.spawned_or_started(), [], "nothing is started, stopped or created")
+        self.assertEqual([e[1] for e in self.fake.timeline if e[0] == "run"], [["emulator", "-accel-check"]], "the only process is the emulator's own acceleration check")
+        self.assertIsNone(self.device(), "no device record, no run needed")
+        self.assertFalse((paths_run(self.root, self.run_id) / "device").exists())
+
+    def test_device_preflight_prints_ok_and_takes_the_api_level(self):
+        code, out, err = self.preflight()
+        self.assertEqual((code, out.strip()), (0, "ok"), err)
+        shutil.rmtree(str(provision.sdk_package_dir("android-image-34", "system-image-34", LOCK, self.environ)))
+        code, _out, err = self.preflight("--api", "34")
+        self.assertEqual(code, 4, err)
+        self.assertIn("system image of API 34", err)
+        self.assertIn("android-image-34", err)
+        code, _out, err = self.preflight("--api", "33")
+        self.assertEqual(code, 2, err)                                                      # not one of the APIs the plugin has an image for
+        self.assertEqual(self.spawned_or_started(), [])
+
+    def test_device_preflight_is_for_local_kvm_and_needs_no_run(self):
+        code, _out, err = self.main("preflight", "--backend", "remote-kvm")
+        self.assertEqual(code, 2, err)
+        code, _out, err = self.main("preflight")
+        self.assertEqual(code, 2, err)
+        self.assertEqual(self.fake.timeline, [])
+
+    def test_local_preflight_names_a_missing_virtualization_flag_and_is_not_applicable_off_linux(self):
+        env = kvm.local_env(LOCK, self.environ)
+        for name, expected in (("cpuinfo-vmx.txt", "vmx"), ("cpuinfo-svm.txt", "svm"), ("cpuinfo-no-virtualization.txt", "missing"), ("cpuinfo-arm.txt", "n/a"), ("no-such-file.txt", "n/a")):
+            with mock.patch.object(kvm, "CPUINFO_PATH", FIXTURES / "android" / name):
+                self.assertEqual(kvm.virtualization(), expected, name)
+                if expected == "missing":
+                    with self.assertRaises(Stop) as caught:
+                        kvm.local_preflight(35, LOCK, self.environ, env, self.root)
+                    self.assertEqual(caught.exception.code, 4)
+                    self.assertIn("no `vmx`/`svm` flag", caught.exception.message)
+                    self.assertIn("this CPU cannot run the emulator", caught.exception.message)
+                else:
+                    kvm.local_preflight(35, LOCK, self.environ, env, self.root)             # no problem is named: a flag, or a machine whose flags are not read
+        with mock.patch.object(kvm, "CPUINFO_PATH", FIXTURES / "android/cpuinfo-no-virtualization.txt"), mock.patch.object(kvm, "SYSTEM", lambda: "Darwin"):
+            self.assertEqual(kvm.virtualization(), "n/a")                                   # off Linux the file is not even read
+            kvm.local_preflight(35, LOCK, self.environ, env, self.root)
 
 
 # ---------------------------------------------------------------- fix round 1

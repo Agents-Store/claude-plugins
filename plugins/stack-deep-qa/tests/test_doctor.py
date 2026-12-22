@@ -510,6 +510,22 @@ class HostChecks(Base):
         self.assertEqual(self.status("kvm", host=host("absent")), "missing")
         self.assertEqual(self.status("kvm", host=host("n/a", system="Darwin")), "n/a")
 
+    def test_doctor_kvm_row_names_the_missing_flag(self):
+        flag = "no `vmx`/`svm` flag: this CPU cannot run the emulator"
+        for name in ("cpuinfo-no-virtualization.txt",):
+            with mock.patch.object(doctor, "CPUINFO_PATH", FIXTURES / "android" / name):
+                row = self.run_doctor(host=host("absent"))["checks"]["kvm"]
+                self.assertEqual(row["status"], "missing")
+                self.assertIn(flag, row["detail"])
+                self.assertEqual(self.run_doctor(host=host("rw"))["checks"]["kvm"]["detail"], "KVM readable and writable")      # a device that works is never doubted
+                self.assertEqual(self.run_doctor(host=host("n/a", system="Darwin"))["checks"]["kvm"]["detail"], "KVM is Linux only")
+        for name in ("cpuinfo-vmx.txt", "cpuinfo-svm.txt", "cpuinfo-arm.txt", "no-such-file.txt"):                              # a flag, or flags that are not read: the row says what it always said
+            with mock.patch.object(doctor, "CPUINFO_PATH", FIXTURES / "android" / name):
+                row = self.run_doctor(host=host("absent"))["checks"]["kvm"]
+                self.assertEqual((row["status"], row["detail"]), ("missing", "KVM not present"), name)
+        with mock.patch.object(doctor, "CPUINFO_PATH", FIXTURES / "android/cpuinfo-no-virtualization.txt"):
+            self.assertEqual(self.run_doctor(host=host("no-access"))["checks"]["kvm"]["detail"], "KVM present but not accessible to this user")
+
     def test_disk_thresholds(self):
         self.assertEqual([self.status("disk", host=host(disk=d)) for d in (30.0, 29.9, 10.0, 9.9)], ["ok", "warn", "warn", "fail"])
 

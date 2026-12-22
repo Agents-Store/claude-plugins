@@ -12,6 +12,9 @@ UNVERIFIED), and a Mac without a runtime is a refusal that names the step that f
 sandbox to the host. On both backends `adb reverse tcp:P tcp:P` makes the sandbox's port P the device's own loopback port P: the
 device reaches nothing else of this machine and never uses the emulator's host alias.
 
+`preflight --backend local-kvm [--api N]` runs only the checks `up` makes first (the CPU's `vmx`/`svm` flag, `/dev/kvm`, the acceleration check, the ports, memory, disk and the system image) and starts nothing: it prints `ok`, or exits 4 with
+every missing part. It needs no run. `remote.py prepare-android` ends with it on a Docker-host lease.
+
 What starts, forwards or stops the device is the run's infrastructure and is not wrapped; `shell`, `dump`, `screenshot` and `reset`
 touch the app and every one of their commands is `qa_guard.py run --target app:<package> --surface android --class <class> -- adb -s
 <serial> ...` (`adbtool.guarded`). `--dry-run` prints those commands and runs none. `shell` allows `observe` commands only. `dump --screen NAME` hands the hierarchy to `app_model.import_hierarchy`
@@ -309,6 +312,18 @@ def _report(dev: Device) -> int:
     if dev.backend == "mac-ssh":
         shown["udid"] = dev.udid
     sys.stdout.write(json.dumps(shown, indent=2) + "\n")
+    return 0
+
+
+# ---------------------------------------------------------------- preflight
+
+def cmd_preflight(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
+    """`preflight --backend local-kvm [--api N]`: what `up` checks before it starts anything (`kvm.local_preflight`: the virtualization flag, `/dev/kvm`, the acceleration check, the two emulator ports, the memory and the disk, the
+    system image), and nothing else: no run is needed, no device record is written, no emulator, adb server, AVD or tunnel is started. `ok` on a machine that can run the emulator; otherwise exit 4 and every missing part on one line."""
+    api = devstate.APIS[0] if args.api is None else args.api
+    lock = cmdkit.lock_or_stop()
+    kvm.local_preflight(api, lock, environ, kvm.local_env(lock, environ), root)
+    sys.stdout.write("ok\n")
     return 0
 
 
@@ -709,7 +724,7 @@ def cmd_reset(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="device.py", allow_abbrev=False,
-                                     description="The device of a run (an Android emulator or an iOS simulator): up, down, status, shell, dump, screenshot, launch, reset.")
+                                     description="The device of a run (an Android emulator or an iOS simulator): preflight, up, down, status, shell, dump, screenshot, launch, reset.")
     parser.add_argument("--root", help="project under test (default: the current directory)")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -728,6 +743,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--gpu", choices=kvm.GPU_MODES, help="the emulator's software renderer (default swiftshader_indirect)")
     p.add_argument("--memory-mb", type=int, help="the emulator's RAM in MB, %d to %d (default %d)" % (kvm.MEMORY_MB_RANGE + (kvm.DEFAULT_MEMORY_MB,)))
     p.add_argument("--cores", type=int, help="the emulator's CPU cores, %d to %d (default %d, or the cores of this machine when fewer)" % (kvm.CORES_RANGE + (kvm.DEFAULT_CORES,)))
+    p = sub.add_parser("preflight", help="check that this machine can run the emulator (local-kvm) and start nothing", allow_abbrev=False)
+    p.set_defaults(func=cmd_preflight)
+    p.add_argument("--backend", choices=("local-kvm",), required=True)
+    p.add_argument("--api", type=int, choices=devstate.APIS, help="Android API level whose system image is checked (default 35; 34 is the fallback image)")
     add("down", cmd_down, "stop the emulator and the tunnel of this run's device")
     add("status", cmd_status, "show the device record and whether its tunnel and adb answer")
     p = add("shell", cmd_shell, "run one observe command on the device (anything else exits 4)")
