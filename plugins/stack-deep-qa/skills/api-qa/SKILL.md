@@ -150,6 +150,8 @@ spec and a tool's output, so the list never goes through a shell and is never pa
 python3 "${CLAUDE_SKILL_DIR}/scripts/api_results.py" --root "$ROOT" replay --run "$RUN" --candidate "$ID" | python3 -c 'import json, subprocess, sys; sys.exit(subprocess.run(json.load(sys.stdin)["argv"], cwd=sys.argv[1]).returncode)' "$ROOT"
 ```
 
+A replay's own results are read into a scratch folder outside `candidates/` (`verify/`, see [Candidates](#candidates) and the verifier's recipe): a file under `candidates/` is a candidate file, and a copy kept there would be read as a second one.
+
 The pipe hides the replay's own exit code: a replay that refuses (exit 2, it cannot be replayed safely) prints nothing, and the executor
 then fails on empty input. Run the replay command alone to read its message.
 
