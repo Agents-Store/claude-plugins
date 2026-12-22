@@ -11,6 +11,7 @@ and the sandbox all run on the lease, so every port stays there.
     remote.py get     --lease ID --path REL [--out NAME]      one file below `.deep-qa/runs/<run>/` or directly in `.deep-qa/inputs/` (at most 64 MiB) into `.deep-qa/remote/<lease>/files/`, bytes unchanged
     remote.py pull    --lease ID --run RUN                    the run folder, into a new folder of the project's `.deep-qa/remote/<lease>`, safely unpacked, its ledger verified
     remote.py status  --lease ID                              the lease record, the remote disk and the count of labelled containers
+    remote.py prepare-android --lease ID                      the Android parts of a Docker host made with `--with-android`, from the plugin copy there: libraries script, virtualization check, the pinned tools, emulator preflight
 
 The remote layout is `~/deep-qa-run/<lease>/{project,plugin,secrets.env}` under the login user.
 
@@ -37,6 +38,13 @@ The remote layout is `~/deep-qa-run/<lease>/{project,plugin,secrets.env}` under 
 
 - `put` and `get` move one file each, over the same ssh call. `put` refuses (exit 2) a link, a file over 1 MiB, one under `.deep-qa/env/`, and text that has a live-credential shape or holds a secret value of the project; the content travels on standard input. `get` takes only a path of plain names below `.deep-qa/runs/<run>/`
   or directly in `.deep-qa/inputs/` (exit 2 otherwise); the machine refuses a link on the path, a folder, a missing file and one over 64 MiB (exit 4). The saved file is not masked again.
+
+- `prepare-android` prepares a Docker host that was created with `--with-android`, from the plugin copy that `push` left on it. It refuses (exit 4, nothing run) a lease whose record lacks `android: true`, the shown licence plan or the lock's
+  `licence_sha256` (the test of `lease.py prepare --surface android`), and a machine without the plugin ("push first"). Each step is one ssh command under `timeout`: `prepare-linux.sh` (30 min), then, in a NEW ssh session (the `kvm` group is seen only by a session that starts after the script), a check that
+  `/dev/kvm` is readable and writable, that the CPU flags hold `vmx` or `svm` and that the home disk has `MIN_FREE_GB` (40) GB free; then `provision.py install --tool T --yes` for each pinned tool of the android surface, in the lock's order (60 min each; `--yes` only
+  there: the licence was agreed at create), then `device.py preflight --backend local-kvm` (the emulator's own checks, nothing is started). A machine with no virtualization stops before any download. A failed step names itself, shows what it said (the machine hidden), exits 4 and
+  leaves the machine and its deadline alone: deleting it is the controller's choice. The summary (`deep-qa/remote-android-prepared@1`) and the ledger note hold the names of the tools, `kvm: rw` and `accel: ok`; no address, no login. The emulator itself is started later, with
+  `exec -- python3 {PLUGIN}/skills/mobile-qa/scripts/device.py up --run RUN --backend local-kvm`; it is detached from the session that starts it.
 
 Exit codes: 0 ok; 2 bad input or a lease that is refused; 3 `secrets` without `--yes`; 4 a refusal (deleted or expired lease, an unsafe archive) or a failed remote step; 5 unreadable state or a
 ledger that does not verify. `exec` returns the remote command's own code instead (255 is ssh's own failure; 97 and 98 are this script's: no project folder, no `secrets.env`; 124 a command that `--timeout` stopped; 141 the output's reader went away).
@@ -116,6 +124,19 @@ INPUTS_FOLDER = "inputs"                       # `.deep-qa/inputs/` of the remot
 FILES_FOLDER = "files"                         # `.deep-qa/remote/<lease>/files/`: where `get` saves a file
 CHUNK = 1024 * 1024
 ERROR_CAP = 64 * 1024                          # of a failed step's standard error, this much is kept
+MIN_FREE_GB = 40                               # prepare-android: the free disk the home folder needs before the SDK and its system image are downloaded (a guess; the same number is `prepare-linux.sh`'s floor)
+KVM_DEVICE = "/dev/kvm"                        # prepare-android: the machine's own paths, put into its check (a test points them at fakes)
+CPUINFO_PATH = "/proc/cpuinfo"
+SCHEMA_ANDROID = "deep-qa/remote-android-prepared@1"
+LIBRARIES_SCRIPT = "skills/deep-qa/assets/lease/prepare-linux.sh"      # below the machine's plugin copy
+PROVISION_SCRIPT = "skills/deep-qa/scripts/provision.py"
+DEVICE_SCRIPT = "skills/mobile-qa/scripts/device.py"
+LIBRARIES_TIMEOUT_S = 1800                     # each step of prepare-android runs under `timeout -k KILL_AFTER_S` of its own limit
+VIRTUALIZATION_TIMEOUT_S = 120
+INSTALL_TIMEOUT_S = 3600
+PREFLIGHT_TIMEOUT_S = 600
+FAILURE_TAIL_CHARS = 600                       # of a failed step's standard error, this much is shown (cleaned, scrubbed, the machine hidden)
+NO_KVM_CODE, NO_FLAG_CODE, NO_DISK_CODE = 11, 12, 13   # the exit codes of the virtualization check
 # Folders the plugin derives on the machine, never results: `pw_project.py init` links `web/project/node_modules` to the provisioned `web-node` install (a link out of the run folder, and an install if
 # it were a copy). `pull` leaves a folder of this name out of the archive at the source and names it in its summary.
 DERIVED_FOLDERS = ("node_modules",)
@@ -1138,6 +1159,85 @@ def cmd_status(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
     return 0
 
 
+# ---------------------------------------------------------------- prepare-android
+
+def _timed(seconds: int, words: Sequence[str]) -> str:
+    """One remote command line: `words` quoted one by one, under `timeout -k KILL_AFTER_S seconds`. Nothing is left for the remote shell to read."""
+    return "timeout -k %d %d %s" % (KILL_AFTER_S, seconds, " ".join(shlex.quote(w) for w in words))
+
+
+def _virtualization_check() -> str:
+    """The script of the check that runs in a NEW ssh session after the libraries script: the login can read and write `/dev/kvm` (the group the script added), the CPU's flags hold `vmx` or `svm`, and the home
+    disk has `MIN_FREE_GB` free. One exit code each, so that nothing the machine prints is relayed."""
+    return ("test -r {dev} && test -w {dev} || exit {kvm}; "
+            "grep -Eq '^flags[[:space:]]*:.*[[:space:]](vmx|svm)([[:space:]]|$)' {cpu} || exit {flag}; "
+            "free=$(df -Pk \"$HOME\" | awk 'NR==2 {{print $4}}'); [ \"${{free:-0}}\" -ge {floor} ] || exit {disk}"
+            ).format(dev=shlex.quote(KVM_DEVICE), cpu=shlex.quote(CPUINFO_PATH), floor=MIN_FREE_GB * 1024 * 1024, kvm=NO_KVM_CODE, flag=NO_FLAG_CODE, disk=NO_DISK_CODE)
+
+
+def _virtualization_reason(code: int) -> Optional[str]:
+    if code == NO_KVM_CODE:
+        return "this machine has no usable virtualization (%s is not readable and writable for the login): delete it and pick another offer" % KVM_DEVICE
+    if code == NO_FLAG_CODE:
+        return "this machine has no usable virtualization (no `vmx`/`svm` flag in %s: this CPU cannot run the emulator): delete it and pick another offer" % CPUINFO_PATH
+    if code == NO_DISK_CODE:
+        return "this machine has too little free disk (the home disk needs %d GB free for the SDK and its system image): delete it and pick an offer with a bigger disk" % MIN_FREE_GB
+    return None
+
+
+def _android_failed(root: Path, rec: Mapping[str, Any], what: str, code: int, err: bytes, reason: Optional[str] = None) -> Stop:
+    """The stop of a failed step: it names the step and its exit code, shows what the step said (the machine hidden, the project's secret values hidden), says that the machine is NOT deleted and what the controller may do. A
+    ledger note holds the step's name and nothing else. ssh's own failure (255) and a call that was cut (124) show no text: it would name the host."""
+    _note(root, rec, {"remote": "prepare-android", "lease": rec["id"], "failed": what})
+    if reason is None:
+        shown = "" if code in (255, 124) else lease.hide_machine(_remote_text(err, FAILURE_TAIL_CHARS), rec)
+        reason = shown or ("ssh could not reach the machine" if code == 255 else "")
+    detail = (": " + reason) if reason else ""
+    return Stop(4, "prepare-android: %s failed (exit %d)%s. The machine is not deleted and its deadline stays armed: `lease.py delete --lease %s` removes it, "
+                   "or fix the cause and run prepare-android again" % (what, code, detail, rec["id"]))
+
+
+def cmd_prepare_android(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
+    """Prepare the Android parts on a Docker host that was created with `--with-android`, from the plugin copy that `push` left there: the libraries script, a check of the virtualization in a new session, each pinned tool in
+    lock order, the emulator preflight. Nothing is deleted when a step fails: the controller chooses."""
+    rec = _lease(root, args.lease)
+    if rec.get("android") is not True:
+        raise Stop(4, "lease %s was not created with --with-android: the Android parts are not prepared on it" % plain_text(args.lease, 40))
+    try:
+        lock = lease.load_lock()
+    except lease.LockError as exc:
+        raise Stop(5, "tools.lock.json: %s" % exc)
+    refusal = lease.licence_refusal(rec, lock)
+    if refusal is not None:
+        raise Stop(4, refusal)
+    tools = lease.prepare_tools(lock, "android")
+    plugin = "%s/%s" % (_base(args.lease), PLUGIN)
+    project = "%s/%s" % (_base(args.lease), PROJECT)
+    scripts = {name: "%s/%s" % (plugin, name) for name in (LIBRARIES_SCRIPT, PROVISION_SCRIPT, DEVICE_SCRIPT)}
+    code, _out, err = _ssh(root, rec, environ, " && ".join("test -f %s" % shlex.quote(path) for path in scripts.values()))
+    if code == 1:
+        raise Stop(4, "the plugin is not on the machine: run `remote.py push --lease %s --project <project>` first" % args.lease)
+    if code != 0:
+        raise _android_failed(root, rec, "the look for the plugin on the machine", code, err)
+
+    def run(what: str, words: Sequence[str], seconds: int) -> None:
+        code, _out, err = _ssh(root, rec, environ, _timed(seconds, words), timeout=seconds + GRACE_S)
+        if code != 0:
+            raise _android_failed(root, rec, what, code, err)
+
+    run("the libraries script", ["bash", scripts[LIBRARIES_SCRIPT]], LIBRARIES_TIMEOUT_S)
+    code, _out, err = _ssh(root, rec, environ, _timed(VIRTUALIZATION_TIMEOUT_S, ["bash", "-c", _virtualization_check()]), timeout=VIRTUALIZATION_TIMEOUT_S + GRACE_S)   # a new ssh process: the kvm group is seen only now
+    if code != 0:
+        raise _android_failed(root, rec, "the machine check", code, err, _virtualization_reason(code))
+    for tool in tools:
+        run("installing %s" % tool, ["python3", "-B", scripts[PROVISION_SCRIPT], "install", "--tool", tool, "--yes"], INSTALL_TIMEOUT_S)
+    run("the preflight", ["python3", "-B", scripts[DEVICE_SCRIPT], "--root", project, "preflight", "--backend", "local-kvm"], PREFLIGHT_TIMEOUT_S)
+    summary = {"schema": SCHEMA_ANDROID, "lease": args.lease, "tools": tools, "kvm": "rw", "accel": "ok"}
+    _note(root, rec, {"remote": "prepare-android", "lease": args.lease, "tools": tools, "kvm": "rw", "accel": "ok"})
+    sys.stdout.write(secrets_scrub.scrub_document(summary, root) + "\n")
+    return 0
+
+
 # ---------------------------------------------------------------- the command line
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1173,6 +1273,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = add("pull", cmd_pull, "fetch a run folder into a new folder of .deep-qa/remote/<lease> and verify its ledger")
     p.add_argument("--run", required=True)
     add("status", cmd_status, "the lease record, the machine's disk and its labelled containers")
+    add("prepare-android", cmd_prepare_android, "prepare the Android parts on a Docker host made with --with-android, from the plugin copy there (push first): libraries, a virtualization check, the pinned tools, the emulator preflight")
     return parser
 
 

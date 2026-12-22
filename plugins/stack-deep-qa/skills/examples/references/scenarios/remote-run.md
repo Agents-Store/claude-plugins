@@ -110,3 +110,22 @@ $ python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" status
 
 The machine had no container of ours before it was deleted, `sweep` lists no machine of this plugin and `status` shows the record closed. On this machine the doctor's `no_open_port` is `ok`, so nothing of ours is left on either machine. The agent tells the human
 what the machine cost (the ledger's `lease.deleted` entry) and where the pulled run is.
+
+## 7. When the app has an Android client too: one lease for both halves
+
+The shop also ships an Android app. The agent rents the same kind of machine with `--with-android` (the price and the Android SDK licence plan are shown together, and the human's yes covers both), and the emulator runs on the lease next to the sandbox:
+
+```console
+$ python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" create --run "$RUN" --purpose docker-host --with-android --max-hourly-eur 0.2 --yes
+...
+$ python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" prepare --run "$RUN" --lease lease-7d21b0e4 --purpose docker-host
+$ python3 "${CLAUDE_SKILL_DIR}/scripts/remote.py" push --lease lease-7d21b0e4 --project . --state
+$ python3 "${CLAUDE_SKILL_DIR}/scripts/remote.py" prepare-android --lease lease-7d21b0e4
+{"schema": "deep-qa/remote-android-prepared@1", "lease": "lease-7d21b0e4", "tools": ["android-sdk", "temurin-jdk", "node", "..."], "kvm": "rw", "accel": "ok"}
+$ python3 "${CLAUDE_SKILL_DIR}/scripts/remote.py" exec --lease lease-7d21b0e4 -- python3 {PLUGIN}/skills/mobile-qa/scripts/device.py up --run "$REMOTE_RUN" --backend local-kvm
+...
+```
+
+The order matters: `push` first, because `prepare-android` runs the plugin's scripts from the copy on the machine, and `prepare-android` before `device.py up`, because the emulator needs the libraries, the `kvm` group and the SDK it installs. It asks for no second yes.
+When a machine has no usable virtualization, `prepare-android` stops before any download and says so (`this machine has no usable virtualization: delete it and pick another offer`); it never deletes the machine itself, so the agent tells the human what the step said and
+chooses with them: `lease.py delete` and another offer, or a fix and another run. Any other failed step is reported the same way.

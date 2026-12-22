@@ -2788,6 +2788,15 @@ def cmd_prepare_docker(args: argparse.Namespace, root: Path, rec: dict, environ:
     return 0
 
 
+def licence_refusal(rec: Mapping[str, Any], lock: Mapping[str, Any]) -> Optional[str]:
+    """Why the Android parts may not be installed on this lease, or None: the record must say the SDK licence plan was shown at create, and the licence it names must be the one the lock pins now.
+    The one test of `prepare --surface android` and of `remote.py prepare-android`."""
+    sdk = ((lock.get("tools") or {}).get("android-sdk") or {}).get("licence_sha256")
+    if rec.get("licence_plan_shown") is not True or not rec.get("licence_sha256") or rec["licence_sha256"] != sdk:
+        return "refused: the Android SDK licence plan was not shown for this lease, or the licence changed since (create shows it with the price)"
+    return None
+
+
 def cmd_prepare(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     if (args.surface is None) == (args.purpose is None):
         raise Stop(2, "prepare needs --surface android|ios, or --purpose docker-host for a Docker host, and not both")
@@ -2812,10 +2821,7 @@ def cmd_prepare(args: argparse.Namespace, root: Path, environ: Mapping[str, str]
         raise Stop(5, "tools.lock.json: %s" % exc)
     skills = Path(__file__).resolve().parents[2]
     try:
-        refusal = None
-        sdk = (lock["tools"].get("android-sdk") or {}).get("licence_sha256")
-        if rec.get("licence_plan_shown") is not True or not rec.get("licence_sha256") or rec["licence_sha256"] != sdk:
-            refusal = ("refused: the Android SDK licence plan was not shown for this lease, or the licence changed since (create shows it with the price)")
+        refusal = licence_refusal(rec, lock)
         if refusal is not None:
             raise Stop(4, refusal)
         tools = prepare_tools(lock, args.surface)
@@ -2867,6 +2873,9 @@ def _hide(text: str, rec: Mapping[str, Any], extra: Sequence[str] = ()) -> str:
     for name in sorted(set(names), key=len, reverse=True):                      # case-insensitive: a host name is the same name in any case
         text = re.sub(re.escape(name), "<hidden>", text, flags=re.IGNORECASE)
     return text
+
+
+hide_machine = _hide                            # the name other scripts use: `remote.py` hides the machine from what a remote step printed
 
 
 def _mac_remote(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str], command: str, timeout: float, what: str, *, input: Optional[str] = None,

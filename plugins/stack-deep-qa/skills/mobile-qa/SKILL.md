@@ -64,6 +64,9 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/device.py" down --run "$RUN"
   sandbox ports with `-R` through the Mac's own sshd. A Namespace gateway refuses port forwarding, so a Namespace Mac is reached through that sshd, and the run-private ssh configuration carries the hop. `screenshot`,
   `launch` and `reset` work on it (`reset` uninstalls the app: install it again); `shell` and `dump` are Android's and exit 2. [backends](references/backends.md) names what each backend needs,
   [android-emulator](references/android-emulator.md) and [ios-mac](references/ios-mac.md) the details.
+- **The emulator on a Docker-host lease** (`lease.py create --purpose docker-host --with-android`) is `local-kvm` there: `remote.py push`, `remote.py secrets`, then `remote.py prepare-android --lease "$LEASE"` (libraries, a virtualization check,
+  the pinned tools and `device.py preflight --backend local-kvm`; it never deletes the machine), then `remote.py exec -- python3 {PLUGIN}/skills/mobile-qa/scripts/device.py up --run "$REMOTE_RUN" --backend local-kvm`. `device.py preflight --backend local-kvm [--api N]`
+  alone says in seconds whether a machine can run the emulator (a CPU without a `vmx`/`svm` flag cannot) and starts nothing. [remote](../deep-qa/references/remote.md) has the order.
 - Exit codes: 0 ok, 2 usage, 4 refused or unavailable, 5 bad state, 124 to 127 as the guard reports them.
 
 ## The app

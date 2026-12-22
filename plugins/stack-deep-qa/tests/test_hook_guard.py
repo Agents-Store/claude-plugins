@@ -3352,7 +3352,7 @@ class RemoteExec(unittest.TestCase):                                            
                "echo x | python3 remote.py", "pypy3 remote.py", "python3 -m scripts.remote")
     GUARD = "python3 {PLUGIN}/skills/qa-guard/scripts/qa_guard.py"
     QUIET_ARGS = ("push --lease L1 --project .", "push --lease L1 --project . --state", "pull --lease L1 --run R", "status --lease L1", "--root . status --lease L1",
-                  "secrets --lease L1 --names A,B", "--root . secrets --lease L1 --names A,B")
+                  "secrets --lease L1 --names A,B", "--root . secrets --lease L1 --names A,B", "prepare-android --lease L1", "--root . prepare-android --lease L1")
 
     @staticmethod
     def parses(args):
@@ -3424,6 +3424,13 @@ class RemoteExec(unittest.TestCase):                                            
                 self.parses(shlex.split(args))
                 self.assertIsNone(decide_bash(entry + " " + args), entry + " " + args)
         self.assertIsNone(decide_bash("python3 remote.py status --lease L1 -- nuclei"), "status takes no command")
+
+    def test_the_hook_tables_list_prepare_android_as_a_plain_subcommand_and_not_a_consent_step(self):
+        """The consent of the Android parts is `lease.py create --yes` (the price and the licence plan are shown there): `remote.py prepare-android` asks for nothing more, and it is not `exec`."""
+        self.assertEqual(guard.CONSENT["remote.py"], frozenset(("secrets",)))
+        self.assertIsNone(guard._remote_exec_start(["prepare-android", "--lease", "L1"]))
+        self.assertIsNone(guard._remote_exec_start(["--root", ".", "prepare-android", "--lease", "L1"]))
+        self.assertFalse(hasattr(self.parses(["prepare-android", "--lease", "L1"]), "yes"))
 
     def test_remote_exec_is_read_as_if_its_command_were_typed_here(self):
         from test_tools import Tools as ToolsTests
