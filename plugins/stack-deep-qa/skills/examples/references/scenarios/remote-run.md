@@ -93,6 +93,8 @@ $ python3 "${CLAUDE_SKILL_DIR}/scripts/remote.py" pull --lease lease-7d21b0e4 --
 {"lease": "lease-7d21b0e4", "run": "20261217-103000-ef01", "ledger": "verified", ...}
 ```
 
+While the run goes on, a long run is copied by the controller's own loop (the plugin has no scheduler for it): `/loop 30m` runs `remote.py pull --lease lease-7d21b0e4 --run 20261217-103000-ef01 --numbered`. The first copy is `.deep-qa/remote/lease-7d21b0e4/runs/20261217-103000-ef01`, the next ones `.../20261217-103000-ef01.2`, `.../20261217-103000-ef01.3`; each is verified on its own, none overwrites another, and each summary says in `earlier_copy` how old the copy before it was (`{"dir": ..., "age_seconds": 1805}`), so a loop can skip a pull that a person just did by hand. If the controller is held up, the last copy is at most half an hour behind.
+
 The run folder is now `.deep-qa/remote/lease-7d21b0e4/`. Had its ledger not verified, `pull` would have exited 5 and written `incomplete.json` beside it, and the agent would have told the human that the findings are not to be trusted.
 
 ## 6. RS6: delete, then check both machines

@@ -9,7 +9,7 @@ and the sandbox all run on the lease, so every port stays there.
     remote.py exec    --lease ID [--timeout S] [--with-secrets] -- CMD...   CMD ({PLUGIN}, {SECRETS} words replaced) in the remote project, stdin closed, every output line cleaned, the exit code passed through
     remote.py put     --lease ID --file LOCAL --to NAME       one small plain file (at most 1 MiB, no credential in it) to `.deep-qa/inputs/NAME` of the remote project
     remote.py get     --lease ID --path REL [--out NAME]      one file below `.deep-qa/runs/<run>/` or directly in `.deep-qa/inputs/` (at most 64 MiB) into `.deep-qa/remote/<lease>/files/`, bytes unchanged
-    remote.py pull    --lease ID --run RUN                    the run folder, into a new folder of the project's `.deep-qa/remote/<lease>`, safely unpacked, its ledger verified
+    remote.py pull    --lease ID --run RUN [--numbered]       the run folder, into a new folder of the project's `.deep-qa/remote/<lease>`, safely unpacked, its ledger verified; `--numbered` never refuses a copy that is there: `<run>`, `<run>.2`, `<run>.3`, ...
     remote.py status  --lease ID                              the lease record, the remote disk and the count of labelled containers
 
 The remote layout is `~/deep-qa-run/<lease>/{project,plugin,secrets.env}` under the login user.
@@ -34,6 +34,9 @@ The remote layout is `~/deep-qa-run/<lease>/{project,plugin,secrets.env}` under 
   unpacks with explicit member checks (absolute and `..` paths, names twice and the size caps are refused; a link, a device or another entry that is not a plain file or folder is skipped, never
   created), into a new folder that must not exist, and verifies the pulled ledger with the guard's own `ledger.verify`. Its summary names what was left out and what was skipped. A chain that does not verify writes `incomplete.json`
   beside the run and exits 5.
+- `pull --numbered` is the form for a copy taken while the run goes on (every 30 minutes of a long run, from the controller's own loop: this script has no scheduler). It never refuses a copy that is there: the first copy is `<run>`, the next ones `<run>.2`, `<run>.3`, ... (one above the highest number
+  that exists, so a number is never used twice, even when a copy was moved away), each unpacked and verified exactly like a plain pull and each with its own verdict in its own summary; an earlier copy is never changed. Without `--numbered` an existing copy is still refused (exit 2). The summary names the folder (`dir`) and
+  carries `earlier_copy`: the newest copy that was there before this pull, as `{"dir", "age_seconds"}` (the age counts from the time of its pull), or `null` when there was none, so a loop can see that a copy is recent and skip a pointless one.
 
 - `put` and `get` move one file each, over the same ssh call. `put` refuses (exit 2) a link, a file over 1 MiB, one under `.deep-qa/env/`, and text that has a live-credential shape or holds a secret value of the project; the content travels on standard input. `get` takes only a path of plain names below `.deep-qa/runs/<run>/`
   or directly in `.deep-qa/inputs/` (exit 2 otherwise); the machine refuses a link on the path, a folder, a missing file and one over 64 MiB (exit 4). The saved file is not masked again.
@@ -119,6 +122,8 @@ ERROR_CAP = 64 * 1024                          # of a failed step's standard err
 # Folders the plugin derives on the machine, never results: `pw_project.py init` links `web/project/node_modules` to the provisioned `web-node` install (a link out of the run folder, and an install if
 # it were a copy). `pull` leaves a folder of this name out of the archive at the source and names it in its summary.
 DERIVED_FOLDERS = ("node_modules",)
+NUMBERED_TRIES = 5                             # `pull --numbered`: how often a number that another pull took in the meantime is moved on
+_COPY_NUMBER_RE = re.compile(r"[2-9]|[1-9][0-9]{1,5}", re.ASCII)
 MAX_LISTED = 50                                # of what a pull left out or skipped, this many are named in its summary (the total is given too)
 
 _NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}", re.ASCII)
@@ -936,19 +941,63 @@ def _unpack(archive: "tarfile.TarFile", members: Sequence[Tuple["tarfile.TarInfo
     return files, written
 
 
+def _copies_of(parent: Path, run_id: str) -> List[Tuple[int, str]]:
+    """The copies of `run_id` in `parent`, as `(number, name)`: `<run>` is number 1, `<run>.<N>` is number N (N of at least 2, plain digits). Any other name (a dot-named staging folder, `<run>.notes`) is not a copy.
+    A `parent` that is not there has none; one that cannot be read is Stop 5."""
+    found: List[Tuple[int, str]] = []
+    try:
+        names = [entry.name for entry in os.scandir(str(parent))]
+    except FileNotFoundError:
+        return found
+    except OSError:
+        raise Stop(5, "cannot read the folder of the pulled runs") from None
+    for name in names:
+        if name == run_id:
+            found.append((1, name))
+            continue
+        tail = name[len(run_id) + 1:] if name.startswith(run_id + ".") else ""
+        if _COPY_NUMBER_RE.fullmatch(tail):
+            found.append((int(tail), name))
+    return sorted(found)
+
+
+def _numbered_destination(parent: Path, run_id: str) -> Path:
+    """The place of the next numbered copy: `<run>` when there is none, else `<run>.<N>` with N one above the highest number there is, so a number is not used twice even when a copy was moved away."""
+    copies = _copies_of(parent, run_id)
+    top = max([number for number, _name in copies] + [0])
+    return parent / (run_id if top == 0 else "%s.%d" % (run_id, top + 1))
+
+
+def _earlier_copy(root: Path, parent: Path, run_id: str) -> Optional[Dict[str, Any]]:
+    """The newest copy of the run that is already here, as `{"dir", "age_seconds"}` (its folder's modification time is the time of its pull: `cmd_pull` sets it), or None when there is none."""
+    newest: Optional[Tuple[float, str]] = None
+    for _number, name in _copies_of(parent, run_id):
+        try:
+            info = os.lstat(str(parent / name))
+        except OSError:
+            continue
+        if stat.S_ISDIR(info.st_mode) and (newest is None or info.st_mtime > newest[0]):
+            newest = (info.st_mtime, name)
+    if newest is None:
+        return None
+    return {"dir": os.path.relpath(str(parent / newest[1]), str(root)), "age_seconds": max(0, int(time.time() - newest[0]))}
+
+
 def cmd_pull(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     rec = _lease(root, args.lease)
     if paths.RUN_ID_RE.fullmatch(args.run) is None:
         raise Stop(2, "invalid run id")
     folder = paths.state_dir(root) / "remote"
     parent = folder / args.lease / "runs"
-    destination = parent / args.run
+    numbered = bool(getattr(args, "numbered", False))
+    destination = _numbered_destination(parent, args.run) if numbered else parent / args.run
     try:
         taken = importkit.present(destination)
     except importkit.Skip:                                    # a place that cannot be looked at is not one that is free
         raise Stop(5, "cannot check whether %s exists" % os.path.relpath(str(destination), str(root))) from None
     if taken:
         raise Stop(2, "%s already exists: a pulled run is never overwritten (move it away to pull it again)" % os.path.relpath(str(destination), str(root)))
+    earlier = _earlier_copy(root, parent, args.run)
     for level in (folder, folder / args.lease, parent):
         _ensure_private_dir(level)
     stage = Path(tempfile.mkdtemp(prefix=".pull-%s-" % args.run, dir=str(parent)))              # a dot name: no run lookup sees it, and it is renamed into place only when complete
@@ -974,15 +1023,23 @@ def cmd_pull(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
         if not complete:
             write_json_atomic(content / INCOMPLETE, {"schema": SCHEMA_INCOMPLETE, "lease": args.lease, "run": args.run, "reason": chain["message"], "entries": chain["entries"],
                                                       "bad_seq": chain["bad_seq"]})
+        for attempt in range(NUMBERED_TRIES if numbered else 1):
+            try:
+                os.rename(str(content), str(destination))
+                break
+            except OSError:                                                        # for a numbered pull: another pull took the number in the meantime, the next one is looked up again
+                if not numbered or attempt + 1 >= NUMBERED_TRIES:
+                    raise Stop(4, "could not put the pulled run in place: %s" % os.path.relpath(str(destination), str(root))) from None
+                destination = _numbered_destination(parent, args.run)
         try:
-            os.rename(str(content), str(destination))
+            os.utime(str(destination))                                             # the folder's time is the time of this pull, not of the newest file inside
         except OSError:
-            raise Stop(4, "could not put the pulled run in place: %s" % os.path.relpath(str(destination), str(root))) from None
+            pass
     finally:
         shutil.rmtree(str(stage), ignore_errors=True)
     shown = {"schema": SCHEMA_PULL, "lease": args.lease, "run": args.run, "dir": os.path.relpath(str(destination), str(root)), "files": files, "bytes": size,
              "ledger": {"ok": chain["ok"], "entries": chain["entries"], "message": chain["message"]}, "complete": complete,
-             "left_out": _listed(left_out), "left_out_total": len(left_out), "skipped": _listed(skipped), "skipped_total": len(skipped)}
+             "left_out": _listed(left_out), "left_out_total": len(left_out), "skipped": _listed(skipped), "skipped_total": len(skipped), "earlier_copy": earlier}
     _note(root, rec, {"remote": "pull", "lease": args.lease, "run": args.run, "files": files, "bytes": size, "complete": complete, "left_out": len(left_out), "skipped": len(skipped)})
     _emit(shown)
     if skipped:
@@ -1172,6 +1229,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out", metavar="NAME", help="the saved file's name (default: the file's own name)")
     p = add("pull", cmd_pull, "fetch a run folder into a new folder of .deep-qa/remote/<lease> and verify its ledger")
     p.add_argument("--run", required=True)
+    p.add_argument("--numbered", action="store_true", help="never refuse an existing copy: write <run> first, then <run>.2, <run>.3, ... (each verified like a plain pull; the summary names the folder)")
     add("status", cmd_status, "the lease record, the machine's disk and its labelled containers")
     return parser
 
