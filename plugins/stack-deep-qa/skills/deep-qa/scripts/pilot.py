@@ -12,7 +12,7 @@ it starts no process, so it is listed in `tools.IMPORTER_PATHS`; `calibrate` onl
   `--scope`; otherwise the actions above `observe` are listed as `scope-unavailable`. It prints sequence numbers and reason names, never the ledger's text.
 - `calibrate` takes actions per second per target from the `action.start` times (the ledger's clock has whole seconds), the 429 count from `backoff` entries (the agent reports them), `duration_s`
   of each action per stage (a stage is a surface) and the budget from the run state. HTTP requests per second are not in the ledger and are not reported.
-- `compare` reads Markdown files (headings and list items only) below the baseline folder and changes nothing there; it writes `compare.json` at the top of the run folder of its findings (a run of the project, or a pulled one) and nowhere else: there is no `--out`.
+- `compare` reads Markdown files (headings and list items only) below the baseline folder, a folder of the owner's known-issue notes (not a findings file), and changes nothing there; the output's `baseline` holds the number of items read and the count per file; it writes `compare.json` at the top of the run folder of its findings (a run of the project, or a pulled one) and nowhere else: there is no `--out`.
   An item matches a finding by the URL path, or by at least two shared lower-case words of four letters or more.
 
 Exit codes: 0 ok; 2 bad input; 5 audit failed, or state that cannot be read or written.
@@ -449,7 +449,14 @@ def cmd_compare(args: argparse.Namespace, root: Path, environ: Mapping[str, str]
             new.append(shown)
     missed = [{"file": item["file"], "line": item["line"], "kind": item["kind"], "title": importkit.clip(item["text"], TITLE_CHARS)}
               for index, item in enumerate(items) if index not in matched]
-    report = {"schema": SCHEMA_COMPARE, "counts": {"new": len(new), "known": len(known), "missed": len(missed)}, "new": new, "known": known, "missed": missed}
+    per_file: Dict[str, int] = {}
+    for item in items:
+        per_file[item["file"]] = per_file.get(item["file"], 0) + 1
+    if not items:
+        cmdkit.warn("the baseline folder holds no Markdown note with a heading or a list item: every finding is new. --baseline is a folder of the known-issue notes (.md files), not a findings file")
+    report = {"schema": SCHEMA_COMPARE, "counts": {"new": len(new), "known": len(known), "missed": len(missed)},
+              "baseline": {"items": len(items), "files": per_file},      # what was read: a baseline that read as nothing is visible, not a run with no known issue
+              "new": new, "known": known, "missed": missed}
     write_json_atomic(out, report)
     _emit(report)
     return 0
@@ -476,7 +483,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dir", metavar="DIR", help="the run folder, when it is a pulled one")
     p = add("compare", cmd_compare, "list new, known and missed items against a folder of Markdown notes")
     p.add_argument("--findings", required=True, metavar="FILE", help="the run's findings.jsonl")
-    p.add_argument("--baseline", required=True, metavar="DIR", help="the folder of the owner's own reports and notes (read only)")
+    p.add_argument("--baseline", required=True, metavar="DIR", help="a folder of the owner's known-issue notes: Markdown (.md) files whose headings and list items are the known issues (read only); the output counts the items read from each file")
     return parser
 
 

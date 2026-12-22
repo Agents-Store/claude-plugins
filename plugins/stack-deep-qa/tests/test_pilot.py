@@ -789,6 +789,29 @@ class CompareTests(Base):
         self.assertNotIn("PRIVATE-PARAGRAPH-MARK", json.dumps(saved))
         self.assertEqual(sorted(p.name for p in self.run_dir.iterdir()), ["compare.json", "findings.jsonl"])
 
+    def test_compare_counts_the_items_it_read_from_each_baseline_file(self):                 # gap 88
+        code, out, err = call("--root", str(self.root), "compare", "--findings", str(self.findings), "--baseline", str(self.baseline))
+        self.assertEqual(code, 0, err)
+        report = json.loads(out)
+        files = report["baseline"]["files"]
+        self.assertEqual(sorted(files), ["e2e.md", "notes/audit.md"])                         # ignored.txt is not Markdown and is not counted
+        self.assertEqual(sum(files.values()), report["baseline"]["items"])
+        self.assertEqual(files["notes/audit.md"], 1)
+        self.assertEqual(json.loads((self.run_dir / "compare.json").read_text(encoding="utf-8"))["baseline"], report["baseline"])
+        self.assertNotIn("holds no Markdown note", err)
+
+    def test_compare_with_a_baseline_that_reads_as_nothing_says_so(self):
+        empty = self.root.parent / (self.root.name + "-empty-baseline")
+        empty.mkdir()
+        self.addCleanup(lambda: __import__("shutil").rmtree(str(empty), ignore_errors=True))
+        (empty / "findings.jsonl").write_text('{"title": "x"}\n', encoding="utf-8")           # a findings file in a baseline folder: not a note
+        code, out, err = call("--root", str(self.root), "compare", "--findings", str(self.findings), "--baseline", str(empty))
+        self.assertEqual(code, 0, err)
+        report = json.loads(out)
+        self.assertEqual(report["baseline"], {"items": 0, "files": {}})
+        self.assertEqual(report["counts"]["new"], 4)
+        self.assertIn("folder of the known-issue notes", err)
+
     def test_compare_has_no_out_and_writes_only_compare_json_at_the_top_of_the_run_folder(self):
         for flag in ("--out", "--output"):
             for target in (self.run_dir / "ledger.jsonl", self.run_dir / "plan.json", self.run_dir / "notes.txt", self.baseline / "x.json"):
