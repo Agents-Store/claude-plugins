@@ -2244,6 +2244,29 @@ class Pull(RemoteBase):
         self.assertTrue(0 <= third["earlier_copy"]["age_seconds"] <= 120, third["earlier_copy"])
         self.assertIsInstance(third["earlier_copy"]["age_seconds"], int)
 
+    def test_a_utime_that_fails_leaves_the_verdict_alone_and_the_summary_says_the_age_comes_from_the_run(self):        # T6 minor: the silent `except OSError: pass`
+        run, _folder = self.make_remote_run()
+        plain = json.loads(self.numbered(run).stdout)
+        self.assertNotIn("dated_by", plain)                                                                 # a pull that dated its copy says nothing
+        run, _folder = self.make_remote_run()
+        with mock.patch.object(remote.os, "utime", side_effect=OSError(1, "demo: not permitted")):
+            done = self.numbered(run)
+        self.assertEqual(done.returncode, 0, done.stderr)                                                   # the same exit as a pull that could date its copy
+        shown = json.loads(done.stdout)
+        self.assertEqual((shown["complete"], shown["ledger"]["ok"]), (True, True))                          # and the same verdict
+        self.assertEqual(shown["dated_by"], "run")
+        self.assertIn("could not be set", done.stderr)
+
+    def test_copies_of_counts_a_plain_file_named_like_a_copy_and_the_earlier_copy_does_not(self):          # T6 minor
+        run = self.run_id
+        parent = self.home / "copies-files"
+        parent.mkdir()
+        (parent / run).write_text("a file, not a copy\n")
+        (parent / (run + ".3")).write_text("another\n")
+        self.assertEqual([name for _number, name in remote._copies_of(parent, run)], [run, run + ".3"])    # the name is taken whatever it is: no number is used twice
+        self.assertEqual(remote._numbered_destination(parent, run), parent / (run + ".4"))
+        self.assertEqual(remote._earlier_copies(self.root, parent, run), (None, 0))                         # but a file is no earlier copy: it has no age to report
+
     def test_a_pulled_copy_is_dated_by_the_pull_not_by_the_run_on_the_machine(self):
         run, folder = self.make_remote_run()
         old = time.time() - 86400

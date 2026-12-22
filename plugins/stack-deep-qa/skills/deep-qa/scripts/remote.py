@@ -1039,6 +1039,7 @@ def cmd_pull(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
         raise Stop(2, "invalid run id")
     folder = paths.state_dir(root) / "remote"
     parent = folder / args.lease / "runs"
+    undated = False
     numbered = bool(getattr(args, "numbered", False))
     destination = _numbered_destination(parent, args.run) if numbered else parent / args.run
     try:
@@ -1084,12 +1085,15 @@ def cmd_pull(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
         try:
             os.utime(str(destination))                                             # the folder's time is the time of this pull, not of the newest file inside
         except OSError:
-            pass
+            undated = True                                                         # the verdict (the ledger check) does not depend on it; the age of this copy as an earlier copy does, so it is said
     finally:
         shutil.rmtree(str(stage), ignore_errors=True)
     shown = {"schema": SCHEMA_PULL, "lease": args.lease, "run": args.run, "dir": os.path.relpath(str(destination), str(root)), "files": files, "bytes": size,
              "ledger": {"ok": chain["ok"], "entries": chain["entries"], "message": chain["message"]}, "complete": complete,
              "left_out": _listed(left_out), "left_out_total": len(left_out), "skipped": _listed(skipped), "skipped_total": len(skipped), "earlier_copy": earlier, "earlier_incomplete": earlier_incomplete}
+    if undated:
+        shown["dated_by"] = "run"                                                  # only when it happened: the copy's time could not be set to this pull's, so a later pull's age for it comes from the run's own times
+        cmdkit.warn("the time of the pulled copy could not be set to the time of this pull: a later pull will read its age from the run's own times")
     _note(root, rec, {"remote": "pull", "lease": args.lease, "run": args.run, "files": files, "bytes": size, "complete": complete, "left_out": len(left_out), "skipped": len(skipped),
                          "dir": shown["dir"], "copy": pilot.copy_parts(destination.name)[1]})
     _emit(shown)
