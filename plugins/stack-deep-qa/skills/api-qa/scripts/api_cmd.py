@@ -477,10 +477,10 @@ def _launch(run: _Run, mounts: Sequence[Mount], private: Sequence[Tuple[bytes, s
     session of the run's route: it learns the guard's exit code, so a runner that raised leaves the container to be removed."""
     import contextlib
     with contextlib.ExitStack() as stack:
-        extra = []
+        private_mounts = []
         for content, dst, suffix in private:
-            extra.append(Mount(stack.enter_context(private_file(content, suffix=suffix)), dst, "ro"))
-        argv = build(list(mounts) + extra)
+            private_mounts.append(Mount(stack.enter_context(private_file(content, suffix=suffix)), dst, "ro"))
+        argv = build(list(mounts) + private_mounts)
         code, out, err = RUNNER(argv, env=run.env, cwd=str(run.root), timeout=run.timeout)
         if live is not None:
             live.code = code
@@ -491,7 +491,12 @@ def _launch(run: _Run, mounts: Sequence[Mount], private: Sequence[Tuple[bytes, s
         cleaned = secrets_scrub.scrub_tree(run.folder, run.root)
         text = secrets_scrub.scrub("%s\n%s" % (out, err))
         err = secrets_scrub.scrub(err)
-        extra = run.summary(run.folder) if run.summary is not None else {}
+        extra = {}
+        if run.summary is not None:
+            try:
+                extra = run.summary(run.folder)
+            except Exception as exc:       # a reader that fails must not lose the run log or the tool's exit code: no tally is claimed
+                _warn("the answer tally is unavailable (%s): the run's own files are intact" % type(exc).__name__)
     (run.folder / "run.log").write_bytes(text.encode("utf-8", "replace")[:MAX_LOG_BYTES])
     secrets_scrub.note_removed(run.root, _run_of(run), "api", run.tool, cleaned)
     sys.stdout.write(json.dumps({"tool": run.tool, "out": str(run.folder), "exit": code, **cleaned.to_json(), **extra}) + "\n")

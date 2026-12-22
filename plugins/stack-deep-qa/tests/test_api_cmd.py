@@ -451,6 +451,30 @@ class Api(ApiBase):
         rc, printed, err = self.run_writing("")                         # a report that holds no answer is not a full one
         self.assertEqual((printed["answers"]["total"], printed["coverage"]), (0, "reduced"))
 
+    def test_a_tally_reader_that_raises_prints_no_tally_and_still_leaves_run_log_and_the_tools_exit_code(self):       # plan 6, B5 (T3 minor)
+        events = (PLUGIN / "tests/fixtures/schemathesis/events.ndjson").read_text()
+        for broken in (ValueError("the ndjson is damaged"), OSError("unreadable"), RecursionError()):
+            with self.subTest(broken=type(broken).__name__):
+                def runner(argv, **kw):
+                    if argv[:3] == ["docker", "image", "inspect"] or "--" not in argv:
+                        return 0, "", ""
+                    mounts = {w.split(":")[1]: w.split(":")[0] for w in argv if w.endswith((":ro", ":rw")) and w.count(":") == 2}
+                    (Path(mounts["/out"]) / "ndjson-1764900000.ndjson").write_text(events, encoding="utf-8")
+                    return 1, "tool said hello\n", ""                    # the tool's own code: failures found
+
+                out, err = io.StringIO(), io.StringIO()
+                with mock.patch.object(api_cmd, "RUNNER", runner), mock.patch.object(api_results, "answer_tally", side_effect=broken), \
+                        mock.patch("sys.stdout", out), mock.patch("sys.stderr", err), mock.patch.dict(os.environ, TOKENS):
+                    rc = api_cmd.main(["--root", str(self.root), *self.st()])
+                printed = json.loads(out.getvalue().strip().splitlines()[-1])
+                folder = self.run_dir / "api/schemathesis" / str(max(int(p.name) for p in (self.run_dir / "api/schemathesis").iterdir()))
+                self.assertEqual((rc, printed["exit"]), (0, 1))                       # the tool's exit code is in the printed line, as ever
+                self.assertNotIn("answers", printed)                                  # nothing is claimed that was not read
+                self.assertNotIn("coverage", printed)
+                self.assertIn("answer tally is unavailable", err.getvalue())          # one stderr line says so
+                self.assertEqual(err.getvalue().count("tally"), 1)
+                self.assertIn("tool said hello", (folder / "run.log").read_text())    # the run log was still written
+
     def test_invocation_spec_replays_to_the_same_file(self):                   # T10-c5
         outside = make_project(self, {"elsewhere/openapi.json": (API / "openapi.json").read_text()})
         far = str(outside / "elsewhere/openapi.json")
