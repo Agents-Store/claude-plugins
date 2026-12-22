@@ -11,10 +11,10 @@
 
 `runs/<run>/mcp/endpoint.json` is `{url, transport, container}`: the URL the tools are given and the container whose namespace they join.
 
-`--role NAME` (`inventory`, `call`, `conformance`, and `mcp_probe.py run`; an http target only) presents the bearer token of the scope role NAME (`token: ${VAR}`). The Inspector's own `--header` is a word of its
+`--role NAME` (`inventory`, `call`, `conformance`, and `mcp_probe.py run`; an http target only) presents the token of the scope role NAME (`token: ${VAR}`), read as every tool reads it (`common.role_token`: the environment first, the token the run's `api_cmd.py login` stored second), with the scheme word of the role's login recipe (`Bearer` without one). The Inspector's own `--header` is a word of its
 command line, which every process of the machine can read, so the token never goes there: `role_session` starts `header_proxy.py` in `python-slim` as `qa-<run>-authproxy` in the endpoint's namespace
-(`docker run -e VAR`, the name only; Docker takes the value from the environment of the guard child), points the Inspector at its loopback port (`Ctx.call_url`) and removes it when the command ends.
-Exit 2 for a stdio target, a role the scope lacks, a role with no `token`, a variable that is not set and a value that cannot be a bearer token (the message names the role and the variable, never the value).
+(`docker run -e VAR`, the name only; Docker takes the value from the environment of the guard child, where `bind_role` has put a token read from the store) and `--scheme WORD`, points the Inspector at its loopback port (`Ctx.call_url`) and removes it when the command ends.
+Exit 2 for a stdio target, a role the scope lacks, a role with no `token`, a variable that is neither set nor stored and a value that cannot be a bearer token (the message names the role and the variable, never the value).
 
 `inventory` asks the Inspector `initialize` once with `--protocol-era auto`, reads the protocol version that came back (`era_of`), and pins that era for every call after it, never `auto`
 again (on a stdio server `auto` spawns the target a second time): `tools/list`, `resources/list`, `resources/templates/list` and `prompts/list`, each with `--format json`, following
@@ -56,8 +56,9 @@ for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
     if str(_folder) not in sys.path:
         sys.path.insert(0, str(_folder))
 
-from common import GUARD_CODES, guarded, image_present, loads_bounded, paths, write_json_atomic  # noqa: E402
+from common import DEFAULT_SCHEME, GUARD_CODES, auth_scheme, guarded, image_present, loads_bounded, paths, write_json_atomic  # noqa: E402
 import cmdkit  # noqa: E402
+import common  # noqa: E402
 import header_proxy  # noqa: E402
 from cmdkit import Stop, warn  # noqa: E402
 import importkit  # noqa: E402
@@ -366,6 +367,7 @@ class Ctx:
     endpoint: Optional[Endpoint] = None
     role: Optional[str] = None            # `--role NAME`: the scope role whose bearer token the calls present (`bind_role`)
     role_var: Optional[str] = None        # the NAME of the variable that holds that token, never its value
+    role_scheme: str = DEFAULT_SCHEME     # the word before the token in the header: the role's login recipe holds it, `Bearer` without one
 
     @property
     def target(self) -> str:
@@ -420,10 +422,14 @@ def bind_role(ctx: Ctx, scope: Any, role: str) -> None:
         raise Stop(2, "the role %s has no `token` entry: add `token: ${VAR}` to it in the scope (the variable holds the bearer token)" % plain_text(role, 64))
     var = found.group(1)
     try:
-        header_proxy.token_from(ctx.environ, var)
-    except ValueError as exc:                                  # the message names the variable, never the value
+        value = common.role_token(scope, role, ctx.environ, ctx.root, ctx.run_id)              # the environment first, the token this run's login stored second
+        header_proxy.token_from({var: value}, var)
+    except ValueError as exc:                                  # the message names the role and the variable, never the value
         raise Stop(2, "the token of the role %s: %s" % (plain_text(role, 64), plain_text(str(exc), 200)))
-    ctx.role, ctx.role_var = role, var
+    environ = dict(ctx.environ)
+    environ[var] = value                                       # what the forwarder's `docker run -e VAR` and the scrub (`hide`) read: the token actually used
+    ctx.environ = environ
+    ctx.role, ctx.role_var, ctx.role_scheme = role, var, auth_scheme(ctx.run_dir, role)
 
 
 def authproxy_folder(ctx: Ctx) -> Path:
@@ -448,7 +454,7 @@ def authproxy_argv(ctx: Ctx, folder: Path, dry_run: bool = False) -> List[str]:
     upstream = urlsplit(ctx.endpoint.url).port
     if upstream is None:
         raise Stop(5, "endpoint.json holds a URL without a port: run mcp_cmd.py down and up again")
-    args = ["-B", "/proxy/" + AUTHPROXY_SCRIPT, "--port", str(AUTHPROXY_PORT), "--upstream-port", str(upstream), "--env", ctx.role_var]
+    args = ["-B", "/proxy/" + AUTHPROXY_SCRIPT, "--port", str(AUTHPROXY_PORT), "--upstream-port", str(upstream), "--env", ctx.role_var, "--scheme", ctx.role_scheme]
     try:
         return provision.docker_argv(provision.FORWARDER_TOOL, args, lock=ctx.lock, network=ctx.endpoint.netns, mounts=[Mount(folder.resolve(), "/proxy", "ro")], entrypoint="python3",
                                      user=provision.unprivileged_user(), name=provision.authproxy_name(ctx.run_id), env_names=[ctx.role_var],

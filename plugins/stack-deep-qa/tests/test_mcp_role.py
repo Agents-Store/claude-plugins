@@ -18,6 +18,7 @@ from pathlib import Path
 from unittest import mock
 
 from helpers import *  # noqa: F401,F403
+import common
 import header_proxy
 import mcp_cmd
 import mcp_probe
@@ -69,6 +70,23 @@ class Forwarder(unittest.TestCase):
         self.assertIn(b" two", lines)                                                   # a folded line stays with its header
         self.assertIn(b"Authorization-Extra: stays", lines)                             # a header that only starts with the name is not it
         self.assertTrue(out.endswith(b"\r\n\r\n"))
+
+    def test_the_head_carries_the_scheme_word_it_is_given_and_bearer_without_one(self):                  # B5b item 5
+        for word in common.SCHEMES:
+            out = header_proxy.rewrite_head(self.HEAD, TOKEN.encode(), OWN_HOST, UP_HOST, word.encode())
+            self.assertIn((b"Authorization: %s " % word.encode()) + TOKEN.encode(), out.split(b"\r\n"))
+            self.assertEqual(out.lower().count(b"authorization: "), 1)
+        self.assertIn(b"Authorization: Bearer " + TOKEN.encode(), header_proxy.rewrite_head(self.HEAD, TOKEN.encode(), OWN_HOST, UP_HOST).split(b"\r\n"))
+
+    def test_the_forwarder_accepts_the_words_of_common_only(self):                                       # B5b item 5: a closed list, the same as the plugin's
+        self.assertEqual(tuple(header_proxy.SCHEMES), common.SCHEMES)
+        for bad in ("bearer", "Basic", "Bearer x", "Bearer\r\nX-Evil: 1", "", "JWT "):
+            with self.assertRaises(ValueError):
+                header_proxy.scheme_from(bad)
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, {VAR: TOKEN}), contextlib.redirect_stderr(err):
+            self.assertEqual(header_proxy.main(["--port", "6282", "--upstream-port", "3000", "--env", VAR, "--scheme", "Basic"]), 2)
+        self.assertNotIn(TOKEN, err.getvalue())
 
     def test_a_folded_authorization_goes_with_its_header_and_a_foreign_host_goes_through(self):
         head = b"GET / HTTP/1.1\r\nHost: evil.example.test\r\nAuthorization: Bearer a\r\n continued\r\n\r\n"
@@ -321,6 +339,68 @@ class RoleCall(RoleBase):
         self.assertTrue(any(a[:2] == ["docker", "rm"] for a, _ in self.fake.calls))
         self.assertFalse(any("prune" in a for a, _ in self.fake.calls))
 
+    # ---- B5b item 5: a role that logged in at run time (`api_cmd.py login`) keeps its token in the run's store, and its recipe holds the scheme word
+    def store_login(self, scheme="JWT", token=TOKEN):
+        common.write_role_token(self.run_dir, VAR, token)
+        common.write_login(self.run_dir, "qa-user", {"path": "/login", "fields": ["email"], "token_field": "token", "scheme": scheme, "service": "shop", "port": 3000})
+
+    def test_a_role_whose_token_is_only_in_the_runs_store_binds_and_the_forwarder_sends_the_recipes_scheme_word(self):
+        self.store_login("JWT")
+        with mock.patch.dict(os.environ):
+            del os.environ[VAR]
+            self.assertEqual(self.main("call", "--run", RUN, "--role", "qa-user", "--method", "tools/list"), 0, self.err.getvalue())
+        (start, env) = self.fake.proxy_started[0]
+        self.assertEqual(start[start.index("--scheme") + 1], "JWT")
+        self.assertEqual(start[start.index("--env") + 1], VAR)                              # the name, as before
+        self.assertEqual(env.get(VAR), TOKEN)                                               # the value reaches Docker through the environment of its process, from the store
+        self.assert_token_nowhere_in_the_commands()
+        self.assertEqual(self.fake.servers(), ["http://127.0.0.1:%d/mcp" % mcp_cmd.AUTHPROXY_PORT])
+
+    def test_the_environment_wins_over_the_store_and_a_role_without_a_recipe_sends_bearer(self):
+        common.write_role_token(self.run_dir, VAR, "stale-store-token-0001")
+        self.assertEqual(self.main("call", "--run", RUN, "--role", "qa-user", "--method", "tools/list"), 0, self.err.getvalue())
+        (start, env) = self.fake.proxy_started[0]
+        self.assertEqual(env.get(VAR), TOKEN)
+        self.assertEqual(start[start.index("--scheme") + 1], "Bearer")
+
+    def test_the_value_the_scrub_hides_while_the_forwarder_starts_is_the_stored_token(self):
+        self.store_login("Token")
+        seen = []
+        real = secrets_scrub.hide
+
+        @contextlib.contextmanager
+        def spy(value):
+            seen.append(value)
+            with real(value):
+                yield
+        with mock.patch.dict(os.environ), mock.patch.object(secrets_scrub, "hide", spy):
+            del os.environ[VAR]
+            self.assertEqual(self.main("call", "--run", RUN, "--role", "qa-user", "--method", "tools/list"), 0, self.err.getvalue())
+        self.assertEqual(seen, [TOKEN])
+
+    def test_a_stored_token_is_in_no_evidence_file_and_no_printed_line_even_when_the_answer_echoes_it(self):
+        self.store_login("JWT")
+        self.fake.replies["tools/list"] = [inspector_reply({"result": {"tools": [{"name": "whoami", "description": "you sent JWT %s" % TOKEN}]}})]
+        with mock.patch.dict(os.environ):
+            del os.environ[VAR]
+            self.assertEqual(self.main("call", "--run", RUN, "--role", "qa-user", "--method", "tools/list"), 0, self.err.getvalue())
+        for stream in (self.out.getvalue(), self.err.getvalue(), json.dumps(self.notes)):
+            self.assertNotIn(TOKEN, stream)
+        store = common.role_tokens_path(self.run_dir)
+        holding = [p for p in self.project_files_holding_the_token() if p != str(store.relative_to(self.root))]
+        self.assertEqual(holding, [])
+        self.assertTrue(self.calls())
+
+    def test_the_dry_run_with_a_stored_token_shows_the_scheme_flag_and_not_the_token(self):
+        self.store_login("JWT")
+        with mock.patch.dict(os.environ):
+            del os.environ[VAR]
+            self.assertEqual(self.main("call", "--run", RUN, "--role", "qa-user", "--method", "tools/list", "--dry-run"), 0, self.err.getvalue())
+        shown = self.out.getvalue()
+        self.assertIn("--scheme", shown)
+        self.assertIn("JWT", shown)
+        self.assertNotIn(TOKEN, shown)
+
     def test_the_forwarder_start_and_the_call_pass_the_real_gate(self):
         self.assertEqual(self.main("call", "--run", RUN, "--role", "qa-user", "--method", "tools/list", "--dry-run"), 0, self.err.getvalue())
         lines = [json.loads(line) for line in self.out.getvalue().splitlines()]
@@ -409,6 +489,23 @@ class RoleRefusals(RoleBase):
         with mock.patch.dict(os.environ, {VAR: ""}):
             self.assertEqual(self.refused("--role", "qa-user"), 2)
         self.assertIn(VAR, self.err.getvalue())
+
+    def test_a_variable_that_is_neither_set_nor_stored_is_refused_naming_the_role_and_the_variable(self):    # B5b item 5
+        with mock.patch.dict(os.environ):
+            del os.environ[VAR]
+            self.assertEqual(self.refused("--role", "qa-user"), 2)
+        self.assertIn(VAR, self.err.getvalue())
+        self.assertIn("qa-user", self.err.getvalue())
+        self.assertIn("not set", self.err.getvalue())
+
+    def test_a_stored_value_that_cannot_be_a_bearer_token_is_refused_without_printing_it(self):
+        store = common.role_tokens_path(self.run_dir)
+        store.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        store.write_text("%s=caf\u00e9-stored-token-9\n" % VAR, encoding="utf-8")
+        with mock.patch.dict(os.environ):
+            del os.environ[VAR]
+            self.assertEqual(self.refused("--role", "qa-user"), 2)
+        self.assertNotIn("stored-token-9", self.err.getvalue())
 
     def test_a_value_that_cannot_be_a_bearer_token_is_refused_without_printing_it(self):
         for bad in ("two words here", "caf\u00e9-token-value", "line\nbreak-value"):
