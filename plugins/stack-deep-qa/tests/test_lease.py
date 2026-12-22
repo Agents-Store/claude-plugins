@@ -4599,7 +4599,7 @@ class RescueTimer(DockerHostBase):
         self.assertTrue(any(self.RESCUE_UNIT + ".timer" in c for c in stops), stops)
 
     def pulled_copy(self, name, complete=True, age_days=0):
-        """A pulled copy of a run in the project (`.deep-qa/remote/<lease>/runs/<name>`), complete unless `complete` is False, dated `age_days` ago. Project files are the app under test's to write: nothing here vouches for anything."""
+        """A pulled copy of a run in the project (in the `runs` folder of `.deep-qa/remote/<lease>`), complete unless `complete` is False, dated `age_days` ago. Project files are the app under test's to write: nothing here vouches for anything."""
         folder = self.root / ".deep-qa/remote" / self.LEASE / "runs" / name
         folder.mkdir(parents=True)
         (folder / "ledger.jsonl").write_text("{}\n")
