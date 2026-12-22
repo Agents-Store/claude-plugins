@@ -37,6 +37,9 @@ fi
 if ! getent group kvm >/dev/null; then
   sudo -n groupadd kvm
 fi
-if ! getent group kvm | cut -d: -f4 | tr ',' '\n' | grep -qx "$(id -un)"; then
-  sudo -n usermod -aG kvm "$(id -un)"
-fi
+login="$(id -un)"
+members="$(getent group kvm | cut -d: -f4)"
+case ",${members}," in
+  *",${login},"*) ;;
+  *) sudo -n usermod -aG kvm "$(id -un)" ;;
+esac
