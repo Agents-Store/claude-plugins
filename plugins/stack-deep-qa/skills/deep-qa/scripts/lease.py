@@ -2760,7 +2760,7 @@ def cmd_prepare(args: argparse.Namespace, root: Path, environ: Mapping[str, str]
 # ---------------------------------------------------------------- prepare a Mac
 
 MAC_SCRIPT = "deep-qa/assets/lease/prepare-macos.sh"
-MAC_TOOLS = ("temurin-jdk", "maestro")
+MAC_TOOLS = ("temurin-jdk", "maestro", "pnpm-10", "pnpm-11", "yarn")
 MAC_TOOLS_TIMEOUT_S = 3600.0
 MAC_SCRIPT_TIMEOUT_S = 3600.0
 
@@ -2831,7 +2831,7 @@ def _prepare_mac(root: Path, rec: dict, args: argparse.Namespace, environ: Mappi
     """What `prepare` does on a Mac, once it can be reached by ssh: copy the plugin, run `prepare-macos.sh` (the sudo password, when there is one, is its first line of standard input
     and nowhere else), then `provision.py install` of the pinned darwin-arm64 tools for the surface."""
     skills = Path(__file__).resolve().parents[2]
-    tools = [name for name in MAC_TOOLS if args.surface in (lock["tools"].get(name) or {}).get("surfaces", [])]     # the darwin-arm64 JDK and Maestro; the rest of the surface's tools run on this machine
+    tools = [name for name in MAC_TOOLS if args.surface in (lock["tools"].get(name) or {}).get("surfaces", [])]     # the darwin-arm64 JDK and Maestro, and the package managers of an app's own lockfile (pnpm, yarn classic: platform-neutral npm tools the Mac's build steps call); the rest of the surface's tools run on this machine
     tar = ["tar", "-C", str(skills), "--exclude=__pycache__", "--exclude=evals", "--exclude=*.pyc", "-cf", "-", "deep-qa", "qa-guard"]
     push = lease_argv(root, rec, environ, "mkdir -p %s && tar -xf - -C %s" % (REMOTE_DIR, REMOTE_DIR))
     code, message = PUSH(tar, push, 900.0, _ssh_env(environ))

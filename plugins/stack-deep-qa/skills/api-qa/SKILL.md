@@ -51,7 +51,10 @@ from `sandbox.py ports`). One run keeps its API files in `.deep-qa/runs/<run>/ap
    draft from a HAR the web exploration recorded: see [no-spec](references/no-spec.md). A mobile app's own API is the same: on Android
    `traffic_cmd.py capture` records what the app sends through a proxy that lets only the scope's `backends` through, and `traffic_cmd.py openapi` draws the draft
    from it and puts its operations into the app model, so the role matrix and the other tools take it as a spec ([mobile-qa](../mobile-qa/SKILL.md)). Say in the
-   report that the spec was derived from traffic. There is no capture on iOS yet.
+   report that the spec was derived from traffic. There is no capture on iOS yet. With no spec and no capture, but an app model the importers filled (the static ones read
+   the source, the dynamic ones read a HAR or a capture), `app_model.py export-openapi` drafts a skeleton from it: paths and methods only, no schemas, and security that is the
+   tester's claim (`--secure-all`, `--public`): see "From the app model" in [no-spec](references/no-spec.md). The skeleton is marked `x-deep-qa-draft`; every result that used it says
+   `spec: drafted`, CATS refuses it (exit 4), and the report says so and that an operation never seen is not tested.
 2. **Sandbox and tools.** The sandbox is up (or, for a staging host, the scope covers it and the guard has its ownership proof),
    the scope covers the URL, the roles have tokens. Install each tool after the human agreed:
 
@@ -127,11 +130,22 @@ A `cats` candidate replays as `cats ... --paths <its path>` (only CATS has its f
 also replays as the seeded `schemathesis` command, which compares both peers itself. A role-matrix candidate (step 8) replays as
 `role_matrix.py check` for its cell; it prints `{"reproduced": ...}` (and `completed`) instead of a tool folder.
 
+A seeded `schemathesis` replay prints `verdict`, `counts_as_attempt` and `failure_recorded` with its tally. At 25 % of 429 or more the
+verdict is `inconclusive: rate limited` and `counts_as_attempt` is `false`: the target refused the replay, so it proves neither a
+reproduction nor a non-reproduction. Run it again alone or later. A replay that recorded no answer at all (connection refused, run cut
+short) is `inconclusive: no answer recorded` and not an attempt either.
+
 8. **Role matrix.** What Schemathesis' BOLA check cannot say: writes, several roles, anonymous. Build the matrix from the OpenAPI
    document and the roles of `scope.yml`, record who owns which object, then send the cells. Every cell is one guarded Hurl run;
    an anonymous cell sends no credential. Write cells run only with `--writes` and only against the run's own sandbox, each followed by a
    reset; on staging only read cells run. A denied cell that is served becomes an `API-` candidate (`bola`, `bfla`,
-   `ignored-auth`) only when the owner's own request succeeded. Build with `--privileged ROLE` for every role that is legitimately served
+   `ignored-auth`) only when the owner's own request succeeded. A write group is sent the other way round: each foreign write is
+   preceded by the owner's read of the same object (the existence check), the owner's own write runs last, and a foreign write
+   whose object was gone (the read was not 2xx) is `inconclusive`, never `ok`; a 404 or 410 counts as a denial only after a passed
+   existence check. A reset marks every owner `stale` (`show` prints the flag): a group on a stale owner is `skipped` until `own`
+   records the ids again, so run the write groups one at a time with `--cell`, `own` before each. A write that needs a request body
+   is given one with `--body OPERATION_ID=FILE` (a JSON file inside the run folder, demo or sandbox data only; a literal credential
+   in it is refused with exit 4); without one a 400 or 422 is `inconclusive` and says to give a body. Build with `--privileged ROLE` for every role that is legitimately served
    other roles' objects (an admin), or its access is reported as leaks. Privilege is per role, not per operation: a role that is
    privileged for reads also gets `allow` on writes, so a write it should not be allowed is not reported (`bfla`); name a role
    privileged only when it may do all of it, and say in the report that its write access was not tested. A rerun never erases an earlier result it did not
@@ -142,6 +156,7 @@ also replays as the seeded `schemathesis` command, which compares both peers its
 python3 "${CLAUDE_SKILL_DIR}/scripts/role_matrix.py" --root "$ROOT" build --run "$RUN" --spec .deep-qa/openapi.yaml
 python3 "${CLAUDE_SKILL_DIR}/scripts/role_matrix.py" --root "$ROOT" own --run "$RUN" --role alice --operation 'GET /orders/{id}' --id 1001
 python3 "${CLAUDE_SKILL_DIR}/scripts/role_matrix.py" --root "$ROOT" run --run "$RUN" --base "$BASE" --writes
+python3 "${CLAUDE_SKILL_DIR}/scripts/role_matrix.py" --root "$ROOT" run --run "$RUN" --base "$BASE" --writes --body "PUT /notes/{id}=.deep-qa/runs/$RUN/bodies/note.json"
 ```
 
 ## Candidates
@@ -158,6 +173,14 @@ python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/findings.py" --root "$ROOT" add 
 
 All four options are required with `--candidate` and refused without it. Say in the report what is in `skipped` (lines or files that could not
 be read: a scan that did not report is not a pass) and `over_limit` (candidates beyond 500).
+
+**Read `coverage` before calling a check green.** A Schemathesis result carries `answers` (every recorded answer by class, how many were
+429 and their share) and `coverage`, `full` or `reduced`; `api_cmd.py schemathesis` prints the same when it ends. `reduced` means 10 % or
+more of the answers were 429: a rate limit per key refused the requests, so a check that passed on one never reached the code under test.
+Run again with a lower rate or a second key, and report the run as reduced, never as a pass. The same result lists `unmapped_checks` (failed checks with no oracle, which are in `skipped`) and `declared_5xx` (failures the
+OpenAPI document declares, which are no candidates); report both. `answers.peers` says how many cross-role
+requests the BOLA check really sent (`null`, "not recorded", when the report does not carry them: that is not 0). See
+[schemathesis](references/schemathesis.md).
 
 | Oracle | Comes from | Kind | Severity |
 |---|---|---|---|
@@ -185,7 +208,7 @@ candidate is not replayed, because a role token in it would not reproduce the re
 
 | Script | 0 | 2 | 3 | 4 | 5 | 125 |
 |---|---|---|---|---|---|---|
-| `api_cmd.py` | the tool ran (its own exit code is in the printed JSON) | usage, bad role or file, bad `--target` | the guard asks for an approval | no route to the target (not a sandbox port, the guard does not allow the host, an IP literal), a tool with no proxy option for a staging host, tool or image missing, a refused Hurl file, the egress proxy did not start, another heavy scanner (`schemathesis` or `cats`) holds the run | bad state | the guard refused to start |
+| `api_cmd.py` | the tool ran (its own exit code is in the printed JSON) | usage, bad role or file, bad `--target` | the guard asks for an approval | no route to the target (not a sandbox port, the guard does not allow the host, an IP literal), a tool with no proxy option for a staging host, tool or image missing, a refused Hurl file, the egress proxy did not start, another heavy scanner (`schemathesis` or `cats`) holds the run, `cats` given a drafted skeleton | bad state | the guard refused to start |
 | `api_results.py candidates` | written | usage, folder outside `api/` | | | no input could be read | |
 | `api_results.py replay` | printed | usage, a candidate that cannot be replayed safely | | | | |
 | `role_matrix.py` | built, recorded, shown, run, checked | usage, no cell, a base or role that cannot be used | | a failed reset, a missing image, a write check off the sandbox | a damaged matrix | the guard's code for a cell (124-127) |
@@ -197,5 +220,5 @@ On guard exit 3 ask the human as [qa-guard](../qa-guard/SKILL.md) says; on 4 or 
 - [schemathesis](references/schemathesis.md): flags, roles and peers, the NDJSON shape the reader uses.
 - [cats](references/cats.md): flags, skipped fuzzers, the per-test JSON shape.
 - [hurl](references/hurl.md): the gate, flags, the JSON report shape, replays.
-- [no-spec](references/no-spec.md): an OpenAPI draft from the HAR the web exploration recorded.
+- [no-spec](references/no-spec.md): an OpenAPI draft from the HAR the web exploration recorded, or from the app model.
 - [role-matrix](references/role-matrix.md): operations, owners, the cells of the role x operation x foreign-object replay, how they run and what they do not cover.

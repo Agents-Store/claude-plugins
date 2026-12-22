@@ -64,6 +64,7 @@ Every importer reads at most 16 MiB of strict UTF-8 JSON, nested at most 64 leve
 | `import-mcp-tools --file FILE` | the tools, resources, resource templates and prompts of `runs/<run>/mcp/inventory/*.json`, or of an Inspector list result: see **MCP** | none; JSON as above, masked on the parsed form |
 | `import-har FILE --run RUN` | a HAR 1.2 file; only entries whose URL a target of `scope.yml` covers; HTML documents are pages, other requests operations, static assets are skipped | none |
 | `add --node JSON` | one node, or `add --edge JSON` for one edge | none |
+| `export-openapi --run RUN` | writes, and reads nothing: the model's `api` operations as a drafted OpenAPI skeleton: see **Exporting a drafted OpenAPI skeleton** | none |
 
 `import-har` turns an HTML document GET (response type `text/html`) into a `web` page node, so that a page seen in
 traffic merges with the same page found in the source; every other entry (any other method or response type) becomes an
@@ -140,6 +141,29 @@ incomplete tree that did say something imports, with a warning on stderr.
 
 ```bash
 python3 "${CLAUDE_SKILL_DIR}/scripts/app_model.py" --root . import-cli-tree --file ".deep-qa/runs/$RUN/cli/tree.json"
+```
+
+## Exporting a drafted OpenAPI skeleton
+
+`export-openapi --run RUN [--out FILE] [--secure-all] [--public REGEX]...` is the reverse of `import-openapi`: it writes the model's `api` operation nodes, static and dynamic, as an
+OpenAPI 3.0.3 JSON document, so that `role_matrix.py build`, Schemathesis and Hurl flows can start on an app that ships no spec (see [no-spec](../../api-qa/references/no-spec.md)).
+It reads the model and changes nothing in it, and sends nothing.
+
+- **Where.** `runs/<run>/api/openapi-from-model.json`. `--out` takes a new or plain file directly in `runs/<run>/api/`, or inside `candidates/` or `verify/` of the run, as the importers confine theirs; any other path (a state file, a symlink, a folder,
+  `api/matrix/`) is exit 2.
+- **What is in it.** Paths and methods, and nothing the model does not know. Every operation has `responses: {"default": {"description": "not described"}}` and no other key: **no response schema, no request body, no example and no operation id is ever
+  invented.** A path variable is declared once on the path item as a required string (`:id`, `[id]`, `<id>` and `{id}` are one `{id}`; a catch-all `[...slug]` is `{slug}`; a name that repeats in one path gets `_2`).
+  An operation with the method `ANY` (a framework that does not name it) is **skipped and counted**, never expanded into every method, and so is a model route that cannot be a path. A page, a form and the operations of the `mcp` and `cli` surfaces are not in it.
+- **Security is the tester's claim, not the app's.** Without `--secure-all` no operation declares a security requirement (and the role matrix then expects every route to be served to everyone, so it can find no leak). With it, every operation declares `bearerAuth`
+  except the paths a `--public` regular expression matches (`re.search`, repeatable, at most 20 of at most 200 characters; `--public` without `--secure-all` is exit 2). Nothing in the model says which routes need a credential: the draft says so in
+  `x-deep-qa-security`, and a report that uses it says so too.
+- **The label.** The document carries `x-deep-qa-draft: true`, `x-deep-qa-sources: {"static": n, "dynamic": m}` (an operation seen both ways counts in each) and `x-deep-qa-security` (`"declared by the tester"` or `"none"`). Every later result that used the draft says
+  `spec: drafted` (`api_cmd.py`, `api_results.py` and `role_matrix.py` read the marker).
+- **Output.** `{"out", "operations", "skipped", "static", "dynamic", "secured", "public", "security", "spec": "drafted", "notes"}`. Exit 4 when the model holds no `api` operation with an HTTP method ("no api operation in the model: run the importers first", and no file is written),
+  exit 5 when a route holds the value of a role or target secret (nothing is written), exit 2 for a run that does not exist or a refused `--out`.
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/scripts/app_model.py" --root . export-openapi --run "$RUN" --secure-all --public '^/api/health$'
 ```
 
 ## Extracting from the source

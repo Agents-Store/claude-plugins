@@ -69,7 +69,7 @@ for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
     if str(_folder) not in sys.path:
         sys.path.insert(0, str(_folder))
 
-from api_cmd import Refused, check_hurl  # noqa: E402
+from api_cmd import SPEC_KIND_DRAFTED, Refused, check_hurl  # noqa: E402
 from app_model import norm_path  # noqa: E402
 from common import confine_out, loads_bounded, paths, read_bounded_json, write_json_atomic  # noqa: E402
 import findings  # noqa: E402
@@ -108,13 +108,27 @@ EXPECTED = {
     "bfla": "no role changes an object that another role owns",
 }
 MAX_CANDIDATES = 500
+RATE_LIMITED = 429
+# A run whose answers were this share 429 or more is `reduced`: most of its passes never reached the code under test. A seeded replay
+# with this share or more is `inconclusive`: a replay that did not fail may only have been refused. Both are first guesses, and
+# Task 16 calibrates them from the pilot runs.
+REDUCED_SHARE = 0.10
+INCONCLUSIVE_SHARE = 0.25
+PEER_CHECK = "object_level_authorization"
 # `line_bytes` and `nodes`: the line of a scenario that failed holds every case it generated (1.07 MB for 113 cases at
 # Schemathesis 4.34.4, live run of plan 3), so a limit of 1 MB skipped exactly the lines that carry the failures
 LIMITS = {"ndjson_bytes": 64 * 1024 * 1024, "line_bytes": 16 * 1024 * 1024, "depth": 64, "nodes": 2000000,
           "cats_files": 5000, "cats_bytes": 4 * 1024 * 1024, "hurl_bytes": 16 * 1024 * 1024, "hurl_files": 1000,
           "hurl_entries": 5000, "invocation_bytes": 65536, "candidates_bytes": 32 * 1024 * 1024,
-          "folder_entries": 20000, "checks_per_case": 50}
-HTTP_METHODS = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")
+          "folder_entries": 20000, "checks_per_case": 50, "spec_bytes": 16 * 1024 * 1024, "unmapped_names": 50}
+# TRACE is here (and in `api_cmd.HURL_METHODS`) because a Schemathesis `not_a_server_error` failure can come from a TRACE request
+# that the run sent for a GET operation, and a replay has to send what failed. CONNECT stays out.
+HTTP_METHODS = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE")
+OPENAPI_DOCUMENT = "openapi.json"
+DRAFT_NOTE = "responses are not checked: no schemas"       # what a candidate of a run on a drafted skeleton says in its evidence
+DRAFT_SECURITY_NOTES = {                                    # what a role-matrix candidate says about where the security requirement came from
+    "declared by the tester": "the security requirement was declared by the tester, not read from the app: that this route needs a credential is the tester's claim",
+    "none": "the draft declares no security requirement"}
 HURL_ORACLES = ("http-5xx", "ignored-auth", "bola", "hurl-assert")
 BODY_ORACLES = ("http-5xx", "ignored-auth", "bola")
 BODY_METHODS = ("POST", "PUT", "PATCH")
@@ -345,6 +359,8 @@ class _Builder:
         self.tool = tool
         self.run_dir = Path(run_dir)
         self.invocation = invocation
+        self.drafted = invocation.get("spec_kind") == SPEC_KIND_DRAFTED       # the run used a skeleton drafted from the app model
+        self.spec_security = invocation.get("spec_security") if self.drafted and invocation.get("spec_security") in DRAFT_SECURITY_NOTES else None
         self.found: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
         self.proof: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
         self.over = 0
@@ -394,7 +410,7 @@ class _Builder:
     def build(self) -> List[Dict[str, Any]]:
         built: List[Dict[str, Any]] = []
         for key, fields in self.found.items():
-            if fields["kind"] == "security":
+            if fields["kind"] == "security" or self.drafted:      # a drafted run labels every candidate, a bug too, in its evidence
                 fields["evidence"] = [self.write_evidence(key, self.proof.get(key) or {})]
             try:
                 findings.normalize(findings.from_candidate(fields, confidence="low", oracle_level=1, reproductions=1))
@@ -411,6 +427,10 @@ class _Builder:
         folder = self.run_dir / "evidence" / "api" / self.tool
         os.makedirs(str(folder), mode=0o755, exist_ok=True)
         document = {"tool": self.tool, "oracle": oracle, "route": _clip(route, 200), "signature": _clip(signature, 300)}
+        if self.drafted:
+            document.update({"spec": SPEC_KIND_DRAFTED, "note": DRAFT_NOTE})
+            if self.spec_security is not None:
+                document.update({"spec_security": self.spec_security, "security_note": DRAFT_SECURITY_NOTES[self.spec_security]})
         document.update(_mask_deep(proof))
         write_json_atomic(folder / name, document)
         return "evidence/api/%s/%s" % (self.tool, name)
@@ -439,12 +459,130 @@ def _labels_up(link: Any) -> List[Any]:
     return out
 
 
+class _Answers:
+    """The tally of the answers a Schemathesis run recorded (every `interactions` entry that holds a response): by class, how many
+    were 429, and the requests that the peer-identity check re-sent as another identity. The requests are read where the run
+    recorded them: a case that carries an `auth_identity` other than its parent's, whose parent (or itself) lists the
+    `object_level_authorization` check, and that has an interaction with a status."""
+
+    def __init__(self) -> None:
+        self.total = 0
+        self.by_class: Dict[str, int] = {}
+        self.limited = 0
+        self.sent = self.served = self.peers_limited = 0
+
+    def count(self, status: Optional[int]) -> None:
+        self.total += 1
+        key = _status_class(status)
+        self.by_class[key] = self.by_class.get(key, 0) + 1
+        if status == RATE_LIMITED:
+            self.limited += 1
+
+    def recorder(self, node: Dict[str, Any]) -> None:
+        """The answers of one recorder (a node with an `interactions` object), and its peer requests."""
+        interactions, cases, checks = _dict(node.get("interactions")), _dict(node.get("cases")), _dict(node.get("checks"))
+        for item in interactions.values():
+            response = _dict(_dict(item).get("response"))
+            if response:
+                self.count(_status(response.get("status_code")))
+        for case_id, case in cases.items():
+            case = _dict(case)
+            identity = _str(_dict(case.get("value")).get("auth_identity"))
+            parent = _str(case.get("parent_id"))
+            if not identity or parent not in cases \
+                    or identity == _str(_dict(_dict(cases[parent]).get("value")).get("auth_identity")):
+                continue
+            if not (_lists(checks.get(parent), PEER_CHECK) or _lists(checks.get(case_id), PEER_CHECK)):
+                continue
+            status = _status(_dict(_dict(interactions.get(case_id)).get("response")).get("status_code"))
+            if status is None:
+                continue                                           # a request with no recorded answer was not really sent as far as the run says
+            self.sent += 1
+            self.served += 1 if 200 <= status < 300 else 0
+            self.peers_limited += 1 if status == RATE_LIMITED else 0
+
+    def to_json(self) -> Dict[str, Any]:
+        share = round(self.limited / self.total, 4) if self.total else None
+        peers = {"sent": self.sent, "served": self.served, "rate_limited": self.peers_limited} if self.sent else None
+        out: Dict[str, Any] = {"total": self.total, "by_class": dict(sorted(self.by_class.items())), "rate_limited": self.limited,
+                               "rate_limited_share": share, "peers": peers}
+        if peers is None:
+            out["peers_note"] = "not recorded: no case of the run's NDJSON carries a peer identity, so the cross-role requests cannot be counted"
+        return out
+
+
+def _lists(items: object, name: str) -> bool:
+    """Whether a list of check entries holds one called `name`."""
+    return any(isinstance(item, dict) and item.get("name") == name for item in _list(items))
+
+
+def coverage_of(answers: Dict[str, Any]) -> str:
+    """`full` or `reduced`: `reduced` when `REDUCED_SHARE` or more of the answers were 429, and when the run recorded no answer at
+    all (nothing says its passes were real)."""
+    share = answers.get("rate_limited_share")
+    return "reduced" if share is None or share >= REDUCED_SHARE else "full"
+
+
+def coverage_warning(answers: Dict[str, Any]) -> str:
+    """The line for standard error when a result is `reduced`."""
+    if answers.get("rate_limited_share") is None:
+        return "coverage is reduced: the run recorded no answer, so nothing says that its passes were real"
+    return ("coverage is reduced: %d of %d answers (%.0f%%) were HTTP 429, so a check that passed on one never reached the code under "
+            "test; run again with a lower rate or a second key" % (answers["rate_limited"], answers["total"],
+                                                                  100 * answers["rate_limited_share"]))
+
+
+def replay_verdict(answers: Dict[str, Any], failed: bool) -> Dict[str, Any]:
+    """What one seeded replay says: `{"verdict", "counts_as_attempt", "failure_recorded"}`. At `INCONCLUSIVE_SHARE` of 429 or more
+    the verdict is `inconclusive: rate limited` and the run is no attempt (a replay that did not fail may only have been refused;
+    one that did is still evidence, reported in `failure_recorded`); a run that recorded no answer at all (share `None`: the
+    connection was refused, or the run was cut before any response) tested nothing and is `inconclusive: no answer recorded`, no
+    attempt either; otherwise it is `reproduced` when a check failed again, else `not reproduced`, and it counts."""
+    share = answers.get("rate_limited_share")
+    if share is None:
+        return {"verdict": "inconclusive: no answer recorded", "counts_as_attempt": False, "failure_recorded": failed}
+    if share >= INCONCLUSIVE_SHARE:
+        return {"verdict": "inconclusive: rate limited", "counts_as_attempt": False, "failure_recorded": failed}
+    return {"verdict": "reproduced" if failed else "not reproduced", "counts_as_attempt": True, "failure_recorded": failed}
+
+
+def _declared_responses(folder: Path) -> Tuple[Optional[Dict[str, frozenset]], str]:
+    """`(route -> status keys, state)` from the OpenAPI document the run recorded in its tool folder (`openapi.json`, written by
+    `api_cmd.py schemathesis` for a JSON spec of the project). `state` is `read`, `not recorded` (no such file: a YAML spec or a
+    target-served one is not copied) or `unreadable` (not a regular file, too big, too deep or not JSON): then nothing is declared."""
+    handle = _open_regular(Path(folder) / OPENAPI_DOCUMENT)
+    if handle is None:
+        try:
+            return None, "unreadable" if importkit.present(Path(folder) / OPENAPI_DOCUMENT) else "not recorded"
+        except importkit.Skip:
+            return None, "unreadable"                 # a folder that cannot be searched says nothing about what it holds
+    try:
+        with handle:
+            data = handle.read(LIMITS["spec_bytes"] + 1)
+        if len(data) > LIMITS["spec_bytes"]:
+            return None, "unreadable"
+        document = loads_bounded(data.decode("utf-8"), LIMITS["depth"])
+    except (OSError, ValueError, RecursionError):
+        return None, "unreadable"
+    declared: Dict[str, frozenset] = {}
+    for path, item in list(_dict(_dict(document).get("paths")).items())[:LIMITS["nodes"] // 100]:
+        for method, operation in _dict(item).items():
+            route = _route(method, path) if isinstance(method, str) else None
+            if route is not None:
+                declared[route] = frozenset(str(key).upper() for key in _dict(_dict(operation).get("responses")))
+    return declared, "read"
+
+
 class _Schemathesis:
     def __init__(self, builder: _Builder) -> None:
         self.builder = builder
         self.seed: Optional[int] = None
         self.skipped = 0
         self.files = 0
+        self.answers = _Answers()
+        self.unmapped: Dict[str, int] = {}
+        self.declared: Optional[Dict[str, frozenset]] = None     # route -> the status keys the run's OpenAPI document lists
+        self.declared_hits: set = set()                           # (route, status) of the 5xx answers the document declares
 
     def read(self, path: Path) -> None:
         handle = _open_regular(path)
@@ -495,6 +633,8 @@ class _Schemathesis:
             if visited > LIMITS["nodes"]:
                 raise _Skip("too many nodes")
             if isinstance(node, dict):
+                if isinstance(node.get("interactions"), dict):
+                    self.answers.recorder(node)
                 checks = node.get("checks")
                 if isinstance(checks, dict):
                     for case_id, items in checks.items():
@@ -503,6 +643,8 @@ class _Schemathesis:
                                 handled.add(id(item))
                                 if _failed(item):
                                     self.check(item, case_id if isinstance(case_id, str) else "", node, link)
+                                elif item.get("status") in FAILED and isinstance(item.get("name"), str):
+                                    self.no_oracle(item["name"])
                 if id(node) not in handled and _failed(node):
                     self.check(node, "", _nearest(link, "interactions", "cases"), link)
                 inner = (node, link)
@@ -513,6 +655,21 @@ class _Schemathesis:
                 for value in reversed(node):
                     if isinstance(value, (dict, list)):
                         stack.append((value, link))
+
+    def is_declared(self, route: str, status: int) -> bool:
+        """Whether the run's OpenAPI document lists this status for the route, as the code or as `5XX`: a failure the contract
+        declares is no bug. `default` declares nothing (it says "any other answer", 5xx included or not). False without a document."""
+        keys = (self.declared or {}).get(route)
+        return keys is not None and (str(status) in keys or "5XX" in keys)
+
+    def no_oracle(self, name: str) -> None:
+        """A failed check that no oracle reads: counted by name (at most `unmapped_names` names, the rest under `other`), and in
+        `skipped`, never a candidate."""
+        key = name if _NAME.fullmatch(name) else "other"
+        if key not in self.unmapped and len(self.unmapped) >= LIMITS["unmapped_names"]:
+            key = "other"
+        self.unmapped[key] = self.unmapped.get(key, 0) + 1
+        self.skipped += 1
 
     def check(self, check: Dict[str, Any], case_id: str, scope: Optional[Dict[str, Any]], link: Any) -> None:
         oracle = CHECK_ORACLES[check["name"]]
@@ -534,6 +691,15 @@ class _Schemathesis:
         status = _status(response.get("status_code"))
         message = _clip(check.get("message") or failure.get("message") or failure.get("title") or "")
         method = route.split(" ", 1)[0]
+        operation = None
+        if oracle == "http-5xx":
+            # the failing request, not the operation: a run that tests `GET /p` also sends other methods to it (TRACE, OPTIONS)
+            actual = (_str(request.get("method")) or _str(case.get("method"))).upper()
+            if actual in HTTP_METHODS and actual != method:
+                operation, route, method = route, "%s %s" % (actual, route.split(" ", 1)[1]), actual
+            if status is not None and 500 <= status <= 599 and self.is_declared(route, status):
+                self.declared_hits.add((route, status))
+                return
         uri = _good_uri(request.get("uri", request.get("url")))
         kind = "security" if oracle in SECURITY_CWE else "bug"
         where = "HTTP %s" % status if status is not None else "a response"
@@ -555,7 +721,8 @@ class _Schemathesis:
             oracle=oracle, route=route, signature="%s|%s|%s" % (oracle, route, _status_class(status)), kind=kind,
             severity=SEVERITY[oracle], title="%s: %s" % (oracle, route)[:TITLE_CHARS], rule_id=check["name"],
             expected=EXPECTED[oracle], actual=_clip("%s from %s%s" % (where, route, ": " + message if message else "")),
-            cwe=SECURITY_CWE.get(oracle), uri=uri, method=method, seed=self.seed, proof=proof, extra=actor)
+            cwe=SECURITY_CWE.get(oracle), uri=uri, method=method, seed=self.seed, proof=proof,
+            extra={**(actor or {}), **({"operation": operation} if operation else {})} or None)
 
 
 # ---------------------------------------------------------------- CATS
@@ -767,6 +934,8 @@ def _invocation(folder: Path) -> Dict[str, Any]:
         text = _plain(document.get(key))
         if text is not None:
             out[key] = text
+    if document.get("spec_kind") == SPEC_KIND_DRAFTED:
+        out["spec_kind"] = SPEC_KIND_DRAFTED
     spec = document.get("spec")
     if isinstance(spec, list):
         names = [_plain(x) for x in spec[:100]]
@@ -813,19 +982,41 @@ def _candidates(tool: str, real: Path, run_dir: Path) -> dict:
     builder = _Builder(tool, run_dir, _invocation(real))
     skipped = 0
     opened = 0
+    extra: Dict[str, Any] = {}
     if tool == "schemathesis":
         reader = _Schemathesis(builder)
+        reader.declared, document = _declared_responses(real)
         names, skipped = _files(real, _NDJSON_FILE)
         for path in names:
             reader.read(path)
         skipped += reader.skipped
         opened = reader.files
+        answers = reader.answers.to_json()
+        extra = {"answers": answers, "coverage": coverage_of(answers), "unmapped_checks": dict(sorted(reader.unmapped.items())),
+                 "declared_5xx": len(reader.declared_hits), "openapi_document": document}
     elif tool == "cats":
         opened, skipped = _read_cats(builder, real)
     else:
         opened, skipped = _read_hurl(builder, real, run_dir.resolve())
     built = builder.build()
-    return {"candidates": built, "skipped": skipped + builder.invalid, "files": opened, "over_limit": builder.over}
+    if builder.drafted:
+        extra = {"spec": SPEC_KIND_DRAFTED, **extra}
+    return {"candidates": built, "skipped": skipped + builder.invalid, "files": opened, "over_limit": builder.over, **extra}
+
+
+def answer_tally(folder: Path) -> Optional[Dict[str, Any]]:
+    """`{"answers", "coverage", "failed"}` read from the NDJSON files of one Schemathesis tool folder, or None when it holds none that
+    can be read. `failed` is whether any check of an oracle failed. The same reader as `candidates`, with nothing written, for the
+    command that runs the tool: call it inside `secrets_scrub.active`."""
+    reader = _Schemathesis(_Builder("schemathesis", Path(folder), {}))
+    reader.declared, _state = _declared_responses(Path(folder))
+    names, _skipped = _files(Path(folder), _NDJSON_FILE)
+    for path in names:
+        reader.read(path)
+    if reader.files == 0:
+        return None
+    answers = reader.answers.to_json()
+    return {"answers": answers, "coverage": coverage_of(answers), "failed": bool(reader.builder.found)}
 
 
 # ---------------------------------------------------------------- public: replay
@@ -1051,8 +1242,14 @@ def _replay_argv(candidate: Dict[str, Any], run_id: str) -> dict:
     if check is None:
         raise ValueError("no Schemathesis check repeats this oracle")
     route, _, _ = _route_parts(candidate)
+    operation = candidate.get("operation")           # the operation the run was testing, when the failing request had another method
+    if operation is not None:
+        operation = _need_text(operation, "operation", 300)
+        found = _LABEL.fullmatch(operation)
+        if found is None or found.group(1) not in HTTP_METHODS or not found.group(2).isascii():
+            raise ValueError("operation is not 'METHOD /path'")
     argv = _invocation_args(candidate, run_id, "schemathesis", file_only=False)
-    argv += ["--operation", route, "--checks", check]
+    argv += ["--operation", operation or route, "--checks", check]
     if candidate["oracle"] == "bola":
         peers = _dict(candidate.get("invocation")).get("peers")
         if (not isinstance(peers, list) or not peers or any(not isinstance(r, str) or _ROLE.fullmatch(r) is None
@@ -1104,6 +1301,14 @@ def replay(candidate: dict, *, run_dir: Path) -> dict:
     run_dir = Path(run_dir)
     if paths.RUN_ID_RE.fullmatch(run_dir.name) is None:
         raise ValueError("not a deep-qa run folder")
+    result = _replay(candidate, cid, oracle, run_dir)
+    if _dict(candidate.get("invocation")).get("spec_kind") == SPEC_KIND_DRAFTED:
+        said = _dict(candidate.get("invocation")).get("spec_security")
+        result = {**result, "spec": SPEC_KIND_DRAFTED, **({"spec_security": said} if said in DRAFT_SECURITY_NOTES else {})}                   # the repeat also checks no response against a schema
+    return result
+
+
+def _replay(candidate: Dict[str, Any], cid: str, oracle: str, run_dir: Path) -> dict:
     if _is_matrix(candidate):
         return _replay_matrix(candidate, run_dir.name)
     if _is_cats(candidate):
@@ -1141,15 +1346,22 @@ def _replay_matrix(candidate: Dict[str, Any], run_id: str) -> dict:
     return {"argv": argv}
 
 
-def matrix_candidates(run_dir: Path, hits: Sequence[Dict[str, Any]], *, cells: int) -> dict:
+def matrix_candidates(run_dir: Path, hits: Sequence[Dict[str, Any]], *, cells: int, spec_kind: Optional[str] = None,
+                      spec_security: Optional[str] = None) -> dict:
     """The candidates of a role-matrix run, `{candidates, skipped, files, over_limit}` as `candidates` returns them (`files` is
     the number of cell results that were read). A hit is a cell whose denied actor was served: `{cell, oracle, operation, method,
     path, base, actor, owner, owner_status, actor_status, owner_excerpt, actor_excerpt}`. Its id is `API-` and 8 hex digits of
     the signature `role-matrix|<oracle>|<cell>`, and the evidence file is named by the same hash, as the importers do. Every
-    text passes the value scrub; `oracle` is `bola` (a read), `bfla` (a write) or `ignored-auth` (anonymous)."""
+    text passes the value scrub; `oracle` is `bola` (a read), `bfla` (a write) or `ignored-auth` (anonymous). `spec_kind`
+    `"drafted"` (the matrix was built from a skeleton drafted from the app model) goes into every candidate's invocation, its
+    evidence file and the result; `spec_security` (`declared by the tester` or `none`) goes with it, and the evidence says that the
+    security requirement was declared by the tester, not read from the app."""
     run_dir = Path(run_dir)
+    kind = {"spec_kind": SPEC_KIND_DRAFTED} if spec_kind == SPEC_KIND_DRAFTED else {}
+    if kind and spec_security in DRAFT_SECURITY_NOTES:        # where the requirement came from travels with the candidate: the tester's claim, not the app's
+        kind["spec_security"] = spec_security
     with secrets_scrub.active(secrets_scrub.root_of(run_dir)):
-        builder = _Builder(MATRIX_TOOL, run_dir, {})
+        builder = _Builder(MATRIX_TOOL, run_dir, dict(kind))
         for hit in hits:
             oracle, cell = hit["oracle"], hit["cell"]
             if oracle not in MATRIX_ORACLES or _CELL_RE.fullmatch(cell) is None:
@@ -1163,14 +1375,15 @@ def matrix_candidates(run_dir: Path, hits: Sequence[Dict[str, Any]], *, cells: i
                 expected="a non-2xx answer for %s on an object that %s owns" % (actor, owner),
                 actual=_clip("HTTP %s for %s; the owner got HTTP %s" % (hit["actor_status"], actor, hit["owner_status"])),
                 uri=_good_uri(hit["base"].rstrip("/") + hit["path"]),
-                invocation={"tool": MATRIX_TOOL, "target": hit["base"].rstrip("/"), "cell": cell},
+                invocation={"tool": MATRIX_TOOL, "target": hit["base"].rstrip("/"), "cell": cell, **kind},
                 extra={"cell": cell, "actor": actor, "owner": owner},
                 proof={"cell": cell, "actor": actor, "owner": owner,
                        "request": {"method": hit["method"], "path": hit["path"]},
                        "owner_response": {"status": hit["owner_status"], "content": hit["owner_excerpt"]},
                        "actor_response": {"status": hit["actor_status"], "content": hit["actor_excerpt"]}})
         built = builder.build()
-    return {"candidates": built, "skipped": builder.invalid, "files": cells, "over_limit": builder.over}
+    return {"candidates": built, "skipped": builder.invalid, "files": cells, "over_limit": builder.over,
+            **({"spec": SPEC_KIND_DRAFTED} if kind else {}), **({"spec_security": kind["spec_security"]} if "spec_security" in kind else {})}
 
 
 # ---------------------------------------------------------------- command line
@@ -1202,12 +1415,15 @@ def cmd_candidates(args: argparse.Namespace) -> int:
         raise Exit(2, str(exc))
     out.parent.mkdir(parents=True, exist_ok=True)
     write_json_atomic(out, result)
-    sys.stdout.write(json.dumps({"out": str(out), "candidates": len(result["candidates"]),
-                                 "skipped": result["skipped"], "files": result["files"],
-                                 "over_limit": result["over_limit"]}) + "\n")
+    summary = {"out": str(out), "candidates": len(result["candidates"]), "skipped": result["skipped"], "files": result["files"],
+               "over_limit": result["over_limit"]}
+    summary.update({key: result[key] for key in ("spec", "answers", "coverage", "unmapped_checks", "declared_5xx", "openapi_document") if key in result})
+    sys.stdout.write(json.dumps(summary) + "\n")
     if result["files"] == 0:
         sys.stderr.write("no %s output could be read in %s\n" % (args.tool, _clip(args.dir, 100)))
         return 5
+    if result.get("coverage") == "reduced":
+        sys.stderr.write(coverage_warning(result["answers"]) + "\n")
     return 0
 
 

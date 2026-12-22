@@ -196,7 +196,7 @@ def write_matrix(run, owned=("/orders/{}",)):
     """`api/matrix/matrix.json` of the run, built by the matrix's own code: three single-parameter operations, one with two."""
     import role_matrix
     operations, _counts = role_matrix.operations_of(MATRIX_SPEC)
-    owners = [{"object": key, "id": "1001", "role": "alice"} for key in owned]
+    owners = [{"object": key, "id": "1001", "role": "alice", "stale": False} for key in owned]
     role_matrix.save(run, role_matrix.assemble(operations, ["alice", "bob", "anonymous"], owners))
 
 

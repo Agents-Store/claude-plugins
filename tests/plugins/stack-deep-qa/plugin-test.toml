@@ -143,6 +143,18 @@ id = "mcp-proxy"
 pinned = "6.11.8"
 [[upstream.source]]
 kind = "npm"
+id = "pnpm"
+pinned = "10.34.10"
+[[upstream.source]]
+kind = "npm"
+id = "pnpm"
+pinned = "11.29.1"
+[[upstream.source]]
+kind = "npm"
+id = "yarn"
+pinned = "1.22.22"
+[[upstream.source]]
+kind = "npm"
 id = "@tma.js/sdk"
 pinned = "3.3.0"
 [[upstream.source]]

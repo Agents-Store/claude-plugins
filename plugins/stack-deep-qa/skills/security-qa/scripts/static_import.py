@@ -9,6 +9,13 @@ signature), `tool`, `oracle_level` 1 and `reproductions` `{"passed": 1, "attempt
 names one in its properties or its help, and a MobSF rule that names one in its metadata): a secret value never takes part in it, and a secret candidate's title is the rule's name, never
 the scanner's message, which some scanners fill with the match. A found secret is at least `high`.
 
+A build made with `build_app.py --cleartext-sandbox` carries a test patch (`runs/<run>/mobile/build.json`, `test_patches` holding `cleartext-loopback`, and the `sha256` of the APK). The patch adds a
+network security config with a cleartext domain-config for loopback hosts, so the two MobSF rows it causes (`manifest_analysis.has_network_security` and a `network_security` row about clear text whose
+scope is a loopback host) are written with severity `info` and a title and text that start `Introduced by the test build (cleartext-loopback):`, never `high`, and the result names the patches in
+`test_patches`. This is done only for a MobSF report of that very APK: `mobsec_cmd.py mobsf` records the sha256 of the file it scanned in `mobsf.json` (`scanned_sha256`) and it must equal the build's. Nothing
+else is touched: not MobSF's `clear_text_traffic` rule (it fires on the app's own `usesCleartextTraffic="true"`, which the patch never writes), not a base-config row, not a row of another host, not mobsfscan
+(it reads the owner's source, not the patched copy), not a scan of another APK of the run. A `build.json` that is missing, a link, too large or not that shape changes nothing.
+
 Everything read here is untrusted: files are regular files that are not links, at most 32 MiB of strict UTF-8, nested at
 most 64 levels, at most 50000 results per file and 2000 candidates in all (the most severe are kept); a file or line
 that breaks a limit is skipped and counted, and every text passes `secrets_scrub.scrub` (`masking.mask_text` plus the value of every role and target secret).
@@ -27,6 +34,7 @@ import sys
 sys.dont_write_bytecode = True
 
 import argparse
+import ipaddress
 import json
 import os
 import re
@@ -59,6 +67,10 @@ SCHEMA = "deep-qa/static-triage@1"
 ID_RE = re.compile(r"SEC-[0-9a-f]{8}", re.ASCII)
 MOBSF_SCHEMA = "deep-qa/mobsf-report@1"                    # the document `static_scan.reduce_mobsf` writes (a test keeps the two equal)
 MOBSF_FILE = "mobsf.json"
+BUILD_FILE = ("mobile", "build.json")                       # `build_app.py`'s result of the run: its `test_patches` name what was done to the copy that was built
+INTRODUCED = "Introduced by the test build (%s): "
+_CLEARTEXT_TEXT = re.compile(r"clear[ _-]?text", re.I)
+_SHA256 = re.compile(r"[0-9a-f]{64}")
 _MASTG = re.compile(r"MASTG-TEST-[0-9]{4}", re.ASCII)
 _CWE_TAG = re.compile(r"cwe-0*([1-9][0-9]{0,5})(?![0-9])", re.I | re.ASCII)
 _IAC_RULE = re.compile(r"(?:AVD-|DS-?[0-9]|KSV-?[0-9])")     # `DS-0002` (Trivy 0.69) and `DS002`; not `DSA-`, a Debian advisory
@@ -191,6 +203,7 @@ class _Builder:
         self.found: Dict[str, Dict[str, Any]] = {}
         self.invalid = 0
         self.over = 0
+        self.scanned = ""                                    # the sha256 of the file MobSF scanned, as `mobsec_cmd.py mobsf` recorded it ("" when the evidence has none)
 
     def add(self, tool: str, rule_id: str, file: str, line: Optional[int], *, severity: str, message: str,
             cwe: Optional[str], mastg: Optional[str] = None) -> None:
@@ -296,6 +309,8 @@ def _read_mobsf(builder: _Builder, data: bytes) -> None:
     document = _dict(loads_bounded(data.decode("utf-8"), LIMITS["depth"]))
     if document.get("schema") != MOBSF_SCHEMA:
         raise ValueError("not a MobSF evidence document")
+    scanned = document.get("scanned_sha256")
+    builder.scanned = scanned if isinstance(scanned, str) and _SHA256.fullmatch(scanned) else ""
     rows = _list(document.get("findings"))
     builder.over += max(0, len(rows) - LIMITS["results_per_file"])
     for row in rows[:LIMITS["results_per_file"]]:
@@ -342,6 +357,59 @@ def _read_trufflehog(builder: _Builder, data: bytes) -> int:
     return bad
 
 
+def _build_record(run_dir: Path) -> Tuple[List[str], str]:
+    """`(the names in runs/<run>/mobile/build.json's test_patches that this module knows, its sha256)`; `([], "")` for a file that is missing, a link, too large, not JSON, not that shape or with no sha256."""
+    data = _read_regular(Path(run_dir).joinpath(*BUILD_FILE))
+    if data is None:
+        return [], ""
+    try:
+        document = _dict(loads_bounded(data.decode("utf-8"), LIMITS["depth"]))
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        return [], ""
+    names, sha = document.get("test_patches"), document.get("sha256")
+    if not isinstance(names, list) or not isinstance(sha, str) or _SHA256.fullmatch(sha) is None:
+        return [], ""
+    return sorted({n for n in names if n == "cleartext-loopback"}), sha
+
+
+def _loopback(host: str) -> bool:
+    """`localhost`, an IPv4 address of 127.0.0.0/8 or `::1`, spelled exactly so (the hosts the patch allows)."""
+    if host == "localhost":
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return ip == ipaddress.IPv6Address("::1") if ip.version == 6 else ip.is_loopback
+
+
+def _caused_by_cleartext_patch(candidate: Dict[str, Any]) -> bool:
+    """Whether the cleartext patch itself causes `candidate`, which is only ever a MobSF row: the rule that the app has a network security config (the patch added one; it refuses an app that had
+    one), or a row of the network security section about clear text whose scope is a loopback host (the patch's own domain-config). Never `clear_text_traffic`, which MobSF raises for the app's own
+    `usesCleartextTraffic="true"`."""
+    if candidate.get("tool") != "mobsf":
+        return False
+    rule = str(candidate.get("rule_id") or "")
+    if rule == "manifest_analysis.has_network_security":
+        return True
+    if not rule.startswith("network_security."):
+        return False
+    return _loopback(rule[len("network_security."):]) and _CLEARTEXT_TEXT.search(str(candidate.get("actual") or "")) is not None
+
+
+def _mark_patched(found: Dict[str, Dict[str, Any]], patch: str) -> bool:
+    """Mark the candidates the patch causes; True when there was one."""
+    prefix = INTRODUCED % patch
+    marked = False
+    for candidate in found.values():
+        if _caused_by_cleartext_patch(candidate):
+            candidate["severity"] = "info"
+            candidate["title"] = _clip(prefix + candidate["title"], TITLE_CHARS)
+            candidate["actual"] = _clip(prefix + str(candidate.get("actual") or candidate["title"]), TEXT_CHARS)
+            marked = True
+    return marked
+
+
 def candidates(run_dir: Path) -> dict:
     """The candidates of every scanner folder of `runs/<run>/evidence/security/`: `{candidates, skipped, files,
     over_limit}`. `files` is the number of input files that were read, `skipped` the files and lines that were not,
@@ -385,8 +453,16 @@ def _candidates(run_dir: Path) -> dict:
                 skipped += 1
                 continue
             files += 1
+    patches, build_sha = _build_record(run_dir)
+    if "cleartext-loopback" in patches and builder.scanned and builder.scanned == build_sha:      # the report is of the APK that the patched build made
+        _mark_patched(builder.found, "cleartext-loopback")
+    else:
+        patches = []
     built = builder.build()
-    return {"candidates": built, "skipped": skipped + builder.invalid, "files": files, "over_limit": builder.over}
+    result = {"candidates": built, "skipped": skipped + builder.invalid, "files": files, "over_limit": builder.over}
+    if patches:
+        result["test_patches"] = patches
+    return result
 
 
 # ---------------------------------------------------------------- commands

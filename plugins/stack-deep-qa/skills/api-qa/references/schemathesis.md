@@ -91,14 +91,66 @@ names, which changed in 4.34.0. A check is any object with a `name` in the table
 | `response_schema_conformance` | `schema-violation` | bug | | low |
 
 The signature is `oracle|route|status class` (`5xx`, `2xx`, or `none`), so a route that fails with 500 for a hundred inputs is
-one candidate. The JSON and JUnit reports are not read: the NDJSON holds the same checks, and XML is never parsed.
+one candidate. For `http-5xx` the route is the **failing request's**, not the operation's: a run that tests `GET /notes/{id}` also
+sends other methods to the path (TRACE, OPTIONS), and when one of them gets the 5xx the candidate is `TRACE /notes/{id}`, with
+that method in `location.method`, in `actual` and in the signature, and the operation the run was testing in `operation`. A Hurl
+replay of it sends that method (`TRACE` is in the gate's methods as a `mutate` request); a `schemathesis` replay still names the
+operation (`--operation`), because `--include-name` matches the operation's own name. The JSON and JUnit reports are not read: the NDJSON holds the same checks, and XML is never parsed.
+
+## The answer tally and `coverage`
+
+A target that rate-limits one key answers many requests 429, and a check that "passed" on a 429 never reached the code under
+test: the run looks green and proves little. So the reader also counts every answer the NDJSON recorded (each `interactions` entry
+that holds a response), and `candidates --tool schemathesis` puts the tally in its result, in `candidates/api-schemathesis.json` and
+in the line it prints:
+
+```json
+{"answers": {"total": 25, "by_class": {"2xx": 11, "4xx": 12, "5xx": 2}, "rate_limited": 8, "rate_limited_share": 0.32,
+             "peers": {"sent": 4, "served": 0, "rate_limited": 2}},
+ "coverage": "reduced"}
+```
+
+- `coverage` is `reduced` when 10 % or more of the answers were 429, and also when the run recorded no answer at all (then
+  `rate_limited_share` is `null`: nothing says its passes were real). Otherwise it is `full`. A `reduced` result writes a warning to
+  standard error. Read `coverage` before calling a check green: on a `reduced` run, run again with a lower rate (`--rate-limit` is the
+  scope target's `rate`) or with a second key, and say in the report that the first run was reduced.
+- `api_cmd.py schemathesis` prints the same `answers` and `coverage` when it ends, read from the NDJSON of its own folder, so the
+  share is in the result and not only in `run.log`.
+- `peers` counts the cross-role requests of the `object_level_authorization` check that the run really sent: cases whose
+  `auth_identity` differs from their parent's, whose parent lists that check, and that have a recorded answer. `served` is the 2xx
+  ones, `rate_limited` the 429 ones. When the NDJSON carries no such case (a run without `--peers`, or a Schemathesis version that
+  does not record the peer requests of passing cases) the field is `null` and `peers_note` says "not recorded": the cross-role
+  check may have run and cannot be counted, which is not the same as 0.
+- **A replay under rate limiting is not a "not reproduced".** A seeded `schemathesis` run (every `argv` replay of a candidate carries
+  `--seed`) also prints `verdict`, `counts_as_attempt` and `failure_recorded`. With 25 % or more of its answers 429 the verdict is
+  `inconclusive: rate limited` and `counts_as_attempt` is `false`: a replay that did not fail again may only have been refused. Run it
+  again alone, with a lower rate or later. `failure_recorded` says whether a check failed in that run anyway (still evidence, but the
+  attempt is not counted either way). A run that recorded no answer at all (`rate_limited_share` is `null`: connection refused, or cut
+  before any response) is `inconclusive: no answer recorded` and no attempt either: it tested nothing. Below 25 % the verdict is `reproduced` or `not reproduced` and the attempt counts.
+- **Checks nobody reads.** A failed check that has no oracle in the table (`content_type_conformance`, say) used to vanish. It is
+  now counted by name in `unmapped_checks` (`{"content_type_conformance": 1}`), added to `skipped`, and never becomes a candidate:
+  say in the report that the run reported a failure the reader cannot judge. `unmapped_checks` counts **occurrences** (a check that
+  failed on ten cases is 10); `declared_5xx` below counts **distinct** route and status pairs (ten failures of one declared 501 are 1).
+  The two numbers are not comparable, and the report names which is which.
+- **Declared 5xx.** A `not_a_server_error` failure whose status the run's OpenAPI document lists for that operation (`501`, or
+  `5XX`; `default` declares nothing) is the contract, not a bug: it is no candidate and is counted in `declared_5xx` (distinct
+  route and status pairs). The reader takes the document from `openapi.json` in the tool folder. `api_cmd.py schemathesis` copies a
+  JSON `--spec` there (at most 16 MiB, the reader's own cap; a copy that was already in the folder is replaced, never kept); a YAML spec, a spec over the cap and a `--spec-path` served by the target are not copied (and leave no old copy), and then
+  `openapi_document` says `not recorded` (`read` and `unreadable` are the other values) and nothing is declared. An undeclared 5xx
+  is a high candidate as before.
+- **A drafted skeleton.** A `--spec` that carries `x-deep-qa-draft: true` (a skeleton `app_model.py export-openapi` wrote from the app model: paths and methods, `default` responses only) is recorded as `"spec_kind": "drafted"` in `invocation.json`,
+  and the run's printed line, `candidates` and `replay` say `"spec": "drafted"`, and every candidate's evidence file says "responses are not checked: no schemas". The draft is the run's `openapi.json`, so `declared_5xx` is 0 and every 5xx is a high
+  candidate. Schemathesis has no schema to check a response against, so it can find crashes only; say so in the report.
+- Only Schemathesis has the tally; the CATS and Hurl results carry none.
+- The thresholds (10 % here, 25 % for a replay) are first guesses; Task 16 calibrates them.
 
 ## Fixture
 
 `tests/fixtures/schemathesis/events.ndjson` is the shape above, trimmed to what the tests need and written the way the
 serializer writes it (sources: `reporting/ndjson.py`, `engine/recorder.py`, `core/failures.py` at the tag). Two choices differ
 from a real run: ids are short placeholders, and request headers are unsanitized (`Bearer x`) so that the masking tests have a
-credential to find.
+credential to find. `tests/fixtures/schemathesis/events-rate-limited.ndjson` is a demo notes API run in which a third of the
+answers are 429, with peer requests; it has the kinds of failure the tally and the reader tests need (sections below).
 
 ## Replays
 

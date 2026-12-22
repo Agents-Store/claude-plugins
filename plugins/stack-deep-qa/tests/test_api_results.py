@@ -5,6 +5,7 @@ import json
 from helpers import *  # noqa: F401,F403
 import api_cmd
 import api_results
+import app_model
 import findings
 
 setUpModule, tearDownModule = module_scrub_scope()                 # the writers scrub for a named project
@@ -440,7 +441,7 @@ class Replays(Base):
 
     def test_untrusted_candidates_are_refused_and_nothing_is_written(self):
         bad = [self.cand(id="API-ABCDEF12"), self.cand(id="../x"), self.cand(id="API-1a2b3c4"),
-               self.cand(location={"method": "TRACE", "uri": "http://h.example.test/x"}),
+               self.cand(location={"method": "TRACK", "uri": "http://h.example.test/x"}),
                self.cand(location={"method": "CONNECT", "uri": "http://h.example.test/x"}),
                self.cand(location={"method": "GET", "uri": "http://h.example.test/a b"}),
                self.cand(location={"method": "GET", "uri": "http://h.example.test/a\r\nHost: x"}),
@@ -543,6 +544,15 @@ class Replays(Base):
         both = self.cand(oracle="bola", seed=9, invocation=dict(self.ST_TARGET, peers=["alice", "bob"]))
         args = self.parsed(api_results.replay(both, run_dir=self.run_dir))
         self.assertEqual((args.target, args.peers), (self.TARGET, "alice,bob"))
+
+    def test_a_seeded_replay_of_another_method_keeps_the_operation_name(self):
+        post = self.cand(oracle="http-5xx", route="POST /notes/{id}", operation="PUT /notes/{id}", seed=3,
+                         invocation=self.ST_TARGET, location={"method": "POST", "uri": "https://shop.example.test/notes/7"})
+        args = self.parsed(api_results.replay(post, run_dir=self.run_dir))
+        self.assertEqual(args.operation, ["PUT /notes/{id}"])                          # `--include-name` matches the operation's own name
+        for bad in ("-x /notes", "PUT /a\nb", ["PUT /a"], "FETCH /a"):
+            with self.assertRaises(ValueError, msg=bad):
+                api_results.replay(dict(post, operation=bad), run_dir=self.run_dir)
 
     def test_a_candidate_read_from_a_staging_run_replays_to_that_origin(self):
         d = self.folder({"events.ndjson": (FIX / "schemathesis/events.ndjson").read_text(),
@@ -720,6 +730,257 @@ class FromCandidate(unittest.TestCase):
         raw = findings.from_candidate({"title": "t", "actual": "got password: hunter2-example"}, confidence="low",
                                       oracle_level=1, reproductions=1)
         self.assertNotIn("hunter2-example", raw["actual"])
+
+
+class AnswerTally(Base):
+    """What the run's answers say about how real a pass is: a target that rate-limits one key answers 429 to many requests, and a
+    check that "passed" on a 429 never reached the code under test. The fixture is a demo notes API run with a third of its
+    answers 429."""
+
+    def read(self, name="events-rate-limited.ndjson", text=None, tool="schemathesis"):
+        d = self.folder({"events.ndjson": text if text is not None else (FIX / "schemathesis" / name).read_text()}, tool=tool)
+        return api_results.candidates("schemathesis", d, run_dir=self.run_dir)
+
+    def run_cli(self, *args):
+        return run_py(APIQA / "api_results.py", "--root", str(self.root), *args, cwd=self.root)
+
+    def test_the_tally_counts_429_and_reports_the_share(self):
+        out = self.read()
+        answers = out["answers"]
+        self.assertEqual((answers["total"], answers["rate_limited"]), (25, 8))
+        self.assertEqual(answers["by_class"], {"2xx": 11, "4xx": 12, "5xx": 2})
+        self.assertAlmostEqual(answers["rate_limited_share"], 1 / 3, delta=0.03)
+        self.assertEqual(out["coverage"], "reduced")
+        d = self.folder({"events.ndjson": (FIX / "schemathesis/events-rate-limited.ndjson").read_text()}, tool="schemathesis")
+        r = self.run_cli("candidates", "--run", RUN, "--tool", "schemathesis", "--dir", str(d))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        printed = json.loads(r.stdout)
+        self.assertEqual((printed["answers"]["rate_limited"], printed["coverage"]), (8, "reduced"))
+        self.assertIn("429", r.stderr)                                       # a reduced result says so on standard error
+        self.assertIn("reduced", r.stderr)
+        written = json.loads((self.run_dir / "candidates/api-schemathesis.json").read_text())
+        self.assertEqual((written["coverage"], written["answers"]["total"]), ("reduced", 25))
+
+    def test_a_clean_run_reports_full_coverage_and_no_warning(self):
+        out = self.read("events.ndjson")
+        self.assertEqual(out["coverage"], "full")
+        self.assertEqual((out["answers"]["total"], out["answers"]["rate_limited"], out["answers"]["rate_limited_share"]), (5, 0, 0.0))
+        self.assertEqual(out["answers"]["by_class"], {"2xx": 4, "5xx": 1})
+        d = self.folder({"events.ndjson": (FIX / "schemathesis/events.ndjson").read_text()}, tool="schemathesis")
+        r = self.run_cli("candidates", "--run", RUN, "--tool", "schemathesis", "--dir", str(d))
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertEqual(json.loads(r.stdout)["coverage"], "full")
+
+    def test_a_run_with_no_recorded_answer_is_not_called_full(self):
+        out = self.read(text=json.dumps({"name": "not_a_server_error", "status": "failure", "label": "GET /p", "message": "500"}) + "\n")
+        self.assertEqual(out["answers"]["total"], 0)
+        self.assertIsNone(out["answers"]["rate_limited_share"])               # no share is not a share of 0
+        self.assertEqual(out["coverage"], "reduced")
+
+    def test_the_other_tools_carry_no_answer_tally(self):
+        d = self.folder({"report.json": (FIX / "hurl/report.json").read_text()}, tool="hurl")
+        out = api_results.candidates("hurl", d, run_dir=self.run_dir)
+        self.assertNotIn("answers", out)
+        self.assertNotIn("coverage", out)
+
+    def test_peers_count_is_reported_or_marked_not_recorded(self):
+        peers = self.read()["answers"]["peers"]
+        self.assertEqual(peers, {"sent": 4, "served": 0, "rate_limited": 2})      # bob and carol, twice each: two answered 429
+        self.assertEqual(self.read("events.ndjson")["answers"]["peers"], {"sent": 1, "served": 1, "rate_limited": 0})
+        for text in ((FIX / "schemathesis/live/events.ndjson").read_text(),            # the recorded live run holds no peer identity
+                     (FIX / "schemathesis/events-rate-limited.ndjson").read_text().replace("auth_identity", "identity_of")):
+            answers = self.read(text=text)["answers"]
+            self.assertIsNone(answers["peers"])
+            self.assertIn("not recorded", answers["peers_note"])                  # null with a reason, never a silent 0
+
+    def test_a_replay_with_many_429_is_inconclusive_and_not_an_attempt(self):
+        def share(limited, total):
+            return {"total": total, "rate_limited": limited, "rate_limited_share": round(limited / total, 4) if total else None}
+        got = api_results.replay_verdict(share(4, 10), failed=False)
+        self.assertEqual(got, {"verdict": "inconclusive: rate limited", "counts_as_attempt": False, "failure_recorded": False})
+        got = api_results.replay_verdict(share(0, 10), failed=False)
+        self.assertEqual(got, {"verdict": "not reproduced", "counts_as_attempt": True, "failure_recorded": False})
+        got = api_results.replay_verdict(share(0, 10), failed=True)
+        self.assertEqual((got["verdict"], got["counts_as_attempt"]), ("reproduced", True))
+        self.assertEqual(api_results.replay_verdict(share(1, 4), False)["verdict"], "inconclusive: rate limited")   # 25 % is the line
+        self.assertEqual(api_results.replay_verdict(share(24, 100), False)["verdict"], "not reproduced")
+        again = api_results.replay_verdict(share(5, 10), failed=True)                # a failure under rate limiting is still reported
+        self.assertEqual((again["verdict"], again["counts_as_attempt"], again["failure_recorded"]),
+                         ("inconclusive: rate limited", False, True))
+        for failed in (False, True):                       # no answer recorded (refused connection, run cut short): nothing was tested
+            got = api_results.replay_verdict(share(0, 0), failed)
+            self.assertEqual(got, {"verdict": "inconclusive: no answer recorded", "counts_as_attempt": False, "failure_recorded": failed})
+
+    def test_coverage_is_reduced_from_exactly_ten_percent_of_429_and_when_nothing_was_answered(self):
+        def share(limited, total):
+            return {"total": total, "rate_limited": limited, "rate_limited_share": round(limited / total, 4) if total else None}
+        self.assertEqual(api_results.coverage_of(share(1, 10)), "reduced")              # exactly 10 % is the line
+        self.assertEqual(api_results.coverage_of(share(999, 10000)), "full")            # 9.99 % is not
+        self.assertEqual(api_results.coverage_of(share(1, 4)), "reduced")               # exactly 25 % (the replay's line) is far past it
+        self.assertEqual(api_results.coverage_of(share(0, 10)), "full")
+        self.assertEqual(api_results.coverage_of(share(0, 0)), "reduced")               # no answer recorded: nothing says the passes were real
+        self.assertEqual(api_results.replay_verdict(share(999, 10000), False)["verdict"], "not reproduced")   # between the two lines a replay still counts
+        self.assertEqual(api_results.replay_verdict(share(1, 10), False)["verdict"], "not reproduced")
+
+    def http_5xx(self, out):
+        return {c["route"]: c for c in out["candidates"] if c["oracle"] == "http-5xx"}
+
+    def test_http_5xx_candidate_takes_the_method_of_the_failing_request(self):
+        out = self.read()
+        found = self.http_5xx(out)
+        self.assertIn("TRACE /notes/{id}", found)                                    # the operation is GET, the failing request TRACE
+        trace = found["TRACE /notes/{id}"]
+        self.assertEqual(trace["location"]["method"], "TRACE")
+        self.assertEqual(trace["signature"], "http-5xx|TRACE /notes/{id}|5xx")       # the method is part of the signature
+        self.assertTrue(trace["actual"].startswith("HTTP 500 from TRACE /notes/{id}"), trace["actual"])
+        self.assertEqual(trace["operation"], "GET /notes/{id}")                      # the operation the run was testing, kept apart
+        self.assertNotIn("GET /notes/{id}", found)                                   # that route did not fail
+        replayed = api_results.replay(trace, run_dir=self.run_dir)
+        text = Path(replayed["hurl"]).read_text()
+        self.assertTrue(text.startswith("TRACE {{base_url}}/notes/7\n"), text)       # a Hurl replay sends the failing method
+        self.assertEqual(api_cmd.check_hurl(text), "mutate")                         # TRACE is no read: the guard class follows
+
+    def test_a_candidate_whose_method_is_the_operations_has_no_operation_key(self):
+        found = self.http_5xx(self.read("events.ndjson"))
+        self.assertTrue(found)
+        for candidate in found.values():
+            self.assertNotIn("operation", candidate)
+
+    def test_failed_checks_without_an_oracle_are_counted_not_dropped(self):
+        out = self.read()
+        self.assertEqual(out["unmapped_checks"], {"content_type_conformance": 1})
+        self.assertFalse([c for c in out["candidates"] if c.get("rule_id") == "content_type_conformance"])
+        clean = self.read("events.ndjson")
+        self.assertEqual(clean["unmapped_checks"], {})
+        self.assertEqual(out["skipped"] - clean["skipped"], 1)                       # a check nobody read is a scan that did not report
+        printed = json.loads(self.run_cli_summary("events-rate-limited.ndjson").stdout)
+        self.assertEqual(printed["unmapped_checks"], {"content_type_conformance": 1})
+
+    def run_cli_summary(self, name, *files):
+        d = self.folder(dict({"events.ndjson": (FIX / "schemathesis" / name).read_text()}, **dict(files)), tool="schemathesis")
+        return run_py(APIQA / "api_results.py", "--root", str(self.root), "candidates", "--run", RUN, "--tool", "schemathesis",
+                      "--dir", str(d), cwd=self.root)
+
+    def test_a_declared_501_is_not_a_candidate_and_is_counted(self):
+        document = (FIX / "schemathesis/openapi-notes.json").read_text()
+        d = self.folder({"events.ndjson": (FIX / "schemathesis/events-rate-limited.ndjson").read_text(), "openapi.json": document},
+                        tool="schemathesis")
+        out = api_results.candidates("schemathesis", d, run_dir=self.run_dir)
+        self.assertEqual(out["declared_5xx"], 1)
+        found = self.http_5xx(out)
+        self.assertNotIn("GET /notes/{id}/export", found)                            # the document lists 501 for it
+        self.assertIn("TRACE /notes/{id}", found)                                    # the document says nothing of TRACE
+        self.assertEqual(out["openapi_document"], "read")
+        bare = self.read(tool="schemathesis-bare")                                    # no document: nothing can be declared
+        self.assertEqual((bare["declared_5xx"], bare["openapi_document"]), (0, "not recorded"))
+        self.assertIn("GET /notes/{id}/export", self.http_5xx(bare))
+        printed = json.loads(self.run_cli_summary("events-rate-limited.ndjson", ("openapi.json", document)).stdout)
+        self.assertEqual(printed["declared_5xx"], 1)
+
+    def test_an_undeclared_500_is_still_a_high_candidate(self):
+        document = (FIX / "schemathesis/openapi-notes.json").read_text()
+        d = self.folder({"events.ndjson": (FIX / "schemathesis/events.ndjson").read_text(), "openapi.json": document}, tool="schemathesis")
+        out = api_results.candidates("schemathesis", d, run_dir=self.run_dir)
+        found = self.http_5xx(out)
+        self.assertEqual(out["declared_5xx"], 0)
+        self.assertTrue(found)
+        self.assertTrue(all(c["severity"] == "high" for c in found.values()), found)
+        spec = json.loads(document)
+        export = spec["paths"]["/notes/{id}/export"]["get"]["responses"]
+        self.assertIn("501", export)                                                 # the fixture declares it: without it this half tests nothing
+        export["404"] = export.pop("501")
+        d = self.folder({"events.ndjson": (FIX / "schemathesis/events-rate-limited.ndjson").read_text(),
+                         "openapi.json": json.dumps(spec)}, tool="schemathesis2")
+        again = api_results.candidates("schemathesis", d, run_dir=self.run_dir)
+        self.assertEqual(again["declared_5xx"], 0)                                   # 501 no longer listed: a high candidate again
+        export = self.http_5xx(again)["GET /notes/{id}/export"]
+        self.assertEqual(export["severity"], "high")
+
+    def drafted_folder(self, kind="drafted"):
+        """A Schemathesis folder of a run on a skeleton drafted from the app model: the draft as its `openapi.json`, an `invocation.json`
+        that says so (`kind` None: a run on a real spec), and the events of a run whose 5xx answers include the one the real fixture declares."""
+        nodes = dict(app_model.make_node("operation", "api", path, method=method, source="static") for method, path in
+                     (("GET", "/notes/{id}"), ("GET", "/notes/{id}/export"), ("POST", "/notes"), ("GET", "/notes")))
+        document, _counts = app_model.draft_openapi({"schema": "deep-qa/app-model@1", "nodes": nodes, "edges": []})
+        invocation = {"schema": api_cmd.INVOCATION_SCHEMA, "tool": "schemathesis", "service": "web", "port": 3000, "spec": "draft.json"}
+        if kind:
+            invocation["spec_kind"] = kind
+        return self.folder({"events.ndjson": (FIX / "schemathesis/events-rate-limited.ndjson").read_text(),
+                            "openapi.json": json.dumps(document), "invocation.json": json.dumps(invocation)}, tool="schemathesis")
+
+    def test_a_drafted_skeleton_declares_no_5xx_so_every_5xx_stays_a_high_candidate_and_every_candidate_says_drafted(self):
+        d = self.drafted_folder()
+        out = api_results.candidates("schemathesis", d, run_dir=self.run_dir)
+        self.assertEqual((out["declared_5xx"], out["openapi_document"], out["spec"]), (0, "read", "drafted"))
+        found = self.http_5xx(out)
+        self.assertIn("GET /notes/{id}/export", found)                                # the real fixture declares 501 for it; the draft declares `default` only
+        self.assertTrue(all(c["severity"] == "high" for c in found.values()), found)
+        self.assertTrue(out["candidates"])
+        for candidate in out["candidates"]:                                           # a bug as well as a security candidate
+            self.assertEqual(candidate["invocation"]["spec_kind"], "drafted")
+            evidence = json.loads((self.run_dir / candidate["evidence"][0]).read_text())
+            self.assertEqual((evidence["spec"], evidence["note"]), ("drafted", "responses are not checked: no schemas"))
+        self.assertIn("bug", {c["kind"] for c in out["candidates"]})
+        replayed = api_results.replay(found["GET /notes/{id}/export"], run_dir=self.run_dir)
+        self.assertEqual(replayed["spec"], "drafted")
+
+    def test_a_run_on_a_real_spec_carries_no_label_and_no_evidence_for_a_bug(self):
+        d = self.drafted_folder(kind=None)
+        out = api_results.candidates("schemathesis", d, run_dir=self.run_dir)
+        self.assertNotIn("spec", out)
+        self.assertTrue(out["candidates"])
+        for candidate in out["candidates"]:
+            self.assertNotIn("spec_kind", candidate["invocation"])
+            self.assertEqual("evidence" in candidate, candidate["kind"] == "security", candidate)
+        self.assertNotIn("spec", api_results.replay(self.http_5xx(out)["GET /notes/{id}/export"], run_dir=self.run_dir))
+        d = self.drafted_folder(kind="real")                                            # any other value is not a label
+        self.assertNotIn("spec", api_results.candidates("schemathesis", d, run_dir=self.run_dir))
+
+    def test_the_candidates_summary_prints_spec_drafted(self):
+        d = self.drafted_folder()
+        r = run_py(APIQA / "api_results.py", "--root", str(self.root), "candidates", "--run", RUN, "--tool", "schemathesis", "--dir", str(d),
+                   cwd=self.root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        printed = json.loads(r.stdout)
+        self.assertEqual((printed["spec"], printed["declared_5xx"], printed["openapi_document"]), ("drafted", 0, "read"))
+        saved = json.loads(Path(printed["out"]).read_text())
+        self.assertEqual(saved["spec"], "drafted")
+
+    def test_a_5xx_range_in_the_document_declares_every_code_of_it_and_default_declares_nothing(self):
+        spec = json.loads((FIX / "schemathesis/openapi-notes.json").read_text())
+        export = spec["paths"]["/notes/{id}/export"]["get"]["responses"]
+        del export["501"]
+        export["5XX"] = {"description": "server trouble"}
+        d = self.folder({"events.ndjson": (FIX / "schemathesis/events-rate-limited.ndjson").read_text(),
+                         "openapi.json": json.dumps(spec)}, tool="schemathesis")
+        self.assertEqual(api_results.candidates("schemathesis", d, run_dir=self.run_dir)["declared_5xx"], 1)
+        del export["5XX"]
+        export["default"] = {"description": "anything"}
+        d = self.folder({"events.ndjson": (FIX / "schemathesis/events-rate-limited.ndjson").read_text(),
+                         "openapi.json": json.dumps(spec)}, tool="schemathesis3")
+        out = api_results.candidates("schemathesis", d, run_dir=self.run_dir)
+        self.assertEqual(out["declared_5xx"], 0)
+        self.assertIn("GET /notes/{id}/export", self.http_5xx(out))
+
+    def test_a_document_that_cannot_be_read_declares_nothing_and_says_so(self):
+        d = self.folder({"events.ndjson": (FIX / "schemathesis/events-rate-limited.ndjson").read_text(), "openapi.json": "{not json"},
+                        tool="schemathesis")
+        out = api_results.candidates("schemathesis", d, run_dir=self.run_dir)
+        self.assertEqual((out["declared_5xx"], out["openapi_document"]), (0, "unreadable"))
+        self.assertIn("GET /notes/{id}/export", self.http_5xx(out))
+
+    def test_a_document_that_is_a_link_is_not_followed(self):
+        d = self.folder({"events.ndjson": (FIX / "schemathesis/events-rate-limited.ndjson").read_text()}, tool="schemathesis")
+        (d / "openapi.json").symlink_to(FIX / "schemathesis/openapi-notes.json")
+        out = api_results.candidates("schemathesis", d, run_dir=self.run_dir)
+        self.assertEqual((out["declared_5xx"], out["openapi_document"]), (0, "unreadable"))
+
+    def test_a_peer_that_was_never_answered_is_not_counted_as_sent(self):
+        lines = (FIX / "schemathesis/events-rate-limited.ndjson").read_text().splitlines()
+        last = json.loads(lines[-1])
+        del last["ScenarioFinished"]["recorder"]["interactions"]["p1"]
+        answers = self.read(text="\n".join(lines[:-1] + [json.dumps(last)]) + "\n")["answers"]
+        self.assertEqual(answers["peers"], {"sent": 3, "served": 0, "rate_limited": 1})
 
 
 class CommandLine(Base):

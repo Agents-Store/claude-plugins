@@ -83,6 +83,7 @@ project under test, about an `xcrun` that is not run through the guard, as it do
 ```bash
 python3 skills/mobile-qa/scripts/build_app.py build-ios-simulator --run "$RUN"
 python3 skills/mobile-qa/scripts/build_app.py build-ios-simulator --run "$RUN" --where mac:LEASE_ID --scheme Shop
+python3 skills/mobile-qa/scripts/build_app.py build-ios-simulator --run "$RUN" --build-var EXPO_PUBLIC_API_URL=http://127.0.0.1:8080
 python3 skills/mobile-qa/scripts/maestro_cmd.py install --run "$RUN"
 ```
 
@@ -92,19 +93,28 @@ python3 skills/mobile-qa/scripts/maestro_cmd.py install --run "$RUN"
 
 | Framework (from `detect.py --write`) | Steps, in the copy on the Mac |
 |---|---|
-| `expo` | `npm ci --ignore-scripts`, the project's own `node_modules/.bin/expo prebuild --platform ios --no-install`, `pod install` in `ios/`, `xcodebuild` |
-| `react-native` | `npm ci --ignore-scripts`, `pod install` in `ios/`, `xcodebuild` |
+| `expo` | the `install` step, the project's own `node_modules/.bin/expo prebuild --platform ios --no-install`, `pod install` in `ios/`, `xcodebuild` |
+| `react-native` | the `install` step, `pod install` in `ios/`, `xcodebuild` |
 | `flutter` | `flutter --suppress-analytics build ios --simulator` (Flutter is not pinned: install it on the Mac) |
 | native iOS | `pod install` when the project has a Podfile, `xcodebuild` |
+
+The `install` step is the one of an Android build ([building](building.md), "The install step"): the package manager comes from the lockfile that the commit holds (`npm ci --ignore-scripts`, the pinned
+`pnpm install --frozen-lockfile --ignore-scripts` or `yarn install --frozen-lockfile --ignore-scripts --non-interactive`), never from a lockfile made on the Mac, with its store or cache in `~/deepqa-build-<run>-pm`
+beside the copy. `lease.py prepare --surface ios` installs the pinned pnpm 10, pnpm 11 and yarn with the other iOS tools, their `node_modules/.bin` goes first on the step's `PATH`, and a Mac without the one the project needs
+fails the `package manager` row of the preflight with the `provision.py install --tool` command. yarn Berry and a project with no lockfile exit 4; `ios-build.json` records `"manager"`, `"manager_version"`, `"manager_why"` (`project-pin` or `fallback`) and `"node_version"` (names and versions only). The Mac's Node is read on the Mac (`node --version` with the step's `PATH`) in the same preflight call as its other facts, and the pnpm pin is chosen by it: `lease.py prepare` does not install the pinned Node there, so an older Node on the Mac makes the newest pnpm give way, or fails the `package manager` row when the project's own pinned major needs more.
 
 - `xcodebuild -workspace W -scheme S -configuration Release -sdk iphonesimulator -derivedDataPath deepqa-derived CODE_SIGNING_ALLOWED=NO` (`-project` when there is no workspace). The workspace is the
   one `.xcworkspace` of the folder (`Pods.xcworkspace` never counts), the scheme is its name unless `--scheme` says otherwise. Each step runs under `env -i` with an allow-listed environment
   (`CI=1`, `EXPO_NO_TELEMETRY=1`, `DO_NOT_TRACK=1`, `COCOAPODS_DISABLE_STATS=true`, a UTF-8 locale); no `SCW_*` and no `DEEP_QA_*` reach it. macOS has no `timeout`: the limit is `perl`'s alarm
-  (`npm ci` 20 minutes, the prebuild 10, `pod install` 30, `xcodebuild` and Flutter 60), and a step that ran its whole limit also has what it started stopped by the folder's exact name; exit 124.
+  (the install step 20 minutes, the prebuild 10, `pod install` 30, `xcodebuild` and Flutter 60), and a step that ran its whole limit also has what it started stopped by the folder's exact name; exit 124.
 - The `.app` is found by glob under `Build/Products/Release-iphonesimulator/` (Debug for a native project; Flutter: `build/ios/iphonesimulator/`) and must be exactly one. Its `CFBundleIdentifier` is read with `plutil` on the Mac and
   again with `plistlib` on the fetched `.ipa`: it must equal the scope's iOS app, or the command exits 4 and writes nothing.
 - `runs/<run>/mobile/app.ipa` is the `.app` zipped as `Payload/<App>.app` (for MobSF), compared by sha256 with the Mac's own `shasum` (a mismatch is exit 5); `ios-build.json` records the bundle id,
   the framework, `where`, `dirty` and `app_on_mac` (`deepqa-ios-<run>/<App>.app`, relative to the login's home: the `.app` that `install` puts on the simulator). No host, address or login is written.
+- **No cleartext patch on iOS.** `--cleartext-sandbox` is an Android option (`build-ios-simulator` has none: exit 2). App Transport Security does not apply to a connection to an IP address literal such as `127.0.0.1`, so a
+  simulator build that talks to the sandbox needs no exception and no patch.
+- `--build-var NAME=VALUE` (repeatable) is the same option as on Android ([building](building.md), "Public build variables"): `EXPO_PUBLIC_*` only, no secret-like name, a URL value must be a backend of the scope. The variables are in the environment
+  of `expo prebuild` and `xcodebuild` (the Release bundle is made by an Xcode build phase), each one shell word, and not of the `install` or `pod install` step; `ios-build.json` records the names. A project that is not Expo or React Native exits 4.
 - `maestro_cmd.py install` reads the bundle id of that `.app` again on the Mac and runs `simctl install` only when it is the device's app (exit 4 otherwise); `--apk` is refused.
 
 ## The flows

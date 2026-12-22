@@ -12,6 +12,8 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/api_cmd.py" --root "$ROOT" cats --run "$RUN
 other host must be one the guard allows for `active-scan` and is reached through the run's egress proxy (`qa-<run>_egress_in` and the
 two proxy options below). See [schemathesis](schemathesis.md) for the route.
 
+CATS needs response schemas. A `--spec` that is a skeleton drafted from the app model (`x-deep-qa-draft: true`, see [no-spec](no-spec.md)) has none, so `cats` exits 4 with "CATS needs response schemas: a drafted skeleton has none", also with `--dry-run`, and runs nothing.
+
 `--spec` names a file inside the project (a link that leads out does not count; a file elsewhere is refused with exit 2: copy it into the project first, for example under `.deep-qa/`); it is mounted read-only. `--paths` narrows the run to contract paths.
 
 ## Every flag `api_cmd.py` passes

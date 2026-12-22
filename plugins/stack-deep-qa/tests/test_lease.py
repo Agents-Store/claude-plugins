@@ -693,7 +693,7 @@ class Prepare(Base):
         installs = [c for c in commands[2:] if "provision.py install --tool" in c]
         self.assertEqual(len(installs), len(commands) - 2)
         tools = [re.search(r"--tool (\S+) --yes", c).group(1) for c in installs]
-        self.assertEqual(tools, ["android-sdk", "temurin-jdk", "node", "maestro", "jadx", "mobsfscan", "mitmproxy"])
+        self.assertEqual(tools, ["android-sdk", "temurin-jdk", "node", "maestro", "jadx", "mobsfscan", "mitmproxy", "pnpm-10", "pnpm-11", "yarn"])
         self.assertNotIn("mobsf", tools)                                                           # a container runs on the agent's machine
         self.assertNotIn("android-image-34", tools)
 
@@ -3970,6 +3970,18 @@ class AppleSilicon(AppleBase):
         stored = "".join(p.read_text(errors="replace") for p in self.root.rglob("*") if p.is_file()) + "".join(p.read_text(errors="replace") for p in self.state_home.rglob("*") if p.is_file())
         self.assertNotIn(PLANTED_SUDO, stored + out + err)                                          # not in the record, the ledger, the key file or any output
         self.assertIn("prepared_at", self.record())
+
+    def test_a_mac_prepare_installs_the_package_managers_with_the_other_ios_tools(self):
+        self.fake.apple_ready_after = 0
+        self.order()
+        self.fake.apple["mac-fake-1"]["sudo_password"] = PLANTED_SUDO
+        code, out, err = self.lease("prepare", "--run", self.run_id, "--lease", "lease-1a2b3c4d", "--surface", "ios")
+        self.assertEqual(code, 0, err)
+        installs = [argv[-1] for argv in self.runner.calls if argv[0] == "ssh" and "provision.py install --tool" in argv[-1]]
+        tools = [re.search(r"--tool (\S+)", c).group(1) for c in installs]
+        self.assertEqual(tools, ["temurin-jdk", "maestro", "pnpm-10", "pnpm-11", "yarn"])                      # the managers an app's lockfile names, installed from the committed npm lockfiles
+        self.assertTrue(all(c.rstrip().endswith("--yes") for c in installs))
+        self.assertEqual(json.loads(out)["tools"], tools)
 
     def test_ssh_retries_are_slow_and_bounded(self):
         self.runner.fail(lambda argv: argv[0] == "ssh", [255])

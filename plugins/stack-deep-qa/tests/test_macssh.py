@@ -100,6 +100,9 @@ def unwrap(remote):
         return None
 
 
+LOCKFILE_NAMES = ("package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock")
+
+
 class Mac:
     """Every seam of the Mac in one place, recording what happened in one ordered `timeline`; `proc` is a stand-in for `/proc`."""
 
@@ -123,6 +126,9 @@ class Mac:
         self.ipa = make_ipa()
         self.sha = None                          # what the Mac says the .ipa's checksum is (None: the right one)
         self.podfile = False
+        self.no_manager = False
+        self.package_json = "{}"                             # what `git show HEAD:./package.json` answers
+        self.committed_locks = {"package-lock.json": "{}"}   # the lockfiles the commit that is built holds: file name -> text (the git of this fake answers `cat-file` and `show` for them)
         self.facts = "xcode=1\nnode=1\npod=1\nflutter=0\nfree_kb=%d\n" % (50 * 1024 ** 2)
         self.step_codes = {}                     # a marker in a step script -> its exit code
         self.step_tail = ""
@@ -146,6 +152,14 @@ class Mac:
         if argv[0] == "ssh":
             return self.ssh(argv, kw.get("input"))
         if argv[0] == "git":
+            spec = argv[-1]
+            name = spec.rsplit("/", 1)[-1]
+            if "cat-file" in argv and name in LOCKFILE_NAMES:
+                return (0, "", "") if name in self.committed_locks else (128, "", "fatal: path does not exist")
+            if "show" in argv and name in LOCKFILE_NAMES:
+                return (0, self.committed_locks[name], "") if name in self.committed_locks else (128, "", "fatal: path does not exist")
+            if "show" in argv and name == "package.json":
+                return 0, self.package_json, ""
             return 0, "", ""
         return 0, "", ""
 
@@ -194,6 +208,8 @@ class Mac:
         for marker, code in self.codes.items():
             if marker in text:
                 return code, "", ""
+        if text.startswith('test -x '):                                  # is the pinned package manager on the Mac
+            return (1 if self.no_manager else 0), "", ""
         if text.startswith('test -f "$HOME"/'):
             return (0 if self.podfile else 1), "", ""
         if "xcodebuild -version" in text:
@@ -964,6 +980,85 @@ class IosBuild(Base):
         self.assertIn("deepqa-build-%s" % self.run_id, xcodebuild)
         self.assertEqual(xcodebuild.split("cd \"$D\"/")[1].split(" ")[0], "ios")                               # in the ios folder of the copy
 
+    def use_lockfile(self, name, text):
+        self.mac.committed_locks = {name: text}
+
+    def test_the_ios_plan_uses_the_same_install_step_and_the_mac_tool_list_includes_the_managers(self):
+        managers = FIXTURES / "android" / "managers"
+        self.use_lockfile("pnpm-lock.yaml", (managers / "pnpm/pnpm-lock.yaml").read_text(encoding="utf-8"))
+        out, _err = self.build()
+        steps = self.steps()
+        folder = "deepqa-build-" + self.run_id
+        pinned = provision.load_lock()["tools"]["pnpm-11"]                                                         # no field: the newest pin that reads the lockfile
+        install = steps[0]
+        self.assertIn("pnpm install --frozen-lockfile --ignore-scripts --store-dir \"$HOME\"/%s-pm/pnpm-store" % folder, install)       # the store is beside the copy, removed with it
+        self.assertNotIn("npm ci", install)
+        self.assertIn('PATH="$HOME/.cache/deep-qa/tools/pnpm-11/%s/node_modules/.bin:$HOME/.cache/deep-qa/tools/node/' % pinned["version"], install)                  # the pinned manager first on PATH
+        self.assertIn("pnpm_config_pm_on_fail=ignore", install)
+        for text in steps:
+            self.assertNotIn("SCW_", text)
+            self.assertNotIn("DEEP_QA", text)
+            self.assertNotIn("corepack", text)
+            self.assertNotIn("npx", text)
+        for record in (json.loads(out), json.loads((self.run_dir / "mobile" / build_app.IOS_RESULT_FILE).read_text())):
+            self.assertEqual((record["manager"], record["manager_version"], record["manager_why"]), ("pnpm", pinned["version"], "fallback"))
+        self.assertTrue([text for text in self.mac.removed if folder + "-pm" in text])                                              # the store goes with the copy
+        self.assertEqual([name for name in lease.MAC_TOOLS if name.startswith(("pnpm", "yarn"))], ["pnpm-10", "pnpm-11", "yarn"])
+
+    def test_the_macs_node_version_is_read_through_the_fake_and_chooses_the_pin(self):
+        managers = FIXTURES / "android" / "managers"
+        self.use_lockfile("pnpm-lock.yaml", (managers / "pnpm/pnpm-lock.yaml").read_text(encoding="utf-8"))
+        self.mac.facts += "node_version=v20.11.0\n"                                              # `node --version` as the Mac's step PATH answers it
+        out, _err = self.build()
+        self.assertTrue([text for text in self.scripts() if "node --version" in text])          # asked on the Mac, not here
+        pinned = provision.load_lock()["tools"]["pnpm-10"]
+        self.assertIn('tools/pnpm-10/%s/node_modules/.bin:' % pinned["version"], self.steps()[0])
+        record = json.loads(out)
+        self.assertEqual((record["manager_version"], record["manager_why"], record["node_version"]), (pinned["version"], "fallback", "20.11.0"))
+
+    def test_a_mac_with_node_20_and_a_project_that_names_pnpm_11_fails_the_preflight_before_anything_is_copied(self):
+        managers = FIXTURES / "android" / "managers"
+        self.use_lockfile("pnpm-lock.yaml", (managers / "pnpm/pnpm-lock.yaml").read_text(encoding="utf-8"))
+        self.mac.package_json = json.dumps({"name": "acme-shop", "packageManager": "pnpm@11.2.1"})
+        self.mac.facts += "node_version=v20.11.0\n"
+        _out, err = self.build(expect=4)
+        self.assertIn("FAIL package manager", err)
+        self.assertIn("20.11.0", err)
+        self.assertIn(provision.load_lock()["tools"]["pnpm-11"]["version"], err)
+        self.assertEqual([e for e in self.mac.timeline if e[0] == "pipe"], [])
+
+    def test_a_project_that_names_pnpm_10_gets_the_10_pin_on_the_mac_with_pnpm_10_switches(self):
+        managers = FIXTURES / "android" / "managers"
+        self.use_lockfile("pnpm-lock.yaml", (managers / "pnpm/pnpm-lock.yaml").read_text(encoding="utf-8"))
+        self.mac.package_json = json.dumps({"name": "acme-shop", "packageManager": "pnpm@10.4.0"})
+        out, _err = self.build()
+        install = self.steps()[0]
+        pinned = provision.load_lock()["tools"]["pnpm-10"]
+        self.assertIn('tools/pnpm-10/%s/node_modules/.bin:' % pinned["version"], install)
+        self.assertIn("pnpm_config_manage_package_manager_versions=false", install)               # pnpm 10's own switch: it never downloads the pnpm the project names
+        self.assertNotIn("pm_on_fail", install)
+        record = json.loads(out)
+        self.assertEqual((record["manager_version"], record["manager_why"]), (pinned["version"], "project-pin"))
+
+    def test_a_mac_without_the_pinned_manager_fails_the_preflight_naming_the_install_command_before_anything_is_copied(self):
+        managers = FIXTURES / "android" / "managers"
+        self.use_lockfile("yarn.lock", (managers / "yarn-classic/yarn.lock").read_text(encoding="utf-8"))
+        self.mac.no_manager = True
+        _out, err = self.build(expect=4)
+        self.assertIn("FAIL package manager", err)
+        self.assertIn("provision.py install --tool yarn", err)
+        self.assertEqual([e for e in self.mac.timeline if e[0] == "pipe"], [])
+
+    def test_the_mac_refuses_yarn_berry_and_a_project_with_no_lockfile(self):
+        managers = FIXTURES / "android" / "managers"
+        self.use_lockfile("yarn.lock", (managers / "yarn-berry/yarn.lock").read_text(encoding="utf-8"))
+        _out, err = self.build(expect=4)
+        self.assertIn("yarn Berry is not supported: build the simulator app yourself", err)
+        self.mac.committed_locks = {}
+        _out, err = self.build(expect=4)
+        self.assertIn("no lockfile in the commit that is built: commit one", err)
+        self.assertEqual([e for e in self.mac.timeline if e[0] == "pipe"], [])
+
     def test_expo_and_react_native_build_release_so_the_bundle_is_embedded_and_native_builds_debug(self):      # live run, Task 16: a Debug build showed "No script URL provided"
         self.assertEqual([build_app.ios_configuration(f) for f in ("expo", "react-native", "native", "flutter")], ["Release", "Release", "Debug", "Debug"])
         self.assertEqual(build_app.ios_products("Release"), build_app.IOS_DERIVED + "/Build/Products/Release-iphonesimulator")
@@ -989,6 +1084,30 @@ class IosBuild(Base):
                     self.assertIn("FLUTTER_SUPPRESS_ANALYTICS=true", steps[0])
                     self.assertNotIn("--disable-analytics", " ".join(steps))                             # the persistent setting would write the user's own
                     self.assertEqual(json.loads((self.run_dir / "mobile" / build_app.IOS_RESULT_FILE).read_text())["flutter_version"], "3.99.0")
+
+    def test_build_vars_reach_prebuild_and_xcodebuild_quoted_and_not_the_install_or_pod_steps(self):             # plan 6, B2
+        (self.root / ".deep-qa/scope.yml").write_text((FIXTURES / "android/manifests/scope-loopback.yml").read_text(encoding="utf-8"), encoding="utf-8")
+        value = "http://127.0.0.1:8080/a?b=1&c=2;d"
+        out, _err = self.build("--build-var", "EXPO_PUBLIC_API_URL=" + value, "--build-var", "EXPO_PUBLIC_FLAVOR=qa-demo-7")
+        install, prebuild, pods, xcodebuild = self.steps()
+        for text in (prebuild, xcodebuild):
+            self.assertIn(shlex.quote("EXPO_PUBLIC_API_URL=" + value), text)
+            self.assertIn("EXPO_PUBLIC_FLAVOR=qa-demo-7", text)
+            self.assertIn("env -i", text)
+        for text in (install, pods):
+            self.assertNotIn("EXPO_PUBLIC", text)
+        for record in (json.loads(out), json.loads((self.run_dir / "mobile" / build_app.IOS_RESULT_FILE).read_text())):
+            self.assertEqual(record["build_vars"], ["EXPO_PUBLIC_API_URL", "EXPO_PUBLIC_FLAVOR"])
+            self.assertNotIn("qa-demo-7", json.dumps(record))                                                  # names only
+        self.assertNotIn("qa-demo-7", self.everything_written())
+
+    def test_build_vars_are_refused_for_a_native_ios_project(self):
+        (self.root / ".deep-qa/scope.yml").write_text((FIXTURES / "android/manifests/scope-loopback.yml").read_text(encoding="utf-8"), encoding="utf-8")
+        common.write_json_atomic(self.root / ".deep-qa/cache/surfaces.json", {"surfaces": [{"surface": "ios", "framework": "native-ios", "path": "apps/shop", "ids": {"ios": BUNDLE}}]})
+        out, err = self.build("--build-var", "EXPO_PUBLIC_FLAVOR=qa", expect=4)
+        self.assertIn("Expo and React Native", err)
+        self.assertFalse([e for e in self.mac.timeline if e[0] == "pipe"])                                     # nothing was copied
+        out, err = self.build("--build-var", "EXPO_PUBLIC_API_KEY=x", expect=2)                                  # a secret-like name is refused before anything runs
 
     def test_ios_bundle_id_must_match_the_scope_app(self):                                                 # Review Focus 5
         self.mac.plutil = OTHER
@@ -1149,6 +1268,20 @@ class ScriptsKeepTheirStdin(Base):
         ok = self.bash(machine.step_script(build_app.Step("demo", ("sh", "-c", "cat > /dev/null; echo fine"), "sub", 30)), home)
         self.assertEqual((ok.returncode, ok.stdout), (0, "fine\n"))
         self.assertEqual(self.bash(machine.step_script(build_app.Step("demo", ("true",), "missing", 30)), home).returncode, 97)
+
+    def test_the_ios_step_script_passes_the_variables_quoted_with_shlex(self):                          # plan 6, B2: a value holds `&`, `;` and `?`, which the shell would read
+        machine = self.machine()
+        value = "a?b=1&c=2;d~e%20f,g+h@i"
+        step = build_app.Step("demo", ("env",), "sub", 30, (("EXPO_PUBLIC_A", value), ("EXPO_PUBLIC_B", "plain")))
+        script = machine.step_script(step)
+        self.assertIn(" " + shlex.quote("EXPO_PUBLIC_A=" + value) + " ", script)
+        home = make_project(self, {})
+        (home / machine.rdir / "sub").mkdir(parents=True)
+        done = self.bash(script, home)
+        lines = done.stdout.split("\n")
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertIn("EXPO_PUBLIC_A=" + value, lines)                                                    # the shell ran nothing of the value and passed it whole
+        self.assertIn("EXPO_PUBLIC_B=plain", lines)
 
     def test_a_failed_step_also_names_the_error_lines_of_its_log_and_a_good_one_does_not(self):               # live run, Task 16: the tail alone ended in notes
         machine = self.machine()

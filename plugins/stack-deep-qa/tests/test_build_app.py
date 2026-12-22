@@ -11,6 +11,8 @@ import hashlib
 import io
 import json
 import os
+import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -39,6 +41,7 @@ BADGING = (FIXTURES / "android" / "aapt2-badging.txt").read_text(encoding="utf-8
 WRAPPER = (FIXTURES / "android" / "gradle-wrapper.properties").read_text(encoding="utf-8")
 APP_JSON = (FIXTURES / "android" / "app.json").read_text(encoding="utf-8")
 GRADLE_BUILD = (FIXTURES / "android" / "gradle-build.txt").read_text(encoding="utf-8")
+WATCHED = ("AndroidManifest.xml", "deepqa_network_security_config.xml")
 APK_BYTES = b"PK\x03\x04 a debug apk of the demo shop"
 GIB = 1024 ** 3
 GIT_ENV = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com",
@@ -88,9 +91,14 @@ class Fake:
         self.remote_out = {}                              # a marker -> stdout
         self.remote_apks = [APK_NAME[framework]]
         self.remote_sha = hashlib.sha256(APK_BYTES).hexdigest()
+        self.manifest = None                              # text that `expo prebuild` writes as android/app/src/main/AndroidManifest.xml (None: it writes none)
+        self.seen = []                                    # (step name, {path in the copy: text}) of the manifest and the config file as each local step starts
+        self.remote_manifest = None                       # what the lease answers for a read of its AndroidManifest.xml
+        self.remote_inputs = []                           # (script, stdin) of every ssh call that was given a stdin
         self.fetched = APK_BYTES
+        self.node_version = "v24.24.0"                    # what `node --version` answers on this machine (local build)
         self.facts = {"sdkmanager": "1", "java": 'openjdk version "17.0.21" 2026-10-20', "platforms": "android-35", "licences": "0", "free_kb": str(100 * 1024 * 1024),
-                      "node": "1", "flutter": "1"}
+                      "node": "1", "node_version": "v24.24.0", "flutter": "1"}
 
     # ---- build_app.RUNNER
     def runner(self, argv, *, env=None, cwd=None, timeout=None, input=None):
@@ -103,6 +111,8 @@ class Fake:
             return (0, "package: name='%s' versionCode='1'\n" % self.package, "") if self.package == APP else (0, BADGING.replace(APP, self.package), "")
         if argv[0].endswith("flutter") and "--version" in argv:
             return 0, self.flutter_json, ""
+        if argv[0] == "node" and argv[1:] == ["--version"]:
+            return (0, self.node_version + "\n", "") if self.node_version else (127, "", "node: not found")
         return 0, "", ""
 
     # ---- build_app.STEP
@@ -116,21 +126,28 @@ class Fake:
             self.first_cwd = cwd
             self.copy_listing = sorted(str(p.relative_to(cwd)) for p in cwd.rglob("*") if p.is_file())
         name = self.name_of(argv)
+        copy = Path(log).parent / "src"
+        self.seen.append((name, {str(p.relative_to(copy)): p.read_text(encoding="utf-8") for p in sorted(copy.rglob("*"))
+                                 if p.is_file() and p.name in WATCHED and "node_modules" not in p.parts}))
         Path(log).write_text(self.tails.get(name, "log of %s\n" % name), encoding="utf-8")
         code = self.codes.get(name, 0)
         if name in self.limit_reached:
             self.now += timeout
         if code != 0:
             return code
-        if name == "npm ci":
-            (cwd / "node_modules/.bin").mkdir(parents=True, exist_ok=True)
-            (cwd / "node_modules/.bin/expo").write_text("#!/bin/sh\n", encoding="utf-8")
+        if name == "install":                               # the manager leaves `node_modules/.bin/expo` in the folder of every package.json it installs (a workspace has several)
+            for manifest in [cwd / "package.json"] + [p for p in cwd.rglob("package.json") if "node_modules" not in p.parts]:
+                (manifest.parent / "node_modules/.bin").mkdir(parents=True, exist_ok=True)
+                (manifest.parent / "node_modules/.bin/expo").write_text("#!/bin/sh\n", encoding="utf-8")
         elif name == "expo prebuild":
             shutil.rmtree(str(cwd / "android"), ignore_errors=True)
             shutil.rmtree(str(cwd / "ios"), ignore_errors=True)
             (cwd / "android/gradle/wrapper").mkdir(parents=True)
             (cwd / "android/gradlew").write_text("#!/bin/sh\n", encoding="utf-8")
             (cwd / "android/gradle/wrapper/gradle-wrapper.properties").write_text(WRAPPER, encoding="utf-8")
+            if self.manifest is not None:
+                (cwd / "android/app/src/main").mkdir(parents=True)
+                (cwd / "android/app/src/main/AndroidManifest.xml").write_text(self.manifest, encoding="utf-8")
         elif name in ("gradle", "flutter"):
             relative = self.apks if self.apks is not None else self.default_apks(name)
             for rel, content in relative:
@@ -152,7 +169,9 @@ class Fake:
     @staticmethod
     def name_of(argv):
         words = " ".join(argv)
-        for needle, name in (("npm ci", "npm ci"), ("expo prebuild", "expo prebuild"), ("gradlew", "gradle")):
+        if argv[0] in ("npm", "pnpm", "yarn"):
+            return "install"
+        for needle, name in (("expo prebuild", "expo prebuild"), ("gradlew", "gradle")):
             if needle in words:
                 return name
         if argv[0] == "flutter" and "build" in argv:
@@ -190,6 +209,11 @@ class Fake:
             if marker in script and marker not in ("tar -x", "fetch"):
                 self.now += self.remote_elapsed.get(marker, 0)
                 return code, self.remote_out.get(marker, "log tail %s %s\n" % (LEASED_HOST, LEASE_USER)), "stderr names %s" % LEASED_HOST
+        if "AndroidManifest.xml" in script and "head -c" in script and "cat >" not in script:
+            return (0, self.remote_manifest, "") if self.remote_manifest is not None else (98, "", "")
+        if kw.get("input") is not None:
+            self.remote_inputs.append((script, kw["input"]))
+            return 0, "", ""
         if "sdkmanager=" in script:
             return 0, "".join("%s=%s\n" % kv for kv in self.facts.items()), ""
         if "sha256sum" in script:
@@ -487,11 +511,11 @@ class TheCopy(Base):
         self.nothing_written()
 
     def test_a_step_past_its_timeout_exits_124(self):
-        self.fake.codes["npm ci"] = 124
-        self.fake.limit_reached.add("npm ci")
+        self.fake.codes["install"] = 124
+        self.fake.limit_reached.add("install")
         code, _out, err = self.main("build-android-debug", "--run", self.run_id)
         self.assertEqual(code, 124, err)
-        self.assertIn("npm ci", err)
+        self.assertIn("step install ran past", err)
         self.assertIn("time limit", err)
         self.assertEqual(os.listdir(str(self.tmp)), [])
 
@@ -646,7 +670,7 @@ class Expo(Base):
     def test_build_json_holds_the_result_and_the_apk_is_a_copy_of_the_build_output(self):
         out, _err = self.build()
         result = self.result()
-        self.assertEqual(set(result), {"schema", "apk", "sha256", "package", "framework", "where", "dirty", "sdk", "jdk", "node", "warnings", "variant"})
+        self.assertEqual(set(result), {"schema", "apk", "sha256", "package", "framework", "where", "dirty", "sdk", "jdk", "node", "warnings", "variant", "manager", "node_version"})
         self.assertEqual(result["variant"], "release")
         self.assertEqual((result["apk"], result["package"], result["framework"], result["where"]), ("mobile/app.apk", APP, "expo", "local"))
         self.assertEqual(result["sha256"], hashlib.sha256(APK_BYTES).hexdigest())
@@ -1033,7 +1057,7 @@ class Remote(Base):
         self.fake.remote_elapsed["npm ci"] = 1300
         code, _out, err = self.main("build-android-debug", "--run", self.run_id, "--where", "lease:lease-one")
         self.assertEqual(code, 124, err)
-        self.assertIn("npm ci", err)
+        self.assertIn("step install ran past", err)
         self.assertIn("rm -rf", self.fake.ssh_scripts()[-1])
 
     def test_on_a_lease_the_clock_decides_between_a_kill_and_a_timeout(self):
@@ -1119,6 +1143,913 @@ class Remote(Base):
 
 
 CATALOG = (FIXTURES / "android" / "live" / "libs.versions.toml").read_text(encoding="utf-8")
+
+
+MANAGERS = FIXTURES / "android" / "managers"
+NO_LOCKFILE_TEXT = "no lockfile in the commit that is built: commit one (the plugin never makes one: it would build other versions than yours)"
+
+
+class DetectingTheManager(unittest.TestCase):
+    """Plan 6 task 12 (B1): the package manager comes from the lockfile that the commit holds, in the project's folder or the nearest one above it."""
+
+    def detect(self, rel, files, **kw):
+        return build_app.detect_manager(rel, lambda path: path in files, lambda path: files.get(path, ""), **kw)
+
+    def test_detects_pnpm_yarn_and_npm_from_the_lockfile_in_the_folder_or_above_it(self):
+        pnpm = (MANAGERS / "pnpm/pnpm-lock.yaml").read_text(encoding="utf-8")
+        yarn = (MANAGERS / "yarn-classic/yarn.lock").read_text(encoding="utf-8")
+        cases = [
+            (".", {"pnpm-lock.yaml": pnpm}, ("pnpm", ".", "pnpm-lock.yaml")),
+            (".", {"yarn.lock": yarn}, ("yarn", ".", "yarn.lock")),
+            (".", {"package-lock.json": "{}"}, ("npm", ".", "package-lock.json")),
+            (".", {"npm-shrinkwrap.json": "{}"}, ("npm", ".", "npm-shrinkwrap.json")),
+            ("apps/shop", {"apps/shop/pnpm-lock.yaml": pnpm}, ("pnpm", "apps/shop", "pnpm-lock.yaml")),                          # in the project's own folder
+            ("apps/shop", {"pnpm-lock.yaml": pnpm}, ("pnpm", ".", "pnpm-lock.yaml")),                                           # a workspace keeps one at its root
+            ("apps/shop", {"apps/yarn.lock": yarn}, ("yarn", "apps", "yarn.lock")),                                              # any folder between
+            ("apps/shop", {"package-lock.json": "{}", "apps/shop/yarn.lock": yarn}, ("yarn", "apps/shop", "yarn.lock")),        # the nearest one decides
+        ]
+        for rel, files, wanted in cases:
+            with self.subTest(rel=rel, files=sorted(files)):
+                found = self.detect(rel, files)
+                self.assertEqual((found.name, found.folder, found.lockfile), wanted)
+        self.assertEqual(self.detect(".", {"pnpm-lock.yaml": pnpm}).lock_version, "9.0")
+        self.assertEqual(self.detect(".", {"package-lock.json": "{}", "npm-shrinkwrap.json": "{}"}).name, "npm")                  # the two npm files are one manager
+
+    def test_the_package_manager_field_is_read_from_the_nearest_package_json(self):
+        pnpm = (MANAGERS / "pnpm/pnpm-lock.yaml").read_text(encoding="utf-8")
+        files = {"pnpm-lock.yaml": pnpm, "package.json": '{"packageManager": "pnpm@10.4.0+sha512.abcdef"}', "apps/shop/package.json": '{"name": "shop"}'}
+        found = self.detect("apps/shop", files)
+        self.assertEqual(found.declared, ("pnpm", "10.4.0"))                                       # the hash after `+` is not part of the version
+        self.assertEqual(self.detect("apps/shop", {**files, "apps/shop/package.json": '{"packageManager": "yarn@1.22.19"}'}).declared, ("yarn", "1.22.19"))
+        self.assertEqual(self.detect(".", {"pnpm-lock.yaml": pnpm, "package.json": "not json"}).declared, ("", ""))
+
+
+class SelectingThePin(unittest.TestCase):
+    """Which pinned pnpm builds an app: the project's own major when it is pinned, else the newest pin whose `reads` covers the lockfile."""
+
+    def pick(self, declared, lock_version="9.0", lock=LOCK, name="pnpm"):
+        manager = build_app.Manager(name, ".", name + "-lock.yaml", lock_version, declared)
+        return build_app.select_pin(manager, lock)
+
+    def lock_with(self, reads_10, reads_11):
+        import copy
+        lock = copy.deepcopy(LOCK)
+        lock["tools"]["pnpm-10"]["reads"] = reads_10
+        lock["tools"]["pnpm-11"]["reads"] = reads_11
+        return lock
+
+    def test_the_node_in_use_decides_among_the_pins_that_read_the_lockfile(self):
+        for node, declared, want in (((20, 11, 0), ("", ""), ("pnpm-10", "fallback", "")), ((20, 11, 0), ("pnpm", "9.15.9"), ("pnpm-10", "fallback", "")),
+                                     ((22, 12, 9), ("", ""), ("pnpm-10", "fallback", "")), ((22, 13, 0), ("", ""), ("pnpm-11", "fallback", "")),
+                                     ((18, 12, 0), ("pnpm", "10.4.0"), ("pnpm-10", "project-pin", "")), ((24, 24, 0), ("pnpm", "10.4.0"), ("pnpm-10", "project-pin", "")),
+                                     ((20, 11, 0), ("pnpm", "11.2.1"), ("", "", "needs Node")), ((18, 11, 9), ("", ""), ("", "", "needs Node")), ((16, 20, 2), ("pnpm", "10.1.0"), ("", "", "needs Node"))):
+            with self.subTest(node=node, declared=declared):
+                manager, error = build_app.select_pin(build_app.Manager("pnpm", ".", "pnpm-lock.yaml", "9.0", declared), LOCK, node)
+                self.assertEqual((manager.tool, manager.why), want[:2])
+                self.assertTrue(want[2] in error and (error != "" or want[2] == ""), error)
+                if error:
+                    self.assertIn("%d.%d.%d" % node, error)
+                else:
+                    self.assertEqual(manager.node, "%d.%d.%d" % node)
+
+    def test_without_a_known_node_nothing_is_held_against_a_pin(self):
+        manager, error = build_app.select_pin(build_app.Manager("pnpm", ".", "pnpm-lock.yaml", "9.0"), LOCK, None)
+        self.assertEqual((error, manager.tool, manager.node), ("", "pnpm-11", ""))
+
+    def test_the_node_version_text_is_read_from_node_version_output(self):
+        self.assertEqual(build_app.node_version_of("v20.11.0\n"), (20, 11, 0))
+        self.assertEqual(build_app.node_version_of("v22.13.1"), (22, 13, 1))
+        for text in ("", "node: not found", "garbage", "v20"):
+            self.assertIsNone(build_app.node_version_of(text), text)
+
+    def test_the_project_pin_of_a_pinned_major_is_used(self):
+        for declared, tool, why in ((("pnpm", "10.4.0"), "pnpm-10", "project-pin"), (("pnpm", "11.2.1"), "pnpm-11", "project-pin"),
+                                    (("pnpm", "9.15.9"), "pnpm-11", "fallback"), (("pnpm", "12.0.1"), "pnpm-11", "fallback"), (("", ""), "pnpm-11", "fallback"),
+                                    (("yarn", "1.22.19"), "pnpm-11", "fallback")):
+            with self.subTest(declared=declared):
+                manager, error = self.pick(declared)
+                self.assertEqual((error, manager.tool, manager.why, manager.version), ("", tool, why, LOCK["tools"][tool]["version"]))
+                self.assertEqual(manager.name, "pnpm")
+
+    def test_a_pin_that_does_not_read_the_lockfile_gives_way_to_one_that_does_and_none_is_an_error(self):
+        lock = self.lock_with(["9.0"], ["9.0", "10.0"])
+        manager, error = self.pick(("pnpm", "10.1.0"), "10.0", lock)                                  # the project's pin cannot read its own lockfile: the 11 pin can
+        self.assertEqual((error, manager.tool, manager.why), ("", "pnpm-11", "fallback"))
+        manager, error = self.pick(("pnpm", "10.1.0"), "9.0", lock)
+        self.assertEqual((error, manager.tool, manager.why), ("", "pnpm-10", "project-pin"))
+        manager, error = self.pick(("", ""), "11.0", lock)
+        self.assertEqual(manager.tool, "")
+        for text in ("11.0", LOCK["tools"]["pnpm-10"]["version"], LOCK["tools"]["pnpm-11"]["version"], "9.0, 10.0"):
+            self.assertIn(text, error)                                                                # the lockfile's version and what each pin reads
+        self.assertNotEqual(self.pick(("", ""), "", LOCK)[1], "")                                      # a lockfile that names no version is read by no pin
+
+    def test_yarn_and_npm_have_one_pin_or_none(self):
+        manager, error = self.pick(("yarn", "1.22.22"), "", LOCK, "yarn")
+        self.assertEqual((error, manager.tool, manager.version, manager.why), ("", "yarn", LOCK["tools"]["yarn"]["version"], "project-pin"))
+        manager, error = self.pick(("", ""), "", LOCK, "yarn")
+        self.assertEqual((error, manager.why), ("", "fallback"))
+        manager, error = self.pick(("npm", "10.9.0"), "", LOCK, "npm")
+        self.assertEqual((error, manager.tool, manager.version, manager.why), ("", "", "", ""))      # npm comes with Node: nothing is pinned or recorded
+
+
+class Managers(Base):
+    """The `install` step by the project's own lockfile, for pnpm and yarn classic as well as npm; nothing is fetched and no lockfile is made."""
+
+    def use_tree(self, tree, *, field=None, drop_npm=True):
+        if drop_npm:
+            git(self.root, "rm", "-q", "-f", "package-lock.json")
+        for source in (MANAGERS / tree).iterdir():
+            if source.name != "package.json":
+                shutil.copy(str(source), str(self.root / source.name))
+        if field is not None:
+            self.put("package.json", json.dumps({"name": "demo", "dependencies": {"expo": "58.1.2"}, "packageManager": field}))
+        self.commit()
+
+    def install_manager(self, tool):
+        """The pinned manager of lock entry `tool` (`pnpm-10`, `pnpm-11`, `yarn`), as the stand-in script under the executable's own name."""
+        entry = LOCK["tools"][tool]
+        exe = next(iter(entry["packages"]))
+        directory = provision.install_dir(tool, LOCK, self.environ)
+        (directory / "node_modules/.bin").mkdir(parents=True)
+        shutil.copy(str(MANAGERS / "fake-manager.sh"), str(directory / "node_modules/.bin" / exe))
+        (directory / "node_modules/.bin" / exe).chmod(0o755)
+        provision._write_marker(directory, tool, entry)
+        return directory / "node_modules/.bin"
+
+    def rows(self, text):
+        return {line.split(":")[0].split(None, 1)[1].strip(): line.split()[0] for line in text.splitlines() if line.startswith(("ok", "WARN", "FAIL"))}
+
+    def test_pnpm_install_step_uses_frozen_lockfile_ignore_scripts_and_a_store_inside_the_scratch_folder(self):
+        self.use_tree("pnpm")
+        self.install_manager("pnpm-11")
+        self.build()
+        steps = self.fake.steps()
+        self.assertEqual(steps[0][:5], ["pnpm", "install", "--frozen-lockfile", "--ignore-scripts", "--store-dir"])
+        self.assertEqual(len(steps[0]), 6)
+        store = Path(steps[0][5])
+        self.assertTrue(store.is_relative_to(self.tmp), store)                                   # in the scratch folder, which is removed afterwards ...
+        self.assertFalse(store.is_relative_to(Path(self.fake.step_cwds[0])), store)             # ... and never in the copy of the project
+        self.assertEqual(store.name, "pnpm-store")
+        self.assertEqual(steps[1][0], "node_modules/.bin/expo")                                  # the other steps are the ones they were
+        self.assertEqual(Path(self.fake.step_cwds[0]), Path(self.fake.step_cwds[1]))
+        self.assertEqual(self.fake.step_envs[0]["pnpm_config_pm_on_fail"], "ignore")             # pnpm is not to fetch the version the package.json names
+        self.assertNotIn("pnpm_config_pm_on_fail", self.fake.step_envs[1])
+        self.assertEqual(os.listdir(str(self.tmp)), [])
+        self.assertEqual(self.result()["manager"], "pnpm")
+        self.assertNotIn(str(self.tmp), json.dumps(self.result()))                               # the name only, no path
+
+    def test_the_install_runs_where_the_lockfile_is_and_the_later_steps_where_the_project_is(self):
+        for rel in ("package.json", "app.json"):
+            (self.root / "apps/shop").mkdir(parents=True, exist_ok=True)
+            git(self.root, "mv", rel, "apps/shop/" + rel)
+        self.use_tree("pnpm")
+        self.write_surfaces("expo", path="apps/shop")
+        self.install_manager("pnpm-11")
+        self.build()
+        copy = Path(self.fake.step_cwds[0])
+        self.assertEqual(Path(self.fake.step_cwds[1]), copy / "apps/shop")
+        self.assertEqual(self.fake.steps()[0][:2], ["pnpm", "install"])
+
+    def test_yarn_classic_install_step_uses_frozen_lockfile_and_a_cache_inside_the_scratch_folder(self):
+        self.use_tree("yarn-classic")
+        self.install_manager("yarn")
+        self.build()
+        steps = self.fake.steps()
+        self.assertEqual(steps[0][:6], ["yarn", "install", "--frozen-lockfile", "--ignore-scripts", "--non-interactive", "--cache-folder"])
+        self.assertEqual(len(steps[0]), 7)
+        cache = Path(steps[0][6])
+        self.assertTrue(cache.is_relative_to(self.tmp), cache)
+        self.assertEqual(cache.name, "yarn-cache")
+        self.assertEqual(self.fake.step_envs[0]["SKIP_YARN_COREPACK_CHECK"], "1")
+        self.assertEqual(os.listdir(str(self.tmp)), [])
+        self.assertEqual(self.result()["manager"], "yarn")
+
+    def test_npm_stays_what_it_was_and_records_its_name(self):
+        self.build()
+        self.assertEqual(self.fake.steps()[0], ["npm", "ci", "--ignore-scripts"])
+        self.assertEqual(self.result()["manager"], "npm")
+        self.assertNotIn("pnpm_config_pm_on_fail", self.fake.step_envs[0])
+
+    def test_a_failed_install_names_the_step_and_still_removes_the_store(self):
+        self.use_tree("pnpm")
+        self.install_manager("pnpm-11")
+        self.fake.codes["install"] = 1
+        code, _out, err = self.main("build-android-debug", "--run", self.run_id)
+        self.assertEqual(code, 4, err)
+        self.assertIn("step install failed (exit 1)", err)
+        self.assertEqual(os.listdir(str(self.tmp)), [])
+        self.nothing_written()
+
+    def test_yarn_berry_exits_4_and_names_the_apk_option(self):
+        self.use_tree("yarn-berry")
+        self.install_manager("yarn")
+        code, _out, err = self.main("build-android-debug", "--run", self.run_id)
+        self.assertEqual(code, 4, err)
+        self.assertIn("yarn Berry is not supported: build the APK yourself and pass --apk", err)
+        self.assertEqual(self.fake.steps(), [])
+        self.nothing_written()
+        self.assertEqual(self.rows(self.preflight(expect=4))["package manager"], "FAIL")
+
+    def test_two_lockfiles_exit_4_unless_package_manager_field_picks_one_and_a_disagreeing_field_is_a_warn(self):
+        self.use_tree("two-lockfiles")
+        self.install_manager("pnpm-11")
+        self.install_manager("yarn")
+        code, _out, err = self.main("build-android-debug", "--run", self.run_id)
+        self.assertEqual(code, 4, err)
+        self.assertIn("two lockfiles", err)
+        self.assertIn("pnpm-lock.yaml", err)
+        self.assertIn("yarn.lock", err)
+        self.assertIn("packageManager", err)
+        self.assertEqual(self.fake.steps(), [])
+        self.put("package.json", json.dumps({"name": "demo", "dependencies": {"expo": "58.1.2"}, "packageManager": "npm@10.9.0"}))
+        self.commit()
+        self.assertEqual(self.main("build-android-debug", "--run", self.run_id)[0], 4)                  # a field that names neither does not settle it
+        self.put("package.json", json.dumps({"name": "demo", "dependencies": {"expo": "58.1.2"}, "packageManager": "yarn@1.22.22"}))
+        self.commit()
+        self.build()
+        self.assertEqual(self.fake.steps()[0][:2], ["yarn", "install"])                                  # the field picked one
+        self.fake.timeline.clear()
+        self.put("package.json", json.dumps({"name": "demo", "dependencies": {"expo": "58.1.2"}, "packageManager": "pnpm@11.29.1"}))
+        self.commit()
+        self.build()
+        self.assertEqual(self.fake.steps()[0][:2], ["pnpm", "install"])
+        # one lockfile and a field that names another manager: the lockfile decides, the disagreement is a warning that names both
+        git(self.root, "rm", "-q", "-f", "yarn.lock")
+        self.put("package.json", json.dumps({"name": "demo", "dependencies": {"expo": "58.1.2"}, "packageManager": "yarn@1.22.22"}))
+        self.commit()
+        text = self.preflight()
+        self.assertTrue([line for line in text.splitlines() if line.startswith("ok   package manager")], text)
+        warn = [line for line in text.splitlines() if line.startswith("WARN package manager")]
+        self.assertEqual(len(warn), 1, text)
+        self.assertIn("yarn@1.22.22", warn[0])
+        self.assertIn("pnpm", warn[0])
+        self.fake.timeline.clear()
+        self.build()
+        self.assertEqual(self.fake.steps()[0][:2], ["pnpm", "install"])
+        self.assertTrue([w for w in self.result().get("warnings", []) if "yarn@1.22.22" in w])
+
+    def package_manager_lines(self, text, status):
+        return [line for line in text.splitlines() if line.startswith(status + " package manager")]
+
+    def test_pnpm_10_in_package_manager_selects_the_10_pin(self):
+        self.use_tree("pnpm", field="pnpm@10.4.0+sha512.abcdef")
+        bin_10 = self.install_manager("pnpm-10")                                                   # only the 10 pin is installed: the 11 pin would be a missing-manager FAIL
+        text = self.preflight()
+        self.assertEqual(len(self.package_manager_lines(text, "ok  ")), 1, text)
+        warn = self.package_manager_lines(text, "WARN")
+        self.assertEqual(len(warn), 1, text)                                                       # a minor or patch difference is a warning, not a stop
+        self.assertIn("10.4.0", warn[0])
+        self.assertIn(LOCK["tools"]["pnpm-10"]["version"], warn[0])
+        self.build()
+        self.assertEqual(self.fake.steps()[0][:2], ["pnpm", "install"])
+        self.assertEqual(self.fake.step_envs[0]["PATH"].split(os.pathsep)[0], str(bin_10))
+        result = self.result()
+        self.assertEqual((result["manager"], result["manager_version"], result["manager_why"]), ("pnpm", LOCK["tools"]["pnpm-10"]["version"], "project-pin"))
+
+    def test_pnpm_11_in_package_manager_selects_the_11_pin(self):
+        self.use_tree("pnpm", field="pnpm@%s" % LOCK["tools"]["pnpm-11"]["version"])
+        bin_11 = self.install_manager("pnpm-11")
+        text = self.preflight()
+        self.assertEqual(self.package_manager_lines(text, "WARN"), [], text)                       # the project names the very version that is pinned
+        self.build()
+        self.assertEqual(self.fake.step_envs[0]["PATH"].split(os.pathsep)[0], str(bin_11))
+        result = self.result()
+        self.assertEqual((result["manager_version"], result["manager_why"]), (LOCK["tools"]["pnpm-11"]["version"], "project-pin"))
+
+    def test_pnpm_9_in_package_manager_selects_the_newest_pinned_major_with_a_warn(self):
+        self.use_tree("pnpm", field="pnpm@9.15.9")
+        self.install_manager("pnpm-10")
+        bin_11 = self.install_manager("pnpm-11")
+        text = self.preflight()
+        warn = self.package_manager_lines(text, "WARN")
+        self.assertEqual(len(warn), 1, text)
+        self.assertIn("9.15.9", warn[0])                                                           # both versions: the project's and the one used
+        self.assertIn(LOCK["tools"]["pnpm-11"]["version"], warn[0])
+        self.build()
+        self.assertEqual(self.fake.step_envs[0]["PATH"].split(os.pathsep)[0], str(bin_11))
+        result = self.result()
+        self.assertEqual((result["manager_version"], result["manager_why"]), (LOCK["tools"]["pnpm-11"]["version"], "fallback"))
+        self.assertTrue([w for w in result["warnings"] if "9.15.9" in w])
+
+    def test_no_package_manager_field_selects_the_newest_pinned_major_without_a_warn(self):
+        self.use_tree("pnpm")
+        self.install_manager("pnpm-10")
+        bin_11 = self.install_manager("pnpm-11")
+        text = self.preflight()
+        self.assertEqual(self.package_manager_lines(text, "WARN"), [], text)
+        self.build()
+        self.assertEqual(self.fake.step_envs[0]["PATH"].split(os.pathsep)[0], str(bin_11))
+        result = self.result()
+        self.assertEqual((result["manager"], result["manager_version"], result["manager_why"]), ("pnpm", LOCK["tools"]["pnpm-11"]["version"], "fallback"))
+
+    def test_node_20_with_no_package_manager_field_falls_back_to_pnpm_10_with_a_warn_naming_both_versions(self):
+        self.use_tree("pnpm")
+        self.fake.node_version = "v20.11.0"                                                         # pnpm 11 needs Node >= 22.13: only the 10 pin is usable
+        bin_10 = self.install_manager("pnpm-10")
+        text = self.preflight()
+        warn = self.package_manager_lines(text, "WARN")
+        self.assertEqual(len(warn), 1, text)
+        for needle in ("20.11.0", LOCK["tools"]["pnpm-11"]["version"], LOCK["tools"]["pnpm-11"]["node_min"], LOCK["tools"]["pnpm-10"]["version"]):
+            self.assertIn(needle, warn[0])
+        self.assertEqual(self.package_manager_lines(text, "FAIL"), [], text)
+        self.build()
+        self.assertEqual(self.fake.step_envs[0]["PATH"].split(os.pathsep)[0], str(bin_10))
+        result = self.result()
+        self.assertEqual((result["manager_version"], result["manager_why"], result["node_version"]), (LOCK["tools"]["pnpm-10"]["version"], "fallback", "20.11.0"))
+
+    def test_node_20_with_pnpm_11_named_by_the_project_is_a_fail_row_and_exit_4_before_anything_is_copied(self):
+        self.use_tree("pnpm", field="pnpm@11.2.1")
+        self.fake.node_version = "v20.11.0"
+        self.install_manager("pnpm-10")
+        self.install_manager("pnpm-11")
+        code, _out, err = self.main("build-android-debug", "--run", self.run_id)
+        self.assertEqual(code, 4, err)
+        fail = self.package_manager_lines(err, "FAIL")
+        self.assertEqual(len(fail), 1, err)
+        for needle in ("20.11.0", LOCK["tools"]["pnpm-11"]["version"], "pnpm@11.2.1", LOCK["tools"]["pnpm-11"]["node_min"]):
+            self.assertIn(needle, fail[0])
+        self.assertEqual(self.fake.steps(), [])
+        self.assertEqual([e for e in self.fake.timeline if e[0] == "pipe"], [])
+
+    def test_a_node_no_pin_runs_on_is_a_fail_row_and_exit_4(self):
+        self.use_tree("pnpm")
+        self.fake.node_version = "v16.20.2"
+        self.install_manager("pnpm-10")
+        self.install_manager("pnpm-11")
+        code, _out, err = self.main("build-android-debug", "--run", self.run_id)
+        self.assertEqual(code, 4, err)
+        fail = self.package_manager_lines(err, "FAIL")
+        self.assertEqual(len(fail), 1, err)
+        for needle in ("16.20.2", LOCK["tools"]["pnpm-10"]["version"], LOCK["tools"]["pnpm-10"]["node_min"], LOCK["tools"]["pnpm-11"]["version"], LOCK["tools"]["pnpm-11"]["node_min"]):
+            self.assertIn(needle, fail[0])
+        self.assertEqual(self.fake.steps(), [])
+
+    def test_node_24_keeps_the_choices_and_the_record_names_the_node(self):
+        self.use_tree("pnpm")
+        self.install_manager("pnpm-10")
+        self.install_manager("pnpm-11")
+        for field, tool, why in ((None, "pnpm-11", "fallback"), ("pnpm@10.4.0", "pnpm-10", "project-pin"), ("pnpm@11.2.1", "pnpm-11", "project-pin")):
+            with self.subTest(field=field):
+                manifest = {"name": "demo", "dependencies": {"expo": "58.1.2"}}
+                self.put("package.json", json.dumps({**manifest, "packageManager": field} if field else manifest))
+                self.commit()
+                self.build()
+                result = self.result()
+                self.assertEqual((result["manager_version"], result["manager_why"], result["node_version"]), (LOCK["tools"][tool]["version"], why, "24.24.0"))
+
+    def test_an_unreadable_node_version_does_not_stop_a_build_and_is_not_recorded(self):
+        self.use_tree("pnpm")
+        self.fake.node_version = ""                                                                 # `node --version` fails: nothing to compare, the newest pin is used
+        self.install_manager("pnpm-11")
+        self.build()
+        result = self.result()
+        self.assertEqual(result["manager_version"], LOCK["tools"]["pnpm-11"]["version"])
+        self.assertNotIn("node_version", result)
+
+    def test_a_missing_pin_of_the_chosen_major_names_that_pins_install_command(self):
+        self.use_tree("pnpm", field="pnpm@10.4.0")
+        self.install_manager("pnpm-11")                                                            # the other major is there; the project's is not
+        text = self.preflight(expect=4)
+        fail = self.package_manager_lines(text, "FAIL")
+        self.assertEqual(len(fail), 1, text)
+        self.assertIn("provision.py install --tool pnpm-10", fail[0])
+        self.assertEqual(self.fake.steps(), [])
+
+    def test_yarn_records_its_version_and_why(self):
+        self.use_tree("yarn-classic", field="yarn@1.22.19")
+        self.install_manager("yarn")
+        text = self.preflight()
+        self.assertEqual(len(self.package_manager_lines(text, "WARN")), 1, text)
+        self.build()
+        result = self.result()
+        self.assertEqual((result["manager"], result["manager_version"], result["manager_why"]), ("yarn", LOCK["tools"]["yarn"]["version"], "project-pin"))
+        self.use_tree("yarn-classic", field="yarn@4.1.0", drop_npm=False)
+        self.fake.timeline.clear()
+        text = self.preflight()
+        self.assertEqual(len(self.package_manager_lines(text, "WARN")), 1, text)                   # a Berry pin on a classic lockfile: the lockfile decides
+        self.build()
+        self.assertEqual(self.result()["manager_why"], "fallback")
+
+    def test_no_lockfile_exits_4_and_nothing_is_installed_or_made(self):
+        self.use_tree("none")
+        code, _out, err = self.main("build-android-debug", "--run", self.run_id)
+        self.assertEqual(code, 4, err)
+        self.assertIn(NO_LOCKFILE_TEXT, err)
+        self.assertEqual(self.fake.steps(), [])
+        self.assertEqual(git(self.root, "status", "--porcelain", "--", ".", ":!.deep-qa").strip(), "")
+        self.assertEqual([p.name for p in self.root.iterdir() if "lock" in p.name], [])                  # no lockfile was made, in the project or anywhere else
+        self.assertEqual(os.listdir(str(self.tmp)), [])
+        self.nothing_written()
+        self.assertIn(NO_LOCKFILE_TEXT, self.preflight(expect=4))
+
+    def test_a_missing_pinned_manager_is_a_fail_row_naming_the_install_command_and_never_runs_corepack_or_npx(self):
+        self.use_tree("pnpm")
+        text = self.preflight(expect=4)
+        self.assertEqual(self.rows(text)["package manager"], "FAIL")
+        self.assertIn("provision.py install --tool pnpm-11", text)
+        code, _out, err = self.main("build-android-debug", "--run", self.run_id)
+        self.assertEqual(code, 4, err)
+        self.assertEqual(self.fake.steps(), [])
+        self.nothing_written()
+        everything = json.dumps(self.fake.timeline)
+        self.assertNotIn("corepack", everything)
+        self.assertNotIn("npx", everything)
+        self.install_manager("pnpm-11")
+        self.assertEqual(self.rows(self.preflight())["package manager"], "ok")
+        self.build()
+        self.assertFalse([w for argv in self.fake.steps() for w in argv if w in ("corepack", "npx")])
+
+    def test_a_pnpm_lockfile_version_the_pinned_pnpm_cannot_read_is_a_fail_row_naming_both_versions(self):
+        self.use_tree("pnpm-v6")
+        self.install_manager("pnpm-11")
+        text = self.preflight(expect=4)
+        row = [line for line in text.splitlines() if line.startswith("FAIL package manager")]
+        self.assertEqual(len(row), 1, text)
+        self.assertIn("6.0", row[0])                                                                       # the lockfile's version ...
+        self.assertIn("9.0", row[0])                                                                       # ... and what the pinned pnpm reads
+        self.assertEqual(self.fake.steps(), [])
+        self.assertEqual(self.main("build-android-debug", "--run", self.run_id)[0], 4)
+        self.assertEqual(self.fake.steps(), [])
+
+    def test_the_pinned_manager_directory_is_on_path_for_build_steps_only_and_the_environment_stays_an_allow_list(self):
+        self.environ_with = dict(self.environ, GITHUB_TOKEN="gh-demo-token", DEEP_QA_TOOLS_DIR=str(self.tools_dir))
+        self.use_tree("pnpm")
+        bin_dir = self.install_manager("pnpm-11")
+        self.build(environ=self.environ_with)
+        allowed = {"PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "JAVA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "GRADLE_USER_HOME", "CI", "EXPO_NO_TELEMETRY",
+                   "DO_NOT_TRACK", "GRADLE_OPTS", "ORG_GRADLE_PROJECT_android.builder.sdkDownload", "pnpm_config_pm_on_fail"}
+        for env in self.fake.step_envs:
+            self.assertEqual(env["PATH"].split(os.pathsep)[0], str(bin_dir), env["PATH"])                  # first, so no other pnpm on PATH wins
+            self.assertEqual(set(env) - allowed, set(), env)
+            self.assertFalse([k for k in env if k.startswith(("SCW_", "DEEP_QA_"))], env)
+        for _argv, env in self.fake.run_envs:                                                              # git and aapt2 get no manager directory
+            self.assertNotIn(str(bin_dir), env.get("PATH", ""))
+        self.assertNotIn("gh-demo-token", json.dumps(self.fake.step_envs))
+        env = build_app.build_env(self.environ, build_app.toolchain(self.environ, LOCK))
+        self.assertNotIn(str(bin_dir), env["PATH"])                                                        # without a manager directory the environment is what it was
+
+    def test_the_pinned_manager_runs_through_the_real_step_with_its_own_directory_first_on_path(self):
+        self.use_tree("pnpm")
+        bin_dir = self.install_manager("pnpm-11")
+        work = make_project(self, {"copy/package.json": "{}"})
+        env = build_app.build_env(self.environ, build_app.toolchain(self.environ, LOCK), bin_dir)
+        steps = build_app.plan(build_app.Project("expo", ".", "android"), build_app.Manager("pnpm", ".", "pnpm-lock.yaml", "9.0", ("", ""), "pnpm-11", "11.29.1", "fallback"), str(work))
+        step = steps[0]
+        code = build_app._step(step.argv, {**env, **dict(step.env)}, str(work / "copy"), 30.0, work / "step.log")
+        self.assertEqual(code, 0, (work / "step.log").read_text())
+        line = (bin_dir / "calls.log").read_text(encoding="utf-8").strip()
+        self.assertTrue(line.startswith("pnpm install --frozen-lockfile --ignore-scripts --store-dir %s/pnpm-store" % work), line)
+        self.assertIn("cwd=%s" % (work / "copy"), line)
+        self.assertIn("path0=%s" % bin_dir, line)
+        self.assertIn("pm_on_fail=ignore", line)
+
+    def lay_out_pnpm_node_modules(self, target):
+        """What `pnpm install` leaves: `node_modules/react-native` is a link into `node_modules/.pnpm`, not a folder."""
+        original = self.fake.step
+
+        def step(argv, env, cwd, timeout, log):
+            code = original(argv, env, cwd, timeout, log)
+            if self.fake.name_of([str(w) for w in argv]) == "install":
+                folder = Path(cwd) / "node_modules"
+                inside = folder / ".pnpm/react-native@0.89.0/node_modules/react-native/gradle"
+                inside.mkdir(parents=True)
+                (inside / "libs.versions.toml").write_text(CATALOG, encoding="utf-8")
+                (folder / "react-native").symlink_to(target if target else ".pnpm/react-native@0.89.0/node_modules/react-native")
+            return code
+        return step
+
+    def test_catalogue_is_found_through_a_symlinked_node_modules_package(self):
+        self.use_tree("pnpm")
+        self.install_manager("pnpm-11")
+        seen = []
+        with mock.patch.object(build_app, "STEP", self.lay_out_pnpm_node_modules(None)), mock.patch.object(build_app, "ensure_parts", lambda ctx, text: seen.append(text)):
+            self.build()
+        self.assertEqual(seen, [CATALOG])                                                              # the link is followed: `sdk_asks` reads the catalogue it points at
+
+    def test_a_node_modules_link_that_leaves_the_copy_is_not_read(self):
+        outside = make_project(self, {"react-native/gradle/libs.versions.toml": "secret = 'outside the copy'\n"})
+        self.use_tree("pnpm")
+        self.install_manager("pnpm-11")
+        seen = []
+        with mock.patch.object(build_app, "STEP", self.lay_out_pnpm_node_modules(str(outside / "react-native"))), mock.patch.object(build_app, "ensure_parts", lambda ctx, text: seen.append(text)):
+            self.build()
+        self.assertEqual(seen, [""])
+
+    def test_the_ios_plan_uses_the_same_install_step_and_the_mac_tool_list_includes_the_managers(self):
+        project = build_app.Project("expo", ".", "android")
+        for manager, wanted in ((build_app.Manager("pnpm", ".", "pnpm-lock.yaml", "9.0"), ["pnpm", "install", "--frozen-lockfile", "--ignore-scripts", "--store-dir", "/x/pnpm-store"]),
+                                (build_app.Manager("yarn", "apps", "yarn.lock"), ["yarn", "install", "--frozen-lockfile", "--ignore-scripts", "--non-interactive", "--cache-folder", "/x/yarn-cache"]),
+                                (None, ["npm", "ci", "--ignore-scripts"])):
+            steps = build_app.ios_steps(project, False, manager, "/x")
+            self.assertEqual((steps[0].name, list(steps[0].argv), steps[0].cwd), ("install", wanted, manager.folder if manager else "."))
+            self.assertEqual(steps[0].timeout, build_app.IOS_TIMEOUTS["install"])
+            self.assertEqual([s.name for s in steps], ["install", "expo prebuild", "pod install"])
+        self.assertEqual([s.name for s in build_app.ios_steps(build_app.Project("react-native", ".", "android"), False, None, "/x")], ["install", "pod install"])
+        for name in ("pnpm-10", "pnpm-11", "yarn"):
+            self.assertIn(name, lease.MAC_TOOLS)
+            self.assertIn("ios", LOCK["tools"][name]["surfaces"])
+
+
+class ManagersOnALease(Base):
+    """The same install step on a lease: the pinned manager is the lease's own (`lease.py prepare` put it there), the store is beside the copy."""
+    use_tree = Managers.use_tree
+
+    def setUp(self):
+        super().setUp()
+        self.plant_lease()
+
+    def test_a_lease_build_installs_with_the_pinned_manager_first_on_path_and_a_store_beside_the_copy(self):
+        self.use_tree("yarn-classic")
+        self.build("--where", "lease:lease-one")
+        scripts = self.fake.ssh_scripts()
+        folder = "deepqa-build-%s" % self.run_id
+        install = next(s for s in scripts if "yarn install" in s)
+        version = LOCK["tools"]["yarn"]["version"]
+        self.assertIn("yarn install --frozen-lockfile --ignore-scripts --non-interactive --cache-folder \"$HOME\"/%s-pm/yarn-cache" % folder, install)
+        self.assertIn('PATH="$HOME"/.cache/deep-qa/tools/yarn/%s/node_modules/.bin:"$PATH"' % version, install)
+        self.assertIn("SKIP_YARN_COREPACK_CHECK=1", install)
+        self.assertIn("env -i", install)
+        for script in scripts:
+            self.assertNotIn("corepack", script)
+            self.assertNotIn("npx", script)
+        order = [next(i for i, s in enumerate(scripts) if needle in s) for needle in ("yarn install", "expo prebuild", "gradlew assembleRelease")]
+        self.assertEqual(order, sorted(order))
+        self.assertIn("-pm", scripts[-1])                                                                  # removed with the copy
+        self.assertEqual(self.result()["manager"], "yarn")
+
+    def test_the_node_version_is_read_on_the_lease_and_chooses_the_pin(self):
+        self.use_tree("pnpm")
+        self.fake.facts = {**self.fake.facts, "node_version": "v20.11.0"}                          # what the lease's own `node --version` says (the pinned Node is 24: this is the fake's word)
+        code, _out, err = self.main("build-android-debug", "--run", self.run_id, "--where", "lease:lease-one")
+        self.assertEqual(code, 0, err)
+        scripts = self.fake.ssh_scripts()
+        self.assertTrue([s for s in scripts if "node --version" in s])                              # asked where the build runs
+        self.assertTrue([s for s in scripts if "pnpm install" in s and "tools/pnpm-10/" in s], scripts)
+        result = self.result()
+        self.assertEqual((result["manager_version"], result["manager_why"], result["node_version"]), (LOCK["tools"]["pnpm-10"]["version"], "fallback", "20.11.0"))
+
+    def test_a_lease_without_the_pinned_manager_fails_the_preflight_and_copies_nothing(self):
+        self.use_tree("pnpm")
+        self.fake.remote_codes["tools/pnpm-11/"] = 1
+        code, _out, err = self.main("build-android-debug", "--run", self.run_id, "--where", "lease:lease-one")
+        self.assertEqual(code, 4, err)
+        self.assertIn("FAIL package manager", err)
+        self.assertIn("provision.py install --tool pnpm-11", err)
+        self.assertEqual([e for e in self.fake.timeline if e[0] == "pipe"], [])
+        self.assertNotIn(LEASED_HOST, err)
+
+
+SCOPE_LOOPBACK = (FIXTURES / "android" / "manifests" / "scope-loopback.yml").read_text(encoding="utf-8")        # the demo app's scope with `backends: [http://127.0.0.1:8080]`
+ALLOWED_ENV = {"PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "JAVA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "GRADLE_USER_HOME", "CI", "EXPO_NO_TELEMETRY", "DO_NOT_TRACK", "GRADLE_OPTS",
+               "ORG_GRADLE_PROJECT_android.builder.sdkDownload"}
+URL_VAR = "EXPO_PUBLIC_API_URL=http://127.0.0.1:8080"
+LIVE_SHAPE = "sk_" + "live_" + "A1b2C3d4E5f6G7h8"                                  # the shape of a live Stripe key, built from fragments
+
+
+class BuildVariables(Base):
+    """`--build-var NAME=VALUE` (plan 6, B2): public build variables for the bundling steps, and only those."""
+
+    def setUp(self):
+        super().setUp()
+        self.put(".deep-qa/scope.yml", SCOPE_LOOPBACK)
+
+    def reset(self):
+        """Forget what an earlier build of this test did, so the next command is judged alone."""
+        for seen in (self.fake.timeline, self.fake.step_envs, self.fake.step_cwds):
+            seen.clear()
+        shutil.rmtree(str(self.mobile()), ignore_errors=True)
+
+    def refused(self, *variables, code=2, text=None):
+        self.reset()
+        args = [w for item in variables for w in ("--build-var", item)]
+        got, out, err = self.main("build-android-debug", "--run", self.run_id, *args)
+        self.assertEqual(got, code, "%s: %s%s" % (variables, out, err))
+        if text is not None:
+            self.assertIn(text, err)
+        self.assertEqual(self.fake.steps(), [], variables)                                 # nothing was copied or built
+        self.assertEqual([e for e in self.fake.timeline if e[0] == "pipe"], [], variables)
+        self.nothing_written()
+        for item in variables:
+            value = item.partition("=")[2]
+            if len(value) > 12:
+                self.assertNotIn(value, out + err)                                         # a value is never repeated in a message
+        return err
+
+    def test_build_var_passes_only_expo_public_names_and_refuses_other_prefixes_and_secret_like_names(self):
+        for bad in ("API_URL=x", "NODE_OPTIONS=--inspect", "PATH=/tmp", "EXPO_PUBLIC_=x", "expo_public_flavor=x", "EXPO_PUBLIC_FLAVOR_é=x", "EXPO_PUBLIC_" + "A" * 61 + "=x",
+                    "EXPO_TOKEN=x", " EXPO_PUBLIC_FLAVOR=x", "EXPO_PUBLIC_FLAVOR", "=x"):
+            self.refused(bad)
+        for word in ("SECRET", "TOKEN", "PASSWORD", "PRIVATE", "KEY"):
+            err = self.refused("EXPO_PUBLIC_API_%s=x" % word)
+            self.assertIn("EXPO_PUBLIC_API_%s" % word, err)                                    # the name may appear, the value never
+        self.refused("EXPO_PUBLIC_FLAVOR=a", "EXPO_PUBLIC_FLAVOR=b")                           # the same name twice
+        self.reset()
+        self.build("--build-var", "EXPO_PUBLIC_" + "A" * 60 + "=qa")                            # 60 characters after the prefix are the most
+        self.reset()
+        self.build("--build-var", "EXPO_PUBLIC_FLAVOR=qa")
+
+    def test_build_var_value_charset_length_and_production_shape_are_refused(self):
+        for value in ("a" * 301, "", "has space", "semi$colon", "back`tick", "quo'te", 'dou"ble', "lt<gt", "pi|pe", "par(en)", "new\nline", "caf\u00e9", "back\\slash", "hash#frag"):
+            self.refused("EXPO_PUBLIC_FLAVOR=" + value)
+        err = self.refused("EXPO_PUBLIC_FLAVOR=" + LIVE_SHAPE)
+        self.assertIn("live Stripe key", err)                                                  # the shape is named, the value is not
+        self.assertNotIn(LIVE_SHAPE, err)
+        self.reset()
+        self.build("--build-var", "EXPO_PUBLIC_FLAVOR=" + "a" * 300)                           # 300 characters are the most
+        self.reset()
+        self.build("--build-var", "EXPO_PUBLIC_FLAVOR=a:/._?=&%@+,;~-b")                        # every character of the set is accepted (it is no URL: no scheme)
+
+    def test_a_url_value_outside_the_scopes_backends_exits_4_and_one_inside_passes(self):
+        text = "points outside the scope's backends: the app would talk to a host this run may not touch"
+        for url in ("http://127.0.0.1:8000", "https://127.0.0.1:8080", "http://127.0.0.2:4310", "http://api.example.test", "http://127.0.0.1", "wss://127.0.0.1:8080",
+                    "ftp://127.0.0.1:8080", "http://"):
+            err = self.refused("EXPO_PUBLIC_API_URL=" + url, code=4, text=text)
+            self.assertIn("EXPO_PUBLIC_API_URL", err)
+        for url in ("http://alice@127.0.0.1:8080", "http://127.0.0.1:8080@api.example.test/x"):
+            self.refused("EXPO_PUBLIC_API_URL=" + url, code=2, text="credentials")                 # a login in a URL ends in the shipped bundle, whichever host it names
+        for url in ("http://127.0.0.1:8080", "http://127.0.0.1:8080/", "http://127.0.0.1:8080/api/v1?x=1", "HTTP://127.0.0.1:8080", "ws://127.0.0.1:8080/socket"):
+            self.reset()
+            self.build("--build-var", "EXPO_PUBLIC_API_URL=" + url)
+            self.assertEqual(self.result()["build_vars"], ["EXPO_PUBLIC_API_URL"])
+        self.put(".deep-qa/scope.yml", SCOPE)                                                  # a scope whose app lists no backend: a URL cannot be one of them
+        self.refused(URL_VAR, code=4, text=text)
+        self.reset()
+        self.build("--build-var", "EXPO_PUBLIC_FLAVOR=qa")                                     # a value that is no URL needs no backend
+
+    def test_a_value_that_holds_a_second_url_is_refused_whatever_its_first_origin_is(self):
+        for value in ("http://127.0.0.1:8080/a,http://evil.test/", "http://127.0.0.1:8080?u=http://evil.test", "http://127.0.0.1:8080/x?u=https://evil.test", "http://127.0.0.1:8080/a;ws://evil.test",
+                      "http://127.0.0.1:8080/x?next=file://a"):
+            err = self.refused("EXPO_PUBLIC_API_URL=" + value, text="second URL")
+            self.assertNotIn("evil.test", err)
+        self.reset()
+        self.build("--build-var", "EXPO_PUBLIC_API_URL=http://127.0.0.1:8080/a?b=1,2;c")                  # one URL with the characters of the set is still fine
+        self.reset()
+        self.build("--build-var", "EXPO_PUBLIC_FLAVOR=a:/b//c")                                           # and a value that is no URL may hold `//`, not `://`
+
+    def test_a_value_that_does_not_start_with_a_scheme_holds_no_url_at_all(self):
+        for value in ("x,http://evil.test/", "127.0.0.1:8080,http://evil.test/", "a;HTTP://evil.test", "a,ws://evil.test", "a?u=file://b", "a,http://127.0.0.1:8080/"):
+            err = self.refused("EXPO_PUBLIC_API_URL=" + value, text="second URL")                          # no origin check runs on such a value, so none may pass
+            self.assertNotIn("evil.test", err)
+        self.reset()
+        self.build("--build-var", "EXPO_PUBLIC_API_HOST=127.0.0.1:8080")                                  # a bare host is not a URL and stays as it was
+
+    def test_build_vars_reach_the_bundling_steps_and_not_the_install_step_and_the_environment_stays_an_allow_list(self):
+        self.build("--build-var", URL_VAR, "--build-var", "EXPO_PUBLIC_FLAVOR=qa")
+        names = {"EXPO_PUBLIC_API_URL", "EXPO_PUBLIC_FLAVOR"}
+        install, prebuild, gradle = self.fake.step_envs
+        self.assertEqual(self.fake.steps()[0][:2], ["npm", "ci"])
+        self.assertFalse(names & set(install), install)                                       # the install step runs the project's packages: it sees none of them
+        for env in (prebuild, gradle):
+            self.assertEqual((env["EXPO_PUBLIC_API_URL"], env["EXPO_PUBLIC_FLAVOR"]), ("http://127.0.0.1:8080", "qa"))
+        for env in self.fake.step_envs:
+            self.assertEqual(set(env) - ALLOWED_ENV - names, set())                           # still an allow-list: the names are the only additions
+        self.assertEqual(set(install) - ALLOWED_ENV, set())
+        self.reset()
+        self.write_surfaces("react-native")                                                    # a React Native app: the install and Gradle (its bundling runs inside Gradle)
+        for rel, text in FILES["react-native"].items():
+            self.put(rel, text)
+        self.commit()
+        self.build("--build-var", "EXPO_PUBLIC_FLAVOR=qa")
+        install, gradle = self.fake.step_envs
+        self.assertNotIn("EXPO_PUBLIC_FLAVOR", install)
+        self.assertEqual(gradle["EXPO_PUBLIC_FLAVOR"], "qa")
+
+    def test_build_vars_are_refused_for_a_project_that_does_not_read_them(self):
+        for framework in ("flutter", "native-android"):
+            self.write_surfaces(framework, path=PATHS[framework])
+            for rel, text in FILES[framework].items():
+                self.put(rel, text)
+            self.commit()
+            self.fake.framework = framework
+            self.refused("EXPO_PUBLIC_FLAVOR=qa", code=4, text="Expo and React Native")
+
+    def test_build_json_records_variable_names_and_never_their_values(self):
+        value = "qa-sandbox-demo-7"
+        out, err = self.build("--build-var", "EXPO_PUBLIC_FLAVOR=" + value, "--build-var", URL_VAR)
+        result = self.result()
+        self.assertEqual(result["build_vars"], ["EXPO_PUBLIC_API_URL", "EXPO_PUBLIC_FLAVOR"])
+        for text in (out, err, self.everything_written(), json.dumps(result)):
+            self.assertNotIn(value, text)
+        ledger = [line for line in self.everything_written().splitlines() if "EXPO_PUBLIC_FLAVOR" in line and "build" in line]
+        self.assertTrue(all(value not in line for line in ledger))
+
+    def test_a_supplied_apk_is_not_built_so_build_vars_are_a_usage_error(self):
+        self.put("a.apk", "x")
+        code, _out, err = self.main("build-android-debug", "--run", self.run_id, "--apk", "a.apk", "--build-var", "EXPO_PUBLIC_FLAVOR=qa")
+        self.assertEqual(code, 2, err)
+        self.assertIn("--build-var", err)
+        self.nothing_written()
+        self.assertEqual(self.main("preflight", "--run", self.run_id, "--build-var", "EXPO_PUBLIC_FLAVOR=qa")[0], 2)           # only the two build commands take it
+
+    def test_a_build_without_the_options_has_the_same_steps_and_environment_as_before(self):
+        self.build()
+        steps = self.fake.steps()
+        self.assertEqual([s[:2] for s in steps], [["npm", "ci"], ["node_modules/.bin/expo", "prebuild"], ["./gradlew", "assembleRelease"]])
+        for env in self.fake.step_envs:
+            self.assertEqual(set(env) - ALLOWED_ENV, set())
+        self.assertEqual(self.fake.step_envs[0].get("CI"), "1")
+        self.assertEqual(set(self.result()), {"schema", "apk", "sha256", "package", "framework", "where", "dirty", "sdk", "jdk", "warnings", "node", "variant", "manager", "node_version"})
+
+
+class BuildVariablesOnALease(Base):
+    def setUp(self):
+        super().setUp()
+        self.put(".deep-qa/scope.yml", SCOPE_LOOPBACK)
+        self.plant_lease()
+
+    def test_the_lease_script_of_each_bundling_step_names_the_variables_quoted_and_the_install_step_does_not(self):
+        self.build("--where", "lease:lease-one", "--build-var", "EXPO_PUBLIC_API_URL=http://127.0.0.1:8080/a?b=1&c=2;d", "--build-var", "EXPO_PUBLIC_FLAVOR=qa")
+        scripts = self.fake.ssh_scripts()
+        word = shlex.quote("EXPO_PUBLIC_API_URL=http://127.0.0.1:8080/a?b=1&c=2;d")
+        self.assertEqual(word[0], "'")                                                          # shell words of the value are quoted
+        install, prebuild, gradle = [next(s for s in scripts if needle in s) for needle in ("npm ci", "expo prebuild", "gradlew assembleRelease")]
+        self.assertNotIn("EXPO_PUBLIC", install)
+        for script in (prebuild, gradle):
+            self.assertIn(word, script)
+            self.assertIn("EXPO_PUBLIC_FLAVOR=qa", script)
+            self.assertIn("env -i", script)
+        self.assertEqual(self.result()["build_vars"], ["EXPO_PUBLIC_API_URL", "EXPO_PUBLIC_FLAVOR"])
+
+
+def tree_digest(root: Path) -> str:
+    """One hash of every file of the project but its `.git` and `.deep-qa`, with its path and mode."""
+    digest = hashlib.sha256()
+    for path in sorted(root.rglob("*")):
+        rel = path.relative_to(root)
+        if rel.parts[0] in (".git", ".deep-qa") or not path.is_file():
+            continue
+        digest.update(("%s %o\n" % (rel, path.stat().st_mode & 0o777)).encode() + path.read_bytes())
+    return digest.hexdigest()
+
+
+MANIFEST_DIR = {"expo": "android/app/src/main", "react-native": "android/app/src/main", "flutter": "android/app/src/main", "native-android": "app/src/main"}
+ATTR = 'android:networkSecurityConfig="@xml/deepqa_network_security_config"'
+
+
+class Cleartext(Base):
+    """`--cleartext-sandbox` (plan 6, B2): a loopback-only network security config in the scratch copy, after the prebuild and before Gradle."""
+
+    def setUp(self):
+        super().setUp()
+        self.put(".deep-qa/scope.yml", SCOPE_LOOPBACK)
+        self.manifest_at = MANIFEST_DIR[self.FRAMEWORK] + "/AndroidManifest.xml"
+        self.config_at = MANIFEST_DIR[self.FRAMEWORK] + "/res/xml/deepqa_network_security_config.xml"
+        self.use_manifest(manifest_fixture())
+
+    def use_manifest(self, text):
+        if self.FRAMEWORK == "expo":
+            self.fake.manifest = text                                                            # a prebuild writes it
+        else:
+            self.put(self.manifest_at, text)                                                     # the project has it
+            self.commit()
+
+    def build_step(self):
+        return [name for name, _files in self.fake.seen][-1]
+
+    def test_the_patch_is_applied_after_prebuild_and_before_gradle_in_the_scratch_copy_and_the_project_tree_is_untouched(self):
+        before = tree_digest(self.root)
+        self.build("--cleartext-sandbox")
+        self.assertEqual(tree_digest(self.root), before)                                         # the owner's tree is untouched: no file made, none changed
+        names = [name for name, _files in self.fake.seen]
+        last = self.fake.seen[-1][1]                                                             # what the build step (Gradle or Flutter) finds in the copy
+        self.assertEqual(sorted(last), sorted([self.manifest_at, self.config_at]), names)
+        self.assertIn(ATTR, last[self.manifest_at])
+        self.assertEqual(last[self.manifest_at].replace(" " + ATTR, "", 1), manifest_fixture())
+        self.assertIn('<domain includeSubdomains="false">127.0.0.1</domain>', last[self.config_at])
+        self.assertIn('cleartextTrafficPermitted="true"', last[self.config_at])
+        for name, files in self.fake.seen[:-1]:                                                  # no earlier step (install, prebuild) sees a patch
+            self.assertFalse([p for p in files if p.endswith("deepqa_network_security_config.xml")] or [p for p, t in files.items() if ATTR in t], name)
+        if self.FRAMEWORK == "expo":
+            self.assertEqual(names, ["install", "expo prebuild", "gradle"])
+            self.assertEqual(self.fake.seen[1][1], {})                                          # the prebuild had written no manifest yet when it started
+        result = self.result()
+        self.assertEqual(result["test_patches"], ["cleartext-loopback"])
+        self.assertTrue([w for w in result["warnings"] if "cleartext-loopback" in w])            # named as a test patch, where the user reads the warnings
+
+    def test_a_manifest_that_already_has_a_network_security_config_stops_the_build_before_gradle(self):
+        self.use_manifest(manifest_fixture("AndroidManifest-network-config.xml"))
+        code, out, err = self.main("build-android-debug", "--run", self.run_id, "--cleartext-sandbox")
+        self.assertEqual(code, 4, out + err)
+        self.assertIn("@xml/network_security_config", err)
+        self.assertIn("--cleartext-sandbox", err)
+        self.assertFalse([s for s in self.fake.steps() if s[0] in ("./gradlew", "flutter")], self.fake.steps())
+        self.assertFalse((self.mobile() / "build.json").exists())
+
+    def test_a_manifest_with_no_application_stops_the_build(self):
+        self.use_manifest(manifest_fixture("AndroidManifest-no-application.xml"))
+        code, out, err = self.main("build-android-debug", "--run", self.run_id, "--cleartext-sandbox")
+        self.assertEqual((code, "application" in err), (4, True), out + err)
+        self.assertFalse((self.mobile() / "build.json").exists())
+
+
+class CleartextReactNative(Cleartext):
+    FRAMEWORK = "react-native"
+
+
+class CleartextFlutter(Cleartext):
+    FRAMEWORK = "flutter"
+
+
+class CleartextNative(Cleartext):
+    FRAMEWORK = "native-android"
+
+
+class CleartextOptions(Base):
+    def setUp(self):
+        super().setUp()
+        self.put(".deep-qa/scope.yml", SCOPE_LOOPBACK)
+        self.fake.manifest = manifest_fixture()
+
+    def test_a_scope_without_a_loopback_backend_exits_4_before_anything_is_copied(self):
+        elsewhere = SCOPE_LOOPBACK.replace("      - http://127.0.0.1:8080", "      - https://api.example.test").replace(
+            "targets:\n", "targets:\n  - id: api\n    kind: host\n    match: api.example.test\n    env: local\n    classes: [observe]\n", 1)
+        for text in (SCOPE, elsewhere):                                                          # no backend at all, and one that is no loopback address
+            self.put(".deep-qa/scope.yml", text)
+            code, out, err = self.main("build-android-debug", "--run", self.run_id, "--cleartext-sandbox")
+            self.assertEqual(code, 4, out + err)
+            self.assertIn("nothing to allow", err)
+            self.assertEqual(self.fake.steps(), [])
+            self.assertEqual([e for e in self.fake.timeline if e[0] == "pipe"], [])
+
+    def test_the_option_is_for_a_build_and_for_android(self):
+        self.put("a.apk", "x")
+        code, _out, err = self.main("build-android-debug", "--run", self.run_id, "--apk", "a.apk", "--cleartext-sandbox")
+        self.assertEqual(code, 2, err)
+        self.assertIn("--cleartext-sandbox", err)
+        self.assertEqual(self.main("build-ios-simulator", "--run", self.run_id, "--cleartext-sandbox")[0], 2)           # an iOS build has no such option
+        self.assertEqual(self.main("preflight", "--run", self.run_id, "--cleartext-sandbox")[0], 2)
+
+    def test_both_options_together_patch_the_copy_and_name_both_in_the_result(self):
+        self.build("--cleartext-sandbox", "--build-var", "EXPO_PUBLIC_API_URL=http://127.0.0.1:8080")
+        result = self.result()
+        self.assertEqual((result["build_vars"], result["test_patches"]), (["EXPO_PUBLIC_API_URL"], ["cleartext-loopback"]))
+        self.assertEqual(self.fake.step_envs[-1]["EXPO_PUBLIC_API_URL"], "http://127.0.0.1:8080")
+
+    def test_a_build_without_the_options_has_the_same_steps_and_environment_as_before_and_no_patch_keys(self):
+        self.build()
+        self.assertEqual([name for name, _f in self.fake.seen], ["install", "expo prebuild", "gradle"])
+        self.assertEqual(self.fake.seen[-1][1].keys(), {"android/app/src/main/AndroidManifest.xml"})          # the prebuild's manifest, as it was
+        self.assertNotIn(ATTR, self.fake.seen[-1][1]["android/app/src/main/AndroidManifest.xml"])
+        result = self.result()
+        self.assertFalse({"test_patches", "build_vars"} & set(result))
+
+
+class CleartextOnALease(Base):
+    def setUp(self):
+        super().setUp()
+        self.put(".deep-qa/scope.yml", SCOPE_LOOPBACK)
+        self.plant_lease()
+        self.fake.remote_manifest = manifest_fixture()
+
+    def test_the_lease_manifest_is_read_patched_here_and_written_back_between_prebuild_and_gradle(self):
+        self.build("--where", "lease:lease-one", "--cleartext-sandbox")
+        scripts = self.fake.ssh_scripts()
+        order = {n: next(i for i, s in enumerate(scripts) if n in s) for n in ("expo prebuild", "AndroidManifest.xml", "deepqa_network_security_config.xml", "gradlew assembleRelease")}
+        self.assertEqual(order["expo prebuild"] < order["AndroidManifest.xml"] < order["gradlew assembleRelease"], True, order)
+        self.assertLess(order["deepqa_network_security_config.xml"], order["gradlew assembleRelease"])
+        writes = dict((("config" if "deepqa_network_security_config.xml" in script and "AndroidManifest.xml" not in script else "manifest"), text) for script, text in self.fake.remote_inputs)
+        self.assertEqual(sorted(writes), ["config", "manifest"])
+        self.assertEqual(writes["manifest"].replace(" " + ATTR, "", 1), manifest_fixture())
+        self.assertIn('<domain includeSubdomains="false">127.0.0.1</domain>', writes["config"])
+        for script, _text in self.fake.remote_inputs:
+            self.assertIn("pwd -P", script)                                                      # the folder stays inside the copy
+            self.assertIn("-L", script)                                                          # and no link is followed
+        self.assertEqual(self.result()["test_patches"], ["cleartext-loopback"])
+
+    def test_a_lease_manifest_with_a_config_of_its_own_stops_before_gradle(self):
+        self.fake.remote_manifest = manifest_fixture("AndroidManifest-network-config.xml")
+        code, out, err = self.main("build-android-debug", "--run", self.run_id, "--where", "lease:lease-one", "--cleartext-sandbox")
+        self.assertEqual(code, 4, out + err)
+        self.assertIn("@xml/network_security_config", err)
+        self.assertFalse([s for s in self.fake.ssh_scripts() if "gradlew assembleRelease" in s])
+        self.assertEqual(self.fake.remote_inputs, [])                                           # nothing was written there
+
+    def test_the_manifest_swap_never_writes_through_an_existing_temporary_name(self):
+        self.build("--where", "lease:lease-one", "--cleartext-sandbox")
+        swap = next(s for s, _t in self.fake.remote_inputs if "mv -f" in s)
+        temp = ".AndroidManifest.xml.deepqa"
+        self.assertIn("test ! -e %s && test ! -L %s || exit 94" % (temp, temp), swap)                   # a planted file or link of that name is refused
+        self.assertLess(swap.index("exit 94"), swap.index("set -C"))
+        self.assertLess(swap.index("set -C"), swap.index("cat > " + temp))                              # and the write itself is noclobber: it never follows a link
+        config = next(s for s, _t in self.fake.remote_inputs if "set -C" in s and "mv -f" not in s)
+        self.assertIn("test ! -e res/xml/deepqa_network_security_config.xml && test ! -L res/xml/deepqa_network_security_config.xml || exit 95", config)
+
+    def test_a_planted_temporary_name_stops_the_build_and_is_not_removed(self):
+        self.fake.remote_codes["mv -f"] = 94
+        code, out, err = self.main("build-android-debug", "--run", self.run_id, "--where", "lease:lease-one", "--cleartext-sandbox")
+        self.assertEqual(code, 4, out + err)
+        self.assertIn("exists already on the lease", err)
+        self.assertFalse([s for s in self.fake.ssh_scripts() if "gradlew assembleRelease" in s])
+        cleanups = [s for s in self.fake.ssh_scripts() if "rm -f -- res/xml/deepqa_network_security_config.xml" in s]
+        self.assertEqual(len(cleanups), 1)
+        self.assertNotIn(".AndroidManifest.xml.deepqa", cleanups[0].split("rm -f --")[1])                # only what this tool made is removed
+
+    def test_a_config_file_that_exists_on_the_lease_is_never_overwritten(self):
+        self.fake.remote_codes["set -C"] = 95
+        code, out, err = self.main("build-android-debug", "--run", self.run_id, "--where", "lease:lease-one", "--cleartext-sandbox")
+        self.assertEqual(code, 4, out + err)
+        self.assertIn("exists", err)
+        self.assertFalse([s for s in self.fake.ssh_scripts() if "gradlew assembleRelease" in s])
 
 
 class Parts(unittest.TestCase):
@@ -1222,7 +2153,7 @@ class RemoteFlutter(Base):
         build = next(script for script in scripts if "build apk" in script)
         self.assertIn("FLUTTER_SUPPRESS_ANALYTICS=true", build)
         self.assertIn("flutter --suppress-analytics build apk --debug", build)
-        probe = next(script for script in scripts if "--version" in script)
+        probe = next(script for script in scripts if "flutter --suppress-analytics --version" in script)      # not the preflight facts, which also ask `node --version`
         self.assertIn("FLUTTER_SUPPRESS_ANALYTICS=true", probe)
         self.assertIn("flutter --suppress-analytics --version --machine", probe)
         self.assertFalse([script for script in scripts if "--disable-analytics" in script])

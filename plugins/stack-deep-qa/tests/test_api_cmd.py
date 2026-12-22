@@ -13,6 +13,8 @@ from unittest import mock
 
 from helpers import *  # noqa: F401,F403
 import api_cmd
+import api_results
+import app_model
 import egress
 import ownership
 import paths
@@ -253,6 +255,201 @@ class Api(ApiBase):
         self.main(*self.st())
         self.assertTrue((self.run_dir / "api/schemathesis/2/invocation.json").is_file())
         self.assertEqual(json.loads(out)["out"], str(folder))
+
+    def run_writing(self, ndjson, *extra):
+        """A real Schemathesis run on the fake runner, which writes `ndjson` into the run's folder as the tool would. Returns
+        `(exit code, the JSON line printed, what went to standard error)`."""
+        def runner(argv, **kw):
+            if argv[:3] == ["docker", "image", "inspect"] or "--" not in argv:
+                return 0, "", ""
+            mounts = {w.split(":")[1]: w.split(":")[0] for w in argv if w.endswith((":ro", ":rw")) and w.count(":") == 2}
+            if ndjson is not None:
+                (Path(mounts["/out"]) / "ndjson-1764900000.ndjson").write_text(ndjson, encoding="utf-8")
+            return 0, "", ""
+
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(api_cmd, "RUNNER", runner), mock.patch("sys.stdout", out), mock.patch("sys.stderr", err), \
+                mock.patch.dict(os.environ, TOKENS):
+            rc = api_cmd.main(["--root", str(self.root), *self.st(*extra)])
+        return rc, json.loads(out.getvalue().strip().splitlines()[-1]), err.getvalue()
+
+    def test_a_schemathesis_run_prints_the_answer_tally_when_it_ends(self):
+        rc, printed, err = self.run_writing((PLUGIN / "tests/fixtures/schemathesis/events-rate-limited.ndjson").read_text())
+        self.assertEqual(rc, 0, err)
+        self.assertEqual((printed["answers"]["total"], printed["answers"]["rate_limited"]), (25, 8))
+        self.assertEqual(printed["coverage"], "reduced")
+        self.assertIn("429", err)                                       # the share is in the result, and said on standard error
+        self.assertNotIn("verdict", printed)                            # not a seeded replay
+        self.assertNotIn("counts_as_attempt", printed)
+
+    def test_a_clean_schemathesis_run_prints_full_coverage_and_no_warning(self):
+        rc, printed, err = self.run_writing((PLUGIN / "tests/fixtures/schemathesis/events.ndjson").read_text())
+        self.assertEqual((rc, printed["coverage"], printed["answers"]["rate_limited"], err), (0, "full", 0, ""))
+
+    @staticmethod
+    def answers_of(statuses, failing=False):
+        """One scenario of the demo notes API with one answer per status; the first fails `not_a_server_error` when `failing`."""
+        cases, checks, interactions = {}, {}, {}
+        for n, status in enumerate(statuses):
+            cid = "r%02d" % n
+            cases[cid] = {"value": {"method": "GET", "path": "/notes/{id}", "id": cid}, "is_probe": False}
+            checks[cid] = [{"name": "not_a_server_error", "status": "failure" if failing and n == 0 else "success"}]
+            interactions[cid] = {"request": {"method": "GET", "uri": "http://shop.example.test/notes/%d" % n},
+                                 "response": {"status_code": status}}
+        scenario = {"ScenarioFinished": {"phase": "fuzzing", "label": "GET /notes/{id}", "status": "failure" if failing else "success",
+                                         "recorder": {"label": "GET /notes/{id}", "cases": cases, "checks": checks,
+                                                      "interactions": interactions}}}
+        return json.dumps({"Initialize": {"seed": 42}}) + "\n" + json.dumps(scenario) + "\n"
+
+    def test_a_seeded_replay_under_rate_limiting_is_inconclusive_and_not_an_attempt(self):
+        rc, printed, err = self.run_writing(self.answers_of([200, 429, 429, 200, 429, 429, 200, 200, 200, 200]), "--seed", "42")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(printed["verdict"], "inconclusive: rate limited")
+        self.assertIs(printed["counts_as_attempt"], False)
+        self.assertEqual(printed["answers"]["rate_limited"], 4)
+        self.assertIn("429", err)
+
+    def test_a_seeded_replay_that_was_answered_counts_and_says_whether_it_failed_again(self):
+        rc, printed, err = self.run_writing(self.answers_of([200] * 10), "--seed", "42")
+        self.assertEqual((printed["verdict"], printed["counts_as_attempt"], printed["failure_recorded"], err),
+                         ("not reproduced", True, False, ""))
+        rc, printed, err = self.run_writing(self.answers_of([500] + [200] * 9, failing=True), "--seed", "42")
+        self.assertEqual((printed["verdict"], printed["counts_as_attempt"], printed["failure_recorded"]), ("reproduced", True, True))
+
+    def test_a_run_without_a_seed_is_no_replay_and_prints_no_verdict(self):
+        rc, printed, err = self.run_writing(self.answers_of([429] * 5 + [200] * 5))
+        self.assertNotIn("verdict", printed)
+        self.assertNotIn("counts_as_attempt", printed)
+        self.assertEqual(printed["coverage"], "reduced")
+
+    def test_a_schemathesis_run_records_the_json_document_it_ran_against(self):
+        rc, out = self.main(*self.st())
+        self.assertEqual(rc, 0, out)
+        folder = Path(json.loads(out)["out"])
+        self.assertEqual((folder / "openapi.json").read_bytes(), (self.root / "openapi.json").read_bytes())   # the reader's `declared_5xx` input
+        self.dry(*self.st())
+        self.assertEqual(sorted(p.name for p in self.run_dir.glob("api/schemathesis/*")), ["1"])    # a dry run creates no folder, copies nothing
+
+    def test_a_yaml_spec_or_one_served_by_the_target_is_not_recorded(self):
+        (self.root / "api.yaml").write_text("openapi: 3.0.3\ninfo: {title: t, version: '1'}\npaths: {}\n")
+        rc, out = self.main("schemathesis", "--run", RUN, "--service", "web", "--port", "3000", "--spec", "api.yaml")
+        self.assertEqual(rc, 0, out)
+        self.assertFalse((Path(json.loads(out)["out"]) / "openapi.json").exists())      # the reader says "not recorded": no guess
+        rc, out = self.main("schemathesis", "--run", RUN, "--service", "web", "--port", "3000", "--spec-path", "/openapi.json")
+        self.assertEqual(rc, 0, out)
+        self.assertFalse((Path(json.loads(out)["out"]) / "openapi.json").exists())
+
+    def test_a_seeded_replay_whose_report_holds_no_answer_is_inconclusive_and_not_an_attempt(self):      # T3 minor: the command line, not only the function
+        rc, printed, err = self.run_writing("", "--seed", "42")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual((printed["verdict"], printed["counts_as_attempt"], printed["failure_recorded"]),
+                         ("inconclusive: no answer recorded", False, False))
+        self.assertEqual(printed["answers"]["total"], 0)
+        self.assertEqual(printed["coverage"], "reduced")
+
+    def test_the_recorded_document_is_read_with_the_readers_byte_cap(self):
+        folder = self.run_dir / "api/schemathesis/9"
+        folder.mkdir(parents=True)
+        spec = self.root / "big.json"
+        spec.write_text(json.dumps({"openapi": "3.0.3", "paths": {}, "x-padding": "x" * 300}))
+        with mock.patch.object(api_cmd, "MAX_SPEC_BYTES", 100):                         # the file grew after the size check, as far as this function can tell
+            api_cmd._record_document(spec, folder)
+        self.assertFalse((folder / "openapi.json").exists())                            # over the cap: not recorded, and not read whole
+        api_cmd._record_document(spec, folder)
+        self.assertEqual((folder / "openapi.json").read_bytes(), spec.read_bytes())
+
+    def test_a_stale_openapi_json_is_replaced_by_this_runs_document_or_removed(self):
+        folder = self.run_dir / "api/schemathesis/9"
+        folder.mkdir(parents=True)
+        stale = folder / "openapi.json"
+        stale.write_text('{"paths": {"/old": {"get": {"responses": {"501": {}}}}}}')   # a document some other run used
+        spec = self.root / "now.json"
+        spec.write_text('{"openapi": "3.0.3", "paths": {}}')
+        api_cmd._record_document(spec, folder)
+        self.assertEqual(stale.read_text(), spec.read_text())
+        (self.root / "now.yaml").write_text("openapi: 3.0.3\npaths: {}\n")
+        api_cmd._record_document(self.root / "now.yaml", folder)                        # a YAML spec is not recorded: the old copy may not stand in for it
+        self.assertFalse(stale.exists())
+        stale.write_text("{}")
+        api_cmd._record_document(None, folder)                                          # a schema the target serves (--spec-path)
+        self.assertFalse(stale.exists())
+        (folder / "elsewhere.json").write_text("{}")
+        stale.symlink_to(folder / "elsewhere.json")
+        api_cmd._record_document(spec, folder)                                          # a link is replaced by a file, never written through
+        self.assertFalse(stale.is_symlink())
+        self.assertEqual((folder / "elsewhere.json").read_text(), "{}")
+        self.assertEqual(stale.read_text(), spec.read_text())
+
+    def write_draft(self, name="drafted.json", **options):
+        """A skeleton drafted from the demo notes model, as a spec file of the project."""
+        model = json.loads((PLUGIN / "tests/fixtures/app-model/notes-model.json").read_text())
+        document, _counts = app_model.draft_openapi(model, **options)
+        (self.root / name).write_text(json.dumps(document))
+        return name
+
+    def invocation_of(self, number=1):
+        return json.loads((self.run_dir / "api/schemathesis" / str(number) / "invocation.json").read_text())
+
+    def test_api_cmd_writes_spec_kind_drafted_to_invocation_json_and_the_results_summary_and_evidence_say_so(self):
+        name = self.write_draft(secure_all=True)
+        events = (PLUGIN / "tests/fixtures/schemathesis/events-rate-limited.ndjson").read_text()
+        rc, printed, err = self.run_writing(events, "--spec", name)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(printed["spec"], "drafted")                                     # the run's own line says it, beside the tally
+        self.assertEqual(printed["answers"]["total"], 25)
+        info = self.invocation_of()
+        self.assertEqual((info["spec_kind"], info["spec"]), ("drafted", name))
+        folder = self.run_dir / "api/schemathesis/1"
+        self.assertEqual(json.loads((folder / "openapi.json").read_text())["x-deep-qa-draft"], True)       # the document the results read is the draft
+        out = api_results.candidates("schemathesis", folder, run_dir=self.run_dir)
+        self.assertEqual((out["spec"], out["declared_5xx"], out["openapi_document"]), ("drafted", 0, "read"))
+        self.assertTrue(out["candidates"])
+        for candidate in out["candidates"]:
+            evidence = json.loads((self.run_dir / candidate["evidence"][0]).read_text())
+            self.assertEqual((candidate["invocation"]["spec_kind"], evidence["spec"], evidence["note"]),
+                             ("drafted", "drafted", "responses are not checked: no schemas"))
+        rc, printed, err = self.run_writing(None, "--spec", name)                        # even a run that recorded no answer says so
+        self.assertEqual((rc, printed["spec"], "answers" in printed), (0, "drafted", False))
+        rc, printed, err = self.run_writing(events)                                      # a real spec: no label anywhere
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("spec", printed)
+        self.assertNotIn("spec_kind", self.invocation_of(3))
+
+    def test_only_a_json_document_with_the_marker_at_its_top_level_is_drafted(self):
+        name = self.write_draft()
+        self.assertTrue(api_cmd.is_drafted(self.root / name))
+        (self.root / "yaml.yaml").write_text("x-deep-qa-draft: true\n")
+        (self.root / "nested.json").write_text('{"paths": {"x-deep-qa-draft": true}}')
+        (self.root / "string.json").write_text('{"x-deep-qa-draft": "true"}')
+        (self.root / "list.json").write_text("[]")
+        (self.root / "broken.json").write_text("{")
+        for other in ("yaml.yaml", "nested.json", "string.json", "list.json", "broken.json", "openapi.json", "missing.json"):
+            self.assertFalse(api_cmd.is_drafted(self.root / other), other)
+        self.assertFalse(api_cmd.is_drafted(None))
+        with mock.patch.object(api_cmd, "MAX_SPEC_BYTES", 20):                           # over the reader's byte cap: not read, so not recognised
+            self.assertFalse(api_cmd.is_drafted(self.root / name))
+
+    def test_cats_refuses_a_drafted_spec_with_exit_4_and_the_reason(self):
+        name = self.write_draft()
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err):
+            for extra in ((), ("--dry-run",)):                                           # a dry run refuses too: there is nothing to show
+                rc, out = self.main("cats", "--run", RUN, "--service", "web", "--port", "3000", "--spec", name, *extra)
+                self.assertEqual((rc, out), (4, ""), extra)
+        self.assertIn("CATS needs response schemas: a drafted skeleton has none", err.getvalue())
+        self.assertEqual(self.seen, [])                                                  # no docker command, no image check
+        self.assertFalse((self.run_dir / "api/cats").exists())                           # no folder was made
+        argv = self.dry("cats", "--run", RUN, "--service", "web", "--port", "3000", "--spec", "openapi.json")   # a real spec still goes on
+        self.assertIn("/tools/cats/cats", " ".join(argv))
+        rc, _out, _err = self.run_writing(None, "--spec", name)                          # Schemathesis runs on the same draft, labelled
+        self.assertEqual(rc, 0)
+
+    def test_a_run_that_wrote_no_ndjson_prints_no_tally(self):
+        rc, printed, err = self.run_writing(None)
+        self.assertEqual((rc, err), (0, ""))
+        self.assertNotIn("answers", printed)                            # nothing was read, so nothing is claimed
+        rc, printed, err = self.run_writing("")                         # a report that holds no answer is not a full one
+        self.assertEqual((printed["answers"]["total"], printed["coverage"]), (0, "reduced"))
 
     def test_invocation_spec_replays_to_the_same_file(self):                   # T10-c5
         outside = make_project(self, {"elsewhere/openapi.json": (API / "openapi.json").read_text()})
@@ -752,13 +949,20 @@ class Api(ApiBase):
     def test_hurl_cannot_redefine_the_base_or_use_other_methods(self):        # ruling M09
         for text in ("GET {{base_url}}/x\n[Options]\nvariable: base_url=http://evil.example.com\nHTTP 200\n",
                      "GET {{base_url}}/x\nHTTP 200\n[Captures]\nbase_url: header \"Location\"\n",
-                     "TRACE {{base_url}}/x\nHTTP 200\n", "CONNECT {{base_url}}/x\nHTTP 200\n",
+                     "CONNECT {{base_url}}/x\nHTTP 200\n",
                      "GET {{base_url}}/x\n--location\nHTTP 200\n", "GET {{base_url}}/x\r\nGET http://e.example.com/\r\n",
                      "GET {{base_url}}/x\rGET http://e.example.com/\nHTTP 200\n", "# only a comment\n", "",
                      "GET {{base_url}}/x\n\x00\nHTTP 200\n"):
             with self.assertRaises(api_cmd.Refused, msg=text):
                 api_cmd.check_hurl(text)
         self.assertEqual(api_cmd.check_hurl("GET {{base_url}}/x\r\nHTTP 200\r\n[Captures]\ntoken: jsonpath \"$.t\"\n"), "observe")
+
+    def test_hurl_allows_trace_as_a_mutate_method_and_still_refuses_connect(self):      # M09 relaxed for TRACE only (plan 6, task 11)
+        self.assertEqual(api_cmd.check_hurl("TRACE {{base_url}}/x\nHTTP *\n"), "mutate")       # not a read: the guard class follows
+        self.assertEqual(api_cmd.check_hurl("GET {{base_url}}/x\nHTTP *\n\nTRACE {{base_url}}/y\nHTTP *\n"), "mutate")
+        for method in ("CONNECT", "trace", "FETCH", "TRACK"):
+            with self.assertRaises(api_cmd.Refused, msg=method):
+                api_cmd.check_hurl("%s {{base_url}}/x\nHTTP *\n" % method)
 
     def test_hurl_request_headers_hold_references_not_credentials(self):      # ruling F05
         self.assertEqual(api_cmd.check_hurl("GET {{base_url}}/x\nAuthorization: Bearer {{token}}\nAccept: */*\nHTTP 200\n"),

@@ -1,0 +1,138 @@
+{
+  "schema": "deep-qa/app-model@1",
+  "nodes": {
+    "api:ANY:/api/legacy": {
+      "kind": "operation",
+      "surface": "api",
+      "path": "/api/legacy",
+      "source": "static",
+      "roles": [],
+      "risk": [],
+      "seen": null,
+      "where": "pages/api/legacy.ts:1",
+      "method": "ANY"
+    },
+    "api:DELETE:/api/notes/{id}": {
+      "kind": "operation",
+      "surface": "api",
+      "path": "/api/notes/{id}",
+      "source": "static",
+      "roles": [],
+      "risk": [
+        "data"
+      ],
+      "seen": null,
+      "where": "src/app/api/notes/[id]/route.ts:20",
+      "method": "DELETE"
+    },
+    "api:GET:/api/health": {
+      "kind": "operation",
+      "surface": "api",
+      "path": "/api/health",
+      "source": "static",
+      "roles": [],
+      "risk": [],
+      "seen": null,
+      "where": "src/app/api/health/route.ts:2",
+      "method": "GET"
+    },
+    "api:GET:/api/me": {
+      "kind": "operation",
+      "surface": "api",
+      "path": "/api/me",
+      "source": "dynamic",
+      "roles": [
+        "alice"
+      ],
+      "risk": [],
+      "seen": "2026-12-20T09:00:00Z",
+      "where": null,
+      "method": "GET"
+    },
+    "api:GET:/api/notes": {
+      "kind": "operation",
+      "surface": "api",
+      "path": "/api/notes",
+      "source": "static",
+      "roles": [],
+      "risk": [],
+      "seen": null,
+      "where": "src/app/api/notes/route.ts:4",
+      "method": "GET"
+    },
+    "api:GET:/api/notes/{id}": {
+      "kind": "operation",
+      "surface": "api",
+      "path": "/api/notes/{id}",
+      "source": "static",
+      "roles": [],
+      "risk": [],
+      "seen": null,
+      "where": "src/app/api/notes/[id]/route.ts:4",
+      "method": "GET"
+    },
+    "api:PATCH:/api/notes/{id}": {
+      "kind": "operation",
+      "surface": "api",
+      "path": "/api/notes/{id}",
+      "source": "static",
+      "roles": [],
+      "risk": [
+        "data"
+      ],
+      "seen": null,
+      "where": "src/app/api/notes/[id]/route.ts:12",
+      "method": "PATCH"
+    },
+    "api:POST:/api/notes": {
+      "kind": "operation",
+      "surface": "api",
+      "path": "/api/notes",
+      "source": "static",
+      "roles": [],
+      "risk": [
+        "data"
+      ],
+      "seen": null,
+      "where": "src/app/api/notes/route.ts:9",
+      "method": "POST"
+    },
+    "api:POST:/api/notes/{id}/share": {
+      "kind": "operation",
+      "surface": "api",
+      "path": "/api/notes/{id}/share",
+      "source": "dynamic",
+      "roles": [
+        "alice"
+      ],
+      "risk": [
+        "data"
+      ],
+      "seen": "2026-12-20T09:01:00Z",
+      "where": null,
+      "method": "POST"
+    },
+    "mcp:ANY:/tools/echo": {
+      "kind": "operation",
+      "surface": "mcp",
+      "path": "/tools/echo",
+      "source": "dynamic",
+      "roles": [],
+      "risk": [],
+      "seen": "2026-12-20T09:02:00Z",
+      "where": null,
+      "method": "ANY"
+    },
+    "web:/notes": {
+      "kind": "page",
+      "surface": "web",
+      "path": "/notes",
+      "source": "static",
+      "roles": [],
+      "risk": [],
+      "seen": null,
+      "where": "src/app/notes/page.tsx:1"
+    }
+  },
+  "edges": []
+}

@@ -5,6 +5,7 @@ calls MobSF or opens a socket."""
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -1092,6 +1093,121 @@ class Mobsf(Base):
             if not name.endswith("ledger.jsonl"):
                 self.assertNotIn(DEMO_PASS, body, name)
                 self.assertNotIn(FAKE, body, name)
+
+    OWN_SHA = hashlib.sha256(b"PK-apk-bytes").hexdigest()                                              # the demo APK of this project
+
+    def cleartext_report(self):
+        """The demo report with the findings of a cleartext config: the app's own `usesCleartextTraffic` rule (the patch never writes that attribute) and the
+        two rows the patch itself causes: the app has a network security config, and its domain-config permits clear text to a loopback host."""
+        report = json.loads(read("mobsf/report.json"))
+        report["manifest_analysis"]["manifest_findings"].append(
+            {"rule": "clear_text_traffic", "title": "Clear text traffic is Enabled For App [android:usesCleartextTraffic=true]", "severity": "high",
+             "description": "The app intends to use cleartext network traffic.", "name": "App", "component": ["App"]})
+        report["manifest_analysis"]["manifest_findings"].append(
+            {"rule": "has_network_security", "title": "Network Security configuration [android:networkSecurityConfig=@xml/deepqa_network_security_config]",
+             "severity": "info", "description": "The app has a network security configuration.", "name": "App", "component": ["App"]})
+        report["network_security"]["network_findings"].append(
+            {"scope": ["127.0.0.1"], "severity": "high", "description": "Domain config is configured to permit clear text traffic to these domains."})
+        return report
+
+    def scanned_and_built(self, build_sha=None, patches=("cleartext-loopback",), report=None):
+        """One MobSF run over `app/demo.apk`, then the `build.json` that a patched build left in the run."""
+        self.assertEqual(self.run_mobsf(api=Api(report=json.dumps(report or self.cleartext_report()).encode()))[0], 0, self.stderr.getvalue())
+        (self.run_dir / "mobile").mkdir(exist_ok=True)
+        (self.run_dir / "mobile/build.json").write_text(json.dumps({"schema": "deep-qa/build@1", "test_patches": list(patches), "sha256": build_sha or self.OWN_SHA}), encoding="utf-8")
+        found = static_import.candidates(self.run_dir)
+        return found, {c["rule_id"]: c for c in found["candidates"]}
+
+    def test_mobsf_records_the_sha256_of_the_file_it_scanned_in_the_evidence(self):
+        self.assertEqual(self.run_mobsf()[0], 0, self.stderr.getvalue())
+        document = json.loads((self.run_dir / "evidence/security/mobsf/mobsf.json").read_text())
+        self.assertEqual(document["scanned_sha256"], self.OWN_SHA)                                      # computed here from the staged file, not taken from MobSF's report
+
+    def test_static_candidates_for_a_patched_build_mark_only_the_rows_the_patch_causes_as_info(self):
+        self.assertEqual(self.run_mobsf(api=Api(report=json.dumps(self.cleartext_report()).encode()))[0], 0)
+        before = static_import.candidates(self.run_dir)["candidates"]
+        plain = {c["rule_id"]: c for c in before}
+        self.assertEqual(plain["manifest_analysis.clear_text_traffic"]["severity"], "high")               # a build with no patch: as it was
+        self.assertNotIn("test_patches", static_import.candidates(self.run_dir))
+        found, patched = self.scanned_and_built()
+        self.assertEqual(found["test_patches"], ["cleartext-loopback"])
+        own = patched["manifest_analysis.has_network_security"]
+        self.assertEqual(own["severity"], "info")
+        self.assertTrue(own["title"].startswith("Introduced by the test build (cleartext-loopback):"), own["title"])
+        self.assertTrue(own["actual"].startswith("Introduced by the test build (cleartext-loopback):"), own["actual"])
+        self.assertEqual((own["id"], own["signature"]), (plain["manifest_analysis.has_network_security"]["id"], plain["manifest_analysis.has_network_security"]["signature"]))   # the same finding, the same id
+        network = [c for c in found["candidates"] if c["rule_id"] == "network_security.127.0.0.1" and "clear text" in c["actual"]]
+        self.assertEqual([c["severity"] for c in network], ["info"])                                  # the patch's own domain-config row
+        for other in ("manifest_analysis.clear_text_traffic", "manifest_analysis.app_is_debuggable", "network_security.*"):      # what the patch did not cause keeps its severity
+            self.assertEqual(patched[other]["severity"], plain[other]["severity"], other)
+        self.assertEqual(sorted(c["id"] for c in found["candidates"]), sorted(c["id"] for c in before))        # the same findings, no more and no fewer
+        for candidate in found["candidates"]:                                                          # still valid candidates
+            self.assertIn(candidate["severity"], ("info", "low", "medium", "high", "critical"))
+
+    def test_an_owner_uses_cleartext_traffic_attribute_keeps_its_severity_after_a_patched_build(self):
+        _found, patched = self.scanned_and_built()
+        rule = patched["manifest_analysis.clear_text_traffic"]
+        self.assertEqual(rule["severity"], "high")                                                     # the patch never writes this attribute: it is the owner's
+        self.assertNotIn("Introduced by the test build", rule["title"] + rule["actual"])
+
+    def test_a_cleartext_row_of_a_host_the_patch_did_not_allow_keeps_its_severity(self):
+        report = self.cleartext_report()
+        report["network_security"]["network_findings"] += [
+            {"scope": ["shop.example.test"], "severity": "high", "description": "Domain config is configured to permit clear text traffic to these domains."},
+            {"scope": ["*"], "severity": "high", "description": "Base config is configured to permit clear text traffic to all domains."}]
+        _found, patched = self.scanned_and_built(report=report)
+        self.assertEqual(patched["network_security.shop.example.test"]["severity"], "high")
+        self.assertNotIn("Introduced by the test build", patched["network_security.*"]["title"])         # a base config that permits every host is the owner's
+
+    def test_a_mobsfscan_cleartext_candidate_keeps_its_severity_after_a_patched_build(self):
+        """mobsfscan reads the owner's source folder, where the patch never was: no row of it is ever the patch's."""
+        for rule in ("android_manifest_cleartext", "android_clear_text_traffic", "manifest_analysis.has_network_security", "network_security.127.0.0.1"):
+            candidate = {"tool": "mobsfscan", "rule_id": rule, "severity": "high", "title": "Clear text traffic", "actual": "permit clear text traffic to these domains"}
+            self.assertFalse(static_import._caused_by_cleartext_patch(candidate), rule)
+        for rule in ("manifest_analysis.clear_text_traffic", "manifest_analysis.cleartext_traffic", "network_security.*", "network_security.shop.example.test", "network_security.0.0.0.0",
+                     "network_security.127.0.0.1.evil.test", "code_analysis.android_logging"):
+            candidate = {"tool": "mobsf", "rule_id": rule, "severity": "high", "title": "t", "actual": "permit clear text traffic to these domains [android:usesCleartextTraffic=true]"}
+            self.assertFalse(static_import._caused_by_cleartext_patch(candidate), rule)
+        for rule in ("manifest_analysis.has_network_security", "network_security.127.0.0.1", "network_security.localhost", "network_security.::1"):
+            candidate = {"tool": "mobsf", "rule_id": rule, "severity": "high", "title": "t", "actual": "permit clear text traffic to these domains"}
+            self.assertTrue(static_import._caused_by_cleartext_patch(candidate), rule)
+
+    def test_the_downgrade_needs_the_scanned_apk_to_be_the_one_the_patched_build_made(self):
+        other = hashlib.sha256(b"the owner's release apk").hexdigest()
+        found, patched = self.scanned_and_built(build_sha=other)                                       # build.json is of another file than the scanned one
+        self.assertNotIn("test_patches", found)
+        for rule in ("manifest_analysis.clear_text_traffic", "manifest_analysis.has_network_security", "network_security.127.0.0.1"):
+            self.assertNotIn("Introduced by the test build", patched[rule]["title"] + patched[rule]["actual"], rule)     # all keep what MobSF said, with no note
+        self.assertEqual(patched["manifest_analysis.clear_text_traffic"]["severity"], "high")
+        self.assertEqual([c["severity"] for c in found["candidates"] if c["rule_id"] == "network_security.127.0.0.1"], ["high"])
+
+    def test_a_report_with_no_scanned_sha_is_never_downgraded(self):
+        self.assertEqual(self.run_mobsf(api=Api(report=json.dumps(self.cleartext_report()).encode()))[0], 0)
+        path = self.run_dir / "evidence/security/mobsf/mobsf.json"
+        document = json.loads(path.read_text())
+        document.pop("scanned_sha256")
+        path.write_text(json.dumps(document))
+        (self.run_dir / "mobile").mkdir(exist_ok=True)
+        (self.run_dir / "mobile/build.json").write_text(json.dumps({"test_patches": ["cleartext-loopback"], "sha256": self.OWN_SHA}), encoding="utf-8")
+        found = static_import.candidates(self.run_dir)
+        self.assertNotIn("test_patches", found)
+        self.assertEqual([c["severity"] for c in found["candidates"] if c["rule_id"] == "network_security.127.0.0.1"], ["high"])
+
+    def test_a_build_json_that_is_not_ours_changes_no_severity(self):
+        self.assertEqual(self.run_mobsf(api=Api(report=json.dumps(self.cleartext_report()).encode()))[0], 0)
+        mobile = self.run_dir / "mobile"
+        mobile.mkdir(exist_ok=True)
+        good = {"test_patches": ["cleartext-loopback"], "sha256": self.OWN_SHA}
+        for text in ("not json", "[1]", json.dumps({"test_patches": "cleartext-loopback", "sha256": self.OWN_SHA}), json.dumps({"test_patches": ["other-patch", 7], "sha256": self.OWN_SHA}),
+                     json.dumps({"test_patches": [], "sha256": self.OWN_SHA}), json.dumps(dict(good, sha256=None)), json.dumps(dict(good, sha256="ABC")), json.dumps({"test_patches": good["test_patches"]}),
+                     "x" * (static_import.LIMITS["file_bytes"] + 1)):
+            (mobile / "build.json").write_text(text, encoding="utf-8")
+            found = static_import.candidates(self.run_dir)
+            self.assertEqual({c["rule_id"]: c["severity"] for c in found["candidates"]}["network_security.127.0.0.1"], "high", text[:30])
+            self.assertNotIn("test_patches", found)
+        (mobile / "build.json").unlink()
+        os.symlink(str(self.root / "main.py"), str(mobile / "build.json"))                              # a link is never read
+        self.assertNotIn("test_patches", static_import.candidates(self.run_dir))
 
     def test_the_schema_the_reader_checks_is_the_one_the_writer_writes(self):
         self.assertEqual(static_import.MOBSF_SCHEMA, static_scan.MOBSF_SCHEMA)

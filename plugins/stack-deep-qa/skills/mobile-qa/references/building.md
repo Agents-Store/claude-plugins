@@ -11,6 +11,8 @@ RUN=<run id>
 python3 skills/mobile-qa/scripts/build_app.py preflight --run "$RUN"
 python3 skills/mobile-qa/scripts/build_app.py build-android-debug --run "$RUN"
 python3 skills/mobile-qa/scripts/build_app.py build-android-debug --run "$RUN" --where lease:LEASE_ID
+python3 skills/mobile-qa/scripts/build_app.py build-android-debug --run "$RUN" --build-var EXPO_PUBLIC_API_URL=http://127.0.0.1:8080
+python3 skills/mobile-qa/scripts/build_app.py build-android-debug --run "$RUN" --cleartext-sandbox
 python3 skills/mobile-qa/scripts/build_app.py build-android-debug --run "$RUN" --apk path/inside/the/project/app-debug.apk
 ```
 
@@ -24,11 +26,11 @@ app. Anything else exits 4 and writes nothing.
 
 ```json
 {"schema": "deep-qa/build@1", "apk": "mobile/app.apk", "sha256": "...", "package": "com.example.shop", "framework": "expo",
- "where": "local", "dirty": false, "sdk": "pinned", "jdk": "pinned", "node": "user", "variant": "release", "warnings": []}
+ "where": "local", "dirty": false, "sdk": "pinned", "jdk": "pinned", "node": "user", "variant": "release", "manager": "npm", "warnings": []}
 ```
 
 `where` is `local`, `lease:<id>` or `supplied` (`--apk`). `dirty` is true when `git status --porcelain` lists anything but `.deep-qa`: the build is of
-`git archive HEAD`, so uncommitted changes are not in it. `sdk`, `jdk` and `node` (only when a Node step ran) are each `user` or `pinned`, never a path. `variant` is `release` for Expo and React Native and `debug` for the others (an APK given with `--apk` has none). Flutter adds `flutter_version`. `warnings` holds
+`git archive HEAD`, so uncommitted changes are not in it. `sdk`, `jdk` and `node` (only when a Node step ran) are each `user` or `pinned`, never a path. `build_vars` (only when `--build-var` was used) lists the names of the public build variables, never their values. `test_patches` (only when `--cleartext-sandbox` was used) is `["cleartext-loopback"]`. `manager` (Expo and React Native only) is the name of the package manager that installed the app's packages: `npm`, `pnpm` or `yarn`; for pnpm and yarn `manager_version` is the pinned version used and `manager_why` is `project-pin` (the project's own `packageManager` major is pinned and was used) or `fallback` (the newest pin that reads the lockfile and runs on the Node in use); `node_version` is the Node the build used, read where it runs (`node --version`: the Node on `PATH` locally, the lease's or the Mac's own there), left out when it could not be read; never a path. `variant` is `release` for Expo and React Native and `debug` for the others (an APK given with `--apk` has none). Flutter adds `flutter_version`. `warnings` holds
 the preflight's warnings and the Gradle wrapper warning. No host, address, login or path of a lease is ever written.
 
 ## The copy, and what runs in it
@@ -39,10 +41,37 @@ removed from it before any step, and the folder is removed afterwards, on a fail
 
 | Framework (from `detect.py --write`) | Steps, in the copy |
 |---|---|
-| `expo` | `npm ci --ignore-scripts`, `node_modules/.bin/expo prebuild --platform android --no-install` (the project's own `expo`, never `npx`), `./gradlew assembleRelease` in `android/` |
-| `react-native` | `npm ci --ignore-scripts`, `./gradlew assembleRelease` in `android/` |
+| `expo` | the `install` step (below), `node_modules/.bin/expo prebuild --platform android --no-install` (the project's own `expo`, never `npx`), `./gradlew assembleRelease` in `android/` |
+| `react-native` | the `install` step (below), `./gradlew assembleRelease` in `android/` |
 | `flutter` | `flutter --suppress-analytics build apk --debug`, with the `flutter` on `PATH` (not pinned; its version is recorded) |
 | native Android | `./gradlew assembleDebug` where the project's `gradlew` is |
+
+### The install step: the project's own lockfile and package manager
+
+The packages of an Expo or React Native app are installed from the lockfile that the commit holds, with the manager that wrote it. The plugin **never makes a lockfile at build time**: a lockfile made
+here would build other versions than the ones the owner tested. The manager is found from the project's folder up to the project root (a workspace keeps one lockfile at its root), the nearest folder
+that holds a lockfile deciding:
+
+| Lockfile (in the commit) | Manager | The `install` step (name `install`, 20 minutes) |
+|---|---|---|
+| `pnpm-lock.yaml` | pinned pnpm (the project's major, else the newest) | `pnpm install --frozen-lockfile --ignore-scripts --store-dir <scratch>/pnpm-store` |
+| `yarn.lock` whose first lines say `# yarn lockfile v1` | pinned yarn classic | `yarn install --frozen-lockfile --ignore-scripts --non-interactive --cache-folder <scratch>/yarn-cache` |
+| `package-lock.json` or `npm-shrinkwrap.json` | npm (comes with Node) | `npm ci --ignore-scripts` |
+
+The step runs in the folder that holds the lockfile; the `expo prebuild` and Gradle steps keep the project's folder. The store and the cache are in the scratch folder, which is removed afterwards, on a
+failure too (on a lease and on a Mac, a folder `~/deepqa-build-<run>-pm` beside the copy, removed with it).
+
+- **No lockfile** exits 4: "no lockfile in the commit that is built: commit one (the plugin never makes one: it would build other versions than yours)". Nothing is installed or made.
+- **yarn Berry** (a `yarn.lock` with a `__metadata:` line) exits 4: "yarn Berry is not supported: build the APK yourself and pass --apk" (on the Mac: "...build the simulator app yourself"). Only yarn classic is pinned.
+- **Two lockfiles in one folder** exit 4 unless the project's `packageManager` field of `package.json` names one of the two managers. The field is read, never run. A field that names another manager than
+  the lockfile's is a `WARN` row naming both; the lockfile decides.
+- **The managers are pinned tools** (`provision.py install --tool pnpm-10`, `--tool pnpm-11`, `--tool yarn`; one pnpm is pinned per supported major, because a frozen install with another major can stop on a lockfile settings mismatch; both read lockfile version `9.0`, which pnpm 12 reads too; there is no unversioned `pnpm` tool name). They are installed
+  like every npm tool, `lease.py prepare` installs them on a lease and on a Mac, and their `node_modules/.bin` is put first on `PATH` for the build steps (not for `git` or `aapt2`). Nothing is fetched at build time: no `corepack`, no `npx`; pnpm
+  is told not to download the version `packageManager` names (pnpm 11: `pnpm_config_pm_on_fail=ignore`; pnpm 10: `manage-package-manager-versions` and `package-manager-strict` off, as `npm_config_*` and `pnpm_config_*` variables) and yarn is told not to stop on it (`SKIP_YARN_COREPACK_CHECK=1`), for the install step only.
+- **Which pnpm.** `packageManager` names `pnpm@<M>.…` and major M is pinned: that pin (`manager_why` `project-pin`); another minor or patch is a `WARN` row, not a stop. It names another major, another manager or nothing: the newest pinned major whose `reads` covers the lockfile's `lockfileVersion` and whose `node_min` (the minimum Node its version declares, in the lock entry) the Node in use meets (`fallback`), with a `WARN` row naming both versions when a field was there, or when the Node made the newest pin give way (pnpm 11 needs Node >= 22.13, pnpm 10 >= 18.12). A project's own pinned major that the Node is too old for is a `FAIL` row naming both versions, exit 4: it is not swapped for another. A Node that no pin that reads the lockfile runs on is the same `FAIL`. A Node whose version cannot be read is not held against any pin. No pinned major reads the lockfile: exit 4, the row names the lockfile's version and what each pin reads.
+- **Preflight rows** (`package manager`): `FAIL` for a refusal above; `FAIL` when the chosen pin is not installed (the row names its own command, for example `provision.py install --tool pnpm-10`); `FAIL` when a pnpm lockfile is a
+  `lockfileVersion` no pinned pnpm reads (the row names both versions); `WARN` when `packageManager` names a version other than the pin of its major, or a major that is not pinned (nothing is fetched to match it).
+- pnpm's `node_modules/react-native` is a link into `node_modules/.pnpm`: the version catalogue is read through it, and a link that leaves the copy of the project is not read.
 
 **Expo and React Native are built as `release`.** A Debug build of these two asks a Metro server for its JavaScript, and nothing serves one to an emulator on a rented machine: it shows the red "No script URL provided"
 screen that an iOS Debug build showed on the Mac. The release variant embeds the bundle. It is signed with the project's debug keystore, because the default templates of both frameworks give `release` the debug
@@ -60,7 +89,7 @@ preflight only checks that `cmdline-tools/latest/bin/sdkmanager` exists. The APK
 Flutter's telemetry is switched off for the run only: every Flutter call gets `--suppress-analytics` (the version probe too) and every Flutter step gets
 `FLUTTER_SUPPRESS_ANALYTICS=true`, locally and on a lease. The persistent `flutter --disable-analytics` is never used, because it writes the user's own settings.
 
-The time limits are this plugin's: `npm ci` 20 minutes, the prebuild 10, Gradle or Flutter 60. A step past its limit is stopped with its own process
+The time limits are this plugin's: the install step (`npm ci`, `pnpm install` or `yarn install`) 20 minutes, the prebuild 10, Gradle or Flutter 60. A step past its limit is stopped with its own process
 group and nothing else, and the command exits 124. The clock decides, not the exit code: a step that ran its whole limit timed out (on a lease, `timeout -k` may
 end it with 137 after the limit, which is still a timeout); a step that dies by a signal before its limit (137 from an out-of-memory kill, or any other 128+n) is
 exit 4, "killed (out of memory or stopped)", with the step's name. The preflight wants 10 GiB free on the filesystem of the build folder (TOOLS names no figure).
@@ -70,7 +99,46 @@ exit 4, "killed (out of memory or stopped)", with the step's name. The preflight
 A step sees `PATH`, `HOME`, `LANG`, `LC_ALL`, `TMPDIR`, `JAVA_HOME`, `ANDROID_HOME`, `ANDROID_SDK_ROOT` and `GRADLE_USER_HOME` (those that are set) and `CI=1`,
 `EXPO_NO_TELEMETRY=1`, `DO_NOT_TRACK=1`, `GRADLE_OPTS=-Dorg.gradle.daemon=false` and the Gradle property above. Nothing else: no `SCW_*`, no
 `DEEP_QA_*`, no token of the user's shell. A debug build that needs a secret (a signing key, a registry token) is therefore built by the user and
-passed in with `--apk`.
+passed in with `--apk`. The one addition is the public build variables below, and only in the steps that bundle.
+
+## Public build variables: `--build-var NAME=VALUE`
+
+An Expo or React Native app reads its server address at build time from an `EXPO_PUBLIC_*` variable (`EXPO_PUBLIC_API_URL`), which the bundler writes into the JavaScript that ships. The sandbox's port changes
+from one run to the next, so the build needs a way to be given the address without a commit to the app's repository. `--build-var` (repeatable; `build-android-debug` and `build-ios-simulator`) is that way, with limits
+that keep it from becoming a second environment:
+
+- **The name** is `EXPO_PUBLIC_` and 1 to 60 capitals, digits or underscores, and holds none of `SECRET`, `TOKEN`, `PASSWORD`, `PRIVATE` or `KEY`. Any other name is exit 2. The prefix is the one Expo inlines into the bundle that
+  every user of the app receives, so a secret in such a variable is a leak by definition, and a variable of any other name (`NODE_OPTIONS`, `PATH`) would change how the build runs. The same name twice is exit 2.
+- **The value** is 1 to 300 characters of letters, digits and `: / . _ ? = & % @ + , ; ~ -`, and is not shaped like a live credential (`secrets_scrub.production_shaped`, the test that `remote.py secrets` uses); anything else is exit 2.
+  The value is never repeated in a message, a ledger note or `build.json`.
+- **A URL value must be a backend of the scope.** A value that starts with `http://`, `https://`, `ws://` or `wss://` (any other `scheme://` is refused too) must have a scheme, host and port that the `backends` of the scope's
+  app target list (`ws` counts as `http` and `wss` as `https`), the way `traffic_cmd.py` reads them; otherwise exit 4: "the variable points outside the scope's backends: the app would talk to a host this run may not
+  touch". The reason is the one of the whole plugin: a build must not teach the app a host that this run is not allowed to touch. A URL with a login in it (`http://user@host`) is exit 2. A value holds **one** origin: a `://` anywhere after the scheme (and anywhere at all in a value that does not start with a scheme, such as `x,http://other.test/`) (`http://127.0.0.1:8080/a,http://other.test/`, `http://127.0.0.1:8080?u=http://other.test`) is exit 2, because the app could split the value and talk to the second host. Only URLs are checked: a value that is a bare
+  host name is not, so name no host that way.
+- **Where they go.** The variables join the environment of the bundling steps only: `expo prebuild` and Gradle on Android (a React Native app's JavaScript is bundled inside Gradle), `expo prebuild` and `xcodebuild` on the
+  Mac, locally and on a lease. The `install` step, which runs the project's packages, never sees them, and the environment stays an allow-list: the given names are the only additions. On a lease and on a Mac each is one
+  shell word (`shlex.quote`), so a value with `&` or `;` is passed whole. Flutter and a native project read no `EXPO_PUBLIC_*` variable: `--build-var` for one is exit 4.
+- **`--apk`** skips the build, so `--apk` with `--build-var` is exit 2.
+- **`build.json`** (and `ios-build.json`) gets `"build_vars": ["EXPO_PUBLIC_API_URL"]`: the sorted names. The values are not recorded. Without the option nothing changes.
+- **What it does not cover.** The variables are read at build time: a native module that reads `EXPO_PUBLIC_*` only at run time is not reached. An app that builds its address from something else (a setting, a flow that types it) does not need the option.
+
+## A test patch: `--cleartext-sandbox`
+
+The sandbox speaks plain HTTP on a loopback address, and Android 9 (API 28) and later refuse cleartext HTTP unless the app's network security config allows it. An app whose own config does not is not built
+for the sandbox, and the owner's repository is not where this tool edits. `--cleartext-sandbox` (`build-android-debug` only; there is none on iOS, see [ios-mac.md](ios-mac.md)) makes the exception in the
+**scratch copy** that is built, with `manifest_patch.py`, after `expo prebuild` (or right after the copy for React Native, Flutter and native projects) and right before Gradle (or `flutter build apk`):
+
+- it needs a loopback backend: the loopback hosts (`127.x.y.z`, `::1`, `localhost`) among the `backends` of the app target in the scope. None is exit 4 ("nothing to allow"), before anything is copied.
+- it writes `res/xml/deepqa_network_security_config.xml` next to the manifest (`android/app/src/main` of an Expo, React Native or Flutter app, `src/main` of the module of a native one): one `domain-config` with
+  `cleartextTrafficPermitted="true"` and one `domain` (`includeSubdomains="false"`) for each of those hosts. There is no `base-config`: every other host keeps the platform default for the app's target API level.
+- it adds `android:networkSecurityConfig="@xml/deepqa_network_security_config"` to the application element, as a text edit right after `<application`: the prefix the manifest uses, its comments, its other
+  namespaces and every other attribute stay as they were. On a lease the manifest is read, patched here and written back, by scripts that stay inside the copy and follow no link.
+- it stops (exit 4, nothing written, no APK built) when the manifest already has an `android:networkSecurityConfig` (named; there is no merge: build that app yourself and pass it with `--apk`), when the config
+  file exists, when there is no application element or more than one, when the manifest is missing, a link, over 1 MiB or not UTF-8, or when a `res` folder on the way is a link. On a lease the patch also refuses, and removes nothing of the repository's, when the temporary file `.AndroidManifest.xml.deepqa` or the config file exists already (a file or a link): both are created with `set -C` after a `test ! -e` and `test ! -L`, so a planted link is never written through.
+- **the owner's tree is never touched**: it is only a `git archive HEAD` copy that is edited, and nothing is committed anywhere. `build.json` gets `"test_patches": ["cleartext-loopback"]` and a warning, so a
+  finding about cleartext traffic in that APK is read as the patch's: the static candidates writer marks it (see [mobile-security.md](mobile-security.md)).
+- an explicit `android:usesCleartextTraffic="false"` in the manifest is left as it is, and a network security config overrides it on API 24 and later. An app that targets an API level below 28 allows cleartext
+  by default, and the patch changes nothing there that matters.
 
 ## Local or on a lease
 
@@ -86,6 +154,7 @@ A local build decides each tool on its own, and a lease build always uses the pi
 - JDK: your `JAVA_HOME` when set and its `release` file says `JAVA_VERSION` 17 (the file is read, java is not run), else the pinned JDK 17. A JDK of
   another version is not a failure and not used: the preflight row says why.
 - Node and npm: yours on `PATH` when both are there, else the pinned Node (its folder is put on `PATH` only then).
+- pnpm and yarn classic: always the pinned ones (`provision.py install --tool pnpm-10`, `--tool pnpm-11` or `--tool yarn`), and only when the app's lockfile is theirs.
 
 ## aapt2 and the preflight
 
@@ -99,7 +168,7 @@ python3 -B skills/deep-qa/scripts/provision.py install --tool android-sdk --pack
 
 `preflight` prints one row per check (`ok`, `WARN` or `FAIL`) and exits 4 when any is a `FAIL`; `build-android-debug` runs it first. The rows: the
 project (a git repository with a commit, a detected Android project), the SDK (`ANDROID_HOME` with `sdkmanager`), JDK 17, the platform for the
-project's `compileSdk`, `aapt2`, licences, `node` or `flutter`, free disk and the Gradle wrapper. `compileSdk` and the wrapper are read from the commit
+project's `compileSdk`, `aapt2`, licences, `node` or `flutter`, the package manager of an Expo or React Native app, free disk and the Gradle wrapper. `compileSdk` and the wrapper are read from the commit
 that is built (`git show HEAD:<path>`), not from the working tree; `dirty` still says when the tree differs. Two rows only warn:
 
 - licences: the pinned install writes no `licenses/` files on purpose, and this tool never accepts one. If Gradle refuses the build for a licence,
@@ -112,8 +181,8 @@ that is built (`git show HEAD:<path>`), not from the working tree; `dirty` still
 | Exit | Case |
 |---|---|
 | 0 | built (or `--apk` accepted), or a preflight with no `FAIL` |
-| 2 | usage: a bad option, `--apk` with `--where`, an unknown lease, `--app` that disagrees with the device, an `--apk` that is not a plain file of the project (a folder, a link that leaves it, a file of `.deep-qa`, over 1 GiB) |
-| 4 | a failed preflight, an APK of another package, no or several APKs, a step killed before its limit, a missing `flutter`, `node` or `aapt2`, a failed build step |
+| 2 | usage: a bad option, a bad `--build-var` (name, value, a login in a URL, a second URL in a value, the same name twice), `--apk` with `--where`, `--build-var` or `--cleartext-sandbox`, an unknown lease, `--app` that disagrees with the device, an `--apk` that is not a plain file of the project (a folder, a link that leaves it, a file of `.deep-qa`, over 1 GiB) |
+| 4 | a failed preflight, a `--build-var` URL that is no backend of the scope (or `--build-var` for a project that is not Expo or React Native), `--cleartext-sandbox` with no loopback backend or against a manifest it will not patch, an APK of another package, no or several APKs, a step killed before its limit, a missing `flutter`, `node`, `aapt2` or pinned package manager, no lockfile, yarn Berry, two lockfiles that `packageManager` does not settle, a failed build step |
 | 5 | bad state, or the checksum of the fetched APK does not match |
 | 124 | a step past its time limit |
 

@@ -133,6 +133,9 @@ Every external engine is listed once in `skills/deep-qa/tools.lock.json`; a vers
 | `mobsfscan` | 1.2.0 | LGPL-3.0 | mobile source scan; runs from a hash-pinned virtual environment |
 | `mobsf` | 4.7.1 | GPL-3.0 | mobile static analysis of an APK or IPA; runs only as the pinned container, offline |
 | `mitmproxy` | 12.3.1 | MIT | captures an app's traffic for the API model (guard class `observe`) |
+| `pnpm-10` | 10.34.10 | MIT | the package manager of an app that commits a `pnpm-lock.yaml` and names pnpm 10: `build_app.py` installs by that lockfile (`--frozen-lockfile --ignore-scripts`) and never makes one; plain JavaScript, installed with `--ignore-scripts` like every npm tool |
+| `pnpm-11` | 11.29.1 | MIT | the same for pnpm 11, and the fallback for a project that names another major or none; the 11 line is plain JavaScript (the 12 line needs an install script) |
+| `yarn` | 1.22.22 | BSD-2-Clause | yarn classic, for an app that commits a `yarn.lock` of version 1 (yarn Berry is refused); same install rules as the pnpm pins |
 | `inspector` | 2.19.0 | Apache-2.0, MIT | the MCP Inspector's command-line mode (`--cli`): `initialize`, list and call methods against a server; runs in a container under the pinned Node (guard class `observe` for the list methods, `mutate` for a call) |
 | `conformance` | 0.2.0-alpha.12 | Apache-2.0, MIT | the MCP conformance suite, an alpha line: it sends active test traffic (guard class `active-scan`); runs in a container under the pinned Node |
 | `mcp-proxy` | 6.11.8 | MIT | bridges a stdio MCP server to HTTP on the loopback address, for the Inspector and the suite (guard class `mutate`); runs in a container under the pinned Node |
