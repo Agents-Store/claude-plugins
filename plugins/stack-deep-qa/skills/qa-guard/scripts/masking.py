@@ -878,17 +878,25 @@ def _hidden_spans(raw: str, masked: str) -> Optional[Tuple[List[Tuple[int, int]]
     return candidates, core
 
 
-def _covered(spans: Sequence[Tuple[int, int]], low: int, high: int) -> bool:
-    """Whether every index of `[low, high)` lies in one of `spans` (sorted by start, as `_hidden_spans` gives them)."""
-    at = low
+def _merged(spans: Sequence[Tuple[int, int]]) -> Tuple[List[int], List[int]]:
+    """`spans` (sorted by start, as `_hidden_spans` gives them) as disjoint runs: the starts and the ends of the runs, one pass."""
+    starts: List[int] = []
+    ends: List[int] = []
     for a, b in spans:
-        if a > at:
-            break
-        if b > at:
-            at = b
-        if at >= high:
-            return True
-    return at >= high
+        if ends and a <= ends[-1]:
+            if b > ends[-1]:
+                ends[-1] = b
+        else:
+            starts.append(a)
+            ends.append(b)
+    return starts, ends
+
+
+def _covered(runs: Tuple[List[int], List[int]], low: int, high: int) -> bool:
+    """Whether every index of `[low, high)` lies in one run of `runs` (from `_merged`): the run that holds `low` is found by bisection, one lookup."""
+    starts, ends = runs
+    index = bisect.bisect_right(starts, low) - 1
+    return index >= 0 and ends[index] >= high
 
 
 def _net_for_strings(body: str) -> Callable[[int, int, str, str], str]:
@@ -918,6 +926,8 @@ def _net_for_strings(body: str) -> Callable[[int, int, str, str], str]:
             if b <= high:
                 if hidden is False:
                     hidden = _hidden_spans(raw, replacement)
+                    if hidden is not None:
+                        hidden = (hidden[0], _merged(hidden[1]))
                 if hidden is None or not _covered(hidden[1], a - low, b - low):
                     return MASK
         return replacement

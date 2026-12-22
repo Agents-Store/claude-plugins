@@ -1000,6 +1000,23 @@ class StructuredMode(unittest.TestCase):
         masked = mask_text_structured("\n".join(deep))
         self.assertNotIn("sk-demo", masked)                                                        # more brackets than `MAX_OPEN_BRACKETS`: the safe side
 
+    def test_the_net_is_linear_in_the_hidden_spans_of_one_string_and_in_the_strings_of_one_line(self):         # T5d fix round 1: the net rescanned the hidden spans of a string once per span
+        def cost(make, count):
+            text = make(count)
+            start = time.process_time()
+            shown = mask_text_structured(text)
+            took = time.process_time() - start
+            self.assertNotIn("xx ", shown)                                                                 # the masking is the same, whatever the cost: every `token=xx` value is hidden
+            return took
+        shapes = (lambda n: '{"a": "' + "token=xx " * n + '"}\n',                                          # one string with many hidden spans (the review's shape)
+                  lambda n: '["' + 'token=xx ", "' * n + '"]\n',                                           # many short strings on one line, each with a span of its own
+                  lambda n: '{' + '"k": "token=xx ", ' * n + '"z": 1}\n')                                  # the same under keys that are not secret-named
+        for index, make in enumerate(shapes):
+            small, large = 8000, 64000
+            first, second = cost(make, small), cost(make, large)
+            self.assertLess(second, 10.0, (index, second))                                                 # quadratic: about 80 s at this size
+            self.assertLess(second, max(first, 0.05) * 24, (index, first, second))                       # 8 times the size: linear is about 8 times the cost (24 allows for load), quadratic 64
+
     def test_structured_mode_is_linear_on_a_megabyte_of_hostile_text(self):
         size = 1 << 20
         shapes = ('"a": ' * (size // 5), '"token": "' * (size // 10), '{"' * (size // 2), '\\"' * (size // 2), "token: " * (size // 7), '"token": 1,\n' * (size // 13),
