@@ -21,6 +21,16 @@ stored findings as a JSON array, optionally for one status. Exit codes: 0 ok; 2 
 UTF-8 JSON object, the file cannot be read or the run does not exist; 5 the finding is invalid (every
 problem is printed and nothing is stored) or the state cannot be read, written or logged.
 
+## Candidate files
+
+Every importer's `candidates` command (`api_results.py`, `dast_import.py`, `static_import.py`, `pw_results.py`, `cli_results.py`, `tg_results.py`; `mcp_probe.py` has always done the same)
+writes one file in the run's `candidates/` and **merges** into it by candidate id: a fresh candidate replaces the one with the same id, a candidate that only the old file holds stays, and the summary
+prints `kept_from_earlier` and `replaced` next to `candidates`, which is the number of candidates the file now holds. A rerun therefore never loses what an earlier pass found; `--replace` writes only the
+fresh candidates over the file (the old overwrite). An id that another file of `candidates/` already holds is not written again: the summary counts it as `already_listed` and the note on standard error
+names that file, because `findings.py add --candidate` and `dast_cmd.py replay` refuse an id that two files carry (the message names both files and says whether their content is identical or differs).
+Keep a copy of a candidates file outside `candidates/`: a copy there makes every id in it a duplicate. An `api` candidate from a run that had a role carries a `role` field, and the role is part of its
+id and its evidence file name, so the same failure found as two roles is two candidates; a run with no role keeps the ids it always had, and a finding keeps its own id (`DQ-`).
+
 ## Fields
 
 Required:

@@ -192,6 +192,27 @@ class RealShapes(Base):
         self.assertEqual(out["files"], 1)
         self.assertEqual(out["over_limit"], 0)
 
+    def test_a_role_run_candidate_carries_the_role_and_two_roles_do_not_share_an_id(self):
+        text = (FIX / "schemathesis/events.ndjson").read_text()
+        got = {}
+        for role in ("alice", "bob"):
+            d = self.folder({"events.ndjson": text, "invocation.json": json.dumps({"tool": "schemathesis", "service": "web", "port": 3000, "spec": "openapi.json", "role": role})},
+                            tool="schemathesis-" + role)
+            got[role] = by_oracle(api_results.candidates("schemathesis", d, run_dir=self.run_dir))
+        for oracle, mine in got["alice"].items():
+            theirs = got["bob"][oracle]
+            self.assertEqual((mine["role"], theirs["role"]), ("alice", "bob"))
+            self.assertNotEqual(mine["id"], theirs["id"])
+            self.assertEqual(mine["signature"], theirs["signature"])
+            self.assertEqual(mine["id"], "API-" + findings._sha16(mine["signature"] + "|role=alice")[:8])
+            if "evidence" in mine:
+                self.assertNotEqual(mine["evidence"], theirs["evidence"])               # one evidence file per role, not one shared
+            self.assertNotIn("role", findings.from_candidate(mine, confidence="low", oracle_level=1, reproductions=1))      # a finding keeps its own id
+        plain, _ = self.read()
+        for c in plain["candidates"]:
+            self.assertNotIn("role", c)                                                # a run with no role keeps the ids it always had
+            self.assertEqual(c["id"], "API-" + findings._sha16(c["signature"])[:8])
+
     def test_a_bola_candidate_reads_the_peer_request_and_a_successful_check_is_ignored(self):
         out, _ = self.read()
         evidence = json.loads((self.run_dir / by_oracle(out)["bola"]["evidence"][0]).read_text())

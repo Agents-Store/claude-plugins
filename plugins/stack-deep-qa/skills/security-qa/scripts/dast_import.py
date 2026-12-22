@@ -848,9 +848,16 @@ def cmd_candidates(args: argparse.Namespace) -> int:
     state = scan_status(folder) if args.tool == "zap" else None
     if state is not None:
         result["scan"] = state
+    try:
+        settled = importkit.settle(run_dir, out, result, replace=args.replace)
+    except ValueError as exc:
+        raise Exit(2, str(exc))
     write_json_atomic(out, result)
     summary = {"out": str(out), "candidates": len(result["candidates"]), "skipped": result["skipped"],
                "files": result["files"], "over_limit": result["over_limit"]}
+    summary.update({key: settled[key] for key in ("already_listed", "kept_from_earlier", "replaced")})
+    for note in importkit.settle_notes(settled, out):
+        sys.stderr.write(note + "\n")
     if state is not None:
         summary.update(state)
         if state["complete"] is False:
@@ -877,6 +884,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dir", required=True, metavar="DIR", help="the scanner's folder under the run's dast/ folder")
     p.add_argument("--out", metavar="FILE", help="default: candidates/dast-<tool>.json in the run folder; any path must lie in "
                                                  "the run's candidates/ or verify/")
+    p.add_argument("--replace", action="store_true", help="write only the fresh candidates over the file (the default merges them with the candidates it already holds, by id)")
     p.set_defaults(func=cmd_candidates)
     return parser
 

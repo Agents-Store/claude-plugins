@@ -542,11 +542,19 @@ def cmd_candidates(args: argparse.Namespace) -> int:
         return 2
     out = confine_out(run_dir, args.out or str(run_dir / "candidates" / ("web-%s.json" % args.flow)))
     result = candidates([Path(r) for r in args.report], run_dir=run_dir, flow=args.flow)
+    try:
+        settled = importkit.settle(run_dir, out, result, replace=args.replace)
+    except ValueError as exc:
+        sys.stderr.write("%s\n" % exc)
+        return 2
     out.parent.mkdir(parents=True, exist_ok=True)
     write_json_atomic(out, result)
     sys.stdout.write(json.dumps({"out": str(out), "candidates": len(result["candidates"]), "heal": len(result["heal"]),
                                  "blocked": len(result["blocked"]), "other": len(result["other"]),
-                                 "skipped": result["skipped"], "refused_paths": result["refused_paths"]}) + "\n")
+                                 "skipped": result["skipped"], "refused_paths": result["refused_paths"],
+                                 **{key: settled[key] for key in ("already_listed", "kept_from_earlier", "replaced")}}) + "\n")
+    for note in importkit.settle_notes(settled, out):
+        sys.stderr.write(note + "\n")
     if result["skipped"] and result["attempts"] == 0:
         sys.stderr.write("no report could be read\n")
         return 5
@@ -562,6 +570,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--flow", required=True)
     p.add_argument("--report", required=True, nargs="+", metavar="FILE", help="JSON reports, one per attempt")
     p.add_argument("--out", metavar="FILE", help="default: candidates/web-<flow>.json in the run folder; any path must lie in the run's candidates/ or verify/")
+    p.add_argument("--replace", action="store_true", help="write only the fresh candidates over the file (the default merges them with the candidates it already holds, by id)")
     p.set_defaults(func=cmd_candidates)
     return parser
 

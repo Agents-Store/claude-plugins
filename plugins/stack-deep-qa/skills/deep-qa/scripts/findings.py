@@ -462,6 +462,7 @@ def find_candidate(run_dir: Path, wanted: str) -> dict:
     except OSError:
         raise ValueError("no candidates/ folder in the run") from None
     matches: List[dict] = []
+    held_by: List[str] = []
     for name in sorted(names):
         try:
             document = read_bounded_json(folder / name, CANDIDATES_BYTES, CANDIDATES_DEPTH)
@@ -469,11 +470,15 @@ def find_candidate(run_dir: Path, wanted: str) -> dict:
             raise ValueError("candidates/%s cannot be read" % name) from None
         items = document.get("candidates") if isinstance(document, dict) else None
         if isinstance(items, list):
-            matches += [c for c in items if isinstance(c, dict) and c.get("id") == wanted]
+            found = [c for c in items if isinstance(c, dict) and c.get("id") == wanted]
+            matches += found
+            held_by += [name] * len(found)
     if not matches:
         raise ValueError("no candidate %s in candidates/*.json" % wanted)
     if len(matches) > 1:
-        raise ValueError("%d candidates carry the id %s" % (len(matches), wanted))
+        same = len({json.dumps(m, sort_keys=True) for m in matches}) == 1
+        raise ValueError("%d candidates carry the id %s: candidates/%s (%s); a copy of a candidates file belongs outside candidates/, and a second `candidates` run merges into its own file "
+                         "(--replace overwrites it)" % (len(matches), wanted, ", candidates/".join(held_by), "identical content" if same else "the content differs"))
     return matches[0]
 
 

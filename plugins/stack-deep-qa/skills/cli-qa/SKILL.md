@@ -20,7 +20,7 @@ Discovery first: every later step reads `cli/tree.json`. Then runs, then the ter
 | 3 run | `cli_cmd.py run`, `batch` | `observe` for `--help` and `--version`, `mutate` otherwise | one run per call file `runs/<n>.json`, repeated in a fresh container when suspicious |
 | 4 terminal | `tui_cmd.py` | `mutate` | one session container; type, press keys, read the screen, snapshot |
 | 5 fuzz | `cli_fuzz.py` | `active-scan` | seeds from the tree, a Go or Python harness; **deep mode only** |
-| 6 candidates | `cli_results.py candidates` | none | what the runs, the tree and the session left, as `CLI-` candidates |
+| 6 candidates | `cli_results.py candidates` | none | what the runs, the tree and the session left, as `CLI-` candidates; a second pass merges into the file by id (`--replace` writes only the fresh ones) |
 | 7 regress | `cli_cmd.py regress` | `mutate` | runs the written `.bats` files; only a file that passed counts |
 
 ## Paths and rules

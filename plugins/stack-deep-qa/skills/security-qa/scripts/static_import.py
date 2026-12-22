@@ -481,10 +481,17 @@ def cmd_candidates(args: argparse.Namespace) -> int:
     run_dir = _run(args.root_path, args.run)
     out = confine_out(run_dir, args.out or str(run_dir / "candidates" / "security-static.json"))
     result = candidates(run_dir)
+    try:
+        settled = importkit.settle(run_dir, out, result, replace=args.replace)
+    except ValueError as exc:
+        raise Exit(2, str(exc))
     out.parent.mkdir(parents=True, exist_ok=True)
     write_json_atomic(out, result)
     sys.stdout.write(json.dumps({"out": str(out), "candidates": len(result["candidates"]), "skipped": result["skipped"],
-                                 "files": result["files"], "over_limit": result["over_limit"]}) + "\n")
+                                 "files": result["files"], "over_limit": result["over_limit"],
+                                 **{key: settled[key] for key in ("already_listed", "kept_from_earlier", "replaced")}}) + "\n")
+    for note in importkit.settle_notes(settled, out):
+        sys.stderr.write(note + "\n")
     if result["files"] == 0:
         sys.stderr.write("no scanner output could be read: run static_scan.py run first; a scan that did not report "
                          "is not a pass\n")
@@ -585,6 +592,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("candidates", help="turn the scanner results of a run into candidates", allow_abbrev=False)
     p.add_argument("--run", required=True)
     p.add_argument("--out", metavar="FILE", help="default: candidates/security-static.json in the run folder; any path must lie in the run's candidates/ or verify/")
+    p.add_argument("--replace", action="store_true", help="write only the fresh candidates over the file (the default merges them with the candidates it already holds, by id)")
     p.set_defaults(func=cmd_candidates)
     p = sub.add_parser("add", help="store the accepted candidates as findings and record every decision",
                        allow_abbrev=False)

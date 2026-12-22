@@ -186,7 +186,8 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/role_matrix.py" --root "$ROOT" run --run "$
 ## Candidates
 
 `api_results.py candidates` writes `.deep-qa/runs/<run>/candidates/api-<tool>.json` with `candidates`, `skipped`, `files`
-and `over_limit`. A candidate is not a finding until it is stored. Once a candidate has been replayed at least once, `findings.py add --candidate`
+and `over_limit`. A second pass merges into the file by candidate id (`kept_from_earlier`, `replaced` in the summary; `--replace` writes only the fresh ones), and a run with `--role` marks its candidates
+with that `role`, part of their id ([findings format](../deep-qa/references/findings-format.md)). A candidate is not a finding until it is stored. Once a candidate has been replayed at least once, `findings.py add --candidate`
 builds the finding with `findings.from_candidate` and stores it with the real numbers of the replays, below the bar of 2 out of 3
 included: such a finding stays unconfirmed and out of the counts. A candidate that could not be replayed stays a candidate. The
 example is 2 reproductions in 3 attempts (`--confidence` is `high` when every attempt reproduced, `medium` for 2 of 3, `low` below):

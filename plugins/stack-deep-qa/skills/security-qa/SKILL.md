@@ -21,11 +21,11 @@ The examples write the run id as `"$RUN"` and the project root as `"$ROOT"`. One
 | Path | What it is |
 |---|---|
 | `evidence/security/<tool>/` | what the tool reported, scrubbed: SARIF without code snippets, TruffleHog rows without values, the SBOM |
-| `candidates/security-static.json` | the candidates `static_import.py candidates` built |
+| `candidates/security-static.json` | the candidates `static_import.py candidates` built; a second pass merges into it by id (`--replace` writes only the fresh ones) |
 | `triage.json` | every triage decision with its reason |
 | `findings.jsonl` | the accepted findings |
 | `dast/<tool>/<n>/` | one dynamic run (`zap`, `nuclei`, `dalfox`): the plan or input, `invocation.json`, the tool's own reports, `run.log` |
-| `candidates/dast-<tool>.json` | the `DAST-` candidates `dast_import.py candidates` built |
+| `candidates/dast-<tool>.json` | the `DAST-` candidates `dast_import.py candidates` built; merged by id on a second pass (`--replace`, as above) |
 | `evidence/dast/<tool>/` | the masked request and response of each `DAST-` candidate |
 | `verify/<candidate>-<n>.json` | what one replay of a candidate read |
 

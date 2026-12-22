@@ -971,8 +971,9 @@ def permission_candidates(maker: Maker, listing: Mapping[str, Any]) -> List[dict
     return made
 
 
-def write_candidates(run_dir: Path, built: Sequence[dict], notes: Sequence[str], out: Optional[Path] = None) -> Path:
-    """`candidates/mcp-probe.json`, merged with what earlier probes of the run left there (a candidate with the same id is replaced), without any id another `candidates/mcp-*.json` holds."""
+def write_candidates(run_dir: Path, built: Sequence[dict], notes: Sequence[str], out: Optional[Path] = None, counts: Optional[dict] = None) -> Path:
+    """`candidates/mcp-probe.json`, merged with what earlier probes of the run left there (a candidate with the same id is replaced), without any id another `candidates/mcp-*.json` holds.
+    `counts`, when given, is filled with what the file holds of `built` (`candidates`) and what was left to another file (`already_listed`), so that the printed count is the file's."""
     out = out or confine_out(run_dir, str(run_dir / "candidates" / (PROBE_CANDIDATES + ".json")))
     kept: Dict[str, dict] = {}
     other: List[dict] = []
@@ -992,6 +993,8 @@ def write_candidates(run_dir: Path, built: Sequence[dict], notes: Sequence[str],
     for item in built:
         kept[item["id"]] = item
     kept = {cid: item for cid, item in kept.items() if cid not in elsewhere}          # `findings.find_candidate` refuses an id that two files carry: the other file keeps it
+    if counts is not None:
+        counts.update(candidates=sum(1 for item in built if item["id"] in kept), already_listed=sum(1 for item in built if item["id"] in elsewhere))
     other += [{"message": importkit.clip(n, 300)} for n in notes]
     ordered = sorted(kept.values(), key=lambda c: (findings.SEVERITIES.index(c["severity"]), c["oracle"], c["signature"]))
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -1147,11 +1150,13 @@ def _execute(args: argparse.Namespace, ctx: "mcp_cmd.Ctx", kind: str, tool: Mapp
     built: List[dict] = []
     for param, verdict in verdicts.items():
         built += probe_candidates(maker, kind, args.tool or "", param, verdict, results_by_param[param], c, host)
-    out = write_candidates(ctx.run_dir, built, maker.notes, confine_out(ctx.run_dir, args.out) if args.out else None)
+    counts: Dict[str, int] = {}
+    out = write_candidates(ctx.run_dir, built, maker.notes, confine_out(ctx.run_dir, args.out) if args.out else None, counts)
     status = "hit" if any(v.status == "hit" for v in verdicts.values()) else ("pass" if all(v.status == "pass" for v in verdicts.values()) else "not_run")
     print_json({"class": kind, "tool": args.tool, "status": status, "parameters": {str(p): {"status": v.status, "reason": v.reason, "hits": [h.family for h in v.hits]} for p, v in verdicts.items()},
                 "calls": [call.n for call in probe.made], "timeouts": probe.timeouts,
-                "refused_by_the_guard": sorted({r.label for rs in results_by_param.values() for r in rs.values() if r.refused}), "candidates": len(built), "out": str(out)})
+                "refused_by_the_guard": sorted({r.label for rs in results_by_param.values() for r in rs.values() if r.refused}), "candidates": counts["candidates"],
+                "already_listed": counts["already_listed"], "out": str(out)})
     return 4 if status == "not_run" else 0
 
 
@@ -1181,12 +1186,13 @@ def cmd_permissions(args: argparse.Namespace, root: Path, environ: Mapping[str, 
     inventory, meta = read_tools(run_dir)
     maker = Maker(run_dir, meta.get("era") or None, meta.get("spec_revision") or None)
     built = permission_candidates(maker, {"tools": inventory})
-    out = write_candidates(run_dir, built, maker.notes, confine_out(run_dir, args.out) if args.out else None)
+    counts: Dict[str, int] = {}
+    out = write_candidates(run_dir, built, maker.notes, confine_out(run_dir, args.out) if args.out else None, counts)
     rules: Dict[str, int] = {}
     for item in built:
         rule = item["signature"].split(" ", 1)[0]
         rules[rule] = rules.get(rule, 0) + 1
-    print_json({"status": "ran", "tools": len(inventory), "candidates": len(built), "rules": rules, "out": str(out), "calls": 0})
+    print_json({"status": "ran", "tools": len(inventory), "candidates": counts["candidates"], "already_listed": counts["already_listed"], "rules": rules, "out": str(out), "calls": 0})
     return 0
 
 
