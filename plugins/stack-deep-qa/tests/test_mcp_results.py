@@ -222,24 +222,42 @@ class Conformance(Base):
 
     def test_a_401_answer_is_never_a_wire_schema_candidate(self):                       # plan 6, T4, item 13
         denied = "HTTP 401 Unauthorized: the endpoint needs a credential"
-        self.conformance(1, "2025-11-25", {"tools-list": [check("wire-schema-valid", "FAILURE", denied), check("tools-list", "FAILURE", denied)],
-                                             "resources-list": [check("wire-schema-valid", "FAILURE", "Unauthorized")]}, bridged=False)
+        # the lifecycle check carries the 401: every other failure of the run is its consequence
+        self.conformance(1, "2025-11-25", {"server-initialize": [check("initialize", "FAILURE", denied)],
+                                             "tools-list": [check("wire-schema-valid", "FAILURE", "no tools"), check("tools-list", "FAILURE", "no tools")]}, bridged=False)
         result = self.run_candidates()
         self.assertEqual(result["candidates"], [])
         self.assertEqual(len(result["failed_runs"]), 1)
         self.assertIn("--role", result["failed_runs"][0]["hint"])
         self.assertEqual([n["source"] for n in result["not_scored"]], ["conformance/1"])
         self.assertIn("401", result["not_scored"][0]["why"])
-        self.assertFalse(result["scored"]["fail"])
-        # a real wire defect in the same run is still a candidate: only the checks that carry the 401 are set aside
-        self.conformance(1, "2025-11-25", {"tools-list": [check("wire-schema-valid", "FAILURE", denied)], "tools-call-simple-text": [check("wire-schema-valid", "FAILURE", "bad message")]},
-                         bridged=False)
+        self.assertEqual(result["scored"]["fail"], 0)
+        # the suite's own structured status does the same for one check of any scenario, and only for that check
+        shutil.rmtree(self.mcp / "conformance")
+        self.conformance(1, "2025-11-25", {"tools-list": [check("wire-schema-valid", "FAILURE", "rejected", details={"statusCode": 401})],
+                                             "tools-call-simple-text": [check("wire-schema-valid", "FAILURE", "bad message")]}, bridged=False)
         found = self.run_candidates()
         self.assertEqual([(c["oracle"], c["route"]) for c in found["candidates"]], [("wire-schema", "tools-call-simple-text")])
+        self.assertEqual(found["scored"]["fail"], 1)
+        self.assertEqual([n["source"] for n in found["not_scored"]], ["conformance/1"])
         # a word that only looks like it (a port, an id) is not a 401
         shutil.rmtree(self.mcp / "conformance")
         self.conformance(1, "2025-11-25", {"tools-list": [check("wire-schema-valid", "FAILURE", "bad message at port 14015, id 4010")]}, bridged=False)
         self.assertEqual([c["oracle"] for c in self.run_candidates()["candidates"]], ["wire-schema"])
+
+    def test_a_failing_check_that_only_quotes_a_401_is_still_scored_and_classified(self):       # server text is data (fix round 1)
+        quoted = "the tool description says: 'returns 401 Unauthorized when the token is missing' and www-authenticate"
+        self.conformance(1, "2025-11-25", {"tools-list": [check("wire-schema-valid", "FAILURE", quoted), check("tools-list", "FAILURE", quoted)],
+                                             "server-initialize": [check("initialize", "SUCCESS")]}, bridged=False)
+        result = self.run_candidates()
+        self.assertEqual(sorted(c["oracle"] for c in result["candidates"]), ["protocol-violation", "wire-schema"])
+        self.assertEqual(result["scored"]["fail"], 2)                                         # counted, never dropped for its words
+        self.assertEqual((result["failed_runs"], result["not_scored"]), ([], []))
+        self.assertFalse(mcp_results.unauthorized(check("wire-schema-valid", "FAILURE", quoted)))
+        self.assertTrue(mcp_results.unauthorized(check("initialize", "FAILURE", "HTTP 401")))
+        self.assertTrue(mcp_results.unauthorized(check("x", "FAILURE", "no", details={"statusCode": 401})))
+        self.assertFalse(mcp_results.unauthorized(check("x", "FAILURE", "no", details={"statusCode": True})))
+        self.assertFalse(mcp_results.unauthorized(check("x", "FAILURE", "no", details={"statusCode": "401"})))
 
     def test_a_run_whose_era_the_tool_cannot_score_is_not_scored_and_has_no_candidates(self):
         every = "UnsupportedProtocolVersion -32022: supported 2025-11-25"

@@ -11,7 +11,8 @@
   ones fails them by construction), `skipped_bridge` (elicitation, sampling and roots do not cross `mcp-proxy`) or `harness_error` (the suite's own wire check failed: a failed run, never a
   finding against the server). A `fail` is `wire-schema` (`wire-schema-valid`: the server sent a message that does not fit the spec's schema; level 1, high) or `protocol-violation` (a structure
   scenario: `tools-list`, `resources-list`, `prompts-list`, `caching`, `dns-rebinding-protection`; level 1, medium). A run whose errors say the protocol version is not supported is an era
-  mismatch: a failed run with the other requirement set as its hint, not a candidate. A check whose error says the endpoint answered 401 is never a candidate either (`unauthorized`); both kinds of run are listed in `not_scored`.
+  mismatch: a failed run with the other requirement set as its hint, not a candidate. A check that the suite's own status (`details.statusCode` 401) or the error of its lifecycle check says the endpoint answered 401 is never a candidate either
+  (`unauthorized`; a run whose lifecycle was refused is set aside whole); words in any other check's message never drop it. Both kinds of run are listed in `not_scored`.
 
 Everything read is output of a tool or a target, so untrusted: files are plain and bounded (`importkit.read_json`), every document is masked on its PARSED form (`importkit.mask_parsed`: each string
 cleaned by `termtext` and masked by value and shape), and every text that is shown goes through `importkit.clip`. A candidate id is `MCP-` and 8 hex digits of `importkit.sha16(mcp|screen|oracle|signature)`;
@@ -175,9 +176,19 @@ def era_mismatch(failing: Sequence[Mapping[str, Any]]) -> bool:
 _UNAUTHORIZED = re.compile(r"(?<![\w.])401(?![\w.])|unauthori[sz]ed|www-authenticate", re.I)
 
 
+def _lifecycle(check: Mapping[str, Any]) -> bool:
+    return bool(LIFECYCLE_CHECK.search(_str(check.get("id")) + " " + _str(check.get("name"))))
+
+
 def unauthorized(check: Mapping[str, Any]) -> bool:
-    """Whether a check's own error says the endpoint answered 401: such a check says nothing about the server's wire, and no oracle may turn it into a candidate."""
-    return bool(_UNAUTHORIZED.search(_str(check.get("errorMessage"))))
+    """Whether a failed check says the endpoint answered 401 to its request, so that it measured the missing credential and not the server's wire. Only two things say so: the suite's own
+    structured status (`details.statusCode` is the integer 401), or the error text of the lifecycle check (`initialize`, `discover`), whose answer decides every later one. Words in any other
+    check's message are the server's text, which may quote them (a tool description), so they never drop a check."""
+    details = check.get("details")
+    status = details.get("statusCode") if isinstance(details, dict) else None
+    if isinstance(status, int) and not isinstance(status, bool):
+        return status == 401
+    return _lifecycle(check) and bool(_UNAUTHORIZED.search(_str(check.get("errorMessage"))))
 
 
 def _requirements_era(requirements: str) -> str:
@@ -379,6 +390,8 @@ class _Collector:
                 why = "the endpoint answered 401 (unauthorized) to %d check%s of the run" % (len(denied), "" if len(denied) == 1 else "s")
                 self.failed("conformance/%s" % run.name, why, "run it again with --role NAME")
                 self.not_scored.append({"source": "conformance/%s" % run.name, "why": why, "hint": "run it again with --role NAME", "checks": len(denied)})
+                if any(_lifecycle(c) for c in denied):             # the lifecycle itself was refused: every other failure of the run is its consequence
+                    continue
             for scenario, checks in gathered:
                 if any(c.get("id") == HARNESS_CHECK and _str(c.get("status")).upper() == FAILURE for c in checks):
                     self.scored["harness_error"] += 1
