@@ -1,6 +1,6 @@
 """What `mcp_cmd.py` left in `runs/<run>/mcp/`, turned into `MCP-` finding candidates. A read-only importer: it starts no process, opens no socket and writes only inside the run folder.
 
-`candidates(folder, *, run_dir)` reads the surface folder `runs/<run>/mcp/` and returns `{candidates, skipped, files, over_limit, other, failed_runs, scored, set_aside, era}`:
+`candidates(folder, *, run_dir)` reads the surface folder `runs/<run>/mcp/` and returns `{candidates, skipped, files, over_limit, other, failed_runs, not_scored, scored, set_aside, era}`:
 
 - `inventory/initialize.json`: the era the server answered (`legacy` or `modern`) and its protocol version. Every candidate carries `env.spec_revision` and `env.protocol_era`, and its evidence
   file carries `protocolEra`: a call or a run says which wire it was on.
@@ -11,7 +11,7 @@
   ones fails them by construction), `skipped_bridge` (elicitation, sampling and roots do not cross `mcp-proxy`) or `harness_error` (the suite's own wire check failed: a failed run, never a
   finding against the server). A `fail` is `wire-schema` (`wire-schema-valid`: the server sent a message that does not fit the spec's schema; level 1, high) or `protocol-violation` (a structure
   scenario: `tools-list`, `resources-list`, `prompts-list`, `caching`, `dns-rebinding-protection`; level 1, medium). A run whose errors say the protocol version is not supported is an era
-  mismatch: a failed run with the other requirement set as its hint, not a candidate.
+  mismatch: a failed run with the other requirement set as its hint, not a candidate. A check whose error says the endpoint answered 401 is never a candidate either (`unauthorized`); both kinds of run are listed in `not_scored`.
 
 Everything read is output of a tool or a target, so untrusted: files are plain and bounded (`importkit.read_json`), every document is masked on its PARSED form (`importkit.mask_parsed`: each string
 cleaned by `termtext` and masked by value and shape), and every text that is shown goes through `importkit.clip`. A candidate id is `MCP-` and 8 hex digits of `importkit.sha16(mcp|screen|oracle|signature)`;
@@ -172,6 +172,14 @@ def era_mismatch(failing: Sequence[Mapping[str, Any]]) -> bool:
     return any(carry and LIFECYCLE_CHECK.search(_str(c.get("id")) + " " + _str(c.get("name"))) for carry, c in zip(carries, failing))
 
 
+_UNAUTHORIZED = re.compile(r"(?<![\w.])401(?![\w.])|unauthori[sz]ed|www-authenticate", re.I)
+
+
+def unauthorized(check: Mapping[str, Any]) -> bool:
+    """Whether a check's own error says the endpoint answered 401: such a check says nothing about the server's wire, and no oracle may turn it into a candidate."""
+    return bool(_UNAUTHORIZED.search(_str(check.get("errorMessage"))))
+
+
 def _requirements_era(requirements: str) -> str:
     return "modern" if requirements == "2026-07-28" else "legacy"
 
@@ -185,6 +193,7 @@ class _Collector:
         self.built: Dict[str, dict] = {}
         self.other: List[dict] = []
         self.failed_runs: List[dict] = []
+        self.not_scored: List[dict] = []
         self.set_aside: Dict[Tuple[str, str], int] = {}
         self.scored = {"pass": 0, "fail": 0, "not_applicable": 0, "skipped_bridge": 0, "harness_error": 0, "unknown": 0}
         self.skipped = 0
@@ -361,15 +370,23 @@ class _Collector:
                 continue
             if era_mismatch(failing):
                 other = "2025-11-25" if requirements == "2026-07-28" else "2026-07-28"
-                self.failed("conformance/%s" % run.name, "the server does not speak the wire of the requirement set %s" % (requirements or "of this run"),
-                            "run it again with --requirements %s" % other)
+                why = "the server does not speak the wire of the requirement set %s" % (requirements or "of this run")
+                self.failed("conformance/%s" % run.name, why, "run it again with --requirements %s" % other)
+                self.not_scored.append({"source": "conformance/%s" % run.name, "why": why, "hint": "run it again with --requirements %s" % other, "checks": len(failing)})
                 continue
+            denied = [c for c in failing if unauthorized(c)]
+            if denied:                                             # the endpoint answered 401: those checks measured the missing credential, not the server's wire
+                why = "the endpoint answered 401 (unauthorized) to %d check%s of the run" % (len(denied), "" if len(denied) == 1 else "s")
+                self.failed("conformance/%s" % run.name, why, "run it again with --role NAME")
+                self.not_scored.append({"source": "conformance/%s" % run.name, "why": why, "hint": "run it again with --role NAME", "checks": len(denied)})
             for scenario, checks in gathered:
                 if any(c.get("id") == HARNESS_CHECK and _str(c.get("status")).upper() == FAILURE for c in checks):
                     self.scored["harness_error"] += 1
                     self.failed("conformance/%s/%s" % (run.name, scenario), "the suite's own wire check failed in %s" % scenario, "run the scenario again; do not score it")
                     continue
                 for check in checks:
+                    if _str(check.get("status")).upper() == FAILURE and unauthorized(check):
+                        continue                                   # never a candidate, of any oracle, and not a failure that was scored
                     outcome = classify_check(scenario, check, bridged=bridged)
                     self.scored[outcome] += 1
                     if outcome == "unknown":
@@ -455,7 +472,7 @@ def candidates(folder: Path, *, run_dir: Path) -> dict:
         collector.conformance()
         built = sorted(collector.built.values(), key=lambda c: (findings.SEVERITIES.index(c["severity"]), c["oracle"], c["signature"]))
         return {"candidates": built, "skipped": collector.skipped, "files": collector.files, "over_limit": collector.over, "other": collector.other,
-                "failed_runs": collector.failed_runs, "scored": collector.scored,
+                "failed_runs": collector.failed_runs, "not_scored": collector.not_scored, "scored": collector.scored,
                 "set_aside": [{"scenario": s, "why": why, "checks": n} for (s, why), n in sorted(collector.set_aside.items())], "era": dict(collector.era)}
 
 

@@ -1013,3 +1013,12 @@ TG section 11 and the carries to task 20, one row each (`settled` = answered and
 - A lock added to a shared session broke older tests that ran a second tool in the same run to prove the proxy lock; they now use a light tool as the second one. When you add a lock around a shared entry point, look for tests that nest two sessions.
 - A pace test that already passes proves the tool's flag, not the fix: say which part was already right instead of inventing a failing case.
 **Severity:** Major
+
+## 2026-12-22 — plan 6 task 11, T4: a refused or unfilled probe is not a clean one
+
+- Six checks passed or failed for a reason that was not the target's: a scan that ran into its own cap, a flag parser that found nothing, a refused run listed as a failure, an SSRF probe whose every URL was turned away by the scheme, a limits probe whose other required parameters were invalid, and a conformance run that met a 401.
+- Each now says what it did not measure: `cut_by` and `partial_results` for the scanners, `reason` and `complete: false` for zero parsed flags, a `refused` list apart from the failed runs, `not_run` with the parameter named, and `not_scored` for a run that carried a 401 or the wrong era.
+- **Root cause:** a verdict took "no hit" for "no problem" without asking whether the call could have hit anything.
+- **Lesson:** for every pass, ask what the same call returns when the thing it looks for is absent and when it is blocked before it starts, and make the second case a different word.
+- **Not seen yet (UNVERIFIED):** the finished-job and `stopped` lines of the ZAP log, and the text form of the Nuclei stats line; both are read from documentation.
+- **Severity:** Major

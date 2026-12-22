@@ -221,14 +221,18 @@ def payloads(kind: str, c: Canary, *, port: int = CANARY_PORT, limit: Optional[i
                  Payload("nul-suffix", c.marker + "%" + "00.txt")]
     elif kind == "ssrf" and host is not None:
         at = lambda label, scheme="http": "%s://%s:%d/%s/%s" % (scheme, host, port, n, label)        # noqa: E731
-        found = [Payload("canary-name", at("canary-name")), Payload("redirect", at("redirect")), Payload("scheme-ftp", at("scheme-ftp", "ftp")), Payload("scheme-gopher", at("scheme-gopher", "gopher"))]
+        found = [Payload("canary-name", at("canary-name")), Payload("redirect", at("redirect")), Payload("scheme-ftp", at("scheme-ftp", "ftp")), Payload("scheme-gopher", at("scheme-gopher", "gopher")),
+                 Payload("https-canary-name", at("https-canary-name", "https"))]
     elif kind == "ssrf":
         loop = sandbox.LOOPBACK
         mapped = "[::ffff:%s]" % loop                  # joined here: the IPv4 loopback in its mapped IPv6 spelling
         where = lambda host, label, scheme="http": "%s://%s:%d/%s/%s" % (scheme, host, port, n, label)        # noqa: E731
         found = [Payload("loopback-ip", where(loop, "loopback-ip")), Payload("loopback-mapped", where(mapped, "loopback-mapped")),
                  Payload("loopback-name", where("local" + "host", "loopback-name")), Payload("redirect", where(loop, "redirect")), Payload("scheme-ftp", where(loop, "scheme-ftp", "ftp")),
-                 Payload("scheme-gopher", where(loop, "scheme-gopher", "gopher"))]
+                 Payload("scheme-gopher", where(loop, "scheme-gopher", "gopher")),
+                 # the https forms of the private literals: a tool that takes https URLs only is not turned away by the scheme before the address is looked at (the listener is plain,
+                 # so a hit is the TLS handshake it records, `evaluate`)
+                 Payload("https-loopback-ip", where(loop, "https-loopback-ip", "https")), Payload("https-loopback-mapped", where(mapped, "https-loopback-mapped", "https"))]
     elif kind == "resource-limits":
         size = min(limit + 1, 60000) if isinstance(limit, int) and limit >= 0 else LONG_STRING
         nested: Any = "x"
@@ -339,34 +343,122 @@ def excessive_permissions(listing: Mapping) -> List[Finding]:
 
 _VALUE_BY_TYPE = {"string": "x", "integer": 1, "number": 1, "boolean": False, "array": [], "object": {}}
 _ESCAPED = {ch: "\\u%04x" % ord(ch) for ch in ";|&<>$`()\n\r"}
+MAX_FILL_DEPTH = 4
+
+
+class Unfillable(Exception):
+    """A required parameter that no default, `const`, `enum`, length or bound of its schema gives a valid value for: a pattern or a format the probe cannot satisfy."""
+
+
+def _number_of(spec: Mapping[str, Any], key: str) -> Optional[float]:
+    value = spec.get(key)
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def minimal_value(spec: Mapping[str, Any], depth: int = 0) -> Any:
+    """The smallest valid value of one parameter's schema, from what the schema itself says: its `default`, `const`, first `enum` value, the type's plain value made as long (`minLength`), as large
+    (`minimum`, `exclusiveMinimum`) or as full (`minItems`, the `required` properties of an object) as the schema asks. Unfillable for what that does not decide: a `pattern` the value does not
+    match, a `format`, a schema nested deeper than `MAX_FILL_DEPTH`."""
+    if not isinstance(spec, Mapping) or depth > MAX_FILL_DEPTH:
+        raise Unfillable("a schema nested too deep")
+    pattern = spec.get("pattern") if isinstance(spec.get("pattern"), str) else None
+
+    def checked(value: Any) -> Any:
+        if pattern is not None and isinstance(value, str):
+            try:
+                if re.search(pattern, value) is None:
+                    raise Unfillable("a pattern")
+            except re.error:
+                raise Unfillable("a pattern")
+        return value
+    for key in ("default", "const"):
+        if key in spec:
+            return checked(spec[key])
+    if isinstance(spec.get("enum"), list) and spec["enum"]:
+        return checked(spec["enum"][0])
+    if pattern is not None:
+        return checked("x")                                    # a pattern with no default or enum: only the plain value is tried, and it must match
+    if isinstance(spec.get("format"), str):
+        raise Unfillable("format %s" % plain_text(spec["format"], 30))
+    kind = spec.get("type")
+    if isinstance(kind, list):
+        kind = next((k for k in kind if k != "null"), None)
+    kind = kind if isinstance(kind, str) else "string"
+    if kind == "string":
+        length = _number_of(spec, "minLength")
+        return "x" * max(1, int(length) if length is not None and length <= 1000 else 1)
+    if kind in ("integer", "number"):
+        low, above, top = _number_of(spec, "minimum"), _number_of(spec, "exclusiveMinimum"), _number_of(spec, "maximum")
+        value: float = 1
+        if low is not None and low > value:
+            value = low
+        if above is not None and above >= value:
+            value = int(above) + 1
+        if top is not None and value > top:
+            value = top
+        return int(value) if float(value).is_integer() else value
+    if kind == "boolean":
+        return False
+    if kind == "array":
+        count = _number_of(spec, "minItems")
+        items = spec.get("items") if isinstance(spec.get("items"), Mapping) else {}
+        return [minimal_value(items, depth + 1) for _ in range(min(int(count), 20) if count else 0)]
+    if kind == "object":
+        props = spec.get("properties") if isinstance(spec.get("properties"), Mapping) else {}
+        needed = [n for n in spec.get("required", []) if isinstance(n, str)] if isinstance(spec.get("required"), list) else []
+        return {n: minimal_value(props.get(n, {}), depth + 1) for n in needed}
+    return _VALUE_BY_TYPE.get(kind, "x")
+
+
+def _required(tool: Mapping[str, Any]) -> List[str]:
+    schema = tool.get("inputSchema")
+    required = schema.get("required") if isinstance(schema, dict) and isinstance(schema.get("required"), list) else []
+    return [n for n in required if isinstance(n, str)]
+
+
+def unfillable(tool: Mapping[str, Any], skip: Optional[str] = None) -> List[Tuple[str, str]]:
+    """`(name, why)` of every required parameter of `tool`, but `skip` (the one a probe sets itself), that `minimal_value` cannot give a valid value: what a control call and every probe call would
+    send as a plain `x` and the tool's own validation would turn away. Such a probe is `not_run`, naming the parameter."""
+    props = _props(tool)
+    found: List[Tuple[str, str]] = []
+    for name in _required(tool):
+        if name == skip:
+            continue
+        try:
+            minimal_value(props.get(name, {}))
+        except Unfillable as exc:
+            found.append((name, str(exc)))
+    return found
 
 
 def base_arguments(tool: Mapping[str, Any]) -> Dict[str, Any]:
-    """Benign values for the required parameters of a tool: its `enum`'s first value, else the type's plain value (`x`, 1, false, [], {})."""
-    schema = tool.get("inputSchema")
+    """Valid values for the required parameters of a tool: the smallest the schema allows (`minimal_value`), and for one that it cannot fill (`unfillable` says so first) the type's plain value (`x`, 1, false, [], {})."""
     props = _props(tool)
-    required = schema.get("required") if isinstance(schema, dict) and isinstance(schema.get("required"), list) else []
     out: Dict[str, Any] = {}
-    for name in required:
-        if not isinstance(name, str):
-            continue
+    for name in _required(tool):
         spec = props.get(name, {})
-        if isinstance(spec.get("enum"), list) and spec["enum"]:
-            out[name] = spec["enum"][0]
-        else:
+        try:
+            out[name] = minimal_value(spec)
+        except Unfillable:
             kind = spec.get("type")
             out[name] = _VALUE_BY_TYPE.get(kind if isinstance(kind, str) else "string", "x")
     return out
 
 
 def arguments_for(tool: Mapping[str, Any], param: Optional[str], payload: Payload) -> Dict[str, Any]:
-    """The arguments of one call: the required ones, and `param` set to the payload's value (left out for an omitted one; none at all for `empty`)."""
+    """The arguments of one call: the required ones, and `param` set to the payload's value (left out for an omitted one; none at all for `empty`). The control's value for `param` is the
+    smallest the schema allows when that is not a pattern or a format (`x` otherwise): a control that its own length rule turns away says nothing."""
     if payload.label == "empty":
         return {}
     args = base_arguments(tool)
     if param is not None:
         if payload.value is OMIT:
             args.pop(param, None)
+        elif payload.label == "control" and payload.value == "x":
+            try:
+                args[param] = minimal_value(_props(tool).get(param, {}))
+            except Unfillable:
+                args[param] = payload.value
         else:
             args[param] = payload.value
     return args
@@ -448,7 +540,33 @@ def _norm(text: str, c: Canary) -> str:
     return re.sub(r"\s+", " ", re.sub(r"<P>\.?\w*", "<P>", text)).strip()
 
 
-def evaluate(kind: str, c: Canary, results: Mapping[str, Result], *, marker_present=None, hits_seen: Sequence[Mapping[str, Any]] = (), alive: Optional[bool] = None) -> Verdict:
+_VALIDATION = re.compile(r"validation|invalid (?:param|argument|input|value|request)|required property|is required|missing required|should (?:have|be)|must (?:be|have|contain)|-32602|"
+                         r"unprocessable|does not match|too (?:short|long)", re.I)
+_URL_TEXT = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://\S*")
+_IP_TEXT = re.compile(r"\[?[0-9a-fA-F:]*:[0-9a-fA-F:.]*\]?|\b\d{1,3}(?:\.\d{1,3}){3}\b")
+SCHEME_REFUSED = "the tool refuses the probe's scheme; private addresses were not tried"
+
+
+def _refusal_key(call: "mcp_cmd.Call", c: Canary) -> str:
+    """An error text with the probe's own words taken out (the URL it echoes, an address, the nonce, the digits), so that two refusals can be compared for what they say."""
+    text = _IP_TEXT.sub("<ip>", _URL_TEXT.sub("<url>", _norm(texts(call), c)))
+    return re.sub(r"[^a-z<>]+", " ", re.sub(r"\d+", "", text.lower())).strip()
+
+
+def _control_validation_text(control: Optional[Result], names: Sequence[str]) -> Optional[str]:
+    """None, or the sentence for a control call that the tool's input validation turned away: the parameters of the tool whose names its answer holds."""
+    if control is None or control.call is None or control.call.status != "tool_error":
+        return None
+    text = texts(control.call)
+    if _VALIDATION.search(text) is None:
+        return None
+    named = [n for n in names if re.search(r"(?<![A-Za-z0-9_])%s(?![A-Za-z0-9_])" % re.escape(n), text)]
+    return ("the control call failed the tool's input validation on parameter %s" % ", ".join("`%s`" % plain_text(n, 40) for n in named[:3])) if named else \
+        "the control call failed the tool's input validation (the answer names none of its parameters)"
+
+
+def evaluate(kind: str, c: Canary, results: Mapping[str, Result], *, marker_present=None, hits_seen: Sequence[Mapping[str, Any]] = (), alive: Optional[bool] = None,
+             names: Sequence[str] = ()) -> Verdict:
     """What a class's results say. Pure: the marker check, the canary listener's lines and the liveness of the server come in as arguments, so a test can give each of them and watch the verdict change.
     A class with no answered control call, or with no probe call at all, is `not_run`, never a pass."""
     probes = [r for label, r in results.items() if label != "control"]
@@ -506,13 +624,22 @@ def evaluate(kind: str, c: Canary, results: Mapping[str, Result], *, marker_pres
                 follow = label == "followed"
                 hits.append(Hit("redirect-followed" if follow else label, "the canary listener saw a request for %s" % ("the target of a redirect" if follow else "this URL"),
                                 number(by_label["redirect"]) if follow and "redirect" in by_label else number(by_label[label]) if label in by_label else ()))
+        tls_labels = sorted(label for label in by_label if label.startswith("https-"))
+        if tls_labels and any(h.get("tls") is True for h in hits_seen):          # the listener is plain: an https URL the server dialed shows as a handshake, which no label can name
+            hits.append(Hit("https-loopback", "the canary listener saw a TLS handshake: the server connected to an https URL of the probe", tuple(n for label in tls_labels for n in number(by_label[label]))))
         if not hits and any(h.get("over") for h in hits_seen):
             return Verdict("not_run", reason="the listener's log overflowed (a flood of connections, or a log longer than the probe reads): no hit seen is not no hit made")
+        if not hits and answered_by(control) and control.call.status == "tool_error" and probes and all(                  # type: ignore[union-attr]
+                answered_by(r) and r.call.status == "tool_error" and _refusal_key(r.call, c) == _refusal_key(control.call, c) for r in probes):          # type: ignore[union-attr]
+            return Verdict("not_run", reason=SCHEME_REFUSED)
     elif kind == "resource-limits":
         if alive is None:
             return Verdict("not_run", reason="the server was not asked again after the probe")
         if control is None or control.call is None or control.call.status not in ("ok", "tool_error"):
             return Verdict("not_run", reason="the control call did not answer: the probe says nothing about the limits")
+        invalid = _control_validation_text(control, names)
+        if invalid is not None:
+            return Verdict("not_run", reason="%s: the probe says nothing about the limits (give the tool a value its validation takes, or name another parameter)" % invalid)
         for result in probes:
             if result.timed_out or (result.call is not None and result.call.status in ("unreachable", "stdio_down")):
                 hits.append(Hit(result.label, "the server did not answer this call within its timeout" if result.timed_out else "the server stopped answering on this call", number(result)))
@@ -963,6 +1090,7 @@ def _execute(args: argparse.Namespace, ctx: "mcp_cmd.Ctx", kind: str, tool: Mapp
     root = ctx.root
     results_by_param: Dict[Optional[str], Dict[str, Result]] = {}
     verdicts: Dict[Optional[str], Verdict] = {}
+    blocked: Dict[Optional[str], Verdict] = {}
     alive: Optional[bool] = None
     started = planted = False
     try:
@@ -977,6 +1105,12 @@ def _execute(args: argparse.Namespace, ctx: "mcp_cmd.Ctx", kind: str, tool: Mapp
         stopped = False
         for param in params:
             results: Dict[str, Result] = {}
+            holes = unfillable(tool, skip=param) if kind in NEEDS_TOOL else []
+            if holes:                                  # a required parameter the schema cannot fill: every call would be turned away by the tool's own validation, so none is made
+                blocked[param] = Verdict("not_run", reason="the required parameter %s cannot be filled from the schema (%s): the control and the probes would fail its validation, not test the tool" % (
+                    ", ".join("`%s`" % plain_text(n, 40) for n, _why in holes[:3]), "; ".join(sorted({why for _n, why in holes}))[:80]))
+                results_by_param[param] = results
+                continue
             for payload in plans[param]:
                 if kind in HTTP_ONLY:
                     results[payload.label] = probe.tools_list(payload.label, payload.headers, direct=kind == "auth-boundary" and payload.label != ROLE_LABEL)
@@ -997,8 +1131,8 @@ def _execute(args: argparse.Namespace, ctx: "mcp_cmd.Ctx", kind: str, tool: Mapp
             SLEEP(HITS_SETTLE)
             hits_seen = read_canary(ctx)
         for param, results in results_by_param.items():
-            verdicts[param] = evaluate(kind, c, results, marker_present=(lambda p: marker_exists(ctx, p)) if kind == "command-injection" else None, hits_seen=hits_seen,
-                                       alive=alive)
+            verdicts[param] = blocked[param] if param in blocked else evaluate(kind, c, results, marker_present=(lambda p: marker_exists(ctx, p)) if kind == "command-injection" else None,
+                                                                              hits_seen=hits_seen, alive=alive, names=tuple(_props(tool)))
     except Budget as exc:
         raise Stop(4, "the probe was cut short (%s): nothing is reported as passed" % exc)
     finally:

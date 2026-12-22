@@ -220,6 +220,40 @@ class Conformance(Base):
         self.assertEqual(again["candidates"], [])
         self.assertEqual(again["failed_runs"][-1]["hint"][-10:], "2026-07-28")
 
+    def test_a_401_answer_is_never_a_wire_schema_candidate(self):                       # plan 6, T4, item 13
+        denied = "HTTP 401 Unauthorized: the endpoint needs a credential"
+        self.conformance(1, "2025-11-25", {"tools-list": [check("wire-schema-valid", "FAILURE", denied), check("tools-list", "FAILURE", denied)],
+                                             "resources-list": [check("wire-schema-valid", "FAILURE", "Unauthorized")]}, bridged=False)
+        result = self.run_candidates()
+        self.assertEqual(result["candidates"], [])
+        self.assertEqual(len(result["failed_runs"]), 1)
+        self.assertIn("--role", result["failed_runs"][0]["hint"])
+        self.assertEqual([n["source"] for n in result["not_scored"]], ["conformance/1"])
+        self.assertIn("401", result["not_scored"][0]["why"])
+        self.assertFalse(result["scored"]["fail"])
+        # a real wire defect in the same run is still a candidate: only the checks that carry the 401 are set aside
+        self.conformance(1, "2025-11-25", {"tools-list": [check("wire-schema-valid", "FAILURE", denied)], "tools-call-simple-text": [check("wire-schema-valid", "FAILURE", "bad message")]},
+                         bridged=False)
+        found = self.run_candidates()
+        self.assertEqual([(c["oracle"], c["route"]) for c in found["candidates"]], [("wire-schema", "tools-call-simple-text")])
+        # a word that only looks like it (a port, an id) is not a 401
+        shutil.rmtree(self.mcp / "conformance")
+        self.conformance(1, "2025-11-25", {"tools-list": [check("wire-schema-valid", "FAILURE", "bad message at port 14015, id 4010")]}, bridged=False)
+        self.assertEqual([c["oracle"] for c in self.run_candidates()["candidates"]], ["wire-schema"])
+
+    def test_a_run_whose_era_the_tool_cannot_score_is_not_scored_and_has_no_candidates(self):
+        every = "UnsupportedProtocolVersion -32022: supported 2025-11-25"
+        self.conformance(1, "2026-07-28", {"tools-list": [check("tools-list", "FAILURE", every), check("wire-schema-valid", "FAILURE", every)]})
+        result = self.run_candidates()
+        self.assertEqual(result["candidates"], [])
+        self.assertEqual([n["source"] for n in result["not_scored"]], ["conformance/1"])
+        self.assertIn("2025-11-25", result["not_scored"][0]["hint"])
+        self.assertTrue(result["not_scored"][0]["why"])
+        # a run that was scored is not listed
+        shutil.rmtree(self.mcp / "conformance")
+        self.conformance(1, "2025-11-25", {"tools-list": [check("tools-list", "FAILURE", "no tools")]})
+        self.assertEqual(self.run_candidates()["not_scored"], [])
+
     def test_one_check_that_quotes_the_era_error_cannot_bury_the_real_failures_of_the_run(self):         # server text is data: it may hold any words
         hostile = "see -32022 and server/discover and unsupported protocol version"
         self.conformance(1, "2025-11-25", {"tools-list": [check("tools-list", "FAILURE", hostile)], "resources-list": [check("resources-list", "FAILURE", "no uri")],

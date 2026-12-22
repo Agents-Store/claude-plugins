@@ -5,6 +5,8 @@ The official suite runs against the endpoint `up` wrote. One run uses one requir
 guard asks for the class `active-scan`, and the suite's container has no network of its own: it joins the namespace of the target (or of the run's forwarder) and reaches nothing else.
 The suite has no route out: it shares the namespace of the bridged target, which has no network. The live run (task 19, `@modelcontextprotocol/conformance` 0.2.0-alpha.12) shows no sign of an outbound attempt in its output (no name-resolution or connection error that names another host), which is what a container with no route would show if it tried; absence of a log line is not proof of absence of an attempt.
 
+**`--role NAME`** (an http target only, as for `call` and `inventory`) sends the suite's requests through the header forwarder, which sets the role's bearer token; the token is never a word of a command line. Without a role the command asks the endpoint `initialize` first: when that is answered `401` the suite does not run, the command prints `{"status": "not_run", "reason": "the endpoint needs a credential: pass --role"}`, leaves no result folder and exits 4 (a failed scanner in the ledger). The role's name is recorded in `invocation.json`; the token is not.
+
 There is no `--scenario`: the suite refuses it together with a requirement set (`--requirements cannot be combined with --scenario: a requirement set already fixes which scenarios run.`, recorded live), so
 `mcp_cmd.py conformance` refuses it first, with exit 2 and the same reason. Run the whole set: every scenario leaves its own result folder and the importer sorts them.
 
@@ -12,7 +14,9 @@ There is no `--scenario`: the suite refuses it together with a requirement set (
 
 The suite writes `results/server-<scenario>-<timestamp>/checks.json` in its working folder, which is `runs/<run>/mcp/conformance/<n>/` (read-write, a subfolder of the surface folder,
 never the surface folder itself). The suite writes `checks.json` only when it is given `--output-dir` (`-o`), which the command always passes (`/out/results`); without it a run leaves no result file and ends as "the suite left no checks.json" (recorded live). `--output json` does not exist on the `server` command (its help is `tests/fixtures/mcp/live/conformance-server-help.txt`); `--verbose` prints JSON instead of the pretty report and is not used. The importer reads `checks.json` and nothing else. Next to
-the results, `invocation.json` says the requirement set, the era, the scenario and whether the server is bridged.
+the results, `invocation.json` says the requirement set, the era, the scenario, whether the server is bridged and the role's name when one was used.
+
+**A run the tool cannot score is `not_scored`.** The importer lists in `not_scored` (`source`, `why`, `hint`, `checks`) every run whose failed checks all carry the unsupported-version error (run it again with the other `--requirements`) and every run with a check that carries the `401` answer (run it again with `--role NAME`). A check that carries the 401 is never a `wire-schema` or `protocol-violation` candidate and is not counted in `scored`; the other checks of the run are scored as usual. Such a run also stays a `failed_runs` entry with the hint.
 
 ## What counts
 

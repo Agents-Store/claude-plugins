@@ -426,12 +426,49 @@ class RoleRefusals(RoleBase):
         self.assertEqual(self.refused("--role", "qa-user"), 2)
         self.assertIn("http target", self.err.getvalue())
 
-    def test_the_conformance_command_takes_no_role(self):
-        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
-            mcp_cmd.build_parser().parse_args(["conformance", "--run", RUN, "--requirements", "2025-11-25", "--role", "qa-user"])
+    def suite_commands(self):
+        return [c for c in self.fake.commands() if "--requirements" in c]
+
+    def test_conformance_takes_a_role_and_sends_the_token(self):                       # plan 6, T4, item 13
+        self.assertEqual(self.main("conformance", "--run", RUN, "--role", "qa-user", "--requirements", "2025-11-25"), 0, self.err.getvalue())
+        [suite] = self.suite_commands()
+        self.assertEqual(suite[suite.index("--url") + 1], "http://127.0.0.1:%d/mcp" % mcp_cmd.AUTHPROXY_PORT)          # the suite is pointed at the forwarder, which sets the header
+        self.assertEqual(len(self.fake.proxy_started), 1)
+        (start, env) = self.fake.proxy_started[0]
+        self.assertEqual(start[start.index("--env") + 1], VAR)
+        self.assertEqual(env.get(VAR), TOKEN)                                              # the value is in the environment of the process that runs docker, never in a word
+        self.assert_token_nowhere_in_the_commands()
+        self.assertEqual(self.fake.removed[-1], "abc123abc123")                            # the forwarder is removed after the run, by id
+        invocation = json.loads((self.run_dir / "mcp/conformance/1/invocation.json").read_text())
+        self.assertEqual(invocation["role"], "qa-user")                                    # the name, never the token
+        self.assertEqual(self.project_files_holding_the_token(), [])
+        for ledger in self.notes:
+            self.assertNotIn(TOKEN, json.dumps(ledger))
+        # a role the scope lacks is refused before anything starts, and a stdio target takes none
+        self.fake.proxy_started.clear()
+        self.assertEqual(self.main("conformance", "--run", RUN, "--role", "nobody", "--requirements", "2025-11-25"), 2)
+        self.assertEqual(self.fake.proxy_started, [])
+
+    def test_conformance_without_a_role_on_a_401_endpoint_is_not_run(self):
+        self.fake.replies["initialize"] = [(3, "", '{"error":"auth","exit":3}')]            # the Inspector's answer to a 401 (exit 3)
+        self.assertEqual(self.main("conformance", "--run", RUN, "--requirements", "2025-11-25"), 4, self.err.getvalue())
+        summary = json.loads(self.out.getvalue().splitlines()[-1])
+        self.assertEqual((summary["status"], summary["reason"]), ("not_run", "the endpoint needs a credential: pass --role"))
+        self.assertEqual(self.suite_commands(), [])                                        # the suite never started
+        self.assertEqual(self.fake.proxy_started, [])
+        self.assertFalse((self.run_dir / "mcp/conformance").exists() and any((self.run_dir / "mcp/conformance").iterdir()))        # and left no folder
+        self.assertEqual(self.notes[-1][1]["status"], "failed")
+        self.assertIn("pass --role", self.notes[-1][1]["error"])
+        # the same endpoint with a role runs the suite; an endpoint that answers runs it with no role
+        self.out.seek(0), self.out.truncate()
+        self.assertEqual(self.main("conformance", "--run", RUN, "--role", "qa-user", "--requirements", "2025-11-25"), 0, self.err.getvalue())
+        self.assertEqual(len(self.suite_commands()), 1)
+        self.fake.replies["initialize"] = [inspector_reply({"result": {"protocolVersion": "2025-11-25", "capabilities": {}, "serverInfo": {"name": "demo", "version": "1"}}})]
+        self.assertEqual(self.main("conformance", "--run", RUN, "--requirements", "2025-11-25"), 0, self.err.getvalue())
+        self.assertEqual(len(self.suite_commands()), 2)
 
     def test_the_role_option_is_documented_in_the_help_of_every_command_that_takes_it(self):
-        for command in ("call", "inventory"):
+        for command in ("call", "inventory", "conformance"):
             err = io.StringIO()
             with self.assertRaises(SystemExit), contextlib.redirect_stdout(err):
                 mcp_cmd.build_parser().parse_args([command, "--help"])
