@@ -75,6 +75,7 @@ HEADER_NAMES = 60
 ID_RE = re.compile(r"DAST-[0-9a-f]{8}", re.ASCII)
 ZAP_JSON, ZAP_SARIF = "report.json", "report.sarif.json"
 NUCLEI_JSONL = "nuclei.jsonl"
+SCAN_STATUS = "scan-status.json"
 DALFOX_JSON = "dalfox.json"
 ORACLE_CHARS = 63
 MAX_PLAN_NOTES = 10
@@ -813,6 +814,25 @@ def _run(root: Path, run_id: str) -> Path:
     return folder
 
 
+def scan_status(folder: Path) -> Optional[Dict[str, Any]]:
+    """What the wrapper wrote about how complete a ZAP run was (`scan-status.json` of the run's folder): `{complete, cut_by, cut}`, or None
+    for a folder without one (an older run, or a hand-made folder: nothing is claimed) or with one that is not a bounded JSON object of that shape."""
+    data = _read_regular(Path(folder) / SCAN_STATUS)
+    if data is None or len(data) > LIMITS["invocation_bytes"]:
+        return None
+    try:
+        document = loads_bounded(data.decode("utf-8"), LIMITS["depth"])
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        return None
+    if not isinstance(document, dict) or not isinstance(document.get("complete"), bool):
+        return None
+    cut_by = document.get("cut_by")
+    cut = [{"phase": _clip(c.get("phase"), 20), "used_minutes": c.get("used_minutes") if isinstance(c.get("used_minutes"), (int, float)) else None,
+            "cap_minutes": c.get("cap_minutes") if isinstance(c.get("cap_minutes"), int) else None}
+           for c in _list(document.get("cut"))[:10] if isinstance(c, dict)]
+    return {"complete": document["complete"], "cut_by": _clip(cut_by, 20) if isinstance(cut_by, str) else None, "cut": cut}
+
+
 def cmd_candidates(args: argparse.Namespace) -> int:
     root = args.root_path
     run_dir = _run(root, args.run)
@@ -823,9 +843,18 @@ def cmd_candidates(args: argparse.Namespace) -> int:
     except ValueError as exc:
         raise Exit(2, str(exc))
     out.parent.mkdir(parents=True, exist_ok=True)
+    state = scan_status(folder) if args.tool == "zap" else None
+    if state is not None:
+        result["scan"] = state
     write_json_atomic(out, result)
-    sys.stdout.write(json.dumps({"out": str(out), "candidates": len(result["candidates"]), "skipped": result["skipped"],
-                                 "files": result["files"], "over_limit": result["over_limit"]}) + "\n")
+    summary = {"out": str(out), "candidates": len(result["candidates"]), "skipped": result["skipped"],
+               "files": result["files"], "over_limit": result["over_limit"]}
+    if state is not None:
+        summary.update(state)
+        if state["complete"] is False:
+            sys.stderr.write("the %s run is not complete (cut by %s): a scan with no candidate in it is not a pass\n"
+                             % (args.tool, state["cut_by"]))
+    sys.stdout.write(json.dumps(summary) + "\n")
     if result["files"] == 0:
         sys.stderr.write("no %s report could be read in %s: a scan that did not report is not a pass\n"
                          % (args.tool, _clip(args.dir, 100)))

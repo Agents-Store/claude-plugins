@@ -18,7 +18,8 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/dast_import.py" --root "$ROOT" candidates -
 Install needs the human's yes (an image by digest, and a 10 MB archive that is checked against its sha256 and unpacked once).
 `--dry-run` prints the guard command and creates nothing. Each run writes `runs/<run>/dast/nuclei/<n>/` (the input Nuclei read,
 `invocation.json`, `nuclei.jsonl`, `run.log`), one ledger note `{"scanner": "nuclei", "status", "exit", "results", "seconds"}`,
-and prints the same as JSON plus `input`, `urls`, `dropped` and `other_origins`. `candidates` turns the file into `DAST-`
+and prints the same as JSON plus `input`, `urls`, `dropped` and `other_origins`, and the last counts of the run: `templates`, `requests`
+(sent) and `errors` (see "What the run says about itself"). `candidates` turns the file into `DAST-`
 candidates (`candidates/dast-nuclei.json`) with evidence under `evidence/dast/nuclei/`.
 
 | Option | Meaning |
@@ -27,7 +28,7 @@ candidates (`candidates/dast-nuclei.json`) with evidence under `evidence/dast/nu
 | `--openapi FILE` | an OpenAPI 3 or Swagger 2 file inside the project (JSON, or YAML, which the pinned yq reads). Nuclei is given a copy that it can send: its servers are the target and nothing else (the servers of the file, of its paths and of its operations are removed), every parameter has a placeholder value (a required parameter with none ends the run), and `security` is removed (see below). The project's own file is not changed |
 | `--urls FILE` | URLs inside the project, one per line, with their query strings (an app model's pages and requests). Only URLs on the target's own origin are scanned; the others are dropped, counted, and their origins printed so that another run can take them as its `--target` |
 | `--role ROLE` | the role's token goes to Nuclei in a private secrets file, as `Authorization: Bearer ...`, for the target's host and port only |
-| `--max-minutes N` | time budget, 1 to 240 (default 20); the guard stops the container after it (exit 124, a `failed` note with 0 results; what Nuclei wrote before that stays in `nuclei.jsonl` and `candidates` can still read it) |
+| `--max-minutes N` | time budget, 1 to 240 (default 20); the guard stops the container after it (exit 124, a `failed` note with 0 results; what Nuclei wrote before that stays in `nuclei.jsonl` and `candidates` can still read it). The printed JSON of a timeout has `partial_results`: the number of lines in `nuclei.jsonl` then (0 is said as 0), so a timed-out run is never mistaken for an empty one |
 
 A `#fragment` in the list is cut off and counted in `fragments` (an app's `/#/basket` is one request, `/`); a line that is not a plain
 http(s) URL (user-info, a space or a double quote) is a usage error that names the line.
@@ -35,6 +36,20 @@ http(s) URL (user-info, a space or a double quote) is a usage error that names t
 Exactly one of `--openapi` and `--urls` is required. A project with no spec feeds the list from its app model; HAR is not an input
 at 3.11.1 (see the table below).
 
+
+## What the run says about itself
+
+The wrapper reads the log of the run (`-stats` lines, `Templates loaded for current scan`) and prints three numbers next to the result count, and one
+line on standard error (`nuclei: 55 templates, 331 requests, 2 errors, 5 results`):
+
+| Key | Meaning |
+|---|---|
+| `templates` | the templates loaded, from the last statistics line, else from `Templates loaded for current scan: N`; null when the log has neither |
+| `requests` | the requests Nuclei had sent at its last statistics line (not the total it planned); null without a statistics line, which is not 0 |
+| `errors` | the request errors at its last statistics line; null without one |
+| `partial_results` | only for a timeout (exit 124): the lines `nuclei.jsonl` held when the budget ended, 0 included. They are real results Nuclei had found, and `candidates` reads them; the scan did not finish |
+
+A run with `requests` far below what the input needs, or many `errors`, did not test what it was given: read them before calling a clean result a pass.
 ## Where the traffic goes
 
 A loopback target must be one of the ports the run's sandbox publishes (`sandbox.py up` first); the container then shares the
@@ -70,6 +85,7 @@ machine (2026-12-09).
 | Rate | `-rl N` is N requests per `-rld` (default one second; lines 422-425). `runner.go` lines 406-418: `-rlm` (deprecated) overrides both, a zero duration becomes a second, `GetRateLimiter(rate, duration)` builds the limiter. The limiter is `projectdiscovery/ratelimit` v0.0.88 (`go.mod`): "allows a burst of request during the defined duration", a window that is refilled every `duration` tick. So a whole number of requests a second is `-rl N`, and a slower pace is one request per window, `-rl 1 -rld <ms>ms`, which is never faster than the scope. Measured below |
 | Concurrency | `-c 5 -bulk-size 5 -pc 5 -timeout 10 -retries 1` (lines 426-437). The long spelling of bulk size is deliberate: the guard's ledger hides the word after `-b` (curl's cookie flag), so `-bs 5` was written as `-b*** 5` |
 | Severity | `-s low,medium,high,critical` (line 321) |
+| Statistics | `-stats -si 20` (`STATISTICS` of `nuclei -h`): one text line on stderr every 20 seconds, `[0:00:40] \| Templates: 55 \| Hosts: 4 \| RPS: 8 \| Matched: 3 \| Errors: 2 \| Requests: 331/340 (97%)`, which lands in `run.log`. No JSON mode (`-sj`) and no metrics port (`-mp`) are used. UNVERIFIED live at the pin: the line shape is read from the source of the dev branch and may differ at 3.11.1; a log with no such line gives `requests` and `errors` as null |
 | Output | `-jsonl` (line 334) with `-o FILE`; raw request and response stay in it (`-omit-raw` is not passed) |
 | Exit code | 0 when the scan finished, with or without results; a fatal error exits 1 (`options.Logger.Fatal`). Seen: 0 on all runs, 124 (the guard) when the budget ended a run |
 | Home | Nuclei writes its config and cache under `$HOME/.config/nuclei` and `$HOME/.cache/nuclei`: the lock gives it `home: /nuclei-home`, a memory folder owned by the container user (the publication gate refuses a path in a user's home folder). `-version` prints `Nuclei Config Directory: /nuclei-home/.config/nuclei` |

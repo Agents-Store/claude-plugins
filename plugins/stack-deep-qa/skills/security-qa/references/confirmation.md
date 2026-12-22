@@ -34,7 +34,8 @@ scan, because a printed command would skip the egress proxy's life cycle and the
 | `replayer`, `scanner` | the tool that ran, and the scanner that raised the candidate |
 | `fallback` | why a reflected-XSS candidate was not replayed by dalfox (only when it was not) |
 | `reproduced_by` | the oracle that fired again (`dalfox-xss` for a ZAP candidate that dalfox confirmed); pass it to `findings.py add --reproduced-by`, and the finding records it as the step `Reproduced by the oracle ...` |
-| `candidates_file` | the new output read by `dast_import.py`, `runs/<run>/verify/<candidate>-<n>.json` |
+| `candidates_file` | the new output read by `dast_import.py`, `runs/<run>/verify/<candidate>-<n>.json`, where `<n>` is the **attempt number** of that candidate (1 for its first completed replay, 2 for the next; it is not the number of the `dast/<tool>/<n>/` folder, which counts every run of the tool). An attempt that did not complete writes no file and takes no number. For ZAP the file also has `attempt`: `{"plan": "passive" or "active", "zap_exit", "plan_notes"}` |
+| `plan` | ZAP only: `passive` (no active scan job) or `active` |
 | `attempt_dir`, `status`, `exit`, `results`, `seconds` | the folder `runs/<run>/dast/<tool>/<n>/` (its `invocation.json` says `"mode": "replay"` and names the candidate), and what the ledger note says |
 
 Every attempt is a ledger note `{"scanner", "status", "exit", "results", "seconds", "replay": true, "candidate"}`, whatever its
@@ -49,7 +50,7 @@ guard does not allow it, 5 bad state or a file that could not be cleaned of a se
 
 | The candidate's oracle | The replay |
 |---|---|
-| `zap-<plugin id>` | ZAP with a one-request plan: a context of the URL's path, a `requestor` job that sends the URL (with its query), the passive scan of that response, and an active scan whose policy has `defaultThreshold: Off` and only the candidate's plugin on (threshold and strength Medium, the defaults of a scan). The passive rules still read the response, so a passive alert of another rule may appear in the output; only the candidate's rule counts. A passive rule's own id is unknown to the active policy: ZAP warns (`Unrecognised active scan rule ID`, exit 2, printed as `plan_notes`) and the plan still runs, and the passive scan raises that rule from the response (checked live). Exit 1, an error in the plan, is not a completed attempt |
+| `zap-<plugin id>` | ZAP with a one-request plan: a context of the URL's path, a `requestor` job that sends the URL (with its query) and the passive scan of that response. For an **active** rule the plan adds an active scan whose policy has `defaultThreshold: Off` and only the candidate's plugin on (threshold and strength Medium, the defaults of a scan). For a **passive** rule (`zap_cmd.PASSIVE_RULES`, the passive rules of ZAP 2.17.1) the plan has no active scan job at all: a passive rule's id is unknown to the active policy (ZAP answers `Unrecognised active scan rule ID` and exits 2), so the candidate counts as reproduced when the passive scan of the replayed request raises the same rule again, and as not reproduced when it does not. The passive rules read the response in both plans, so an alert of another rule may appear in the output; only the candidate's rule counts. Exit 1, an error in the plan, is not a completed attempt |
 | `nuclei-<template id>` | Nuclei `-id <template> -u <url>` on the pinned `/templates/dast` folder, with `-ni -duc -dast -pt http`. The template id is read from the candidate's own evidence (the oracle holds a normalised copy), and no severity filter is passed |
 | a reflected-XSS oracle: `zap-40012`, `dalfox-xss`, a `nuclei-*xss*` template whose id does not say stored, persistent, DOM or blind | dalfox `scan <url> -p <param>:query`, when the request is a GET and the parameter is in the URL's query string and the scope allows 1 request a second or more. Otherwise the scanner that found it runs again (`fallback` says why); a dalfox candidate has no other scanner and is blocked (exit 4) |
 | a persistent or DOM-based XSS: `zap-40014`, `zap-40026`, a stored, persistent, DOM or blind Nuclei template | the scanner that found it, with its one rule or template, as for a SQL injection. dalfox is not used: it sends its own payload and looks for it in the reply to that same request, which shows a reflection and not a stored or a DOM flow, so it would confirm the wrong claim (a payload that is not reflected at once would also count as a non-reproduction of a real stored XSS) |
@@ -71,12 +72,13 @@ network, no proxy), any other host only through the run's egress proxy for the p
   could not be used.
 - **One folder, reserved once.** The attempt's folder `runs/<run>/dast/<tool>/<n>/` is reserved after every check has passed
   (route, guard, image, templates), and the mounts, the plan, `invocation.json` and the result all name that one folder, whatever
-  another replay of the run does at the same time. A check that fails leaves no folder behind.
-- **A broken ZAP attempt is not counted.** ZAP's exit 2 means warnings. It is a completed attempt only when its one warning is
-  `Unrecognised active scan rule ID for job activeScan : <this plugin>` (a passive rule's id, see above); any other warning, a plan
-  error, or exit 1 is `failed`, because a job that did not run may not have looked at what it was asked to look at. If that one
-  warning is there and nothing reproduced, the attempt is not completed either (`why`): a passive rule and an id this ZAP has never
-  heard of give the same warning, so only an alert proves that the rule ran.
+  another replay of the run does at the same time. A check that fails leaves no folder behind, and neither does a replay that the run's scanner
+  lock refuses (a second heavy scanner: exit 4): the folder is removed again before anything is written into it.
+- **A broken ZAP attempt is not counted.** An attempt counts only when ZAP ended normally, that is with exit 0 and no warning or error in its plan.
+  Exit 2 (warnings), exit 1 (an error), a plan warning beside exit 0, or the one warning `Unrecognised active scan rule ID for job activeScan : <this
+  plugin>` (an id that is a passive rule this list lacks, or no rule at all, given an active plan) makes the attempt `failed`, with the reason in
+  `error` and the notes in `plan_notes`: a job that did not run may not have looked at what it was asked to look at, and nothing shows the rule
+  ran. It is never counted as a reproduction or as a non-reproduction. The answer carries `exit` (ZAP's) and `plan_notes` so the attempt can be read.
 
 ## What a replay sends, and what it does not verify
 

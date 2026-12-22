@@ -15,8 +15,25 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/dast_import.py" --root "$ROOT" candidates -
 
 Install needs the human's yes. `--dry-run` prints the guard command and creates nothing. Each run writes
 `runs/<run>/dast/zap/<n>/` (the plan, `invocation.json`, the two reports, `run.log`), one ledger note
-`{"scanner": "zap", "status", "exit", "results", "seconds"}`, and prints the same as JSON. `candidates` turns the report into
-`DAST-` candidates (`candidates/dast-zap.json`) with evidence under `evidence/dast/zap/`.
+`{"scanner": "zap", "status", "exit", "results", "seconds"}`, and prints the same as JSON plus `complete`, `cut_by`, `cut`, `phases_timed`
+and (full mode) `active_scan` (see "A scan that a cap ended"). `candidates` turns the report into
+`DAST-` candidates (`candidates/dast-zap.json`) with evidence under `evidence/dast/zap/`, and repeats `complete` in its own summary.
+
+## A scan that a cap ended
+
+`--max-minutes` is split between the phases (the spider and the AJAX spider a fifth each, the passive-scan wait a tenth up to 5 minutes, the
+active scan the rest), and each phase has its own cap. A phase that used **95 % or more of its cap**, or whose job line in the log says it was
+stopped, was cut by the cap: the printed JSON then says `"complete": false, "cut_by": "max-minutes"`, `cut` lists the phase with the minutes it
+used and its cap (`{"phase": "active", "used_minutes": 21.0, "cap_minutes": 21}`), and a line on standard error says so. The exit code stays 0
+(the scan ran), the ledger note keeps its five fields, and the same answer is kept in `scan-status.json` of the run's folder, which
+`dast_import.py candidates` repeats in its summary and in the candidates file (`scan`). A run with no finding that was cut is not a pass: the
+phase did not look at everything it was given time for.
+
+The times come from the log's `Job <name> finished, time taken: H:MM:SS` lines (`phases_timed` says how many phases had one; with 0, `complete`
+only means that nothing said otherwise). A full run also prints `active_scan`: `given_minutes` (what the plan gave the active scan), `used_minutes`
+and `stopped_on_time` (it stopped within a minute of its cap; false when ZAP ran past it, null when the log has no time for it). A run the guard
+stopped (exit 124) is `complete: false, cut_by: "timeout"`. The log wording is the pinned 2.17.1's; a version that prints other lines gives
+`phases_timed: 0`, never a false "cut".
 
 | Option | Meaning |
 |---|---|

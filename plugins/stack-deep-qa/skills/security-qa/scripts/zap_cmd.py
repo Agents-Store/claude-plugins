@@ -40,6 +40,12 @@ and ZAP's exit code is plan health, not findings: 0 clean, 1 an error in the pla
 there and runs it; with the usual `noexec` memory folder it finds no URL and reports no error): the home folder is
 mounted `exec` for that run and for no other. It is off by default.
 
+A scan that a time cap ended is not complete: the printed JSON has `complete`, `cut_by` (`max-minutes`, or `timeout` for a run the guard stopped), `cut`
+(the phases that used 95 % of their cap or whose job was stopped, with the minutes they used and their cap), `phases_timed` and, in full mode, `active_scan`
+(`given_minutes`, `used_minutes`, `stopped_on_time`), all read from the log's `Job <name> finished, time taken:` lines; the same is kept in `scan-status.json` of
+the run's folder for `dast_import.py candidates`, and a cut phase is a line on standard error. The exit code stays 0. A refused second heavy scanner (the run's
+scanner lock) leaves no new numbered folder.
+
 Exit codes: 0 the run finished (its own exit code is in the printed JSON), 2 usage, 4 the target has no route or the image is
 missing, 5 bad state or a file that could not be cleaned of a secret, 124/125/126/127 as the guard reports them.
 """
@@ -95,6 +101,10 @@ PLAN_MARGIN_MINUTES = 5                 # the plan's hard stop is this long afte
 RUNNER_MARGIN_SECONDS = 180.0           # the runner waits this long after the plan's hard stop
 MAX_SPEC_BYTES = 16 * 1024 * 1024
 PLAN_EXIT_CODES = (0, 1, 2)             # ZAP: clean, an error in the plan, warnings
+STATUS_SCHEMA = "deep-qa/scan-status@1"
+STATUS_FILE = "scan-status.json"        # what the wrapper says about the run's completeness; `dast_import.py candidates` repeats it
+CUT_SHARE = 0.95                        # a phase that used this share of its cap or more was cut by it
+ON_TIME_SLACK_MINUTES = 1.0             # the active scan checks its cap between rules and requests: a minute over is still "on time"
 
 RUNNER = provision.RUNNER               # patchable, as in provision.py: runner(argv, *, env, cwd, timeout) -> (code, out, err)
 
@@ -103,6 +113,21 @@ _PLAIN_RE = re.compile(r"[A-Za-z0-9_./-]+", re.ASCII)
 _PLUGIN_ID_RE = re.compile(r"[0-9]{1,9}", re.ASCII)
 _RESERVED = frozenset(("true", "false", "null", "yes", "no", "on", "off", "y", "n"))
 _NUMBER_RE = re.compile(r"[-+]?[0-9][0-9._eE+-]*", re.ASCII)
+# `Job activeScan finished, time taken: 00:21:02.4` (the Automation Framework's own line at the pin, ZAP 2.17.1)
+_JOB_TIME_RE = re.compile(r"^\s*Job (spider|spiderAjax|passiveScan-wait|activeScan) finished, time taken: ([0-9]+):([0-9]{2}):([0-9]{2}(?:\.[0-9]+)?)\s*$",
+                          re.M | re.ASCII)
+_JOB_STOPPED_RE = re.compile(r"^\s*Job (spider|spiderAjax|passiveScan-wait|activeScan)\b[^\n]*\b(?:stopped|duration limit|max(?:imum)? (?:scan )?duration|"
+                             r"time limit)", re.M | re.I | re.ASCII)
+# The passive scan rules of ZAP 2.17.1, by plugin id: the rules of type `Passive` at status release or beta in ZAP's alert list
+# (https://www.zaproxy.org/docs/alerts/, read on 2026-12-21; a rule of status alpha, an add-on of the marketplace, is not in the image). A passive rule
+# has no place in an active scan policy (ZAP answers `Unrecognised active scan rule ID` and exits 2), so a replay of one runs a plan with no
+# active scan job: the passive scan reads the response of the replayed request and either raises the rule again or does not. An id that is
+# not in this list gets the active plan, and when it is a passive rule after all, the warning makes that attempt `failed`, never a result.
+PASSIVE_RULES = (2, 3, 10003, 10009, 10010, 10011, 10015, 10017, 10019, 10020, 10021, 10023, 10024, 10025, 10026, 10027, 10028, 10029,
+                 10030, 10031, 10032, 10033, 10034, 10035, 10036, 10037, 10038, 10039, 10040, 10041, 10042, 10043, 10044, 10049, 10050,
+                 10052, 10054, 10055, 10056, 10057, 10061, 10062, 10063, 10096, 10097, 10098, 10099, 10103, 10105, 10108, 10109, 10110,
+                 10111, 10112, 10113, 10115, 10116, 10202, 20020, 90001, 90002, 90003, 90004, 90011, 90022, 90030, 90033)
+PHASES = (("spider", "spider"), ("spiderAjax", "ajax"), ("passiveScan-wait", "passive"), ("activeScan", "active"))   # job name, key of `budget`
 
 
 # ---------------------------------------------------------------- URLs
@@ -262,7 +287,13 @@ def _active_parameters(rate: Pace, minutes: int) -> Dict[str, object]:
             "injectPluginIdInHeader": False, "scanHeadersAllRequests": False}
 
 
-def replay_plan_yaml(url: object, plugin: object, *, rate: Pace, auth: bool, proxy: Optional[str], minutes: object) -> str:
+def is_passive_rule(plugin: object) -> bool:
+    """Whether `plugin` (a plugin id as text) is a passive scan rule of ZAP 2.17.1 (`PASSIVE_RULES`): False for anything else, a non-id included."""
+    return isinstance(plugin, str) and _PLUGIN_ID_RE.fullmatch(plugin) is not None and int(plugin) in PASSIVE_RULES
+
+
+def replay_plan_yaml(url: object, plugin: object, *, rate: Pace, auth: bool, proxy: Optional[str], minutes: object,
+                     passive: bool = False) -> str:
     """The plan of a replay: one URL (with its query string), one request to it, and an active scan whose policy has every rule
     off but `plugin`, the rule that raised the candidate (`defaultThreshold: Off`; the rule at `Medium`, the threshold of a default
     scan, so it reports what the default scan would). No spider, no import, no AJAX spider: ZAP sends the one request that puts
@@ -271,7 +302,10 @@ def replay_plan_yaml(url: object, plugin: object, *, rate: Pace, auth: bool, pro
     nothing to attack in a context whose URL regex ends in a query (checked live on 2026-12-09: the scan ended in 0 seconds with no
     request, with the default policy too), while the requestor's one request, with the query, is in the tree under that path. `minutes` caps the run (1 to `MAX_MINUTES`; the passive wait takes 1 of them) and
     the reports are the same two as a scan's. ValueError for a URL that is not one plain http(s) URL, a plugin id that is not 1 to
-    9 digits, a budget out of range or a bad proxy."""
+    9 digits, a budget out of range or a bad proxy.
+
+    With `passive` (the rule is a passive one, `is_passive_rule`) the plan has no active scan job and no policy: the requestor job and the passive
+    scan wait are the whole attack, and the report holds the alert only when the passive scan flagged the response again."""
     scheme, host, port, path = _split(url, "the URL", query=True)
     shown = _show(scheme, host, port, path)
     bare = _show(scheme, host, port, urlsplit(path).path or "/")      # the context holds the URL without its query (see below)
@@ -287,11 +321,12 @@ def replay_plan_yaml(url: object, plugin: object, *, rate: Pace, auth: bool, pro
     out.add(3, "- url: %s" % _scalar(shown))
     out.add(4, "method: GET")
     _job(out, "passiveScan-wait", {"maxDuration": 1})
-    _job(out, "activeScan", _active_parameters(rate, active))
-    out.add(2, "policyDefinition:")
-    out.mapping(3, {"defaultStrength": "Medium", "defaultThreshold": "Off"})
-    out.add(3, "rules:")
-    out.mapping(4, {"id": int(plugin), "threshold": "Medium", "strength": "Medium"}, first_dash=True)
+    if not passive:
+        _job(out, "activeScan", _active_parameters(rate, active))
+        out.add(2, "policyDefinition:")
+        out.mapping(3, {"defaultStrength": "Medium", "defaultThreshold": "Off"})
+        out.add(3, "rules:")
+        out.mapping(4, {"id": int(plugin), "threshold": "Medium", "strength": "Medium"}, first_dash=True)
     _report_jobs(out)
     return "\n".join(out.lines) + "\n"
 
@@ -319,6 +354,56 @@ def zap_args(rate: Pace, host: str) -> List[str]:
     passwd entry), running the plan; no add-on is installed or updated."""
     return ["zap.sh", HEAP, "-silent", "-notel", "-cmd", "-dir", HOME_DIR, *rate_limit_args(host, rate),
             "-autorun", "%s/%s" % (WORK_DIR, PLAN_NAME)]
+
+
+# ---------------------------------------------------------------- how complete a run was
+
+def job_seconds(log: str) -> Dict[str, float]:
+    """The seconds each job of the plan took, from the Automation Framework's `Job <name> finished, time taken: H:MM:SS.f` lines of `log`
+    (only the jobs the budget caps: the spiders, the passive wait and the active scan). A job that printed none is not in the answer."""
+    found: Dict[str, float] = {}
+    for name, hours, minutes, seconds in _JOB_TIME_RE.findall(log):
+        found[name] = int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+    return found
+
+
+def scan_state(log: str, caps: Mapping[str, int], *, mode: str, ajax: bool, code: int) -> Dict[str, object]:
+    """What the run's own log says about whether a time cap ended a phase: `{complete, cut_by, cut, phases_timed, active_scan}`.
+
+    A phase is cut when it used `CUT_SHARE` of its cap or more, or when the log says the job was stopped (a cap, a limit). `cut` lists those
+    phases with the minutes they used and their cap; `cut_by` is `max-minutes` then (and `timeout` for a run the guard stopped, which has no
+    log to read), else None. `phases_timed` is how many phases the log gave a time for: with 0, `complete` is only "nothing said otherwise".
+    `active_scan` (a full run only) says the minutes the active scan was given, the minutes it used and whether it stopped on time (None
+    when the log has no time for it)."""
+    times = job_seconds(log)
+    stopped = {m.group(1) for m in _JOB_STOPPED_RE.finditer(log)}
+    cut: List[Dict[str, object]] = []
+    for job, key in PHASES:
+        cap = caps.get(key, 0)
+        if cap <= 0:
+            continue
+        used = times.get(job)
+        if job in stopped or (used is not None and used >= CUT_SHARE * cap * 60):
+            cut.append({"phase": key, "used_minutes": round(used / 60.0, 1) if used is not None else None, "cap_minutes": cap})
+    state: Dict[str, object] = {"complete": not cut and code != 124, "cut_by": "max-minutes" if cut else ("timeout" if code == 124 else None),
+                                "cut": cut, "phases_timed": len(times)}
+    if mode == "full":
+        used = times.get("activeScan")
+        minutes = round(used / 60.0, 1) if used is not None else None
+        state["active_scan"] = {"given_minutes": caps["active"], "used_minutes": minutes,
+                                "stopped_on_time": None if minutes is None else minutes <= caps["active"] + ON_TIME_SLACK_MINUTES}
+    return state
+
+
+def _say_cut(state: Mapping[str, object]) -> None:
+    """One line on standard error for each cut phase, and one for the run: a scan that a cap ended is not a complete one."""
+    for item in state["cut"]:                                                                # type: ignore[union-attr]
+        used = item["used_minutes"]
+        cmdkit.warn("zap: the %s scan used %s of its %d minutes (its cap, from --max-minutes): it was cut short"
+                    % (item["phase"], "%.1f" % used if used is not None else "all", item["cap_minutes"]))
+    if state["cut"] or state["cut_by"] == "timeout":
+        cmdkit.warn("zap: the scan is not complete (%s): a run with no finding is not a pass; raise --max-minutes or narrow the target"
+                    % state["cut_by"])
 
 
 # ---------------------------------------------------------------- state, scope and the route
@@ -429,24 +514,32 @@ def cmd_zap(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
             shown = build(stand_in if private is not None else None, route.network)
         sys.stdout.write(json.dumps([w.replace(str(stand_in), "<private>") for w in shown]) + "\n")
         return 0
-    (folder / PLAN_NAME).write_text(text, encoding="utf-8")
-    write_json_atomic(folder / "invocation.json", {
-        "schema": INVOCATION_SCHEMA, "tool": ZAP_TOOL, "mode": args.mode, "target": target, "route": route.kind,
-        "openapi": args.openapi, "graphql": graphql, "role": args.role, "ajax": args.ajax, "minutes": caps["total"],
-        "rate_per_minute": rate.per_minute})
     started = time.monotonic()
-    with scanrun.session(root, args.run, route, lock=lock, runner=RUNNER, tool=ZAP_TOOL) as live:
+    with contextlib.ExitStack() as held:
+        try:
+            live = held.enter_context(scanrun.session(root, args.run, route, lock=lock, runner=RUNNER, tool=ZAP_TOOL))
+        except BaseException:
+            cmdkit.drop_empty_folder(folder)                  # refused (a second heavy scanner, no proxy): no new numbered folder is left
+            raise
+        (folder / PLAN_NAME).write_text(text, encoding="utf-8")
+        write_json_atomic(folder / "invocation.json", {
+            "schema": INVOCATION_SCHEMA, "tool": ZAP_TOOL, "mode": args.mode, "target": target, "route": route.kind,
+            "openapi": args.openapi, "graphql": graphql, "role": args.role, "ajax": args.ajax, "minutes": caps["total"],
+            "rate_per_minute": rate.per_minute})
         with contextlib.ExitStack() as stack:
             env_file = stack.enter_context(private_file(private, suffix=".env")) if private is not None else None
             argv = build(env_file, live.network)
             code, out, err = RUNNER(argv, env=scanrun.guard_env(environ), cwd=str(root), timeout=runner_timeout)
             live.code = code
     seconds = round(time.monotonic() - started, 1)
+    state = scan_state("%s\n%s" % (out, err), caps, mode=args.mode, ajax=args.ajax, code=code)
+    write_json_atomic(folder / STATUS_FILE, {"schema": STATUS_SCHEMA, **state})
+    _say_cut(state)
     return scanrun.finish(
         root, args.run, tool=ZAP_TOOL, label="ZAP", surface=SURFACE, folder=folder, code=code, out=out, err=err, seconds=seconds,
         ok_codes=PLAN_EXIT_CODES, count=lambda: dast_import.count_results(ZAP_TOOL, folder),
         reported=lambda where, log: (where / (JSON_REPORT + ".json")).is_file(), missing_text="no report file %s.json" % JSON_REPORT,
-        timeout_note="zap timed out (exit 124): its container was removed",
+        timeout_note="zap timed out (exit 124): its container was removed", summary_extra=state,
         notes=lambda exit_code: dast_import.plan_notes(ZAP_TOOL, folder) if exit_code in (1, 2) else [])
 
 

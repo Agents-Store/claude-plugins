@@ -261,3 +261,13 @@ def out_dir(base: Path, create: bool) -> Tuple[int, Path]:
             except FileExistsError:
                 n += 1
     return n, base / str(n)
+
+
+def drop_empty_folder(folder: Path) -> None:
+    """Remove `folder` when it is empty and leave it alone otherwise: what a wrapper does with the numbered folder it created when its run was
+    refused before anything was written into it (the scanner lock of the run was held), so that a refusal leaves no new folder behind. Never
+    removes a folder with files in it, and never anything but the one folder."""
+    try:
+        os.rmdir(str(folder))
+    except OSError:
+        pass

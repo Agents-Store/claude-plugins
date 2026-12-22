@@ -30,6 +30,7 @@ PORT = 49153
 BASE = "http://127.0.0.1:%d" % PORT
 TOKENS = {"DEEP_QA_ALICE_TOKEN": "tok-alice-example", "DEEP_QA_BOB_TOKEN": "tok-bob-example"}
 LOCK = provision.load_lock()
+FIXTURES = PLUGIN / "tests" / "fixtures"
 DALFOX_REF = provision.image_ref("dalfox", LOCK)
 SCOPE = """version: 1
 project: acme-shop
@@ -697,41 +698,64 @@ class Outcome(Replay):
         self.assertEqual((result["status"], result["completed"], result["reproduced"]), ("failed", False, False))
         self.assertIn("ZAP exited with 1", self.notes[-1]["error"])
 
-    def test_exit_two_is_a_completed_attempt_only_when_its_one_warning_is_the_unknown_active_rule_id(self):
-        cid = self.zap_candidate(oracle="zap-10096", uri=BASE + "/rest/products/1", param=None)
-        expected = "Unrecognised active scan rule ID for job activeScan : 10096"
-        self.guard_status, self.writes = 2, (0, 1, 2)
-        self.output["zap"] = self.zap_report(warns=[expected])                       # a passive rule: the active policy cannot name it
+    # ---- a passive rule is replayed passively, and an attempt counts only when ZAP ended normally (plan 6, T4: gap 83)
+
+    def attempt_file(self, result):
+        return json.loads(Path(result["candidates_file"]).read_text())["attempt"]
+
+    def test_a_passive_rule_is_replayed_with_a_passive_only_plan_and_counts_when_the_rule_fires_again(self):
+        cid = self.zap_candidate(oracle="zap-10096", uri=BASE + "/rest/products/1", param=None)           # Timestamp Disclosure: a passive rule
+        self.output["zap"] = self.zap_report()
         result = self.result(cid)
-        self.assertEqual((result["status"], result["completed"], result["reproduced"], result["reproduced_by"]), ("ran", True, True, "zap-10096"))
-        self.assertEqual(result["plan_notes"], ["warning: " + expected])             # and it is still shown
-        # any other warning, an error beside it, or the warning of another rule: the attempt may not have looked at what it was asked
-        for warns, errors in (([expected, "Job activeScan: no URL to scan"], []), (["Something else was not set"], []),
-                              (["Unrecognised active scan rule ID for job activeScan : 40012"], []), ([expected], ["A job failed"])):
+        kinds = [j["type"] for j in scope_plan(self.files["plan.yaml"])["jobs"]]
+        self.assertEqual(kinds, ["requestor", "passiveScan-wait", "report", "report"])                    # no active-scan job to ask for an unknown rule id
+        self.assertNotIn("policyDefinition", self.files["plan.yaml"])
+        self.assertEqual((result["status"], result["exit"], result["completed"], result["reproduced"], result["plan"]),
+                         ("ran", 0, True, True, "passive"))
+        self.assertNotIn("plan_notes", result)
+        self.assertEqual(self.attempt_file(result), {"plan": "passive", "zap_exit": 0, "plan_notes": []})
+        # the passive scan of the replayed request did not flag it: a real non-reproduction (the rule was run)
+        self.output["zap"] = self.zap_report().replace('"10096"', '"10097"')
+        result = self.result(cid)
+        self.assertEqual((result["status"], result["completed"], result["reproduced"], result["plan"]), ("ran", True, False, "passive"))
+
+    def test_an_active_rule_keeps_its_active_plan_and_records_its_exit(self):
+        cid = self.zap_candidate(oracle="zap-40012", uri=BASE + "/search?q=zapprobe", param="q")           # reflected XSS goes to dalfox: use the persistent one
+        cid = self.zap_candidate(oracle="zap-40014", uri=BASE + "/search?q=zapprobe", param="q")
+        self.output["zap"] = self.zap_report().replace('"40012"', '"40014"')
+        result = self.result(cid)
+        kinds = [j["type"] for j in scope_plan(self.files["plan.yaml"])["jobs"]]
+        self.assertEqual(kinds, ["requestor", "passiveScan-wait", "activeScan", "report", "report"])
+        self.assertEqual((result["plan"], result["completed"]), ("active", True))
+        self.assertEqual(self.attempt_file(result)["plan"], "active")
+
+    def test_exit_two_with_the_unknown_rule_warning_is_a_failed_attempt_even_when_an_alert_fired(self):
+        with mock.patch.object(dast_cmd.zap_cmd, "PASSIVE_RULES", ()):                                      # a passive rule this list does not know
+            cid = self.zap_candidate(oracle="zap-10096", uri=BASE + "/rest/products/1", param=None)
+            warning = "Unrecognised active scan rule ID for job activeScan : 10096"
+            self.guard_status, self.writes = 2, (0, 1, 2)
+            self.output["zap"] = self.zap_report(warns=[warning])
+            result = self.result(cid)
+        self.assertEqual((result["status"], result["exit"], result["completed"], result["reproduced"]), ("failed", 2, False, False))
+        self.assertEqual(result["plan_notes"], ["warning: " + warning])                                     # the warning is still shown
+        self.assertIn("does not know rule 10096 as an active scan rule", self.notes[-1]["error"])
+        self.assertEqual((self.notes[-1]["status"], self.notes[-1]["exit"]), ("failed", 2))
+        self.assertFalse((self.run_dir / "verify").exists())                                                 # nothing is imported from it
+
+    def test_a_passive_replay_that_exited_two_is_not_a_completed_attempt_either(self):
+        cid = self.zap_candidate(oracle="zap-10096", uri=BASE + "/rest/products/1", param=None)
+        self.guard_status, self.writes = 2, (0, 1, 2)
+        for warns, errors in (([], []), (["Something else was not set"], []), ([], ["A job failed"])):
             self.output["zap"] = self.zap_report(warns=warns, errors=errors)
             result = self.result(cid)
-            self.assertEqual((result["status"], result["completed"], result["reproduced"]), ("failed", False, False), (warns, errors))
-            self.assertIn("ZAP", self.notes[-1]["error"])
-            self.assertEqual(self.notes[-1]["status"], "failed")
-        self.guard_status = 0                                                          # exit 0 with a warning in the report is no different
-        self.output["zap"] = self.zap_report(warns=["Something else was not set"])
+            self.assertEqual((result["completed"], result["reproduced"]), (False, False), (warns, errors))
+            self.assertEqual(result["exit"], 2)
+        self.assertFalse((self.run_dir / "verify").exists())
+        self.guard_status = 0
+        self.output["zap"] = self.zap_report(warns=["Something else was not set"])                           # exit 0 with a warning in the report is no different
         self.assertEqual(self.result(cid)["completed"], False)
         self.output["zap"] = self.zap_report()
         self.assertEqual((self.result(cid)["completed"], self.result(cid)["reproduced"]), (True, True))
-
-    def test_a_rule_zap_may_not_know_that_raised_nothing_is_no_non_reproduction(self):
-        # the warning is the same for a passive rule and for an id this ZAP has never heard of: only an alert shows that the rule ran
-        cid = self.zap_candidate(oracle="zap-99999", uri=BASE + "/rest/products/1", param=None)
-        self.guard_status, self.writes = 2, (0, 1, 2)
-        self.output["zap"] = self.zap_report(warns=["Unrecognised active scan rule ID for job activeScan : 99999"])
-        result = self.result(cid)
-        self.assertEqual((result["status"], result["completed"], result["reproduced"]), ("ran", False, False))
-        self.assertIn("nothing shows that the rule ran", result["why"])
-        self.assertFalse((self.run_dir / "verify").exists())
-        self.guard_status = 0                                                           # an active rule that ran and found nothing is a real non-reproduction
-        self.output["zap"] = self.zap_report()
-        result = self.result(cid)
-        self.assertEqual((result["completed"], result["reproduced"]), (True, False))
 
     def test_every_attempt_is_a_ledger_note_with_the_scanner_and_a_replay_marker(self):
         cid = self.zap_candidate()
@@ -767,6 +791,37 @@ class Outcome(Replay):
                 self.assertNotIn("tok-alice-example", found.read_text(errors="replace"), found.name)
         self.result(cid)
         self.assertEqual(self.folder, self.run_dir / "dast" / "zap" / "2")                 # one folder per attempt
+
+    def test_the_verify_file_is_numbered_by_the_attempt_and_not_by_the_scanner_folder(self):             # plan 6, T4: gap 84
+        first = self.zap_candidate(oracle="zap-10096", uri=BASE + "/rest/products/1", param=None)
+        other = self.zap_candidate(oracle="zap-10038", uri=BASE + "/", param=None)
+        self.output["zap"] = (FIXTURES / "zap" / "report.json").read_text()
+        names = []
+        for cid in (first, first, other, first):                                  # the folders are dast/zap/1 to 4; the attempts of `first` are 1, 2 and 3
+            names.append(Path(self.result(cid)["candidates_file"]).name)
+        self.assertEqual(names, ["%s-1.json" % first, "%s-2.json" % first, "%s-1.json" % other, "%s-3.json" % first])
+        self.assertEqual(sorted(p.name for p in (self.run_dir / "dast" / "zap").iterdir()), ["1", "2", "3", "4"])
+        # an attempt that did not complete leaves no file and takes no number
+        self.guard_status, self.writes = 1, (0, 1)
+        self.assertEqual(self.result(first)["completed"], False)
+        self.guard_status = 0
+        self.assertEqual(Path(self.result(first)["candidates_file"]).name, "%s-4.json" % first)
+
+    def test_a_refused_second_scanner_leaves_no_new_numbered_folder(self):                  # plan 6, T4, carried from T8
+        cid = self.zap_candidate()
+        self.output["zap"] = (FIXTURES / "zap" / "report.json").read_text()
+        self.assertEqual(self.result(cid)["completed"], True)
+        base = self.run_dir / "dast" / "zap"
+        self.assertEqual(sorted(p.name for p in base.iterdir()), ["1"])
+        fd = scanrun._hold_scanner(self.root, RUN, "nuclei")
+        try:
+            rc, _ = self.replay(cid)
+        finally:
+            scanrun.locking.release(fd)
+        self.assertEqual(rc, 4)
+        self.assertEqual(sorted(p.name for p in base.iterdir()), ["1"])                       # the folder `prepare` reserved is gone again
+        self.assertEqual(self.notes[-1]["scanner"], "zap")                                     # and no new note was written for the refused try
+        self.assertEqual(len(self.notes), 1)
 
     def test_the_evidence_of_the_replayed_candidate_is_left_as_it_was(self):
         cid = self.zap_candidate(oracle="zap-10096", uri=BASE + "/rest/products/1", param=None)

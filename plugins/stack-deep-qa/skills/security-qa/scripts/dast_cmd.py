@@ -122,6 +122,7 @@ class Plan:
     template: Optional[str] = None
     role: Optional[str] = None
     fallback: Optional[str] = None            # why an XSS candidate is not confirmed by dalfox
+    passive: bool = False                     # a ZAP replay of a passive rule: a plan with no active scan job (`zap_cmd.PASSIVE_RULES`)
 
 
 def _is_reflected_xss(oracle: str, template: Optional[str]) -> bool:
@@ -193,7 +194,7 @@ def plan_replay(candidate: Mapping[str, Any], evidence: Optional[Mapping[str, An
         if scanner == DALFOX_TOOL:
             raise Cannot("a dalfox candidate is replayed by dalfox, and %s" % fallback)
     if scanner == "zap":
-        return Plan(tool="zap", plugin=plugin, fallback=fallback, **base)
+        return Plan(tool="zap", plugin=plugin, fallback=fallback, passive=zap_cmd.is_passive_rule(plugin), **base)
     if scanner == "nuclei":
         return Plan(tool="nuclei", template=template, fallback=fallback, **base)
     raise Cannot("a dalfox candidate is replayed by dalfox on a parameter of the query string")
@@ -268,21 +269,20 @@ def _zap_unknown_rule(plugin: Optional[str]) -> str:
 
 
 def zap_plan_reasons(folder: Path, plugin: Optional[str]) -> List[str]:
-    """Why a ZAP replay that exited 0 or 2 is not a completed attempt: its report holds a plan error, or a plan warning other than
-    `_zap_unknown_rule`. Exit 2 is only 'warnings': a replay with any other warning (a job that did not run, a rule that was not
-    set) may not have looked at what it was asked to look at, so it is not counted as a non-reproduction. The caller is inside
-    `secrets_scrub.active`."""
+    """Why a ZAP replay that exited 0 or 2 is not a completed attempt: its report holds a plan error or a plan warning. Exit 2 is only 'warnings',
+    but a replay with a warning (a job that did not run, a rule that was not set, a rule id the active scan policy does not know) may not have
+    looked at what it was asked to look at, so it is not counted, either as a reproduction or as a non-reproduction. The warning for an id the
+    active policy does not know is the one a passive rule gets when the replay was given an active plan (`zap_cmd.PASSIVE_RULES` lacks it): the
+    reason says so. The caller is inside `secrets_scrub.active`."""
     reasons: List[str] = []
     for note in dast_import.plan_notes("zap", folder):
         kind, _colon, text = note.partition(": ")
         if kind == "warning" and text == _zap_unknown_rule(plugin):
+            reasons.append("ZAP does not know rule %s as an active scan rule: the replay did not run it (a passive rule that "
+                           "zap_cmd.PASSIVE_RULES lacks, or no rule at all)" % plugin)
             continue
         reasons.append("ZAP %s in its plan: %s" % ("reported an error" if kind == "error" else "warned", text[:120]))
     return reasons[:3]
-
-
-def _zap_unknown_rule_warned(folder: Path, plugin: Optional[str]) -> bool:
-    return any(note == "warning: " + _zap_unknown_rule(plugin) for note in dast_import.plan_notes("zap", folder))
 
 
 # ---------------------------------------------------------------- one job, whatever the tool
@@ -315,7 +315,8 @@ def _make_job(plan: Plan, *, root: Path, run_id: str, lock: dict, rate: Pace, ro
     labels = scanrun.labels(run_id, plan.tool)
     if plan.tool == "zap":
         try:
-            text = zap_cmd.replay_plan_yaml(plan.url, plan.plugin, rate=rate, auth=token is not None, proxy=route.proxy, minutes=minutes)
+            text = zap_cmd.replay_plan_yaml(plan.url, plan.plugin, rate=rate, auth=token is not None, proxy=route.proxy, minutes=minutes,
+                                            passive=plan.passive)
         except ValueError as exc:
             raise Stop(2, str(exc))
         mounts = [Mount(folder, zap_cmd.WORK_DIR, "rw")]
@@ -484,14 +485,19 @@ def cmd_replay(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
     if args.dry_run:
         sys.stdout.write(json.dumps(_shown(prepared)) + "\n")
         return 0
-    n, folder = prepared.n, prepared.folder
-    for name, text in job.files.items():
-        (folder / name).write_text(text, encoding="utf-8")
-    write_json_atomic(folder / "invocation.json", {
-        "schema": INVOCATION_SCHEMA, "tool": plan.tool, "mode": "replay", "target": plan.target, "route": route.kind,
-        "role": plan.role, "candidate": plan.candidate, "minutes": prepared.minutes, "rate_per_minute": prepared.rate.per_minute})
+    folder = prepared.folder
     started = time.monotonic()
-    with scanrun.session(root, args.run, route, lock=prepared.lock, runner=RUNNER, tool=job.tool) as live:
+    with contextlib.ExitStack() as held:
+        try:
+            live = held.enter_context(scanrun.session(root, args.run, route, lock=prepared.lock, runner=RUNNER, tool=job.tool))
+        except BaseException:
+            cmdkit.drop_empty_folder(folder)                  # refused (a second heavy scanner, no proxy): the folder `prepare` reserved goes again
+            raise
+        for name, text in job.files.items():
+            (folder / name).write_text(text, encoding="utf-8")
+        write_json_atomic(folder / "invocation.json", {
+            "schema": INVOCATION_SCHEMA, "tool": plan.tool, "mode": "replay", "target": plan.target, "route": route.kind,
+            "role": plan.role, "candidate": plan.candidate, "minutes": prepared.minutes, "rate_per_minute": prepared.rate.per_minute})
         with contextlib.ExitStack() as stack:
             secret = stack.enter_context(private_file(job.private, suffix=job.private_suffix)) if job.private is not None else None
             argv = job.build(secret, live.network)
@@ -500,7 +506,7 @@ def cmd_replay(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
     seconds = round(time.monotonic() - started, 1)
 
     def after(ran: bool) -> Dict[str, object]:
-        return _outcome(run_dir, candidate, plan, folder, n, ran)
+        return _outcome(run_dir, candidate, plan, folder, ran, code)
 
     return scanrun.finish(
         root, args.run, tool=job.tool, label=job.label, surface=SURFACE, folder=folder, code=code, out=out, err=err, seconds=seconds,
@@ -510,32 +516,53 @@ def cmd_replay(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
         log_reasons=job.log_reasons, notes=job.notes, note_fields={"replay": True, "candidate": plan.candidate}, after=after)
 
 
-def _outcome(run_dir: Path, original: Mapping[str, Any], plan: Plan, folder: Path, n: int, ran: bool) -> Dict[str, object]:
+def _attempt_file(run_dir: Path, candidate: str) -> Path:
+    """The next `verify/<candidate>-<n>.json`, where `n` is the attempt number of that candidate: one more than the highest number already
+    there (1 for the first). The file is claimed with an exclusive create, so two replays that finish together never share a number; the
+    caller writes the document over it. A replay that did not complete writes no file and takes no number."""
+    folder = run_dir / "verify"
+    folder.mkdir(parents=True, exist_ok=True)
+    pattern = re.compile(re.escape(candidate) + r"-([0-9]+)\.json", re.ASCII)
+    taken = [int(m.group(1)) for m in (pattern.fullmatch(p.name) for p in folder.iterdir()) if m]
+    n = max(taken, default=0) + 1
+    while True:
+        path = folder / ("%s-%d.json" % (candidate, n))
+        try:
+            os.close(os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644))
+            return path
+        except FileExistsError:
+            n += 1
+
+
+def _outcome(run_dir: Path, original: Mapping[str, Any], plan: Plan, folder: Path, ran: bool, code: int) -> Dict[str, object]:
     """`completed`, `reproduced` and `candidates_file` of one attempt: the new output read by `dast_import` (the folder is clean
-    by now), written to `verify/<candidate>-<n>.json`, and compared with the candidate."""
+    by now), written to `verify/<candidate>-<n>.json` (`n` is the attempt number, see `_attempt_file`), and compared with the candidate.
+    A ZAP attempt counts only when ZAP ended normally (exit 0): its exit code and plan notes are in the answer and in the file's `attempt`."""
+    kind = ("passive" if plan.passive else "active") if plan.tool == "zap" else None
     if not ran:
         return {"completed": False, "reproduced": False}
     state = dast_import.run_state(plan.tool, folder)
+    notes = dast_import.plan_notes(plan.tool, folder)
+    shown: Dict[str, object] = {"plan": kind} if kind else {}
+    if plan.tool == "zap" and code != 0:
+        return {"completed": False, "reproduced": False, **shown,
+                "why": "ZAP did not end normally (exit %d: %s), so nothing it saw counts either way" % (
+                    code, "warnings in its plan" if code == 2 else "an error in its plan")}
     try:
         found = dast_import.candidates(plan.tool, folder, run_dir=run_dir, keep_evidence=True)
     except ValueError:
-        return {"completed": False, "reproduced": False}
+        return {"completed": False, "reproduced": False, **shown}
     matching = [c for c in found["candidates"] if same_issue(original, c, plan.tool)]
     reproduced = bool(matching)
     if not reproduced and state is not None and state["incomplete"]:
         # dalfox found nothing and says it did not look at everything: that is no clean result
         return {"completed": False, "reproduced": False, "why": "dalfox says its run was incomplete (%d failed requests)"
                                                               % state["failed_requests"]}
-    if not reproduced and plan.tool == "zap" and _zap_unknown_rule_warned(folder, plan.plugin):
-        # a passive rule id and an id this ZAP does not know give the same warning: only an alert proves the rule exists, so
-        # silence from a rule ZAP may not have is no non-reproduction
-        return {"completed": False, "reproduced": False, "why": "ZAP does not know rule %s as an active scan rule and its passive "
-                                                              "scan did not raise it: nothing shows that the rule ran" % plan.plugin}
-    out_dir = run_dir / "verify"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    out = out_dir / ("%s-%d.json" % (plan.candidate, n))
+    out = _attempt_file(run_dir, plan.candidate)
+    if kind:
+        found = {**found, "attempt": {"plan": kind, "zap_exit": code, "plan_notes": notes}}
     write_json_atomic(out, found)
-    answer: Dict[str, object] = {"completed": True, "reproduced": reproduced, "candidates_file": str(out)}
+    answer: Dict[str, object] = {"completed": True, "reproduced": reproduced, "candidates_file": str(out), **shown}
     if reproduced:
         answer["reproduced_by"] = matching[0]["oracle"]               # the oracle that fired again: the finding records it (findings.py add --reproduced-by)
     return answer

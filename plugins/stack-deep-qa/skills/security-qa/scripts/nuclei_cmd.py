@@ -49,6 +49,10 @@ output file, no target loaded or an exit code other than 0, or `refused`). Nucle
 error. Every attempt leaves a note: the guard's 124 (the time budget, `--max-minutes`) is `failed`, 125 (the guard refused, or
 the engine could not start the container) is `refused`, 126 and 127 are `failed`.
 
+`-stats -si 20` makes Nuclei print one line of counts on stderr every 20 seconds; the printed JSON has the last ones, `templates`, `requests` and `errors`
+(null when the log has none), and `partial_results` (the lines `nuclei.jsonl` held, 0 included) after a timeout. A refused second heavy scanner leaves no new
+numbered folder.
+
 Exit codes: 0 the run finished (its own exit code is in the printed JSON), 2 usage, 4 the target has no route, the image or the
 templates are missing, 5 bad state or a file that could not be cleaned of a secret, 124/125/126/127 as the guard reports them.
 """
@@ -102,6 +106,7 @@ MAX_MINUTES = 240
 MAX_SPEC_BYTES = 16 * 1024 * 1024
 MAX_LIST_BYTES = 1024 * 1024
 MAX_URLS = 500
+STATS_INTERVAL_SECONDS = 20             # `-stats -si N`: one line of counts on stderr every N seconds (the pinned 3.11.1 flags; no port, no JSON mode)
 MAX_OTHER_ORIGINS = 5
 RUN_EXIT_CODES = (0,)                   # Nuclei: 0 it finished (findings or none), 1 a fatal error
 INVOCATION_SCHEMA = "deep-qa/dast-invocation@1"
@@ -112,6 +117,11 @@ RUNNER = provision.RUNNER               # patchable, as in provision.py: runner(
 _TEMPLATE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}", re.ASCII)
 _TARGETS_RE = re.compile(r"Targets loaded for current scan: ([0-9]+)")
 _TEMPLATES_RE = re.compile(r"Templates loaded for current scan: ([0-9]+)")
+# the text line `-stats` prints on stderr: `[0:00:40] | Templates: 55 | Hosts: 4 | RPS: 8 | Matched: 3 | Errors: 2 | Requests: 331/340 (97%)`
+_STATS_LINE_RE = re.compile(r"^\[[0-9:]+\] \|.*\bTemplates: [0-9]+.*$", re.M | re.ASCII)
+_STATS_TEMPLATES_RE = re.compile(r"\| Templates: ([0-9]+)")
+_STATS_REQUESTS_RE = re.compile(r"\| Requests: ([0-9]+)/[0-9]+")
+_STATS_ERRORS_RE = re.compile(r"\| Errors: ([0-9]+)")
 # a value for a parameter whose schema gives none, by format and then by type: Nuclei sends one request per operation with a value for
 # every parameter, and a required parameter with none ends the run (a missing value is exit 1, or a silent skip with -sfv)
 UUID_PLACEHOLDER = "-".join(("00000000", "0000", "4000", "8000", "000000000001"))      # joined: a literal one reads as a real id to the gate
@@ -166,7 +176,7 @@ def nuclei_argv(*, rate: Pace, proxy: Optional[str], secrets: Optional[Path], ou
         args += ["-proxy", "http://%s:%d" % (host, port)]
     if secrets is not None:
         args += ["-sf", _container_path(secrets, "the secrets file")]
-    return args + ["-jsonl", "-o", _container_path(out, "the output file")]
+    return args + ["-stats", "-si", str(STATS_INTERVAL_SECONDS), "-jsonl", "-o", _container_path(out, "the output file")]
 
 
 # ---------------------------------------------------------------- the inputs
@@ -349,6 +359,34 @@ def log_reasons(log: str) -> List[str]:
     return reasons
 
 
+def read_stats(log: str) -> Dict[str, Optional[int]]:
+    """The last counts Nuclei printed about its own run: `{"templates", "requests", "errors"}` from the last `-stats` line of `log` (requests is the
+    number sent, not the total it planned). Without such a line the templates come from `Templates loaded for current scan: N` and the other two
+    are None: not known, which is not the same as 0."""
+    lines = _STATS_LINE_RE.findall(log)
+    found: Dict[str, Optional[int]] = {"templates": None, "requests": None, "errors": None}
+    if lines:
+        for key, pattern in (("templates", _STATS_TEMPLATES_RE), ("requests", _STATS_REQUESTS_RE), ("errors", _STATS_ERRORS_RE)):
+            hit = pattern.search(lines[-1])
+            found[key] = int(hit.group(1)) if hit else None
+    if found["templates"] is None:
+        loaded = _TEMPLATES_RE.search(log)
+        found["templates"] = int(loaded.group(1)) if loaded else None
+    return found
+
+
+def jsonl_lines(folder: Path) -> int:
+    """The non-empty lines of `nuclei.jsonl` in `folder`: what a run that was stopped had written. 0 for no file or an empty one."""
+    path = Path(folder) / JSONL
+    try:
+        data = dast_import._read_regular(path)
+    except OSError:
+        return 0
+    if data is None:
+        return 0
+    return sum(1 for line in data.decode("utf-8", "replace").split("\n") if line.strip())
+
+
 def secrets_yaml(token: str, target: str) -> bytes:
     """The secrets file of Nuclei 3.11.1 for one bearer token and one domain (`host`, or `host:port` when the port is not the
     scheme's default, which is how Nuclei matches it). Strings are JSON strings, which YAML reads as written."""
@@ -475,27 +513,50 @@ def cmd_nuclei(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
             shown = build(stand_in if private is not None else None, route.network)
         sys.stdout.write(json.dumps([w.replace(str(stand_in), "<private>") for w in shown]) + "\n")
         return 0
-    (folder / input_name).write_text(text, encoding="utf-8")
-    write_json_atomic(folder / "invocation.json", {
-        "schema": INVOCATION_SCHEMA, "tool": NUCLEI_TOOL, "mode": "dast", "target": target, "route": route.kind, "input": mode,
-        "urls": count, "role": args.role, "minutes": minutes, "rate_per_minute": rate.per_minute})
     started = time.monotonic()
-    with scanrun.session(root, args.run, route, lock=lock, runner=RUNNER, tool=NUCLEI_TOOL) as live:
+    with contextlib.ExitStack() as held:
+        try:
+            live = held.enter_context(scanrun.session(root, args.run, route, lock=lock, runner=RUNNER, tool=NUCLEI_TOOL))
+        except BaseException:
+            cmdkit.drop_empty_folder(folder)                  # refused (a second heavy scanner, no proxy): no new numbered folder is left
+            raise
+        (folder / input_name).write_text(text, encoding="utf-8")
+        write_json_atomic(folder / "invocation.json", {
+            "schema": INVOCATION_SCHEMA, "tool": NUCLEI_TOOL, "mode": "dast", "target": target, "route": route.kind, "input": mode,
+            "urls": count, "role": args.role, "minutes": minutes, "rate_per_minute": rate.per_minute})
         with contextlib.ExitStack() as stack:
             secret_file = stack.enter_context(private_file(private, suffix=".yaml")) if private is not None else None
             argv = build(secret_file, live.network)
             code, out, err = RUNNER(argv, env=scanrun.guard_env(environ), cwd=str(root), timeout=minutes * 60 + GUARD_SLACK)
             live.code = code
     seconds = round(time.monotonic() - started, 1)
+    stats = read_stats("%s\n%s" % (out, err))
+    extra = {**extra, **stats}
+    if code == 124:
+        extra["partial_results"] = jsonl_lines(folder)         # what Nuclei had written when the time ran out; 0 is said as 0
     return_code = scanrun.finish(
         root, args.run, tool=NUCLEI_TOOL, label="Nuclei", surface=SURFACE, folder=folder, code=code, out=out, err=err, seconds=seconds,
         ok_codes=RUN_EXIT_CODES, count=lambda: _count(folder), reported=_reported, missing_text="no output file %s" % JSONL,
-        timeout_note="nuclei timed out (exit 124, the budget was %d minutes): its container was removed" % minutes,
+        timeout_note="nuclei timed out (exit 124, the budget was %d minutes): its container was removed; partial_results: %s"
+                     % (minutes, extra.get("partial_results", 0)),
         summary_extra=extra, log_reasons=log_reasons)
+    _say_stats(stats, folder if code != 124 else None)
     if extra.get("dropped"):
         _warn("%d URL(s) of the list are not on the target's origin and were not scanned: run again with --target %s"
               % (extra["dropped"], " or ".join(extra["other_origins"]) if extra["other_origins"] else "their origin"))  # type: ignore[arg-type]
     return return_code
+
+
+def _say_stats(stats: Mapping[str, Optional[int]], folder: Optional[Path]) -> None:
+    """One line on standard error with the last counts of the run (`55 templates, 331 requests, 2 errors, 5 results`); a count Nuclei did not
+    print is left out. `folder` is None for a run that did not end by itself (no result count)."""
+    parts = ["%d %s" % (stats[key], word) for key, word in (("templates", "templates"), ("requests", "requests"), ("errors", "errors"))
+             if stats.get(key) is not None]
+    if folder is not None:
+        with contextlib.suppress(ValueError, OSError):
+            parts.append("%d results" % _count(folder))
+    if parts:
+        _warn("nuclei: " + ", ".join(parts))
 
 
 def _reported(folder: Path, log: str) -> bool:

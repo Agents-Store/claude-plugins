@@ -28,7 +28,8 @@ BASE = "http://127.0.0.1:%d" % PORT
 TOKENS = {"DEEP_QA_ALICE_TOKEN": "tok-alice-example", "DEEP_QA_BOB_TOKEN": "tok-bob-example"}
 LOCK = provision.load_lock()
 IMAGE = provision.image_ref("nuclei", LOCK)
-FIXTURE = PLUGIN / "tests/fixtures/nuclei/out.jsonl"
+FIXTURES = PLUGIN / "tests/fixtures/nuclei"
+FIXTURE = FIXTURES / "out.jsonl"
 SCOPE = """version: 1
 project: acme-shop
 capability_level: L0
@@ -254,7 +255,7 @@ class Nuclei(unittest.TestCase):
                 raise OSError("the runner broke")
             if self.folder is not None:
                 self.inputs = {p.name: p.read_text() for p in self.folder.iterdir() if p.is_file()}
-                if self.report is not None and self.guard_status == 0:
+                if self.report is not None and self.guard_status in (0, 124):
                     (self.folder / "nuclei.jsonl").write_text(self.report)
             return self.guard_status, self.log, "err"
         return 0, "", ""
@@ -840,6 +841,67 @@ class Nuclei(unittest.TestCase):
             self.assertEqual(set(note) - {"error"}, {"scanner", "status", "exit", "results", "seconds"})
             summary = json.loads(out.strip().splitlines()[-1])
             self.assertEqual((summary["status"], summary["exit"]), (shown_status, code), code)
+
+    # ---- what a run says about itself: the last counts, and what a timeout kept (plan 6, T4: 63, 85)
+
+    def test_the_command_asks_for_periodic_statistics_and_nothing_else_new(self):
+        args = self.nuclei_args(self.dry())
+        self.assertIn("-stats", args)
+        self.assertEqual(args[args.index("-si") + 1], str(nuclei_cmd.STATS_INTERVAL_SECONDS))
+        for never in ("-sj", "-stats-json", "-mp", "-metrics-port", "-hps", "-http-stats"):
+            self.assertNotIn(never, args)                                  # text statistics on stderr: no port, no extra capture
+
+    def test_nuclei_prints_the_last_stats_and_a_timeout_says_how_many_partial_lines_exist(self):
+        self.log = (FIXTURES / "log-with-stats.txt").read_text()
+        self.report = self.good_report()
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err):
+            out = self.run_ok()
+        self.assertEqual((out["templates"], out["requests"], out["errors"], out["results"]), (55, 331, 2, 5))      # the LAST line of the log, not the first
+        self.assertIn("55 templates, 331 requests, 2 errors, 5 results", err.getvalue())
+        self.assertNotIn("partial_results", out)                                              # a run that ended says nothing of partial lines
+        self.assertEqual(set(self.notes[-1]), {"scanner", "status", "exit", "results", "seconds"})
+        # a timeout keeps the lines Nuclei had written: 12 here, and 0 is said as 0
+        self.guard_status = 124
+        self.report = "".join(json.dumps({"template-id": "t%d" % n, "info": {"severity": "low"}}) + "\n" for n in range(12))
+        rc, text = self.main(*self.nuclei())
+        timed = json.loads(text.strip().splitlines()[-1])
+        self.assertEqual((rc, timed["status"], timed["partial_results"], timed["requests"]), (124, "timeout", 12, 331))
+        self.report = ""
+        timed = json.loads(self.main(*self.nuclei())[1].strip().splitlines()[-1])
+        self.assertEqual(timed["partial_results"], 0)
+        self.assertIsInstance(timed["partial_results"], int)
+        self.report = None                                                                     # no file at all: still 0, said as 0
+        timed = json.loads(self.main(*self.nuclei())[1].strip().splitlines()[-1])
+        self.assertEqual(timed["partial_results"], 0)
+
+    def test_a_log_without_a_stats_line_gives_the_loaded_templates_and_says_the_rest_is_unknown(self):
+        self.log = (FIXTURES / "log-without-stats.txt").read_text()
+        self.report = self.good_report()
+        out = self.run_ok()
+        self.assertEqual((out["templates"], out["requests"], out["errors"]), (55, None, None))
+        self.log = ""
+        out = self.run_ok()
+        self.assertEqual((out["templates"], out["requests"], out["errors"]), (None, None, None))
+
+    def test_the_stats_reader_takes_the_last_line_and_ignores_text_that_is_not_one(self):
+        read = nuclei_cmd.read_stats
+        self.assertEqual(read((FIXTURES / "log-with-stats.txt").read_text()), {"templates": 55, "requests": 331, "errors": 2})
+        self.assertEqual(read("[0:00:10] | Templates: 7 | Hosts: 1 | RPS: 0 | Matched: 0 | Errors: 0 | Requests: 5/5 (100%)"),
+                         {"templates": 7, "requests": 5, "errors": 0})
+        self.assertEqual(read("Templates: many | Requests: lots"), {"templates": None, "requests": None, "errors": None})
+
+    def test_a_refused_second_scanner_leaves_no_new_numbered_folder(self):                    # plan 6, T4, carried from T8
+        self.assertEqual(self.main(*self.nuclei())[0], 0)
+        self.assertEqual(sorted(p.name for p in (self.run_dir / "dast/nuclei").iterdir()), ["1"])
+        fd = scanrun._hold_scanner(self.root, RUN, "zap")
+        try:
+            self.assertEqual(self.main(*self.nuclei())[0], 4)
+        finally:
+            scanrun.locking.release(fd)
+        self.assertEqual(sorted(p.name for p in (self.run_dir / "dast/nuclei").iterdir()), ["1"])
+        self.assertEqual(self.main(*self.nuclei())[0], 0)
+        self.assertEqual(sorted(p.name for p in (self.run_dir / "dast/nuclei").iterdir()), ["1", "2"])
 
     def test_a_nuclei_timeout_removes_its_container_by_its_labels(self):                  # Review Focus 5
         self.guard_status = 124

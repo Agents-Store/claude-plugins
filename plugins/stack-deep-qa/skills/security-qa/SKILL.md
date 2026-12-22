@@ -239,6 +239,11 @@ Flags, licences and what is unverified: [scanners](references/scanners.md).
 removed, 125 the guard refused to start (on a refusal line with `"verdict": "ask"` ask the human as [qa-guard](../qa-guard/SKILL.md)
 says, with `"verdict": "deny"` stop and report it), 126 and 127 the tool could not start.
 
+A scan that ran but was cut short is not a clean one either, though its exit code is 0: ZAP's printed JSON has `complete` (false, `cut_by: "max-minutes"`, when a
+phase used 95 % or more of its time cap or the log says it was stopped; [zap](references/zap.md)), Nuclei's has `templates`, `requests` and `errors`, and
+`partial_results` after a timeout ([nuclei](references/nuclei.md)); `dast_import.py candidates` repeats `complete` in its summary. Read them before calling
+a run with no candidate a pass. A refused second heavy scanner leaves no new numbered folder behind.
+
 A scanner's own exit code is in the ledger note (`exit`); most tools exit 1 when they found something. An exit outside 0 and 1
 (a crash, a timeout, a container the engine refused) or a missing report file makes the note `"status": "failed"` with the masked
 reason in `error`: the report shows `failed, exit N`, the scan counts as not run, and nothing of it is kept as evidence. A failed

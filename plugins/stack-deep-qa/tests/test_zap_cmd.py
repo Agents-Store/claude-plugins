@@ -19,6 +19,7 @@ import scope_yaml
 import tools
 import zap_cmd
 
+FIXTURES = Path(__file__).resolve().parent / "fixtures" / "zap"
 RUN = "20261209-101500-abcd"
 PORT = 49153
 BASE = "http://127.0.0.1:%d" % PORT
@@ -291,6 +292,25 @@ class ReplayPlan(unittest.TestCase):
             with self.assertRaises(ValueError, msg=repr(bad)):
                 self.y(minutes=bad)
 
+    def test_a_passive_rule_gets_a_plan_with_no_active_scan_job_and_no_policy(self):          # plan 6, T4: gap 83
+        y = self.y(plugin="10096", passive=True)
+        doc = plan(y)
+        self.assertEqual([j["type"] for j in doc["jobs"]], ["requestor", "passiveScan-wait", "report", "report"])
+        self.assertNotIn("activeScan", y)
+        self.assertNotIn("policyDefinition", y)
+        self.assertEqual(jobs(y, "requestor")[0]["requests"], [{"url": self.URL, "method": "GET"}])         # the request is the same
+        self.assertEqual(doc["env"]["contexts"][0]["urls"], ["http://shop.example.test/rest/products/search"])
+        self.assertEqual(doc["env"]["parameters"]["maxDuration"], (5 + zap_cmd.PLAN_MARGIN_MINUTES) * 60)
+        self.assertEqual([j["type"] for j in plan(self.y())["jobs"]], ["requestor", "passiveScan-wait", "activeScan", "report", "report"])   # the default is unchanged
+
+    def test_the_list_of_passive_rules_is_the_pinned_zap_docs_and_holds_no_active_rule(self):
+        for passive in ("2", "3", "10020", "10038", "10096", "90004"):
+            self.assertTrue(zap_cmd.is_passive_rule(passive), passive)
+        for active in ("0", "6", "7", "40012", "40014", "40018", "40026", "90019", "90020", "90021", "90023", "99999", "", None, "x"):
+            self.assertFalse(zap_cmd.is_passive_rule(active), active)
+        self.assertEqual(list(zap_cmd.PASSIVE_RULES), sorted(set(zap_cmd.PASSIVE_RULES)))
+        self.assertTrue(all(isinstance(n, int) and 0 < n < 10 ** 9 for n in zap_cmd.PASSIVE_RULES))
+
     def test_it_reports_twice_in_the_two_formats_the_importer_reads(self):
         reports = jobs(self.y(), "report")
         self.assertEqual(sorted(r["parameters"]["template"] for r in reports), ["sarif-json", "traditional-json-plus"])
@@ -350,11 +370,12 @@ class Zap(unittest.TestCase):
                 self.plan_text = (folder / "plan.yaml").read_text() if (folder / "plan.yaml").exists() else None
                 if self.report is not None and self.guard_status in (0, 1, 2):
                     (folder / "report.json").write_text(self.report)
-            return self.guard_status, "out", "err"
+            return self.guard_status, self.out_text, "err"
         return 0, "", ""
 
     image = True
     explode = False
+    out_text = "out"
 
     def main(self, *args, env=None, dry=False):
         out = io.StringIO()
@@ -701,6 +722,88 @@ class Zap(unittest.TestCase):
         self.explode = False
         self.guard_status = 0
         self.assertEqual(self.main(*self.zap())[0], 0)
+
+    # ---- a scan that was cut short by its cap is not a clean one (plan 6, T4: 63, 86)
+
+    def last_summary(self, out):
+        return json.loads(out.strip().splitlines()[-1])
+
+    def test_zap_active_phase_that_hit_its_cap_is_marked_cut(self):
+        self.report = json.dumps({"site": []})
+        self.out_text = (FIXTURES / "log-active-cap.txt").read_text()
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err):
+            rc, out = self.main(*self.zap("--max-minutes", "30"))
+        self.assertEqual(rc, 0)                                                   # the scan ran: the exit code stays 0
+        summary = self.last_summary(out)
+        self.assertEqual((summary["status"], summary["complete"], summary["cut_by"]), ("ran", False, "max-minutes"))
+        self.assertEqual(summary["cut"], [{"phase": "active", "used_minutes": 21.0, "cap_minutes": 21}])
+        self.assertIn("active scan used 21.0 of its 21 minutes", err.getvalue())
+        self.assertIn("not complete", err.getvalue())
+        self.assertEqual(set(self.notes[-1]), {"scanner", "status", "exit", "results", "seconds"})       # the ledger note keeps its fields
+        state = json.loads((self.run_dir / "dast/zap/1/scan-status.json").read_text())
+        self.assertEqual((state["complete"], state["cut_by"]), (False, "max-minutes"))
+
+    def test_zap_run_that_finished_early_is_complete(self):
+        self.out_text = (FIXTURES / "log-finished-early.txt").read_text()
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err):
+            rc, out = self.main(*self.zap("--max-minutes", "30"))
+        summary = self.last_summary(out)
+        self.assertEqual((rc, summary["complete"], summary["cut_by"], summary["cut"]), (0, True, None, []))
+        self.assertNotIn("not complete", err.getvalue())
+
+    def test_a_phase_whose_log_says_it_was_stopped_is_cut_whatever_its_time(self):
+        self.out_text = (FIXTURES / "log-active-stopped.txt").read_text()               # 20 of 21 minutes is under 95 percent: the log says stopped
+        summary = self.last_summary(self.main(*self.zap("--max-minutes", "30"))[1])
+        self.assertEqual((summary["complete"], summary["cut_by"]), (False, "max-minutes"))
+        self.assertEqual([c["phase"] for c in summary["cut"]], ["active"])
+
+    def test_the_summary_says_how_many_active_minutes_zap_was_given_and_whether_it_stopped_on_time(self):      # gap 86
+        self.out_text = (FIXTURES / "log-active-cap.txt").read_text()
+        active = self.last_summary(self.main(*self.zap("--max-minutes", "30"))[1])["active_scan"]
+        self.assertEqual((active["given_minutes"], active["used_minutes"], active["stopped_on_time"]), (21, 21.0, True))
+        self.out_text = (FIXTURES / "log-active-cap.txt").read_text().replace("00:21:02.4", "00:27:30.0")
+        summary = self.last_summary(self.main(*self.zap("--max-minutes", "30"))[1])
+        self.assertEqual((summary["active_scan"]["stopped_on_time"], summary["complete"]), (False, False))     # it ran past its cap
+        self.out_text = "nothing the plan printed"
+        summary = self.last_summary(self.main(*self.zap("--max-minutes", "30"))[1])
+        self.assertEqual((summary["active_scan"]["given_minutes"], summary["active_scan"]["used_minutes"],
+                          summary["active_scan"]["stopped_on_time"]), (21, None, None))                         # unknown is said as unknown
+        baseline = self.last_summary(self.main(*self.zap("--mode", "baseline"))[1])
+        self.assertNotIn("active_scan", baseline)                                                               # no active scan was asked for
+
+    def test_a_log_with_no_job_times_cannot_prove_a_cut_and_says_so(self):
+        self.out_text = "out"
+        summary = self.last_summary(self.main(*self.zap())[1])
+        self.assertEqual((summary["complete"], summary["cut_by"], summary["cut"]), (True, None, []))
+        self.assertEqual(summary["phases_timed"], 0)                                          # no phase was timed: "complete" is not proven
+
+    def test_a_guard_timeout_is_not_a_complete_scan(self):
+        self.guard_status = 124
+        summary = self.last_summary(self.main(*self.zap())[1])
+        self.assertEqual((summary["status"], summary["complete"], summary["cut_by"]), ("timeout", False, "timeout"))
+
+    def test_the_wrapper_reads_the_job_times_of_the_log(self):
+        times = zap_cmd.job_seconds((FIXTURES / "log-active-cap.txt").read_text())
+        self.assertEqual(times["spider"], 41.3)
+        self.assertEqual(times["activeScan"], 1262.4)
+        self.assertEqual(zap_cmd.job_seconds("Job spider finished, time taken: 1:02:03"), {"spider": 3723.0})
+        self.assertEqual(zap_cmd.job_seconds("Job spider finished, time taken: soon"), {})
+
+    # ---- a refused second scanner leaves no numbered folder behind (plan 6, T4, carried from T8)
+
+    def test_a_refused_second_scanner_leaves_no_new_numbered_folder(self):
+        self.assertEqual(self.main(*self.zap())[0], 0)
+        self.assertEqual(sorted(p.name for p in (self.run_dir / "dast/zap").iterdir()), ["1"])
+        fd = scanrun._hold_scanner(self.root, RUN, "nuclei")
+        try:
+            self.assertEqual(self.main(*self.zap())[0], 4)
+        finally:
+            scanrun.locking.release(fd)
+        self.assertEqual(sorted(p.name for p in (self.run_dir / "dast/zap").iterdir()), ["1"])      # no empty 2/ and no half-written one
+        self.assertEqual(self.main(*self.zap())[0], 0)
+        self.assertEqual(sorted(p.name for p in (self.run_dir / "dast/zap").iterdir()), ["1", "2"])
 
     def test_a_normal_staging_run_removes_no_container_but_stops_the_proxy(self):
         judge = mock.Mock()
