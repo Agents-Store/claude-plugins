@@ -1739,6 +1739,11 @@ class DarwinPins(unittest.TestCase):
 
 # ---------------------------------------------------------------- the hop: the Mac dials the Docker host that runs the sandbox (plan 6, B7)
 
+def forward(port):
+    """The `-L` word of one forward: the loopback port is the same on the Mac and on the Docker host."""
+    return "127.0.0.1:%d:127.0.0.1:%d" % (port, port)
+
+
 HOP_PUBLIC = (HOP_FIXTURES / "hop_ed25519.pub").read_text()
 HOP_BLOB = HOP_PUBLIC.split()[1]
 HOST_BLOB = (HOP_FIXTURES / "lease_known_hosts").read_text().split()[2]
@@ -1868,7 +1873,7 @@ class HopOnTheMac(HopBase):
             self.assertIn(pair, list(zip(words, words[1:])), pair)
         self.assertEqual(words[:2], ["-N", "-f"])
         self.assertEqual(words[-2:], ["--", DOCKER_ADDRESS])
-        self.assertEqual(sorted(words[i + 1] for i, w in enumerate(words) if w == "-L"), ["127.0.0.1:41001:127.0.0.1:41001", "127.0.0.1:41002:127.0.0.1:41002"])
+        self.assertEqual(sorted(words[i + 1] for i, w in enumerate(words) if w == "-L"), [forward(41001), forward(41002)])
         for word in ("-R", "-D", "-W", "-J", "StrictHostKeyChecking=no", "StrictHostKeyChecking=accept-new", "UserKnownHostsFile=/dev/null"):
             self.assertNotIn(word, words)
         self.assertEqual([w for w in words if w == "-i"], ["-i"])                                                # one key
@@ -2074,7 +2079,7 @@ class HopDevice(HopBase):
         self.down()
         self.hop_up_cli("--ports", "41002")
         self.assertEqual(self.device().ports, [41002])
-        self.assertEqual(sorted(w for w in self.mac.ssh_calls()[-1] if w.startswith("127.0.0.1:")), ["127.0.0.1:41002:127.0.0.1:41002"])
+        self.assertEqual(sorted(w for w in self.mac.ssh_calls()[-1] if w.startswith("127.0.0.1:")), [forward(41002)])
         self.down()
         self.docker.plant_sandbox("20261221-120000-beef", {"api": {"8080": 41777}})                          # another run on the same lease: its ports are the ones asked for
         self.hop_up_cli("--sandbox-run", "20261221-120000-beef")
@@ -2172,7 +2177,7 @@ class HopDevice(HopBase):
         before = scope.read_bytes() if scope.exists() else None
         self.hop_up_cli()
         self.assertEqual(scope.read_bytes() if scope.exists() else None, before)                                  # the Mac's own forward makes http://127.0.0.1:P true there: nothing in the scope changes
-        self.assertEqual(sorted(w for w in self.mac.ssh_calls()[-1] if w.startswith("127.0.0.1:")), ["127.0.0.1:41001:127.0.0.1:41001", "127.0.0.1:41002:127.0.0.1:41002"])
+        self.assertEqual(sorted(w for w in self.mac.ssh_calls()[-1] if w.startswith("127.0.0.1:")), [forward(41001), forward(41002)])
 
 
 class HopRecord(Base):
