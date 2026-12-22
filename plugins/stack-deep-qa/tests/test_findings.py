@@ -89,6 +89,18 @@ class Rules(unittest.TestCase):
         for oracle in sorted(STATIC_ORACLES):
             normalize({**SEC, "oracle": oracle, "evidence": []})
 
+    def test_a_name_list_oracle_needs_no_evidence_and_the_message_names_the_oracle_otherwise(self):       # gap 25
+        for oracle in sorted(STATIC_ORACLES):
+            self.assertEqual(normalize({**SEC, "oracle": oracle, "evidence": []})["oracle"], oracle)
+        for surface, folder in (("security", "evidence/security/ or evidence/dast/"), ("api", "evidence/api/")):
+            with self.assertRaises(FindingError) as raised:
+                normalize({**SEC, "surface": surface, "oracle": "policy-check", "evidence": []})
+            text = str(raised.exception)
+            self.assertIn("the oracle policy-check", text)                  # which oracle asked
+            self.assertIn(folder, text)                                     # where the file goes
+            self.assertIn("STATIC_ORACLES", text)                           # and which ones need none
+            self.assertNotIn("dynamic oracle", text)                        # an oracle that is on no list is not called dynamic
+
     def test_confirmation_needs_two_of_three_for_dynamic_and_one_for_static(self):
         self.assertFalse(is_confirmed(normalize({**BUG, "reproductions": {"passed": 1, "attempts": 3}})))
         self.assertTrue(is_confirmed(normalize({**BUG, "reproductions": {"passed": 2, "attempts": 3}})))

@@ -85,8 +85,8 @@ Never write these; they are computed, and a value that does not match is refused
    a failing assertion, a security finding with proof. Level 2 needs confirmation first: a visual diff on a
    stable baseline, a metamorphic or differential check. Level 3 is model judgement of text or layout and
    may only report an `observation`; it never becomes a bug.
-2. **No exploit, no report.** A `security` finding from a dynamic oracle needs at least one `evidence`
-   path. Static oracles (`sast`, `sca`, `secrets`, `iac`, and from the MCP, CLI and Telegram surfaces `description-lint`, `flag-drift`, `excessive-permissions`, `rug-pull` and the `tg-rule-*` reads) do not. The dynamic names of the Telegram surface are `tg-seam-failure`, `stars-*`, `initdata-in-url` and `miniapp-foreign-origin-links`.
+2. **No exploit, no report.** A `security` finding from any oracle that is not in the static list below needs at least one `evidence`
+   path; the refusal names the oracle and the folder (`evidence/security/` or `evidence/dast/` for the security surface, `evidence/<surface>/` for the others). Static oracles (`sast`, `sca`, `secrets`, `iac`, and from the MCP, CLI and Telegram surfaces `description-lint`, `flag-drift`, `excessive-permissions`, `rug-pull` and the `tg-rule-*` reads) do not. The dynamic names of the Telegram surface are `tg-seam-failure`, `stars-*`, `initdata-in-url` and `miniapp-foreign-origin-links`.
 3. **Confirmation.** A finding is confirmed when it is a `bug` or `security`, not `muted`, and reproduced
    from a clean state at least twice (`passed >= 2`); a static oracle needs once (the triager stores the static `SEC-`, `MCP-`, `CLI-` and `TG-` candidates; the verifier stores the others, by its own count). Everything else stays in
    the report as unconfirmed or as an observation. Only confirmed findings count.

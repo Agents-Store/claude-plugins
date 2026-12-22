@@ -279,7 +279,9 @@ def normalize(raw: Mapping) -> dict:
     if "location" in raw:
         _check_location(raw["location"], problems)
     if text["kind"] == "security" and text["oracle"] not in STATIC_ORACLES and not evidence:
-        problems.append("no exploit, no report: a security finding from a dynamic oracle needs evidence")
+        folder = "evidence/security/ or evidence/dast/" if text["surface"] == "security" else "evidence/%s/" % text["surface"]
+        problems.append("no exploit, no report: a security finding from the oracle %s needs evidence, a file of the run's %s named in `evidence` "
+                        "(only the static oracles of findings.STATIC_ORACLES, read from the code or a listing, need none)" % (text["oracle"], folder))
     if problems:
         raise FindingError(problems)
 
