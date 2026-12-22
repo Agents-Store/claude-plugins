@@ -1421,7 +1421,7 @@ class Commands(Base):
         # no manifest of the family at all is said too, and a folder whose manifest is a link is not read
         (source / "go.mod").unlink()
         self.assertEqual(self.run_flags(source, "cobra")[1]["warnings"], ["--framework cobra: no go.mod in the source, so github.com/spf13/cobra cannot be checked"])
-        (source / "go.mod").symlink_to("/etc/hostname")
+        (source / "go.mod").symlink_to("elsewhere.txt")
         self.assertIn("go.mod", self.run_flags(source, "cobra")[1]["warnings"][0])
 
     def test_the_table_and_the_order_agree_with_detect_and_the_docs(self):

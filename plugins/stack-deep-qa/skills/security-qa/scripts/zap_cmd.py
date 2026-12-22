@@ -119,7 +119,7 @@ _JOB_TIME_RE = re.compile(r"^\s*Job (spider|spiderAjax|passiveScan-wait|activeSc
 _JOB_STOPPED_RE = re.compile(r"^\s*Job (spider|spiderAjax|passiveScan-wait|activeScan)\b[^\n]*\b(?:stopped|duration limit|max(?:imum)? (?:scan )?duration|"
                              r"time limit)", re.M | re.I | re.ASCII)
 # The passive scan rules of ZAP 2.17.1, by plugin id: the rules of type `Passive` at status release or beta in ZAP's alert list
-# (https://www.zaproxy.org/docs/alerts/, read on 2026-12-21; a rule of status alpha, an add-on of the marketplace, is not in the image). A passive rule
+# (the alert list of the ZAP documentation, read on 2026-12-21; a rule of status alpha, an add-on of the marketplace, is not in the image). A passive rule
 # has no place in an active scan policy (ZAP answers `Unrecognised active scan rule ID` and exits 2), so a replay of one runs a plan with no
 # active scan job: the passive scan reads the response of the replayed request and either raises the rule again or does not. An id that is
 # not in this list gets the active plan, and when it is a passive rule after all, the warning makes that attempt `failed`, never a result.
