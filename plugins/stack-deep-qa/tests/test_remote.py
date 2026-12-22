@@ -2680,13 +2680,21 @@ class Rescue(RemoteBase):
         self.assertNotIn(self.SECRET, done.stdout + done.stderr)
         self.assertNotIn(self.rec["ip"], done.stdout + done.stderr)
 
-    def test_rescue_stops_at_its_cap_and_leaves_the_machine_and_its_other_copies_alone(self):
+    def test_rescue_stops_at_its_cap_and_leaves_the_deletion_deadline_untouched(self):
         self.assertEqual((remote.RESCUE_CAP_S, lease.RESCUE_CAP_S), (600, 600))                 # the hard cap is ten minutes, and the timer's unit says the same
         first, other, _folder = self.two_runs()
         self.spawn_hook = lambda command: "exec sleep 30" if "tar -cf -" in command else None  # a pull that never ends
         begun = time.monotonic()
-        with mock.patch.object(remote, "RESCUE_CAP_S", 2.0):
+        key_before = self.key_file.read_bytes()
+        records_before = (self.root / ".deep-qa/leases.json").read_bytes() if (self.root / ".deep-qa/leases.json").exists() else None
+        manager_calls = []
+        with mock.patch.object(remote, "RESCUE_CAP_S", 2.0), mock.patch.object(lease, "RUNNER", lambda *a, **k: manager_calls.append(a) or (0, "", "")), \
+                mock.patch.object(lease, "PUSH", lambda *a, **k: manager_calls.append(a) or (0, "")):
             done = self.rescue()
+        self.assertEqual(manager_calls, [])                                                    # the rescue never calls the timer manager, the cloud or a delete: the deadline's unit is not its business
+        self.assertEqual(self.key_file.read_bytes(), key_before)                               # and the key file the deadline reads is not changed
+        if records_before is not None:
+            self.assertEqual((self.root / ".deep-qa/leases.json").read_bytes(), records_before)
         self.assertLess(time.monotonic() - begun, 20)                                           # cut by the cap, not by the 30 seconds of the fake
         self.assertEqual(done.returncode, 4, done.stderr)
         self.assertIn("cap", done.stderr)
@@ -2696,7 +2704,7 @@ class Rescue(RemoteBase):
         self.assertEqual(os.listdir(str(self.rescued())), [])                                    # no half copy and no staging folder
         self.assertTrue((self.base / "project/.deep-qa/runs" / first / "ledger.jsonl").is_file())      # the machine's folders are only read
 
-    def test_rescue_refuses_an_archive_that_does_not_unpack_safely_and_still_copies_the_other_runs(self):
+    def test_rescue_refuses_an_archive_that_does_not_unpack_safely(self):
         first, other, _folder = self.two_runs()
         outside = self.state_home / "escaped.txt"
         crafted = self.home / "crafted.tar"
