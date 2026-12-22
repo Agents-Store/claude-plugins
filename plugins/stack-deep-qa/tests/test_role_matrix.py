@@ -699,6 +699,45 @@ class RunningPrivileged(Running):
         self.assertEqual(self.rows(operation="GET /orders/{id}", actor="bob", owner="alice")[0]["outcome"], "ok")
 
 
+class Filtering(Running):
+    def test_matrix_run_can_filter_reads_and_actors(self):                  # gap 50
+        code, everything = self.run_cells()
+        self.assertEqual(code, 0, everything)
+        total = everything["selected"]
+        operations = {o["id"]: o for o in self.matrix()["operations"]}
+        reads = [c for c in self.matrix()["cells"] if operations[c["operation"]]["method"] in ("GET", "HEAD", "OPTIONS")]
+        self.assertTrue(0 < len(reads) < total, (len(reads), total))        # the demo matrix holds writes as well
+        self.target.events.clear()
+        code, summary = self.run_cells("--reads-only")
+        self.assertEqual((code, summary["selected"]), (0, len(reads)), summary)
+        self.assertNotIn("reset", [e[0] for e in self.target.events])      # no write was sent, so nothing was reset
+        code, summary = self.run_cells("--reads-only", "--actors", "bob,anonymous")
+        self.assertEqual(code, 0, summary)
+        self.assertEqual(summary["selected"], len([c for c in reads if c["actor"] in ("bob", "anonymous")]))
+        self.assertTrue(summary["selected"] > 0)
+        self.assertEqual(self.run_cells("--actors", "carol")[0], 2)          # a name that is no role
+        self.assertEqual(self.run_cells("--reads-only", "--writes")[0], 2)    # the two ask for opposite things
+        self.assertEqual(self.run_cells("--reads-only", "--actors", "anonymous", "--cell", self.cell("GET /orders/{id}", "bob", "alice"))[0], 2)    # nothing is left
+
+    def test_matrix_show_prints_results(self):                               # gap 56
+        code, out, _err = self.show("--results")
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["results"], {"present": False})     # no run yet: it says so
+        self.assertEqual(self.run_cells()[0], 0)
+        shown = self.show("--results")[1]
+        shown = json.loads(shown)["results"]
+        self.assertTrue(shown["present"])
+        self.assertEqual(shown["counts"], self.results()["counts"])
+        self.assertEqual({r["cell"] for r in shown["cells"]}, {r["cell"] for r in self.results()["cells"]})
+        self.assertNotIn("results", json.loads(self.show()[1]))               # without the flag the print is as before
+
+    def show(self, *args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = role_matrix.main(["--root", str(self.root), "show", "--run", RUN, *args])
+        return code, out.getvalue(), ""
+
+
 class Judging(Running):
     def test_owner_access_is_not_a_finding(self):                      # Review Focus 3
         code, summary = self.run_cells()
