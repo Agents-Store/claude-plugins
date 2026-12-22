@@ -760,6 +760,7 @@ class Zap(unittest.TestCase):
         self.assertEqual((state["complete"], state["cut_by"]), (False, "max-minutes"))
 
     def test_zap_run_that_finished_early_is_complete(self):
+        self.report = json.dumps({"site": []})                                                 # a run with a report: the log alone decides
         self.out_text = (FIXTURES / "log-finished-early.txt").read_text()
         err = io.StringIO()
         with mock.patch("sys.stderr", err):
@@ -789,6 +790,7 @@ class Zap(unittest.TestCase):
         self.assertNotIn("active_scan", baseline)                                                               # no active scan was asked for
 
     def test_a_log_with_no_job_times_cannot_prove_a_cut_and_says_so(self):
+        self.report = json.dumps({"site": []})                                                 # a run with a report: the log alone decides
         self.out_text = "out"
         err = io.StringIO()
         with mock.patch("sys.stderr", err):
@@ -801,6 +803,7 @@ class Zap(unittest.TestCase):
         self.assertEqual((state["complete"], state["unverified"]), (None, summary["unverified"]))
 
     def test_complete_is_true_only_when_the_active_phase_was_timed_and_the_scan_ended_normally(self):
+        self.report = json.dumps({"site": []})                                                 # a run with a report: the log alone decides
         self.out_text = (FIXTURES / "log-finished-early.txt").read_text()
         self.assertEqual(self.last_summary(self.main(*self.zap())[1])["complete"], True)
         self.out_text = "\n".join(l for l in (FIXTURES / "log-finished-early.txt").read_text().splitlines() if "activeScan" not in l)     # the spider and the wait are timed, the active scan is not
@@ -838,6 +841,20 @@ class Zap(unittest.TestCase):
         self.guard_status = 137                                                                             # not a code ZAP uses for a finished plan
         summary = self.last_summary(self.main(*self.zap())[1])
         self.assertEqual((summary["status"], summary["complete"]), ("failed", False))
+
+    def test_a_finished_plan_with_no_report_is_not_a_complete_scan(self):                                    # T4 minor: scan-status.json said complete for a run that failed
+        self.out_text = (FIXTURES / "log-finished-early.txt").read_text()                                   # a log that would read as complete
+        self.report = None
+        for code in (0, 2):
+            self.guard_status = code
+            summary = self.last_summary(self.main(*self.zap())[1])
+            self.assertEqual((summary["status"], summary["complete"]), ("failed", False), code)
+            self.assertIn("no report file", summary["unverified"])
+            state = json.loads((self.run_dir / ("dast/zap/%d/scan-status.json" % (1 if code == 0 else 2))).read_text())
+            self.assertEqual((state["complete"], summary["complete"]), (False, False))                      # the file and the printed JSON agree
+        self.report = json.dumps({"site": []})
+        self.guard_status = 0
+        self.assertEqual(self.last_summary(self.main(*self.zap())[1])["complete"], True)                    # with the report it is complete again
 
     def test_a_guard_timeout_is_not_a_complete_scan(self):
         self.guard_status = 124

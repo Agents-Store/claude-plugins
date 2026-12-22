@@ -40,7 +40,8 @@ and ZAP's exit code is plan health, not findings: 0 clean, 1 an error in the pla
 there and runs it; with the usual `noexec` memory folder it finds no URL and reports no error): the home folder is
 mounted `exec` for that run and for no other. It is off by default.
 
-A scan that a time cap ended is not complete: the printed JSON has `complete`, `cut_by` (`max-minutes`, or `timeout` for a run the guard stopped), `cut`
+A scan that a time cap ended is not complete: the printed JSON has `complete` (`true`, `false`, or `null` when the log gives no time to decide, with `unverified` saying why; a ZAP exit
+0 or 2 that wrote no report is `false`, as the run is `failed`), `cut_by` (`max-minutes`, or `timeout` for a run the guard stopped), `cut`
 (the phases that used 95 % of their cap or whose job was stopped, with the minutes they used and their cap), `phases_timed` and, in full mode, `active_scan`
 (`given_minutes`, `used_minutes`, `stopped_on_time`), all read from the log's `Job <name> finished, time taken:` lines; the same is kept in `scan-status.json` of
 the run's folder for `dast_import.py candidates`, and a cut phase is a line on standard error. The exit code stays 0. A refused second heavy scanner (the run's
@@ -412,6 +413,14 @@ def scan_state(log: str, caps: Mapping[str, int], *, mode: str, ajax: bool, code
     return state
 
 
+def fold_report(state: Dict[str, object], folder: Path, code: int) -> None:
+    """A ZAP exit that is a finished plan (0 or 2) with no JSON report is a failed run (`scanrun.finish` says `failed`), so `scan-status.json` must not say
+    `complete: true` for it: the state is made False, with `unverified` saying that the report is missing. A state that is already False keeps its reason."""
+    if code in PLAN_EXIT_CODES and state["complete"] is not False and not (folder / (JSON_REPORT + ".json")).is_file():
+        state["complete"] = False
+        state["unverified"] = "ZAP exited %d but wrote no report file %s.json: the run failed" % (code, JSON_REPORT)
+
+
 def _say_cut(state: Mapping[str, object]) -> None:
     """One line on standard error for each cut phase, and one for the run: a scan that a cap ended is not a complete one."""
     for item in state["cut"]:                                                                # type: ignore[union-attr]
@@ -552,6 +561,7 @@ def cmd_zap(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
             live.code = code
     seconds = round(time.monotonic() - started, 1)
     state = scan_state("%s\n%s" % (out, err), caps, mode=args.mode, ajax=args.ajax, code=code)
+    fold_report(state, folder, code)
     write_json_atomic(folder / STATUS_FILE, {"schema": STATUS_SCHEMA, **state})
     _say_cut(state)
     return scanrun.finish(
