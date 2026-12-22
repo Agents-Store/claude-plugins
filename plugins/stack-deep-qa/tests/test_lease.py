@@ -160,9 +160,13 @@ class Base(unittest.TestCase):
             self.assertEqual(code, 0, err + out)
         return code, out, err
 
+    def deadline_calls(self):
+        """The `systemd-run` calls that arm a deletion deadline (a Docker host is armed a rescue timer too, a unit of its own)."""
+        return [c for c in self.runner.of("systemd-run") if "--unit=deepqa-lease-%s" % "lease-1a2b3c4d" in c]
+
     def unit_args(self):
         """The arguments of the delete command that the timer's unit runs (after the interpreter and the script), exactly as written for systemd."""
-        argv, = self.runner.of("systemd-run")
+        argv, = self.deadline_calls()
         return argv[argv.index("-B") + 2:]
 
     def sleeper_args(self):
@@ -171,7 +175,7 @@ class Base(unittest.TestCase):
 
     def unit_environ(self):
         """What systemd gives the unit: its Environment= and the lines of its EnvironmentFile=, nothing of the caller's key."""
-        argv, = self.runner.of("systemd-run")
+        argv, = self.deadline_calls()
         name, _, value = next(a for a in argv if a.startswith("Environment=")).split("=", 1)[1].partition("=")
         return {name: value, "PATH": self.environ["PATH"], **lease.read_env_file(self.env_file())}
 
@@ -4359,6 +4363,289 @@ class DockerHostLifecycle(DockerHostBase):
         code, _out, err = self.host(ok=False)
         self.assertNotEqual(code, 0, err)
         self.assertEqual(self.fake.deleted, ["server-fake-1"])
+
+
+class RescueTimer(DockerHostBase):
+    """Plan 6, task 11, A3-T6 part 3 (ruling D2): a second transient timer next to the deletion deadline. It copies the run folders of a Docker host into the state home 20 minutes before the
+    deadline, never delays or changes the deadline, and is armed only for a Docker host that lives 40 minutes or more. Nothing here arms a real timer: systemd is the fake runner."""
+
+    LEASE = "lease-1a2b3c4d"
+    DEADLINE_UNIT = "deepqa-lease-lease-1a2b3c4d"
+    RESCUE_UNIT = "deepqa-rescue-lease-1a2b3c4d"
+    REMOTE_PY = str(Path(lease.__file__).resolve().parent / "remote.py")
+
+    def unit(self, name):
+        found = [c for c in self.runner.of("systemd-run") if "--unit=%s" % name in c]
+        return found[0] if found else None
+
+    def rescue_folder(self):
+        return Path(os.path.realpath(str(self.state_home))) / "deep-qa" / "rescue" / self.LEASE
+
+    def leave_a_copy(self, run="20261210-110000-abcd", age_days=0):
+        copy = self.rescue_folder() / run
+        (copy / "evidence").mkdir(parents=True)
+        (copy / "ledger.jsonl").write_text("{}\n")
+        for path in (copy / "evidence", copy / "ledger.jsonl", copy):
+            os.utime(str(path), (time.time() - age_days * 86400,) * 2)
+        return copy
+
+    def test_create_arms_the_rescue_timer_in_the_same_section_as_the_deadline(self):
+        blocked = []
+        real = lease.RUNNER
+
+        def watching(argv, **kw):
+            if argv and argv[0] == "systemd-run":
+                blocked.append((next(a for a in argv if a.startswith("--unit=")), signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, ())))
+            return real(argv, **kw)
+        with mock.patch.object(lease, "RUNNER", watching):
+            self.host()
+        self.assertEqual(blocked, [("--unit=" + self.DEADLINE_UNIT, True), ("--unit=" + self.RESCUE_UNIT, True)])      # the signals are held for both: the section is one
+        t = self.timeline
+        order = t.index(lambda e: e[:2] == ("api", "POST") and e[2].endswith("/servers"))
+        deadline = t.index(lambda e: e[0] == "cmd" and e[1][0] == "systemd-run" and "--unit=" + self.DEADLINE_UNIT in e[1])
+        rescue = t.index(lambda e: e[0] == "cmd" and e[1][0] == "systemd-run" and "--unit=" + self.RESCUE_UNIT in e[1])
+        first_wait = t.index(lambda e: e[:2] == ("api", "GET") and "/servers/server-fake-1" in e[2])
+        self.assertLess(order, deadline)
+        self.assertLess(deadline, rescue)                                                           # the deadline is armed first: nothing can come between the order and it
+        self.assertLess(rescue, first_wait)                                                         # and the rescue is armed before anything waits
+        rec = self.record()
+        self.assertEqual(rec["rescue_how"], "systemd-run:" + self.RESCUE_UNIT)
+        self.assertEqual(rec["rescue_at"], lease.iso(START + 240 * 60 - lease.DEADLINE_MARGIN_S - 20 * 60))
+
+    def test_the_rescue_unit_is_a_separate_capped_transient_unit_with_no_key_on_its_line(self):
+        self.host()
+        argv = self.unit(self.RESCUE_UNIT)
+        self.assertIn("--on-active=%ds" % (240 * 60 - lease.DEADLINE_MARGIN_S - 20 * 60), argv)       # 20 minutes before the deadline
+        self.assertEqual((lease.RESCUE_LEAD_S, lease.RESCUE_CAP_S, lease.RESCUE_MIN_LEASE_S), (1200, 600, 2400))
+        self.assertIn("RuntimeMaxSec=600", argv)                                                     # systemd's own hard cap, whatever the script does
+        self.assertFalse([a for a in argv if a.startswith(("Restart", "EnvironmentFile"))] or [a for a in argv if "EnvironmentFile" in a])      # no restart, and the key file is read by the script itself, not loaded into the unit
+        start = argv.index("-B")
+        self.assertEqual(argv[start + 1:], [self.REMOTE_PY, "rescue", "--lease", self.LEASE, "--env-file", str(self.env_file())])
+        self.assertIn("Environment=XDG_STATE_HOME=%s" % os.path.realpath(str(self.state_home)), argv)
+        for call in self.runner.calls:
+            self.assertNotIn(SECRET, " ".join(call))
+        for env in self.runner.envs:
+            self.assertNotIn(SECRET, json.dumps(env or {}))
+
+    def test_the_deletion_deadline_is_byte_identical_with_and_without_the_rescue_timer(self):
+        self.host()
+        with_rescue = self.unit(self.DEADLINE_UNIT)
+        env_file = str(self.env_file())
+        self.assertEqual(with_rescue, ["systemd-run", "--quiet", "--collect", "--on-active=%ds" % (240 * 60 - 300), "--timer-property=AccuracySec=1s", "--unit=" + self.DEADLINE_UNIT,
+                                       "-p", "EnvironmentFile=-" + env_file, "-p", "Environment=XDG_STATE_HOME=%s" % os.path.realpath(str(self.state_home)), "-p", "Restart=on-failure",
+                                       "-p", "RestartSec=60", sys.executable, "-B", LEASE_PY, "delete", "--lease", self.LEASE, "--env-file", env_file])      # the line it had before the rescue existed
+        rec_with = self.record()
+
+        def plain(argv):                                                                           # the two runs have folders of their own: only those words differ
+            return [re.sub(r"/deep-qa/leases/[0-9a-f]{32}/", "/deep-qa/leases/<PROJECT>/", w.replace(os.path.realpath(str(self.state_home)), "<STATE>").replace(str(self.state_home), "<STATE>")) for w in argv]
+        shown = plain(with_rescue)
+        self.setUp()
+        with mock.patch.object(lease, "arm_rescue", return_value=None):
+            self.host()
+        self.assertEqual(plain(self.unit(self.DEADLINE_UNIT)), shown)
+        rec_without = self.record()
+        self.assertEqual((rec_with["deadline_at"], rec_with["deadline_how"]), (rec_without["deadline_at"], rec_without["deadline_how"]))
+
+    def test_a_short_lease_gets_no_rescue_timer(self):
+        for ttl, armed in ((30, False), (39, False), (40, True), (60, True)):
+            self.setUp()
+            self.host("--ttl-minutes", str(ttl))
+            self.assertIsNotNone(self.unit(self.DEADLINE_UNIT), ttl)                                 # the deadline is armed whatever the length
+            self.assertEqual(self.unit(self.RESCUE_UNIT) is not None, armed, ttl)
+            rec = self.record()
+            self.assertEqual(rec.get("rescue_how") is not None, armed, ttl)
+            if armed:
+                self.assertIn("--on-active=%ds" % (lease.deadline_seconds(ttl) - 1200), self.unit(self.RESCUE_UNIT))
+
+    def test_an_android_lease_and_a_mac_and_a_host_with_no_systemd_get_no_rescue_timer(self):
+        self.create()                                                                                # the Android purpose: its runs are not on the machine
+        self.assertIsNone(self.unit(self.RESCUE_UNIT))
+        self.assertNotIn("rescue_how", self.record())
+        self.setUp()
+        self.systemd = False                                                                         # no timer manager: the sleeper holds the deadline, and there is no rescue sleeper
+        self.host()
+        self.assertEqual(self.runner.of("systemd-run"), [])
+        self.assertEqual(len(self.spawned), 1)
+        self.assertNotIn("rescue --lease", " ".join(self.spawned[0][0]))
+        self.assertIsNone(self.record().get("rescue_how"))
+
+    def test_a_rescue_timer_that_cannot_be_armed_does_not_stop_or_change_the_deadline(self):
+        for how in ("fails", "raises"):
+            self.setUp()
+            if how == "fails":
+                self.runner.fail(lambda a: a[0] == "systemd-run" and any("deepqa-rescue" in w for w in a), [1])
+            else:
+                self.runner.explode(lambda a: a[0] == "systemd-run" and any("deepqa-rescue" in w for w in a), subprocess.SubprocessError("manager failed"))
+            code, _out, err = self.host()
+            self.assertEqual(code, 0, how)
+            rec = self.record()
+            self.assertEqual(rec["deadline_how"], "systemd-run:" + self.DEADLINE_UNIT, how)
+            self.assertIsNone(rec.get("rescue_how"), how)
+            self.assertIn("rescue", err, how)                                                        # said, not silent
+            self.assertTrue(any(c[:1] == ["systemctl"] and self.RESCUE_UNIT + ".timer" in c for c in self.runner.calls) or how == "fails", how)    # a manager that raised may have made it: stopped by its name
+            self.assertEqual(self.fake.deleted, [], how)
+
+    def test_a_user_who_lingers_gets_both_timers_in_the_user_scope_and_both_are_stopped_there(self):
+        patcher = mock.patch.multiple(lease.os, geteuid=lambda: 1000, getuid=lambda: 1000)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.euid = 1000
+        self.runner.fail(lambda a: a[0] == "loginctl", [0], out="Linger=yes\n")
+        self.host()
+        self.assertIn("--user", self.unit(self.RESCUE_UNIT))
+        self.assertEqual(self.record()["rescue_how"], "systemd-run-user:" + self.RESCUE_UNIT)
+        self.assertEqual(self.lease("delete", "--lease", self.LEASE)[0], 0)
+        stops = [c for c in self.runner.calls if c[:1] == ["systemctl"]]
+        self.assertTrue(all("--user" in c for c in stops), stops)
+        self.assertTrue(any(self.RESCUE_UNIT + ".timer" in c for c in stops), stops)
+
+    # ---- the key file: three more lines the rescue needs, and nothing else of a machine's address
+
+    def test_the_key_file_gets_the_address_the_login_and_the_key_path_when_the_machine_answers(self):
+        self.host()
+        values = lease.read_env_file(self.env_file())
+        self.assertEqual((values["DEEP_QA_LEASE_ADDRESS"], values["DEEP_QA_LEASE_LOGIN"], values["DEEP_QA_LEASE_SSH_KEY"]), ("203.0.113.20", "ubuntu", str(self.keys / "id_demo")))
+        self.assertEqual(stat.S_IMODE(os.stat(self.env_file()).st_mode), 0o600)
+        self.assertEqual(self.record()["deadline_how"], "systemd-run:" + self.DEADLINE_UNIT)        # nothing else about the lease changed
+        self.assertEqual(lease.record_from_env({**values}, self.LEASE)["kind"], KIND_METAL)         # and the deadline still reads its facts from the same file
+
+    def test_the_key_file_accepts_the_three_new_lines_and_refuses_an_odd_value(self):
+        self.host()
+        env_file = self.env_file()
+        good = env_file.read_text()
+        keep = {"DEEP_QA_LEASE_ADDRESS": "203.0.113.20", "DEEP_QA_LEASE_LOGIN": "ubuntu", "DEEP_QA_LEASE_SSH_KEY": str(self.keys / "id_demo")}
+        odd = {"DEEP_QA_LEASE_ADDRESS": ("203.0.113.20; rm -rf /", "203.0.113.20 -oProxyCommand=x", "-oProxyCommand=x", "203.0.113", "2001:db8::1", " 203.0.113.20", "203.0.113.256"),
+               "DEEP_QA_LEASE_LOGIN": ("a b", "-oProxyCommand=x", "root;id", "A" * 40, "caf\u00e9"),
+               "DEEP_QA_LEASE_SSH_KEY": ("id_demo", "../x/id_demo", "/tmp/a b/id", "/tmp/$HOME/id", "-i", "/tmp/id'x", "/tmp/../etc/x", "/" + "a" * 500)}
+        for name, values in odd.items():
+            for value in values:
+                lines = [l for l in good.splitlines() if not l.startswith(name + "=")]
+                env_file.write_text("\n".join(lines + ["%s=%s" % (name, value)]) + "\n")
+                os.chmod(str(env_file), 0o600)
+                read = lease.read_env_file(env_file)
+                self.assertNotIn(name, read, (name, value))                                          # an odd line is dropped, never read
+                self.assertEqual({k: v for k, v in read.items() if k in keep and k != name}, {k: v for k, v in keep.items() if k != name}, (name, value))
+                self.assertIsNone(lease.rescue_facts(read, env_file, self.LEASE), (name, value))      # and a key file without a good line has no rescue facts
+        env_file.write_text(good)
+        os.chmod(str(env_file), 0o600)
+        facts = lease.rescue_facts(lease.read_env_file(env_file), env_file, self.LEASE)
+        self.assertEqual((facts["address"], facts["user"], facts["key"]), ("203.0.113.20", "ubuntu", str(self.keys / "id_demo")))
+        self.assertEqual(facts["known_hosts"], str(env_file.with_name(self.LEASE + ".known_hosts")))    # the machine's host key is pinned in the state home, never read from the project
+        for field, value, name, changed in (("ip", "203.0.113.20; rm -rf /", "DEEP_QA_LEASE_ADDRESS", {}), ("ssh_user", "bad user", "DEEP_QA_LEASE_LOGIN", {}),
+                                            ("ip", "-oProxyCommand=x", "DEEP_QA_LEASE_ADDRESS", {}), (None, None, "DEEP_QA_LEASE_SSH_KEY", {"DEEP_QA_SSH_KEY": "/tmp/a b/id"}),
+                                            (None, None, "DEEP_QA_LEASE_SSH_KEY", {"DEEP_QA_SSH_KEY": "relative/id"})):
+            rec = dict(self.record())
+            if field is not None:
+                rec[field] = value
+            written = lease.write_env_file(self.root, rec, SECRET, PROJECT, {**self.environ, **changed})       # an odd value is not carried: the line is empty and the create goes on
+            text = written.read_text()
+            self.assertIn("%s=\n" % name, text, (field, value, changed))
+            for bad in (value, *changed.values()):
+                if bad:
+                    self.assertNotIn(bad, text)
+            self.assertIn("SCW_SECRET_KEY=%s\n" % SECRET, text)                                       # the lines the deadline needs are untouched
+            self.assertIsNone(lease.rescue_facts(lease.read_env_file(written), written, self.LEASE), (field, value, changed))
+
+    def test_a_key_file_of_an_older_lease_without_the_lines_still_reads_and_has_no_rescue_facts(self):
+        self.host()
+        env_file = self.env_file()
+        env_file.write_text("".join(l + "\n" for l in env_file.read_text().splitlines() if not l.startswith(("DEEP_QA_LEASE_ADDRESS", "DEEP_QA_LEASE_LOGIN", "DEEP_QA_LEASE_SSH_KEY"))))
+        os.chmod(str(env_file), 0o600)
+        values = lease.read_env_file(env_file)
+        self.assertIsNotNone(lease.record_from_env(values, self.LEASE))
+        self.assertIsNone(lease.rescue_facts(values, env_file, self.LEASE))
+
+    def test_the_host_key_is_pinned_in_the_state_home_and_goes_with_the_key_file(self):
+        lease.ensure_lease_dir(self.root)
+        known = self.root / ".deep-qa/leases/lease-1a2b3c4d.known_hosts"
+        known.write_text("203.0.113.20 ssh-ed25519 AAAAdemo\n")                                       # what the first ssh call of create learns
+        self.host()
+        pinned = self.env_file().with_name(self.LEASE + ".known_hosts")
+        self.assertEqual(pinned.read_text(), "203.0.113.20 ssh-ed25519 AAAAdemo\n")
+        self.assertEqual(stat.S_IMODE(os.stat(pinned).st_mode), 0o600)
+        self.assertEqual(self.lease("delete", "--lease", self.LEASE)[0], 0)
+        self.assertFalse(pinned.exists())
+
+    # ---- delete and the disarm
+
+    def test_delete_removes_the_rescue_timer_but_keeps_a_rescued_copy(self):
+        self.host()
+        copy = self.leave_a_copy()
+        code, _out, err = self.lease("delete", "--lease", self.LEASE)
+        self.assertEqual(code, 0, err)
+        stops = [c for c in self.runner.calls if c[:1] == ["systemctl"]]
+        self.assertIn(self.DEADLINE_UNIT + ".timer", stops[0])                                      # the deadline is stopped first
+        self.assertTrue(any(self.RESCUE_UNIT + ".timer" in c for c in stops), stops)
+        self.assertTrue((copy / "ledger.jsonl").is_file())                                           # the copy may be the only one: it stays
+        self.assertIn(str(self.rescue_folder()), err)                                                # and a person is told where it is
+        self.assertFalse(self.env_file().exists())
+
+    def test_delete_removes_an_empty_rescue_folder_and_keeps_the_state_homes_other_folders(self):
+        self.host()
+        self.rescue_folder().mkdir(parents=True)
+        (self.state_home / "deep-qa" / "rescue" / "lease-other").mkdir(parents=True)
+        self.assertEqual(self.lease("delete", "--lease", self.LEASE)[0], 0)
+        self.assertFalse(self.rescue_folder().exists())
+        self.assertTrue((Path(os.path.realpath(str(self.state_home))) / "deep-qa" / "rescue" / "lease-other").is_dir())      # another lease's folder is not ours to remove
+
+    def test_the_deadlines_own_delete_keeps_a_rescued_copy_and_stops_the_rescue_timer_too(self):
+        self.host()
+        copy = self.leave_a_copy()
+        self.clock.now_s += 240 * 60
+        code, _out, err = self.run_as_written(self.unit_args(), self.unit_environ())
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.fake.deleted, ["server-fake-1"])
+        self.assertTrue((copy / "ledger.jsonl").is_file())
+        stops = [c for c in self.runner.calls if c[:1] == ["systemctl"]]
+        self.assertTrue(any(self.RESCUE_UNIT + ".timer" in c for c in stops), stops)
+
+    def pulled_copy(self, name, complete=True, age_days=0):
+        """A pulled copy of a run in the project (in the `runs` folder of `.deep-qa/remote/<lease>`), complete unless `complete` is False, dated `age_days` ago. Project files are the app under test's to write: nothing here vouches for anything."""
+        folder = self.root / ".deep-qa/remote" / self.LEASE / "runs" / name
+        folder.mkdir(parents=True)
+        (folder / "ledger.jsonl").write_text("{}\n")
+        if not complete:
+            (folder / "incomplete.json").write_text("{}\n")
+        os.utime(str(folder), (time.time() - age_days * 86400,) * 2)
+        return folder
+
+    def test_a_rescued_copy_is_never_removed_automatically_whatever_its_age_or_the_projects_copies(self):
+        self.host()
+        alone = self.leave_a_copy("20261201-090000-aaaa", age_days=400)
+        beside = self.leave_a_copy("20261201-090000-bbbb", age_days=400)
+        marked = self.leave_a_copy("20261201-090000-cccc", age_days=400)
+        self.pulled_copy("20261201-090000-bbbb.2")                                                  # a complete pulled copy of the same run
+        self.pulled_copy("20261201-090000-cccc", complete=False)
+        self.assertEqual(self.lease("delete", "--lease", self.LEASE)[0], 0)
+        for copy in (alone, beside, marked):
+            self.assertTrue((copy / "ledger.jsonl").is_file(), copy.name)                           # the project's word never removes a copy, and neither does time
+        self.assertFalse(hasattr(lease, "RESCUE_KEEP_DAYS"))                                        # there is no age rule to tune
+
+    def test_a_project_copy_that_is_older_than_the_rescued_copy_does_not_remove_it(self):
+        self.host()
+        newest = self.leave_a_copy("20261201-090000-bbbb", age_days=30)                             # the last data of the run: taken at the end
+        self.pulled_copy("20261201-090000-bbbb", age_days=90)                                       # an older periodic pull of the same run, complete
+        self.assertEqual(self.lease("delete", "--lease", self.LEASE)[0], 0)
+        self.assertTrue((newest / "ledger.jsonl").is_file())
+
+    def test_a_later_create_and_sweep_keep_what_a_finished_lease_left(self):
+        self.host()
+        kept = self.leave_a_copy("20261201-090000-bbbb", age_days=400)
+        with mock.patch.object(lease, "settle_rescue", lambda *a, **k: None):                        # the delete itself leaves the folder as it was
+            self.assertEqual(self.lease("delete", "--lease", self.LEASE)[0], 0)
+        self.pulled_copy("20261201-090000-bbbb")
+        lease.prune_finished(self.root, self.environ)
+        self.assertTrue((kept / "ledger.jsonl").is_file())
+
+    def test_the_kept_copy_is_named_with_the_way_to_remove_it(self):
+        self.host()
+        self.leave_a_copy()
+        code, _out, err = self.lease("delete", "--lease", self.LEASE)
+        self.assertEqual(code, 0, err)
+        self.assertIn(str(self.rescue_folder()), err)
+        flat = " ".join(err.split())
+        self.assertIn("never removed automatically", flat)
+        self.assertIn("remove it by hand", flat)
 
 
 class PrepareDockerScript(unittest.TestCase):

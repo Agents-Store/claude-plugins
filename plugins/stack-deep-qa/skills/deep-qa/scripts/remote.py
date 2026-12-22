@@ -10,6 +10,7 @@ and the sandbox all run on the lease, so every port stays there.
     remote.py put     --lease ID --file LOCAL --to NAME       one small plain file (at most 1 MiB, no credential in it) to `.deep-qa/inputs/NAME` of the remote project
     remote.py get     --lease ID --path REL [--out NAME]      one file below `.deep-qa/runs/<run>/` or directly in `.deep-qa/inputs/` (at most 64 MiB) into `.deep-qa/remote/<lease>/files/`, bytes unchanged
     remote.py pull    --lease ID --run RUN [--numbered]       the run folder, into a new folder of the project's `.deep-qa/remote/<lease>`, safely unpacked, its ledger verified; `--numbered` never refuses a copy that is there: `<run>`, `<run>.2`, `<run>.3`, ...
+    remote.py rescue  --lease ID --env-file KEY                the rescue timer's command (`lease.py create` arms it 20 minutes before the deletion deadline): every run folder of the machine into the state home's `deep-qa/rescue/<lease>/`, outside the project, by the code of `pull`, within 10 minutes; needs no project
     remote.py status  --lease ID                              the lease record, the remote disk and the count of labelled containers
     remote.py prepare-android --lease ID                      the Android parts of a Docker host made with `--with-android`, from the plugin copy there: libraries script, virtualization check, the pinned tools, emulator preflight
     remote.py authorize-hop   --lease ID --run RUN --ports P,P   one restricted line (one key, standard input) in the login's `authorized_keys`, so a rented Mac can forward to the run's sandbox ports; no tunnel or socket here
@@ -43,6 +44,7 @@ The remote layout is `~/deep-qa-run/<lease>/{project,plugin,secrets.env}` under 
   existing copy is still refused (exit 2, and the message names `--numbered`). Once a run has a periodic copy, its last pull (RS5) is `--numbered` too: a plain pull would be refused. The summary names the folder (`dir`) and carries two fields about the copies that were there when the pull began: `earlier_copy`, the newest
   one that is complete (`{"dir", "age_seconds", "complete": true}`, the age counting from the time of its pull; `null` when there is none), and `earlier_incomplete`, how many copies hold `incomplete.json` and are not counted (a pull of a live run can read a torn ledger tail: exit 5, the folder is kept under its number, marked). The age is
   that of the previous copy at the start of this pull: it does not stop this pull, it tells the loop how stale its last good copy was (a small age means a person pulled by hand and the loop may lengthen its period).
+- `rescue` is `pull` run by a timer for a controller that never returns: it needs no project (the lease's key file in the state home names the machine; the host key is the copy pinned beside it), copies every run folder of the machine into `<state home>/deep-qa/rescue/<lease>/<run>` (`<run>.2` for a second rescue) through the same archive checks, with the secrets folder left out, and ends by itself after `RESCUE_CAP_S` (600 seconds) and never in the last minute before the deadline.
 
 - `put` and `get` move one file each, over the same ssh call. `put` refuses (exit 2) a link, a file over 1 MiB, one under `.deep-qa/env/`, and text that has a live-credential shape or holds a secret value of the project; the content travels on standard input. `get` takes only a path of plain names below `.deep-qa/runs/<run>/`
   or directly in `.deep-qa/inputs/` (exit 2 otherwise); the machine refuses a link on the path, a folder, a missing file and one over 64 MiB (exit 4). The saved file is not masked again.
@@ -101,7 +103,7 @@ import importkit  # noqa: E402
 import lease  # noqa: E402
 import ledger  # noqa: E402
 import pilot  # noqa: E402
-from masking import hide_rest, plain_text  # noqa: E402
+from masking import hide_rest, mask_text, plain_text  # noqa: E402
 import secrets_scrub  # noqa: E402
 import state as state_mod  # noqa: E402
 import termtext  # noqa: E402
@@ -160,6 +162,10 @@ NUMBERED_TRIES = 5                             # `pull --numbered`: how often a 
 MAX_COPY_NUMBER = pilot.MAX_COPY_NUMBER        # the names of the copies (`<run>`, `<run>.2`, ...) are `pilot.copy_parts`'s: one grammar for the folders that are made here and those that `pilot.py` reads
 MAX_LISTED = 50                                # of what a pull left out or skipped, this many are named in its summary (the total is given too)
 
+SCHEMA_RESCUE = "deep-qa/remote-rescue@1"
+RESCUE_CAP_S = lease.RESCUE_CAP_S              # `rescue`: it ends within this long, whatever the machine does (the timer's unit says the same in its own `RuntimeMaxSec`)
+RESCUE_SLACK_S = 60.0                          # and it never runs into the last minute before the lease's deletion deadline
+MAX_RESCUE_RUNS = 20                           # the most run folders one rescue copies (newest first)
 SCHEMA_HOP = "deep-qa/remote-hop@1"
 HOP_MARKER = "deepqa-hop-%s-%s"                # `authorized_keys` comment of the one line `authorize-hop` writes (run, lease): the only thing `revoke-hop` looks for
 MAX_HOP_PORTS = 16
@@ -218,14 +224,20 @@ def _ssh_env(environ: Mapping[str, str]) -> Dict[str, str]:
     return {k: environ[k] for k in ("PATH", "HOME", "LANG", "LC_ALL") if k in environ}
 
 
-def _argv(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str], command: str) -> List[str]:
+def _argv(root: Optional[Path], rec: Mapping[str, Any], environ: Mapping[str, str], command: str) -> List[str]:
+    facts = rec.get("rescue_facts")                         # `rescue` has no project and no lease record: the key file's facts reach the machine
+    if facts is not None:
+        return lease.ssh_argv_from_facts(facts, command)
     return lease.ssh_argv(rec, environ, command, root)
 
 
 def _remote_text(data: bytes, limit: int = 200) -> str:
     """What the machine printed, as one line a reader can trust: cleaned of escape sequences, cut, and with the project's secret values hidden."""
     text = termtext.clean(data[-ERROR_CAP:]).text
-    return secrets_scrub.scrub(plain_text(text.strip()[-limit:], limit))
+    try:
+        return secrets_scrub.scrub(plain_text(text.strip()[-limit:], limit))
+    except secrets_scrub.NoProject:                         # `rescue` has no project: only the shapes of credentials are hidden (the lease's own key is never put into any text)
+        return mask_text(plain_text(text.strip()[-limit:], limit))
 
 
 def _ssh(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str], command: str, *, data: Optional[bytes] = None,
@@ -833,9 +845,9 @@ def _ensure_private_dir(path: Path) -> None:
 
 
 def _download(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str], command: str, target: Path, *, limit: Optional[int] = None, what: str = "fetching the run folder",
-              too_big: Optional[str] = None, explain: Optional[Mapping[int, str]] = None) -> int:
+              too_big: Optional[str] = None, explain: Optional[Mapping[int, str]] = None, timeout: Optional[float] = None) -> int:
     """The standard output of `command` into `target`, at most `limit` bytes (default: `MAX_PULL_TOTAL_BYTES` + the archive's own overhead); the size, or Stop 4. `what` names the step in a failure,
-    `too_big` is the refusal for a stream over the limit, and `explain` gives a plain reason for the exit codes the command itself uses."""
+    `too_big` is the refusal for a stream over the limit, and `explain` gives a plain reason for the exit codes the command itself uses. A call that outlasts `timeout` (default `PULL_TIMEOUT_S`) is killed."""
     limit = MAX_PULL_TOTAL_BYTES + MAX_PULL_MEMBERS * 1024 if limit is None else limit
     proc = SPAWN(_argv(root, rec, environ, command), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_ssh_env(environ))
     errors: List[bytes] = []
@@ -846,7 +858,7 @@ def _download(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str], co
             pass
 
     reader = threading.Thread(target=drain, daemon=True)
-    timer = threading.Timer(PULL_TIMEOUT_S, proc.kill)
+    timer = threading.Timer(PULL_TIMEOUT_S if timeout is None else max(0.0, timeout), proc.kill)
     total = 0
     try:
         reader.start()
@@ -887,13 +899,13 @@ def _pull_command(lease_id: str, run_id: str) -> str:
     return "cd {b}/{p}/.deep-qa/runs && tar -cf - {x} -- {r}".format(b=_base(lease_id), p=PROJECT, x=excluded, r=run_id)
 
 
-def _left_out(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str], lease_id: str, run_id: str) -> List[str]:
+def _left_out(root: Optional[Path], rec: Mapping[str, Any], environ: Mapping[str, str], lease_id: str, run_id: str, timeout: Optional[float] = None) -> List[str]:
     """What `_pull_command` leaves out of the run folder, as paths below it (what the machine says is data: only a path that starts with the run id is kept, cleaned and cut)."""
     names = " -o ".join(["-name %s" % shlex.quote(name) for name in DERIVED_FOLDERS]
                         + ["-path %s" % shlex.quote("%s/%s" % (run_id, name)) for name in SECRET_FOLDERS])
     command = "cd {b}/{p}/.deep-qa/runs 2>/dev/null && find {r} \\( {n} \\) -prune -print 2>/dev/null; true".format(b=_base(lease_id), p=PROJECT, r=run_id, n=names)
     found: List[str] = []
-    for line in _step(root, rec, environ, command, "listing the derived folders of the run").decode("utf-8", "replace").splitlines():
+    for line in _step(root, rec, environ, command, "listing the derived folders of the run", timeout=SMALL_TIMEOUT_S if timeout is None else max(1.0, timeout)).decode("utf-8", "replace").splitlines():
         if line.startswith(run_id + "/"):
             found.append(plain_text(line[len(run_id) + 1:], 120))
     return sorted(found)
@@ -1033,13 +1045,59 @@ def _earlier_copies(root: Path, parent: Path, run_id: str) -> Tuple[Optional[Dic
     return {"dir": os.path.relpath(str(parent / newest[1]), str(root)), "age_seconds": max(0, int(time.time() - newest[0])), "complete": True}, incomplete
 
 
+def _fetch_run(root: Optional[Path], rec: Mapping[str, Any], environ: Mapping[str, str], lease_id: str, run_id: str, parent: Path, destination: Path, numbered: bool,
+               shown_as: Callable[[Path], str], *, listing_timeout: Optional[float] = None, download_timeout: Optional[float] = None) -> Dict[str, Any]:
+    """One run folder of the machine into `destination` (a folder of `parent`, made complete or not at all): the archive that `_pull_command` writes, fetched into a dot-named staging folder, checked
+    (`_check_archive`), unpacked (`_unpack`), its ledger verified (`_verify`; a chain that does not verify gets `incomplete.json`) and renamed into place. The one path of `pull` and of `rescue`, so that
+    both leave the secrets folder out, never overwrite, never create a link and never trust a name the machine chose. `shown_as` is how a path is named in a refusal. Returns the
+    destination (it moves on when another copy took the number: `numbered`), the counts, the chain, whether it verified, and what was left out and skipped, and `undated` (the copy's time could not be set to this pull's)."""
+    undated = False
+    stage = Path(tempfile.mkdtemp(prefix=".pull-%s-" % run_id, dir=str(parent)))              # a dot name: no run lookup sees it, and it is renamed into place only when complete
+    try:
+        archive_file = stage / ".archive.tar"
+        left_out = _left_out(root, rec, environ, lease_id, run_id, listing_timeout)
+        _download(root, rec, environ, _pull_command(lease_id, run_id), archive_file, timeout=download_timeout)
+        content = stage / "run"
+        os.mkdir(str(content), 0o700)
+        try:
+            archive = tarfile.open(str(archive_file), "r:")
+        except (tarfile.TarError, OSError):
+            raise Stop(4, "refused: what the machine sent is not a tar archive") from None
+        with archive:
+            try:
+                members, skipped = _check_archive(archive, run_id)
+                files, size = _unpack(archive, members, content)
+            except (tarfile.TarError, OSError) as exc:
+                raise Stop(4, "refused: the archive does not unpack safely (%s)" % type(exc).__name__) from None
+        os.unlink(str(archive_file))
+        chain = _verify(content)
+        complete = chain["ok"]
+        if not complete:
+            write_json_atomic(content / INCOMPLETE, {"schema": SCHEMA_INCOMPLETE, "lease": lease_id, "run": run_id, "reason": chain["message"], "entries": chain["entries"],
+                                                      "bad_seq": chain["bad_seq"]})
+        for attempt in range(NUMBERED_TRIES if numbered else 1):
+            try:
+                os.rename(str(content), str(destination))
+                break
+            except OSError:                                                        # for a numbered pull: another pull took the number in the meantime, the next one is looked up again
+                if not numbered or attempt + 1 >= NUMBERED_TRIES:
+                    raise Stop(4, "could not put the pulled run in place: %s" % shown_as(destination)) from None
+                destination = _numbered_destination(parent, run_id)
+        try:
+            os.utime(str(destination))                                             # the folder's time is the time of this pull, not of the newest file inside
+        except OSError:
+            undated = True                                                         # the verdict (the ledger check) does not depend on it; the age of this copy as an earlier copy does, so it is said
+    finally:
+        shutil.rmtree(str(stage), ignore_errors=True)
+    return {"destination": destination, "files": files, "bytes": size, "chain": chain, "complete": complete, "left_out": left_out, "skipped": skipped, "undated": undated}
+
+
 def cmd_pull(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     rec = _lease(root, args.lease)
     if paths.RUN_ID_RE.fullmatch(args.run) is None:
         raise Stop(2, "invalid run id")
     folder = paths.state_dir(root) / "remote"
     parent = folder / args.lease / "runs"
-    undated = False
     numbered = bool(getattr(args, "numbered", False))
     destination = _numbered_destination(parent, args.run) if numbered else parent / args.run
     try:
@@ -1051,43 +1109,8 @@ def cmd_pull(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
     earlier, earlier_incomplete = _earlier_copies(root, parent, args.run)
     for level in (folder, folder / args.lease, parent):
         _ensure_private_dir(level)
-    stage = Path(tempfile.mkdtemp(prefix=".pull-%s-" % args.run, dir=str(parent)))              # a dot name: no run lookup sees it, and it is renamed into place only when complete
-    try:
-        archive_file = stage / ".archive.tar"
-        left_out = _left_out(root, rec, environ, args.lease, args.run)
-        _download(root, rec, environ, _pull_command(args.lease, args.run), archive_file)
-        content = stage / "run"
-        os.mkdir(str(content), 0o700)
-        try:
-            archive = tarfile.open(str(archive_file), "r:")
-        except (tarfile.TarError, OSError):
-            raise Stop(4, "refused: what the machine sent is not a tar archive") from None
-        with archive:
-            try:
-                members, skipped = _check_archive(archive, args.run)
-                files, size = _unpack(archive, members, content)
-            except (tarfile.TarError, OSError) as exc:
-                raise Stop(4, "refused: the archive does not unpack safely (%s)" % type(exc).__name__) from None
-        os.unlink(str(archive_file))
-        chain = _verify(content)
-        complete = chain["ok"]
-        if not complete:
-            write_json_atomic(content / INCOMPLETE, {"schema": SCHEMA_INCOMPLETE, "lease": args.lease, "run": args.run, "reason": chain["message"], "entries": chain["entries"],
-                                                      "bad_seq": chain["bad_seq"]})
-        for attempt in range(NUMBERED_TRIES if numbered else 1):
-            try:
-                os.rename(str(content), str(destination))
-                break
-            except OSError:                                                        # for a numbered pull: another pull took the number in the meantime, the next one is looked up again
-                if not numbered or attempt + 1 >= NUMBERED_TRIES:
-                    raise Stop(4, "could not put the pulled run in place: %s" % os.path.relpath(str(destination), str(root))) from None
-                destination = _numbered_destination(parent, args.run)
-        try:
-            os.utime(str(destination))                                             # the folder's time is the time of this pull, not of the newest file inside
-        except OSError:
-            undated = True                                                         # the verdict (the ledger check) does not depend on it; the age of this copy as an earlier copy does, so it is said
-    finally:
-        shutil.rmtree(str(stage), ignore_errors=True)
+    got = _fetch_run(root, rec, environ, args.lease, args.run, parent, destination, numbered, lambda path: os.path.relpath(str(path), str(root)))
+    destination, files, size, chain, complete, left_out, skipped, undated = (got[k] for k in ("destination", "files", "bytes", "chain", "complete", "left_out", "skipped", "undated"))
     shown = {"schema": SCHEMA_PULL, "lease": args.lease, "run": args.run, "dir": os.path.relpath(str(destination), str(root)), "files": files, "bytes": size,
              "ledger": {"ok": chain["ok"], "entries": chain["entries"], "message": chain["message"]}, "complete": complete,
              "left_out": _listed(left_out), "left_out_total": len(left_out), "skipped": _listed(skipped), "skipped_total": len(skipped), "earlier_copy": earlier, "earlier_incomplete": earlier_incomplete}
@@ -1123,6 +1146,110 @@ def _verify(content: Path) -> Dict[str, Any]:
     except OSError:
         pass
     return {"ok": ok, "entries": entries, "message": message, "bad_seq": bad}
+
+
+# ---------------------------------------------------------------- rescue: the timer's copy of the run folders
+
+def _rescue_runs(rec: Mapping[str, Any], environ: Mapping[str, str], left: float) -> List[str]:
+    """The run folders on the machine, newest first (at most `MAX_RESCUE_RUNS`): the names that `paths.RUN_ID_RE` accepts, from one listing of `<base>/project/.deep-qa/runs` (what the machine says is data)."""
+    command = "cd {b}/{p}/.deep-qa/runs 2>/dev/null && ls -1 2>/dev/null; true".format(b=_base(rec["id"]), p=PROJECT)
+    text = _step(None, rec, environ, command, "listing the run folders of the machine", timeout=max(1.0, min(SMALL_TIMEOUT_S, left))).decode("utf-8", "replace")
+    names = sorted({line for line in text.splitlines() if paths.RUN_ID_RE.fullmatch(line)}, reverse=True)
+    return names[:MAX_RESCUE_RUNS]
+
+
+def _rescue_private(base: Path) -> Path:
+    """`<state home>/deep-qa/rescue/<lease>`'s parent levels, made as real folders of mode 0700 (Stop 5 for a link or a file in the way); the state home itself is the user's own."""
+    os.makedirs(str(base), mode=0o700, exist_ok=True)
+    return base
+
+
+def cmd_rescue(args: argparse.Namespace, root: Optional[Path], environ: Mapping[str, str]) -> int:
+    """What the rescue timer runs (`lease.arm_rescue`): copy every run folder of the machine into `<state home>/deep-qa/rescue/<lease>/<run>` before the deletion deadline, then exit. It needs no project: the
+    key file in the state home names the machine (address, login, key path) and the host key is the copy pinned beside it. Each run goes through `_fetch_run`, the code of `pull`: the same archive, the same
+    checks, the secrets folder left out, nothing overwritten (a second rescue writes `<run>.2`), and `incomplete.json` for a ledger that does not verify. It ends within `RESCUE_CAP_S` and never later than
+    `RESCUE_SLACK_S` before the lease's deadline: the copy must not make the machine outlive its hour. Exit 0 when every run was copied and verified (or there was nothing to do), 5 when a
+    ledger does not verify, 4 when a run failed or the cap cut the copy, 2 for a key file that is not the lease's own."""
+    started = time.monotonic()
+    lease_id = args.lease
+    key_file = lease.validated_key_file(args.env_file, lease_id, environ)
+    try:
+        values = lease.read_env_file(key_file)
+    except FileNotFoundError:
+        _emit({"schema": SCHEMA_RESCUE, "lease": lease_id, "runs": [], "cut": False, "skipped": "no key file: the lease is finished"})
+        return 0
+    deadline = lease.parse_stamp(values.get("DEEP_QA_LEASE_DEADLINE"))
+    if deadline is None:
+        raise Stop(4, "the key file of lease %s has no readable deadline: nothing is copied" % plain_text(lease_id, 40))
+    budget = min(float(RESCUE_CAP_S), deadline - lease.CLOCK() - RESCUE_SLACK_S)
+    if budget <= 0:
+        _emit({"schema": SCHEMA_RESCUE, "lease": lease_id, "runs": [], "cut": False, "skipped": "past its deadline (or in the last minute before it): the machine is being deleted"})
+        return 0
+    facts = lease.rescue_facts(values, key_file, lease_id)
+    if facts is None:
+        raise Stop(4, "the key file of lease %s has no address, login or key path for the machine (a lease made before the rescue timer): nothing is copied" % plain_text(lease_id, 40))
+    project = lease._root_of(values.get("DEEP_QA_LEASE_ROOT", ""))
+    folder = lease.rescue_folder(environ, lease_id)
+    if project is not None and lease._is_inside(folder, Path(project)):
+        raise Stop(4, "refused: the state home is inside the project that made the lease: a rescued copy is never kept there")
+    end = started + budget
+    rec = {"id": lease_id, "rescue_facts": facts}
+    levels = [folder.parent.parent, folder.parent, folder]
+    _rescue_private(levels[0].parent)
+    for level in levels:
+        _ensure_private_dir(level)
+    shown: Dict[str, Any] = {"schema": SCHEMA_RESCUE, "lease": lease_id, "runs": [], "cut": False}
+    worst = 0
+
+    def left() -> float:
+        return end - time.monotonic()
+
+    def cut() -> None:
+        shown["cut"] = True
+
+    try:
+        runs = _rescue_runs(rec, environ, left())
+    except Stop as exc:
+        if left() <= 0:
+            cut()
+        shown["error"] = plain_text(exc.message, 200)
+        runs = []
+        worst = 4
+    for run in runs:
+        if left() <= 0:
+            cut()
+            break
+        entry: Dict[str, Any] = {"run": run, "copied": False, "complete": False}
+        try:
+            destination = _numbered_destination(folder, run)
+            got = _fetch_run(None, rec, environ, lease_id, run, folder, destination, True, lambda path: path.name, listing_timeout=left(), download_timeout=left())
+        except Stop as exc:
+            if left() <= 0:
+                cut()
+                entry["error"] = "cut by the %d-second cap" % int(budget)
+            else:
+                entry["error"] = plain_text(exc.message, 200)
+            shown["runs"].append(entry)
+            worst = worst or 4
+            if shown["cut"]:
+                break
+            continue
+        chain = got["chain"]
+        entry.update({"copied": True, "complete": got["complete"], "dir": os.path.relpath(str(got["destination"]), str(folder.parent.parent.parent)), "files": got["files"], "bytes": got["bytes"],
+                      "ledger": {"ok": chain["ok"], "entries": chain["entries"], "message": chain["message"]}, "left_out": _listed(got["left_out"]), "left_out_total": len(got["left_out"]),
+                      "skipped_total": len(got["skipped"])})
+        shown["runs"].append(entry)
+        if not got["complete"]:
+            worst = 5 if worst != 4 else worst
+    _emit(shown)
+    if shown["cut"]:
+        cmdkit.warn("the rescue of lease %s stopped at its cap of %d seconds: the run folders listed as copied are in %s" % (plain_text(lease_id, 40), int(budget), os.path.relpath(str(folder), str(folder.parent.parent.parent))))
+        return 4
+    if worst == 5:
+        cmdkit.warn("a rescued ledger of lease %s does not verify: its folder holds %s, and its findings are not to be trusted" % (plain_text(lease_id, 40), INCOMPLETE))
+    elif worst:
+        cmdkit.warn("the rescue of lease %s did not copy every run folder: %s" % (plain_text(lease_id, 40), plain_text("; ".join("%s: %s" % (e["run"], e["error"]) for e in shown["runs"] if e.get("error")) or shown.get("error", ""), 300)))
+    return worst
 
 
 # ---------------------------------------------------------------- put and get: one file across
@@ -1511,6 +1638,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--with-secrets", action="store_true", help="load the machine's secrets.env into the command's environment")
     p.add_argument("--timeout", type=_timeout_arg, default=DEFAULT_TIMEOUT_S, metavar="SECONDS", help="stop the command after this many seconds (default %d; 0 = no limit): it runs under `timeout -k %d`, and a cut command exits %d" % (DEFAULT_TIMEOUT_S, KILL_AFTER_S, CUT_CODE))
     p.add_argument("command", nargs=argparse.REMAINDER, help="-- COMMAND [ARGS...]")
+    p = add("rescue", cmd_rescue, "the rescue timer's command: copy every run folder of the machine into the state home (`deep-qa/rescue/<lease>/`), outside the project, then exit; needs no project: --env-file is the deadline's key file")
+    p.add_argument("--env-file", required=True, metavar="FILE", help="the lease's key file in the state home (<state home>/deep-qa/leases/<project hash>/<lease>.env): it names the machine, and nothing in it is printed")
     p = add("put", cmd_put, "send one small plain file (at most 1 MiB) to .deep-qa/inputs/NAME of the remote project")
     p.add_argument("--file", required=True, help="the local file: a plain file, not a link, not under .deep-qa/env/, with no secret in it")
     p.add_argument("--to", required=True, metavar="NAME", help="its one plain file name on the machine")
@@ -1532,7 +1661,29 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     with secrets_scrub.unset_note(False):                 # this process holds no role values by design: the note that a variable is not set is the machine's to print, and only with --with-secrets
+        try:
+            args = build_parser().parse_args(None if argv is None else list(argv))
+        except SystemExit as exc:
+            return exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 2)
+        if args.command_name == "rescue":
+            return _standalone(args)
         return cmdkit.run_main(build_parser, argv)
+
+
+def _standalone(args: argparse.Namespace) -> int:
+    """`rescue` as the timer runs it: no project root, no `.deep-qa` check (its working folder is `/`), the same exit codes as `cmdkit.run_main`."""
+    try:
+        with cmdkit.unwind_on_signals():
+            return int(args.func(args, None, os.environ))
+    except Stop as exc:
+        cmdkit.warn(exc.message)
+        return exc.code
+    except ValueError as exc:
+        cmdkit.warn(str(exc))
+        return 2
+    except OSError as exc:
+        cmdkit.warn("cannot read or write state: %s" % type(exc).__name__)
+        return 5
 
 
 if __name__ == "__main__":

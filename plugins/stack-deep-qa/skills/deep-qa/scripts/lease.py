@@ -103,6 +103,10 @@ DELETE_POLLS = 30
 SLEEPER_RETRY_S = 60.0
 SLEEPER_GIVE_UP_S = 24 * 3600.0         # a machine that is still there costs more than a process that sleeps: the sleeper keeps trying for a day
 SSH_KEY_VAR = "DEEP_QA_SSH_KEY"
+RESCUE_LEAD_S = 20 * 60                 # the rescue timer fires this long before the deletion deadline (which is itself DEADLINE_MARGIN_S before the end of the last reserved hour)
+RESCUE_CAP_S = 10 * 60                  # and ends within this long: `remote.py rescue` stops itself there, and the unit's own RuntimeMaxSec says the same
+RESCUE_MIN_LEASE_S = 40 * 60            # a lease of less than this (`--ttl-minutes`) gets no rescue timer
+RESCUE_FOLDER = Path("deep-qa") / "rescue"      # under the state home, outside every project: `rescue/<lease>/<run>`
 LEASE_FOLDER = "leases"
 SECRET_FOLDER = Path("deep-qa") / "leases"   # under the state home, outside every project
 REMOTE_DIR = "deep-qa-run"              # relative to the remote login's home
@@ -711,6 +715,10 @@ _ENV_RULES = {
     "DEEP_QA_LEASE_HOURS": re.compile(r"[0-9]{1,3}", re.ASCII),
     "DEEP_QA_LEASE_TRUSTED": re.compile(r"[01]", re.ASCII),
     "DEEP_QA_LEASE_ROOT": re.compile(r"(?:[0-9a-f]{2}){0,1500}", re.ASCII),     # the project's root, hex of its UTF-8 path: where the bookkeeping child works (empty: nowhere)
+    # what the rescue timer needs to reach the machine (empty: an older key file, or a value that could not be carried; the deadline never reads these three)
+    "DEEP_QA_LEASE_ADDRESS": re.compile(r"(?:(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(?:\.(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])){3})?", re.ASCII),
+    "DEEP_QA_LEASE_LOGIN": re.compile(r"(?:[a-z_][a-z0-9_-]{0,31})?", re.ASCII),
+    "DEEP_QA_LEASE_SSH_KEY": re.compile(r"(?:/(?!.*\.\.)[A-Za-z0-9._/+@=-]{1,400})?", re.ASCII),          # an absolute path a unit and an ssh argument carry as it is, with no `..`
 }
 
 
@@ -728,6 +736,17 @@ def _root_of(text: str) -> Optional[str]:
     return path if path and os.path.isabs(path) and "\0" not in path else None
 
 
+def _rescue_values(record: Mapping[str, Any], environ: Mapping[str, str]) -> Dict[str, str]:
+    """The three lines the rescue timer reads: the machine's address, the login and the private key's path. A value that cannot be carried (or is not known yet: the address of a machine that is
+    still being installed) is an empty line, never a refusal: the deadline needs none of them, and a lease with an odd key path must still be created."""
+    try:
+        key = ssh_key_path(environ)
+    except Stop:
+        key = ""
+    wanted = {"DEEP_QA_LEASE_ADDRESS": str(record.get("ip") or ""), "DEEP_QA_LEASE_LOGIN": str(record.get("ssh_user") or ""), "DEEP_QA_LEASE_SSH_KEY": key}
+    return {name: value if _ENV_RULES[name].fullmatch(value) is not None else "" for name, value in wanted.items()}
+
+
 def write_env_file(root: Path, record: Mapping[str, Any], secret: str, project: str, environ: Mapping[str, str]) -> Path:
     """The deadline's environment, mode 0600 at a name derived from the lease id, in the user's state home and never in the project (replaced atomically, so it can be rewritten when the server id becomes
     known; removed by the delete path). It holds the key and the project id and also what the deadline needs to find the machine without `leases.json`:
@@ -738,7 +757,7 @@ def write_env_file(root: Path, record: Mapping[str, Any], secret: str, project: 
         "DEEP_QA_LEASE_SERVER": str(record.get("server_id") or ""), "DEEP_QA_LEASE_PRICE": "%.6f" % float(record.get("price_per_hour") or 0),
         "DEEP_QA_LEASE_FEE": "%.6f" % float(record.get("fee") or 0), "DEEP_QA_LEASE_CREATED": str(record.get("created_at")), "DEEP_QA_LEASE_DEADLINE": str(record.get("deadline_at") or ""),
         "DEEP_QA_LEASE_HOURS": str(int(record.get("min_hours") or 1)), "DEEP_QA_LEASE_TRUSTED": "1" if record.get("trusted_id") is True else "0",
-        "DEEP_QA_LEASE_ROOT": _root_hex(root),
+        "DEEP_QA_LEASE_ROOT": _root_hex(root), **_rescue_values(record, environ),
     }
     for name, value in values.items():
         if _ENV_RULES[name].fullmatch(value) is None:
@@ -1067,10 +1086,44 @@ def ssh_options(facts: Mapping[str, str], *, keepalive: int = 30, clear_forwards
             "-o", "ServerAliveInterval=%d" % keepalive, "-o", "LogLevel=ERROR"] + sshopts.safe_options(forwards=not clear_forwards) + ["-i", facts["key"], "-l", facts["user"]]
 
 
+def ssh_argv_from_facts(facts: Mapping[str, str], command: str) -> List[str]:
+    """`ssh` to the machine that `facts` (`ssh_facts`, or `rescue_facts`) name; the remote command is one string."""
+    return ["ssh"] + ssh_options(facts) + ["--", facts["address"], command]
+
+
 def ssh_argv(rec: Mapping[str, Any], environ: Mapping[str, str], command: str, root: Path) -> List[str]:
     """`ssh` to the lease's machine (`ssh_facts`, `ssh_options`); the remote command is one string."""
-    facts = ssh_facts(rec, environ, root)
-    return ["ssh"] + ssh_options(facts) + ["--", facts["address"], command]
+    return ssh_argv_from_facts(ssh_facts(rec, environ, root), command)
+
+
+def rescue_facts(values: Mapping[str, str], key_file: Path, lease_id: str) -> Optional[Dict[str, str]]:
+    """What the rescue timer reaches a machine with, read from the deadline's key file (`read_env_file`, which keeps only well-formed lines): the same four facts as `ssh_facts`, but the host key
+    is the copy pinned beside the key file in the state home (`pin_rescue_hosts`), never the project's file. None for a key file of another lease or kind, one without the address, the login
+    or the key path (an older lease, or a value that could not be carried), or with an address that is no IPv4."""
+    if values.get("DEEP_QA_LEASE") != lease_id or values.get("DEEP_QA_LEASE_KIND") != KIND_METAL:
+        return None
+    address, user, key = values.get("DEEP_QA_LEASE_ADDRESS", ""), values.get("DEEP_QA_LEASE_LOGIN", ""), values.get("DEEP_QA_LEASE_SSH_KEY", "")
+    if not (address and user and key):
+        return None
+    try:
+        address = str(ipaddress.IPv4Address(address))
+    except ValueError:
+        return None
+    return {"address": address, "user": user, "key": key, "known_hosts": str(key_file.with_name(lease_id + ".known_hosts"))}
+
+
+def pin_rescue_hosts(root: Path, rec: Mapping[str, Any], key_file: Path) -> None:
+    """Copy the host key that the first ssh call of `create` learned (the lease's file in the project) to the state home beside the key file, mode 0600: the rescue timer trusts that copy, which the
+    project cannot change after the fact. Nothing is copied when the project has none yet (the rescue then learns the key on its first call, as `create` did)."""
+    lease_id = str(rec["id"])
+    source = _hosts_path(root, lease_id)
+    if not importkit.is_present(source):
+        return
+    with open(str(source), "rb") as handle:
+        data = handle.read(65536)
+    target = key_file.with_name(lease_id + ".known_hosts")
+    _unlink(target)
+    _write_private(target, data.decode("utf-8", "replace"))
 
 
 def wait_ssh(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str], give_up_at: float) -> None:
@@ -1160,8 +1213,81 @@ def arm_deadline(root: Path, rec: Mapping[str, Any], env_file: Path, at: float, 
     return "sleeper:%d" % pid
 
 
+def rescue_unit_name(lease_id: str) -> str:
+    return "deepqa-rescue-%s" % lease_id
+
+
+def _remote_script() -> str:
+    return str(Path(__file__).resolve().parent / "remote.py")
+
+
+def _stop_stray_rescue(lease_id: str, scope: Sequence[str], environ: Mapping[str, str]) -> None:
+    """Stop the rescue timer and service of `lease_id` by their deterministic name (the manager failed after it may have made them). Best effort, never raises."""
+    unit = rescue_unit_name(lease_id)
+    try:
+        RUNNER(["systemctl"] + list(scope) + ["stop", unit + ".timer", unit + ".service"], env=_manager_env(environ), cwd=None, timeout=30.0)
+    except Exception:
+        pass
+
+
+def arm_rescue(root: Path, rec: Mapping[str, Any], env_file: Path, at: float, environ: Mapping[str, str]) -> Optional[str]:
+    """Arm the rescue copy of a Docker host's run folders at `at - RESCUE_LEAD_S`, as a transient timer of its own (`deepqa-rescue-<lease>`, next to the deletion deadline and never part of it: its
+    failure cannot delay or change the deletion). Only for a Docker host (`purpose` docker-host: a machine that has run folders), only where systemd runs, and only for a lease of
+    `RESCUE_MIN_LEASE_S` or more: a short lease has no copy to make before its end. The unit runs `remote.py rescue --lease L --env-file KEY`, loads no key file as its environment (the script reads it itself)
+    and ends at `RESCUE_CAP_S` whatever it does (`RuntimeMaxSec`); it is never restarted. Returns `rescue_how` (`systemd-run:UNIT` or `systemd-run-user:UNIT`), or None when nothing was armed; it never raises."""
+    lease_id = str(rec["id"])
+    try:
+        if rec.get("purpose") != "docker-host" or int(rec.get("ttl_minutes") or 0) * 60 < RESCUE_MIN_LEASE_S or not HAS_SYSTEMD():
+            return None
+        scopes = [("systemd-run", [])] if EUID() == 0 else [("systemd-run-user", ["--user"])]
+        how, scope = scopes[0]
+        if scope and not _lingering(environ):
+            return None
+        base = str(state_base(environ))
+        seconds = int(at - RESCUE_LEAD_S - CLOCK())
+        if seconds < 1:
+            return None
+        argv = ["systemd-run"] + scope + [
+            "--quiet", "--collect", "--on-active=%ds" % seconds, "--timer-property=AccuracySec=1s", "--unit=%s" % rescue_unit_name(lease_id),
+            "-p", "Environment=XDG_STATE_HOME=%s" % base, "-p", "RuntimeMaxSec=%d" % RESCUE_CAP_S,
+            sys.executable, "-B", _remote_script(), "rescue", "--lease", lease_id, "--env-file", str(env_file)]
+        env = {**_manager_env(environ), "XDG_STATE_HOME": base}
+        try:
+            code, _out, _err = RUNNER(argv, env=env, cwd=None, timeout=60.0)
+        except Exception:
+            _stop_stray_rescue(lease_id, scope, environ)               # the manager may have made it before it failed: stopped by its name
+            code = 1
+        if code == 0:
+            return "%s:%s" % (how, rescue_unit_name(lease_id))
+    except Exception as exc:
+        warn_line("the rescue timer of %s could not be armed (%s)" % (lease_id, getattr(exc, "message", type(exc).__name__)))
+        return None
+    warn_line("the rescue timer of %s could not be armed: no copy of the run folders is made before the deadline; the deletion deadline is armed all the same" % lease_id)
+    return None
+
+
+def disarm_rescue(rec: Mapping[str, Any], environ: Mapping[str, str]) -> None:
+    """Stop the rescue timer (and its service, a copy that is still running: the machine is gone). Only what `rescue_how` says was armed; never touches the deadline's units."""
+    how = str(rec.get("rescue_how") or "")
+    if not how.startswith(("systemd-run:", "systemd-run-user:")):
+        return
+    unit = rescue_unit_name(str(rec.get("id")))
+    scope = ["--user"] if how.startswith("systemd-run-user:") else []
+    RUNNER(["systemctl"] + scope + ["stop", unit + ".timer", unit + ".service"], env=_manager_env(environ), cwd=None, timeout=30.0)
+
+
 def disarm_deadline(rec: Mapping[str, Any], environ: Mapping[str, str]) -> None:
-    """Stop the deadline of a machine that is gone: the timer, or the sleeper (by PID, and only a process that is that lease's sleeper)."""
+    """Stop the deadline of a machine that is gone: the timer, or the sleeper (by PID, and only a process that is that lease's sleeper). The rescue timer goes with it (`disarm_rescue`)."""
+    try:
+        _disarm_deadline_only(rec, environ)
+    finally:
+        try:
+            disarm_rescue(rec, environ)
+        except Exception as exc:                                                  # a rescue timer that cannot be stopped fires at an ended lease and finds nothing to copy
+            warn_line("the rescue timer of %s could not be stopped (%s)" % (rec.get("id"), type(exc).__name__))
+
+
+def _disarm_deadline_only(rec: Mapping[str, Any], environ: Mapping[str, str]) -> None:
     how = str(rec.get("deadline_how") or "")
     lease_id = str(rec.get("id"))
     if how.startswith(("systemd-run:", "systemd-run-user:")):
@@ -1376,7 +1502,7 @@ def delete_lease(root: Optional[Path], rec: dict, environ: Mapping[str, str], cl
                               "its key file and its deadline are kept and nothing is written to the ledger; check the Scaleway console, then `lease.py sweep` or `lease.py forget --lease %s --yes`"
                           % (lease_id, lease_id))
             if result != "scheduled" and key_file is not None:
-                _cleanup_files(None, current, environ, key_file, outcome=result, now=now, vouched=vouched)
+                _cleanup_files(None, current, environ, key_file, outcome=result, now=now, vouched=vouched, announce=not has_root)
     if not has_root:                                        # phase 3 for the deadline: the project's side is a child's, after the fact
         _bookkeep(current, result, now, deletable_at, environ)
         return result
@@ -1551,8 +1677,33 @@ def _settle_lost(key_file: Optional[Path], current: Mapping[str, Any], environ: 
     raise Stop(4, LOST_MARKER_STAYS % lease_id)
 
 
+def rescue_folder(environ: Mapping[str, str], lease_id: str) -> Path:
+    """Where the rescue timer's copies of a lease's run folders are: `<state home>/deep-qa/rescue/<lease>`, outside every project."""
+    return state_base(environ) / RESCUE_FOLDER / lease_id
+
+
+def settle_rescue(root: Optional[Path], lease_id: str, environ: Mapping[str, str], announce: bool = True) -> None:
+    """What happens to the rescue folder of a lease that is finished: it is removed when it is empty, and only then. A copy in it is never removed automatically, whatever its age and whatever the project holds:
+    the project's files are the app under test's to write, so nothing there can vouch that a rescued copy is not the newest data of its run. A folder that still holds a copy stays, and `announce` says where it is
+    and how a person removes it. `root` is kept for the callers' sake. Never raises."""
+    try:
+        folder = rescue_folder(environ, lease_id)
+        if os.path.islink(str(folder)) or not os.path.isdir(str(folder)):
+            return
+        try:
+            os.rmdir(str(folder))
+            return
+        except OSError:
+            pass
+        if announce:
+            warn_line("the run folders that the rescue timer copied from %s are kept in %s: the machine is gone, and a copy there may be the only one or the newest; copies are never removed automatically "
+                      "(to use one, move it into the `runs` folder of `.deep-qa/remote/%s`; when you no longer need it, remove it by hand: delete that folder)" % (lease_id, folder, lease_id))
+    except Exception as exc:
+        warn_line("the rescue folder of %s could not be settled (%s)" % (lease_id, getattr(exc, "message", type(exc).__name__)))
+
+
 def _cleanup_files(root: Optional[Path], rec: Mapping[str, Any], environ: Mapping[str, str], key_file: Optional[Path] = None,
-                   outcome: Optional[str] = None, now: float = 0.0, vouched: bool = True) -> None:
+                   outcome: Optional[str] = None, now: float = 0.0, vouched: bool = True, announce: bool = True) -> None:
     """Remove the key file (the path that was checked, or the one recomputed from the project root and the lease id: never a path read from a record), its
     scratch copy and, with a project, the known-hosts file; then the project's folder in the state home when it is empty (a marker or a lock file keeps it).
     With an `outcome` (a delete that completed, on facts the state home vouched for: `vouched`) the done marker is left first and the lost marker goes too; without
@@ -1578,7 +1729,7 @@ def _cleanup_files(root: Optional[Path], rec: Mapping[str, Any], environ: Mappin
                 _write_marker(key_file, lease_id, outcome, now, str(rec.get("server_id") or ""), str(rec.get("kind") or ""), str(rec.get("zone") or ""))
             except Exception as exc:
                 warn_line("the marker that %s is finished could not be written (%s)" % (lease_id, getattr(exc, "message", type(exc).__name__)))
-        wanted += [key_file, key_file.with_name(lease_id + ".env.new")]
+        wanted += [key_file, key_file.with_name(lease_id + ".env.new"), key_file.with_name(lease_id + ".known_hosts")]
     if _has_root(root):
         wanted.append(_hosts_path(root, lease_id))
         wanted.append(_gateway_hosts_path(root, lease_id))
@@ -1594,6 +1745,7 @@ def _cleanup_files(root: Optional[Path], rec: Mapping[str, Any], environ: Mappin
             os.rmdir(str(key_file.parent))                   # the last file of the project is gone: its empty folder goes too (a folder that is not empty stays)
         except OSError:
             pass
+    settle_rescue(root, lease_id, environ, announce)         # the rescue timer's copies: kept unless the folder is empty
 
 
 MARKER_MAX_AGE_S = 7 * 86400
@@ -1629,6 +1781,12 @@ def prune_finished(root: Path, environ: Mapping[str, str]) -> None:
     try:
         os.rmdir(str(folder))
     except OSError:
+        pass
+    try:                                                       # the rescue folders of leases that are closed: an empty one goes, one that holds a copy stays
+        for rec in load_records(root):
+            if rec.get("deleted_at") and rec.get("rescue_how") and isinstance(rec.get("id"), str) and paths.ID_RE.fullmatch(rec["id"]):
+                settle_rescue(root, rec["id"], environ, announce=False)
+    except Exception:
         pass
 
 
@@ -1869,6 +2027,7 @@ def cmd_create(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
         record["ip"] = _ipv4(server)
         _try_save(root, record)
         wait_ssh(root, record, environ, at)
+        _publish_rescue_facts(root, record, environ, project)
     except Settled:
         raise
     except BaseException as exc:
@@ -1895,7 +2054,23 @@ def _arm_and_save(root: Path, record: Dict[str, Any], environ: Mapping[str, str]
     env_file = write_env_file(root, record, environ.get("SCW_SECRET_KEY", ""), project, environ)
     record["env_file"] = str(env_file)
     record["deadline_how"] = arm_deadline(root, record, env_file, at, environ)
+    rescue_how = arm_rescue(root, record, env_file, at, environ)          # after the deadline, in the same section: it never raises, and a failure of it changes nothing of the deadline
+    if rescue_how:
+        record["rescue_how"] = rescue_how
+        record["rescue_at"] = iso(at - RESCUE_LEAD_S)
     save_record(root, record)
+
+
+def _publish_rescue_facts(root: Path, record: Mapping[str, Any], environ: Mapping[str, str], project: str) -> None:
+    """The machine answers: the address is known now, so the key file the rescue timer reads is written again with it, and the host key that was just learned is pinned beside it. Best effort, never raises:
+    a rescue that lacks them says so and copies nothing, and the deletion deadline never needed them."""
+    if not record.get("rescue_how"):
+        return
+    try:
+        env_file = write_env_file(root, record, environ.get("SCW_SECRET_KEY", ""), project, environ)
+        pin_rescue_hosts(root, record, env_file)
+    except Exception as exc:
+        warn_line("the rescue timer of %s will find no address for the machine (%s); the deletion deadline is not affected" % (record["id"], getattr(exc, "message", type(exc).__name__)))
 
 
 def _reserve(root: Path, record: Dict[str, Any]) -> None:

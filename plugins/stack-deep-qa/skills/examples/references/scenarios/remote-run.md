@@ -99,6 +99,8 @@ $ python3 "${CLAUDE_SKILL_DIR}/scripts/remote.py" pull --lease lease-7d21b0e4 --
 
 The run folder is now `.deep-qa/remote/lease-7d21b0e4/runs/20261217-103000-ef01.5`. Had its ledger not verified, `pull` would have exited 5 and written `incomplete.json` beside it, and the agent would have told the human that the findings are not to be trusted.
 
+If the controller is held up for good, the machine does not lose the run with it: 20 minutes before its deletion deadline the rescue timer that `lease.py create` armed runs `remote.py rescue` and copies every run folder of the machine (the run's `secrets/` folder left out, as in `pull`) into `~/.local/state/deep-qa/rescue/lease-7d21b0e4/`, outside the project, within 10 minutes. Only the last 20 minutes can still be lost. After the machine is deleted that folder stays; the agent tells the human where it is, and the human or the agent moves a copy into `.deep-qa/remote/lease-7d21b0e4/runs/` to read it.
+
 ## 6. RS6: delete, then check both machines
 
 ```console

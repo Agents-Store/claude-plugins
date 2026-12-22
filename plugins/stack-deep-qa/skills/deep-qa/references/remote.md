@@ -28,9 +28,22 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/remote.py" exec --lease "$LEASE" -- python3
 python3 "${CLAUDE_SKILL_DIR}/scripts/remote.py" authorize-hop --lease "$LEASE" --run "$REMOTE_RUN" --ports 41001,41002 < "$HOP_PUBLIC_KEY_FILE"
 python3 "${CLAUDE_SKILL_DIR}/scripts/remote.py" revoke-hop --lease "$LEASE" --run "$REMOTE_RUN"
 python3 "${CLAUDE_SKILL_DIR}/scripts/remote.py" pull --lease "$LEASE" --run "$REMOTE_RUN" --numbered
+python3 "${CLAUDE_SKILL_DIR}/scripts/remote.py" rescue --lease "$LEASE" --env-file "$LEASE_KEY_FILE"
 ```
 
 Every subcommand takes `--lease ID` and refuses a lease that is not in this project's lease records (exit 2), is not a Docker host (exit 2), is deleted (exit 4) or is past its deadline (exit 4). Nothing is started for a lease that is refused.
+
+## `rescue`
+
+The command of the rescue timer (`lease.py create` arms it for a Docker host, see [leases.md](leases.md) "The rescue timer"); a person rarely runs it. It is for the controller that never returns: a long run's last copy is then at most the time since the controller's last `pull`, and the rescue takes one more copy 20 minutes before the machine is deleted.
+
+- `remote.py rescue --lease L --env-file KEY` needs **no project**. `KEY` is the lease's key file in the state home (`<state home>/deep-qa/leases/<project hash>/<lease>.env`, checked like the deadline's: exit 2 for any other path); it names the machine in three lines (`DEEP_QA_LEASE_ADDRESS`, `DEEP_QA_LEASE_LOGIN`, `DEEP_QA_LEASE_SSH_KEY`), the host key is the copy pinned beside it (`<lease>.known_hosts`), and nothing of the file is printed. The command runs from any working folder and does not look at `.deep-qa/`.
+- **It copies every run folder of the machine** (newest first, at most 20) into `${XDG_STATE_HOME:-$HOME/.local/state}/deep-qa/rescue/<lease>/<run>`, never into the project: the three folders `deep-qa`, `rescue` and `<lease>` are real folders of mode 0700, a run folder is 0700 and its files 0600, and a state home that is inside the project the key file names is refused (exit 4).
+- **It is `pull`.** Each run goes through the same code as `pull --numbered`: the same archive command, the same checks (no absolute path, no `..`, no link, device or fifo, size caps), the run's `secrets/` folder and the derived folders left out of the archive at the source, files created new and never through a link, the ledger verified, and `incomplete.json` written for a chain that does not verify. A second rescue never overwrites the first: it writes `<run>.2`. One run that is refused does not cost the others.
+- **It ends.** It stops by itself after 600 seconds and never in the last minute before the lease's deadline, and the unit that runs it ends it at 600 seconds too (`RuntimeMaxSec`). The deletion is a separate timer and never waits for it. A rescue that finds the key file gone (the lease is finished), the deadline passed, or a key file with no address (a lease made before the rescue timer) copies nothing.
+- **Exit codes.** 0: every run was copied and verified, or there was nothing to do. 5: a copied ledger does not verify (the copy is kept, marked). 4: a run failed, the cap cut the copy, or the key file lacks the machine's facts. 2: a key file that is not the lease's own. The standard output is one JSON summary (`deep-qa/remote-rescue@1`: the runs, with paths relative to the state home, `cut`, and `skipped` when nothing was done); it holds no address, login or key.
+- **What the rescue does not do.** It writes no ledger note and touches no project file (it has no project), it does not replace the controller's own `pull` at RS5 (the RS5 pull stays the copy a report is built from), and it is armed only for a Docker host: the Android lease's machine, a Mac and a Namespace instance keep no rescue copy.
+- **Finding a copy.** After the machine is deleted the folder stays in the state home. To use a copy, move it into the project by hand: `mv "$STATE/deep-qa/rescue/$LEASE/$RUN" ".deep-qa/remote/$LEASE/runs/$RUN"` (a copy is read like any pulled run, by its folder; a copy that holds `incomplete.json` is refused by `pilot.py`). A rescued copy is never removed automatically (not by age, not because the project holds a pulled copy of the same run): when you no longer need it, remove it by hand.
 
 ## One lease for the server half and Android
 

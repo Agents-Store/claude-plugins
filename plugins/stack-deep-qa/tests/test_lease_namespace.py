@@ -147,6 +147,16 @@ class Create(NsBase):
         shown = self.lease("status")[1]
         self.assertNotIn("demo1-a", shown)                                                            # the cluster is host data: status never prints it
 
+    def test_a_namespace_lease_arms_no_rescue_timer_and_keeps_no_rescue_folder(self):          # plan 6, A3-T6 part 3: the Mac scripts own their copies; the rescue timer is a Docker host's
+        self.order(minutes="90")
+        rec = self.record()
+        self.assertNotIn("rescue_how", rec)
+        self.assertNotIn("rescue_at", rec)
+        self.assertFalse([c for c in self.runner.calls if any("rescue" in w for w in c)])
+        self.assertEqual(self.lease("delete", "--lease", "lease-1a2b3c4d")[0], 0)
+        self.assertFalse([c for c in self.runner.calls if c[:1] == ["systemctl"]])                  # nothing to stop: no unit of ours was made
+        self.assertFalse((self.state_home / "deep-qa" / "rescue").exists())
+
     def test_the_ledger_entries_of_a_namespace_lease_say_ios(self):                               # a lease is not an Android fact: its entries carry the record's own surface
         self.order()
         self.assertEqual([e["surface"] for e in self.ledger_entries("lease.created")], ["ios"])
