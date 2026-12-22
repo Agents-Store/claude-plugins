@@ -305,13 +305,20 @@ def auth_value(scheme: str, token: str) -> str:
     return "%s %s" % (scheme if valid_scheme(scheme) else DEFAULT_SCHEME, token)
 
 
-def auth_header(scope: object, role: str, environ: Mapping[str, str], root: Optional[Path] = None, run: Optional[str] = None,
-                token: Optional[str] = None) -> str:
-    """`Authorization: <scheme> <token>` for `role`: the token from `role_token` (or `token` when the caller holds a placeholder such
-    as `{{token}}`), the scheme word from the run's recipe (`Bearer` without one). Every place that builds the header calls this."""
+def auth_header_value(scope: object, role: str, environ: Mapping[str, str], root: Optional[Path] = None, run: Optional[str] = None,
+                      token: Optional[str] = None) -> str:
+    """`<scheme> <token>` for `role`: the token from `role_token` (or `token` when the caller holds a placeholder such as `{{token}}`),
+    the scheme word from the run's recipe (`Bearer` without one). The value of the header, for a tool that names the header itself."""
     run_dir = paths.run_dir(Path(root), run) if root is not None and run is not None else None
     value = token if token is not None else role_token(scope, role, environ, root, run)
-    return "Authorization: " + auth_value(auth_scheme(run_dir, role), value)
+    return auth_value(auth_scheme(run_dir, role), value)
+
+
+def auth_header(scope: object, role: str, environ: Mapping[str, str], root: Optional[Path] = None, run: Optional[str] = None,
+                token: Optional[str] = None) -> str:
+    """`Authorization: <scheme> <token>` for `role` (`auth_header_value` after the header name). Every place that builds the header calls
+    this or `auth_header_value`, so the scheme word of a run's login recipe reaches every tool."""
+    return "Authorization: " + auth_header_value(scope, role, environ, root, run, token)
 
 
 def role_token(scope: object, name: str, environ: Mapping[str, str], root: Optional[Path] = None, run: Optional[str] = None) -> str:

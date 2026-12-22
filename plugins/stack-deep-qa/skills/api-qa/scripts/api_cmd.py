@@ -32,6 +32,14 @@ Every tool container carries the run and tool labels (`deep-qa.run=<run>`, `deep
 guard gets `--timeout` a little under the runner's so a timeout stops the container, and a run that ends in exit 124, or in which the
 runner raised, removes the run's container of that tool before the egress proxy and its networks go (`scanrun.session`).
 
+`login` signs in as a role at run time: it sends the role's keys named by `--fields` (the values behind their `${VAR}` references) as a JSON body to `--path`, in
+one guarded Hurl run at class `mutate` (the same route, rate bucket and approvals as `hurl`; the file is written here, the body travels in the private secrets file, never in argv),
+reads the token at `--token-field` from the answer before the run folder is scrubbed, and keeps it as `VAR=value` (the role's own `token: ${VAR}` name) in `runs/<run>/secrets/role-tokens.env`
+(folder 0700, file 0600). `common.role_token` reads the environment first and that store second, so every tool and the role matrix pick it up. The recipe (path, fields, token field, scheme; no
+secret) is `runs/<run>/api/logins.json`; `login --all` replays every recipe. The result line is `{"role", "status", "bytes", "expires"}` (`expires` is the JWT's `exp` claim only); the token is
+never printed. `--scheme` (default `Bearer`, or the word the role's recipe holds) is the word before the token in the Authorization header of every tool. A login the app answers outside 200-299, or
+with no usable token (not empty, at most 8 KiB, no white space or control character), exits 4 naming the status (never the body) and writes nothing. Its folder is `api/login/<n>/`.
+
 Schemathesis and CATS are heavy scanners: `scanrun.session` holds `runs/<run>/scanner.lock` for the whole run on every route, so a second heavy
 scanner of the run (ZAP, Nuclei, dalfox included) exits 4 ("another scanner (zap, started 17:05) holds this run; wait or stop it"). Hurl is light and
 takes no scanner lock; a dry run takes none either.
@@ -41,7 +49,7 @@ A `--spec` that is a skeleton drafted from the app model (`app_model.py export-o
 
 Exit codes: 0 the tool ran (its own exit code is in the printed JSON), 2 usage, 3 / 4 / 124 / 125 / 126 / 127 the
 guard did not run the tool, 4 also a refused Hurl file, a target with no route, a tool with no proxy option, an installed tool or
-sandbox that is missing, a drafted skeleton given to `cats`, 5 bad state.
+sandbox that is missing, a drafted skeleton given to `cats`, a `login` the app refused or answered with no usable token, 5 bad state.
 """
 from __future__ import annotations
 
@@ -62,6 +70,7 @@ for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
     if str(_folder) not in sys.path:
         sys.path.insert(0, str(_folder))
 
+import common  # noqa: E402
 from common import GUARD_CODES, guarded, loads_bounded, paths, pace_for, role_token, write_json_atomic  # noqa: E402
 from masking import mask_text, mask_text_keep_refs, plain_text  # noqa: E402,F401
 import provision  # noqa: E402
@@ -408,12 +417,20 @@ def _aim(root: Path, args: argparse.Namespace, scope, action_class: str) -> Aim:
     return Aim(base, scanrun.Route("sandbox", "container:" + sandbox.forwarder_name(args.run), None), args.service, args.port)
 
 
-def _role_token(scope, name: str, environ: Mapping[str, str]) -> str:
-    """The token of the role `name` (`common.role_token`); Stop 2 names the role and the variable, never a value."""
+def _role_token(scope, name: str, environ: Mapping[str, str], root: Optional[Path] = None, run: Optional[str] = None) -> str:
+    """The token of the role `name` (`common.role_token`: the environment, then the run's store); Stop 2 names the role and the variable, never a value."""
     try:
-        return role_token(scope, name, environ)
+        return role_token(scope, name, environ, root, run)
     except ValueError as exc:
-        raise Stop(2, plain_text(str(exc), 200))
+        raise Stop(2, plain_text(str(exc), 240))
+
+
+def _role_auth(scope, name: str, environ: Mapping[str, str], root: Path, run: str) -> str:
+    """`<scheme> <token>` of the role `name`: the value of its Authorization header, the scheme word from the run's login recipe (`Bearer` without one)."""
+    try:
+        return common.auth_header_value(scope, name, environ, root, run)
+    except ValueError as exc:
+        raise Stop(2, plain_text(str(exc), 240))
 
 
 def _per_minute(scope, base: str) -> int:
@@ -466,9 +483,11 @@ class _Run:
     guard argv for the whole mount list, so a dry run and a real run share one construction."""
 
     def __init__(self, root: Path, args: argparse.Namespace, tool: str, folder: Path, env: Dict[str, str],
-                 timeout: float, summary=None) -> None:
+                 timeout: float, summary=None, harvest=None, quiet: bool = False) -> None:
         self.root, self.args, self.tool, self.folder, self.env, self.timeout = root, args, tool, folder, env, timeout
         self.summary = summary          # called with the folder after the scrub: the keys it returns join the printed line
+        self.harvest = harvest          # called with (folder, the tool's exit code) BEFORE the scrub: it reads what a login answered; it keeps no secret outside the run's 0600 store
+        self.quiet = quiet              # the caller prints its own result line (`login`), so the run's `{tool, out, exit}` line is not printed
 
 
 def _launch(run: _Run, mounts: Sequence[Mount], private: Sequence[Tuple[bytes, str, str]], build,
@@ -486,6 +505,11 @@ def _launch(run: _Run, mounts: Sequence[Mount], private: Sequence[Tuple[bytes, s
             live.code = code
     if code == 124:                       # the guard or the runner timed out: whatever container of this run still stands goes
         sandbox.remove_tool_containers(run.root, _run_of(run), RUNNER)
+    if run.harvest is not None:
+        try:
+            run.harvest(run.folder, code)
+        except Exception as exc:         # a harvest records its own failures; whatever escapes it must not stop the scrub below
+            _warn("the result of the run could not be read (%s)" % type(exc).__name__)
     with secrets_scrub.active(run.root):
         # what the target echoed (CATS and Hurl keep the token a 401 body repeats) is hidden in the tool's own files first
         cleaned = secrets_scrub.scrub_tree(run.folder, run.root)
@@ -499,7 +523,8 @@ def _launch(run: _Run, mounts: Sequence[Mount], private: Sequence[Tuple[bytes, s
                 _warn("the answer tally is unavailable (%s): the run's own files are intact" % type(exc).__name__)
     (run.folder / "run.log").write_bytes(text.encode("utf-8", "replace")[:MAX_LOG_BYTES])
     secrets_scrub.note_removed(run.root, _run_of(run), "api", run.tool, cleaned)
-    sys.stdout.write(json.dumps({"tool": run.tool, "out": str(run.folder), "exit": code, **cleaned.to_json(), **extra}) + "\n")
+    if not run.quiet:
+        sys.stdout.write(json.dumps({"tool": run.tool, "out": str(run.folder), "exit": code, **cleaned.to_json(), **extra}) + "\n")
     if extra.get("coverage") == "reduced":
         import api_results
         _warn(api_results.coverage_warning(extra["answers"]))
@@ -576,7 +601,7 @@ def cmd_schemathesis(args: argparse.Namespace, root: Path, environ: Mapping[str,
     if args.peers is not None and (len(peers) < 2 or len(set(peers)) != len(peers)):
         raise Stop(2, "--peers names at least two different roles")
     roles = list(dict.fromkeys(([args.role] if args.role else []) + peers))
-    tokens = {name: _role_token(scope, name, environ) for name in roles}
+    auths = {name: _role_auth(scope, name, environ, root, args.run) for name in roles}
     phases = [p for p in (args.phases or "").split(",") if p]
     if args.phases is not None and (not phases or any(p not in PHASES for p in phases)):
         raise Stop(2, "--phases is a comma-separated list of: %s" % ", ".join(PHASES))
@@ -603,7 +628,7 @@ def cmd_schemathesis(args: argparse.Namespace, root: Path, environ: Mapping[str,
     n, folder = _out_dir(run_dir, SCHEMATHESIS_TOOL, create=not dry)
     private: List[Tuple[bytes, str, str]] = []
     if roles:
-        document = {"auth": [{"name": r, "fixedHeaders": [{"name": "Authorization", "value": "Bearer " + tokens[r]}]}
+        document = {"auth": [{"name": r, "fixedHeaders": [{"name": "Authorization", "value": auths[r]}]}
                              for r in roles]}
         private.append((json.dumps(document).encode("utf-8"), CONFIG_DIR + "/auth.json", ".json"))
     if peers:
@@ -708,7 +733,7 @@ def cmd_cats(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
     aim = _aim(root, args, scope, ACTIVE_SCAN)
     base = aim.base
     proxy_arguments = aim.proxy_arguments(CATS_TOOL)
-    token = _role_token(scope, args.role, environ) if args.role else None
+    token = _role_auth(scope, args.role, environ, root, args.run) if args.role else None      # `<scheme> <token>`
     spec = _file_arg(root, args.spec, "--spec", MAX_SPEC_BYTES)
     if is_drafted(spec):                            # before any folder is made or any image is looked for: nothing runs
         raise Stop(4, "CATS needs response schemas: a drafted skeleton has none (use a real spec, or Schemathesis, which runs and is labelled drafted)")
@@ -738,7 +763,7 @@ def cmd_cats(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
 
     env = _guard_env(environ)
     if token is not None and not dry:
-        env[AUTH_ENV] = "Bearer " + token
+        env[AUTH_ENV] = token
     names = dict(**aim.names, spec=_relative(root, spec), role=args.role, peers=[])
     if not dry:
         _need_image(root, CATS_IMAGE, lock, environ)
@@ -778,7 +803,7 @@ def cmd_hurl(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
     run_dir = _need_run(root, args.run)
     lock = cmdkit.lock_or_stop()
     target_origin(args.target)
-    files: List[Tuple[Path, str, bytes]] = []
+    files: List[Tuple[Optional[Path], str, bytes]] = []
     cls = "observe"
     for item in args.file:
         path = _file_arg(root, item, "--file", MAX_HURL_BYTES)
@@ -796,15 +821,26 @@ def cmd_hurl(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
             raise Stop(4, "%s is refused: %s" % (name, exc))
         cls = "mutate" if kind == "mutate" else cls
         files.append((path, name, data))
+    return _hurl_core(args, root, environ, run_dir, lock, files, cls, token_role=args.role)
+
+
+def _hurl_core(args: argparse.Namespace, root: Path, environ: Mapping[str, str], run_dir: Path, lock: dict,
+               files: Sequence[Tuple[Optional[Path], str, bytes]], cls: str, *, token_role: Optional[str],
+               folder_tool: str = HURL_TOOL, secret_lines: Sequence[str] = (), aim: Optional[Aim] = None,
+               invocation_role: Optional[str] = None, harvest=None, quiet: bool = False, guard_target: Optional[str] = None) -> int:
+    """One guarded Hurl run of the checked `files` (`(project path or None, container name, bytes)`) at class `cls`: the `hurl` command, and
+    `login` with a file it wrote itself. `token_role`'s token is `{{token}}` in the files; `secret_lines` are more `name=value` lines of the
+    private secrets file (the login body); `folder_tool` names the numbered folder below `api/`."""
     scope = _scope(root)
-    aim = _aim_target(root, args.run, scope, args.target, cls,
-                      cmdkit.flow_arg(getattr(args, "flow", None)))     # the sandbox's forwarder or the egress proxy, never `bridge`
+    if aim is None:
+        aim = _aim_target(root, args.run, scope, args.target, cls,
+                          cmdkit.flow_arg(getattr(args, "flow", None)))     # the sandbox's forwarder or the egress proxy, never `bridge`
     base = aim.base
     proxy_arguments = aim.proxy_arguments(HURL_TOOL)
-    token = _role_token(scope, args.role, environ) if args.role else None
+    token = _role_token(scope, token_role, environ, root, args.run) if token_role else None
     delay_ms = -(-60000 // _per_minute(scope, base))               # Hurl waits this long before each request
     dry = args.dry_run
-    n, folder = _out_dir(run_dir, HURL_TOOL, create=not dry)
+    n, folder = _out_dir(run_dir, folder_tool, create=not dry)
     inputs = folder / "in"
     if not dry:
         os.mkdir(str(inputs), 0o755)
@@ -815,8 +851,9 @@ def cmd_hurl(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
     private: List[Tuple[bytes, str, str]] = []
     arguments = ["--test", "--jobs", "1", "--variable", "base_url=" + base, "--delay", str(delay_ms),
                  "--report-json", OUT_DIR]
-    if token is not None:
-        private.append((("token=%s\n" % token).encode("utf-8"), CONFIG_DIR + "/secrets.env", ".env"))
+    lines = (["token=%s" % token] if token is not None else []) + list(secret_lines)
+    if lines:
+        private.append((("\n".join(lines) + "\n").encode("utf-8"), CONFIG_DIR + "/secrets.env", ".env"))
         arguments += ["--secrets-file", CONFIG_DIR + "/secrets.env"]
     arguments += proxy_arguments
     arguments += ["%s/%s" % (IN_DIR, name) for _path, name, _data in files]
@@ -824,17 +861,185 @@ def cmd_hurl(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
     def build(all_mounts: Sequence[Mount], network: str) -> List[str]:
         command = provision.docker_argv(HURL_TOOL, arguments, lock=lock, network=network, mounts=all_mounts,
                                         workdir=OUT_DIR, labels=_run_labels(args.run, HURL_TOOL), dry_run=dry)
-        return _guard(root, args.target, cls, args.run, command, HURL_TIMEOUT, getattr(args, "flow", None))
+        return _guard(root, guard_target if guard_target is not None else args.target, cls, args.run, command, HURL_TIMEOUT,
+                      getattr(args, "flow", None))
 
     if not dry:
         _need_image(root, HURL_TOOL, lock, environ)
         # `paths` are the project paths of the files, in the order of `spec`: two flow files of one name in different folders get
         # different candidate ids (`api_results` keys a failed assert by path and line)
-        _write_invocation(folder, HURL_TOOL, **aim.names, spec=[name for _p, name, _d in files],
-                          paths=[_relative(root, path) for path, _n, _d in files],
-                          role=args.role, peers=[], cls=cls)
-    return _dispatch(_Run(root, args, HURL_TOOL, folder, _guard_env(environ), HURL_TIMEOUT), mounts, private, build,
-                     aim.route, lock)
+        _write_invocation(folder, folder_tool, **aim.names, spec=[name for _p, name, _d in files],
+                          paths=[_relative(root, path) if path is not None else name for path, name, _d in files],
+                          role=invocation_role if invocation_role is not None else token_role, peers=[], cls=cls)
+    return _dispatch(_Run(root, args, HURL_TOOL, folder, _guard_env(environ), HURL_TIMEOUT, harvest=harvest, quiet=quiet), mounts,
+                     private, build, aim.route, lock)
+
+
+# ---------------------------------------------------------------- login
+
+LOGIN_TOOL = "login"
+_FIELD_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}", re.ASCII)
+_TOKEN_FIELD_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_-]{0,63}(?:\.[A-Za-z_][A-Za-z0-9_-]{0,63}){0,3}", re.ASCII)
+_LOGIN_PATH_RE = re.compile(r"/(?!/)[A-Za-z0-9._~!$&'()*+,;=:@%/-]{0,300}", re.ASCII)
+LOGIN_NOT_FIELDS = ("name", "token")           # the role's label and the token the login makes are not credentials to send
+
+
+def _login_fields(scope, role: str, fields: Sequence[str], environ: Mapping[str, str]) -> str:
+    """The JSON body of a login: an object with the listed role keys as field names and the value behind each `${VAR}` of the role as value
+    (compact, ASCII, one line). Stop 2 names the role and the variable that is missing, never a value."""
+    entry = next((r for r in scope.roles if r.get("name") == role), None)
+    if entry is None:
+        raise Stop(2, "scope.yml has no role %s" % plain_text(role, 60))
+    body: Dict[str, str] = {}
+    for field in fields:
+        reference = entry.get(field)
+        found = re.fullmatch(r"\$\{([A-Z_][A-Z0-9_]*)\}", reference) if isinstance(reference, str) else None
+        if found is None:
+            raise Stop(2, "role %s has no %s key with a ${VAR} reference in scope.yml" % (role, field))
+        value = environ.get(found.group(1), "")
+        if not value:
+            raise Stop(2, "role %s: the environment variable %s is not set" % (role, found.group(1)))
+        body[field] = value
+    return json.dumps(body, separators=(",", ":"))
+
+
+def _token_at(document: object, field: str) -> object:
+    """The value at the dotted key path `field` (`token`, `data.token`) of a parsed JSON answer; None when a key is missing on the way."""
+    for key in field.split("."):
+        if not isinstance(document, dict) or key not in document:
+            return None
+        document = document[key]
+    return document
+
+
+def _jwt_expiry(token: str) -> Optional[int]:
+    """The `exp` claim of a JWT as a whole number of seconds, and nothing else of it; None when `token` is no JWT or its `exp` is no sensible time."""
+    parts = token.split(".")
+    if len(parts) != 3:
+        return None
+    try:
+        import base64
+        payload = json.loads(base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4)).decode("utf-8"))
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        return None
+    exp = payload.get("exp") if isinstance(payload, dict) else None
+    return exp if isinstance(exp, int) and not isinstance(exp, bool) and 0 < exp < 4102444800 else None
+
+
+def _login_role(args: argparse.Namespace, root: Path, environ: Mapping[str, str], run_dir: Path) -> int:
+    """One login: a guarded Hurl run at class `mutate` that POSTs the role's fields as JSON, then the token it answered with into the run's
+    store. 0 after a stored token (the result line is printed), 4 when the app answered with no usable token (nothing is written), the guard's
+    own code when it did not run the request."""
+    scope = _scope(root)
+    fields = [f for f in (args.fields or "").split(",") if f]
+    if not fields or len(set(fields)) != len(fields) or any(_FIELD_RE.fullmatch(f) is None or f == "base_url" or f in LOGIN_NOT_FIELDS for f in fields):
+        raise Stop(2, "--fields names the role's keys to send, comma-separated, each a plain word that scope.yml gives the role (not name, token or base_url)")
+    if _LOGIN_PATH_RE.fullmatch(args.path or "") is None:
+        raise Stop(2, "--path is the login route, a path that starts with a single '/'")
+    if _TOKEN_FIELD_RE.fullmatch(args.token_field) is None:
+        raise Stop(2, "--token-field is a key of the answer's JSON, or a dotted path of keys (data.token)")
+    if not common.valid_scheme(args.scheme):
+        raise Stop(2, "--scheme is one plain word, as Bearer or JWT")
+    role = args.role
+    entry = next((r for r in scope.roles if r.get("name") == role), None)
+    reference = entry.get("token") if entry is not None else None
+    found = re.fullmatch(r"\$\{([A-Z_][A-Z0-9_]*)\}", reference) if isinstance(reference, str) else None
+    if entry is None:
+        raise Stop(2, "scope.yml has no role %s" % plain_text(role, 60))
+    if found is None:
+        raise Stop(2, "role %s has no token key: add token: ${VAR} to it in scope.yml (the login stores its token under that name)" % role)
+    var = found.group(1)
+    body = _login_fields(scope, role, fields, environ)
+    if environ.get(var):
+        _warn("%s is set in the environment: it wins over the token this login stores for role %s" % (var, role))
+    if args.target is not None:
+        if args.port is not None or args.service is not None:
+            raise Stop(2, "--target is the whole address: pass no --service or --port with it")
+        target_origin(args.target)
+    elif args.service is None or args.port is None:
+        raise Stop(2, "--service and --port go together (or pass --target URL)")
+    lock = cmdkit.lock_or_stop()
+    text = "POST {{base_url}}%s\nContent-Type: application/json\n`{{login_body}}`\nHTTP *\n" % args.path
+    name = "login-%s.hurl" % role
+    try:
+        cls = check_hurl(text)
+    except Refused as exc:
+        raise Stop(4, "the login file is refused: %s" % exc)
+    aim = _aim(root, args, scope, cls)
+    result: Dict[str, object] = {}
+
+    def harvest(folder: Path, code: int) -> None:
+        """Read the answer before the folder is scrubbed: the status, then the token at `--token-field`; write the store and the recipe."""
+        import api_results
+        answer = api_results.hurl_answer(folder)
+        status = answer["status"]
+        result["status"] = status
+        if code != 0 or status is None:
+            result["error"] = "the login request got no answer (the tool exited with %d)" % code
+            return
+        if not 200 <= status < 300:
+            result["error"] = "the app answered HTTP %d" % status
+            return
+        try:
+            token = _token_at(json.loads(answer["body"]), args.token_field)
+        except (ValueError, RecursionError):
+            token = None
+        if not isinstance(token, str):
+            result["error"] = "the app's answer (HTTP %d) holds no string at %s" % (status, args.token_field)
+            return
+        problem = common.token_problem(token)
+        if problem is not None:
+            result["error"] = "the app's answer (HTTP %d) holds a token that cannot be used: %s" % (status, problem)
+            return
+        common.write_role_token(run_dir, var, token)
+        recipe = {"path": args.path, "fields": fields, "token_field": args.token_field, "scheme": args.scheme,
+                  "service": args.service, "port": args.port, "target": args.target, "flow": getattr(args, "flow", None)}
+        common.write_login(run_dir, role, recipe)
+        result.update({"role": role, "status": status, "bytes": len(token.encode("utf-8")), "expires": _jwt_expiry(token)})
+
+    # the login file is written by this command: no project path, and the body (the role's secret values) travels in the private secrets file
+    code = _hurl_core(args, root, environ, run_dir, lock, [(None, name, text.encode("utf-8"))], cls, token_role=None, folder_tool=LOGIN_TOOL,
+                      secret_lines=["login_body=" + body], aim=aim, invocation_role=role, harvest=harvest, quiet=True,
+                      guard_target=aim.base + "/")
+    if args.dry_run:
+        return code
+    if code != 0:
+        return code
+    if "error" in result or "role" not in result:
+        raise Stop(4, "login of role %s failed: %s" % (role, result.get("error", "the run left no answer")))
+    sys.stdout.write(json.dumps({key: result[key] for key in ("role", "status", "bytes", "expires")}) + "\n")
+    return 0
+
+
+def cmd_login(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
+    run_dir = _need_run(root, args.run)
+    if not args.all:
+        if args.role is None or args.path is None or args.fields is None:
+            raise Stop(2, "a login needs --role, --path and --fields, and where: --service and --port, or --target (or --all to replay the run's recipes)")
+        args.token_field = args.token_field or "token"
+        args.scheme = args.scheme or common.auth_scheme(run_dir, args.role)       # the word the role's recipe already holds, else Bearer
+        return _login_role(args, root, environ, run_dir)
+    given = [flag for flag, value in (("--role", args.role), ("--path", args.path), ("--fields", args.fields), ("--service", args.service),
+                                      ("--port", args.port), ("--target", args.target), ("--token-field", args.token_field), ("--scheme", args.scheme)) if value is not None]
+    if given:
+        raise Stop(2, "--all replays the recipes of the run: %s belongs to one login" % ", ".join(given))
+    recipes = common.read_logins(run_dir)
+    if not recipes:
+        raise Stop(2, "this run has no login recipe: run `api_cmd.py login --role NAME --path ... --fields ...` first")
+    worst = 0
+    for role in sorted(recipes):
+        recipe = recipes[role]
+        again = argparse.Namespace(run=args.run, all=False, role=role, path=recipe.get("path"), fields=",".join(recipe.get("fields") or []),
+                                   token_field=recipe.get("token_field") or "token", scheme=recipe.get("scheme") or common.DEFAULT_SCHEME,
+                                   service=recipe.get("service"), port=recipe.get("port"), target=recipe.get("target"),
+                                   flow=recipe.get("flow"), dry_run=args.dry_run)
+        try:
+            code = _login_role(again, root, environ, run_dir)
+        except Stop as exc:
+            _warn("%s" % exc.message)
+            code = exc.code
+        worst = worst or code
+    return worst
 
 
 # ---------------------------------------------------------------- HAR to OpenAPI
@@ -954,6 +1159,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--file", required=True, action="append", metavar="FILE", help="a Hurl file; repeat for several")
     p.add_argument("--role", help="a role of scope.yml: its token is {{token}} in the files")
     p.add_argument("--flow", metavar="FLOW", help="the flow whose human approval lets a production target run (`qa_guard.py approve grant --flow`); without a granted one a production run stays refused")
+    p.add_argument("--dry-run", action="store_true", help="print the guard command as JSON and create nothing")
+
+    p = command("login", "log in as a role at run time: a guarded POST whose answer's token joins the run's store", cmd_login)
+    p.add_argument("--all", action="store_true", help="replay every login recipe of the run (after `sandbox.py reset`, or when `expires` has passed)")
+    p.add_argument("--role", help="a role of scope.yml: its keys listed in --fields are the body, its `token: ${VAR}` names the stored token")
+    p.add_argument("--path", metavar="PATH", help="the login route, such as /api/users/login")
+    p.add_argument("--fields", metavar="A,B", help="the role's keys to send as JSON fields, such as email,password")
+    p.add_argument("--token-field", metavar="KEY", help="the answer's JSON key that holds the token (default token; a dotted path such as data.token)")
+    p.add_argument("--scheme", metavar="WORD", help="the word before the token in the Authorization header of every tool (default Bearer; JWT for some frameworks)")
+    p.add_argument("--target", metavar="URL", help="an http(s) origin: a port of the run's sandbox, or a host the guard allows (a login is a write: approval decides there)")
+    p.add_argument("--service", help="a service of the run's sandbox (with --port)")
+    p.add_argument("--port", type=int, help="the service's container port, as sandbox.py ports lists it (with --service)")
+    p.add_argument("--flow", metavar="FLOW", help="the flow whose human approval lets a production target run (`qa_guard.py approve grant --flow`)")
     p.add_argument("--dry-run", action="store_true", help="print the guard command as JSON and create nothing")
 
     p = command("har2openapi", "an OpenAPI draft from a HAR file, with no examples or headers", cmd_har2openapi)

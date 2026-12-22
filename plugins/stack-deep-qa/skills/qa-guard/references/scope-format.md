@@ -79,6 +79,10 @@ roles:
     secret: ${QA_ADMIN_PASSWORD}
   - name: api-user
     token: ${QA_USER_TOKEN}
+  - name: alice
+    email: ${QA_ALICE_EMAIL}
+    password: ${QA_ALICE_PASSWORD}
+    token: ${QA_ALICE_TOKEN}
 ```
 
 ## Keys
@@ -95,6 +99,8 @@ roles:
 
 A role may carry `token: ${VAR}`, a bearer token that `mcp_cmd.py` and `mcp_probe.py` present to an http MCP target with `--role NAME` (the value is read from the environment of the process that runs the
 command and is never a word of a command line, host or container; [mcp-qa](../../mcp-qa/SKILL.md)). The server's own OAuth flow is not reached: the token is one the human obtained.
+
+A role may carry any other keys as `${VAR}` references (`email`, `password`, `otp`): the scope format does not interpret them. `api_cmd.py login --fields email,password` sends the keys it is told to as a JSON login body, and the token the app answers with is stored for the variable the role's `token:` names, when the environment does not set it ([api-qa](../../api-qa/SKILL.md)).
 
 Credentials are never literal values: a role value that is not `${NAME}` makes the scope invalid.
 `scope show` prints the references, never the values they resolve to.

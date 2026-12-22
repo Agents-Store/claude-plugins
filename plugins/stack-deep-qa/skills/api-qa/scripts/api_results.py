@@ -871,22 +871,48 @@ def _hurl_source(folder: Path, run_root: Path, name: str) -> Optional[str]:
         return None
 
 
-def _stored_body(folder: Path, name: object) -> str:
-    """A masked excerpt (`EVIDENCE_TEXT` characters) of the response body that Hurl stored under `folder`, or "" when it names
-    no regular file inside `folder` (an absolute name, a `..`, a link and a missing file are all ignored)."""
+def _stored_bytes(folder: Path, name: object, limit: int) -> Optional[bytes]:
+    """The first `limit` bytes of the response body that Hurl stored under `folder`, or None when `name` names no regular file inside
+    `folder` (an absolute name, a `..`, a link and a missing file are all refused)."""
     if not isinstance(name, str) or not name or len(name) > 300 or name.startswith("/") or ".." in name.split("/") \
             or _has_control(name):
-        return ""
+        return None
     handle = _open_regular(Path(folder) / name)
     if handle is None:
-        return ""
+        return None
     with handle:
-        data = handle.read(EVIDENCE_TEXT * 4)
+        data = handle.read(limit)
     try:
         inside = (Path(folder) / name).resolve().relative_to(Path(folder).resolve())
     except ValueError:
-        return ""
-    return _content_text(data.decode("utf-8", "replace")) if inside.parts else ""
+        return None
+    return data if inside.parts else None
+
+
+def _stored_body(folder: Path, name: object) -> str:
+    """A masked excerpt (`EVIDENCE_TEXT` characters) of the response body that Hurl stored under `folder`, or "" when it names
+    no regular file inside `folder` (an absolute name, a `..`, a link and a missing file are all ignored)."""
+    data = _stored_bytes(folder, name, EVIDENCE_TEXT * 4)
+    return "" if data is None else _content_text(data.decode("utf-8", "replace"))
+
+
+def _last_response(folder: Path) -> Optional[Dict[str, Any]]:
+    """The response object of the last request of a Hurl run folder (`report.json`) that has a status, or None (no report, an unreadable
+    one, or no response: a refused connection)."""
+    path = Path(folder) / "report.json"
+    if not _regular(path):
+        return None
+    try:
+        document = read_bounded_json(path, LIMITS["hurl_bytes"], LIMITS["depth"])
+    except (ValueError, OSError, RecursionError):
+        return None
+    for result in reversed(_list(document)[:LIMITS["hurl_files"]]):
+        for entry in reversed(_list(_dict(result).get("entries"))[:LIMITS["hurl_entries"]]):
+            calls = _list(_dict(entry).get("calls"))
+            response = _dict(_dict(calls[-1]).get("response")) if calls else {}
+            if _status(response.get("status")) is not None:
+                return response
+    return None
 
 
 def hurl_response(folder: Path) -> Dict[str, Any]:
@@ -894,22 +920,24 @@ def hurl_response(folder: Path) -> Dict[str, Any]:
     the response status, and a masked excerpt of at most `EVIDENCE_TEXT` characters of the body. `status` is None when the
     report is missing, unreadable or holds no response (a refused connection), and the excerpt is then empty. The excerpt is
     scrubbed of the project's secret values, so call this inside `secrets_scrub.active(root)`."""
-    nothing: Dict[str, Any] = {"status": None, "excerpt": ""}
-    path = Path(folder) / "report.json"
-    if not _regular(path):
-        return nothing
-    try:
-        document = read_bounded_json(path, LIMITS["hurl_bytes"], LIMITS["depth"])
-    except (ValueError, OSError, RecursionError):
-        return nothing
-    for result in reversed(_list(document)[:LIMITS["hurl_files"]]):
-        for entry in reversed(_list(_dict(result).get("entries"))[:LIMITS["hurl_entries"]]):
-            calls = _list(_dict(entry).get("calls"))
-            response = _dict(_dict(calls[-1]).get("response")) if calls else {}
-            status = _status(response.get("status"))
-            if status is not None:
-                return {"status": status, "excerpt": _stored_body(folder, response.get("body"))}
-    return nothing
+    response = _last_response(folder)
+    if response is None:
+        return {"status": None, "excerpt": ""}
+    return {"status": _status(response.get("status")), "excerpt": _stored_body(folder, response.get("body"))}
+
+
+LOGIN_BODY_BYTES = 256 * 1024
+
+
+def hurl_answer(folder: Path) -> Dict[str, Any]:
+    """`{"status": int or None, "body": text}` for the last request of a Hurl run folder: the status and the RAW stored response body (at most
+    `LOGIN_BODY_BYTES`, never masked). Only `api_cmd.py login` calls it, to read the token the app answered with before the folder is scrubbed;
+    the caller keeps nothing of the body but the token it validates, and prints nothing of it."""
+    response = _last_response(folder)
+    if response is None:
+        return {"status": None, "body": ""}
+    data = _stored_bytes(folder, response.get("body"), LOGIN_BODY_BYTES)
+    return {"status": _status(response.get("status")), "body": "" if data is None else data.decode("utf-8", "replace")}
 
 
 # ---------------------------------------------------------------- invocation.json
