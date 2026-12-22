@@ -1130,6 +1130,18 @@ class ExecJson(RemoteBase):
             self.assertNotIn("hunter2hunter2", done.stdout, (index, done.stdout))
             self.assertTrue(done.stdout.endswith("\n" + tail), (index, done.stdout))
 
+    def test_a_continued_line_outside_a_bracket_counts_its_own_openers_under_exec(self):
+        for index, (document, secret) in enumerate((
+                ('token=\\\n"api_keys": [\n  "k2k2k2k2"\n]\nplain\n', "k2k2k2k2"),
+                ("TOKEN=\\\n'secret': {\n  \"pw\": \"hunter2hunter2\"\n}\nplain\n", "hunter2hunter2"),
+                ("api_keys: [\n  \"a\"\n]\\\nsecret = {\n  pw: hunter2hunter2\n}\nplain\n", "hunter2hunter2"),
+                ('api_keys: [\n]\\\napi_keys: [\n  "k2k2k2k2"\n]\nplain\n', "k2k2k2k2"))):
+            (self.home / "probe.txt").write_text(document)
+            done = self.exec_("cat", str(self.home / "probe.txt"))
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertNotIn(secret, done.stdout, (index, done.stdout))
+            self.assertTrue(done.stdout.endswith("\nplain\n"), (index, done.stdout))
+
     def test_a_known_number_inside_a_secret_named_array_keeps_the_array_open_under_exec(self):               # re-review of T5, M-A
         state.init_state(self.root)
         (self.root / ".deep-qa/scope.yml").write_text(SCOPE + "roles:\n  - name: admin\n    username: ${DEMO_ROLE_USER}\n    secret: ${DEMO_ROLE_SECRET}\n")

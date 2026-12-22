@@ -704,6 +704,7 @@ MAX_OPEN_BRACKETS = 4096
 _QUOTE_LEVELS = {"'": 2, '"': 3}                # a stack entry that is no bracket: the quote that a hidden text line left open (`mask_text` carries such a quote across lines too)
 _QUOTE_OF_LEVEL = {2: "'", 3: '"'}
 _CONTINUED = 4                                  # a stack entry that is no bracket: the line before ended in a backslash, so the next line is hidden (see `_hide_text_line`)
+_HIDE_REST = 5                                  # the only entry of the stack: every line that follows is hidden whole, and nothing of it is counted (see `_hide_continued`)
 
 
 def _push(stack: List[bool], inside: bool) -> None:
@@ -774,13 +775,17 @@ def _mask_json_line(body: str, tokens: Sequence[Tuple[int, int, int]], stack: Li
 
 
 def _hide_continued(body: str, stack: List[bool]) -> str:
-    """The line after a line that ended in a backslash (the `_CONTINUED` entry is already off `stack`): `mask_text` hides it as part of the value before it. Inside a secret-named bracket it is a hidden text line like any
-    other; outside one, nothing of it is printed but its indent and `***`, none of its brackets or quotes count (the base reads the whole line as the end of a value), and a backslash at its end hides the next line too."""
-    if stack and stack[-1]:
-        return _hide_text_line(body, stack)
-    if _continues(body):
-        _push(stack, _CONTINUED)                    # type: ignore[arg-type]
-    return body[:len(body) - len(body.lstrip())] + MASK
+    """The line after a line that ended in a backslash (the `_CONTINUED` entry is already off `stack`): `mask_text` hides it as part of the value before it, and then reads it like any other line: its value ends
+    at a quote or a bracket, and what follows there may open an entry of its own (`token=\\` then `"api_keys": [`). So it is a hidden text line, in a secret-named bracket or outside one: nothing of it is printed but
+    its indent, `***` and its brackets, every `{` and `[` of it opens a level, and a backslash at its end hides the next line too (`_hide_text_line`). It hides more than the text masker does, which is the safe side.
+    A quote that such a line leaves open outside every bracket cannot be read the way `mask_text` reads it: whether the base takes it as inside an entry that the line opens depends on how the base split the value from
+    the rest, and a quote carried the wrong way changes which later quote closes it. So the output that follows is hidden whole: the stack becomes the one entry `_HIDE_REST`, and every later line is `***` with its
+    indent (`mask_text_structured`)."""
+    outside = not stack
+    hidden = _hide_text_line(body, stack)
+    if outside and stack and stack[-1] in _QUOTE_OF_LEVEL:
+        stack[:] = [_HIDE_REST]                     # type: ignore[list-item]
+    return hidden
 
 
 def mask_text_structured(text: str, state: Optional[List[bool]] = None) -> str:
@@ -796,6 +801,9 @@ def mask_text_structured(text: str, state: Optional[List[bool]] = None) -> str:
     last = len(pieces) - 1
     for index, line in enumerate(pieces):
         body = line[:-1] if line.endswith("\r") else line
+        if stack and stack[0] == _HIDE_REST:                                  # a quote was left open where the base's reading is unknown: nothing that follows is printed
+            parts.append(body[:len(body) - len(body.lstrip())] + MASK + line[len(body):] if body.strip() else line)
+            continue
         tokens = _json_tokens(body)
         strings = tokens is not None and any(kind == _STRING for _start, _end, kind in tokens)
         if block and strings:

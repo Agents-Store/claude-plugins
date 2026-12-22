@@ -578,6 +578,53 @@ class StructuredMode(unittest.TestCase):
             self.assertNotIn("hunter2hunter2", whole, name)
             self.assertTrue(whole.endswith("\n" + want), (name, whole))
 
+    CONTINUED_OPENERS = (                                                                                  # fix round 1 of T5b: the continued line opens an entry of its own
+        ("token=\\", '"api_keys": [', '  "k2k2k2k2"', "]"),
+        ("TOKEN=\\", "'secret': {", '  "pw": "hunter2hunter2"', "}"),
+        ("api_keys: [", '  "a"', "]\\", "secret = {", "  pw: hunter2hunter2", "}"),
+        ("api_keys: [", "]\\", "api_keys: [", '  "k2k2k2k2"', "]"),
+        ("api_keys: [", "]\\", "'tokens': [", '  "k2k2k2k2"', "]"),
+        ("api_keys: [", "]\\", '"secret": {', '  "pw": "k2k2k2k2"', "}"),
+        ("api_keys: [", "]\\", '"k": "v", "api_keys": [', '  "k2k2k2k2"', "]"),
+        ("api_keys: [", "] // c \\", '"api_keys": [', '  "k2k2k2k2"', "]"),
+        ("api_keys: [", "x ]\\", '"api_keys": [', '  "k2k2k2k2"', "]"),
+        ("api_keys: [ x ]\\", "tokens: [", "  k2k2k2k2", "]"),
+    )
+
+    @staticmethod
+    def per_call(lines, per, ending="\n"):
+        """Several lines per call with one shared `state`: how a pipe may cut the output."""
+        state, out = [], []
+        for start in range(0, len(lines), per):
+            chunk = ending.join(lines[start:start + per]) + ending
+            out.append(mask_text_structured(chunk, state))
+        return "".join(out)
+
+    def test_a_continued_line_outside_a_bracket_counts_its_own_openers(self):
+        for lines in self.CONTINUED_OPENERS:
+            for ending in ("\n", "\r\n"):
+                text = ending.join(lines)
+                for how, shown in (("whole", mask_text_structured(text)), ("1", self.per_call(lines, 1, ending)),
+                                   ("2", self.per_call(lines, 2, ending)), ("3", self.per_call(lines, 3, ending))):
+                    for leaked in ("k2k2k2k2", "hunter2hunter2"):
+                        self.assertNotIn(leaked, shown, (lines, ending, how, shown))
+            shown, state = self.piecewise("\n".join(lines) + "\nafter: plain line\n{\"x\": \"plain\"}")
+            self.assertTrue(shown.endswith('\nafter: plain line\n{"x": "plain"}\n'), (lines, shown))     # the entry closes: what follows prints
+            self.assertEqual(state, [], lines)
+
+    CONTINUED_QUOTES = (                                                                                   # the differential of fix round 1: a quote left open on a continued line outside an entry
+        ["'tokens': [ x", "after: plain", "}\\", "  it's here", '"secret": {', "  it's here", '], {"a": "k8k8k8k8"}', "[1, 2]", "[1, 2] k8k8k8k8"],
+        ["TOKEN=\\", 'secret = [ "', 'secret = [ " here', "plain", "  x \\", "} y", "x ] z", "} k8k8k8k8", 'secret = [ "'],
+        ["token=\\", "  it's here", "password: (", "}\\", "tokens: [ it's", "token: abc\\", "} k8k8k8k8", "#fff k8k8k8k8"],
+    )
+
+    def test_a_quote_left_open_on_a_continued_line_outside_an_entry_hides_the_rest(self):                   # the base may or may not read it as inside an entry: the safe side is to hide what follows
+        for lines in self.CONTINUED_QUOTES:
+            for ending in ("\n", "\r\n"):
+                for how, shown in (("whole", mask_text_structured(ending.join(lines))), ("1", self.per_call(lines, 1, ending)),
+                                   ("2", self.per_call(lines, 2, ending)), ("3", self.per_call(lines, 3, ending))):
+                    self.assertNotIn("k8k8k8k8", shown, (lines, ending, how, shown))
+
     def test_a_json_line_that_closes_the_entry_keeps_no_string_after_the_closer(self):                   # the text masker hides the rest of the closing line
         out, state = self.piecewise('api_keys: [\n  "a"\n], {"x": "k3k3k3k3", "n": 5}\n{"y": "plain"}')
         self.assertEqual((out, state), ('api_keys: ***\n  "***"\n], {"***": "***", "***": 5}\n{"y": "plain"}\n', []))        # keys too, a number stays
@@ -690,7 +737,9 @@ class StructuredMode(unittest.TestCase):
                   "token: [\n" + "  /* [ */ } \" ]\n" * (size // 16), "token: [\n" + "  ] \"x\"\n" * (size // 9))
         opener_quotes = ("token: [ it's\n" + "  x ]\n" * (size // 7), "token: [ \"\n" + "  \"a\" ]\n" * (size // 10), "token: [ // don't\n" * (size // 18), "secret = { \"\n" * (size // 14),
                          "token: [ it's\n" + "  y }\n  \"k2k2k2k2\"\n" * (size // 22), "token: [ x ]\\\n" * (size // 14), "token: [\n" + "  ]\\\n" * (size // 5), "token: [\n]\\\n" + "  a \\\n" * (size // 6),
-                         "token: [ it's \\\n" * (size // 16), "x: 1\n" + "token: abc\\\n" * (size // 13), "token: [\n" + "  a \\\n" * (size // 6))
+                         "token: [ it's \\\n" * (size // 16), "x: 1\n" + "token: abc\\\n" * (size // 13), "token: [\n" + "  a \\\n" * (size // 6),
+                         "token=\\\n'k': {\n" * (size // 15), "token: [\n]\\\ntoken: [\n" * (size // 20), "token=\\\n" + "[[[[[[[[\n" * (size // 9), "token: [ x ]\\\n  [ it's \\\n" * (size // 22),
+                         "token=\\\n\"api_keys\": [\n  \"k2k2k2k2\"\n]\\\n" * (size // 30))                          # fix round 1 of T5b: a continued line that opens an entry
         for text in shapes + opener_quotes:
             start = time.process_time()
             mask_text_structured(text)
