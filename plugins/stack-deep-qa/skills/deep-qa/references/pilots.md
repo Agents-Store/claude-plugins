@@ -13,13 +13,13 @@ What a pilot produces stays in the pilot project's `.deep-qa/` on this machine (
 5. **The surfaces.** The surfaces of the plan run on the lease, in the remote run (web, API, MCP, CLI, Telegram without live Telegram, mobile where the lease carries it), each through `remote.py exec` under the guard and the budgets of [modes](modes.md); `--with-secrets` is still needed for a command that reads the values from its own environment (a scope role such as `${QA_ADMIN_PASSWORD}`, a test client), and not for `sandbox.py` once `up` was given `--env-file {SECRETS}`; the findings and the report are written there, in the remote run's folder.
 6. **Production: observe only.** A black-box pass of the production domain at the class `observe`: reads and public pages, no write, no scan.
 7. **Audit on the lease.** Run `pilot.py audit` on the lease through `remote.py exec` (the form below), read its JSON, and fix what it names before anything is pulled.
-8. **Pull.** `remote.py pull` brings the remote run back into `.deep-qa/remote/$LEASE/runs/$REMOTE_RUN/` of the pilot project. Read its summary: `left_out` and `skipped` say what did not come back. A failing `pull` is fixed and repeated **before** the delete.
+8. **Pull.** `remote.py pull --numbered` brings the remote run back into `.deep-qa/remote/$LEASE/runs/$REMOTE_RUN/` of the pilot project (the first copy; a later one is `$REMOTE_RUN.2`, `$REMOTE_RUN.3`, ...). It is `--numbered` because a long run is copied while it goes on from the controller's own loop (`/loop 30m` running the same pull, [remote](remote.md)) and a plain pull of a run that already has a copy exits 2; a run with no periodic copy gets the first copy under the plain name either way. A pull that is repeated after a failure is `--numbered` too. Read its summary: `left_out` and `skipped` say what did not come back, and the folder the summary names (`dir`) is the one it wrote. `$PULLED` below is that folder, the newest complete copy when the pull exited 0; a copy that holds `incomplete.json` is refused by the readers. A failing `pull` is fixed and repeated **before** the delete.
 9. **Compare.** On the pulled folder: match the findings with the owner's own reports and notes, which the owner keeps in a folder of Markdown files. `compare` reads that folder, changes nothing in it and writes `compare.json` at the top of the pulled run's folder.
 10. **Calibrate.** On the pulled folder (`--dir`): write the run's rate, backoff, stage-time and budget record.
 11. **Audit.** On the pulled folder (`--dir`): check the ledger and the scope again, now locally, on what came back.
 12. **Delete.** Delete is the controller's own step and comes last, after the audit. Run `lease.py sweep` once for each lease kind used (the default kind, and `--kind namespace-macos` for a Namespace Mac), and expect none of the run's machines. Both `lease.py delete` and `lease.py sweep` take `--root "$PILOT"`, so that they find the pilot project's lease records and not those of the current directory.
 
-The commands, in order of use (`$PILOT` is the pilot project; `$LEASE` is the id `lease.py` prints; `$REMOTE_RUN` is the `run_id` that the `new-run` line prints (set the variable to its output), and the pulled run keeps it; `$ANSWER` is the owner's answer to the scope menu; `$BASELINE` is the owner's folder of notes):
+The commands, in order of use (`$PILOT` is the pilot project; `$LEASE` is the id `lease.py` prints; `$REMOTE_RUN` is the `run_id` that the `new-run` line prints (set the variable to its output), and the pulled run keeps it; `$ANSWER` is the owner's answer to the scope menu; `$BASELINE` is the owner's folder of notes; `$PULLED` is `$PILOT/` and the `dir` that the last `pull` summary names, the folder the three readers below take):
 
 ```bash
 python3 "${CLAUDE_SKILL_DIR}/scripts/pilot_env.py" --root "$PILOT" --compose "$PILOT/.deep-qa/env/compose.yml"
@@ -32,10 +32,10 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/remote.py" --root "$PILOT" exec --lease "$L
 python3 "${CLAUDE_SKILL_DIR}/scripts/remote.py" --root "$PILOT" exec --lease "$LEASE" -- python3 {PLUGIN}/skills/deep-qa/scripts/sandbox.py up --run "$REMOTE_RUN" --compose .deep-qa/env/compose.yml --env-file {SECRETS} --pin app:3000=38080
 python3 "${CLAUDE_SKILL_DIR}/scripts/remote.py" --root "$PILOT" exec --lease "$LEASE" -- python3 {PLUGIN}/skills/deep-qa/scripts/sandbox.py seed --run "$REMOTE_RUN" --service app --file .deep-qa/env/seed.sh
 python3 "${CLAUDE_SKILL_DIR}/scripts/remote.py" --root "$PILOT" exec --lease "$LEASE" -- python3 {PLUGIN}/skills/deep-qa/scripts/pilot.py audit --run "$REMOTE_RUN"
-python3 "${CLAUDE_SKILL_DIR}/scripts/remote.py" --root "$PILOT" pull --lease "$LEASE" --run "$REMOTE_RUN"
-python3 "${CLAUDE_SKILL_DIR}/scripts/pilot.py" --root "$PILOT" compare --findings "$PILOT/.deep-qa/remote/$LEASE/runs/$REMOTE_RUN/findings.jsonl" --baseline "$BASELINE"
-python3 "${CLAUDE_SKILL_DIR}/scripts/pilot.py" --root "$PILOT" calibrate --run "$REMOTE_RUN" --dir "$PILOT/.deep-qa/remote/$LEASE/runs/$REMOTE_RUN"
-python3 "${CLAUDE_SKILL_DIR}/scripts/pilot.py" --root "$PILOT" audit --run "$REMOTE_RUN" --dir "$PILOT/.deep-qa/remote/$LEASE/runs/$REMOTE_RUN"
+python3 "${CLAUDE_SKILL_DIR}/scripts/remote.py" --root "$PILOT" pull --lease "$LEASE" --run "$REMOTE_RUN" --numbered
+python3 "${CLAUDE_SKILL_DIR}/scripts/pilot.py" --root "$PILOT" compare --findings "$PULLED/findings.jsonl" --baseline "$BASELINE"
+python3 "${CLAUDE_SKILL_DIR}/scripts/pilot.py" --root "$PILOT" calibrate --run "$REMOTE_RUN" --dir "$PULLED"
+python3 "${CLAUDE_SKILL_DIR}/scripts/pilot.py" --root "$PILOT" audit --run "$REMOTE_RUN" --dir "$PULLED"
 python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" --root "$PILOT" delete --lease "$LEASE"
 python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" --root "$PILOT" sweep
 python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" --root "$PILOT" sweep --kind namespace-macos

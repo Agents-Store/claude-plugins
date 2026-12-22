@@ -23,7 +23,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/remote.py" exec --lease "$LEASE" --timeout 
 python3 "${CLAUDE_SKILL_DIR}/scripts/remote.py" put --lease "$LEASE" --file api/openapi.json --to openapi.json
 python3 "${CLAUDE_SKILL_DIR}/scripts/remote.py" get --lease "$LEASE" --path ".deep-qa/runs/$REMOTE_RUN/api/served.json" --out served.json
 python3 "${CLAUDE_SKILL_DIR}/scripts/remote.py" status --lease "$LEASE"
-python3 "${CLAUDE_SKILL_DIR}/scripts/remote.py" pull --lease "$LEASE" --run "$REMOTE_RUN"
+python3 "${CLAUDE_SKILL_DIR}/scripts/remote.py" pull --lease "$LEASE" --run "$REMOTE_RUN" --numbered
 ```
 
 Every subcommand takes `--lease ID` and refuses a lease that is not in this project's lease records (exit 2), is not a Docker host (exit 2), is deleted (exit 4) or is past its deadline (exit 4). Nothing is started for a lease that is refused.

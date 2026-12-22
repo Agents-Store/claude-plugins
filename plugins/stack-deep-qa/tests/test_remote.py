@@ -2108,11 +2108,44 @@ class NumberedPullDocs(unittest.TestCase):
             self.assertIn("--numbered", line)                                                              # after the loop, a plain pull would exit 2
         self.assertIn("already exists", section)
 
+    def pull_lines(self, section):
+        return [line for line in section.splitlines() if "remote.py\"" in line and " pull " in line and "--lease" in line]
+
+    def test_the_orchestrators_rs5_pulls_numbered_and_says_how_to_find_the_copy(self):
+        text = (PLUGIN / "skills/deep-qa/SKILL.md").read_text(encoding="utf-8")
+        section = text[text.index("### RS5."):text.index("### RS6.")]
+        flat = " ".join(section.split())
+        commands = self.pull_lines(section)
+        self.assertTrue(commands)
+        for line in commands:
+            self.assertIn("--numbered", line)                                                              # after the loop's first copy a plain pull exits 2
+        for words in ("/loop 30m", "exits 2", "a pull that is repeated after a failure is `--numbered` too", "the folder the summary names (`dir`)", "plain `pull`", "[remote](references/remote.md)"):
+            self.assertIn(words, flat)
+
+    def test_the_pilot_protocol_pulls_numbered_and_reads_the_copy_its_summary_names(self):
+        text = (PLUGIN / "skills/deep-qa/references/pilots.md").read_text(encoding="utf-8")
+        flat = " ".join(text.split())
+        step = flat[flat.index("**Pull.**"):flat.index("**Compare.**")]
+        for words in ("--numbered", "A pull that is repeated after a failure is `--numbered` too", "the folder the summary names (`dir`)", "`$PULLED`", "newest complete copy", "no periodic copy"):
+            self.assertIn(words, step)
+        block = text.split("```bash\n", 1)[1].split("```", 1)[0]
+        commands = self.pull_lines(block)
+        self.assertEqual(len(commands), 1)
+        self.assertIn("--numbered", commands[0])
+        readers = [line for line in block.splitlines() if "pilot.py\" --root" in line]
+        self.assertEqual(len(readers), 3)                                                                  # compare, calibrate and audit read the copy the summary names, never the first one
+        for line in readers:
+            self.assertIn('"$PULLED', line)
+            self.assertNotIn("runs/$REMOTE_RUN", line)
+        self.assertIn("`$PULLED` is", flat)
+
     def test_the_reference_says_what_the_last_pull_is_and_what_the_age_is(self):
         text = (PLUGIN / "skills/deep-qa/references/remote.md").read_text(encoding="utf-8")
         for words in ("The last pull of such a run is `--numbered` too", "does not let this pull be skipped", "`earlier_incomplete`", "refuse (exit 2) a copy that holds `incomplete.json`"):
             self.assertIn(words, text)
         self.assertNotIn("can skip the next one", text)
+        for line in self.pull_lines(text.split("```bash\n", 1)[1].split("```", 1)[0]):               # the sequence of commands at the top: its pull is the final one
+            self.assertIn("--numbered", line)
 
 
 if __name__ == "__main__":

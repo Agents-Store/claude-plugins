@@ -976,7 +976,7 @@ class ProtocolTests(unittest.TestCase):
         self.assertLess(text.index("`state.py new-run`"), text.index("only then the stack is brought up"))
         for line in block.splitlines():
             if "pilot.py\" --root" in line:                                                    # what runs after the pull reads the pulled folder, never a local run that does not exist
-                self.assertIn(".deep-qa/remote/$LEASE/runs/$REMOTE_RUN", line)
+                self.assertIn('"$PULLED', line)                                                    # the folder the pull summary names: the newest copy, not the first
                 self.assertNotIn("$RUN\"", line.replace("$REMOTE_RUN\"", ""))
         self.assertIn("references/pilots.md", (DEEPQA.parent / "SKILL.md").read_text(encoding="utf-8"))
 
