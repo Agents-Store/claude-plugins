@@ -810,6 +810,17 @@ class AnswerTally(Base):
             got = api_results.replay_verdict(share(0, 0), failed)
             self.assertEqual(got, {"verdict": "inconclusive: no answer recorded", "counts_as_attempt": False, "failure_recorded": failed})
 
+    def test_coverage_is_reduced_from_exactly_ten_percent_of_429_and_when_nothing_was_answered(self):
+        def share(limited, total):
+            return {"total": total, "rate_limited": limited, "rate_limited_share": round(limited / total, 4) if total else None}
+        self.assertEqual(api_results.coverage_of(share(1, 10)), "reduced")              # exactly 10 % is the line
+        self.assertEqual(api_results.coverage_of(share(999, 10000)), "full")            # 9.99 % is not
+        self.assertEqual(api_results.coverage_of(share(1, 4)), "reduced")               # exactly 25 % (the replay's line) is far past it
+        self.assertEqual(api_results.coverage_of(share(0, 10)), "full")
+        self.assertEqual(api_results.coverage_of(share(0, 0)), "reduced")               # no answer recorded: nothing says the passes were real
+        self.assertEqual(api_results.replay_verdict(share(999, 10000), False)["verdict"], "not reproduced")   # between the two lines a replay still counts
+        self.assertEqual(api_results.replay_verdict(share(1, 10), False)["verdict"], "not reproduced")
+
     def http_5xx(self, out):
         return {c["route"]: c for c in out["candidates"] if c["oracle"] == "http-5xx"}
 
@@ -873,9 +884,12 @@ class AnswerTally(Base):
         self.assertEqual(out["declared_5xx"], 0)
         self.assertTrue(found)
         self.assertTrue(all(c["severity"] == "high" for c in found.values()), found)
+        spec = json.loads(document)
+        export = spec["paths"]["/notes/{id}/export"]["get"]["responses"]
+        self.assertIn("501", export)                                                 # the fixture declares it: without it this half tests nothing
+        export["404"] = export.pop("501")
         d = self.folder({"events.ndjson": (FIX / "schemathesis/events-rate-limited.ndjson").read_text(),
-                         "openapi.json": document.replace('"501"', '"404"', 1) if '"501"' in document else document},
-                        tool="schemathesis2")
+                         "openapi.json": json.dumps(spec)}, tool="schemathesis2")
         again = api_results.candidates("schemathesis", d, run_dir=self.run_dir)
         self.assertEqual(again["declared_5xx"], 0)                                   # 501 no longer listed: a high candidate again
         export = self.http_5xx(again)["GET /notes/{id}/export"]

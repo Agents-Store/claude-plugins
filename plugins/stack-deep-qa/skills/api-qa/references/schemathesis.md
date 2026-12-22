@@ -127,7 +127,9 @@ in the line it prints:
   before any response) is `inconclusive: no answer recorded` and no attempt either: it tested nothing. Below 25 % the verdict is `reproduced` or `not reproduced` and the attempt counts.
 - **Checks nobody reads.** A failed check that has no oracle in the table (`content_type_conformance`, say) used to vanish. It is
   now counted by name in `unmapped_checks` (`{"content_type_conformance": 1}`), added to `skipped`, and never becomes a candidate:
-  say in the report that the run reported a failure the reader cannot judge.
+  say in the report that the run reported a failure the reader cannot judge. `unmapped_checks` counts **occurrences** (a check that
+  failed on ten cases is 10); `declared_5xx` below counts **distinct** route and status pairs (ten failures of one declared 501 are 1).
+  The two numbers are not comparable, and the report names which is which.
 - **Declared 5xx.** A `not_a_server_error` failure whose status the run's OpenAPI document lists for that operation (`501`, or
   `5XX`; `default` declares nothing) is the contract, not a bug: it is no candidate and is counted in `declared_5xx` (distinct
   route and status pairs). The reader takes the document from `openapi.json` in the tool folder. `api_cmd.py schemathesis` copies a

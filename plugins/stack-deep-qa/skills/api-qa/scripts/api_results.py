@@ -531,7 +531,7 @@ def replay_verdict(answers: Dict[str, Any], failed: bool) -> Dict[str, Any]:
     share = answers.get("rate_limited_share")
     if share is None:
         return {"verdict": "inconclusive: no answer recorded", "counts_as_attempt": False, "failure_recorded": failed}
-    if share is not None and share >= INCONCLUSIVE_SHARE:
+    if share >= INCONCLUSIVE_SHARE:
         return {"verdict": "inconclusive: rate limited", "counts_as_attempt": False, "failure_recorded": failed}
     return {"verdict": "reproduced" if failed else "not reproduced", "counts_as_attempt": True, "failure_recorded": failed}
 
