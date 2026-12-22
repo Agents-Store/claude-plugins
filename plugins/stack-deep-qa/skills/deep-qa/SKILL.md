@@ -50,7 +50,7 @@ check, reading code. Any step that needs the network names `qa_guard.py check` o
 python3 "${CLAUDE_SKILL_DIR}/scripts/doctor.py" --save --format text
 ```
 
-It also checks Docker Compose (2.24.4 or newer, for the sandbox), `uv` (the Python scanners and mitmproxy
+(`--json` is the same as `--format json`, the default; with `--format text` it is exit 2.) It also checks Docker Compose (2.24.4 or newer, for the sandbox), `uv` (the Python scanners and mitmproxy
 install through it; Schemathesis does not need it), Node (22.12 or newer, 24 recommended) and which pinned tools `provision.py` has installed. Two rows name what a fresh Docker host or a small machine lacks: `browser_libs` (`ldd` on the installed Chromium names any shared library it cannot find) and `cpu_features` (when CATS is in the plan, a CPU without AVX2, BMI1, BMI2 or FMA, which CATS needs; "not applicable" off x86). Tell
 the human what cannot be checked from this machine and why (no emulator backend, no Mac, no Docker, a surface
 skill that is not installed, a tool that is not provisioned yet). Whatever cannot run becomes a skipped task with its reason
@@ -179,7 +179,7 @@ python3 "${CLAUDE_SKILL_DIR}/../mobile-qa/scripts/build_app.py" build-ios-simula
 
    For a `telegram` task the sandbox is where the record-mode relay joins the bot's Compose project: `tg_relay.py up --mode record`, then `sandbox.py up` with the override file it wrote, then `tg_relay.py attach`
    (the commands are in [telegram-qa](../telegram-qa/SKILL.md), layer 2; the relay is the one container with a route out, and it forwards test paths only). For an `mcp` task with a stdio target the sandbox is not needed:
-   `mcp_cmd.py up` starts the server behind the stdio bridge in the target runner (step 7a); an `http` target is the sandbox's published port.
+   `mcp_cmd.py up` starts the server behind the stdio bridge in the target runner (step 7a); an `http` target is a port of the run's sandbox.
 
 6. **Model and exploration.** Fill the app model from the source, then let the explorers map the surfaces and write
    flows ([app-model](references/app-model.md)). For an Android app the model also takes the manifest (`import-android-manifest`, the merged one of a build when there is one) and each screen's view hierarchy; its

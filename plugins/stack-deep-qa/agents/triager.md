@@ -65,7 +65,8 @@ python3 "$SKILLS/security-qa/scripts/static_import.py" --root "$ROOT" candidates
    the triage reference says: follow the value for `sast`, ask whether the package is loaded for `sca`, whether the file
    is used for `iac`, whether the value looks issued for `secrets`.
 3. Decide `accept` (real and shipped), `known` (real and the team already tracks it) or `reject` (not real or not shipped),
-   each with a reason of one sentence that names what you checked. Decide every candidate; one bad entry changes nothing.
+   each with a reason of one sentence that names what you checked. Decide every candidate; one bad entry changes nothing. When the scanner's severity is not what the finding is worth (a policy finding
+   it rates `high`), add `"severity": "low"` (or another level) to the entry of an `accept` or `known`: it replaces the scanner's and is recorded as your rating.
 4. Send all decisions at once on standard input. The ids are the candidates' own `SEC-` ids:
 
 ```bash

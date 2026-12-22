@@ -57,7 +57,7 @@ Every importer reads at most 16 MiB of strict UTF-8 JSON, nested at most 64 leve
 |---|---|---|
 | `import-noir FILE` | the JSON of `noir scan -f json` | Noir, in its pinned image |
 | `import-openapi FILE` | an OpenAPI 3 document: `paths` times the eight methods | JSON directly; `.yml` and `.yaml` through the `yq` image |
-| `import-pages DIR` | `app/` and `src/app/` (page and route files, route groups and slots dropped, intercepting and private folders skipped), `pages/` and `src/pages/` (`pages/api` is operations with method `ANY`; `_app`, `_document`, `_error`, `404`, `500` are skipped) | none, plain files; symlinks are not followed |
+| `import-pages DIR` | `app/` and `src/app/` (page and route files, route groups and slots dropped, intercepting and private folders skipped), `pages/` and `src/pages/` (`pages/api` is operations with method `ANY`; `_app`, `_document`, `_error`, `404`, `500` are skipped) | none, plain files; symlinks are not followed. A run that adds and updates nothing prints a warning on standard error that names the folder to use (the parent of an `app/` or `pages/` folder that was passed itself, or the sub-folders of a monorepo that hold one); exit stays 0 |
 | `import-astgrep FILE [--src DIR]` | `ast-grep --json=stream` output of this plugin's three rules | ast-grep, in the `debian-slim` image |
 | `import-android-manifest --file FILE [--package P]` | an `AndroidManifest.xml`: the activities and the facts, see **Android** | none, plain XML (no document type, at most 2 MiB) |
 | `import-hierarchy --file FILE --screen NAME` | a `uiautomator dump`, as the page (and form) of one screen | none, plain XML; `device.py dump --screen NAME` does it in one step |

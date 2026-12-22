@@ -653,6 +653,21 @@ class RoleProbes(tmp.ProbeBase):
             self.assertNotIn(TOKEN, " ".join(argv))
         self.assertEqual(self.candidates(), [])
 
+    def test_the_malformed_token_probe_sends_the_role_scheme_word(self):                              # B5 minor: it was always `Bearer`
+        common.write_login(self.run_dir, "qa-user", {"path": "/login", "fields": ["email"], "token_field": "token", "scheme": "JWT", "service": "shop", "port": 3000})
+        refuse = (3, "", '{"error":"auth_required","exit":3}')
+        self.fake.answer = lambda kind: inspector_reply(tmp.TOOLS_FIXTURE) if kind == "role" else refuse
+        code, summary = self.boundary()
+        self.assertEqual((code, summary["status"]), (0, "pass"), self.err.getvalue())
+        malformed = next(h for k, _u, h in self.fake.seen if k == "malformed")
+        self.assertTrue(malformed[0].startswith("Authorization: JWT qa"), malformed)
+        self.assertNotIn("Bearer", malformed[0])
+        self.fake.seen.clear()
+        common.write_login(self.run_dir, "qa-user", {"path": "/login", "fields": ["email"], "token_field": "token", "service": "shop", "port": 3000})          # no word in the recipe: Bearer, as before
+        code, summary = self.boundary()
+        malformed = next(h for k, _u, h in self.fake.seen if k == "malformed")
+        self.assertTrue(malformed[0].startswith("Authorization: Bearer qa"), malformed)
+
     def test_a_malformed_token_taken_where_none_was_is_still_a_finding_with_a_role(self):
         refuse = (3, "", '{"error":"auth_required","exit":3}')
         self.fake.answer = lambda kind: refuse if kind == "none" else inspector_reply(tmp.TOOLS_FIXTURE)

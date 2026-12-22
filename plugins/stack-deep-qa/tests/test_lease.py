@@ -678,7 +678,8 @@ class Prepare(Base):
         for package in ("libx11-xcb1 libxcb-cursor0 libxdamage1 libxcomposite1 libxcursor1 libxi6 libxtst6 libxkbfile1 libxkbcommon0 "
                         "libxkbcommon-x11-0 libnss3 libpulse0 libasound2t64 libgl1 libegl1 libdbus-1-3 unzip python3-venv").split():
             self.assertRegex(script, r"(?<![\w-])%s(?![\w-])" % re.escape(package))
-        self.assertIn('usermod -aG kvm "$(id -un)"', script)                                      # the ssh user, not a literal login
+        self.assertIn('login="$(id -un)"', script)                                                # the ssh user, not a literal login, read once
+        self.assertIn('usermod -aG kvm "$login"', script)
         self.assertNotIn("ubuntu", script.lower())
         self.assertTrue(os.access(DEEPQA.parent / "assets/lease/prepare-linux.sh", os.X_OK))
         code, out, err = self.prepare()

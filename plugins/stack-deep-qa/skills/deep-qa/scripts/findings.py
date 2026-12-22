@@ -279,7 +279,9 @@ def normalize(raw: Mapping) -> dict:
     if "location" in raw:
         _check_location(raw["location"], problems)
     if text["kind"] == "security" and text["oracle"] not in STATIC_ORACLES and not evidence:
-        problems.append("no exploit, no report: a security finding from a dynamic oracle needs evidence")
+        folder = "evidence/security/ or evidence/dast/" if text["surface"] == "security" else "evidence/%s/" % text["surface"]
+        problems.append("no exploit, no report: a security finding from the oracle %s needs evidence, a file of the run's %s named in `evidence` "
+                        "(only the static oracles of findings.STATIC_ORACLES, read from the code or a listing, need none)" % (text["oracle"], folder))
     if problems:
         raise FindingError(problems)
 
@@ -329,6 +331,27 @@ def from_candidate(candidate: Mapping, *, confidence: str, oracle_level: object,
     raw.update(confidence=confidence, oracle_level=level,
                reproductions={"passed": reproductions, "attempts": attempts})
     return _masked(raw)
+
+
+def rate(raw: Dict[str, Any], *, severity: Optional[str] = None, kind: Optional[str] = None) -> Dict[str, Any]:
+    """`raw` (the fields of a finding taken from a candidate) with the verifier's own `severity` and `kind`, and a step that says so: "Rated by the verifier: severity high, was
+    medium." The importer's rating is a first reading of the tool's output (a policy finding of a scanner lands as high); the verifier who reproduced the finding knows what it is worth.
+    FindingError for a value that is not one of `SEVERITIES` or `KINDS`. A value equal to the candidate's own is no change and adds nothing."""
+    problems = []
+    if severity is not None and severity not in SEVERITIES:
+        problems.append("severity must be one of %s" % ", ".join(SEVERITIES))
+    if kind is not None and kind not in KINDS:
+        problems.append("kind must be one of %s" % ", ".join(KINDS))
+    if problems:
+        raise FindingError(problems)
+    said: List[str] = []
+    for name, value in (("severity", severity), ("kind", kind)):
+        if value is not None and raw.get(name) != value:
+            said.append("%s %s, was %s" % (name, value, raw.get(name)))
+            raw[name] = value
+    if said:
+        raw["steps"] = list(raw.get("steps") or []) + ["Rated by the verifier: %s." % "; ".join(said)]
+    return raw
 
 
 def is_confirmed(f: Mapping) -> bool:
@@ -462,6 +485,7 @@ def find_candidate(run_dir: Path, wanted: str) -> dict:
     except OSError:
         raise ValueError("no candidates/ folder in the run") from None
     matches: List[dict] = []
+    held_by: List[str] = []
     for name in sorted(names):
         try:
             document = read_bounded_json(folder / name, CANDIDATES_BYTES, CANDIDATES_DEPTH)
@@ -469,11 +493,15 @@ def find_candidate(run_dir: Path, wanted: str) -> dict:
             raise ValueError("candidates/%s cannot be read" % name) from None
         items = document.get("candidates") if isinstance(document, dict) else None
         if isinstance(items, list):
-            matches += [c for c in items if isinstance(c, dict) and c.get("id") == wanted]
+            found = [c for c in items if isinstance(c, dict) and c.get("id") == wanted]
+            matches += found
+            held_by += [name] * len(found)
     if not matches:
         raise ValueError("no candidate %s in candidates/*.json" % wanted)
     if len(matches) > 1:
-        raise ValueError("%d candidates carry the id %s" % (len(matches), wanted))
+        same = len({json.dumps(m, sort_keys=True) for m in matches}) == 1
+        raise ValueError("%d candidates carry the id %s: candidates/%s (%s); a copy of a candidates file belongs outside candidates/, and a second `candidates` run merges into its own file "
+                         "(--replace overwrites it)" % (len(matches), wanted, ", candidates/".join(held_by), "identical content" if same else "the content differs"))
     return matches[0]
 
 
@@ -542,6 +570,12 @@ def _candidate_finding(args: argparse.Namespace, run: Path) -> Mapping:
         raise Exit(2, str(exc))
     raw = dict(from_candidate(candidate, confidence=args.confidence, oracle_level=args.oracle_level,
                               reproductions=args.reproductions, attempts=args.attempts))
+    if args.severity is not None or args.kind is not None:
+        for name, allowed in (("severity", SEVERITIES), ("kind", KINDS)):
+            value = getattr(args, name)
+            if value is not None and value not in allowed:
+                raise Exit(2, "--%s is one of %s" % (name, ", ".join(allowed)))
+        rate(raw, severity=args.severity, kind=args.kind)
     if args.reproduced_by is not None:
         if paths.ID_RE.fullmatch(args.reproduced_by) is None:
             raise Exit(2, "--reproduced-by is an oracle id: lower case letters, digits and hyphens, at most 63 characters")
@@ -556,7 +590,7 @@ def cmd_add(args: argparse.Namespace) -> int:
         if args.candidate is not None:
             raw = _candidate_finding(args, run)
         else:
-            stray = [name for name in VERDICT_OPTIONS + ("reproduced_by",) if getattr(args, name) is not None]
+            stray = [name for name in VERDICT_OPTIONS + ("reproduced_by", "severity", "kind") if getattr(args, name) is not None]
             if stray:
                 raise Exit(2, "--%s goes with --candidate only" % stray[0].replace("_", "-"))
             raw = _read_object(args)
@@ -594,6 +628,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--attempts", type=int, metavar="M", help="with --candidate: replays that ran")
     p.add_argument("--confidence", metavar="LEVEL", help="with --candidate: %s" % ", ".join(CONFIDENCES))
     p.add_argument("--oracle-level", metavar="N", help="with --candidate: 1, 2 or 3")
+    p.add_argument("--severity", metavar="LEVEL", help="with --candidate, optional: the verifier's own rating, one of %s; replaces the candidate's and is recorded as a step "
+                   "(\"Rated by the verifier\")" % ", ".join(SEVERITIES))
+    p.add_argument("--kind", metavar="KIND", help="with --candidate, optional: %s; replaces the candidate's, recorded the same way" % ", ".join(KINDS))
     p.add_argument("--reproduced-by", metavar="ORACLE", help="with --candidate, optional: the oracle that reproduced it when it is not the "
                    "candidate's own (dalfox-xss for a ZAP candidate); stored as a step of the finding")
     p.set_defaults(func=cmd_add)

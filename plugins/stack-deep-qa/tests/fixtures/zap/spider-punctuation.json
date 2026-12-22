@@ -1,0 +1,88 @@
+{
+ "@programName": "ZAP",
+ "@version": "2.17.1",
+ "site": [
+  {
+   "@name": "http://shop.example.test",
+   "@host": "shop.example.test",
+   "@port": "80",
+   "@ssl": "false",
+   "alerts": [
+    {
+     "pluginid": "10038",
+     "alert": "Content Security Policy (CSP) Header Not Set",
+     "name": "Content Security Policy (CSP) Header Not Set",
+     "riskcode": "2",
+     "confidence": "3",
+     "cweid": "693",
+     "instances": [
+      {
+       "id": "1",
+       "uri": "http://shop.example.test/docs.",
+       "method": "GET",
+       "param": "",
+       "attack": "",
+       "evidence": "",
+       "otherinfo": ""
+      },
+      {
+       "id": "2",
+       "uri": "http://shop.example.test/notes/7),",
+       "method": "GET",
+       "param": "",
+       "attack": "",
+       "evidence": "",
+       "otherinfo": ""
+      },
+      {
+       "id": "3",
+       "uri": "http://shop.example.test/notes/8;",
+       "method": "GET",
+       "param": "",
+       "attack": "",
+       "evidence": "",
+       "otherinfo": ""
+      },
+      {
+       "id": "4",
+       "uri": "http://shop.example.test/notes/9:",
+       "method": "GET",
+       "param": "",
+       "attack": "",
+       "evidence": "",
+       "otherinfo": ""
+      },
+      {
+       "id": "5",
+       "uri": "http://shop.example.test/wiki/Note_(draft)",
+       "method": "GET",
+       "param": "",
+       "attack": "",
+       "evidence": "",
+       "otherinfo": ""
+      },
+      {
+       "id": "6",
+       "uri": "http://shop.example.test/help?topic=a,",
+       "method": "GET",
+       "param": "",
+       "attack": "",
+       "evidence": "",
+       "otherinfo": ""
+      },
+      {
+       "id": "7",
+       "uri": "http://shop.example.test/plain",
+       "method": "GET",
+       "param": "",
+       "attack": "",
+       "evidence": "",
+       "otherinfo": ""
+      }
+     ],
+     "count": "7"
+    }
+   ]
+  }
+ ]
+}

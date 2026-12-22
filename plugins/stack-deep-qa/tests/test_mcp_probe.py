@@ -1230,6 +1230,21 @@ class Merge(ProbeBase):
             self.assertTrue(findings.CANDIDATE_ID_RE.fullmatch(c["id"]))
 
 
+    def test_the_printed_count_is_what_the_file_holds_and_an_id_held_elsewhere_is_reported_already_listed(self):
+        self.assertEqual(self.probe("permissions", "--run", RUN), 0)
+        first = json.loads(self.out.getvalue().splitlines()[-1])
+        self.assertEqual((first["candidates"], first["already_listed"]), (len(self.candidates()), 0))
+        item = self.candidates()[0]
+        (self.run_dir / "candidates/mcp-probe.json").unlink()
+        (self.run_dir / "candidates/mcp-lint.json").write_text(json.dumps({"candidates": [{"id": item["id"]}]}))
+        self.out.seek(0)
+        self.out.truncate()
+        self.assertEqual(self.probe("permissions", "--run", RUN), 0)
+        again = json.loads(self.out.getvalue().splitlines()[-1])
+        self.assertEqual((again["candidates"], again["already_listed"]), (len(self.candidates()), 1))
+        self.assertEqual(again["candidates"], first["candidates"] - 1)
+
+
 class Listener(unittest.TestCase):
     """The canary listener, run for real on a loopback port of this machine: a connection is one JSON line and nothing else."""
 

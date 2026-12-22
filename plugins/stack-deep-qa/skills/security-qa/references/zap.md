@@ -15,9 +15,11 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/dast_import.py" --root "$ROOT" candidates -
 
 Install needs the human's yes. `--dry-run` prints the guard command and creates nothing. Each run writes
 `runs/<run>/dast/zap/<n>/` (the plan, `invocation.json`, the two reports, `run.log`), one ledger note
-`{"scanner": "zap", "status", "exit", "results", "seconds"}`, and prints the same as JSON plus `complete`, `cut_by`, `cut`, `phases_timed`
-and (full mode) `active_scan` (see "A scan that a cap ended"). `candidates` turns the report into
-`DAST-` candidates (`candidates/dast-zap.json`) with evidence under `evidence/dast/zap/`, and repeats `complete` in its own summary.
+`{"scanner": "zap", "status", "exit", "results", "seconds"}`, and prints the same as JSON plus `complete`, `cut_by`, `cut`, `phases_timed`,
+`unverified` and (full mode) `active_scan` (see "A scan that a cap ended"; `complete` is `true`, `false` or `null`, and a ZAP exit 0 or 2 with no report file is `false`, as the run is `failed`). `candidates` turns the report into
+`DAST-` candidates (`candidates/dast-zap.json`) with evidence under `evidence/dast/zap/`, and repeats `complete` in its own summary. The spider lifts addresses out of page text, so an instance
+address that ends in the punctuation of its sentence (`/docs.`, `/notes/7),`) loses the trailing `,` `.` `:` `;` and `)` before it becomes a route (a `)` that closes a `(` of the address stays); a second
+`candidates` run merges into the file by candidate id (`--replace` writes only the fresh ones: see the findings format).
 
 ## A scan that a cap ended
 

@@ -2247,6 +2247,7 @@ def _install_npm(name: str, entry: dict, lock: dict, environ: Mapping[str, str],
 DOCKER_HOST_MARKER = "/usr/local/lib/qa-docker-host"      # `lease.py prepare --purpose docker-host` writes it: this machine is a leased Docker host the plugin may install libraries on
 SLEEP = time.sleep                                    # the seam of the wait between two `apt-get update` tries
 APT_TRIES, APT_WAIT = 5, 15.0
+_APT_LOCK_RE = re.compile(r"Could not get lock|Unable to acquire the dpkg frontend lock|Unable to lock directory", re.I)    # a held lock, and only that: not "block", "clock", "unlock"
 
 
 def on_docker_host(environ: Mapping[str, str]) -> bool:
@@ -2254,16 +2255,22 @@ def on_docker_host(environ: Mapping[str, str]) -> bool:
     return Path(environ.get("DEEP_QA_DOCKER_HOST_MARKER", DOCKER_HOST_MARKER)).is_file()
 
 
-def host_series(environ: Mapping[str, str]) -> Optional[str]:
-    """The Ubuntu series (`noble`, `jammy`) of this machine from its os-release, None when it is not Ubuntu or the file cannot be read."""
+def _os_release(environ: Mapping[str, str]) -> Dict[str, str]:
+    """The `KEY=value` lines of this machine's os-release (`DEEP_QA_OS_RELEASE` names another file, for a test or a documented override), empty when it cannot be read."""
     try:
         text = Path(environ.get("DEEP_QA_OS_RELEASE", "/etc/os-release")).read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return None
+        return {}
     values = {}
     for line in text.splitlines():
         key, _, value = line.partition("=")
         values[key.strip()] = value.strip().strip("\"'")
+    return values
+
+
+def host_series(environ: Mapping[str, str]) -> Optional[str]:
+    """The Ubuntu series (`noble`, `jammy`) of this machine from its os-release, None when it is not Ubuntu or the file cannot be read."""
+    values = _os_release(environ)
     return values.get("VERSION_CODENAME") or None if values.get("ID") == "ubuntu" else None
 
 
@@ -2275,6 +2282,10 @@ def browser_libraries(entry: dict, environ: Mapping[str, str]) -> Optional[Tuple
         return None
     series = host_series(environ)
     if series not in libraries:
+        release = _os_release(environ)
+        read = mask_text(re.sub(r"[^A-Za-z0-9._-]", "?", release.get("ID", "")))[:40]
+        if read and read != "ubuntu":                 # name what was read: it is not Ubuntu at all
+            raise ValueError("this Docker host reports ID=%s in its os-release, not ubuntu; the lock has browser libraries for the Ubuntu series %s only" % (read, ", ".join(sorted(libraries))))
         raise ValueError("this Docker host is Ubuntu %s; the lock has browser libraries for %s only" % (series or "of an unknown series", ", ".join(sorted(libraries))))
     return series, list(libraries[series])
 
@@ -2296,7 +2307,7 @@ def _install_browser_libraries(name: str, entry: dict, lock: dict, environ: Mapp
         code, _out, err = runner(prefix + ["update", "-qq"], env=env, timeout=900.0)
         if code == 0:
             break
-        if attempt + 1 < APT_TRIES and "lock" in err.lower():
+        if attempt + 1 < APT_TRIES and _APT_LOCK_RE.search(err):
             SLEEP(APT_WAIT)
             continue
         _warn("the browser libraries of Ubuntu %s were not installed: apt-get update failed: %s" % (series, mask_text(err.strip()[-300:])))
@@ -2921,7 +2932,8 @@ def install_with_requirements(name: str, lock: dict, environ: Mapping[str, str],
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="provision.py", description="Install, check and locate the pinned tools.")
     sub = parser.add_subparsers(dest="command", required=True)
-    st = sub.add_parser("status", help="what is installed, per pinned tool")
+    status_help = "what is installed, per pinned tool (a tool with several executables lists them: `which --tool T --bin NAME` prints where one is)"
+    st = sub.add_parser("status", help=status_help, description=status_help)
     st.add_argument("--surface", help="only the tools of one surface (web, api, security)")
     st.add_argument("--json", action="store_true", help="print deep-qa/provision-status@1")
     ins = sub.add_parser("install", help="install one pinned tool; without --yes only lists what it would fetch",

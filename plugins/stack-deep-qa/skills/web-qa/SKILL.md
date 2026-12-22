@@ -56,6 +56,7 @@ every approval.
 5. **Run** it with `pw_project.py test`: up to three attempts through the guard at the flow's class.
 6. **Read the results** with `pw_results.py candidates`: candidates, items to heal (a locator timeout outside an
    `expect`, a strict-mode violation), blocked requests. A failed `expect` is always a candidate, never a heal item.
+   A second pass for the flow merges into `candidates/web-<flow>.json` by id (`--replace` writes only the fresh ones).
    See [oracles](references/oracles.md).
 7. **Heal** a spec whose locator broke, with `heal_check.py` as the judge. See [healing](references/healing.md).
 8. **Hand the candidates** to the verifier. A bug counts only after it reproduced; the deep-qa rules for findings apply.
@@ -125,6 +126,8 @@ A spec follows these rules; `pw_project.py test` refuses a spec that breaks the 
   `process.env.NAME`.
 - It states what must be true with `expect`. It never weakens an assertion to make a test pass: a failing `expect` is a
   bug report against the app.
+- It cannot call the API. A flow that needs a live object (an order to cancel) gets it from `api_cmd.py hurl` before the spec runs; the address that Hurl captures is in `.deep-qa/runs/<run>/api/hurl/<n>/store/`, and the spec reads it from there.
+- A stored finding stays linked to its flow: the finding carries the flow id, and the flow carries the finding through its `--result` (`flows.py set --flow "$FLOW" --status failed --result "<finding id>"`: an id and a status word, never page text).
 
 ## Run, read, heal
 

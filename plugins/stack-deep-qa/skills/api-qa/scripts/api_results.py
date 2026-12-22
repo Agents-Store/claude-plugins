@@ -190,6 +190,11 @@ def _clip(text: object, limit: int = TEXT_CHARS) -> str:
 _sha16 = importkit.sha16
 
 
+def _fingerprint(signature: str, role: Optional[str]) -> str:
+    """What a candidate's id and evidence name are hashed from: the signature, and the role of a run that had one (a run with no role keeps the ids it always had)."""
+    return signature if role is None else "%s|role=%s" % (signature, role)
+
+
 def _has_control(text: str) -> bool:
     return any(unicodedata.category(c) in ("Cc", "Cf", "Cs", "Zl", "Zp") for c in text)
 
@@ -386,8 +391,10 @@ class _Builder:
             location["file"] = file
         if line:
             location["line"] = line
+        used = invocation if invocation is not None else self.invocation
+        role = used.get("role") if isinstance(used.get("role"), str) else None
         fields: Dict[str, Any] = {
-            "id": "API-" + _sha16(signature)[:8], "title": re.sub(r"\s+", " ", title).strip()[:findings.MAX_TITLE],
+            "id": "API-" + _sha16(_fingerprint(signature, role))[:8], "title": re.sub(r"\s+", " ", title).strip()[:findings.MAX_TITLE],
             "surface": "api", "kind": kind, "severity": severity, "oracle": oracle, "route": route,
             "signature": signature, "expected": expected, "actual": actual, "oracle_level": 1,
             "reproductions": {"passed": 1, "attempts": 1}}
@@ -401,7 +408,9 @@ class _Builder:
             fields["seed"] = seed
         if source:
             fields["source"] = source
-        fields["invocation"] = invocation if invocation is not None else self.invocation
+        fields["invocation"] = used
+        if role is not None:
+            fields["role"] = role                                 # part of the fingerprint: the same failure as two roles are two candidates
         fields.update(extra or {})
         self.found[key] = fields
         if proof is not None:
@@ -423,7 +432,8 @@ class _Builder:
 
     def write_evidence(self, key: Tuple[str, str, str], proof: Dict[str, Any]) -> str:
         oracle, route, signature = key
-        name = _sha16(signature) + ".json"
+        role = self.found[key].get("role")
+        name = _sha16(_fingerprint(signature, role)) + ".json"
         folder = self.run_dir / "evidence" / "api" / self.tool
         os.makedirs(str(folder), mode=0o755, exist_ok=True)
         document = {"tool": self.tool, "oracle": oracle, "route": _clip(route, 200), "signature": _clip(signature, 300)}
@@ -951,7 +961,8 @@ def _beside_inside(folder: Path, target: Path) -> bool:
 
 
 def _still_there(path: Path) -> bool:
-    """Whether `path` (a link itself, never followed) is there; an error that is not "no such file" reads as there, so a clean-up that cannot look fails closed."""
+    """Whether `path` (a link itself, never followed) is there; an error that is not "no such file" reads as there, so a clean-up that cannot look fails closed.
+    A report body name that is a directory reads as "left" too: deliberate, fail closed (a folder in that place is not a file this clean-up wrote, and it is not for it to look inside)."""
     try:
         os.lstat(str(path))
     except FileNotFoundError:
@@ -1562,15 +1573,27 @@ def cmd_candidates(args: argparse.Namespace) -> int:
     except ValueError as exc:
         raise Exit(2, str(exc))
     unread = result["files"] == 0 and args.tool == "cats"    # CATS failed before it wrote a report: an empty candidates file would read as a clean run
+    settled: Dict[str, Any] = {}
     if not unread:
+        try:
+            settled = importkit.settle(run_dir, out, result, replace=args.replace)
+        except ValueError as exc:
+            raise Exit(2, str(exc))
         out.parent.mkdir(parents=True, exist_ok=True)
         write_json_atomic(out, result)
     summary = {"out": None if unread else str(out), "candidates": len(result["candidates"]), "skipped": result["skipped"], "files": result["files"],
                "over_limit": result["over_limit"]}
+    summary.update({key: settled[key] for key in ("already_listed", "kept_from_earlier", "replaced") if key in settled})
     summary.update({key: result[key] for key in ("spec", "answers", "coverage", "unmapped_checks", "declared_5xx", "openapi_document") if key in result})
     sys.stdout.write(json.dumps(summary) + "\n")
+    for note in importkit.settle_notes(settled, out):
+        sys.stderr.write(note + "\n")
     if result["files"] == 0:
         sys.stderr.write("no %s output could be read in %s\n" % (args.tool, _clip(args.dir, 100)))
+        default = run_dir / "candidates" / ("api-%s.json" % args.tool)
+        if unread and out == default and default.is_file() and not default.is_symlink():
+            default.unlink()                                  # a file of an earlier pass would read as this run's answer: it goes, and the line says so
+            sys.stderr.write("the file of an earlier pass, %s, was removed: this run read nothing\n" % _clip(str(default.relative_to(run_dir)), 100))
         return 5
     if result.get("coverage") == "reduced":
         sys.stderr.write(coverage_warning(result["answers"]) + "\n")
@@ -1612,6 +1635,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--tool", required=True, choices=TOOLS)
     p.add_argument("--dir", required=True, metavar="DIR", help="a folder inside runs/<run>/api/")
     p.add_argument("--out", metavar="FILE", help="default: candidates/api-<tool>.json in the run folder; any path must lie in the run's candidates/ or verify/")
+    p.add_argument("--replace", action="store_true", help="write only the fresh candidates over the file (the default merges them with the candidates it already holds, by id)")
     p.set_defaults(func=cmd_candidates)
     p = sub.add_parser("replay", help="a Hurl file or an api_cmd.py command line that repeats a candidate")
     p.add_argument("--run", required=True)

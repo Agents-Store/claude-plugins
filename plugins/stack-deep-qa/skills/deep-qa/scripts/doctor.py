@@ -946,7 +946,7 @@ _SSH_FORWARD_RE = re.compile(r"-L\S*", re.ASCII)
 
 
 def _loopback_host(host: str) -> bool:
-    """Whether the host part of a `docker ps` port binding (`127.0.0.1`, `[::1]`, `0.0.0.0`, `[::]` or `::`) is a loopback address; anything that does not parse is not."""
+    """Whether the host part of a `docker ps` port binding (`127.0.0.1`, `[::1]`) is a loopback address. The wildcards (`0.0.0.0`, `[::]`, `::`) are not loopback, they are every interface; anything that does not parse is not either."""
     try:
         return ipaddress.ip_address(host.strip("[]")).is_loopback
     except ValueError:
@@ -1352,6 +1352,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="doctor.py", description="report what this machine can test")
     parser.add_argument("--root", help="project under test (default: the current directory)")
     parser.add_argument("--format", choices=("json", "text"), default="json", help="output format (default json)")
+    parser.add_argument("--json", action="store_true", help="the same as --format json (it cannot be combined with --format text)")
     parser.add_argument("--probe", action="store_true", help="also open ssh to DEEP_QA_MAC_SSH and DEEP_QA_KVM_SSH")
     parser.add_argument("--save", action="store_true", help="write .deep-qa/cache/doctor.json")
     return parser
@@ -1363,6 +1364,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         args = parser.parse_args(None if argv is None else list(argv))
     except SystemExit as exc:
         return exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 2)
+    if args.json and args.format == "text":
+        sys.stderr.write("doctor: --json and --format text ask for two formats: pick one\n")
+        return 2
     root = Path(args.root) if args.root else Path.cwd()
     if not root.is_dir():
         sys.stderr.write("doctor: --root is not a directory\n")

@@ -130,6 +130,8 @@ def signature(oracle: str, text: str) -> str:
         return "empty"
     picked = [lines[0]]
     if oracle == "assertion":
+        if not _EXPECT.search(lines[0]):                       # `expect(x, 'message')`: the message is the first line, the matcher follows it
+            picked += [line for line in lines[1:3] if _EXPECT.search(line)]
         picked += [line for line in lines[1:] if line.startswith(("Expected:", "Received:")) and line not in picked]
     joined = " | ".join(re.sub(r"\s+", " ", _normalise(line)) for line in picked)
     return secrets_scrub.scrub(joined[:SIGNATURE_CHARS])
@@ -312,7 +314,7 @@ def _classify(message: str) -> Tuple[str, str]:
     first = lines[0] if lines else ""
     if "strict mode violation" in message:
         return "heal", "strict-mode"
-    if _EXPECT.search(first):
+    if _EXPECT.search(first) or any(_EXPECT.search(line) for line in lines[1:3]):       # `expect(x, 'message')`: the message comes first, the matcher line next
         return "assertion", ""
     if _ACTION_TIMEOUT.search(message) and _WAITING_FOR.search(message):
         return "heal", "locator-timeout"
@@ -416,6 +418,8 @@ class _Collector:
         elif kind == "request-failed":
             method, path = _clip(entry.get("method"), 20), _clip(entry.get("path"), 200)
             error, origin = _clip(entry.get("error"), 100), _clip(entry.get("origin"), 100)
+            if entry.get("navigation") is True and error == "net::ERR_ABORTED":
+                return                                            # the spec left the page (or reloaded it) while it was loading: the browser's own cancel, not a bug
             self.candidate(kind, signature(kind, "%s %s %s" % (method, path, error)), _clip(title, 200), files, here,
                            SEVERITY[kind], expected="every request completes",
                            actual=_clip("%s %s%s failed: %s" % (method, origin, path, error)))
@@ -542,11 +546,19 @@ def cmd_candidates(args: argparse.Namespace) -> int:
         return 2
     out = confine_out(run_dir, args.out or str(run_dir / "candidates" / ("web-%s.json" % args.flow)))
     result = candidates([Path(r) for r in args.report], run_dir=run_dir, flow=args.flow)
+    try:
+        settled = importkit.settle(run_dir, out, result, replace=args.replace)
+    except ValueError as exc:
+        sys.stderr.write("%s\n" % exc)
+        return 2
     out.parent.mkdir(parents=True, exist_ok=True)
     write_json_atomic(out, result)
     sys.stdout.write(json.dumps({"out": str(out), "candidates": len(result["candidates"]), "heal": len(result["heal"]),
                                  "blocked": len(result["blocked"]), "other": len(result["other"]),
-                                 "skipped": result["skipped"], "refused_paths": result["refused_paths"]}) + "\n")
+                                 "skipped": result["skipped"], "refused_paths": result["refused_paths"],
+                                 **{key: settled[key] for key in ("already_listed", "kept_from_earlier", "replaced")}}) + "\n")
+    for note in importkit.settle_notes(settled, out):
+        sys.stderr.write(note + "\n")
     if result["skipped"] and result["attempts"] == 0:
         sys.stderr.write("no report could be read\n")
         return 5
@@ -562,6 +574,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--flow", required=True)
     p.add_argument("--report", required=True, nargs="+", metavar="FILE", help="JSON reports, one per attempt")
     p.add_argument("--out", metavar="FILE", help="default: candidates/web-<flow>.json in the run folder; any path must lie in the run's candidates/ or verify/")
+    p.add_argument("--replace", action="store_true", help="write only the fresh candidates over the file (the default merges them with the candidates it already holds, by id)")
     p.set_defaults(func=cmd_candidates)
     return parser
 

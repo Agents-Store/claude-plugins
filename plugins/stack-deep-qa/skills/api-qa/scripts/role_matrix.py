@@ -160,6 +160,7 @@ DRAFT_KEYS = frozenset(("spec_kind", "spec_security"))        # present together
 SPEC_DRAFTED = api_cmd.SPEC_KIND_DRAFTED
 STALE_NOTE = "every cell answered 401: tokens may be stale: run `api_cmd.py login --all`"
 DRAFT_SECURITY = tuple(api_results.DRAFT_SECURITY_NOTES)       # `declared by the tester` or `none`: the one set `api_results` words its candidates by (a drift would drop the label silently)
+DRAFT_SECURITY_TESTER, DRAFT_SECURITY_NONE = app_model.DRAFT_SECURITY_TESTER, app_model.DRAFT_SECURITY_NONE      # the app model's named constants: nothing here indexes the tuple by position
 DRAFT_NOTE = "the spec is drafted from the app model: no response schemas, so responses are not checked; an operation never seen is not tested"
 
 
@@ -332,7 +333,7 @@ def drafted_of(document: object, operations: Sequence[Mapping[str, Any]]) -> Opt
     if not isinstance(document, dict) or document.get(api_cmd.DRAFT_MARKER) is not True:
         return None
     declared = any(row.get("secured") is True for row in operations)
-    return {"spec_kind": SPEC_DRAFTED, "spec_security": DRAFT_SECURITY[0] if declared else DRAFT_SECURITY[1]}
+    return {"spec_kind": SPEC_DRAFTED, "spec_security": DRAFT_SECURITY_TESTER if declared else DRAFT_SECURITY_NONE}
 
 
 def label_of(matrix: Mapping[str, Any]) -> Dict[str, Any]:
@@ -588,6 +589,11 @@ def cmd_show(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
              "cell_count": len(matrix["cells"]), "expect": expected, "coverage": coverage(matrix)}
     if args.cells:
         shown["cells"] = matrix["cells"]
+    if args.results:
+        results_path = matrix_path(cmdkit.need_run(root, args.run)).with_name(RESULTS_NAME)
+        rows = _read_results(results_path)
+        shown["results"] = ({"present": True, "counts": {name: sum(1 for r in rows if r["outcome"] == name) for name in OUTCOMES}, "cells": rows}
+                            if rows else {"present": False})
     _say(shown)
     return 0
 
@@ -908,6 +914,23 @@ def _select(matrix: Mapping[str, Any], wanted: Sequence[str]) -> List[Mapping[st
             raise Stop(2, "no such cell in the matrix: use an id that show --cells prints (M- and 8 hex digits)")
         picked.append(by_id[name])
     return picked
+
+
+def _filtered(matrix: Mapping[str, Any], selected: List[Mapping[str, Any]], reads_only: bool, actors: Optional[str]) -> List[Mapping[str, Any]]:
+    """`selected` cut to the read cells (`--reads-only`) and to the named actors (`--actors A,B`, roles of the matrix or `anonymous`). Stop 2 for a name that is
+    no actor. The owner's own cell of a group is still sent as its baseline: the filter says which cells are judged, not what a judgement needs."""
+    if actors is not None:
+        names = [n.strip() for n in actors.split(",") if n.strip()]
+        known = set(matrix["roles"]) | {ANONYMOUS}
+        unknown = [n for n in names if n not in known]
+        if not names or unknown:
+            raise Stop(2, "--actors names roles of the matrix or anonymous (%s)%s" % (
+                ", ".join(sorted(known)), ": not an actor: " + ", ".join(plain_text(n, 40) for n in unknown) if unknown else ""))
+        selected = [c for c in selected if c["actor"] in names]
+    if reads_only:
+        methods = {o["id"]: o["method"] for o in matrix["operations"]}
+        selected = [c for c in selected if methods[c["operation"]] in api_cmd.HURL_OBSERVE_METHODS]
+    return selected
 
 
 def _deliver(cells: _Cells, cell: Mapping[str, Any], out: Dict[str, Any], done: _Execution) -> Tuple[Optional[Dict[str, Any]], bool]:
@@ -1271,6 +1294,9 @@ def cmd_run(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
     matrix = load(run_dir)
     base, host, port = _base_of(args.base)
     selected = _select(matrix, args.cell or [])
+    if args.reads_only and args.writes:
+        raise Stop(2, "--reads-only and --writes ask for opposite things: pick one")
+    selected = _filtered(matrix, selected, args.reads_only, args.actors)
     if not selected:
         raise Stop(2, "the matrix has no cells: record the owners with own first (a foreign actor needs two roles)")
     bodies = load_bodies(root, run_dir, matrix, getattr(args, "body", None))
@@ -1457,6 +1483,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("show", help="print the matrix: roles, operations, owners, counts and what has no cells", allow_abbrev=False)
     p.add_argument("--run", required=True)
     p.add_argument("--cells", action="store_true", help="also print every cell")
+    p.add_argument("--results", action="store_true", help="also print the counts and rows of the last run's results.json (`present: false` before a run)")
     p.set_defaults(func=cmd_show)
     p = sub.add_parser("run", help="send the cells (one guarded Hurl run each), judge them against the owner's own answer, "
                                    "write results.json and the API- candidates", allow_abbrev=False)
@@ -1465,6 +1492,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--cell", action="append", metavar="M-ID", help="send only this cell (and its owner's cell); repeatable")
     p.add_argument("--writes", action="store_true", help="also send write cells (POST, PUT, PATCH, DELETE): the run's own sandbox only, "
                                                           "each followed by a sandbox reset")
+    p.add_argument("--reads-only", action="store_true", help="send the read cells (GET, HEAD, OPTIONS) only; it cannot be combined with --writes")
+    p.add_argument("--actors", metavar="A,B", help="send only the cells of these actors (roles of the matrix, or anonymous); the owner's own cell is still sent as the baseline")
     p.add_argument("--body", action="append", metavar="OPERATION_ID=FILE",
                    help="send this JSON file (inside the run folder) as the body of a write operation, for example "
                         "'PUT /notes/{id}=.deep-qa/runs/RUN/bodies/note.json'; repeatable, one per operation; no literal credential")

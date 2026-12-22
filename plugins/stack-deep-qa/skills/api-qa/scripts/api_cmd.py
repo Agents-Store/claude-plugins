@@ -1037,8 +1037,9 @@ def _login_role(args: argparse.Namespace, root: Path, environ: Mapping[str, str]
     if args.dry_run:
         return code
     if "uncleaned" in result:
+        stored = ("; the token and the recipe of this login are already stored (the exit code does not mean the login failed)" if "role" in result else "")
         raise Stop(4, "the login of role %s left the app's answer in %s and could not remove it: delete that folder before remote.py pull "
-                   "(it holds response headers or a stored body, which pull would copy)" % (role, plain_text(str(result["uncleaned"]), 300)))
+                   "(it holds response headers or a stored body, which pull would copy)%s" % (role, plain_text(str(result["uncleaned"]), 300), stored))
     if code != 0:
         return code
     if "error" in result or "role" not in result:

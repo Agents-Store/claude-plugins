@@ -7,6 +7,7 @@ report, SARIF, JUnit, the cost) is built from that file.
 ```bash
 python3 "${CLAUDE_SKILL_DIR}/scripts/findings.py" add --run "$RUN" --file "$FINDING"
 python3 "${CLAUDE_SKILL_DIR}/scripts/findings.py" add --run "$RUN" --candidate "$ID" --reproductions 2 --attempts 3 --confidence medium --oracle-level 1
+python3 "${CLAUDE_SKILL_DIR}/scripts/findings.py" add --run "$RUN" --candidate "$ID" --reproductions 2 --attempts 3 --confidence medium --oracle-level 1 --severity low --kind observation
 python3 "${CLAUDE_SKILL_DIR}/scripts/findings.py" validate --run "$RUN"
 python3 "${CLAUDE_SKILL_DIR}/scripts/findings.py" list --run "$RUN" --status new
 ```
@@ -14,12 +15,24 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/findings.py" list --run "$RUN" --status new
 `add` takes the object as a file (`--file`; `--json` exists for a small object you wrote yourself), at most 1 MiB, or a
 candidate of the run by id (`--candidate`, an `API-`, `SEC-`, `DAST-`, `WEB-`, `MOB-`, `MCP-`, `CLI-` or `TG-` id: the candidate's fields, your numbers). Text that came
 from a page, a tool or a target never goes on a command line, so write the object with a file tool and pass the file, or pass the
-id. `add` prints
+id. `--severity` and `--kind` (with `--candidate` only, both optional) are the verifier's own rating: an importer's severity is a first reading of a tool's output (a policy finding of a
+scanner lands as `high`), and the verifier who reproduced it knows what it is worth. Each takes one of the values in the table below, replaces the candidate's own, and is recorded as a step ("Rated by
+the verifier: severity low, was high."); an unknown value exits 2 and stores nothing. `add` prints
 `{"id": ..., "created": true}`; a finding with the same fingerprint is stored once and answers
 `"created": false`. `validate` checks every stored line and names the first bad one. `list` prints the
 stored findings as a JSON array, optionally for one status. Exit codes: 0 ok; 2 the input is not one
 UTF-8 JSON object, the file cannot be read or the run does not exist; 5 the finding is invalid (every
 problem is printed and nothing is stored) or the state cannot be read, written or logged.
+
+## Candidate files
+
+Every importer's `candidates` command (`api_results.py`, `dast_import.py`, `static_import.py`, `pw_results.py`, `cli_results.py`, `tg_results.py`; `mcp_probe.py` has always done the same)
+writes one file in the run's `candidates/` and **merges** into it by candidate id: a fresh candidate replaces the one with the same id, a candidate that only the old file holds stays, and the summary
+prints `kept_from_earlier` and `replaced` next to `candidates`, which is the number of candidates the file now holds. A rerun therefore never loses what an earlier pass found; `--replace` writes only the
+fresh candidates over the file (the old overwrite). An id that another file of `candidates/` already holds is not written again: the summary counts it as `already_listed` and the note on standard error
+names that file, because `findings.py add --candidate` and `dast_cmd.py replay` refuse an id that two files carry (the message names both files and says whether their content is identical or differs).
+Keep a copy of a candidates file outside `candidates/`: a copy there makes every id in it a duplicate. An `api` candidate from a run that had a role carries a `role` field, and the role is part of its
+id and its evidence file name, so the same failure found as two roles is two candidates; a run with no role keeps the ids it always had, and a finding keeps its own id (`DQ-`).
 
 ## Fields
 
@@ -72,8 +85,8 @@ Never write these; they are computed, and a value that does not match is refused
    a failing assertion, a security finding with proof. Level 2 needs confirmation first: a visual diff on a
    stable baseline, a metamorphic or differential check. Level 3 is model judgement of text or layout and
    may only report an `observation`; it never becomes a bug.
-2. **No exploit, no report.** A `security` finding from a dynamic oracle needs at least one `evidence`
-   path. Static oracles (`sast`, `sca`, `secrets`, `iac`, and from the MCP, CLI and Telegram surfaces `description-lint`, `flag-drift`, `excessive-permissions`, `rug-pull` and the `tg-rule-*` reads) do not. The dynamic names of the Telegram surface are `tg-seam-failure`, `stars-*`, `initdata-in-url` and `miniapp-foreign-origin-links`.
+2. **No exploit, no report.** A `security` finding from any oracle that is not in the static list below needs at least one `evidence`
+   path; the refusal names the oracle and the folder (`evidence/security/` or `evidence/dast/` for the security surface, `evidence/<surface>/` for the others). Static oracles (`sast`, `sca`, `secrets`, `iac`, and from the MCP, CLI and Telegram surfaces `description-lint`, `flag-drift`, `excessive-permissions`, `rug-pull` and the `tg-rule-*` reads) do not. The dynamic names of the Telegram surface are `tg-seam-failure`, `stars-*`, `initdata-in-url` and `miniapp-foreign-origin-links`.
 3. **Confirmation.** A finding is confirmed when it is a `bug` or `security`, not `muted`, and reproduced
    from a clean state at least twice (`passed >= 2`); a static oracle needs once (the triager stores the static `SEC-`, `MCP-`, `CLI-` and `TG-` candidates; the verifier stores the others, by its own count). Everything else stays in
    the report as unconfirmed or as an observation. Only confirmed findings count.

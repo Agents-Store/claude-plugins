@@ -89,6 +89,18 @@ class Rules(unittest.TestCase):
         for oracle in sorted(STATIC_ORACLES):
             normalize({**SEC, "oracle": oracle, "evidence": []})
 
+    def test_a_name_list_oracle_needs_no_evidence_and_the_message_names_the_oracle_otherwise(self):       # gap 25
+        for oracle in sorted(STATIC_ORACLES):
+            self.assertEqual(normalize({**SEC, "oracle": oracle, "evidence": []})["oracle"], oracle)
+        for surface, folder in (("security", "evidence/security/ or evidence/dast/"), ("api", "evidence/api/")):
+            with self.assertRaises(FindingError) as raised:
+                normalize({**SEC, "surface": surface, "oracle": "policy-check", "evidence": []})
+            text = str(raised.exception)
+            self.assertIn("the oracle policy-check", text)                  # which oracle asked
+            self.assertIn(folder, text)                                     # where the file goes
+            self.assertIn("STATIC_ORACLES", text)                           # and which ones need none
+            self.assertNotIn("dynamic oracle", text)                        # an oracle that is on no list is not called dynamic
+
     def test_confirmation_needs_two_of_three_for_dynamic_and_one_for_static(self):
         self.assertFalse(is_confirmed(normalize({**BUG, "reproductions": {"passed": 1, "attempts": 3}})))
         self.assertTrue(is_confirmed(normalize({**BUG, "reproductions": {"passed": 2, "attempts": 3}})))
@@ -842,6 +854,35 @@ class CandidateSource(unittest.TestCase):
         self.assertEqual(stored["steps"], ["Open the search page.", "Reproduced by the oracle dalfox-xss."])
         self.assertTrue(findings_module.is_confirmed(stored))
         stray = fp(self.root, "add", "--run", self.rid, "--json", json.dumps(BUG), "--reproduced-by", "dalfox-xss")
+        self.assertEqual(stray.returncode, 2, stray.stderr)                                   # it goes with --candidate only
+
+    FULL = ("--reproductions", "2", "--attempts", "3", "--confidence", "high", "--oracle-level", "1")
+
+    def test_add_candidate_takes_severity_and_kind_and_records_who_rated(self):
+        self.write("api-schemathesis.json", dict(STATIC, id="SEC-0123abcd"))
+        r = self.add("SEC-0123abcd", *self.FULL, "--severity", "low", "--kind", "observation")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        (found,) = self.stored()
+        self.assertEqual((found["severity"], found["kind"]), ("low", "observation"))
+        self.assertEqual(found["steps"], ["Rated by the verifier: severity low, was high; kind observation, was security."])
+        self.assertNotIn("rated", json.dumps({k: v for k, v in found.items() if k != "steps"}))
+
+    def test_a_value_equal_to_the_candidates_own_adds_no_step_and_no_option_changes_nothing(self):
+        self.write("api-schemathesis.json", dict(STATIC, id="SEC-0123abcd"))
+        r = self.add("SEC-0123abcd", *self.FULL, "--severity", "high")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        (found,) = self.stored()
+        self.assertEqual(found["severity"], "high")
+        self.assertNotIn("steps", found)
+
+    def test_an_unknown_severity_or_kind_is_refused_and_nothing_is_stored(self):
+        self.write("api-schemathesis.json", dict(STATIC, id="SEC-0123abcd"))
+        for flag, bad in (("--severity", "urgent"), ("--severity", "High"), ("--kind", "vulnerability"), ("--kind", "")):
+            r = self.add("SEC-0123abcd", *self.FULL, flag, bad)
+            self.assertEqual(r.returncode, 2, (flag, bad, r.stderr))
+            self.assertIn(flag, r.stderr)
+        self.assertFalse((self.run / "findings.jsonl").exists())
+        stray = fp(self.root, "add", "--run", self.rid, "--json", json.dumps(BUG), "--severity", "low")
         self.assertEqual(stray.returncode, 2, stray.stderr)                                   # it goes with --candidate only
 
     def test_an_api_candidate_is_stored_without_its_bookkeeping_and_with_the_real_numbers(self):

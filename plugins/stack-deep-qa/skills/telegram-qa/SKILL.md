@@ -28,7 +28,7 @@ The first four layers need no Telegram account and no network beyond the bot's o
 | 2 HTTP | `tg_http.py run`, `judge` | `active-scan` | forged `initData`, stale `initData`, user substitution, webhook secret, sent to the app's own endpoints |
 | 3 Mini App | `tg_miniapp.py`, the web-qa spec project | `observe` or `mutate` | a generated Playwright spec with a stub of the client and signed fake `initData` |
 | 4 accounts | `tg_relay.py`, `tg_accounts.py`, `tg_user.py` | `mutate` for `tg_user.py op` only | **parked**: the test DCs are closed to new accounts, so a live check goes through a driver bound to `~~tg-user`; only `op` runs through the guard, the relay and the accounts are logged infrastructure; see below |
-| 5 candidates | `tg_results.py candidates`, `tg_purge.py purge` | none | the `TG-` candidates, then the message text is removed |
+| 5 candidates | `tg_results.py candidates`, `tg_purge.py purge` | none | the `TG-` candidates (a second pass merges into the file by id; `--replace` writes only the fresh ones), then the message text is removed |
 
 ## Paths and rules
 

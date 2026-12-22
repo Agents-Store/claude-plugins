@@ -1423,6 +1423,12 @@ class Commands(Base):
         self.assertEqual(self.run_flags(source, "cobra")[1]["warnings"], ["--framework cobra: no go.mod in the source, so github.com/spf13/cobra cannot be checked"])
         (source / "go.mod").symlink_to("elsewhere.txt")
         self.assertIn("go.mod", self.run_flags(source, "cobra")[1]["warnings"][0])
+        # a link to a real file that does hold the dependency: the file is there, and still it is not read through the link (T4 minor)
+        (source / "go.mod").unlink()
+        (source / "real-go-mod.txt").write_text("module example.test/shopctl\n\ngo 1.22\n\nrequire github.com/spf13/cobra v1.8.0\n")
+        (source / "go.mod").symlink_to("real-go-mod.txt")
+        self.assertEqual(self.run_flags(source, "cobra")[1]["warnings"],
+                         ["--framework cobra: no go.mod in the source, so github.com/spf13/cobra cannot be checked"])    # the link is no manifest, so the warning stays
 
     def test_the_table_and_the_order_agree_with_detect_and_the_docs(self):
         text = (PLUGIN / "skills/cli-qa/references/discovery.md").read_text()

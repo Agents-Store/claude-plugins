@@ -192,6 +192,27 @@ class RealShapes(Base):
         self.assertEqual(out["files"], 1)
         self.assertEqual(out["over_limit"], 0)
 
+    def test_a_role_run_candidate_carries_the_role_and_two_roles_do_not_share_an_id(self):
+        text = (FIX / "schemathesis/events.ndjson").read_text()
+        got = {}
+        for role in ("alice", "bob"):
+            d = self.folder({"events.ndjson": text, "invocation.json": json.dumps({"tool": "schemathesis", "service": "web", "port": 3000, "spec": "openapi.json", "role": role})},
+                            tool="schemathesis-" + role)
+            got[role] = by_oracle(api_results.candidates("schemathesis", d, run_dir=self.run_dir))
+        for oracle, mine in got["alice"].items():
+            theirs = got["bob"][oracle]
+            self.assertEqual((mine["role"], theirs["role"]), ("alice", "bob"))
+            self.assertNotEqual(mine["id"], theirs["id"])
+            self.assertEqual(mine["signature"], theirs["signature"])
+            self.assertEqual(mine["id"], "API-" + findings._sha16(mine["signature"] + "|role=alice")[:8])
+            if "evidence" in mine:
+                self.assertNotEqual(mine["evidence"], theirs["evidence"])               # one evidence file per role, not one shared
+            self.assertNotIn("role", findings.from_candidate(mine, confidence="low", oracle_level=1, reproductions=1))      # a finding keeps its own id
+        plain, _ = self.read()
+        for c in plain["candidates"]:
+            self.assertNotIn("role", c)                                                # a run with no role keeps the ids it always had
+            self.assertEqual(c["id"], "API-" + findings._sha16(c["signature"])[:8])
+
     def test_a_bola_candidate_reads_the_peer_request_and_a_successful_check_is_ignored(self):
         out, _ = self.read()
         evidence = json.loads((self.run_dir / by_oracle(out)["bola"]["evidence"][0]).read_text())
@@ -339,6 +360,22 @@ class CatsAndHurl(Base):
             rc = api_results.main(["--root", str(self.root), "candidates", "--run", RUN, "--tool", "cats", "--dir", str(folder)])
         self.assertEqual(rc, 0)
         self.assertTrue(out_file.is_file())
+
+    def test_a_cats_pass_that_reads_nothing_removes_the_file_of_an_earlier_pass(self):               # T7 minor: the stale file would read as this run's answer
+        good = self.folder({"Test12.json": (FIX / "cats/Test12.json").read_text(), "invocation.json": "{}"}, tool="cats")
+        failed = self.run_dir / "api" / "cats" / "2"
+        failed.mkdir(parents=True)
+        (failed / "run.log").write_text("ERROR: no such file\n")
+        out_file = self.run_dir / "candidates/api-cats.json"
+        with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(api_results.main(["--root", str(self.root), "candidates", "--run", RUN, "--tool", "cats", "--dir", str(good)]), 0)
+        self.assertTrue(out_file.is_file())
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            rc = api_results.main(["--root", str(self.root), "candidates", "--run", RUN, "--tool", "cats", "--dir", str(failed)])
+        self.assertEqual(rc, 5)
+        self.assertFalse(out_file.exists())                                                              # the earlier pass's candidates are gone
+        self.assertIn("earlier pass", err.getvalue())
 
     def test_a_cats_security_error_carries_evidence_and_a_warn_is_an_observation(self):
         doc = json.loads((FIX / "cats/Test12.json").read_text())

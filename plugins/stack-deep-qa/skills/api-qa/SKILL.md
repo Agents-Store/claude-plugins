@@ -59,6 +59,12 @@ The tokens a login made are not here: they live in `runs/<run>/secrets/role-toke
 
 ## Order of work
 
+The API surface is a task of the run's plan; the orchestrator adds it before the first tool runs, and `plan set` closes it:
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/state.py" plan add --run "$RUN" --surface api --title "Check the API surface"
+```
+
 1. **Spec.** Use the app's own OpenAPI file, or the path where the app serves it (`--spec-path`). Without one, build a
    draft from a HAR the web exploration recorded: see [no-spec](references/no-spec.md). A mobile app's own API is the same: on Android
    `traffic_cmd.py capture` records what the app sends through a proxy that lets only the scope's `backends` through, and `traffic_cmd.py openapi` draws the draft
@@ -144,6 +150,8 @@ spec and a tool's output, so the list never goes through a shell and is never pa
 python3 "${CLAUDE_SKILL_DIR}/scripts/api_results.py" --root "$ROOT" replay --run "$RUN" --candidate "$ID" | python3 -c 'import json, subprocess, sys; sys.exit(subprocess.run(json.load(sys.stdin)["argv"], cwd=sys.argv[1]).returncode)' "$ROOT"
 ```
 
+A replay's own results are read into a scratch folder outside `candidates/` (`verify/`, see [Candidates](#candidates) and the verifier's recipe): a file under `candidates/` is a candidate file, and a copy kept there would be read as a second one.
+
 The pipe hides the replay's own exit code: a replay that refuses (exit 2, it cannot be replayed safely) prints nothing, and the executor
 then fails on empty input. Run the replay command alone to read its message.
 
@@ -181,12 +189,18 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/role_matrix.py" --root "$ROOT" build --run 
 python3 "${CLAUDE_SKILL_DIR}/scripts/role_matrix.py" --root "$ROOT" own --run "$RUN" --role alice --operation 'GET /orders/{id}' --id 1001
 python3 "${CLAUDE_SKILL_DIR}/scripts/role_matrix.py" --root "$ROOT" run --run "$RUN" --base "$BASE" --writes
 python3 "${CLAUDE_SKILL_DIR}/scripts/role_matrix.py" --root "$ROOT" run --run "$RUN" --base "$BASE" --writes --body "PUT /notes/{id}=.deep-qa/runs/$RUN/bodies/note.json"
+python3 "${CLAUDE_SKILL_DIR}/scripts/role_matrix.py" --root "$ROOT" run --run "$RUN" --base "$BASE" --reads-only --actors bob,anonymous
+python3 "${CLAUDE_SKILL_DIR}/scripts/role_matrix.py" --root "$ROOT" show --run "$RUN" --results
 ```
+
+`run --reads-only` sends the read cells only (it cannot be combined with `--writes`, exit 2), and `--actors A,B` sends the cells of those actors only (roles of the matrix, or `anonymous`; the owner's own cell is still sent as the baseline).
+`show --results` adds the counts and rows of the last run's `results.json` to the matrix print (`"present": false` before a run).
 
 ## Candidates
 
 `api_results.py candidates` writes `.deep-qa/runs/<run>/candidates/api-<tool>.json` with `candidates`, `skipped`, `files`
-and `over_limit`. A candidate is not a finding until it is stored. Once a candidate has been replayed at least once, `findings.py add --candidate`
+and `over_limit`. A second pass merges into the file by candidate id (`kept_from_earlier`, `replaced` in the summary; `--replace` writes only the fresh ones), and a run with `--role` marks its candidates
+with that `role`, part of their id ([findings format](../deep-qa/references/findings-format.md)). A candidate is not a finding until it is stored. Once a candidate has been replayed at least once, `findings.py add --candidate`
 builds the finding with `findings.from_candidate` and stores it with the real numbers of the replays, below the bar of 2 out of 3
 included: such a finding stays unconfirmed and out of the counts. A candidate that could not be replayed stays a candidate. The
 example is 2 reproductions in 3 attempts (`--confidence` is `high` when every attempt reproduced, `medium` for 2 of 3, `low` below):
@@ -241,7 +255,7 @@ python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/remote.py" get --lease "$LEASE" 
 
 | Script | 0 | 2 | 3 | 4 | 5 | 125 |
 |---|---|---|---|---|---|---|
-| `api_cmd.py` | the tool ran (its own exit code is in the printed JSON) | usage, bad role or file, bad `--target` | the guard asks for an approval | no route to the target (not a sandbox port, the guard does not allow the host, an IP literal), a tool with no proxy option for a staging host, tool or image missing, a refused Hurl file, a login the app refused or answered with no usable token (the status is named, nothing is stored), the egress proxy did not start, another heavy scanner (`schemathesis` or `cats`) holds the run, `cats` given a drafted skeleton, `cats` that exited non-zero and wrote no report (the message names the first failing log line) | bad state | the guard refused to start |
+| `api_cmd.py` | the tool ran (its own exit code is in the printed JSON) | usage, bad role or file, bad `--target` | the guard asks for an approval | no route to the target (not a sandbox port, the guard does not allow the host, an IP literal), a tool with no proxy option for a staging host, tool or image missing, a refused Hurl file, a login the app refused or answered with no usable token (the status is named, nothing is stored), a login whose answer folder could not be cleaned (it fails closed with the token and recipe already stored: the message names the folder to delete before `pull`), the egress proxy did not start, another heavy scanner (`schemathesis` or `cats`) holds the run, `cats` given a drafted skeleton, `cats` that exited non-zero and wrote no report (the message names the first failing log line) | bad state | the guard refused to start |
 | `api_results.py candidates` | written | usage, folder outside `api/` | | | no input could be read (for `--tool cats`: and no file is written) | |
 | `api_results.py replay` | printed | usage, a candidate that cannot be replayed safely | | | | |
 | `role_matrix.py` | built, recorded, shown, run, checked | usage, no cell, a base or role that cannot be used | | a failed reset, a missing image, a write check off the sandbox | a damaged matrix | the guard's code for a cell (124-127) |

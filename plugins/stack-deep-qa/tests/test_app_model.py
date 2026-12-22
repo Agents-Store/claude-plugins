@@ -94,6 +94,30 @@ class Model(unittest.TestCase):
                          "api:POST:/api/orders", "web:/account", "api:ANY:/api/ping"} <= ids, ids)
         self.assertNotIn("web:/_app", ids)
 
+    def test_import_pages_with_zero_nodes_warns(self):                                      # gap 44
+        shop = make_project(self, {"web/app/page.tsx": "", "web/src/pages/about.tsx": "", "README.md": ""})
+        r = self.cli("import-pages", str(shop))                          # the root of a repository whose app lives one folder down
+        self.assertEqual((r.returncode, json.loads(r.stdout)), (0, {"added": 0, "updated": 0, "skipped": 0}))
+        self.assertIn("found no page or route", r.stderr)
+        self.assertIn("web", r.stderr)                                    # the folder to use instead
+        r = self.cli("import-pages", str(shop / "web/app"))               # the app/ folder itself holds neither app/ nor pages/
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("found no page or route", r.stderr)
+        self.assertIn(str(shop / "web"), r.stderr)                        # its parent holds them
+        r = self.cli("import-pages", str(shop / "web"))
+        self.assertEqual(json.loads(r.stdout)["added"], 2)
+        self.assertEqual(r.stderr, "")                                    # a run that found routes says nothing
+
+    def test_a_second_import_of_the_same_folder_adds_nothing_and_says_nothing(self):       # review T9, Important 1: the warning is about what was found, not what changed
+        shop = make_project(self, {"app/page.tsx": "", "app/about/page.tsx": ""})
+        first = self.cli("import-pages", str(shop))
+        self.assertEqual(json.loads(first.stdout)["added"], 2)
+        second = self.cli("import-pages", str(shop))
+        self.assertEqual((second.returncode, json.loads(second.stdout)), (0, {"added": 0, "updated": 0, "skipped": 0}))
+        self.assertEqual(second.stderr, "")                                                # the routes are there already: that is no "found no page or route"
+        empty = make_project(self, {"README.md": ""})
+        self.assertIn("found no page or route", self.cli("import-pages", str(empty)).stderr)       # a folder with nothing still warns
+
     def test_intercepting_private_and_symlinked_routes_are_not_routes(self):
         app = make_project(self, {"src/app/(.)photo/page.tsx": "", "src/app/_lib/page.tsx": "", "src/app/page.tsx": "",
                                   "src/pages/index.tsx": "", "src/pages/blog/[id].tsx": "", "src/pages/404.tsx": "",

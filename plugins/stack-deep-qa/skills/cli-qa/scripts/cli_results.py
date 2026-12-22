@@ -639,15 +639,19 @@ def cmd_candidates(args: argparse.Namespace) -> int:
     folder = _need_folder(run_dir, args.dir)
     out = confine_out(run_dir, args.out or str(run_dir / "candidates" / "cli-results.json"))
     result = candidates(folder, run_dir=run_dir)
-    already = listed_elsewhere(run_dir, out)
-    kept = [c for c in result["candidates"] if c["id"] not in already]
-    dropped = len(result["candidates"]) - len(kept)
-    result["candidates"] = kept
+    try:
+        settled = importkit.settle(run_dir, out, result, replace=args.replace)
+    except ValueError as exc:
+        sys.stderr.write("%s\n" % exc)
+        return 2
+    kept, dropped = result["candidates"], settled["already_listed"]
     out.parent.mkdir(parents=True, exist_ok=True)
     write_json_atomic(out, result)
+    for note in importkit.settle_notes(settled, out):
+        sys.stderr.write(note + "\n")
     if result["failed_runs"]:
         sys.stderr.write("%d run(s) or file(s) did not finish or could not be read: the result is incomplete, not clean (read failed_runs in %s)\n" % (len(result["failed_runs"]), out.name))
-    return importkit.finish({"out": str(out), "candidates": len(kept), "already_listed": dropped, "other": len(result["other"]), "failed_runs": len(result["failed_runs"]), "refused": len(result["refused"]),
+    return importkit.finish({"out": str(out), "candidates": len(kept), "already_listed": dropped, "kept_from_earlier": settled["kept_from_earlier"], "replaced": settled["replaced"], "other": len(result["other"]), "failed_runs": len(result["failed_runs"]), "refused": len(result["refused"]),
                              "skipped": result["skipped"], "files": result["files"], "over_limit": result["over_limit"], "complete": result["complete"]},
                             hint="run cli_cmd.py run or batch first")
 
@@ -660,6 +664,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--run", required=True)
     p.add_argument("--dir", required=True, metavar="DIR", help="the run's folder of cli_cmd.py (runs/<run>/cli)")
     p.add_argument("--out", metavar="FILE", help="default: candidates/cli-results.json in the run folder; any path must lie in the run's candidates/ or verify/")
+    p.add_argument("--replace", action="store_true", help="write only the fresh candidates over the file (the default merges them with the candidates it already holds, by id)")
     p.set_defaults(func=cmd_candidates)
     return parser
 

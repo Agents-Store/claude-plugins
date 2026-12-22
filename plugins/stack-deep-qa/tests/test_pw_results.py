@@ -140,6 +140,43 @@ class Results(unittest.TestCase):
         self.assertEqual(len(assertions), 2)
         self.assertIn("Expected: visible", assertions[0]["signature"])
 
+    def test_expect_with_a_message_is_an_assertion_with_a_specific_signature(self):          # gap 41
+        doc = self.fail_doc()
+        messages = ("Error: Order status shown to the buyer\n\nexpect(locator).toHaveText(expected) failed\n\nLocator: getByTestId('order-status')\n"
+                    "Expected: \"Paid\"\nReceived: \"Pending\"\nTimeout: 5000ms\n\nCall log:\n  - waiting for getByTestId('order-status')\n",
+                    "Error: Cart badge counts items\n\nexpect(locator).toHaveText(expected) failed\n\nLocator: getByTestId('cart')\n"
+                    "Expected: \"3\"\nReceived: \"2\"\nTimeout: 5000ms\n")
+        for index, message in enumerate(messages):
+            result = doc["suites"][0]["specs"][index]["tests"][0]["results"][0]
+            result["status"] = "failed"
+            result["errors"] = [dict(result["errors"][0], message=message)]
+        out = pw_results.candidates([self.report("a.json", json.dumps(doc))], run_dir=self.run_dir, flow="checkout")
+        self.assertEqual((out["heal"], out["other"]), ([], []))
+        found = sorted((c["signature"], c["title"]) for c in out["candidates"] if c["oracle"] == "assertion")
+        self.assertEqual(len(found), 2)                                                      # two messages: two candidates, not one "Error: expect(...)" bucket
+        for signature, title in found:
+            self.assertIn("expect(locator).toHaveText(expected) failed", signature)          # the matcher
+            self.assertIn("Expected:", signature)
+            self.assertTrue(title.startswith("assertion: Error: "), title)
+        self.assertTrue(any("Cart badge counts items" in s for s, _ in found))               # the first line of the message
+        self.assertTrue(any("Order status shown to the buyer" in s for s, _ in found))
+
+    def test_a_navigation_abort_made_by_the_spec_is_not_a_candidate(self):                    # gap 43
+        doc = self.fail_doc()
+        attachments = doc["suites"][0]["specs"][0]["tests"][0]["results"][0]["attachments"]
+        attachments[0]["body"] = body({"oracles": [
+            {"oracle": "request-failed", "method": "GET", "origin": "https://shop.example.test", "path": "/checkout",
+             "error": "net::ERR_ABORTED", "navigation": True},                                  # the spec went on to another page: its own doing
+            {"oracle": "request-failed", "method": "GET", "origin": "https://shop.example.test", "path": "/api/cart",
+             "error": "net::ERR_ABORTED", "navigation": False},                                 # a script's request that was cut: still a candidate
+            {"oracle": "request-failed", "method": "GET", "origin": "https://shop.example.test", "path": "/checkout",
+             "error": "net::ERR_CONNECTION_RESET", "navigation": True}], "blocked": []})       # a navigation that really failed: still a candidate
+        out = pw_results.candidates([self.report("a.json", json.dumps(doc))], run_dir=self.run_dir, flow="checkout")
+        failed = sorted(c["signature"] for c in out["candidates"] if c["oracle"] == "request-failed")
+        self.assertEqual(failed, ["GET /api/cart net::ERR_ABORTED", "GET /checkout net::ERR_CONNECTION_RESET"])
+        fixture = (PLUGIN / "skills/web-qa/assets/deep-qa-fixture.ts").read_text()
+        self.assertIn("isNavigationRequest()", fixture)                                          # the fixture says which requests were navigations
+
     def test_other_failures_are_listed_not_dropped(self):
         doc = self.fail_doc()
         result = doc["suites"][0]["specs"][1]["tests"][0]["results"][0]

@@ -166,6 +166,7 @@ export const test = base.extend<{ _deepQa: State }>({
           origin: originOf(request.url()),
           path: pathOf(request.url()),
           error: clip(error),
+          navigation: request.isNavigationRequest(),   // a navigation the spec left behind ends in ERR_ABORTED: the importer does not count it
         });
       });
     };

@@ -116,6 +116,7 @@ class Mac:
         self.devices_text = devices_text
         self.booted = set()
         self.codes = {}                          # a marker in a remote line -> its exit code
+        self.unreachable = False                 # True: every ssh call fails with 255
         self.listening = set()
         self.gateway = False
         self.no_listener = False
@@ -168,6 +169,8 @@ class Mac:
         return 0, "", ""
 
     def ssh(self, argv, stdin):
+        if self.unreachable:                                             # a Mac that does not answer any ssh call at all (ssh says 255)
+            return 255, "", "ssh: connect to host %s port 22: Operation timed out" % LEASED
         remote = argv[-1]
         if stdin is not None:
             self.stdin_of.append(stdin)
@@ -1806,6 +1809,10 @@ class HopMac(Mac):
             return super().script(text)
         step = text.split("\n", 1)[0].split()[2]
         self.steps.append((step, text))
+        for marker, code in (("reach_127", 127), ("alive_255", 255)):          # a Mac with no `nc` (the shell says 127) and a Mac that does not answer (ssh says 255)
+            if (self.state / marker).exists() and step == marker.split("_")[0]:
+                self.outputs.append((step, code, ""))
+                return code, "", ""
         if step == "start":
             self.start_child()
         env = {"HOME": str(self.login_home), "PATH": "%s:/usr/bin:/bin" % self.stubs, "LANG": "C", "HOP_STATE": str(self.state), "PYEXE": sys.executable}
@@ -1904,6 +1911,35 @@ class HopOnTheMac(HopBase):
         for text in (message,):
             self.assertNotIn(DOCKER_ADDRESS, text)
             self.assertNotIn(DOCKER_LOGIN, text)
+
+    def test_a_mac_with_no_nc_is_named_and_nothing_is_authorized(self):                                   # addendum 11
+        (self.mac.state / "reach_127").write_text("")
+        message = self.refused()
+        self.assertIn("no `nc`", message)
+        self.assertNotIn("cannot reach the Docker host", message)
+        self.assertEqual(self.docker.spawns, [])
+        self.assertFalse(self.mac.folder(self.run_id).exists())
+
+    def test_the_lease_host_keys_are_read_before_the_mac_makes_a_key_or_anything_is_authorized(self):    # addendum 11
+        lease._hosts_path(self.root, self.rec["id"]).write_text("")
+        self.assertIn("no host key of the Docker host", self.refused())
+        self.assertEqual(self.docker.spawns, [])                                                         # no authorize, and no revoke to undo one
+        self.assertEqual(self.mac.steps, [])                                                             # the Mac was not asked for anything, not even the look at the ssh port
+        self.assert_nothing_left()
+
+    def test_an_authorize_that_fails_after_its_line_may_have_landed_is_revoked(self):                   # addendum 11
+        revoked = []
+        real = macssh.remote_mod.revoke_hop
+
+        def spy(*args, **kw):
+            revoked.append(args[3] if len(args) > 3 else None)
+            return real(*args, **kw)
+        with mock.patch.object(macssh.remote_mod, "authorize_hop", side_effect=Stop(4, "demo: the answer was lost")), \
+                mock.patch.object(macssh.remote_mod, "revoke_hop", spy):
+            message = self.refused()
+        self.assertIn("answer was lost", message)
+        self.assertEqual(revoked, [self.remote_run])                                                     # the revoke ran though authorize never returned
+        self.assert_nothing_left()
 
     def test_a_port_the_sandbox_does_not_publish_is_refused_before_the_mac_starts_anything(self):
         with self.assertRaises(Stop) as caught:
@@ -2115,6 +2151,27 @@ class HopDevice(HopBase):
         self.assertIsNone(self.device())
         self.assert_nothing_left()
         self.assertFalse(self.mac.child_alive())
+
+    def test_status_of_an_unreachable_mac_says_hop_alive_is_unknown(self):                               # addendum 11
+        self.hop_up_cli()
+        (self.mac.state / "alive_255").write_text("")
+        info = self.status()
+        self.assertEqual(info["hop_alive"], "unknown")                                                   # not False: the hop may be fine, the Mac did not answer
+        os.unlink(str(self.mac.state / "alive_255"))
+        self.assertIs(self.status()["hop_alive"], True)
+
+    def test_status_of_a_mac_that_answers_nothing_survives_every_call_it_makes(self):         # review T9, Important 2: the realistic unreachable Mac fails list_simulators first
+        self.hop_up_cli()
+        self.mac.unreachable = True
+        info = self.status()
+        self.assertEqual(info["hop_alive"], "unknown")
+        self.assertEqual(info["simulator_state"], "unknown")                                   # not "Shutdown": nobody could ask
+        self.assertEqual(info["backend"], "mac-ssh")
+        self.assertIn("tunnels_alive", info)
+        self.mac.unreachable = False
+        info = self.status()
+        self.assertIs(info["hop_alive"], True)
+        self.assertEqual(info["simulator_state"], "Booted")
 
     def test_status_reports_hop_alive_and_device_json_holds_no_address_or_login(self):
         self.hop_up_cli()

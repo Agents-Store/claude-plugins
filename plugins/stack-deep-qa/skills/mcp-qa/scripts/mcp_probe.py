@@ -48,7 +48,7 @@ for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
     if str(_folder) not in sys.path:
         sys.path.insert(0, str(_folder))
 
-from common import GUARD_CODES, confine_out, guarded, paths, write_json_atomic  # noqa: E402
+from common import DEFAULT_SCHEME, GUARD_CODES, auth_value, confine_out, guarded, paths, write_json_atomic  # noqa: E402
 import cmdkit  # noqa: E402
 from cmdkit import Stop, warn  # noqa: E402
 import findings  # noqa: E402
@@ -195,11 +195,12 @@ def _read_list(path: Optional[str], root: Optional[Path] = None) -> List[str]:
     return [line for line in plain if mask_text(line) == line and (root is None or not secrets_scrub.holds_value(line, root))][:LIST_LINES]
 
 
-def payloads(kind: str, c: Canary, *, port: int = CANARY_PORT, limit: Optional[int] = None, extra: Sequence[str] = (), host: Optional[str] = None, role: bool = False) -> List[Payload]:
+def payloads(kind: str, c: Canary, *, port: int = CANARY_PORT, limit: Optional[int] = None, extra: Sequence[str] = (), host: Optional[str] = None, role: bool = False, scheme: str = DEFAULT_SCHEME) -> List[Payload]:
     """The payloads of a class, every string assembled here from fragments and the nonce of `c` (no payload is stored anywhere); the first of a class is its control, `x`. `port` is the canary
     listener's, `limit` the schema's `maxLength` (the long value is one more), `extra` the values of a list the human provided (labelled `list-N`). `host` (an http target) is the name the listener answers
     to on the run's internal network (`provision.CANARY_ALIAS`): the loopback spellings reach nothing there, so the `ssrf` class aims at that name, with the redirect and the two other schemes. `role` (the run was given `--role`) adds the `role-token` payload of `auth-boundary`: it has no header of its own,
-    because that call goes through the header forwarder, which sets the role's token."""
+    because that call goes through the header forwarder, which sets the role's token. `scheme` is the role's scheme word (`ctx.role_scheme`: `Bearer`, `JWT` or `Token`): the malformed token of `auth-boundary` is sent with it, so a server that
+    reads one scheme only is probed with a token it would read if it were well formed."""
     if kind not in CLASSES:
         raise ValueError("a probe class is one of %s" % ", ".join(CLASSES))
     n = c.nonce
@@ -243,7 +244,7 @@ def payloads(kind: str, c: Canary, *, port: int = CANARY_PORT, limit: Optional[i
         found = [Payload("wrong-number", 12345), Payload("wrong-array", [1, "x"]), Payload("wrong-object", {"k": "v"}), Payload("null", None), Payload("omitted", OMIT), Payload("empty")]
     elif kind == "auth-boundary":
         control = Payload("control")
-        found = [Payload("malformed-token", None, ("Authorization: Bearer qa" + n,))] + ([Payload(ROLE_LABEL)] if role else [])
+        found = [Payload("malformed-token", None, ("Authorization: " + auth_value(scheme, "qa" + n),))] + ([Payload(ROLE_LABEL)] if role else [])
     elif kind == "dns-rebinding":
         control = Payload("control")
         foreign = "evil-%s.example.test" % n
@@ -971,8 +972,9 @@ def permission_candidates(maker: Maker, listing: Mapping[str, Any]) -> List[dict
     return made
 
 
-def write_candidates(run_dir: Path, built: Sequence[dict], notes: Sequence[str], out: Optional[Path] = None) -> Path:
-    """`candidates/mcp-probe.json`, merged with what earlier probes of the run left there (a candidate with the same id is replaced), without any id another `candidates/mcp-*.json` holds."""
+def write_candidates(run_dir: Path, built: Sequence[dict], notes: Sequence[str], out: Optional[Path] = None, counts: Optional[dict] = None) -> Path:
+    """`candidates/mcp-probe.json`, merged with what earlier probes of the run left there (a candidate with the same id is replaced), without any id another `candidates/mcp-*.json` holds.
+    `counts`, when given, is filled with what the file holds of `built` (`candidates`) and what was left to another file (`already_listed`), so that the printed count is the file's."""
     out = out or confine_out(run_dir, str(run_dir / "candidates" / (PROBE_CANDIDATES + ".json")))
     kept: Dict[str, dict] = {}
     other: List[dict] = []
@@ -992,6 +994,8 @@ def write_candidates(run_dir: Path, built: Sequence[dict], notes: Sequence[str],
     for item in built:
         kept[item["id"]] = item
     kept = {cid: item for cid, item in kept.items() if cid not in elsewhere}          # `findings.find_candidate` refuses an id that two files carry: the other file keeps it
+    if counts is not None:
+        counts.update(candidates=sum(1 for item in built if item["id"] in kept), already_listed=sum(1 for item in built if item["id"] in elsewhere))
     other += [{"message": importkit.clip(n, 300)} for n in notes]
     ordered = sorted(kept.values(), key=lambda c: (findings.SEVERITIES.index(c["severity"]), c["oracle"], c["signature"]))
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -1038,9 +1042,9 @@ def _scope_allows_mutate(ctx: "mcp_cmd.Ctx") -> bool:
     return any(t.kind == "mcp" and t.match == ctx.launch.name and "mutate" in t.classes for t in scope.targets)
 
 
-def _planned(kind: str, tool: Mapping[str, Any], param: Optional[str], c: Canary, extra: Sequence[str], host: Optional[str] = None, role: bool = False) -> List[Payload]:
+def _planned(kind: str, tool: Mapping[str, Any], param: Optional[str], c: Canary, extra: Sequence[str], host: Optional[str] = None, role: bool = False, scheme: str = DEFAULT_SCHEME) -> List[Payload]:
     spec = _props(tool).get(param or "", {})
-    return payloads(kind, c, limit=spec.get("maxLength") if isinstance(spec.get("maxLength"), int) else None, extra=extra, host=host, role=role)
+    return payloads(kind, c, limit=spec.get("maxLength") if isinstance(spec.get("maxLength"), int) else None, extra=extra, host=host, role=role, scheme=scheme)
 
 
 def cmd_run(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
@@ -1076,7 +1080,7 @@ def cmd_run(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
     extra = _read_list(args.list, root)
     networks = canary_networks(ctx, ctx.dry) if kind == "ssrf" else None            # an http target: the listener joins the run's internal networks under an alias, and the probe URLs name it
     host = provision.CANARY_ALIAS if networks else None
-    plans = {p: _planned(kind, tool, p, c, extra, host, role=ctx.role is not None and kind == "auth-boundary") for p in params}
+    plans = {p: _planned(kind, tool, p, c, extra, host, role=ctx.role is not None and kind == "auth-boundary", scheme=ctx.role_scheme) for p in params}
     probe = Probe(ctx, era, args.max_calls)
     with mcp_cmd.role_session(ctx):                      # `--role`: the header forwarder stands for the length of the calls and is removed after them
         if ctx.dry:
@@ -1147,11 +1151,13 @@ def _execute(args: argparse.Namespace, ctx: "mcp_cmd.Ctx", kind: str, tool: Mapp
     built: List[dict] = []
     for param, verdict in verdicts.items():
         built += probe_candidates(maker, kind, args.tool or "", param, verdict, results_by_param[param], c, host)
-    out = write_candidates(ctx.run_dir, built, maker.notes, confine_out(ctx.run_dir, args.out) if args.out else None)
+    counts: Dict[str, int] = {}
+    out = write_candidates(ctx.run_dir, built, maker.notes, confine_out(ctx.run_dir, args.out) if args.out else None, counts)
     status = "hit" if any(v.status == "hit" for v in verdicts.values()) else ("pass" if all(v.status == "pass" for v in verdicts.values()) else "not_run")
     print_json({"class": kind, "tool": args.tool, "status": status, "parameters": {str(p): {"status": v.status, "reason": v.reason, "hits": [h.family for h in v.hits]} for p, v in verdicts.items()},
                 "calls": [call.n for call in probe.made], "timeouts": probe.timeouts,
-                "refused_by_the_guard": sorted({r.label for rs in results_by_param.values() for r in rs.values() if r.refused}), "candidates": len(built), "out": str(out)})
+                "refused_by_the_guard": sorted({r.label for rs in results_by_param.values() for r in rs.values() if r.refused}), "candidates": counts["candidates"],
+                "already_listed": counts["already_listed"], "out": str(out)})
     return 4 if status == "not_run" else 0
 
 
@@ -1181,12 +1187,13 @@ def cmd_permissions(args: argparse.Namespace, root: Path, environ: Mapping[str, 
     inventory, meta = read_tools(run_dir)
     maker = Maker(run_dir, meta.get("era") or None, meta.get("spec_revision") or None)
     built = permission_candidates(maker, {"tools": inventory})
-    out = write_candidates(run_dir, built, maker.notes, confine_out(run_dir, args.out) if args.out else None)
+    counts: Dict[str, int] = {}
+    out = write_candidates(run_dir, built, maker.notes, confine_out(run_dir, args.out) if args.out else None, counts)
     rules: Dict[str, int] = {}
     for item in built:
         rule = item["signature"].split(" ", 1)[0]
         rules[rule] = rules.get(rule, 0) + 1
-    print_json({"status": "ran", "tools": len(inventory), "candidates": len(built), "rules": rules, "out": str(out), "calls": 0})
+    print_json({"status": "ran", "tools": len(inventory), "candidates": counts["candidates"], "already_listed": counts["already_listed"], "rules": rules, "out": str(out), "calls": 0})
     return 0
 
 
@@ -1207,7 +1214,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--list", metavar="FILE", help="a local list of extra values, one per line (never vendored; for the string classes)")
     p.add_argument("--max-calls", type=int, default=MAX_CALLS, metavar="N", help="at most this many calls (default %d)" % MAX_CALLS)
     p.add_argument("--out", metavar="FILE", help="default: candidates/mcp-probe.json in the run folder")
-    p.add_argument("--role", metavar="NAME", help="present the bearer token of this scope role (its `token: ${VAR}` entry; the value is read from this process's environment and never enters a "
+    p.add_argument("--role", metavar="NAME", help="present the bearer token of this scope role (its `token: ${VAR}` entry; the value is read from this process's environment, or else the token the run's `api_cmd.py login` stored, and never enters a "
                                                   "command line) on the calls of an http target; auth-boundary then compares the real token, a malformed one and none")
     p.add_argument("--flow", help="the flow whose approval a production action needs")
     p.add_argument("--dry-run", action="store_true", help="print the guard command of each call (one JSON list per line) and run nothing")

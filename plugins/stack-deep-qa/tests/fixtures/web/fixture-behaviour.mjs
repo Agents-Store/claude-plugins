@@ -83,7 +83,7 @@ try {
   const page = { request: apiRequest(), on: (event, handler) => { listeners[event] = handler; } };
   const pg = await setup(fixtures.page, { page, context, _deepQa: state.value, baseURL: 'https://shop.example.test' });
   const response = (url, status, method = 'GET') => ({ url: () => url, status: () => status, request: () => ({ method: () => method }) });
-  const failed = (url, errorText, method = 'GET') => ({ url: () => url, method: () => method, failure: () => ({ errorText }) });
+  const failed = (url, errorText, method = 'GET', navigation = false) => ({ url: () => url, method: () => method, isNavigationRequest: () => navigation, failure: () => ({ errorText }) });
   listeners.pageerror(new Error('boom'));
   listeners.response(response('https://shop.example.test/api/cart?token=x', 503, 'POST'));
   listeners.response(response('https://shop.example.test/ok', 200));

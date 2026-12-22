@@ -7,6 +7,8 @@ import json
 import pathlib
 import re
 import shlex
+import subprocess
+import sys
 import unittest
 from typing import Iterator, List, Optional, Tuple
 
@@ -1622,6 +1624,89 @@ class ResetBetweenDocs(unittest.TestCase):                                   # p
             self.assertNotIn("the controller owns", text, doc)
             self.assertNotIn("which the controller", text, doc)
             self.assertIn("orchestrator", text, doc)
+
+
+class FixRoundDocs(unittest.TestCase):                                         # plan 6, task 11 fix T9: sentences a later edit must not drop
+    DEEP = PLUGIN / "skills/deep-qa"
+
+    def test_the_hop_docs_say_what_the_authorized_keys_scripts_leave_and_what_a_listener_reaches(self):
+        for doc in (self.DEEP / "references/leases.md", PLUGIN / "skills/mobile-qa/references/ios-mac.md"):
+            text = doc.read_text(encoding="utf-8")
+            self.assertIn("mode 0600", text, doc)
+            self.assertIn("replaced by a regular file", text, doc)
+            self.assertIn("never to a new place on the lease", text, doc)
+        ios = (PLUGIN / "skills/mobile-qa/references/ios-mac.md").read_text(encoding="utf-8")
+        self.assertIn('"unknown"', ios)                                                  # hop_alive of a Mac that did not answer
+        self.assertIn("a Mac with no `nc`", ios)
+
+    def test_the_verifier_names_the_two_inconclusive_causes_and_the_no_sandbox_case(self):
+        verifier = " ".join((PLUGIN / "agents/verifier.md").read_text(encoding="utf-8").split())
+        self.assertIn("`inconclusive: rate limited` (a quarter or more of the answers were 429", verifier)
+        self.assertIn("`inconclusive: no answer recorded`", verifier)
+        self.assertIn("so do not say it refused", verifier)                           # no answer is not a refusal
+        self.assertNotIn("the target refused the replay", verifier)
+        self.assertIn("prints no `verdict` and no `counts_as_attempt` is not an attempt", verifier)
+        self.assertIn("has nothing to reset (the run has no sandbox), the attempts did not start from a clean state, so report that you could not verify from a clean state and confirm nothing", verifier)
+        no_spec = " ".join((PLUGIN / "skills/api-qa/references/no-spec.md").read_text(encoding="utf-8").split())
+        self.assertIn("A catch-all route (`[...slug]`, `{slug*}`) is drafted as a single path segment `{slug}`, so the matrix tests only one-segment paths", no_spec)
+        learnings = (PLUGIN / "LEARNINGS.md").read_text(encoding="utf-8")
+        self.assertIn("releases it on every exit path", learnings)
+        self.assertNotIn("it first probes `scanner.lock`", learnings)
+
+    def test_the_p1_record_names_every_plugin_gap_kind_the_brief_lists(self):             # review T9, gap 3
+        text = (PLUGIN / "LEARNINGS.md").read_text(encoding="utf-8")
+        record = text[text.index("## 2026-12-22 — pilot P1"):]
+        record = record[:record.index("\n## ", 5)] if "\n## " in record[5:] else record
+        flat_record = " ".join(record.split())
+        for kind in ("exec output that broke JSON and printed unset-secret warnings", "remote exec with no timeout", "a cut ZAP or Nuclei scan reported as complete",
+                     "a CLI run with zero parsed flags reported as complete", "MCP probes that passed without reaching the handler", "conformance with no role",
+                     "the doctor warning on the run's own loopback publisher", "browser libraries and the node prerequisite missing on a fresh host", "internal networks only"):
+            self.assertIn(kind, flat_record)
+        self.assertNotRegex(record, r"https?://|@[a-z]+\.[a-z]")                            # no address; the names of the pilot never enter this file
+
+    def test_status_of_a_silent_mac_is_documented_as_unknown_for_both_fields(self):      # review T9, Important 2
+        text = flat(PLUGIN / "skills/mobile-qa/references/ios-mac.md")
+        self.assertIn('A Mac that answers nothing also gives `simulator_state: "unknown"`', text)
+
+    def test_the_docs_sweep_of_the_fix_round_is_in_place(self):                      # plan 6, task 11 fix T9: each sentence names the gap it closes
+        skills = PLUGIN / "skills"
+        text = {name: flat(skills / name) for name in (
+            "mcp-qa/SKILL.md", "cli-qa/SKILL.md", "api-qa/SKILL.md", "web-qa/SKILL.md", "api-qa/references/hurl.md", "web-qa/references/flows-and-specs.md",
+            "deep-qa/references/leases.md", "deep-qa/references/remote.md", "deep-qa/references/state-protocol.md", "mcp-qa/references/probes.md", "deep-qa/SKILL.md",
+            "examples/references/scenarios/web-and-api-run.md")}
+        self.assertIn("`; | & < > $ ( )`, a backtick and a line break", text["mcp-qa/SKILL.md"])                               # 15
+        self.assertIn("`\\u003cb\\u003e`", text["mcp-qa/SKILL.md"])
+        self.assertIn("There is no file argument", text["mcp-qa/SKILL.md"])
+        self.assertIn("at most **64 words of at most 1024 characters each**", text["cli-qa/SKILL.md"])                          # 23
+        self.assertIn("state.py\" plan add --run \"$RUN\" --surface api", text["api-qa/SKILL.md"])                              # 37
+        self.assertIn("It cannot call the API", text["web-qa/SKILL.md"])                                                       # 75
+        self.assertIn("api/hurl/<n>/store/", text["web-qa/SKILL.md"])
+        self.assertIn("A stored finding stays linked to its flow", text["web-qa/SKILL.md"])                                    # 76
+        self.assertIn("--result", text["web-qa/SKILL.md"])
+        for needle in ("The gate reads lines; it does not parse Hurl", "A failed assert ends the file", "no cleanup request", "`base_url` and `token`",
+                       "A wrong credential is tested with a captured, non-secret value"):                                         # 77, 51, 35
+            self.assertIn(needle, text["api-qa/references/hurl.md"])
+        for needle in ("What a spec may not contain", "Imports are the deep-qa fixture only", "No `request` fixture", "No `newContext`"):      # 45
+            self.assertIn(needle, text["web-qa/references/flows-and-specs.md"])
+        self.assertIn("see the lease offer", text["deep-qa/references/leases.md"])                                              # 3(e)
+        self.assertIn("--args-json '{\"text\":\"hello\"}'", text["deep-qa/references/remote.md"])                                  # 72
+        self.assertIn("`plan set --run R --task ID --status S", text["deep-qa/references/state-protocol.md"])                    # R3
+        self.assertIn("`plan show --run R`", text["deep-qa/references/state-protocol.md"])
+        self.assertIn("--class dns-rebinding --role alice", (skills / "mcp-qa/references/probes.md").read_text(encoding="utf-8"))   # 14
+        self.assertIn("an `http` target is a port of the run's sandbox", text["deep-qa/SKILL.md"])                              # 3(f)
+        self.assertNotIn("an `http` target is the sandbox's published port", text["deep-qa/SKILL.md"])
+        self.assertIn("a port of the run's sandbox", text["mcp-qa/SKILL.md"])
+        self.assertNotIn("published loopback URL", text["mcp-qa/SKILL.md"])
+        self.assertIn("--target \"$BASE\"", text["examples/references/scenarios/web-and-api-run.md"])                             # 27: the scenario shows the tool and its folder
+        self.assertIn("api/hurl/1", text["examples/references/scenarios/web-and-api-run.md"])
+        done = subprocess.run([sys.executable, "-B", str(PLUGIN / "skills/deep-qa/scripts/provision.py"), "status", "--help"], capture_output=True, text=True, timeout=60)
+        self.assertIn("which --tool T --bin NAME", " ".join(done.stdout.split()))                                               # 5: in `status --help`
+
+    def test_prepare_android_is_said_to_run_once_before_the_emulator_is_up(self):
+        text = (self.DEEP / "references/remote.md").read_text(encoding="utf-8")
+        self.assertIn("Run it before `device.py up`, once", text)
+        self.assertIn("5554 and 5555", text)                                   # what a second run runs into
+        self.assertIn("`device.py down`", text)
 
 
 if __name__ == "__main__":

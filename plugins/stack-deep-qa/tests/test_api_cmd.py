@@ -1671,6 +1671,22 @@ class RoleToken(unittest.TestCase):
             with self.assertRaises(ValueError):
                 common.write_role_token(self.run_dir, name, "fine-token-0001")
 
+    def test_no_tool_script_builds_a_bearer_header_itself(self):                                      # B5 minor: every header comes from the recipe's scheme word
+        import re
+        building = re.compile(r"""[\"']Bearer\s*(?:%s|\{|[\"']\s*[+%%])|[\"']Bearer[\"']\s*\+|f[\"'][^\"'\n]*Bearer\s*\{""")
+        found = []
+        for script in sorted(PLUGIN.glob("skills/*/scripts/*.py")):
+            if script.parent.parent.name == "qa-guard" or script.name == "header_proxy.py":         # the masker names the word to hide it; the forwarder runs alone and takes its word as an argument
+                continue
+            for number, line in enumerate(script.read_text(encoding="utf-8").splitlines(), 1):
+                if building.search(line):
+                    found.append("%s:%d: %s" % (script.relative_to(PLUGIN), number, line.strip()[:120]))
+        self.assertEqual(found, [])
+        self.assertTrue(building.search('header = "Bearer %s" % token'))                             # the pattern does see the shape it forbids
+        self.assertTrue(building.search("header = 'Bearer ' + token"))
+        self.assertTrue(building.search('header = f"Bearer {token}"'))
+        self.assertFalse(building.search('DEFAULT_SCHEME = "Bearer"'))
+
     def test_without_a_recipe_the_scheme_is_bearer_and_the_header_line_holds_it(self):
         common = self.common
         self.assertEqual(common.auth_scheme(self.run_dir, "alice"), "Bearer")
@@ -1920,6 +1936,8 @@ class Login(LoginBase):
                 self.assertIn("api/login/", message)
                 self.assertIn("delete", message)
                 self.assertIn("remote.py pull", message)
+                self.assertIn("already stored", message)                                                 # addendum 10: the exit-4 login did store its token and recipe
+                self.assertTrue(self.store.exists())
                 for value in (token, password, LOGIN_ENV["QA_ALICE_EMAIL"], "cookie-9", "session="):
                     self.assertNotIn(value, message + out)
                 folder = self.run_dir / ("api/login/%d" % (folder.name.isdigit() and int(folder.name) + 1))

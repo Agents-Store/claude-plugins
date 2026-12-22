@@ -13,6 +13,9 @@ socket, so this module and `termtext` start none either; the only write is `writ
   in the forms a markup or terminal layer could have hidden it in (entities, zero-width characters). Results are masked on the parsed form, never on bytes (CARRY5 C1).
 - `write_candidates(run_dir, surface, name, payload)` writes `candidates/<surface>-<name>.json`; `finish(payload)` prints the summary and returns the exit code (5
   when no result could be read: a run that left no report is not a pass).
+- `settle(run_dir, out, result, replace=...)` is what every `candidates` command does before it writes: it merges the fresh candidates with the file that is already at `out`
+  by candidate id (a fresh one replaces the same id, one only in the old file is kept; `replace` writes only the fresh ones), drops every id that another file of the run's
+  `candidates/` holds (`findings.find_candidate` refuses an id that two files carry), and returns the three counts the summary prints. `settle_notes(stats, out)` is the text for stderr.
 
 Standard library only.
 """
@@ -30,7 +33,7 @@ import re
 import stat
 import unicodedata
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
@@ -304,6 +307,72 @@ def write_candidates(run_dir: Path, surface: str, name: str, payload: object) ->
     out.parent.mkdir(parents=True, exist_ok=True)
     write_json_atomic(out, payload)
     return out
+
+
+def listed_elsewhere(run_dir: Path, out: Path) -> Dict[str, str]:
+    """`{candidate id: file name}` for every regular `*.json` of `<run>/candidates/` except `out`: `findings.find_candidate` reads all of them and refuses an id that two carry.
+    A file that cannot be read as bounded JSON is left out (find_candidate names it itself when it looks the id up). A file outside `candidates/` (`--out` in `verify/`) is not
+    one `find_candidate` reads: nothing is held against it."""
+    held: Dict[str, str] = {}
+    folder = Path(run_dir) / "candidates"
+    if os.path.realpath(str(Path(out).parent)) != os.path.realpath(str(folder)):
+        return held
+    try:
+        names = sorted(entry.name for entry in os.scandir(str(folder)) if entry.name.endswith(".json"))
+    except OSError:
+        return held
+    for name in names:
+        other = folder / name
+        if os.path.realpath(str(other)) == os.path.realpath(str(out)):
+            continue
+        try:
+            document = read_json(other)
+        except Skip:
+            continue
+        items = document.get("candidates") if isinstance(document, dict) else None
+        for item in items if isinstance(items, list) else []:
+            if isinstance(item, dict) and isinstance(item.get("id"), str):
+                held.setdefault(item["id"], name)
+    return held
+
+
+def settle(run_dir: Path, out: Path, result: Dict[str, Any], *, replace: bool = False) -> Dict[str, Any]:
+    """Settle `result["candidates"]` against the files of the run before they are written to `out`, and return the counts the summary prints:
+    `already_listed` (fresh candidates dropped because another file of `candidates/` holds the id; `files` names those files), `kept_from_earlier` (candidates only in the
+    old file at `out`, kept) and `replaced` (fresh candidates whose id the old file held). Without `replace` the old file's other candidates stay in the list after the fresh
+    ones; with it they are not read (the old overwrite). ValueError when the old file cannot be read (`replace` overwrites it)."""
+    fresh = [c for c in result.get("candidates") or [] if isinstance(c, dict)]
+    held = listed_elsewhere(run_dir, out)
+    kept = [c for c in fresh if c.get("id") not in held]
+    stats: Dict[str, Any] = {"already_listed": len(fresh) - len(kept), "kept_from_earlier": 0, "replaced": 0,
+                             "files": sorted({held[c["id"]] for c in fresh if c.get("id") in held})}
+    old: List[Dict[str, Any]] = []
+    if not replace:
+        try:
+            there = present(out)
+            earlier = read_json(out) if there else None
+        except Skip as exc:
+            raise ValueError("%s cannot be merged with (%s): --replace writes the fresh candidates over it" % (Path(out).name, exc)) from None
+        items = earlier.get("candidates") if isinstance(earlier, dict) else None
+        old = [c for c in items if isinstance(c, dict) and isinstance(c.get("id"), str)] if isinstance(items, list) else []
+    fresh_ids = {c.get("id") for c in kept}
+    stats["replaced"] = sum(1 for c in old if c["id"] in fresh_ids)
+    survivors = [c for c in old if c["id"] not in fresh_ids and c["id"] not in held]
+    stats["kept_from_earlier"] = len(survivors)
+    result["candidates"] = kept + survivors
+    return stats
+
+
+def settle_notes(stats: Dict[str, Any], out: Path) -> List[str]:
+    """The lines for stderr about a `settle`: what was kept from an earlier file and which files already list the dropped ids."""
+    notes: List[str] = []
+    if stats.get("kept_from_earlier"):
+        notes.append("%d candidate(s) of an earlier run stay in %s (%d replaced by a fresh one); --replace writes only the fresh ones"
+                     % (stats["kept_from_earlier"], Path(out).name, stats.get("replaced", 0)))
+    if stats.get("already_listed"):
+        notes.append("%d candidate(s) are not written: candidates/%s already list(s) the same id%s; keep a copy of a candidates file outside candidates/"
+                     % (stats["already_listed"], ", candidates/".join(stats.get("files") or ["another file"]), "" if len(stats.get("files") or []) < 2 else "s"))
+    return notes
 
 
 def finish(payload: Dict[str, Any], *, hint: str = "run the tool first") -> int:

@@ -127,6 +127,14 @@ In Claude Code the agent dispatches two `explorer` agents in parallel, one with 
 guard, and leave candidates. They never pass `--yes`. Elsewhere the agent does the same work one surface after
 the other.
 
+The `api` explorer, for instance, runs one Hurl flow against the sandbox (`BASE`) and reads the tool's own folder (the tool names its folder in its output; `--dir` is always that folder, and a result tool never reads
+another place):
+
+```console
+$ python3 "${CLAUDE_SKILL_DIR}/../api-qa/scripts/api_cmd.py" hurl --run "$RUN" --target "$BASE" --file flows/orders-list.hurl --role alice
+$ python3 "${CLAUDE_SKILL_DIR}/../api-qa/scripts/api_results.py" candidates --run "$RUN" --tool hurl --dir ".deep-qa/runs/$RUN/api/hurl/1"
+```
+
 ```console
 $ python3 "${CLAUDE_SKILL_DIR}/scripts/flows.py" list --run "$RUN"
 checkout-coupon          failed   payment            observe   Apply a coupon at checkout

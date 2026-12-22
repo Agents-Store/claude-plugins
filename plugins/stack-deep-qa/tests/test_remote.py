@@ -1669,6 +1669,11 @@ class LibrariesScript(unittest.TestCase):
         for package in ("libx11-xcb1", "libxcb-cursor0", "libasound2t64", "libgl1", "libegl1", "unzip", "python3-venv"):
             self.assertIn(package, install)
         self.assertTrue(calls[3].startswith("usermod -aG kvm "), calls[3])
+        who = subprocess.run(["id", "-un"], capture_output=True, text=True, timeout=30).stdout.strip()
+        self.assertEqual(calls[3], "usermod -aG kvm %s" % who)                                       # the login the membership test looked at, by name
+        source = self.SCRIPT.read_text(encoding="utf-8")
+        self.assertIn('sudo -n usermod -aG kvm "$login"', source)                                    # addendum 7: one name, read once, used in the test and in the add
+        self.assertEqual(source.count("$(id -un)"), 1)
         self.log.write_text("")
         second = self.run_script()
         self.assertEqual(second.returncode, 0, second.stderr)
@@ -1842,7 +1847,7 @@ class PrepareAndroid(RemoteBase):
         self.assertEqual(shown, {"schema": "deep-qa/remote-android-prepared@1", "lease": LEASE, "tools": self.TOOLS, "kvm": "rw", "accel": "ok"})
         self.assertEqual(self.rec["deleted_at"], None)
 
-    def test_the_kvm_check_passes_with_either_flag_and_stops_without_one(self):
+    def test_the_kvm_check_passes_with_either_the_vmx_or_the_svm_flag(self):
         self.real_kvm_check = True
         for name in ("cpuinfo-vmx.txt", "cpuinfo-svm.txt"):
             with mock.patch.object(remote, "CPUINFO_PATH", str(self.FIXTURES / name)):
@@ -2244,6 +2249,29 @@ class Pull(RemoteBase):
         self.assertTrue(0 <= third["earlier_copy"]["age_seconds"] <= 120, third["earlier_copy"])
         self.assertIsInstance(third["earlier_copy"]["age_seconds"], int)
 
+    def test_a_utime_that_fails_leaves_the_verdict_alone_and_the_summary_says_the_age_comes_from_the_run(self):        # T6 minor: the silent `except OSError: pass`
+        run, _folder = self.make_remote_run()
+        plain = json.loads(self.numbered(run).stdout)
+        self.assertNotIn("dated_by", plain)                                                                 # a pull that dated its copy says nothing
+        run, _folder = self.make_remote_run()
+        with mock.patch.object(remote.os, "utime", side_effect=OSError(1, "demo: not permitted")):
+            done = self.numbered(run)
+        self.assertEqual(done.returncode, 0, done.stderr)                                                   # the same exit as a pull that could date its copy
+        shown = json.loads(done.stdout)
+        self.assertEqual((shown["complete"], shown["ledger"]["ok"]), (True, True))                          # and the same verdict
+        self.assertEqual(shown["dated_by"], "run")
+        self.assertIn("could not be set", done.stderr)
+
+    def test_copies_of_counts_a_plain_file_named_like_a_copy_and_the_earlier_copy_does_not(self):          # T6 minor
+        run = self.run_id
+        parent = self.home / "copies-files"
+        parent.mkdir()
+        (parent / run).write_text("a file, not a copy\n")
+        (parent / (run + ".3")).write_text("another\n")
+        self.assertEqual([name for _number, name in remote._copies_of(parent, run)], [run, run + ".3"])    # the name is taken whatever it is: no number is used twice
+        self.assertEqual(remote._numbered_destination(parent, run), parent / (run + ".4"))
+        self.assertEqual(remote._earlier_copies(self.root, parent, run), (None, 0))                         # but a file is no earlier copy: it has no age to report
+
     def test_a_pulled_copy_is_dated_by_the_pull_not_by_the_run_on_the_machine(self):
         run, folder = self.make_remote_run()
         old = time.time() - 86400
@@ -2311,7 +2339,7 @@ class Pull(RemoteBase):
         self.assertEqual(remote.DERIVED_FOLDERS, ("node_modules",))
         self.assertEqual(remote.SECRET_FOLDERS, ("secrets",))
 
-    def test_pull_report_and_publish_leave_the_secrets_folder_out(self):            # plan 6, B5: the run-time role tokens never leave the machine they were made on
+    def test_pull_leaves_the_secrets_folder_out_and_report_and_publish_never_name_it(self):            # plan 6, B5: the run-time role tokens never leave the machine they were made on
         run, folder = self.make_remote_run()
         (folder / "secrets").mkdir()
         os.chmod(str(folder / "secrets"), 0o700)
@@ -2334,6 +2362,28 @@ class Pull(RemoteBase):
             source = Path(module.__file__).read_text(encoding="utf-8")
             self.assertNotIn("role-tokens", source)
             self.assertNotIn("rglob(", source)
+
+    def test_the_hop_scripts_leave_authorized_keys_at_0600_and_replace_a_symlink_by_a_file(self):          # addendum 11: what leases.md and ios-mac.md say
+        marker = "deepqa-hop-20261220-000000-aaaa-lease"
+        line = 'restrict,port-forwarding,permitopen="127.0.0.1:41001",command="/bin/false" ssh-ed25519 AAAAdemo %s' % marker
+        for label, script, data in (("authorize", remote._HOP_AUTHORIZE_SCRIPT, line + "\n"), ("revoke", remote._HOP_REVOKE_SCRIPT, "")):
+            with self.subTest(label):
+                home = Path(tempfile.mkdtemp(prefix="deep-qa-hop-home-"))
+                self.addCleanup(shutil.rmtree, str(home), True)
+                (home / ".ssh").mkdir()
+                elsewhere = home / "keys-elsewhere"
+                elsewhere.write_text("ssh-ed25519 AAAAother other\n%s\n" % line.replace("AAAAdemo", "AAAAold"))
+                os.chmod(str(elsewhere), 0o644)
+                os.symlink(str(elsewhere), str(home / ".ssh/authorized_keys"))
+                done = subprocess.run(["/bin/bash", "-c", script, "_", marker], input=data, capture_output=True, text=True, timeout=60, cwd="/",
+                                      env={"HOME": str(home), "PATH": "/usr/local/bin:/usr/bin:/bin"})
+                self.assertEqual(done.returncode, 0, done.stderr)
+                target = home / ".ssh/authorized_keys"
+                self.assertFalse(target.is_symlink())
+                self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
+                self.assertIn("ssh-ed25519 AAAAother other", target.read_text())                              # every other line stays
+                self.assertEqual(sum(1 for text in target.read_text().splitlines() if text.endswith(marker)), 1 if label == "authorize" else 0)
+                self.assertIn("AAAAold", elsewhere.read_text())                                                # the file the link pointed at is not rewritten
 
     def test_the_names_the_summary_lists_come_from_the_machine_only_when_they_are_below_the_run_folder(self):
         run, folder = self.make_remote_run()

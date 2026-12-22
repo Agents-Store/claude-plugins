@@ -1208,7 +1208,34 @@ def cmd_import_pages(args: argparse.Namespace) -> int:
     root = _root(args)
     if not Path(args.dir).is_dir():
         raise Exit(2, "not a folder: %s" % mask_text(args.dir)[:200])
-    return _report(_apply(root, *_found(pages_nodes(Path(args.dir)))))
+    folder = Path(args.dir)
+    batch = pages_nodes(folder)
+    counts = _apply(root, *_found(batch))
+    if not batch.nodes and not batch.skipped:                       # what the folder held, not what changed: a second import of the same folder adds nothing and is right
+        sys.stderr.write(_no_pages_note(folder) + "\n")
+    return _report(counts)
+
+
+_PAGE_FOLDERS = ("app", "src/app", "pages", "src/pages")
+
+
+def _no_pages_note(folder: Path) -> str:
+    """The warning of an `import-pages` that found no page and no route: it names the folder that probably holds them (the parent of an
+    `app/` or `pages/` folder that was passed itself, or the sub-folders of a monorepo that have one)."""
+    shown = mask_text(str(folder))[:200]
+    note = "import-pages: %s found no page or route; pass the folder that holds app/ or pages/ (or src/app, src/pages)" % shown
+    options = []
+    if folder.name in ("app", "pages") and any((folder.parent / name).is_dir() for name in ("app", "pages")):
+        options.append(str(folder.parent))
+    try:
+        for child in sorted(folder.iterdir()):
+            if child.is_dir() and not child.is_symlink() and any((child / name).is_dir() for name in _PAGE_FOLDERS) and len(options) < 5:
+                options.append(str(child))
+    except OSError:
+        pass
+    if options:
+        note += ": " + ", ".join(mask_text(option)[:200] for option in options)
+    return note
 
 
 def _read_text_input(path: str) -> str:

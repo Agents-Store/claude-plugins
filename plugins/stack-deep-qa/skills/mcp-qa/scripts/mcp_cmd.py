@@ -7,7 +7,7 @@
   serves it as Streamable HTTP on the loopback of THAT container's own network namespace, so the bridge is reachable from nowhere else. The Node tools (the Inspector, the
   conformance suite) run in their own containers that share that namespace (`--network container:qa-<run>-mcp`; `provision.node_argv`). An image with no glibc loader (musl, Alpine)
   cannot run the pinned Node: `up` says so and exits 4 (`unsupported`); the server is then reached through a transport `http` target, never by spawning it from the Inspector.
-- an `http` server (a Compose service of the run's sandbox) is reached at the published loopback port of `env.json`, through the run's forwarder; nothing is started.
+- an `http` server (a Compose service of the run's sandbox) is reached at a loopback port of the run's sandbox (the one `env.json` records), through the run's forwarder; nothing is started.
 
 `runs/<run>/mcp/endpoint.json` is `{url, transport, container}`: the URL the tools are given and the container whose namespace they join.
 
@@ -1168,12 +1168,12 @@ def build_parser() -> argparse.ArgumentParser:
         if target:
             p.add_argument("--target", required=True, metavar="mcp:NAME", help="the mcp target of the confirmed scope")
         if role:
-            p.add_argument("--role", metavar="NAME", help="present the bearer token of this scope role (its `token: ${VAR}` entry; the value is read from this process's environment and never "
+            p.add_argument("--role", metavar="NAME", help="present the bearer token of this scope role (its `token: ${VAR}` entry; the value is read from this process's environment, or else the token the run's `api_cmd.py login` stored, and never "
                                                           "enters a command line) to an http target")
         p.add_argument("--flow", help="the flow whose approval a production action needs")
         p.add_argument("--dry-run", action="store_true", help="print the guard command (one JSON list per line) and start nothing")
 
-    p = sub.add_parser("up", help="start the target behind the bridge (stdio) or find its published URL (http)", allow_abbrev=False)
+    p = sub.add_parser("up", help="start the target behind the bridge (stdio) or find its loopback URL, a port of the run's sandbox (http)", allow_abbrev=False)
     common_args(p, target=True)
     p.add_argument("--upstream", choices=UPSTREAM_CHOICES, help="the era the bridge speaks to the server (default: the era an inventory found, else legacy; never auto)")
     p.set_defaults(func=cmd_up)

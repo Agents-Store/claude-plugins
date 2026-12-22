@@ -26,6 +26,17 @@ python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/flows.py" --root "$ROOT" list --
 Set the spec with `--spec specs/<flow>.spec.ts`: the path is relative to `web/project/`, and when the flow names no
 spec `pw_project.py test` uses `specs/<flow>.spec.ts`. A spec path that does not start with `specs/` is refused.
 
+## What a spec may not contain
+
+`pw_project.py test` reads the spec and every helper it imports, and refuses (exit 2, naming the token) a spec that reaches around the browser policy. The rules, so that a spec is written right the first time:
+
+- **Imports are the deep-qa fixture only.** `import { test, expect } from '../deep-qa-fixture'` (the fixture sits in the project's top folder), a relative path that stays inside `specs/`, and a Node builtin that cannot open a connection or start a process
+  (`node:crypto`, `node:path`). A package import (`@faker-js/faker`, `playwright`, `@playwright/test`) is refused, and so are the networking builtins (`http`, `https`, `net`, `child_process`, ...).
+- **No `request` fixture** (and no `.request` property, no destructured `request`, `browser` or `playwright`): a spec drives the app through the `page`, never by an API call of its own. To make an object through the API, use `api_cmd.py hurl`.
+- **No `newContext`, `launch`, `launchPersistentContext` or `connectOverCDP`**: the run's one browser context carries the guard's routes. Another role is another flow.
+- **No Node-side network or code escape:** `fetch(`, `XMLHttpRequest` and `new WebSocket(` are allowed only inside the first argument of `page.evaluate` (which runs in the page); `process` is allowed only as `process.env`; `eval`, `Function`, `module`, `createRequire`,
+  `getBuiltinModule`, `binding` and `import.meta` are refused. A name that is built at run time is not seen by the scan, and the fixture and the browser's own rules deny it again when it runs.
+
 ## Roles and credentials
 
 The scope's `roles` name test accounts by `${VAR}` references, and a spec holds only the variable name:
