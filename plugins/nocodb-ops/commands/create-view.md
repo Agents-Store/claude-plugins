@@ -26,7 +26,7 @@ Parse from "$ARGUMENTS":
    - **Form**: suggest which fields to include as required
    - **Calendar / Timeline**: identify Date/DateTime columns (a start and, optionally, an end)
    - **Gantt**: identify start and end Date columns
-   - **Map**: identify a geographic (Geometry) column
+   - **Map**: identify a GeoData column (a `Geometry` column is not accepted)
    - **List**: identify the linked tables to nest
 4. Provide step-by-step instructions for creating the view in the NocoDB UI.
 5. If the user wants it scripted, point to `/nocodb-dev:create-view` (MCP `createView`, or the `POST /api/v3/meta/bases/{baseId}/tables/{tableId}/views` curl recipe) -- there is no `nc` command.

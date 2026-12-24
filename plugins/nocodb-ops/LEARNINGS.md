@@ -1,5 +1,12 @@
 # LEARNINGS.md
 
+## 2026-12-24 — refresh: NocoDB 2026.12.0 (delete confirmation, attachment limits, API tokens shown once, security upgrade)
+
+**Problem:** NocoDB 2026.12.0 changed behaviour the plugin did not mention: `deleteRecords` over MCP asks for confirmation above 10 records, `readAttachment` takes at most 10 files, API tokens are stored hashed, webhooks have a body limit and skip the outbound proxy, and `createScript`, `createWorkflow`, `duplicateScript`, `duplicateWorkflow` left the MCP server. Older errors: `create-view` mapped a Map view by a Geometry column (it takes GeoData), two files still said view tools need `listTools` / `callTool`, the marketplace description said the same, and the token menu paths were old.
+**Fix:** Added the confirmation, the attachment limits, opt-in tools and the webhook changes; added a server version and security note to `setup`; corrected the token and MCP connection paths, the Map field and the view tool wording; removed the four dropped tools from the MCP snapshot. `[upstream]` pinned to 2026.12.0.
+**Source:** https://github.com/nocodb/nocodb/releases/tag/2026.12.0 (2026-12-18); `packages/nocodb/src/mcp/mcp.service.ts` and `mcp/tools/elicitation.ts` at tag 2026.12.0; https://nocodb.com/docs/mcp (2026-12-23); https://nocodb.com/docs/mcp/connections (2026-12-16); https://nocodb.com/docs/product/account-settings/api-tokens (2026-12-08); https://nocodb.com/blog/security-disclosure-december-16-2026.
+**Severity:** Major
+
 ## 2026-11-27 — refresh: NocoDB 2026.11.0, calendar date filters, export permission, token revocation
 
 **Problem:** The plugin said `isWithin` has only rolling windows (`pastMonth` = the last 30 days, "there is no `thisMonth`") and that a calendar month always needs two `exactDate` bounds. NocoDB 2026.11.0 added calendar-period sub-operators and an explicit date range. The release also lets a table limit CSV / Excel downloads to chosen roles (this covers MCP exports as well), cancels slow PostgreSQL counts and aggregations after 30 seconds on self-hosted servers, and on Cloud deletes API and MCP tokens when a password is changed with *Also disconnect apps*. None of the error tables covered these cases.
