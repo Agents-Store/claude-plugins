@@ -2,6 +2,18 @@
 
 Accumulated fixes and discoveries for the web-search-dev plugin.
 
+## 2026-12-24 — refresh: Firecrawl MCP dropped its agent tools, Jina gained two, scrape lost the `query` format
+
+**Problem:** (1) `firecrawl-mcp` 3.47.0 removed the `firecrawl_agent` tool and its status tool; every extraction recipe in the plugin called them. (2) 3.43.0 to 3.46.0 stopped listing the `query` format on `firecrawl_scrape`, added the `parse`, `network`, `emails`, `phoneNumbers` and `file` formats, raised `alexandria_library_read` to 20 calls, listed one feedback tool, added `shopping_search` and the Batch tools and deprecated the Jobs tools; the server now needs Node.js 22.18. (3) Jina added `decide` and `security_check` (14 tools), `verify` / `safety_filter` arguments, and `search_images` now returns picture sheets with `num` up to 50. (4) `POST /v2/crawl/params-preview` was deprecated on 2026-12-11.
+
+**Fix:** Recipes now scrape `markdown` or the `parse` format for known URLs and use Exa `agent_run` with `outputSchema` (or search + scrape) for unknown ones; the Firecrawl and Jina tool references, counts, setup, troubleshooting and the eval expectations follow the new tool lists; MCP snapshots for `firecrawl`, `jina` and `context7` (description wording only) re-taken. The REST `/v2/agent`, SDK `agent()` and CLI `agent` recipes stay. SDKs firecrawl 4.61, exa-js 2.31 and perplexity_ai 0.47 needed no code change.
+
+**Source:** https://github.com/firecrawl/firecrawl-mcp-server/blob/main/CHANGELOG.md, https://github.com/jina-ai/MCP, https://docs.firecrawl.dev/api-reference/endpoint/crawl-params-preview.md
+
+**Root cause:** `npx -y` always starts the newest MCP server, so a removed tool reaches users on the day it ships.
+
+**Severity:** Critical
+
 ## 2026-11-27 — refresh: Perplexity MCP 1.5 (`perplexity_context`) and `effort`, Exa `agent_run` on by default, Jina/Context7 limits
 
 **Problem:** (1) `@perplexity-ai/mcp-server` 1.5.0 added `perplexity_context` (Context API, fetch known URLs) and 1.4.0 gave `perplexity_ask` / `perplexity_reason` the `max_tokens` / `max_tokens_per_page` search budgets, turning `search_context_size` into a deprecated shorthand; the plugin listed 4 Perplexity tools. (2) The Perplexity Agent API renamed `preset` to `effort` (SDK 0.41, `preset` deprecated) and added the `ultra` level and pinned versions; the response example showed `content` as a string and `usage.total_cost`; the Gateway API at `/router/v1/...` is now the Orchestrator API at `/orchestrator/v1/...`. (3) `exa-mcp-server` lists `agent_run` by default once `EXA_API_KEY` is set (the plugin called it opt-in); `agent_run` gained `ultra` and `budget`; the search type `lite` replaced the legacy `fast` / `instant`; crawl-date filters are ignored; only `people` rejects `excludeDomains`; `/stop` covers `high` / `xhigh` / `ultra`. (4) Jina `search_web`, `search_images`, `search_arxiv`, `search_ssrn` take `num` 1-10; `extract_pdf` accepts only four PDF hosts; a keyless `read_url` `question` returns the full page. (5) Context7 `query-docs` takes `version` and `language` (not a version suffix on the library ID). (6) The Firecrawl CLI `map --json` pipe read `.urls[]` (the output is `data.links[].url`); troubleshoot pointed at a `userConfig` variable the plugin no longer has.
