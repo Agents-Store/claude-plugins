@@ -616,20 +616,6 @@ def _need_folder(run_dir: Path, raw: str) -> Path:
     return Path(target)
 
 
-def listed_elsewhere(run_dir: Path, out: Path) -> Set[str]:
-    """The ids of the other `candidates/cli-*.json` files: `findings.find_candidate` refuses an id that two files carry."""
-    ids: Set[str] = set()
-    for other in sorted((run_dir / "candidates").glob("cli-*.json")):
-        if other.name == out.name:
-            continue
-        try:
-            document = _dict(importkit.read_json(other))
-        except (_Skip, ValueError):
-            continue
-        ids |= {c.get("id") for c in _list(document.get("candidates")) if isinstance(c, dict) and isinstance(c.get("id"), str)}
-    return ids
-
-
 def cmd_candidates(args: argparse.Namespace) -> int:
     root = args.root_path
     run_dir = paths.run_dir(root, args.run)

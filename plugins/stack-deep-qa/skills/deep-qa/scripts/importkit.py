@@ -339,8 +339,9 @@ def listed_elsewhere(run_dir: Path, out: Path) -> Dict[str, str]:
 def settle(run_dir: Path, out: Path, result: Dict[str, Any], *, replace: bool = False) -> Dict[str, Any]:
     """Settle `result["candidates"]` against the files of the run before they are written to `out`, and return the counts the summary prints:
     `already_listed` (fresh candidates dropped because another file of `candidates/` holds the id; `files` names those files), `kept_from_earlier` (candidates only in the
-    old file at `out`, kept) and `replaced` (fresh candidates whose id the old file held). Without `replace` the old file's other candidates stay in the list after the fresh
-    ones; with it they are not read (the old overwrite). ValueError when the old file cannot be read (`replace` overwrites it)."""
+    old file at `out`, kept), `replaced` (fresh candidates whose id the old file held) and `dropped_from_earlier` (candidates of the old file dropped because another file of
+    `candidates/` holds their id; `dropped_files` names those files). An id the old file carries twice counts once, the first entry wins. Without `replace` the old file's other
+    candidates stay in the list after the fresh ones; with it they are not read (the old overwrite). ValueError when the old file cannot be read (`replace` overwrites it)."""
     fresh = [c for c in result.get("candidates") or [] if isinstance(c, dict)]
     held = listed_elsewhere(run_dir, out)
     kept = [c for c in fresh if c.get("id") not in held]
@@ -355,10 +356,16 @@ def settle(run_dir: Path, out: Path, result: Dict[str, Any], *, replace: bool = 
             raise ValueError("%s cannot be merged with (%s): --replace writes the fresh candidates over it" % (Path(out).name, exc)) from None
         items = earlier.get("candidates") if isinstance(earlier, dict) else None
         old = [c for c in items if isinstance(c, dict) and isinstance(c.get("id"), str)] if isinstance(items, list) else []
+        first: Dict[str, Dict[str, Any]] = {}
+        for c in old:
+            first.setdefault(c["id"], c)                                                  # an id the old file carries twice is one candidate: the first entry wins
+        old = list(first.values())
     fresh_ids = {c.get("id") for c in kept}
     stats["replaced"] = sum(1 for c in old if c["id"] in fresh_ids)
     survivors = [c for c in old if c["id"] not in fresh_ids and c["id"] not in held]
     stats["kept_from_earlier"] = len(survivors)
+    stats["dropped_from_earlier"] = sum(1 for c in old if c["id"] in held)
+    stats["dropped_files"] = sorted({held[c["id"]] for c in old if c["id"] in held})
     result["candidates"] = kept + survivors
     return stats
 
@@ -369,6 +376,9 @@ def settle_notes(stats: Dict[str, Any], out: Path) -> List[str]:
     if stats.get("kept_from_earlier"):
         notes.append("%d candidate(s) of an earlier run stay in %s (%d replaced by a fresh one); --replace writes only the fresh ones"
                      % (stats["kept_from_earlier"], Path(out).name, stats.get("replaced", 0)))
+    if stats.get("dropped_from_earlier"):
+        notes.append("%d candidate(s) of an earlier run are dropped from %s: candidates/%s already list(s) the same id"
+                     % (stats["dropped_from_earlier"], Path(out).name, ", candidates/".join(stats.get("dropped_files") or ["another file"])))
     if stats.get("already_listed"):
         notes.append("%d candidate(s) are not written: candidates/%s already list(s) the same id%s; keep a copy of a candidates file outside candidates/"
                      % (stats["already_listed"], ", candidates/".join(stats.get("files") or ["another file"]), "" if len(stats.get("files") or []) < 2 else "s"))

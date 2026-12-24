@@ -98,6 +98,25 @@ class Importkit(Case):
         stats = importkit.settle(self.run_dir, self.run_dir / "verify" / "y.json", result)
         self.assertEqual((stats["already_listed"], len(result["candidates"])), (0, 2))
 
+    def test_an_id_the_old_file_carries_twice_is_kept_once_and_an_old_one_held_elsewhere_is_counted_as_dropped(self):
+        old = [{"id": "API-aaaa0002", "title": "first"}, {"id": "API-aaaa0002", "title": "second"}, {"id": "API-aaaa0009", "title": "held elsewhere"}]
+        (self.run_dir / "candidates" / "x.json").write_text(json.dumps({"candidates": old}))
+        (self.run_dir / "candidates" / "other.json").write_text(json.dumps({"candidates": [{"id": "API-aaaa0009"}]}))
+        result, stats = self.settle()
+        self.assertEqual([c["id"] for c in result["candidates"]], ["API-aaaa0001", "API-aaaa0003", "API-aaaa0002"])       # fresh, then the old one once
+        self.assertEqual(result["candidates"][2]["title"], "first")                                                         # the first entry wins
+        self.assertEqual((stats["kept_from_earlier"], stats["dropped_from_earlier"], stats["replaced"]), (1, 1, 0))
+        text = " ".join(importkit.settle_notes(stats, self.run_dir / "candidates" / "x.json"))
+        self.assertIn("1 candidate(s) of an earlier run are dropped from x.json", text)
+        self.assertIn("candidates/other.json", text)
+
+    def test_the_old_duplicate_of_a_replaced_id_counts_one_replacement(self):
+        old = [{"id": "API-aaaa0001", "title": "a"}, {"id": "API-aaaa0001", "title": "b"}]
+        (self.run_dir / "candidates" / "x.json").write_text(json.dumps({"candidates": old}))
+        result, stats = self.settle()
+        self.assertEqual((stats["replaced"], stats["kept_from_earlier"], stats["dropped_from_earlier"]), (1, 0, 0))
+        self.assertEqual([c["id"] for c in result["candidates"]], ["API-aaaa0001", "API-aaaa0003"])
+
     def test_the_notes_say_what_was_kept(self):
         self.earlier("x.json")
         _result, stats = self.settle()
@@ -289,6 +308,50 @@ class TgResults(Case):
         self.earlier("telegram-copy.json")
         summary = json.loads(self.run_cands().stdout.strip().splitlines()[-1])
         self.assertEqual((summary["candidates"], summary["already_listed"]), (1, 1))
+
+
+class RealImporters(Case):
+    """The merge on what the importers really read: no `candidates()` is replaced. Two demo folders of one tool go through the command, then the second again with `--replace`."""
+
+    def passes(self, module, tool, first, second, name):
+        """`(ids the importer reads from each folder, the printed summaries, the file's ids)` after the runs on `first`, `second` (a merge) and `second --replace`."""
+        read = {key: [c["id"] for c in module.candidates(tool, folder, run_dir=self.run_dir)["candidates"]] for key, folder in (("first", first), ("second", second))}
+        out = self.run_dir / "candidates" / name
+        summaries, after = [], []
+        for folder, flags in ((first, ()), (second, ()), (second, ("--replace",))):
+            done = cli(module, "candidates", "--run", RUN, "--tool", tool, "--dir", str(folder), *flags, root=self.root)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            summaries.append(json.loads(done.stdout.strip().splitlines()[-1]))
+            after.append(self.ids(out))
+        return read, summaries, after
+
+    def folders(self, area, tool, files):
+        found = []
+        for number, (target, source) in enumerate(files, 1):
+            folder = self.run_dir / area / tool / str(number)
+            folder.mkdir(parents=True)
+            (folder / target).write_text((PLUGIN / "tests/fixtures" / source).read_text())
+            found.append(folder)
+        return found
+
+    def check(self, read, summaries, after):
+        first, second = set(read["first"]), set(read["second"])
+        self.assertTrue(first - second and second - first)                                     # the two demo folders differ both ways
+        self.assertEqual(set(after[0]), first)
+        self.assertEqual(set(after[1]), first | second)                                        # a second run keeps the union by id
+        self.assertEqual(len(after[1]), len(first | second))                                   # and no id twice
+        self.assertEqual((summaries[1]["kept_from_earlier"], summaries[1]["replaced"]), (len(first - second), len(first & second)))
+        self.assertEqual(summaries[1]["candidates"], len(first | second))
+        self.assertEqual(set(after[2]), second)                                                # `--replace` writes only the fresh ones
+        self.assertEqual((summaries[2]["kept_from_earlier"], summaries[2]["replaced"]), (0, 0))
+
+    def test_api_results_merges_two_schemathesis_runs_by_id_and_replace_keeps_only_the_last(self):
+        first, second = self.folders("api", "schemathesis", (("events.ndjson", "schemathesis/live/events.ndjson"), ("events.ndjson", "schemathesis/events.ndjson")))
+        self.check(*self.passes(api_results, "schemathesis", first, second, "api-schemathesis.json"))
+
+    def test_dast_import_merges_two_zap_reports_by_id_and_replace_keeps_only_the_last(self):
+        first, second = self.folders("dast", "zap", (("report.json", "zap/report.json"), ("report.json", "zap/live/report.json")))
+        self.check(*self.passes(dast_import, "zap", first, second, "dast-zap.json"))
 
 
 class FindCandidate(Case):

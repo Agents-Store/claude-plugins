@@ -36,7 +36,7 @@ import json
 import os
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import parse_qs
 
 _HERE = Path(__file__).resolve().parent
@@ -826,20 +826,6 @@ def _need_folder(run_dir: Path, raw: str) -> Path:
     if target != base or not os.path.isdir(target):
         raise ValueError("--dir is the run's own folder of the Telegram layers: runs/<run>/telegram")
     return Path(target)
-
-
-def listed_elsewhere(run_dir: Path, out: Path) -> Set[str]:
-    """The ids of the other `candidates/telegram-*.json` files: `findings.find_candidate` refuses an id that two files carry."""
-    ids: Set[str] = set()
-    for other in sorted((run_dir / "candidates").glob("telegram-*.json")):
-        if other.name == out.name:
-            continue
-        try:
-            document = _dict(importkit.read_json(other))
-        except (_Skip, ValueError):
-            continue
-        ids |= {c.get("id") for c in _list(document.get("candidates")) if isinstance(c, dict) and isinstance(c.get("id"), str)}
-    return ids
 
 
 def cmd_candidates(args: argparse.Namespace) -> int:
