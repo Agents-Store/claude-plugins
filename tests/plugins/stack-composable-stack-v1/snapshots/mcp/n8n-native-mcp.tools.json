@@ -385,6 +385,17 @@
       "description": "",
       "inputSchema": {
         "required": [
+          "agentId",
+          "parentFolderId"
+        ],
+        "type": "object"
+      },
+      "name": "move_agent"
+    },
+    {
+      "description": "",
+      "inputSchema": {
+        "required": [
           "folderId",
           "workflowIds"
         ],
