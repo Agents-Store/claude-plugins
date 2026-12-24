@@ -563,6 +563,33 @@ class PushWithoutGit(RemoteBase):
         plan = json.loads((self.root / ".deep-qa/runs" / self.run_id / "plan.json").read_text())
         self.assertNotIn("lease", plan)
 
+    def test_a_git_error_other_than_not_tracked_stops_push(self):
+        with mock.patch.object(remote, "_git", return_value=(128, b"", b"fatal: detected dubious ownership in repository")):
+            with self.assertRaises(Stop) as caught:
+                remote._plugin_is_checkout(self.plugin)
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn("git cannot tell whether the plugin is a checkout", caught.exception.message)
+        self.assertIn("dubious ownership", caught.exception.message)
+        for answer in ((1, b"", b"error: pathspec 'skills/deep-qa/scripts/remote.py' did not match any file(s) known to git"), (128, b"", b"fatal: not a git repository (or any of the parent directories): .git")):
+            with mock.patch.object(remote, "_git", return_value=answer):
+                self.assertFalse(remote._plugin_is_checkout(self.plugin), answer)
+        with mock.patch.object(remote, "_git", return_value=(0, b"skills/deep-qa/scripts/remote.py\n", b"")):
+            self.assertTrue(remote._plugin_is_checkout(self.plugin))
+
+    def test_push_stops_with_exit_2_when_git_cannot_say_what_the_plugin_is(self):
+        real = remote._git
+
+        def refuse_ls_files(folder, *args, **kwargs):
+            if args[:1] == ("ls-files",):
+                return 128, b"", b"fatal: detected dubious ownership in repository"
+            return real(folder, *args, **kwargs)
+
+        with mock.patch.object(remote, "_git", refuse_ls_files):
+            done = self.remote("push", "--lease", LEASE, "--project", str(self.root))
+        self.assertEqual(done.returncode, 2, done.stderr)
+        self.assertIn("git cannot tell whether the plugin is a checkout", done.stderr)
+        self.assertEqual((self.pushes, self.spawns), ([], []))
+
     def test_a_fifo_in_a_plugin_without_git_is_refused(self):
         os.mkfifo(str(self.plugin / "skills/pipe"))
         done = self.remote("push", "--lease", LEASE, "--project", str(self.root))
@@ -937,6 +964,17 @@ class Exec(RemoteBase):
         self.assertIn("stderr", done.stderr)
         self.assertNotIn("zzzz", done.stderr)
         self.assertEqual(done.stdout, "fine\n")
+
+    def test_a_line_of_exactly_the_cap_is_dropped_and_the_marker_says_or_more(self):          # readline(LINE_CAP) returns such a line without its newline, so it cannot be told from a longer one
+        done = self.long_line("e" * remote.LINE_CAP + "\nnext\n")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        first = done.stdout.splitlines()[0]
+        self.assertIn("was dropped", first)
+        self.assertIn("%d bytes or more" % remote.LINE_CAP, first)
+        self.assertNotIn("longer than", first)
+        self.assertNotIn("eeee", done.stdout)
+        done = self.long_line("e" * (remote.LINE_CAP - 1) + "\nnext\n")                        # one byte less is printed whole
+        self.assertEqual(done.stdout, "e" * (remote.LINE_CAP - 1) + "\nnext\n")
 
     def test_lines_up_to_the_cap_are_printed_whole(self):
         edge = "e" * (remote.LINE_CAP - 1)
@@ -1396,6 +1434,19 @@ class PutGet(RemoteBase):
         self.assertNotIn(value, done.stdout + done.stderr)
         self.assertEqual(self.landed(), [])
 
+    def test_put_refuses_a_name_that_is_a_folder_in_inputs(self):
+        folder = self.project / ".deep-qa/inputs/dirname"
+        folder.mkdir(parents=True)
+        (folder / "inside.txt").write_text("kept\n")
+        source = self.root / "ok.txt"
+        source.write_text("hello\n")
+        done = self.put(source, "dirname")
+        self.assertEqual(done.returncode, 4, done.stderr)
+        self.assertIn("putting the file failed", done.stderr)
+        self.assertEqual(sorted(p.name for p in folder.iterdir()), ["inside.txt"])                           # nothing was moved into the folder, and no temp file is left
+        self.assertEqual((folder / "inside.txt").read_text(), "kept\n")
+        self.assertEqual(self.landed(), ["dirname"])
+
     def test_put_into_a_lease_that_is_deleted_is_refused(self):
         source = self.root / "ok.txt"
         source.write_text("hello\n")
@@ -1477,14 +1528,14 @@ class PutGet(RemoteBase):
         self.assertFalse(target.is_symlink())
 
 
-class ExecOptions(unittest.TestCase):
-    """What the remote login shell does with the command line `exec_command` builds. The fake machine of the other tests is `/bin/sh` (dash), which has no options for `exec`; bash has them
-    (`exec -c nuclei` runs `nuclei` with an empty environment, `exec -l`, `exec -a NAME`, and a leading `--` ends them), and a leased machine's login shell is bash. So this runs the real line under bash."""
-    BASH = "/bin/bash"
+class _LoginShellCase(unittest.TestCase):
+    """The harness of the tests that run the real line `exec_command` builds under a login shell, in a temp home with two stub scanners on `PATH`. It has no tests of its own, so a class that inherits it
+    runs only its own."""
+    SHELL = "/bin/bash"
 
     def setUp(self):
-        if not os.path.exists(self.BASH):
-            self.skipTest("no bash")
+        if not os.path.exists(self.SHELL):
+            self.skipTest("no %s" % self.SHELL)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.home = Path(self.tmp.name) / "home"
@@ -1499,10 +1550,15 @@ class ExecOptions(unittest.TestCase):
 
     def run_line(self, line):
         env = {"HOME": str(self.home), "PATH": "%s:/usr/bin:/bin" % self.bin, "LANG": "C.UTF-8"}
-        return subprocess.run([self.BASH, "-c", line], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+        return subprocess.run([self.SHELL, "-c", line], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
 
     def run_words(self, words):
         return self.run_line(remote.exec_command(LEASE, str(self.home), words, False))
+
+
+class ExecOptions(_LoginShellCase):
+    """What the remote login shell does with the command line `exec_command` builds. The fake machine of the other tests is `/bin/sh` (dash), which has no options for `exec`; bash has them
+    (`exec -c nuclei` runs `nuclei` with an empty environment, `exec -l`, `exec -a NAME`, and a leading `--` ends them), and a leased machine's login shell is bash. So this runs the real line under bash."""
 
     def test_the_stub_is_found_by_an_exec_that_has_no_double_dash(self):                       # the control: the harness would see a scanner that ran
         for words in (["-c", "nuclei"], ["-l", "nuclei"], ["-a", "x", "nuclei"]):
@@ -1530,7 +1586,17 @@ class ExecOptions(unittest.TestCase):
         self.assertTrue(remote.exec_command(LEASE, str(self.home), ["ls"], False).endswith("; exec -- ls"))
 
 
-class SecretsPlaceholder(ExecOptions):
+class LoginShellThatIsNotBash(_LoginShellCase):
+    """The documented limit: the remote login shell must be bash. Under dash `exec --` is not a form the shell knows, so the line fails closed instead of running a word as an option."""
+    SHELL = "/bin/dash"
+
+    def test_a_login_shell_that_is_not_bash_fails_closed(self):
+        done = self.run_words(["nuclei", "-u", "x"])
+        self.assertNotEqual(done.returncode, 0, (done.stdout, done.stderr))
+        self.assertFalse(self.marker.exists(), "the scanner stub ran under dash")
+
+
+class SecretsPlaceholder(_LoginShellCase):
     """`{SECRETS}` in an `exec` word is the absolute path of the lease's `secrets.env`: a path, never a value; a missing file is exit 98 before the command starts."""
 
     def secrets_path(self):
@@ -3124,10 +3190,6 @@ class NumberedPullDocs(unittest.TestCase):
             self.assertIn("--numbered", line)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class RescueDocs(unittest.TestCase):
     """What the docs say about the rescue timer is what the code does: the commands parse, the numbers are the constants, and the ns/KVM note and the copies' place are written down."""
 
@@ -3163,3 +3225,7 @@ def build_rescue_example(test):
     lines = [line for line in text.split("```bash\n", 1)[1].split("```", 1)[0].splitlines() if 'remote.py" rescue' in line]
     test.assertEqual(len(lines), 1)
     return lines[0]
+
+
+if __name__ == "__main__":
+    unittest.main()

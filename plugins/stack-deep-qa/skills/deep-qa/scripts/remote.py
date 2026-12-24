@@ -33,7 +33,7 @@ and writes it after the copy is whole, beside `project/` and never inside it, so
   `NAME=value` or `NAME='value'`, `#` starts a comment) instead of the environment; the same refusals and the same `--yes` apply, and `--names` and `--env-file` exclude each other.
 - `exec` takes an argument list and quotes every word with `shlex.quote`; it never hands a raw string to the remote shell. The word `{PLUGIN}` inside an argument is replaced by the
   remote plugin's path first (`DEEP_QA_PLUGIN` holds it too); the word `{SECRETS}` is replaced by the absolute path of the lease's `secrets.env` (a path, never a value: for `sandbox.py up --env-file {SECRETS}`,
-  which reads the file itself), and the command is not run (exit 98) when that file is missing. All that the target and the remote machine print is untrusted: each line goes through `termtext.clean`, and one longer than 64 KiB is replaced by a marker line that says to fetch the file with `get`. The output is masked in the structured mode (`secrets_scrub.scrub(..., structured=True)`): a line that is JSON stays JSON, every string under a secret-sounding key is hidden, and a number in JSON syntax is kept.
+  which reads the file itself), and the command is not run (exit 98) when that file is missing. All that the target and the remote machine print is untrusted: each line goes through `termtext.clean`, and one of 64 KiB or more is replaced by a marker line that says to fetch the file with `get`. The output is masked in the structured mode (`secrets_scrub.scrub(..., structured=True)`): a line that is JSON stays JSON, every string under a secret-sounding key is hidden, and a number in JSON syntax is kept.
   `--timeout S` (default 3600, `0` = none) runs the command under `timeout -k 30 S` on the machine; this side stops waiting S + 120 s after it; a cut command exits 124 and the last line on standard error says so. A reader that went away (`| head`) ends the command quietly with exit 141. The note about a role's variable that is not set is printed only with `--with-secrets`.
 - `pull` leaves the derived folders of the run out at the source (`DERIVED_FOLDERS`: the web project's `node_modules` is a link to the provisioned install, made by `pw_project.py init`),
   and the run's `secrets/` folder (`SECRET_FOLDERS`, matched by its path below the run folder: the role tokens `api_cmd.py login` made on the machine; a token dies with the lease and is never copied),
@@ -393,9 +393,19 @@ PLUGIN_SKIP_SUFFIX = (".pyc",)
 PLUGIN_TRACKED_FILE = "skills/deep-qa/scripts/remote.py"     # the plugin's own checkout tracks this file; an install copied out of a marketplace has no `.git`, or sits in somebody else's repository
 
 
+_NOT_A_CHECKOUT = (b"did not match", b"not a git repository")      # what `git ls-files --error-unmatch` says for a file it does not track, and for a folder that is in no repository (a marketplace copy)
+
+
 def _plugin_is_checkout(folder: Path) -> bool:
-    code, _out, _err = _git(folder, "ls-files", "--error-unmatch", "--", PLUGIN_TRACKED_FILE)
-    return code == 0
+    """True when the plugin's own checkout tracks `PLUGIN_TRACKED_FILE`. A file git does not track, or a folder that is in no repository (an install copied out of a marketplace), is not a checkout; any other failure
+    (`dubious ownership`, a broken repository) stops the push, because reading it as an install would send a different tree than the one the owner means."""
+    code, _out, err = _git(folder, "ls-files", "--error-unmatch", "--", PLUGIN_TRACKED_FILE)
+    if code == 0:
+        return True
+    lowered = err.lower()
+    if code == 1 or any(text in lowered for text in _NOT_A_CHECKOUT):
+        return False
+    raise Stop(2, "git cannot tell whether the plugin is a checkout: %s" % plain_text(err.decode("utf-8", "replace").strip() or "exit %d" % code, 200))
 
 
 def _plugin_files(folder: Path) -> List[Tuple[str, str]]:
@@ -712,7 +722,7 @@ def _remote_home(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str])
 
 def _pump(pipe: Any, sink: Any, lock: threading.Lock, root: Path, stream: str = "stdout", on_broken: Optional[Callable[[], None]] = None) -> None:
     """Copy `pipe` to `sink` line by line: each line cleaned of escape sequences and with the project's secret values hidden (`secrets_scrub.scrub(..., structured=True, state=...)`: a line that is JSON is JSON
-    after it, a document printed over many lines is read as one, and every string under a secret-sounding key is hidden). A line is cleaned and scrubbed whole: one longer than `LINE_CAP` is never printed in pieces (a value or an escape sequence could
+    after it, a document printed over many lines is read as one, and every string under a secret-sounding key is hidden). A line is cleaned and scrubbed whole: one of `LINE_CAP` bytes or more is never printed in pieces (a value or an escape sequence could
     straddle the cut), it is read to its end and replaced by one marker line that says how much was dropped and how to fetch the file. The masker never sees a dropped line, so the stream is put in the state in which every line that follows is hidden (`masking.hide_rest`). A reader that has gone away (`| head`) ends the copy: `on_broken` is called."""
     state: List[bool] = []                     # the open brackets of the JSON that was printed so far: a secret-named array that opens on one line is still one on the next
     while True:
@@ -728,7 +738,7 @@ def _pump(pipe: Any, sink: Any, lock: threading.Lock, root: Path, stream: str = 
                 dropped += len(more) - (1 if more.endswith(b"\n") else 0)
                 if more.endswith(b"\n"):
                     break
-            text = "[deep-qa: a line of %s longer than %d bytes was dropped: %d bytes; to read the file, fetch it with `remote.py get`]\n" % (stream, LINE_CAP, dropped)
+            text = "[deep-qa: a line of %s of %d bytes or more was dropped: %d bytes; to read the file, fetch it with `remote.py get`]\n" % (stream, LINE_CAP, dropped)
             hide_rest(state)                   # the masker never saw that line, so it cannot know what the line opened (`api_keys: [` and 70 KB): every line that follows on this stream is hidden
         else:
             text = termtext.clean(chunk).text
@@ -1283,6 +1293,7 @@ def cmd_put(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
         raise Stop(2, "refused: the file holds a secret value of this project (a role's or a target's): a secret value never travels in a file")
     base = _base(args.lease)
     command = ("umask 077; cd {b}/{p} || exit 97; if [ -L .deep-qa ] || [ -L .deep-qa/{i} ]; then exit 91; fi; mkdir -p .deep-qa/{i} || exit 1; "
+               "if [ -d .deep-qa/{i}/{n} ]; then exit 1; fi; "                    # `mv` would move the file into a folder of that name, not replace it
                "t=$(mktemp .deep-qa/{i}/.put.XXXXXX) || exit 1; if cat > \"$t\" && chmod 600 \"$t\" && mv -f \"$t\" .deep-qa/{i}/{n}; then exit 0; fi; rm -f \"$t\"; exit 1"
                ).format(b=base, p=PROJECT, i=INPUTS_FOLDER, n=shlex.quote(name))
     _step(root, rec, environ, command, "putting the file", data=data)
