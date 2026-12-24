@@ -58,7 +58,7 @@ from typing import Any, Dict, FrozenSet, Iterable, Iterator, List, Mapping, Opti
 
 from common import ROLE_TOKENS_FILE, SECRETS_FOLDER, guard_argv, parse_role_tokens, paths  # noqa: E402  (also puts the guard's scripts on sys.path)
 import masking  # noqa: E402
-from masking import MASK, MIN_SECRET_LEN, mask_text, mask_text_keep_refs, mask_text_structured, mask_values  # noqa: E402,F401
+from masking import MASK, MIN_SECRET_LEN, State, mask_text, mask_text_keep_refs, mask_text_structured, mask_values  # noqa: E402,F401
 from scope import ScopeError, parse_scope  # noqa: E402
 
 MAX_SCRUB_BYTES = 64 * 1024 * 1024        # a raw file larger than this is removed, never kept unscrubbed
@@ -377,7 +377,7 @@ def _values(root: Optional[Path]) -> FrozenSet[str]:
 
 # ---------------------------------------------------------------- text
 
-def scrub(text: str, root: Optional[Path] = None, *, keep_refs: bool = False, structured: bool = False, state: Optional[List[bool]] = None) -> str:
+def scrub(text: str, root: Optional[Path] = None, *, keep_refs: bool = False, structured: bool = False, state: Optional[State] = None) -> str:
     """`text` with every secret value, then every credential shape, replaced by `***`.
 
     `root` is the project; without it the project of the innermost `active` block (none: shapes only). `keep_refs` leaves a

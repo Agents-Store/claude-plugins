@@ -3,11 +3,14 @@ from __future__ import annotations
 import random
 import re
 import time
-from typing import List
+import typing
+from typing import List, Optional
 
 from helpers import *  # noqa: F401,F403
 import json
 
+import masking
+import secrets_scrub
 from masking import mask_json, mask_text, mask_text_keep_refs, mask_text_structured, mask_values, mask_values_deep, plain_text, value_forms
 
 
@@ -984,6 +987,14 @@ class StructuredMode(unittest.TestCase):
             self.assertIn('"%s"' % marker, shown, line)                                                       # the sibling value is printed: the accepted divergence
         self.assertEqual(mask_text_structured('{"a": "curl -sb a=1", "b": "Zq2z"}\n'), '{"a": "curl -sb ***", "b": "Zq2z"}\n')     # the cookie itself is hidden, the line stays JSON
         self.assertEqual(json.loads(mask_text_structured('{"a": "curl -sb a=1", "b": "Zq2z"}\n')), {"a": "curl -sb ***", "b": "Zq2z"})
+        for line in ('{"a": "tool --password \'abc", "b": "Zq2z"}', '{"a": "tool --password \\"abc", "b": "Zq2z"}',      # L787: an unclosed quoted value (an apostrophe, an escaped double quote)
+                     '{"a": "curl --token abc", "b": "Zq2z"}', '{"a": "curl -u us:pw", "b": "Zq2z"}'):                       # L788: a credential flag that is not the cookie flag
+            self.assertNotIn("Zq2z", mask_text(line), (line, "the text masker swallows the rest of the line"))
+            shown = mask_text_structured(line + "\n")
+            self.assertIn('"Zq2z"', shown, line)                                                               # the sibling value is printed: the accepted divergence
+            self.assertEqual(json.loads(shown)["b"], "Zq2z", line)                                           # and the line is still JSON
+            self.assertNotIn("abc", shown.replace("***", ""), line)                                           # the credential itself is hidden
+            self.assertNotIn("us:pw", shown, line)
 
     def test_the_result_is_a_fixed_point(self):
         for text in (self.DOC.read_text(), "Authorization: Bearer abc123456", 'x "password": "abc", y', "token_budget: 5\nsecret: hunter2hunter2\n", '{"route": "GET /session:", "k": "token: v"}'):
@@ -999,6 +1010,42 @@ class StructuredMode(unittest.TestCase):
         deep = ['"a": ['] * 20000 + ['"sk-demo-aaaa1111"']
         masked = mask_text_structured("\n".join(deep))
         self.assertNotIn("sk-demo", masked)                                                        # more brackets than `MAX_OPEN_BRACKETS`: the safe side
+
+    def test_the_collapse_at_the_bracket_limit_drops_a_pending_quote_and_keeps_hiding(self):                  # ledger L544
+        state = []
+        mask_text_structured("secret: " + "[" * masking.MAX_OPEN_BRACKETS + "\n", state)
+        self.assertEqual(len(state), masking.MAX_OPEN_BRACKETS)
+        mask_text_structured("it's\n", state)                                                                 # the quote that this line leaves open does not fit: the stack collapses to one hiding entry
+        self.assertEqual(state, [True])
+        self.assertEqual(mask_text_structured("sk-demo-aaaa1111\n", state), "***\n")
+        self.assertEqual(state, [True])
+
+    def test_the_state_type_admits_the_quote_and_continuation_levels(self):                                 # ledger L537, L542, L582b: the list holds small integers (2 to 6), not booleans
+        self.assertEqual(typing.get_type_hints(mask_text_structured)["state"], Optional[List[int]])
+        self.assertEqual(typing.get_type_hints(masking.hide_rest)["state"], List[int])
+        self.assertEqual(typing.get_type_hints(secrets_scrub.scrub)["state"], Optional[List[int]])
+        state = []
+        mask_text_structured("token: abc\\\n", state)
+        self.assertEqual(state, [masking._CONTINUED])                                                        # an entry that is no bool
+
+    def test_a_blank_line_after_a_continued_line_prints_as_a_blank(self):                                   # ledger L626
+        state = []
+        self.assertEqual(mask_text_structured("token: abc\\\n", state), "token: ***\n")
+        self.assertEqual(state, [masking._CONTINUED])
+        self.assertEqual(mask_text_structured("\n", state), "\n")                                             # the blank line is the continuation `mask_text` swallows: nothing of it is hidden, and it ends the wait
+        self.assertEqual(state, [])
+        shown = []
+        state = []
+        for line in ("token: abc\\", "", "after"):
+            shown.append(mask_text_structured(line + "\n", state)[:-1])
+        self.assertEqual(shown, ["token: ***", "", "after"])
+        self.assertEqual(state, [])
+        self.assertEqual(mask_text_structured("token: abc\\\n\nsecond\n"), "token: ***\n\nsecond\n")           # `mask_text` prints `second` too
+        self.assertEqual(mask_text_structured("token: abc\\\n   \r\nsecond\n"), "token: ***\n   \r\nsecond\n")
+        self.assertEqual(mask_text_structured("token: abc\\\nsecond\nafter\n"), "token: ***\n***\nafter\n")      # a continued secret value itself is still hidden
+        self.assertEqual(mask_text_structured("token: abc\\\n  sec ret \\\n\nafter\n"), "token: ***\n  ***\n\nafter\n")      # and a chain of them, up to the blank that ends it
+        whole = mask_text_structured("token: abc\\\n\nafter")
+        self.assertEqual(mask_text_structured(whole), whole)                                                  # the second pass is a fixed point
 
     def test_the_net_is_linear_in_the_hidden_spans_of_one_string_and_in_the_strings_of_one_line(self):         # T5d fix round 1: the net rescanned the hidden spans of a string once per span
         def cost(make, count):
@@ -1017,8 +1064,14 @@ class StructuredMode(unittest.TestCase):
             self.assertLess(second, 10.0, (index, second))                                                 # quadratic: about 80 s at this size
             self.assertLess(second, max(first, 0.05) * 24, (index, first, second))                       # 8 times the size: linear is about 8 times the cost (24 allows for load), quadratic 64
 
+    def test_structured_mode_is_linear_on_hostile_text(self):                                            # ledger L799: the shapes at 64 KiB; the same shapes at a megabyte are the slow proof below
+        self.every_hostile_shape_is_linear(1 << 16, fixed_point=True)
+
+    @slow_only
     def test_structured_mode_is_linear_on_a_megabyte_of_hostile_text(self):
-        size = 1 << 20
+        self.every_hostile_shape_is_linear(1 << 20)
+
+    def every_hostile_shape_is_linear(self, size, fixed_point=False):
         shapes = ('"a": ' * (size // 5), '"token": "' * (size // 10), '{"' * (size // 2), '\\"' * (size // 2), "token: " * (size // 7), '"token": 1,\n' * (size // 13),
                   '"' * size, "\\" * size, "[" * size, "Bearer " * (size // 7), '"x": "' + "\\" * (size - 10), "auth:passed " * (size // 12), ('"k": "' + "a" * 50 + '", ') * (size // 60),
                   '{"token": "' + '\\"' * (size // 2), "-b " * (size // 3), '"token":' + " " * size + "1",
@@ -1039,8 +1092,10 @@ class StructuredMode(unittest.TestCase):
                          "db_auth_check: pass x\n" * (size // 22), "db_auth_check: " + "pass " * (size // 5) + "\n", "db_auth_check: pass\\\n" * (size // 21), "a_check: ok" + " " * size + "x\n")       # fix round 1 of T5b: a continued line that opens an entry; T5c: a cookie flag before a backslash, a status word with a tail
         for text in shapes + opener_quotes:
             start = time.process_time()
-            mask_text_structured(text)
+            once = mask_text_structured(text)
             self.assertLess(time.process_time() - start, 10.0, text[:16])
+            if fixed_point:
+                self.assertEqual(mask_text_structured(once), once, text[:16])                              # the result is a fixed point (the slow run skips it: the second pass would double its cost)
         for text in opener_quotes:                                                                     # and line by line, as `remote.py exec` feeds it: one state, the line with its line break
             start = time.process_time()
             state = []
