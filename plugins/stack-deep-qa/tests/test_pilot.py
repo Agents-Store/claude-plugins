@@ -476,6 +476,20 @@ class EnvOptionTests(Base):
             self.assertNotIn(name, names)                                                           # a `|` that ends a plain value opens no block
         self.assertEqual(defaults["KEPT_NAME"], "x")
 
+    def test_the_siblings_of_a_list_item_that_opens_a_block_scalar_are_not_block_text(self):         # LEDGER:X11: the block belongs to the item's key, not to its dash
+        item = ("services:\n  app:\n    image: demo-shop:dev\n    steps:\n      - command: |\n          echo ${REAL} # kept: script text\n"
+                "        other: 1  # ${SIBLING_TRAIL}\n        # ${SIBLING_COMMENT}\n      - name: second\n        # ${NEXT_ITEM_COMMENT}\n")
+        defaults, names = pilot_env.compose_names(item)
+        self.assertEqual(names, ["REAL"])
+        folded = item.replace("- command: |", "- command: >-")                                          # the folded form, the same
+        self.assertEqual(pilot_env.compose_names(folded)[1], ["REAL"])
+        plain_key = ("services:\n  app:\n    image: demo-shop:dev\n    command: |\n      echo ${REAL} # kept\n    other: 1  # ${SIBLING_TRAIL}\n    # ${SIBLING_COMMENT}\n")
+        self.assertEqual(pilot_env.compose_names(plain_key)[1], ["REAL"])                              # `key: |` keeps its result
+        dash_only = ("services:\n  app:\n    image: demo-shop:dev\n    command:\n      - |\n        echo ${REAL} # kept\n      - echo b  # ${SIBLING_TRAIL}\n    # ${SIBLING_COMMENT}\n")
+        self.assertEqual(pilot_env.compose_names(dash_only)[1], ["REAL"])                              # `command:` followed by `- |` keeps its result
+        deeper = item.replace("        other: 1", "          other: 1")                                  # a line deeper than the key is block text again
+        self.assertIn("SIBLING_TRAIL", pilot_env.compose_names(deeper)[1])
+
     def test_a_reference_in_a_compose_comment_is_no_variable(self):                                    # addendum 9
         commented = COMPOSE.replace("      NODE_ENV: ${NODE_ENV:-development}\n",
                                     "      # DEBUG_FLAG: ${COMMENTED_ONLY_NAME}\n      NODE_ENV: ${NODE_ENV:-development}  # was ${ALSO_COMMENTED_NAME:-x}\n"
@@ -962,6 +976,34 @@ class CompareTests(Base):
                 code, out, err = call("--root", str(self.root), command, "--run", RUN, "--dir", str(allowed))
                 self.assertEqual(code, 0, (command, str(allowed), err))
         self.assertFalse((elsewhere / "calibration.json").exists())
+
+    def test_audit_and_calibrate_refuse_a_subfolder_of_a_run_and_a_run_whose_ledger_is_a_link_elsewhere(self):      # LEDGER:X12, the rule of L209
+        self.plan()
+        self.add("run.start", 0, mode="quick")
+        self.confirmed()
+        self.start("shop-local", "observe", 2)
+        runs = self.root / ".deep-qa" / "runs"
+        sub = self.run_dir / "sub"
+        sub.mkdir()
+        shutil.copy(str(self.run_dir / "ledger.jsonl"), str(sub / "ledger.jsonl"))                 # a verified ledger one level below the run folder
+        other = runs / "20261220-111111-bbbb"
+        other.mkdir()
+        (other / "ledger.jsonl").symlink_to(self.run_dir / "ledger.jsonl")                         # a run folder of the project whose ledger is the first run's
+        outside = self.root.parent / (self.root.name + "-outside")
+        outside.mkdir()
+        self.addCleanup(lambda: shutil.rmtree(str(outside), ignore_errors=True))
+        shutil.copy(str(self.run_dir / "ledger.jsonl"), str(outside / "ledger.jsonl"))
+        out_of_project = runs / "20261220-222222-cccc"
+        out_of_project.mkdir()
+        (out_of_project / "ledger.jsonl").symlink_to(outside / "ledger.jsonl")                     # and one whose ledger lies outside the project
+        for command in ("audit", "calibrate"):
+            for label, refused in (("a subfolder of a run", sub), ("a ledger that links to another run", other), ("a ledger that links out of the project", out_of_project)):
+                code, out, err = call("--root", str(self.root), command, "--run", RUN, "--dir", str(refused))
+                self.assertEqual(code, 2, (command, label, err))
+                self.assertIn("--dir must be a run folder of this project or a pulled copy below .deep-qa/remote", err)
+                self.assertEqual(out, "")
+        for folder in (self.run_dir, sub, other, out_of_project, outside):
+            self.assertFalse((folder / "calibration.json").exists(), str(folder))
 
     def test_a_copy_whose_marker_cannot_be_checked_is_read_as_incomplete(self):
         copies = self.pulled_copies()

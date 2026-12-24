@@ -23,6 +23,7 @@ import platform
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -1012,31 +1013,44 @@ def _our_ssh_forwards(runner: Runner) -> Tuple[Optional[int], str]:
 def _open_publisher_records(root: Path) -> Tuple[List[Tuple[str, str]], bool]:
     """The runs of this project whose `env.json` holds a publisher that is not stopped (`runs/<run>/env.json`, the sandbox's own record; a run pulled from a lease sits under `remote/` and is not
     one), and whether a record could not be read: a redirected state folder, an unreadable `runs/` (any error but a missing one), an unreadable record or one that is not an object is said, never read as
-    "none". A missing `runs/` is "none". Each is `(run id, the publisher's name in the record)`."""
+    "none". An entry named like a run that is not a real folder (a link, a file) and an `env.json` that is a link (a dangling one too), not a regular file or `null` are unreadable as well. A missing `runs/`
+    and a run with no `env.json` are "none". Each is `(run id, the publisher's name in the record)`."""
     try:
         paths.check_state_dir(root)
     except paths.StateDirError:
         return [], True
     folder = paths.runs_dir(root)
     try:
-        names = sorted(entry.name for entry in os.scandir(str(folder)) if entry.is_dir(follow_symlinks=False))
+        entries = sorted((entry.name, entry.is_dir(follow_symlinks=False)) for entry in os.scandir(str(folder)))
     except FileNotFoundError:
         return [], False
     except OSError:
         return [], True
     opened: List[Tuple[str, str]] = []
     unreadable = False
-    for name in names:
+    for name, is_folder in entries:
         if not paths.RUN_ID_RE.fullmatch(name):
             continue
+        if not is_folder:                                                  # a link or a file named like a run: what it stands for was not looked at
+            unreadable = True
+            continue
+        record_path = folder / name / "env.json"
         try:
-            record = read_json(folder / name / "env.json", None)
+            kind = os.lstat(str(record_path)).st_mode
+        except FileNotFoundError:
+            continue                                                       # a run with no sandbox has no record
+        except OSError:
+            unreadable = True
+            continue
+        if not stat.S_ISREG(kind):                                         # a link (a dangling one too), a folder, a device: not a record the sandbox wrote
+            unreadable = True
+            continue
+        try:
+            record = read_json(record_path, None)
         except (ValueError, OSError):
             unreadable = True
             continue
-        if record is None:
-            continue                                                       # a run with no sandbox has no record
-        if not isinstance(record, dict):
+        if not isinstance(record, dict):                                   # `null` included: a sandbox record is an object
             unreadable = True
             continue
         if record.get("publisher") and not record.get("stopped_at"):

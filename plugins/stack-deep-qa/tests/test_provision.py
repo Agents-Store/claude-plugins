@@ -722,6 +722,14 @@ class Hardening(unittest.TestCase):
         with self.assertRaises(ValueError):                       # docker_argv applies the same check
             provision.docker_argv("syft", [], lock=LOCK, mounts=[provision.Mount(Path("/tmp/../" + "run"), "/x", "ro")])
 
+    def test_a_mount_of_etc_is_refused(self):                                                  # LEDGER:L39b
+        for src in ("/etc", at("etc", "ssl"), "/tmp/../etc", at("etc", "..", "etc", "ssl")):
+            for mode in ("ro", "rw"):
+                with self.assertRaises(ValueError, msg=(src, mode)) as caught:
+                    provision._check_mount(provision.Mount(Path(src), "/x", mode), planned=True)
+                self.assertIn("system folder", str(caught.exception), (src, mode))
+        provision._check_mount(provision.Mount(Path("/etcetera"), "/x", "ro"), planned=True)        # a name that only starts like it is not the folder
+
     def test_a_link_into_a_system_folder_is_refused(self):
         folder = make_project(self, {})
         link = folder / "to-proc"
@@ -3284,10 +3292,11 @@ class CanaryOnTheProjectNetworks(unittest.TestCase):
     def test_only_its_own_runs_internal_networks_are_joined(self):
         for network in (self.scan, self.default, "shared-name-net"):
             self.assertEqual(provision.connect_argv(network, self.canary, alias=provision.CANARY_ALIAS), ["docker", "network", "connect", "--alias=deep-qa-canary", network, self.canary])
-        for network in ("qa-%s_publish" % RUN, "qa-%s_egress_out" % RUN, "qa-%s_egress_in" % RUN, "qa-%s_mobsf" % RUN, "qa-%s_tg_out" % RUN, "qa-%s_tg_in" % RUN, "qa-20261204-101500-ffff_default",
-                        "bridge", "host", "none", "qa-other", "container:qa-%s-fwd" % RUN, ""):
+        for network in ("qa-%s_publish" % RUN, "qa-%s_egress_out" % RUN, "qa-%s_egress_in" % RUN, "qa-%s_mobsf" % RUN, "qa-%s_probe" % RUN, "qa-%s_tg_out" % RUN, "qa-%s_tg_in" % RUN, "qa-20261204-101500-ffff_default",
+                        "bridge", "host", "none", "qa-other", "container:qa-%s-fwd" % RUN, ""):          # L272: the probe network is no guest list of the listener's either
             with self.assertRaises(ValueError, msg=network):
                 provision.connect_argv(network, self.canary, alias=provision.CANARY_ALIAS)
+        self.assertEqual(provision.connect_argv("qa-%s_scan" % RUN, self.canary)[-2:], ["qa-%s_scan" % RUN, self.canary])      # a plain name of the run is still accepted
         with self.assertRaises(ValueError):
             provision.connect_argv(self.default, "qa-20261204-101500-ffff-canary")                   # another run's listener is not this run's network's guest
         with self.assertRaises(ValueError):
@@ -3667,6 +3676,20 @@ class BrowserLibraries(unittest.TestCase):
                 if os_id == "debian":
                     self.assertNotIn("Ubuntu bookworm", str(raised.exception))
                     self.assertNotIn("Ubuntu of an unknown", str(raised.exception))
+
+    def test_an_os_release_without_an_id_is_not_called_ubuntu(self):                              # LEDGER:L780
+        lock_entry = LOCK["tools"]["playwright-chromium"]
+        missing = dict(self.host("noble"), DEEP_QA_OS_RELEASE=str(self.scratch / "no-such-os-release"))
+        codename_only = self.host("noble")
+        (self.scratch / "os-release").write_text("VERSION_CODENAME=noble\n")
+        for label, env in (("missing file", missing), ("only a codename", codename_only)):
+            with self.subTest(label):
+                with self.assertRaises(ValueError) as raised:
+                    provision.browser_libraries(lock_entry, env)
+                self.assertIn("no ID", str(raised.exception))
+                self.assertNotIn("Ubuntu of an unknown", str(raised.exception))
+                self.assertNotIn("is Ubuntu", str(raised.exception))
+                self.assertIn(", ".join(sorted(lock_entry["apt"])), str(raised.exception))
 
     def test_a_held_package_lists_lock_is_waited_for_and_any_other_update_failure_is_not(self):
         env = self.host("noble")

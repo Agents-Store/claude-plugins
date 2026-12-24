@@ -1715,6 +1715,17 @@ def _reads_stdin(words: List[str]) -> bool:
     return option_s or j >= len(rest)
 
 
+def _gives_code_option(words: List[str]) -> bool:
+    """Whether the interpreter's own options (the words after `words[0]`, up to `--`, a lone `-` (the script is standard input) or the first word that is no option) carry a `-c`:
+    the code is then given, and a `-config` that follows a script name is the script's argument and no such option."""
+    for word in words[1:]:
+        if word in ("--", "-") or not word.startswith("-"):
+            return False
+        if word.startswith("-c"):
+            return True
+    return False
+
+
 def _reads_script_from_stdin(peel: _Peel) -> bool:
     """Whether a segment is a shell, or `python`, that takes its program from standard input."""
     if peel.remote_stdin:                            # `python -m remote exec ...`: the module read standard input as a script before `remote.py exec` was read through
@@ -1722,7 +1733,7 @@ def _reads_script_from_stdin(peel: _Peel) -> bool:
     if peel.via_runner and peel.words and _PYTHON_RE.fullmatch(_base(peel.words[0])):
         # a Python that a package runner starts (`npx python3 script.py <<< TEXT`) asks whenever text is fed to it and it has no `-c` code: the runner may start another program
         # than the one that is read, and the reader has never judged such a script (the answer at 1ccacf14, kept)
-        return not any(word.startswith("-c") and not word.startswith("--") for word in peel.words[1:])
+        return not _gives_code_option(peel.words)
     if peel.module is not None:                      # `python -m MODULE` runs the module; `code`, `pdb`, `runpy` and the like execute standard input (a module named like a shell is no shell)
         return peel.module.lower() not in STDIN_SAFE_MODULES
     if peel.name in _SHELLS:

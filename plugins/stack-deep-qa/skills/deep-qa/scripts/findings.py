@@ -571,11 +571,10 @@ def _candidate_finding(args: argparse.Namespace, run: Path) -> Mapping:
     raw = dict(from_candidate(candidate, confidence=args.confidence, oracle_level=args.oracle_level,
                               reproductions=args.reproductions, attempts=args.attempts))
     if args.severity is not None or args.kind is not None:
-        for name, allowed in (("severity", SEVERITIES), ("kind", KINDS)):
-            value = getattr(args, name)
-            if value is not None and value not in allowed:
-                raise Exit(2, "--%s is one of %s" % (name, ", ".join(allowed)))
-        rate(raw, severity=args.severity, kind=args.kind)
+        try:
+            rate(raw, severity=args.severity, kind=args.kind)                        # the one place that knows the allowed values
+        except FindingError as exc:
+            raise Exit(2, "; ".join(exc.problems)) from None
     if args.reproduced_by is not None:
         if paths.ID_RE.fullmatch(args.reproduced_by) is None:
             raise Exit(2, "--reproduced-by is an oracle id: lower case letters, digits and hyphens, at most 63 characters")

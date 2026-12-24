@@ -286,10 +286,12 @@ class NoPlaceStillAsksLexists(unittest.TestCase):
     def test_no_plugin_script_uses_lexists(self):
         # `os.path.lexists` says "not there" for every error: a folder that cannot be searched read as one that holds nothing (a clean run, a machine not found, a folder not removed). A script asks
         # `importkit.present` (`Skip` on any other error than FileNotFoundError), `importkit.is_present` (a bool, for the delete, sweep and forget paths of `lease.py`) or `os.lstat` itself.
-        skills = Path(__file__).resolve().parents[1] / "skills"
-        scripts = sorted(skills.glob("*/scripts/*.py"))
+        plugin = Path(__file__).resolve().parents[1]
+        # every Python file under skills/ (scripts and assets) and the hook's token reader; `hooks/guard.py` is exempt by name: it runs without the skills' helpers and asks `os.lstat` for itself (the plan-5 ledger's ruling on the 33rd site)
+        scripts = sorted((plugin / "skills").rglob("*.py")) + [plugin / "hooks" / "hook_tokens.py"]
         self.assertGreater(len(scripts), 50)                                                # the glob found the plugin's scripts: an empty result is not a pass
-        offenders = ["%s:%d (%s)" % (path.relative_to(skills), line, kind) for path in scripts for line, kind in lexists_uses(path.read_text(encoding="utf-8"))]
+        self.assertNotIn(plugin / "hooks" / "guard.py", scripts)
+        offenders = ["%s:%d (%s)" % (path.relative_to(plugin), line, kind) for path in scripts for line, kind in lexists_uses(path.read_text(encoding="utf-8"))]
         self.assertEqual(offenders, [], "ask importkit.present or importkit.is_present instead: " + ", ".join(offenders))
 
 

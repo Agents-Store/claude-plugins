@@ -174,6 +174,7 @@ _EGRESS_NAME_RE = re.compile(r"qa-(%s)-egress" % _RUN_PART, re.ASCII)
 _PUBLISH_NET_RE = re.compile(r"qa-(%s)_%s" % (_RUN_PART, NETWORK_SUFFIXES["publish"]), re.ASCII)      # the one plain bridge of a run: only a publisher joins it
 _PUB_NAME_RE = re.compile(r"qa-(%s)-pub(-[a-z][a-z0-9]{0,19})?" % _RUN_PART, re.ASCII)     # `-pub`, or `-pub-<purpose>`
 _MOBSF_NET_RE = re.compile(r"qa-(%s)_%s" % (_RUN_PART, NETWORK_SUFFIXES["mobsf"]), re.ASCII)          # the internal network of MobSF: no route out
+_PROBE_NET_RE = re.compile(r"qa-(%s)_%s" % (_RUN_PART, NETWORK_SUFFIXES["probe"]), re.ASCII)          # the probe network of a run: the canary listener never joins it
 _MOBSF_NAME_RE = re.compile(r"qa-(%s)-mobsf" % _RUN_PART, re.ASCII)
 _TG_IN_RE = re.compile(r"qa-(%s)_%s" % (_RUN_PART, NETWORK_SUFFIXES["tg_in"]), re.ASCII)              # plan 5, Task 13: the Telegram relay's internal side: the relay and the test user's container (`qa-<run>-tguser`) join it
 _TG_OUT_RE = re.compile(r"qa-(%s)_%s" % (_RUN_PART, NETWORK_SUFFIXES["tg_out"]), re.ASCII)            # its outbound side: the relay alone joins it
@@ -193,7 +194,7 @@ _MEMORY_UNITS = {"": 1, "b": 1, "k": 1024, "m": 1024 ** 2, "g": 1024 ** 3}
 _PROTECTED_ENV = frozenset(("DO_NOT_TRACK", "HOME"))      # fixed by `docker_argv`; a caller cannot pass them by name
 # A host folder that no container gets, whatever its mode: the kernel's and the engine's own (built from parts: a
 # literal run or boot folder reads as a deployment path to the publication gate).
-_SYSTEM_PATHS = tuple("/" + "/".join(parts) for parts in (("proc",), ("sys",), ("dev",), ("run",), ("var", "run"), ("boot",)))
+_SYSTEM_PATHS = tuple("/" + "/".join(parts) for parts in (("proc",), ("sys",), ("dev",), ("run",), ("var", "run"), ("boot",), ("etc",)))
 
 # What an install or a pull may see of the caller's environment: no credential reaches an installer.
 _ENV_KEEP = frozenset((
@@ -1421,7 +1422,7 @@ def _check_connect(network: object, container: object) -> None:
     if canary is not None and isinstance(network, str) and _CUSTOM_NET_RE.fullmatch(network) is not None:       # the MCP probes' listener joins the project's internal networks, never a route out
         run_net = _RUN_NET_RE.fullmatch(network)
         if run_net is not None:
-            if run_net.group(1) == canary.group(1) and not any(p.fullmatch(network) for p in (_EGRESS_NET_RE, _EGRESS_OUT_RE, _PUBLISH_NET_RE, _MOBSF_NET_RE, _TG_IN_RE, _TG_OUT_RE)):
+            if run_net.group(1) == canary.group(1) and not any(p.fullmatch(network) for p in (_EGRESS_NET_RE, _EGRESS_OUT_RE, _PUBLISH_NET_RE, _MOBSF_NET_RE, _PROBE_NET_RE, _TG_IN_RE, _TG_OUT_RE)):
                 return                       # the run's scan network, or a project network of the run named `qa-<run>_...`
         elif network not in ("bridge", "host", "none") and not network.startswith("qa-"):
             return
@@ -2286,6 +2287,8 @@ def browser_libraries(entry: dict, environ: Mapping[str, str]) -> Optional[Tuple
         read = mask_text(re.sub(r"[^A-Za-z0-9._-]", "?", release.get("ID", "")))[:40]
         if read and read != "ubuntu":                 # name what was read: it is not Ubuntu at all
             raise ValueError("this Docker host reports ID=%s in its os-release, not ubuntu; the lock has browser libraries for the Ubuntu series %s only" % (read, ", ".join(sorted(libraries))))
+        if not release.get("ID"):                     # a missing file or a file without an ID line: it is not known to be Ubuntu either
+            raise ValueError("this Docker host's os-release could not be read or has no ID: the lock has browser libraries for the Ubuntu series %s only" % ", ".join(sorted(libraries)))
         raise ValueError("this Docker host is Ubuntu %s; the lock has browser libraries for %s only" % (series or "of an unknown series", ", ".join(sorted(libraries))))
     return series, list(libraries[series])
 

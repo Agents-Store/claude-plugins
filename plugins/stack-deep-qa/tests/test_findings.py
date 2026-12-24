@@ -877,10 +877,15 @@ class CandidateSource(unittest.TestCase):
 
     def test_an_unknown_severity_or_kind_is_refused_and_nothing_is_stored(self):
         self.write("api-schemathesis.json", dict(STATIC, id="SEC-0123abcd"))
-        for flag, bad in (("--severity", "urgent"), ("--severity", "High"), ("--kind", "vulnerability"), ("--kind", "")):
+        allowed = {"--severity": ", ".join(findings_module.SEVERITIES), "--kind": ", ".join(findings_module.KINDS)}
+        for flag, bad in (("--severity", "urgent"), ("--severity", "High"), ("--kind", "vulnerability"), ("--kind", ""), ("--kind", "nope")):
             r = self.add("SEC-0123abcd", *self.FULL, flag, bad)
             self.assertEqual(r.returncode, 2, (flag, bad, r.stderr))
-            self.assertIn(flag, r.stderr)
+            self.assertIn("%s must be one of %s" % (flag[2:], allowed[flag]), r.stderr)              # L777: `rate` is the one check, and its message lists the allowed values
+        r = self.add("SEC-0123abcd", *self.FULL, "--severity", "urgent", "--kind", "nope")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("severity must be one of", r.stderr)                                           # both wrong: both said
+        self.assertIn("kind must be one of", r.stderr)
         self.assertFalse((self.run / "findings.jsonl").exists())
         stray = fp(self.root, "add", "--run", self.rid, "--json", json.dumps(BUG), "--severity", "low")
         self.assertEqual(stray.returncode, 2, stray.stderr)                                   # it goes with --candidate only

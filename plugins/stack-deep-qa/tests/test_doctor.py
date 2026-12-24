@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sys
 from unittest import mock
 
@@ -1477,6 +1478,55 @@ class RemoteSession(Base):
         (runs / "20261217-100000-dddd").mkdir()
         (runs / "20261217-100000-dddd" / "env.json").write_text("{not json")
         self.assertEqual(self.port_row()["status"], "warn")                                    # an unreadable record is still said, never read as "none"
+
+    def test_the_four_shapes_of_an_unreadable_run_record_are_said_and_two_empty_ones_are_not(self):     # LEDGER:L128
+        runs = self.root / ".deep-qa" / "runs"
+        runs.mkdir(parents=True)
+        real = self.root / "elsewhere"                                                                      # a folder the links below lead to
+        real.mkdir()
+        (real / "env.json").write_text(json.dumps({"publisher": "qa-x-pub", "stopped_at": None}))
+
+        def shape(make):
+            for entry in runs.iterdir():                                                                    # one planted shape at a time
+                if entry.is_symlink() or entry.is_file():
+                    entry.unlink()
+                else:
+                    shutil.rmtree(str(entry))
+            make(runs / "20261217-100000-aaaa")
+            return self.port_row()
+
+        def link_to_folder(path):
+            path.symlink_to(real)
+
+        def file_named_like_a_run(path):
+            path.write_text("not a run")
+
+        def null_record(path):
+            path.mkdir()
+            (path / "env.json").write_text("null")
+
+        def dangling_record(path):
+            path.mkdir()
+            (path / "env.json").symlink_to(self.root / "no-such-record")
+
+        def linked_record(path):
+            path.mkdir()
+            (path / "env.json").symlink_to(real / "env.json")
+
+        def folder_record(path):
+            path.mkdir()
+            (path / "env.json").mkdir()
+
+        for label, make in (("a symlinked run folder", link_to_folder), ("a file named like a run", file_named_like_a_run), ("a null env.json", null_record),
+                            ("a dangling env.json link", dangling_record), ("an env.json link to a record", linked_record), ("an env.json that is a folder", folder_record)):
+            with self.subTest(label):
+                row = shape(make)
+                self.assertEqual(row["status"], "warn")
+                self.assertIn("publisher records could not be read", row["detail"])
+        self.assertEqual(shape(lambda path: path.mkdir())["status"], "ok")                                  # a run with no env.json has no sandbox record
+        self.assertEqual(shape(lambda path: None)["status"], "ok")                                          # an empty runs/
+        shutil.rmtree(str(runs))
+        self.assertEqual(self.port_row()["status"], "ok")                                                   # a missing runs/ is none
 
     def test_a_pulled_run_is_not_a_record_of_this_server(self):
         pulled = self.root / ".deep-qa" / "remote" / "lease-dock0001" / "runs" / "20261217-100000-eeee"

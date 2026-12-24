@@ -137,6 +137,16 @@ def _opens_block_scalar(code: str) -> bool:
     return before == "" or before.endswith((":", "-")) or before.split()[-1][0] in "&!"
 
 
+_LIST_ITEM_KEY = re.compile(r"[ \t]*-[ \t]+(?=[^\s#|>&!-][^:]*:[ \t])")
+
+
+def _block_parent_indent(code: str, indent: int) -> int:
+    """The indent of the line that owns a block scalar `code` opens: the column of the line's key, which for a list item opener (`- command: |`) is the column after the dash and its blanks, not the dash's own. The
+    keys that follow that item at the key's depth are then siblings, not block text."""
+    item = _LIST_ITEM_KEY.match(code)
+    return len(item.group(0)) if item else indent
+
+
 def _without_comments(text: str) -> str:
     """`text` with the comments of its lines removed, except inside a block scalar (`command: |`, `>-`, ...): a line that opens one starts a block that lasts while the next lines are blank or indented deeper than the
     opener, and those lines are kept whole, because a `#` there is part of the script, not a comment."""
@@ -152,7 +162,7 @@ def _without_comments(text: str) -> str:
         code = _without_comment(line)
         kept.append(code)
         if _opens_block_scalar(code):
-            opener_indent = indent
+            opener_indent = _block_parent_indent(code, indent)
     return "\n".join(kept)
 
 

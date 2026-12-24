@@ -609,6 +609,19 @@ class HookGuard(unittest.TestCase):
         self.assertEqual(decision("python3 <<< 'nuclei'"), "ask")                      # typed: the same where it asked
         self.assertIsNone(decision("python3 script.py <<< 'nuclei'"))                  # typed script: the script is not the text
 
+    def test_a_runner_python_with_a_script_and_a_dash_c_argument_still_asks(self):               # LEDGER:L23: `-c` is read among the interpreter's own options only
+        for runner in ("npx", "pnpm dlx", "uvx", "pipx run", "bun x"):
+            for command in ("python3 script.py -config x", "python3 script.py -c x", "python3 script.py -cx", "python3 -u script.py -config x", "python3 -m foo -c x",
+                            "python3 -- -c x", "python3 - -config x", "pypy3 script.py -config x"):
+                with self.subTest(runner=runner, command=command):
+                    self.assertEqual(decision(runner + " " + command + " <<< 'nuclei -u x'"), "ask")
+                    self.assertEqual(decision("echo nuclei | " + runner + " " + command), "ask")
+            for command in ("python3 -c 'print(1)'", "python3 -cprint", "python3 -B -c 'x'", "python3 -u -B -c 'x'"):             # the code is given: nothing is read from the text
+                with self.subTest(runner=runner, command=command):
+                    self.assertIsNone(decision(runner + " " + command + " <<< 'nuclei -u x'"))
+                    self.assertIsNone(decision("echo nuclei | " + runner + " " + command))
+        self.assertEqual(decision("npx python3 -Bc 'x' <<< 'nuclei -u x'"), "ask")        # a cluster is no `-c` to this reader, as before and as the typed `python3 -Bc` (only silences became asks)
+
     def test_deno_x_bun_run_and_bun_bin_start_the_named_tool(self):
         for command in ("deno x nuclei", "deno x npm:nuclei@1 -u x", "deno -q x -A sqlmap@1", "deno x cats", "bun run nuclei", "bun run --bun sqlmap", "bun --cwd app run ffuf", "bun nuclei -u x",
                         "bun ./node_modules/.bin/nuclei", "bun run cats", "bun cats", "sudo -u qa bun run nuclei", "env A=1 deno x nuclei"):
