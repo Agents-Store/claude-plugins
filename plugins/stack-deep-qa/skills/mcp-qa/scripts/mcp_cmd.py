@@ -419,6 +419,8 @@ def bind_role(ctx: Ctx, scope: Any, role: str) -> None:
     ref = entry.get("token")
     found = _VAR_REF_RE.fullmatch(ref) if isinstance(ref, str) else None
     if found is None:
+        if isinstance(ref, str) and "${" in ref:                  # a reference that is there but not in the form the whole scope reads (`${NAME}`, upper case)
+            raise Stop(2, "the role %s's `token` must be `${NAME}` with an upper-case name (letters, digits and `_`)" % plain_text(role, 64))
         raise Stop(2, "the role %s has no `token` entry: add `token: ${VAR}` to it in the scope (the variable holds the bearer token)" % plain_text(role, 64))
     var = found.group(1)
     try:

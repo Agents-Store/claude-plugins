@@ -14,6 +14,7 @@ import os
 import socket
 import sys
 import threading
+import types
 from pathlib import Path
 from unittest import mock
 
@@ -479,6 +480,20 @@ class RoleRefusals(RoleBase):
     def test_a_role_without_a_token_entry_is_refused(self):
         self.assertEqual(self.refused("--role", "plain-user"), 2)
         self.assertIn("no `token` entry", self.err.getvalue())
+
+    def test_a_token_reference_with_a_lower_case_name_is_refused_and_says_the_name_is_upper_case(self):
+        """The scope loader refuses such a file first (`roles[N].token must be a ${VAR} reference`), so this is `bind_role` on a scope object that never went through it."""
+        ctx = types.SimpleNamespace(endpoint=types.SimpleNamespace(transport="http"))
+        for reference in ("${qa_token}", "${Qa_Token}", "prefix-${QA_TOKEN}"):
+            with self.assertRaises(mcp_cmd.Stop) as caught:
+                mcp_cmd.bind_role(ctx, types.SimpleNamespace(roles=({"name": "qa-user", "token": reference},)), "qa-user")
+            self.assertEqual(caught.exception.code, 2, reference)
+            self.assertIn("upper-case", str(caught.exception), reference)
+            self.assertNotIn("no `token` entry", str(caught.exception), reference)
+        for entry in ({"name": "qa-user"}, {"name": "qa-user", "token": 5}, {"name": "qa-user", "token": "plain"}):    # no reference at all: the old text
+            with self.assertRaises(mcp_cmd.Stop) as caught:
+                mcp_cmd.bind_role(ctx, types.SimpleNamespace(roles=(entry,)), "qa-user")
+            self.assertIn("no `token` entry", str(caught.exception), entry)
 
     def test_an_unset_variable_is_refused_naming_the_variable_and_never_a_value(self):
         with mock.patch.dict(os.environ):
