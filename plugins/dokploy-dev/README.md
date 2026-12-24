@@ -2,7 +2,7 @@
 
 Dokploy self-hosted PaaS development plugin for Claude Code. Deploy applications, provision databases, manage domains, Docker Compose stacks, backups, server operations — **and debug failed deployments end-to-end** with AI-powered log analysis.
 
-Uses the **official** `@dokploy/mcp` server (maintained by the Dokploy team). Aligned with Dokploy **v0.31.x** (server 0.31.8, checked 2026-12-05). The latest published `@dokploy/mcp` and `@dokploy/cli` are 0.30.7, so MCP tools and CLI commands cover the v0.30.7 surface; the 90 operations added since are REST only.
+Uses the **official** `@dokploy/mcp` server (maintained by the Dokploy team). Aligned with Dokploy **v0.32.x** (server 0.32.0, checked 2026-12-24). The latest published `@dokploy/mcp` and `@dokploy/cli` are 0.30.7, so MCP tools and CLI commands cover the v0.30.7 surface; the 139 operations added since are REST only, and 8 of the indexed ones are gone from the server.
 
 **Reads runtime logs of every container** — including each container in a Docker Compose stack — over the API/MCP (no SSH/Beszel), and diagnoses errors end-to-end.
 
@@ -11,7 +11,7 @@ Uses the **official** `@dokploy/mcp` server (maintained by the Dokploy team). Al
 | Interface | Package | Tools/Endpoints | Logs/debug? |
 |-----------|---------|-----------------|-------------|
 | MCP Server | `@dokploy/mcp` | 604 tools across 57 categories (secret fields redacted by default) | ✅ runtime + build logs, AI analysis, docker introspection |
-| REST API | — | 692 endpoints on 0.31.8 (604 indexed here, from v0.30.7) | ✅ `GET /api/*.readLogs` |
+| REST API | — | 735 endpoints on 0.32.0 (604 indexed here, from v0.30.7) | ✅ `GET /api/*.readLogs` |
 | CLI | `@dokploy/cli` | 604 auto-generated commands in 57 groups (`dokploy <group> <action>`), 1:1 with the v0.30.7 API | ✅ `<group> read-logs` commands |
 
 ## Skills
@@ -87,8 +87,8 @@ Removed in v0.30: `settings-cleanRedis` / `settings-reloadRedis` were removed in
 ## Prerequisites
 
 - A running Dokploy instance
-- Dokploy API key (generate in Dokploy dashboard under user settings)
-- Recommended Dokploy server: the latest 0.31.x, and at least v0.31.1 — earlier versions carry published critical advisories (command injection, cross-organization access, member-to-root) that 0.30.x never received; v0.31.5 also closes admin account-takeover paths (https://github.com/Dokploy/dokploy/security/advisories). The v0.30 features listed above (networks, vault/DNS providers, Docker host diagnostics) are all included
+- Dokploy API key (**Settings → Profile → API keys**; on 0.32.0+ it can be full access or restricted)
+- Recommended Dokploy server: the latest release (0.32.0 as of 2026-12-24), and at least v0.31.1 — earlier versions carry published critical advisories (command injection, cross-organization access, member-to-root) that 0.30.x never received; v0.31.5 also closes admin account-takeover paths (https://github.com/Dokploy/dokploy/security/advisories). The v0.30 features listed above (networks, vault/DNS providers, Docker host diagnostics) are all included
 
 ## Configuration
 
@@ -97,7 +97,7 @@ The plugin reads two environment variables, used across all three interfaces:
 | Variable | Description | Used by |
 |----------|-------------|---------|
 | `DOKPLOY_URL` | Dokploy server base URL **without** `/api` (e.g. `https://dokploy.example.com`). MCP/REST endpoints live at `/api/…` under it | MCP, REST API |
-| `DOKPLOY_API_KEY` | Dokploy access token (Settings > API/Tokens) | MCP, REST API |
+| `DOKPLOY_API_KEY` | Dokploy API key (Settings → Profile → API keys) | MCP, REST API |
 
 `.mcp.json` injects these into the `@dokploy/mcp` server via `${DOKPLOY_URL}` / `${DOKPLOY_API_KEY}` — set them in your Claude Code environment (e.g. the `env` block of `.claude/settings.local.json`, or your shell). The **CLI** reads the same `DOKPLOY_URL`/`DOKPLOY_API_KEY` env vars directly (or `dokploy auth -u <url> -t <token>` to persist them).
 
