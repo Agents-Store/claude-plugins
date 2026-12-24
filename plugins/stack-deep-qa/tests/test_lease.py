@@ -487,13 +487,62 @@ class Order(Base):
         self.assertEqual(entry["detail"]["lease"], "lease-1a2b3c4d")
         self.assertNotIn(SECRET, json.dumps(entry))
 
+    QUOTA_BODY = {"type": "quotas_exceeded", "message": "quota exceeded", "details": [{"resource": "elastic_metal_server_type", "current": 0, "quota": 0}]}
+
+    def assertNothingLeft(self):
+        """What a refused order leaves behind, for the message's claim: no machine, no timer, no ledger entry, no lease record, no budget reservation, no key file."""
+        self.assertEqual(self.deletes(), [])
+        self.assertEqual(self.runner.calls, [])                                                    # no deadline was armed for a machine that does not exist
+        self.assertEqual(self.ledger_entries("lease.created"), [])
+        self.assertEqual(lease.load_records(self.root), [])
+        self.assertEqual(lease.spent_eur(self.root, self.run_id), 0)                              # nothing is reserved against the run's budget
+        self.assertEqual([p.name for p in self.secret_folder().glob("*")] if self.secret_folder().exists() else [], [])    # and no key file of a deadline
+        self.assertEqual(self.spawned, [])
+
     def test_a_refused_order_leaves_nothing(self):
         self.fake.fail_post = 422
         code, _out, err = self.lease("create", "--run", self.run_id, "--zone", "fr-par-2", "--yes")
         self.assertEqual(code, 4, err)
-        self.assertEqual(self.deletes(), [])
-        self.assertEqual(self.runner.calls, [])                                                    # no deadline was armed for a machine that does not exist
-        self.assertEqual(self.ledger_entries("lease.created"), [])
+        self.assertNothingLeft()
+        self.assertIn("Scaleway refused the order: HTTP 422: the order failed; nothing was ordered, and no lease record, deadline timer or budget reservation was made", err)
+        self.assertNotIn("next offers", err)                                                       # a refusal that is not a quota one has no offers line
+
+    def test_a_refused_order_says_which_quota_and_names_the_next_offers(self):
+        self.fake.fail_post, self.fake.fail_body = 403, self.QUOTA_BODY
+        code, _out, err = self.lease("create", "--run", self.run_id, "--yes")
+        self.assertEqual(code, 4, err)
+        self.assertNothingLeft()
+        self.assertIn("HTTP 403 quotas_exceeded: quota exceeded (resource elastic_metal_server_type, current 0, quota 0)", err)
+        self.assertIn("nothing was ordered, and no lease record, deadline timer or budget reservation was made", err)
+        line = err.strip().splitlines()[-1]
+        self.assertTrue(line.startswith("the next offers of the same size: "), err)
+        self.assertIn("EM-B112X-SSD in fr-par-2 at EUR 0.263 an hour", line)                      # the pick was EM-B112X-SSD in fr-par-1: the next one is the same type in the other zone
+        self.assertNotIn("EM-B112X-SSD in fr-par-1", line)                                          # never the refused offer itself
+        self.assertTrue(line.endswith("re-run with --zone Z, or ask the provider to raise the quota"), line)
+        self.assertEqual(len(self.posts()), 1)                                                      # no automatic fallback: one order, one refusal
+        self.assertNotIn(SECRET, err)
+
+    def test_a_quota_refusal_with_no_other_offer_says_so_and_a_zone_given_keeps_the_list_to_that_zone(self):
+        self.fake.fail_post, self.fake.fail_body = 403, self.QUOTA_BODY
+        code, _out, err = self.lease("create", "--run", self.run_id, "--zone", "fr-par-2", "--yes")
+        self.assertEqual(code, 4, err)
+        self.assertNothingLeft()
+        self.assertIn("no other offer of the same size is in stock; ask the provider to raise the quota", err)
+        self.assertNotIn("the next offers", err)
+
+    def test_the_next_offers_are_the_cheapest_after_the_refused_one_within_the_cap_and_at_most_three(self):
+        offers = []
+        for zone in ("fr-par-1", "fr-par-2"):
+            offers += offers_of(zone)
+        for offer in offers:
+            if offer["name"] in ("EM-A116X-SSD", "EM-A610R-NVME", "EM-L101X-SATA", "EM-B111X-SATA"):
+                offer["stock"] = "available"
+        wide = Minimums(cpus=4, memory_gb=16, disks=("ssd", "nvme", "sata"))
+        chosen = pick_offer(offers, wide)
+        everything = lease.next_offers_of_the_size(offers, wide, {}, None, chosen)
+        self.assertEqual(everything, [("EM-A116X-SSD", "fr-par-2", 0.077), ("EM-A610R-NVME", "fr-par-1", 0.11), ("EM-A610R-NVME", "fr-par-2", 0.11)])       # three of the five that are left, cheapest first, never the refused one
+        self.assertEqual(lease.next_offers_of_the_size(offers, wide, {}, 0.09, chosen), [("EM-A116X-SSD", "fr-par-2", 0.077)])          # a cap of EUR 0.09 leaves the one that fits
+        self.assertEqual(lease.next_offers_of_the_size(offers, wide, {}, 0.01, chosen), [])        # a cap under every price names none
 
     def test_an_order_with_no_clear_answer_looks_for_the_machine_and_deletes_it(self):            # Review Focus 1
         self.fake.post_lost = True                                                                 # the machine exists, the answer was a 503
@@ -3950,6 +3999,32 @@ class AppleSilicon(AppleBase):
         self.assertAlmostEqual(self.record()["estimated_eur"], 4.08)
         self.assertEqual(lease.spent_eur(self.root, self.run_id), 4.08)
 
+    def test_a_refused_mac_order_says_the_same_and_leaves_nothing(self):
+        self.fake.apple_post_status = 403
+        self.fake.fail_body = {"type": "quotas_exceeded", "message": "quota exceeded", "details": [{"resource": "apple_silicon_server_type", "current": 0, "quota": 0}]}
+        code, _out, err = self.order(ok=False)
+        self.assertEqual(code, 4, err)
+        self.assertEqual(self.deletes(), [])
+        self.assertEqual((self.runner.calls, self.ledger_entries("lease.created"), lease.load_records(self.root), lease.spent_eur(self.root, self.run_id)), ([], [], [], 0))
+        self.assertIn("Scaleway refused the order: HTTP 403 quotas_exceeded: quota exceeded (resource apple_silicon_server_type, current 0, quota 0); "
+                      "nothing was ordered, and no lease record, deadline timer or budget reservation was made", err)
+        self.assertIn("no other offer of the same size is in stock; ask the provider to raise the quota", err)        # the catalogue prices M2-M in one zone only
+        real = lease.apple_prices
+
+        def two_zones(client):
+            prices, errors = real(client)
+            return {**prices, ("fr-par-3", "M2-M"): 0.2}, errors
+        real_types = lease.list_apple_types
+
+        def two_zone_types(client, zones):
+            rows, errors = real_types(client, zones)
+            return rows + [{**next(r for r in rows if r["name"] == "M2-M"), "zone": "fr-par-3", "stock": "high_stock"}], errors
+        with mock.patch.object(lease, "apple_prices", two_zones), mock.patch.object(lease, "list_apple_types", two_zone_types):
+            code, _out, err = self.order(ok=False)
+        self.assertEqual(code, 4, err)
+        self.assertIn("\nthe next offers of the same size: M2-M in fr-par-3 at EUR 0.20 an hour; re-run with --zone Z, or ask the provider to raise the quota", err)
+        self.assertEqual(lease.load_records(self.root), [])
+
     def test_no_stock_orders_nothing(self):
         self.fake.stock[("fr-par-1", "M2-M")] = "no_stock"
         code, _out, err = self.order(ok=False)
@@ -4485,6 +4560,28 @@ class RescueTimer(DockerHostBase):
             self.assertTrue(any(c[:1] == ["systemctl"] and self.RESCUE_UNIT + ".timer" in c for c in self.runner.calls) or how == "fails", how)    # a manager that raised may have made it: stopped by its name
             self.assertEqual(self.fake.deleted, [], how)
 
+    def test_a_key_path_the_rescue_cannot_carry_is_said_once_and_the_deadline_is_armed(self):
+        odd = make_project(self, {"id a b": "", "id a b.pub": PUBKEY + "\n"})                         # a space: find_ssh_key reads it, the key file's rule refuses it
+        self.environ["DEEP_QA_SSH_KEY"] = str(odd / "id a b")
+        code, _out, err = self.host()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(err.count("will copy nothing"), 1, err)
+        self.assertIn("the rescue timer of %s will copy nothing: the ssh key path is not usable" % self.LEASE, err)
+        rec = self.record()
+        self.assertEqual(rec["deadline_how"], "systemd-run:" + self.DEADLINE_UNIT)
+        self.assertEqual(rec["rescue_how"], "systemd-run:" + self.RESCUE_UNIT)                       # the timer is armed as before: only the warning is new
+        self.assertEqual(lease.read_env_file(self.env_file())["DEEP_QA_LEASE_SSH_KEY"], "")
+        self.assertEqual(self.fake.deleted, [])
+
+    def test_a_usable_key_path_and_a_machine_without_an_address_yet_give_no_warning(self):
+        code, _out, err = self.host()
+        self.assertNotIn("will copy nothing", err)
+        self.setUp()
+        with mock.patch.object(lease, "_publish_rescue_facts"):                                       # the address of a machine that is still installing is empty in the first key file
+            code, _out, err = self.host()
+        self.assertEqual(lease.read_env_file(self.env_file())["DEEP_QA_LEASE_ADDRESS"], "")
+        self.assertNotIn("will copy nothing", err)
+
     def test_a_user_who_lingers_gets_both_timers_in_the_user_scope_and_both_are_stopped_there(self):
         patcher = mock.patch.multiple(lease.os, geteuid=lambda: 1000, getuid=lambda: 1000)
         patcher.start()
@@ -4587,6 +4684,17 @@ class RescueTimer(DockerHostBase):
         self.assertEqual(self.lease("delete", "--lease", self.LEASE)[0], 0)
         self.assertFalse(self.rescue_folder().exists())
         self.assertTrue((Path(os.path.realpath(str(self.state_home))) / "deep-qa" / "rescue" / "lease-other").is_dir())      # another lease's folder is not ours to remove
+
+    def test_a_sweep_delete_of_an_overdue_docker_host_stops_the_rescue_timer_too(self):
+        self.host()
+        self.assertEqual(self.record()["rescue_how"], "systemd-run:" + self.RESCUE_UNIT)
+        self.clock.now_s += 241 * 60
+        code, _out, err = self.lease("sweep", "--delete")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.fake.deleted, ["server-fake-1"])
+        stops = [c for c in self.runner.calls if c[:1] == ["systemctl"]]
+        self.assertTrue(any(c[-2:] == [self.RESCUE_UNIT + ".timer", self.RESCUE_UNIT + ".service"] for c in stops), stops)
+        self.assertEqual(stops[-1][-2:], [self.RESCUE_UNIT + ".timer", self.RESCUE_UNIT + ".service"])   # the rescue is stopped after the deadline's own units
 
     def test_the_deadlines_own_delete_keeps_a_rescued_copy_and_stops_the_rescue_timer_too(self):
         self.host()

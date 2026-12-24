@@ -559,13 +559,17 @@ _PUSHED_SHA_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", re.ASCII)
 def pushed_copy_sha(root: Path) -> Optional[str]:
     """The commit a remote session's copy of the project was pushed from, when `root` is that copy; None for every other folder (a local project, a folder that merely holds a file of that name).
     The proof is outside the folder: `remote.py push` writes `PUSH_EVIDENCE` next to the copy, in the lease's own folder (`<home>/deep-qa-run/<lease>/{project,pushed.json}`), and nothing inside the project can
-    make it. `root` must be that folder itself (not a link), and the file a plain one that this user owns and nobody else can write, naming this lease and this folder, with a commit id. Anything else is None."""
+    make it. `root` must be that folder itself (not a link), and it and the session folder above it this user's own folders (the owner only: the mode is whatever the login's umask made it), and the file a plain one that this user owns and nobody else can write, naming this lease and this folder, with a commit id. Anything else is None."""
     try:
-        if not stat.S_ISDIR(os.lstat(str(root)).st_mode):
+        project_info = os.lstat(str(root))
+        if not stat.S_ISDIR(project_info.st_mode) or project_info.st_uid != os.geteuid():
             return None
         real = Path(os.path.realpath(str(root)))
         session = real.parent
         if real.name != PUSH_PROJECT or _ID_RE.fullmatch(session.name) is None or session.parent.name != REMOTE_DIR:
+            return None
+        session_info = os.lstat(str(session))                                 # the two folders are this user's own, as `push` made them; their mode is not checked (`mkdir -p` under the login's umask, 0002 on Ubuntu, makes them group-writable)
+        if not stat.S_ISDIR(session_info.st_mode) or session_info.st_uid != os.geteuid():
             return None
         evidence = session / PUSH_EVIDENCE
         info = os.lstat(str(evidence))
@@ -776,6 +780,11 @@ def _rescue_values(record: Mapping[str, Any], environ: Mapping[str, str]) -> Dic
         key = ""
     wanted = {"DEEP_QA_LEASE_ADDRESS": str(record.get("ip") or ""), "DEEP_QA_LEASE_LOGIN": str(record.get("ssh_user") or ""), "DEEP_QA_LEASE_SSH_KEY": key}
     return {name: value if _ENV_RULES[name].fullmatch(value) is not None else "" for name, value in wanted.items()}
+
+
+def _rescue_key_usable(environ: Mapping[str, str]) -> bool:
+    """Whether the private key's path can be carried to the rescue timer (set, and a path the key file's rule accepts). An empty address is not asked here: a machine that is still installing has none yet."""
+    return _rescue_values({}, environ)["DEEP_QA_LEASE_SSH_KEY"] != ""
 
 
 def write_env_file(root: Path, record: Mapping[str, Any], secret: str, project: str, environ: Mapping[str, str]) -> Path:
@@ -1289,6 +1298,9 @@ def arm_rescue(root: Path, rec: Mapping[str, Any], env_file: Path, at: float, en
             _stop_stray_rescue(lease_id, scope, environ)               # the manager may have made it before it failed: stopped by its name
             code = 1
         if code == 0:
+            if not _rescue_key_usable(environ):                                # armed all the same: the key file holds an empty line, and the deadline reads none of the three
+                warn_line("the rescue timer of %s will copy nothing: the ssh key path is not usable (%s must be an absolute path of letters, digits and . _ / + @ = - only, no `..`); the deletion deadline is not affected"
+                          % (lease_id, SSH_KEY_VAR))
             return "%s:%s" % (how, rescue_unit_name(lease_id))
     except Exception as exc:
         warn_line("the rescue timer of %s could not be armed (%s)" % (lease_id, getattr(exc, "message", type(exc).__name__)))
@@ -1881,6 +1893,30 @@ def _plan_text(offer: Offer, ttl: int, deadline_s: int, budget: float, already: 
     return "\n".join(lines) + "\n" + (licence_text.rstrip("\n") + "\n" if licence_text else "")
 
 
+NOTHING_LEFT = "nothing was ordered, and no lease record, deadline timer or budget reservation was made"
+MAX_NEXT_OFFERS = 3
+
+
+def next_offers_of_the_size(offers: Sequence[Mapping[str, Any]], minimums: Minimums, os_by_zone: Mapping[str, str], cap: Optional[float], refused: Offer) -> List[Tuple[str, str, float]]:
+    """`(name, zone, EUR an hour)` of the offers of the same size that come after the refused one, cheapest first, up to `MAX_NEXT_OFFERS`, within the hourly cap when there is one."""
+    found = sized_offers(offers, minimums, os_by_zone=os_by_zone)
+    return [(o.name, o.zone, o.price_per_hour) for o, _raw in found
+            if (o.name, o.zone) != (refused.name, refused.zone) and (cap is None or o.price_per_hour <= cap + 1e-9)][:MAX_NEXT_OFFERS]
+
+
+def refused_order(exc: scw_api.ApiError, others: Sequence[Tuple[str, str, float]]) -> Stop:
+    """The Stop for an order the API refused (a 4xx): the API's own words, and what the refusal leaves behind, which is nothing (the order is the first thing that can leave a lease record,
+    a deadline timer or a budget reservation; none is made before its answer). For a quota refusal, one more line with the next offers of the size and the two ways on."""
+    text = "Scaleway refused the order: %s; %s" % (exc.message, NOTHING_LEFT)
+    if exc.type == "quotas_exceeded":
+        if others:
+            text += "\nthe next offers of the same size: %s; re-run with --zone Z, or ask the provider to raise the quota" % "; ".join(
+                "%s in %s at EUR %s an hour" % (name, zone, _eur(price)) for name, zone, price in others)
+        else:
+            text += "\nno other offer of the same size is in stock; ask the provider to raise the quota"
+    return Stop(4, text)
+
+
 def cmd_create(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     purpose = args.purpose or "android"
     given = sizing_options_given(args)
@@ -2002,7 +2038,7 @@ def cmd_create(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
                         answer = client.post(_server_path(KIND_METAL, offer.zone), body)
                     except scw_api.ApiError as exc:
                         if exc.definite:
-                            raise Stop(4, "Scaleway refused the order: %s" % exc.message)
+                            raise refused_order(exc, next_offers_of_the_size(offers, minimums, {z: v[0] for z, v in os_by_zone.items()}, cap, offer))
                         cause = exc.message
                     except BaseException as exc:                             # not an API error: the order may have gone out; arm first, then say so
                         cause = "the order was interrupted (%s)" % type(exc).__name__
@@ -2366,7 +2402,8 @@ def cmd_create_apple(args: argparse.Namespace, root: Path, environ: Mapping[str,
                         answer = client.post(_server_path(KIND_APPLE, choice["zone"]), body)
                     except scw_api.ApiError as exc:
                         if exc.definite:
-                            raise Stop(4, "Scaleway refused the order: %s" % exc.message)
+                            raise refused_order(exc, sorted(((r["name"], r["zone"], prices[(r["zone"], r["name"])]) for r in stocked if r is not choice and (r["zone"], r["name"]) in prices),
+                                                            key=lambda item: (item[2], APPLE_ZONES.index(item[1])))[:MAX_NEXT_OFFERS])
                         cause = exc.message
                     except BaseException as exc:
                         cause = "the order was interrupted (%s)" % type(exc).__name__

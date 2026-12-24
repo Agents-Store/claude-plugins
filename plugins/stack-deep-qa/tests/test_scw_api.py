@@ -132,6 +132,63 @@ class Requests(unittest.TestCase):
         self.assertLess(len(text), 400)
         self.assertTrue(caught.exception.definite)
 
+    QUOTA = {"type": "quotas_exceeded", "message": "quota exceeded", "details": [{"resource": "elastic_metal_server_type", "current": 0, "quota": 0}]}
+
+    def test_a_refused_order_names_the_type_the_resource_and_the_quota(self):
+        with self.assertRaises(ApiError) as caught:
+            Client(SECRET, opener=answering((403, self.QUOTA))).post("/baremetal/v1/zones/fr-par-2/servers", {})
+        error = caught.exception
+        self.assertEqual(error.message, "HTTP 403 quotas_exceeded: quota exceeded (resource elastic_metal_server_type, current 0, quota 0)")
+        self.assertEqual((error.status, error.type, error.definite), (403, "quotas_exceeded", True))
+        self.assertEqual(error.details, [{"resource": "elastic_metal_server_type", "current": 0, "quota": 0}])
+        many = {"type": "quotas_exceeded", "message": "quota exceeded",
+                "details": [{"resource": "type_%d" % n, "current": n, "quota": 1.5, "extra": "ignored"} for n in range(5)]}
+        with self.assertRaises(ApiError) as caught:
+            Client(SECRET, opener=answering((403, many))).post("/baremetal/v1/zones/fr-par-2/servers", {})
+        self.assertEqual(len(caught.exception.details), 3)                                                 # the first three only
+        self.assertNotIn("type_3", caught.exception.message)
+        self.assertNotIn("ignored", caught.exception.message)
+
+    def test_an_error_body_without_a_type_or_details_reads_as_before(self):
+        with self.assertRaises(ApiError) as caught:
+            Client(SECRET, opener=answering((400, {"message": "bad request"}))).get(PATH)
+        self.assertEqual((caught.exception.message, caught.exception.type, caught.exception.details), ("HTTP 400: bad request", None, []))
+        for body in (b"<html>", b"[1]", b""):
+            with self.assertRaises(ApiError) as caught:
+                Client(SECRET, opener=answering((500, body))).post("/baremetal/v1/zones/fr-par-2/servers", {})
+            self.assertEqual((caught.exception.message, caught.exception.type, caught.exception.details), ("HTTP 500", None, []))
+        self.assertEqual((ApiError(0, "x").type, ApiError(0, "x").details), (None, []))
+
+    def test_a_hostile_error_body_stays_plain_bounded_and_free_of_the_key(self):
+        hostile = {"type": "quotas_exceeded\x1b[31m", "message": "bad key %s \x1b[31m%s" % (SECRET, "y" * 2000),
+                   "details": [{"resource": SECRET, "current": {"nested": [1, {"x": 2}]}, "quota": "\x1b]52;c;QUFB\x07" + "z" * 2000},
+                               "not a dict", {"resource": "ok_name", "current": 7, "quota": True, "token": SECRET},
+                               {"resource": "r" * 2000, "current": 10 ** 400, "quota": 1e300}]}
+        with self.assertRaises(ApiError) as caught:
+            Client(SECRET, opener=answering((403, hostile))).post("/baremetal/v1/zones/fr-par-2/servers", {})
+        error = caught.exception
+        for text in (error.message, str(error), repr(error.details), repr(error.type)):
+            self.assertNotIn(SECRET, text)
+            self.assertNotIn("\x1b", text)
+            self.assertNotIn("QUFB", text)
+        self.assertLess(len(error.message), 400)
+        self.assertIsNone(error.type)                                                                       # a type that is not `[a-z0-9_]` is dropped whole
+        self.assertTrue(error.message.startswith("HTTP 403: bad key <key> "), error.message)
+        self.assertIn("(resource ok_name, current 7, quota True)", error.message)                           # the plain facts that remain are kept: the first three entries are read, and the third is the good one
+        for detail in error.details:
+            self.assertEqual(set(detail) - {"resource", "current", "quota"}, set())
+            for value in detail.values():
+                self.assertIsInstance(value, (str, int, float, bool))
+        with self.assertRaises(ApiError) as caught:                                                         # 1e400 is read as infinity: a number that cannot be shown is left out
+            Client(SECRET, opener=answering((403, b'{"type": "quotas_exceeded", "details": [{"resource": "r", "current": 1e400, "quota": 3}]}'))).post("/baremetal/v1/zones/fr-par-2/servers", {})
+        self.assertEqual(caught.exception.message, "HTTP 403 quotas_exceeded (resource r, quota 3)")
+        long_but_plain = {"type": "quotas_exceeded", "message": "m" * 2000, "details": [{"resource": "a" * 40, "current": "b" * 40, "quota": "c" * 40}] * 3}
+        with self.assertRaises(ApiError) as caught:
+            Client(SECRET, opener=answering((403, long_but_plain))).post("/baremetal/v1/zones/fr-par-2/servers", {})
+        self.assertLess(len(caught.exception.message), 400)
+        self.assertIn("quotas_exceeded", caught.exception.message)
+        self.assertIn("c" * 40, caught.exception.message)                                                   # the details survive a long message
+
     def test_a_network_failure_says_so_without_the_key_and_is_not_definite(self):
         with self.assertRaises(ApiError) as caught:
             Client(SECRET, opener=answering(OSError("could not reach %s" % SECRET)), timeout=1.0).post("/baremetal/v1/zones/fr-par-2/servers", {})

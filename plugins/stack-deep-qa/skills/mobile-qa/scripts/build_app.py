@@ -911,11 +911,17 @@ def pick_bin(step: Step, usable: Callable[[str], bool]) -> Tuple[str, ...]:
     return (next((path for path in step.bins if usable(path)), step.bins[0]),) + step.argv[1:]
 
 
+_REAL = '$(realpath "$%s" 2>/dev/null || readlink -f "$%s" 2>/dev/null)'          # the path with every link followed: `realpath`, or `readlink -f` where there is none (macOS gained both in 12.3 and 13)
+
+
 def _pick_script(step: Step) -> str:
-    """The shell that picks `argv[0]` of a step with `bins` on the machine that builds (`B`): the first candidate that is an executable file, else the first. Empty for any other step."""
+    """The shell that picks `argv[0]` of a step with `bins` on the machine that builds (`B`): the first candidate that is an executable file whose path, with every link followed, stays below the copy's
+    folder (`D`, set by the step's script), else the first. The same rule as the local pick (`_inside`): `node_modules/.bin/expo` is a link by design, and one that leaves the copy is not run. A machine that
+    can resolve no path accepts none, so the first candidate is run and fails as it always did. Empty for any other step."""
     if not step.bins:
         return ""
-    return 'B=%s; for c in %s; do if test -f "$c" && test -x "$c"; then B="$c"; break; fi; done; ' % (shlex.quote(step.bins[0]), " ".join(shlex.quote(path) for path in step.bins))
+    return ('B=%s; R=%s; for c in %s; do if test -n "$R" && test -f "$c" && test -x "$c"; then r=%s; case "$r" in "$R"/*) B="$c"; break;; esac; fi; done; '
+            % (shlex.quote(step.bins[0]), _REAL % ("D", "D"), " ".join(shlex.quote(path) for path in step.bins), _REAL % ("c", "c")))
 
 
 def _remote_words(step: Step) -> str:

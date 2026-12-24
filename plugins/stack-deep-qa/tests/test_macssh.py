@@ -1077,8 +1077,10 @@ class IosBuild(Base):
         self.mac.lock_folder = "."                                                                           # the lockfile is the workspace root's, not the project's
         self.build()
         prebuild = next(text for text in self.steps() if "prebuild" in text)
-        self.assertIn('cd "$D"/%s || exit 97\nB=node_modules/.bin/expo; for c in node_modules/.bin/expo ../node_modules/.bin/expo ../../node_modules/.bin/expo; '
-                      'do if test -f "$c" && test -x "$c"; then B="$c"; break; fi; done; /usr/bin/perl' % "apps/shop", prebuild)
+        self.assertIn('cd "$D"/%s || exit 97\nB=node_modules/.bin/expo; R=$(realpath "$D" 2>/dev/null || readlink -f "$D" 2>/dev/null); '
+                      'for c in node_modules/.bin/expo ../node_modules/.bin/expo ../../node_modules/.bin/expo; '
+                      'do if test -n "$R" && test -f "$c" && test -x "$c"; then r=$(realpath "$c" 2>/dev/null || readlink -f "$c" 2>/dev/null); '
+                      'case "$r" in "$R"/*) B="$c"; break;; esac; fi; done; /usr/bin/perl' % "apps/shop", prebuild)
         self.assertIn('"$B" prebuild --platform ios --no-install', prebuild)
         for text in self.steps():
             if text is not prebuild:
@@ -1293,6 +1295,27 @@ class ScriptsKeepTheirStdin(Base):
         ok = self.bash(machine.step_script(build_app.Step("demo", ("sh", "-c", "cat > /dev/null; echo fine"), "sub", 30)), home)
         self.assertEqual((ok.returncode, ok.stdout), (0, "fine\n"))
         self.assertEqual(self.bash(machine.step_script(build_app.Step("demo", ("true",), "missing", 30)), home).returncode, 97)
+
+    def test_the_mac_picks_the_first_expo_that_stays_inside_the_copy_and_never_one_a_link_took_out(self):        # plan 6 minors M2 (X6)
+        machine = self.machine()
+        home = make_project(self, {})
+        outside = make_project(self, {"expo": "#!/bin/sh\necho outside\n"})
+        (outside / "expo").chmod(0o755)
+        copy = home / machine.rdir
+        (copy / "apps/shop/node_modules/.bin").mkdir(parents=True)
+        (copy / "node_modules/.bin").mkdir(parents=True)
+        (copy / "node_modules/.bin/expo").write_text("#!/bin/sh\necho root\n")
+        (copy / "node_modules/.bin/expo").chmod(0o755)
+        (copy / "apps/shop/node_modules/.bin/expo").symlink_to(outside / "expo")                          # the project's own place holds a link that leaves the copy
+        step = build_app.Step("expo prebuild", ("node_modules/.bin/expo", "prebuild"), "apps/shop", 30, (), ("node_modules/.bin/expo", "../../node_modules/.bin/expo"))
+        done = self.bash(machine.step_script(step), home)
+        self.assertEqual((done.returncode, done.stdout), (0, "root\n"), done.stderr)                       # the second place, inside the copy
+        (copy / "node_modules/.bin/expo").unlink()
+        (copy / "node_modules/.bin/expo").symlink_to(outside / "expo")                                    # the hoisted one leaves the copy too
+        (copy / "apps/shop/node_modules/.bin/expo").unlink()                                              # and the project's own place is empty: nothing is accepted, the first place is run and fails as it always did
+        done = self.bash(machine.step_script(step), home)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertNotIn("outside", done.stdout)
 
     def test_the_ios_step_script_passes_the_variables_quoted_with_shlex(self):                          # plan 6, B2: a value holds `&`, `;` and `?`, which the shell would read
         machine = self.machine()

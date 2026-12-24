@@ -45,7 +45,8 @@ class FakeScaleway:
 
     def __init__(self, *, ready_after: int = 2, install_error: bool = False, fail_post: Optional[int] = None, post_lost: bool = False,
                  delete_failures: int = 0, secret: str = SECRET, project: str = PROJECT, offers: Optional[dict] = None,
-                 delete_stays_alive: bool = False, late_list: int = 0, answer_tags: Optional[list] = None, answer_name: Optional[str] = None) -> None:
+                 delete_stays_alive: bool = False, late_list: int = 0, answer_tags: Optional[list] = None, answer_name: Optional[str] = None,
+                 fail_body: Optional[dict] = None) -> None:
         self.calls: List[Tuple[str, str, Dict[str, List[str]], Optional[dict]]] = []
         self.servers: Dict[str, dict] = {}
         self.zone_of: Dict[str, str] = {}
@@ -56,6 +57,7 @@ class FakeScaleway:
         self.delete_failures, self.delete_stays_alive = delete_failures, delete_stays_alive
         self.late_list, self.answer_tags, self.answer_name = late_list, answer_tags, answer_name       # lookups by name that answer nothing first; a POST answer with other tags or name
         self.secret, self.project = secret, project
+        self.fail_body = fail_body                                      # the body of the refused order (`fail_post`, `apple_post_status`); None: `{"message": "the order failed"}`
         self.offers = offers if offers is not None else fixture("offers.json")
         self.os = fixture("os.json")
         self.keys = fixture("iam-ssh-keys.json")
@@ -144,7 +146,7 @@ class FakeScaleway:
     def _servers(self, method: str, zone: str, ident: Optional[str], query: Dict[str, List[str]], data: Optional[dict]) -> Tuple[int, dict]:
         if ident is None and method == "POST":
             if self.fail_post is not None:
-                return self.fail_post, {"message": "the order failed"}
+                return self.fail_post, dict(self.fail_body) if self.fail_body is not None else {"message": "the order failed"}
             self.counter += 1
             server = copy.deepcopy(fixture("server-ready.json"))
             new_id = "server-fake-%d" % self.counter
@@ -208,7 +210,7 @@ class FakeScaleway:
     def _apple(self, method: str, zone: str, ident: Optional[str], data: Optional[dict]) -> Tuple[int, dict]:
         if ident is None and method == "POST":
             if self.apple_post_status is not None:
-                return self.apple_post_status, {"message": "the order failed"}
+                return self.apple_post_status, dict(self.fail_body) if self.fail_body is not None else {"message": "the order failed"}
             self.counter += 1
             new_id = "mac-fake-%d" % self.counter
             server = copy.deepcopy(fixture("apple-server.json"))

@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import time
+import types
 from pathlib import Path
 from unittest import mock
 
@@ -1810,8 +1811,10 @@ class ManagersOnALease(Base):
         self.build("--where", "lease:lease-one")
         scripts = self.fake.ssh_scripts()
         prebuild = next(s for s in scripts if "prebuild" in s)
-        self.assertIn("cd \"$D\"/%s || exit 97; B=node_modules/.bin/expo; for c in node_modules/.bin/expo ../node_modules/.bin/expo ../../node_modules/.bin/expo; "
-                      "do if test -f \"$c\" && test -x \"$c\"; then B=\"$c\"; break; fi; done; timeout" % "apps/shop", prebuild)           # one `test -x` per place, in the step's own folder, after `cd`
+        self.assertIn("cd \"$D\"/%s || exit 97; B=node_modules/.bin/expo; R=$(realpath \"$D\" 2>/dev/null || readlink -f \"$D\" 2>/dev/null); "
+                      "for c in node_modules/.bin/expo ../node_modules/.bin/expo ../../node_modules/.bin/expo; "
+                      "do if test -n \"$R\" && test -f \"$c\" && test -x \"$c\"; then r=$(realpath \"$c\" 2>/dev/null || readlink -f \"$c\" 2>/dev/null); "
+                      "case \"$r\" in \"$R\"/*) B=\"$c\"; break;; esac; fi; done; timeout" % "apps/shop", prebuild)           # one `test -x` per place, in the step's own folder, after `cd`; a place counts when its resolved path is below the copy
         self.assertIn('env -i HOME="$HOME"', prebuild)
         self.assertIn('"$B" prebuild --platform android --no-install', prebuild)
         self.assertNotIn("expo prebuild", prebuild)
@@ -2143,7 +2146,22 @@ class CleartextLinkedFolders(Base):
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text(text, encoding="utf-8")
         self.link("android", self.outside)
-        self.refused()
+        err = self.refused()
+        self.assertIn("its folder is not in the copy of the project", err)                       # this one is the Gradle step's own folder guard: it stops before the patch is tried
+        self.assertNotIn("--cleartext-sandbox:", err)
+
+    def test_the_patch_itself_refuses_an_android_folder_that_is_a_link_out_of_the_copy(self):          # plan 6 minors M2 (X7): the guard that `patch_cleartext` has, reached on its own
+        copy = make_project(self, {})
+        (copy / "android").symlink_to(self.outside)                                            # `android/app/src/main` is a folder, and it is outside
+        self.assertTrue((copy / "android/app/src/main").is_dir())
+        context = types.SimpleNamespace(machine=None, cleartext_hosts=("127.0.0.1",), test_patches=[], warn=lambda text: None)
+        with self.assertRaises(Stop) as caught:
+            build_app.patch_cleartext(context, build_app.Project("react-native", ".", None), copy)
+        self.assertEqual(caught.exception.code, 4)
+        self.assertEqual(caught.exception.message, "--cleartext-sandbox: the app's manifest folder (android/app/src/main) is not in the copy of the project: nothing was patched and no APK was built")
+        self.assertEqual(context.test_patches, [])
+        self.assertEqual(self.manifest.read_bytes(), self.before)                              # nothing outside was touched
+        self.assertEqual(sorted(p.name for p in self.manifest.parent.iterdir()), ["AndroidManifest.xml"])
 
 
 class CleartextOptions(Base):
@@ -2626,6 +2644,55 @@ class PushedCopy(Base):
                 case()
                 self.refused()
 
+    def foreign(self, *paths):
+        """A patch of `os.lstat` that reports another owner for exactly these paths (the real ones, and the same paths as spelled): the owner check of `pushed_copy_sha` is told its folder or file is somebody else's,
+        without a chown (the suite also runs as a user who may not give a file away)."""
+        names = {os.fspath(p) for p in paths} | {os.path.realpath(p) for p in paths}
+        real = os.lstat
+
+        def lstat(path, *args, **kwargs):
+            info = real(path, *args, **kwargs)
+            if os.fspath(path) in names:
+                fields = list(info)
+                fields[4] = info.st_uid + 1                                        # st_uid
+                return os.stat_result(fields)
+            return info
+        return mock.patch.object(lease.os, "lstat", lstat)
+
+    def test_a_copy_whose_evidence_session_folder_or_project_folder_is_not_this_users_is_refused(self):        # plan 6 minors M2 (L818, L819)
+        for what, paths in (("the evidence file", [self.session / lease.PUSH_EVIDENCE]), ("the session folder", [self.session]), ("the project folder", [self.root])):
+            with self.subTest(what), self.foreign(*paths):
+                self.assertIsNone(lease.pushed_copy_sha(self.root))
+                self.refused()
+        self.assertEqual(lease.pushed_copy_sha(self.root), PUSHED_SHA)                                         # the control: the same copy, owned by this user, is accepted
+        mine = os.geteuid()
+        with mock.patch.object(lease.os, "geteuid", lambda: mine + 1):                                         # and another user's id makes all three foreign at once
+            self.assertIsNone(lease.pushed_copy_sha(self.root))
+
+    def test_a_group_writable_session_and_project_folder_are_still_a_real_copy(self):                         # `push` makes them with `mkdir -p` under the login's umask (0002 on Ubuntu): only the owner is checked
+        for folder in (self.session, self.root):
+            folder.chmod(0o775)
+        self.assertEqual(lease.pushed_copy_sha(self.root), PUSHED_SHA)
+        self.build()
+
+    def test_copy_file_follows_no_link_on_the_way_and_none_at_the_end(self):                                     # plan 6 minors M2 (L819)
+        self.put("gradlew", "#!/bin/sh\n")
+        self.put("real/gradlew", "#!/bin/sh\n")
+        self.assertEqual(build_app.copy_file(self.root, "gradlew"), self.root / "gradlew")                      # a plain file
+        self.assertEqual(build_app.copy_file(self.root, "real/gradlew"), self.root / "real/gradlew")
+        (self.root / "gradlew").unlink()
+        (self.root / "gradlew").symlink_to("real/gradlew")                                                     # a link to a file inside the copy
+        self.assertIsNone(build_app.copy_file(self.root, "gradlew"))
+        (self.root / "linked").symlink_to("real")                                                              # a link to a folder inside the copy
+        self.assertIsNone(build_app.copy_file(self.root, "linked/gradlew"))                                     # a file below a linked folder
+        self.assertIsNone(build_app.copy_file(self.root, "real"))                                              # a folder is not a file
+        self.assertIsNone(build_app.copy_file(self.root, "real/../gradlew"))
+        self.assertIsNone(build_app.copy_file(self.root, "missing"))
+        ctx = types.SimpleNamespace(root=self.root, pushed_sha=PUSHED_SHA)
+        self.assertFalse(build_app.head_has(ctx, "gradlew"))                                                   # the same answer through the preflight's question
+        self.assertFalse(build_app.head_has(ctx, "linked/gradlew"))
+        self.assertTrue(build_app.head_has(ctx, "real/gradlew"))
+
     def test_the_project_folder_itself_may_not_be_a_link(self):
         real = self.session / "real"
         (self.session / "project").rename(real)
@@ -2695,6 +2762,70 @@ class PushedCopy(Base):
         code, out, err = self.main("build-android-debug", "--run", self.run_id, "--where", "lease:lease-one")                  # a build on another lease ships `git archive HEAD`: a copy without git is refused, as before
         self.assertEqual(code, 4, out + err)
         self.assertIn(NOT_A_REPOSITORY, err)
+
+
+class PickScriptRuns(unittest.TestCase):
+    """`_pick_script` run for real, in the shells that a lease (bash) and a Mac (bash) give it and in dash: a candidate counts only when its path, with every link followed, stays below the copy's folder `D`."""
+    BINS = ("node_modules/.bin/expo", "../../node_modules/.bin/expo")
+
+    def setUp(self):
+        self.base = make_project(self, {"outside/expo": "#!/bin/sh\n"})
+        (self.base / "outside/expo").chmod(0o755)
+        self.copy = self.base / "home/build"
+        (self.copy / "apps/shop/node_modules/.bin").mkdir(parents=True)
+        (self.copy / "node_modules/.bin").mkdir(parents=True)
+        (self.copy / "node_modules/expo/bin").mkdir(parents=True)
+        (self.copy / "node_modules/expo/bin/cli").write_text("#!/bin/sh\n")
+        (self.copy / "node_modules/expo/bin/cli").chmod(0o755)
+        self.step = build_app.Step("expo prebuild", (self.BINS[0], "prebuild"), "apps/shop", 30, (), self.BINS)
+
+    def picked(self, shell, folder=None):
+        script = 'D=%s; cd "$D"/%s && %secho "$B"' % (shlex.quote(str(folder or self.copy)), self.step.cwd, build_app._pick_script(self.step))
+        done = subprocess.run([shell, "-c", script], capture_output=True, text=True, timeout=30, cwd="/")
+        self.assertEqual((done.returncode, done.stderr), (0, ""))
+        return done.stdout.strip()
+
+    def shells(self):
+        return [s for s in ("/bin/bash", "/bin/dash") if os.path.exists(s)]
+
+    def test_a_link_that_leaves_the_copy_is_skipped_and_the_next_place_is_tried(self):
+        (self.copy / "apps/shop/node_modules/.bin/expo").symlink_to(self.base / "outside/expo")
+        (self.copy / "node_modules/.bin/expo").symlink_to("../expo/bin/cli")                                     # as npm links a package's binary: inside the copy
+        for shell in self.shells():
+            self.assertEqual(self.picked(shell), "../../node_modules/.bin/expo", shell)
+
+    def test_a_link_that_stays_inside_the_copy_is_picked_and_so_is_a_plain_file(self):
+        (self.copy / "apps/shop/node_modules/.bin/expo").symlink_to("../../../../node_modules/expo/bin/cli")
+        for shell in self.shells():
+            self.assertEqual(self.picked(shell), "node_modules/.bin/expo", shell)
+        (self.copy / "apps/shop/node_modules/.bin/expo").unlink()
+        (self.copy / "apps/shop/node_modules/.bin/expo").write_text("#!/bin/sh\n")
+        (self.copy / "apps/shop/node_modules/.bin/expo").chmod(0o755)
+        for shell in self.shells():
+            self.assertEqual(self.picked(shell), "node_modules/.bin/expo", shell)
+
+    def test_the_copy_may_itself_be_reached_through_a_link_and_a_folder_that_only_shares_its_prefix_is_not_inside(self):
+        lane = self.base / "lane"
+        lane.symlink_to(self.copy)
+        (self.copy / "apps/shop/node_modules/.bin/expo").symlink_to("../../../../node_modules/expo/bin/cli")
+        for shell in self.shells():
+            self.assertEqual(self.picked(shell, lane), "node_modules/.bin/expo", shell)
+        sibling = self.base / "home/build-other"
+        sibling.mkdir()
+        (sibling / "expo").write_text("#!/bin/sh\n")
+        (sibling / "expo").chmod(0o755)
+        (self.copy / "apps/shop/node_modules/.bin/expo").unlink()
+        (self.copy / "apps/shop/node_modules/.bin/expo").symlink_to(sibling / "expo")                          # `.../build-other` begins with `.../build` and is not below it
+        for shell in self.shells():
+            self.assertEqual(self.picked(shell), "node_modules/.bin/expo", shell)                                 # none counts: the first place is run, as it always was
+
+    def test_a_machine_that_cannot_resolve_a_path_accepts_no_candidate(self):
+        (self.copy / "apps/shop/node_modules/.bin/expo").write_text("#!/bin/sh\n")
+        (self.copy / "apps/shop/node_modules/.bin/expo").chmod(0o755)
+        (self.copy / "node_modules/.bin/expo").symlink_to("../expo/bin/cli")
+        script = 'D=%s; cd "$D"/%s && realpath() { return 1; }; readlink() { return 1; }; %secho "$B"' % (shlex.quote(str(self.copy)), self.step.cwd, build_app._pick_script(self.step))
+        done = subprocess.run(["/bin/bash", "-c", script], capture_output=True, text=True, timeout=30, cwd="/")
+        self.assertEqual((done.returncode, done.stdout.strip()), (0, "node_modules/.bin/expo"))                  # the first candidate, which is run and fails as before; no other is chosen on a guess
 
 
 class RealSeams(unittest.TestCase):

@@ -1585,6 +1585,16 @@ class RemoteSessionDocs(unittest.TestCase):                                  # p
         self.has(remote, "`exec --` is not a form dash knows")
         self.has(flat(self.DEEP / "references/leases.md"), "fails unless the login shell is bash")
 
+    def test_leases_md_says_what_a_refused_order_leaves_and_that_offers_cannot_show_a_zero_quota(self):        # minors batch M2: X3, X4, L793
+        leases = flat(self.DEEP / "references/leases.md")
+        self.has(leases, "`offers` shows what the catalogue sells, not what your account may order: a quota of 0 appears only as `HTTP 403 quotas_exceeded` when `create` orders")
+        self.has(leases, "nothing was ordered, and no lease record, deadline timer or budget reservation was made")
+        self.has(leases, "re-run with --zone Z, or ask the provider to raise the quota")
+        self.has(leases, "Only `delete` prints where copies are kept: after any lease that ended by its deadline or by a sweep, look in")
+        self.has(leases, "the rescue timer of <lease> will copy nothing: the ssh key path is not usable")
+        import lease
+        self.assertIn(lease.NOTHING_LEFT, leases)                                                              # the doc quotes the code's own words
+
     def test_the_listener_check_accepts_systemd_when_its_process_list_includes_it(self):
         leases = flat(self.DEEP / "references/leases.md")
         self.has(leases, "a process named `sshd`; a listener on a port ending in `:22` whose process list includes `systemd`")
