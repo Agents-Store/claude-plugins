@@ -58,6 +58,8 @@ class PortsGuard(unittest.TestCase):
                     call(self)
             with self.assertRaises(unittest.SkipTest):
                 harness.project(self)
+            with self.assertRaises(unittest.SkipTest):
+                harness.session(self)                                   # no image is looked up or pulled before the guard has spoken
             live = harness.LiveSession.__new__(harness.LiveSession)
             with self.assertRaises(unittest.SkipTest):
                 live.sandbox("up")

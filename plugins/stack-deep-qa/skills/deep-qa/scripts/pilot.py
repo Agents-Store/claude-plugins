@@ -124,6 +124,8 @@ def _run_folder(root: Path, run_id: str, folder: Optional[str]) -> Path:
     path = Path(os.path.abspath(folder)) if folder else paths.run_dir(root, run_id)
     if not path.is_dir() or path.is_symlink():
         raise Stop(2, "no such run")
+    if folder and _run_of(root, path / "ledger.jsonl") != Path(os.path.realpath(str(path))):
+        raise Stop(2, "--dir must be a run folder of this project or a pulled copy below .deep-qa/remote")
     _refuse_incomplete(path)
     return path
 

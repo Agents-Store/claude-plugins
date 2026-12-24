@@ -137,6 +137,25 @@ class EnvFileUp(Base):
         self.assertIn("***", err)
         self.assertEqual(self.call(fake, "down", "--run", RUN)[0], 0)
 
+    def test_a_sensitive_name_with_a_value_too_short_to_hide_is_warned_once_by_name_and_a_switch_is_not(self):
+        text = "QA_TOKEN=abc\nSEND_UPDATES=false\nQA_ADMIN_PASSWORD=%s\nQA_EMPTY_KEY=\n" % VALUE_A
+        code, _out, err = self.up(FakeDocker(), "--env-file", self.env_file(text))
+        self.assertEqual(code, 0, err)
+        warnings = [line for line in err.splitlines() if "under 6 characters" in line]
+        self.assertEqual(warnings, ["sandbox: QA_TOKEN is under 6 characters: it cannot be hidden by value in Compose text"])
+        for hidden in ("abc", "SEND_UPDATES", "false", VALUE_A, "QA_EMPTY_KEY", "QA_ADMIN_PASSWORD"):
+            self.assertNotIn(hidden, err)
+        code, _out, err = self.call(FakeDocker(), "reset", "--run", RUN)                      # a later command reads the file again and does not repeat the warning
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("under 6 characters", err)
+
+    def test_several_short_sensitive_names_are_warned_in_one_line(self):
+        code, _out, err = self.up(FakeDocker(), "--env-file", self.env_file("QA_PIN_SECRET=1234\nQA_TOKEN=abc\nQA_COOKIE=%s\n" % VALUE_A))
+        self.assertEqual(code, 0, err)
+        self.assertEqual([line for line in err.splitlines() if "under 6 characters" in line],
+                         ["sandbox: QA_PIN_SECRET, QA_TOKEN are under 6 characters: they cannot be hidden by value in Compose text"])
+        self.assertNotIn("1234", err)
+
     def test_a_refused_file_exits_2_before_anything_starts_and_names_the_file_not_the_value(self):
         cases = {"group bit": dict(mode=0o640), "other bit": dict(mode=0o604), "no names": dict(text="# nothing\n"), "bad line": dict(text="QA_A=%s\nnot an assignment\n" % VALUE_A),
                  "name twice": dict(text="QA_A=%s\nQA_A=%s\n" % (VALUE_A, VALUE_B)), "a quote that cannot be carried": dict(text="QA_A='a'\"'\"'%s'\n" % VALUE_A),

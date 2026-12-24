@@ -371,6 +371,10 @@ def start(root: Path, run_id: str, purpose: str, maps: Sequence[Map], internal_n
             if taken is not None:
                 _remove(root, ask, name, run_id)          # `docker run` leaves the container it could not start
                 raise PortTaken(taken)
+            pins = [item.host_port for item in wanted if item.host_port is not None]
+            if pins and _TAKEN_RE.search(err or "") is not None:          # a taken port that the error does not name, with several pins: the brief would hide which ones were asked for
+                _remove(root, ask, name, run_id)
+                raise PublishError("cannot start the publisher %s: a pinned host port is taken (pinned: %s)" % (name, ", ".join(str(pin) for pin in pins)))
             raise PublishError("cannot start the publisher %s: %s" % (name, _brief(err)))
         created = True
     try:

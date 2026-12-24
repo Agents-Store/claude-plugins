@@ -33,8 +33,9 @@ MAPS = [publish.Map("web", 3000), publish.Map("mail", 8025)]
 class Engine:
     """A small Docker engine: networks, containers and their ports, as far as the publisher touches them. It records every argv."""
 
-    def __init__(self, first_port=40000, fail=(), port_text=None, taken=()):
+    def __init__(self, first_port=40000, fail=(), port_text=None, taken=(), bare_taken=False):
         self.calls, self.networks, self.containers, self.fail, self.port_text = [], {}, {}, fail, port_text
+        self.bare_taken = bare_taken                                                # the daemon's error does not name the port
         self.taken = set(taken)                                                     # host ports in use on the machine: a pinned `docker run` of one fails
         self.next_port = first_port
         for name in (SCAN, BACK):                                                   # the internal networks Compose made for the run's project
@@ -91,6 +92,8 @@ class Engine:
             maps = [argv[i + 1].split(":") for i, a in enumerate(argv) if a == "-p"]         # `127.0.0.1::SLOT`, or `127.0.0.1:HOST:SLOT` for a pinned port
             pins = {int(m[2]): int(m[1]) for m in maps if m[1]}
             for host in pins.values():
+                if host in self.taken and self.bare_taken:
+                    return 125, "", "docker: Error response from daemon: port is already allocated."
                 if host in self.taken:
                     return 125, "", "docker: Error response from daemon: Bind for 127.0.0.1:%d failed: port is already allocated." % host
             ports = {}
@@ -337,6 +340,20 @@ class Publisher(unittest.TestCase):
         self.assertEqual(caught.exception.port, 38080)
         self.assertIsInstance(caught.exception, publish.PublishError)
         self.assertEqual(self.engine.containers, {})
+
+    def test_a_taken_port_the_error_does_not_name_with_two_pins_lists_both_pins(self):
+        self.engine = Engine(taken=(38081,), bare_taken=True)
+        with self.assertRaises(publish.PublishError) as caught:
+            self.start(maps=[publish.Map("web", 3000, 38080), publish.Map("mail", 8025, 38081)])
+        self.assertNotIsInstance(caught.exception, publish.PortTaken)
+        self.assertIn("a pinned host port is taken (pinned: 38080, 38081)", str(caught.exception))
+        self.assertEqual(self.engine.containers, {})
+
+    def test_a_bare_taken_port_with_one_pin_is_still_port_taken(self):
+        self.engine = Engine(taken=(38080,), bare_taken=True)
+        with self.assertRaises(publish.PortTaken) as caught:
+            self.start(maps=[publish.Map("web", 3000, 38080)])
+        self.assertEqual(caught.exception.port, 38080)
 
     def test_another_failure_of_docker_run_is_not_port_taken(self):
         self.engine = Engine(fail=("docker run",))

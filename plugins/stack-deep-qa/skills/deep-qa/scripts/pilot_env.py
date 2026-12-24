@@ -7,7 +7,7 @@ It writes a file, so it is not an importer of results and not listed in `tools.I
 - `--compose` must be a `.yml` or `.yaml` file whose name does not start with `.env`.
 - It writes the names that the Compose file reads and the names that `--set`, `--generate` or `--shape` give: nothing else. `.env.example` or `.env.sample` (next to the Compose file and in the project root) only
   supplies the defaults of names that Compose reads; a name that is in the example but neither read nor given is not written. **Never** the project's own `.env` or `.env.*` is read. Compose is read as text only:
-  `${NAME}`, `${NAME:-default}` and `$NAME` are found, except in a comment (a whole line or the part after ` #`); `include`, `extends` and `env_file` are not followed.
+  `${NAME}`, `${NAME:-default}` and `$NAME` are found, except in a comment (a whole line or the part after ` #`; a `#` inside a block scalar such as `command: |` is part of the script, not a comment); `include`, `extends` and `env_file` are not followed.
 - A secret gets `secrets.token_urlsafe(32)`; a URL or host gets the name of the Compose service on the sandbox's network (the service whose name or image fits the variable or the URL's scheme; a
   password inside the URL is the generated password of that service); a third party's key (a vendor's name in the variable's name, or `API_KEY`, `BOT_TOKEN`, `CLIENT_SECRET`...) stays empty; any
   other name takes the default of the project's example or the process environment's value.
@@ -47,7 +47,7 @@ import cmdkit  # noqa: E402
 from cmdkit import Stop  # noqa: E402
 from common import paths  # noqa: E402
 import importkit  # noqa: E402
-from masking import _NAME_RE as SENSITIVE_NAME_RE  # noqa: E402  (the guard's own table of sensitive stems)
+from masking import SENSITIVE_NAME_RE  # noqa: E402  (the guard's own table of sensitive stems)
 import secrets_scrub  # noqa: E402
 
 SCHEMA_ENV = "deep-qa/pilot-env@1"
@@ -124,9 +124,41 @@ def _without_comment(line: str) -> str:
     return line
 
 
+_BLOCK_OPENER = re.compile(r"(?:^|\s)[|>][-+0-9]{0,2}$")
+
+
+def _opens_block_scalar(code: str) -> bool:
+    """True when `code` (a line without its comment) ends in a YAML block scalar indicator: `|` or `>` with an optional `+`, `-` or digit, after a `:`, a `-`, an anchor or a tag, or alone. A `|` that ends a plain value (`echo a |`) is no indicator."""
+    code = code.rstrip()
+    match = _BLOCK_OPENER.search(code)
+    if match is None:
+        return False
+    before = code[:match.start()].rstrip()
+    return before == "" or before.endswith((":", "-")) or before.split()[-1][0] in "&!"
+
+
+def _without_comments(text: str) -> str:
+    """`text` with the comments of its lines removed, except inside a block scalar (`command: |`, `>-`, ...): a line that opens one starts a block that lasts while the next lines are blank or indented deeper than the
+    opener, and those lines are kept whole, because a `#` there is part of the script, not a comment."""
+    kept: List[str] = []
+    opener_indent: Optional[int] = None
+    for line in text.splitlines():
+        indent = len(line) - len(line.lstrip(" \t"))
+        if opener_indent is not None:
+            if not line.strip() or indent > opener_indent:
+                kept.append(line)
+                continue
+            opener_indent = None
+        code = _without_comment(line)
+        kept.append(code)
+        if _opens_block_scalar(code):
+            opener_indent = indent
+    return "\n".join(kept)
+
+
 def compose_names(text: str) -> Tuple[Dict[str, str], List[str]]:
-    """`(defaults, names)` of a Compose file read as text: every `${NAME}`, `${NAME:-default}` and `$NAME` outside a `$$` escape and outside a comment (a whole-line one, or the part of a line after ` #`). A default that holds another reference is no default."""
-    flat = "\n".join(_without_comment(line) for line in text.splitlines()).replace("$$", "")
+    """`(defaults, names)` of a Compose file read as text: every `${NAME}`, `${NAME:-default}` and `$NAME` outside a `$$` escape and outside a comment (a whole-line one, or the part of a line after ` #`; a `#` inside a block scalar is no comment). A default that holds another reference is no default."""
+    flat = _without_comments(text).replace("$$", "")
     defaults: Dict[str, str] = {}
     names: List[str] = []
     for match in _BRACED.finditer(flat):
@@ -329,31 +361,31 @@ def _env_folder(root: Path) -> int:
 
 
 def _write_private(folder_fd: int, name: str, text: str, force: bool) -> None:
-    """The file `name` in the folder `folder_fd`, mode 0600, made new (`O_EXCL`, no link followed). With `force` an existing plain file of that name is replaced by a rename of a new one; a link or any
-    other thing standing there is `Stop(5)` and its target is never opened."""
+    """The file `name` in the folder `folder_fd`, mode 0600, never partial: the text is written to a new file under a temporary name (`O_EXCL`, no link followed) and only a whole file is published under `name`. Without `force`
+    it is published by a hard link, so a name that exists (a link included) is refused and stays untouched; with `force` an existing plain file of that name is replaced by a rename; a link or any other thing standing
+    there is `Stop(5)` and its target is never opened. The temporary file is removed on every path, so a failed write leaves neither `name` nor a `.name.*.tmp`."""
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-    if not force:
+    if force:
         try:
-            fd = os.open(name, flags, 0o600, dir_fd=folder_fd)
-        except FileExistsError:
-            raise Stop(4, "refused: .deep-qa/env/%s exists; use --force to replace it" % name) from None
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            os.fchmod(handle.fileno(), 0o600)
-            handle.write(text)
-        return
-    try:
-        existing = os.stat(name, dir_fd=folder_fd, follow_symlinks=False)
-    except FileNotFoundError:
-        existing = None
-    if existing is not None and not stat.S_ISREG(existing.st_mode):
-        raise Stop(5, ".deep-qa/env/%s is a link or not a plain file; remove it by hand (nothing was written)" % name)
+            existing = os.stat(name, dir_fd=folder_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            existing = None
+        if existing is not None and not stat.S_ISREG(existing.st_mode):
+            raise Stop(5, ".deep-qa/env/%s is a link or not a plain file; remove it by hand (nothing was written)" % name)
     temp = ".%s.%s.tmp" % (name, secrets.token_hex(6))
     fd = os.open(temp, flags, 0o600, dir_fd=folder_fd)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             os.fchmod(handle.fileno(), 0o600)
             handle.write(text)
-        os.replace(temp, name, src_dir_fd=folder_fd, dst_dir_fd=folder_fd)
+        if force:
+            os.replace(temp, name, src_dir_fd=folder_fd, dst_dir_fd=folder_fd)
+        else:
+            try:
+                os.link(temp, name, src_dir_fd=folder_fd, dst_dir_fd=folder_fd)
+            except FileExistsError:
+                raise Stop(4, "refused: .deep-qa/env/%s exists; use --force to replace it" % name) from None
+            os.unlink(temp, dir_fd=folder_fd)
     except BaseException:
         try:
             os.unlink(temp, dir_fd=folder_fd)

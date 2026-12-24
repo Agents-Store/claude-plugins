@@ -579,6 +579,7 @@ def project(test: unittest.TestCase, *, repo: bool = False, with_compose: bool =
 
 def session(test: unittest.TestCase) -> LiveSession:
     """`project` plus the demo sandbox brought up with `sandbox.py up`; Juice Shop answers when this returns."""
+    require_live(test)                  # first: a run that may not use ports, or has no engine, skips before any image is looked up or pulled
     ensure_demo_images()
     live = project(test, with_compose=True)
     done = live.sandbox("up", "--run", live.run_id, "--compose", "compose.yml", timeout=900.0)

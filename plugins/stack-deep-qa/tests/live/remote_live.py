@@ -895,14 +895,26 @@ def make_work(cli: RemoteCli, steps: Steps) -> Callable[[Session, Commands], Non
 
             def mcp_target() -> None:
                 with steps("mcp-http-target"):
+                    first: Optional[BaseException] = None
                     try:
                         ex("mcp-up", cmds.mcp_up(), timeout=900.0)
                         inventory = cli.exec(cmds.mcp_inventory(), timeout=900.0)                    # not `ex`: a failed inventory's summary says why, and the check prints it
                         check_inventory(inventory, cli.exec(cmds.mcp_tools_file(), timeout=120.0))
                         for klass in ("auth-boundary", "dns-rebinding"):
                             ex("mcp-probe-" + klass, cmds.mcp_probe(klass), timeout=900.0)
+                    except BaseException as exc:
+                        first = exc
+                        raise
                     finally:
-                        ex("mcp-down", cmds.mcp_down(), timeout=600.0)
+                        try:
+                            ex("mcp-down", cmds.mcp_down(), timeout=600.0)
+                        except StepFailed as down:
+                            if first is None:
+                                raise
+                            if isinstance(first, StepFailed):                                         # the root cause stays first and is the error that goes on; the teardown's failure is added to it
+                                first.args = ("%s; and mcp-down also failed: %s" % (first, down),)
+                            else:
+                                steps.say("mcp-down also failed: %s" % down)
 
             def mini_app() -> None:
                 with steps("mini-app"):

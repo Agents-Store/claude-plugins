@@ -32,6 +32,7 @@ SECRET_FLAGS_LONG = frozenset(("--header", "--user", "--password", "--pass", "--
                                "--secret", "--cookie"))
 _SENSITIVE = r"(?:token|secret|passw|key|auth|cookie|session)"
 _NAME_RE = re.compile(_SENSITIVE, re.IGNORECASE)
+SENSITIVE_NAME_RE = _NAME_RE                  # the public name of the table of sensitive stems, for callers outside this module
 _SCHEME_AUTH_RE = re.compile(r"\b(Bearer|Basic)(\s+)((?:\\\r?\n|[^\s\"',;])+)", re.IGNORECASE)    # a backslash-newline continues the credential
 # A reference to a value that lives elsewhere: `${NAME}` (environment) or `{{name}}` (template). Only
 # `mask_text_keep_refs` leaves one visible, and only when it is the whole value.
@@ -737,7 +738,7 @@ def _hide_text_line(body: str, stack: State) -> str:
     - every `{` and `[` of the line opens a level, whatever the quote or comment state (an apostrophe in prose, a `#fff`, a URL's `//` and a `/*`);
     - a `}` or `]` closes a level only outside a quote and before a `//`, `#` or `/*`;
     - a quote still open at the end of the line (a comment's apostrophe counts too) is carried to the next line as a stack entry of its own;
-    - a line that ends in an unescaped backslash (and leaves no quote open) hides the next line as well (`_CONTINUED`), also after the line that closes the entry;
+    - a line that ends in an unescaped backslash (and leaves no quote open) hides the next line as well (`_CONTINUED`), also after the line that closes the entry, except that a blank (whitespace-only) line after a continued line ends the continuation and prints blank, as `mask_text` does;
     - a line that ends in `Bearer` or `Basic` hides the first token of the next line that is not blank (`_SCHEME`);
     - a line in which a credential hides a `}`, `]` or quote (`Bearer x]`, `curl --token x]`, `-u user:pass]`: `_swallows_structure`) hides the rest of the output (`_HIDE_REST`): the base counts the brackets of the line it has
       changed, and this function does not read that line;

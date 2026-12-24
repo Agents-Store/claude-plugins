@@ -51,7 +51,7 @@ if _HERE not in sys.path:
 
 import common  # noqa: E402
 from common import guard_argv, paths, read_json, write_json_atomic  # noqa: E402
-from masking import mask_text, plain_text  # noqa: E402
+from masking import MIN_SECRET_LEN, SENSITIVE_NAME_RE, mask_text, plain_text  # noqa: E402
 import compose_read  # noqa: E402
 import egress  # noqa: E402
 import envfile  # noqa: E402
@@ -129,7 +129,7 @@ def _env_file_refusal(name: str) -> Optional[str]:
     return None
 
 
-def read_env_file(given: str) -> Dict[str, str]:
+def read_env_file(given: str, warn_short: bool = True) -> Dict[str, str]:
     """The values of the env file `given` (a path): a regular file opened without following a link at its last component, owned by the current user, with no group or other permission bit, at most
     `envfile.MAX_BYTES` bytes and `envfile.MAX_NAMES` names, in the `NAME=value` form `pilot_env.py` and `remote.py secrets` write. Exit 2, naming the file and the reason and never a value or a line."""
     absolute = os.path.abspath(given)
@@ -141,6 +141,10 @@ def read_env_file(given: str) -> Dict[str, str]:
         problem = _env_file_refusal(name)
         if problem:
             raise Exit(2, "the env file %s holds a name it may not: %s" % (plain_text(absolute, 200), problem))
+    short = sorted(name for name, value in values.items() if value and len(value) < MIN_SECRET_LEN and SENSITIVE_NAME_RE.search(name))
+    if warn_short and short:                    # once, by name only: the value pass of `_relay` cannot hide a value this short from relayed Compose text
+        _warn("%s under %d characters: %s cannot be hidden by value in Compose text" % (
+            "%s is" % short[0] if len(short) == 1 else "%s are" % ", ".join(short), MIN_SECRET_LEN, "it" if len(short) == 1 else "they"))
     return values
 
 
@@ -160,7 +164,7 @@ def _use_recorded_env_file(root: Path, env: Mapping[str, Any], *, tolerant: bool
     try:
         if not isinstance(given, str) or not os.path.isabs(given):
             raise Exit(2, "env.json names no usable env file")
-        _activate(root, read_env_file(given))
+        _activate(root, read_env_file(given, warn_short=False))          # the warning was given by `up`
     except Exit as exc:
         if not tolerant:
             raise Exit(2, "%s (this run's sandbox was brought up with it: put the file back, or run down)" % exc.message)

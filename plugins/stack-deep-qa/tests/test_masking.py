@@ -1047,6 +1047,16 @@ class StructuredMode(unittest.TestCase):
         whole = mask_text_structured("token: abc\\\n\nafter")
         self.assertEqual(mask_text_structured(whole), whole)                                                  # the second pass is a fixed point
 
+    def test_a_continued_line_inside_a_secret_named_bracket_then_a_blank_keeps_the_bracket_on_top(self):   # ledger X9, next to L626
+        state = []
+        shown = [mask_text_structured(line + "\n", state)[:-1] for line in ("api_keys: [", "  token: abc\\", "", "  second", "]")]
+        self.assertEqual(shown[2], "")                                                                       # the blank prints blank and ends the continuation
+        self.assertEqual(shown[3].strip(), "***")                                                            # the bracket entry is back on top: the next line is hidden
+        self.assertNotIn("abc", "\n".join(shown))
+        self.assertEqual(state, [])                                                                          # `]` closed the entry
+        again = []
+        self.assertEqual([mask_text_structured(line + "\n", again)[:-1] for line in shown], shown)           # a second pass is a fixed point
+
     def test_the_net_is_linear_in_the_hidden_spans_of_one_string_and_in_the_strings_of_one_line(self):         # T5d fix round 1: the net rescanned the hidden spans of a string once per span
         def cost(make, count):
             text = make(count)

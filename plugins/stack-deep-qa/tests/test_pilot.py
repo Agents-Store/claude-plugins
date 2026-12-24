@@ -11,7 +11,7 @@ import os
 import shutil
 import stat
 import subprocess
-import time
+import sys
 import unittest
 from unittest import mock
 
@@ -428,6 +428,54 @@ class EnvOptionTests(Base):
         self.assertEqual(self.env("--force", "--set", "EXTRA_SWITCH=on")[0], 0)
         self.assertEqual(read_env_file(self.target)["EXTRA_SWITCH"], "on")
 
+    def test_the_sensitive_stems_are_the_guards_public_table_and_a_stem_matches(self):
+        import masking
+        self.assertIs(pilot_env.SENSITIVE_NAME_RE, masking.SENSITIVE_NAME_RE)
+        self.assertIsNotNone(pilot_env.SENSITIVE_NAME_RE.search("passw"))                              # a stem alone is a match, as in `ADMIN_PASSWD` or `PASSWORD`
+        self.assertIsNotNone(pilot_env.SENSITIVE_NAME_RE.search("db_passwd"))
+        self.assertIsNone(pilot_env.SENSITIVE_NAME_RE.search("SEND_UPDATES"))
+
+    def test_a_write_that_fails_leaves_no_file_and_no_temporary_one_and_a_second_run_succeeds(self):
+        self.project()
+        real = os.fchmod
+
+        def failing(fd, mode):
+            if mode == 0o600:                                                                       # the handle's mode, after the folder's 0700
+                raise OSError("disk full")
+            return real(fd, mode)
+
+        with mock.patch.object(pilot_env.os, "fchmod", side_effect=failing):
+            code, out, err = self.env()
+        self.assertEqual(code, 5, err)                                                              # an OSError is exit 5 of `cmdkit.run_main`
+        self.assertFalse(self.target.exists())
+        self.assertEqual([entry.name for entry in self.target.parent.iterdir()], [])                  # no `.pilot.env.*.tmp` either
+        code, out, err = self.env()                                                                 # no `--force` needed: nothing stands there
+        self.assertEqual(code, 0, err)
+        self.assertEqual(stat.S_IMODE(self.target.stat().st_mode), 0o600)
+        self.assertEqual([entry.name for entry in self.target.parent.iterdir()], ["pilot.env"])
+
+    def test_an_existing_file_is_still_refused_without_force_and_left_untouched(self):
+        self.project()
+        self.assertEqual(self.env()[0], 0)
+        before = self.target.read_bytes()
+        code, out, err = self.env("--set", "SEND_UPDATES=false")
+        self.assertEqual(code, 4, err)
+        self.assertIn("exists", err)
+        self.assertEqual(self.target.read_bytes(), before)
+        self.assertEqual([entry.name for entry in self.target.parent.iterdir()], ["pilot.env"])
+
+    def test_a_hash_inside_a_block_scalar_is_script_text_and_a_comment_after_it_is_still_a_comment(self):
+        compose = ("services:\n  app:\n    image: demo-shop:dev\n    command: |\n      echo ${IN_BLOCK} # not a comment\n      # ${HASH_LINE_IN_BLOCK}\n\n      echo $BARE_IN_BLOCK\n"
+                   "    # comment ${AFTER_BLOCK}\n    environment:\n      KEPT: ${KEPT_NAME:-x}  # was ${TRAILING_COMMENT}\n"
+                   "    healthcheck:\n      test: >-   # a comment on the opener ${OPENER_COMMENT}\n        curl ${FOLDED_IN_BLOCK} # folded text\n"
+                   "  # comment ${LAST_COMMENT}\n  tool:\n    image: busybox\n    command: echo a |\n    # ${AFTER_PLAIN_PIPE}\n")
+        defaults, names = pilot_env.compose_names(compose)
+        for name in ("IN_BLOCK", "HASH_LINE_IN_BLOCK", "BARE_IN_BLOCK", "KEPT_NAME", "FOLDED_IN_BLOCK"):
+            self.assertIn(name, names)
+        for name in ("AFTER_BLOCK", "TRAILING_COMMENT", "OPENER_COMMENT", "LAST_COMMENT", "AFTER_PLAIN_PIPE"):
+            self.assertNotIn(name, names)                                                           # a `|` that ends a plain value opens no block
+        self.assertEqual(defaults["KEPT_NAME"], "x")
+
     def test_a_reference_in_a_compose_comment_is_no_variable(self):                                    # addendum 9
         commented = COMPOSE.replace("      NODE_ENV: ${NODE_ENV:-development}\n",
                                     "      # DEBUG_FLAG: ${COMMENTED_ONLY_NAME}\n      NODE_ENV: ${NODE_ENV:-development}  # was ${ALSO_COMMENTED_NAME:-x}\n"
@@ -739,7 +787,7 @@ class CompareTests(Base):
         super().setUp()
         self.baseline = self.root.parent / (self.root.name + "-baseline")
         self.baseline.mkdir()
-        self.addCleanup(lambda: __import__("shutil").rmtree(str(self.baseline), ignore_errors=True))
+        self.addCleanup(lambda: shutil.rmtree(str(self.baseline), ignore_errors=True))
         (self.baseline / "e2e.md").write_text(BASELINE_REPORT, encoding="utf-8")
         (self.baseline / "notes").mkdir()
         (self.baseline / "notes" / "audit.md").write_text("- " + "Private note about the cashier " * 12 + "\n", encoding="utf-8")
@@ -803,7 +851,7 @@ class CompareTests(Base):
     def test_compare_with_a_baseline_that_reads_as_nothing_says_so(self):
         empty = self.root.parent / (self.root.name + "-empty-baseline")
         empty.mkdir()
-        self.addCleanup(lambda: __import__("shutil").rmtree(str(empty), ignore_errors=True))
+        self.addCleanup(lambda: shutil.rmtree(str(empty), ignore_errors=True))
         (empty / "findings.jsonl").write_text('{"title": "x"}\n', encoding="utf-8")           # a findings file in a baseline folder: not a note
         code, out, err = call("--root", str(self.root), "compare", "--findings", str(self.findings), "--baseline", str(empty))
         self.assertEqual(code, 0, err)
@@ -892,6 +940,29 @@ class CompareTests(Base):
             self.assertIn("newest complete copy: " + RUN + ".3", err)
             self.assertEqual(out, "")
 
+    def test_audit_and_calibrate_take_a_dir_only_below_the_project_runs_or_the_pulled_copies(self):
+        self.plan()
+        self.add("run.start", 0, mode="quick")
+        self.confirmed()
+        self.start("shop-local", "observe", 2)
+        elsewhere = self.root.parent / (self.root.name + "-elsewhere")
+        shutil.copytree(str(self.run_dir), str(elsewhere))                                        # a verified ledger, copied out of `.deep-qa`
+        self.addCleanup(lambda: shutil.rmtree(str(elsewhere), ignore_errors=True))
+        inside = self.root / ".deep-qa" / "not-a-run"
+        shutil.copytree(str(self.run_dir), str(inside))                                           # below `.deep-qa`, but no run folder
+        numbered = self.root / ".deep-qa/remote" / LEASE / "runs" / (RUN + ".2")
+        shutil.copytree(str(self.run_dir), str(numbered))
+        for command in ("audit", "calibrate"):
+            for refused in (elsewhere, inside, self.root / ".deep-qa/remote" / LEASE / "runs"):
+                code, out, err = call("--root", str(self.root), command, "--run", RUN, "--dir", str(refused))
+                self.assertEqual(code, 2, (command, str(refused), err))
+                self.assertIn("--dir must be a run folder of this project or a pulled copy below .deep-qa/remote", err)
+                self.assertEqual(out, "")
+            for allowed in (numbered, self.run_dir):
+                code, out, err = call("--root", str(self.root), command, "--run", RUN, "--dir", str(allowed))
+                self.assertEqual(code, 0, (command, str(allowed), err))
+        self.assertFalse((elsewhere / "calibration.json").exists())
+
     def test_a_copy_whose_marker_cannot_be_checked_is_read_as_incomplete(self):
         copies = self.pulled_copies()
         self.assertFalse(pilot.marked_incomplete(copies[RUN]))
@@ -948,7 +1019,7 @@ class ProtocolTests(unittest.TestCase):
 
     def test_the_hook_lets_the_documented_audit_on_a_lease_and_the_env_script_through(self):
         hook = PLUGIN / "hooks/guard.py"
-        remote = 'python3 "%s" exec --lease %s -- python3 {PLUGIN}/skills/deep-qa/scripts/pilot.py audit --run %s' % (DEEPQA / "remote.py", LEASE, RUN)
+        remote = 'python3 "%s" --root "$PILOT" exec --lease %s -- python3 {PLUGIN}/skills/deep-qa/scripts/pilot.py audit --run %s' % (DEEPQA / "remote.py", LEASE, RUN)
         for command in (remote, 'python3 "%s" --root . --compose docker-compose.yml --set SEND_UPDATES=false' % (DEEPQA / "pilot_env.py"),
                         'python3 "%s" --root . audit --run %s' % (DEEPQA / "pilot.py", RUN)):
             event = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": command}}
@@ -971,7 +1042,7 @@ class ProtocolTests(unittest.TestCase):
                  ("sandbox.py", "seed --run %s --service app --file .deep-qa/env/seed.sh" % RUN, "", None))
         for script, rest, flag, wanted in forms:
             path = script if "/" in script else "deep-qa/scripts/" + script
-            command = 'python3 "%s" exec --lease %s %s-- python3 {PLUGIN}/skills/%s %s' % (DEEPQA / "remote.py", LEASE, flag, path, rest)
+            command = 'python3 "%s" --root "$PILOT" exec --lease %s %s-- python3 {PLUGIN}/skills/%s %s' % (DEEPQA / "remote.py", LEASE, flag, path, rest)
             event = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": command}}
             done = subprocess.run([sys.executable, "-B", str(hook)], input=json.dumps(event), text=True, capture_output=True, timeout=60, cwd=str(PLUGIN))
             decision = json.loads(done.stdout)["hookSpecificOutput"]["permissionDecision"] if done.stdout.strip() else None

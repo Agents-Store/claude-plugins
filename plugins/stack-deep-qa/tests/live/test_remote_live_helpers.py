@@ -615,6 +615,24 @@ class Work(unittest.TestCase):
         self.assertIn("mcp_cmd.py down", self.verbs(cli))                        # the target comes down even when the inventory failed
         self.assertIn("sandbox.py down", self.verbs(cli))
 
+    def test_when_the_mcp_target_fails_and_its_teardown_fails_too_the_problem_names_both_and_the_root_cause_first(self):
+        answers = {"mcp_cmd.py up": done(4, "", "target would not start"), "mcp_cmd.py down": done(5, "", "teardown refused")}
+        cli, steps, lines = self.run_work(answers, "1 target step failed")
+        with self.assertRaises(rl.StepFailed) as caught:
+            rl.make_work(StubCli({**WORK_ANSWERS, **answers}), rl.Steps(out=lambda text: None))(rl.Session(), rl.Commands(RUN))
+        text = str(caught.exception)
+        first, second = text.find("target would not start"), text.find("teardown refused")
+        self.assertTrue(0 <= first < second, text)
+        self.assertIn("step 'mcp-up' failed", text)
+        self.assertIn("; and mcp-down also failed: step 'mcp-down' failed", text)
+        self.assertIn("sandbox.py down", self.verbs(cli))                                                       # the rest of the run still comes down
+
+    def test_a_teardown_that_fails_alone_is_the_error_and_one_that_works_adds_nothing(self):
+        self.run_work({"mcp_cmd.py down": done(5, "", "teardown refused")}, "step 'mcp-down'")
+        with self.assertRaises(rl.StepFailed) as caught:
+            rl.make_work(StubCli({**WORK_ANSWERS, "mcp_cmd.py up": done(4, "", "target would not start")}), rl.Steps(out=lambda text: None))(rl.Session(), rl.Commands(RUN))
+        self.assertNotIn("mcp-down also failed", str(caught.exception))
+
     def test_an_install_that_fails_names_the_tool_and_nothing_is_brought_up(self):
         cli, _steps, _lines = self.run_work({"--tool hurl": done(4, "", "no network")}, "step 'install-hurl'")
         self.assertNotIn("sandbox.py up", self.verbs(cli))
