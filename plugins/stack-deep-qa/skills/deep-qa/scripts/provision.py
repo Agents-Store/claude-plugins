@@ -1414,7 +1414,7 @@ def _check_connect(network: object, container: object) -> None:
     if relay is not None and isinstance(network, str) and _CUSTOM_NET_RE.fullmatch(network) is not None:       # plan 5, Task 13: the Telegram relay of the run
         run_net = _RUN_NET_RE.fullmatch(network)
         if run_net is not None:
-            if run_net.group(1) == relay.group(1) and not any(p.fullmatch(network) for p in (_EGRESS_NET_RE, _EGRESS_OUT_RE, _PUBLISH_NET_RE, _MOBSF_NET_RE, _SCAN_NET_RE)):
+            if run_net.group(1) == relay.group(1) and not any(p.fullmatch(network) for p in (_EGRESS_NET_RE, _EGRESS_OUT_RE, _PUBLISH_NET_RE, _MOBSF_NET_RE, _SCAN_NET_RE, _PROBE_NET_RE)):
                 return                       # its own `tg_in` and `tg_out`, or a project network of the run named `qa-<run>_...`
         elif network not in ("bridge", "host", "none") and not network.startswith("qa-"):
             return

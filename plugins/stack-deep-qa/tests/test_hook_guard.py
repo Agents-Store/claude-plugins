@@ -622,6 +622,21 @@ class HookGuard(unittest.TestCase):
                     self.assertIsNone(decision("echo nuclei | " + runner + " " + command))
         self.assertEqual(decision("npx python3 -Bc 'x' <<< 'nuclei -u x'"), "ask")        # a cluster is no `-c` to this reader, as before and as the typed `python3 -Bc` (only silences became asks)
 
+    def test_a_runner_python_that_runs_a_module_asks_whatever_follows_the_module_option(self):          # minors M6, X14: `-m` takes the rest of the line as the module's arguments
+        for runner in ("npx", "npx -y", "pnpm dlx", "uvx", "pipx run", "bun x", "npm exec --"):
+            for command in ("python3 -msh -c x", "python3 -Bmsh -c x", "python3 -m sh -c x", "python3 -u -msh -c x", "pypy3 -Bm sh -c x", "python3 -m -c x", "python -B -m json.tool -c x"):
+                with self.subTest(runner=runner, command=command):
+                    self.assertEqual(decision(runner + " " + command + " <<< 'nuclei -u x'"), "ask")
+                    self.assertEqual(decision("echo nuclei | " + runner + " " + command), "ask")
+                    self.assertIsNone(decision(runner + " " + command))                                   # nothing is fed to it: silent, as before
+            for command in ("python3 -c 'print(1)'", "python3 -B -c 'x'", "python3 -Xfrozen_modules=off -c 'x'", "python3 -Wmodule -c 'x'", "python3 --check-hash-based-pycs=always -c 'x'"):
+                with self.subTest(runner=runner, command=command):                                        # no module option before the `-c`: the code is given, nothing is read from the text
+                    self.assertIsNone(decision(runner + " " + command + " <<< 'nuclei -u x'"))
+                    self.assertIsNone(decision("echo nuclei | " + runner + " " + command))
+        for words, given in ((["python3", "-msh", "-c", "x"], False), (["python3", "-Bmsh", "-c", "x"], False), (["python3", "-m", "sh", "-c", "x"], False),
+                             (["python3", "-c", "x"], True), (["python3", "-Bc", "x"], False), (["python3", "-cm"], True), (["python3", "-Xfrozen_modules=off", "-c", "x"], True)):
+            self.assertEqual(guard._gives_code_option(words), given, words)
+
     def test_deno_x_bun_run_and_bun_bin_start_the_named_tool(self):
         for command in ("deno x nuclei", "deno x npm:nuclei@1 -u x", "deno -q x -A sqlmap@1", "deno x cats", "bun run nuclei", "bun run --bun sqlmap", "bun --cwd app run ffuf", "bun nuclei -u x",
                         "bun ./node_modules/.bin/nuclei", "bun run cats", "bun cats", "sudo -u qa bun run nuclei", "env A=1 deno x nuclei"):

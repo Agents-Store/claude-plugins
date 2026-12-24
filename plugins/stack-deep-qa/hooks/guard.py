@@ -1716,13 +1716,27 @@ def _reads_stdin(words: List[str]) -> bool:
 
 
 def _gives_code_option(words: List[str]) -> bool:
-    """Whether the interpreter's own options (the words after `words[0]`, up to `--`, a lone `-` (the script is standard input) or the first word that is no option) carry a `-c`:
-    the code is then given, and a `-config` that follows a script name is the script's argument and no such option."""
+    """Whether the interpreter's own options (the words after `words[0]`, up to `--`, a lone `-` (the script is standard input), `-m` or the first word that is no option) carry a `-c`:
+    the code is then given, and a `-config` that follows a script name is the script's argument and no such option. `-m MODULE` (also `-msh` and a cluster that holds the `m`, as `-Bm`)
+    takes the rest of the line as the module's arguments, so a `-c` after it gives the interpreter no code: the scan stops there, as it does at a word that is no option."""
     for word in words[1:]:
         if word in ("--", "-") or not word.startswith("-"):
             return False
         if word.startswith("-c"):
             return True
+        if not word.startswith("--") and _cluster_runs_module(word):
+            return False
+    return False
+
+
+def _cluster_runs_module(word: str) -> bool:
+    """Whether a single-dash option word of Python holds the `m` that runs a module (`-m`, `-msh`, `-Bm`): the letters are read in order, and the rest of the word after a
+    letter that takes its value attached (`-Xfrozen_modules=off`, `-Wmodule`) is that value, no option."""
+    for letter in word[1:]:
+        if letter == "m":
+            return True
+        if letter in "WXQ":
+            return False
     return False
 
 

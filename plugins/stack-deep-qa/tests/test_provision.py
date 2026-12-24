@@ -730,6 +730,20 @@ class Hardening(unittest.TestCase):
                 self.assertIn("system folder", str(caught.exception), (src, mode))
         provision._check_mount(provision.Mount(Path("/etcetera"), "/x", "ro"), planned=True)        # a name that only starts like it is not the folder
 
+    def test_a_trailing_slash_and_a_link_to_etc_are_refused_too(self):                          # minors M6, X17: the cases L39b handles and its test did not name
+        for src in ("/etc/", "/etc//", at("etc") + "/.", at("etc") + "/", "/tmp/../etc/"):
+            for mode in ("ro", "rw"):
+                with self.assertRaises(ValueError, msg=(src, mode)) as caught:
+                    provision._check_mount(provision.Mount(Path(src), "/x", mode), planned=True)
+                self.assertIn("system folder", str(caught.exception), (src, mode))
+        folder = make_project(self, {})
+        (folder / "to-etc").symlink_to("/etc")
+        (folder / "to-etc-slash").symlink_to("/etc/")
+        for link in (folder / "to-etc", folder / "to-etc-slash", folder / "to-etc" / "ssl", folder / "to-etc" / "new-name"):
+            for planned in (False, True):
+                with self.assertRaises(ValueError, msg=(str(link), planned)):
+                    provision._check_mount(provision.Mount(link, "/x", "ro"), planned=planned)
+
     def test_a_link_into_a_system_folder_is_refused(self):
         folder = make_project(self, {})
         link = folder / "to-proc"
@@ -3256,6 +3270,19 @@ class TelegramRelayAdmission(unittest.TestCase):
         self.assertEqual(provision.connect_argv("qa-%s_tg_out" % RUN, relay, alias="tgrelay"), ["docker", "network", "connect", "--alias=tgrelay", "qa-%s_tg_out" % RUN, relay])
         with self.assertRaises(ValueError):                                                          # a publisher never joins the relay's networks
             provision.connect_argv("qa-%s_tg_out" % RUN, "qa-%s-pub" % RUN)
+
+    def test_the_relay_never_joins_the_probe_network_and_still_joins_its_own_and_the_projects(self):         # minors M6, X15: the hole L272 closed for the canary listener
+        relay = "qa-%s-tgrelay" % RUN
+        with self.assertRaises(ValueError):
+            provision.connect_argv("qa-%s_probe" % RUN, relay, alias="tgrelay")
+        with self.assertRaises(ValueError):
+            provision.disconnect_argv("qa-%s_probe" % RUN, relay)
+        for network in ("qa-%s_tg_in" % RUN, "qa-%s_tg_out" % RUN, "qa-%s_default" % RUN):
+            self.assertEqual(provision.connect_argv(network, relay, alias="tgrelay")[-2:], [network, relay], network)
+            self.assertEqual(provision.disconnect_argv(network, relay)[-2:], [network, relay], network)
+        for network in ("qa-%s_publish" % RUN, "qa-%s_egress_out" % RUN, "qa-%s_egress_in" % RUN, "qa-%s_mobsf" % RUN, "qa-%s_qa_scan" % RUN, "qa-20261204-101500-ffff_tg_in"):
+            with self.assertRaises(ValueError, msg=network):
+                provision.connect_argv(network, relay, alias="tgrelay")
 
 
 class CanaryOnTheProjectNetworks(unittest.TestCase):
