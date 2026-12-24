@@ -546,8 +546,8 @@ def _active_scan_cut(log: str, minutes: int, code: int) -> bool:
     return any(item["phase"] == "active" for item in state["cut"])                   # type: ignore[union-attr]
 
 
-def _outcome(run_dir: Path, original: Mapping[str, Any], plan: Plan, folder: Path, ran: bool, code: int, *, log: str = "",
-             minutes: int = 1) -> Dict[str, object]:
+def _outcome(run_dir: Path, original: Mapping[str, Any], plan: Plan, folder: Path, ran: bool, code: int, *, log: str,
+             minutes: int) -> Dict[str, object]:
     """`completed`, `reproduced` and `candidates_file` of one attempt: the new output read by `dast_import` (the folder is clean
     by now), written to `verify/<candidate>-<n>.json` (`n` is the attempt number, see `_attempt_file`), and compared with the candidate.
     A ZAP attempt counts only when ZAP ended normally (exit 0) and, for an active plan, its active scan was not cut by the time cap

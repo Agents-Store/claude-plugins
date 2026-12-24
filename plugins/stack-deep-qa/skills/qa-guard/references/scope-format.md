@@ -102,7 +102,7 @@ command and is never a word of a command line, host or container; [mcp-qa](../..
 
 A role may carry any other keys as `${VAR}` references (`email`, `password`, `otp`): the scope format does not interpret them. `api_cmd.py login --fields email,password` sends the keys it is told to as a JSON login body, and the token the app answers with is stored for the variable the role's `token:` names, when the environment does not set it ([api-qa](../../api-qa/SKILL.md)).
 
-Credentials are never literal values: a role value that is not `${NAME}` makes the scope invalid.
+Credentials are never literal values: a role value that is not `${NAME}` with an upper-case name makes the scope invalid.
 `scope show` prints the references, never the values they resolve to.
 
 A target has these keys, and no others:
@@ -171,7 +171,7 @@ the program is the `service` image or the `binary` (mounted read-only into a pla
 - network (`cli` targets): `network: sandbox` lets a CLI whose real work is talking to the project's server reach it. The runner joins the internal networks recorded in `runs/<run>/env.json` by `sandbox.py up` (the scan
   network first, then the project's own), one `--network` flag each, and the CLI reaches the services by their Compose names. It never joins the publish network, a network with a gateway or a route out (each is inspected
   first), another run's network, the default bridge or the host network; the run's sandbox must be up, or the wrappers stop with exit 2 and the reason. A `binary` script still needs an image with its interpreter, so use a
-  `service` whose image has it (a pinned Node runner image is deferred).
+  `service` whose image has it (a pinned Node runner image is deferred). Several networks on one `docker run` need Docker Engine 25 or later (`docker version`).
 
 No command string reaches a shell or an interpreter. For a shell, `python` (any version), `node`, `nodejs`, `ruby`, `perl`, `php`, `bun`, `deno`, `tsx`,
 `ts-node`, `lua`, `awk`, `gawk`, `tclsh`, `Rscript` and `osascript` (read through `env`, `sudo`, `nice` and the other wrappers the guard knows), `run` is

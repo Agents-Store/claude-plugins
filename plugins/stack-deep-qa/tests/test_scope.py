@@ -258,13 +258,20 @@ class Validation(unittest.TestCase):
         s = parse_scope(SCOPE.replace("classes: [observe]", "classes: [observe, on]"), {})
         self.assertTrue(any("unknown class 'on'" in e for e in s.errors))
     def test_credentials_must_be_variable_references(self):                  # Review Focus 2
-        with self.assertRaisesRegex(ScopeError, r"roles\[0\]\.secret must be a \$\{VAR\} reference"):
+        with self.assertRaisesRegex(ScopeError, r"roles\[0\]\.secret must be a `\$\{NAME\}` reference with an upper-case name, never a literal value"):
             parse_scope(SCOPE.replace("${DEEP_QA_ADMIN_PASSWORD}", "hunter2"), {})
+    def test_a_lower_case_reference_gets_the_message_that_names_the_rule(self):      # M7 X18: `${qa_token}` is a reference but not an accepted one, and the old words called it a literal
+        for value in ("${qa_token}", "hunter2"):
+            with self.subTest(value=value):
+                with self.assertRaises(ScopeError) as cm:
+                    parse_scope(SCOPE.replace("${DEEP_QA_ADMIN_PASSWORD}", value), {})
+                self.assertEqual(str(cm.exception), "roles[0].secret must be a `${NAME}` reference with an upper-case name, never a literal value")
+        self.assertEqual(parse_scope(SCOPE.replace("${DEEP_QA_ADMIN_PASSWORD}", "${QA_TOKEN}"), {}).roles[0]["secret"], "${QA_TOKEN}")
     def test_role_value_with_a_trailing_newline_is_refused(self):              # triage 97
         text = SCOPE.replace("secret: ${DEEP_QA_ADMIN_PASSWORD}", 'secret: "${DEEP_QA_ADMIN_PASSWORD}\\n"')
         with self.assertRaises(ScopeError) as cm:
             parse_scope(text, {})
-        self.assertIn("must be a ${VAR} reference", str(cm.exception))
+        self.assertIn("must be a `${NAME}` reference with an upper-case name", str(cm.exception))
     def test_match_variables_resolve_from_the_environment(self):
         text = SCOPE.replace("match: https://staging.example.test/api", "match: ${DEEP_QA_STAGING_URL}")
         s = parse_scope(text, {"DEEP_QA_STAGING_URL": "https://staging.example.test/api"})

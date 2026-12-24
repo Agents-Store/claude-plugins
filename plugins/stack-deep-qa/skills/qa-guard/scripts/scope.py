@@ -338,7 +338,7 @@ def _parse_roles(raw: Any) -> Tuple[dict, ...]:
             raise ScopeError("roles[%d].name is required" % i)
         for key, value in role.items():
             if key != "name" and not (isinstance(value, str) and _VAR_ONLY_RE.fullmatch(value)):
-                raise ScopeError("roles[%d].%s must be a ${VAR} reference, never a literal value" % (i, key))
+                raise ScopeError("roles[%d].%s must be a `${NAME}` reference with an upper-case name, never a literal value" % (i, key))
         roles.append(dict(role))
     return tuple(roles)
 

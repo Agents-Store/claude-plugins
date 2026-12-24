@@ -777,6 +777,18 @@ class Outcome(Replay):
         self.log = "Job activeScan stopped: the maximum scan duration was reached\n"                        # a stop the log names is a cut whatever time it printed
         self.assertEqual(self.result(cid, "--max-minutes", "5")["completed"], False)
 
+    def test_the_outcome_helper_has_no_defaults_that_fail_open(self):                                         # minors M7, X19: a caller that leaves out the log must not read "not cut"
+        import inspect
+        parameters = inspect.signature(dast_cmd._outcome).parameters
+        for name in ("log", "minutes"):
+            self.assertIs(parameters[name].kind, inspect.Parameter.KEYWORD_ONLY, name)
+            self.assertIs(parameters[name].default, inspect.Parameter.empty, name)
+        plan = None                                                                                         # the calls below fail on the signature before they read any argument
+        with self.assertRaises(TypeError):
+            dast_cmd._outcome(Path("."), {}, plan, Path("."), True, 0, minutes=1)
+        with self.assertRaises(TypeError):
+            dast_cmd._outcome(Path("."), {}, plan, Path("."), True, 0, log="")
+
     def test_a_passive_replay_is_not_judged_by_an_active_scan_time(self):                                    # minors M6, L567: no active scan job in the plan
         cid = self.zap_candidate(oracle="zap-10096", uri=BASE + "/rest/products/1", param=None)
         self.output["zap"] = self.zap_report()
