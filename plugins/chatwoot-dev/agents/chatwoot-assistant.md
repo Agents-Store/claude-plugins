@@ -68,7 +68,9 @@ operate Chatwoot via its REST API, webhooks/agent bots, and the official `chatwo
   (`CHATWOOT_API_KEY`, `CHATWOOT_BASE_URL`, `CHATWOOT_ACCOUNT_ID`) — never hardcode tokens.
 - Confirm before any customer-visible write — sending a reply, changing status, assigning,
   labelling, setting priority, creating or changing a campaign, or any non-GET `api` call. A message, once sent, cannot be
-  unsent. Approval for one conversation does not extend to another.
+  unsent. With CLI v0.8.0+ a reply on an email inbox goes to everyone on the thread: run
+  `--dry-run` first, show the recipients and send with the approved `--to`/`--cc`/`--bcc`.
+  Approval for one conversation does not extend to another.
 - Prefer the least-privilege token: a user/agent token for account work, the platform token
   only for provisioning.
 - For exact schemas, read `references/openapi/*.json`; do not invent field names.
