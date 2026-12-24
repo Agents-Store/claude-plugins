@@ -448,9 +448,36 @@ eff() {
     SESSION_DOCTOR_PROC="$T/noproc" SESSION_DOCTOR_MANAGED_DIR="$T/managed" python3 "$SCRIPT" --cwd "$PROJ" --json \
     | jq -r '.models.effort_source'
 }
-assert_contains "effortLevel=low (user)" "$(eff sonnet)" "effortLevel from user settings works for Sonnet"
-assert_eq "model default" "$(eff opus)" "for Opus 5.5 effortLevel from user settings is ignored"
-assert_contains "effortLevel=low (user)" "$(eff claude-opus-4-1)" "for Opus 4.x effortLevel from user settings works"
+assert_contains "effortLevel=low (user)" "$(eff claude-sonnet-4-6)" "effortLevel from user settings works for Sonnet 4.6"
+for model in opus sonnet haiku claude-fable-5-2 'claude-opus-5-5[1m]'; do
+  assert_eq "model default" "$(eff "$model")" "effortLevel from user settings is ignored for $model"
+done
+for model in claude-opus-4-1 claude-opus-5 claude-fable-5-1 claude-haiku-4-5-20251001; do
+  assert_contains "effortLevel=low (user)" "$(eff "$model")" "effortLevel from user settings works for $model"
+done
+eff_src() {  # <managed settings JSON> <user settings JSON> → effort source
+  rm -rf "$T/eff2" "$T/effm"; mkdir -p "$T/eff2" "$T/effm"
+  printf '%s\n' "$1" > "$T/effm/managed-settings.json"
+  printf '%s\n' "$2" > "$T/eff2/settings.json"
+  env -i HOME="$T/home" PATH="$PATH" CLAUDE_CONFIG_DIR="$T/eff2" CLAUDE_CODE_SESSION_ID=effeff00 \
+    ${3:+"CLAUDE_CODE_EFFORT_LEVEL=$3"} \
+    SESSION_DOCTOR_PROC="$T/noproc" SESSION_DOCTOR_MANAGED_DIR="$T/effm" python3 "$SCRIPT" --cwd "$PROJ" --json \
+    | jq -r '.models.effort_source'
+}
+assert_contains "modelSettings.claude-opus-5-5.effortLevel=high (user)" \
+  "$(eff_src '{}' '{"model": "claude-opus-5-5[1m]", "modelSettings": {"claude-opus-5-5": {"effortLevel": "high"}}}')" \
+  "a modelSettings entry is keyed by the model ID and matches its [1m] form"
+assert_contains "settings effortLevel=low (managed)" \
+  "$(eff_src '{"effortLevel": "low"}' '{"model": "claude-opus-5-5", "modelSettings": {"claude-opus-5-5": {"effortLevel": "high"}}}')" \
+  "a managed effortLevel outranks a level saved per model in user settings"
+assert_contains "lockedEffortLevel=medium" \
+  "$(eff_src '{"lockedEffortLevel": "medium"}' '{"model": "claude-opus-5-5"}' max)" \
+  "a managed effort lock outranks CLAUDE_CODE_EFFORT_LEVEL"
+assert_eq "model default" "$(eff_src '{}' '{"model": "claude-opus-5-5", "lockedEffortLevel": "low"}')" \
+  "a lock outside managed settings is not reported"
+assert_eq "('low', 'user')" "$(py 'from doctor_areas import effort_cap
+layers = [{"scope": "user", "data": {"modelSettings": {"claude-sonnet-4-6": {"maxEffortLevel": "low"}}}}]
+print(effort_cap(layers, "claude-sonnet-4-6"))')" "a per-model cap keyed by the model ID applies"
 CAPS="$(py 'from doctor_areas import effort_cap
 layers = [{"scope": "user", "data": {"maxEffortLevel": "high"}},
           {"scope": "project", "data": {"maxEffortLevel": "medium", "modelSettings": {"opus": {"maxEffortLevel": "max"}}}},
@@ -468,6 +495,18 @@ assert_eq "$PROJ/CLAUDE.md|**/projects/*/CLAUDE.md|project" \
   "$(printf '%s' "$J" | jq -r '.instructions.not_loaded[0] | "\(.path)|\(.excluded_by)|\(.exclude_scope)"')" \
   "CLAUDE.md is not loaded: claudeMdExcludes is to blame"
 assert_contains " MEMORY_NOT_LOADED " " $(ids_of "$J")" "finding MEMORY_NOT_LOADED"
+mkdir -p "$T/home/.claude" "$T/home/work" "$T/other"
+printf 'user rules\n' > "$T/home/.claude/CLAUDE.md"
+home_memory() {  # <config dir> → instruction files listed for a project under home
+  env -i HOME="$T/home" PATH="$PATH" CLAUDE_CONFIG_DIR="$1" CLAUDE_CODE_SESSION_ID=memmem00 \
+    SESSION_DOCTOR_PROC="$T/noproc" SESSION_DOCTOR_MANAGED_DIR="$T/managed" \
+    python3 "$SCRIPT" --cwd "$T/home/work" --json | jq -r '[.instructions.files[].path] | join(" ")'
+}
+assert_missing "$T/home/.claude/CLAUDE.md" "$(home_memory "$T/other")" \
+  "with another CLAUDE_CONFIG_DIR, ~/.claude/CLAUDE.md is not expected to load"
+assert_contains "$T/home/.claude/CLAUDE.md" "$(home_memory "$T/home/.claude")" \
+  "with CLAUDE_CONFIG_DIR set to ~/.claude it still is"
+rm -rf "$T/home/.claude" "$T/home/work" "$T/other"
 
 # ═══ section: skills ═════════════════════════════════════════════════════════
 echo "▸ skills and agents"
@@ -491,6 +530,14 @@ assert_eq "plugin:hooky SessionStart prompt true" \
 assert_eq "lint.sh: not found" "$(printf '%s' "$J" | jq -r '.hooks.errors[0].stderr')" "hook error — the first stderr line"
 IDS="$(ids_of "$J")"
 for id in PLUGIN_NOT_INSTALLED HOOK_INVALID HOOK_ERROR; do assert_contains " $id " " $IDS" "finding $id"; done
+mkdir -p "$T/hk"
+printf '%s\n' '{"hooks": {"Setup": [{"hooks": [{"type": "mcp_tool"}]}], "SessionStart": [{"hooks": [{"type": "mcp_tool"}]}]}}' \
+  > "$T/hk/settings.json"
+OUT="$(env -i HOME="$T/home" PATH="$PATH" CLAUDE_CONFIG_DIR="$T/hk" CLAUDE_CODE_SESSION_ID=hkhkhk00 \
+  SESSION_DOCTOR_PROC="$T/noproc" SESSION_DOCTOR_MANAGED_DIR="$T/managed" python3 "$SCRIPT" --cwd "$T" --json)"
+assert_eq "SessionStart=false Setup=true" \
+  "$(printf '%s' "$OUT" | jq -r '[.hooks.configured[] | select(.type == "mcp_tool") | "\(.event)=\(.invalid)"] | sort | join(" ")')" \
+  "an mcp_tool hook never runs on Setup; on SessionStart it can"
 
 # ═══ section: mcp ════════════════════════════════════════════════════════════
 echo "▸ MCP"
