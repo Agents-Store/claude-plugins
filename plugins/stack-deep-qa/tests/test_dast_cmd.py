@@ -761,6 +761,29 @@ class Outcome(Replay):
         self.assertEqual((result["plan"], result["completed"]), ("active", True))
         self.assertEqual(self.attempt_file(result)["plan"], "active")
 
+    def test_an_active_replay_whose_scan_hit_its_time_cap_is_not_a_completed_attempt(self):                  # minors M6, L567
+        cid = self.zap_candidate(oracle="zap-40014", uri=BASE + "/search?q=zapprobe", param="q")
+        self.output["zap"] = self.zap_report().replace('"40012"', '"40099"')                                # no matching alert
+        self.log = "Job activeScan finished, time taken: 0:00:59\n"
+        result = self.result(cid, "--max-minutes", "1")
+        self.assertEqual((result["status"], result["exit"], result["completed"], result["reproduced"], result["plan"]), ("ran", 0, False, False, "active"))
+        self.assertEqual(result["why"], "ZAP's active scan was cut by its time cap; the replay does not count")
+        self.assertNotIn("candidates_file", result)
+        self.assertFalse((self.run_dir / "verify").exists())                                                 # no attempt file, no attempt number taken
+        self.log = "Job activeScan finished, time taken: 0:00:20\n"                                         # the same replay that ended on its own counts
+        result = self.result(cid, "--max-minutes", "1")
+        self.assertEqual((result["completed"], result["reproduced"]), (True, False))
+        self.assertTrue(Path(result["candidates_file"]).is_file())
+        self.log = "Job activeScan stopped: the maximum scan duration was reached\n"                        # a stop the log names is a cut whatever time it printed
+        self.assertEqual(self.result(cid, "--max-minutes", "5")["completed"], False)
+
+    def test_a_passive_replay_is_not_judged_by_an_active_scan_time(self):                                    # minors M6, L567: no active scan job in the plan
+        cid = self.zap_candidate(oracle="zap-10096", uri=BASE + "/rest/products/1", param=None)
+        self.output["zap"] = self.zap_report()
+        self.log = "Job activeScan finished, time taken: 0:00:59\n"
+        result = self.result(cid, "--max-minutes", "1")
+        self.assertEqual((result["plan"], result["completed"], result["reproduced"]), ("passive", True, True))
+
     def test_exit_two_with_the_unknown_rule_warning_is_a_failed_attempt_even_when_an_alert_fired(self):
         with mock.patch.object(dast_cmd.zap_cmd, "PASSIVE_RULES", ()):                                      # a passive rule this list does not know
             cid = self.zap_candidate(oracle="zap-10096", uri=BASE + "/rest/products/1", param=None)

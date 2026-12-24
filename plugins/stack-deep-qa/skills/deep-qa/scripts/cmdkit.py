@@ -16,7 +16,7 @@ import os
 import re
 import signal
 from pathlib import Path
-from typing import Callable, Iterator, Mapping, Optional, Sequence, Tuple, Type
+from typing import Callable, Iterator, List, Mapping, Optional, Sequence, Tuple, Type
 from urllib.parse import urlsplit
 
 import common
@@ -261,6 +261,41 @@ def out_dir(base: Path, create: bool) -> Tuple[int, Path]:
             except FileExistsError:
                 n += 1
     return n, base / str(n)
+
+
+def drop_wrapper_folder(folder: Path, allowed: Sequence[str]) -> None:
+    """Remove `folder` when everything in it is a name of `allowed`: what a wrapper that wrote its own files into the numbered folder (its
+    `invocation.json`, a config, a copy of the spec) does when the run is refused before the tool started, so that a refusal leaves no
+    folder behind. An allowed name is a plain file, or a folder that holds only plain files (the Hurl inputs). A folder with any other
+    entry, a link, or a folder inside an allowed one is left exactly as it is; nothing outside `folder` is touched, and nothing is
+    removed from it unless all of it can go."""
+    folder = Path(folder)
+    try:
+        entries = [(entry.name, entry.is_symlink(), entry.is_dir(follow_symlinks=False)) for entry in os.scandir(str(folder))]
+    except OSError:
+        return
+    doomed: List[Path] = []
+    for name, is_link, is_folder in entries:
+        if name not in allowed or is_link:
+            return
+        if is_folder:
+            try:
+                inner = [(e.name, e.is_symlink() or not e.is_file(follow_symlinks=False)) for e in os.scandir(str(folder / name))]
+            except OSError:
+                return
+            if any(bad for _name, bad in inner):
+                return
+            doomed.extend(folder / name / inner_name for inner_name, _bad in inner)
+        doomed.append(folder / name)
+    try:
+        for path in doomed:
+            if path.is_dir() and not path.is_symlink():
+                os.rmdir(str(path))
+            else:
+                os.unlink(str(path))
+        os.rmdir(str(folder))
+    except OSError:
+        pass
 
 
 def drop_empty_folder(folder: Path) -> None:

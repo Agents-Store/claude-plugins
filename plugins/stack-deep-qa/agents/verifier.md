@@ -192,7 +192,7 @@ It prints one JSON line. Read three keys: `completed`, `reproduced` and `status`
 - `completed` true is an attempt that ran to its end: it counts in `--attempts`. `reproduced` is true only when the new output
   holds the same oracle on the same route and parameter (for dalfox, a verified finding on that parameter); false with `completed`
   true is a real non-reproduction and counts as an attempt that did not reproduce.
-- `completed` false (`status` `failed`, `refused` or `timeout`, a dalfox exit 2, a run that says it is incomplete) is not an
+- `completed` false (`status` `failed`, `refused` or `timeout`, a dalfox exit 2, a run that says it is incomplete, a ZAP active scan that its time cap cut) is not an
   attempt: never count it as a non-reproduction. Run it again once; if it fails again the candidate is blocked.
 - Exit 4 means the candidate cannot be replayed from its evidence (a POST has no body in it, a candidate whose evidence file is
   missing or unreadable, a Nuclei candidate whose evidence names no template, a target the guard does not allow, a missing image, `exploit` class without `capability_level: L2` for

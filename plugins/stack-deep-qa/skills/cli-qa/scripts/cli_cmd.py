@@ -523,6 +523,8 @@ def cmd_batch(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) 
             warn(text)
         return 4 if ctx.refusals else 0
     failed = bad > 0 or not complete
+    if bad > 0:
+        warn("%d of %d runs did not finish: an incomplete result, not a clean run" % (bad, done))
     cmdkit.ledger_note(root, ctx.run_id, {"scanner": SCANNER, "status": "failed" if failed else "ran", "exit": 4 if failed else 0, "results": done,
                                          "seconds": round(time.monotonic() - began, 1), **({"error": "a run did not finish"} if failed else {})}, surface=SURFACE)
     sys.stdout.write(json.dumps({"tool": SCANNER, "out": str(ctx.cli_dir / "runs"), "runs": done, "incomplete": bad, "complete": complete, "examples": len(examples)}) + "\n")

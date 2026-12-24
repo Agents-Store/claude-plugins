@@ -43,7 +43,8 @@ mounted `exec` for that run and for no other. It is off by default.
 A scan that a time cap ended is not complete: the printed JSON has `complete` (`true`, `false`, or `null` when the log gives no time to decide, with `unverified` saying why; a ZAP exit
 0 or 2 that wrote no report is `false`, as the run is `failed`), `cut_by` (`max-minutes`, or `timeout` for a run the guard stopped), `cut`
 (the phases that used 95 % of their cap or whose job was stopped, with the minutes they used and their cap), `phases_timed` and, in full mode, `active_scan`
-(`given_minutes`, `used_minutes`, `stopped_on_time`), all read from the log's `Job <name> finished, time taken:` lines; the same is kept in `scan-status.json` of
+(`given_minutes`, `used_minutes`, `stopped_on_time`: true when the scan stayed within its cap plus a minute, also when it finished early, false only when ZAP ran past the cap),
+all read from the log's `Job <name> finished, time taken:` lines; the same is kept in `scan-status.json` of
 the run's folder for `dast_import.py candidates`, and a cut phase is a line on standard error. The exit code stays 0. A refused second heavy scanner (the run's
 scanner lock) leaves no new numbered folder.
 
@@ -377,8 +378,8 @@ def scan_state(log: str, caps: Mapping[str, int], *, mode: str, ajax: bool, code
     log to read), else None. `phases_timed` is how many phases the log gave a time for. `complete` is True only when the scan ended normally (its exit code is one ZAP uses
     for a finished plan, and not 1) and the active phase of a full run (a phase of a baseline) has a time in the log; with no time it is None and
     `unverified` says why; a guard exit, a crash and a plan error are False with `unverified` naming the exit.
-    `active_scan` (a full run only) says the minutes the active scan was given, the minutes it used and whether it stopped on time (None
-    when the log has no time for it)."""
+    `active_scan` (a full run only) says the minutes the active scan was given, the minutes it used and whether it stopped on time
+    (`stopped_on_time`: true when it stayed within its cap plus a minute, also when it finished early; false only when ZAP ran past the cap; None when the log has no time for it)."""
     times = job_seconds(log)
     stopped = {m.group(1) for m in _JOB_STOPPED_RE.finditer(log)}
     cut: List[Dict[str, object]] = []

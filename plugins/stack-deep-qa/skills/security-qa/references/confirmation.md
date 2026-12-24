@@ -30,7 +30,7 @@ scan, because a printed command would skip the egress proxy's life cycle and the
 
 | Key | Meaning |
 |---|---|
-| `completed` | the replay ran to its end (the ledger note is `ran`, and for dalfox the report does not say `incomplete`). Only a completed attempt counts in `--attempts` |
+| `completed` | the replay ran to its end (the ledger note is `ran`, for dalfox the report does not say `incomplete`, and for a ZAP active plan the active scan was not cut by its time cap: the answer says `why`). Only a completed attempt counts in `--attempts` |
 | `reproduced` | the new output holds the same oracle on the same route and parameter, or, for dalfox confirming another scanner's candidate, a verified dalfox finding on that route and parameter. False when the attempt did not complete |
 | `replayer`, `scanner` | the tool that ran, and the scanner that raised the candidate |
 | `fallback` | why a reflected-XSS candidate was not replayed by dalfox (only when it was not) |

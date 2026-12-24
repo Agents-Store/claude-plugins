@@ -238,5 +238,48 @@ class Folders(unittest.TestCase):
         self.assertEqual(cmdkit.out_dir(base, True)[0], 3)
 
 
+class DropWrapperFolder(unittest.TestCase):
+    ALLOWED = ("invocation.json", "schemathesis.toml", "in")
+
+    def setUp(self):
+        self.root = make_project(self, {"keep/other.txt": "x"})
+        self.folder = self.root / "base" / "1"
+        self.folder.mkdir(parents=True)
+
+    def test_a_folder_of_only_the_wrappers_own_entries_goes(self):
+        (self.folder / "invocation.json").write_text("{}")
+        (self.folder / "schemathesis.toml").write_text("")
+        (self.folder / "in").mkdir()
+        (self.folder / "in" / "a.hurl").write_text("GET http://x")
+        cmdkit.drop_wrapper_folder(self.folder, self.ALLOWED)
+        self.assertFalse(self.folder.exists())
+        self.assertTrue((self.root / "base").is_dir())                       # only the one folder
+        cmdkit.drop_wrapper_folder(self.folder, self.ALLOWED)                # gone already: nothing to say
+
+    def test_any_other_entry_keeps_the_whole_folder_as_it_is(self):
+        (self.folder / "invocation.json").write_text("{}")
+        (self.folder / "report.json").write_text("{}")
+        cmdkit.drop_wrapper_folder(self.folder, self.ALLOWED)
+        self.assertEqual(sorted(p.name for p in self.folder.iterdir()), ["invocation.json", "report.json"])
+
+    def test_a_link_or_a_nested_folder_in_an_allowed_name_is_left_alone(self):
+        (self.folder / "in").symlink_to(self.root / "keep", target_is_directory=True)
+        cmdkit.drop_wrapper_folder(self.folder, self.ALLOWED)
+        self.assertTrue((self.folder / "in").is_symlink())
+        self.assertTrue((self.root / "keep/other.txt").is_file())
+        (self.folder / "in").unlink()
+        (self.folder / "in").mkdir()
+        (self.folder / "in" / "deeper").mkdir()
+        (self.folder / "invocation.json").write_text("{}")
+        cmdkit.drop_wrapper_folder(self.folder, self.ALLOWED)
+        self.assertTrue((self.folder / "invocation.json").is_file())          # nothing is removed unless all of it can go
+        (self.folder / "invocation.json").unlink()
+        (self.folder / "invocation.json").symlink_to(self.root / "keep/other.txt")
+        (self.folder / "in" / "deeper").rmdir()
+        cmdkit.drop_wrapper_folder(self.folder, self.ALLOWED)
+        self.assertTrue((self.folder / "invocation.json").is_symlink())
+        self.assertEqual((self.root / "keep/other.txt").read_text(), "x")
+
+
 if __name__ == "__main__":
     unittest.main()

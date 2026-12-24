@@ -577,6 +577,16 @@ class Api(ApiBase):
             for command in (self.st(), self.cats()):
                 self.assertEqual(self.main(*command)[0], 0, command[0])
 
+    def test_a_refused_second_scanner_leaves_no_numbered_folder(self):    # minors M6, L489
+        self.hold_scanner("zap")
+        with mock.patch.object(api_cmd.provision, "release_path", lambda *a, **k: CATS_BIN):
+            for command, tool in ((self.st(), "schemathesis"), (self.cats(), "cats"), (self.st("--peers", "alice,bob"), "schemathesis")):
+                with mock.patch("sys.stderr", io.StringIO()):
+                    rc, _ = self.main(*command)
+                self.assertEqual(rc, 4, command[0])
+                base = self.root / ".deep-qa/runs" / RUN / "api" / tool
+                self.assertEqual([p.name for p in base.iterdir()] if base.is_dir() else [], [], command[0])      # no folder with an invocation.json in it
+
     def test_the_lock_is_released_when_the_wrapper_ends_even_after_a_failure(self):                      # plan 6, T8 (62)
         with mock.patch.object(api_cmd.provision, "release_path", lambda *a, **k: CATS_BIN):
             for command in (self.st(), self.cats()):

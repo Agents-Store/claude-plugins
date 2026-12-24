@@ -405,6 +405,19 @@ class Batch(Base):
         self.assertFalse(json.loads(self.out.getvalue().splitlines()[-1])["complete"])
         self.assertTrue(all(r["status"] == "failed" for r in self.records()))
 
+    def test_a_batch_in_which_every_run_is_refused_says_it_is_incomplete_on_stderr(self):                    # minors M6, L569b
+        nodes = [{"path": [], "how": "help"}, {"path": ["config"], "how": "help"}]
+        (self.run_dir / "cli/tree.json").write_text(json.dumps({"schema": "deep-qa/cli-tree@1", "target": "cli:shopctl", "complete": True, "nodes": nodes}))
+        self.plan([])
+        self.seam.answer = lambda words, n: (125, b"", b"")                                                      # the guard refuses every run
+        self.assertEqual(self.main("batch", "--run", RUN, "--plan", "plan.json"), 4)
+        self.assertIn("2 of 2 runs did not finish: an incomplete result, not a clean run", self.err.getvalue())
+        printed = json.loads(self.out.getvalue().splitlines()[-1])
+        self.assertEqual((printed["runs"], printed["incomplete"], printed["complete"]), (2, 2, True))            # the printed fields are as before
+        self.seam.answer = lambda words, n: (0, b"ok\n", b"")
+        self.assertEqual(self.main("batch", "--run", RUN, "--plan", "plan.json"), 0)
+        self.assertNotIn("did not finish", self.err.getvalue())                                                  # a clean batch says nothing
+
 
 class Down(Base):
     def test_down_removes_the_runs_target_containers_by_label(self):

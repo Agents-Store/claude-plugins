@@ -510,7 +510,7 @@ def cmd_replay(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
     seconds = round(time.monotonic() - started, 1)
 
     def after(ran: bool) -> Dict[str, object]:
-        return _outcome(run_dir, candidate, plan, folder, ran, code)
+        return _outcome(run_dir, candidate, plan, folder, ran, code, log="%s\n%s" % (out, err), minutes=prepared.minutes)
 
     return scanrun.finish(
         root, args.run, tool=job.tool, label=job.label, surface=SURFACE, folder=folder, code=code, out=out, err=err, seconds=seconds,
@@ -538,10 +538,20 @@ def _attempt_file(run_dir: Path, candidate: str) -> Path:
             n += 1
 
 
-def _outcome(run_dir: Path, original: Mapping[str, Any], plan: Plan, folder: Path, ran: bool, code: int) -> Dict[str, object]:
+def _active_scan_cut(log: str, minutes: int, code: int) -> bool:
+    """Whether the log of an active ZAP replay says its active scan was cut by the time cap (`zap_cmd.scan_state`: it used 95% of its cap or more, or the job was stopped).
+    The replay plan gives the active scan `minutes - 1` minutes (`zap_cmd.replay_plan_yaml`); the other jobs of a replay do not matter here."""
+    caps = {"spider": 0, "ajax": 0, "passive": 0, "active": max(1, minutes - 1)}
+    state = zap_cmd.scan_state(log, caps, mode="full", ajax=False, code=code)
+    return any(item["phase"] == "active" for item in state["cut"])                   # type: ignore[union-attr]
+
+
+def _outcome(run_dir: Path, original: Mapping[str, Any], plan: Plan, folder: Path, ran: bool, code: int, *, log: str = "",
+             minutes: int = 1) -> Dict[str, object]:
     """`completed`, `reproduced` and `candidates_file` of one attempt: the new output read by `dast_import` (the folder is clean
     by now), written to `verify/<candidate>-<n>.json` (`n` is the attempt number, see `_attempt_file`), and compared with the candidate.
-    A ZAP attempt counts only when ZAP ended normally (exit 0): its exit code and plan notes are in the answer and in the file's `attempt`."""
+    A ZAP attempt counts only when ZAP ended normally (exit 0) and, for an active plan, its active scan was not cut by the time cap
+    (`log` is what the run printed): its exit code and plan notes are in the answer and in the file's `attempt`."""
     kind = ("passive" if plan.passive else "active") if plan.tool == "zap" else None
     if not ran:
         return {"completed": False, "reproduced": False}
@@ -552,6 +562,9 @@ def _outcome(run_dir: Path, original: Mapping[str, Any], plan: Plan, folder: Pat
         return {"completed": False, "reproduced": False, **shown,
                 "why": "ZAP did not end normally (exit %d: %s), so nothing it saw counts either way" % (
                     code, "warnings in its plan" if code == 2 else "an error in its plan")}
+    if kind == "active" and _active_scan_cut(log, minutes, code):
+        return {"completed": False, "reproduced": False, **shown,
+                "why": "ZAP's active scan was cut by its time cap; the replay does not count"}
     try:
         found = dast_import.candidates(plan.tool, folder, run_dir=run_dir, keep_evidence=True)
     except ValueError:

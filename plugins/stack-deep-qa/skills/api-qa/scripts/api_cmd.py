@@ -59,6 +59,7 @@ import sys
 sys.dont_write_bytecode = True
 
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -447,6 +448,9 @@ def _out_dir(run_dir: Path, tool: str, create: bool) -> Tuple[int, Path]:
     return cmdkit.out_dir(run_dir / "api" / tool, create)
 
 
+WRAPPER_FILES = ("invocation.json", "schemathesis.toml", "openapi.json", "in")     # what this module writes into a numbered folder before the tool starts
+
+
 def _write_invocation(folder: Path, tool: str, **names: object) -> None:
     write_json_atomic(folder / "invocation.json", {"schema": INVOCATION_SCHEMA, "tool": tool, **names})
 
@@ -601,7 +605,12 @@ def _dispatch(run: _Run, mounts: Sequence[Mount], private: Sequence[Tuple[bytes,
     if run.args.dry_run:
         _show(build(list(mounts) + _private_stand_ins(private), route.network))
         return 0
-    with scanrun.session(run.root, _run_of(run), route, lock=lock, runner=RUNNER, tool=run.tool) as live:
+    with contextlib.ExitStack() as held:
+        try:
+            live = held.enter_context(scanrun.session(run.root, _run_of(run), route, lock=lock, runner=RUNNER, tool=run.tool))
+        except BaseException:
+            cmdkit.drop_wrapper_folder(run.folder, WRAPPER_FILES)        # refused (a second heavy scanner, no proxy): the folder this wrapper made goes again
+            raise
         return _launch(run, mounts, private, lambda all_mounts: build(all_mounts, live.network), live)
 
 
