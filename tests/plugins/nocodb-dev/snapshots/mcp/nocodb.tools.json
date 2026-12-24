@@ -324,16 +324,6 @@
         ],
         "type": "object"
       },
-      "name": "createScript"
-    },
-    {
-      "description": "",
-      "inputSchema": {
-        "required": [
-          "title"
-        ],
-        "type": "object"
-      },
       "name": "createTable"
     },
     {
@@ -370,16 +360,6 @@
         "type": "object"
       },
       "name": "createWidget"
-    },
-    {
-      "description": "",
-      "inputSchema": {
-        "required": [
-          "title"
-        ],
-        "type": "object"
-      },
-      "name": "createWorkflow"
     },
     {
       "description": "",
@@ -724,16 +704,6 @@
       "description": "",
       "inputSchema": {
         "required": [
-          "scriptId"
-        ],
-        "type": "object"
-      },
-      "name": "duplicateScript"
-    },
-    {
-      "description": "",
-      "inputSchema": {
-        "required": [
           "tableId"
         ],
         "type": "object"
@@ -749,16 +719,6 @@
         "type": "object"
       },
       "name": "duplicateView"
-    },
-    {
-      "description": "",
-      "inputSchema": {
-        "required": [
-          "workflowId"
-        ],
-        "type": "object"
-      },
-      "name": "duplicateWorkflow"
     },
     {
       "description": "",

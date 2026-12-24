@@ -11,6 +11,21 @@ Accumulated fixes and discoveries for the `nocodb-dev` plugin. Append entries ch
 **Severity:** Critical / Major / Minor
 ```
 
+## 2026-12-24 — refresh: NocoDB 2026.12.0 (no workflow or script creation over MCP, GeoData for maps, webhook retries, security upgrade)
+
+**Problem:**
+1. `workflows`, `mcp-patterns` and `api-reference` named `createWorkflow` / `duplicateWorkflow`; the MCP server no longer creates or duplicates workflows and scripts.
+2. `mcp-patterns` said `/mcp` lists every tool and read a missing `createTable` as Community Edition; some tools are opt-in and a connection's access levels hide others.
+3. `view-management`, `create-view`, `troubleshoot` and `field-types.md` mapped a Map view by a `Geometry` field; it takes `GeoData`, now also in the v3 spec (36 field types).
+4. `webhooks` and `add-webhook` said NocoDB retries every non-2xx answer; retries are off by default.
+5. `api-reference` still said any password change deletes API tokens (the 2026.11.0 refresh fixed only `setup` and `troubleshoot`).
+6. No advice on the 2026.12.0 security upgrade.
+
+**Fix:** Corrected the texts above; added opt-in tools and the delete confirmation to `mcp-patterns`, webhook rows for blocked private addresses, proxy and body size, and a version and security step to `setup`. Re-cut both bundled specs from `swagger-v3.json` at tag 2026.12.0 and removed the four dropped tools from the MCP snapshot.
+**Source:** https://github.com/nocodb/nocodb/releases/tag/2026.12.0; https://nocodb.com/blog/security-disclosure-december-16-2026; https://nocodb.com/docs/mcp/connections; https://nocodb.com/docs/product/tables/views/view-types/map; https://nocodb.com/docs/product/tables/table-operations/webhook/actions-on-webhook; https://nocodb.com/docs/self-hosting/environment-variables.
+**Root cause:** NocoDB 2026.12.0 changed the MCP tool set and webhook delivery; the Map view type and the retry claim were wrong before it.
+**Severity:** Major
+
 ## 2026-11-27 — refresh: NocoDB 2026.11.0 (password change no longer always deletes tokens)
 
 **Problem:** `setup` and `troubleshoot` said a password change deletes the user's API tokens (true for 2026.10.1). Since 2026.11.0 a password change signs out the other sessions; API tokens, MCP connection tokens and authorized apps are revoked only when *Also disconnect apps* is ticked, which is the default on a reset from an email link.

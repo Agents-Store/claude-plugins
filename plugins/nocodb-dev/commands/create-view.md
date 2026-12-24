@@ -25,7 +25,7 @@ The view types, their prerequisites and create payloads are written down in `${C
    - **Calendar / Timeline** — needs a Date or DateTime field; capture for `options.date_ranges[].start_date_field_id` (and the end field)
    - **Gantt** — needs start/end Date fields; `options.date_dependency` is required (`null` takes the table default)
    - **List** — needs linked tables; describe them in `options.levels`
-   - **Map** — needs a Geometry field; capture for `options.geo_data_field_id`
+   - **Map** — needs a GeoData field; capture for `options.geo_data_field_id`
 5. Create the view. On Cloud / licensed: call `createView` with `{ tableId, title, type, lock_type?, options?, fields? }`. On Community Edition (or as a fallback) — payloads per **view-management**:
    ```bash
    curl -sS -X POST \
