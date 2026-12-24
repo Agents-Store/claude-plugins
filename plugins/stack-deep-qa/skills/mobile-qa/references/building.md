@@ -41,7 +41,7 @@ removed from it before any step, and the folder is removed afterwards, on a fail
 
 | Framework (from `detect.py --write`) | Steps, in the copy |
 |---|---|
-| `expo` | the `install` step (below), `node_modules/.bin/expo prebuild --platform android --no-install` (the project's own `expo`, never `npx`), `./gradlew assembleRelease` in `android/` |
+| `expo` | the `install` step (below), `node_modules/.bin/expo prebuild --platform android --no-install` (the project's own `expo`, never `npx`; a workspace that hoists it to the lockfile's folder or a folder between is found there once the install ran), `./gradlew assembleRelease` in `android/` |
 | `react-native` | the `install` step (below), `./gradlew assembleRelease` in `android/` |
 | `flutter` | `flutter --suppress-analytics build apk --debug`, with the `flutter` on `PATH` (not pinned; its version is recorded) |
 | native Android | `./gradlew assembleDebug` where the project's `gradlew` is |

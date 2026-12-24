@@ -13,6 +13,7 @@ import hashlib
 import io
 import json
 import os
+import posixpath
 import re
 import shlex
 import shutil
@@ -133,6 +134,7 @@ class Mac:
         self.podfile = False
         self.no_manager = False
         self.package_json = "{}"                             # what `git show HEAD:./package.json` answers
+        self.lock_folder = None                  # the folder (relative to the repository) that holds those lockfiles; None: whichever folder is asked
         self.committed_locks = {"package-lock.json": "{}"}   # the lockfiles the commit that is built holds: file name -> text (the git of this fake answers `cat-file` and `show` for them)
         self.facts = "xcode=1\nnode=1\npod=1\nflutter=0\nfree_kb=%d\n" % (50 * 1024 ** 2)
         self.step_codes = {}                     # a marker in a step script -> its exit code
@@ -159,10 +161,11 @@ class Mac:
         if argv[0] == "git":
             spec = argv[-1]
             name = spec.rsplit("/", 1)[-1]
+            held = name in self.committed_locks and self.lock_folder in (None, posixpath.dirname(spec.split("HEAD:./", 1)[-1]) or ".")
             if "cat-file" in argv and name in LOCKFILE_NAMES:
-                return (0, "", "") if name in self.committed_locks else (128, "", "fatal: path does not exist")
+                return (0, "", "") if held else (128, "", "fatal: path does not exist")
             if "show" in argv and name in LOCKFILE_NAMES:
-                return (0, self.committed_locks[name], "") if name in self.committed_locks else (128, "", "fatal: path does not exist")
+                return (0, self.committed_locks[name], "") if held else (128, "", "fatal: path does not exist")
             if "show" in argv and name == "package.json":
                 return 0, self.package_json, ""
             return 0, "", ""
@@ -1067,6 +1070,19 @@ class IosBuild(Base):
         _out, err = self.build(expect=4)
         self.assertIn("no lockfile in the commit that is built: commit one", err)
         self.assertEqual([e for e in self.mac.timeline if e[0] == "pipe"], [])
+
+    def test_a_workspace_project_picks_expo_in_the_prebuild_script_on_the_mac(self):                          # plan 6 minors M1 (L358)
+        common.write_json_atomic(self.root / ".deep-qa/cache/surfaces.json", {"surfaces": [{"surface": "ios", "framework": "expo", "path": "apps/shop", "ids": {"ios": BUNDLE}}]})
+        self.use_lockfile("package-lock.json", "{}")
+        self.mac.lock_folder = "."                                                                           # the lockfile is the workspace root's, not the project's
+        self.build()
+        prebuild = next(text for text in self.steps() if "prebuild" in text)
+        self.assertIn('cd "$D"/%s || exit 97\nB=node_modules/.bin/expo; for c in node_modules/.bin/expo ../node_modules/.bin/expo ../../node_modules/.bin/expo; '
+                      'do if test -f "$c" && test -x "$c"; then B="$c"; break; fi; done; /usr/bin/perl' % "apps/shop", prebuild)
+        self.assertIn('"$B" prebuild --platform ios --no-install', prebuild)
+        for text in self.steps():
+            if text is not prebuild:
+                self.assertNotIn("$B", text)
 
     def test_expo_and_react_native_build_release_so_the_bundle_is_embedded_and_native_builds_debug(self):      # live run, Task 16: a Debug build showed "No script URL provided"
         self.assertEqual([build_app.ios_configuration(f) for f in ("expo", "react-native", "native", "flutter")], ["Release", "Release", "Debug", "Debug"])

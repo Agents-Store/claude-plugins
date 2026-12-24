@@ -374,5 +374,19 @@ class Clip(unittest.TestCase):
         self.assertEqual(len(static_import._clip("x" * 500, 40)), 40)
 
 
+class LoopbackHostsAgree(unittest.TestCase):
+    """`static_import._loopback` (which demotes a MobSF row of the cleartext patch) and `manifest_patch.is_loopback_host` (which decides what the patch allows) are two copies, because security-qa must not
+    import a mobile-qa module. They are tied here so that they cannot drift apart: a host that the patch allows is a host whose row is demoted, and no other."""
+
+    HOSTS = ("localhost", "127.0.0.1", "127.5.5.5", "::1", "::ffff:127.0.0.1", "0.0.0.0", "10.0.0.1", "example.com", "localhost.example")
+
+    def test_both_read_every_host_alike(self):
+        import manifest_patch
+        for host in self.HOSTS:
+            with self.subTest(host=host):
+                self.assertEqual(static_import._loopback(host), manifest_patch.is_loopback_host(host))
+        self.assertEqual([h for h in self.HOSTS if static_import._loopback(h)], ["localhost", "127.0.0.1", "127.5.5.5", "::1"])      # and the answer is the narrow one
+
+
 if __name__ == "__main__":
     unittest.main()

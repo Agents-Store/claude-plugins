@@ -10,7 +10,7 @@ allow-list (`build_env`); the plugin's own secrets never reach it.
 - The packages of an `expo` or `react-native` app are installed by the app's own committed lockfile, never by a lockfile made here (`detect_manager`): `pnpm-lock.yaml` runs the pinned `pnpm install --frozen-lockfile --ignore-scripts` (one pnpm pin per major, `select_pin`: the project's own `packageManager` major when it is pinned, else the newest pin that reads the lockfile and whose `node_min` the Node in use meets, the Node read where the build runs; `build.json` records the version, `project-pin` or `fallback`, and `node_version`),
   a `yarn.lock` of yarn classic the pinned `yarn install --frozen-lockfile --ignore-scripts --non-interactive`, `package-lock.json` or `npm-shrinkwrap.json` `npm ci --ignore-scripts`. The step is named `install`, runs in the folder of the lockfile
   (the project's, else the nearest above it) and keeps its store or cache in the scratch folder. A project with no lockfile, with two that its `packageManager` field does not settle, or with a yarn Berry one is refused (exit 4).
-- `expo`: the install above, the project's own `node_modules/.bin/expo prebuild --platform android --no-install` (never `npx`), then
+- `expo`: the install above, the project's own `node_modules/.bin/expo prebuild --platform android --no-install` (never `npx`; a workspace that hoists it to the lockfile's folder, or one between, is found there once the install ran), then
   `./gradlew assembleRelease` in `android/` (Expo and React Native are built as `release`, signed with the project's debug keystore: a Debug build asks Metro for its JavaScript, which nothing serves to the emulator). `react-native`: the install, then the same Gradle task. `flutter`: `flutter build apk --debug` with the
   `flutter` on PATH (`--suppress-analytics` and `FLUTTER_SUPPRESS_ANALYTICS=true`, for this run only). A native project: Gradle where its wrapper is.
 - Each tool of a local build is decided on its own: the user's `ANDROID_HOME` (else `ANDROID_SDK_ROOT`) when set, else the pinned SDK; the user's `JAVA_HOME` only when
@@ -104,6 +104,8 @@ MIN_FREE_BYTES = 10 * 1024 ** 3
 # Step time limits: TOOLS 6 names none, so these are this plugin's: 20 minutes for the install of the app's packages (`npm ci`, `pnpm install` or `yarn install`), 10 for the prebuild, 60 for Gradle or Flutter.
 TIMEOUTS = {"install": 1200.0, "expo prebuild": 600.0, "gradle assembleDebug": 3600.0, "gradle assembleRelease": 3600.0, "flutter build apk": 3600.0}
 COPY_TIMEOUT_S = 600.0
+COPY_MAX_ENTRIES = 400000                 # a pushed copy of the project (`copy_pushed`): at most this many entries and bytes, and `COPY_TIMEOUT_S`, as the git archive of the other path is held to its time
+COPY_MAX_BYTES = 8 * 1024 ** 3
 SHORT_TIMEOUT_S = 60.0
 FETCH_TIMEOUT_S = 600.0
 APK_LIMIT = 1 << 30
@@ -544,6 +546,7 @@ class Step:
     cwd: str                                       # relative to the copy of the project
     timeout: float
     env: Tuple[Tuple[str, str], ...] = ()          # added to the environment of this step alone
+    bins: Tuple[str, ...] = ()                     # candidates for `argv[0]`, relative to `cwd`, `argv[0]` the first: the first that is an executable file once the install has run is used (`expo_bins`); empty: `argv[0]` as it is
 
 
 def android_variant(framework: str) -> str:
@@ -596,11 +599,11 @@ class Manager:
     skipped: str = ""                               # a newer pin that reads the lockfile but needs a newer Node than the one in use (`pnpm 11.29.1 needs Node >= 22.13`); empty when none was skipped
 
 
-_NODE_VERSION_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)\s*$")
+_NODE_VERSION_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z.+-]*)?\s*$")
 
 
 def node_version_of(text: str) -> Optional[Tuple[int, int, int]]:
-    """`(major, minor, patch)` from the first line of `node --version` (`v20.11.0`); None for anything else (an unreadable Node is not held against a pin)."""
+    """`(major, minor, patch)` from the first line of `node --version` (`v20.11.0`; a pre-release or nightly suffix, `v22.13.0-rc.1`, is dropped); None for anything else (an unreadable Node is not held against a pin)."""
     lines = (text or "").strip().splitlines()
     found = _NODE_VERSION_RE.match(lines[0]) if lines else None
     return (int(found.group(1)), int(found.group(2)), int(found.group(3))) if found else None
@@ -818,7 +821,7 @@ def manager_rows(manager: Optional[Manager], error: str, *, installed: bool, loc
         majors = ", ".join(str(pin[0]) for pin in sorted(pins_of(manager.name, lock)))
         rows.append(Row(MANAGER_ROW, "WARN", "package.json names %s@%s in packageManager, a major that is not pinned (pinned: %s), or one that cannot read %s: the build uses the pinned %s %s, the newest that reads it%s"
                         % (named, version, majors, place, manager.name, manager.version, _node_clause(manager))))
-    elif manager.skipped:
+    elif manager.skipped and manager.why == WHY_FALLBACK:                                     # a pin of the project's own major that was skipped says nothing about the newest pin
         rows.append(Row(MANAGER_ROW, "WARN", "the Node in use is %s, and %s: the build uses the pinned %s %s, the newest that reads %s and runs on it" % (manager.node, manager.skipped, manager.name, manager.version, place)))
     return rows
 
@@ -884,6 +887,45 @@ def install_step(manager: Optional[Manager], project: Project, store_root: str, 
     return Step("install", argv, cwd, timeout, manager_env(manager))
 
 
+def expo_bins(project: Project, manager: Optional[Manager]) -> Tuple[str, ...]:
+    """Where `expo` may be, as paths relative to the project's folder (the `cwd` of the prebuild step): its own `node_modules/.bin/expo` first (what pnpm links, and what npm and yarn leave when the
+    package is not hoisted), then the same under each folder above it up to the lockfile's (a workspace hoists the binary to the root). Which one exists is only known after the install ran."""
+    folders = [project.rel]
+    where = project.rel
+    while manager is not None and where not in (manager.folder, ".", ""):
+        where = posixpath.dirname(where) or "."
+        folders.append(where)
+    return tuple(posixpath.relpath(_join(folder, "node_modules/.bin/expo"), project.rel) for folder in folders)
+
+
+def prebuild_step(platform_name: str, project: Project, manager: Optional[Manager], timeout: float, build_vars: Sequence[Tuple[str, str]]) -> Step:
+    """`expo prebuild --platform P --no-install` with the project's own `expo`; when a workspace may hoist it (more than one place to look, `expo_bins`) the step carries the places and picks one at run time."""
+    bins = expo_bins(project, manager)
+    return Step("expo prebuild", (bins[0], "prebuild", "--platform", platform_name, "--no-install"), project.rel, timeout, tuple(build_vars), bins if len(bins) > 1 else ())
+
+
+def pick_bin(step: Step, usable: Callable[[str], bool]) -> Tuple[str, ...]:
+    """The argv of `step` with its first usable candidate of `bins` as `argv[0]` (`usable(path)`: an executable file in the copy); the first candidate when none is, so a missing binary fails the way it always did."""
+    if not step.bins:
+        return step.argv
+    return (next((path for path in step.bins if usable(path)), step.bins[0]),) + step.argv[1:]
+
+
+def _pick_script(step: Step) -> str:
+    """The shell that picks `argv[0]` of a step with `bins` on the machine that builds (`B`): the first candidate that is an executable file, else the first. Empty for any other step."""
+    if not step.bins:
+        return ""
+    return 'B=%s; for c in %s; do if test -f "$c" && test -x "$c"; then B="$c"; break; fi; done; ' % (shlex.quote(step.bins[0]), " ".join(shlex.quote(path) for path in step.bins))
+
+
+def _remote_words(step: Step) -> str:
+    """The words of a step's command on a lease or a Mac: `"$B"` for a step with `bins` (see `_pick_script`), then its other arguments."""
+    words = [_arg_word(a) for a in step.argv]
+    if step.bins:
+        words[0] = '"$B"'
+    return " ".join(words)
+
+
 def plan(project: Project, manager: Optional[Manager] = None, store_root: str = "", build_vars: Sequence[Tuple[str, str]] = ()) -> List[Step]:
     """The steps of an Android build. `build_vars` (`--build-var`) join the environment of the bundling steps, `expo prebuild` and Gradle, and not of the install step (nor of Flutter's, which reads none)."""
     release = android_variant(project.framework) == "release"
@@ -895,7 +937,7 @@ def plan(project: Project, manager: Optional[Manager] = None, store_root: str = 
     name = "gradle assembleRelease" if release else "gradle assembleDebug"
     build = Step(name, gradle, project.gradle_rel, TIMEOUTS[name], tuple(build_vars))
     if project.framework == "expo":
-        prebuild = Step("expo prebuild", ("node_modules/.bin/expo", "prebuild", "--platform", "android", "--no-install"), project.rel, TIMEOUTS["expo prebuild"], tuple(build_vars))
+        prebuild = prebuild_step("android", project, manager, TIMEOUTS["expo prebuild"], build_vars)
         return [install, prebuild, build]
     if project.framework == "react-native":
         return [install, build]
@@ -1053,7 +1095,7 @@ def _arg_word(arg: str) -> str:
     return _home_word(arg) if kvm.HOME_MARK in arg else shlex.quote(arg)
 
 
-def _manager_dir_of(name: str, lock: dict, platform_name: Optional[str] = None) -> str:
+def _manager_dir_of(name: str, lock: dict) -> str:
     """The `node_modules/.bin` of a pinned manager on a lease or a Mac, as a path under `kvm.HOME_MARK` (where `provision.py install` put it for the login)."""
     return str(provision.install_dir(name, lock, {"HOME": kvm.HOME_MARK}) / "node_modules" / ".bin")
 
@@ -1131,9 +1173,9 @@ class Lease:
     def step_script(self, step: Step) -> str:
         words = " ".join(shlex.quote("%s=%s" % item) for item in list(ADDED_ENV.items()) + list(step.env))
         path = '"$PATH"' if self.manager_bin is None else '%s:"$PATH"' % _home_word(self.manager_bin)
-        inner = ('env -i HOME="$HOME" PATH=%s JAVA_HOME="$JAVA_HOME" ANDROID_HOME="$ANDROID_HOME" %s %s' % (path, words, " ".join(_arg_word(a) for a in step.argv)))
-        return ('D="$HOME"/%s; L="$HOME"/%s.log; cd "$D"/%s || exit 97; timeout -k 10 %d %s > "$L" 2>&1; c=$?; tail -c %d "$L"; exit $c'
-                % (self.rdir, self.rdir, shlex.quote(step.cwd), int(step.timeout), inner, LOG_TAIL_BYTES))
+        inner = ('env -i HOME="$HOME" PATH=%s JAVA_HOME="$JAVA_HOME" ANDROID_HOME="$ANDROID_HOME" %s %s' % (path, words, _remote_words(step)))
+        return ('D="$HOME"/%s; L="$HOME"/%s.log; cd "$D"/%s || exit 97; %stimeout -k 10 %d %s > "$L" 2>&1; c=$?; tail -c %d "$L"; exit $c'
+                % (self.rdir, self.rdir, shlex.quote(step.cwd), _pick_script(step), int(step.timeout), inner, LOG_TAIL_BYTES))
 
     def apk_names(self, folder: str, pattern: str) -> List[str]:
         script = ('cd "$HOME"/%s/%s 2>/dev/null || exit 0; for f in %s; do if [ -f "$f" ] && [ ! -L "$f" ]; then echo "$f"; fi; done'
@@ -1188,10 +1230,12 @@ class Lease:
         patched = manifest_patch.patch_text(self.read_manifest(folder))
         target = "res/xml/" + manifest_patch.CONFIG_NAME + ".xml"
         guard = self._in_folder(folder) + 'test ! -L res && test ! -L res/xml || exit 99; '
-        make = guard + ('mkdir -p res/xml && set -C && test ! -e %s && test ! -L %s || exit 95; cat > %s' % (target, target, target))      # noclobber: an existing file is never written
+        make = guard + ('mkdir -p res/xml || exit 96; set -C; test ! -e %s && test ! -L %s || exit 95; cat > %s' % (target, target, target))      # noclobber: an existing file is never written; 96 is a folder that could not be made
         code, _out = kvm.remote(self.host, self.lock, self.prefix + make, SHORT_TIMEOUT_S + 30, input=config, environ=self.environ)
         if code == 95:
             raise manifest_patch.PatchRefused("%s exists already on the lease: this tool never overwrites it" % target)
+        if code == 96:
+            raise manifest_patch.PatchRefused("res/xml could not be made in the copy on the lease")
         if code in (97, 99):
             raise manifest_patch.PatchRefused("the app's manifest folder is not inside the copy on the lease, or holds a link")
         if code != 0:
@@ -1201,7 +1245,7 @@ class Lease:
                                           % (manifest_patch.MANIFEST, manifest_patch.MANIFEST, temp, temp, temp, manifest_patch.MANIFEST, temp, temp, manifest_patch.MANIFEST))
         code, _out = kvm.remote(self.host, self.lock, self.prefix + swap, SHORT_TIMEOUT_S + 30, input=patched, environ=self.environ)
         if code != 0:
-            cleanup = 'rm -f -- %s' % target + ('' if code == 94 else ' .%s.deepqa' % manifest_patch.MANIFEST)       # a temporary name that was there before is not ours to remove
+            cleanup = 'rm -f -- %s' % target + ('' if code in (94, 99) else ' .%s.deepqa' % manifest_patch.MANIFEST)       # 94 and 99 come before the check of the temporary name: it may have been there before, and is not ours to remove
             kvm.remote(self.host, self.lock, self.prefix + self._in_folder(folder) + cleanup, SHORT_TIMEOUT_S + 30, environ=self.environ)
             if code == 94:
                 raise manifest_patch.PatchRefused(".%s.deepqa exists already on the lease: this tool never writes through an existing name" % manifest_patch.MANIFEST)
@@ -1517,20 +1561,30 @@ def patch_cleartext(ctx: Context, project: Project, src: Optional[Path]) -> None
 def copy_pushed(root: Path, target: Path) -> None:
     """Copy the files of a pushed copy of the project into `target` (the scratch folder), without its state folder: regular files, folders, and a link only when it stays inside the copy. The tree is
     walked once, each entry looked at with `lstat` and a file opened with `O_NOFOLLOW`; nothing is followed. A link that is absolute, leaves the copy (its target is resolved the way the build would,
-    through every link on the way) or goes to the state folder, and anything that is not a file, a folder or a link (a pipe, a socket, a device), is `Stop(4)` with the path in the copy."""
+    through every link on the way) or goes to the state folder, and anything that is not a file, a folder or a link (a pipe, a socket, a device), is `Stop(4)` with the path in the copy. A copy of more than
+    `COPY_MAX_ENTRIES` entries or `COPY_MAX_BYTES` bytes, or one that takes longer than `COPY_TIMEOUT_S`, is `Stop(4)` too (the git path is held to the same time)."""
     real_root = os.path.realpath(str(root))
+    began, entries_seen, bytes_seen = CLOCK(), 0, 0
+    current = "."
     state = os.path.join(real_root, paths.STATE_DIR)
     stack: List[Tuple[Path, Path, str]] = [(root, target, "")]
     try:
         while stack:
             source, folder, rel = stack.pop()
+            current = rel.rstrip("/") or "."
             with os.scandir(str(source)) as listing:
                 entries = list(listing)
             for entry in entries:
                 if not rel and entry.name == paths.STATE_DIR:
                     continue                                                     # the run's state (scope, roles, secrets of a sandbox) never reaches a build
                 here, there, shown = source / entry.name, folder / entry.name, rel + entry.name
-                mode = entry.stat(follow_symlinks=False).st_mode
+                current = shown
+                found = entry.stat(follow_symlinks=False)
+                mode = found.st_mode
+                entries_seen += 1
+                bytes_seen += found.st_size if stat.S_ISREG(mode) else 0
+                if entries_seen > COPY_MAX_ENTRIES or bytes_seen > COPY_MAX_BYTES or CLOCK() - began > COPY_TIMEOUT_S:
+                    raise Stop(4, "the copy of the project is too large or took too long to copy: nothing was built")
                 if stat.S_ISLNK(mode):
                     resolved = os.path.realpath(str(here))
                     if os.path.isabs(os.readlink(str(here))) or not (resolved == real_root or resolved.startswith(real_root + os.sep)) or resolved == state or resolved.startswith(state + os.sep):
@@ -1550,8 +1604,8 @@ def copy_pushed(root: Path, target: Path) -> None:
                     os.chmod(str(there), (mode & 0o777) | 0o600)
                 else:
                     raise Stop(4, "the copy of the project holds a file that is not a regular file, a folder or a link (%s): nothing was built" % plain_text(shown, 120))
-    except OSError:
-        raise Stop(4, "the copy of the project could not be read: nothing was built") from None
+    except OSError as exc:
+        raise Stop(4, "the copy of the project could not be read (%s: %s): nothing was built" % (plain_text(current, 120), os.strerror(exc.errno) if exc.errno else "an I/O error")) from None
 
 
 def build_locally(ctx: Context, project: Project, work: Path) -> Tuple[Path, Optional[str]]:
@@ -1595,7 +1649,8 @@ def build_locally(ctx: Context, project: Project, work: Path) -> Tuple[Path, Opt
                 ctx.warn("gradle wrapper: " + message)
             ensure_parts(ctx, _read_inside(src, src / project.rel / RN_CATALOG))
         started = CLOCK()
-        code = STEP(step.argv, {**step_env, **dict(step.env)}, str(cwd), step.timeout, log)
+        argv = pick_bin(step, lambda path: os.path.isfile(str(cwd / path)) and os.access(str(cwd / path), os.X_OK) and _inside(src, cwd / path))
+        code = STEP(argv, {**step_env, **dict(step.env)}, str(cwd), step.timeout, log)
         if code != 0:
             raise step_failure(step, code, read_tail(log), ctx.root, CLOCK() - started)
     folder, pattern = project.apk_place()
@@ -1795,7 +1850,7 @@ def ios_steps(project: Project, has_podfile: bool, manager: Optional[Manager] = 
     if project.framework == "flutter":
         return [Step("flutter build ios", FLUTTER + ("build", "ios", "--simulator"), project.rel, IOS_TIMEOUTS["flutter build ios"], FLUTTER_ENV)]
     if project.framework == "expo":
-        prebuild = Step("expo prebuild", ("node_modules/.bin/expo", "prebuild", "--platform", "ios", "--no-install"), project.rel, IOS_TIMEOUTS["expo prebuild"], tuple(build_vars))
+        prebuild = prebuild_step("ios", project, manager, IOS_TIMEOUTS["expo prebuild"], build_vars)
         return [npm, prebuild, pods]
     if project.framework == "react-native":
         return [npm, pods]
@@ -1930,10 +1985,10 @@ class MacMachine:
         its tail on the output. The script is read from the pipe of `bash -s`, so the step's own standard input is `/dev/null`: a child that reads it (a prompt of npm, pod or xcodebuild) would otherwise
         swallow the lines that follow it, the tail and the exit code."""
         words = " ".join(shlex.quote("%s=%s" % item) for item in list(IOS_ENV.items()) + list(step.env))
-        run = "/usr/bin/perl -e 'alarm shift; exec @ARGV or exit 127' %d env -i HOME=\"$HOME\" PATH=%s %s %s" % (int(step.timeout), self.step_path(), words, " ".join(_arg_word(a) for a in step.argv))
-        return ('D="$HOME"/%s\nL="$HOME"/%s.log\ncd "$D"/%s || exit 97\n%s > "$L" 2>&1 < /dev/null\nrc=$?\ntail -c %d "$L"\n'
+        run = "/usr/bin/perl -e 'alarm shift; exec @ARGV or exit 127' %d env -i HOME=\"$HOME\" PATH=%s %s %s" % (int(step.timeout), self.step_path(), words, _remote_words(step))
+        return ('D="$HOME"/%s\nL="$HOME"/%s.log\ncd "$D"/%s || exit 97\n%s%s > "$L" 2>&1 < /dev/null\nrc=$?\ntail -c %d "$L"\n'
                 'if [ "$rc" -ne 0 ]; then echo "--- the lines of the log that name an error"; grep -E "error:|Error:|fatal|failed|not found|No such file|cannot" "$L" < /dev/null | grep -vE "^[[:space:]]*export |^note:" | cut -c1-300 | head -n %d; fi\nexit $rc\n'
-                % (self.rdir, self.rdir, shlex.quote(step.cwd), run, LOG_TAIL_BYTES, LOG_ERROR_LINES))
+                % (self.rdir, self.rdir, shlex.quote(step.cwd), _pick_script(step), run, LOG_TAIL_BYTES, LOG_ERROR_LINES))
 
     def listing(self, folder: str) -> List[str]:
         code, out = self.script('cd "$HOME"/%s/%s 2>/dev/null && ls -1\n' % (self.rdir, shlex.quote(folder)), SHORT_TIMEOUT_S + 30)

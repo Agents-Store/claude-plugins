@@ -139,6 +139,7 @@ class Fake:
             for manifest in [cwd / "package.json"] + [p for p in cwd.rglob("package.json") if "node_modules" not in p.parts]:
                 (manifest.parent / "node_modules/.bin").mkdir(parents=True, exist_ok=True)
                 (manifest.parent / "node_modules/.bin/expo").write_text("#!/bin/sh\n", encoding="utf-8")
+                (manifest.parent / "node_modules/.bin/expo").chmod(0o755)                    # a package manager links its binaries executable
         elif name == "expo prebuild":
             shutil.rmtree(str(cwd / "android"), ignore_errors=True)
             shutil.rmtree(str(cwd / "ios"), ignore_errors=True)
@@ -1222,6 +1223,13 @@ class SelectingThePin(unittest.TestCase):
         for text in ("", "node: not found", "garbage", "v20"):
             self.assertIsNone(build_app.node_version_of(text), text)
 
+    def test_a_pre_release_or_nightly_node_is_read_as_its_release(self):                                 # plan 6 minors M1 (L370)
+        self.assertEqual(build_app.node_version_of("v22.13.0-rc.1"), (22, 13, 0))
+        self.assertEqual(build_app.node_version_of("v24.0.0-nightly20261201abc\n"), (24, 0, 0))
+        self.assertEqual(build_app.node_version_of("v22.13.0+build.5"), (22, 13, 0))
+        for text in ("v22.13.0 rc", "v22.13-rc.1", "v22.13.0-rc 1", "node v22.13.0-rc.1", "garbage-v22.13.0"):
+            self.assertIsNone(build_app.node_version_of(text), text)                                   # a suffix with a space, no patch number, or garbage is still no version
+
     def test_the_project_pin_of_a_pinned_major_is_used(self):
         for declared, tool, why in ((("pnpm", "10.4.0"), "pnpm-10", "project-pin"), (("pnpm", "11.2.1"), "pnpm-11", "project-pin"),
                                     (("pnpm", "9.15.9"), "pnpm-11", "fallback"), (("pnpm", "12.0.1"), "pnpm-11", "fallback"), (("", ""), "pnpm-11", "fallback"),
@@ -1297,6 +1305,94 @@ class Managers(Base):
         self.assertEqual(os.listdir(str(self.tmp)), [])
         self.assertEqual(self.result()["manager"], "pnpm")
         self.assertNotIn(str(self.tmp), json.dumps(self.result()))                               # the name only, no path
+
+    def test_pnpm_10_gets_its_own_switches_and_not_the_one_of_pnpm_11(self):                       # plan 6 minors M1 (L363)
+        self.use_tree("pnpm", field="pnpm@10.4.0")
+        self.install_manager("pnpm-10")
+        self.build()
+        self.assertEqual(self.result()["manager_version"], LOCK["tools"]["pnpm-10"]["version"])
+        env = self.fake.step_envs[0]
+        self.assertEqual(env["npm_config_manage_package_manager_versions"], "false")
+        self.assertEqual(env["pnpm_config_manage_package_manager_versions"], "false")
+        self.assertNotIn("pnpm_config_pm_on_fail", env)
+        self.assertNotIn("pnpm_config_manage_package_manager_versions", self.fake.step_envs[1])        # the other steps do not get them
+
+    def move_the_project_to(self, folder):
+        for rel in ("package.json", "app.json"):
+            (self.root / folder).mkdir(parents=True, exist_ok=True)
+            git(self.root, "mv", rel, folder + "/" + rel)
+        self.write_surfaces("expo", path=folder)
+
+    def test_a_workspace_that_hoists_expo_to_the_lockfile_folder_runs_the_root_binary(self):        # plan 6 minors M1 (L358)
+        self.move_the_project_to("apps/shop")
+        self.commit()
+        original = self.fake.step
+
+        def hoisted(argv, env, cwd, timeout, log):
+            code = original(argv, env, cwd, timeout, log)
+            if self.fake.name_of([str(w) for w in argv]) == "install":
+                (Path(cwd) / "apps/shop/node_modules/.bin/expo").unlink()                               # only the root holds it, as npm leaves a hoisted package
+            return code
+        with mock.patch.object(build_app, "STEP", hoisted):
+            self.build()
+        steps = self.fake.steps()
+        self.assertEqual(steps[1], ["../../node_modules/.bin/expo", "prebuild", "--platform", "android", "--no-install"])
+        self.assertEqual(Path(self.fake.step_cwds[1]), Path(self.fake.step_cwds[0]) / "apps/shop")
+        self.assertTrue((Path(self.fake.step_cwds[1]) / steps[1][0]).resolve().is_relative_to(Path(self.fake.step_cwds[0]).resolve()))
+        self.assertEqual(os.listdir(str(self.tmp)), [])
+
+    def test_a_workspace_project_with_its_own_expo_runs_its_own_and_one_without_any_keeps_the_old_failure(self):
+        self.move_the_project_to("apps/shop")
+        self.commit()
+        self.build()
+        self.assertEqual(self.fake.steps()[1][0], "node_modules/.bin/expo")                          # both hold one: the project's own is first
+        original = self.fake.step
+
+        def nowhere(argv, env, cwd, timeout, log):
+            code = original(argv, env, cwd, timeout, log)
+            if self.fake.name_of([str(w) for w in argv]) == "install":
+                for folder in ("apps/shop", "."):
+                    (Path(cwd) / folder / "node_modules/.bin/expo").unlink()
+            return code
+        with mock.patch.object(build_app, "STEP", nowhere):
+            self.build()
+        self.assertEqual(self.fake.steps()[-2][0], "node_modules/.bin/expo")                         # none is executable: the project's own path is run, and fails as it always did
+
+    def test_a_hoisted_binary_that_is_a_link_out_of_the_copy_is_not_chosen(self):
+        outside = make_project(self, {"expo": "#!/bin/sh\n"})
+        (outside / "expo").chmod(0o755)
+        self.move_the_project_to("apps/shop")
+        self.commit()
+        original = self.fake.step
+
+        def planted(argv, env, cwd, timeout, log):
+            code = original(argv, env, cwd, timeout, log)
+            if self.fake.name_of([str(w) for w in argv]) == "install":
+                (Path(cwd) / "apps/shop/node_modules/.bin/expo").unlink()
+                (Path(cwd) / "node_modules/.bin/expo").unlink()
+                (Path(cwd) / "node_modules/.bin/expo").symlink_to(outside / "expo")
+            return code
+        with mock.patch.object(build_app, "STEP", planted):
+            self.build()
+        self.assertEqual(self.fake.steps()[1][0], "node_modules/.bin/expo")                          # the link leaves the copy: not picked, the project's own path is run
+
+    def test_the_prebuild_step_names_where_expo_may_be_only_when_a_workspace_may_hoist_it(self):
+        flat = build_app.Project("expo", ".", "android")
+        nested = build_app.Project("expo", "apps/shop", "android")
+        root = build_app.Manager("npm", ".", "package-lock.json")
+        between = build_app.Manager("yarn", "apps", "yarn.lock")
+        own = build_app.Manager("npm", "apps/shop", "package-lock.json")
+        self.assertEqual(build_app.expo_bins(flat, root), ("node_modules/.bin/expo",))
+        self.assertEqual(build_app.expo_bins(flat, None), ("node_modules/.bin/expo",))
+        self.assertEqual(build_app.expo_bins(nested, root), ("node_modules/.bin/expo", "../node_modules/.bin/expo", "../../node_modules/.bin/expo"))      # each folder from the project up to the lockfile's
+        self.assertEqual(build_app.expo_bins(nested, between), ("node_modules/.bin/expo", "../node_modules/.bin/expo"))      # up to the lockfile's folder and no further
+        self.assertEqual(build_app.expo_bins(nested, own), ("node_modules/.bin/expo",))
+        for manager, wanted in ((root, 3), (None, 0), (own, 0)):
+            for steps in (build_app.plan(nested, manager, "/x"), build_app.ios_steps(nested, False, manager, "/x")):
+                prebuild = next(step for step in steps if step.name == "expo prebuild")
+                self.assertEqual((prebuild.argv[0], len(prebuild.bins)), ("node_modules/.bin/expo", wanted))
+        deep = build_app.expo_bins(build_app.Project("expo", "apps/web/shop", "android"), root)
+        self.assertEqual(deep, ("node_modules/.bin/expo", "../node_modules/.bin/expo", "../../node_modules/.bin/expo", "../../../node_modules/.bin/expo"))
 
     def test_the_install_runs_where_the_lockfile_is_and_the_later_steps_where_the_project_is(self):
         for rel in ("package.json", "app.json"):
@@ -1441,6 +1537,23 @@ class Managers(Base):
         self.assertEqual(self.fake.step_envs[0]["PATH"].split(os.pathsep)[0], str(bin_11))
         result = self.result()
         self.assertEqual((result["manager"], result["manager_version"], result["manager_why"]), ("pnpm", LOCK["tools"]["pnpm-11"]["version"], "fallback"))
+
+    def test_a_project_pin_that_equals_the_pinned_version_says_nothing_of_the_newest_pin_on_an_old_node(self):      # plan 6 minors M1 (L369)
+        self.use_tree("pnpm", field="pnpm@%s" % LOCK["tools"]["pnpm-10"]["version"])
+        self.fake.node_version = "v20.11.0"                                                         # pnpm 11 needs Node >= 22.13: it was passed over, but the project never asked for it
+        self.install_manager("pnpm-10")
+        text = self.preflight()
+        self.assertEqual(self.package_manager_lines(text, "WARN"), [], text)
+        self.assertNotIn("newest", text)
+        self.build()
+        self.assertEqual(self.result()["manager_why"], "project-pin")
+        self.assertFalse([w for w in self.result()["warnings"] if "newest" in w])
+        self.fake.timeline.clear()
+        self.put("package.json", json.dumps({"name": "demo", "dependencies": {"expo": "58.1.2"}}))      # no field: the pin is the newest one that runs here, and that WARN stays
+        self.commit()
+        warn = self.package_manager_lines(self.preflight(), "WARN")
+        self.assertEqual(len(warn), 1, warn)
+        self.assertIn("newest", warn[0])
 
     def test_node_20_with_no_package_manager_field_falls_back_to_pnpm_10_with_a_warn_naming_both_versions(self):
         self.use_tree("pnpm")
@@ -1676,6 +1789,41 @@ class ManagersOnALease(Base):
         self.assertEqual(order, sorted(order))
         self.assertIn("-pm", scripts[-1])                                                                  # removed with the copy
         self.assertEqual(self.result()["manager"], "yarn")
+
+    def test_pnpm_10_on_a_lease_exports_its_own_switches_and_not_the_one_of_pnpm_11(self):           # plan 6 minors M1 (L363)
+        self.use_tree("pnpm", field="pnpm@10.4.0")
+        self.build("--where", "lease:lease-one")
+        install = next(s for s in self.fake.ssh_scripts() if "pnpm install" in s)
+        self.assertIn("tools/pnpm-10/", install)
+        self.assertIn("npm_config_manage_package_manager_versions=false", install)
+        self.assertIn("pnpm_config_manage_package_manager_versions=false", install)
+        self.assertNotIn("pm_on_fail", install)
+        prebuild = next(s for s in self.fake.ssh_scripts() if "prebuild" in s)
+        self.assertNotIn("manage_package_manager_versions", prebuild)
+
+    def test_a_workspace_project_on_a_lease_picks_expo_in_the_step_script_after_the_install(self):      # plan 6 minors M1 (L358)
+        for rel in ("package.json", "app.json"):
+            (self.root / "apps/shop").mkdir(parents=True, exist_ok=True)
+            git(self.root, "mv", rel, "apps/shop/" + rel)
+        self.write_surfaces("expo", path="apps/shop")
+        self.commit()
+        self.build("--where", "lease:lease-one")
+        scripts = self.fake.ssh_scripts()
+        prebuild = next(s for s in scripts if "prebuild" in s)
+        self.assertIn("cd \"$D\"/%s || exit 97; B=node_modules/.bin/expo; for c in node_modules/.bin/expo ../node_modules/.bin/expo ../../node_modules/.bin/expo; "
+                      "do if test -f \"$c\" && test -x \"$c\"; then B=\"$c\"; break; fi; done; timeout" % "apps/shop", prebuild)           # one `test -x` per place, in the step's own folder, after `cd`
+        self.assertIn('env -i HOME="$HOME"', prebuild)
+        self.assertIn('"$B" prebuild --platform android --no-install', prebuild)
+        self.assertNotIn("expo prebuild", prebuild)
+        self.assertLess(next(i for i, s in enumerate(scripts) if "npm ci" in s), scripts.index(prebuild))
+        gradle = next(s for s in scripts if "gradlew assembleRelease" in s)
+        self.assertNotIn("$B", gradle)
+
+    def test_a_project_at_the_lockfile_folder_keeps_its_prebuild_script_as_it_was(self):
+        self.build("--where", "lease:lease-one")
+        prebuild = next(s for s in self.fake.ssh_scripts() if "prebuild" in s)
+        self.assertIn("node_modules/.bin/expo prebuild --platform android --no-install", prebuild)
+        self.assertNotIn("$B", prebuild)
 
     def test_the_node_version_is_read_on_the_lease_and_chooses_the_pin(self):
         self.use_tree("pnpm")
@@ -1954,6 +2102,50 @@ class CleartextNative(Cleartext):
     FRAMEWORK = "native-android"
 
 
+class CleartextLinkedFolders(Base):
+    """`--cleartext-sandbox` on a copy whose manifest folder, or `android/` itself, is a link to a folder outside the copy (plan 6 minors M1, L401): the patch refuses, and nothing outside is touched."""
+    FRAMEWORK = "react-native"
+
+    def setUp(self):
+        super().setUp()
+        self.put(".deep-qa/scope.yml", SCOPE_LOOPBACK)
+        self.outside = make_project(self, {"app/src/main/AndroidManifest.xml": manifest_fixture()})
+        self.manifest = self.outside / "app/src/main/AndroidManifest.xml"
+        self.before = self.manifest.read_bytes()
+
+    def link(self, at, target):
+        path = self.root / at
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.symlink_to(target)
+        self.commit()
+
+    def refused(self):
+        code, out, err = self.main("build-android-debug", "--run", self.run_id, "--cleartext-sandbox")
+        self.assertEqual(code, 4, out + err)
+        self.assertIn("not in the copy of the project", err)
+        self.assertEqual(self.manifest.read_bytes(), self.before)                              # the manifest outside is byte-identical
+        self.assertEqual(sorted(p.name for p in self.manifest.parent.iterdir()), ["AndroidManifest.xml"])      # and no res/xml was made beside it
+        self.assertFalse([s for s in self.fake.steps() if s[0] == "./gradlew"], self.fake.steps())           # Gradle never ran
+        self.nothing_written()                                                                   # no APK
+        return err
+
+    def test_a_manifest_folder_that_is_a_link_out_of_the_copy_is_refused(self):
+        self.link("android/app/src/main", self.outside / "app/src/main")
+        err = self.refused()
+        self.assertIn("--cleartext-sandbox", err)                                                  # the patch itself refused, after the install
+
+    def test_an_android_folder_that_is_a_link_out_of_the_copy_is_refused(self):
+        git(self.root, "rm", "-r", "-q", "-f", "android")
+        (self.outside / "app").mkdir(exist_ok=True)
+        for rel, text in FILES["react-native"].items():
+            if rel.startswith("android/"):
+                target = self.outside / rel[len("android/"):]
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(text, encoding="utf-8")
+        self.link("android", self.outside)
+        self.refused()
+
+
 class CleartextOptions(Base):
     def setUp(self):
         super().setUp()
@@ -2043,6 +2235,34 @@ class CleartextOnALease(Base):
         cleanups = [s for s in self.fake.ssh_scripts() if "rm -f -- res/xml/deepqa_network_security_config.xml" in s]
         self.assertEqual(len(cleanups), 1)
         self.assertNotIn(".AndroidManifest.xml.deepqa", cleanups[0].split("rm -f --")[1])                # only what this tool made is removed
+
+    def test_a_res_xml_folder_that_cannot_be_made_is_named_and_not_called_an_existing_file(self):         # plan 6 minors M1 (L400)
+        self.fake.remote_codes["mkdir -p res/xml"] = 96
+        code, out, err = self.main("build-android-debug", "--run", self.run_id, "--where", "lease:lease-one", "--cleartext-sandbox")
+        self.assertEqual(code, 4, out + err)
+        self.assertIn("res/xml could not be made in the copy on the lease", err)
+        self.assertNotIn("exists already", err)
+        self.assertFalse([s for s in self.fake.ssh_scripts() if "gradlew assembleRelease" in s])
+        make = next(s for s in self.fake.ssh_scripts() if "mkdir -p res/xml" in s)
+        self.assertIn("mkdir -p res/xml || exit 96; set -C; test ! -e", make)                          # the mkdir has its own code, and the noclobber test its own
+        self.fake.remote_codes["mkdir -p res/xml"] = 95
+        code, out, err = self.main("build-android-debug", "--run", self.run_id, "--where", "lease:lease-one", "--cleartext-sandbox")
+        self.assertEqual(code, 4, out + err)
+        self.assertIn("exists already on the lease", err)                                               # 95 keeps its text
+
+    def test_a_refused_swap_that_never_looked_at_the_temporary_name_does_not_remove_it(self):         # plan 6 minors M1 (L413)
+        self.fake.remote_codes["mv -f"] = 99
+        code, out, err = self.main("build-android-debug", "--run", self.run_id, "--where", "lease:lease-one", "--cleartext-sandbox")
+        self.assertEqual(code, 4, out + err)
+        cleanups = [s for s in self.fake.ssh_scripts() if "rm -f -- res/xml/deepqa_network_security_config.xml" in s]
+        self.assertEqual(len(cleanups), 1)
+        self.assertNotIn(".AndroidManifest.xml.deepqa", cleanups[0].split("rm -f --")[1])                # the config file is removed again, a name that was there before is not ours
+        self.fake.remote_codes["mv -f"] = 1                                                             # any other failure got past the check: the name is ours, and goes
+        self.fake.timeline.clear()
+        self.main("build-android-debug", "--run", self.run_id, "--where", "lease:lease-one", "--cleartext-sandbox")
+        cleanups = [s for s in self.fake.ssh_scripts() if "rm -f -- res/xml/deepqa_network_security_config.xml" in s]
+        self.assertEqual(len(cleanups), 1)
+        self.assertIn(".AndroidManifest.xml.deepqa", cleanups[0].split("rm -f --")[1])
 
     def test_a_config_file_that_exists_on_the_lease_is_never_overwritten(self):
         self.fake.remote_codes["set -C"] = 95
@@ -2304,6 +2524,38 @@ class PushedCopy(Base):
         notes = [line for line in self.everything_written().splitlines() if '"android-debug"' in line]
         self.assertTrue(notes)
         self.assertTrue(all("pushed-copy" in line and PUSHED_SHA in line for line in notes), notes)
+
+    def test_a_copy_past_a_cap_is_stopped_before_anything_is_built_and_leaves_no_scratch_folder(self):         # plan 6 minors M1 (L816)
+        self.assertEqual((build_app.COPY_MAX_ENTRIES, build_app.COPY_MAX_BYTES), (400000, 8 * GIB))
+        for name, low in (("COPY_MAX_ENTRIES", 1), ("COPY_MAX_BYTES", 10), ("COPY_TIMEOUT_S", -1.0)):
+            with self.subTest(cap=name), mock.patch.object(build_app, name, low):
+                code, out, err = self.main("build-android-debug", "--run", self.run_id)
+                self.assertEqual(code, 4, out + err)
+                self.assertIn("the copy of the project is too large or took too long to copy: nothing was built", err)
+                self.assertEqual(self.fake.steps(), [])
+                self.assertEqual(os.listdir(str(self.tmp)), [])
+                self.nothing_written()
+        self.build()                                                                                      # the real caps hold this copy
+
+    def test_a_copy_that_takes_longer_than_the_limit_is_stopped_by_the_clock(self):
+        ticks = iter(range(0, 10 ** 6, 1000))
+        with mock.patch.object(build_app, "CLOCK", lambda: next(ticks)):
+            code, out, err = self.main("build-android-debug", "--run", self.run_id)
+        self.assertEqual(code, 4, out + err)
+        self.assertIn("took too long to copy", err)
+        self.assertEqual(os.listdir(str(self.tmp)), [])
+
+    def test_a_file_that_cannot_be_read_is_named_by_its_relative_path_and_the_reason(self):                    # plan 6 minors M1 (L817)
+        real = os.open
+
+        def refuse(path, *args, **kwargs):
+            if str(path).endswith("/package.json") and str(self.root) in str(path):
+                raise PermissionError(13, "Permission denied", str(path))
+            return real(path, *args, **kwargs)
+        with mock.patch.object(os, "open", side_effect=refuse):
+            err = self.refused("the copy of the project could not be read (package.json: Permission denied)")
+        self.assertNotIn(str(self.root), err)
+        self.assertNotIn(str(self.home), err)
 
     def test_a_git_work_tree_records_no_source_and_runs_git_as_before(self):
         self.root = self.source
