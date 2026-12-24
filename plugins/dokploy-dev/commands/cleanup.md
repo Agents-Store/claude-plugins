@@ -30,7 +30,7 @@ Parse from "$ARGUMENTS".
    - Per-category size and reclaimable space (read `reclaimable` — it tells you which step is worth running)
    - Host disk used / total: on v0.30+ call `mcp__plugin_dokploy-dev_dokploy__docker-getServerHealth` and read `disk.usedBytes` / `disk.totalBytes`
    - Top 5 largest images / volumes (v0.30+: `dockerImage-getImages`, `dockerVolume-getVolumesSize`)
-   - For a remote server pass `serverId` to the `dockerDiskUsage-*` / `docker-getServerHealth` tools; the `settings-clean*` tools below (except `cleanMonitoring`) accept an optional `serverId` too
+   - For a remote server pass `serverId` to the `dockerDiskUsage-*` / `docker-getServerHealth` tools; the `settings-clean*` tools below (except `cleanMonitoring`, which exists only before 0.31.13) accept an optional `serverId` too
 
 2. **Walk through cleanup operations** in this order. Confirm each with the user (unless `--dry-run`):
 
@@ -41,7 +41,7 @@ Parse from "$ARGUMENTS".
    | c | `mcp__plugin_dokploy-dev_dokploy__settings-cleanUnusedImages` | Removes images not currently used by any container | Low — images can be rebuilt |
    | d | `mcp__plugin_dokploy-dev_dokploy__settings-cleanUnusedVolumes` | Removes volumes not attached to any container | **Medium — destroys data**. Confirm explicitly; orphan volumes can still contain DB files |
    | e | `mcp__plugin_dokploy-dev_dokploy__settings-cleanDockerPrune` | Equivalent to `docker system prune` | Low — combination of a-c |
-   | f | `mcp__plugin_dokploy-dev_dokploy__settings-cleanMonitoring` | Removes monitoring data | None |
+   | f | `mcp__plugin_dokploy-dev_dokploy__settings-cleanMonitoring` | Removes monitoring data. Skip on Dokploy 0.31.13+: the endpoint is gone | None |
 
    Skip step `d` unless the user explicitly opts in.
 

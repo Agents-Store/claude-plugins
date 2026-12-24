@@ -1,5 +1,13 @@
 # LEARNINGS.md — dokploy-dev
 
+## 2026-12-24 — refresh: Dokploy server 0.32.0; removed monitoring endpoints, restricted API keys
+
+**Problem:** The plugin was aligned with server 0.31.8. Six endpoints behind listed MCP tools were removed in 0.31.13 (metrics moved to the monitoring agent); 0.32.0 added restricted API keys (read-only keys refuse writes, `dokploy auth` fails with any restricted key) and dropped a few request fields. Older statements were wrong too: `project-duplicate` was called a full copy (before 0.32.0 it shared the original's data volume), compose services were said to join `dokploy-network` by default, and API keys were placed under a settings page that the current UI does not have.
+**Fix:** Updated versions and counts, marked the removed operations, described the access types, the duplication behaviour and the compose network opt-in, corrected the UI paths. The operation indexes and the MCP snapshot stay at v0.30.7 until a newer `@dokploy/mcp` is published on npm.
+**Root cause:** Server releases move ahead of the published MCP and CLI packages, so tool lists alone do not show what a current server removed.
+**Source:** https://github.com/Dokploy/dokploy/releases/tag/v0.31.13 , https://github.com/Dokploy/dokploy/releases/tag/v0.32.0 , https://github.com/Dokploy/dokploy/pull/6432 , https://github.com/Dokploy/dokploy/pull/6381 , https://github.com/Dokploy/dokploy/pull/6218 , https://github.com/Dokploy/mcp/pull/127
+**Severity:** Major
+
 ## 2026-12-05 — refresh: Dokploy server 0.31.8; published MCP/CLI still 0.30.7
 
 **Problem:** The plugin described Dokploy 0.30.x. The server moved to 0.31.8 (692 REST operations, 90 added, `ai.get` and `stripe.startFreeTrial` removed) while `@dokploy/mcp` and `@dokploy/cli` stayed at 0.30.7, so "versions in lockstep" no longer held. The recommended server (>= 0.30.0) predates critical advisories fixed in 0.31.0/0.31.1. A source check also showed older errors: `ai-suggest` is a Compose generator (not an advisor), `ai-deploy` creates a Compose service, Ollama takes no `/v1`, generated domains are `sslip.io`, the MariaDB API default `mariadb:6` is not on Docker Hub, several default images and curated REST examples were wrong.

@@ -37,7 +37,7 @@ Parse from "$ARGUMENTS".
 5. **Get recent deployments** using MCP tool `deployment-all` filtered by application. Show last 5 deployments:
    - Deployment ID, status, trigger type, start time, duration
 
-6. **Get monitoring data** using MCP tool `application-readAppMonitoring` if available. Show CPU/memory usage.
+6. **Get monitoring data** and show CPU/memory usage. Dokploy 0.31.13+ removed the endpoint behind `application-readAppMonitoring`: call `GET $DOKPLOY_URL/api/server.getAgentContainerMetrics?appName=<appName>&range=1h` with the `x-api-key` header (add `serverId` for a remote server). It needs the Dokploy monitoring agent on that server — if the call fails or returns no data, say that metrics are unavailable. On older servers use the MCP tool.
 
 7. **Instance overview (optional, v0.30+):** for "what is running overall?" call `overview-services` (and `overview-backups` / `overview-domains` if asked), or `server-getServices { serverId }` for one remote server, instead of walking every project. For host health use `docker-getServerHealth`.
 
