@@ -2,6 +2,7 @@
 # Flask 3.1.3, Flask-SQLAlchemy 3.1.1, SQLAlchemy 2.0.54 (the README requires "SQLAlchemy<2.1" until Flask-SQLAlchemy supports 2.1),
 # Alembic 1.20.0, Flask-Login 0.6.3, Flask-WTF 1.3.0. No vendored paths; the stack has no MCP servers.
 [upstream]
+reviewed = 2026-12-14
 [[upstream.source]]
 kind = "pypi"
 id = "flask"
@@ -13,11 +14,11 @@ pinned = "3.1.1"
 [[upstream.source]]
 kind = "pypi"
 id = "sqlalchemy"
-pinned = "2.0.54"
+pinned = "2.1.10"
 [[upstream.source]]
 kind = "pypi"
 id = "alembic"
-pinned = "1.20.0"
+pinned = "1.20.1"
 [[upstream.source]]
 kind = "pypi"
 id = "flask-login"
