@@ -163,6 +163,7 @@ class PlaneGuardTest(unittest.TestCase):
         self.assertIn("workitem(action=delete)", reason)
         self.assertIn("workitem_id=w-7", reason)
         self.assertIn("comments", reason)
+        self.assertIn("sub-work items", reason)
 
     def test_delete_asks_on_every_resource_tool(self):
         for tool in DELETABLE_RESOURCES:
