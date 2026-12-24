@@ -1201,7 +1201,7 @@ class SurfaceSkillDocs(unittest.TestCase):                                  # pl
         runner = repo / "scripts/plugin_test.py"
         if shutil.which("claude") is None or not runner.is_file():
             self.skipTest("no claude CLI or no scripts/plugin_test.py: the always-on budget is read by `plugin_test.py --strict --check skill-budget`")
-        python = sys.executable if sys.version_info >= (3, 11) else next((found for found in map(shutil.which, ("python3.13", "python3.12", "python3.11")) if found), None)
+        python = sys.executable if sys.version_info >= (3, 11) else next((found for found in map(shutil.which, ("python3.15", "python3.14", "python3.13", "python3.12", "python3.11")) if found), None)
         if python is None:                                                                                    # the repository's runner reads `tomllib`, which is Python 3.11+ (the plugin's own floor is 3.10)
             self.skipTest("no Python 3.11+ to run scripts/plugin_test.py with")
         done = subprocess.run([python, "-B", str(runner), "--plugin", "stack-deep-qa", "--strict", "--check", "skill-budget", "--repo", str(repo)],
@@ -1373,13 +1373,21 @@ class SurfaceSkillDocs(unittest.TestCase):                                  # pl
         promises = ("the telegram test environment only", "telethon test accounts", "test accounts through telethon", "test accounts on the test environment", "test accounts on telegram's",
                     "on the telegram test environment through a relay", "a test bot on the test environment", "test accounts and a test bot", "signs the accounts up", "needs the owner's `tg_test_api_id`")
         marks = ("parked", "`~~tg-user`", "closed to new accounts", "refuses a production bot target")
-        excluded = "refuses a production bot target"
+        excluded = ("refuses a production bot target", doctor.TELEGRAM_OFFLINE.lower())                 # the driver contract; the doctor's own row, quoted as it prints (its wording is code, outside this task)
+
+        def checked(unit):                                  # M7 L47a: only the sentence(s) that hold an excluded wording are skipped, the rest of the paragraph is checked
+            sentences = re.split(r"(?<=[.!?])\s+", " ".join(unit.split()).lower())
+            return " ".join(sentence for sentence in sentences if not any(wording in sentence for wording in excluded))
+        planted = "The driver declares the test environment only and refuses a production bot target. The plugin uses Telethon test accounts."
+        self.assertEqual(checked(planted), "the plugin uses telethon test accounts.")
+        self.assertEqual([phrase for phrase in promises if phrase in checked(planted)], ["telethon test accounts"])      # the promise loop below sees it and fails
+        self.assertEqual(checked("The driver declares the test environment only and refuses a production bot target."), "")
         seen = {}
         for path in docs:
             name = str(path.relative_to(PLUGIN))
             for unit in units(path.read_text(encoding="utf-8")):
-                low = " ".join(unit.split()).lower()
-                if excluded in low or doctor.TELEGRAM_OFFLINE.lower() in low:                       # the doctor's own row, quoted as it prints (its wording is code, outside this task)
+                low = checked(unit)
+                if not low:
                     continue
                 for phrase in promises:
                     self.assertNotIn(phrase, low, (name, phrase))
@@ -1438,16 +1446,16 @@ class RemoteSessionDocs(unittest.TestCase):                                  # p
     FORBIDDEN = (r"ssh\s+(-\w*\s+)*-L", r"\bssh\s+-\w*L", r"0\.0\.0\.0", r"--network[ =]host", r"network_mode:\s*host", r"host network", r"host-network",
                  r"docker\s+run\b[^\n]*\s-p\b", r"\s-p\s+\d", r"DOCKER_HOST=(ssh|tcp)://", r"port[- ]forward", r"\btunnel", r"\bpublishes? a port", r"\bopen(s|ed)? a port")
     RS6_CLAUSE = "RS6 runs whatever happened in RS3 to RS5, including a refusal, an exit 5 from `pull`, or the human stopping the session."
-    NEGATION = re.compile(r"\b(no|never|not|without|refus\w*|denied|forbid\w*|neither|nor|none|nothing|opens? no|only with the owner's yes)\b|n't", re.I)
+    NEGATION = re.compile(r"\b(no|never|not|without|refus\w*|denied|forbid\w*|neither|nor|none|nothing|opens? no|only with the owner's yes)\b|\b(?:isn't|aren't|doesn't|cannot|can't|won't)\b", re.I)       # "Don't forget to open a tunnel" is an instruction, so `n't` alone is no refusal
 
     def has(self, text, needle):
         self.assertIn(needle, text)
 
     def offending_clauses(self, prose, pattern):
-        """The clauses (cut at a sentence end, a comma, a bracket or a dash) that hold a forbidden word and no word of refusal of their own: a "not" in a neighbouring sentence or clause does not count."""
+        """The clauses (cut at a sentence end, a comma, a bracket, a dash or a table cell border) that hold a forbidden word and no word of refusal of their own: a "not" in a neighbouring sentence or clause does not count."""
         found = []
         for sentence in re.split(r"(?<=[.;:!?])\s+|\n\s*\n|\n[ \t]*[-*|] ", prose):
-            for clause in re.split(r"[,()\u2014]|\s-\s", sentence):
+            for clause in re.split(r"[,()\u2014|]|\s-\s", sentence):
                 if pattern.search(clause) and not self.NEGATION.search(clause):
                     found.append(clause)
         return found
@@ -1561,7 +1569,9 @@ class RemoteSessionDocs(unittest.TestCase):                                  # p
         for neighbour in ("Do not worry. Open a tunnel with `ssh -L 8080:localhost:80 host`.",                 # a "not" in the next sentence, the one before, or the next clause is no refusal
                           "Open a tunnel with `ssh -L 8080:localhost:80 host`. Never mind the price.",
                           "Open a tunnel with `ssh -L 8080:localhost:80 host`, do not wait.",
-                          "Without delay, open a tunnel with `ssh -L 8080:localhost:80 host`.\n\nIt is not far."):
+                          "Without delay, open a tunnel with `ssh -L 8080:localhost:80 host`.\n\nIt is not far.",
+                          "| no | open a tunnel with ssh -L |",                                                   # M7 L130: a one-line table row, the "no" is the next cell
+                          "Don't forget to open a tunnel with ssh -L."):                                         # an imperative, not a refusal
             self.assertEqual(len(self.offending_clauses(neighbour, pattern)), 1, neighbour)
         for refusal in ("There is no tunnel.", "Never use `ssh -L` here.", "**no `DOCKER_HOST=ssh://`, no tunnel, no `ssh -L`, no port on this server**", "A `-p` is refused."):
             self.assertEqual(self.offending_clauses(refusal, pattern), [], refusal)

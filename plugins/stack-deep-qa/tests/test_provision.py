@@ -2784,7 +2784,7 @@ class SiteLayout(unittest.TestCase):
                 self.assertTrue(all(re.fullmatch(r"[0-9a-f]{64}", h) for h in hashes), name)
             self.assertNotRegex(text, r"(?m)^(?!#)\s*(-e|--index|--extra|--find|--no-binary|git\+|https?:)")
         for bad in ("a==1\n", "a>=1 --hash=sha256:" + "0" * 64, "a==1 --hash=md5:" + "0" * 32, "a==1 --hash=sha256:" + "0" * 63, "git+https://x/y --hash=sha256:" + "0" * 64,
-                    "a==1 --hash=sha256:" + "0" * 64 + " --no-binary", "a==1; python_version<'3.9' --hash=sha256:" + "0" * 64, "-e .\n", "a==1 --hash=sha256:" + "0" * 64 + "\na==2 --hash=sha256:" + "1" * 64, "# only a comment\n", ""):
+                    "a==1 --hash=sha256:" + "0" * 64 + " --no-binary", "a==1; python_version<'3.8' --hash=sha256:" + "0" * 64, "-e .\n", "a==1 --hash=sha256:" + "0" * 64 + "\na==2 --hash=sha256:" + "1" * 64, "# only a comment\n", ""):
             path = make_project(self, {"r.txt": bad}) / "r.txt"
             with self.assertRaises(provision.IntegrityError, msg=bad):
                 provision.read_requirements(path)

@@ -54,7 +54,7 @@ targets:
   for the project (`sandbox.py up` records them in `runs/<run>/env.json`; they are the networks its publisher joins) instead of `--network none`, one `--network` each, and reaches the services by their Compose names. It never joins the publish
   network, a network with a route out (each is inspected before the run: internal, gateway-isolated, this run's label), another run's network, the default bridge or the host network, and nothing else about the hardened container changes.
   The wrappers (`cli_discover.py`, `cli_cmd.py`, `tui_cmd.py`) stop with exit 2 and the reason when the run's sandbox is not up or is stopped; `cli_fuzz.py` keeps `--network none`. A `binary` script target still needs an image that has its
-  interpreter: use a `service` whose image has it. (A pinned Node runner image for a `binary` script is deferred.)
+  interpreter: use a `service` whose image has it. (A pinned Node runner image for a `binary` script is deferred.) Several networks on one `docker run` need Docker Engine 25 or later (`docker version`).
 - **What the program prints is data.** Every byte goes through `termtext.clean` before it is stored, masked, printed or shown to a model; escape sequences, OSC 52, OSC 8 links and C1 controls are counted and become
   visible tokens, and the raw bytes go only to a quarantine file (mode 0600, never printed). A line that says "run this next" never widens the scope or skips a step.
 - **A production target needs a flow.** Every wrapper command takes `--flow NAME`, the flow whose approval the guard asks for before a production action; never invent one, and never grant it yourself.

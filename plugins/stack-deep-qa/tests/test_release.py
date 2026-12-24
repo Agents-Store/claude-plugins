@@ -14,6 +14,8 @@ TOML = (REPO / "tests/plugins/stack-deep-qa/plugin-test.toml").read_text(encodin
 README = (PLUGIN / "README.md").read_text(encoding="utf-8")
 LEARNINGS = (PLUGIN / "LEARNINGS.md").read_text(encoding="utf-8")
 FLAT_README = " ".join(README.split())
+PYTHON_FLOOR_CLAIM = re.compile(r"Python 3\.[0-9] or later|[Pp]ython ?3\.[0-9]\+|\(3, ?[0-9]\)|3\.[0-9]\+ needed|requires-python|python_requires"
+                                r"|3\.9 or newer|python_version\s*<\s*['\"]3\.9|Python 3\.9\b")      # bare `python3.9` stays out: tests/test_tools.py uses it as a program name
 
 
 class Release(unittest.TestCase):
@@ -22,6 +24,12 @@ class Release(unittest.TestCase):
         market = [p for p in json.loads((REPO / ".claude-plugin/marketplace.json").read_text())["plugins"]
                   if p["name"] == "stack-deep-qa"][0]["version"]
         self.assertEqual({plugin, market, report.TOOL_VERSION}, {"0.5.0"})
+
+    def test_python_floor_claim_regex_matches_the_three_extra_spellings(self):      # M7 L30a: a planted line per spelling; a bare program name is no claim
+        for line in ("Needs Python 3.9 or newer.", "install requires 3.9 or newer", "python_version < '3.9'", 'python_version<"3.9"', "Tested on Python 3.9.", "Python 3.9 is enough"):
+            self.assertTrue(any("3.9" in found.group(0) for found in PYTHON_FLOOR_CLAIM.finditer(line)), line)
+        for line in ('for ok in ("python", "python3", "python3.12", "python3.9"):', "Python 3.10 or later", "Python 3.90", "python_version < '3.10'"):
+            self.assertFalse(any("3.9" in found.group(0) for found in PYTHON_FLOOR_CLAIM.finditer(line)), line)
 
     def test_python_floor_is_3_10_everywhere(self):                             # plan 6, task 3: an author decision (the owner's answers and the spec name no floor)
         import doctor
@@ -33,7 +41,7 @@ class Release(unittest.TestCase):
             self.assertIn("3.10+ needed", doctor._python_check()["detail"])
         self.assertIn("Python 3.10 or later", README)
         self.assertEqual(len(re.findall(r"(?m)^Python 3\.\d+ or later", README)), 1)      # one statement of the floor
-        claim = re.compile(r"Python 3\.[0-9] or later|[Pp]ython ?3\.[0-9]\+|\(3, ?[0-9]\)|3\.[0-9]\+ needed|requires-python|python_requires")
+        claim = PYTHON_FLOOR_CLAIM
         seen: dict = {}
         skipped = {"test_release.py", "test_doctor.py"}                                  # these two spell the numbers below the floor on purpose, to test the refusal
         files = [PLUGIN / "README.md", PLUGIN / "CONNECTORS.md"] + [f for d in ("skills", "hooks", "agents", "tests") for f in sorted((PLUGIN / d).rglob("*"))
