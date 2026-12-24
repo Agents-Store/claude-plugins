@@ -358,7 +358,9 @@ def _adb_check(rows: Optional[List[dict]], lock: Optional[dict], which: Callable
     return _check("warn", "adb on PATH is not the pinned platform-tools %s: %s" % (pinned, hint))
 
 
-ON_DEMAND_TOOLS = ("android-build", "docker-engine")      # `android-build`: installed when a build asks for it; `docker-engine`: installed on a leased Docker host only, never on this machine
+# `android-build`: installed when a build asks for it; `docker-engine`: installed on a leased Docker host only, never on this machine; `pnpm-10`, `pnpm-11` and `yarn`: the package manager of the app's own lockfile,
+# one of them at most (an npm-only app needs none): the build preflight FAILs naming `provision.py install --tool ... --yes` when the chosen manager is missing
+ON_DEMAND_TOOLS = ("android-build", "docker-engine", "pnpm-10", "pnpm-11", "yarn")
 
 
 def _android_build_check(rows: Optional[List[dict]]) -> Check:

@@ -400,6 +400,26 @@ class ComposeUvAndTools(Base):
         with mock.patch.object(doctor.provision, "status", lambda *a, **k: installed):
             self.assertIn("installed", self.run_all()["android_build"]["detail"])
 
+    def test_the_package_managers_of_a_build_are_on_demand_and_never_a_missing_tool_of_a_mobile_project(self):          # plan 6 minors M1 (L359)
+        managers = ("pnpm-10", "pnpm-11", "yarn")
+        for name in managers:
+            self.assertIn(name, doctor.ON_DEMAND_TOOLS)
+            self.assertTrue({"android", "ios"} & set(LOCK["tools"][name]["surfaces"]), name)                          # the lock keeps them under the mobile surfaces
+        every = [{"name": n, "version": "1", "installed": n not in managers} for n in LOCK["tools"]]
+        with mock.patch.object(doctor.provision, "status", lambda *a, **k: every):
+            for surfaces in (None, {"android"}, {"ios"}, {"android", "ios", "web"}):
+                with self.subTest(surfaces=surfaces):
+                    check = self.run_all(surfaces=surfaces)["tools"]
+                    self.assertEqual(check["status"], "ok", check)
+                    for name in managers:
+                        self.assertNotIn(name, check["detail"])
+        some = [dict(row, installed=False) if row["name"] == "android-sdk" else row for row in every]       # a real tool that is missing still warns, and the managers (still not installed) stay out of it
+        with mock.patch.object(doctor.provision, "status", lambda *a, **k: some):
+            check = self.run_all(surfaces={"android"})["tools"]
+        self.assertEqual(check["status"], "warn")
+        self.assertIn("android-sdk", check["detail"])
+        self.assertFalse([name for name in managers if name in check["detail"]])
+
     def test_tools_row_counts_per_surface(self):                                      # a web-only project does not need the mobile tools
         mobile = [n for n, e in LOCK["tools"].items() if set(e["surfaces"]) <= {"android", "ios"}]
         self.assertGreaterEqual(len(mobile), 9)
