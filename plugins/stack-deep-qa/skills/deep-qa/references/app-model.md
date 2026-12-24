@@ -149,7 +149,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/app_model.py" --root . import-cli-tree --fi
 OpenAPI 3.0.3 JSON document, so that `role_matrix.py build`, Schemathesis and Hurl flows can start on an app that ships no spec (see [no-spec](../../api-qa/references/no-spec.md)).
 It reads the model and changes nothing in it, and sends nothing.
 
-- **Where.** `runs/<run>/api/openapi-from-model.json`. `--out` takes a new or plain file directly in `runs/<run>/api/`, or inside `candidates/` or `verify/` of the run, as the importers confine theirs; any other path (a state file, a symlink, a folder,
+- **Where.** `runs/<run>/api/openapi-from-model.json`. `--out` takes a new name directly in `runs/<run>/api/` (or a file there that is an earlier draft, `x-deep-qa-draft: true`: a capture such as `device.har` is never replaced), or a file inside `candidates/` or `verify/` of the run, as the importers confine theirs; any other path (a state file, a symlink, a folder,
   `api/matrix/`) is exit 2.
 - **What is in it.** Paths and methods, and nothing the model does not know. Every operation has `responses: {"default": {"description": "not described"}}` and no other key: **no response schema, no request body, no example and no operation id is ever
   invented.** A path variable is declared once on the path item as a required string (`:id`, `[id]`, `<id>` and `{id}` are one `{id}`; a catch-all `[...slug]` is `{slug}`; a name that repeats in one path gets `_2`).

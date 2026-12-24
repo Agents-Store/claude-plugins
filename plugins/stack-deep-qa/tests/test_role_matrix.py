@@ -381,6 +381,32 @@ class TheFile(Project):
         self.assertNotIn("cells", shown)
         self.assertEqual(len(json.loads(self.cli("show", "--run", RUN, "--cells")[1])["cells"]), 9)
 
+    def test_show_results_says_unreadable_for_a_damaged_file_and_not_for_a_missing_one(self):
+        results = self.run_dir / "api/matrix/results.json"
+        shown = json.loads(self.cli("show", "--run", RUN, "--results")[1])
+        self.assertEqual(shown["results"], {"present": False})                                  # no file: no `unreadable` key
+        good = {"schema": role_matrix.RESULTS_SCHEMA, "cells": [{"cell": "c1", "outcome": "ok"}, {"cell": "c2", "outcome": "leak"}]}
+        results.write_text(json.dumps(good), encoding="utf-8")
+        shown = json.loads(self.cli("show", "--run", RUN, "--results")[1])
+        self.assertEqual(shown["results"]["present"], True)                                     # a good file is unchanged
+        self.assertEqual(shown["results"]["counts"]["leak"], 1)
+        self.assertNotIn("unreadable", shown["results"])
+        results.write_text(json.dumps({"schema": role_matrix.RESULTS_SCHEMA, "cells": []}), encoding="utf-8")
+        self.assertEqual(json.loads(self.cli("show", "--run", RUN, "--results")[1])["results"], {"present": False})   # a readable file with no rows
+        for label, text in (("not JSON", "garbage {"), ("wrong schema", json.dumps({"schema": "other@1", "cells": []})),
+                            ("not an object", "[1, 2]"), ("no cell list", json.dumps({"schema": role_matrix.RESULTS_SCHEMA}))):
+            results.write_text(text, encoding="utf-8")
+            code, out, _err = self.cli("show", "--run", RUN, "--results")
+            self.assertEqual(code, 0, label)
+            self.assertEqual(json.loads(out)["results"], {"present": False, "unreadable": True}, label)
+        results.unlink()
+        results.symlink_to(self.root / "elsewhere.json")                                        # not a plain file
+        self.assertEqual(json.loads(self.cli("show", "--run", RUN, "--results")[1])["results"], {"present": False, "unreadable": True})
+        results.unlink()
+        with mock.patch.object(role_matrix, "MAX_RESULTS_BYTES", 10):                           # too big
+            results.write_text(json.dumps(good), encoding="utf-8")
+            self.assertEqual(json.loads(self.cli("show", "--run", RUN, "--results")[1])["results"], {"present": False, "unreadable": True})
+
     def test_the_file_is_the_documented_schema(self):
         matrix = self.matrix()
         self.assertEqual(list(matrix), ["schema", "operations", "roles", "privileged", "owners", "cells"])

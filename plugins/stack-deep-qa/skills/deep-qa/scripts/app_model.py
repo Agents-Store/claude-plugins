@@ -1506,16 +1506,33 @@ def draft_openapi(model: Mapping[str, Any], *, secure_all: bool = False,
     return document, counts
 
 
+def _is_earlier_draft(target: Path) -> bool:
+    """True for a plain file whose JSON object carries the draft marker: an earlier skeleton of this command, the one that may be written over."""
+    try:
+        document = importkit.read_json(target)
+    except importkit.Skip:
+        return False
+    return isinstance(document, dict) and document.get(DRAFT_MARKER) is True
+
+
 def _draft_out(run_dir: Path, raw: Optional[str]) -> Path:
     """The file `export-openapi` writes: `runs/<run>/api/openapi-from-model.json`, or `--out` as the importers confine it (a new or plain
     file inside `candidates/` or `verify/`, never a state file of the run) with one more place, a file directly in `api/` (the
-    folders below it hold the tool runs and the role matrix, which a skeleton must never replace). Exit 2 for any other path."""
+    folders below it hold the tool runs and the role matrix, which a skeleton must never replace): a new name, or a file that is itself an
+    earlier draft (`x-deep-qa-draft: true`), never a capture or any other file that is already there. Exit 2 for any other path."""
     target = os.path.abspath(raw) if raw else os.path.join(str(run_dir), "api", DRAFT_FILE)
     parent = os.path.realpath(os.path.dirname(target))
     name = os.path.basename(target)
     if parent == os.path.join(os.path.realpath(str(run_dir)), "api"):
         if name and name not in OUT_REFUSED_NAMES and not os.path.islink(target) and not os.path.isdir(target):
-            return Path(parent, name)
+            try:
+                new_name = not importkit.present(Path(target))
+            except importkit.Skip:                                    # a path that cannot be checked is no new name
+                new_name = False
+            if new_name or _is_earlier_draft(Path(target)):
+                return Path(parent, name)
+            raise Exit(2, "--out names a file in runs/<run>/api/ that is not an earlier draft of this command (its JSON has no `%s: true`): "
+                          "a capture or another tool's file is never replaced; use a new name" % DRAFT_MARKER)
     else:
         try:
             return confine_out(run_dir, target)
@@ -1717,7 +1734,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("export-openapi", help="write the model's api operations as a drafted OpenAPI skeleton (paths and methods, no schemas)")
     p.add_argument("--run", required=True)
-    p.add_argument("--out", metavar="FILE", help="default: runs/<run>/api/openapi-from-model.json; a file directly in api/, or inside candidates/ or verify/ of the run")
+    p.add_argument("--out", metavar="FILE", help="default: runs/<run>/api/openapi-from-model.json; a new name or an earlier draft directly in api/, or a file inside candidates/ or verify/ of the run")
     p.add_argument("--secure-all", action="store_true", help="declare bearerAuth on every operation: the tester's claim, not the app's")
     p.add_argument("--public", action="append", metavar="REGEX", help="a route that stays open under --secure-all (matched against the path); repeatable")
     p.set_defaults(func=cmd_export_openapi)

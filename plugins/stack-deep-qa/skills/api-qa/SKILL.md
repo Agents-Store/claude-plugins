@@ -194,7 +194,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/role_matrix.py" --root "$ROOT" show --run "
 ```
 
 `run --reads-only` sends the read cells only (it cannot be combined with `--writes`, exit 2), and `--actors A,B` sends the cells of those actors only (roles of the matrix, or `anonymous`; the owner's own cell is still sent as the baseline).
-`show --results` adds the counts and rows of the last run's `results.json` to the matrix print (`"present": false` before a run).
+`show --results` adds the counts and rows of the last run's `results.json` to the matrix print (`"present": false` before a run; `"unreadable": true` as well when the file is there but damaged, not a plain file or too big).
 
 ## Candidates
 

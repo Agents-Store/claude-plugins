@@ -1590,10 +1590,10 @@ def cmd_candidates(args: argparse.Namespace) -> int:
         sys.stderr.write(note + "\n")
     if result["files"] == 0:
         sys.stderr.write("no %s output could be read in %s\n" % (args.tool, _clip(args.dir, 100)))
-        default = run_dir / "candidates" / ("api-%s.json" % args.tool)
+        default = Path(os.path.realpath(str(run_dir / "candidates")), "api-%s.json" % args.tool)      # built the way `confine_out` builds `out`: under a linked run root both are the resolved path
         if unread and out == default and default.is_file() and not default.is_symlink():
             default.unlink()                                  # a file of an earlier pass would read as this run's answer: it goes, and the line says so
-            sys.stderr.write("the file of an earlier pass, %s, was removed: this run read nothing\n" % _clip(str(default.relative_to(run_dir)), 100))
+            sys.stderr.write("the file of an earlier pass, candidates/%s, was removed: this run read nothing\n" % _clip(default.name, 100))
         return 5
     if result.get("coverage") == "reduced":
         sys.stderr.write(coverage_warning(result["answers"]) + "\n")

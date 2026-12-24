@@ -1299,6 +1299,34 @@ class DraftFromTheModel(unittest.TestCase):
             self.assertEqual(self.cli("export-openapi", "--run", RUN, "--out", str(out)).returncode, 0, str(out))
             self.assertEqual(json.loads(out.read_text())["x-deep-qa-draft"], True)
 
+    def test_out_in_api_replaces_only_an_earlier_draft_never_a_capture_or_a_foreign_file(self):
+        self.export()
+        api = self.run_dir / "api"
+        (api / "device.har").write_text('{"log": {"entries": []}}')
+        (api / "foreign.json").write_text('{"openapi": "3.0.3", "paths": {}}')
+        (api / "false-marker.json").write_text('{"x-deep-qa-draft": false}')
+        (api / "garbage.json").write_text("not json")
+        (api / "custom.json").write_text(json.dumps({"x-deep-qa-draft": True, "paths": {"/old": {}}}))
+        kept = {name: (api / name).read_bytes() for name in ("device.har", "foreign.json", "false-marker.json", "garbage.json")}
+        for name in kept:
+            r = self.cli("export-openapi", "--run", RUN, "--out", str(api / name))
+            self.assertEqual(r.returncode, 2, (name, r.stderr))
+            self.assertIn("--out", r.stderr)
+            self.assertEqual((api / name).read_bytes(), kept[name], name)               # the bytes are unchanged
+        self.assertEqual(self.cli("export-openapi", "--run", RUN, "--out", str(api / "custom.json")).returncode, 0)
+        self.assertNotIn("/old", json.loads((api / "custom.json").read_text())["paths"])  # an earlier draft is overwritten
+        self.assertEqual(self.cli("export-openapi", "--run", RUN, "--out", str(api / "fresh.json")).returncode, 0)   # a new name stays allowed
+        self.export()                                                                    # the default file, itself an earlier draft, is rewritten
+
+    def test_draft_path_names_every_parameter_form_and_refuses_a_stray_brace(self):
+        self.assertEqual(app_model._draft_path("/a/{id}/b/{id}"), ("/a/{id}/b/{id_2}", ["id", "id_2"]))
+        self.assertEqual(app_model._draft_path("/a/{slug*}"), ("/a/{slug}", ["slug"]))          # a catch-all loses its star
+        self.assertEqual(app_model._draft_path("/a/{id:int}"), ("/a/{id}", ["id"]))             # a type after the colon is dropped
+        self.assertEqual(app_model._draft_path("/a/{$$}"), ("/a/{param}", ["param"]))           # a name of only symbols has none left
+        self.assertIsNone(app_model._draft_path("/a/{id"))
+        self.assertIsNone(app_model._draft_path("/a/id}"))
+        self.assertEqual(app_model._draft_path("/a/plain"), ("/a/plain", []))
+
     def test_a_draft_that_would_hold_a_role_secret_is_refused_and_nothing_is_written(self):
         (self.root / ".deep-qa/scope.yml").write_text(SCOPE + "roles:\n  - name: alice\n    token: ${DEEP_QA_ALICE_TOKEN}\n")
         value = "tok-alice-" + "k7Q2x9Lm4Zr8"

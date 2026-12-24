@@ -591,9 +591,9 @@ def cmd_show(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
         shown["cells"] = matrix["cells"]
     if args.results:
         results_path = matrix_path(cmdkit.need_run(root, args.run)).with_name(RESULTS_NAME)
-        rows = _read_results(results_path)
+        rows = _load_results(results_path)
         shown["results"] = ({"present": True, "counts": {name: sum(1 for r in rows if r["outcome"] == name) for name in OUTCOMES}, "cells": rows}
-                            if rows else {"present": False})
+                            if rows else {"present": False, "unreadable": True} if rows is None else {"present": False})
     _say(shown)
     return 0
 
@@ -1130,19 +1130,30 @@ def _execute(cells: _Cells, matrix: Mapping[str, Any], selected: Sequence[Mappin
     return done
 
 
-def _read_results(path: Path) -> List[Dict[str, Any]]:
-    """The rows of an earlier `results.json`, or none when it is missing or damaged (a run that is not a subset replaces it)."""
+def _load_results(path: Path) -> Optional[List[Dict[str, Any]]]:
+    """The rows of an earlier `results.json`: an empty list when the file is missing (or holds no row), None when it exists but cannot be
+    read (not a plain file, too big, not JSON, another schema)."""
     try:
         info = os.lstat(str(path))
+    except FileNotFoundError:
+        return []
+    except OSError:
+        return None
+    try:
         if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_RESULTS_BYTES:
-            return []
+            return None
         document = read_bounded_json(path, MAX_RESULTS_BYTES, 16)
     except (OSError, ValueError, RecursionError):
-        return []
+        return None
     if not isinstance(document, dict) or document.get("schema") != RESULTS_SCHEMA or not isinstance(document.get("cells"), list):
-        return []
+        return None
     return [r for r in document["cells"] if isinstance(r, dict) and isinstance(r.get("cell"), str)
             and r.get("outcome") in OUTCOMES]
+
+
+def _read_results(path: Path) -> List[Dict[str, Any]]:
+    """The rows of an earlier `results.json`, or none when it is missing or damaged (a run that is not a subset replaces it)."""
+    return _load_results(path) or []
 
 
 JUDGED = ("ok", "leak", "inconclusive")       # the outcomes that replace an earlier row; the others say only that nothing was judged
@@ -1483,7 +1494,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("show", help="print the matrix: roles, operations, owners, counts and what has no cells", allow_abbrev=False)
     p.add_argument("--run", required=True)
     p.add_argument("--cells", action="store_true", help="also print every cell")
-    p.add_argument("--results", action="store_true", help="also print the counts and rows of the last run's results.json (`present: false` before a run)")
+    p.add_argument("--results", action="store_true", help="also print the counts and rows of the last run's results.json (`present: false` before a run; `unreadable: true` too when the file is there but damaged or too big)")
     p.set_defaults(func=cmd_show)
     p = sub.add_parser("run", help="send the cells (one guarded Hurl run each), judge them against the owner's own answer, "
                                    "write results.json and the API- candidates", allow_abbrev=False)

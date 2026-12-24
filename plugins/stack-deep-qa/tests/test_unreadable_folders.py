@@ -287,10 +287,15 @@ class NoPlaceStillAsksLexists(unittest.TestCase):
         # `os.path.lexists` says "not there" for every error: a folder that cannot be searched read as one that holds nothing (a clean run, a machine not found, a folder not removed). A script asks
         # `importkit.present` (`Skip` on any other error than FileNotFoundError), `importkit.is_present` (a bool, for the delete, sweep and forget paths of `lease.py`) or `os.lstat` itself.
         plugin = Path(__file__).resolve().parents[1]
-        # every Python file under skills/ (scripts and assets) and the hook's token reader; `hooks/guard.py` is exempt by name: it runs without the skills' helpers and asks `os.lstat` for itself (the plan-5 ledger's ruling on the 33rd site)
-        scripts = sorted((plugin / "skills").rglob("*.py")) + [plugin / "hooks" / "hook_tokens.py"]
+        # every Python file under skills/ (scripts and assets) and every file of hooks/ but the hook itself: `hooks/guard.py` is exempt by name, it runs without the skills' helpers and asks `os.lstat` for itself
+        # (the plan-5 ledger's ruling on the 33rd site); a hook file added later (the token reader is one) is covered without a change here
+        hook_files = sorted(plugin.glob("hooks/*.py"))
+        scripts = sorted((plugin / "skills").rglob("*.py")) + [path for path in hook_files if path.name != "guard.py"]
         self.assertGreater(len(scripts), 50)                                                # the glob found the plugin's scripts: an empty result is not a pass
+        self.assertIn(plugin / "hooks" / "guard.py", hook_files)                            # the glob does see the hook, so leaving it out below is a choice and not a miss
+        self.assertIn(plugin / "hooks" / "hook_tokens.py", scripts)
         self.assertNotIn(plugin / "hooks" / "guard.py", scripts)
+        self.assertEqual(sorted(path for path in scripts if path.parent == plugin / "hooks"), [path for path in hook_files if path.name != "guard.py"])     # every hooks/*.py but the hook itself
         offenders = ["%s:%d (%s)" % (path.relative_to(plugin), line, kind) for path in scripts for line, kind in lexists_uses(path.read_text(encoding="utf-8"))]
         self.assertEqual(offenders, [], "ask importkit.present or importkit.is_present instead: " + ", ".join(offenders))
 

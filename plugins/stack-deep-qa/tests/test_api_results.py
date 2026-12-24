@@ -377,6 +377,25 @@ class CatsAndHurl(Base):
         self.assertFalse(out_file.exists())                                                              # the earlier pass's candidates are gone
         self.assertIn("earlier pass", err.getvalue())
 
+    def test_a_cats_pass_that_reads_nothing_removes_the_earlier_file_under_a_linked_run_folder(self):
+        real = self.root / "elsewhere" / RUN                                                              # the run folder is reached through a link
+        real.mkdir(parents=True)
+        self.run_dir.rmdir()
+        self.run_dir.symlink_to(real, target_is_directory=True)
+        old = self.run_dir / "candidates/api-cats.json"
+        old.parent.mkdir()
+        old.write_text(json.dumps({"candidates": []}))
+        empty = self.run_dir / "api" / "cats" / "1"
+        empty.mkdir(parents=True)
+        (empty / "run.log").write_text("ERROR: no such file\n")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            rc = api_results.main(["--root", str(self.root), "candidates", "--run", RUN, "--tool", "cats", "--dir", str(empty)])
+        self.assertEqual(rc, 5)
+        self.assertFalse(old.exists())                                                                   # the stale file goes although the run folder is a link
+        self.assertIn("earlier pass", err.getvalue())
+        self.assertIn("api-cats.json", err.getvalue())
+
     def test_a_cats_security_error_carries_evidence_and_a_warn_is_an_observation(self):
         doc = json.loads((FIX / "cats/Test12.json").read_text())
         bypass = dict(doc, fuzzer="BypassAuthenticationFuzzer", testId="Test 20")
