@@ -1,10 +1,11 @@
-# SEO for the Next.js App Router: the plugin was verified against next 16.3.8 (npm, 2026-09-30) and the Google Search Gallery dated 2026-06-15 (text as of 2026-10-03; LEARNINGS 1.1.0).
+# SEO for the Next.js App Router: the plugin was verified against next 16.5.1 (npm, 2026-12-07) and the Google Search Central docs (read 2026-12-13; LEARNINGS 1.2.0).
 # There is no vendored content, so skip_paths is not needed. next-seo and schema-dts are not listed here: the plugin names only the next-seo major 7 and is not tied to a schema-dts version.
 [upstream]
+reviewed = 2026-12-13
 [[upstream.source]]
 kind = "npm"
 id = "next"
-pinned = "16.3.8"
+pinned = "16.5.1"
 [[upstream.source]]
 kind = "docs"
 url = "https://nextjs.org/docs/app/api-reference/functions/generate-metadata"
