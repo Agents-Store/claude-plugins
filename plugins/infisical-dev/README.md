@@ -4,7 +4,7 @@ Complete **Infisical CLI** coverage for Claude Code — a Technology (dev) plugi
 
 ## What it covers
 
-The Infisical CLI retrieves, modifies, exports, and **injects secrets into any process** as environment variables — plus scans code for leaked secrets, runs the Infisical Agent, and keeps several login profiles for multi-organization work. This plugin gives Claude accurate, task-oriented knowledge of that surface, checked against CLI 0.45.19. Examples use the `infisical secrets-manager` commands (CLI >= 0.45.2); the older `infisical run` / `secrets` / `export` forms keep working.
+The Infisical CLI retrieves, modifies, exports, and **injects secrets into any process** as environment variables — plus scans code for leaked secrets, runs the Infisical Agent, and keeps several login profiles for multi-organization work. This plugin gives Claude accurate, task-oriented knowledge of that surface, checked against CLI 0.46.00. Examples use the `infisical secrets-manager` commands (CLI >= 0.45.2); the older `infisical run` / `secrets` / `export` forms keep working.
 
 ## Skills
 
