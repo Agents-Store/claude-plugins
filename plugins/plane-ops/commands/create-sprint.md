@@ -32,7 +32,7 @@ Parse from "$ARGUMENTS".
    ```
    member(action=me)
    ```
-   Get user UUID for owned_by field.
+   Get user UUID for owned_by field. Since Plane 1.5.3 the owner must be an active member of the project, otherwise the create call returns 400: if the current user is not one, pick a member from `member(action=list_project, project_id)`.
 
 3. **Create the cycle:**
    ```

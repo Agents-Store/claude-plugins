@@ -31,7 +31,7 @@ Parse from `"$ARGUMENTS"`.
    - `duplicate` / `duplicate-of` → the duplicate definition (`list_definitions`), with `relation_definition_id` and the label for the requested direction
    - `relates-to` → the relates-to definition, the same way
    - `remove` → `workitem_relation(action=list, project_id, workitem_id)`, find the matching one, then `workitem_relation(action=delete, project_id, workitem_id, related_workitem_id, is_dependency)`; `is_dependency` must match the kind that was created (true for the six built-in types, default false for definitions)
-5. **Confirm** — print both items and the relation direction.
+5. **Confirm** — read back with `workitem_relation(action=list, project_id, workitem_id)`, then print both items and the relation direction. Since Plane 1.5.3 a related item the token's user cannot view is left out without an error: report it as not linked.
 
 ## Examples
 

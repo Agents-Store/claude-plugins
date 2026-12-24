@@ -41,12 +41,12 @@ threshold = 0.5
 threshold = 0.5
 
 # Plane: the plugin was verified against the official server plane-mcp-server 0.3.7 (verified on 2026-11-28 against the 0.3.3 → 0.3.7 difference;
-# the initial verification on 2026-10-03: 1061 calls checked against the ACTIONS declarations) and against Plane core 1.5.2
-# (released 2026-12-15; the plugin text names the core version only in the notes on 1.5.x). The npm package @makeplane/plane-mcp-server
+# the initial verification on 2026-10-03: 1061 calls checked against the ACTIONS declarations) and against Plane core 1.5.3
+# (released 2026-12-21; the plugin text names the core version only in the notes on 1.5.x). The npm package @makeplane/plane-mcp-server
 # is outdated and the plugin does not recommend it — not a source. No vendored paths: skip_paths is empty.
 [upstream]
 skip_paths = []
-reviewed = 2026-12-15
+reviewed = 2026-12-24
 [[upstream.source]]
 kind = "pypi"
 id = "plane-mcp-server"
@@ -54,7 +54,7 @@ pinned = "0.3.7"
 [[upstream.source]]
 kind = "github-release"
 id = "makeplane/plane"
-pinned = "1.5.2"
+pinned = "1.5.3"
 [[upstream.source]]
 kind = "docs"
 url = "https://developers.plane.so"

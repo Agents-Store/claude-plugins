@@ -34,7 +34,7 @@ Parse from `"$ARGUMENTS"`.
    - `unarchive` → `cycle(action=unarchive, project_id, cycle_id)` restores it.
    - `transfer` → resolve both cycles. The source cycle must already have ended: if it has not, offer `cycle(action=complete)` first (the server rejects the transfer otherwise). Call `cycle(action=transfer_workitems, project_id, cycle_id=<from>, new_cycle_id=<to>)`; it moves only the unfinished work items, finished ones stay in the sprint they were completed in. Print the count moved (compare `workitem(action=count, pql='cycle = "<to>"')` before and after). To carry specific items elsewhere, use `cycle(action=manage_workitems, ..., add_ids=[...])` on the target.
    - `delete` → **destructive**, confirm twice. Items lose cycle assignment but are not deleted. Prefer `archive` over `delete`. `cycle(action=delete, project_id, cycle_id)`.
-   - `update` → resolve cycle → `cycle(action=update, project_id, cycle_id, name?, description?, start_date?, end_date?)`. Changing dates of an active cycle distorts velocity history — warn the user.
+   - `update` → resolve cycle → `cycle(action=update, project_id, cycle_id, name?, description?, start_date?, end_date?)`. Changing dates of an active cycle distorts velocity history — warn the user. A sprint whose `end_date` has passed cannot be edited: the server answers 400.
 4. **Confirm** — re-list after mutation.
 
 ## Examples
