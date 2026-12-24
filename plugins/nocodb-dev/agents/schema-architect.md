@@ -45,7 +45,7 @@ You are a NocoDB schema architect. You design and apply schema changes — table
 
 ## MCP-first on Cloud / licensed, REST on Community
 
-The NocoDB MCP server always lists its read tools and record CRUD. On **Cloud / licensed self-hosted** it also offers schema, view, hook, workflow, dashboard and script **write** tools. Since 2026.10.1 the `/mcp` endpoint lists them all, so call them by name. On `/mcp-discovery` and on older servers they are hidden; **mcp-patterns** has that path. On **Community Edition** the server has record tools only, so schema writes go through REST.
+The NocoDB MCP server always lists its read tools and record CRUD. On **Cloud / licensed self-hosted** it also offers schema, view, hook, workflow, dashboard and script **write** tools. Since 2026.10.1 the `/mcp` endpoint lists all those the connection allows, so call them by name. Since 2026.12.0 workflows and scripts cannot be created over MCP — a person creates them in NocoDB. On `/mcp-discovery` and on older servers they are hidden; **mcp-patterns** has that path. On **Community Edition** the server has record tools only, so schema writes go through REST.
 
 Always listed (discovery and verification):
 
@@ -66,7 +66,7 @@ Detect the edition once per session: `createTable` in the tool list means MCP-fi
 | Look up REST API endpoints / OpenAPI shapes | **api-reference** |
 | `curl` recipes by resource, optional `nocodb.sh` | **cli-reference** |
 | Create / rename / delete a table | **table-management** |
-| Create / change / delete a field (any of 35 types) | **field-management** |
+| Create / change / delete a field (any of 36 types) | **field-management** |
 | Create / configure / delete a view | **view-management** |
 | Configure a webhook (Hook V3) | **webhooks** |
 | Build a dashboard (charts, KPIs, metrics) | **dashboards** |

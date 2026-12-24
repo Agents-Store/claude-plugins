@@ -1,6 +1,6 @@
 # nocodb-dev
 
-NocoDB schema development plugin for Claude Code. Create and edit tables, fields (35 types), views (9 types), relations, formulas, lookups, rollups, and webhooks — through the NocoDB MCP server (discovery on every edition, schema writes on Cloud / licensed self-hosted) and `curl` on the Meta API v3.
+NocoDB schema development plugin for Claude Code. Create and edit tables, fields (36 types), views (9 types), relations, formulas, lookups, rollups, and webhooks — through the NocoDB MCP server (discovery on every edition, schema writes on Cloud / licensed self-hosted) and `curl` on the Meta API v3.
 
 ## Skills
 
@@ -11,7 +11,7 @@ NocoDB schema development plugin for Claude Code. Create and edit tables, fields
 | **api-reference** | NocoDB REST API guide. Bundled Data API + Meta API v3 OpenAPI specs, full Meta API endpoint reference, full field-type catalog |
 | **cli-reference** | `curl` recipes by resource, mapped to the commands of the official `nocodb.sh` script |
 | **table-management** | Create, update, rename, duplicate, and delete tables |
-| **field-management** | All 35 field types with `options` payloads — text, numeric, date, select, link, lookup, rollup, formula, button, etc. |
+| **field-management** | All 36 field types with `options` payloads — text, numeric, date, select, link, lookup, rollup, formula, button, etc. |
 | **view-management** | Create and configure Grid, Form, Gallery, Kanban, Calendar, Map, Gantt, Timeline, and List views |
 | **webhooks** | HookV3 lifecycle — triggers, notifications (URL, Email, Slack/Discord/Telegram/Whatsapp/Twilio, Script) |
 | **dashboards** | Create dashboards and widgets — metric, bar/line/pie/donut/scatter chart, text, iframe |
@@ -25,7 +25,7 @@ NocoDB schema development plugin for Claude Code. Create and edit tables, fields
 | Command | Description |
 |---------|-------------|
 | `/nocodb-dev:create-table` | Create a new table with initial fields |
-| `/nocodb-dev:create-field` | Add a field of any of the 35 supported types |
+| `/nocodb-dev:create-field` | Add a field of any of the 36 supported types |
 | `/nocodb-dev:list-fields` | List all fields on a table |
 | `/nocodb-dev:create-view` | Create a Grid / Kanban / Gallery / Form / Calendar / Map / Gantt / Timeline / List view |
 | `/nocodb-dev:add-relation` | Add a `LinkToAnotherRecord` field plus optional `Lookup` |
