@@ -576,6 +576,23 @@ class PushWithoutGit(RemoteBase):
         with mock.patch.object(remote, "_git", return_value=(0, b"skills/deep-qa/scripts/remote.py\n", b"")):
             self.assertTrue(remote._plugin_is_checkout(self.plugin))
 
+    def test_a_localized_git_still_reads_a_marketplace_copy_as_an_install(self):                          # plan 6 minors M2 fix round 1
+        """A git with a translation catalog says `kein Git-Repository` for a folder in no repository. A stand-in `git` that does so unless it is asked for the C locale shows the call pins it."""
+        bin_dir = Path(tempfile.mkdtemp(prefix="deepqa-fakegit-"))
+        self.addCleanup(shutil.rmtree, str(bin_dir), True)
+        fake = bin_dir / "git"
+        fake.write_text('#!/bin/sh\nif [ "$LC_ALL" = C ] && [ -z "$LANGUAGE" ]; then echo "fatal: not a git repository (or any of the parent directories): .git" >&2\n'
+                        'else echo "fatal: kein Git-Repository (oder irgendein Elternverzeichnis): .git" >&2; fi\nexit 128\n')
+        fake.chmod(0o755)
+        german = {"PATH": "%s:%s" % (bin_dir, os.environ["PATH"]), "LANG": "de_DE.UTF-8", "LANGUAGE": "de", "LC_ALL": "de_DE.UTF-8"}
+        with mock.patch.dict(os.environ, german, clear=False):
+            self.assertFalse(remote._plugin_is_checkout(self.plugin))
+            self.assertEqual(remote._git_env()["LANG"], "de_DE.UTF-8")                                  # the other git calls keep the login's language
+            code, _out, err = remote._git(self.plugin, "rev-parse", "HEAD")
+            self.assertIn(b"kein Git-Repository", err)
+            self.assertEqual(remote._git_env(True)["LC_ALL"], "C")
+            self.assertNotIn("LANG", remote._git_env(True))
+
     def test_push_stops_with_exit_2_when_git_cannot_say_what_the_plugin_is(self):
         real = remote._git
 

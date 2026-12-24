@@ -186,6 +186,16 @@ class Base(unittest.TestCase):
             code = lease.main(list(args), environ)
         return code, out.getvalue(), err.getvalue()
 
+    def assertNothingLeft(self):
+        """What a refused order leaves behind, for the message's claim: no machine, no timer, no ledger entry, no lease record, no budget reservation, no key file."""
+        self.assertEqual(self.deletes(), [])
+        self.assertEqual(self.runner.calls, [])                                                    # no deadline was armed for a machine that does not exist
+        self.assertEqual(self.ledger_entries("lease.created"), [])
+        self.assertEqual(lease.load_records(self.root), [])
+        self.assertEqual(lease.spent_eur(self.root, self.run_id), 0)                              # nothing is reserved against the run's budget
+        self.assertEqual([p.name for p in self.secret_folder().glob("*")] if self.secret_folder().exists() else [], [])    # and no key file of a deadline
+        self.assertEqual(self.spawned, [])
+
     def secret_folder(self):
         """Where the key files of this project live: <state home>/deep-qa/leases/<hash of the resolved project root>."""
         digest = hashlib.sha256(str(self.root.resolve()).encode("utf-8")).hexdigest()[:32]
@@ -488,16 +498,6 @@ class Order(Base):
         self.assertNotIn(SECRET, json.dumps(entry))
 
     QUOTA_BODY = {"type": "quotas_exceeded", "message": "quota exceeded", "details": [{"resource": "elastic_metal_server_type", "current": 0, "quota": 0}]}
-
-    def assertNothingLeft(self):
-        """What a refused order leaves behind, for the message's claim: no machine, no timer, no ledger entry, no lease record, no budget reservation, no key file."""
-        self.assertEqual(self.deletes(), [])
-        self.assertEqual(self.runner.calls, [])                                                    # no deadline was armed for a machine that does not exist
-        self.assertEqual(self.ledger_entries("lease.created"), [])
-        self.assertEqual(lease.load_records(self.root), [])
-        self.assertEqual(lease.spent_eur(self.root, self.run_id), 0)                              # nothing is reserved against the run's budget
-        self.assertEqual([p.name for p in self.secret_folder().glob("*")] if self.secret_folder().exists() else [], [])    # and no key file of a deadline
-        self.assertEqual(self.spawned, [])
 
     def test_a_refused_order_leaves_nothing(self):
         self.fake.fail_post = 422
@@ -4004,8 +4004,7 @@ class AppleSilicon(AppleBase):
         self.fake.fail_body = {"type": "quotas_exceeded", "message": "quota exceeded", "details": [{"resource": "apple_silicon_server_type", "current": 0, "quota": 0}]}
         code, _out, err = self.order(ok=False)
         self.assertEqual(code, 4, err)
-        self.assertEqual(self.deletes(), [])
-        self.assertEqual((self.runner.calls, self.ledger_entries("lease.created"), lease.load_records(self.root), lease.spent_eur(self.root, self.run_id)), ([], [], [], 0))
+        self.assertNothingLeft()                                                                   # the Mac path too: no delete, no timer, no record, no reservation, no key file, no spawn
         self.assertIn("Scaleway refused the order: HTTP 403 quotas_exceeded: quota exceeded (resource apple_silicon_server_type, current 0, quota 0); "
                       "nothing was ordered, and no lease record, deadline timer or budget reservation was made", err)
         self.assertIn("no other offer of the same size is in stock; ask the provider to raise the quota", err)        # the catalogue prices M2-M in one zone only
@@ -4024,6 +4023,26 @@ class AppleSilicon(AppleBase):
         self.assertEqual(code, 4, err)
         self.assertIn("\nthe next offers of the same size: M2-M in fr-par-3 at EUR 0.20 an hour; re-run with --zone Z, or ask the provider to raise the quota", err)
         self.assertEqual(lease.load_records(self.root), [])
+
+    def test_a_refused_mac_order_that_is_not_a_quota_one_has_no_offers_line_and_a_failing_search_never_hides_a_quota_refusal(self):
+        self.fake.apple_post_status = 422
+        code, _out, err = self.order(ok=False)
+        self.assertEqual(code, 4, err)
+        self.assertNothingLeft()
+        self.assertIn("Scaleway refused the order: HTTP 422", err)
+        self.assertNotIn("next offers", err)
+        self.assertNotIn("no other offer", err)
+        self.fake.apple_post_status = 403
+        self.fake.fail_body = {"type": "quotas_exceeded", "message": "quota exceeded"}
+
+        def broken(*_args):
+            raise KeyError("a bug in the search")
+        with mock.patch.object(lease, "next_apple_offers", broken):
+            code, _out, err = self.order(ok=False)
+        self.assertEqual(code, 4, err)                                                             # the refusal is still the answer
+        self.assertIn("Scaleway refused the order: HTTP 403 quotas_exceeded: quota exceeded; nothing was ordered", err)
+        self.assertIn("\nask the provider to raise the quota", err)
+        self.assertNothingLeft()
 
     def test_no_stock_orders_nothing(self):
         self.fake.stock[("fr-par-1", "M2-M")] = "no_stock"

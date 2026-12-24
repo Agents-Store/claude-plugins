@@ -78,8 +78,15 @@ Values come from the environment only. No value is printed, written to `leases.j
 8. An order that got no clear answer (a timeout, a 5xx, a cut connection, an answer without an id) has its deadline armed by name, its money reserved, and is then looked for by its exact
    name until 90 seconds have passed by the clock (each look is one attempt with a 10-second timeout, so retries cannot stretch the bound), because a machine just ordered can be listed
    late. A machine found is deleted. When none is found, the deadline that looks for it by name deletes it if it appears late. The message of the command says which of these holds.
-
-9. **An order the provider refuses** (an answer of 400 to 499) is exit 4, and the message says what the refusal leaves behind: `Scaleway refused the order: HTTP 403 quotas_exceeded: quota exceeded (resource elastic_metal_server_type, current 0, quota 0); nothing was ordered, and no lease record, deadline timer or budget reservation was made`. The status, the provider's type word, its message and the first three of its details (resource, current, quota) are printed, bounded and without the key; a detail that is not a plain name or number is left out. Nothing is made before the order's answer except empty folders and a lock file, so there is nothing to delete or forget. For a refusal of type `quotas_exceeded`, a second line names the next offers of the same size (up to three: name, zone, EUR an hour, none dearer than `--max-hourly-eur`) and says `re-run with --zone Z, or ask the provider to raise the quota`; `create` never tries another offer by itself (an Apple Silicon order names the same type in the other zones that have a price).
+9. **An order the provider refuses** (an answer of 400 to 499) is exit 4.
+   The message says what the refusal leaves behind: `Scaleway refused the order: HTTP 403 quotas_exceeded: quota exceeded (resource elastic_metal_server_type, current 0, quota 0); nothing was ordered, and no lease record, deadline timer or budget reservation was made`.
+   It prints the status, the provider's type word, its message and the first three of its details (resource, current, quota).
+   They are bounded and carry no key. A detail that is not a plain name or number is left out.
+   Nothing is made before the order's answer except empty folders and a lock file. There is nothing to delete or forget.
+   For a refusal of type `quotas_exceeded` only, a second line names the next offers of the same size: up to three, each with name, zone and EUR an hour, none dearer than `--max-hourly-eur`.
+   That line says `re-run with --zone Z, or ask the provider to raise the quota`.
+   `create` never tries another offer by itself.
+   An Apple Silicon order names the same type in the other zones that have a price.
 
 ## Sizing: the profiles, the floors and the cap
 

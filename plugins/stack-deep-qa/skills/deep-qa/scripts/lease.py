@@ -1904,14 +1904,27 @@ def next_offers_of_the_size(offers: Sequence[Mapping[str, Any]], minimums: Minim
             if (o.name, o.zone) != (refused.name, refused.zone) and (cap is None or o.price_per_hour <= cap + 1e-9)][:MAX_NEXT_OFFERS]
 
 
-def refused_order(exc: scw_api.ApiError, others: Sequence[Tuple[str, str, float]]) -> Stop:
+def next_apple_offers(stocked: Sequence[Mapping[str, Any]], choice: Mapping[str, Any], prices: Mapping[Tuple[str, str], float]) -> List[Tuple[str, str, float]]:
+    """`(name, zone, EUR an hour)` of the other Mac types in stock that have a price, cheapest first (zone order breaks a tie), up to `MAX_NEXT_OFFERS`."""
+    return sorted(((r["name"], r["zone"], prices[(r["zone"], r["name"])]) for r in stocked if r is not choice and (r["zone"], r["name"]) in prices),
+                  key=lambda item: (item[2], APPLE_ZONES.index(item[1])))[:MAX_NEXT_OFFERS]
+
+
+def refused_order(exc: scw_api.ApiError, find_others: Callable[[], Sequence[Tuple[str, str, float]]]) -> Stop:
     """The Stop for an order the API refused (a 4xx): the API's own words, and what the refusal leaves behind, which is nothing (the order is the first thing that can leave a lease record,
-    a deadline timer or a budget reservation; none is made before its answer). For a quota refusal, one more line with the next offers of the size and the two ways on."""
+    a deadline timer or a budget reservation; none is made before its answer). For a quota refusal only, one more line with the next offers of the size (`find_others`, called for that case alone) and the two
+    ways on. The refusal is never hidden by the search for those offers: if it fails, the line names no offers."""
     text = "Scaleway refused the order: %s; %s" % (exc.message, NOTHING_LEFT)
     if exc.type == "quotas_exceeded":
+        try:
+            others = list(find_others())
+        except Exception:                                                  # the offers are a courtesy; the refusal above is the answer
+            others = None
         if others:
             text += "\nthe next offers of the same size: %s; re-run with --zone Z, or ask the provider to raise the quota" % "; ".join(
                 "%s in %s at EUR %s an hour" % (name, zone, _eur(price)) for name, zone, price in others)
+        elif others is None:
+            text += "\nask the provider to raise the quota"
         else:
             text += "\nno other offer of the same size is in stock; ask the provider to raise the quota"
     return Stop(4, text)
@@ -2038,7 +2051,7 @@ def cmd_create(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
                         answer = client.post(_server_path(KIND_METAL, offer.zone), body)
                     except scw_api.ApiError as exc:
                         if exc.definite:
-                            raise refused_order(exc, next_offers_of_the_size(offers, minimums, {z: v[0] for z, v in os_by_zone.items()}, cap, offer))
+                            raise refused_order(exc, lambda: next_offers_of_the_size(offers, minimums, {z: v[0] for z, v in os_by_zone.items()}, cap, offer))
                         cause = exc.message
                     except BaseException as exc:                             # not an API error: the order may have gone out; arm first, then say so
                         cause = "the order was interrupted (%s)" % type(exc).__name__
@@ -2402,8 +2415,7 @@ def cmd_create_apple(args: argparse.Namespace, root: Path, environ: Mapping[str,
                         answer = client.post(_server_path(KIND_APPLE, choice["zone"]), body)
                     except scw_api.ApiError as exc:
                         if exc.definite:
-                            raise refused_order(exc, sorted(((r["name"], r["zone"], prices[(r["zone"], r["name"])]) for r in stocked if r is not choice and (r["zone"], r["name"]) in prices),
-                                                            key=lambda item: (item[2], APPLE_ZONES.index(item[1])))[:MAX_NEXT_OFFERS])
+                            raise refused_order(exc, lambda: next_apple_offers(stocked, choice, prices))
                         cause = exc.message
                     except BaseException as exc:
                         cause = "the order was interrupted (%s)" % type(exc).__name__

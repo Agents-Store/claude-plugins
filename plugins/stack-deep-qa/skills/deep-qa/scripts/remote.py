@@ -283,16 +283,20 @@ def _emit(obj: Any) -> None:
 
 # ---------------------------------------------------------------- git
 
-def _git_env() -> Dict[str, str]:
+def _git_env(plain: bool = False) -> Dict[str, str]:
+    """The environment of a git call. `plain` pins the language of git's messages to English (`LC_ALL=C`, no `LANGUAGE`), for the one call whose stderr the code reads for its words."""
     env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "LC_ALL") if k in os.environ}
     env.update(GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")
+    if plain:
+        env.pop("LANG", None)
+        env.update(LC_ALL="C", LANGUAGE="")
     return env
 
 
-def _git(folder: Path, *args: str, timeout: float = 300.0) -> Tuple[int, bytes, bytes]:
+def _git(folder: Path, *args: str, timeout: float = 300.0, plain: bool = False) -> Tuple[int, bytes, bytes]:
     argv = ["git", "-c", "core.fsmonitor=false", "-c", "core.quotepath=off", *args]
     try:
-        done = subprocess.run(argv, cwd=str(folder), stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, env=_git_env())
+        done = subprocess.run(argv, cwd=str(folder), stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, env=_git_env(plain))
     except FileNotFoundError:
         raise Stop(2, "git is not installed: the project and the plugin are sent as `git archive HEAD`") from None
     except subprocess.TimeoutExpired:
@@ -399,7 +403,7 @@ _NOT_A_CHECKOUT = (b"did not match", b"not a git repository")      # what `git l
 def _plugin_is_checkout(folder: Path) -> bool:
     """True when the plugin's own checkout tracks `PLUGIN_TRACKED_FILE`. A file git does not track, or a folder that is in no repository (an install copied out of a marketplace), is not a checkout; any other failure
     (`dubious ownership`, a broken repository) stops the push, because reading it as an install would send a different tree than the one the owner means."""
-    code, _out, err = _git(folder, "ls-files", "--error-unmatch", "--", PLUGIN_TRACKED_FILE)
+    code, _out, err = _git(folder, "ls-files", "--error-unmatch", "--", PLUGIN_TRACKED_FILE, plain=True)       # the words below are git's English ones, whatever the login's language
     if code == 0:
         return True
     lowered = err.lower()

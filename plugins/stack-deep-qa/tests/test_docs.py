@@ -1594,6 +1594,11 @@ class RemoteSessionDocs(unittest.TestCase):                                  # p
         self.has(leases, "the rescue timer of <lease> will copy nothing: the ssh key path is not usable")
         import lease
         self.assertIn(lease.NOTHING_LEFT, leases)                                                              # the doc quotes the code's own words
+        raw = (self.DEEP / "references/leases.md").read_text(encoding="utf-8")
+        self.assertRegex(raw, r"\n8\. [^\n]*(\n   [^\n]*)*\n9\. \*\*An order the provider refuses\*\*")                      # item 9 follows item 8 with no blank line between
+        self.assertNotIn("\n\n9. ", raw)
+        building = flat(PLUGIN / "skills/mobile-qa/references/building.md")
+        self.has(building, "neither `realpath` nor `readlink -f`, such as macOS before 12.3, accepts no hoisted candidate and runs the project's own `node_modules/.bin/expo`")
 
     def test_the_listener_check_accepts_systemd_when_its_process_list_includes_it(self):
         leases = flat(self.DEEP / "references/leases.md")
