@@ -39,7 +39,7 @@ NocoDB operations plugin for business users. Manage records, build reports, sear
 | Edition | What the MCP server offers |
 |---------|----------------------------|
 | **Community Edition** | The record tools only: `getBaseInfo`, `getTablesList`, `getTableSchema`, `queryRecords`, `getRecord`, `countRecords`, `aggregate_single`, `readAttachment`, `createRecords`, `updateRecords`, `linkRecords`, `unlinkRecords`, `deleteRecords` |
-| **Cloud / licensed self-hosted** | `aggregate` instead of `aggregate_single`, plus more than 200 tools in all (2026.10): `whoami`, `groupByRecords`, `upsertRecords`, `updateRecordsByCondition`, `importCsv`, `exportCsv`, `exportExcel`, the trash tools and the rest. The `/mcp` endpoint lists every one of them; only the `/mcp-discovery` endpoint, meant for clients that cap the tool list at 100, reaches the unlisted ones with `listTools(category)` then `callTool(name, arguments)` |
+| **Cloud / licensed self-hosted** | `aggregate` instead of `aggregate_single`, plus more than 200 tools in all (2026.10): `whoami`, `groupByRecords`, `upsertRecords`, `updateRecordsByCondition`, `importCsv`, `exportCsv`, `exportExcel`, the trash tools and the rest. The `/mcp` endpoint lists every one the connection allows (tools that delete at large scale or run something are opt-in); only the `/mcp-discovery` endpoint, meant for clients that cap the tool list at 100, reaches the unlisted ones with `listTools(category)` then `callTool(name, arguments)` |
 
 Limits worth knowing before you write: record-array tools take **at most 100 records per call** (a longer array is rejected outright), `queryRecords` pages default to 50 and cap at 200, `sort` is an array of `{field, direction}` objects, and date filters need a sub-operator (`exactDate`) -- ranges are two bounds, never `btw`. The **mcp-patterns** skill has the details.
 
@@ -64,8 +64,8 @@ The `.mcp.json` uses `${NOCODB_MCP_URL}` and `${NOCODB_MCP_TOKEN}` to configure 
 ## Prerequisites
 
 - A NocoDB instance with MCP enabled
-- An MCP token -- Cloud / licensed: Account Settings → **MCP** tab → New connection; Community Edition: Overview → Settings → Model Context Protocol → New MCP Endpoint
-- For REST recipes: an API token (NocoDB → Team & Settings → API Tokens), `curl` and `jq` (Linux/macOS) or PowerShell 5.1+ (Windows)
+- An MCP token -- Cloud / licensed: Account Settings → **MCP Server** → Manual connections → New Connection; Community Edition: Overview → Settings → Model Context Protocol → New MCP Endpoint
+- For REST recipes: an API token (NocoDB → Account Settings → API Tokens, shown only once), `curl` and `jq` (Linux/macOS) or PowerShell 5.1+ (Windows)
 
 ## curl and the Official Script (Optional)
 

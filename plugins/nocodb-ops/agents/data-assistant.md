@@ -119,6 +119,7 @@ Use these skills for detailed guidance:
 - Always resolve table names to IDs via `getTablesList` before any operation
 - Leave schema and structure changes to provision-level or dev-level work — ops agents work with data, not infrastructure
 - Confirm with the user before any bulk deletion — present the affected records first, and say whether the table allows a restore (a NocoDB-managed table keeps deleted rows in the base trash for a retention window; a table on an external source deletes permanently)
+- NocoDB's own delete prompt (more than 10 records, 2026.12.0) does not replace that confirmation -- an AI app that cannot show it deletes without asking
 - Use `countRecords` to preview scope before bulk operations
 - Filter at the server level using `filter` (or `where`) — do not fetch all records and filter locally
 - Dates in a filter need a sub-operator (`exactDate` + `YYYY-MM-DD`, `today`, `daysAgo` …); `btw` is rejected on numbers and dates — use `gte` and `lte`
