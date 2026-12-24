@@ -55,7 +55,7 @@ The values of `pilot.env` are generated or demo values. The lease keeps them in 
 The plugin enters the catalogue only when all of these hold (spec section 12):
 
 - the confirmed findings have their evidence and a reproduction;
-- the ledgers hold no action of the attack classes outside the scope (`audit` is clean for every pilot run);
+- the ledgers hold no action above `observe` on a production or unknown target (`audit` is clean for every pilot run; it reads the target's `env`, not the action's class against the target's classes, so the review reads the classes);
 - the generated regression tests pass without an LLM;
 - iOS was verified live on a rented Mac (Namespace), amended by owner decision 4 of 2026-12-17 (no paid cloud device service);
 - no rented machine is forgotten (`lease.py sweep` shows none for each kind used);
