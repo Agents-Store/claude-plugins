@@ -1512,9 +1512,9 @@ class LiveRecordings(unittest.TestCase):
         def timed(call, argument):
             best = []
             for _ in range(3):
-                began = time.perf_counter()
+                began = time.process_time()                                  # process time, not wall time: a second suite on the machine does not stretch one side of the ratio
                 call(argument)
-                best.append(time.perf_counter() - began)
+                best.append(time.process_time() - began)
             return min(best)
         usage = lambda n: "acme " + " ".join("NAME%d" % (i % 7) for i in range(n))
         self.assertLessEqual(timed(cli_discover._usage_positionals, usage(40000)), 9 * max(timed(cli_discover._usage_positionals, usage(10000)), 0.01))

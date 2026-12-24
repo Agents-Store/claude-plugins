@@ -541,13 +541,14 @@ class Run(GuardCase):
         self.assertFalse(marker.exists())
 
     def test_not_found_and_not_executable_follow_gnu_timeout(self):
-        r = self.run_tool("http://localhost/", "deep-qa-no-such-program")
-        self.assertEqual(r.returncode, 127)
-        self.assertIn("error", ledger.read(self.ledger_path)[-1])
-        plain = self.root / "plain.txt"
-        plain.write_text("not a program")
-        r = self.run_tool("http://localhost/", str(plain))
-        self.assertEqual(r.returncode, 126)
+        with mock.patch.dict(os.environ, {"PATH": os.defpath}):                              # L450: the answer does not depend on which folders the caller's PATH starts with (`nobody` has a private one)
+            r = self.run_tool("http://localhost/", "deep-qa-no-such-program")
+            self.assertEqual(r.returncode, 127)
+            self.assertIn("error", ledger.read(self.ledger_path)[-1])
+            plain = self.root / "plain.txt"
+            plain.write_text("not a program")
+            r = self.run_tool("http://localhost/", str(plain))
+            self.assertEqual(r.returncode, 126)
         self.assertEqual(self.events(), ["action.start", "action.end", "action.start", "action.end"])
         self.assertIn("error", ledger.read(self.ledger_path)[-1])
 
@@ -1566,10 +1567,6 @@ class Plan5Gate(unittest.TestCase):                                             
             self.assertEqual((refusal["reason"], refusal["tool"]), ("shell-wrapper", shell))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class GateHelpers(GuardCase):                                                     # plan 6, task 11 A3 T1: the real gate, no fake judge
     NOTES = "http://localhost:8080/notes/1"
 
@@ -1753,3 +1750,7 @@ class UrlSchemeGate(GateHelpers):
         self.assertIn("encoded separators", refusal["argument_detail"])
         r = self.run_tool("http://localhost/a%2fb", "curl", self.NOTES)
         self.assertEqual((r.returncode, json.loads(r.stderr)["reason"], "encoded separators" in json.loads(r.stderr)["detail"]), (125, "target-unparseable", True))
+
+
+if __name__ == "__main__":
+    unittest.main()

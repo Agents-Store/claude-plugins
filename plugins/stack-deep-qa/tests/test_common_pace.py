@@ -12,6 +12,8 @@ import api_cmd
 import common
 import nuclei_cmd
 import provision
+import qa_guard
+import scope_yaml
 import zap_cmd
 
 RUN = "20261209-101500-abcd"
@@ -140,9 +142,9 @@ targets:
                 zap = self.dry(zap_cmd, root, "zap", "--run", self.RUN, "--target", self.BASE + "/")
                 cap = next(w for w in zap if w.startswith("network.ratelimit.rules.rule(0).reqsPerSec="))
                 self.assertEqual(int(cap.split("=")[1]) * 60, per_minute)                  # ZAP's per-host cap, in whole requests a second
-                pace = common.pace_for(__import__("qa_guard").need_scope(root), self.BASE + "/")
+                pace = common.pace_for(qa_guard.need_scope(root), self.BASE + "/")
                 plan = zap_cmd.plan_yaml([self.BASE + "/"], mode="full", openapi=None, graphql=None, rate=pace, auth=False, proxy=None)
-                active = [j for j in __import__("scope_yaml").loads(plan)["jobs"] if j["type"] == "activeScan"][0]["parameters"]
+                active = [j for j in scope_yaml.loads(plan)["jobs"] if j["type"] == "activeScan"][0]["parameters"]
                 self.assertEqual(active["threadPerHost"] * 60000 // active["delayInMs"], per_minute)      # and the threads and the delay say the same
                 nuclei = self.dry(nuclei_cmd, root, "nuclei", "--run", self.RUN, "--target", self.BASE + "/", "--openapi", "openapi.json")
                 self.assertEqual(int(self.after(nuclei, "-rl")) * 60, per_minute)
@@ -152,7 +154,7 @@ targets:
 
     def test_the_pace_is_the_scope_target_rate_with_nothing_added(self):
         for rate in (1, 2, 5, 10):
-            pace = common.pace_for(__import__("qa_guard").need_scope(self.project(rate)), self.BASE + "/")
+            pace = common.pace_for(qa_guard.need_scope(self.project(rate)), self.BASE + "/")
             self.assertEqual((pace.rps, pace.per_minute), (rate, rate * 60))
 
 

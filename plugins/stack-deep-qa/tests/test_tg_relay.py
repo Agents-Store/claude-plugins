@@ -338,8 +338,21 @@ class SocksAddress(QuietMixin, unittest.TestCase):
         with socket.create_connection(("127.0.0.2", port), timeout=5) as sock:
             sock.sendall(b"\x05\x01\x00")
             self.assertEqual(sock.recv(2), b"\x05\x00")                                                 # the SOCKS side answers on its own address
-        with self.assertRaises(ConnectionRefusedError):
-            socket.create_connection(("127.0.0.1", port), timeout=5)                                   # and the address the Bot API listens on has nothing there
+        # and the address the Bot API listens on has no SOCKS of the relay's. Another process of a busy host may hold that number on 127.0.0.1: a refusal and a stranger that does not
+        # speak SOCKS both pass, and only the relay's own greeting answer (it would be listening on 127.0.0.1 or on every address) fails.
+        try:
+            probe = socket.create_connection(("127.0.0.1", port), timeout=5)
+        except OSError:
+            answer = b""                                                                                  # refused, or nobody there
+        else:
+            with probe:
+                probe.settimeout(2)
+                try:
+                    probe.sendall(b"\x05\x01\x00")
+                    answer = probe.recv(2)
+                except OSError:
+                    answer = b""                                                                          # a stranger that does not talk SOCKS
+        self.assertNotEqual(answer, b"\x05\x00")
         self.assertEqual(status_of(served.request("POST", "/bot%s/test/getMe" % fake_token())), 200)    # the Bot API port is still there for the bot
 
     def test_the_default_is_the_loopback_and_never_every_interface(self):

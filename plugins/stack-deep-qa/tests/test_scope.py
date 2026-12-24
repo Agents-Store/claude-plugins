@@ -374,8 +374,18 @@ class Draft(unittest.TestCase):
         for t in s.targets:
             if t.kind not in ("host", "url"):
                 self.assertEqual((t.rate.rps, t.rate.burst), (2.0, 5), t.id)            # an app, a bot or a CLI is not a request target
+        written = scope_yaml.loads(text)["targets"]
+        self.assertEqual({t["kind"] for t in written if "rate" in t}, {"host"})        # L490: the draft names a rate on host targets only; it drafts no url target, and no app, bot or CLI carries the key
+        self.assertEqual({t["kind"] for t in written if "rate" not in t}, {"app", "bot", "cli"})
         head = text.split("version:")[0]
         self.assertIn("raised to 10 a second at most", head)                            # the owner's ceiling, named where the human edits
+
+    def test_a_rate_on_a_url_target_is_accepted_though_the_draft_never_writes_one(self):          # L490: the url half of `scope._RATE_KINDS`
+        text = SCOPE.replace("    match: https://staging.example.test/api\n", "    match: https://staging.example.test/api\n    rate: {rps: 3, burst: 4}\n")
+        s = parse_scope(text, {})
+        self.assertEqual(s.errors, ())
+        (staging,) = [t for t in s.targets if t.id == "staging"]
+        self.assertEqual((staging.kind, staging.rate.rps, staging.rate.burst), ("url", 3.0, 4))
 
     def test_the_draft_with_its_rate_parses_back_and_the_default_stays_2_and_5(self):       # plan 6, T8 (60)
         text = draft_text({"project": "acme-shop", "surfaces": [{"surface": "web", "path": "."}, {"surface": "api", "path": "."}]})

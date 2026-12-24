@@ -279,10 +279,8 @@ class Session(unittest.TestCase):
             with scanrun.session(self.root, RUN, SANDBOX, lock=LOCK, runner=None, tool="dalfox") as live:
                 self.assertEqual((self.root / ".deep-qa/runs" / RUN / "scanner.lock").read_text(), "dalfox 08:07\n")
                 live.code = 0
-        import re
         self.assertRegex(scanrun._clock_hhmm(), r"^\d\d:\d\d$")
         self.assertEqual(scanrun._clock_hhmm(), __import__("time").strftime("%H:%M", __import__("time").gmtime()))
-
 
     def test_a_normal_staging_run_stops_the_proxy_and_removes_no_container(self):
         self.run_session(STAGING, 0)
