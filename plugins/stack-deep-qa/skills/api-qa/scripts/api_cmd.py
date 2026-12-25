@@ -175,6 +175,8 @@ RUNNER = provision.RUNNER            # patchable, as in provision.py: runner(arg
 
 _NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}", re.ASCII)
 _CHECKS_RE = re.compile(r"(?:all|[a-z][a-z0-9_]*(?:,[a-z][a-z0-9_]*)*)", re.ASCII)
+LOGOUT_ROUTES = "(?i)/(log-?out|sign-?out|log_out|sign_out)(/|$)"     # --exclude-path-regex of a role run: Schemathesis 4.34.4 has `--exclude-path-regex` (cli/commands/run/filters.py)
+HEARTBEAT_SECONDS = 60.0                                               # a run that prints nothing says it is alive this often (on standard error)
 _OPERATION_RE = re.compile(r"[A-Z]+ /[^\s]{0,298}", re.ASCII)
 _SPEC_PATH_RE = re.compile(r"/[^\s#]{0,300}", re.ASCII)
 _REQUEST_PATH_RE = re.compile(r"/[A-Za-z0-9._~!$&'()*+,;=:@%/{}-]{0,300}", re.ASCII)
@@ -598,7 +600,8 @@ def _launch(run: _Run, mounts: Sequence[Mount], private: Sequence[Tuple[bytes, s
             for content, dst, suffix in private:
                 private_mounts.append(Mount(stack.enter_context(private_file(content, suffix=suffix)), dst, "ro"))
             argv = build(list(mounts) + private_mounts)
-            code, out, err = RUNNER(argv, env=run.env, cwd=str(run.root), timeout=run.timeout)
+            with _heartbeat(run.tool) if not run.quiet else contextlib.nullcontext():
+                code, out, err = RUNNER(argv, env=run.env, cwd=str(run.root), timeout=run.timeout)
             if live is not None:
                 live.code = code
     except BaseException:
@@ -653,6 +656,27 @@ def _launch(run: _Run, mounts: Sequence[Mount], private: Sequence[Tuple[bytes, s
         _warn("%s failed (exit %d) and wrote no report: %s" % (run.tool, code, mask_text(_first_failing_line(secrets_scrub.scrub(text)))))
         return 4
     return 0
+
+
+@contextlib.contextmanager
+def _heartbeat(tool: str):
+    """While the block runs, `<tool> still running, N s` goes to standard error every `HEARTBEAT_SECONDS`: a Schemathesis or CATS run has no progress option at the
+    pinned version and its output is read when it ends, so a long run would print nothing for minutes. The thread ends with the block, whatever the result."""
+    import threading
+    import time
+    done = threading.Event()
+    started = time.monotonic()
+
+    def beat() -> None:
+        while not done.wait(HEARTBEAT_SECONDS):
+            _warn("%s still running, %d s" % (tool, int(time.monotonic() - started)))
+    thread = threading.Thread(target=beat, name="api-cmd-heartbeat", daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        done.set()
+        thread.join(timeout=5)
 
 
 def _clean_after_failure(run: _Run) -> None:
@@ -840,11 +864,20 @@ def cmd_schemathesis(args: argparse.Namespace, root: Path, environ: Mapping[str,
     operations = list(dict.fromkeys(args.operation or []))
     if any(_OPERATION_RE.fullmatch(o) is None for o in operations):
         raise Stop(2, "--operation is 'METHOD /path', as the candidates name routes")
+    left_out = list(dict.fromkeys(getattr(args, "exclude_operation", None) or []))
+    if any(_OPERATION_RE.fullmatch(o) is None for o in left_out):
+        raise Stop(2, "--exclude-operation is 'METHOD /path', as the candidates name routes")
+    if set(left_out) & set(operations):
+        raise Stop(2, "an operation is named by both --operation and --exclude-operation: %s" % plain_text(sorted(set(left_out) & set(operations))[0], 80))
+    session_routes = bool(roles) and not getattr(args, "keep_session_routes", False)     # a run that holds a session must not log it out half way
+    excluded = left_out + (["default: logout"] if session_routes else [])
     mounts: List[Mount] = []
     drafted = False
     if args.spec is not None:
         spec = _file_arg(root, args.spec, "--spec", MAX_SPEC_BYTES)
         drafted = is_drafted(spec)
+        if drafted and "stateful" in phases:
+            raise Stop(2, "stateful testing needs OpenAPI links, which a drafted skeleton does not have: drop stateful from --phases, or give a spec that declares links")
         name = _container_name(spec, "--spec")
         mounts.append(Mount(spec, "%s/%s" % (SPEC_DIR, name), "ro"))
         location, where = "%s/%s" % (SPEC_DIR, name), {"spec": _relative(root, spec)}
@@ -878,6 +911,10 @@ def cmd_schemathesis(args: argparse.Namespace, root: Path, environ: Mapping[str,
             arguments += [flag, str(value)]
     for operation in operations:
         arguments += ["--include-name", operation]
+    for operation in left_out:
+        arguments += ["--exclude-name", operation]
+    if session_routes:
+        arguments += ["--exclude-path-regex", LOGOUT_ROUTES]
     arguments += proxy_arguments
 
     def build(all_mounts: Sequence[Mount], network: str) -> List[str]:
@@ -888,9 +925,14 @@ def cmd_schemathesis(args: argparse.Namespace, root: Path, environ: Mapping[str,
     if not dry:
         _need_image(root, SCHEMATHESIS_TOOL, lock, environ)
         kind = {"spec_kind": SPEC_KIND_DRAFTED} if drafted else {}
+        if excluded:
+            kind["excluded"] = excluded
+        if session_routes:
+            _warn("logout and sign-out routes are excluded from this run, so the role's session survives it (--keep-session-routes tests them; "
+                  "--exclude-operation 'METHOD /path' leaves out a route of your own)")
         _write_invocation(folder, SCHEMATHESIS_TOOL, **aim.names, **where, role=args.role, peers=peers, **kind)
         _record_document(spec if args.spec is not None else None, folder, args.run)
-    return _dispatch(_Run(root, args, SCHEMATHESIS_TOOL, folder, _guard_env(environ), SCAN_TIMEOUT, _schemathesis_summary(args, drafted)),
+    return _dispatch(_Run(root, args, SCHEMATHESIS_TOOL, folder, _guard_env(environ), SCAN_TIMEOUT, _schemathesis_summary(args, drafted, excluded)),
                      mounts, private, build, aim.route, lock)
 
 
@@ -937,16 +979,19 @@ def _yaml_as_json(spec: Path, run: Optional[str]) -> Optional[bytes]:
         return None
 
 
-def _schemathesis_summary(args: argparse.Namespace, drafted: bool = False):
+def _schemathesis_summary(args: argparse.Namespace, drafted: bool = False, excluded: Sequence[str] = ()):
     """The tally a Schemathesis run prints when it ends (`answers` and `coverage`, read from the NDJSON of its own folder), so the
     share of 429 is in the result and not only in `run.log`. A seeded run is a replay, and it also prints `verdict`,
     `counts_as_attempt` and `failure_recorded` (`api_results.replay_verdict`): a replay that was mostly answered 429 is
     `inconclusive: rate limited` and no attempt, never a "not reproduced". A run of a drafted skeleton (`drafted`) also prints
-    `"spec": "drafted"`, whether or not the run recorded an answer: it checked no response against a schema."""
+    `"spec": "drafted"`, whether or not the run recorded an answer: it checked no response against a schema. A run that left routes out
+    (`--exclude-operation`, the default logout routes of a role run) prints `excluded`, the list `invocation.json` records."""
     def summary(folder: Path) -> Dict[str, object]:
         import api_results                          # imported here: api_results imports this module for the Hurl gate
         found = api_results.answer_tally(folder)
         label: Dict[str, object] = {"spec": SPEC_KIND_DRAFTED} if drafted else {}
+        if excluded:
+            label["excluded"] = list(excluded)
         if found is None:
             return label
         out: Dict[str, object] = {**label, "answers": found["answers"], "coverage": found["coverage"]}
@@ -1464,6 +1509,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-examples", type=int, metavar="N")
     p.add_argument("--seed", type=int, metavar="N")
     p.add_argument("--operation", action="append", metavar="NAME", help="'METHOD /path'; repeat for several")
+    p.add_argument("--exclude-operation", action="append", metavar="NAME", help="'METHOD /path' to leave out (Schemathesis --exclude-name); repeat for several")
+    p.add_argument("--keep-session-routes", action="store_true", help="with --role or --peers, test logout and sign-out routes too (by default they are left out, "
+                   "so the session survives the run)")
     p.add_argument("--dry-run", action="store_true", help="print the guard command as JSON and create nothing")
 
     p = command("cats", "CATS contract fuzzing against the sandbox or a staging host", cmd_cats)

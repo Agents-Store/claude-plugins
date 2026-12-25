@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import stat
 import tempfile
 import time
@@ -1489,6 +1490,114 @@ class Api(ApiBase):
         self.assertEqual((rc, sys.stderr.getvalue()), (0, ""))
         rc, out = self.main("hurl", "--run", RUN, "--target", BASE, "--file", "ok.hurl", "--dry-run")                  # an ordinary flow never warns
         self.assertEqual((rc, sys.stderr.getvalue()), (0, ""))
+
+    # ---- plan 6 fix lane api: Schemathesis filters, phases and a long run (R3, R4, A2)
+    LOGOUT_REGEX = "(?i)/(log-?out|sign-?out|log_out|sign_out)(/|$)"
+
+    def test_exclude_operation_is_passed_as_exclude_name(self):                          # R3
+        argv = self.dry(*self.st("--exclude-operation", "POST /notes/{id}/export", "--exclude-operation", "DELETE /notes/{id}"))
+        tail = argv[argv.index("--") + 1:]
+        names = [tail[i + 1] for i, w in enumerate(tail) if w == "--exclude-name"]
+        self.assertEqual(names, ["POST /notes/{id}/export", "DELETE /notes/{id}"])
+        self.assertNotIn("--exclude-path-regex", tail)                                     # no role: no session route to keep out of the way
+
+    def test_a_role_run_excludes_logout_routes_by_default(self):                         # R3
+        for extra in (("--role", "alice"), ("--peers", "alice,bob")):
+            with self.subTest(extra):
+                tail = self.dry(*self.st(*extra))
+                tail = tail[tail.index("--") + 1:]
+                self.assertEqual(tail[tail.index("--exclude-path-regex") + 1], self.LOGOUT_REGEX)
+        tail = self.dry(*self.st())
+        self.assertNotIn("--exclude-path-regex", tail)
+        tail = self.dry(*self.st("--role", "alice", "--keep-session-routes"))
+        self.assertNotIn("--exclude-path-regex", tail)
+
+    def test_the_default_logout_exclusion_is_said_once_and_printed_and_recorded(self):        # R3
+        rc, printed, err = self.run_writing(None, "--role", "alice")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(err.count("logout and sign-out routes are excluded"), 1, err)
+        self.assertIn("--keep-session-routes", err)
+        self.assertEqual(printed["excluded"], ["default: logout"])
+        self.assertEqual(self.invocation_of()["excluded"], ["default: logout"])
+        rc, printed, err = self.run_writing(None, "--role", "alice", "--keep-session-routes")
+        self.assertNotIn("logout", err)
+        self.assertNotIn("excluded", printed)
+
+    def test_the_invocation_records_the_exclusions(self):                                # R3
+        rc, printed, err = self.run_writing(None, "--role", "alice", "--exclude-operation", "POST /notes/{id}/export")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.invocation_of()["excluded"], ["POST /notes/{id}/export", "default: logout"])
+        self.assertEqual(printed["excluded"], ["POST /notes/{id}/export", "default: logout"])
+        rc, printed, err = self.run_writing(None)
+        self.assertNotIn("excluded", self.invocation_of(2))                                # nothing excluded: nothing recorded
+
+    def test_a_bad_exclude_operation_is_exit_2(self):                                    # R3
+        for bad in ("notes", "get /notes", "GET notes", "GET  /a b"):
+            with self.subTest(bad):
+                rc, out = self.main(*self.st("--exclude-operation", bad, "--dry-run"))
+                self.assertEqual(rc, 2, bad)
+                self.assertIn("--exclude-operation is 'METHOD /path'", sys.stderr.getvalue())
+        rc, out = self.main(*self.st("--operation", "GET /notes", "--exclude-operation", "GET /notes", "--dry-run"))
+        self.assertEqual(rc, 2)                                                           # the same operation cannot be kept and left out
+
+    def test_stateful_on_a_drafted_skeleton_is_refused_early(self):                      # R4
+        name = self.write_draft()
+        for dry in (False, True):
+            sys.stderr.seek(0)
+            sys.stderr.truncate()
+            before = list(self.seen)
+            rc, out = self.main(*self.st("--phases", "examples,stateful", "--spec", name) if False else
+                                ("schemathesis", "--run", RUN, "--service", "web", "--port", "3000", "--spec", name, "--phases", "examples,stateful"),
+                                *(("--dry-run",) if dry else ()))
+            self.assertEqual(rc, 2)
+            self.assertIn("stateful testing needs OpenAPI links, which a drafted skeleton does not have: drop stateful from --phases, or give a spec that declares links",
+                          sys.stderr.getvalue())
+            self.assertEqual(self.seen, before)                                           # no container, no image check
+        self.assertEqual(sorted(p.name for p in self.run_dir.glob("api/schemathesis/*")), [])    # not even a numbered folder
+
+    def test_stateful_on_a_real_spec_still_runs(self):                                   # R4
+        tail = self.dry(*self.st("--phases", "examples,stateful"))
+        tail = tail[tail.index("--") + 1:]
+        self.assertEqual(tail[tail.index("--phases") + 1], "examples,stateful")
+        name = self.write_draft()
+        rc, out = self.main("schemathesis", "--run", RUN, "--service", "web", "--port", "3000", "--spec", name, "--phases", "examples,fuzzing", "--dry-run")
+        self.assertEqual(rc, 0, sys.stderr.getvalue())                                    # a drafted skeleton without stateful runs as before
+
+    def test_a_long_run_says_it_is_still_running(self):                                  # A2
+        def slow(argv, **kw):
+            if argv[:3] == ["docker", "image", "inspect"] or "--" not in argv:
+                return 0, "", ""
+            time.sleep(0.45)
+            return 0, "", ""
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(api_cmd, "RUNNER", slow), mock.patch.object(api_cmd, "HEARTBEAT_SECONDS", 0.1), \
+                mock.patch("sys.stdout", out), mock.patch("sys.stderr", err), mock.patch.dict(os.environ, TOKENS):
+            rc = api_cmd.main(["--root", str(self.root), *self.st()])
+        self.assertEqual(rc, 0, err.getvalue())
+        beats = re.findall(r"schemathesis still running, (\d+) s", err.getvalue())
+        self.assertGreaterEqual(len(beats), 2, err.getvalue())
+        self.assertEqual(json.loads(out.getvalue().strip().splitlines()[-1])["exit"], 0)
+
+    def test_a_short_run_prints_no_heartbeat_and_the_thread_ends(self):                   # A2
+        import threading
+        before = threading.active_count()
+        rc, printed, err = self.run_writing(None)
+        self.assertNotIn("still running", err)
+        self.assertEqual(threading.active_count(), before)
+
+    def test_the_heartbeat_ends_when_the_runner_raises(self):                            # A2
+        import threading
+        before = threading.active_count()
+
+        def boom(argv, **kw):
+            if argv[:3] == ["docker", "image", "inspect"] or "--" not in argv:
+                return 0, "", ""
+            raise RuntimeError("cut")
+        with mock.patch.object(api_cmd, "RUNNER", boom), mock.patch.object(api_cmd, "HEARTBEAT_SECONDS", 0.05), \
+                mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO()), mock.patch.dict(os.environ, TOKENS):
+            with self.assertRaises(RuntimeError):
+                api_cmd.main(["--root", str(self.root), *self.st()])
+        self.assertEqual(threading.active_count(), before)
 
     def test_every_command_runs_through_the_guard(self):
         for args in (("schemathesis", "--run", RUN, "--service", "web", "--port", "3000", "--spec", "openapi.json"),
