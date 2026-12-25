@@ -286,6 +286,19 @@ class Conformance(Base):
         for text in ("port 14290", "tools[0].inputSchema.type must be object", "", "Invalid result: ECONNRESET in a description"):
             self.assertIsNone(mcp_results.transient(check("x", "FAILURE", text)), text)
 
+    def test_the_printed_tally_reads_the_importers_own_stream(self):                                   # mobile-mcp-cli-telegram-I1
+        failed = lambda *a, **k: check(*a[:1], "FAILURE", *a[1:], **k)         # noqa: E731
+        scenarios = [("tools-list", [failed("wire-schema-harness-error", "x"), failed("wire-schema-valid", "bad"), failed("tools-list", "bad")]),
+                     ("prompts-list", [failed("prompts-list", "bad"), failed("x", "no", details={"statusCode": 429}), failed("y", "Failed: connect ECONNREFUSED")])]
+        self.assertEqual(mcp_results.tally(scenarios, bridged=False), {"scored_failures": 1, "informational_failures": 0, "harness_errors": 1, "rate_limited": 1, "transport_errors": 1})
+        self.assertEqual([(s, o) for s, _c, o in mcp_results.scored_checks(scenarios, bridged=False)],
+                         [("tools-list", "harness_error"), ("prompts-list", "fail"), ("prompts-list", "rate_limited"), ("prompts-list", "transport_error")])
+        refused = [("initialize", [failed("initialize", "HTTP 401 Unauthorized")]), ("tools-list", [failed("wire-schema-valid", "bad")])]
+        self.assertEqual(list(mcp_results.scored_checks(refused, bridged=False)), [])
+        self.assertEqual(sum(mcp_results.tally(refused, bridged=False).values()), 0)
+        mismatch = [("tools-list", [failed("wire-schema-valid", "UnsupportedProtocolVersion -32022")])]
+        self.assertEqual(sum(mcp_results.tally(mismatch, bridged=False).values()), 0)               # a run the importer does not score counts nothing
+
     def test_a_run_whose_era_the_tool_cannot_score_is_not_scored_and_has_no_candidates(self):
         every = "UnsupportedProtocolVersion -32022: supported 2025-11-25"
         self.conformance(1, "2026-07-28", {"tools-list": [check("tools-list", "FAILURE", every), check("wire-schema-valid", "FAILURE", every)]})

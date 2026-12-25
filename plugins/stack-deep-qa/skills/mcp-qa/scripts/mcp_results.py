@@ -28,7 +28,7 @@ import argparse
 import os
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
 _HERE = Path(__file__).resolve().parent
 for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
@@ -215,22 +215,43 @@ def transient(check: Mapping[str, Any]) -> Optional[str]:
     return None
 
 
+def scored_checks(scenarios: Sequence[Tuple[str, Sequence[Mapping[str, Any]]]], *, bridged: bool) -> Iterator[Tuple[str, Optional[Mapping[str, Any]], str]]:
+    """What the importer scores from the scenarios of ONE conformance run, as `(scenario, check, outcome)`; `tally` reads the same stream, so the printed summary and the importer cannot drift.
+    `outcome` is a `classify_check` word, or `rate_limited` / `transport_error` for a failing check `transient` names (counted apart, never a candidate). The rules, in the importer's order:
+    nothing at all when every failing check carries the unsupported-version error (`era_mismatch`) or when the lifecycle check was refused with 401 (every other failure is its consequence);
+    a scenario whose `wire-schema-harness-error` check failed is ONE `harness_error` with `check` None, and its other checks are not read; a failing check `unauthorized` flags is left out."""
+    failing = [c for _scenario, checks in scenarios for c in checks if isinstance(c, Mapping) and _str(c.get("status")).upper() == FAILURE]
+    if era_mismatch(failing) or any(_lifecycle(c) for c in failing if unauthorized(c)):
+        return
+    for scenario, checks in scenarios:
+        checks = [c for c in checks if isinstance(c, Mapping)]
+        if any(c.get("id") == HARNESS_CHECK and _str(c.get("status")).upper() == FAILURE for c in checks):
+            yield scenario, None, "harness_error"
+            continue
+        for check in checks:
+            failed = _str(check.get("status")).upper() == FAILURE
+            if failed and unauthorized(check):
+                continue                                           # never a candidate, of any oracle, and not a failure that was scored
+            kind = transient(check) if failed else None
+            if kind is not None:
+                yield scenario, check, kind
+                continue
+            yield scenario, check, classify_check(scenario, check, bridged=bridged)
+
+
 def tally(scenarios: Sequence[Tuple[str, Sequence[Mapping[str, Any]]]], *, bridged: bool) -> Dict[str, int]:
     """The failing checks of a conformance run by what they are, for the command's summary: `scored_failures` (class `fail`: the ones that can become candidates), `informational_failures` (failing checks
-    classed `not_applicable` or `skipped_bridge`: bound to the suite's own reference server, or not crossing the bridge), `harness_errors` (the suite's own wire check failed), and `rate_limited` and
-    `transport_errors` (`transient`: neither a failure of the server's wire nor scored). A check `unauthorized` flags is left out, as the importer leaves it."""
+    classed `not_applicable` or `skipped_bridge`: bound to the suite's own reference server, or not crossing the bridge), `harness_errors` (one per scenario whose wire check of the suite itself failed),
+    and `rate_limited` and `transport_errors` (`transient`: neither a failure of the server's wire nor scored). It reads `scored_checks`, the importer's own stream: a run the importer does not score
+    (an era mismatch, a 401 on the lifecycle) counts nothing, and a check the importer skips is not counted."""
     counts = {"scored_failures": 0, "informational_failures": 0, "harness_errors": 0, "rate_limited": 0, "transport_errors": 0}
-    for scenario, checks in scenarios:
-        for check in checks:
-            if not isinstance(check, Mapping) or _str(check.get("status")).upper() != FAILURE or unauthorized(check):
-                continue
-            outcome = classify_check(scenario, check, bridged=bridged)
-            kind = transient(check) if outcome != "harness_error" else None
-            if kind is not None:
-                counts["rate_limited" if kind == "rate_limited" else "transport_errors"] += 1
-            elif outcome == "harness_error":
-                counts["harness_errors"] += 1
-            elif outcome == "fail":
+    for _scenario, check, outcome in scored_checks(scenarios, bridged=bridged):
+        if outcome == "harness_error":
+            counts["harness_errors"] += 1
+        elif outcome in TRANSIENT_KINDS:
+            counts["rate_limited" if outcome == "rate_limited" else "transport_errors"] += 1
+        elif check is not None and _str(check.get("status")).upper() == FAILURE:
+            if outcome == "fail":
                 counts["scored_failures"] += 1
             elif outcome in ("not_applicable", "skipped_bridge"):
                 counts["informational_failures"] += 1
@@ -437,30 +458,24 @@ class _Collector:
                 why = "the endpoint answered 401 (unauthorized) to %d check%s of the run" % (len(denied), "" if len(denied) == 1 else "s")
                 self.failed("conformance/%s" % run.name, why, "run it again with --role NAME")
                 self.not_scored.append({"source": "conformance/%s" % run.name, "why": why, "hint": "run it again with --role NAME", "checks": len(denied)})
-                if any(_lifecycle(c) for c in denied):             # the lifecycle itself was refused: every other failure of the run is its consequence
-                    continue
+                # a refused lifecycle makes every other failure of the run its consequence: `scored_checks` yields nothing then, as the printed summary does
             seen = dict(self.transient)
-            for scenario, checks in gathered:
-                if any(c.get("id") == HARNESS_CHECK and _str(c.get("status")).upper() == FAILURE for c in checks):
+            for scenario, check, outcome in scored_checks(gathered, bridged=bridged):
+                if check is None:                                  # the suite's own wire check failed in this scenario: one harness error, nothing of it scored
                     self.scored["harness_error"] += 1
                     self.failed("conformance/%s/%s" % (run.name, scenario), "the suite's own wire check failed in %s" % scenario, "run the scenario again; do not score it")
                     continue
-                for check in checks:
-                    if _str(check.get("status")).upper() == FAILURE and unauthorized(check):
-                        continue                                   # never a candidate, of any oracle, and not a failure that was scored
-                    if _str(check.get("status")).upper() == FAILURE and transient(check) is not None:
-                        self.transient[transient(check) or ""] += 1  # a 429 or a connection that failed measured the load or the network, not the wire: counted apart, never a candidate
-                        continue
-                    outcome = classify_check(scenario, check, bridged=bridged)
-                    self.scored[outcome] += 1
-                    if outcome == "unknown":
-                        self.note("a check of %s with a status this importer does not know was not scored: %s" % (scenario, _clip(check.get("status"), 40)))
-                    if outcome in ("not_applicable", "skipped_bridge") and _str(check.get("status")).upper() == FAILURE:
-                        reason = ("bound to the suite's reference server" if outcome == "not_applicable" else
-                                  "the HTTP layer is the bridge's" if scenario in HTTP_LAYER_SCENARIOS else "does not cross the bridge")
-                        self.set_aside[(scenario, reason)] = self.set_aside.get((scenario, reason), 0) + 1
-                    if outcome != "fail":
-                        continue
+                if outcome in TRANSIENT_KINDS:
+                    self.transient[outcome] += 1                   # a 429 or a connection that failed measured the load or the network, not the wire: counted apart, never a candidate
+                    continue
+                self.scored[outcome] += 1
+                if outcome == "unknown":
+                    self.note("a check of %s with a status this importer does not know was not scored: %s" % (scenario, _clip(check.get("status"), 40)))
+                if outcome in ("not_applicable", "skipped_bridge") and _str(check.get("status")).upper() == FAILURE:
+                    reason = ("bound to the suite's reference server" if outcome == "not_applicable" else
+                              "the HTTP layer is the bridge's" if scenario in HTTP_LAYER_SCENARIOS else "does not cross the bridge")
+                    self.set_aside[(scenario, reason)] = self.set_aside.get((scenario, reason), 0) + 1
+                if outcome == "fail":
                     self.conformance_candidate(run.name, scenario, check, requirements, era)
             for kind, label in (("rate_limited", "answered 429 (too many requests)"), ("transport_error", "got no answer (a connection that was refused, reset or timed out)")):
                 count = self.transient[kind] - seen[kind]

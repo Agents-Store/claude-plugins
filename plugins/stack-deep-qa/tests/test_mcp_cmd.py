@@ -1072,6 +1072,56 @@ class Conformance(Base):
         again = self.last_json()
         self.assertEqual((again["scored_failures"], again["informational_failures"]), (1, 4))
 
+    def summary_and_import(self, scenarios):
+        """Run the conformance command over `scenarios`: the printed summary, and what the importer scores from the same folder."""
+        self.fake.conformance = (1, "", "")
+        with self.suite_with(scenarios):
+            self.assertEqual(self.main("conformance", "--run", RUN, "--requirements", "2026-07-28"), 0, self.err.getvalue())
+        return self.last_json(), mcp_results.candidates(self.run_dir / "mcp", run_dir=self.run_dir)
+
+    @staticmethod
+    def failing(check_id, message="demo failure", **more):
+        return {"id": check_id, "name": check_id, "description": "demo", "status": "FAILURE", "errorMessage": message, **more}
+
+    def test_a_scenario_with_a_failing_harness_check_counts_one_harness_error_and_no_scored_failure(self):         # mobile-mcp-cli-telegram-I1
+        bad = self.failing
+        self.endpoint("http")
+        summary, result = self.summary_and_import({"tools-list": [bad("wire-schema-harness-error"), bad("wire-schema-valid"), bad("tools-list")],
+                                                   "prompts-list": [bad("prompts-list", "prompts[0].name must be a string")]})
+        self.assertEqual((summary["scored_failures"], summary["harness_errors"]), (1, 1))                  # the harness scenario's other checks are never scored
+        self.assertEqual((result["scored"]["fail"], result["scored"]["harness_error"]), (1, 1))             # and the importer agrees
+        self.assertEqual([c["route"] for c in result["candidates"]], ["prompts-list"])
+
+    def test_a_scenario_with_only_a_harness_failure_and_a_wire_failure_scores_nothing(self):                    # mobile-mcp-cli-telegram-I1, the reproduced case
+        summary, result = self.summary_and_import({"tools-list": [self.failing("wire-schema-harness-error"), self.failing("wire-schema-valid")]})
+        self.assertEqual((summary["scored_failures"], summary["harness_errors"]), (0, 1))
+        self.assertEqual(result["candidates"], [])
+
+    def test_a_run_whose_lifecycle_got_401_scores_nothing_and_the_summary_says_so(self):                      # mobile-mcp-cli-telegram-I1
+        bad = self.failing
+        self.endpoint("http")
+        summary, result = self.summary_and_import({"initialize": [bad("initialize", "HTTP 401 Unauthorized")], "tools-list": [bad("wire-schema-valid"), bad("tools-list")],
+                                                   "prompts-list": [bad("prompts-list")]})
+        self.assertEqual((summary["scored_failures"], summary["informational_failures"], summary["harness_errors"]), (0, 0, 0))
+        self.assertEqual((summary["rate_limited"], summary["transport_errors"]), (0, 0))
+        self.assertEqual(result["candidates"], [])
+        self.assertEqual(result["scored"]["fail"], 0)
+
+    def test_a_401_that_is_not_the_lifecycle_drops_only_that_check_from_the_summary(self):                     # mobile-mcp-cli-telegram-I1
+        bad = self.failing
+        summary, result = self.summary_and_import({"tools-list": [bad("wire-schema-valid", "rejected", details={"statusCode": 401})], "prompts-list": [bad("prompts-list", "bad")]})
+        self.assertEqual(summary["scored_failures"], 1)
+        self.assertEqual(result["scored"]["fail"], 1)
+
+    def test_the_summary_prints_the_rate_limited_and_transport_counts_the_importer_keeps_apart(self):           # the deferred command-level assertion
+        bad = self.failing
+        summary, result = self.summary_and_import({"tools-list": [bad("tools-list", "rate limited", details={"statusCode": 429}), bad("wire-schema-valid", "Too Many Requests")],
+                                                   "resources-list": [bad("resources-list", "Failed: connect ECONNREFUSED 127.0.0.1")],
+                                                   "prompts-list": [bad("prompts-list", "prompts[0].name must be a string")]})
+        self.assertEqual((summary["scored_failures"], summary["rate_limited"], summary["transport_errors"], summary["harness_errors"]), (1, 2, 1, 0))
+        self.assertEqual(result["transient"], {"rate_limited": summary["rate_limited"], "transport_error": summary["transport_errors"]})
+        self.assertEqual(result["scored"]["fail"], summary["scored_failures"])
+
     def test_a_timed_out_or_crashed_suite_container_is_removed_by_its_label(self):
         for how in ("timeout", "raise"):
             self.fake.calls.clear()
