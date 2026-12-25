@@ -378,13 +378,13 @@ class Codify(unittest.TestCase):
         self.assertNotIn(DEMO_JWT, self.err + self.out)
         git(self.root, "worktree", "remove", "--force", str(self.root / ".deep-qa/codify" / RUN))
         git(self.root, "branch", "-q", "-D", "deep-qa/" + RUN)
-        self.hurl_copy.write_text("GET {{base_url}}/o\nAuthorization: Bearer %s\nHTTP 200\n" % DEMO_HEX)
+        self.hurl_copy.write_text("GET {{base_url}}/o\nAuthorization: Bearer %s\nHTTP 200\n" % DEMO_MIXED)
         spec.write_text(SPEC + "const t = { token: '%s' };\n" % DEMO_ISSUED)
         spec_note(self.root, self.run_dir)
         self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4)                                 # nothing is left: the message names the files and no value
         self.assertFalse(self.branch_exists())
         self.assertIn("specs/checkout.spec.ts", self.err)
-        for value in (DEMO_HEX, DEMO_ISSUED, DEMO_JWT):
+        for value in (DEMO_MIXED, DEMO_ISSUED, DEMO_JWT):
             self.assertNotIn(value, self.err + self.out)
 
     def test_codify_cli_runs_inside_secrets_scrub_active(self):                      # plan 4 task 1 (A4)
@@ -430,11 +430,11 @@ class Codify(unittest.TestCase):
         self.assertIn("tests/hurl/deep-qa/orders.hurl", self.committed())
         git(self.root, "worktree", "remove", "--force", str(self.root / ".deep-qa/codify" / RUN))
         git(self.root, "branch", "-q", "-D", "deep-qa/" + RUN)
-        flow.write_text("GET {{base_url}}/orders\nAuthorization: Bearer {{token}}-literal-part\nHTTP 200\n")
+        flow.write_text("GET {{base_url}}/orders\nAuthorization: Bearer {{token}}%s\nHTTP 200\n" % DEMO_MIXED)
         self.assertEqual([r["file"] for r in codify.plan(self.root, RUN)["refused"]], ["tests/hurl/deep-qa/orders.hurl"])
         self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, self.err)                       # that file stays out, the spec goes
         self.assertNotIn("tests/hurl/deep-qa/orders.hurl", self.committed())
-        self.assertNotIn("literal-part", self.err + self.out)
+        self.assertNotIn(DEMO_MIXED, self.err + self.out)
 
     def set_spec(self, spec):
         document = json.loads((self.run_dir / "flows.json").read_text())
@@ -604,7 +604,7 @@ class Codify(unittest.TestCase):
         self.assertEqual(codify.plan(self.root, RUN)["hurl"]["notes"], [])
 
     def test_a_copy_with_a_secret_is_refused_as_a_flows_file_is(self):
-        self.ran(2, "orders.hurl", "GET {{base_url}}/orders\nAuthorization: Bearer {{token}}-literal-part\nHTTP 200\n", True)
+        self.ran(2, "orders.hurl", "GET {{base_url}}/orders\nAuthorization: Bearer {{token}}%s\nHTTP 200\n" % DEMO_MIXED, True)
         self.assertEqual([(r["file"], "looks like a secret" in r["reason"]) for r in codify.plan(self.root, RUN)["refused"]], [("tests/hurl/deep-qa/orders.hurl", True)])
         self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, self.err)
         self.assertNotIn("tests/hurl/deep-qa/orders.hurl", self.committed())
@@ -1930,7 +1930,7 @@ class Maestro(unittest.TestCase):
         self.assertEqual(masking.mask_text_keep_refs(text), text)
         git(self.root, "worktree", "remove", "--force", str(self.root / ".deep-qa/codify" / RUN))
         git(self.root, "branch", "-q", "-D", "deep-qa/" + RUN)
-        for literal in ("- inputText: %s\n" % SECRET_VALUE, "- inputText: 'Authorization: Bearer example-not-a-token'\n", "- inputText: alice-demo-user-name\n"):
+        for literal in ("- inputText: %s\n" % SECRET_VALUE, "- inputText: 'Authorization: Bearer %s'\n" % DEMO_MIXED, "- inputText: alice-demo-user-name\n"):
             self.flow_file("login", LOGIN + literal, self.docs["login.yaml"])
             self.keep(1)                                                         # the run ran this very file
             plan = codify.plan(self.root, RUN)
@@ -1940,7 +1940,7 @@ class Maestro(unittest.TestCase):
             self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, (literal, self.err))      # the flow with the literal is left out, the others are written
             self.assertEqual(without_companions(sorted(git(self.root, "show", "--name-only", "--format=", "deep-qa/" + RUN).split())), [".maestro/deep-qa/checkout.yaml", ".maestro/deep-qa/helpers/enter.yaml"], literal)
             self.assertNotIn(SECRET_VALUE, self.err + self.out)
-            self.assertNotIn("example-not-a-token", self.err + self.out)
+            self.assertNotIn(DEMO_MIXED, self.err + self.out)
             git(self.root, "worktree", "remove", "--force", str(self.root / ".deep-qa/codify" / RUN))
             git(self.root, "branch", "-q", "-D", "deep-qa/" + RUN)
 
@@ -3138,26 +3138,28 @@ class RefusedFiles(unittest.TestCase):
                 self.assertIn("looks like a secret", why)
 
     def test_a_literal_credential_in_a_hurl_or_yaml_data_position_is_refused_and_a_reference_is_not(self):
-        for text in ("GET {{base_url}}/orders\nAuthorization: Bearer %s\nHTTP 200\n" % DEMO_HEX,
-                     "GET {{base_url}}/orders\nAuthorization: Bearer {{token}}-literal-part\nHTTP 200\n",
-                     "GET {{base_url}}/orders\nCookie: sid=%s\nHTTP 200\n" % DEMO_ISSUED,
-                     "GET {{base_url}}/orders?token=%s\nHTTP 200\n" % DEMO_ISSUED,
-                     "POST {{base_url}}/login\n{ \"user\": \"a\", \"password\": \"%s\" }\nHTTP 200\n" % DEMO_ISSUED,
-                     "POST {{base_url}}/login\n[FormParams]\npassword: %s\nHTTP 200\n" % DEMO_ISSUED,
-                     "GET {{base_url}}/x\n[BasicAuth]\nalice: %s\nHTTP 200\n" % DEMO_ISSUED,
-                     "GET {{base_url}}/x\nAuthorization: Bearer bad\nHTTP 200\n"):
+        for text in ("GET {{base_url}}/orders\nAuthorization: Bearer %s\nHTTP 200\n" % DEMO_MIXED,
+                     "GET {{base_url}}/orders\nAuthorization: Bearer {{token}}%s\nHTTP 200\n" % DEMO_MIXED,
+                     "GET {{base_url}}/orders\nCookie: sid=%s\nHTTP 200\n" % DEMO_MIXED,
+                     "GET {{base_url}}/orders?token=%s\nHTTP 200\n" % DEMO_MIXED,
+                     "POST {{base_url}}/login\n{ \"user\": \"a\", \"password\": \"%s\" }\nHTTP 200\n" % DEMO_MIXED,
+                     "POST {{base_url}}/login\n[FormParams]\npassword: %s\nHTTP 200\n" % DEMO_MIXED,
+                     "GET {{base_url}}/x\n[BasicAuth]\nalice: %s\nHTTP 200\n" % DEMO_MIXED,
+                     "GET {{base_url}}/x\nAuthorization: Bearer %s\nHTTP 200\n" % DEMO_JWT):
             why = self.refusal("a.hurl", text)
             self.assertIsNotNone(why, text)
-            self.assertNotIn(DEMO_HEX, why)
-            self.assertNotIn(DEMO_ISSUED, why)
+            self.assertNotIn(DEMO_MIXED, why)
+            self.assertNotIn(DEMO_JWT, why)
         for text in ("GET {{base_url}}/orders\nAuthorization: Bearer {{token}}\nHTTP 200\n",
                      "GET {{base_url}}/x?token={{token}}\nCookie: sid={{sid}}\nHTTP 200\n",
                      "POST {{base_url}}/login\n[FormParams]\npassword: {{password}}\nHTTP 200\n[Captures]\ntoken: jsonpath \"$.access_token\"\n[Asserts]\njsonpath \"$.token\" exists\n",
-                     "POST {{base_url}}/login\n{ \"password\": \"{{password}}\", \"remember\": true }\nHTTP 200\n"):
+                     "POST {{base_url}}/login\n{ \"password\": \"{{password}}\", \"remember\": true }\nHTTP 200\n",
+                     "GET {{base_url}}/x\nAuthorization: Bearer bad\nHTTP 200\n",                  # a made-up value is not an issued one
+                     "GET {{base_url}}/orders\nCookie: sid=%s\nHTTP 200\n" % DEMO_ISSUED):
             self.assertIsNone(self.refusal("a.hurl", text), text)
         self.assertIsNone(self.refusal("a.yaml", "- inputText: ${MAESTRO_PASSWORD}\n- tapOn: Sign in\n"))
-        self.assertIsNotNone(self.refusal("a.yaml", "password: %s\n" % DEMO_ISSUED))
-        self.assertIsNotNone(self.refusal("a.yaml", "- inputText: 'Authorization: Bearer example-not-a-token'\n"))
+        self.assertIsNotNone(self.refusal("a.yaml", "password: %s\n" % DEMO_MIXED))
+        self.assertIsNotNone(self.refusal("a.yaml", "- inputText: 'Authorization: Bearer %s'\n" % DEMO_MIXED))
 
     def test_the_reason_names_the_line_and_never_the_value(self):
         why = self.refusal("a.spec.ts", "const a = 1;\nconst b = { token: '%s' };\n" % DEMO_ISSUED)
@@ -3184,7 +3186,7 @@ class RefusedFiles(unittest.TestCase):
         self.assertEqual(sorted(json.loads(d)["path"] for d in generated), [self.BASE + "/specs/profile.spec.ts", "tests/hurl/deep-qa/orders.hurl"])
 
     def test_a_refused_hurl_file_never_stops_the_rest(self):
-        self.put("api/hurl/1/in/orders.hurl", "GET {{base_url}}/orders\nAuthorization: Bearer %s\nHTTP 200\n" % DEMO_HEX)
+        self.put("api/hurl/1/in/orders.hurl", "GET {{base_url}}/orders\nAuthorization: Bearer %s\nHTTP 200\n" % DEMO_MIXED)
         plan = codify.plan(self.root, RUN)
         self.assertEqual([r["file"] for r in plan["refused"]], ["tests/hurl/deep-qa/orders.hurl"])
         self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, self.err)
@@ -3209,13 +3211,13 @@ class RefusedFiles(unittest.TestCase):
     def test_when_every_file_is_refused_write_says_nothing_to_codify_and_names_the_refused_files(self):
         for rel in ("web/project/specs/checkout.spec.ts", "web/project/specs/profile.spec.ts"):
             self.put(rel, "const t = { token: '%s' };\n" % DEMO_ISSUED)
-        self.put("api/hurl/1/in/orders.hurl", "GET {{base_url}}/o\nAuthorization: Bearer %s\nHTTP 200\n" % DEMO_HEX)
+        self.put("api/hurl/1/in/orders.hurl", "GET {{base_url}}/o\nAuthorization: Bearer %s\nHTTP 200\n" % DEMO_MIXED)
         self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4)
         self.assertIn("nothing to codify", self.err)
         self.assertIn("looks like a secret", self.err)
         self.assertIn("tests/hurl/deep-qa/orders.hurl", self.err)
-        self.assertNotIn(DEMO_HEX + DEMO_ISSUED, self.err)
-        for value in (DEMO_HEX, DEMO_ISSUED):
+        self.assertNotIn(DEMO_MIXED + DEMO_ISSUED, self.err)
+        for value in (DEMO_MIXED, DEMO_ISSUED):
             self.assertNotIn(value, self.err + self.out)
         self.assertFalse(git(self.root, "branch", "--list", "deep-qa/" + RUN).strip())
 
@@ -3257,7 +3259,7 @@ class RefusedFiles(unittest.TestCase):
         self.assertNotIn("looks like a secret", self.err)
 
     def test_running_md_names_a_refused_hurl_file_and_a_refused_spec_with_their_reasons(self):
-        self.put("api/hurl/1/in/orders.hurl", "GET {{base_url}}/orders\nAuthorization: Bearer %s\nHTTP 200\n" % DEMO_HEX)
+        self.put("api/hurl/1/in/orders.hurl", "GET {{base_url}}/orders\nAuthorization: Bearer %s\nHTTP 200\n" % DEMO_MIXED)
         self.put("web/project/specs/profile.spec.ts", "import { test } from '../deep-qa-fixture';\nconst t = { token: '%s' };\n" % DEMO_ISSUED)
         plan = codify.plan(self.root, RUN)
         self.assertEqual(sorted(r["file"] for r in plan["refused"]), [self.BASE + "/specs/profile.spec.ts", "tests/hurl/deep-qa/orders.hurl"])
@@ -3272,7 +3274,7 @@ class RefusedFiles(unittest.TestCase):
         self.assertIn("`api`: nothing was generated: `tests/hurl/deep-qa/orders.hurl`: ", section)
         self.assertIn("`web`: some files were left out: `%s/specs/profile.spec.ts`: " % self.BASE, section)
         self.assertNotIn("None:", section)
-        for value in (DEMO_HEX, DEMO_ISSUED):
+        for value in (DEMO_MIXED, DEMO_ISSUED):
             self.assertNotIn(value, text)
 
 
@@ -3747,7 +3749,7 @@ class RunningNames(unittest.TestCase):
                                                                                                 "service": "web", "port": 3000, "role": stem, "cls": "observe"}))
             common.write_login(self.run_dir, stem, {"path": "/api/login", "fields": ["email", "password"], "token_field": "token", "scheme": "Bearer", "service": "api", "port": 8080, "target": None, "flow": None})
             self.add_flow("%s-flow" % stem)                                                                    # passed, but no result of a run proves it: listed as left out
-        self.ran(40, "api_key-leak.hurl", "GET {{base_url}}/x\nX-Auth-Token: %s\nHTTP 200\n" % DEMO_HEX, True)
+        self.ran(40, "api_key-leak.hurl", "GET {{base_url}}/x\nX-Auth-Token: %s\nHTTP 200\n" % DEMO_MIXED, True)
 
     def running(self):
         return git(self.root, "show", "deep-qa/%s:%s" % (RUN, self.RUNNING))
@@ -3778,11 +3780,11 @@ class RunningNames(unittest.TestCase):
 
     def test_a_copied_file_with_a_token_literal_is_still_refused(self):
         self.ran(5, "issued.hurl", "GET {{base_url}}/x\nHTTP 200\n", True)
-        (self.run_dir / "api/hurl/5/in/issued.hurl").write_text("GET {{base_url}}/x\nX-Auth-Token: %s\nHTTP 200\n" % DEMO_HEX)
+        (self.run_dir / "api/hurl/5/in/issued.hurl").write_text("GET {{base_url}}/x\nX-Auth-Token: %s\nHTTP 200\n" % DEMO_MIXED)
         plan = codify.plan(self.root, RUN)
         self.assertEqual([r["file"] for r in plan["refused"]], ["tests/hurl/deep-qa/issued.hurl"])
         self.assertIn("a literal credential in a data position", plan["refused"][0]["reason"])
-        self.assertNotIn(DEMO_HEX, json.dumps(plan))
+        self.assertNotIn(DEMO_MIXED, json.dumps(plan))
 
     def test_a_companion_that_fails_the_check_is_refused_like_a_file_and_the_copied_tests_are_written(self):
         with mock.patch.object(codify, "_running_text", lambda *a, **k: "# Running\n\npassword: hunter2-demo-value\n"):
@@ -3804,3 +3806,92 @@ class RunningNames(unittest.TestCase):
             self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4)
         self.assertIn("nothing to codify", self.err)
         self.assertFalse(self.branch_exists())
+
+
+DEMO_MIXED = "aB3dE5fG7hI9jK1lM3nO5pQ7rS9tU1vW3xY5zA7b"                                           # 40 characters of upper case, lower case and digits
+DEMO_BOT = "987654321:" + "AAH" + "d3m0Qw8Er7Ty6Ui5Op4As3Df2Gh1JkLz"                              # <9 digits>:<35 characters>
+DEMO_AWS = "AK" + "IA" + "QWERTYUIOPASDFGH"                                                        # an AWS access key id shape, built from parts
+
+G2_SHAPES_THAT_ARE_WRITTEN = (                                                                      # the shapes of the pilot's data files that carry no secret, in demo form
+    'POST {{base_url}}/register\nContent-Type: application/json\n{\n  "client_name": "demo-client",\n  "token_endpoint_auth_method": "client_secret_basic",\n  "redirect_uris": ["https://app.example.test/cb"]\n}\nHTTP 201\n',
+    'POST {{base_url}}/merge\n{\n  "__proto__": {"admin": true},\n  "session": {"constructor": {"prototype": {"token": "polluted"}}}\n}\nHTTP 400\n',
+    'POST {{base_url}}/keys\n{\n  "key_name": "My first key",\n  "auth_label": "demo"\n}\nHTTP 201\n',
+    'POST {{base_url}}/token\n[FormParams]\ngrant_type: refresh_token\nrefresh_token: not-a-real-refresh-value\nHTTP 400\n',
+    'POST {{base_url}}/login\n[FormParams]\nemail: demo@example.test\npassword: wrong-password\nHTTP 401\n',
+    'POST {{base_url}}/invite\n{\n  "email": "someone@example.test",\n  "auth_email": "other@example.test"\n}\nHTTP 200\n',
+    'GET {{base_url}}/api/sessions/9f8e7d6c5b4a39281706f5e4d3c2b1a098765432\nHTTP 200\n',
+    'GET {{base_url}}/api/records?session_id=9f8e7d6c5b4a39281706f5e4d3c2b1a098765432\nHTTP 200\n',
+    '# docs: https://auth.example.test/oauth/token?session=abc&key=12345\nGET {{base_url}}/x\nHTTP 200\n',
+    'GET {{base_url}}/api/sessions/1234567\nHTTP 200\n',
+    'POST {{base_url}}/x\n{"token": "<token>", "password": "changeme", "secret": "xxx", "api_key": "test", "auth": "invalid", "cookie": "bad"}\nHTTP 200\n',
+    'POST {{base_url}}/x\n[FormParams]\ntoken: {{token}}\nsecret: ${SECRET}\npassword: {{name}}-literal-part\nHTTP 200\n',
+    'GET {{base_url}}/x\nAuthorization: Bearer bad\nCookie: sid=bad; theme=dark\nHTTP 200\n',
+    'GET {{base_url}}/x\n[BasicAuth]\nalice: wrong-password\nHTTP 401\n',
+    'GET http://user:pass@localhost:8080/x\nHTTP 200\n',
+)
+
+
+class DataPositions(unittest.TestCase):
+    """R2: a data position of a Hurl, YAML or JSON file refuses only an issued-looking literal (a JWT, an issued format, a bot token, a private key, or under a secret-named key a run of 32 or more mixed characters) or a value of the
+    project's secrets; a field name alone never refuses."""
+    setUp = RefusedFiles.setUp
+    refusal = RefusedFiles.refusal
+    put = RefusedFiles.put
+
+    def test_every_g2_shape_in_demo_form_is_written(self):
+        for text in G2_SHAPES_THAT_ARE_WRITTEN:
+            self.assertIsNone(self.refusal("a.hurl", text), text)
+        for text in ('{\n  "token_endpoint_auth_method": "client_secret_basic",\n  "password": "wrong"\n}\n', "password: wrong-password\ntoken: bad\nsession: abc\n"):
+            for name in ("a.json", "a.yaml", "a.yml"):
+                self.assertIsNone(self.refusal(name, text), (name, text))
+
+    def test_the_demo_values_are_what_they_say(self):
+        self.assertEqual((len(DEMO_MIXED), len(DEMO_BOT.split(":")[1]), len(DEMO_BOT.split(":")[0])), (40, 35, 9))
+        self.assertTrue(codify._mixed_run(DEMO_MIXED))
+        self.assertFalse(codify._mixed_run(DEMO_HEX))                                                  # a hex run has no upper case: written, as a record id is
+
+    def test_an_issued_looking_literal_is_refused_by_shape_wherever_its_line_stands(self):
+        for value in (DEMO_JWT, DEMO_BOT, DEMO_AWS, DEMO_PREFIXED[2], DEMO_KEY_BLOCK.splitlines()[0]):
+            for text in ("GET {{base_url}}/x\nAuthorization: Bearer %s\nHTTP 200\n" % value,
+                         "GET {{base_url}}/x\nX-Custom: %s\nHTTP 200\n" % value,
+                         "POST {{base_url}}/x\n{\n  \"note\": \"%s\"\n}\nHTTP 200\n" % value):
+                why = self.refusal("a.hurl", text)
+                self.assertIsNotNone(why, text)
+                self.assertNotIn(value, why)
+                self.assertIn("looks like a secret" if "PRIVATE" not in value else "private key", why)
+            self.assertIsNotNone(self.refusal("a.yaml", "- inputText: %s\n" % value), value)
+
+    def test_a_run_of_mixed_characters_is_refused_under_a_secret_named_key_only(self):
+        for text in ("POST {{base_url}}/x\n{\n  \"api_key\": \"%s\"\n}\nHTTP 200\n" % DEMO_MIXED,
+                     "POST {{base_url}}/x\n[FormParams]\napi_key: %s\nHTTP 200\n" % DEMO_MIXED,
+                     "GET {{base_url}}/x?session=%s\nHTTP 200\n" % DEMO_MIXED,
+                     "GET {{base_url}}/x\nX-Api-Key: %s\nCookie: sid=%s\nHTTP 200\n" % (DEMO_MIXED, DEMO_MIXED),
+                     "GET {{base_url}}/x\n[BasicAuth]\nalice: %s\nHTTP 200\n" % DEMO_MIXED,
+                     "GET {{base_url}}/x\nAuthorization: Bearer %s\nHTTP 200\n" % DEMO_MIXED,
+                     "GET http://user:%s@localhost/x\nHTTP 200\n" % DEMO_MIXED):
+            why = self.refusal("a.hurl", text)
+            self.assertIsNotNone(why, text)
+            self.assertNotIn(DEMO_MIXED, why)
+        for text in ("POST {{base_url}}/x\n{\n  \"title\": \"%s\"\n}\nHTTP 200\n" % DEMO_MIXED,
+                     "GET {{base_url}}/%s\nHTTP 200\n" % DEMO_MIXED,
+                     "POST {{base_url}}/x\n{\n  \"api_key\": \"%s\"\n}\nHTTP 200\n" % DEMO_MIXED[:31]):                    # one character short
+            self.assertIsNone(self.refusal("a.hurl", text), text)
+
+    def test_a_value_of_the_projects_secrets_is_refused_in_a_data_file_whatever_its_shape(self):
+        for text in ("POST {{base_url}}/login\n{\n  \"note\": \"%s\"\n}\nHTTP 200\n" % SECRET_VALUE, "GET {{base_url}}/x\nX-Note: %s\nHTTP 200\n" % SECRET_VALUE):
+            why = self.refusal("a.hurl", text)
+            self.assertIn("secret value of this project", why or "")
+            self.assertNotIn(SECRET_VALUE, why)
+
+    def test_a_plan_writes_the_files_of_the_shapes_and_lists_the_one_with_an_issued_literal(self):
+        for number, text in enumerate(G2_SHAPES_THAT_ARE_WRITTEN):
+            (self.run_dir / "api/hurl" / str(number + 2) / "in").mkdir(parents=True)
+            (self.run_dir / "api/hurl" / str(number + 2) / ("in/g%02d.hurl" % number)).write_text(text)
+            (self.run_dir / "api/hurl" / str(number + 2) / "report.json").write_text(json.dumps([{"filename": "/in/g%02d.hurl" % number, "success": True}]))
+        (self.run_dir / "api/hurl/30/in").mkdir(parents=True)
+        (self.run_dir / "api/hurl/30/in/leak.hurl").write_text("GET {{base_url}}/x\nX-Api-Key: %s\nHTTP 200\n" % DEMO_MIXED)
+        (self.run_dir / "api/hurl/30/report.json").write_text(json.dumps([{"filename": "/in/leak.hurl", "success": True}]))
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual([r["file"] for r in plan["refused"]], ["tests/hurl/deep-qa/leak.hurl"])
+        self.assertEqual(len([f for f in plan["files"] if f["dst"].startswith("tests/hurl/deep-qa/g")]), len(G2_SHAPES_THAT_ARE_WRITTEN))
+        self.assertNotIn(DEMO_MIXED, json.dumps(plan))

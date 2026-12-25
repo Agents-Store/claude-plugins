@@ -1865,9 +1865,9 @@ def _code_hit(text: str) -> Optional[int]:
     return None
 
 
-def _literal_credential(value: str) -> bool:
-    """A value of a data position (a header, a cookie, a query or form value, a JSON or YAML value) that is a literal and not a reference: what is left after a scheme word and the quotes is not empty, not `true`, `false`, `null`
-    or a number, not the start of a nested structure, and not made of `${NAME}` / `{{name}}` references alone."""
+def _literal(value: str) -> Optional[str]:
+    """The literal a value of a data position (a header, a cookie, a query or form value, a JSON or YAML value) holds, or None when it holds none: what is left after the quotes and a scheme word, unless that is empty, `true`,
+    `false`, `null`, a number, the start of a nested structure, or made of `${NAME}` / `{{name}}` references alone."""
     value = value.strip().rstrip(",").strip()
     if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
         value = value[1:-1].strip()
@@ -1877,8 +1877,29 @@ def _literal_credential(value: str) -> bool:
         if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
             value = value[1:-1].strip()
     if not value or value.lower() in _KEPT_WORDS or _NUMBER_RE.fullmatch(value) or _REF_ONLY_RE.fullmatch(value):
-        return False
-    return re.match(_REF, value) is not None or value[0] not in "{[|>&*!"        # a reference with a literal next to it is a literal
+        return None
+    return value if re.match(_REF, value) is not None or value[0] not in "{[|>&*!" else None        # a reference with a literal next to it is a literal
+
+
+_MIXED_RUN_RE = re.compile(r"[A-Za-z0-9+_=-]{32,}")
+
+
+def _issued_format(text: str) -> bool:
+    """Whether `text` holds a credential in a format somebody issued: a JWT, a private-key block, or a vendor format of `secrets_scrub.PRODUCTION_SHAPES` (the one table of them: AWS, GitHub, Slack, Stripe live keys, a Telegram
+    bot token and the rest)."""
+    return _JWT_RE.search(text) is not None or _PRIVATE_KEY_RE.search(text) is not None or secrets_scrub.production_shape(text) is not None
+
+
+def _mixed_run(text: str) -> bool:
+    """Whether `text` holds a run of 32 or more characters of one token alphabet that mixes upper case, lower case and digits: the shape of a random secret, which a person does not type into a test."""
+    return any(re.search(r"[A-Z]", run.group(0)) and re.search(r"[a-z]", run.group(0)) and re.search(r"[0-9]", run.group(0)) for run in _MIXED_RUN_RE.finditer(text))
+
+
+def _issued_in_data(value: str, named: bool) -> bool:
+    """A value of a data position that is an issued credential and not a made-up one. `named`: the value stands after a secret-named key, a `Bearer` or in a section whose every key is a credential, or is the password of a URL. A literal
+    is refused when it holds an issued format (anywhere), or, when `named`, a run of `_mixed_run`; words, placeholders (`bad`, `changeme`, `<token>`), enum values (`client_secret_basic`), references, emails and record ids are written."""
+    literal = _literal(value)
+    return literal is not None and (_issued_format(literal) or (named and _mixed_run(literal)))
 
 
 def _data_pairs(line: str) -> Iterator[Tuple[str, str]]:
@@ -1897,8 +1918,9 @@ def _data_pairs(line: str) -> Iterator[Tuple[str, str]]:
 
 
 def _data_hit(text: str) -> Optional[int]:
-    """The line of the first literal credential of a Hurl, YAML or JSON file: a value after a secret-named key (a header, a cookie, a query or form value, a JSON or YAML key), a `Bearer` token, a value of a `[BasicAuth]` or `[Cookies]` section
-    or the password of a URL, that is not a `${NAME}` / `{{name}}` reference. `[Captures]` and `[Asserts]` hold queries and expectations, which send nothing."""
+    """The line of the first issued credential of a Hurl, YAML or JSON file (`_issued_in_data`): a value after a secret-named key (a header, a cookie, a query or form value, a JSON or YAML key), a `Bearer` token, a value of a
+    `[BasicAuth]` or `[Cookies]` section or the password of a URL, that is not a `${NAME}` / `{{name}}` reference and is a run of a random-looking secret; and an issued format (a JWT, a vendor key, a bot token) on any line. A field name
+    alone never refuses. `[Captures]` and `[Asserts]` hold queries and expectations, which send nothing: only an issued format is looked for there."""
     section = ""
     for number, line in enumerate(text.splitlines(), 1):
         stripped = line.strip()
@@ -1908,25 +1930,27 @@ def _data_hit(text: str) -> Optional[int]:
             continue
         if _ENTRY_RE.match(stripped):
             section = ""
+        if _issued_format(line):
+            return number
         if section in _FREE_SECTIONS:
             continue
         for name, value in _data_pairs(line):
             if section in _ANY_NAME_SECTIONS or SENSITIVE_NAME_RE.search(name):
                 values = [part.split("=", 1)[-1] for part in value.split(";")] if "cookie" in name.lower() and section not in _ANY_NAME_SECTIONS else [value]    # `sid=a; theme=b`: each cookie's value
-                if any(_literal_credential(v) for v in values):
+                if any(_issued_in_data(v, True) for v in values):
                     return number
         for found in _BEARER_RE.finditer(line):
-            if _literal_credential(found.group(1)):
+            if _issued_in_data(found.group(1), True):
                 return number
         for found in _USERINFO_RE.finditer(line):
-            if _literal_credential(found.group(1)):
+            if _issued_in_data(found.group(1), True):
                 return number
     return None
 
 
 def refusal(text: str, name: str, project: Optional[Path] = None) -> Optional[str]:
     """Why a file must not be copied, or None. `name` is its destination (its suffix says which kind of file it is). A file is refused when it holds (a) a value of the project's secrets (`secrets_scrub.holds_value`), (b) a private-key
-    block, (c) in a Hurl, YAML or JSON file, a literal credential in a data position that is not a `${NAME}` / `{{name}}` reference, or (d) in a code file (`.ts`, `.js`, `.py` and their module variants), a quoted literal after a
+    block, (c) in a Hurl, YAML or JSON file, an issued-looking literal (`_issued_in_data`: a JWT, a vendor format of `secrets_scrub.PRODUCTION_SHAPES`, a bot token, or, in a data position after a secret-named key, a `Bearer` or a `[BasicAuth]` or `[Cookies]` value, a run of 32 or more mixed characters; a field name alone never refuses), or (d) in a code file (`.ts`, `.js`, `.py` and their module variants), a quoted literal after a
     secret-named key or `Bearer` that looks issued (`looks_issued`). An identifier, a parameter, a property access, a call, a template literal built from variables and a short or plainly made-up literal of a negative test are written.
     Any other kind of file (a bats file) keeps the log masker's rule: it is refused when `masking.mask_text_keep_refs` would change it. The reason never holds a value."""
     if secrets_scrub.holds_value(text, project):
