@@ -2123,5 +2123,17 @@ class CodifyLaneDocs(unittest.TestCase):                                        
         self.assertEqual((parsed.dir, parsed.mcp_framework, parsed.yes), ("x", "mcp-ts", True))
 
 
+class P5DynDocs(unittest.TestCase):                                            # plan 6 pilot fixes, lane p5dyn
+    def test_the_docs_say_that_hurl_exits_1_when_a_run_failed_with_a_report(self):                 # D1
+        skill = flat(PLUGIN / "skills/api-qa/SKILL.md")
+        self.assertIn("`hurl` exits 1 when Hurl ran and wrote its report and the run failed", skill)
+        self.assertIn("`hurl` that exited non-zero and wrote no report", skill)
+        reference = flat(PLUGIN / "skills/api-qa/references/hurl.md")
+        for needle in ("`hurl` exits **1** when Hurl ran and wrote its report and the run failed", "It exits 0 only when every file passed",
+                       "A run that exited non-zero and wrote no report ends 4"):
+            self.assertIn(needle, reference)
+        self.assertIn("1 `hurl` ran and wrote its", (PLUGIN / "skills/api-qa/scripts/api_cmd.py").read_text(encoding="utf-8"))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -579,7 +579,8 @@ class Api(ApiBase):
         for code in (1, 2, 3, 4):                     # Hurl: 3 = runtime error, 4 = a failed assertion
             for command in (hurl, self.st()):
                 rc, out = self.main(*command, status=code)
-                self.assertEqual((rc, json.loads(out)["exit"]), (0, code), (command[0], code))
+                # Hurl that failed and wrote no report ends 4, with a report 1 (`HurlExit`); either way the tool's own code is printed
+                self.assertEqual((rc, json.loads(out)["exit"]), (4 if command is hurl else 0, code), (command[0], code))
         for command in (hurl, self.st()):
             self.assertEqual(self.main(*command, status=125)[0], 125, command[0])
 
@@ -1677,6 +1678,75 @@ class Api(ApiBase):
                                        "--prefix", "ftp://shop.example.test"]), 2)
         self.assertEqual(api_cmd.main(["--root", str(self.root), "har2openapi", "--run", RUN, "--har",
                                        str(self.root / "none.har"), "--prefix", "https://shop.example.test"]), 2)
+
+
+class HurlExit(ApiBase):
+    """`api_cmd.py hurl` exits 1 when Hurl ran and wrote its report and the run failed (a failed file or entry, or a Hurl exit that is not 0)."""
+
+    ARGS = ("hurl", "--run", RUN, "--target", BASE + "/", "--file", "ok.hurl")
+
+    def report(self, *outcomes, file_success=None):
+        """The runner writes the `report.json` Hurl would: one entry per outcome (True: its assert passed, False: it failed)."""
+        entries = [{"index": i + 1, "line": 1, "calls": [{"request": {"method": "GET", "url": BASE + "/orders/7"}, "response": {"status": 200}}],
+                    "captures": [], "asserts": [{"success": ok, "line": 3}]} for i, ok in enumerate(outcomes)]
+        document = [{"filename": "/in/ok.hurl", "entries": entries}]
+        if file_success is not None:
+            document[0]["success"] = file_success
+
+        def hook(argv):
+            mounts = {w.split(":")[1]: w.split(":")[0] for w in argv if w.endswith((":ro", ":rw")) and w.count(":") == 2}
+            Path(mounts["/out"], "report.json").write_text(json.dumps(document))
+        self.runner_hook = hook
+
+    def run_hurl(self, status):
+        rc, out = self.main(*self.ARGS, status=status)
+        return rc, json.loads(out)
+
+    def test_a_failed_entry_with_a_report_exits_1(self):
+        (self.root / "ok.hurl").write_text((HURL / "ok.hurl").read_text())
+        self.report(True, False, file_success=False)
+        rc, line = self.run_hurl(4)
+        self.assertEqual(rc, 1)
+        self.assertEqual(line["exit"], 4)                  # the printed field is still Hurl's own exit code
+
+    def test_a_report_that_shows_a_failed_entry_exits_1_even_when_hurl_said_0(self):
+        self.report(True, False)
+        self.assertEqual(self.run_hurl(0)[0], 1)
+
+    def test_a_report_that_shows_a_failed_file_exits_1(self):
+        self.report(file_success=False)
+        self.assertEqual(self.run_hurl(0)[0], 1)
+
+    def test_an_all_passed_report_exits_0(self):
+        self.report(True, True, file_success=True)
+        rc, line = self.run_hurl(0)
+        self.assertEqual((rc, line["exit"]), (0, 0))
+
+    def test_a_failed_run_with_no_report_exits_4(self):
+        rc, out = self.main(*self.ARGS, status=4)
+        self.assertEqual(rc, 4)
+
+    def test_a_guard_code_keeps_its_meaning(self):
+        self.report(True, False)
+        for code in (124, 125, 126, 127):
+            self.assertEqual(self.main(*self.ARGS, status=code)[0], code, code)
+
+    def test_a_report_that_cannot_be_read_is_not_a_pass_when_hurl_failed(self):
+        def hook(argv):
+            mounts = {w.split(":")[1]: w.split(":")[0] for w in argv if w.endswith((":ro", ":rw")) and w.count(":") == 2}
+            Path(mounts["/out"], "report.json").write_text("{not json")
+        self.runner_hook = hook
+        self.assertEqual(self.main(*self.ARGS, status=4)[0], 1)
+
+    def test_a_dry_run_still_exits_0(self):
+        self.assertEqual(self.main(*self.ARGS, "--dry-run")[0], 0)
+
+    def test_the_other_engines_keep_their_exit_codes(self):
+        # Schemathesis and CATS: unchanged (CATS maps a failed run with no report to 4, Schemathesis returns the tool's own report-less 0).
+        with mock.patch.object(api_cmd.provision, "release_path", lambda *a, **k: CATS_BIN), \
+                mock.patch.object(api_cmd.provision, "install_dir", lambda *a, **k: CATS_HOME):
+            rc, _out = self.main("cats", "--run", RUN, "--service", "web", "--port", "3000", "--spec", "openapi.json", status=1)
+        self.assertEqual(rc, 4)
 
 
 class Staging(ApiBase):

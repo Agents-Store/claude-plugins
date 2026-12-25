@@ -885,7 +885,7 @@ class _Cells:
                 code = api_cmd.cmd_hurl(args, self.root, self.environ)
             if code in GUARD_CODES:
                 answer["guard"] = code
-            elif code != 0:
+            elif code not in (0, api_cmd.HURL_FAILED, api_cmd.HURL_NO_REPORT):         # Hurl ran: a failed run reads as its response (or none), as it did when those were 0
                 raise Stop(5, "api_cmd.py hurl ended with exit %d" % code)
             else:
                 try:

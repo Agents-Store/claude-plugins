@@ -47,8 +47,10 @@ takes no scanner lock; a dry run takes none either.
 A `--spec` that is a skeleton drafted from the app model (`app_model.py export-openapi`: `x-deep-qa-draft: true` at the top level of a JSON document) is labelled:
 `schemathesis` writes `"spec_kind": "drafted"` into `invocation.json` and prints `"spec": "drafted"`, and every later result says so; `cats` refuses it (exit 4), since it has no response schema.
 
-Exit codes: 0 the tool ran (its own exit code is in the printed JSON), 2 usage, 3 / 4 / 124 / 125 / 126 / 127 the
-guard did not run the tool, 4 also a refused Hurl file, a target with no route, a tool with no proxy option, an installed tool or
+Exit codes: 0 the tool ran (its own exit code is in the printed JSON; for `hurl`: and every file passed), 1 `hurl` ran and wrote its
+report and the run failed (the report shows a failed file or entry, or Hurl exited non-zero: the verdict is in `report.json`, the printed `exit` is Hurl's own code),
+2 usage, 3 / 4 / 124 / 125 / 126 / 127 the
+guard did not run the tool, 4 also a refused Hurl file, a `hurl` run that exited non-zero and wrote no report, a target with no route, a tool with no proxy option, an installed tool or
 sandbox that is missing, a drafted skeleton given to `cats`, a `cats` run that exited non-zero and wrote no report (the message names the
 first failing line of its log), a `login` the app refused or answered with no usable token, 5 bad state.
 """
@@ -160,6 +162,9 @@ CATS_REPORTS = ("Test*.json", "cats-summary-report.json")    # what CATS writes 
 INVOCATION_SCHEMA = "deep-qa/api-invocation@1"
 SCAN_TIMEOUT = 3600.0
 HURL_TIMEOUT = 1800.0
+HURL_REPORTS = ("report.json",)               # what `hurl --test --report-json` writes when it ran
+HURL_FAILED = 1                               # the exit code of `hurl` when it ran, wrote its report and the run failed
+HURL_NO_REPORT = 4                            # ... and when it exited non-zero and wrote no report
 HAR_TIMEOUT = 600.0
 MAX_SPEC_BYTES = 16 * 1024 * 1024
 DRAFT_MARKER = "x-deep-qa-draft"                  # `app_model.py export-openapi` writes it: the document is a skeleton, not the app's contract
@@ -578,7 +583,7 @@ class _Run:
 
     def __init__(self, root: Path, args: argparse.Namespace, tool: str, folder: Path, env: Dict[str, str],
                  timeout: float, summary=None, reports: Sequence[str] = (), harvest=None, quiet: bool = False,
-                 captured=None, result=None) -> None:
+                 captured=None, result=None, judged: bool = False) -> None:
         self.root, self.args, self.tool, self.folder, self.env, self.timeout = root, args, tool, folder, env, timeout
         self.summary = summary          # called with the folder after the scrub: the keys it returns join the printed line
         self.reports = tuple(reports)   # globs of the files the tool writes when it ran: a non-zero exit with none of them is a failed run, not a result
@@ -586,6 +591,7 @@ class _Run:
         self.quiet = quiet              # the caller prints its own result line (`login`), so the run's `{tool, out, exit}` line is not printed
         self.captured = captured        # called with the folder before the scrub: the values the flow captured, which the scrub hides in the tool's own files too
         self.result = result            # called with (folder, exit code, scrubbed log) after the scrub: the keys it returns join the printed line (`api_results.hurl_counts`, the error)
+        self.judged = judged            # a Hurl run whose report decides the exit code: 1 when the run failed (`hurl_failed`), 0 when every file passed
 
 
 def _launch(run: _Run, mounts: Sequence[Mount], private: Sequence[Tuple[bytes, str, str]], build,
@@ -655,6 +661,9 @@ def _launch(run: _Run, mounts: Sequence[Mount], private: Sequence[Tuple[bytes, s
     if run.reports and code != 0 and not any(list(run.folder.glob(pattern)) for pattern in run.reports):
         _warn("%s failed (exit %d) and wrote no report: %s" % (run.tool, code, mask_text(_first_failing_line(secrets_scrub.scrub(text)))))
         return 4
+    if run.judged and (code != 0 or hurl_failed(run.folder)):
+        _warn("%s ran and the run failed (Hurl exit %d): report.json in the run folder shows which file or entry" % (run.tool, code))
+        return HURL_FAILED
     return 0
 
 
@@ -763,7 +772,7 @@ def _hurl_error(log: str) -> str:
 def _hurl_result(names: Sequence[str]):
     """The `run.result` of a Hurl run: the counts of `api_results.hurl_counts`, and for a run that failed without a failed assert (exit 1, 2 or 3, or no
     report) the `error` text, also on standard error as `hurl failed (exit N): ...`. A parse error (exit 2) leaves no `report.json`: a record of the failed
-    file(s) is written in its place (`api_results.record_hurl_failure`) and the line says `recorded`. The command's own exit stays 0."""
+    file(s) is written in its place (`api_results.record_hurl_failure`) and the line says `recorded`. The command's own exit follows `hurl_failed`: 1 for a failed run."""
     def result(folder: Path, code: int, text: str) -> Dict[str, object]:
         import api_results
         extra: Dict[str, object] = dict(api_results.hurl_counts(folder))
@@ -777,6 +786,27 @@ def _hurl_result(names: Sequence[str]):
                     extra["recorded"] = "report.json"
         return extra
     return result
+
+
+def hurl_failed(folder: Path) -> bool:
+    """True when the `report.json` of a Hurl run folder shows a failed file or a failed assert. A report that is not there, or that cannot be
+    read, shows nothing: the caller decides by Hurl's own exit code then."""
+    import api_results
+    path = Path(folder) / "report.json"
+    try:
+        document = api_results.read_bounded_json(path, api_results.LIMITS["hurl_bytes"], api_results.LIMITS["depth"])
+    except (ValueError, OSError, RecursionError):
+        return False
+    for result in document if isinstance(document, list) else ():
+        if not isinstance(result, dict):
+            continue
+        if result.get("success") is False:
+            return True
+        for entry in result.get("entries") if isinstance(result.get("entries"), list) else ():
+            asserts = entry.get("asserts") if isinstance(entry, dict) else None
+            if any(isinstance(a, dict) and a.get("success") is False for a in (asserts if isinstance(asserts, list) else ())):
+                return True
+    return False
 
 
 _FAILING_LINE_RE = re.compile(r"error|fatal|exception|cannot|can't|unable|illegal|not support|unsupported|failed|denied|no such", re.IGNORECASE)
@@ -1151,7 +1181,8 @@ def cmd_hurl(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
 def _hurl_core(args: argparse.Namespace, root: Path, environ: Mapping[str, str], run_dir: Path, lock: dict,
                files: Sequence[Tuple[Optional[Path], str, bytes]], cls: str, *, token_role: Optional[str],
                folder_tool: str = HURL_TOOL, secret_lines: Sequence[str] = (), aim: Optional[Aim] = None,
-               invocation_role: Optional[str] = None, harvest=None, quiet: bool = False, guard_target: Optional[str] = None) -> int:
+               invocation_role: Optional[str] = None, harvest=None, quiet: bool = False, guard_target: Optional[str] = None,
+               judged: bool = True) -> int:
     """One guarded Hurl run of the checked `files` (`(project path or None, container name, bytes)`) at class `cls`: the `hurl` command, and
     `login` with a file it wrote itself. `token_role`'s token is `{{token}}` in the files; `secret_lines` are more `name=value` lines of the
     private secrets file (the login body); `folder_tool` names the numbered folder below `api/`."""
@@ -1204,8 +1235,8 @@ def _hurl_core(args: argparse.Namespace, root: Path, environ: Mapping[str, str],
                           role=invocation_role if invocation_role is not None else token_role, peers=[], cls=cls)
     return _dispatch(_Run(root, args, HURL_TOOL, folder, _guard_env(environ), HURL_TIMEOUT, harvest=harvest, quiet=quiet,
                           captured=None if quiet else _captured_secrets,
-                          result=None if quiet else _hurl_result([name for _p, name, _d in files])), mounts,
-                     private, build, aim.route, lock)
+                          result=None if quiet else _hurl_result([name for _p, name, _d in files]),
+                          reports=HURL_REPORTS if judged else (), judged=judged), mounts, private, build, aim.route, lock)
 
 
 # ---------------------------------------------------------------- login
@@ -1356,7 +1387,7 @@ def _login_role(args: argparse.Namespace, root: Path, environ: Mapping[str, str]
     # the login file is written by this command: no project path, and the body (the role's secret values) travels in the private secrets file
     code = _hurl_core(args, root, environ, run_dir, lock, [(None, name, text.encode("utf-8"))], cls, token_role=None, folder_tool=LOGIN_TOOL,
                       secret_lines=["login_body=" + body], aim=aim, invocation_role=role, harvest=harvest, quiet=True,
-                      guard_target=aim.base + "/")
+                      guard_target=aim.base + "/", judged=False)       # a login reads its own answer (`harvest`) and keeps its own codes
     if args.dry_run:
         return code
     if "uncleaned" in result:

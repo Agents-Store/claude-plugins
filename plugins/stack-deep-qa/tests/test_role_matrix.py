@@ -638,6 +638,7 @@ class FakeTarget:
         self.bodies = {}              # (method, path, role) -> body text
         self.exit_for = {}            # guard class -> exit code the runner returns (125: the guard refused)
         self.silent = set()           # (method, path, role) that produce no report (a refused connection)
+        self.exits = {}               # (method, path, role) -> the exit code Hurl itself returns (default 0), whether or not a report was written
         self.image = 0                # the exit code of `docker image inspect`: non-zero is a Hurl image that is not installed
 
     def answer(self, method, path, role):
@@ -675,7 +676,7 @@ class FakeTarget:
         if cls in self.exit_for:
             return self.exit_for[cls], "", "refused by the test"
         if (method, path, role) in self.silent:
-            return 0, "", ""
+            return self.exits.get((method, path, role), 0), "", ""
         status = self.answer(method, path, role)
         out = Path(mounts["/out"])
         (out / "store").mkdir(exist_ok=True)
@@ -686,7 +687,7 @@ class FakeTarget:
             "response": {"status": status, "body": "store/body_response.json"}}],
             "captures": [{"name": "status", "value": status}], "asserts": []}]}]
         (out / "report.json").write_text(json.dumps(report), encoding="utf-8")
-        return 0, "", ""
+        return self.exits.get((method, path, role), 0), "", ""
 
 
 class Running(Project):
@@ -911,6 +912,26 @@ class Judging(Running):
         self.assertEqual(self.rows(operation="GET /orders/{id}", actor="alice", owner="alice")[0]["outcome"], "failed")
         self.assertEqual(self.rows(operation="GET /orders/{id}", actor="bob", owner="alice")[0]["outcome"], "inconclusive")
         self.assertEqual(self.results()["counts"]["failed"], 1)
+
+
+class HurlFailedExit(Running):
+    """`api_cmd.py hurl` exits 1 when Hurl ran and its run failed, and 4 when it failed and wrote no report: a cell keeps the result it had
+    when both read as 0 (the status Hurl saw, or no response)."""
+
+    def test_a_cell_whose_hurl_run_failed_with_a_report_keeps_its_status(self):
+        self.target.exits[("GET", "/orders/1001", "alice")] = 4                     # an assert failed: Hurl's exit 4, report written
+        code, summary = self.run_cells()
+        self.assertEqual(code, 0, summary)
+        row = self.rows(operation="GET /orders/{id}", actor="alice", owner="alice")[0]
+        self.assertEqual((row["outcome"], row["status"]), ("ok", 200), row)
+
+    def test_a_cell_whose_hurl_run_failed_with_no_report_has_no_response(self):
+        key = ("GET", "/orders/1001", "alice")
+        self.target.silent.add(key)
+        self.target.exits[key] = 3                                                  # a runtime error: no report
+        code, _ = self.run_cells()
+        self.assertEqual(code, 0)
+        self.assertEqual(self.rows(operation="GET /orders/{id}", actor="alice", owner="alice")[0]["outcome"], "failed")
 
 
 class RateLimited(Running):

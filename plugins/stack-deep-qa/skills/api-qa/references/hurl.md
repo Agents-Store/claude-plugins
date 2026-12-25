@@ -77,6 +77,7 @@ file must live inside the project (a file elsewhere is refused with exit 2: copy
   the target's `rate` in `scope.yml`.
 - The path after `{{base_url}}` follows the scope's path rule: no `.` or `..` segment, no `%2e`, `%2f`, `%5c` or `%25`, no `;`.
 - A refused file ends the command with exit 4 before anything runs.
+- `hurl` exits **1** when Hurl ran and wrote its report and the run failed: the report shows a failed file or a failed assert, or Hurl's own exit code was not 0 (an assert failed: 4; a runtime error: 3). It exits 0 only when every file passed, so a script or a person that trusts the exit code does not read a failed test as a pass. The printed `exit` field is still Hurl's own code. A run that exited non-zero and wrote no report ends 4 (the message names the first failing line of the log). `role_matrix.py` and `login` read their own answer and are unaffected.
 
 ## Writing a flow
 
