@@ -1013,6 +1013,59 @@ class Mobsf(Base):
         self.assertEqual(code, 0)
         self.assertEqual(self.api.paths()[:4], ["/api/v1/upload"] * 4)                                # the first three found nobody listening
 
+    def test_a_mobsf_container_that_exited_fails_at_once_with_its_log_tail(self):                      # plan 6 pilot gap g13: a broken start cost the whole READY_S
+        def dead_container(argv):
+            if argv[:2] == ["docker", "inspect"] and "-f" in argv and argv[-1] == BOX:
+                return 0, "false 1\n", ""                                                         # `{{.State.Running}} {{.State.ExitCode}}`
+            return None
+
+        def tail(docker):                                                                          # the run's own key, which the container's traceback happens to print
+            key = docker.env_files[0][2].strip().split("=", 1)[1]
+            return "Traceback (most recent call last):\nTypeError: expected str, got NoneType (key %s)" % key
+
+        docker = Docker(fail=dead_container, logs=tail)
+        now = [0.0]
+
+        def clock():
+            return now[0]
+
+        def sleep(seconds):
+            now[0] += seconds
+        self.patch(mobsec_cmd, "CLOCK", clock)
+        self.patch(mobsec_cmd, "SLEEP", sleep)
+        code, out = self.run_mobsf(api=Api(boot_failures=10 ** 6), docker=docker)
+        self.assertEqual((code, out["status"]), (4, "failed"))
+        self.assertLess(now[0], mobsec_cmd.READY_S / 10)                                           # the first refused connection asked the engine and stopped the wait
+        self.assertIn("exited at start (exit 1)", out["error"])
+        self.assertNotIn("did not answer within", out["error"])
+        self.assertIn("TypeError: expected str, got NoneType", out["error"])                       # the tail of the log is in the note
+        key = docker.env_files[0][2].strip().split("=", 1)[1]
+        self.assertNotIn(key, out["error"])                                                        # and the run's own value is masked in it
+        self.assertEqual(len([c for c in self.api.calls if c["path"] == mobsec_cmd.UPLOAD]), 1)
+        self.assertEqual(docker.left(), [])
+        asked = [c for c in docker.calls if c[:2] == ["docker", "inspect"] and "-f" in c]
+        self.assertEqual(asked, [["docker", "inspect", "-f", "{{.State.Running}} {{.State.ExitCode}}", BOX]])
+        # an engine that cannot answer the question counts as a container that still runs: the wait goes on
+        def silent(argv):
+            return (1, "", "Cannot connect to the Docker daemon") if argv[:2] == ["docker", "inspect"] and "-f" in argv else None
+        self.docker, self.api = None, None
+        code, _out = self.run_mobsf(api=Api(boot_failures=3), docker=Docker(fail=silent))
+        self.assertEqual(code, 0)
+
+    def test_the_mobsf_argv_has_a_memory_folder_for_its_dot_mobsf_home(self):                          # plan 6 pilot gap g13, the probable cause
+        code, _out = self.run_mobsf()
+        self.assertEqual(code, 0)
+        box = self.docker.mobsf_run()
+        tmpfs = [box[i + 1] for i, w in enumerate(box) if w == "--tmpfs"]
+        (owned,) = [t for t in tmpfs if t.startswith("/mobsf-home/.MobSF:")]
+        self.assertEqual(owned.split(":")[0], mobsec_cmd.MOBSF_HOME_FOLDER)
+        self.assertRegex(owned, r"uid=\d+")                                                        # owned by the container's user, as the other memory folders are
+        self.assertRegex(owned, r"gid=\d+")
+        self.assertTrue(mobsec_cmd.MOBSF_JADX_DIR.startswith(mobsec_cmd.MOBSF_HOME_FOLDER + "/"))   # the jadx mount lies inside it
+        self.assertIn(mobsec_cmd.MOBSF_MIGRATIONS, [t.split(":")[0] for t in tmpfs])                # the migrations folder stays
+        (mount,) = [w for w in box if w.endswith(":%s:ro" % mobsec_cmd.MOBSF_JADX_DIR)]             # beside the unchanged read-only jadx
+        self.assertIn("/jadx/", mount.split(":")[0] + "/")
+
     def test_a_network_that_does_not_keep_the_gateway_options_is_refused_before_anything_runs(self):    # ruling 3
         docker = Docker(keep_options=False)
         code, out = self.run_mobsf(docker=docker)

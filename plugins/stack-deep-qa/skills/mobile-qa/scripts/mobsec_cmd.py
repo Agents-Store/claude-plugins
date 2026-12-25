@@ -71,6 +71,7 @@ SURFACE = "security"
 MOBSFSCAN, MOBSF, JADX = "mobsfscan", "mobsf", "jadx"
 MOBSF_MIGRATIONS = "/".join(("", "home", "mobsf", "Mobile-Security-Framework-MobSF", "mobsf", "StaticAnalyzer", "migrations"))   # the image's own folder (joined from parts: a literal path reads as a deployment path to the gate); `entrypoint.sh` runs `makemigrations StaticAnalyzer`, which writes here
 MOBSF_JADX_DIR = "/mobsf-home/.MobSF/tools/jadx/jadx-1.5.6"      # where MobSF 4.7.1 (JADX_VERSION 1.5.6) expects its jadx; the pinned jadx 1.5.7 answers there
+MOBSF_HOME_FOLDER = "/mobsf-home/.MobSF"                          # a memory folder of the container's user around the jadx mount: without it the runtime makes `.MobSF` as root (the mount point's parents), and MobSF 4.7.1, running as the container user, cannot make `downloads` and its other folders in it, `get_mobsf_home` swallows that and `settings.py` fails with a TypeError (derived from MobSF's source, not yet proven live)
 PURPOSE = "mobsf"                                # the publisher `qa-<run>-pub-mobsf`
 MOBSF_PORT = 8000
 API = "/api/v1"
@@ -270,7 +271,7 @@ def mobsf_argv(run_id: str, lock: dict, env_file: Path, environ: Mapping[str, st
     MobSF 4.7.1 looks for its own (live run of 2026-12-12: without both the scan answers 500 `no such table`)."""
     jadx = provision.release_path(JADX, lock, environ)
     argv = provision.docker_argv(MOBSF, [], lock=lock, network=network_name(run_id), name=container_name(run_id), detach=True,
-                                 labels=labels(run_id, MOBSF), env_file=env_file, tmpfs=[MOBSF_MIGRATIONS], mounts=[Mount(jadx, MOBSF_JADX_DIR, "ro")])
+                                 labels=labels(run_id, MOBSF), env_file=env_file, tmpfs=[MOBSF_MIGRATIONS, MOBSF_HOME_FOLDER], mounts=[Mount(jadx, MOBSF_JADX_DIR, "ro")])
     return static_scan._with_env(argv, provision.image_ref(MOBSF, lock), {"MOBSF_API_ONLY": "1"})
 
 
@@ -518,21 +519,25 @@ def _needs(root: Path, lock: dict, environ: Mapping[str, str], images: Sequence[
 
 # ---------------------------------------------------------------- mobsf
 
-def _wait_upload(port: int, key: str, staged: Path, name: str, scan_type: str) -> Dict[str, Any]:
-    """Upload the file, waiting out a MobSF that has not started answering yet (a refused or closed connection only; any answer ends the wait)."""
+def _wait_upload(port: int, key: str, staged: Path, name: str, scan_type: str, alive: Optional[Callable[[], Optional[int]]] = None) -> Dict[str, Any]:
+    """Upload the file, waiting out a MobSF that has not started answering yet (a refused or closed connection only; any answer ends the wait).
+    `alive` is asked on every refused connection: `None` while the container runs (or cannot be asked), else the exit code it ended with, and then the wait ends at once with `Failed`."""
     deadline = CLOCK() + READY_S
     while True:
         try:
             return _json(api(port, key, UPLOAD, upload=("file", "%s.%s" % (name, scan_type), staged)), "upload")
         except TransportError:
+            exited = alive() if alive is not None else None
+            if exited is not None:
+                raise Failed("MobSF exited at start (exit %d)" % exited) from None
             if CLOCK() >= deadline:
                 raise Failed("MobSF did not answer within %d seconds" % READY_S) from None
             SLEEP(READY_PAUSE_S)
 
 
-def _scan_through_api(port: int, key: str, staged: Path, scan_type: str, raw: Path) -> None:
+def _scan_through_api(port: int, key: str, staged: Path, scan_type: str, raw: Path, alive: Optional[Callable[[], Optional[int]]] = None) -> None:
     """upload, scan, report_json, delete_scan: the report is written to `raw/mobsf.report.json` (bounded), the scan is deleted from MobSF at the end."""
-    uploaded = _wait_upload(port, key, staged, STAGED_NAME, scan_type)
+    uploaded = _wait_upload(port, key, staged, STAGED_NAME, scan_type, alive)
     digest = uploaded.get("hash")
     if not isinstance(digest, str) or _HASH_RE.fullmatch(digest) is None or uploaded.get("scan_type") != scan_type:
         raise ApiError("the upload answer names no usable hash or the wrong scan type")
@@ -567,6 +572,16 @@ def _start_mobsf(root: Path, run_id: str, lock: dict, environ: Mapping[str, str]
         return publish.start(root, run_id, PURPOSE, [publish.Map(container_name(run_id), MOBSF_PORT)], [network_name(run_id)], lock=lock, runner=RUNNER)
     except publish.PublishError as exc:
         raise Failed(str(exc)) from None
+
+
+def _exit_code(root: Path, run_id: str) -> Optional[int]:
+    """The exit code of MobSF's container when it is no longer running (`docker inspect -f '{{.State.Running}} {{.State.ExitCode}}'`), else `None`. A question the engine cannot answer, or
+    answers in another form, counts as a container that still runs: the wait goes on."""
+    code, out, _err = RUNNER(["docker", "inspect", "-f", "{{.State.Running}} {{.State.ExitCode}}", container_name(run_id)], cwd=str(root), timeout=60.0)
+    words = (out or "").split()
+    if code != 0 or len(words) != 2 or words[0] != "false" or not words[1].isdigit():
+        return None
+    return int(words[1])
 
 
 def _logs(root: Path, run_id: str) -> str:
@@ -604,7 +619,7 @@ def _scan_mobsf(root: Path, run_id: str, lock: dict, environ: Mapping[str, str],
             published = _start_mobsf(root, run_id, lock, environ, key)
             port = published.ports["%s:%d" % (container_name(run_id), MOBSF_PORT)]
             with private_dir() as raw:
-                _scan_through_api(port, key, staged, kind, raw)
+                _scan_through_api(port, key, staged, kind, raw, lambda: _exit_code(root, run_id))
                 static_scan.fresh_folder(dest)
                 results, unreadable = static_scan.scrub_dir(MOBSF, raw, dest, root)
                 if unreadable or not (dest / static_scan.MOBSF_EVIDENCE).is_file():

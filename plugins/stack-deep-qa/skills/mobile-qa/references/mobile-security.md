@@ -66,7 +66,14 @@ it joins and refuses one that is not this run's, internal and gateway-isolated, 
   (`secrets_scrub.hide`), so every writer masks it, and a text from the container is masked whole before it is cut.
 - **The calls** are `POST /api/v1/upload` (the staged file, named `app.apk` or `app.ipa`), `scan`, `report_json` and `delete_scan`, to the publisher's loopback
   port, in that order. `ALLOWED_PATHS` is checked on every call: the dynamic, Frida and Corellium endpoints are never called. A MobSF that is not answering yet is
-  waited for (5 minutes, a refused or closed connection only); any answer ends the wait.
+  waited for (5 minutes, a refused or closed connection only); any answer ends the wait. On every refused connection the engine is asked whether the container still runs
+  (`docker inspect -f '{{.State.Running}} {{.State.ExitCode}}'`): a container that has exited ends the wait at once with `MobSF exited at start (exit N)` and the masked last lines of its log, so a broken start
+  costs seconds and not the five minutes (an engine that cannot answer counts as a container that still runs).
+- **The memory folders.** The pinned jadx is mounted read-only at `/mobsf-home/.MobSF/tools/jadx/jadx-1.5.6`, inside the memory home `/mobsf-home`. The container runtime creates the mount point's parent
+  folders as root, so `/mobsf-home/.MobSF` could belong to root and MobSF (the container's user) could not make `downloads` and its other folders there; MobSF 4.7.1's `get_mobsf_home` swallows that
+  failure and returns nothing, and `settings.py` then dies with a `TypeError` seconds after the start. `/mobsf-home/.MobSF` is therefore a memory folder of its own, owned by the container's user
+  (`MOBSF_HOME_FOLDER`, beside the migrations folder), with the jadx mount inside it. This cause is **derived from MobSF's source and not yet proven live**: the first live MobSF run after this change
+  must confirm it (a MobSF that still exits at start shows its traceback in the failed note now, and the cause is then something else).
 - **The report** is read at most 64 MiB (the declared size is checked before anything is read, and the reader stops one byte over), as strict UTF-8, nested at
   most 64 levels. It is then reduced to a closed list (`static_scan.reduce_mobsf`): the app's identity, and the findings of `code_analysis`, `android_api`,
   `manifest_analysis`, `network_security`, `certificate_analysis` and iOS `ats_analysis` with a normalised severity (MobSF's `warning` is `medium`, `info` is
