@@ -1959,6 +1959,7 @@ class HopBase(Base):
         super().setUp()
         self.docker = DockerHost(self, self.root, self.run_id)
         self.rec = self.docker.rec
+        lease.write_env_file(self.root, {**self.rec, "price_per_hour": 0.077, "fee": 0.0, "min_hours": 1, "trusted_id": False}, "scw-secret-demo", "project-demo", self.environ)      # the key file of the state home, which vouches for the address of the record (fw-remote: sec-remote-machines-I3)
         self.host = macssh.host_from_env(self.root, self.run_id, self.environ)
         self.remote_run = self.docker.remote_run
 

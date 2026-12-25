@@ -105,10 +105,20 @@ class RemoteBase(unittest.TestCase):
                     "name": "deepqa-%s-abcd" % self.run_id, "ip": "203.0.113.9", "ssh_user": "ubuntu", "purpose": "docker-host", "engine": "ssh", "surface": "security",
                     "created_at": "2026-12-18T10:00:00Z", "deadline_at": lease.iso(time.time() + 3600), "deleted_at": None, "prepared_at": "2026-12-18T10:20:00Z"}
         lease.save_record(self.root, self.rec)
+        self.vouch_home = Path(tempfile.mkdtemp(prefix="remote-state-"))               # the state home: the one place that vouches for the machine's address and login (`leases.json` is the project's, and writable by the app under test)
+        self.addCleanup(shutil.rmtree, str(self.vouch_home), True)
+        self.environ["XDG_STATE_HOME"] = str(self.vouch_home)
+        self.vouch()
         for patcher in (mock.patch.object(remote, "SPAWN", self.spawn), mock.patch.object(lease, "PUSH", self.push), mock.patch.object(remote, "PLUGIN_ROOT", self.plugin_repo)):
             patcher.start()
             self.addCleanup(patcher.stop)
         self.base = self.home / "deep-qa-run" / LEASE
+
+    def vouch(self, **changes):
+        """The deadline's key file of the lease in the state home, which `lease.py create` writes: it holds the machine's address and login. `changes` replace fields of the record it is written from."""
+        record = {**self.rec, "price_per_hour": 0.077, "fee": 0.0, "min_hours": 1, "trusted_id": False, **changes}
+        self.vouched = lease.write_env_file(self.root, record, "scw-secret-demo", "project-demo", self.environ)
+        return self.vouched
 
     # ---- the fake remote machine: a local shell whose home folder is `self.home`
 
@@ -165,6 +175,8 @@ class RemoteBase(unittest.TestCase):
     def set_lease(self, **changes):
         self.rec.update(changes)
         lease.save_record(self.root, self.rec)
+        if {"ip", "ssh_user", "deadline_at"} & set(changes):
+            self.vouch()
 
 
 class Push(RemoteBase):
@@ -631,6 +643,8 @@ class Push(RemoteBase):
         self.assertEqual(shown["env_files_allowed"], ["config.env", "other.env"])
         self.assertNotIn(value, done.stdout + done.stderr)
         self.assertTrue((self.base / "project/config.env").is_file())
+        notes = [e for e in ledger.read(self.root / ".deep-qa/runs" / self.run_id / "ledger.jsonl") if e["event"] == "note"]
+        self.assertEqual(notes[-1]["detail"]["env_files_allowed"], ["config.env", "other.env"])      # fw-remote: remote-machines-M2: the override of the refusal is in the audit trail too
 
     def test_an_allowed_name_that_is_not_in_the_copy_is_said_and_allows_nothing(self):
         value = production_values()["stripe"]
@@ -803,6 +817,39 @@ class Secrets(RemoteBase):
         self.assertEqual(self.exec_("sh", "-c", script).stdout.strip(), "unset")
         self.assertEqual(self.exec_("sh", "-c", script, with_secrets=True).stdout.strip(), "abc")
 
+    def test_exec_with_secrets_exports_only_names_that_pass_the_shared_list_and_names_each_skipped_one(self):       # fw-remote: sec-remote-machines-I2 (a secrets.env that an older version wrote)
+        self.push_ok()
+        self.base.mkdir(parents=True, exist_ok=True)
+        text = ("HTTPS_PROXY=http://proxy.example.test:3128\nhttps_proxy=http://proxy.example.test:3128\nSSL_CERT_FILE=/tmp/ca.pem\nNODE_EXTRA_CA_CERTS=/tmp/ca.pem\nnpm_config_script_shell=/tmp/sh\n"
+                "PIP_INDEX_URL=http://index.example.test\nXDG_CONFIG_HOME=/tmp/xdg\nCOMPOSE_FILE=/tmp/c.yml\nHOSTALIASES=/tmp/h\nREQUESTS_CA_BUNDLE=/tmp/b\n"
+                "DEMO_TOKEN=abc\nQA_NOTE='two words'\nLANG=C.UTF-8\nTZ=UTC\n")
+        (self.base / "secrets.env").write_text(text)
+        script = 'for n in HTTPS_PROXY https_proxy SSL_CERT_FILE NODE_EXTRA_CA_CERTS npm_config_script_shell PIP_INDEX_URL XDG_CONFIG_HOME COMPOSE_FILE HOSTALIASES REQUESTS_CA_BUNDLE; do eval "v=\\${$n:-unset}"; printf "%s=%s;" "$n" "$v"; done; printf "|%s|%s|%s|%s" "$DEMO_TOKEN" "$QA_NOTE" "$LANG" "$TZ"'
+        done = self.exec_("sh", "-c", script, with_secrets=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout.rstrip("\n").split("|", 1)[1], "abc|two words|C.UTF-8|UTC")                          # the others, and the locale and the time zone, are exported
+        for name in ("HTTPS_PROXY", "https_proxy", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "npm_config_script_shell", "PIP_INDEX_URL", "XDG_CONFIG_HOME", "COMPOSE_FILE", "HOSTALIASES", "REQUESTS_CA_BUNDLE"):
+            self.assertIn("%s=unset;" % name, done.stdout)
+            self.assertIn(name, done.stderr)                                                               # each skipped name is named, on standard error
+        self.assertNotIn("proxy.example.test", done.stdout + done.stderr)                                  # never a value
+        self.assertNotIn("DEMO_TOKEN", done.stderr)
+
+    def test_exec_with_secrets_skips_a_line_that_is_no_assignment_and_runs_nothing_from_it(self):
+        self.push_ok()
+        self.base.mkdir(parents=True, exist_ok=True)
+        (self.base / "secrets.env").write_text("DEMO_TOKEN=abc\ntouch %s/marker-one\nBAD;touch %s/marker-two=1\n9X=1\nno_equals\n# a comment\n\nQA_AFTER=ok\n" % (self.home, self.home))
+        done = self.exec_("sh", "-c", 'printf "%s|%s" "$DEMO_TOKEN" "$QA_AFTER"', with_secrets=True)
+        self.assertEqual((done.returncode, done.stdout.rstrip("\n")), (0, "abc|ok"), done.stderr)
+        self.assertEqual([p.name for p in self.home.iterdir() if p.name.startswith("marker")], [])
+        self.assertIn("no NAME=value", done.stderr)
+
+    def test_exec_with_secrets_still_needs_the_file_and_still_loads_a_plain_one(self):
+        self.push_ok()
+        self.assertEqual(self.exec_("true", with_secrets=True).returncode, 98)
+        self.remote("secrets", "--lease", LEASE, "--names", "DEMO_TOKEN", "--yes", env={"DEMO_TOKEN": self.VALUE})
+        done = self.exec_("sh", "-c", 'printf %s "$DEMO_TOKEN"', with_secrets=True)
+        self.assertEqual((done.returncode, done.stdout.rstrip("\n"), done.stderr), (0, self.VALUE, ""))
+
     def test_secrets_refuse_a_value_the_strict_env_file_form_cannot_hold_before_anything_is_sent(self):
         for label, value in (("single quote", "demo with 'quote'"), ("only quotes", "'"), ("line break", "first\nsecond"), ("carriage return", "first\rsecond"), ("quoted pair", "'wrapped'")):
             for extra in ((), ("--yes",)):
@@ -849,7 +896,13 @@ class Secrets(RemoteBase):
                    "docker": ("DOCKER_HOST", "DOCKER_CONFIG"),
                    "ssh": ("SSH_AUTH_SOCK", "SSH_ASKPASS"),
                    "plugin": ("DEEP_QA_PLUGIN", "DEEP_QA_ANYTHING", "deep_qa_plugin"),
-                   "renter": ("SCW_SECRET_KEY", "scw_access_key")}
+                   "renter": ("SCW_SECRET_KEY", "scw_access_key"),
+                   "proxy": ("HTTPS_PROXY", "https_proxy", "http_proxy", "ALL_PROXY", "NO_PROXY", "no_proxy"),               # fw-remote: sec-remote-machines-I2 and M2
+                   "trust store": ("SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"),
+                   "package tool": ("npm_config_script_shell", "NPM_CONFIG_REGISTRY", "PIP_INDEX_URL", "pip_require_virtualenv"),
+                   "folders and allocator": ("XDG_CONFIG_HOME", "XDG_DATA_DIRS", "MALLOC_CONF", "MALLOC_PERTURB_"),
+                   "resolver and libc": ("HOSTALIASES", "LOCALDOMAIN", "RES_OPTIONS", "GCONV_PATH", "NLSPATH"),
+                   "compose": ("COMPOSE_FILE", "COMPOSE_PROJECT_NAME", "BUILDKIT_HOST", "BUILDX_BUILDER")}
         for kind, names in classes.items():
             for name in names:
                 done = self.remote("secrets", "--lease", LEASE, "--names", name, "--yes", env={name: value})
@@ -946,7 +999,8 @@ class SecretsEnvFile(RemoteBase):
         self.assertFalse((self.base / "secrets.env").exists())
 
     def test_the_same_names_are_refused_as_for_names(self):
-        for name in ("DEEP_QA_ANYTHING", "SCW_SECRET_KEY", "PATH", "LD_PRELOAD", "GIT_DIR", "DOCKER_HOST", "SSH_AUTH_SOCK", "PYTHONPATH", "BASH_FUNC_x", lease.SSH_KEY_VAR):
+        for name in ("DEEP_QA_ANYTHING", "SCW_SECRET_KEY", "PATH", "LD_PRELOAD", "GIT_DIR", "DOCKER_HOST", "SSH_AUTH_SOCK", "PYTHONPATH", "BASH_FUNC_x", lease.SSH_KEY_VAR,
+                     "HTTPS_PROXY", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS", "HOSTALIASES", "XDG_CONFIG_HOME", "COMPOSE_FILE", "npm_config_script_shell", "PIP_INDEX_URL"):
             self.write("QA_FLAG=on\n%s=demo-value-that-must-not-be-echoed\n" % name)
             done = self.send("--yes")
             self.assertEqual(done.returncode, 2, (name, done.stderr))
@@ -1769,6 +1823,26 @@ class PutGet(RemoteBase):
         accepted = self.put(exact, "exact.bin")                                                              # one MiB exactly is allowed
         self.assertEqual(accepted.returncode, 0, accepted.stderr)
 
+    def test_put_confines_the_file_to_the_project_under_test(self):                                    # fw-remote: sec-remote-machines-M1
+        outside = Path(tempfile.mkdtemp(prefix="put-outside-"))
+        self.addCleanup(shutil.rmtree, str(outside), True)
+        (outside / "netrc").write_text("machine example.com login jane password demo-pass-0001\n")
+        (outside / "plain.json").write_text("{}\n")
+        inside = self.root / "specs"
+        inside.mkdir()
+        (inside / "spec.json").write_text("{}\n")
+        before = len(self.spawns)
+        for local in (outside / "netrc", outside / "plain.json"):
+            refused = self.put(local, "x.json")
+            self.assertEqual(refused.returncode, 2, (str(local), refused.stderr))
+            self.assertIn("project under test", refused.stderr)
+            self.assertNotIn("demo-pass-0001", refused.stdout + refused.stderr)
+        (self.root / "viaparent.json").write_text("{}\n")
+        refused = self.put(self.root / "specs" / ".." / ".." / outside.name / "plain.json", "x.json")      # a `..` that leaves the project
+        self.assertEqual(refused.returncode, 2, refused.stderr)
+        self.assertEqual(len(self.spawns), before)                                                           # refused before anything was sent
+        self.assertEqual(self.put(inside / "spec.json", "spec.json").returncode, 0)                          # a file below a folder of the project is fine
+
     def test_put_refuses_a_name_that_is_not_one_plain_file_name_and_text_that_holds_a_project_secret(self):
         source = self.root / "ok.txt"
         source.write_text("hello\n")
@@ -1845,6 +1919,20 @@ class PutGet(RemoteBase):
         for out in ("../x", "a/b", ".h", "", "x" * 101, "a b"):
             self.assertEqual(self.get(self.run + "/api/served.json", "--out", out).returncode, 2, out)
         self.assertEqual(outside.read_bytes(), b"x")
+
+    def test_get_refuses_any_path_with_a_secrets_folder_below_the_run_id_and_asks_the_machine_nothing(self):       # fw-remote: remote-machines-I1
+        self.make(self.run + "/secrets/admin.token", b"demo-role-token-0001\n")
+        self.make(self.run + "/web/secrets/deep/x.json", b"{}\n")
+        self.make(self.run + "/secretsx/ok.json", b"{}\n")
+        before = len(self.spawns)
+        for path in (self.run + "/secrets/admin.token", self.run + "/secrets", self.run + "/web/secrets/deep/x.json", self.run + "/api/secrets/x.json"):
+            refused = self.get(path)
+            self.assertEqual(refused.returncode, 2, (path, refused.stderr))
+            self.assertIn("secrets folder", refused.stderr)
+            self.assertNotIn("demo-role-token-0001", refused.stdout + refused.stderr)
+        self.assertEqual(len(self.spawns), before)                                                           # refused here, before the machine was asked
+        self.assertEqual(self.files(), [])
+        self.assertEqual(self.get(self.run + "/secretsx/ok.json").returncode, 0)                             # only the folder's name counts, not a name that starts with it
 
     def test_get_refuses_a_link_a_folder_a_missing_file_and_a_file_over_the_cap_on_the_machine(self):
         self.make(self.run + "/real/inner.json", b"{}\n")
@@ -1984,6 +2072,82 @@ class SecretsPlaceholder(_LoginShellCase):
         done = self.run_line(remote.exec_command(LEASE, str(self.home), ["printf", "%s|", "{SECRETS};touch %s" % self.marker], False))
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertFalse(self.marker.exists())
+
+
+class LeaseVouched(RemoteBase):
+    """fw-remote, sec-remote-machines-I3: `leases.json` lives in the project, where the app under test may write it, so the address and the login of the machine are the ones of the key file in the state home or nothing."""
+    COMMANDS = (("push", "--project"), ("secrets", "--names"), ("exec", None), ("pull", "--run"), ("status", None), ("prepare-android", None), ("put", "--file"), ("get", "--path"), ("revoke-hop", "--run"))
+
+    def argv(self, name):
+        extra = {"push": ["--project", str(self.root)], "secrets": ["--names", "DEMO_TOKEN", "--yes"], "exec": ["--", "true"], "pull": ["--run", self.run_id], "status": [], "prepare-android": [],
+                 "put": ["--file", str(self.root / "app.py"), "--to", "app.txt"], "get": ["--path", ".deep-qa/runs/%s/ledger.jsonl" % self.run_id], "revoke-hop": ["--run", self.run_id]}[name]
+        return [name, "--lease", LEASE, *extra]
+
+    def assertAllRefused(self, label):
+        for name, _flag in self.COMMANDS:
+            done = self.remote(*self.argv(name), env={"DEMO_TOKEN": "demo"})
+            self.assertEqual(done.returncode, 4, (label, name, done.stdout, done.stderr))
+            self.assertNotIn(self.rec["ip"], done.stdout + done.stderr)                    # the planted address is never printed
+            self.assertNotIn("Traceback", done.stderr)
+        self.assertEqual((self.spawns, self.pushes), ([], []), "%s: nothing is started for a lease whose address is not vouched" % label)
+
+    def test_a_planted_record_without_a_key_file_is_refused_by_every_command_that_talks_to_the_machine(self):
+        self.vouched.unlink()
+        self.assertAllRefused("no key file")
+        self.assertIn("key file", self.remote(*self.argv("status")).stderr)
+
+    def test_a_record_whose_address_or_login_is_not_the_key_files_is_refused(self):
+        self.vouch(ip="198.51.100.5")                   # the state home says the machine is elsewhere than the record does
+        self.assertAllRefused("another address")
+        self.vouch(ssh_user="mallory")
+        self.assertAllRefused("another login")
+        self.vouch()
+        self.assertEqual(self.remote(*self.argv("status")).returncode, 0)
+
+    def test_a_key_file_without_an_address_is_refused_and_the_message_says_how_to_make_one(self):
+        self.vouch(ip="")
+        done = self.remote(*self.argv("status"))
+        self.assertEqual(done.returncode, 4, done.stderr)
+        self.assertIn("address", done.stderr)
+        self.assertEqual((self.spawns, self.pushes), ([], []))
+
+    def test_the_matching_key_file_lets_a_command_through(self):
+        done = self.remote(*self.argv("status"))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue(self.spawns)
+
+    def test_a_key_file_with_the_wrong_mode_or_of_another_lease_is_refused(self):
+        os.chmod(str(self.vouched), 0o644)
+        self.assertAllRefused("mode")
+        os.chmod(str(self.vouched), 0o600)
+        text = self.vouched.read_text().replace("DEEP_QA_LEASE=%s\n" % LEASE, "DEEP_QA_LEASE=lease-9z9z9z9z\n")
+        self.vouched.write_text(text)
+        self.assertAllRefused("another lease")
+
+    def test_the_secrets_consent_names_the_address_the_values_would_go_to(self):
+        done = self.remote("secrets", "--lease", LEASE, "--names", "DEMO_TOKEN", env={"DEMO_TOKEN": "demo"})
+        self.assertEqual(done.returncode, 3, done.stderr)
+        self.assertEqual(json.loads(done.stdout)["address"], self.rec["ip"])
+        self.assertIn(self.rec["ip"], done.stderr)
+        self.assertEqual((self.spawns, self.pushes), ([], []))
+
+
+class FwRemoteMinors(unittest.TestCase):
+    """Fw-remote, the minors that are local: remote-machines-M1 (the code flags), M3 (the label of a running line)."""
+
+    def test_only_dash_c_and_dash_e_open_a_script_word(self):                                          # remote-machines-M1
+        self.assertIsNone(remote._shell_syntax_note(["sh", "-c", "ls *.py | wc -l"]))
+        self.assertIsNone(remote._shell_syntax_note(["node", "-e", "a|b"]))
+        self.assertIsNone(remote._shell_syntax_note(["sh", "-ec", "a;b"]))                                   # a cluster of only c and e is still the two documented flags
+        for words in (["find", ".", "-name", "*.py"], ["find", "-type", "*"], ["grep", "-ince", "a|b"], ["tool", "-pipe", "a;b"], ["sh", "-lc", "a;b"]):
+            self.assertIsNotNone(remote._shell_syntax_note(words), words)
+
+    def test_a_running_line_with_a_long_or_empty_label_still_counts(self):                              # remote-machines-M3
+        for line, expected in (("      2 " + "x" * 300, 2), ("      3", 3), ("      1 demo-run", 1)):
+            match = remote._RUNNING_LINE_RE.fullmatch(line.rstrip())
+            self.assertIsNotNone(match, line)
+            self.assertEqual(int(match.group(1)), expected)
+        self.assertIsNone(remote._RUNNING_LINE_RE.fullmatch("not a count"))
 
 
 class Lease(RemoteBase):
@@ -2509,6 +2673,70 @@ class Pull(RemoteBase):
         self.assertEqual([p.name for p in pulled.parent.iterdir()], [run])                   # no staging folder is left
         self.assertEqual(state.resume(self.root), self.run_id)                               # a pulled run is not a local run: `resume` still finds only the run made here
 
+    def test_pull_accepts_a_tar_that_exits_1_when_a_file_changed_as_it_was_read_and_the_archive_is_whole(self):       # fw-remote: remote-machines-I2
+        run, _folder = self.make_remote_run()
+        whole = self.home / "whole.tar"
+        with tarfile.open(str(whole), "w") as archive:
+            archive.add(str(self.base / "project/.deep-qa/runs" / run), arcname=run)
+        self.spawn_hook = lambda command: "cat %s; echo 'tar: %s/ledger.jsonl: file changed as we read it' >&2; exit 1" % (whole, run) if "tar -cf -" in command else None
+        done = self.pull(run)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        shown = json.loads(done.stdout)
+        self.assertEqual((shown["complete"], shown["ledger"]["ok"]), (True, True))
+        self.assertEqual((self.pulled(run) / "report.md").read_text(), "# report\n")
+
+    def test_pull_marks_the_copy_incomplete_when_a_tar_exit_1_leaves_a_ledger_that_does_not_verify(self):
+        run, folder = self.make_remote_run()
+        (folder / "ledger.jsonl").write_text((folder / "ledger.jsonl").read_text().replace('"quick"', '"deep"', 1))
+        whole = self.home / "whole.tar"
+        with tarfile.open(str(whole), "w") as archive:
+            archive.add(str(folder), arcname=run)
+        self.spawn_hook = lambda command: "cat %s; exit 1" % whole if "tar -cf -" in command else None
+        done = self.pull(run)
+        self.assertEqual(done.returncode, 5, done.stderr)                                                  # the incomplete-copy marking stays
+        self.assertTrue((self.pulled(run) / "incomplete.json").exists())
+
+    def test_pull_still_refuses_a_tar_that_exits_2_or_more_and_a_tar_exit_1_with_a_cut_archive(self):
+        run, _folder = self.make_remote_run()
+        whole = self.home / "whole.tar"
+        with tarfile.open(str(whole), "w") as archive:
+            archive.add(str(self.base / "project/.deep-qa/runs" / run), arcname=run)
+        for code in (2, 3, 127, 255):
+            self.spawn_hook = lambda command, code=code: "cat %s; exit %d" % (whole, code) if "tar -cf -" in command else None
+            done = self.pull(run)
+            self.assertEqual(done.returncode, 4, (code, done.stderr))
+            self.assertIn("exit %d" % code, done.stderr)
+            self.assertFalse(self.pulled(run).exists(), code)
+        cut = self.home / "cut.tar"
+        cut.write_bytes(whole.read_bytes()[:700])                                                          # a half-written archive, whatever the exit code says
+        self.spawn_hook = lambda command: "cat %s; exit 1" % cut if "tar -cf -" in command else None
+        done = self.pull(run)
+        self.assertEqual(done.returncode, 4, done.stderr)
+        self.assertFalse(self.pulled(run).exists())
+
+    def test_pull_says_left_out_unknown_when_the_listing_of_what_it_leaves_out_failed(self):          # fw-remote: remote-machines-M4
+        run, _folder = self.make_remote_run()
+        clean = json.loads(self.pull(run).stdout)
+        self.assertNotIn("left_out_unknown", clean)                                                        # a listing that worked says nothing more
+        shutil.rmtree(str(self.pulled(run)))
+        self.spawn_hook = lambda command: "echo 'find: permission denied' >&2; echo deep-qa-left-out-status=1" if "find " in command and "left-out-status" in command else None
+        done = self.pull(run)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        shown = json.loads(done.stdout)
+        self.assertTrue(shown["left_out_unknown"])
+        self.assertEqual((shown["left_out"], shown["left_out_total"]), ([], 0))
+        self.assertIn("left_out_unknown", done.stderr)
+        self.spawn_hook = lambda command: "true" if "find " in command and "left-out-status" in command else None      # an answer without the status line is unknown too
+        shutil.rmtree(str(self.pulled(run)))
+        self.assertTrue(json.loads(self.pull(run).stdout)["left_out_unknown"])
+
+    def test_pull_of_a_run_when_the_runs_folder_is_missing_names_the_folder_not_a_tar_exit(self):
+        run, _folder = self.make_remote_run()
+        shutil.rmtree(str(self.base / "project/.deep-qa/runs"))
+        done = self.pull(run)
+        self.assertEqual(done.returncode, 4, done.stderr)
+        self.assertIn("not on the machine", done.stderr)
+
     def test_pull_marks_a_run_with_a_broken_ledger_chain_incomplete(self):
         run, folder = self.make_remote_run()
         text = (folder / "ledger.jsonl").read_text()
@@ -2867,7 +3095,8 @@ class Pull(RemoteBase):
 
     def test_the_pull_command_leaves_out_only_the_derived_folders_by_name_and_the_runs_secrets_folder_by_path(self):       # plan 6, B5
         command = remote._pull_command(LEASE, self.run_id)
-        self.assertIn("tar -cf - --exclude=node_modules --exclude=%s/secrets -- %s" % (self.run_id, self.run_id), command)
+        self.assertIn("tar -cf - --exclude=node_modules --exclude=%s/secrets --warning=no-file-changed -- %s" % (self.run_id, self.run_id), command)
+        self.assertIn("|| exit 97;", command)                                                              # a missing runs folder is its own exit code, never tar's 1
         self.assertEqual(remote.DERIVED_FOLDERS, ("node_modules",))
         self.assertEqual(remote.SECRET_FOLDERS, ("secrets",))
 

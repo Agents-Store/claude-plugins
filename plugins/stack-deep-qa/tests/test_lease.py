@@ -4861,7 +4861,7 @@ class PrepareDockerScript(unittest.TestCase):
         for name, body in scripts.items():
             (folder / name).write_text("#!/bin/bash\n" + body)
             (folder / name).chmod(0o755)
-        env = {"PATH": "%s:/usr/bin:/bin" % folder, "HOME": str(folder), "STUB_LOG": str(log), "STUB_WRITTEN": str(written), "STUB_DIR": str(folder),
+        env = {"PATH": "%s:/usr/bin:/bin" % folder, "HOME": str(folder), "STUB_LOG": str(log), "STUB_WRITTEN": str(written), "STUB_DIR": str(folder), "NODE_BIN": str(folder),
                "DEEP_QA_OS_RELEASE": str(folder / "os-release"), **{k: v for k, v in settings.items() if k.startswith("STUB_")}}
         return folder, env
 
@@ -4953,7 +4953,7 @@ class PrepareDockerScript(unittest.TestCase):
 
     def test_node_comes_from_the_official_tarball_checked_by_sha256_before_anything_is_unpacked(self):
         node = self.node_pin()
-        done, log, _folder = self.run_script()
+        done, log, folder = self.run_script()
         self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
         lines = self.node_lines(log)
         url = node["assets"]["linux-x86_64"]["url"]
@@ -4967,7 +4967,8 @@ class PrepareDockerScript(unittest.TestCase):
         self.assertRegex(log[unpack], r"-C /usr/local/lib/nodejs\b")
         self.assertEqual(len(links), 3, lines)
         for name in ("node", "npm", "npx"):
-            self.assertTrue([line for line in log if line.startswith("sudo ln") and line.endswith("/usr/local/bin/" + name)], (name, log))
+            self.assertTrue([line for line in log if line.startswith("sudo ln") and line.endswith("%s/%s" % (folder, name))], (name, log))        # the links go to NODE_BIN (a test points it at its stubs; on a machine it is /usr/local/bin)
+        self.assertIn('NODE_BIN="${NODE_BIN:-/usr/local/bin}"', DOCKER_SCRIPT.read_text())
         self.assertIn("node %s, npm" % node["version"], done.stdout)                                         # printed back with the rest
 
     def test_a_tarball_with_another_checksum_is_refused_and_nothing_is_unpacked_or_linked(self):
@@ -4988,6 +4989,19 @@ class PrepareDockerScript(unittest.TestCase):
                 done, _log, _folder = self.run_script(**change)
                 self.assertNotEqual(done.returncode, 0, done.stdout)
                 self.assertNotIn("is ready", done.stdout)
+
+    def test_a_node_that_shadows_the_pinned_one_on_the_path_is_refused(self):                          # fw-remote: remote-machines-M6
+        folder, env = self.stubs()
+        other = folder / "shadow"
+        other.mkdir()
+        (other / "node").write_text('#!/bin/bash\ncase "$1" in --version) echo "$STUB_NODE_VERSION" ;; esac\n')
+        (other / "node").chmod(0o755)
+        env["PATH"] = "%s:%s" % (other, env["PATH"])                                                    # a node of the right version, but not the pinned link
+        done = subprocess.run(["bash", str(DOCKER_SCRIPT)], capture_output=True, text=True, env=env, timeout=120, stdin=subprocess.DEVNULL)
+        self.assertNotEqual(done.returncode, 0, done.stdout)
+        self.assertIn("another install shadows the pin", done.stderr + done.stdout)
+        self.assertNotIn("is ready", done.stdout)
+        self.assertIn('"$NODE_BIN/node" --version', DOCKER_SCRIPT.read_text())                         # the version is read from the absolute path
 
     def test_arm64_takes_its_own_tarball_and_checksum_and_an_unknown_architecture_nothing(self):
         node = self.node_pin()

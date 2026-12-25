@@ -35,7 +35,7 @@ NODE_BASE_URL='https://nodejs.org/dist'
 NODE_SHA256_X64='dde10a3a9dc4b3a942ecd0aef322dd9ed3ad869eebe7988cfba8101efd6ea937'
 NODE_SHA256_ARM64='b6f6681e3560e4d61ffbcd6686e25640624276f4b6b28015647bbeee0fb9a5a8'
 NODE_HOME="/usr/local/lib/nodejs"
-NODE_BIN="/usr/local/bin"
+NODE_BIN="${NODE_BIN:-/usr/local/bin}"     # the folder of the node, npm and npx links; the default is the one on a machine, a test points it at its stubs
 MARKER_FILE="/usr/local/lib/qa-docker-host"
 
 fail() {
@@ -107,7 +107,9 @@ sudo -n tar -xzf "$work/node.tar.gz" -C "$NODE_HOME" --no-same-owner
 for node_tool in node npm npx; do
   sudo -n ln -sfn "$NODE_HOME/$node_name/bin/$node_tool" "$NODE_BIN/$node_tool"
 done
-[ "$(node --version)" = "v${NODE_VERSION}" ] || fail "Node is $(node --version 2>/dev/null || echo missing), pinned v${NODE_VERSION}"
+node_first="$(command -v node)" || node_first=""
+[ "$node_first" = "$NODE_BIN/node" ] || fail "the first node on PATH is ${node_first:-missing}, not the pinned $NODE_BIN/node: another install shadows the pin"
+[ "$("$NODE_BIN/node" --version)" = "v${NODE_VERSION}" ] || fail "Node is $("$NODE_BIN/node" --version 2>/dev/null || echo missing), pinned v${NODE_VERSION}"
 npm_version="$(npm --version)" && [ -n "$npm_version" ] || fail "npm does not answer after the Node install"
 
 # ---- the repository key: exactly one primary key, with exactly the pinned fingerprint, before anything trusts it

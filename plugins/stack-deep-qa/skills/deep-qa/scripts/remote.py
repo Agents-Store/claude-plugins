@@ -200,10 +200,12 @@ _GET_PART_RE = re.compile(r"[A-Za-z0-9._][A-Za-z0-9._-]{0,99}", re.ASCII)       
 MAX_GET_PATH_CHARS = 1000
 # the one line of the plugin's own scripts that says a role's variable is not set: it names variables and holds no value, so `exec` relays it as it is
 _UNSET_NOTE_RE = re.compile(r"secrets_scrub: the scope names (?:\$\{[A-Za-z_][A-Za-z0-9_]{0,63}\}(?:, )?){1,50} but (?:it is|they are) not set: (?:its|their) value is not hidden\n?", re.ASCII)
-# A secret is sourced with `set -a` into the one command that asks for it, so a name that changes how that command runs is a way to run something else (the list is `envfile`'s, shared with
-# `sandbox.py up --env-file`); the key of the lease's own ssh login is refused here too.
-REFUSED_NAME_PREFIXES = envfile.REFUSED_NAME_PREFIXES
-REFUSED_NAMES = envfile.REFUSED_NAMES | frozenset((lease.SSH_KEY_VAR.upper(),))
+# A secret is exported into the one command that asks for it, so a name that changes how that command runs is a way to run something else: the list is `envfile.refused`'s, shared with `pilot_env.py` and
+# `sandbox.py up --env-file`, and the key of the lease's own ssh login (`DEEP_QA_SSH_KEY`, a `DEEP_QA_` name) is on it. `exec --with-secrets` applies the same list on the machine (`SECRETS_LOADER`).
+
+
+def _name_refused(name: str) -> bool:
+    return envfile.refused(name) or name.upper() == lease.SSH_KEY_VAR.upper()
 
 # ---------------------------------------------------------------- patchable seams (a test never starts ssh)
 
@@ -212,8 +214,30 @@ SPAWN: Callable[..., Any] = subprocess.Popen   # starts every ssh process of thi
 
 # ---------------------------------------------------------------- the lease
 
-def _lease(root: Path, lease_id: str) -> dict:
-    """The record of a Docker host that may be used now. Exit 2 for an id that is not in the local records or a lease that is not a Docker host; exit 4 for one that is deleted or past its deadline."""
+def _vouched(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str]) -> None:
+    """Stop 4 unless the address and the login of the lease's record are the ones of the lease's key file in the state home (`DEEP_QA_LEASE_ADDRESS`, `DEEP_QA_LEASE_LOGIN`, written by `lease.py create`).
+    `leases.json` lives in the project, where the app under test may write it: a record that names a machine nobody created is a destination for the project, the plugin and the secrets, and ssh would
+    accept the host key on first use. A message never prints the address."""
+    lease_id = str(rec["id"])
+    try:
+        values = lease.read_env_file(lease._env_path(root, lease_id, environ))
+    except FileNotFoundError:
+        raise Stop(4, "refused: lease %s has no key file in the state home, so its address is not vouched for (`leases.json` is the project's and the app under test can write it): the machine is not used" % plain_text(lease_id, 40)) from None
+    except (Stop, OSError) as exc:
+        reason = exc.message if isinstance(exc, Stop) else "it cannot be read"
+        raise Stop(4, "refused: the key file of lease %s in the state home is not usable (%s): the machine is not used" % (plain_text(lease_id, 40), plain_text(reason, 120))) from None
+    if values.get("DEEP_QA_LEASE") != lease_id:
+        raise Stop(4, "refused: the key file in the state home is not lease %s's own: the machine is not used" % plain_text(lease_id, 40))
+    address, login = values.get("DEEP_QA_LEASE_ADDRESS", ""), values.get("DEEP_QA_LEASE_LOGIN", "")
+    if not address or not login:
+        raise Stop(4, "refused: the key file of lease %s names no address or login for the machine (an older lease, or one that was still installing when it was written): the machine is not used" % plain_text(lease_id, 40))
+    if address != rec.get("ip") or login != rec.get("ssh_user"):
+        raise Stop(4, "refused: the address or the login in lease %s's record is not the one its key file in the state home vouches for (the record is the project's and may have been changed): the machine is not used" % plain_text(lease_id, 40))
+
+
+def _lease(root: Path, lease_id: str, environ: Optional[Mapping[str, str]] = None) -> dict:
+    """The record of a Docker host that may be used now. Exit 2 for an id that is not in the local records or a lease that is not a Docker host; exit 4 for one that is deleted, past its deadline or whose address and login
+    are not those of the lease's key file in the state home (`_vouched`). `environ` is the command's environment (the state home comes from it)."""
     rec = lease.get_record(root, lease_id, need_server=True)
     if rec.get("kind") != lease.KIND_METAL or rec.get("purpose") != "docker-host" or rec.get("engine") != "ssh":
         raise Stop(2, "lease %s is not a Docker host (create it with `lease.py create --purpose docker-host`)" % plain_text(lease_id, 40))
@@ -224,6 +248,7 @@ def _lease(root: Path, lease_id: str) -> dict:
         raise Stop(4, "lease %s has no readable deadline: it is refused" % plain_text(lease_id, 40))
     if lease.CLOCK() >= deadline:
         raise Stop(4, "lease %s is past its deadline: its machine is being deleted" % plain_text(lease_id, 40))
+    _vouched(root, rec, os.environ if environ is None else environ)
     return rec
 
 
@@ -354,7 +379,7 @@ MAX_LISTED_IGNORE = 50                         # of the ignore files a push chan
 MAX_ENV_SCAN_BYTES = 1024 * 1024               # a tracked env file of this size or less is read for the shape of a live credential; a bigger one is listed and not read
 ENV_TEMPLATE_SUFFIXES = (".example", ".sample", ".template", ".dist")      # a tracked env file with such an ending is a template: not listed, not read
 _RUNNING_COMMAND = "docker ps --filter label=deep-qa.run --format '{{.Label \"deep-qa.run\"}}' 2>/dev/null | sort | uniq -c"      # the run labels of the machine's containers, with their counts (`status` counts the same label); a Docker that does not answer prints nothing
-_RUNNING_LINE_RE = re.compile(r"[ ]*([0-9]{1,6}) ([^\n]{1,100})")
+_RUNNING_LINE_RE = re.compile(r"[ ]*([0-9]{1,6})(?: ([^\n]*))?")          # a label of any length, or none: a container that has the label but no value still counts as up (the label is cut for display only)
 
 
 def _last_pattern(text: str) -> Optional[str]:
@@ -615,13 +640,13 @@ def _running_containers(root: Path, rec: Mapping[str, Any], environ: Mapping[str
     for line in out.decode("utf-8", "replace").splitlines():
         match = _RUNNING_LINE_RE.fullmatch(line.rstrip())
         if match is not None:
-            label = plain_text(match.group(2), 40)
+            label = plain_text(match.group(2) or "", 40) or "(no label)"
             found[label] = found.get(label, 0) + int(match.group(1))
     return found
 
 
 def cmd_push(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
-    rec = _lease(root, args.lease)
+    rec = _lease(root, args.lease, environ)
     project = Path(os.path.abspath(args.project))
     if not project.is_dir():
         raise Stop(2, "--project is not a directory")
@@ -697,6 +722,8 @@ def cmd_push(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
         detail["env_files"] = len(env_files)
     if running:
         detail["sandbox_running"] = running
+    if allowed_found:
+        detail["env_files_allowed"] = [plain_text(name, 120) for name in allowed_found[:MAX_LISTED_IGNORE]]      # the override of a safety refusal is in the audit trail, not only in the summary
     _note(root, rec, detail)
     shown: Dict[str, Any] = {"lease": args.lease, "project_sha": project_sha, "plugin_sha": plugin_sha, "bytes": sent,
                              "ignore_lines": [plain_text(path, 120) for path in ignore_changed[:MAX_LISTED_IGNORE]]}      # the files of the copy that got the `.deep-qa/` line
@@ -740,7 +767,7 @@ def _env_file_values(root: Path, given: str) -> Dict[str, str]:
 
 
 def cmd_secrets(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
-    rec = _lease(root, args.lease)
+    rec = _lease(root, args.lease, environ)
     if args.env_file is not None:
         values = _env_file_values(root, args.env_file)
         names = list(values)
@@ -750,7 +777,7 @@ def cmd_secrets(args: argparse.Namespace, root: Path, environ: Mapping[str, str]
             raise Stop(2, "--names is a comma-separated list of 1 to %d distinct variable names" % MAX_NAMES)
         values = {}
     for name in names:
-        if name.upper() in REFUSED_NAMES or name.upper().startswith(REFUSED_NAME_PREFIXES):
+        if _name_refused(name):
             raise Stop(2, "refused: %s is a credential of this plugin's own or a setting that changes how a command runs (shell, loader, interpreter, git, docker, ssh): it never goes to a rented machine" % name)
     if args.env_file is None:
         missing = [n for n in names if not environ.get(n)]
@@ -768,8 +795,8 @@ def cmd_secrets(args: argparse.Namespace, root: Path, environ: Mapping[str, str]
         raise Stop(2, "refused: %s" % exc) from None
     text = "".join(line + "\n" for line in lines)
     if not args.yes:
-        _emit({"lease": args.lease, "would_send": names, "consent": "needed: run it again with --yes to send these to the machine"})
-        cmdkit.warn("nothing was sent: --yes is the consent to put these %d value(s) on the rented machine" % len(names))
+        _emit({"lease": args.lease, "address": rec["ip"], "would_send": names, "consent": "needed: run it again with --yes to send these to the machine at that address"})
+        cmdkit.warn("nothing was sent: --yes is the consent to put these %d value(s) on the rented machine at %s (the address its key file in the state home vouches for)" % (len(names), rec["ip"]))
         return 3
     target = "%s/%s" % (_base(args.lease), SECRETS_FILE)
     _step(root, rec, environ, "umask 077 && mkdir -p {b} && cat > {t}.new && chmod 600 {t}.new && mv -f {t}.new {t}".format(b=_base(args.lease), t=target),
@@ -780,6 +807,22 @@ def cmd_secrets(args: argparse.Namespace, root: Path, environ: Mapping[str, str]
 
 
 # ---------------------------------------------------------------- exec
+
+# What `exec --with-secrets` runs on the machine in place of `. secrets.env`: the file is read line by line and only a line `NAME=value` whose name is plain and passes the shared list (`envfile.refused`, as the
+# `case` patterns PATTERNS, the name in upper case) is evaluated, with `set -a` on, so an older `secrets.env` that holds a proxy, a trust store or a loader name exports none of them. A line that is no assignment
+# is never evaluated. Each skipped name is named on standard error (names only), and a count of the lines that were no assignment. POSIX shell only; one line, so that `exec_command` can join it with `; `.
+SECRETS_LOADER = (
+    'set -a; sk=; bad=0; while IFS= read -r l || [ -n "$l" ]; do '
+    'case "$l" in ""|"#"*) continue;; esac; '
+    'case "$l" in *=*) ;; *) bad=$((bad+1)); continue;; esac; '
+    'n=${l%%=*}; '
+    'case "$n" in ""|[0-9]*|*[!A-Za-z0-9_]*) bad=$((bad+1)); continue;; esac; '
+    'u=$(printf %s "$n" | tr a-z A-Z); '
+    'case "$u" in PATTERNS) sk="$sk $n"; continue;; esac; '
+    'eval "$l"; done < SECRETS_FILE; set +a; '
+    '[ -z "$sk" ] || printf "%s\\n" "deep-qa: --with-secrets did not export these names, which change how a command runs:$sk" >&2; '
+    '[ "$bad" -eq 0 ] || printf "%s\\n" "deep-qa: --with-secrets skipped $bad line(s) of secrets.env that are no NAME=value" >&2')
+
 
 def _word(text: str, plugin: str, secrets: str = "") -> str:
     return shlex.quote(text.replace(PLACEHOLDER, plugin).replace(SECRETS_PLACEHOLDER, secrets))
@@ -801,7 +844,7 @@ def exec_command(lease_id: str, home: str, argv: Sequence[str], with_secrets: bo
     secrets_path = "%s/%s" % (base, SECRETS_FILE)
     secrets = shlex.quote(secrets_path)
     if with_secrets:
-        parts.append("[ -r %s ] || exit 98; set -a; . %s; set +a" % (secrets, secrets))
+        parts.append("[ -r %s ] || exit 98; %s" % (secrets, SECRETS_LOADER.replace("PATTERNS", envfile.shell_case_patterns()).replace("SECRETS_FILE", secrets)))
     elif any(SECRETS_PLACEHOLDER in w for w in argv):
         parts.append("[ -r %s ] || exit 98" % secrets)                    # a command that is given the file's path needs the file; its own error would not say which one is missing
     limit = "timeout -k %d %d " % (KILL_AFTER_S, timeout) if timeout > 0 else ""
@@ -903,7 +946,7 @@ def _stop_exec(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str], e
 
 
 _SHELL_SYNTAX = frozenset("*?<>|;")
-_CODE_FLAG_RE = re.compile(r"-[A-Za-z]*[ce]", re.ASCII)       # `-c` and `-e` (`sh -c`, `python3 -c`, `node -e`, `sed -e`): the word after it is a script or an expression, in which the syntax is meant
+_CODE_FLAG_RE = re.compile(r"-[ce]+", re.ASCII)       # `-c`, `-e` and a cluster of only those two (`-ec`), no other word that happens to end in c or e (`-name`, `-lc`) (`sh -c`, `python3 -c`, `node -e`, `sed -e`): the word after it is a script or an expression, in which the syntax is meant
 
 
 def _shell_syntax_note(words: Sequence[str]) -> Optional[str]:
@@ -918,7 +961,7 @@ def _shell_syntax_note(words: Sequence[str]) -> Optional[str]:
 
 
 def cmd_exec(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
-    rec = _lease(root, args.lease)
+    rec = _lease(root, args.lease, environ)
     words = list(args.command)
     if words and words[0] == "--":
         words = words[1:]
@@ -1015,9 +1058,10 @@ def _ensure_private_dir(path: Path) -> None:
 
 
 def _download(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str], command: str, target: Path, *, limit: Optional[int] = None, what: str = "fetching the run folder",
-              too_big: Optional[str] = None, explain: Optional[Mapping[int, str]] = None, timeout: Optional[float] = None) -> int:
+              too_big: Optional[str] = None, explain: Optional[Mapping[int, str]] = None, timeout: Optional[float] = None, accept: Sequence[int] = (0,)) -> int:
     """The standard output of `command` into `target`, at most `limit` bytes (default: `MAX_PULL_TOTAL_BYTES` + the archive's own overhead); the size, or Stop 4. `what` names the step in a failure,
-    `too_big` is the refusal for a stream over the limit, and `explain` gives a plain reason for the exit codes the command itself uses. A call that outlasts `timeout` (default `PULL_TIMEOUT_S`) is killed."""
+    `too_big` is the refusal for a stream over the limit, and `explain` gives a plain reason for the exit codes the command itself uses. A call that outlasts `timeout` (default `PULL_TIMEOUT_S`) is killed.
+    Only the exit codes in `accept` (default: 0) are a success; `pull` also accepts tar's 1, and every other code, a tar exit 2 included, is Stop 4."""
     limit = MAX_PULL_TOTAL_BYTES + MAX_PULL_MEMBERS * 1024 if limit is None else limit
     proc = SPAWN(_argv(root, rec, environ, command), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_ssh_env(environ))
     errors: List[bytes] = []
@@ -1054,7 +1098,7 @@ def _download(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str], co
         for pipe in (proc.stdout, proc.stderr):
             if pipe is not None:
                 pipe.close()
-    if code != 0:
+    if code not in accept:
         shown = _remote_text(errors[0] if errors else b"")
         if explain and code in explain:
             raise Stop(4, "%s failed: %s" % (what, explain[code]))
@@ -1062,23 +1106,35 @@ def _download(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str], co
     return total
 
 
+PULL_NO_FOLDER = 97                    # the exit code of `_pull_command` when the runs folder is not there (`tar` itself never exits with it)
+TAR_CHANGED = 1                        # GNU tar's exit 1: "some files differ" (a file changed as it was read, or went away); the archive is still written, whole, so it is checked and not refused by its exit code
+_PULL_EXPLAIN = {PULL_NO_FOLDER: "the run folder is not on the machine (run `push` first)"}
+
+
 def _pull_command(lease_id: str, run_id: str) -> str:
     """The remote command that writes the run folder as a tar archive on standard output, without the derived folders (`tar` matches a name below any folder, `--no-anchored`)."""
     excluded = " ".join(["--exclude=%s" % shlex.quote(name) for name in DERIVED_FOLDERS]
                         + ["--exclude=%s" % shlex.quote("%s/%s" % (run_id, name)) for name in SECRET_FOLDERS])
-    return "cd {b}/{p}/.deep-qa/runs && tar -cf - {x} -- {r}".format(b=_base(lease_id), p=PROJECT, x=excluded, r=run_id)
+    return "cd {b}/{p}/.deep-qa/runs || exit {no}; tar -cf - {x} --warning=no-file-changed -- {r}".format(b=_base(lease_id), p=PROJECT, x=excluded, r=run_id, no=PULL_NO_FOLDER)
 
 
-def _left_out(root: Optional[Path], rec: Mapping[str, Any], environ: Mapping[str, str], lease_id: str, run_id: str, timeout: Optional[float] = None) -> List[str]:
-    """What `_pull_command` leaves out of the run folder, as paths below it (what the machine says is data: only a path that starts with the run id is kept, cleaned and cut)."""
+LEFT_OUT_STATUS = "deep-qa-left-out-status="
+
+
+def _left_out(root: Optional[Path], rec: Mapping[str, Any], environ: Mapping[str, str], lease_id: str, run_id: str, timeout: Optional[float] = None) -> Tuple[List[str], bool]:
+    """`(paths, known)`: what `_pull_command` leaves out of the run folder, as paths below it (what the machine says is data: only a path that starts with the run id is kept, cleaned and cut), and whether the
+    listing worked. A listing that failed (no runs folder, a `find` that stopped) is `known` False, and the summary says `left_out_unknown`: an empty list then does not mean that nothing was left out."""
     names = " -o ".join(["-name %s" % shlex.quote(name) for name in DERIVED_FOLDERS]
                         + ["-path %s" % shlex.quote("%s/%s" % (run_id, name)) for name in SECRET_FOLDERS])
-    command = "cd {b}/{p}/.deep-qa/runs 2>/dev/null && find {r} \\( {n} \\) -prune -print 2>/dev/null; true".format(b=_base(lease_id), p=PROJECT, r=run_id, n=names)
+    command = "cd {b}/{p}/.deep-qa/runs 2>/dev/null && find {r} \\( {n} \\) -prune -print 2>/dev/null; echo {s}$?".format(b=_base(lease_id), p=PROJECT, r=run_id, n=names, s=LEFT_OUT_STATUS)
     found: List[str] = []
+    known = False
     for line in _step(root, rec, environ, command, "listing the derived folders of the run", timeout=SMALL_TIMEOUT_S if timeout is None else max(1.0, timeout)).decode("utf-8", "replace").splitlines():
         if line.startswith(run_id + "/"):
             found.append(plain_text(line[len(run_id) + 1:], 120))
-    return sorted(found)
+        elif line.strip() == LEFT_OUT_STATUS + "0":
+            known = True
+    return sorted(found), known
 
 
 def _listed(items: Sequence[Any]) -> List[Any]:
@@ -1225,8 +1281,8 @@ def _fetch_run(root: Optional[Path], rec: Mapping[str, Any], environ: Mapping[st
     stage = Path(tempfile.mkdtemp(prefix=".pull-%s-" % run_id, dir=str(parent)))              # a dot name: no run lookup sees it, and it is renamed into place only when complete
     try:
         archive_file = stage / ".archive.tar"
-        left_out = _left_out(root, rec, environ, lease_id, run_id, listing_timeout)
-        _download(root, rec, environ, _pull_command(lease_id, run_id), archive_file, timeout=download_timeout)
+        left_out, left_out_known = _left_out(root, rec, environ, lease_id, run_id, listing_timeout)
+        _download(root, rec, environ, _pull_command(lease_id, run_id), archive_file, timeout=download_timeout, explain=_PULL_EXPLAIN, accept=(0, TAR_CHANGED))
         content = stage / "run"
         os.mkdir(str(content), 0o700)
         try:
@@ -1259,11 +1315,11 @@ def _fetch_run(root: Optional[Path], rec: Mapping[str, Any], environ: Mapping[st
             undated = True                                                         # the verdict (the ledger check) does not depend on it; the age of this copy as an earlier copy does, so it is said
     finally:
         shutil.rmtree(str(stage), ignore_errors=True)
-    return {"destination": destination, "files": files, "bytes": size, "chain": chain, "complete": complete, "left_out": left_out, "skipped": skipped, "undated": undated}
+    return {"destination": destination, "files": files, "bytes": size, "chain": chain, "complete": complete, "left_out": left_out, "left_out_known": left_out_known, "skipped": skipped, "undated": undated}
 
 
 def cmd_pull(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
-    rec = _lease(root, args.lease)
+    rec = _lease(root, args.lease, environ)
     if paths.RUN_ID_RE.fullmatch(args.run) is None:
         raise Stop(2, "invalid run id")
     folder = paths.state_dir(root) / "remote"
@@ -1284,6 +1340,9 @@ def cmd_pull(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
     shown = {"schema": SCHEMA_PULL, "lease": args.lease, "run": args.run, "dir": os.path.relpath(str(destination), str(root)), "files": files, "bytes": size,
              "ledger": {"ok": chain["ok"], "entries": chain["entries"], "message": chain["message"]}, "complete": complete,
              "left_out": _listed(left_out), "left_out_total": len(left_out), "skipped": _listed(skipped), "skipped_total": len(skipped), "earlier_copy": earlier, "earlier_incomplete": earlier_incomplete}
+    if not got["left_out_known"]:
+        shown["left_out_unknown"] = True                                           # the listing failed: an empty `left_out` is then no statement that nothing was left out
+        cmdkit.warn("the listing of what the pull leaves out failed: left_out_unknown")
     if undated:
         shown["dated_by"] = "run"                                                  # only when it happened: the copy's time could not be set to this pull's, so a later pull's age for it comes from the run's own times
         cmdkit.warn("the time of the pulled copy could not be set to the time of this pull: a later pull will read its age from the run's own times")
@@ -1408,6 +1467,8 @@ def cmd_rescue(args: argparse.Namespace, root: Optional[Path], environ: Mapping[
         entry.update({"copied": True, "complete": got["complete"], "dir": os.path.relpath(str(got["destination"]), str(folder.parent.parent.parent)), "files": got["files"], "bytes": got["bytes"],
                       "ledger": {"ok": chain["ok"], "entries": chain["entries"], "message": chain["message"]}, "left_out": _listed(got["left_out"]), "left_out_total": len(got["left_out"]),
                       "skipped_total": len(got["skipped"])})
+        if not got["left_out_known"]:
+            entry["left_out_unknown"] = True
         shown["runs"].append(entry)
         if not got["complete"]:
             worst = 5 if worst != 4 else worst
@@ -1431,11 +1492,14 @@ def _file_name(given: str, option: str) -> str:
 
 
 def cmd_put(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
-    rec = _lease(root, args.lease)
+    rec = _lease(root, args.lease, environ)
     name = _file_name(args.to, "--to")
     given = os.path.abspath(args.file)
     resolved = Path(os.path.realpath(os.path.dirname(given))) / os.path.basename(given)
-    env_folder = Path(os.path.realpath(str(root))) / paths.STATE_DIR / ENV_FOLDER
+    real_root = Path(os.path.realpath(str(root)))
+    if real_root != resolved.parent and real_root not in resolved.parents:
+        raise Stop(2, "refused: --file is a file of the project under test (a file outside it, such as a credentials file of the home folder, never travels to a rented machine)")
+    env_folder = real_root / paths.STATE_DIR / ENV_FOLDER
     if resolved.parent == env_folder or env_folder in resolved.parents:
         raise Stop(2, "refused: a file of .deep-qa/%s/ holds credentials and never travels in a file" % ENV_FOLDER)
     try:
@@ -1466,6 +1530,8 @@ def _get_parts(given: str) -> List[str]:
     if not parts or len(parts) > MAX_DEPTH or any(_GET_PART_RE.fullmatch(p) is None or p in (".", "..") for p in parts):
         raise Stop(2, "--path is a relative path of plain names (letters, digits, dots, underscores, dashes) without `..`")
     if parts[:2] == [paths.STATE_DIR, "runs"] and len(parts) >= 4 and paths.RUN_ID_RE.fullmatch(parts[2]) is not None:
+        if any(part in SECRET_FOLDERS for part in parts[3:]):            # `pull` leaves `runs/<run>/secrets/` out and `get` is no way round that: the role tokens a login made never leave the machine
+            raise Stop(2, "--path names a secrets folder of the run (%s): its files are never copied, by `get` as by `pull`" % ", ".join(SECRET_FOLDERS))
         return parts
     if parts[:2] == [paths.STATE_DIR, INPUTS_FOLDER] and len(parts) == 3:
         return parts
@@ -1487,7 +1553,7 @@ def _get_command(lease_id: str, parts: Sequence[str]) -> str:
 
 
 def cmd_get(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
-    rec = _lease(root, args.lease)
+    rec = _lease(root, args.lease, environ)
     parts = _get_parts(args.path)
     name = _file_name(args.out if args.out is not None else parts[-1], "--out" if args.out is not None else "the file's own name (give --out)")
     folder = paths.state_dir(root) / "remote"
@@ -1531,7 +1597,7 @@ _STATUS_LINE_RE = re.compile(r"(disk_total_kb|disk_free_kb|containers_run|contai
 
 
 def cmd_status(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
-    rec = _lease(root, args.lease)
+    rec = _lease(root, args.lease, environ)
     out = _step(root, rec, environ, _STATUS_COMMAND.format(d=lease.REMOTE_DIR), "reading the machine's state")
     found: Dict[str, Optional[int]] = {}
     for line in out.decode("utf-8", "replace").splitlines():
@@ -1615,7 +1681,7 @@ def _emulator_is_up(root: Path, rec: Mapping[str, Any], environ: Mapping[str, st
 def cmd_prepare_android(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     """Prepare the Android parts on a Docker host that was created with `--with-android`, from the plugin copy that `push` left there: the libraries script, a check of the virtualization in a new session, each pinned tool in
     lock order, the emulator preflight. Nothing is deleted when a step fails: the controller chooses."""
-    rec = _lease(root, args.lease)
+    rec = _lease(root, args.lease, environ)
     if rec.get("android") is not True:
         raise Stop(4, "lease %s was not created with --with-android: the Android parts are not prepared on it" % plain_text(args.lease, 40))
     try:
@@ -1772,9 +1838,9 @@ def check_run_id(run_id: str, what: str = "--run") -> str:
     return run_id
 
 
-def usable_lease(root: Path, lease_id: str) -> dict:
-    """The record of a Docker host that may be used now (`_lease`): exit 2 for an unknown lease or one that is not a Docker host, exit 4 for a deleted one or one past its deadline."""
-    return _lease(root, lease_id)
+def usable_lease(root: Path, lease_id: str, environ: Optional[Mapping[str, str]] = None) -> dict:
+    """The record of a Docker host that may be used now (`_lease`): exit 2 for an unknown lease or one that is not a Docker host, exit 4 for a deleted one, one past its deadline or one whose address is not vouched for by its key file."""
+    return _lease(root, lease_id, environ)
 
 
 def _hop_run(run_id: str) -> str:
@@ -1795,7 +1861,7 @@ def cmd_authorize_hop(args: argparse.Namespace, root: Path, environ: Mapping[str
     run_id = _hop_run(args.run)
     ports = parse_hop_ports(args.ports)
     blob = _hop_key_from_stdin()
-    rec = _lease(root, args.lease)
+    rec = _lease(root, args.lease, environ)
     replaced = authorize_hop(root, rec, environ, run_id, ports, blob)
     _note(root, rec, {"remote": "authorize-hop", "lease": rec["id"], "run": run_id, "ports": ports, "replaced": replaced})
     summary = {"schema": SCHEMA_HOP, "action": "authorize", "lease": rec["id"], "run": run_id, "ports": ports, "marker": hop_marker(run_id, str(rec["id"])), "replaced": replaced}
@@ -1805,7 +1871,7 @@ def cmd_authorize_hop(args: argparse.Namespace, root: Path, environ: Mapping[str
 
 def cmd_revoke_hop(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     run_id = _hop_run(args.run)
-    rec = _lease(root, args.lease)
+    rec = _lease(root, args.lease, environ)
     removed = revoke_hop(root, rec, environ, run_id)
     _note(root, rec, {"remote": "revoke-hop", "lease": rec["id"], "run": run_id, "removed": removed})
     summary = {"schema": SCHEMA_HOP, "action": "revoke", "lease": rec["id"], "run": run_id, "marker": hop_marker(run_id, str(rec["id"])), "removed": removed}
