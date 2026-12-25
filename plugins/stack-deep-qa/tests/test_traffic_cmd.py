@@ -1735,6 +1735,9 @@ class SessionFolderIsNeverWalked(unittest.TestCase):
         ('web-qa/scripts/origins.py', 'found = sorted(p for p in directory.glob(CHROMIUM_GLOB) if p.is_file())'): (1, 'the browser install folder'),
         ('web-qa/scripts/pw_project.py', 'for path in sorted((project / "specs").rglob("*")):'): (1, "the web project's `specs`"),
         ('web-qa/scripts/pw_project.py', 'names = os.listdir(str(folder))'): (1, "the web project's `results` and `test-results` (only the names of one flow's attempts are read)"),
+        ('web-qa/scripts/pw_project.py', 'for name in sorted(os.listdir(str(project))):'): (1, "the web project's top level (only the names are read, to refuse a file `init` did not make)"),
+        ('web-qa/scripts/pw_project.py', 'for here, dirs, files in os.walk(str(project / "specs"), followlinks=False):'): (1, "the web project's `specs` (names only, to refuse a link)"),
+        ('web-qa/scripts/pw_project.py', 'for here, dirs, files in os.walk(str(folder), followlinks=False):'): (1, "the folder of one attempt under the web project's `test-results` (its `*.har` files)"),
         ('web-qa/scripts/pw_results.py', 'for here, dirs, files in os.walk(str(folder), followlinks=False):'): (1, 'the folder of one flow'),
         ('web-qa/scripts/pw_results.py', 'names = os.listdir(str(results))'): (1, "the web project's `results` (only the names of one flow's attempt logs are read)"),
     }
