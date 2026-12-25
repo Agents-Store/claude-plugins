@@ -1,0 +1,23 @@
+{
+  "openapi": "3.0.3",
+  "info": {"title": "Demo Notes API", "version": "1.0.0"},
+  "security": [{"bearerAuth": []}],
+  "paths": {
+    "/notes/{id}": {
+      "get": {"operationId": "getNote", "responses": {"200": {"description": "The note"}, "404": {"description": "No such note"}}},
+      "put": {
+        "operationId": "replaceNote",
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}}}
+        },
+        "responses": {"200": {"description": "Replaced"}, "422": {"description": "Invalid body"}}
+      },
+      "delete": {"operationId": "deleteNote", "responses": {"204": {"description": "Gone"}, "404": {"description": "No such note"}}}
+    },
+    "/drafts/{id}": {
+      "delete": {"operationId": "deleteDraft", "responses": {"204": {"description": "Gone"}, "404": {"description": "No such draft"}}}
+    }
+  },
+  "components": {"securitySchemes": {"bearerAuth": {"type": "http", "scheme": "bearer"}}}
+}

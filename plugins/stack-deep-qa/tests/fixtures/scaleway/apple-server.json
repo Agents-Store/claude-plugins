@@ -1,0 +1,31 @@
+{
+  "id": "mac-demo-1",
+  "type": "M2-M",
+  "name": "deepqa-20261210-101500-abcd-4d5e6f",
+  "project_id": "project-demo",
+  "organization_id": "organization-demo",
+  "ip": "203.0.113.21",
+  "vnc_url": "vnc://demo:<vnc-password-placeholder>@203.0.113.21:5900",
+  "ssh_username": "m1",
+  "sudo_password": "<sudo-password-placeholder>",
+  "vnc_port": 5900,
+  "os": {
+    "id": "os-macos-demo",
+    "name": "macOS",
+    "version": "14.3"
+  },
+  "status": "ready",
+  "delivered": true,
+  "created_at": "2026-12-10T10:00:05.000000Z",
+  "updated_at": "2026-12-10T10:30:00.000000Z",
+  "deletable_at": "2026-12-11T10:00:05.000000Z",
+  "deletion_scheduled": false,
+  "commitment": {
+    "type": "duration_24h",
+    "cancelled": false
+  },
+  "tags": [],
+  "zone": "fr-par-3",
+  "vpc_status": "vpc_unknown_status",
+  "kext_enabled": false
+}

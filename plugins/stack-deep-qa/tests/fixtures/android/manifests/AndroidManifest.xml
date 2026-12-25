@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A plain demo manifest, as `expo prebuild` writes one. The closing tag of the application element is the marker near the end: tests/helpers.py puts the tag back (the publication gate reads its first characters as a path). -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
+    package="com.example.shop">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <!-- the application element, with its attributes over several lines -->
+    <application
+        android:name=".MainApplication"
+        android:label="Demo Shop"
+        android:allowBackup="false"
+        android:theme="@style/AppTheme"
+        tools:replace="android:allowBackup">
+
+        <activity android:name=".MainActivity" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    <!--APPLICATION-END-->
+</manifest>

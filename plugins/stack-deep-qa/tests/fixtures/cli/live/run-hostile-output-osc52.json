@@ -1,0 +1,10 @@
+{
+  "argv": [
+    "export"
+  ],
+  "exit": 0,
+  "counts": {
+    "osc52_write": 1
+  },
+  "status": "ok"
+}

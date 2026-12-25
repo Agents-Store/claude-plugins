@@ -1,0 +1,134 @@
+{
+  "total_count": 3,
+  "os": [
+    {
+      "id": "os-ubuntu-2604-demo",
+      "name": "Ubuntu",
+      "version": "26.04 LTS (Resolute Raccoon)",
+      "ssh": {
+        "editable": false,
+        "required": true,
+        "default_value": null
+      },
+      "user": {
+        "editable": false,
+        "required": false,
+        "default_value": "ubuntu"
+      },
+      "password": {
+        "editable": false,
+        "required": false,
+        "default_value": null
+      },
+      "service_user": {
+        "editable": false,
+        "required": false,
+        "default_value": null
+      },
+      "service_password": {
+        "editable": false,
+        "required": false,
+        "default_value": null
+      },
+      "enabled": true,
+      "license_required": false,
+      "allowed": true,
+      "custom_partitioning_supported": true,
+      "cloud_init_supported": true,
+      "cloud_init_version": "22.1",
+      "network_boot": {
+        "editable": false,
+        "required": false,
+        "default_value": null
+      },
+      "network_boot_persistent_editable": false,
+      "zone": "fr-par-2"
+    },
+    {
+      "id": "os-ubuntu-2404-demo",
+      "name": "Ubuntu",
+      "version": "24.04 LTS (Noble Numbat)",
+      "ssh": {
+        "editable": false,
+        "required": true,
+        "default_value": null
+      },
+      "user": {
+        "editable": false,
+        "required": false,
+        "default_value": "ubuntu"
+      },
+      "password": {
+        "editable": false,
+        "required": false,
+        "default_value": null
+      },
+      "service_user": {
+        "editable": false,
+        "required": false,
+        "default_value": null
+      },
+      "service_password": {
+        "editable": false,
+        "required": false,
+        "default_value": null
+      },
+      "enabled": true,
+      "license_required": false,
+      "allowed": true,
+      "custom_partitioning_supported": true,
+      "cloud_init_supported": true,
+      "cloud_init_version": "22.1",
+      "network_boot": {
+        "editable": false,
+        "required": false,
+        "default_value": null
+      },
+      "network_boot_persistent_editable": false,
+      "zone": "fr-par-2"
+    },
+    {
+      "id": "os-ubuntu-2204-demo",
+      "name": "Ubuntu",
+      "version": "22.04 LTS (Jammy Jellyfish)",
+      "ssh": {
+        "editable": false,
+        "required": true,
+        "default_value": null
+      },
+      "user": {
+        "editable": false,
+        "required": false,
+        "default_value": "ubuntu"
+      },
+      "password": {
+        "editable": false,
+        "required": false,
+        "default_value": null
+      },
+      "service_user": {
+        "editable": false,
+        "required": false,
+        "default_value": null
+      },
+      "service_password": {
+        "editable": false,
+        "required": false,
+        "default_value": null
+      },
+      "enabled": true,
+      "license_required": false,
+      "allowed": true,
+      "custom_partitioning_supported": true,
+      "cloud_init_supported": true,
+      "cloud_init_version": "22.1",
+      "network_boot": {
+        "editable": false,
+        "required": false,
+        "default_value": null
+      },
+      "network_boot_persistent_editable": false,
+      "zone": "fr-par-2"
+    }
+  ]
+}

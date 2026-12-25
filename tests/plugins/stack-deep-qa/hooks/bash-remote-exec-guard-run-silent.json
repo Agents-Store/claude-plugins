@@ -1,0 +1,15 @@
+{
+  "event": "PreToolUse",
+  "matcher": "Bash|Write|Edit|MultiEdit|NotebookEdit",
+  "stdin": {
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/skills/deep-qa/scripts/remote.py\" exec --lease L1 -- python3 {PLUGIN}/skills/qa-guard/scripts/qa_guard.py --root . run --class active-scan --target t --run R -- nuclei -u https://staging.example.test"
+    }
+  },
+  "expect": {
+    "exit": 0,
+    "stdout_empty": true
+  }
+}

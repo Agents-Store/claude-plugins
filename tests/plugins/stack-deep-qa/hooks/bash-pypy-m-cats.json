@@ -1,0 +1,18 @@
+{
+  "event": "PreToolUse",
+  "matcher": "Bash|Write|Edit|MultiEdit|NotebookEdit",
+  "stdin": {
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "pypy -m cats.cli run https://staging.example.test/openapi.json"
+    }
+  },
+  "expect": {
+    "exit": 0,
+    "json": {
+      "hookSpecificOutput.permissionDecision": "deny",
+      "hookSpecificOutput.permissionDecisionReason": "stack-deep-qa: run cats through qa_guard.py run, so scope, rate limit and ledger apply."
+    }
+  }
+}

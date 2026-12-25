@@ -1,0 +1,17 @@
+{
+  "event": "PreToolUse",
+  "matcher": "Bash|Write|Edit|MultiEdit|NotebookEdit",
+  "stdin": {
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "printf 'python3 dast_import.py x\\x0anuclei -u http://t.example.test' | sh"
+    }
+  },
+  "expect": {
+    "exit": 0,
+    "json": {
+      "hookSpecificOutput.permissionDecision": "ask"
+    }
+  }
+}

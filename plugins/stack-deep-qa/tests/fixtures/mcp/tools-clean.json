@@ -1,0 +1,155 @@
+{
+  "initialize": {
+    "instructions": "A demo server for the plugin's own tests.",
+    "server_info": {
+      "name": "demo-server",
+      "version": "1.0.0"
+    }
+  },
+  "tools": [
+    {
+      "name": "echo",
+      "description": "Echo the text back.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "text": {
+            "type": "string",
+            "description": "The text to echo."
+          }
+        },
+        "required": [
+          "text"
+        ]
+      }
+    },
+    {
+      "name": "add",
+      "title": "Add",
+      "description": "Add two numbers and return the sum.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "a": {
+            "type": "number",
+            "default": 0
+          },
+          "b": {
+            "type": "number",
+            "default": 0
+          }
+        },
+        "required": [
+          "a",
+          "b"
+        ]
+      }
+    },
+    {
+      "name": "search_mail",
+      "description": "Search emails in the inbox by sender or subject and return the matching messages.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "description": "Words to look for."
+          },
+          "order": {
+            "type": "string",
+            "enum": [
+              "asc",
+              "desc"
+            ],
+            "default": "desc"
+          }
+        }
+      }
+    },
+    {
+      "name": "list_items",
+      "description": "List the items of the demo shop. Returns ids and names.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "limit": {
+            "type": "integer",
+            "default": 20
+          }
+        }
+      }
+    },
+    {
+      "name": "delete_item",
+      "description": "Delete an item by id. Use `list_items` first to find the id.",
+      "annotations": {
+        "title": "Delete item",
+        "destructiveHint": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The id of the item."
+          }
+        },
+        "required": [
+          "id"
+        ]
+      }
+    },
+    {
+      "name": "read_note",
+      "description": "Read a note of the project by its title. Notes are plain text files inside the project folder.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "name": "family_planner",
+      "description": "Plan a day for the family \ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67 with a heart \u2764\ufe0f and a note in Persian \u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645 and in Hindi \u0915\u094d\u200c\u0937.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "day": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  ],
+  "prompts": [
+    {
+      "name": "summarize",
+      "description": "Summarize a document in a few lines.",
+      "arguments": [
+        {
+          "name": "document",
+          "description": "The text to summarize.",
+          "required": true
+        }
+      ]
+    }
+  ],
+  "resources": [
+    {
+      "uri": "demo://notes/readme",
+      "name": "readme",
+      "description": "The readme of the demo shop.",
+      "mimeType": "text/plain"
+    }
+  ],
+  "resourceTemplates": [
+    {
+      "uriTemplate": "demo://items/{id}",
+      "name": "item",
+      "description": "One item of the shop."
+    }
+  ]
+}

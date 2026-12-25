@@ -1,0 +1,6 @@
+<?xml version='1.0' encoding='UTF-8'?>
+<testsuites>
+  <testsuite name="Test Suite" device="iPhone 17 - iOS 26.2 - id-0001" tests="1" failures="0" time="6.483" timestamp="2026-12-12T21:43:57">
+    <testcase id="launch" name="launch" classname="launch" file="deepqa-maestro-20260101-000000-0000-1/flows/launch.yaml" time="6.477" timestamp="2026-12-12T21:43:57" status="SUCCESS"/>
+  </testsuite>
+</testsuites>

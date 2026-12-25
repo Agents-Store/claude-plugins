@@ -1,0 +1,13 @@
+{
+  "candidates": [
+    {"id": "API-aaaa0001", "title": "GET /notes/{id} answers 500 (later)", "surface": "api", "kind": "bug", "severity": "high", "oracle": "http-5xx",
+     "route": "GET /notes/{id}", "signature": "http-5xx|GET /notes/{id}|5xx", "expected": "no 5xx", "actual": "HTTP 503", "oracle_level": 1,
+     "reproductions": {"passed": 1, "attempts": 1}},
+    {"id": "API-aaaa0003", "title": "POST /notes answers 500 (only in the later file)", "surface": "api", "kind": "bug", "severity": "medium", "oracle": "http-5xx",
+     "route": "POST /notes", "signature": "http-5xx|POST /notes|5xx", "expected": "no 5xx", "actual": "HTTP 500", "oracle_level": 1,
+     "reproductions": {"passed": 1, "attempts": 1}}
+  ],
+  "skipped": 0,
+  "files": 1,
+  "over_limit": 0
+}

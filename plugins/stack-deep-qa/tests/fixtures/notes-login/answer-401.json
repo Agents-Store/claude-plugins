@@ -1,0 +1,7 @@
+{
+  "error": "invalid credentials",
+  "received": {
+    "email": "@EMAIL@",
+    "password": "@PASSWORD@"
+  }
+}

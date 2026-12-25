@@ -1,0 +1,33 @@
+[
+  {
+    "id": "tools-list",
+    "name": "ToolsList",
+    "description": "Demo description.",
+    "status": "FAILURE",
+    "timestamp": "2026-12-16T11:07:47.968Z",
+    "errorMessage": "Failed: Invalid result for tools/list: [\n  {\n    \"code\": \"invalid_value\",\n    \"values\": [\n      \"object\"\n    ],\n    \"path\": [\n      \"tools\",\n      0,\n      \"inputSchema\",\n      \"type\"\n    ],\n    \"message\": \"Invalid input: expected \\\"object\\\"\"\n  }\n]",
+    "specReferences": [
+      {
+        "id": "MCP-Tools-List",
+        "url": "https://docs.example.test/specification/2025-06-18/server/tools#listing-tools"
+      }
+    ]
+  },
+  {
+    "id": "wire-schema-valid",
+    "name": "WireSchemaValid",
+    "description": "Demo description.",
+    "status": "SUCCESS",
+    "timestamp": "2026-12-16T11:07:47.968Z",
+    "specReferences": [
+      {
+        "id": "MCP-Schema",
+        "url": "https://docs.example.test/modelcontextprotocol/modelcontextprotocol/blob/main/schema/2025-11-25/schema.json"
+      }
+    ],
+    "details": {
+      "messagesValidated": 5,
+      "violations": []
+    }
+  }
+]

@@ -1,0 +1,17 @@
+{
+  "result": {
+    "protocolVersion": "2025-11-25",
+    "serverInfo": {
+      "name": "demo-server",
+      "version": "1.0.0"
+    },
+    "capabilities": {
+      "tools": {
+        "listChanged": false
+      },
+      "resources": {},
+      "prompts": {}
+    },
+    "instructions": "A demo server for the plugin's own tests."
+  }
+}

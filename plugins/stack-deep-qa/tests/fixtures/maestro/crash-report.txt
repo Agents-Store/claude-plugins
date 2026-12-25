@@ -1,0 +1,5 @@
+App crashed: com.example.shop
+java.lang.IllegalStateException: Cart is empty
+	at com.example.shop.CartViewModel.total(CartViewModel.kt:42)
+	at com.example.shop.CartFragment.render(CartFragment.kt:88)
+	at android.os.Handler.handleCallback(Handler.java:942)

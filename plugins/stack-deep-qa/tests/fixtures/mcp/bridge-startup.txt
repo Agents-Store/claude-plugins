@@ -1,0 +1,6 @@
+Shape of the bridge container's log after a start (documented from the package's README; Task 19 records the real one).
+mcp-proxy: starting the upstream command
+mcp-proxy: the upstream answered server/discover, protocol era 2025-11-25
+mcp-proxy: Streamable HTTP server listening on the loopback, port 6280, path /mcp
+--- the same start in an image with no glibc loader (musl): docker answers before any log line
+exec <the pinned node>: no such file or directory

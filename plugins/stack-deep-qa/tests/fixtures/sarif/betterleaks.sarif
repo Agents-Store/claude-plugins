@@ -1,0 +1,110 @@
+{
+ "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+ "version": "2.1.0",
+ "runs": [
+  {
+   "tool": {
+    "driver": {
+     "name": "betterleaks",
+     "semanticVersion": "1.10.1",
+     "informationUri": "https://github.com/gitleaks/gitleaks",
+     "rules": [
+      {
+       "id": "generic-api-key",
+       "shortDescription": {
+        "text": "Detected a Generic API Key, potentially exposing access to various services and sensitive operations."
+       }
+      },
+      {
+       "id": "private-key",
+       "shortDescription": {
+        "text": "Identified a Private Key, which may compromise cryptographic security and sensitive data encryption."
+       }
+      }
+     ]
+    }
+   },
+   "results": [
+    {
+     "message": {
+      "text": "generic-api-key has detected secret for file config/settings.py."
+     },
+     "ruleId": "generic-api-key",
+     "locations": [
+      {
+       "physicalLocation": {
+        "artifactLocation": {
+         "uri": "/src/config/settings.py"
+        },
+        "region": {
+         "startLine": 7,
+         "startColumn": 16,
+         "endLine": 7,
+         "endColumn": 41,
+         "snippet": {
+          "text": "fake-example-secret-value"
+         }
+        },
+        "contextRegion": {
+         "snippet": {
+          "text": "API_KEY = \"fake-example-secret-value\""
+         }
+        }
+       }
+      }
+     ],
+     "partialFingerprints": {
+      "commitSha": "",
+      "email": "",
+      "author": "",
+      "date": "",
+      "commitMessage": ""
+     },
+     "properties": {
+      "tags": [
+       "key",
+       "generic"
+      ]
+     }
+    },
+    {
+     "message": {
+      "text": "private-key has detected secret for file deploy/demo.pem."
+     },
+     "ruleId": "private-key",
+     "locations": [
+      {
+       "physicalLocation": {
+        "artifactLocation": {
+         "uri": "/src/deploy/demo.pem"
+        },
+        "region": {
+         "startLine": 1,
+         "startColumn": 1,
+         "endLine": 3,
+         "endColumn": 26,
+         "snippet": {
+          "text": "fake-example-secret-value"
+         }
+        }
+       }
+      }
+     ],
+     "partialFingerprints": {
+      "commitSha": "",
+      "email": "",
+      "author": "",
+      "date": "",
+      "commitMessage": ""
+     },
+     "properties": {
+      "tags": [
+       "key",
+       "private"
+      ]
+     }
+    }
+   ]
+  }
+ ]
+}

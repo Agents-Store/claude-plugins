@@ -1,0 +1,5 @@
+include: |
+  - path: ../host.yaml
+services:
+  web:
+    image: example/shop

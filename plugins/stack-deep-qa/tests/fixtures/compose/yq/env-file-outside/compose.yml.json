@@ -1,0 +1,10 @@
+{
+  "services": {
+    "web": {
+      "image": "example/shop",
+      "env_file": [
+        "@PARENT@/host.env"
+      ]
+    }
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "event": "PreToolUse",
+  "matcher": "Bash|Write|Edit|MultiEdit|NotebookEdit",
+  "stdin": {
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "mksh -c 'nsc create'"
+    }
+  },
+  "expect": {
+    "exit": 0,
+    "json": {
+      "hookSpecificOutput.permissionDecision": "ask",
+      "hookSpecificOutput.permissionDecisionReason": "stack-deep-qa: this command rents a paid machine or calls a cloud provider's API with a write; only lease.py creates machines, and the human confirms anything else."
+    }
+  }
+}

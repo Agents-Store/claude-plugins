@@ -1,0 +1,5 @@
+# excerpt: the two answers are two runs on one image, joined by hand with the comment lines below
+# traffic_cmd.py ca-install on the leased API 35 emulator right after Maestro installed and ran the demo app (recorded 2026-12-12)
+the install script did not finish (exit 1, deep-qa-ca: failed: bind mount into 2088): the system CA could not be installed on this image
+# the same script, run alone a minute later on the same image: it installs (the 3efd346d.0 CA), so the method works on API 35;
+# the failing pid was an app process that ended between the list of the zygote's children and its bind

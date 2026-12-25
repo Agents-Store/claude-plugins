@@ -1,0 +1,194 @@
+{
+  "version": "0.1.1",
+  "commands": {
+    "run": {
+      "args": [
+        {
+          "name": "program",
+          "type": "value"
+        },
+        {
+          "name": "args",
+          "type": "value"
+        },
+        {
+          "name": "backend",
+          "type": "enum",
+          "values": [
+            "alacritty",
+            "ghostty",
+            "rio",
+            "xtermjs"
+          ]
+        },
+        {
+          "name": "cols",
+          "type": "string"
+        },
+        {
+          "name": "rows",
+          "type": "string"
+        },
+        {
+          "name": "cwd",
+          "type": "string"
+        },
+        {
+          "name": "env",
+          "type": "string"
+        },
+        {
+          "name": "wait_ready",
+          "type": "bool",
+          "values": [
+            "true",
+            "false"
+          ]
+        },
+        {
+          "name": "no_wait_ready",
+          "type": "bool",
+          "values": [
+            "true",
+            "false"
+          ]
+        },
+        {
+          "name": "restart",
+          "type": "bool",
+          "values": [
+            "true",
+            "false"
+          ]
+        },
+        {
+          "name": "config",
+          "type": "string"
+        },
+        {
+          "name": "profile",
+          "type": "string"
+        },
+        {
+          "name": "text",
+          "type": "string"
+        },
+        {
+          "name": "idle",
+          "type": "string"
+        },
+        {
+          "name": "command",
+          "type": "string"
+        },
+        {
+          "name": "exit",
+          "type": "string"
+        },
+        {
+          "name": "ready",
+          "type": "string"
+        },
+        {
+          "name": "screen_history_limit",
+          "type": "string"
+        }
+      ]
+    },
+    "type": {
+      "args": [
+        {
+          "name": "text",
+          "type": "value"
+        }
+      ]
+    },
+    "key": {
+      "subcommands": [
+        "down",
+        "press",
+        "repeat",
+        "up"
+      ]
+    },
+    "expect": {
+      "subcommands": [
+        "bell",
+        "colors",
+        "cursor",
+        "exit-code",
+        "mode",
+        "output",
+        "snapshot",
+        "text",
+        "title"
+      ]
+    },
+    "text": {
+      "args": [
+        {
+          "name": "full",
+          "type": "bool",
+          "values": [
+            "true",
+            "false"
+          ]
+        }
+      ]
+    },
+    "state": {},
+    "get": {
+      "args": [
+        {
+          "name": "field",
+          "type": "enum",
+          "values": [
+            "viewport",
+            "command",
+            "output",
+            "exit-code",
+            "cwd",
+            "cursor",
+            "size",
+            "title",
+            "clipboard",
+            "modes",
+            "colors",
+            "bells",
+            "bell-events"
+          ]
+        }
+      ]
+    },
+    "wait": {
+      "subcommands": [
+        "bell",
+        "clipboard",
+        "command",
+        "exit",
+        "idle",
+        "ready",
+        "title"
+      ]
+    },
+    "close": {
+      "args": [
+        {
+          "name": "all",
+          "type": "bool",
+          "values": [
+            "true",
+            "false"
+          ]
+        }
+      ]
+    },
+    "daemon": {
+      "subcommands": [
+        "start",
+        "status",
+        "stop"
+      ]
+    }
+  }
+}

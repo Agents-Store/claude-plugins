@@ -1,0 +1,10 @@
+{
+  "oracles": [
+    "auth-date-unchecked",
+    "callback-data-over-64",
+    "tg-seam-failure",
+    "webhook-no-secret"
+  ],
+  "count": 5,
+  "complete": true
+}

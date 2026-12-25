@@ -1,0 +1,10 @@
+artifacts/2026-12-12_140015/health/commands.json
+artifacts/2026-12-12_140015/health/logs/device-logcat.txt
+artifacts/2026-12-12_140015/health/logs/maestro.log
+artifacts/2026-12-12_140015/health/manifest.json
+debug/.maestro/tests/2026-12-12_140015/maestro.log
+flows/health.yaml
+logcat.txt
+report.xml
+run.log
+typed.json

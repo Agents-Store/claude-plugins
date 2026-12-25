@@ -1,0 +1,6 @@
+{
+  "ro.build.tags": "dev-keys",
+  "ro.build.type": "userdebug",
+  "ro.build.version.sdk": "35",
+  "ro.product.cpu.abi": "x86_64"
+}

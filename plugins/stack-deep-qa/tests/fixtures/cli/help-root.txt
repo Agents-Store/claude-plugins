@@ -1,0 +1,17 @@
+shopctl manages the demo shop.
+
+Usage:
+  shopctl [command]
+
+Available Commands:
+  completion  Generate the autocompletion script for the specified shell
+  config      Read and write the configuration
+  help        Help about any command
+  serve       Run the shop server
+
+Flags:
+      --config string   config file (default "$HOME/.shopctl.yaml")
+  -h, --help            help for shopctl
+  -v, --verbose         verbose output
+
+Use "shopctl [command] --help" for more information about a command.

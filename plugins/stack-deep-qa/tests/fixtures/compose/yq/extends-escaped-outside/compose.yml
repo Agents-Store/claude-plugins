@@ -1,0 +1,5 @@
+services:
+  web:
+    extends:
+      file: "\x2e\x2e/host.yaml"
+      service: base

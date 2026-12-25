@@ -1,0 +1,8 @@
+[
+  {"url": "/api/orders/:id", "method": "GET", "params": [{"name": "id", "value": "", "param_type": "path", "tags": []}],
+   "details": {"code_paths": [{"path": "/src/app/api/orders/route.ts", "line": 12}]}, "protocol": "http", "tags": []},
+  {"url": "https://shop.example.test/api/orders", "method": "POST", "params": [{"name": "item", "value": "", "param_type": "json", "tags": []}],
+   "details": {"code_paths": [{"path": "/src/app/api/orders/route.ts", "line": 30}]}, "protocol": "http", "tags": []},
+  {"url": "/api/products", "method": "GET", "params": [], "details": {"code_paths": []}, "protocol": "http", "tags": []},
+  {"url": "/admin/users/{userId}", "method": "DELETE", "params": [], "details": {}, "protocol": "http", "tags": []}
+]

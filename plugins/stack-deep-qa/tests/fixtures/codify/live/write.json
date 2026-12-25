@@ -1,0 +1,25 @@
+{
+  "branch": "deep-qa/20260101-000000-0000",
+  "worktree": "/work",
+  "files": [
+    {
+      "src": "mobile/maestro/14/flows/balance.yaml",
+      "dst": ".maestro/deep-qa/balance.yaml",
+      "sha256": "e3494bf814bd5c35428127ea4ef5601c37cc0e115b4cab8de733834a8993c012",
+      "surface": "android"
+    },
+    {
+      "src": "mobile/maestro/13/flows/health.yaml",
+      "dst": ".maestro/deep-qa/health.yaml",
+      "sha256": "68c64213cf94bb26126453d55bd755c6ab5403903fc7e205224bfc285b12a889",
+      "surface": "android"
+    }
+  ],
+  "dev_dependencies": {},
+  "skipped": 0,
+  "refused": [],
+  "commands": [
+    "git -C /work log -1 --stat",
+    "git worktree remove /work"
+  ]
+}

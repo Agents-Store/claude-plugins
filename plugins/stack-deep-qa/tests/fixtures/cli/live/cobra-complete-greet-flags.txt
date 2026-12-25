@@ -1,0 +1,4 @@
+--help	help for greet
+-h	help for greet
+--shout	upper-case the greeting
+:4

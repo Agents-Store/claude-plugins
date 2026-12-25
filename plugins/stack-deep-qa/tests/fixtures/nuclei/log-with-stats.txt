@@ -1,0 +1,6 @@
+[INF] Templates loaded for current scan: 55
+[INF] Executing 55 signed templates from projectdiscovery/nuclei-templates
+[INF] Targets loaded for current scan: 4
+[0:00:20] | Templates: 55 | Hosts: 4 | RPS: 9 | Matched: 1 | Errors: 0 | Requests: 180/340 (52%)
+[0:00:40] | Templates: 55 | Hosts: 4 | RPS: 8 | Matched: 3 | Errors: 2 | Requests: 331/340 (97%)
+[INF] Scan completed in 41.2s. 3 matches found.

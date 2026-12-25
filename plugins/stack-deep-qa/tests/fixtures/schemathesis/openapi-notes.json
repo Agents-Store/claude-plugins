@@ -1,0 +1,20 @@
+{
+  "openapi": "3.0.3",
+  "info": {"title": "Demo Notes API", "version": "1.0.0"},
+  "paths": {
+    "/notes/{id}": {
+      "get": {
+        "operationId": "getNote",
+        "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
+        "responses": {"200": {"description": "The note"}, "404": {"description": "No such note"}}
+      }
+    },
+    "/notes/{id}/export": {
+      "get": {
+        "operationId": "exportNote",
+        "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
+        "responses": {"200": {"description": "The export"}, "501": {"description": "Export is not implemented yet"}}
+      }
+    }
+  }
+}

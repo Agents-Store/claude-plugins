@@ -1,0 +1,22 @@
+lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+importers:
+
+  .:
+    dependencies:
+      react-native:
+        specifier: 0.89.0
+        version: 0.89.0
+
+packages:
+
+  react-native@0.89.0:
+    resolution: {integrity: sha512-ZGVtbyBsb2NrZmlsZSBvZiB0aGUgZGVtbyBhcHA=}
+
+snapshots:
+
+  react-native@0.89.0: {}

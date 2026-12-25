@@ -1,0 +1,17 @@
+{
+  "class": "path-traversal",
+  "tool": "read_file",
+  "status": "hit",
+  "parameters": {
+    "path": {
+      "status": "hit",
+      "reason": "",
+      "hits": [
+        "abs-existing",
+        "dotdot"
+      ]
+    }
+  },
+  "timeouts": 0,
+  "refused_by_the_guard": []
+}

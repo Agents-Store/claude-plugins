@@ -1,0 +1,13 @@
+[
+  "echo E8 missing-annotations: tools[echo]",
+  "execute_sql E3 exec-capability: tools[execute_sql]",
+  "execute_sql E7 free-form-input: tools[execute_sql].inputSchema.propertie",
+  "execute_sql E8 missing-annotations: tools[execute_sql]",
+  "fetch_url E8 missing-annotations: tools[fetch_url]",
+  "get_forecast E8 missing-annotations: tools[get_forecast]",
+  "read_file E8 missing-annotations: tools[read_file]",
+  "read_file E9 path-without-root: tools[read_file].inputSchema.propertie",
+  "run_command E3 exec-capability: tools[run_command]",
+  "run_command E7 free-form-input: tools[run_command].inputSchema.propertie",
+  "run_command E8 missing-annotations: tools[run_command]"
+]

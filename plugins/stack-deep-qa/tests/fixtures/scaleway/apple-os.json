@@ -1,0 +1,385 @@
+{
+  "fr-par-1": {
+    "os": [
+      {
+        "compatible_server_types": [
+          "M1-M",
+          "M4-L",
+          "M4-XL",
+          "M4-SP",
+          "M2-M",
+          "M2-L",
+          "M4-S",
+          "M4-M"
+        ],
+        "description": "",
+        "family": "Tahoe",
+        "id": "os-demo-3",
+        "is_beta": false,
+        "label": "macOS Tahoe 26",
+        "name": "macos-tahoe-26",
+        "supported_server_types": [
+          {
+            "fast_delivery_available": false,
+            "server_type": "M4-L"
+          },
+          {
+            "fast_delivery_available": false,
+            "server_type": "M4-XL"
+          },
+          {
+            "fast_delivery_available": false,
+            "server_type": "M4-SP"
+          },
+          {
+            "fast_delivery_available": false,
+            "server_type": "M2-M"
+          },
+          {
+            "fast_delivery_available": false,
+            "server_type": "M2-L"
+          },
+          {
+            "fast_delivery_available": false,
+            "server_type": "M4-S"
+          },
+          {
+            "fast_delivery_available": false,
+            "server_type": "M4-M"
+          },
+          {
+            "fast_delivery_available": false,
+            "server_type": "M1-M"
+          }
+        ],
+        "tags": [
+          "macos",
+          "apple",
+          "apple-license"
+        ],
+        "version": "26",
+        "xcode_version": "26",
+        "zone": ""
+      },
+      {
+        "compatible_server_types": [
+          "M1-M",
+          "M2-M",
+          "M2-L",
+          "M4-L",
+          "M4-S",
+          "M4-XL",
+          "M4-M",
+          "M4-SP"
+        ],
+        "description": "",
+        "family": "Sonoma",
+        "id": "os-demo-4",
+        "is_beta": false,
+        "label": "macOS Sonoma 14",
+        "name": "macos-sonoma-14",
+        "supported_server_types": [
+          {
+            "fast_delivery_available": false,
+            "server_type": "M4-SP"
+          },
+          {
+            "fast_delivery_available": false,
+            "server_type": "M1-M"
+          },
+          {
+            "fast_delivery_available": false,
+            "server_type": "M2-M"
+          },
+          {
+            "fast_delivery_available": false,
+            "server_type": "M2-L"
+          },
+          {
+            "fast_delivery_available": false,
+            "server_type": "M4-L"
+          },
+          {
+            "fast_delivery_available": false,
+            "server_type": "M4-S"
+          },
+          {
+            "fast_delivery_available": false,
+            "server_type": "M4-XL"
+          },
+          {
+            "fast_delivery_available": false,
+            "server_type": "M4-M"
+          }
+        ],
+        "tags": [
+          "macos",
+          "apple",
+          "apple-license"
+        ],
+        "version": "14",
+        "xcode_version": "15",
+        "zone": ""
+      },
+      {
+        "compatible_server_types": [
+          "M4-SP",
+          "M1-M",
+          "M2-M",
+          "M2-L",
+          "M4-S",
+          "M4-M",
+          "M4-L",
+          "M4-XL"
+        ],
+        "description": "",
+        "family": "Sequoia",
+        "id": "os-demo-5",
+        "is_beta": false,
+        "label": "macOS Sequoia 15",
+        "name": "macos-sequoia-15",
+        "supported_server_types": [
+          {
+            "fast_delivery_available": false,
+            "server_type": "M2-M"
+          },
+          {
+            "fast_delivery_available": false,
+            "server_type": "M2-L"
+          },
+          {
+            "fast_delivery_available": false,
+            "server_type": "M4-S"
+          },
+          {
+            "fast_delivery_available": false,
+            "server_type": "M4-M"
+          },
+          {
+            "fast_delivery_available": false,
+            "server_type": "M4-L"
+          },
+          {
+            "fast_delivery_available": false,
+            "server_type": "M4-XL"
+          },
+          {
+            "fast_delivery_available": false,
+            "server_type": "M4-SP"
+          },
+          {
+            "fast_delivery_available": false,
+            "server_type": "M1-M"
+          }
+        ],
+        "tags": [
+          "macos",
+          "apple",
+          "apple-license"
+        ],
+        "version": "15",
+        "xcode_version": "16",
+        "zone": ""
+      },
+      {
+        "compatible_server_types": [
+          "M2-L-ASAHI"
+        ],
+        "description": "A polished Linux\u00ae experience on Apple Silicon Macs.",
+        "family": "Linux",
+        "id": "os-demo-2",
+        "is_beta": true,
+        "label": "Fedora Asahi Remix",
+        "name": "fedora-asahi-remix",
+        "supported_server_types": [
+          {
+            "fast_delivery_available": false,
+            "server_type": "M2-L-ASAHI"
+          }
+        ],
+        "tags": [
+          "linux"
+        ],
+        "version": "42",
+        "xcode_version": "None",
+        "zone": ""
+      },
+      {
+        "compatible_server_types": [
+          "M1-M",
+          "M2-M",
+          "M4-SP",
+          "M4-L",
+          "M2-L",
+          "M4-S",
+          "M4-M",
+          "M4-XL"
+        ],
+        "description": "",
+        "family": "Golden Gates",
+        "id": "os-demo-1",
+        "is_beta": false,
+        "label": "macOS Golden Gates 27",
+        "name": "macos-golden-gates-27",
+        "supported_server_types": [
+          {
+            "fast_delivery_available": false,
+            "server_type": "M4-XL"
+          },
+          {
+            "fast_delivery_available": false,
+            "server_type": "M1-M"
+          },
+          {
+            "fast_delivery_available": false,
+            "server_type": "M2-M"
+          },
+          {
+            "fast_delivery_available": false,
+            "server_type": "M4-SP"
+          },
+          {
+            "fast_delivery_available": false,
+            "server_type": "M4-L"
+          },
+          {
+            "fast_delivery_available": false,
+            "server_type": "M2-L"
+          },
+          {
+            "fast_delivery_available": false,
+            "server_type": "M4-S"
+          },
+          {
+            "fast_delivery_available": false,
+            "server_type": "M4-M"
+          }
+        ],
+        "tags": [
+          "macos",
+          "apple",
+          "apple-license"
+        ],
+        "version": "27",
+        "xcode_version": "27",
+        "zone": ""
+      }
+    ],
+    "total_count": 5
+  },
+  "fr-par-3": {
+    "os": [
+      {
+        "compatible_server_types": [
+          "M1-M"
+        ],
+        "description": "",
+        "family": "Tahoe",
+        "id": "os-demo-3",
+        "is_beta": false,
+        "label": "macOS Tahoe 26",
+        "name": "macos-tahoe-26",
+        "supported_server_types": [
+          {
+            "fast_delivery_available": false,
+            "server_type": "M1-M"
+          }
+        ],
+        "tags": [
+          "macos",
+          "apple",
+          "apple-license"
+        ],
+        "version": "26",
+        "xcode_version": "26",
+        "zone": ""
+      },
+      {
+        "compatible_server_types": [
+          "M2-L",
+          "M1-M",
+          "M2-M"
+        ],
+        "description": "",
+        "family": "Sonoma",
+        "id": "os-demo-4",
+        "is_beta": false,
+        "label": "macOS Sonoma 14",
+        "name": "macos-sonoma-14",
+        "supported_server_types": [
+          {
+            "fast_delivery_available": false,
+            "server_type": "M2-L"
+          },
+          {
+            "fast_delivery_available": false,
+            "server_type": "M1-M"
+          },
+          {
+            "fast_delivery_available": false,
+            "server_type": "M2-M"
+          }
+        ],
+        "tags": [
+          "macos",
+          "apple",
+          "apple-license"
+        ],
+        "version": "14",
+        "xcode_version": "15",
+        "zone": ""
+      },
+      {
+        "compatible_server_types": [
+          "M1-M"
+        ],
+        "description": "",
+        "family": "Sequoia",
+        "id": "os-demo-5",
+        "is_beta": false,
+        "label": "macOS Sequoia 15",
+        "name": "macos-sequoia-15",
+        "supported_server_types": [
+          {
+            "fast_delivery_available": false,
+            "server_type": "M1-M"
+          }
+        ],
+        "tags": [
+          "macos",
+          "apple",
+          "apple-license"
+        ],
+        "version": "15",
+        "xcode_version": "16",
+        "zone": ""
+      },
+      {
+        "compatible_server_types": [
+          "M1-M"
+        ],
+        "description": "",
+        "family": "Golden Gates",
+        "id": "os-demo-1",
+        "is_beta": false,
+        "label": "macOS Golden Gates 27",
+        "name": "macos-golden-gates-27",
+        "supported_server_types": [
+          {
+            "fast_delivery_available": false,
+            "server_type": "M1-M"
+          }
+        ],
+        "tags": [
+          "macos",
+          "apple",
+          "apple-license"
+        ],
+        "version": "27",
+        "xcode_version": "27",
+        "zone": ""
+      }
+    ],
+    "total_count": 4
+  }
+}

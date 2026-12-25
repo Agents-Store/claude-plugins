@@ -1,0 +1,176 @@
+{
+  "schema": "deep-qa/mobsf-report@1",
+  "app": {
+    "app_name": "DamnVulnerableBank",
+    "package_name": "com.app.damnvulnerablebank",
+    "version_name": "1.0",
+    "version_code": "1",
+    "version": "v4.7.1",
+    "sha256": "76c308fac6a655a3534771777780e004feb1d91be032857768c891b2baf40ba6",
+    "target_sdk": "29",
+    "min_sdk": "21",
+    "max_sdk": ""
+  },
+  "findings": [
+    {
+      "section": "manifest_analysis",
+      "rule": "vulnerable_os_version",
+      "severity": "high",
+      "description": "Demo description.",
+      "files": [
+        {
+          "file": "App can be installed on a vulnerable unpatched Android version 5.0-5.0.2, [minSdk=21]",
+          "lines": []
+        }
+      ]
+    },
+    {
+      "section": "manifest_analysis",
+      "rule": "clear_text_traffic",
+      "severity": "high",
+      "description": "Demo description.",
+      "files": [
+        {
+          "file": "Clear text traffic is Enabled For App [android:usesCleartextTraffic=true]",
+          "lines": []
+        }
+      ]
+    },
+    {
+      "section": "manifest_analysis",
+      "rule": "has_network_security",
+      "severity": "low",
+      "description": "Demo description.",
+      "files": [
+        {
+          "file": "App has a Network Security Configuration [android:networkSecurityConfig=@xml/network_security_config]",
+          "lines": []
+        }
+      ]
+    },
+    {
+      "section": "manifest_analysis",
+      "rule": "app_allowbackup",
+      "severity": "medium",
+      "description": "Demo description.",
+      "files": [
+        {
+          "file": "Application Data can be Backed up [android:allowBackup=true]",
+          "lines": []
+        }
+      ]
+    },
+    {
+      "section": "manifest_analysis",
+      "rule": "exported_intent_filter_exists",
+      "severity": "medium",
+      "description": "Demo description.",
+      "files": [
+        {
+          "file": "Activity com.app.damnvulnerablebank.CurrencyRates is not Protected.An intent-filter exists.",
+          "lines": []
+        }
+      ]
+    },
+    {
+      "section": "manifest_analysis",
+      "rule": "explicitly_exported",
+      "severity": "medium",
+      "description": "Demo description.",
+      "files": [
+        {
+          "file": "Activity com.app.damnvulnerablebank.SendMoney is not Protected. [android:exported=true]",
+          "lines": []
+        }
+      ]
+    },
+    {
+      "section": "manifest_analysis",
+      "rule": "explicitly_exported",
+      "severity": "medium",
+      "description": "Demo description.",
+      "files": [
+        {
+          "file": "Activity com.app.damnvulnerablebank.ViewBalance is not Protected. [android:exported=true]",
+          "lines": []
+        }
+      ]
+    },
+    {
+      "section": "manifest_analysis",
+      "rule": "explicitly_exported",
+      "severity": "medium",
+      "description": "Demo description.",
+      "files": [
+        {
+          "file": "Activity androidx.biometric.DeviceCredentialHandlerActivity is not Protected. [android:exported=true]",
+          "lines": []
+        }
+      ]
+    },
+    {
+      "section": "manifest_analysis",
+      "rule": "exported_protected_permission_not_defined",
+      "severity": "medium",
+      "description": "Demo description.",
+      "files": [
+        {
+          "file": "Activity com.google.firebase.auth.internal.FederatedSignInActivity is Protected by a permission, but the protection level of the permission should be checked. [Permission: com.google.firebase.auth.api.gms.permission.LAUNCH_FEDERATED_SIGN_IN] [android:exported=true]",
+          "lines": []
+        }
+      ]
+    },
+    {
+      "section": "network_security",
+      "rule": "*",
+      "severity": "high",
+      "description": "Demo description.",
+      "files": [
+        {
+          "file": "network_security_config",
+          "lines": []
+        }
+      ]
+    },
+    {
+      "section": "network_security",
+      "rule": "*",
+      "severity": "high",
+      "description": "Demo description.",
+      "files": [
+        {
+          "file": "network_security_config",
+          "lines": []
+        }
+      ]
+    },
+    {
+      "section": "network_security",
+      "rule": "*",
+      "severity": "medium",
+      "description": "Demo description.",
+      "files": [
+        {
+          "file": "network_security_config",
+          "lines": []
+        }
+      ]
+    },
+    {
+      "section": "certificate_analysis",
+      "rule": "Application is signed with a code signing certificate",
+      "severity": "low",
+      "description": "Demo description.",
+      "files": [
+        {
+          "file": "certificate",
+          "lines": []
+        }
+      ]
+    }
+  ],
+  "dropped": {
+    "possible_secrets": 3,
+    "findings_over_limit": 0
+  }
+}

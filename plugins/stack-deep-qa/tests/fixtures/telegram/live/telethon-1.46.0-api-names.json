@@ -1,0 +1,65 @@
+{
+  "telethon": "1.46.0",
+  "python_socks": "3.2.2",
+  "errors": {
+    "FloodWaitError": true,
+    "PhoneNumberUnoccupiedError": true,
+    "PhoneCodeInvalidError": true,
+    "PhoneCodeEmptyError": true
+  },
+  "callback_request": [
+    "self",
+    "peer",
+    "msg_id",
+    "game",
+    "data",
+    "password"
+  ],
+  "client_methods": {
+    "connect": true,
+    "disconnect": true,
+    "get_me": true,
+    "send_message": true,
+    "get_messages": true,
+    "send_file": true,
+    "inline_query": true,
+    "send_code_request": true,
+    "sign_in": true,
+    "sign_up": true
+  },
+  "client_init": [
+    "connection",
+    "proxy",
+    "timeout",
+    "flood_sleep_threshold"
+  ],
+  "click": [
+    "self",
+    "i",
+    "j",
+    "text",
+    "filter",
+    "data",
+    "share_phone",
+    "share_geo",
+    "password",
+    "open_url"
+  ],
+  "session_set_dc": [
+    "self",
+    "dc_id",
+    "server_address",
+    "port"
+  ],
+  "sign_up": [
+    "self",
+    "code",
+    "first_name",
+    "last_name",
+    "phone",
+    "phone_code_hash"
+  ],
+  "getconfig_in_base_client": true,
+  "dc_options_read": true,
+  "parse_proxy": 3
+}

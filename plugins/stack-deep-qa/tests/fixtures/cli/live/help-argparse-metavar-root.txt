@@ -1,0 +1,16 @@
+usage: acme [-h] [--version] COMMAND ...
+
+Acme demo command line.
+
+positional arguments:
+  COMMAND
+    greet     greet someone
+    echo      print the text
+    config    read and change the demo settings
+    wait      wait a few seconds
+    export    print the settings
+    parse     read a number from a file
+
+options:
+  -h, --help  show this help message and exit
+  --version   show program's version number and exit

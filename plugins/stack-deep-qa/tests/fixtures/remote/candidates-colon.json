@@ -1,0 +1,39 @@
+{
+  "schema": "deep-qa/candidates@1",
+  "tool": "zap",
+  "candidates": [
+    {
+      "id": "DAST-0001",
+      "route": "GET /api/session:",
+      "signature": "zap|zap-10038|GET|/api/session:|-",
+      "location": {
+        "uri": "http://shop.example.test/api/session:",
+        "method": "GET"
+      },
+      "title": "Content Security Policy header not set",
+      "token_budget": 12000,
+      "evidence": {
+        "cookies": [
+          {
+            "name": "sid",
+            "value": "demo-cookie-value-9f8e7d"
+          }
+        ]
+      }
+    },
+    {
+      "id": "DAST-0002",
+      "route": "GET /api/auth:",
+      "signature": "zap|zap-10038|GET|/api/auth:|-",
+      "location": {
+        "uri": "http://shop.example.test/api/auth:",
+        "method": "GET"
+      },
+      "title": "Session ID in URL rewrite",
+      "api_keys": [
+        "demo-key-aaaa1111",
+        "demo-key-bbbb2222"
+      ]
+    }
+  ]
+}

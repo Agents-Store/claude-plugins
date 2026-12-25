@@ -1,0 +1,6 @@
+Usage: shopctl [options]
+
+Options:
+  --verbose        print more
+  --limit N        how many items (default 10)
+  -h, --help       show this help

@@ -1,0 +1,16 @@
+{
+  "matrix": "api/matrix/matrix.json",
+  "operations": 0,
+  "roles": [
+    "shopper",
+    "neighbour",
+    "anonymous"
+  ],
+  "privileged": [],
+  "owners": 0,
+  "cells": 0,
+  "dropped_owners": 0,
+  "collections_left_out": 2,
+  "invalid_entries": 0,
+  "multi_parameter_rows_without_cells": 0
+}

@@ -1,0 +1,18 @@
+[
+  {
+    "cluster_id": "xx0000000001",
+    "created_at": "2026-12-12T21:39:40.000000000Z",
+    "creator_id": "user_demo",
+    "ingress_domain": "demo1-a.cluster.example.test",
+    "labels": {
+      "app": "deep-qa",
+      "deepqa-run": "20260101-000000-0000"
+    },
+    "shape": {
+      "virtual_cpu": 6,
+      "memory_megabytes": 14336,
+      "machine_arch": "arm64",
+      "os": "macos"
+    }
+  }
+]

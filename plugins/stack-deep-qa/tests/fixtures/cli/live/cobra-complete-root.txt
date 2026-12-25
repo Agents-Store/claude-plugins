@@ -1,0 +1,6 @@
+completion	Generate the autocompletion script for the specified shell
+config	read and change the demo settings
+echo	print the text
+greet	greet someone
+help	Help about any command
+:4

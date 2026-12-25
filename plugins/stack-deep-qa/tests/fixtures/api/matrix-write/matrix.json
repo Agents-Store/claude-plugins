@@ -1,0 +1,205 @@
+{
+ "schema": "deep-qa/role-matrix@1",
+ "operations": [
+  {
+   "id": "DELETE /drafts/{id}",
+   "method": "DELETE",
+   "path": "/drafts/{id}",
+   "params": [
+    "id"
+   ],
+   "secured": true
+  },
+  {
+   "id": "DELETE /notes/{id}",
+   "method": "DELETE",
+   "path": "/notes/{id}",
+   "params": [
+    "id"
+   ],
+   "secured": true
+  },
+  {
+   "id": "GET /notes/{id}",
+   "method": "GET",
+   "path": "/notes/{id}",
+   "params": [
+    "id"
+   ],
+   "secured": true
+  },
+  {
+   "id": "PUT /notes/{id}",
+   "method": "PUT",
+   "path": "/notes/{id}",
+   "params": [
+    "id"
+   ],
+   "secured": true
+  }
+ ],
+ "roles": [
+  "alice",
+  "bob",
+  "anonymous"
+ ],
+ "privileged": [],
+ "owners": [
+  {
+   "object": "/notes/{}",
+   "id": "n1",
+   "role": "alice"
+  },
+  {
+   "object": "/notes/{}",
+   "id": "n2",
+   "role": "bob"
+  }
+ ],
+ "cells": [
+  {
+   "id": "M-42dad194",
+   "operation": "DELETE /notes/{id}",
+   "actor": "alice",
+   "object": "/notes/{}",
+   "owner": "alice",
+   "expect": "allow"
+  },
+  {
+   "id": "M-938b15cc",
+   "operation": "DELETE /notes/{id}",
+   "actor": "bob",
+   "object": "/notes/{}",
+   "owner": "alice",
+   "expect": "deny"
+  },
+  {
+   "id": "M-64dcb460",
+   "operation": "DELETE /notes/{id}",
+   "actor": "anonymous",
+   "object": "/notes/{}",
+   "owner": "alice",
+   "expect": "deny"
+  },
+  {
+   "id": "M-56118c80",
+   "operation": "DELETE /notes/{id}",
+   "actor": "alice",
+   "object": "/notes/{}",
+   "owner": "bob",
+   "expect": "deny"
+  },
+  {
+   "id": "M-c9e27321",
+   "operation": "DELETE /notes/{id}",
+   "actor": "bob",
+   "object": "/notes/{}",
+   "owner": "bob",
+   "expect": "allow"
+  },
+  {
+   "id": "M-c754e6c2",
+   "operation": "DELETE /notes/{id}",
+   "actor": "anonymous",
+   "object": "/notes/{}",
+   "owner": "bob",
+   "expect": "deny"
+  },
+  {
+   "id": "M-61bc7f57",
+   "operation": "GET /notes/{id}",
+   "actor": "alice",
+   "object": "/notes/{}",
+   "owner": "alice",
+   "expect": "allow"
+  },
+  {
+   "id": "M-d3a8bd09",
+   "operation": "GET /notes/{id}",
+   "actor": "bob",
+   "object": "/notes/{}",
+   "owner": "alice",
+   "expect": "deny"
+  },
+  {
+   "id": "M-b1a998c4",
+   "operation": "GET /notes/{id}",
+   "actor": "anonymous",
+   "object": "/notes/{}",
+   "owner": "alice",
+   "expect": "deny"
+  },
+  {
+   "id": "M-f6ba6925",
+   "operation": "GET /notes/{id}",
+   "actor": "alice",
+   "object": "/notes/{}",
+   "owner": "bob",
+   "expect": "deny"
+  },
+  {
+   "id": "M-5ec73cf8",
+   "operation": "GET /notes/{id}",
+   "actor": "bob",
+   "object": "/notes/{}",
+   "owner": "bob",
+   "expect": "allow"
+  },
+  {
+   "id": "M-9f29265c",
+   "operation": "GET /notes/{id}",
+   "actor": "anonymous",
+   "object": "/notes/{}",
+   "owner": "bob",
+   "expect": "deny"
+  },
+  {
+   "id": "M-42b2c00d",
+   "operation": "PUT /notes/{id}",
+   "actor": "alice",
+   "object": "/notes/{}",
+   "owner": "alice",
+   "expect": "allow"
+  },
+  {
+   "id": "M-981bed4f",
+   "operation": "PUT /notes/{id}",
+   "actor": "bob",
+   "object": "/notes/{}",
+   "owner": "alice",
+   "expect": "deny"
+  },
+  {
+   "id": "M-59a20e7e",
+   "operation": "PUT /notes/{id}",
+   "actor": "anonymous",
+   "object": "/notes/{}",
+   "owner": "alice",
+   "expect": "deny"
+  },
+  {
+   "id": "M-c065b665",
+   "operation": "PUT /notes/{id}",
+   "actor": "alice",
+   "object": "/notes/{}",
+   "owner": "bob",
+   "expect": "deny"
+  },
+  {
+   "id": "M-d353ee80",
+   "operation": "PUT /notes/{id}",
+   "actor": "bob",
+   "object": "/notes/{}",
+   "owner": "bob",
+   "expect": "allow"
+  },
+  {
+   "id": "M-766f598a",
+   "operation": "PUT /notes/{id}",
+   "actor": "anonymous",
+   "object": "/notes/{}",
+   "owner": "bob",
+   "expect": "deny"
+  }
+ ]
+}

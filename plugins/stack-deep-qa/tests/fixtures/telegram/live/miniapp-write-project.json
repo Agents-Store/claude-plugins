@@ -1,0 +1,53 @@
+{
+  "direct-link": {
+    "mode": "direct-link",
+    "spec": "specs/tg-miniapp-direct-link.spec.ts",
+    "files": [
+      "deep-qa-fixture.ts",
+      "miniapp/launch-env.js",
+      "miniapp/stub-webapp.js",
+      "miniapp/tma-sdk.iife.js",
+      "package.json",
+      "playwright.config.ts",
+      "policy.ts",
+      "specs/tg-miniapp-direct-link.spec.ts",
+      "specs/tg-miniapp-lib.ts"
+    ],
+    "sdk": true,
+    "dropped": 0
+  },
+  "attachment-menu": {
+    "mode": "attachment-menu",
+    "spec": "specs/tg-miniapp-attachment-menu.spec.ts",
+    "files": [
+      "deep-qa-fixture.ts",
+      "miniapp/launch-env.js",
+      "miniapp/stub-webapp.js",
+      "miniapp/tma-sdk.iife.js",
+      "package.json",
+      "playwright.config.ts",
+      "policy.ts",
+      "specs/tg-miniapp-attachment-menu.spec.ts",
+      "specs/tg-miniapp-lib.ts"
+    ],
+    "sdk": true,
+    "dropped": 0
+  },
+  "keyboard-button": {
+    "mode": "keyboard-button",
+    "spec": "specs/tg-miniapp-keyboard-button.spec.ts",
+    "files": [
+      "deep-qa-fixture.ts",
+      "miniapp/launch-env.js",
+      "miniapp/stub-webapp.js",
+      "miniapp/tma-sdk.iife.js",
+      "package.json",
+      "playwright.config.ts",
+      "policy.ts",
+      "specs/tg-miniapp-keyboard-button.spec.ts",
+      "specs/tg-miniapp-lib.ts"
+    ],
+    "sdk": true,
+    "dropped": 0
+  }
+}

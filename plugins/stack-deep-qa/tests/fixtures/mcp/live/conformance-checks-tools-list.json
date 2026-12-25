@@ -1,0 +1,110 @@
+[
+  {
+    "id": "tools-list",
+    "name": "ToolsList",
+    "description": "Demo description.",
+    "status": "SUCCESS",
+    "timestamp": "2026-12-16T11:07:32.635Z",
+    "specReferences": [
+      {
+        "id": "MCP-Tools-List",
+        "url": "https://docs.example.test/specification/2025-06-18/server/tools#listing-tools"
+      }
+    ],
+    "details": {
+      "toolCount": 3,
+      "tools": [
+        "echo",
+        "total",
+        "lookup_order"
+      ]
+    }
+  },
+  {
+    "id": "tools-name-format",
+    "name": "ToolsNameFormat",
+    "description": "Demo description.",
+    "specReferences": [
+      {
+        "id": "MCP-Tool-Names",
+        "url": "https://docs.example.test/specification/2025-11-25/server/tools#tool-names"
+      },
+      {
+        "id": "MCP-Tool-Names-Draft",
+        "url": "https://docs.example.test/specification/draft/server/tools#tool-names"
+      },
+      {
+        "id": "SEP-986-History",
+        "url": "https://docs.example.test/modelcontextprotocol/modelcontextprotocol/issues/986"
+      },
+      {
+        "id": "SEP-986-Spec-Integration",
+        "url": "https://docs.example.test/modelcontextprotocol/modelcontextprotocol/pull/1603"
+      }
+    ],
+    "timestamp": "2026-12-16T11:07:32.635Z",
+    "status": "SUCCESS",
+    "details": {
+      "toolCount": 3,
+      "results": {
+        "echo": "valid",
+        "total": "valid",
+        "lookup_order": "valid"
+      }
+    }
+  },
+  {
+    "id": "tools-list-deterministic-order",
+    "name": "ToolsListDeterministicOrder",
+    "description": "Demo description.",
+    "specReferences": [
+      {
+        "id": "MCP-Tools-Deterministic-Order",
+        "url": "https://docs.example.test/specification/2026-07-28/server/tools#capabilities"
+      }
+    ],
+    "source": {
+      "introducedIn": "2026-07-28"
+    },
+    "timestamp": "2026-12-16T11:07:32.649Z",
+    "status": "SUCCESS",
+    "details": {
+      "toolCount": 3,
+      "probes": 3,
+      "orders": [
+        [
+          "echo",
+          "total",
+          "lookup_order"
+        ],
+        [
+          "echo",
+          "total",
+          "lookup_order"
+        ],
+        [
+          "echo",
+          "total",
+          "lookup_order"
+        ]
+      ]
+    }
+  },
+  {
+    "id": "wire-schema-valid",
+    "name": "WireSchemaValid",
+    "description": "Demo description.",
+    "status": "SUCCESS",
+    "timestamp": "2026-12-16T11:07:32.649Z",
+    "specReferences": [
+      {
+        "id": "MCP-Schema",
+        "url": "https://docs.example.test/modelcontextprotocol/modelcontextprotocol/blob/main/schema/draft/schema.json"
+      }
+    ],
+    "details": {
+      "messagesValidated": 6,
+      "violations": []
+    }
+  }
+]

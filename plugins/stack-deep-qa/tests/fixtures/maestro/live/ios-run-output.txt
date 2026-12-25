@@ -1,0 +1,2 @@
+
+{"tool": "maestro", "out": "/work", "scanner": "maestro", "status": "ran", "exit": 0, "results": 0, "seconds": 30.1, "flows": ["launch"], "where": "mac"}

@@ -1,0 +1,11 @@
+{
+  "argv": [
+    "greet",
+    ""
+  ],
+  "exit": 1,
+  "signal": null,
+  "timed_out": false,
+  "status": "ok",
+  "counts": {}
+}

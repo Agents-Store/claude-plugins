@@ -1,0 +1,17 @@
+{
+ "ok": true,
+ "data": {
+  "cols": 120,
+  "rows": 4,
+  "lines": [
+   "Shop  Orders  Settings",
+   "> first order",
+   "  second order",
+   ""
+  ],
+  "cursor": {
+   "x": 2,
+   "y": 1
+  }
+ }
+}

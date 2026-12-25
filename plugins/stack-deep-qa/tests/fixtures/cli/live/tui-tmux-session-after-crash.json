@@ -1,0 +1,25 @@
+{
+  "driver": "tmux",
+  "program": [
+    "python3",
+    "/usr/local/lib/acme/acme_tui.py"
+  ],
+  "size": [
+    120,
+    40
+  ],
+  "steps": 1,
+  "counts": {
+    "osc52_write": 1,
+    "alt_screen": 2,
+    "other_escape": 65,
+    "cr": 3
+  },
+  "exit": {
+    "code": 1,
+    "signal": null,
+    "expected": false,
+    "tail": "Traceback (most recent call last):\n  File \"/usr/local/lib/acme/acme_tui.py\", line 50, in <module>\n    curses.wrapper(run)\n  File \"/usr/local/lib/python3.12/curses/__init__.py\", line 94, in wrapper\n    return func(stdscr, *args, **kwds)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/acme/acme_tui.py\", line 39, in run\n    shown = str(1 // (mark - mark))                      # seeded: a crash on one key\n                ~~^^~~~~~~~~~~~~~~\nZeroDivisionError: integer division or modulo by zero"
+  },
+  "complete": true
+}

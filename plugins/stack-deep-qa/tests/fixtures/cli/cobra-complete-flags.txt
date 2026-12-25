@@ -1,0 +1,6 @@
+--config	config file (default is $HOME/.shopctl.yaml)
+--help	help for shopctl
+-h	help for shopctl
+--port	port to listen on
+-p	port to listen on
+:4

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="0" failures="2" skipped="0" tests="2" time="0.031" timestamp="2026-12-14T00:00:00+00:00" hostname="runner"><testcase classname="test_tg_aiogram_stars_precheckout" name="test_stars_answers_in_time" time="0.000"><failure message="test_tg_aiogram_stars_precheckout.ContractError: QA-CONTRACT: the bot sent no invoice for the buy text; give payload and amount">def test_stars_answers_in_time():
+&gt;       raise ContractError("QA-CONTRACT: the bot sent no invoice for the buy text; give payload and amount")
+E       test_tg_aiogram_stars_precheckout.ContractError: QA-CONTRACT: the bot sent no invoice for the buy text; give payload and amount
+
+test_tg_aiogram_stars_precheckout.py:6: ContractError</failure></testcase><testcase classname="test_tg_aiogram_stars_precheckout" name="test_stars_rejects_mismatch" time="0.000"><failure message="test_tg_aiogram_stars_precheckout.ContractError: QA-CONTRACT: the bot sent no invoice for the buy text; give payload and amount">def test_stars_rejects_mismatch():
+&gt;       raise ContractError("QA-CONTRACT: the bot sent no invoice for the buy text; give payload and amount")
+E       test_tg_aiogram_stars_precheckout.ContractError: QA-CONTRACT: the bot sent no invoice for the buy text; give payload and amount
+
+test_tg_aiogram_stars_precheckout.py:10: ContractError</failure></testcase></testsuite></testsuites>

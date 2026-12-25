@@ -1,0 +1,112 @@
+{
+  "config": {
+    "rootDir": "/tmp/dqa-project/specs",
+    "projects": [
+      {
+        "id": "chromium",
+        "name": "chromium",
+        "testDir": "/tmp/dqa-project/specs"
+      }
+    ]
+  },
+  "suites": [
+    {
+      "title": "checkout.spec.ts",
+      "file": "checkout.spec.ts",
+      "column": 0,
+      "line": 0,
+      "specs": [
+        {
+          "title": "pays an order",
+          "ok": true,
+          "tags": [],
+          "tests": [
+            {
+              "timeout": 30000,
+              "annotations": [],
+              "expectedStatus": "passed",
+              "projectId": "chromium",
+              "projectName": "chromium",
+              "results": [
+                {
+                  "workerIndex": 0,
+                  "parallelIndex": 0,
+                  "status": "passed",
+                  "duration": 2100,
+                  "errors": [],
+                  "stdout": [],
+                  "stderr": [],
+                  "retry": 0,
+                  "startTime": "2026-12-04T10:15:00.000Z",
+                  "annotations": [],
+                  "attachments": [
+                    {
+                      "name": "deep-qa-oracles",
+                      "contentType": "application/json",
+                      "body": "eyJvcmFjbGVzIjpbXSwiYmxvY2tlZCI6\nW119"
+                    }
+                  ]
+                }
+              ],
+              "status": "expected"
+            }
+          ],
+          "id": "s4",
+          "file": "checkout.spec.ts",
+          "line": 4,
+          "column": 1
+        },
+        {
+          "title": "opens the receipt",
+          "ok": true,
+          "tags": [],
+          "tests": [
+            {
+              "timeout": 30000,
+              "annotations": [],
+              "expectedStatus": "passed",
+              "projectId": "chromium",
+              "projectName": "chromium",
+              "results": [
+                {
+                  "workerIndex": 0,
+                  "parallelIndex": 0,
+                  "status": "passed",
+                  "duration": 2100,
+                  "errors": [],
+                  "stdout": [],
+                  "stderr": [],
+                  "retry": 0,
+                  "startTime": "2026-12-04T10:15:00.000Z",
+                  "annotations": [],
+                  "attachments": [
+                    {
+                      "name": "deep-qa-oracles",
+                      "contentType": "application/json",
+                      "body": "eyJvcmFjbGVzIjpbXSwiYmxvY2tlZCI6\nW119"
+                    }
+                  ]
+                }
+              ],
+              "status": "expected"
+            }
+          ],
+          "id": "s21",
+          "file": "checkout.spec.ts",
+          "line": 21,
+          "column": 1
+        }
+      ],
+      "suites": []
+    }
+  ],
+  "errors": [],
+  "stats": {
+    "startTime": "2026-12-04T10:15:00.000Z",
+    "duration": 4300,
+    "expected": 2,
+    "unexpected": 0,
+    "flaky": 0,
+    "skipped": 0
+  }
+}

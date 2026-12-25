@@ -1,0 +1,27 @@
+[
+  {
+    "id": "tools-list",
+    "name": "ToolsList",
+    "description": "Each tool has a name, a description and an input schema",
+    "status": "SUCCESS",
+    "timestamp": "2026-12-13T10:00:00.000Z",
+    "specReferences": [
+      {
+        "id": "MCP-Tools-List"
+      }
+    ]
+  },
+  {
+    "id": "wire-schema-valid",
+    "name": "WireSchemaValid",
+    "description": "Every message of the implementation fits the schema of the spec",
+    "status": "FAILURE",
+    "timestamp": "2026-12-13T10:00:01.000Z",
+    "errorMessage": "tools/list result: tools[1].inputSchema.type must be \"object\" (got \"array\")",
+    "specReferences": [
+      {
+        "id": "MCP-Schema"
+      }
+    ]
+  }
+]

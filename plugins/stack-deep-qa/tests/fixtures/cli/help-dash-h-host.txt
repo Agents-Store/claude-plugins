@@ -1,0 +1,6 @@
+Usage: netctl [options] <target>
+
+Options:
+  -h, --host <host>   host to connect to
+  -p, --port <port>   port to connect to
+      --help          show this message

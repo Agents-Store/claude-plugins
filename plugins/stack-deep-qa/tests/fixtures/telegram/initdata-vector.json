@@ -1,0 +1,17 @@
+{
+  "source": "the output of the pinned @tma.js/init-data-node 2.0.8 `sign(data, token, new Date(1700000000 * 1000))`, run once in a scratch folder installed from assets/npm/tma-node with npm ci --ignore-scripts; Telegram's page (core.telegram.org/bots/webapps) gives the algorithm and the shape of the data-check-string but no numeric example",
+  "token": "111111:fake-demo-token-for-vector",
+  "auth_date": 1700000000,
+  "fields": {
+    "query_id": "AAHdemo0000000000000001",
+    "user": {"id": 1001, "first_name": "Alice", "last_name": "Demo", "username": "alice_demo", "language_code": "en", "allows_write_to_pm": true},
+    "signature": ""
+  },
+  "data_check_string": [
+    "auth_date=1700000000",
+    "query_id=AAHdemo0000000000000001",
+    "signature=",
+    "user={\"id\":1001,\"first_name\":\"Alice\",\"last_name\":\"Demo\",\"username\":\"alice_demo\",\"language_code\":\"en\",\"allows_write_to_pm\":true}"
+  ],
+  "hash_parts": ["ef2057c5a19922f7", "b5f520051488f3c7", "93ce17fa5a568d4d", "e6585903f5f4ac41"]
+}

@@ -1,0 +1,11 @@
+{
+  "schema": "deep-qa/device-up@1",
+  "backend": "remote-kvm",
+  "serial": "emulator-5554",
+  "api": 35,
+  "app": "com.app.damnvulnerablebank",
+  "ports": [
+    35362
+  ],
+  "snapshot": false
+}

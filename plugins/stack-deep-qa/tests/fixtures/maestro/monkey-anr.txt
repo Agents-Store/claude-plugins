@@ -1,0 +1,23 @@
+:Monkey: seed=77 count=300
+:AllowPackage: com.example.shop
+:IncludeCategory: android.intent.category.LAUNCHER
+:IncludeCategory: android.intent.category.MONKEY
+:Switch: #Intent;action=android.intent.action.MAIN;category=android.intent.category.LAUNCHER;launchFlags=0x10200000;component=com.example.shop/.MainActivity;end
+:Sending Touch (ACTION_DOWN): 0:(300.0,900.0)
+:Sending Touch (ACTION_UP): 0:(300.0,900.0)
+// NOT RESPONDING: com.example.shop (pid 4242)
+// ANR in com.example.shop (com.example.shop/.MainActivity)
+// PID: 4242
+// Reason: Input dispatching timed out (com.example.shop/com.example.shop.MainActivity, Waiting because no window has focus but there is a focused application that may eventually add a window when it finishes starting up.)
+// Load: 1.2 / 1.0 / 0.9
+// CPU usage from 5011ms to 0ms ago:
+//   12% 4242/com.example.shop: 8% user + 4% kernel / faults: 120 minor
+// 25% TOTAL: 15% user + 10% kernel
+//
+** Monkey aborted due to error.
+Events injected: 120
+:Sending rotation degree=0, persist=false
+:Dropped: keys=0 pointers=0 trackballs=0 flips=0 rotations=0
+
+## Network stats: elapsed time=61020ms (0ms mobile, 0ms wifi, 61020ms not connected)
+** System appears to have crashed at event 120 of 300 using seed 77

@@ -1,0 +1,2908 @@
+{
+  "$schema": "https://docs.example.test/sarif-2.1.0.json",
+  "version": "2.1.0",
+  "runs": [
+    {
+      "tool": {
+        "driver": {
+          "name": "betterleaks",
+          "semanticVersion": "v8.0.0",
+          "informationUri": "https://docs.example.test/gitleaks/gitleaks",
+          "rules": [
+            {
+              "id": "1password-secret-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "1password-service-account-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "abuseipdb-api-key.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "adafruit-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "adobe-client-id",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "adobe-client-secret",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "age-secret-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "aikido-ci-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "aikido-client-id",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "aikido-client-secret",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "airtable-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "airtable-oauth-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "airtable-personnal-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "aiven-auth-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "algolia-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "algolia-application-id",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "alibaba-access-key-id",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "alibaba-secret-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "alibaba-sts-access-key-id",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "alibaba-sts-access-key-secret",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "alibaba-sts-security-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "amplitude-secret-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "anthropic-admin-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "anthropic-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "apify-api-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "apollo-api-key.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "artifactory-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "artifactory-jfrog-url",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "artifactory-reference-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "asaas-api-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "asana-client-id",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "asana-client-secret",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "assemblyai-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "atlassian-api-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "auth0-client-id.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "auth0-client-secret.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "auth0-domain.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "authress-service-client-access-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "aws-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "aws-amazon-bedrock-api-key-long-lived",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "aws-amazon-bedrock-api-key-short-lived",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "aws-secret-access-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "azure-ad-client-secret",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "azure-app-configuration-connection-string",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "azure-client-id",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "azure-servicebus-connection-string",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "azure-storage-account-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "azure-storage-account-name",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "azure-tenant-id",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "beamer-api-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "bitbucket-client-id",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "bitbucket-client-secret",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "bitbucket-data-center-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "bitly-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "bitrise-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "bittrex-access-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "bittrex-secret-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "box-api-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "brave-search-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "browserstack-access-key.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "browserstack-username.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "buildkite-service-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "buildkite-user-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "canadian-digital-service-notify-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "canva-client-id",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "canva-client-secret",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "cartesia-api-key.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "cerebras-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "checkout-secret-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "circleci-personal-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "circleci-project-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "cisco-meraki-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "civo-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "clerk-secret-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "clickhouse-cloud-api-secret-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "clickhouse-cloud-key-id",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "clickup-personal-api-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "clojars-api-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "cloudflare-account-id.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "cloudflare-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "cloudflare-api-key.2",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "cloudflare-global-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "cloudflare-origin-ca-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "cloudinary-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "cloudinary-api-secret",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "cloudinary-cloud-name",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "cloudsmith-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "cockroachlabs-cloud-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "codecov-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "cohere-api-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "coinbase-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "configcat-sdk-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "configcat-sdk-key-extended",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "confluent-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "confluent-secret-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "contentful-delivery-api-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "couchbase-capella-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "coveralls-personal-api-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "crates-io-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "curl-auth-header",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "curl-auth-user",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "cursor-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "databento-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "databricks-api-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "datadog-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "datadog-application-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "datagov-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "datastax-astra-application-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "deepgram-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "vendor-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "defined-networking-api-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "deno-account-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "devcycle-client-sdk-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "devcycle-mobile-sdk-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "devcycle-server-sdk-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "devin-personal-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "devin-service-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "devin-service-user-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "digitalocean-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "digitalocean-pat",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "digitalocean-refresh-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "discord-api-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "discord-client-id",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "discord-client-secret",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "disqus-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "docker-swarm-join-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "docker-swarm-unlock-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "dockerhub-organization-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "dockerhub-personal-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "doppler-api-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "droneci-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "dropbox-api-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "dropbox-long-lived-api-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "dropbox-short-lived-api-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "duffel-api-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "dynatrace-api-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "easypost-api-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "easypost-test-api-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "ebay-client-id",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "ebay-client-secret",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "elastic-cloud-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "elevenlabs-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "endorlabs-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "endorlabs-api-secret",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "etsy-open-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "exoscale-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "exoscale-api-secret",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "facebook-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "facebook-page-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "facebook-secret",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "fal-api-key.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "fastly-api-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "figma-personal-access-header-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "figma-personal-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "finicity-api-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "finicity-client-secret",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "finnhub-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "flickr-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "flutterwave-encryption-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "flutterwave-public-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "flutterwave-secret-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "flyio-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "frameio-api-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "freemius-secret-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "freshbooks-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "fullstory-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "gcp-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "gcp-application-default-credentials",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "gcp-gemini-api",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "gcp-service-account",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "generic-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "generic-credential-uri",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "generic-password",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "generic-username",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "gitea-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "github-app-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "github-fine-grained-pat",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "github-oauth",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "github-pat",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "github-refresh-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "gitlab-cicd-job-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "gitlab-deploy-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "gitlab-feature-flag-client-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "gitlab-feed-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "gitlab-incoming-mail-address-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "gitlab-incoming-mail-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "gitlab-kubernetes-agent-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "gitlab-oauth-app-secret",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "gitlab-pat",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "gitlab-pat-routable",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "gitlab-pat-routable-versioned",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "gitlab-ptt",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "gitlab-rrt",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "gitlab-runner-authentication-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "gitlab-runner-authentication-token-routable",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "gitlab-scim-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "gitlab-session-cookie",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "gitter-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "gocardless-api-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "grafana-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "grafana-cloud-api-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "grafana-service-account-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "greptile-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "groq-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "gumroad-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "harness-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "hashicorp-tf-api-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "hashicorp-tf-password",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "heroku-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "heroku-api-key-v2",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "highnote-secret-live-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "honeycomb-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "hubspot-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "huggingface-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "huggingface-organization-api-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "hunter-api-key.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "ibm-cloud-user-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "influxdb-api-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "infomaniak-api-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "infracost-api-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "instantly-api-key.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "intercom-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "intra42-client-secret",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "ionic-personal-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "jumpcloud-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "jwt",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "jwt-base64",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "kagi-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "kimi-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "klaviyo-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "kraken-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "kubernetes-secret-yaml",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "kucoin-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "kucoin-secret-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "langchain-langsmith-personal-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "langchain-langsmith-service-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "langfuse-public-key.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "langfuse-secret-key.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "lark-app-id",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "lark-app-secret",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "launchdarkly-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "lichess-personal-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "lighton-paradigm-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "linear-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "linear-client-secret",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "linkedin-client-id",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "linkedin-client-secret",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "llama-cloud-api-key.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "lob-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "lob-pub-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "looker-client-id",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "looker-client-secret",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "mailchimp-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "mailersend-api-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "mailgun-private-api-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "mailgun-pub-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "mailgun-signing-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "mapbox-api-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "mattermost-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "maxmind-license-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "mem0-api-key.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "mercury-production-api-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "mergify-application-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "messagebird-api-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "messagebird-client-id",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "microsoft-teams-webhook",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "midtrans-production-server-client-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "minimax-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "miro-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "miro-client-id",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "miro-client-secret",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "vendor-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "monday-api-token.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "mongodb-atlas-service-account-id",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "mongodb-atlas-service-account-secret",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "mongodb-connection-string",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "mux-access-token-id.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "mux-access-token-secret.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "neon-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "netlify-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "new-relic-browser-api-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "new-relic-insert-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "new-relic-user-api-id",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "new-relic-user-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "ngrok-api-key.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "notion-api-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "npm-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "nuget-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "nuget-config-password",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "nvidia-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "nylas-api-key.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "nytimes-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "octopus-deploy-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "okta-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "ollama-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "onesignal-rich-authentication-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "onfido-live-api-token-ca",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "onfido-live-api-token-eu",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "onfido-live-api-token-us",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "openai-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "openrouter-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "openshift-user-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "openweather-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "opsgenie-api-key.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "ovh-application-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "ovh-application-secret",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "ovh-consumer-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "paddle-live-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "pagerduty-authorization-token.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "paypal-client-id.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "paypal-client-secret.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "perplexity-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "persona-production-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "pinecone-api-key.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "pinecone-api-key.2",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "pinterest-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "pkcs12-file",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "plaid-api-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "plaid-client-id",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "plaid-secret-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "planetscale-api-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "planetscale-id",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "planetscale-oauth-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "planetscale-password",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "plivo-auth-id",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "plivo-auth-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "polar-oauth-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "polar-organization-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "polar-personal-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "polymarket-address",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "polymarket-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "polymarket-api-secret",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "polymarket-passphrase",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "polymarket-private-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "posthog-personal-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "posthog-project-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "postman-api-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "postmark-api-token.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "prefect-api-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "private-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "privateai-api-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "proof-full-access-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "pulumi-api-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "pypi-upload-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "rainforest-pay-production-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "ramp-client-id",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "ramp-client-secret",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "rapidapi-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "razorpay-key-id.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "razorpay-key-secret.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "readme-api-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "redirect-pizza-api-token.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "render-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "replicate-api-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "resend-api-key.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "retell-api-key.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "rootly-api-key.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "rubygems-api-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "runpod-api-key.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "salesforce-access-token.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "salesforce-instance-url.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "samsara-api-token.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "scaleway-secret-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "scalingo-api-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "scalr-api-access-token.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "segment-public-api-token.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "sendbird-access-id",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "sendbird-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "sendgrid-api-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "sendinblue-api-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "sentry-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "sentry-org-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "sentry-user-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "settlemint-application-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "settlemint-personal-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "settlemint-service-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "shippo-api-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "shopify-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "shopify-custom-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "shopify-private-app-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "shopify-shared-secret",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "sidekiq-secret",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "sidekiq-sensitive-url",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "slack-app-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "slack-bot-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "slack-config-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "slack-config-refresh-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "slack-legacy-bot-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "slack-legacy-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "slack-legacy-workspace-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "slack-session-cookie",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "slack-session-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "slack-user-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "slack-webhook-url",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "snowflake-account-host.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "snowflake-programmatic-access-token.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "snyk-api-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "sonar-api-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "sourcegraph-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "square-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "squarespace-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "sslmate-api-key.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "stability-ai-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "stripe-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "sumologic-access-id",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "sumologic-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "supabase-management-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "supabase-project-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "supabase-project-url",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "tableau-personal-access-token-name.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "tableau-personal-access-token.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "tableau-server-host.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "tailscale-api-key.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "telegram-bot-api-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "telnyx-api-v2-key.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "temporal-cloud-api-key.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "thunderstore-api-token.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "togetherai-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "travisci-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "twilio-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "twitch-api-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "twitter-access-secret",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "twitter-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "twitter-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "twitter-api-secret",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "twitter-bearer-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "typeform-api-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "unkey-root-key.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "upcloud-api-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "upstage-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "upstash-redis-rest-token.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "upstash-redis-rest-url.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "val-town-api-token.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "vault-batch-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "vault-service-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "vercel-ai-gateway-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "vercel-api-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "vercel-app-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "vercel-app-refresh-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "vercel-integration-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "vercel-personal-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "virustotal-api-key.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "voyageai-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "vultr-api-key.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "wakatime-api-key.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "wakatime-api-key.2",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "weatherstack-api-key.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "weights-and-biases-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "weights-and-biases-api-key-v1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "wiz-client-id.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "wiz-client-secret.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "woocommerce-consumer-secret.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "workato-developer-api-token.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "workos-production-api-key.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "xai-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "xendit-production-api-key.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "yandex-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "yandex-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "yandex-aws-access-token",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "zai-api-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "zendesk-secret-key",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "zoho-client-id.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "zoho-client-secret.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "zoho-oauth-token.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "zoho-zapi-key.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            },
+            {
+              "id": "zuplo-consumer-api-key.1",
+              "shortDescription": {
+                "text": "Demo advisory text."
+              }
+            }
+          ]
+        }
+      },
+      "results": [
+        {
+          "message": {
+            "text": "github-pat has detected secret for file /src/config.py."
+          },
+          "ruleId": "github-pat",
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/src/config.py"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 28,
+                  "endLine": 1,
+                  "endColumn": 67
+                }
+              }
+            }
+          ],
+          "partialFingerprints": {
+            "commitSha": "",
+            "email": "",
+            "author": "",
+            "date": "",
+            "commitMessage": ""
+          },
+          "properties": {
+            "tags": []
+          }
+        },
+        {
+          "message": {
+            "text": "github-pat has detected secret for file /src/deploy.env."
+          },
+          "ruleId": "github-pat",
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/src/deploy.env"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 14,
+                  "endLine": 1,
+                  "endColumn": 53
+                }
+              }
+            }
+          ],
+          "partialFingerprints": {
+            "commitSha": "",
+            "email": "",
+            "author": "",
+            "date": "",
+            "commitMessage": ""
+          },
+          "properties": {
+            "tags": []
+          }
+        },
+        {
+          "message": {
+            "text": "stripe-access-token has detected secret for file /src/deploy.env."
+          },
+          "ruleId": "stripe-access-token",
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/src/deploy.env"
+                },
+                "region": {
+                  "startLine": 2,
+                  "startColumn": 16,
+                  "endLine": 2,
+                  "endColumn": 47
+                }
+              }
+            }
+          ],
+          "partialFingerprints": {
+            "commitSha": "",
+            "email": "",
+            "author": "",
+            "date": "",
+            "commitMessage": ""
+          },
+          "properties": {
+            "tags": []
+          }
+        }
+      ]
+    }
+  ]
+}
