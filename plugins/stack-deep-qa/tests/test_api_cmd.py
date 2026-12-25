@@ -579,8 +579,10 @@ class Api(ApiBase):
         for code in (1, 2, 3, 4):                     # Hurl: 3 = runtime error, 4 = a failed assertion
             for command in (hurl, self.st()):
                 rc, out = self.main(*command, status=code)
-                # Hurl that failed and wrote no report ends 4, with a report 1 (`HurlExit`); either way the tool's own code is printed
-                self.assertEqual((rc, json.loads(out)["exit"]), (4 if command is hurl else 0, code), (command[0], code))
+                # Hurl that failed and wrote no report ends 4, with a report 1 (`HurlExit`); a parse error (2) has a record of the failed file written
+                # in its place, so it ends 1; either way the tool's own code is printed
+                expected = (4 if code != 2 else 1) if command is hurl else 0
+                self.assertEqual((rc, json.loads(out)["exit"]), (expected, code), (command[0], code))
         for command in (hurl, self.st()):
             self.assertEqual(self.main(*command, status=125)[0], 125, command[0])
 
@@ -1318,7 +1320,7 @@ class Api(ApiBase):
                    self.entry(3, asserts=[{"success": True, "line": 11}], line=10)]
         self.runner_hook = lambda argv: self.write_report(argv, entries)
         rc, out = self.main("hurl", "--run", RUN, "--target", BASE, "--file", "ok.hurl", status=4)
-        self.assertEqual(rc, 0, sys.stderr.getvalue())
+        self.assertEqual(rc, 1, sys.stderr.getvalue())                                  # Hurl ran, wrote its report and an assert failed: the command's exit says so
         printed = json.loads(out)
         self.assertEqual((printed["files"], printed["requests"], printed["asserts"], printed["asserts_failed"]), (1, 3, 5, 1))
         self.assertEqual(printed["exit"], 4)
@@ -1335,7 +1337,7 @@ class Api(ApiBase):
     def test_a_hurl_parse_error_prints_the_cause_and_the_file(self):                    # R2, A6
         self.log_text = "error: Parsing error\n  --> /in/ok.hurl:3:1\n   |\n 3 | GET\n   | ^ expecting a URL\n"
         rc, out = self.main("hurl", "--run", RUN, "--target", BASE, "--file", "ok.hurl", status=2)
-        self.assertEqual(rc, 0)                                                         # a result, not a refusal
+        self.assertEqual(rc, 1)                                                         # the run failed and a record of the failed file is on disk: 1, not a guard refusal
         printed = json.loads(out)
         self.assertEqual(printed["exit"], 2)
         self.assertIn("ok.hurl:3", printed["error"])
@@ -1346,7 +1348,7 @@ class Api(ApiBase):
     def test_a_hurl_runtime_error_is_named(self):                                        # R2
         self.log_text = "error: [6] Could not resolve host: shop.example.test\n  --> /in/ok.hurl:1:5\n"
         rc, out = self.main("hurl", "--run", RUN, "--target", BASE, "--file", "ok.hurl", status=3)
-        self.assertEqual(rc, 0)
+        self.assertEqual(rc, 4)                                                         # Hurl failed and wrote no report
         printed = json.loads(out)
         self.assertIn("resolve host", printed["error"])
         self.assertIn("hurl failed (exit 3)", sys.stderr.getvalue())
@@ -1372,7 +1374,7 @@ class Api(ApiBase):
     def test_a_parse_error_leaves_a_result_in_the_run_folder(self):                       # A6
         self.log_text = "error: Parsing error\n  --> /in/ok.hurl:3:1\n"
         rc, out = self.main("hurl", "--run", RUN, "--target", BASE, "--file", "ok.hurl", status=2)
-        self.assertEqual(rc, 0)
+        self.assertEqual(rc, 1)
         report = json.loads((self.run_dir / "api/hurl/1/report.json").read_text())
         self.assertEqual([(r["filename"], r["success"], r["status"]) for r in report], [("/in/ok.hurl", False, "error")])
         self.assertIn("ok.hurl:3", report[0]["message"])
