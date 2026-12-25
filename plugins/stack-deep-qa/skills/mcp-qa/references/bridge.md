@@ -84,7 +84,7 @@ A server that answered once and then did not is `server-down`. The probes of [pr
 
 `mcp_cmd.py call` exits 0 when a call file was written, which is not the same as the call having worked: read the `status` of `calls/<n>.json` (or of the JSON line `call` prints). `unreachable`, `stdio_down`, `auth` and `rate_limited`
 are what the server did, so they exit 0 (the probes need them as data) and `call` prints a hint for each on stderr; `tool_error` is an answer of the server and prints nothing. It exits 4, with the same call file, when there is
-no answer to read: `unparsed`, `output_too_large`, a wrong era (`era_mismatch`) or a misspelled Inspector flag (`misspelled_flag`). The probes of `mcp_probe.py` call in the same process and read the `status`, never the exit code.
+no answer to read: `unparsed`, `output_too_large`, a wrong era (`era_mismatch`) or a misspelled Inspector flag (`misspelled_flag`). The probes of `mcp_probe.py` call in the same process and read the `status`, never the exit code. `call --print-text` adds the masked text of the answer to the printed line as `text`, and `call --expect-text SUBSTR` adds `expect: {text, found}` and exits 4 (call file written) when the text lacks SUBSTR: the supported way to assert on the words of a refused call. One Inspector container of a run runs at a time (`qa-<run>-node-inspector`): a second `call` of the same run waits on `runs/<run>/mcp/inspector.lock` for the first, and gives up with exit 4 after about four and a half minutes.
 
 ## What the importer makes of the calls
 

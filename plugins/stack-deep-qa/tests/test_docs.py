@@ -2222,6 +2222,14 @@ class LaneMcpDocs(unittest.TestCase):                                         # 
         module = (PLUGIN / "skills/mcp-qa/scripts/mcp_probe.py").read_text(encoding="utf-8")
         self.assertIn("`path-traversal` (stdio targets only", module.split('"""')[1])
 
+    def test_call_pages_document_the_text_flags_the_cost_the_lock_and_the_endpoint_record(self):
+        skill = flat(self.SKILL / "SKILL.md")
+        bridge = flat(self.SKILL / "references/bridge.md")
+        for needle in ("`--print-text`", "`--expect-text SUBSTR`", "about 4 HTTP requests per call", "There is no lean mode", "`runs/<run>/mcp/inspector.lock`", "`runs/<run>/mcp/endpoint.json`", "names `mcp_cmd.py up`"):
+            self.assertIn(needle, skill)
+        for needle in ("`call --print-text`", "`call --expect-text SUBSTR`", "`runs/<run>/mcp/inspector.lock`"):
+            self.assertIn(needle, bridge)
+
 
 if __name__ == "__main__":
     unittest.main()

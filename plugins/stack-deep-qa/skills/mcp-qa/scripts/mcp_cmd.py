@@ -327,7 +327,8 @@ def read_endpoint(run_dir: Path, run_id: str) -> Endpoint:
         document = importkit.read_json(path, base=Path(run_dir))
     except importkit.Skip:
         if not path.exists():
-            raise Stop(4, "the server is not up: run mcp_cmd.py up first")
+            raise Stop(4, "the server is not up: runs/%s/mcp/endpoint.json is missing, and mcp_cmd.py up writes it (for an http target `up` starts nothing and only records the address of the "
+                          "sandbox's forwarder, so a running forwarder or sandbox does not make the server up until `up` has been run)" % run_id)
         raise Stop(5, "endpoint.json is not readable")
     if not isinstance(document, dict) or document.get("transport") not in ("stdio", "http") or not isinstance(document.get("url"), str):
         raise Stop(5, "endpoint.json is damaged: run mcp_cmd.py down and up again")
@@ -684,6 +685,36 @@ def _stderr_text(err: str) -> str:
     return _excerpt(err, tail=True)
 
 
+INSPECTOR_LOCK = "inspector.lock"
+INSPECTOR_LOCK_WAIT = INSPECTOR_TIMEOUT + 30.0      # how long a call waits for another Inspector call of the same run (which may itself last up to `INSPECTOR_TIMEOUT`)
+
+
+@contextlib.contextmanager
+def _inspector_slot(ctx: Ctx) -> Iterator[None]:
+    """One Inspector container of a run at a time. The container is named `qa-<run>-node-inspector` (`provision.node_name`, a name the guard and the cleanup know), so two calls of one
+    run at once would end in a Docker name conflict. An exclusive `flock` on `runs/<run>/mcp/inspector.lock` makes the second call wait for the first (polled, at most
+    `INSPECTOR_LOCK_WAIT` seconds, then Stop 4 with a named reason). The lock file holds nothing and the kernel drops the lock with the process."""
+    import fcntl
+    ctx.surface_dir.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(ctx.surface_dir / INSPECTOR_LOCK), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o644)
+    try:
+        deadline = time.monotonic() + INSPECTOR_LOCK_WAIT
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise Stop(4, "another Inspector call of this run still holds the Inspector's container name after %d seconds: wait for it, or run mcp_cmd.py down" % INSPECTOR_LOCK_WAIT)
+                SLEEP(0.1)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
 def run_inspector(ctx: Ctx, words: Sequence[str], *, era: str, method: str, cls: Optional[str] = None) -> Call:
     """One guarded Inspector call: the command is `provision.node_argv` of the pinned Inspector in the endpoint's network namespace, judged by the real reader (`tools.inspector_class`), run
     through `qa_guard.py run`, its raw bytes put in quarantine, its output parsed and sanitized on the PARSED form, and a call file written. Stop for a guard refusal and for a tool
@@ -700,7 +731,8 @@ def run_inspector(ctx: Ctx, words: Sequence[str], *, era: str, method: str, cls:
                                       name=provision.node_name(ctx.run_id, INSPECTOR), env=fixed, env_names=sorted(named))
     except provision.NotInstalled as exc:
         raise Stop(4, "%s (%s)" % (plain_text(str(exc), 200), _install_hint(exc, INSPECTOR)))
-    code, out, err, seconds = _run_guarded(ctx, cls, command, INSPECTOR_TIMEOUT, _guard_env(ctx, named))
+    with _inspector_slot(ctx):
+        code, out, err, seconds = _run_guarded(ctx, cls, command, INSPECTOR_TIMEOUT, _guard_env(ctx, named))
     if code in GUARD_CODES:
         if code == 124:                                      # timed out: the Inspector's container may still stand
             sandbox.remove_tool_containers(ctx.root, ctx.run_id, RUNNER, tool="node-" + INSPECTOR)
@@ -949,9 +981,34 @@ def _inventory_failed(ctx: Ctx, call: Call, era: str, started: float, summary: M
 
 
 def cmd_call(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
+    if args.expect_text == "":
+        raise Stop(2, "--expect-text needs a non-empty text: an empty one is found in every answer")
     ctx = _prepare(args, root, environ)
     with role_session(ctx):
         return _call(args, ctx)
+
+
+TEXT_CHARS = 4000
+
+
+def result_text(call: Call) -> str:
+    """The text a call's answer carries, for `call --print-text` and `--expect-text`: the `text` parts of `content` (the tool's own words; images and other parts are left out), the message of a
+    JSON-RPC `error`, and, for a failed tool call, the error stream's message. Read from the masked, cleaned result the call file holds, never from the raw bytes; at most `TEXT_CHARS`."""
+    parts: List[str] = []
+    payload = call.payload()
+    if isinstance(payload, dict):
+        content = payload.get("content")
+        for item in content if isinstance(content, list) else []:
+            if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+        error = payload.get("error")
+        if isinstance(error, dict) and isinstance(error.get("message"), str):
+            parts.append(error["message"])
+        elif isinstance(error, str):
+            parts.append(error)
+    if call.status == "tool_error" and not parts and call.stderr:         # a JSON-RPC error that reached only the error stream
+        parts.append(call.stderr)
+    return importkit.clip("\n".join(parts), TEXT_CHARS)
 
 
 def _call(args: argparse.Namespace, ctx: Ctx) -> int:
@@ -968,13 +1025,23 @@ def _call(args: argparse.Namespace, ctx: Ctx) -> int:
         _show(guarded(root, ctx.target, tools.inspector_class(words), ctx.run_id, SURFACE, INSPECTOR_TIMEOUT, _node_command(ctx, words), ctx.flow))
         return 0
     call = run_inspector(ctx, words, era=era, method=args.method)
-    sys.stdout.write(json.dumps({"tool": INSPECTOR, "call": call.n, "file": str(calls_dir(ctx.run_dir) / ("%d.json" % call.n)), "method": args.method, "class": call.cls,
-                                 "exit": call.exit, "status": call.status, "counts": call.counts, "hidden": call.hidden}) + "\n")
+    printed: Dict[str, Any] = {"tool": INSPECTOR, "call": call.n, "file": str(calls_dir(ctx.run_dir) / ("%d.json" % call.n)), "method": args.method, "class": call.cls,
+                               "exit": call.exit, "status": call.status, "counts": call.counts, "hidden": call.hidden}
+    text = result_text(call) if (args.print_text or args.expect_text is not None) else ""
+    if args.print_text:
+        printed["text"] = text
+    missing = args.expect_text is not None and args.expect_text not in text
+    if args.expect_text is not None:
+        printed["expect"] = {"text": args.expect_text, "found": not missing}
+    sys.stdout.write(json.dumps(printed) + "\n")
     if call.status in CALL_STEP_FAILED:                         # no answer to read: a failed step, never an empty result (as in `inventory`)
         warn("%s: %s" % (call.status, _hint(call.status, era, ctx)))
         return 4
     if call.status not in CALL_ANSWERS:                         # exit 0 means a call file was written, not that the call worked: its status is what the server did
         warn("%s: %s (exit 0 means the call file %d.json was written: read its status)" % (call.status, _hint(call.status, era, ctx), call.n))
+    if missing:                                                 # the assertion failed; the call file is written all the same
+        warn("the answer's text does not contain %s (call file %d.json)" % (plain_text(args.expect_text, 80), call.n))
+        return 4
     return 0
 
 
@@ -1239,6 +1306,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--prompt-name")
     p.add_argument("--prompt-arg", action="append", metavar="K=V")
     p.add_argument("--cursor")
+    p.add_argument("--print-text", action="store_true", help="add `text` to the printed line: the text parts of the answer (or the error's message), masked and cleaned like every output")
+    p.add_argument("--expect-text", metavar="SUBSTR", help="assert that the answer's text (the same as --print-text) contains SUBSTR: the printed line gets `expect: {text, found}`, and exit 4 when it does not")
     p.set_defaults(func=cmd_call)
     p = sub.add_parser("conformance", help="run the official suite against the endpoint (active-scan)", allow_abbrev=False)
     common_args(p, role=True)
