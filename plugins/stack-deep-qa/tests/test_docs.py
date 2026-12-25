@@ -2879,6 +2879,62 @@ class FwMobileLane(unittest.TestCase):                                          
         self.assertIn("so must the host of a value that reads as a host", build_app.BUILD_VAR_HELP)
 
 
+class FwApiLane(unittest.TestCase):                                               # plan 6, final-review fix lane fw-api: what the api-qa and security-qa docs must keep saying
+    API = PLUGIN / "skills/api-qa"
+    SEC = PLUGIN / "skills/security-qa"
+
+    def test_hurl_md_says_what_a_capture_keeps_and_what_happens_when_the_report_is_unreadable(self):
+        text = flat(self.API / "references/hurl.md")
+        for needle in ("Every value the flow captured is hidden", "`id`, any name that ends in `_id`, `count`, `total`, `status`, `slug`, `page`", "or whose value is digits only",
+                       "The default is \"hidden\" on purpose", "`reset_link`, `code`, `magic`", "`session_id`", "`login_otp`",
+                       "past the reader's caps of files and entries", "allow-listed ones too", "the exit code does not change"):
+            self.assertIn(needle, text, needle)
+
+    def test_schemathesis_md_says_which_run_prints_coverage_and_when_a_crash_is_exit_4(self):
+        text = flat(self.API / "references/schemathesis.md")
+        for needle in ("A run that left **no NDJSON file at all** prints no `answers`, no `coverage`", "no `verdict`", "exited outside 0 and 1", "exits 4, as `cats` does",
+                       "own exit 1 (\"a check failed\") with no NDJSON stays 0", "that peer's identity"):
+            self.assertIn(needle, text, needle)
+        skill = flat(self.API / "SKILL.md")
+        self.assertIn("`schemathesis` that exited outside 0 and 1 and wrote no NDJSON", skill)
+        self.assertNotIn("Schemathesis and CATS keep 0", skill)
+
+    def test_the_masker_reach_is_stated_as_credential_fields_with_the_identifier_exception(self):
+        for path in (self.API / "SKILL.md", self.SEC / "references/zap.md"):
+            text = flat(path)
+            self.assertIn("`masking.IDENTIFIER_FIELDS`", text, path.name)
+            self.assertIn("`username`, `user`, `login`, `email` and `account`", text, path.name)
+            self.assertIn("stay visible unless", text, path.name)
+        self.assertIn("credential field of a role and of every target secret is hidden by value", flat(self.API / "SKILL.md"))
+        self.assertNotIn("The value of every role and target secret is hidden by value", flat(self.API / "SKILL.md"))
+
+    def test_the_nuclei_reference_says_when_it_warns_of_a_partial_scan_and_names_no_pilot(self):
+        text = flat(self.SEC / "references/nuclei.md")
+        for needle in ("a run that did not finish (a non-zero exit such as the 124 of the time limit, or an exit 0 whose log has no `Scan completed in` line)",
+                       "a run that exits 0 and prints `Scan completed in` says nothing of the kind", "UNVERIFIED live at the pin"):
+            self.assertIn(needle, text, needle)
+        self.assertNotIn("the pilots saw", text)
+
+    def test_no_pilot_number_or_remark_is_left_in_the_security_and_api_references(self):
+        self.assertIn("a long list was mostly licences", flat(self.SEC / "references/scanners.md"))
+        for folder in (self.SEC, self.API):
+            for path in sorted(folder.rglob("*.md")):
+                text = path.read_text(encoding="utf-8")
+                for needle in ("639-candidate", "two thirds licences", "the pilots saw", "the pilot's scan"):
+                    self.assertNotIn(needle, text, "%s: %s" % (path.name, needle))
+        self.assertNotIn("the pilot's scan", (self.SEC / "scripts/zap_cmd.py").read_text(encoding="utf-8"))
+
+    def test_the_role_matrix_reference_says_what_a_stale_run_prints(self):
+        text = flat(self.API / "references/role-matrix.md")
+        for needle in ("`stale_groups_skipped` counts the groups", "role_matrix.py own --run RUN --role ROLE --operation 'OPERATION' --id <ID>", "at most five, then how many more"):
+            self.assertIn(needle, text, needle)
+
+    def test_the_login_text_says_a_key_is_the_apps_own_text(self):
+        text = flat(self.API / "SKILL.md")
+        for needle in ("only a key made of letters, digits and underscores of at most 30 characters", "any other key is only counted", "because a key is the app's own text"):
+            self.assertIn(needle, text, needle)
+
+
 if __name__ == "__main__":
     unittest.main()
 
