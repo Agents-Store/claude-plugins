@@ -697,8 +697,12 @@ def copy_evidence(run_dir: Path, source: str, surface: str, name: Optional[str] 
     data = shown.encode("utf-8")
     folder.mkdir(parents=True, exist_ok=True)
     target = folder / name
+    try:
+        held = importkit.present(target)
+    except importkit.Skip as exc:
+        raise Refused("cannot check %s: %s" % (rel, exc)) from None
     with locked(target):
-        if os.path.lexists(str(target)):
+        if held:
             if not evidence_is_file(run_dir, rel):
                 raise Refused("%s exists and is not a plain file" % rel)
             if target.read_bytes() != data:
