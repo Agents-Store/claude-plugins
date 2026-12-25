@@ -507,10 +507,15 @@ def _with_default_port(scheme: str, rest: str) -> str:
     authority, tail = rest[:end], rest[end:]
     hostport = authority.rpartition("@")[2]
     if hostport.startswith("["):
-        named = hostport.partition("]")[2].startswith(":")
+        after = hostport.partition("]")[2]
+        has_colon, written = after.startswith(":"), after[1:]
     else:
-        named = ":" in hostport
-    return rest if named else "%s:%d%s" % (authority, port, tail)
+        has_colon, written = ":" in hostport, hostport.rpartition(":")[2]
+    if has_colon and written:
+        return rest                                                  # a port that is written stays as it is
+    if has_colon:
+        authority = authority[:-1]                                   # an empty port (`host:`) is no port: the client uses the scheme's own
+    return "%s:%d%s" % (authority, port, tail)
 
 
 def _judged_candidate(candidate: str) -> Tuple[Optional[str], Optional[str]]:

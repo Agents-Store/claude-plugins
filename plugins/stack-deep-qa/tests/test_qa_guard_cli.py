@@ -1656,6 +1656,12 @@ class UrlSchemeGate(GateHelpers):
         for url in ("sftp://jane@demo.example.test/x", "ftp://jane:pw@demo.example.test/x", "ldap://[2001:db8::1]/x"):       # a user name or an IPv6 literal does not hide the missing port
             refusal = qa_guard._gate(judge, [sys.executable, "-c", "pass", url], "http://demo.example.test/", "observe")[0]
             self.assertEqual((refusal or {}).get("reason"), "argv-out-of-scope", url)
+        for url in ("ftp://demo.example.test:", "ftp://demo.example.test:/x", "ftp://[2001:db8::1]:/x", "sftp://jane@demo.example.test:/x"):         # an empty port is no port: curl connects to the scheme's own
+            refusal = qa_guard._gate(judge, [sys.executable, "-c", "pass", url], "http://demo.example.test/", "observe")[0]
+            self.assertEqual((refusal or {}).get("reason"), "argv-out-of-scope", url)
+        self.assertEqual(qa_guard._judged_candidate("ftp://demo.example.test:/x"), ("http://demo.example.test:21/x", None))
+        self.assertEqual(qa_guard._judged_candidate("ftp://[2001:db8::1]:/x"), ("http://[2001:db8::1]:21/x", None))
+        self.assertEqual(qa_guard._judged_candidate("ftp://demo.example.test:2121/x"), ("http://demo.example.test:2121/x", None))          # an explicit port stays untouched
         self.assertIsNone(qa_guard._gate(judge, [sys.executable, "-c", "pass", "http://demo.example.test/x"], "http://demo.example.test/", "observe")[0])           # the web URL itself is still covered
         own = {"id": "demo-ftp", "kind": "url", "match": "http://demo.example.test:21", "env": "local", "classes": ["observe"]}          # a line that names the scheme's port covers it, and only it
         both = self.scope_judge([line, own])
