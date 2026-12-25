@@ -579,7 +579,7 @@ BUILD_VAR_SECRET_WORDS = ("SECRET", "TOKEN", "PASSWORD", "PRIVATE", "KEY")
 BUILD_VAR_VALUE = re.compile(r"[A-Za-z0-9:/._?=&%@+,;~-]{1,300}")
 _URL_START = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
 # A special scheme (the ones a WHATWG URL parser gives a host) with no `//`: `https:evil.example.test` and `https:/evil.example.test` are `https://evil.example.test/` to `new URL` and `fetch`.
-_SLASHLESS_URL = re.compile(r"(?P<scheme>https?|wss?|ftp):(?!//)/?(?P<rest>[A-Za-z0-9].*)", re.IGNORECASE | re.DOTALL)
+_SLASHLESS_URL = re.compile(r"(?P<scheme>https?|wss?|ftp):(?!//)/?(?P<rest>[^/?#].*)", re.IGNORECASE | re.DOTALL)
 # A value without a scheme that still names a host: `//host/path`, `host:port` and a dotted name or an IPv4 address (optionally with a port and a path). The same backend rule applies to it.
 _HOST_PORT = r"(?P<host>[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\.?)(?::(?P<port>[0-9]{1,5}))?"
 _HOST_FORM = re.compile(_HOST_PORT + r"(?:[/?].*)?")
@@ -721,7 +721,7 @@ def _one_host(piece: str) -> Optional[Tuple[str, Optional[int]]]:
 
 def url_form(value: str) -> Optional[str]:
     """The URL a build-variable value is read as: the value itself when it starts with `scheme://`, and `scheme://rest` for a special scheme (`http`, `https`, `ws`, `wss`, `ftp`) written with one slash or none
-    (`https:evil.example.test`, `HTTPS:/evil.example.test`), which a WHATWG URL parser resolves to the same host; None for any other value. A `scheme:` followed by digits only (`http:8080`) names no host and is no URL."""
+    (`https:evil.example.test`, `HTTPS:/evil.example.test`), which a WHATWG URL parser resolves to the same host; the text after the scheme may start with any character but `/`, `?` and `#` (`https:%65vil.example.test`, `https:-evil.example.test`, `https:_evil.example.test`, `https:~evil.example.test`: a parser reads each as a host); None for any other value. A `scheme:` followed by digits only (`http:8080`) names no host and is no URL."""
     if _URL_START.match(value):
         return value
     found = _SLASHLESS_URL.fullmatch(value)
