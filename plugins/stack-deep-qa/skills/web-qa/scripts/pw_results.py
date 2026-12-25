@@ -186,8 +186,7 @@ def _page_path(raw: object) -> str:
     a fragment, id segments written `{id}`, masked; "" when the attachment names none (a report of an older fixture)."""
     if not isinstance(raw, str) or not raw.startswith("/"):
         return ""
-    path = re.split(r"[?#]", raw[:500], 1)[0]
-    return secrets_scrub.scrub("/".join("{id}" if _ID_SEGMENT.fullmatch(seg) else seg for seg in path.split("/")))[:200]
+    return secrets_scrub.scrub(_normal_path(raw[:500]))[:200]
 
 
 # ---------------------------------------------------------------- small readers of untrusted JSON
