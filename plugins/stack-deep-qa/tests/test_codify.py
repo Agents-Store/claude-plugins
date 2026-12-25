@@ -3833,12 +3833,12 @@ class RunningNames(unittest.TestCase):
         self.assertFalse(self.branch_exists())
 
 
-DEMO_MIXED = "aB3dE5fG7hI9jK1lM3nO5pQ7rS9tU1vW3xY5zA7b"                                           # 40 characters of upper case, lower case and digits
+DEMO_MIXED = "aB3dE5fG7hI9jK1l" + "M3nO5pQ7rS9tU1vW" + "3xY5zA7b"                                           # 40 characters of upper case, lower case and digits
 DEMO_BOT = "987654321:" + "AAH" + "d3m0Qw8Er7Ty6Ui5Op4As3Df2Gh1JkLz"                              # <9 digits>:<35 characters>
 DEMO_AWS = "AK" + "IA" + "QWERTYUIOPASDFGH"                                                        # an AWS access key id shape, built from parts
 
 G2_SHAPES_THAT_ARE_WRITTEN = (                                                                      # the shapes of the pilot's data files that carry no secret, in demo form
-    'POST {{base_url}}/register\nContent-Type: application/json\n{\n  "client_name": "demo-client",\n  "token_endpoint_auth_method": "client_secret_basic",\n  "redirect_uris": ["https://app.example.test/cb"]\n}\nHTTP 201\n',
+    'POST {{base_url}}/register\nContent-Type: application/json\n{\n  "client_name": "demo-client",\n  "token_endpoint_auth_method": "client_secret_basic",\n  "redirect_uris": ["https://client.example.test/cb"]\n}\nHTTP 201\n',
     'POST {{base_url}}/merge\n{\n  "__proto__": {"admin": true},\n  "session": {"constructor": {"prototype": {"token": "polluted"}}}\n}\nHTTP 400\n',
     'POST {{base_url}}/keys\n{\n  "key_name": "My first key",\n  "auth_label": "demo"\n}\nHTTP 201\n',
     'POST {{base_url}}/token\n[FormParams]\ngrant_type: refresh_token\nrefresh_token: not-a-real-refresh-value\nHTTP 400\n',
