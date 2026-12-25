@@ -28,7 +28,12 @@ under tests/ and never deployed"). A reason is masked before it is saved, but ne
   Dockerfile misconfiguration whatever the instruction, so find the instruction in the file. A workflow or Dockerfile weakness counts when the file is used. Read the
   workflow trigger before you accept a template injection: a `push` to a protected branch is not an attacker.
 - `secrets` (Betterleaks, TruffleHog): a placeholder, a documented example key or a test credential is `reject`
-  ("demo value"). Anything that looks issued is `accept`, with severity `high` or more.
+  ("demo value"). Anything that looks issued is `accept`, with severity `high` or more. A generic rule that the scanner did
+  not verify (a generic key, a private key block, a password, a JWT) in a test, example or doc path (a folder named `test`,
+  `tests`, `__tests__`, `spec`, `fixtures`, `testdata`, `mocks`, `examples`, `docs` or `samples`, or a file ending `.example`,
+  `.sample`, `.md` or `.rst`) is rated `low` and its title ends with `(path looks like a test, example or doc)`. It stays in the
+  list with the same id, so check it and rate it back with `severity` when the value is real. A provider's own key shape, a cloud
+  key id, a bot token or a verified result keeps `high` wherever it sits.
 
 ## A secret is reported without its value
 

@@ -8,7 +8,9 @@ the finding fields of `findings.CANDIDATE_FIELDS` plus `id` (`SEC-` and 8 hex di
 signature), `tool`, `oracle_level` 1 and `reproductions` `{"passed": 1, "attempts": 1}`. The signature is
 `ruleId|file|startLine`, with `|MASTG-TEST-nnnn` after it when the tool gives the OWASP MASTG test of the rule (a SARIF rule that
 names one in its properties or its help, and a MobSF rule that names one in its metadata): a secret value never takes part in it, and a secret candidate's title is the rule's name, never
-the scanner's message, which some scanners fill with the match. A found secret is at least `high`.
+the scanner's message, which some scanners fill with the match. A found secret is at least `high`, except that a generic rule (`_GENERIC_SECRET`: a generic key, a private key block, a password, a JWT) that the scanner could not verify is `low`, with the suffix
+`FIXTURE_SUFFIX_TEXT` in its title, when its path is in a test, example or doc folder or is an example, sample or doc file (`_fixture_path`): a provider's own key shape, a cloud key id, a bot token or a verified
+result keeps `high` wherever it sits. The candidate stays in the list with the same id, and a decision can rate it back with `severity`.
 
 A dependency candidate (`sca`) whose message names its package (Trivy's `Package:` lines, OSV-Scanner's `Package 'NAME@V' is vulnerable to 'ID'`) is titled `NAME@V: <advisory id>` and carries `package`, `version`
 and `fixed_version` (they stay out of findings, which keep `findings.CANDIDATE_FIELDS` only), and `expected` names the upgrade. Candidates of OSV-Scanner and Trivy that name the same package, version and file and share an advisory id
@@ -90,6 +92,12 @@ _TRIVY_LINE = {name: re.compile(pattern, re.M) for name, pattern in (
 _OSV_SENTENCE = re.compile(r"Package '([^']+)@([^'@]+)' is vulnerable to '([^']+)'(?: \(also known as ([^)]*)\))?")
 _QUOTED = re.compile(r"'([^']+)'")
 _ADVISORY_ID = re.compile(r"(?<![A-Za-z0-9])(?:CVE-[0-9]{4}-[0-9]{4,}|GHSA(?:-[0-9a-z]{4}){3})(?![A-Za-z0-9])", re.I | re.ASCII)
+# a secret in a test, example or doc path is a fixture far more often than a leak
+FIXTURE_SEGMENTS = frozenset(("test", "tests", "__tests__", "spec", "fixtures", "fixture", "testdata", "mocks", "examples", "example", "docs", "samples"))
+FIXTURE_SUFFIXES = (".example", ".sample", ".md", ".rst")
+FIXTURE_SUFFIX_TEXT = " (path looks like a test, example or doc)"
+# only a rule that matches any text of a kind (a generic key, a private key block, a password, a JWT) is rated down there: a provider's own key shape (a cloud key id, a bot token) keeps its rating
+_GENERIC_SECRET = re.compile(r"generic|entropy|password|passwd|private[-_ ]?key|jwt|auth[-_ ]?header|basic[-_ ]?auth|^(?:uri|jdbc)$", re.I)
 ADVISORY_TOOLS = ("osv-scanner", "trivy")                    # the two dependency scanners whose reports of one advisory are merged
 MAX_ADVISORY_IDS = 10
 
@@ -195,6 +203,12 @@ def relative_path(uri: str) -> str:
     return "/".join(s for s in text.split("/") if s not in ("", ".", ".."))
 
 
+def _fixture_path(file: str) -> bool:
+    """Whether a project-relative path sits in a folder named like a test, example or doc folder (`FIXTURE_SEGMENTS`) or ends like an example, sample or doc file (`FIXTURE_SUFFIXES`)."""
+    parts = file.lower().split("/")
+    return any(part in FIXTURE_SEGMENTS for part in parts[:-1]) or parts[-1].endswith(FIXTURE_SUFFIXES)
+
+
 def _norm_id(text: str) -> str:
     """An advisory id as it is compared and shown: `CVE-` ids in upper case, `GHSA-` ids with the lower-case rest GitHub issues them with."""
     text = text.strip()
@@ -256,13 +270,16 @@ class _Builder:
         self.scanned = ""                                    # the sha256 of the file MobSF scanned, as `mobsec_cmd.py mobsf` recorded it ("" when the evidence has none)
 
     def add(self, tool: str, rule_id: str, file: str, line: Optional[int], *, severity: str, message: str,
-            cwe: Optional[str], mastg: Optional[str] = None, summary: str = "") -> None:
+            cwe: Optional[str], mastg: Optional[str] = None, summary: str = "", verified: bool = False) -> None:
         oracle = oracle_of(tool, rule_id)
         secret = oracle == "secrets"
         if secret and SEVERITY_RANK[severity] > SEVERITY_RANK["high"]:
             severity = "high"
         if secret and cwe is None:
             cwe = "CWE-798"
+        fixture = secret and not verified and _GENERIC_SECRET.search(rule_id) is not None and _fixture_path(file)
+        if fixture:
+            severity = "low"
         signature = "%s|%s|%d" % (_part(rule_id), _part(file), line or 0) + ("|" + mastg if mastg else "")
         cid = "SEC-" + _sha16("%s|%s" % (tool, signature))[:8]
         known = self.found.get(cid)
@@ -272,7 +289,7 @@ class _Builder:
             return
         shown = _clip(rule_id, 100) or "-"
         # a scanner's message can hold the match: a secret candidate never quotes it
-        title = "Secret detected: %s" % shown if secret else (_clip(message, TITLE_CHARS) or shown)
+        title = "Secret detected: %s%s" % (shown, FIXTURE_SUFFIX_TEXT if fixture else "") if secret else (_clip(message, TITLE_CHARS) or shown)
         fields: Dict[str, Any] = {
             "id": cid, "tool": tool, "title": title, "surface": "security", "kind": "security", "severity": severity,
             "oracle": oracle, "route": file or "(project)", "signature": signature, "rule_id": shown,
@@ -414,7 +431,8 @@ def _read_sarif(builder: _Builder, tool: str, data: bytes) -> None:
             builder.add(tool, rule_id, relative_path(uri) if isinstance(uri, str) else "", line if line and line > 0 else None,
                         severity=severity_of(result, rule), message=_str(_dict(result.get("message")).get("text")),
                         cwe=cwe, mastg=mastg_of(_properties(rule), _dict(rule.get("help")).get("text")),
-                        summary=_str(_dict(rule.get("shortDescription")).get("text")))
+                        summary=_str(_dict(rule.get("shortDescription")).get("text")),
+                        verified=any(_properties(result).get(key) is True for key in ("verified", "validated")))
 
 
 def _read_mobsf(builder: _Builder, data: bytes) -> None:
@@ -467,7 +485,7 @@ def _read_trufflehog(builder: _Builder, data: bytes) -> int:
             bad += 1
             continue
         builder.add("trufflehog", detector, relative_path(file), line if line and line > 0 else None, severity="high",
-                    message="", cwe=None)
+                    message="", cwe=None, verified=row.get("Verified") is True)
     return bad
 
 

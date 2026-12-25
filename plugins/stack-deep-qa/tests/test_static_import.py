@@ -344,7 +344,7 @@ class PilotGaps(unittest.TestCase):
         return run_main(static_import, "--root", str(self.root), *args, cwd=self.root, stdin=stdin)
 
     def decide(self, decisions):
-        return self.cli("add", "--run", RUN, "--decisions", "-", stdin=json.dumps(decisions))
+        return run_py(SECQA / "static_import.py", "--root", str(self.root), "add", "--run", RUN, "--decisions", "-", cwd=self.root, stdin=json.dumps(decisions))
 
     def stored(self):
         path = self.run_dir / "findings.jsonl"
@@ -485,6 +485,55 @@ class PilotGaps(unittest.TestCase):
             out = static_import.candidates(self.run_dir)
         self.assertEqual((len(out["candidates"]), out["over_limit"], out["merged"]), (2, 1, 1))        # 4 results, 3 candidates after merging, 1 over the cap of 2
         self.assertEqual(out["over_limit_by_severity"], {"low": 1})
+
+    SUFFIX = " (path looks like a test, example or doc)"
+
+    def test_a_secret_in_a_fixture_path_is_low_not_high(self):
+        self.put("betterleaks", sarif([{"rule": "generic-api-key", "level": "error", "uri": "/src/src/app/config.py", "line": 7},
+                                       {"rule": "generic-api-key", "level": "error", "uri": "/src/tests/fixtures/key.txt", "line": 3},
+                                       {"rule": "generic-api-key", "level": "error", "uri": "/src/.env.example", "line": 1}]))
+        self.put("opengrep", sarif([{"rule": "dq-python-pickle-load", "level": "error", "uri": "tests/x.py", "line": 4}]))
+        found = {c["route"]: c for c in static_import.candidates(self.run_dir)["candidates"]}
+        self.assertEqual([found[r]["severity"] for r in ("src/app/config.py", "tests/fixtures/key.txt", ".env.example")], ["high", "low", "low"])
+        self.assertEqual(found["src/app/config.py"]["title"], "Secret detected: generic-api-key")
+        for lowered in ("tests/fixtures/key.txt", ".env.example"):
+            self.assertEqual(found[lowered]["title"], "Secret detected: generic-api-key" + self.SUFFIX)
+        self.assertEqual(found["tests/x.py"]["severity"], "high")                                          # a non-secret oracle keeps its own rating
+        self.assertEqual(found["tests/fixtures/key.txt"]["id"], "SEC-8679eb48")                           # the id does not hold the severity
+
+    def test_only_generic_unverified_rules_are_lowered(self):
+        rules = [("generic-api-key", "tests/a.txt", True), ("private-key", "docs/key.pem.md", True), ("aws-access-token", "tests/a.txt", False),
+                 ("telegram-bot-api-token", "examples/bot.py", False), ("gcp-api-key", "fixtures/k.json", False), ("github-pat", "README.md", False)]
+        self.put("betterleaks", sarif([{"rule": r, "level": "error", "uri": "/src/" + f, "line": 1} for r, f, _ in rules]))
+        found = {(c["rule_id"], c["route"]): c for c in static_import.candidates(self.run_dir)["candidates"]}
+        for rule, path, lowered in rules:
+            with self.subTest(rule=rule):
+                c = found[(rule, path)]
+                self.assertEqual((c["severity"], c["title"].endswith(self.SUFFIX)), ("low", True) if lowered else ("high", False))
+        self.put("betterleaks", sarif([{"rule": "generic-api-key", "level": "error", "uri": "/src/tests/a.txt", "line": 1, "properties": {"verified": True}}]))
+        (verified,) = [c for c in static_import.candidates(self.run_dir)["candidates"]]
+        self.assertEqual((verified["severity"], verified["title"]), ("high", "Secret detected: generic-api-key"))     # a verified result keeps its rating
+
+    def test_trufflehog_keeps_a_verified_result_high_in_a_fixture_path(self):
+        row = {"SourceMetadata": {"Data": {"Filesystem": {"file": "/src/tests/fixtures/a.pem", "line": 1}}}, "DetectorName": "PrivateKey", "Verified": False}
+        specific = dict(row, DetectorName="Github", SourceMetadata={"Data": {"Filesystem": {"file": "/src/tests/fixtures/b.sh", "line": 2}}})
+        proven = dict(row, Verified=True, SourceMetadata={"Data": {"Filesystem": {"file": "/src/tests/fixtures/c.pem", "line": 3}}})
+        self.put("trufflehog", "\n".join(json.dumps(r) for r in (row, specific, proven)) + "\n", name="trufflehog.ndjson")
+        found = {c["route"]: c["severity"] for c in static_import.candidates(self.run_dir)["candidates"]}
+        self.assertEqual(found, {"tests/fixtures/a.pem": "low", "tests/fixtures/b.sh": "high", "tests/fixtures/c.pem": "high"})
+
+    def test_a_fixture_path_is_a_segment_or_a_name_ending(self):
+        for path, low in (("test/a.txt", True), ("src/__tests__/a.txt", True), ("spec/a", True), ("a/fixture/b", True), ("testdata/x", True), ("mocks/x", True),
+                          ("example/x", True), ("a/docs/x.txt", True), ("samples/x", True), ("config.sample", True), ("notes.md", True), ("guide.rst", True),
+                          ("src/latest/a.txt", False), ("src/contest.txt", False), ("src/app.py", False), ("docs", False), ("testing/a", False)):
+            self.assertEqual(static_import._fixture_path(path), low, path)
+
+    def test_a_decision_can_rate_a_lowered_secret_back(self):
+        self.put("betterleaks", sarif([{"rule": "generic-api-key", "level": "error", "uri": "/src/tests/fixtures/key.txt", "line": 3}]))
+        r = self.decide({"SEC-8679eb48": {"decision": "accept", "reason": "it is issued", "severity": "high"}})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        (finding,) = self.stored()
+        self.assertEqual(finding["severity"], "high")
 
 
 class Mobile(unittest.TestCase):
