@@ -19,6 +19,11 @@ Every scanner container carries the run label (`deep-qa.run=<run>`), so `sandbox
 a scan that the runner stops at its timeout (exit 124) removes the containers of its run at once. (Static scans do not go through
 `qa_guard.py run`: it needs a target and a scope, and these touch none.)
 
+`run` prints `{"run", "scanners", "failed"}`: `failed` lists the tools whose row is `failed` (an exit 137 is named a kill for memory, 124 a timeout) and each
+has a stderr line that says which command to run again; the exit code stays 0 (the rows carry the verdict). A scan that ran adds `files_in_scope`, and Opengrep
+`rules` and `files_scanned`, TruffleHog `chunks_scanned` and `bytes_scanned`, to its row and note, so that "ran, 0 results" says how much it read. Trivy runs
+`--scanners vuln,misconfig`: licences are not scanned.
+
 Each scanner leaves one ledger `note`: `{"scanner", "status", "exit", "results", "seconds"}` (`status` is `ran`, or `failed`
 for an exit outside 0 and 1 or a missing report file: a failed scan counts as not run, keeps nothing in evidence and has an
 `error` with the masked reason), or `{"scanner", "skipped"}` with the reason when it is not installed. Exit codes: 0 done, 2 usage, 3 needs `--yes`, 4 a tool, image or database is
@@ -36,6 +41,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import time
 from pathlib import Path
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
@@ -79,6 +85,9 @@ LOCKFILES = frozenset((
 SKIP_DIRS = frozenset(("node_modules", ".git", ".deep-qa", ".venv", "venv", "vendor", "dist", "build", "__pycache__"))
 MAX_WALK_ENTRIES = 20000
 MAX_WALK_DEPTH = 6
+# what the scan record keeps of a tool's own summary (F17, A1): Opengrep's `Ran N rules on M files` and TruffleHog's `finished scanning` line
+_OPENGREP_SUMMARY = re.compile(r"(?:Ran\s+[0-9]{1,9}\s+rules?\s+on|Scanned)\s+([0-9]{1,9})\s+files?", re.I | re.ASCII)
+_TRUFFLEHOG_COUNT = {"chunks": re.compile(r"\bchunks\W{1,3}([0-9]{1,15})(?![0-9])", re.ASCII), "bytes": re.compile(r"\bbytes\W{1,3}([0-9]{1,15})(?![0-9])", re.ASCII)}
 DB_DIR = {"trivy": "trivy-db", "osv-scanner": "osv-db"}
 NEEDS_LOCKFILE = ("osv-scanner", "syft", "trivy")
 # SARIF keys that can hold the matched text, a fix that quotes it, or file contents; dropped wherever they occur
@@ -184,8 +193,9 @@ def scanner_argv(name: str, *, root: Path, out: Path, lock: dict, environ: Mappi
     elif name == "syft":
         args = ["scan", "dir:/src", "-o", "cyclonedx-json=/out/sbom.cdx.json"]
     elif name == "trivy":
+        # `vuln,misconfig` and no `license`: a licence is no security finding, and the importer cannot tell its rows from advisories
         mounts.append(Mount(provision.tools_dir(environ) / DB_DIR[name], "/cache", "ro"))
-        args = ["fs", "--scanners", "vuln,misconfig,license", "--format", "sarif", "-o", "/out/trivy.sarif",
+        args = ["fs", "--scanners", "vuln,misconfig", "--format", "sarif", "-o", "/out/trivy.sarif",
                 "--cache-dir", "/cache", "--skip-db-update", "--skip-java-db-update", "--skip-check-update",
                 "--offline-scan", "--disable-telemetry", "--skip-version-check", "/src"]
     elif name == "zizmor":
@@ -234,12 +244,12 @@ def _scrub_node(node: object) -> object:
     return node
 
 
-def _scrub_sarif(path: Path, dest: Path) -> int:
+def _scrub_sarif(path: Path, dest: Path, name: Optional[str] = None) -> int:
     document = read_bounded_json(path, MAX_OUTPUT_BYTES, MAX_DEPTH)
     if not isinstance(document, dict) or not isinstance(document.get("runs"), list):
         raise ValueError("%s is not a SARIF document with a runs list" % path.name)
     clean = secrets_scrub.scrub_json(_scrub_node(document))          # every other string loses a role's secret value too
-    write_json_atomic(dest / path.name, clean)
+    write_json_atomic(dest / (name or path.name), clean)
     return sum(len(run["results"]) for run in clean["runs"]  # type: ignore[index]
                if isinstance(run, dict) and isinstance(run.get("results"), list))
 
@@ -474,16 +484,17 @@ def _scrub_mobsf(path: Path, dest: Path) -> int:
 
 
 def scrub_dir(tool: str, raw_dir: Path, dest: Path, root: Optional[Path] = None,
-              environ: Optional[Mapping[str, str]] = None) -> Tuple[int, int]:
+              environ: Optional[Mapping[str, str]] = None, rename: Optional[Mapping[str, str]] = None) -> Tuple[int, int]:
     """Copy what `tool` wrote into `raw_dir` to `dest`, without anything that can hold a secret value (MobSF's report, `mobsf.report.json` of the tool
     `mobsf`, is reduced to a closed list of fields first: `reduce_mobsf`): returns
     `(results kept, files or rows skipped)`. A file that is a link, too large, too deep or not what its name says is
     skipped; nothing of it is copied. The secret values of the project are hidden in the copy: pass its `root` (and the
     `environ` the `${VAR}` of its roles are read from, default the process's), or call inside `secrets_scrub.active(root)`
-    (`NoProject` otherwise)."""
+    (`NoProject` otherwise). `rename` maps a raw SARIF file name to the name it is kept under (`{"mobsfscan.sarif": "mobsfscan-1.sarif"}`), so that
+    a second report of one tool sits beside the first; no mapping keeps every name."""
     if root is not None:
         with secrets_scrub.active(root, environ):
-            return scrub_dir(tool, raw_dir, dest)
+            return scrub_dir(tool, raw_dir, dest, rename=rename)
     secrets_scrub.require_project()
     raw_dir = Path(raw_dir)
     kept = skipped = 0
@@ -499,7 +510,7 @@ def scrub_dir(tool: str, raw_dir: Path, dest: Path, root: Optional[Path] = None,
             if tool == "mobsf" and path.name == MOBSF_RAW:
                 kept += _scrub_mobsf(path, dest)
             elif path.suffix == ".sarif":
-                kept += _scrub_sarif(path, dest)
+                kept += _scrub_sarif(path, dest, (rename or {}).get(path.name))
             elif path.suffix == ".ndjson":
                 count, bad = _scrub_trufflehog(path, dest)
                 kept, skipped = kept + count, skipped + bad
@@ -537,12 +548,53 @@ def find_lockfile(root: Path) -> Optional[str]:
     return None
 
 
-def has_workflows(root: Path) -> bool:
-    folder = Path(root) / ".github" / "workflows"
+def _holds_workflow(folder: Path) -> bool:
     try:
         return folder.is_dir() and any(p.suffix in (".yml", ".yaml") for p in folder.iterdir())
     except OSError:
         return False
+
+
+def find_workflows(root: Path) -> Optional[str]:
+    """The first `.github/workflows` folder of the project that holds a `.yml` or `.yaml` file (relative path): the project's own first, then the walk of
+    `find_lockfile` (six folders deep, 20000 entries, never inside a dependency or state folder), so that a project of several packages is found too."""
+    root = Path(root)
+    if _holds_workflow(root / ".github" / "workflows"):
+        return ".github/workflows"
+    seen = 0
+    for folder, dirs, files in os.walk(str(root)):
+        depth = len(Path(folder).relative_to(root).parts)
+        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS) if depth < MAX_WALK_DEPTH else []
+        here = Path(folder)
+        if here.name == "workflows" and here.parent.name == ".github" and any(Path(n).suffix in (".yml", ".yaml") for n in files):
+            return here.relative_to(root).as_posix()
+        seen += len(files) + len(dirs)
+        if seen > MAX_WALK_ENTRIES:
+            return None
+    return None
+
+
+def has_workflows(root: Path) -> bool:
+    return find_workflows(root) is not None
+
+
+def scope_files(folder: Path) -> Optional[int]:
+    """The number of regular files a scanner can read in `folder` (links and special files are not counted), never looking inside a dependency or state
+    folder, or None once the walk passed `MAX_WALK_ENTRIES` entries: a count that was cut is no count. It tells how much a clean scan covered."""
+    folder = Path(folder)
+    seen = count = 0
+    for here, dirs, files in os.walk(str(folder)):
+        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+        seen += len(files) + len(dirs)
+        if seen > MAX_WALK_ENTRIES:
+            return None
+        for name in files:
+            try:
+                if stat.S_ISREG(os.lstat(os.path.join(here, name)).st_mode):
+                    count += 1
+            except OSError:
+                continue
+    return count
 
 
 def mobile_surfaces(root: Path) -> List[str]:
@@ -564,16 +616,34 @@ def mobile_surfaces(root: Path) -> List[str]:
     return [surface for surface in ("android", "ios") if surface in names]
 
 
-def applies(name: str, root: Path) -> Tuple[bool, str]:
-    """Whether a scanner has anything to read in the project, and why."""
+def _plan_has_no_device_step(run_dir: Optional[Path]) -> bool:
+    """True when the run's plan (`plan.json`, the one source this reads; `scope.yml` names targets, not surfaces) has at least one task and none of them is
+    on the `android` or `ios` surface. No run folder, no readable plan or a plan without tasks (a run just started) is False: nothing is ruled out."""
+    if run_dir is None:
+        return False
+    import state                                                                # a deep-qa script, imported where it is used
+    try:
+        tasks = state.load_plan(Path(run_dir))["tasks"]
+    except (ValueError, OSError):
+        return False
+    surfaces = {task.get("surface") for task in tasks if isinstance(task, dict)}
+    return bool(tasks) and not surfaces & {"android", "ios"}
+
+
+def applies(name: str, root: Path, run_dir: Optional[Path] = None) -> Tuple[bool, str]:
+    """Whether a scanner has anything to read in the project, and why. With the run's folder, mobsfscan also asks the run's plan: a plan that has tasks
+    and none on a device surface has taken the mobile surfaces out of the run, so the scanner does not apply (`mobsec_cmd.py` calls it with two arguments)."""
     if name == "mobsfscan":
+        if _plan_has_no_device_step(run_dir):
+            return False, "the run's plan has no android or ios step"
         found = mobile_surfaces(root)
         return (True, "%s surface" % " and ".join(found)) if found else (False, "no android or ios surface")
     if name in NEEDS_LOCKFILE:
         found = find_lockfile(root)
         return (True, "lockfile %s" % found) if found else (False, "no lockfile of a supported ecosystem")
     if name == "zizmor":
-        return (True, "GitHub Actions workflows") if has_workflows(root) else (False, "no .github/workflows file")
+        found = find_workflows(root)
+        return (True, "GitHub Actions workflows in %s" % found) if found else (False, "no .github/workflows file")
     return True, "every project"
 
 
@@ -634,7 +704,10 @@ def _unavailable(name: str, root: Path, lock: dict, environ: Mapping[str, str]) 
     needs = _missing(name, root, lock, environ)
     if not needs:
         return None
-    return "%s needs: %s (the human must agree to each)" % (name, "; ".join(_command(k, t) for k, t in needs))
+    text = "%s needs: %s (the human must agree to each)" % (name, "; ".join(_command(k, t) for k, t in needs))
+    if any(kind == "update-db" for kind, _tool in needs):
+        text += "; update-db downloads from the internet and needs the human's yes (--yes)"
+    return text
 
 
 def fresh_folder(dest: Path) -> None:
@@ -642,6 +715,51 @@ def fresh_folder(dest: Path) -> None:
         raise Stop(5, "%s is a link: remove it" % dest.name)
     if dest.is_dir():
         shutil.rmtree(str(dest))
+
+
+def _opengrep_files(err: str) -> Optional[int]:
+    """The number of files Opengrep says it scanned (`Ran N rules on M files`, or `Scanned M files`), the last such line of its standard error, or None
+    when it printed none: the summary is read tolerantly, because its wording is not a contract."""
+    found = _OPENGREP_SUMMARY.findall(err or "")
+    return int(found[-1]) if found else None
+
+
+def _trufflehog_summary(err: str) -> Tuple[Optional[int], Optional[int]]:
+    """`(chunks, bytes)` of TruffleHog's `finished scanning` line on standard error (a JSON log line with `--json`, `chunks=N bytes=M` on a console),
+    or `(None, None)` when there is none. Only numbers are taken from it."""
+    lines = [line for line in (err or "").splitlines() if "finished scanning" in line]
+    if not lines:
+        return None, None
+    counts = []
+    for key in ("chunks", "bytes"):
+        found = _TRUFFLEHOG_COUNT[key].search(lines[-1])
+        counts.append(int(found.group(1)) if found else None)
+    return counts[0], counts[1]
+
+
+def _next_free(dest: Path, tool: str) -> str:
+    """`<tool>-<n>.sarif` for the smallest `n` from 1 that is not a file of `dest` yet."""
+    n = 1
+    while (dest / ("%s-%d.sarif" % (tool, n))).exists() or (dest / ("%s-%d.sarif" % (tool, n))).is_symlink():
+        n += 1
+    return "%s-%d.sarif" % (tool, n)
+
+
+def _prepare_evidence(name: str, dest: Path, src: Optional[Path]) -> Dict[str, str]:
+    """Clear the evidence folder of one scanner before its result is copied in, and answer the `rename` of `scrub_dir`. Every scanner but mobsfscan
+    starts from a fresh folder. mobsfscan can run more than once (over the project, then over a decompiled tree): a run over `src` is kept as
+    `mobsfscan-<n>.sarif` next to the earlier evidence, and a run over the project replaces `mobsfscan.sarif` only."""
+    if name != "mobsfscan":
+        fresh_folder(dest)
+        return {}
+    if dest.is_symlink():
+        raise Stop(5, "%s is a link: remove it" % dest.name)
+    if src is not None:
+        return {REPORT_FILES[name]: _next_free(dest, name)}
+    own = dest / REPORT_FILES[name]
+    if own.is_symlink() or own.is_file():
+        own.unlink()
+    return {}
 
 
 def _scan(name: str, root: Path, run_dir: Path, lock: dict, environ: Mapping[str, str], src: Optional[Path] = None) -> dict:
@@ -660,18 +778,57 @@ def _scan(name: str, root: Path, run_dir: Path, lock: dict, environ: Mapping[str
             (raw / STDOUT_REPORTS[name]).write_bytes(out.encode("utf-8", "replace")[:MAX_OUTPUT_BYTES])
         wanted = REPORT_FILES[name]
         reasons = []
+        if code == 137:
+            reasons.append("killed (exit 137): usually the machine ran out of memory")
+        elif code == 124:
+            reasons.append("timed out")
         if wanted is not None and not (raw / wanted).is_file():
             reasons.append("no report file %s" % wanted)
-        fresh_folder(dest)
+        rename = _prepare_evidence(name, dest, src)
         failed = code not in (0, 1) or bool(reasons)
         # a scanner that crashed, timed out or left no report did not scan: it counts as not run and leaves nothing
-        results, skipped = (0, 0) if failed else scrub_dir(name, raw, dest)
+        results, skipped = (0, 0) if failed else scrub_dir(name, raw, dest, rename=rename)
     done = {"scanner": name, "status": "failed" if failed else "ran", "exit": code, "results": results,
             "seconds": seconds, "_skipped": skipped}
     if failed:
         tail = secrets_scrub.scrub(err.strip()[-300:])
         done["error"] = "; ".join(reasons + ([tail] if tail else []))
+    else:
+        done.update(_coverage(name, src if src is not None else root, err))
+        if src is not None and rename:
+            done["evidence_file"] = rename[REPORT_FILES[name]]
     return done
+
+
+def _coverage(name: str, folder: Path, err: str) -> Dict[str, object]:
+    """What a scan that ran says about how much it covered, for the scan record (a clean result is only as wide as what was read): the regular files of
+    the scanned folder (None when the count was cut), for Opengrep the rule files passed and the files it says it scanned (None when it printed no
+    summary), for TruffleHog the chunks and bytes of its own summary, and a `warning` when that summary says it read nothing."""
+    out: Dict[str, object] = {"files_in_scope": scope_files(folder)}
+    if name == "opengrep":
+        out["rules"] = len(_rule_files())
+        out["files_scanned"] = _opengrep_files(err)
+    elif name == "trufflehog":
+        chunks, size = _trufflehog_summary(err)
+        out["chunks_scanned"], out["bytes_scanned"] = chunks, size
+        if chunks == 0 or size == 0:
+            out["warning"] = ("trufflehog read nothing (%s chunks, %s bytes): a clean result proves nothing; check that the folder it was given holds the project"
+                              % tuple("unknown" if n is None else n for n in (chunks, size)))
+    return out
+
+
+def _said_nothing(done: Mapping[str, object]) -> Optional[str]:
+    """The stderr line for a scan that ran and found nothing: how many files it covered, and how wide a clean result is."""
+    if done.get("status") != "ran" or done.get("results") != 0:
+        return None
+    name = str(done["scanner"])
+    scanned = done.get("files_scanned")
+    count = scanned if scanned is not None else done.get("files_in_scope")
+    files = "%d files" % count if isinstance(count, int) else "an unknown number of files"     
+    if name == "opengrep":
+        return ("%s found nothing in %s with %s rules; a clean result is only as wide as its rule pack (see references/rules.md)"
+                % (name, files, done.get("rules")))
+    return "%s found nothing in %s; a clean result is only as wide as what the tool looks for (see references/scanners.md)" % (name, files)
 
 
 def cmd_run(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
@@ -690,14 +847,20 @@ def _run_scanners(args: argparse.Namespace, root: Path, environ: Mapping[str, st
     for name in SCANNERS:
         if names and name not in names:
             continue
-        fits, why = applies(name, root)
+        fits, why = applies(name, root, run_dir)
         if not fits:
             if names:
                 _note(root, args.run, {"scanner": name, "skipped": "does not apply: %s" % why})
                 summary.append({"tool": name, "status": "not-applicable", "why": why})
             continue
         summary.append(run_one(name, root, run_dir, lock, environ))
-    sys.stdout.write(json.dumps({"run": args.run, "scanners": summary}) + "\n")
+    # a scanner that failed leaves no evidence: the rows carry the verdict (the exit code stays 0), and this list and the stderr lines say what to run again
+    failed = [row["tool"] for row in summary if row.get("status") == "failed"]
+    for tool in failed:
+        row = next(r for r in summary if r["tool"] == tool)
+        _warn("%s failed (exit %s): its results are missing from the evidence; run static_scan.py run --run %s --tool %s again"
+              % (tool, row.get("exit"), args.run, tool))
+    sys.stdout.write(json.dumps({"run": args.run, "scanners": summary, "failed": failed}) + "\n")
     return 0
 
 
@@ -716,19 +879,29 @@ def run_one(name: str, root: Path, run_dir: Path, lock: dict, environ: Mapping[s
         row["unreadable"] = done["_skipped"]
     if done.get("error"):
         row["error"] = done["error"]
+    for key in ("files_in_scope", "rules", "files_scanned", "chunks_scanned", "bytes_scanned", "warning", "evidence_file"):
+        if key in done:
+            row[key] = done[key]
+    for line in (done.get("warning"), _said_nothing(done)):
+        if line:
+            _warn(str(line))
     return row
 
 
 def cmd_plan(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
-    _need_run(root, args.run)
+    run_dir = _need_run(root, args.run)
     lock = cmdkit.lock_or_stop()
     rows = []
     for name in SCANNERS:
-        fits, why = applies(name, root)
+        fits, why = applies(name, root, run_dir)
         row: Dict[str, object] = {"tool": name, "applies": fits, "why": why}
         if fits:
             # what is still missing, in the order to do it: an image before the database download that uses it
-            row["missing"] = [_command(k, t) for k, t in _missing(name, root, lock, environ)]
+            needs = _missing(name, root, lock, environ)
+            row["missing"] = [_command(k, t) for k, t in needs]
+            if any(kind == "update-db" for kind, _tool in needs):
+                row["download_needs_yes"] = True
+                _warn("%s: update-db downloads from the internet: ask the human first, then pass --yes" % name)
         rows.append(row)
     sys.stdout.write(json.dumps({"run": args.run, "scanners": rows}) + "\n")
     return 0

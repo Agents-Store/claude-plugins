@@ -109,6 +109,11 @@ class Scan(unittest.TestCase):
         self.assertEqual(mobsfscan[mobsfscan.index("python@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016"):][1:],
                          ["-B", "-m", "mobsfscan", "--sarif", "-o", "/out/mobsfscan.sarif", "--no-fail", "/src"])
 
+    def test_trivy_command_line_has_no_licence_scanner(self):                     # F8: a licence is no security finding
+        trivy = argv_of("trivy", self.root)
+        self.assertEqual(trivy[trivy.index("--scanners") + 1], "vuln,misconfig")
+        self.assertNotIn("license", " ".join(trivy))
+
     def test_unknown_scanner_is_a_value_error(self):
         with self.assertRaises(ValueError):
             argv_of("semgrep", self.root)
@@ -266,18 +271,19 @@ class Scan(unittest.TestCase):
         self.assertEqual(sorted(c["location"].get("file") for c in found["candidates"]), ["app/.env", "b.py", "c.py"])
         self.assertNotIn(FAKE, json.dumps(found))
 
-    def scan(self, tool, code, *, out="", report=None):
-        """Run one scanner through a fake runner; `report` is written into its `/out` folder as `(name, text)`."""
+    def scan(self, tool, code, *, out="", report=None, err="scanner said: token=abc123def456 stopped"):
+        """Run one scanner through a fake runner; `report` is written into its `/out` folder as `(name, text)`. What the command printed on stderr is kept in `self.warned`."""
         def fake(argv, **kw):
             if argv[:2] != ["docker", "run"]:
                 return 0, "", ""
             if report is not None:
                 folder = Path(next(w for w in argv if w.endswith(":/out:rw")).split(":")[0])
                 (folder / report[0]).write_text(report[1])
-            return code, out, "scanner said: token=abc123def456 stopped"
-        stdout = io.StringIO()
-        with mock.patch.object(static_scan, "RUNNER", fake), contextlib.redirect_stdout(stdout):
+            return code, out, err
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.object(static_scan, "RUNNER", fake), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
             self.assertEqual(static_scan.main(["--root", str(self.root), "run", "--run", RUN, "--tool", tool]), 0)
+        self.warned = stderr.getvalue()
         (row,) = json.loads(stdout.getvalue())["scanners"]
         note = [n for n in self.notes() if n.get("scanner") == tool][-1]
         return row, note
@@ -391,9 +397,10 @@ class Scan(unittest.TestCase):
         self.assertEqual(applies, ["opengrep", "betterleaks", "trufflehog"])
 
     def plan(self, runner):
-        out = io.StringIO()
-        with mock.patch.object(static_scan, "RUNNER", runner), contextlib.redirect_stdout(out):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(static_scan, "RUNNER", runner), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             self.assertEqual(static_scan.main(["--root", str(self.root), "plan", "--run", RUN]), 0)
+        self.warned = err.getvalue()
         return {p["tool"]: p for p in json.loads(out.getvalue())["scanners"]}
 
     def test_plan_names_everything_that_is_still_missing(self):                # ruling T12-r1
@@ -404,6 +411,12 @@ class Scan(unittest.TestCase):
         self.assertEqual(plan["trivy"]["missing"], [install % "trivy", "static_scan.py update-db --tool trivy"])
         for tool in ("syft", "zizmor", "betterleaks", "trufflehog"):
             self.assertEqual(plan[tool]["missing"], [install % tool], tool)
+        for tool in ("trivy", "osv-scanner"):                                    # F16: a database download needs the human's yes, and the plan says so
+            self.assertIs(plan[tool]["download_needs_yes"], True, tool)
+            self.assertIn("%s: update-db downloads from the internet: ask the human first, then pass --yes" % tool, self.warned)
+        for tool in ("opengrep", "syft", "zizmor", "betterleaks", "trufflehog"):
+            self.assertNotIn("download_needs_yes", plan[tool], tool)
+            self.assertNotIn("%s: update-db" % tool, self.warned)
 
     def test_plan_has_nothing_missing_when_everything_is_there(self):
         for tool in ("trivy-db/db/trivy.db", "osv-db/x/all.zip"):
@@ -413,6 +426,8 @@ class Scan(unittest.TestCase):
         with mock.patch.object(provision, "release_path", lambda *a, **kw: self.tools / "opengrep"):
             plan = self.plan(lambda argv, **kw: (0, "", ""))
         self.assertEqual({t: p["missing"] for t, p in plan.items() if p["applies"]}, {t: [] for t in static_scan.SCANNERS if t != "mobsfscan"})
+        self.assertFalse([t for t, p in plan.items() if "download_needs_yes" in p])
+        self.assertEqual(self.warned, "")
 
     def test_a_skipped_opengrep_names_the_binary_and_the_image(self):
         with mock.patch.object(static_scan, "RUNNER", lambda argv, **kw: (1, "", "")):
@@ -428,6 +443,255 @@ class Scan(unittest.TestCase):
         self.assertEqual(installed, needed)
         order = [m.group(0) for m in re.finditer(r"install --tool osv-scanner|update-db --tool osv-scanner", text)]
         self.assertEqual(order, ["install --tool osv-scanner", "update-db --tool osv-scanner"])   # the image comes first
+
+    # ---------------------------------------------------------------- F1, F3, F15, F17, F18, A1, A2
+
+    def test_workflows_in_a_sub_folder_apply(self):                                # F1
+        nested = make_project(self, {"pkg-a/.github/workflows/ci.yml": "on: push\n", "pkg-a/app.py": "x = 1\n"})
+        found, why = static_scan.applies("zizmor", nested)
+        self.assertTrue(found)
+        self.assertIn("pkg-a/.github/workflows", why)
+        self.assertEqual(static_scan.find_workflows(nested), "pkg-a/.github/workflows")
+        self.assertTrue(static_scan.has_workflows(nested))
+        vendored = make_project(self, {"node_modules/dep/.github/workflows/x.yml": "on: push\n", "main.py": "x = 1\n"})
+        self.assertEqual(static_scan.applies("zizmor", vendored), (False, "no .github/workflows file"))
+        self.assertIsNone(static_scan.find_workflows(vendored))
+        self.assertFalse(static_scan.has_workflows(vendored))
+        empty = make_project(self, {".github/workflows/README.md": "no workflow\n"})
+        self.assertEqual(static_scan.applies("zizmor", empty), (False, "no .github/workflows file"))
+        self.assertEqual(static_scan.applies("zizmor", self.root), (True, "GitHub Actions workflows in .github/workflows"))
+        both = make_project(self, {".github/workflows/a.yaml": "on: push\n", "pkg-a/.github/workflows/ci.yml": "on: push\n"})
+        self.assertEqual(static_scan.find_workflows(both), ".github/workflows")       # the project's own folder comes first
+
+    def test_a_scanner_killed_for_memory_is_named_and_listed(self):               # F3
+        for path in ("osv-db/x/all.zip",):
+            (self.tools / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.tools / path).write_bytes(b"x")
+        sarif = (PLUGIN / "tests/fixtures/sarif/betterleaks.sarif").read_text()
+
+        def fake(argv, **kw):
+            if argv[:2] != ["docker", "run"]:
+                return 0, "", ""
+            folder = Path(next(w for w in argv if w.endswith(":/out:rw")).split(":")[0])
+            if "osv-scanner" in " ".join(argv) or "/out/osv.sarif" in argv:
+                return 137, "", "Killed"
+            (folder / "betterleaks.sarif").write_text(sarif)
+            return 1, "", ""
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.object(static_scan, "RUNNER", fake), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = static_scan.main(["--root", str(self.root), "run", "--run", RUN, "--tool", "osv-scanner", "--tool", "betterleaks"])
+        self.assertEqual(code, 0)                                                 # the rows carry the verdict
+        printed = json.loads(stdout.getvalue())
+        self.assertEqual(printed["failed"], ["osv-scanner"])
+        rows = {r["tool"]: r for r in printed["scanners"]}
+        self.assertEqual((rows["osv-scanner"]["status"], rows["osv-scanner"]["exit"]), ("failed", 137))
+        self.assertIn("137", rows["osv-scanner"]["error"])
+        self.assertIn("memory", rows["osv-scanner"]["error"])
+        self.assertEqual(rows["betterleaks"]["status"], "ran")
+        self.assertIn("osv-scanner failed (exit 137): its results are missing from the evidence; run static_scan.py run --run %s --tool osv-scanner again" % RUN,
+                      stderr.getvalue())
+        self.assertNotIn("betterleaks failed", stderr.getvalue())
+
+    def test_a_timed_out_scanner_says_so_and_a_clean_run_lists_nothing_failed(self):    # F3
+        row, note = self.scan("betterleaks", 124)
+        self.assertIn("timed out", row["error"])
+        self.assertIn("betterleaks failed (exit 124)", self.warned)
+        stdout = io.StringIO()
+        with mock.patch.object(static_scan, "RUNNER", lambda argv, **kw: (0, "", "")), contextlib.redirect_stdout(stdout), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(static_scan.main(["--root", str(self.root), "run", "--run", RUN, "--tool", "trufflehog"]), 0)
+        self.assertEqual(json.loads(stdout.getvalue())["failed"], [])                 # present, and empty
+
+    def plan_run(self, surfaces):
+        """A run whose plan holds one task for each of `surfaces`."""
+        import state
+        plan = {"schema": state.SCHEMA, "run_id": RUN, "mode": "quick", "created_at": "2026-12-25T00:00:00Z", "token_budget": 1000,
+                "tasks": [{"id": "t%02d" % (n + 1), "surface": surface, "title": "demo", "status": "pending", "reason": None,
+                           "updated_at": "2026-12-25T00:00:00Z"} for n, surface in enumerate(surfaces)]}
+        (self.run_dir / "plan.json").write_text(json.dumps(plan))
+
+    def test_mobsfscan_does_not_apply_when_the_run_has_no_device_step(self):      # F15
+        phone = make_project(self, {"Podfile": "platform :ios, '15.0'\n", "App/Main.swift": "import UIKit\n"})
+        self.assertEqual(static_scan.applies("mobsfscan", phone), (True, "ios surface"))                # no run folder: as before
+        self.plan_run([])
+        self.assertTrue(static_scan.applies("mobsfscan", phone, self.run_dir)[0])  # a plan without tasks behaves as today
+        self.plan_run(["security", "security"])
+        self.assertEqual(static_scan.applies("mobsfscan", phone, self.run_dir),
+                         (False, "the run's plan has no android or ios step"))
+        self.assertTrue(static_scan.applies("mobsfscan", phone)[0])                # the two-argument call still answers from the project
+        self.plan_run(["security", "android"])
+        self.assertEqual(static_scan.applies("mobsfscan", phone, self.run_dir), (True, "ios surface"))     # a device step: the project's own surfaces decide
+        self.plan_run(["ios"])
+        self.assertTrue(static_scan.applies("mobsfscan", phone, self.run_dir)[0])
+        self.assertEqual(static_scan.applies("zizmor", phone, self.run_dir)[0], False)    # other scanners ignore the plan
+
+    def test_plan_prints_applies_false_for_mobsfscan_when_the_plan_has_no_device_step(self):   # F15
+        mobile = make_project(self, {"Podfile": "platform :ios, '15.0'\n", "App/Main.swift": "import UIKit\n"})
+        run_dir = mobile / ".deep-qa/runs" / RUN
+        run_dir.mkdir(parents=True)
+        import state
+
+        def write(surfaces):
+            (run_dir / "plan.json").write_text(json.dumps({"schema": state.SCHEMA, "run_id": RUN, "mode": "quick", "created_at": "x", "token_budget": 1,
+                                                          "tasks": [{"id": "t%02d" % (n + 1), "surface": s, "title": "demo", "status": "pending"}
+                                                                    for n, s in enumerate(surfaces)]}))
+
+        def rows():
+            with mock.patch.object(static_scan, "RUNNER", lambda argv, **kw: (0, "", "")), contextlib.redirect_stdout(io.StringIO()) as out, \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(static_scan.main(["--root", str(mobile), "plan", "--run", RUN]), 0)
+            return {p["tool"]: p for p in json.loads(out.getvalue())["scanners"]}
+        write(["security"])
+        self.assertEqual((rows()["mobsfscan"]["applies"], rows()["mobsfscan"]["why"]), (False, "the run's plan has no android or ios step"))
+        write(["security", "ios"])
+        self.assertTrue(rows()["mobsfscan"]["applies"])
+        # `run` skips it the same way and says why
+        write(["security"])
+        stdout = io.StringIO()
+        with mock.patch.object(static_scan, "RUNNER", lambda argv, **kw: (0, "", "")), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(static_scan.main(["--root", str(mobile), "run", "--run", RUN, "--tool", "mobsfscan"]), 0)
+        (row,) = json.loads(stdout.getvalue())["scanners"]
+        self.assertEqual((row["status"], row["why"]), ("not-applicable", "the run's plan has no android or ios step"))
+
+    def run_scanner(self, name, *, report, err="", src=None, folder=None):
+        """`run_one` with a fake runner that writes `report` as `/out/<file>`; returns `(row, stderr)`."""
+        wanted = static_scan.REPORT_FILES[name]
+
+        def fake(argv, **kw):
+            if argv[:2] != ["docker", "run"]:
+                return 0, "", ""
+            out = Path(next(w for w in argv if w.endswith(":/out:rw")).split(":")[0])
+            if wanted is not None and report is not None:
+                (out / wanted).write_text(report)
+            return 0, "", err
+        stderr = io.StringIO()
+        with mock.patch.object(static_scan, "RUNNER", fake), mock.patch.object(static_scan, "_unavailable", lambda *a, **kw: None), \
+                contextlib.redirect_stderr(stderr):
+            row = static_scan.run_one(name, self.root, self.run_dir, LOCK, MADE_ENV, src)
+        return row, stderr.getvalue()
+
+    EMPTY_SARIF = json.dumps({"version": "2.1.0", "runs": [{"tool": {"driver": {"name": "demo"}}, "results": []}]})
+
+    def test_a_scan_with_no_results_says_how_much_it_covered(self):               # F17
+        self.assertEqual(len(static_scan._rule_files()), 12)
+        row, stderr = self.run_scanner("opengrep", report=self.EMPTY_SARIF, err="Ran 12 rules on 3 files: 0 findings")
+        self.assertEqual((row["status"], row["results"]), ("ran", 0))
+        self.assertEqual((row["rules"], row["files_scanned"], row["files_in_scope"]), (12, 3, 3))
+        self.assertIn("opengrep found nothing in 3 files with 12 rules; a clean result is only as wide as its rule pack (see references/rules.md)", stderr)
+        (note,) = [n for n in self.notes() if n.get("scanner") == "opengrep"]
+        self.assertEqual((note["rules"], note["files_scanned"], note["files_in_scope"]), (12, 3, 3))
+        # no summary line: the field is None and nothing breaks
+        row, stderr = self.run_scanner("opengrep", report=self.EMPTY_SARIF, err="no summary here")
+        self.assertIsNone(row["files_scanned"])
+        self.assertEqual((row["rules"], row["files_in_scope"]), (12, 3))
+        self.assertIn("found nothing", stderr)
+        row, _ = self.run_scanner("opengrep", report=self.EMPTY_SARIF, err="Scanned 7 files\nRan 12 rules on 99999999999999999999999999 files")
+        self.assertIn(row["files_scanned"], (7, None, 99999999999999999999999999))     # tolerant: never a crash
+        row, _ = self.run_scanner("opengrep", report=self.EMPTY_SARIF, err="Scanned 4 files.")
+        self.assertEqual(row["files_scanned"], 4)
+        # a scan that found something says nothing extra
+        found = (PLUGIN / "tests/fixtures/sarif/betterleaks.sarif").read_text()
+        row, stderr = self.run_scanner("opengrep", report=found, err="Ran 12 rules on 3 files: 2 findings")
+        self.assertGreater(row["results"], 0)
+        self.assertNotIn("found nothing", stderr)
+        # mobsfscan: the folder count, no rules
+        phone = make_project(self, {"a/Main.java": "class A {}\n", "a/b.xml": "<a/>\n"})
+        row, stderr = self.run_scanner("mobsfscan", report=self.EMPTY_SARIF, src=phone)
+        self.assertEqual(row["files_in_scope"], 2)
+        self.assertNotIn("rules", row)
+        self.assertNotIn("files_scanned", row)
+        self.assertIn("mobsfscan found nothing in 2 files", stderr)
+
+    def test_the_files_in_scope_are_bounded_and_skip_the_state_and_dependency_folders(self):    # F17
+        project = make_project(self, {"a.py": "1\n", "src/b.py": "2\n", "node_modules/x/c.js": "3\n", ".git/HEAD": "ref\n", ".deep-qa/x": "4\n"})
+        self.assertEqual(static_scan.scope_files(project), 2)
+        with mock.patch.object(static_scan, "MAX_WALK_ENTRIES", 2):
+            self.assertIsNone(static_scan.scope_files(project))                   # the cap was hit: not a number to rely on
+        link = make_project(self, {"real.py": "1\n"})
+        (link / "alias.py").symlink_to(link / "real.py")
+        self.assertEqual(static_scan.scope_files(link), 1)                         # only regular files
+
+    def test_a_secret_scan_keeps_what_trufflehog_says_it_read(self):              # A1
+        jsonl = '{"level":"info-0","ts":"2026-12-25T00:00:00Z","logger":"trufflehog","msg":"finished scanning","chunks":42,"bytes":9001,"verified_secrets":0}'
+        row, note = self.scan("trufflehog", 0, out="", err="\n".join(['{"level":"info-0","msg":"running source"}', jsonl]))
+        self.assertEqual((row["status"], row["results"]), ("ran", 0))
+        self.assertEqual((row["chunks_scanned"], row["bytes_scanned"]), (42, 9001))
+        self.assertEqual((note["chunks_scanned"], note["bytes_scanned"]), (42, 9001))
+        self.assertNotIn("read nothing", self.warned)
+        self.assertIn("trufflehog found nothing in 3 files", self.warned)
+        # the console form of the same line
+        row, note = self.scan("trufflehog", 0, out="", err="2026-12-25T00:00:00Z info-0 trufflehog finished scanning chunks=5 bytes=77")
+        self.assertEqual((row["chunks_scanned"], row["bytes_scanned"]), (5, 77))
+        # nothing was read: the scan looks clean and proves nothing
+        zero = jsonl.replace('"chunks":42', '"chunks":0').replace('"bytes":9001', '"bytes":0')
+        row, note = self.scan("trufflehog", 0, out="", err=zero)
+        self.assertEqual((row["chunks_scanned"], row["bytes_scanned"]), (0, 0))
+        self.assertIn("trufflehog read nothing (0 chunks, 0 bytes): a clean result proves nothing", self.warned)
+        self.assertIn("read nothing", row["warning"])
+        self.assertIn("read nothing", note["warning"])
+        # no summary at all: unknown, not zero
+        row, note = self.scan("trufflehog", 0, out="", err="garbage {not json")
+        self.assertIsNone(row["chunks_scanned"])
+        self.assertNotIn("warning", row)
+        # another scanner has no such fields
+        row, _ = self.scan("betterleaks", 0, report=("betterleaks.sarif", self.EMPTY_SARIF), err='{"msg":"finished scanning","chunks":0,"bytes":0}')
+        self.assertNotIn("chunks_scanned", row)
+
+    def test_a_skipped_scanner_hint_says_that_update_db_downloads_and_needs_a_yes(self):    # A2
+        with mock.patch.object(static_scan, "RUNNER", lambda argv, **kw: (1, "", "")):
+            call(["--root", str(self.root), "run", "--run", RUN, "--tool", "trivy"])
+        (note,) = [n for n in self.notes() if n["scanner"] == "trivy"]
+        self.assertIn("static_scan.py update-db --tool trivy", note["skipped"])
+        self.assertIn("update-db downloads from the internet and needs the human's yes", note["skipped"])
+        with mock.patch.object(static_scan, "RUNNER", lambda argv, **kw: (1, "", "")):
+            call(["--root", str(self.root), "run", "--run", RUN, "--tool", "syft"])
+        (note,) = [n for n in self.notes() if n["scanner"] == "syft"]
+        self.assertNotIn("update-db", note["skipped"])
+
+    def mobsfscan_evidence(self):
+        return sorted(p.name for p in (self.run_dir / "evidence/security/mobsfscan").glob("*"))
+
+    def test_a_second_mobsfscan_run_keeps_the_first_evidence(self):               # F18
+        import static_import
+        first = (PLUGIN / "tests/fixtures/sarif/betterleaks.sarif").read_text()
+        second = (PLUGIN / "tests/fixtures/sarif/zizmor.sarif").read_text()
+        row, _ = self.run_scanner("mobsfscan", report=first)
+        self.assertEqual(self.mobsfscan_evidence(), ["mobsfscan.sarif"])
+        self.assertNotIn("evidence_file", row)
+        one = len(static_import.candidates(self.run_dir)["candidates"])
+        decompiled = self.run_dir / "evidence/mobile/jadx"
+        decompiled.mkdir(parents=True)
+        (decompiled / "Main.java").write_text("class Main {}\n")
+        row, _ = self.run_scanner("mobsfscan", report=second, src=decompiled)
+        self.assertEqual((row["status"], row["evidence_file"]), ("ran", "mobsfscan-1.sarif"))
+        self.assertEqual(self.mobsfscan_evidence(), ["mobsfscan-1.sarif", "mobsfscan.sarif"])
+        both = static_import.candidates(self.run_dir)["candidates"]
+        self.assertGreater(len(both), one)                                         # the second report adds candidates, the first stays
+        row, _ = self.run_scanner("mobsfscan", report=second, src=decompiled)
+        self.assertEqual(row["evidence_file"], "mobsfscan-2.sarif")                # never overwriting
+        self.assertEqual(self.mobsfscan_evidence(), ["mobsfscan-1.sarif", "mobsfscan-2.sarif", "mobsfscan.sarif"])
+        before = (self.run_dir / "evidence/security/mobsfscan/mobsfscan-1.sarif").read_text()
+        row, _ = self.run_scanner("mobsfscan", report=self.EMPTY_SARIF)           # a rerun without `src` replaces only its own file
+        self.assertEqual(self.mobsfscan_evidence(), ["mobsfscan-1.sarif", "mobsfscan-2.sarif", "mobsfscan.sarif"])
+        self.assertEqual((self.run_dir / "evidence/security/mobsfscan/mobsfscan-1.sarif").read_text(), before)
+        self.assertEqual(json.loads((self.run_dir / "evidence/security/mobsfscan/mobsfscan.sarif").read_text())["runs"][0]["results"], [])
+
+    def test_a_failed_mobsfscan_run_over_a_source_leaves_the_earlier_evidence(self):    # F18
+        self.run_scanner("mobsfscan", report=(PLUGIN / "tests/fixtures/sarif/betterleaks.sarif").read_text())
+        decompiled = self.run_dir / "evidence/mobile/jadx"
+        decompiled.mkdir(parents=True)
+        row, _ = self.run_scanner("mobsfscan", report=None, src=decompiled)
+        self.assertEqual(row["status"], "failed")
+        self.assertEqual(self.mobsfscan_evidence(), ["mobsfscan.sarif"])
+
+    def test_scrub_dir_renames_what_it_keeps(self):                                # F18
+        raw = Path(make_project(self, {"mobsfscan.sarif": (PLUGIN / "tests/fixtures/sarif/betterleaks.sarif").read_text()}))
+        dest = Path(make_project(self, {})) / "out"
+        self.assertEqual(static_scan.scrub_dir("mobsfscan", raw, dest, rename={"mobsfscan.sarif": "mobsfscan-7.sarif"})[0], 2)
+        self.assertEqual(sorted(p.name for p in dest.iterdir()), ["mobsfscan-7.sarif"])
+        other = Path(make_project(self, {})) / "plain"
+        self.assertEqual(static_scan.scrub_dir("mobsfscan", raw, other)[0], 2)
+        self.assertEqual(sorted(p.name for p in other.iterdir()), ["mobsfscan.sarif"])
 
     def test_unknown_tool_and_missing_run_are_usage_errors(self):
         self.assertEqual(call(["--root", str(self.root), "run", "--run", RUN, "--tool", "semgrep"]), 2)
