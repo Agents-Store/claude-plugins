@@ -9,7 +9,7 @@ kept next to the report that passed them (`mobile/maestro/<n>/flows/`), read the
 and the plan's `refused` says why. `write` needs `--yes`, which the
 agent passes only after the human agreed. It checks everything first, then creates the branch `deep-qa/<run>` in a
 git worktree under `.deep-qa/codify/<run>`, copies the files (never over a file the project already has, never a
-link, never a file with a secret value in it), commits, and logs `test.generated` once per test file. It never pushes, fetches,
+link, never a file that `refusal` turns down: a real secret, not a code shape; `plan` lists those under `refused` and `write` writes the rest), commits, and logs `test.generated` once per test file. It never pushes, fetches,
 resets or checks out anything in the main worktree, and never touches `package.json`: the human adds the dev
 dependencies it prints. MCP: for the server of a run that has an inventory, `plan` generates `tests/deep_qa/test_mcp_<name>.py` (a Python server: the SDK client in memory, `pytest-asyncio`) or
 `tests/deep-qa/mcp-<name>.test.ts` (a TypeScript one: `createMcpHandler` and a fetch-overriding `StreamableHTTPClientTransport`, vitest) with a `tools/list` hash snapshot, a plain and a wrong-typed call
@@ -36,14 +36,16 @@ sys.dont_write_bytecode = True
 import argparse
 import hashlib
 import json
+import math
 import os
 import posixpath
 import re
 import shlex
 import stat
 import unicodedata
+from collections import Counter
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
 _HERE = str(Path(__file__).resolve().parent)
 _WEBQA = str(Path(__file__).resolve().parents[2] / "web-qa" / "scripts")
@@ -71,7 +73,7 @@ import target_run  # noqa: E402
 import tui_cmd  # noqa: E402
 from app_model import Exit  # noqa: E402
 from common import guard_argv, paths, read_bounded_json, write_json_atomic  # noqa: E402
-from masking import mask_text, mask_text_keep_refs, plain_text  # noqa: E402
+from masking import SENSITIVE_NAME_RE, mask_text, mask_text_keep_refs, plain_text  # noqa: E402
 import secret_file  # noqa: E402
 import secrets_scrub  # noqa: E402
 import tg_gen  # noqa: E402
@@ -494,6 +496,13 @@ def _mobile_files(root: Path, run_dir: Path, run_id: str, document: dict, add) -
             raise Exit(5 if exc.code == 5 else 4, "a Maestro flow could not be read again: %s" % _brief(exc.message))
         for rel, data in copy:
             reason = reason or _same_as_now(run_dir, rel, data)
+        for rel, data in copy:                  # a flow holding a secret goes out with the subflows it needs, the other flows still go
+            if reason is None:
+                try:
+                    why = refusal(data.decode("utf-8"), rel, root)
+                except UnicodeDecodeError:
+                    why = None
+                reason = None if why is None else "%s/%s %s" % (MAESTRO_DIR, rel, why)
         if reason is not None:
             refused.append({"flow": flow["id"], "reason": reason})
             continue
@@ -1032,7 +1041,7 @@ def _source(root: Path, run_id: str, folder: Optional[str]) -> Tuple[Path, bool]
 def plan(root: Path, run_id: str, folder: Optional[str] = None, mcp_framework: Optional[str] = None, mcp_server: Optional[str] = None) -> dict:
     """What `write` would do: `{branch, worktree, files: [{src, dst}], dev_dependencies, skipped, refused, mcp: {unsupported, notes}, bats: {candidates, passed, not_passed, dropped, notes}, telegram: {passed, not_passed, notes}}`. `src` is
     relative to the run folder, `dst` to the project root; a Maestro file's entry also holds the `sha256` of the bytes that were checked, a flow's its `surface`. `refused` lists the Maestro flows that passed
-    and were not copied, each `{flow, reason}`. Raises Exit(2) for a run that does not exist. `folder` is the run folder of `--dir` (see `_source`); the plan then has `pulled`, that folder."""
+    and were not copied, each `{flow, reason}`, and every file `refusal` turns down (with the specs that import a refused helper), each `{file, reason}`. Raises Exit(2) for a run that does not exist. `folder` is the run folder of `--dir` (see `_source`); the plan then has `pulled`, that folder."""
     return _plan(Path(root), run_id, folder, mcp_framework, mcp_server)[0]
 
 
@@ -1056,9 +1065,11 @@ def _plan(root: Path, run_id: str, folder: Optional[str], mcp_framework: Optiona
 
     chosen, web_left = _web_specs(run_dir, document)
     specs = sorted(set(chosen))
+    helpers_of: Dict[str, List[str]] = {}
     for spec in specs:
         add("%s/%s" % (PROJECT, spec), "%s/%s" % (base, spec))
-        for helper in pw_project.spec_helpers(run_dir / PROJECT, spec):      # what the spec imports from specs/, kept as laid out
+        helpers_of[spec] = pw_project.spec_helpers(run_dir / PROJECT, spec)      # what the spec imports from specs/, kept as laid out
+        for helper in helpers_of[spec]:
             add("%s/%s" % (PROJECT, helper), "%s/%s" % (base, helper))
     if specs:
         for name in (FIXTURE, POLICY):
@@ -1094,8 +1105,14 @@ def _plan(root: Path, run_id: str, folder: Optional[str], mcp_framework: Optiona
     bats, bats_pins_found = _bats_files(root, run_dir, run_id, add, held)
     telegram, telegram_deps = _tg_files(run_dir, add, held)
 
+    project = root if pulled else secrets_scrub.root_of(run_dir)
+    bad = _refused_sources(run_dir, files, project, held)
+    if bad:
+        files, left = _leave_out(files, bad, base, specs, helpers_of)
+        refused = refused + left
+    listed = {f["dst"] for f in files}
     pins: Dict[str, str] = {}
-    if specs:
+    if any("%s/%s" % (base, spec) in listed for spec in specs):
         try:
             packages = provision.load_lock()["tools"]["web-node"]["packages"]
             pins = {name: packages[name] for name in PINNED}
@@ -1113,12 +1130,235 @@ def _plan(root: Path, run_id: str, folder: Optional[str], mcp_framework: Optiona
     return result, held or {}, run_dir, pulled
 
 
+def _leave_out(files: List[Dict[str, str]], bad: Dict[str, str], base: str, specs: Sequence[str], helpers_of: Mapping[str, Sequence[str]]) -> Tuple[List[Dict[str, str]], List[Dict[str, str]]]:
+    """`(files without what `write` must not copy, the `refused` entries for them)`. `bad` holds the files `refusal` turned down. A spec that imports a refused helper (the walk of `pw_project.spec_helpers`), or needs a
+    refused fixture or policy, is refused with it; a helper, the fixture and the policy that no spec left needs are not written. Every refused file is listed with its reason, in the order of `files`."""
+    reasons = dict(bad)
+    infra = ["%s/%s" % (base, name) for name in (FIXTURE, POLICY)]
+    group = set(infra)
+    for spec in specs:
+        group.update("%s/%s" % (base, helper) for helper in helpers_of[spec])
+    for spec in specs:
+        dst = "%s/%s" % (base, spec)
+        if dst in reasons:
+            continue
+        for need in ["%s/%s" % (base, helper) for helper in helpers_of[spec]] + infra:
+            if need in reasons:
+                reasons[dst] = "it %s %s, which is refused" % ("needs" if need in infra else "imports", need)
+                break
+    kept = [spec for spec in specs if "%s/%s" % (base, spec) not in reasons]
+    spec_dsts = {"%s/%s" % (base, spec) for spec in specs}
+    needed = set(infra) if kept else set()
+    for spec in kept:
+        needed.update("%s/%s" % (base, helper) for helper in helpers_of[spec])
+    unused = {dst for dst in group - needed - spec_dsts if dst not in reasons}
+    left = [{"file": f["dst"], "reason": reasons[f["dst"]]} for f in files if f["dst"] in reasons]
+    return [f for f in files if f["dst"] not in reasons and f["dst"] not in unused], left
+
+
 def _shown(root: Path, folder: Path) -> str:
     """The folder as a path below the project when it is one, else as it is."""
     try:
         return Path(os.path.realpath(str(folder))).relative_to(os.path.realpath(str(root))).as_posix()
     except ValueError:
         return str(folder)
+
+
+# ---------------------------------------------------------------- what refuses a file
+
+_WRITE_REF = "; write a reference such as ${VAR} instead"
+_CODE_SUFFIXES = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py")
+_DATA_SUFFIXES = (".hurl", ".yaml", ".yml", ".json")
+_PRIVATE_KEY_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")
+_REF = r"(?:\$\{\{[^}\n]*\}\}|\$\{[A-Za-z_][A-Za-z0-9_]*\}|\{\{[A-Za-z_][A-Za-z0-9_.-]*\}\})"       # `${NAME}`, `{{name}}` and a CI `${{ expression }}`
+_REF_ONLY_RE = re.compile(r"%s(?::%s)*" % (_REF, _REF))
+_SCHEME_RE = re.compile(r"(?:bearer|basic|token|digest|jwt)(?:[ \t]+|\Z)", re.IGNORECASE)
+_KEPT_WORDS = frozenset(("true", "false", "null", "~"))
+_NUMBER_RE = re.compile(r"-?[0-9]+(?:\.[0-9]+)?")
+_TOKEN_CHARS_RE = re.compile(r"[A-Za-z0-9+/=_~.-]+")
+_HEX_RUN_RE = re.compile(r"[0-9A-Fa-f]{32,}")
+_BASE64_RUN_RE = re.compile(r"[A-Za-z0-9+/]{32,}={0,2}")
+_UUID_RE = re.compile(r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}")
+_JWT_RE = re.compile(r"eyJ[A-Za-z0-9_-]{3,}\.[A-Za-z0-9_-]{3,}\.[A-Za-z0-9_-]*")
+_JWT_SHAPE_RE = re.compile(r"[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}")
+MIN_ISSUED_CHARS = 20
+MAX_LITERAL_CHARS = 4096                  # a string literal is read up to this length; what is longer is judged by its start
+MIN_ISSUED_ENTROPY = 3.5
+_CODE_NAME_RE = re.compile(r"""(?<![\w$.-])([A-Za-z_$][\w$.-]*)(["']?)([ \t]*)([:=])([ \t]*)""")
+_BARE_VALUE_RE = re.compile(r"""[^\s&'"`,;)}\]]{1,512}""")
+_BEARER_RE = re.compile(r"""\bBearer[ \t]+([^\s'"`,;)}\]]+)""", re.IGNORECASE)
+_USERINFO_RE = re.compile(r"""(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]{0,31}://[^/\s:@'"`]+:([^/\s@'"`]+)@""")
+_SECTION_RE = re.compile(r"\[([A-Za-z]+)\]")
+_ENTRY_RE = re.compile(r"(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|CONNECT|TRACE|HTTP)\b")
+_KEY_LINE_RE = re.compile(r"""^\s*(?:-[ \t]+)?["']?([^\s:"'=\[\]{}]+)["']?[ \t]*:[ \t]*(.*)$""")
+_INLINE_PAIR_RE = re.compile(r"""["']([^"'\s:]{1,80})["'][ \t]*:[ \t]*("(?:[^"\\]|\\.)*"|'[^']*'|[^\s,}\]]+)""")
+_QUERY_PAIR_RE = re.compile(r"""(?:^|(?<=[?&;\s"']))([A-Za-z0-9_.\[\]-]+)=([^&\s"'#]*)""")
+_AUTH_HEADER_RE = re.compile(r"""\b((?:Proxy-)?Authorization|Cookie|Set-Cookie)[ \t]*:[ \t]*([^'"\n]+)""", re.IGNORECASE)
+_FREE_SECTIONS = frozenset(("captures", "asserts"))          # a capture names a query and an assert an expectation: neither sends a credential
+_ANY_NAME_SECTIONS = frozenset(("basicauth", "cookies"))     # every key of these sections is a credential
+
+
+def _entropy(text: str) -> float:
+    counts = Counter(text)
+    return -sum(n / len(text) * math.log2(n / len(text)) for n in counts.values())
+
+
+def looks_issued(value: str) -> bool:
+    """Whether a string reads as a credential somebody issued rather than one a person wrote for a test: a JWT (three base64url segments), a hex run of 32 or more, a base64 run of 32 or more with letters of both cases and
+    digits, or at least `MIN_ISSUED_CHARS` characters of one token alphabet with a letter, a digit and an entropy of `MIN_ISSUED_ENTROPY` bits a character. A short word, a phrase, words joined by `-`, `_` or `.`, a UUID and a
+    string with a space are not."""
+    if _JWT_RE.fullmatch(value):
+        return True
+    if _JWT_SHAPE_RE.fullmatch(value) and re.search(r"[0-9]", value) and _entropy(value) >= 3.3:
+        return True
+    if len(value) < MIN_ISSUED_CHARS or _TOKEN_CHARS_RE.fullmatch(value) is None or _UUID_RE.fullmatch(value):
+        return False
+    if _HEX_RUN_RE.fullmatch(value):
+        return True
+    has_digit, has_letter = re.search(r"[0-9]", value) is not None, re.search(r"[A-Za-z]", value) is not None
+    if _BASE64_RUN_RE.fullmatch(value) and has_digit and re.search(r"[a-z]", value) and re.search(r"[A-Z]", value):
+        return True
+    parts = re.split(r"[-_.]", value)
+    if len(parts) >= 3 and 2 * sum(part.isalpha() for part in parts) >= len(parts):          # `secret-token-for-test-1234`: words a person strung together
+        return False
+    return has_digit and has_letter and _entropy(value) >= MIN_ISSUED_ENTROPY
+
+
+def _issued_in_code(value: str) -> bool:
+    """A string literal of a code file after a secret-named key or `Bearer`: refused only when it looks issued; a reference, a template built from variables and a short or plainly made-up word are written."""
+    value = value.strip()
+    scheme = _SCHEME_RE.match(value)
+    if scheme:
+        value = value[scheme.end():].strip()
+    if "${" in value or "{{" in value or value.startswith("{"):
+        return False
+    return looks_issued(value)
+
+
+def _quoted(text: str, position: int) -> str:
+    """The text of the string literal that opens at `position`, up to its closing quote on the same line (the rest of the line when there is none)."""
+    quote, i = text[position], position + 1
+    stop = min(len(text), position + 1 + MAX_LITERAL_CHARS)
+    while i < stop and text[i] != "\n":
+        if text[i] == "\\":
+            i += 2
+            continue
+        if text[i] == quote:
+            break
+        i += 1
+    return text[position + 1:i]
+
+
+def _line_of(text: str, position: int) -> int:
+    return text.count("\n", 0, position) + 1
+
+
+def _code_hit(text: str) -> Optional[int]:
+    """The line of the first issued-looking literal of a code file after a secret-named key (`name: 'x'`, `name = "x"`, `?name=x` in a string), after `Bearer`, or as the password of a URL; None when there is none. A name followed by an
+    identifier, a parameter, a property access, a call or any other expression is no literal, and a template literal that holds `${...}` is built from variables."""
+    for found in _CODE_NAME_RE.finditer(text):
+        if SENSITIVE_NAME_RE.search(found.group(1)) is None:
+            continue
+        position = found.end()
+        char = text[position:position + 1]
+        if char and char in "\"'`":
+            value = _quoted(text, position)
+        elif found.group(4) == "=" and not found.group(3) and not found.group(5) and char and char not in "=>":
+            bare = _BARE_VALUE_RE.match(text, position)
+            value = bare.group(0) if bare else ""
+        else:
+            continue
+        if _issued_in_code(value):
+            return _line_of(text, found.start())
+    for found in _BEARER_RE.finditer(text):
+        if _issued_in_code(found.group(1)):
+            return _line_of(text, found.start())
+    for found in _USERINFO_RE.finditer(text):
+        if _issued_in_code(found.group(1)):
+            return _line_of(text, found.start())
+    return None
+
+
+def _literal_credential(value: str) -> bool:
+    """A value of a data position (a header, a cookie, a query or form value, a JSON or YAML value) that is a literal and not a reference: what is left after a scheme word and the quotes is not empty, not `true`, `false`, `null`
+    or a number, not the start of a nested structure, and not made of `${NAME}` / `{{name}}` references alone."""
+    value = value.strip().rstrip(",").strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+        value = value[1:-1].strip()
+    scheme = _SCHEME_RE.match(value)
+    if scheme:
+        value = value[scheme.end():].strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1].strip()
+    if not value or value.lower() in _KEPT_WORDS or _NUMBER_RE.fullmatch(value) or _REF_ONLY_RE.fullmatch(value):
+        return False
+    return re.match(_REF, value) is not None or value[0] not in "{[|>&*!"        # a reference with a literal next to it is a literal
+
+
+def _data_pairs(line: str) -> Iterator[Tuple[str, str]]:
+    """The `(name, value)` pairs one line of a Hurl, YAML or JSON file holds: a `name: value` line, the pairs of a one-line JSON object, `name=value` pairs of a query or a form body, and an `Authorization`, `Cookie` header written
+    inside a string."""
+    line_pair = _KEY_LINE_RE.match(line)
+    if line_pair:
+        yield line_pair.group(1), line_pair.group(2)
+    for found in _INLINE_PAIR_RE.finditer(line):
+        yield found.group(1), found.group(2)
+    if "=" in line:
+        for found in _QUERY_PAIR_RE.finditer(line):
+            yield found.group(1), found.group(2)
+    for found in _AUTH_HEADER_RE.finditer(line):
+        yield found.group(1), found.group(2)
+
+
+def _data_hit(text: str) -> Optional[int]:
+    """The line of the first literal credential of a Hurl, YAML or JSON file: a value after a secret-named key (a header, a cookie, a query or form value, a JSON or YAML key), a `Bearer` token, a value of a `[BasicAuth]` or `[Cookies]` section
+    or the password of a URL, that is not a `${NAME}` / `{{name}}` reference. `[Captures]` and `[Asserts]` hold queries and expectations, which send nothing."""
+    section = ""
+    for number, line in enumerate(text.splitlines(), 1):
+        stripped = line.strip()
+        head = _SECTION_RE.fullmatch(stripped)
+        if head:
+            section = head.group(1).lower()
+            continue
+        if _ENTRY_RE.match(stripped):
+            section = ""
+        if section in _FREE_SECTIONS:
+            continue
+        for name, value in _data_pairs(line):
+            if section in _ANY_NAME_SECTIONS or SENSITIVE_NAME_RE.search(name):
+                values = [part.split("=", 1)[-1] for part in value.split(";")] if "cookie" in name.lower() and section not in _ANY_NAME_SECTIONS else [value]    # `sid=a; theme=b`: each cookie's value
+                if any(_literal_credential(v) for v in values):
+                    return number
+        for found in _BEARER_RE.finditer(line):
+            if _literal_credential(found.group(1)):
+                return number
+        for found in _USERINFO_RE.finditer(line):
+            if _literal_credential(found.group(1)):
+                return number
+    return None
+
+
+def refusal(text: str, name: str, project: Optional[Path] = None) -> Optional[str]:
+    """Why a file must not be copied, or None. `name` is its destination (its suffix says which kind of file it is). A file is refused when it holds (a) a value of the project's secrets (`secrets_scrub.holds_value`), (b) a private-key
+    block, (c) in a Hurl, YAML or JSON file, a literal credential in a data position that is not a `${NAME}` / `{{name}}` reference, or (d) in a code file (`.ts`, `.js`, `.py` and their module variants), a quoted literal after a
+    secret-named key or `Bearer` that looks issued (`looks_issued`). An identifier, a parameter, a property access, a call, a template literal built from variables and a short or plainly made-up literal of a negative test are written.
+    Any other kind of file (a bats file) keeps the log masker's rule: it is refused when `masking.mask_text_keep_refs` would change it. The reason never holds a value."""
+    if secrets_scrub.holds_value(text, project):
+        return "holds a secret value of this project" + _WRITE_REF
+    if _PRIVATE_KEY_RE.search(text):
+        return "holds a private key" + _WRITE_REF
+    lower = name.lower()
+    if lower.endswith(_CODE_SUFFIXES):
+        number = _code_hit(text)
+        kind = "an issued-looking literal after a secret-named key or Bearer"
+    elif lower.endswith(_DATA_SUFFIXES):
+        number = _data_hit(text)
+        kind = "a literal credential in a data position"
+    else:
+        return "holds a value that looks like a secret" + _WRITE_REF if mask_text_keep_refs(text) != text else None
+    if number is None:
+        return None
+    return "holds a value that looks like a secret (line %d: %s)%s" % (number, kind, _WRITE_REF)
 
 
 # ---------------------------------------------------------------- the checks of `write`
@@ -1160,9 +1400,47 @@ def _check_destinations(root: Path, files: Sequence[Dict[str, str]]) -> None:
             raise Exit(4, "%s is already in the project; codify never overwrites a file" % mask_text(dst))
 
 
+def _fetch(run_dir: Path, item: Mapping[str, str], held: Optional[Mapping[str, bytes]] = None) -> Tuple[Optional[str], Optional[str]]:
+    """`(text, None)` for a source that is readable as `write` needs it: a regular file inside the run folder (or a generated file held in memory), small, the SHA-256 of the plan when it has one, strict UTF-8;
+    `(None, why)` with the message `write` stops on otherwise."""
+    src = item["src"]
+    if held is not None and src in held:
+        data = held[src][:MAX_FILE_BYTES + 1]
+    else:
+        path = _regular(run_dir, src)
+        if path is None:
+            return None, "%s is missing, or is a link or not a regular file" % mask_text(src)
+        with open(str(path), "rb") as handle:
+            data = handle.read(MAX_FILE_BYTES + 1)
+    if len(data) > MAX_FILE_BYTES:
+        return None, "%s is larger than %d bytes" % (mask_text(src), MAX_FILE_BYTES)
+    if "sha256" in item and hashlib.sha256(data).hexdigest() != item["sha256"]:
+        return None, "%s changed after it was checked" % mask_text(src)
+    try:
+        return data.decode("utf-8"), None
+    except UnicodeDecodeError:
+        return None, "%s is not UTF-8" % mask_text(src)
+
+
+def _refused_sources(run_dir: Path, files: Sequence[Dict[str, str]], project: Optional[Path], held: Optional[Mapping[str, bytes]]) -> Dict[str, str]:
+    """`{destination: reason}` for every file of `files` that `refusal` turns down: what `plan` lists under `refused` and `write` leaves out. A source that cannot be read (missing, too large, changed, not UTF-8) is not
+    listed: `write` stops on it with its own message. With no project there is no secret value to look for, and `write` stops on that."""
+    bad: Dict[str, str] = {}
+    if project is None:
+        return bad
+    for item in files:
+        text, _problem = _fetch(run_dir, item, held)
+        if text is None:
+            continue
+        why = refusal(text, item["dst"], project)
+        if why is not None:
+            bad[item["dst"]] = why
+    return bad
+
+
 def _read_sources(run_dir: Path, files: Sequence[Dict[str, str]], project: Optional[Path] = None, held: Optional[Mapping[str, bytes]] = None) -> Dict[str, bytes]:
     """The content to write for every destination, after the checks of a source: a regular file inside the run
-    folder, small, UTF-8, holding no secret value. The fixture comes back with the policy requirement off. `project` is the project whose secret values are looked for
+    folder, small, UTF-8, passing `refusal` (`plan` has left out what it refuses, and this checks the bytes again). The fixture comes back with the policy requirement off. `project` is the project whose secret values are looked for
     (the one the run folder belongs to when not given); `held` holds the generated files of a pulled run, which are read from there and not from the folder."""
     project = project if project is not None else secrets_scrub.root_of(run_dir)
     if project is None:                     # the secret values come from the project's scope: with no project there is nothing to check by
@@ -1170,25 +1448,12 @@ def _read_sources(run_dir: Path, files: Sequence[Dict[str, str]], project: Optio
     out: Dict[str, bytes] = {}
     for item in files:
         src = item["src"]
-        if held is not None and src in held:
-            data = held[src][:MAX_FILE_BYTES + 1]
-        else:
-            path = _regular(run_dir, src)
-            if path is None:
-                raise Exit(4, "%s is missing, or is a link or not a regular file" % mask_text(src))
-            with open(str(path), "rb") as handle:
-                data = handle.read(MAX_FILE_BYTES + 1)
-        if len(data) > MAX_FILE_BYTES:
-            raise Exit(4, "%s is larger than %d bytes" % (mask_text(src), MAX_FILE_BYTES))
-        if "sha256" in item and hashlib.sha256(data).hexdigest() != item["sha256"]:
-            raise Exit(4, "%s changed after it was checked" % mask_text(src))
-        try:
-            text = data.decode("utf-8")
-        except UnicodeDecodeError:
-            raise Exit(4, "%s is not UTF-8" % mask_text(src)) from None
-        if mask_text_keep_refs(text) != text or secrets_scrub.holds_value(text, project):
-            raise Exit(4, "%s holds a value that looks like a secret; write a reference such as ${VAR} instead"
-                       % mask_text(src))
+        text, problem = _fetch(run_dir, item, held)
+        if text is None:
+            raise Exit(4, problem)
+        why = refusal(text, item["dst"], project)
+        if why is not None:
+            raise Exit(4, "%s %s" % (mask_text(src), why))
         if src.endswith("/" + FIXTURE):
             if text.count(_REQUIRE_TRUE) != 1:
                 raise Exit(4, "%s must hold '%s' exactly once" % (mask_text(src), _REQUIRE_TRUE))
@@ -1262,8 +1527,10 @@ def cmd_write(args: argparse.Namespace) -> int:
     if not files:
         reasons = "; ".join("%s: %s" % (u["target"], u["reason"]) for u in result["mcp"]["unsupported"])
         waiting = [c["name"] for c in result["bats"]["candidates"]]
+        held_back = "; ".join("%s %s" % (r["file"], r["reason"]) for r in result["refused"] if "file" in r)
         raise Exit(4, "no passed web flow with a spec, no passed Hurl flow, no passed Maestro flow, no MCP test, no passed bats file and no passed Telegram seam test: nothing to codify"
                    + (" (%s)" % reasons if reasons else "")
+                   + (" (refused: %s)" % held_back if held_back else "")
                    + (" (%d bats file(s) are staged and wait for `cli_cmd.py regress`: only a file that passed counts)" % len(waiting) if waiting else ""))
     if len(files) > MAX_FILES:
         raise Exit(4, "%d files is more than the %d codify copies at once" % (len(files), MAX_FILES))

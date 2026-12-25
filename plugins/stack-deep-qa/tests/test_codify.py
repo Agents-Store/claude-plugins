@@ -182,11 +182,14 @@ class Codify(unittest.TestCase):
 
     def test_a_helper_with_a_secret_or_outside_specs_is_not_codified_silently(self):      # final review I2
         self.helper_spec()
-        (self.run_dir / "web/project/specs/helpers/data.ts").write_text("export const email = 'a'; const h = { Authorization: 'Bearer example-not-a-token' };\n")
-        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4)
-        self.assertIn("helpers/data.ts", self.err)
-        self.assertNotIn("example-not-a-token", self.err + self.out)
-        self.assertFalse(self.branch_exists())
+        (self.run_dir / "web/project/specs/helpers/data.ts").write_text("export const email = 'a'; const h = { Authorization: 'Bearer %s' };\n" % DEMO_JWT)
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual(sorted(r["file"] for r in plan["refused"]), ["tests/e2e/deep-qa/specs/checkout.spec.ts", "tests/e2e/deep-qa/specs/helpers/data.ts"])     # the helper, and the spec that imports it
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, self.err)                       # the rest is written: no helper with a secret ever is
+        self.assertNotIn(DEMO_JWT, self.err + self.out)
+        self.assertEqual(self.committed(), ["tests/hurl/deep-qa/orders.hurl"])
+        git(self.root, "worktree", "remove", "--force", str(self.root / ".deep-qa/codify" / RUN))
+        git(self.root, "branch", "-q", "-D", "deep-qa/" + RUN)
         (self.run_dir / "web/project/specs/helpers/data.ts").write_text("export const email = 'a';\n")
         outside = self.run_dir / "web/project/elsewhere.ts"
         outside.write_text("export const x = 1;\n")
@@ -287,11 +290,20 @@ class Codify(unittest.TestCase):
 
     def test_a_file_with_a_secret_is_refused(self):
         spec = self.run_dir / "web/project/specs/checkout.spec.ts"
-        spec.write_text(SPEC + "await page.setExtraHTTPHeaders({ Authorization: 'Bearer example-not-a-token' });\n")
-        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4)
+        spec.write_text(SPEC + "await page.setExtraHTTPHeaders({ Authorization: 'Bearer %s' });\n" % DEMO_JWT)
+        self.assertEqual([r["file"] for r in codify.plan(self.root, RUN)["refused"]], ["tests/e2e/deep-qa/specs/checkout.spec.ts"])
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, self.err)                       # the spec is left out, the Hurl file still goes
+        self.assertEqual(self.committed(), ["tests/hurl/deep-qa/orders.hurl"])
+        self.assertNotIn(DEMO_JWT, self.err + self.out)
+        git(self.root, "worktree", "remove", "--force", str(self.root / ".deep-qa/codify" / RUN))
+        git(self.root, "branch", "-q", "-D", "deep-qa/" + RUN)
+        (self.run_dir / "api/flows/orders.hurl").write_text("GET {{base_url}}/o\nAuthorization: Bearer %s\nHTTP 200\n" % DEMO_HEX)
+        spec.write_text(SPEC + "const t = { token: '%s' };\n" % DEMO_ISSUED)
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4)                                 # nothing is left: the message names the files and no value
         self.assertFalse(self.branch_exists())
         self.assertIn("specs/checkout.spec.ts", self.err)
-        self.assertNotIn("example-not-a-token", self.err + self.out)
+        for value in (DEMO_HEX, DEMO_ISSUED, DEMO_JWT):
+            self.assertNotIn(value, self.err + self.out)
 
     def test_codify_cli_runs_inside_secrets_scrub_active(self):                      # plan 4 task 1 (A4)
         import secrets_scrub
@@ -321,10 +333,13 @@ class Codify(unittest.TestCase):
 
     def test_a_policy_with_a_secret_is_refused(self):
         policy = self.run_dir / "web/project/policy.ts"
-        policy.write_text(policy.read_text() + "const headers = { Authorization: 'Bearer example-not-a-token' };\n")
-        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4)
-        self.assertIn("policy.ts", self.err)
-        self.assertFalse(self.branch_exists())
+        policy.write_text(policy.read_text() + "const headers = { Authorization: 'Bearer %s' };\n" % DEMO_JWT)
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual(sorted(r["file"] for r in plan["refused"]), ["tests/e2e/deep-qa/policy.ts", "tests/e2e/deep-qa/specs/checkout.spec.ts"])     # no spec runs without its policy
+        self.assertEqual([f["dst"] for f in plan["files"]], ["tests/hurl/deep-qa/orders.hurl"])
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, self.err)
+        self.assertNotIn(DEMO_JWT, self.err + self.out)
+        self.assertEqual(self.committed(), ["tests/hurl/deep-qa/orders.hurl"])
 
     def test_a_hurl_flow_with_a_reference_is_codified_and_a_literal_next_to_one_is_not(self):
         flow = self.run_dir / "api/flows/orders.hurl"
@@ -334,9 +349,10 @@ class Codify(unittest.TestCase):
         git(self.root, "worktree", "remove", "--force", str(self.root / ".deep-qa/codify" / RUN))
         git(self.root, "branch", "-q", "-D", "deep-qa/" + RUN)
         flow.write_text("GET {{base_url}}/orders\nAuthorization: Bearer {{token}}-literal-part\nHTTP 200\n")
-        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4)
-        self.assertFalse(self.branch_exists())
-        self.assertNotIn("literal-part", self.err)
+        self.assertEqual([r["file"] for r in codify.plan(self.root, RUN)["refused"]], ["tests/hurl/deep-qa/orders.hurl"])
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, self.err)                       # that file stays out, the spec goes
+        self.assertNotIn("tests/hurl/deep-qa/orders.hurl", self.committed())
+        self.assertNotIn("literal-part", self.err + self.out)
 
     def set_spec(self, spec):
         document = json.loads((self.run_dir / "flows.json").read_text())
@@ -484,8 +500,9 @@ class Codify(unittest.TestCase):
 
     def test_a_copy_with_a_secret_is_refused_as_a_flows_file_is(self):
         self.ran(2, "orders.hurl", "GET {{base_url}}/orders\nAuthorization: Bearer {{token}}-literal-part\nHTTP 200\n", True)
-        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4)
-        self.assertFalse(self.branch_exists())
+        self.assertEqual([(r["file"], "looks like a secret" in r["reason"]) for r in codify.plan(self.root, RUN)["refused"]], [("tests/hurl/deep-qa/orders.hurl", True)])
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, self.err)
+        self.assertNotIn("tests/hurl/deep-qa/orders.hurl", self.committed())
 
     def test_a_linked_or_odd_copy_is_not_codified(self):
         outside = self.root / "outside.hurl"
@@ -728,10 +745,12 @@ class Codify(unittest.TestCase):
     def test_a_secret_in_a_pulled_file_is_refused_by_the_projects_secret_check(self):
         pulled = self.pull()
         policy = pulled / "web/project/policy.ts"
-        policy.write_text(policy.read_text() + "const headers = { Authorization: 'Bearer example-not-a-token' };\n")
-        self.assertEqual(self.main("write", "--run", RUN, "--dir", str(pulled), "--yes"), 4)
-        self.assertFalse(self.branch_exists())
-        self.assertFalse((self.root / ".deep-qa/codify" / (RUN + ".json")).exists())
+        policy.write_text(policy.read_text() + "const headers = { Authorization: 'Bearer %s' };\n" % DEMO_JWT)
+        self.assertEqual(self.main("write", "--run", RUN, "--dir", str(pulled), "--yes"), 0, self.err)
+        self.assertEqual(self.committed(), ["tests/hurl/deep-qa/orders.hurl"])                          # the policy and the spec that needs it stay out
+        document = json.loads((self.root / ".deep-qa/codify" / (RUN + ".json")).read_text())
+        self.assertEqual([f["dst"] for f in document["files"]], ["tests/hurl/deep-qa/orders.hurl"])
+        self.assertNotIn(DEMO_JWT, self.out + self.err)
 
     def test_an_existing_record_is_refused_before_git_is_touched(self):
         pulled = self.pull()
@@ -1637,12 +1656,16 @@ class Maestro(unittest.TestCase):
         for literal in ("- inputText: %s\n" % SECRET_VALUE, "- inputText: 'Authorization: Bearer example-not-a-token'\n", "- inputText: alice-demo-user-name\n"):
             self.flow_file("login", LOGIN + literal, self.docs["login.yaml"])
             self.keep(1)                                                         # the run ran this very file
-            self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4, literal)
-            self.assertFalse(self.branch_exists(), literal)
+            plan = codify.plan(self.root, RUN)
+            self.assertEqual([(r["flow"], "login.yaml" in r["reason"], "looks like a secret" in r["reason"] or "secret value" in r["reason"]) for r in plan["refused"]
+                              if r["flow"] == "login"], [("login", True, True)], literal)             # the plan says which flow and why
+            self.assertEqual(self.dsts(), [".maestro/deep-qa/checkout.yaml", ".maestro/deep-qa/helpers/enter.yaml"], literal)
+            self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, (literal, self.err))      # the flow with the literal is left out, the others are written
+            self.assertEqual(sorted(git(self.root, "show", "--name-only", "--format=", "deep-qa/" + RUN).split()), [".maestro/deep-qa/checkout.yaml", ".maestro/deep-qa/helpers/enter.yaml"], literal)
             self.assertNotIn(SECRET_VALUE, self.err + self.out)
             self.assertNotIn("example-not-a-token", self.err + self.out)
-            self.assertIn("login.yaml", self.err)
-        self.assertFalse((self.root / ".deep-qa/codify" / RUN).exists())
+            git(self.root, "worktree", "remove", "--force", str(self.root / ".deep-qa/codify" / RUN))
+            git(self.root, "branch", "-q", "-D", "deep-qa/" + RUN)
 
     def test_codify_destination_is_dot_maestro_deep_qa_and_no_link_or_dotdot_is_followed(self):
         plan = codify.plan(self.root, RUN)
@@ -2692,3 +2715,229 @@ class McpServerLookup(unittest.TestCase):
             self.assertIn(needle, " ".join(head.split()), needle)
         self.assertLess(head.index("Dev dependencies:"), head.index("project's own Python environment"))
         compile(text, "generated", "exec")
+
+
+# ---------------------------------------------------------------- plan 6, pilot fix lane codify2: what refuses a file, file by file
+
+DEMO_HEX = "9f8e7d6c5b4a39281706f5e4d3c2b1a098765432"                                         # 40 characters
+DEMO_JWT = ".".join(("eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiJkZW1vLXVzZXIifQ", "c2lnbmF0dXJlLWRlbW8tb25seQ"))
+DEMO_ISSUED = "ab12cd34" + "ef56gh78ij90kl"
+DEMO_KEY_BLOCK = "-----BEGIN " + "PRIVATE KEY-----\nZGVtbw==\n-----END " + "PRIVATE KEY-----\n"
+PILOT_SHAPES = """export async function openMiniApp(page: any, tokenVar: string) {
+  const token = process.env[tokenVar]!;
+  const fields: Record<string, string> = { auth_date: String(Math.floor(Date.now() / 1000)) };
+  const secret = createHmac('sha256', 'WebAppData').update(token).digest();
+}
+const l0 = await post('/login/email', { email: known, password: 'not-the-password' });
+const a = await get(`${route}?token=bad`);
+const b = await post(route, { token: 'x' });
+"""
+CODE_SHAPES_THAT_ARE_WRITTEN = (
+    ("a.spec.ts", PILOT_SHAPES),
+    ("a.spec.ts", "const h = { Authorization: `Bearer ${token}` };\nconst g = { Authorization: 'Bearer ' + token };\nawait page.fill('#password', creds.password);\n"),
+    ("a.spec.ts", "const h = { Authorization: 'Bearer example-not-a-token' };\nconst c = { cookie: 'sid=bad' };\nconst key = `item-${index}-of-the-list`;\n"),
+    ("a.spec.ts", "const w = { password: '12345', token: 'wrong-token-on-purpose' };\nconst id = { session: '123e4567-e89b-12d3-a456-426614174000' };\n"),
+    ("a.spec.ts", "const key = 'checkout_flow_with_discount_code_2';\nconst t = { token: 'secret-token-for-test-1234', url: 'postgres://user:pass@localhost/db' };\n"),
+    ("a.js", "const out = await login({ password: getPassword(), apiKey: process.env.API_KEY });\n"),
+    ("test_a.py", "token = os.environ['QA_TOKEN']\nheaders = {'Authorization': f'Bearer {token}'}\nr = client.post('/login', json={'password': 'nope'})\n"),
+)
+
+
+class RefusedFiles(unittest.TestCase):
+    """K1 to K3: a file is refused only when it holds a real secret, `plan` lists every refused file (and every spec that imports one) under `refused`, and `write` writes the rest."""
+
+    def setUp(self):
+        self.root = make_project(self, {"package.json": "{}\n", ".deep-qa/.gitignore": "*\n!.gitignore\n!scope.yml\n", ".deep-qa/scope.yml": MOBILE_SCOPE,
+                                        "playwright.config.ts": "export default defineConfig({ testDir: './tests/e2e' });\n"})
+        git(self.root, "init", "-q", "-b", "main")
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-q", "-m", "init")
+        patch = mock.patch.dict(os.environ, {"DEEP_QA_ALICE_USER": "alice-demo-user-name", "DEEP_QA_ALICE_PASSWORD": SECRET_VALUE})
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.run_dir = self.root / ".deep-qa/runs" / RUN
+        proj = self.run_dir / "web/project"
+        (proj / "specs/helpers").mkdir(parents=True)
+        (proj / "specs/checkout.spec.ts").write_text("import { test } from '../deep-qa-fixture';\nimport { login } from './helpers/login';\ntest('checkout', async ({ page }) => { await login(page); });\n")
+        (proj / "specs/profile.spec.ts").write_text("import { test } from '../deep-qa-fixture';\ntest('profile', async ({ page }) => { await page.goto('/me'); });\n")
+        (proj / "specs/helpers/login.ts").write_text("import { email } from './data';\nexport const login = async (page: any) => { await page.goto('/login'); };\n")
+        (proj / "specs/helpers/data.ts").write_text("export const email = process.env.QA_BUYER_EMAIL!;\n")
+        for name in ("deep-qa-fixture.ts", "policy.ts"):
+            (proj / name).write_text((ASSETS / name).read_text())
+        flow = {"surface": "web", "role": "guest", "risk": [], "title": "t", "steps": [], "class": "observe", "status": "passed", "result": "ok"}
+        (self.run_dir / "flows.json").write_text(json.dumps({"schema": "deep-qa/flows@1", "flows": [
+            dict(flow, id="checkout", spec="specs/checkout.spec.ts"), dict(flow, id="profile", spec="specs/profile.spec.ts")]}))
+        folder = proj / "results"
+        folder.mkdir()
+        for name in ("checkout", "profile"):
+            (folder / ("%s-1.json" % name)).write_text(pw_report("passed"))
+        (self.run_dir / "api/flows").mkdir(parents=True)
+        (self.run_dir / "api/flows/orders.hurl").write_text("GET {{base_url}}/orders\nAuthorization: Bearer {{token}}\nHTTP 200\n")
+        (self.run_dir / "api/hurl/1").mkdir(parents=True)
+        (self.run_dir / "api/hurl/1/report.json").write_text(json.dumps([{"filename": "/in/orders.hurl", "success": True}]))
+        self.calls = []
+        self.out = self.err = ""
+
+    def put(self, rel, text):
+        (self.run_dir / rel).write_text(text)
+
+    def main(self, *args):
+        real = codify.RUNNER
+
+        def spy(argv, **kw):
+            self.calls.append(list(argv))
+            return (0, "", "") if any(str(a).endswith("qa_guard.py") for a in argv) else real(argv, **kw)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(codify, "RUNNER", spy), mock.patch.dict(os.environ, GIT_ENV), mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+            code = codify.main(["--root", str(self.root), *args])
+        self.out, self.err = out.getvalue(), err.getvalue()
+        return code
+
+    def committed(self):
+        return sorted(git(self.root, "show", "--name-only", "--format=", "deep-qa/" + RUN).split())
+
+    def refusal(self, name, text):
+        return codify.refusal(text, name, self.root)
+
+    BASE = "tests/e2e/deep-qa"
+
+    # ---- K1: what is refused and what is written
+
+    def test_every_shape_of_the_pilot_files_is_written(self):
+        for name, text in CODE_SHAPES_THAT_ARE_WRITTEN:
+            self.assertIsNone(self.refusal(name, text), text)
+
+    def test_a_value_of_the_projects_secrets_is_refused_in_any_file(self):
+        for name in ("a.spec.ts", "a.hurl", "a.yaml", "notes.txt"):
+            why = self.refusal(name, "x = %s\n" % SECRET_VALUE)
+            self.assertIsNotNone(why, name)
+            self.assertNotIn(SECRET_VALUE, why)
+
+    def test_a_private_key_block_is_refused_in_any_file(self):
+        for name in ("a.spec.ts", "a.hurl", "a.yaml", "a.py", "a.bats"):
+            why = self.refusal(name, "const k = `%s`;\n" % DEMO_KEY_BLOCK)
+            self.assertIn("private key", why or "", name)
+
+    def test_an_issued_looking_literal_after_a_secret_named_key_is_refused_in_code(self):
+        for text in ("const h = { Authorization: 'Bearer %s' };\n" % DEMO_JWT,
+                     "await get(`${route}?token=%s`);\n" % DEMO_ISSUED,
+                     "const apiKey = \"%s\";\n" % DEMO_HEX,
+                     "headers = {'Authorization': 'Bearer %s'}\n" % DEMO_HEX,
+                     "const password = '%s';\n" % DEMO_ISSUED,
+                     "fetch(url, { headers: { 'x-api-key': '%s' } });\n" % DEMO_ISSUED,
+                     "// Bearer %s\n" % DEMO_JWT):
+            for name in ("a.spec.ts", "a.js", "a.py"):
+                why = self.refusal(name, text)
+                self.assertIsNotNone(why, (name, text))
+                for value in (DEMO_JWT, DEMO_HEX, DEMO_ISSUED):
+                    self.assertNotIn(value, why)
+                self.assertIn("looks like a secret", why)
+
+    def test_a_literal_credential_in_a_hurl_or_yaml_data_position_is_refused_and_a_reference_is_not(self):
+        for text in ("GET {{base_url}}/orders\nAuthorization: Bearer %s\nHTTP 200\n" % DEMO_HEX,
+                     "GET {{base_url}}/orders\nAuthorization: Bearer {{token}}-literal-part\nHTTP 200\n",
+                     "GET {{base_url}}/orders\nCookie: sid=%s\nHTTP 200\n" % DEMO_ISSUED,
+                     "GET {{base_url}}/orders?token=%s\nHTTP 200\n" % DEMO_ISSUED,
+                     "POST {{base_url}}/login\n{ \"user\": \"a\", \"password\": \"%s\" }\nHTTP 200\n" % DEMO_ISSUED,
+                     "POST {{base_url}}/login\n[FormParams]\npassword: %s\nHTTP 200\n" % DEMO_ISSUED,
+                     "GET {{base_url}}/x\n[BasicAuth]\nalice: %s\nHTTP 200\n" % DEMO_ISSUED,
+                     "GET {{base_url}}/x\nAuthorization: Bearer bad\nHTTP 200\n"):
+            why = self.refusal("a.hurl", text)
+            self.assertIsNotNone(why, text)
+            self.assertNotIn(DEMO_HEX, why)
+            self.assertNotIn(DEMO_ISSUED, why)
+        for text in ("GET {{base_url}}/orders\nAuthorization: Bearer {{token}}\nHTTP 200\n",
+                     "GET {{base_url}}/x?token={{token}}\nCookie: sid={{sid}}\nHTTP 200\n",
+                     "POST {{base_url}}/login\n[FormParams]\npassword: {{password}}\nHTTP 200\n[Captures]\ntoken: jsonpath \"$.access_token\"\n[Asserts]\njsonpath \"$.token\" exists\n",
+                     "POST {{base_url}}/login\n{ \"password\": \"{{password}}\", \"remember\": true }\nHTTP 200\n"):
+            self.assertIsNone(self.refusal("a.hurl", text), text)
+        self.assertIsNone(self.refusal("a.yaml", "- inputText: ${MAESTRO_PASSWORD}\n- tapOn: Sign in\n"))
+        self.assertIsNotNone(self.refusal("a.yaml", "password: %s\n" % DEMO_ISSUED))
+        self.assertIsNotNone(self.refusal("a.yaml", "- inputText: 'Authorization: Bearer example-not-a-token'\n"))
+
+    def test_the_reason_names_the_line_and_never_the_value(self):
+        why = self.refusal("a.spec.ts", "const a = 1;\nconst b = { token: '%s' };\n" % DEMO_ISSUED)
+        self.assertIn("line 2", why)
+        self.assertNotIn(DEMO_ISSUED, why)
+
+    # ---- K2: one check, two places
+
+    def test_a_refused_helper_and_the_spec_importing_it_are_listed_the_others_are_written_and_plan_and_write_agree(self):
+        self.put("web/project/specs/helpers/data.ts", "export const email = 'a';\nexport const headers = { Authorization: 'Bearer %s' };\n" % DEMO_JWT)
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual(sorted((r["file"], bool(r["reason"])) for r in plan["refused"]),
+                         [(self.BASE + "/specs/checkout.spec.ts", True), (self.BASE + "/specs/helpers/data.ts", True)])
+        reasons = {r["file"]: r["reason"] for r in plan["refused"]}
+        self.assertIn("specs/helpers/data.ts", reasons[self.BASE + "/specs/checkout.spec.ts"])        # a spec says which refused file it imports
+        self.assertNotIn(DEMO_JWT, json.dumps(plan))
+        dsts = sorted(f["dst"] for f in plan["files"])
+        self.assertEqual(dsts, [self.BASE + "/deep-qa-fixture.ts", self.BASE + "/policy.ts", self.BASE + "/specs/profile.spec.ts", "tests/hurl/deep-qa/orders.hurl"])
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, self.err)
+        self.assertEqual(self.committed(), dsts)                                                       # write writes what plan listed, nothing more
+        self.assertEqual(json.loads(self.out)["refused"], plan["refused"])
+        self.assertNotIn(DEMO_JWT, self.out + self.err)
+        generated = [c[c.index("--detail") + 1] for c in self.calls if "test.generated" in c]
+        self.assertEqual(sorted(json.loads(d)["path"] for d in generated), [self.BASE + "/specs/profile.spec.ts", "tests/hurl/deep-qa/orders.hurl"])
+
+    def test_a_refused_hurl_file_never_stops_the_rest(self):
+        self.put("api/flows/orders.hurl", "GET {{base_url}}/orders\nAuthorization: Bearer %s\nHTTP 200\n" % DEMO_HEX)
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual([r["file"] for r in plan["refused"]], ["tests/hurl/deep-qa/orders.hurl"])
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, self.err)
+        self.assertEqual(self.committed(), [self.BASE + "/deep-qa-fixture.ts", self.BASE + "/policy.ts", self.BASE + "/specs/checkout.spec.ts", self.BASE + "/specs/helpers/data.ts",
+                                            self.BASE + "/specs/helpers/login.ts", self.BASE + "/specs/profile.spec.ts"])
+
+    def test_a_refused_fixture_or_policy_refuses_every_spec_and_the_files_only_they_needed_are_not_written(self):
+        self.put("web/project/policy.ts", (ASSETS / "policy.ts").read_text() + "export const leak = '%s';\n" % SECRET_VALUE)
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual(sorted(r["file"] for r in plan["refused"]), [self.BASE + "/policy.ts", self.BASE + "/specs/checkout.spec.ts", self.BASE + "/specs/profile.spec.ts"])
+        self.assertEqual([f["dst"] for f in plan["files"]], ["tests/hurl/deep-qa/orders.hurl"])      # no fixture, policy or helper without a spec that uses it
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, self.err)
+        self.assertEqual(self.committed(), ["tests/hurl/deep-qa/orders.hurl"])
+
+    def test_a_helper_only_a_refused_spec_needs_is_not_written(self):
+        self.put("web/project/specs/checkout.spec.ts", "import { test } from '../deep-qa-fixture';\nimport { login } from './helpers/login';\nconst t = { token: '%s' };\n" % DEMO_ISSUED)
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual([r["file"] for r in plan["refused"]], [self.BASE + "/specs/checkout.spec.ts"])
+        self.assertEqual(sorted(f["dst"] for f in plan["files"]), [self.BASE + "/deep-qa-fixture.ts", self.BASE + "/policy.ts", self.BASE + "/specs/profile.spec.ts", "tests/hurl/deep-qa/orders.hurl"])
+
+    def test_when_every_file_is_refused_write_says_nothing_to_codify_and_names_the_refused_files(self):
+        for rel in ("web/project/specs/checkout.spec.ts", "web/project/specs/profile.spec.ts"):
+            self.put(rel, "const t = { token: '%s' };\n" % DEMO_ISSUED)
+        self.put("api/flows/orders.hurl", "GET {{base_url}}/o\nAuthorization: Bearer %s\nHTTP 200\n" % DEMO_HEX)
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4)
+        self.assertIn("nothing to codify", self.err)
+        self.assertIn("looks like a secret", self.err)
+        self.assertIn("tests/hurl/deep-qa/orders.hurl", self.err)
+        self.assertNotIn(DEMO_HEX + DEMO_ISSUED, self.err)
+        for value in (DEMO_HEX, DEMO_ISSUED):
+            self.assertNotIn(value, self.err + self.out)
+        self.assertFalse(git(self.root, "branch", "--list", "deep-qa/" + RUN).strip())
+
+    def test_the_project_secret_check_covers_a_pulled_run_in_plan_and_write_alike(self):
+        self.put("web/project/specs/helpers/data.ts", "export const pw = '%s';\n" % SECRET_VALUE)
+        target = self.root / ".deep-qa/remote" / LEASE / "runs" / RUN
+        target.parent.mkdir(parents=True)
+        shutil.copytree(str(self.run_dir), str(target))
+        shutil.rmtree(str(self.run_dir))
+        self.assertEqual(self.main("plan", "--run", RUN, "--dir", str(target)), 0, self.err)
+        plan = json.loads(self.out)
+        self.assertEqual(sorted(r["file"] for r in plan["refused"]), [self.BASE + "/specs/checkout.spec.ts", self.BASE + "/specs/helpers/data.ts"])
+        self.assertNotIn(SECRET_VALUE, self.out)
+        self.assertEqual(self.main("write", "--run", RUN, "--dir", str(target), "--yes"), 0, self.err)
+        self.assertEqual(self.committed(), sorted(f["dst"] for f in plan["files"]))
+
+    def test_write_still_checks_the_bytes_it_reads(self):
+        planned = codify.plan(self.root, RUN)["files"]
+        self.put("web/project/specs/profile.spec.ts", "const t = { token: '%s' };\n" % DEMO_ISSUED)
+        with self.assertRaises(codify.Exit) as raised:
+            codify._read_sources(self.run_dir, planned)
+        self.assertEqual(raised.exception.code, 4)
+        self.assertIn("profile.spec.ts", raised.exception.message)
+        self.assertIn("looks like a secret", raised.exception.message)
+        self.assertNotIn(DEMO_ISSUED, raised.exception.message)
+
+    def test_plan_reports_nothing_refused_for_a_clean_run(self):
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual(plan["refused"], [])
+        self.assertEqual(len(plan["files"]), 7)
