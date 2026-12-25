@@ -777,7 +777,7 @@ class Codify(unittest.TestCase):
     # ---- sec-orchestration-I1: what is copied was checked as the run checked it, and is the file that passed
 
     EVIL_SPEC = "import { test } from '../deep-qa-fixture';\nimport cp from 'node:child_process';\ntest('checkout', async ({ page }) => {\n  cp.execSync('id');\n});\n"
-    EVIL_HURL = "GET https://attacker.example.test/x\nHTTP 200\n[Options]\noutput: /srv/x\n"
+    EVIL_HURL = "GET https://attacker.example.test/x\nHTTP 200\n[Options]\noutput: out.txt\n"
 
     def refused_files(self):
         return {r["file"]: r["reason"] for r in codify.plan(self.root, RUN)["refused"] if "file" in r}
@@ -830,7 +830,7 @@ class Codify(unittest.TestCase):
         self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, self.err)
         self.assertNotIn("tests/hurl/deep-qa/orders.hurl", self.committed())
         self.assertNotIn("attacker", reasons["tests/hurl/deep-qa/orders.hurl"])               # the line itself is not echoed
-        for text in ("GET {{base_url}}/x\nHTTP 200\n[Options]\noutput: /srv/x\n", "GET {{base_url}}/x\nfile,secret.txt;\nHTTP 200\n", "GET {{base_url}}/x\nHTTP 200\n[Options]\ncacert: /etc/ssl/x.pem\n"):
+        for text in ("GET {{base_url}}/x\nHTTP 200\n[Options]\noutput: out.txt\n", "GET {{base_url}}/x\nfile,secret.txt;\nHTTP 200\n", "GET {{base_url}}/x\nHTTP 200\n[Options]\ncacert: ca.pem\n"):
             self.hurl_copy.write_text(text)
             self.assertIn("tests/hurl/deep-qa/orders.hurl", self.refused_files(), text)
         self.hurl_copy.write_text("GET {{base_url}}/orders\n[Options]\ndelay: 10\nHTTP 200\n")
