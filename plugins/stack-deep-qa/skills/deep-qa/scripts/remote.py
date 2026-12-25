@@ -149,6 +149,7 @@ GRACE_S = 120.0                                # the controller stops waiting th
 CUT_CODE = 124                                 # `timeout`'s own exit code for a command it stopped
 MAX_PUT_BYTES = 1024 * 1024                    # `put`: the biggest file that is sent
 MAX_GET_BYTES = 64 * 1024 ** 2                 # `get`: the biggest file that is fetched
+GIT_FOLDER = ".git"                            # `put` refuses a path with this component, in any case
 INPUTS_FOLDER = "inputs"                       # `.deep-qa/inputs/` of the remote project: where `put` leaves a file
 FILES_FOLDER = "files"                         # `.deep-qa/remote/<lease>/files/`: where `get` saves a file
 CHUNK = 1024 * 1024
@@ -215,24 +216,8 @@ SPAWN: Callable[..., Any] = subprocess.Popen   # starts every ssh process of thi
 # ---------------------------------------------------------------- the lease
 
 def _vouched(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str]) -> None:
-    """Stop 4 unless the address and the login of the lease's record are the ones of the lease's key file in the state home (`DEEP_QA_LEASE_ADDRESS`, `DEEP_QA_LEASE_LOGIN`, written by `lease.py create`).
-    `leases.json` lives in the project, where the app under test may write it: a record that names a machine nobody created is a destination for the project, the plugin and the secrets, and ssh would
-    accept the host key on first use. A message never prints the address."""
-    lease_id = str(rec["id"])
-    try:
-        values = lease.read_env_file(lease._env_path(root, lease_id, environ))
-    except FileNotFoundError:
-        raise Stop(4, "refused: lease %s has no key file in the state home, so its address is not vouched for (`leases.json` is the project's and the app under test can write it): the machine is not used" % plain_text(lease_id, 40)) from None
-    except (Stop, OSError) as exc:
-        reason = exc.message if isinstance(exc, Stop) else "it cannot be read"
-        raise Stop(4, "refused: the key file of lease %s in the state home is not usable (%s): the machine is not used" % (plain_text(lease_id, 40), plain_text(reason, 120))) from None
-    if values.get("DEEP_QA_LEASE") != lease_id:
-        raise Stop(4, "refused: the key file in the state home is not lease %s's own: the machine is not used" % plain_text(lease_id, 40))
-    address, login = values.get("DEEP_QA_LEASE_ADDRESS", ""), values.get("DEEP_QA_LEASE_LOGIN", "")
-    if not address or not login:
-        raise Stop(4, "refused: the key file of lease %s names no address or login for the machine (a lease whose machine never answered ssh, so `lease.py create` did not write them): the machine is not used" % plain_text(lease_id, 40))
-    if address != rec.get("ip") or login != rec.get("ssh_user"):
-        raise Stop(4, "refused: the address or the login in lease %s's record is not the one its key file in the state home vouches for (the record is the project's and may have been changed): the machine is not used" % plain_text(lease_id, 40))
+    """Stop 4 unless the address and the login of the lease's record are the ones of the lease's key file in the state home: `lease.vouch_record`, the one check that `kvm.py`, `macssh.py` and `lease.py prepare` make too."""
+    lease.vouch_record(root, rec, environ)
 
 
 def _lease(root: Path, lease_id: str, environ: Optional[Mapping[str, str]] = None) -> dict:
@@ -1499,6 +1484,8 @@ def cmd_put(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
     real_root = Path(os.path.realpath(str(root)))
     if real_root != resolved.parent and real_root not in resolved.parents:
         raise Stop(2, "refused: --file is a file of the project under test (a file outside it, such as a credentials file of the home folder, never travels to a rented machine)")
+    if any(part.lower() == GIT_FOLDER for part in resolved.relative_to(real_root).parts):              # `.git/config` may hold a remote URL with a token; the path is the resolved one, so a link to a git folder counts
+        raise Stop(2, "refused: --file is inside a %s folder (its config may hold a remote URL with a token): git data never travels in a file" % GIT_FOLDER)
     env_folder = real_root / paths.STATE_DIR / ENV_FOLDER
     if resolved.parent == env_folder or env_folder in resolved.parents:
         raise Stop(2, "refused: a file of .deep-qa/%s/ holds credentials and never travels in a file" % ENV_FOLDER)

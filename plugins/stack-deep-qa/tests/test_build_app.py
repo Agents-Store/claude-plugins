@@ -22,6 +22,7 @@ from pathlib import Path
 from unittest import mock
 
 from helpers import *  # noqa: F401,F403  (puts the guard, the deep-qa and the mobile-qa scripts on sys.path)
+from hopmachine import vouch_lease
 import build_app
 import common
 import devstate
@@ -349,8 +350,10 @@ class Base(unittest.TestCase):
         return "\n".join(text)
 
     def plant_lease(self, ip=LEASED_HOST, user=LEASE_USER):
-        lease.save_record(self.root, {"id": "lease-one", "kind": lease.KIND_METAL, "zone": "fr-par-2", "run_id": self.run_id, "server_id": "srv-1",
-                                      "name": "deepqa-%s-abcd" % self.run_id, "ip": ip, "ssh_user": user, "prepared_at": "2026-12-10T12:00:00Z"})
+        record = {"id": "lease-one", "kind": lease.KIND_METAL, "zone": "fr-par-2", "run_id": self.run_id, "server_id": "srv-1",
+                  "name": "deepqa-%s-abcd" % self.run_id, "ip": ip, "ssh_user": user, "prepared_at": "2026-12-10T12:00:00Z"}
+        lease.save_record(self.root, record)
+        vouch_lease(self.root, record, os.environ)                                    # the key file of the state home vouches for the address of the record (rr-lease)
 
 
 # ---------------------------------------------------------------- the package of an APK

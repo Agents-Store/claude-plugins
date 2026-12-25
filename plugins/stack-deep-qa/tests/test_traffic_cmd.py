@@ -21,6 +21,7 @@ import tempfile
 from unittest import mock
 
 from helpers import *  # noqa: F401,F403  (puts the guard, the deep-qa and the mobile-qa scripts on sys.path)
+from hopmachine import vouch_lease
 import api_cmd
 import app_model
 import common
@@ -1291,8 +1292,10 @@ class Leased(Base):
         os.environ.pop("DEEP_QA_KVM_SSH")
         os.environ["DEEP_QA_SSH_KEY"] = str(self.home / "id_demo")
         import lease
-        lease.save_record(self.root, {"id": LEASE_ID, "kind": lease.KIND_METAL, "zone": "fr-par-2", "run_id": self.run_id, "server_id": "srv-1",
-                                      "name": "deepqa-%s-abcd" % self.run_id, "ip": LEASE_IP, "ssh_user": LEASE_USER, "prepared_at": "2026-12-12T12:00:00Z"})
+        record = {"id": LEASE_ID, "kind": lease.KIND_METAL, "zone": "fr-par-2", "run_id": self.run_id, "server_id": "srv-1",
+                  "name": "deepqa-%s-abcd" % self.run_id, "ip": LEASE_IP, "ssh_user": LEASE_USER, "prepared_at": "2026-12-12T12:00:00Z"}
+        lease.save_record(self.root, record)
+        vouch_lease(self.root, record, os.environ)                                    # the key file of the state home vouches for the address of the record (rr-lease)
         self.plant_device(ssh="lease", lease=LEASE_ID)
         self.plant_ca()
 

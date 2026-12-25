@@ -310,7 +310,7 @@ def _up_mac_hop(args, root: Path, environ, app: str, work: Path) -> int:
     the ports the run's sandbox publishes on the lease. A failure after the hop was made takes it away again, then shuts the simulator down if it was booted."""
     explicit = remote.parse_hop_ports(args.ports) if args.ports is not None else None
     remote_run = remote.check_run_id(args.sandbox_run if args.sandbox_run is not None else args.run, "--sandbox-run")
-    rec = remote.usable_lease(root, args.sandbox_lease)
+    rec = remote.usable_lease(root, args.sandbox_lease, environ)
     ports = explicit if explicit is not None else remote.lease_published_ports(root, rec, environ, remote_run)
     host = macssh.host_of(root, args.run, args.lease, environ)
     kvm.check_ssh_config(host, environ)

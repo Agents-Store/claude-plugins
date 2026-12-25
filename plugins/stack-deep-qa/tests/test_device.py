@@ -19,6 +19,7 @@ import stat
 from unittest import mock
 
 from helpers import *  # noqa: F401,F403  (puts the guard, the deep-qa and the mobile-qa scripts on sys.path)
+from hopmachine import vouch_lease
 import adbtool
 import common
 import device
@@ -665,6 +666,7 @@ class SshOptions(Base):
         lease.save_record(self.root, record)
         environ = {**self.environ, "DEEP_QA_SSH_KEY": str(key)}
         environ.pop("DEEP_QA_KVM_SSH")
+        vouch_lease(self.root, record, environ)                                       # the key file of the state home vouches for the address of the record
         code, out, err = self.main("up", "--run", self.run_id, "--backend", "remote-kvm", "--lease", "lease-one", environ=environ)
         self.assertEqual(code, 0, out + err)
         for argv in self.ssh_commands():
@@ -696,6 +698,31 @@ class SshOptions(Base):
             self.assertEqual(self.fake.timeline, [], change)
             self.assertNotIn(LEASED_HOST, err)
 
+    def test_a_planted_lease_record_is_refused_before_any_ssh_command_runs(self):
+        """rr-lease L1: `leases.json` is the project's and the app under test may write it, so the host of an emulator takes its address and login from the lease's key file in the state home, as `remote.py` does."""
+        key = make_project(self, {"id_demo": ""}) / "id_demo"
+        planted = "198.51.100.77"
+        record = {"id": "lease-one", "kind": lease.KIND_METAL, "zone": "fr-par-2", "run_id": self.run_id, "server_id": "srv-1",
+                  "name": "deepqa-%s-abcd" % self.run_id, "ip": LEASED_HOST, "ssh_user": "ubuntu", "prepared_at": "2026-12-10T12:00:00Z"}
+        environ = {k: v for k, v in self.environ.items() if k != "DEEP_QA_KVM_SSH"}
+        environ["DEEP_QA_SSH_KEY"] = str(key)
+        for how, wanted in (("no key file", "has no key file in the state home"), ("another address", "is not the one its key file in the state home vouches for"),
+                            ("another login", "is not the one its key file in the state home vouches for")):
+            with self.subTest(how):
+                vouched = vouch_lease(self.root, record, environ)
+                if how == "no key file":
+                    vouched.unlink()
+                lease.save_record(self.root, {**record, "ip": planted if how == "another address" else LEASED_HOST, "ssh_user": "mallory" if how == "another login" else "ubuntu"})
+                self.fake.timeline.clear()
+                code, out, err = self.main("up", "--run", self.run_id, "--backend", "remote-kvm", "--lease", "lease-one", environ=environ)
+                self.assertEqual(code, 4, err)
+                self.assertIn("refused", err)
+                self.assertIn(wanted, err)
+                self.assertEqual(self.fake.timeline, [], how)                                 # nothing ran: no ssh, no spawn
+                for secret in (planted, LEASED_HOST, "mallory"):
+                    self.assertNotIn(secret, out + err)
+                self.assertIsNone(self.device())
+
     def test_a_lease_without_a_usable_key_address_or_login_is_a_stop_and_not_a_traceback(self):
         key = make_project(self, {"id_demo": ""}) / "id_demo"
         record = {"id": "lease-one", "kind": lease.KIND_METAL, "zone": "fr-par-2", "run_id": self.run_id, "server_id": "srv-1",
@@ -711,6 +738,7 @@ class SshOptions(Base):
             self.assertNotIn("Traceback", err)
             self.assertEqual(self.fake.timeline, [], what)
         lease.save_record(self.root, record)                                          # a device that is up, whose key is gone when `down` runs
+        vouch_lease(self.root, record, with_key)
         self.assertEqual(self.main("up", "--run", self.run_id, "--backend", "remote-kvm", "--lease", "lease-one", environ=with_key)[0], 0)
         code, _out, err = self.main("down", "--run", self.run_id, environ=no_key)
         self.assertEqual(code, 4)
@@ -806,6 +834,7 @@ class Down(Base):
                                       "name": "deepqa-%s-abcd" % self.run_id, "ip": LEASED_HOST, "ssh_user": "ubuntu", "prepared_at": "2026-12-10T12:00:00Z"})
         environ = {k: v for k, v in self.environ.items() if k != "DEEP_QA_KVM_SSH"}
         environ["DEEP_QA_SSH_KEY"] = str(key)
+        vouch_lease(self.root, {"id": "lease-one", "kind": lease.KIND_METAL, "zone": "fr-par-2", "run_id": self.run_id, "ip": LEASED_HOST, "ssh_user": "ubuntu"}, environ)
         self.main("up", "--run", self.run_id, "--backend", "remote-kvm", "--lease", "lease-one", environ=environ)
         code, out, err = self.main("down", "--run", self.run_id, environ=environ)
         self.assertEqual(code, 0, out + err)
@@ -1216,6 +1245,7 @@ class Files(Base):
         self.main("down", "--run", self.run_id)
         self.fake.timeline.clear()
         environ = {k: v for k, v in self.environ.items() if k != "DEEP_QA_KVM_SSH"}
+        vouch_lease(self.root, {"id": "lease-one", "kind": lease.KIND_METAL, "zone": "fr-par-2", "run_id": self.run_id, "ip": LEASED_HOST, "ssh_user": "ubuntu"}, {**environ, "DEEP_QA_SSH_KEY": str(key)})
         self.assertEqual(self.main("up", "--run", self.run_id, "--backend", "remote-kvm", "--lease", "lease-one", environ={**environ, "DEEP_QA_SSH_KEY": str(key)})[0], 0)
         for argv in [e[1] for e in self.fake.timeline if e[1] and e[1][0] == "ssh"]:
             self.assertIn("HashKnownHosts=yes", argv)

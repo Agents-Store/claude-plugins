@@ -234,7 +234,8 @@ def host_from_env(root: Path, run_id: str, environ: Mapping[str, str]) -> kvm.Ho
 
 
 def host_from_lease(root: Path, run_id: str, lease_id: str, environ: Mapping[str, str]) -> kvm.Host:
-    """The Mac of a lease record (its alias goes into a run-private ssh configuration, so no address is on a guarded command line). A record of another kind is refused."""
+    """The Mac of a lease record (its alias goes into a run-private ssh configuration, so no address is on a guarded command line). A record of another kind is refused, and so is a Scaleway Mac whose address and login
+    the lease's key file in the state home does not vouch for (`lease.vouch_record`). A Namespace Mac is reached through the gateway by its instance id and has no such file."""
     rec = lease.get_record(root, lease_id, need_server=True)
     if rec.get("run_id") != run_id:
         raise Stop(4, "that lease belongs to another run")
@@ -250,6 +251,7 @@ def host_from_lease(root: Path, run_id: str, lease_id: str, environ: Mapping[str
     if not rec.get("ip") or not rec.get("ssh_user"):
         raise Stop(4, "that lease has no address yet: its machine is not ready")
     facts = lease.ssh_facts(rec, environ, root)
+    lease.vouch_record(root, rec, environ)                          # `leases.json` is the project's: the address and login are the key file's in the state home, or the lease is refused (exit 4) before any ssh
     options = lease.ssh_options(facts, keepalive=15, clear_forwards=False)
     return kvm.Host("lease", lease_id, options, facts["address"], {"user": facts["user"], "key": facts["key"], "known_hosts": facts["known_hosts"]})
 
@@ -580,6 +582,7 @@ def hop_down(root: Path, run_id: str, host: kvm.Host, lease_id: str, remote_run:
     try:
         rec = lease.get_record(Path(root), lease_id, need_server=True)
         if not rec.get("deleted_at"):
+            lease.vouch_record(Path(root), rec, environ)               # a record the key file does not vouch for is not reached to take a line out: the manual step below is the way
             remote_mod.revoke_hop(Path(root), rec, environ, remote_run)
     except Stop as exc:
         problems.append("the hop's key line was not removed from the Docker host (%s): %s" % ("no such lease" if exc.code == 2 else "the machine did not answer", hop_manual_step(lease_id, remote_run)))
@@ -594,6 +597,7 @@ def hop_up(root: Path, run_id: str, host: kvm.Host, rec: Mapping[str, Any], remo
     if not ports:
         raise Stop(4, "there is no sandbox port to reach")
     facts = lease.ssh_facts(rec, environ, root)
+    lease.vouch_record(root, rec, environ)                           # the Docker host's address is the key file's, not the record's: nothing is made, authorized or reached before this passes
     keys = lease_host_keys(facts["known_hosts"], facts["address"])   # read here, before the Mac makes a key and before anything is authorized: a lease with no known host key leaves nothing to clean up
     code, _out = remote_script(host, hop_reach_script(facts["address"]), environ, HOP_REACH_S + 30.0, config)
     if code == 255:

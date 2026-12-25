@@ -21,6 +21,13 @@ ADDRESS = "203.0.113.9"
 LOGIN = "builder"
 
 
+def vouch_lease(root, record, environ):
+    """The key file in the state home that vouches for the address and the login of `record`, as `lease.py create` leaves it (rr-lease: every path that reaches a lease by address takes them from this file and not from
+    `leases.json`, which is the project's). Test fakes that save a lease record by hand call this next to `lease.save_record`. The state home is the one `environ` names."""
+    full = {"created_at": "2026-12-10T12:00:00Z", "price_per_hour": 0.077, "fee": 0.0, "min_hours": 1, "trusted_id": False, "name": "deepqa-%s-abcd" % record["run_id"], **record}
+    return lease.write_env_file(Path(root), full, "scw-secret-demo", "project-demo", environ)
+
+
 class DockerHost:
     """The Docker host of `LEASE_ID`: `home` is the login's home folder on it, `keys` its `authorized_keys` (one line, the controller's own), `spawns` every ssh command line that was run."""
 

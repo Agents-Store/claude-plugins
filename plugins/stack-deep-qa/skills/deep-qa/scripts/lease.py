@@ -1136,6 +1136,27 @@ def ssh_argv(rec: Mapping[str, Any], environ: Mapping[str, str], command: str, r
     return ssh_argv_from_facts(ssh_facts(rec, environ, root), command)
 
 
+def vouch_record(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str]) -> None:
+    """Stop 4 unless the address and the login of the lease's record are the ones of the lease's key file in the state home (`DEEP_QA_LEASE_ADDRESS`, `DEEP_QA_LEASE_LOGIN`, written by `create`).
+    `leases.json` lives in the project, where the app under test may write it: a record that names a machine nobody created is a destination for the project, the plugin and the secrets, and ssh
+    would accept the host key on first use. The one check of every path that reaches a lease by address (`remote.py`, the Android KVM host, the Mac and its hop, `prepare`). A message never prints the address."""
+    lease_id = str(rec["id"])
+    try:
+        values = read_env_file(_env_path(root, lease_id, environ))
+    except FileNotFoundError:
+        raise Stop(4, "refused: lease %s has no key file in the state home, so its address is not vouched for (`leases.json` is the project's and the app under test can write it): the machine is not used" % plain_text(lease_id, 40)) from None
+    except (Stop, OSError) as exc:
+        reason = exc.message if isinstance(exc, Stop) else "it cannot be read"
+        raise Stop(4, "refused: the key file of lease %s in the state home is not usable (%s): the machine is not used" % (plain_text(lease_id, 40), plain_text(reason, 120))) from None
+    if values.get("DEEP_QA_LEASE") != lease_id:
+        raise Stop(4, "refused: the key file in the state home is not lease %s's own: the machine is not used" % plain_text(lease_id, 40))
+    address, login = values.get("DEEP_QA_LEASE_ADDRESS", ""), values.get("DEEP_QA_LEASE_LOGIN", "")
+    if not address or not login:
+        raise Stop(4, "refused: the key file of lease %s names no address or login for the machine (a lease whose machine never answered ssh, so `lease.py create` did not write them): the machine is not used" % plain_text(lease_id, 40))
+    if address != rec.get("ip") or login != rec.get("ssh_user"):
+        raise Stop(4, "refused: the address or the login in lease %s's record is not the one its key file in the state home vouches for (the record is the project's and may have been changed): the machine is not used" % plain_text(lease_id, 40))
+
+
 def rescue_facts(values: Mapping[str, str], key_file: Path, lease_id: str) -> Optional[Dict[str, str]]:
     """What the rescue timer reaches a machine with, read from the deadline's key file (`read_env_file`, which keeps only well-formed lines): the same four facts as `ssh_facts`, but the host key
     is the copy pinned beside the key file in the state home (`pin_rescue_hosts`), never the project's file. None for a key file of another lease or kind, one without the address, the login
@@ -2144,16 +2165,25 @@ def _arm_and_save(root: Path, record: Dict[str, Any], environ: Mapping[str, str]
 
 
 def _publish_rescue_facts(root: Path, record: Mapping[str, Any], environ: Mapping[str, str], project: str) -> None:
-    """The machine answers: the address is known now, so the key file is written again with it, whether or not a rescue timer was armed: `remote.py` takes the address and the login from this file
-    (the record in the project is not trusted), so a lease with no rescue timer (a short ttl, no systemd, a user without lingering, a failed `systemd-run`) needs them too. The host key that was just
-    learned is pinned beside it only when a rescue timer reads it. Best effort, never raises: a lease that lacks them says so, `remote.py` refuses it and a rescue copies nothing,
-    and the deletion deadline never needed them."""
-    try:
-        env_file = write_env_file(root, record, environ.get("SCW_SECRET_KEY", ""), project, environ)
-        if record.get("rescue_how"):
+    """The machine answers: the address is known now, so the key file is written again with it, whether or not a rescue timer was armed: every command that reaches the machine takes the address and the
+    login from this file (`vouch_record`: the record in the project is not trusted), so a lease with no rescue timer (a short ttl, no systemd, a user without lingering, a failed `systemd-run`) needs them
+    too. A write that fails is tried once more; when that fails too the create fails like a failed wait for ssh (the caller deletes the machine), because a lease whose key file has no address is refused
+    by every command for its whole life. The host key that was just learned is pinned beside the file only when a rescue timer reads it (best effort: the rescue learns the key on its first call otherwise)."""
+    env_file: Optional[Path] = None
+    reason = ""
+    for _attempt in range(2):
+        try:
+            env_file = write_env_file(root, record, environ.get("SCW_SECRET_KEY", ""), project, environ)
+            break
+        except Exception as exc:
+            reason = getattr(exc, "message", type(exc).__name__)
+    if env_file is None:
+        raise Stop(4, "the key file of %s could not be written with the machine's address (%s), twice: every command would refuse the lease, so it is not kept" % (record["id"], plain_text(reason, 120)))
+    if record.get("rescue_how"):
+        try:
             pin_rescue_hosts(root, record, env_file)
-    except Exception as exc:
-        warn_line("the key file of %s will hold no address for the machine (%s): remote.py refuses the lease and a rescue copies nothing; the deletion deadline is not affected" % (record["id"], getattr(exc, "message", type(exc).__name__)))
+        except Exception as exc:
+            warn_line("the host key of %s could not be pinned for the rescue timer (%s): the rescue learns it on its first call; the deletion deadline is not affected" % (record["id"], getattr(exc, "message", type(exc).__name__)))
 
 
 def _reserve(root: Path, record: Dict[str, Any]) -> None:
@@ -2473,6 +2503,7 @@ def cmd_create_apple(args: argparse.Namespace, root: Path, environ: Mapping[str,
         record["ip"], record["ssh_user"] = _plain_ip(server.get("ip")), user
         _try_save(root, record)
         wait_ssh_apple(root, record, environ, at)
+        _publish_rescue_facts(root, record, environ, project)                 # the Mac's address and login reach the key file, which vouches for them (`vouch_record`)
     except Settled:
         raise
     except BaseException as exc:
@@ -3024,6 +3055,7 @@ def prepare_tools(lock: dict, surface: str, docker_host: bool = False) -> List[s
 def cmd_prepare_docker(args: argparse.Namespace, root: Path, rec: dict, environ: Mapping[str, str]) -> int:
     """`prepare --purpose docker-host`: copy `prepare-docker.sh` (that one file, never the plugin) and run it, then prove from a new ssh session that the login can use Docker without sudo.
     The machine is deleted when anything fails, as for the Android purpose."""
+    vouch_record(root, rec, environ)                                        # before anything is sent, and before a failure could delete a machine that a planted record names
     client, project = need_credentials(environ)
     assets = Path(__file__).resolve().parents[1] / "assets" / "lease"
     try:
@@ -3076,6 +3108,7 @@ def cmd_prepare(args: argparse.Namespace, root: Path, environ: Mapping[str, str]
         raise Stop(2, "that lease is a Docker host: prepare it with --purpose docker-host")
     if rec.get("kind") in (KIND_APPLE, KIND_NS):
         return cmd_prepare_mac(args, root, rec, environ)
+    vouch_record(root, rec, environ)                                        # the same check as the Docker host's, before anything is sent (and before a failure could delete a machine that a planted record names)
     client, project = need_credentials(environ)
     try:
         lock = load_lock()
@@ -3208,6 +3241,8 @@ def cmd_prepare_mac(args: argparse.Namespace, root: Path, rec: dict, environ: Ma
     """`prepare` for an Apple silicon or Namespace lease (surface `ios`). A failure deletes what can be deleted (a Namespace instance now, a Scaleway Mac at its `deletable_at`)."""
     if args.surface != "ios":
         raise Stop(2, "a Mac lease is prepared for the ios surface")
+    if rec["kind"] != KIND_NS:                                              # a Namespace Mac is reached through the gateway by instance id and has no key file in the state home
+        vouch_record(root, rec, environ)
     try:
         lock = load_lock()
     except LockError as exc:

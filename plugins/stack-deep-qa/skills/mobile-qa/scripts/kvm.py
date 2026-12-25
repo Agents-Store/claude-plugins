@@ -410,6 +410,7 @@ def host_from_lease(root: Path, run_id: str, lease_id: str, environ: Mapping[str
     if rec.get("kind") != lease.KIND_METAL:
         raise Stop(4, "an Android emulator runs on an Elastic Metal lease")
     facts = lease.ssh_facts(rec, environ, root)
+    lease.vouch_record(root, rec, environ)                                                  # `leases.json` is the project's: the address and login are the key file's in the state home, or the lease is refused (exit 4) before any ssh
     options = lease.ssh_options(facts, keepalive=15, clear_forwards=False)                  # the tunnel keeps the forwards it names; `Host.command` clears the rest
     return Host("lease", lease_id, options, facts["address"], {"user": facts["user"], "key": facts["key"], "known_hosts": facts["known_hosts"]})
 

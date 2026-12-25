@@ -1843,6 +1843,28 @@ class PutGet(RemoteBase):
         self.assertEqual(len(self.spawns), before)                                                           # refused before anything was sent
         self.assertEqual(self.put(inside / "spec.json", "spec.json").returncode, 0)                          # a file below a folder of the project is fine
 
+    def test_put_refuses_a_path_with_a_git_component_anywhere(self):                                    # rr-lease L3: `.git/config` may hold a remote URL with a token
+        git = self.root / ".git"
+        git.mkdir(exist_ok=True)                                                                            # the project is a git work tree already
+        with open(str(git / "config"), "a", encoding="utf-8") as handle:
+            handle.write('[remote "origin"]\n\turl = https://jane:demo-pass-0001@example.com/repo.git\n')
+        nested = self.root / "vendor" / "lib" / ".git"
+        nested.mkdir(parents=True)
+        (nested / "config").write_text("[core]\n\tbare = false\n")
+        (self.root / "viagit").symlink_to(git)                                                              # a folder that is a link to .git: its target is what counts
+        (self.root / ".gitignore").write_text("node_modules/\n")
+        (self.root / ".github").mkdir()
+        (self.root / ".github" / "ci.yml").write_text("name: demo\n")
+        before = len(self.spawns)
+        for local in (git / "config", nested / "config", self.root / "viagit" / "config", self.root / "vendor" / ".." / ".git" / "config"):
+            refused = self.put(local, "x.json")
+            self.assertEqual(refused.returncode, 2, (str(local), refused.stderr))
+            self.assertIn(".git", refused.stderr)
+            self.assertNotIn("demo-pass-0001", refused.stdout + refused.stderr)
+        self.assertEqual(len(self.spawns), before)                                                           # refused before anything was sent
+        for fine in (self.root / ".gitignore", self.root / ".github" / "ci.yml"):                            # a name that only starts with `.git` is no git folder
+            self.assertEqual(self.put(fine, "ok.txt").returncode, 0, str(fine))
+
     def test_put_refuses_a_name_that_is_not_one_plain_file_name_and_text_that_holds_a_project_secret(self):
         source = self.root / "ok.txt"
         source.write_text("hello\n")

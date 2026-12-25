@@ -45,7 +45,7 @@ import secrets_scrub
 import state
 import tools
 from cmdkit import Stop
-from hopmachine import ADDRESS as DOCKER_ADDRESS, LOGIN as DOCKER_LOGIN, DockerHost, HOP_FIXTURES
+from hopmachine import ADDRESS as DOCKER_ADDRESS, LOGIN as DOCKER_LOGIN, DockerHost, HOP_FIXTURES, vouch_lease
 from scope import draft_text
 
 BUNDLE = "com.example.shop"
@@ -734,6 +734,7 @@ class Up(Base):
                                       "ip": LEASED, "ssh_user": LEASE_LOGIN})
         environ = {k: v for k, v in self.environ.items() if k != "DEEP_QA_MAC_SSH"}
         environ["DEEP_QA_SSH_KEY"] = str(key)
+        vouch_lease(self.root, {"id": "lease-one", "kind": lease.KIND_APPLE, "zone": "fr-par-3", "run_id": self.run_id, "ip": LEASED, "ssh_user": LEASE_LOGIN}, environ)       # the key file of the state home vouches for the address
         code, out, err = self.call(device, "up", "--run", self.run_id, "--backend", "mac-ssh", "--lease", "lease-one", environ=environ)
         self.assertEqual(code, 0, out + err)
         dev = self.device()
@@ -784,6 +785,31 @@ class Up(Base):
                 code, _out, err = self.call(device, "up", "--run", self.run_id, "--backend", "mac-ssh", "--lease", "lease-one", environ={**self.environ, "DEEP_QA_SSH_KEY": "/keys/id_demo"})
                 self.assertEqual(code, 4, err)
                 self.assertNotIn(LEASED, err)
+
+
+    def test_a_planted_mac_record_is_refused_before_any_ssh_command_runs(self):
+        """rr-lease L1: the Mac of a lease takes its address and login from the lease's key file in the state home, as `remote.py` does: `leases.json` is the project's and the app under test may write it."""
+        key = make_project(self, {"id_demo": ""}) / "id_demo"
+        planted = "198.51.100.77"
+        record = {"id": "lease-one", "kind": lease.KIND_APPLE, "zone": "fr-par-3", "run_id": self.run_id, "server_id": "srv-1", "name": "deepqa-%s-abcd" % self.run_id, "ip": LEASED, "ssh_user": LEASE_LOGIN}
+        environ = {k: v for k, v in self.environ.items() if k != "DEEP_QA_MAC_SSH"}
+        environ["DEEP_QA_SSH_KEY"] = str(key)
+        for how, wanted in (("no key file", "has no key file in the state home"), ("another address", "is not the one its key file in the state home vouches for"),
+                            ("another login", "is not the one its key file in the state home vouches for")):
+            with self.subTest(how):
+                vouched = vouch_lease(self.root, record, environ)
+                if how == "no key file":
+                    vouched.unlink()
+                lease.save_record(self.root, {**record, "ip": planted if how == "another address" else LEASED, "ssh_user": "mallory" if how == "another login" else LEASE_LOGIN})
+                before = len(self.mac.runs())
+                code, out, err = self.call(device, "up", "--run", self.run_id, "--backend", "mac-ssh", "--lease", "lease-one", environ=environ)
+                self.assertEqual(code, 4, err)
+                self.assertIn("refused", err)
+                self.assertIn(wanted, err)
+                self.assertEqual(len(self.mac.runs()), before, how)                                  # no ssh ran
+                for secret in (planted, LEASED, "mallory"):
+                    self.assertNotIn(secret, out + err)
+                self.assertIsNone(self.device())
 
 
 class Listeners(unittest.TestCase):
@@ -2205,6 +2231,43 @@ class HopLifecycle(HopBase):
         self.assertEqual(self.docker.spawns, [])
 
 
+class HopVouched(HopBase):
+    """rr-lease L1 and L4: the Docker host of a hop is a lease whose address and login come from its key file in the state home, on every path (the hop's own reach, its revoke, and the lease `device.py` is given)."""
+
+    def unvouch(self):
+        lease._env_path(self.root, self.rec["id"], self.environ).unlink()
+
+    def plant_address(self):
+        lease.save_record(self.root, {**self.rec, "ip": "198.51.100.77"})
+
+    def test_hop_up_refuses_a_docker_host_the_key_file_does_not_vouch_for_before_anything_runs(self):
+        for how in ("no key file", "another address"):
+            with self.subTest(how):
+                self.setUp()
+                if how == "no key file":
+                    self.unvouch()
+                else:
+                    self.plant_address()
+                    self.rec["ip"] = "198.51.100.77"
+                message = self.refused()
+                self.assertIn("key file", message)
+                self.assertNotIn("198.51.100.77", message)
+                self.assertEqual(self.mac.runs(), [])                                                           # the Mac was not asked to reach it
+                self.assertEqual(self.docker.spawns, [])                                                        # and no key was authorized on it
+
+    def test_hop_down_does_not_reach_a_lease_the_key_file_does_not_vouch_for(self):
+        self.hop_up()
+        self.unvouch()
+        self.docker.spawns.clear()
+        problems = self.hop_down()
+        self.assertEqual(self.docker.spawns, [])
+        self.assertEqual(len(problems), 1)
+        self.assertIn("the hop's key line was not removed from the Docker host", problems[0])
+        self.assertIn("revoke-hop --lease %s --run %s" % (self.rec["id"], self.remote_run), problems[0])
+        self.assertNotIn(DOCKER_ADDRESS, problems[0])
+        self.assertFalse(self.mac.folder(self.run_id).exists())                                                 # the Mac's side was taken away all the same
+
+
 class HostKeys(unittest.TestCase):
     def test_only_plain_keys_of_the_known_types_become_lines_for_the_mac(self):
         folder = make_project(self, {"known": "\n".join([
@@ -2238,6 +2301,21 @@ class HopDevice(HopBase):
         code, out, err = self.call(device, "down", "--run", self.run_id)
         self.assertEqual(code, expect, out + err)
         return out, err
+
+    def test_the_lease_given_to_device_is_vouched_from_the_commands_own_environment(self):                     # L4
+        seen = []
+        real = device.remote.usable_lease
+
+        def recording(root, lease_id, environ=None):
+            seen.append(environ)
+            return real(root, lease_id, environ)
+        args = device.build_parser().parse_args(["--root", str(self.root), "up", "--run", self.run_id, "--backend", "mac-ssh", "--sandbox-lease", self.lease_id])
+        without_home = {k: v for k, v in self.environ.items() if k not in ("HOME", "XDG_STATE_HOME")}
+        with mock.patch.dict(os.environ, without_home, clear=True), mock.patch.object(device.remote, "usable_lease", recording), secrets_scrub.active(self.root):     # the process environment names no state home: the command's own does
+            code = args.func(args, self.root, self.environ)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(seen), 1)
+        self.assertIs(seen[0], self.environ)
 
     def test_up_with_a_sandbox_lease_starts_no_local_tunnel_and_binds_no_local_socket(self):
         import socket

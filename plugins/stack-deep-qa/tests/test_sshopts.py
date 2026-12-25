@@ -6,6 +6,7 @@ import re
 from unittest import mock
 
 from helpers import *  # noqa: F401,F403  (puts the guard, the deep-qa and the mobile-qa scripts on sys.path)
+from hopmachine import vouch_lease
 import doctor
 import kvm
 import lease
@@ -28,13 +29,14 @@ class Shared(unittest.TestCase):
         self.root = make_project(self, {})
         self.run_id = "20261210-101500-abcd"
         (self.root / ".deep-qa/runs" / self.run_id).mkdir(parents=True)
-        self.environ = {"DEEP_QA_KVM_SSH": "tester@" + HOST, "DEEP_QA_MAC_SSH": "mac-alias", "DEEP_QA_SSH_KEY": str(self.root / KEY)}
+        self.environ = {"DEEP_QA_KVM_SSH": "tester@" + HOST, "DEEP_QA_MAC_SSH": "mac-alias", "DEEP_QA_SSH_KEY": str(self.root / KEY), "XDG_STATE_HOME": str(make_project(self, {}))}   # the state home holds the key file that vouches for the lease
         self.rec = {"id": "lease-one", "kind": lease.KIND_METAL, "zone": "fr-par-2", "run_id": self.run_id, "server_id": "srv-1",
                     "name": "deepqa-%s-abcd" % self.run_id, "ip": "203.0.113.9", "ssh_user": "ubuntu", "prepared_at": "2026-12-10T12:00:00Z"}
 
     def builders(self):
         """`{name: (argv, is_tunnel, reads_user_config)}` for every ssh command line the plugin can build."""
         lease.save_record(self.root, self.rec)
+        vouch_lease(self.root, self.rec, self.environ)
         found = {"lease.ssh_argv": (lease.ssh_argv(self.rec, self.environ, "true", self.root), False, False)}
         env_host = kvm.host_from_env(self.root, self.run_id, self.environ)
         lease_host = kvm.host_from_lease(self.root, self.run_id, "lease-one", self.environ)
@@ -62,6 +64,7 @@ class Shared(unittest.TestCase):
 
     def test_the_alias_of_a_lease_carries_the_shared_set_in_a_generated_configuration_and_no_address_on_the_command_line(self):
         lease.save_record(self.root, self.rec)
+        vouch_lease(self.root, self.rec, self.environ)
         host_ = kvm.host_from_lease(self.root, self.run_id, "lease-one", self.environ)
         argv = host_.alias_command(CONFIG, "true")
         self.assertEqual(argv, ["ssh", "-F", CONFIG, "--", "deepqa-lease-lease-one", "true"])
@@ -87,6 +90,7 @@ class Shared(unittest.TestCase):
 
     def test_the_ssh_facts_of_a_lease_are_values_and_both_builders_use_them(self):
         lease.save_record(self.root, self.rec)
+        vouch_lease(self.root, self.rec, self.environ)
         facts = lease.ssh_facts(self.rec, self.environ, self.root)
         self.assertEqual(sorted(facts), ["address", "key", "known_hosts", "user"])
         self.assertEqual((facts["address"], facts["user"], facts["key"]), ("203.0.113.9", "ubuntu", str(self.root / KEY)))

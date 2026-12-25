@@ -22,6 +22,7 @@ import sys
 import threading
 import time
 from helpers import *  # noqa: F401,F403  (puts the guard and deep-qa scripts on sys.path)
+from hopmachine import vouch_lease
 import common
 import ipaddress
 import ledger
@@ -769,6 +770,7 @@ class Prepare(Base):
         rec = self.record()
         rec["ssh_user"] = "deepqa-login"
         (self.root / ".deep-qa/leases.json").write_text(json.dumps([rec]))
+        vouch_lease(self.root, rec, self.environ)                                                  # the key file of the state home names the login too (rr-lease)
         self.prepare()
         for call in self.runner.of("ssh"):
             self.assertEqual(call[call.index("-l") + 1], "deepqa-login")
@@ -5565,6 +5567,156 @@ def pin_assignment_problems(text, pins):
     if pins["packages"]["docker-ce"] != pins["packages"]["docker-ce-cli"]:
         problems.append("client and daemon differ")
     return problems
+
+
+class PrepareVouchesTheAddress(DockerHostBase):
+    """fw rr-lease, L1: `prepare` runs ssh against a machine named by `leases.json`, which lives in the project where the app under test may write it. Like every `remote.py` command it takes the address and the login
+    from the lease's key file in the state home, and a record that the key file does not vouch for is refused (exit 4) before anything is sent, started or deleted."""
+    PLANTED = "198.51.100.77"
+
+    def make_android(self):
+        self.setUp()
+        self.create()
+        self.runner.calls.clear()
+        self.pushes.clear()
+
+    def assertNothingRan(self, label, err):
+        self.assertEqual((self.pushes, self.runner.of("ssh"), self.fake.deleted), ([], [], []), label)         # no copy, no ssh, and the machine the record names is not deleted either
+        self.assertNotIn(self.PLANTED, err, label)
+        self.assertNotIn("Traceback", err, label)
+
+    def plant(self, how):
+        if how == "no key file":
+            self.env_file().unlink()
+        elif how == "another address":
+            rows = json.loads((self.root / ".deep-qa/leases.json").read_text())
+            rows[0]["ip"] = self.PLANTED
+            (self.root / ".deep-qa/leases.json").write_text(json.dumps(rows))
+        elif how == "another login":
+            rows = json.loads((self.root / ".deep-qa/leases.json").read_text())
+            rows[0]["ssh_user"] = "mallory"
+            (self.root / ".deep-qa/leases.json").write_text(json.dumps(rows))
+        else:
+            raise AssertionError(how)
+
+    HOWS = ("no key file", "another address", "another login")
+
+    def test_prepare_docker_host_refuses_a_record_its_key_file_does_not_vouch_for(self):
+        for how in self.HOWS:
+            with self.subTest(how):
+                self.setUp()
+                self.host()
+                self.runner.calls.clear()
+                self.pushes.clear()
+                self.plant(how)
+                code, _out, err = self.prepare_host()
+                self.assertEqual(code, 4, err)
+                self.assertIn("refused", err)
+                self.assertIn("key file", err)
+                self.assertNothingRan(how, err)
+                self.assertIsNone(self.record().get("prepared_at"))
+
+    def test_prepare_android_refuses_a_record_its_key_file_does_not_vouch_for(self):
+        for how in self.HOWS:
+            with self.subTest(how):
+                self.make_android()
+                self.plant(how)
+                code, _out, err = self.lease("prepare", "--run", self.run_id, "--lease", "lease-1a2b3c4d", "--surface", "android")
+                self.assertEqual(code, 4, err)
+                self.assertIn("key file", err)
+                self.assertNothingRan(how, err)
+
+    def test_the_reason_is_the_wording_of_remote_py(self):
+        self.setUp()
+        self.host()
+        self.plant("another address")
+        _code, _out, err = self.prepare_host()
+        self.assertIn("the address or the login in lease lease-1a2b3c4d's record is not the one its key file in the state home vouches for", err)
+        self.setUp()
+        self.host()
+        self.plant("no key file")
+        _code, _out, err = self.prepare_host()
+        self.assertIn("lease lease-1a2b3c4d has no key file in the state home, so its address is not vouched for", err)
+
+    def test_a_lease_made_by_create_still_prepares(self):
+        self.host()
+        self.assertEqual(self.prepare_host()[0], 0)
+        self.make_android()
+        self.assertEqual(self.lease("prepare", "--run", self.run_id, "--lease", "lease-1a2b3c4d", "--surface", "android")[0], 0)
+
+    def test_a_mac_whose_key_file_does_not_vouch_for_it_is_refused_before_any_ssh(self):
+        for how in self.HOWS:
+            with self.subTest(how):
+                self.setUp()
+                self.fake.apple_now = self.clock.now
+                self.fake.stock[("fr-par-1", "M2-M")] = "low_stock"
+                self.fake.apple_ready_after = 0
+                code, out, err = self.lease("create", "--kind", "apple-silicon", "--run", self.run_id, "--type", "M2-M", "--yes")
+                self.assertEqual(code, 0, err + out)
+                self.runner.calls.clear()
+                self.pushes.clear()
+                self.fake.apple["mac-fake-1"]["sudo_password"] = "demo-sudo-0001"
+                self.plant(how)
+                code, _out, err = self.lease("prepare", "--run", self.run_id, "--lease", "lease-1a2b3c4d", "--surface", "ios")
+                self.assertEqual(code, 4, err)
+                self.assertIn("key file", err)
+                self.assertNothingRan(how, err)
+
+
+class PublishedRescueFacts(DockerHostBase):
+    """fw rr-lease, L1 and L2: the key file holds the machine's address and login once the machine answers ssh (for every kind that is reached by address), and a key file that cannot be rewritten at that
+    point is retried once and then fails the create like a failed wait for ssh, so no lease is left that every command refuses for its whole life."""
+
+    def failing_publish(self, failures):
+        real = lease.write_env_file
+        calls = []
+
+        def writing(*args, **kwargs):
+            calls.append(1)
+            if len(calls) >= 2 and len(calls) < 2 + failures:                  # the first write arms the deadline; the next ones are the publication of the address
+                raise OSError("read-only file system")
+            return real(*args, **kwargs)
+        return mock.patch.object(lease, "write_env_file", writing), calls
+
+    def test_a_failed_publication_is_retried_once_and_the_create_goes_on(self):
+        patcher, calls = self.failing_publish(1)
+        with patcher:
+            code, out, err = self.lease("create", "--run", self.run_id, "--zone", "fr-par-2", "--purpose", "docker-host", "--yes")
+        self.assertEqual(code, 0, err + out)
+        self.assertEqual(len(calls), 3)
+        values = lease.read_env_file(self.env_file())
+        self.assertEqual((values["DEEP_QA_LEASE_ADDRESS"], values["DEEP_QA_LEASE_LOGIN"]), (self.record()["ip"], self.record()["ssh_user"]))
+        self.assertEqual(self.fake.deleted, [])
+
+    def test_a_publication_that_fails_twice_fails_the_create_and_deletes_the_machine(self):
+        patcher, calls = self.failing_publish(2)
+        with patcher:
+            code, out, err = self.lease("create", "--run", self.run_id, "--zone", "fr-par-2", "--purpose", "docker-host", "--yes")
+        self.assertEqual(code, 4, err + out)
+        self.assertEqual(len(calls), 3)                                        # the arm, the publication, its one retry
+        self.assertIn("key file", err)
+        self.assertIn("lease-1a2b3c4d", err)
+        self.assertEqual(self.fake.deleted, ["server-fake-1"])
+        self.assertIsNotNone(self.record()["deleted_at"])
+        self.assertNotIn("lease-created", out)                                 # no success document
+
+    def test_an_android_host_gets_its_address_and_login_in_the_key_file_too(self):
+        self.create()
+        values = lease.read_env_file(self.env_file())
+        self.assertEqual((values["DEEP_QA_LEASE_ADDRESS"], values["DEEP_QA_LEASE_LOGIN"]), (self.record()["ip"], self.record()["ssh_user"]))
+        self.assertTrue(values["DEEP_QA_LEASE_ADDRESS"])
+
+    def test_a_scaleway_mac_gets_its_address_and_login_in_the_key_file_when_it_answers(self):
+        self.fake.apple_now = self.clock.now
+        self.fake.stock[("fr-par-1", "M2-M")] = "low_stock"
+        self.fake.apple_ready_after = 0
+        code, out, err = self.lease("create", "--kind", "apple-silicon", "--run", self.run_id, "--type", "M2-M", "--yes")
+        self.assertEqual(code, 0, err + out)
+        rec = self.record()
+        values = lease.read_env_file(self.env_file())
+        self.assertTrue(rec["ip"] and rec["ssh_user"])
+        self.assertEqual((values["DEEP_QA_LEASE_ADDRESS"], values["DEEP_QA_LEASE_LOGIN"]), (rec["ip"], rec["ssh_user"]))
+        self.assertEqual(values["DEEP_QA_LEASE_KIND"], lease.KIND_APPLE)
 
 
 def node_pin_problems(text, node):
