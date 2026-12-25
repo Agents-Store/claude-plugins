@@ -89,6 +89,10 @@ EOF
 python3 "$SKILLS/deep-qa/scripts/findings.py" --root "$ROOT" add --run "$RUN" --candidate "$ID" --reproductions 1 --attempts 1 --confidence "$CONFIDENCE" --oracle-level "$LEVEL"
 ```
 
+6. A weakness you read in the code that no scanner listed has no candidate to accept. It is stored as a finding of the oracle `code-review`, which needs no evidence file but names the file it read in `location.file` (the format and an example are in `references/findings-format.md`); it is your own reading: write the object in your own words (never text copied from the code or from a scanner message), pass it with `findings.py add --json`, say so in your return and never file it under a scanner's oracle id.
+
+**Correcting a decision.** A finding that is stored and wrong (accepted by mistake, rated too high, the same weakness as another) is corrected with `findings.py update --run "$RUN" --id "$ID" --reason "<one sentence>"` and one of `--status muted`, `--severity LEVEL`, `--kind KIND` or `--duplicate-of "$OTHER_ID"`; the id stays, the reason is stored as the last step, and nothing is edited by hand. `findings.py list --run "$RUN" --compact` shows the stored findings one per line.
+
 Use Bash only for these commands, and Read, Grep and Glob for the code. Write no file: the decisions go on stdin.
 
 ## Rules

@@ -2167,3 +2167,42 @@ class TelegramCliLaneDocs(unittest.TestCase):                                  #
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FindingsLane(unittest.TestCase):
+    """The pilot fix lane `findings`: the correction path, the evidence copy, the code-review oracle and the plan help are documented where a reader looks."""
+
+    DEEP = PLUGIN / "skills/deep-qa"
+
+    def test_findings_format_documents_update_evidence_validate_and_list(self):
+        text = flat(self.DEEP / "references/findings-format.md")
+        for needle in ('findings.py" update --run', 'findings.py" evidence --run', "`--duplicate-of", "`--status new\\|known\\|muted`", "Updated: <reason> (status muted; severity medium, was critical).",
+                       "`no finding DQ-...`", "`{\"findings\": N, \"missing_evidence\": [...]}`", "`--compact`", "`--status`, `--surface`, `--severity`, `--kind`", "findings.py update attaches evidence",
+                       '`{"evidence": "evidence/api/hurl-1.log", "bytes": N, "masked": true|false}`', "`not text`",
+                       "all four of `--reproductions`, `--attempts`, `--confidence` and `--oracle-level` are required"):
+            self.assertIn(needle, text, needle)
+
+    def test_the_doc_names_code_review_next_to_the_other_static_oracles_and_shows_an_example(self):
+        text = flat(self.DEEP / "references/findings-format.md")
+        self.assertIn("`sast`, `sca`, `secrets`, `iac`, `code-review`", text)
+        self.assertIn("a code-review finding names the file it read: location.file is required", text)
+        self.assertIn('"oracle": "code-review"', (self.DEEP / "references/findings-format.md").read_text(encoding="utf-8"))
+        import findings as findings_module
+        self.assertIn("code-review", findings_module.STATIC_ORACLES)
+
+    def test_the_skill_and_the_agents_point_at_the_correction_and_evidence_commands(self):
+        skill = flat(self.DEEP / "SKILL.md")
+        for needle in ("findings.py update --run", "`--status muted` withdraws it", "findings.py evidence --from RELATIVE_PATH --surface S", "`code-review`", "`--compact`"):
+            self.assertIn(needle, skill, needle)
+        triager = flat(PLUGIN / "agents/triager.md")
+        for needle in ("findings.py update --run", "`code-review`", "`location.file`", "`--duplicate-of"):
+            self.assertIn(needle, triager, needle)
+        verifier = flat(PLUGIN / "agents/verifier.md")
+        for needle in ("findings.py evidence --run", "findings.py update --run", "`\"created\": false`"):
+            self.assertIn(needle, verifier, needle)
+
+    def test_the_plan_help_and_the_alias_are_documented(self):
+        protocol = flat(self.DEEP / "references/state-protocol.md")
+        for needle in ("`pending`, `running`, `done`, `skipped`, `failed` or `blocked`", "`plan list --run R` is an alias of `plan show`"):
+            self.assertIn(needle, protocol, needle)
+        self.assertIn("`plan list` prints the same JSON as `plan show`", flat(self.DEEP / "SKILL.md"))

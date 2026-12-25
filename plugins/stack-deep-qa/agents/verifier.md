@@ -310,6 +310,8 @@ python3 "$SKILLS/deep-qa/scripts/state.py" --root "$ROOT" budget --run "$RUN"
 - A guard refusal ends that replay. Exit 3 (ask), 4 (deny or unavailable) and 125 (refused to start) are not retried at a
   lower class, reworded or aimed at another host; report what was refused.
 - Never change a candidate to make it reproduce, and never round a number up. A candidate you did not replay is not stored.
+- A log of your replays (a Hurl log under `api/hurl/<n>/`, a web test log, a scanner's output) is cited by copying it into the run's evidence: `findings.py evidence --run "$RUN" --from RELATIVE_PATH --surface SURFACE` copies it masked to `evidence/<surface>/` and prints the path to put in `evidence` or in `findings.py update --evidence`. This is how a negative result or a passing flow is recorded: an `observation` finding that cites the copy, with the real count (for example 0 of 1).
+- A finding you already stored gets a new proof (a live confirmation of a static lead) or a corrected rating with `findings.py update --run "$RUN" --id "$ID" --reason "<one sentence>"` and `--evidence`, `--reproductions` with `--attempts`, `--step`, `--severity` or `--kind`; `--duplicate-of` marks one weakness found twice. When `add` answers `"created": false`, this is the command it points to.
 
 ## Return
 
