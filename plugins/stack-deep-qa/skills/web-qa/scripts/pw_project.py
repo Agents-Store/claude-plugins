@@ -24,7 +24,7 @@ reaches a file, a process or a socket whole (`import * as`, a default import, `r
 skips comments and string text; it is a small scanner, not a parser, and a lint for honest mistakes, not a boundary: a spec runs as Node on
 the controller host. What limits it is its environment, built by `spec_environment` (`PATH`, `LANG`, `LC_ALL`, `TZ`, a fresh `HOME` under
 the run's `web/home/`, `PLAYWRIGHT_BROWSERS_PATH`, the `DEEP_QA_*` names a spec reads, the `DEEP_QA_DATA_*` hand-over names, and the
-`${VAR}` names the confirmed scope references: nothing else of the controller's, and never a name only a flow's step carries), and a target you do not trust belongs on a rented Docker host. Before the scan
+`${VAR}` names the confirmed scope references: nothing else of the controller's, and never a name only a flow's step carries), and a target you do not trust belongs on a rented Docker host. After the scan
 `test` also refuses (exit 2, naming the file) a project whose copied files (`ASSET_FILES`, `package.json`) differ from `assets/` by SHA-256, whose
 `node_modules` is not the link to the provisioned install, that holds a link under `specs/` or a file outside `specs/`, `results/`,
 `test-results/` and `heal/`; `init` restores the copies. Before the first attempt it writes one ledger note on the web surface,

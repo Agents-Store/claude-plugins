@@ -129,11 +129,11 @@ in the line it prints:
 ```
 
 - `coverage` is `reduced` when 10 % or more of the answers were 429, and also when the run recorded no answer at all (then
-  `rate_limited_share` is `null`: nothing says its passes were real; that holds for an NDJSON file that was read and holds no answer).
-  A run that left **no NDJSON file at all** prints no `answers`, no `coverage` and, for a seeded run, no `verdict`: it is not a result. When it also
+  `rate_limited_share` is `null`: nothing says its passes were real; that holds for an NDJSON file that was read and holds no answer). Otherwise it is `full`.
+  A `reduced` result writes a warning to
+  standard error. A run that left **no NDJSON file at all** prints no `answers`, no `coverage` and, for a seeded run, no `verdict`: it is not a result. When it also
   exited outside 0 and 1 (an engine error, a crash, a bad spec) the command warns with the first failing line of the log and exits 4, as `cats` does;
-  Schemathesis's own exit 1 ("a check failed") with no NDJSON stays 0, so read `exit` and the missing `coverage` together. Otherwise it is `full`. A `reduced` result writes a warning to
-  standard error. Read `coverage` before calling a check green: on a `reduced` run, run again with a lower rate (`--rate-limit` is the
+  Schemathesis's own exit 1 ("a check failed") with no NDJSON stays 0, so read `exit` and the missing `coverage` together. Read `coverage` before calling a check green: on a `reduced` run, run again with a lower rate (`--rate-limit` is the
   scope target's `rate`) or with a second key, and say in the report that the first run was reduced.
 - `api_cmd.py schemathesis` prints the same `answers` and `coverage` when it ends, read from the NDJSON of its own folder, so the
   share is in the result and not only in `run.log`.
