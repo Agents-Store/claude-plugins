@@ -1,8 +1,8 @@
 """Seven static rules for a Telegram bot's own code, run with the pinned `ast-grep`: what the code says about its webhook secret, initData checks, HTML replies, callback buttons and token literals.
 
-    tg_rules.py scan --run R [--root DIR] [--dry-run]
+    tg_rules.py scan --run R [--source DIR] [--dry-run]
 
-`scan` reads the folder `--root` (a folder of the project under test, default the project; `--source` is the same option) and keeps `runs/<run>/telegram/rules/<n>/result.json` (schema `deep-qa/tg-rules@1`).
+`scan` reads the folder `--source` (a folder of the project under test, default the project; `--root` after `scan` is the same option, kept so that older command lines work: the project is the `--root` before `scan`) and keeps `runs/<run>/telegram/rules/<n>/result.json` (schema `deep-qa/tg-rules@1`).
 It starts no process of the bot's: the pinned `ast-grep` binary runs in `debian-slim` with the rules and the source mounted read-only, no network, no capability, a user that is never root (`provision.docker_argv`, the
 path `cli_discover.py flags` uses); npm scripts never run. The rules are staged from `assets/ast-grep-security/` into `runs/<run>/telegram/rules-scratch/` (their sha256 is in the result) and mounted from there.
 `node_modules`, virtual environments, `site-packages`, `vendor`, `dist`, `build` and `.git` are not scanned (`@tma.js` compares its hash with `===` itself); `.deep-qa` is hidden and skipped by ast-grep.
@@ -316,9 +316,9 @@ def _source(root: Path, value: Optional[str]) -> Path:
     try:
         path.relative_to(base)
     except ValueError:
-        raise Stop(2, "--root is a folder of the project under test")
+        raise Stop(2, "--source is a folder of the project under test")
     if not path.is_dir():
-        raise Stop(2, "--root is not a folder")
+        raise Stop(2, "--source is not a folder")
     return path
 
 
@@ -413,7 +413,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
     p = sub.add_parser("scan", help="scan a folder of the project with rules R1 to R7", allow_abbrev=False)
     p.add_argument("--run", required=True)
-    p.add_argument("--root", "--source", dest="scan_root", metavar="DIR", help="the folder to scan, relative to the project (default: the project)")
+    p.add_argument("--source", "--root", dest="scan_root", metavar="DIR", help="the folder of the project to scan, relative to the project (default: the project); `--root` after `scan` is the same option, not the project: "
+                                                                          "the project is the `--root` before `scan`")
     p.add_argument("--dry-run", action="store_true", help="print the ast-grep commands (one JSON list a line) and run nothing")
     p.set_defaults(func=cmd_scan)
     return parser

@@ -27,7 +27,7 @@ targets:
 ## 2. The code, then the handlers, offline
 
 ```console
-$ python3 "${CLAUDE_SKILL_DIR}/../telegram-qa/scripts/tg_rules.py" --root . scan --run "$RUN" --root src
+$ python3 "${CLAUDE_SKILL_DIR}/../telegram-qa/scripts/tg_rules.py" --root . scan --run "$RUN" --source src
 ...
 $ python3 "${CLAUDE_SKILL_DIR}/../telegram-qa/scripts/tg_cmd.py" --root . seams --run "$RUN" --framework aiogram --service bot --module app.bot --source-root src
 ...

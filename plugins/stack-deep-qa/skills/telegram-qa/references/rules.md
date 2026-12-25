@@ -6,11 +6,11 @@ mounted read-only into `debian-slim` with the rules and the source: no network, 
 documentation's own examples have 34); Semgrep is not used.
 
 ```bash
-python3 "${CLAUDE_SKILL_DIR}/scripts/tg_rules.py" --root . scan --run "$RUN" --root src
+python3 "${CLAUDE_SKILL_DIR}/scripts/tg_rules.py" --root . scan --run "$RUN" --source src
 python3 "${CLAUDE_SKILL_DIR}/scripts/tg_rules.py" --root . scan --run "$RUN" --dry-run
 ```
 
-`--root` after `scan` (also `--source`) is the folder to scan; the global `--root` before it is the project. `node_modules`, virtual environments, `site-packages`, `vendor`, `dist`, `build`, `.git` and
+`--source` is the folder to scan; the global `--root` before `scan` is the project. `--root` after `scan` still works as another name for `--source`, which is why it is not used in these commands. `node_modules`, virtual environments, `site-packages`, `vendor`, `dist`, `build`, `.git` and
 `__pycache__` are not scanned: `@tma.js/init-data-node` compares its hash with `===` itself and is not the bot's code.
 
 ## The rules

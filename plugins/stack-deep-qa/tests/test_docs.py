@@ -2093,6 +2093,18 @@ class TelegramCliLaneDocs(unittest.TestCase):                                  #
         self.assertLess(text.index("one `--network` each"), text.index("Docker Engine 25"))
         self.assertLess(text.index("Docker Engine 25"), text.index("A `binary` script target still needs"))
 
+    TG = PLUGIN / "skills/telegram-qa"
+
+    def test_the_documents_name_source_as_the_folder_to_scan(self):                                 # row 4
+        for path in markdown_files():
+            self.assertNotIn('scan --run "$RUN" --root src', path.read_text(encoding="utf-8"), path)
+        scan_lines = [(where, line) for where, _n, line in documented_commands() if "tg_rules.py" in line and " scan " in line and "--source src" in line]
+        scan_lines += [(where, line) for where, line in console_lines() if "tg_rules.py" in line and " scan " in line and "--source src" in line]
+        self.assertEqual(sorted(where for where, _line in scan_lines), ["skills/examples/references/scenarios/telegram-run.md", "skills/telegram-qa/SKILL.md", "skills/telegram-qa/references/rules.md"])
+        for where, line in scan_lines:
+            self.assertTrue(parses(line), line)
+        self.assertIn("`--root` after `scan` still works", flat(self.TG / "references/rules.md"))
+
 
 if __name__ == "__main__":
     unittest.main()

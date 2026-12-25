@@ -68,7 +68,7 @@ targets:
 
 ```bash
 RUN=<run id>
-python3 "${CLAUDE_SKILL_DIR}/scripts/tg_rules.py" --root . scan --run "$RUN" --root src
+python3 "${CLAUDE_SKILL_DIR}/scripts/tg_rules.py" --root . scan --run "$RUN" --source src
 python3 "${CLAUDE_SKILL_DIR}/scripts/tg_gen.py" --root . generate --run "$RUN" --framework grammy --case handler-smoke --case callback-data-length --out generated
 python3 "${CLAUDE_SKILL_DIR}/scripts/tg_cmd.py" --root . seams --run "$RUN" --framework aiogram --service bot --module app.bot --source-root src --values qa-values.json
 python3 "${CLAUDE_SKILL_DIR}/scripts/tg_cmd.py" --root . down --run "$RUN"

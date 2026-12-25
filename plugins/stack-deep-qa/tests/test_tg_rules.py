@@ -485,6 +485,20 @@ class Scan(unittest.TestCase):
         link.symlink_to("/")
         self.assertEqual(self.scan("--root", "link"), 2)
 
+    def test_the_error_and_the_help_name_the_source_option(self):
+        self.assertEqual(self.scan("--source", "../elsewhere"), 2)
+        self.assertIn("--source is a folder of the project", self.err.getvalue())
+        self.assertEqual(self.scan("--source", "README.md"), 2)
+        self.assertIn("--source is not a folder", self.err.getvalue())
+        self.assertEqual(self.fake.calls, [])
+        parser = tg_rules.build_parser()
+        scan = next(a for a in parser._actions if hasattr(a, "choices") and a.choices).choices["scan"]
+        option = next(a for a in scan._actions if a.dest == "scan_root")
+        self.assertEqual(option.option_strings, ["--source", "--root"])                                      # `--source` first: it is the documented name
+        text = " ".join(scan.format_help().split())
+        self.assertLess(text.index("--source"), text.index("--root"))
+        self.assertIn("`--root` after `scan` is the same option, not the project", text)
+
     def test_only_the_plugins_rule_files_are_staged_and_a_link_in_their_place_is_refused(self):
         with tempfile.TemporaryDirectory() as folder:
             copy = Path(folder) / "rules"
