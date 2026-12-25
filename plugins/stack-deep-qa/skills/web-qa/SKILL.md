@@ -141,6 +141,8 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/pw_results.py" --root "$ROOT" candidates --
 python3 "${CLAUDE_SKILL_DIR}/scripts/heal_check.py" --before "$PROJECT/heal/$FLOW.before.ts" --after "$PROJECT/specs/$FLOW.spec.ts"
 ```
 
+On a leased host a spec reaches `web/project/specs/` through `put` and a `cp` run with `exec` ([remote](../deep-qa/references/remote.md)).
+
 `test` prints `{"attempts": [{"n", "exit", "report", "log"}]}` and exits 0 whenever the attempts ran, whatever their
 result: read the reports, not the exit code. The attempts of a flow above `observe` share the sandbox's state and it warns
 ("attempts share state"): nothing resets it by itself. `--reset-between` runs `sandbox.py reset` before every attempt after the first

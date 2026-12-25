@@ -3501,6 +3501,12 @@ class RemoteExec(unittest.TestCase):                                            
                         "python3 remote.py exec --lease L1 -- cat nuclei.log", "python3 remote.py exec --lease L1 -- grep nuclei out.txt", "python3 remote.py exec --lease L1 -- echo nuclei"):
             self.assertIsNone(decision(command), command)
 
+    def test_the_documented_copy_of_a_spec_and_the_one_word_glob_are_not_denied(self):    # docs R2 and R3: remote.md shows `put`, then this `cp`, then the spec run, and a glob given to `sh -c` as one word
+        for command in ('python3 remote.py exec --lease L1 -- cp .deep-qa/inputs/login.spec.ts ".deep-qa/runs/R1/web/project/specs/login.spec.ts"',
+                        'python3 remote.py exec --lease "$LEASE" -- cp .deep-qa/inputs/login.spec.ts ".deep-qa/runs/$REMOTE_RUN/web/project/specs/login.spec.ts"',
+                        'python3 remote.py exec --lease "$LEASE" -- sh -c "ls .deep-qa/runs/$REMOTE_RUN/api/*.json"'):
+            self.assertIsNone(decision(command), command)
+
     def test_what_the_hook_said_of_remote_py_as_a_program_is_kept(self):                # regression guards, green at 5df24974 too: re-reading CMD never weakens an answer
         for command in ("python3 -m remote exec --lease L1 -- ls <<< 'nuclei -u x'", "echo nuclei | python3 -m remote exec --lease L1 -- ls", "echo nuclei | npx python3 remote.py exec --lease L1 -- ls",
                         "python3 -mremote exec --lease L1 -- env <<< 'nuclei -u x'", "python3 remote.py exec --lease L1 -- cat .deep-qa/scope.yml", "python3 remote.py exec --lease L1 -- cat .deep-qa/runs/R/ledger.jsonl",

@@ -1602,6 +1602,13 @@ class ExecOptions(_LoginShellCase):
         self.assertEqual(self.marker.read_text().split(), ["nuclei"])
         self.assertTrue(remote.exec_command(LEASE, str(self.home), ["ls"], False).endswith("; exec -- ls"))
 
+    def test_exec_leaves_a_variable_and_a_glob_in_one_word_as_text(self):                       # docs R2: the words a reader is told about in remote.md
+        line = remote.exec_command("L1", "/home/u", ["sh", "-c", "ls $REMOTE_RUN/*.json"], False)
+        self.assertTrue(line.endswith("exec -- sh -c 'ls $REMOTE_RUN/*.json'"), line)       # the whole word is in single quotes: the machine's shell expands nothing in it
+        tail = line.split("exec -- ", 1)[1]
+        self.assertEqual(shlex.split(tail), ["sh", "-c", "ls $REMOTE_RUN/*.json"])
+        self.assertNotIn("*", tail.replace("'ls $REMOTE_RUN/*.json'", ""))                  # no bare `*` outside the quotes
+
 
 class LoginShellThatIsNotBash(_LoginShellCase):
     """The documented limit: the remote login shell must be bash. Under dash `exec --` is not a form the shell knows, so the line fails closed instead of running a word as an option."""

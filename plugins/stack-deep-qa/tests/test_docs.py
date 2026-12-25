@@ -1790,5 +1790,48 @@ class SecurityScanLaneDocs(unittest.TestCase):                                 #
             self.assertIn(needle, scanners)
 
 
+class PilotGapDocs(unittest.TestCase):                                         # plan 6, fix lane docs: sentences the pilots showed a plan needs
+    """The words that close the documentation gaps of the five pilots. Each test pins the sentences of one row, so a later edit cannot drop them unseen."""
+    DEEP = PLUGIN / "skills/deep-qa"
+
+    def text(self, relative):
+        return flat(PLUGIN / "skills" / relative)
+
+    def test_remote_md_says_what_the_local_shell_expands(self):                 # R2
+        text = self.text("deep-qa/references/remote.md")
+        for needle in ("What this machine's shell expands and what the machine gets.", "Inside single quotes it reaches the machine as text",
+                       "A glob (`*.json`) is expanded here or stays literal", "runs `cmd2` here", "quote the whole as one `sh -c` word",
+                       "(`\"$REMOTE_RUN\"`)"):
+            self.assertIn(needle, text)
+        self.assertIn('exec --lease "$LEASE" -- sh -c "ls .deep-qa/runs/$REMOTE_RUN/api/*.json"', text)
+
+    def test_a_spec_reaches_a_remote_spec_folder(self):                          # R3
+        remote = self.text("deep-qa/references/remote.md")
+        for needle in ("A file a tool reads from its own folder (a spec, for example).", "`put` lands in `.deep-qa/inputs/` only",
+                       "`.deep-qa/remote/<lease>/files/NAME`", "`pull` writes `runs/` in the same lease folder, a different place",
+                       'put --lease "$LEASE" --file login.spec.ts --to login.spec.ts',
+                       'exec --lease "$LEASE" -- cp .deep-qa/inputs/login.spec.ts ".deep-qa/runs/$REMOTE_RUN/web/project/specs/login.spec.ts"',
+                       'pw_project.py --root . test --run "$REMOTE_RUN" --flow "$FLOW"'):
+            self.assertIn(needle, remote)
+        self.assertLess(remote.index("A file a tool reads from its own folder"), remote.index("**Bring a served document back.**"))
+        web = self.text("web-qa/SKILL.md")
+        self.assertIn("On a leased host a spec reaches `web/project/specs/` through `put` and a `cp` run with `exec` ([remote](../deep-qa/references/remote.md)).", web)
+
+    def test_remote_md_warns_of_numbered_copies_and_says_who_runs_the_hop(self):  # R10
+        text = self.text("deep-qa/references/remote.md")
+        for needle in ("**Each copy is a whole copy.**", "Nobody types `authorize-hop`", "never a copy that holds `incomplete.json` until its cause is read"):
+            self.assertIn(needle, text)
+        macssh = (PLUGIN / "skills/mobile-qa/scripts/macssh.py").read_text(encoding="utf-8")
+        self.assertIn("authorize_hop(", macssh)                                   # the sentence cannot go stale unseen
+
+    def test_remote_md_has_the_get_cap_the_android_fallback_and_the_listener_paragraphs(self):   # A1 (items 3 to 5 of lane remote's R11)
+        text = self.text("deep-qa/references/remote.md")
+        for needle in ("`get` stops at 64 MiB", "256 MiB", "comes back with `pull`",
+                       "`prepare-android` leaves `android-image-34` and the `android-build` parts out on purpose",
+                       "provision.py install --tool android-image-34 --yes", "`--install-sdk-parts`",
+                       "is on the machine's loopback", "the sandbox's containers never", "put in place by a move at mode 0600"):
+            self.assertIn(needle, text)
+
+
 if __name__ == "__main__":
     unittest.main()
