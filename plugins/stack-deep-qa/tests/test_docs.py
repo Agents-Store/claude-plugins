@@ -1797,6 +1797,14 @@ class PilotGapDocs(unittest.TestCase):                                         #
     def text(self, relative):
         return flat(PLUGIN / "skills" / relative)
 
+    def test_create_is_documented_as_a_background_job(self):                  # R1 (the leases.md bullet is written by lane lease)
+        skill = (self.DEEP / "SKILL.md").read_text(encoding="utf-8")
+        self.assertLess(skill.count("\n"), 500)
+        part = skill.split("\n## Remote session\n")[1].split("\n## ")[0]
+        rs1 = " ".join(re.split(r"^### (?:RS2)\. ", re.split(r"^### RS1\. ", part, flags=re.M)[1], flags=re.M)[0].split())
+        for needle in ("it runs 13 to 25 minutes and deletes the machine when stopped", "start it in the background", "in the background", "references/leases.md"):
+            self.assertIn(needle, rs1)
+
     def test_remote_md_says_what_the_local_shell_expands(self):                 # R2
         text = self.text("deep-qa/references/remote.md")
         for needle in ("What this machine's shell expands and what the machine gets.", "Inside single quotes it reaches the machine as text",
@@ -1816,6 +1824,34 @@ class PilotGapDocs(unittest.TestCase):                                         #
         self.assertLess(remote.index("A file a tool reads from its own folder"), remote.index("**Bring a served document back.**"))
         web = self.text("web-qa/SKILL.md")
         self.assertIn("On a leased host a spec reaches `web/project/specs/` through `put` and a `cp` run with `exec` ([remote](../deep-qa/references/remote.md)).", web)
+
+    def test_the_sandbox_step_asks_for_a_content_check(self):                    # R7
+        text = self.text("deep-qa/references/environment.md")
+        for needle in ("After the seed: look at what a user sees", "not that the app is usable", "one page or list that the seed must have filled",
+                       "never a finding", "an empty list after a seed that reported success means the seed did not do its work"):
+            self.assertIn(needle, text)
+        skill = (self.DEEP / "SKILL.md").read_text(encoding="utf-8")
+        self.assertLess(skill.count("\n"), 500)
+        step = " ".join(skill.split("5. **Sandbox.**")[1].split("6. **Model")[0].split())
+        self.assertIn("read the sign-in route and one seeded list before the surfaces: [environment](references/environment.md)", step)
+
+    def test_environment_md_says_a_seed_writes_no_file_into_the_image(self):    # R8
+        text = self.text("deep-qa/references/environment.md")
+        for needle in ("A seed writes no file into the image", "`node - <<'EOF' ... EOF`", "under `/tmp` in the container", "Content the image does not hold.",
+                       "`./fixtures:/seed-data:ro`", "needs no cover"):
+            self.assertIn(needle, text)
+        self.assertLess(text.index("A seed writes no file into the image"), text.index("`reset` returns the environment to its first state"))
+        self.assertLess(text.index("`seed --file PATH` runs a script instead of a command"), text.index("A seed writes no file into the image"))
+
+    def test_environment_md_has_the_inline_job_and_router_patterns(self):       # R9
+        text = self.text("deep-qa/references/environment.md")
+        for needle in ("Patterns for a project that does not fit one service", "A one-shot job carries its code inline", "service_completed_successfully",
+                       "A build context cannot be `.deep-qa/env/` or hold it.", "One origin for two services", "`--pin router:8080=PORT`",
+                       "Both patterns use documented features only; this plugin's tests do not run them end to end."):
+            self.assertIn(needle, text)
+        self.assertLess(text.index("Patterns for a project that does not fit one service"), text.index("## Mail"))
+        parsed = sandbox.build_parser().parse_args(["up", "--run", "r1", "--pin", "router:8080=38080"])
+        self.assertEqual(parsed.pin, ["router:8080=38080"])
 
     def test_remote_md_warns_of_numbered_copies_and_says_who_runs_the_hop(self):  # R10
         text = self.text("deep-qa/references/remote.md")

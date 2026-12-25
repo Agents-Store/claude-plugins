@@ -256,6 +256,12 @@ project (`.deep-qa/env/` included; a relative path is the project's; no link on 
 (the path relative to the project and the digest, never the content). `reset` reads each recorded file again before it takes anything down and replays what it read: a file that changed (or is gone) is exit 2, "the seed file ... changed
 since it ran", and the fix is to run `seed` again after `down`. A script reaches the app's credentials through the service's own environment (`"$QA_ADMIN_PASSWORD"`, set by `up --env-file`), never as a literal in the file.
 
+**A seed writes no file into the image.** The app's folder is often read-only for the image's user (the final stage of a multi-stage image). `seed --file` sends the script on standard input of `sh -s`; a program it needs reads its text from standard input too (`node - <<'EOF' ... EOF`, `python3 - <<'EOF' ... EOF`), and anything that must be a file is written under `/tmp` in the container.
+
+**Content the image does not hold.** A project's ignore file can keep content the app needs (uploads, fixtures, generated data) out of the image, so the app starts empty. Give it to the seed instead: bind-mount that folder from the project read-only (`./fixtures:/seed-data:ro`; a bind of a sub-folder that does not hold `.deep-qa` needs no cover) and let the seed script copy it into the app's writable data folder.
+
+**After the seed: look at what a user sees.** `up` and a health route show that containers run, not that the app is usable. Before the surfaces start, read with a guarded `curl -sS -o` or a Hurl file at `observe`: the sign-in route (a sign-in switched off or hidden in the sandbox is an environment fix in the Compose environment, or a note "sign-in is off in the sandbox", never a finding), and one page or list that the seed must have filled (a count above zero). Write what was read in the plan task's note; an empty list after a seed that reported success means the seed did not do its work.
+
 `reset` returns the environment to its first state without changing a single URL:
 
 1. remove the forwarder, take the publisher off the networks of the project (it keeps its container, so Docker keeps its
@@ -263,6 +269,14 @@ since it ran", and the fix is to run `seed` again after `down`. A script reaches
 2. write the override again and bring the project up; the publisher is joined to the new networks again (a publisher whose
    mappings no longer match, because the Compose file changed, is replaced and gets other ports);
 3. start the forwarder on the same ports and replay the seeds in order.
+
+## Patterns for a project that does not fit one service
+
+**A one-shot job carries its code inline.** A one-shot service (a schema, a seed) whose code sits in `.deep-qa/env/` cannot be built from there: a build context, a Dockerfile or an additional context that holds the state folder is refused. Put the script in the Compose file instead: an `image:` that has the tools, `entrypoint: ["sh", "-c"]` and the script in `command:` as a YAML block scalar, and `depends_on: {job: {condition: service_completed_successfully}}` on the services that need it. A build context cannot be `.deep-qa/env/` or hold it.
+
+**One origin for two services.** The sandbox has no edge router: each service has its own loopback port, so links between a site at `/` and an app at `/app` leave the page's origin. Add a small proxy service (an image pinned by digest) with the path rules in its configuration, given as a read-only bind mount of a project folder that does not hold `.deep-qa`, point the services' public-URL variables at the proxy's service name, and pin its port (`--pin router:8080=PORT`) as the scope's one origin.
+
+Both patterns use documented features only; this plugin's tests do not run them end to end.
 
 ## Mail
 

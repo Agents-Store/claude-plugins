@@ -150,7 +150,7 @@ python3 "${CLAUDE_SKILL_DIR}/../mobile-qa/scripts/device.py" up --run "$RUN" --b
    No machine, no key, no budget or no stock is a skipped task with that reason (`no device: ...`), never a silent gap.
 
 5. **Sandbox.** The project's own Compose app on loopback ports, then the seed commands it needs. `ports` prints
-   the forwarded address of each service: the base URL of the web surface and `BASE` of the API replays come from it.
+   the forwarded address of each service: the base URL of the web surface and `BASE` of the API replays come from it (read the sign-in route and one seeded list before the surfaces: [environment](references/environment.md)).
 
 ```bash
 python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" up --run "$RUN"
@@ -348,7 +348,7 @@ Use it when the sandbox, the scanners or the tool containers need a Docker engin
 
 ### RS1. Rent the host
 
-Look before it rents anything: `sweep` lists the machines of this plugin at the provider, whatever the run, and `status` the lease records of this project, so an earlier run's machine is shown to the human, never deleted without their yes, and not rented again beside. Then `create --purpose docker-host` without `--yes` prints the price and exits 3. Show the human the price menu (the hourly price, the lifetime in `--ttl-minutes`, the deadline that deletes the machine and the remaining `lease_budget_eur` of `scope.yml`; the draft's `0` refuses every create), and pass `--yes` only after the human's yes in this conversation. The JSON that `create --yes` prints holds the lease id: keep it as `$LEASE`.
+Look before it rents anything: `sweep` lists the machines of this plugin at the provider, whatever the run, and `status` the lease records of this project, so an earlier run's machine is shown to the human, never deleted without their yes, and not rented again beside. Then `create --purpose docker-host` without `--yes` prints the price and exits 3. Show the human the price menu (the hourly price, the lifetime in `--ttl-minutes`, the deadline that deletes the machine and the remaining `lease_budget_eur` of `scope.yml`; the draft's `0` refuses every create), and pass `--yes` only after the human's yes in this conversation. The JSON that `create --yes` (it runs 13 to 25 minutes and deletes the machine when stopped: start it in the background, see [leases](references/leases.md)) prints holds the lease id: keep it as `$LEASE`.
 
 ```bash
 python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" sweep
