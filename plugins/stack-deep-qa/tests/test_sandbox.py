@@ -2686,6 +2686,55 @@ class BoundRun(LaneBase):
         self.assertEqual(self.run_cmd(FakeDocker(), "ports", "--run", RUN)[0], 0)
 
 
+class Rebuild(LaneBase):
+    """Row 1: a start builds the services that have a `build:` section, through the layer cache; `--no-build` keeps an existing image."""
+    def up_argv(self, fake):
+        return [c for c in fake.calls if c[:2] == ["docker", "compose"] and "up" in c][-1]
+
+    def test_up_and_reset_build_by_default(self):
+        fake = FakeDocker()
+        self.assertEqual(self.up(fake)[0], 0)
+        argv = self.up_argv(fake)
+        self.assertIn("--build", argv)
+        self.assertLess(argv.index("--wait-timeout"), argv.index("--build"))                    # after `--wait-timeout 300`: the older substring assertions keep passing
+        self.assertIn(" up -d --wait --wait-timeout 300", " ".join(argv))
+        fake.calls.clear()
+        self.assertEqual(self.run_cmd(fake, "reset", "--run", RUN)[0], 0)
+        self.assertIn("--build", self.up_argv(fake))
+
+    def test_no_build_skips_it_and_reset_remembers(self):
+        fake = FakeDocker()
+        self.assertEqual(self.up(fake, "--no-build")[0], 0)
+        self.assertNotIn("--build", self.up_argv(fake))
+        self.assertTrue(self.env_json()["no_build"])
+        fake.calls.clear()
+        self.assertEqual(self.run_cmd(fake, "reset", "--run", RUN)[0], 0)
+        self.assertNotIn("--build", self.up_argv(fake))
+        self.assertTrue(self.env_json()["no_build"])
+
+    def test_a_reset_no_build_skips_it_for_that_reset_only(self):
+        fake = FakeDocker()
+        self.assertEqual(self.up(fake)[0], 0)
+        self.assertNotIn("no_build", self.env_json())                                           # absent = false
+        fake.calls.clear()
+        self.assertEqual(self.run_cmd(fake, "reset", "--run", RUN, "--no-build")[0], 0)
+        self.assertNotIn("--build", self.up_argv(fake))
+        self.assertNotIn("no_build", self.env_json())
+        fake.calls.clear()
+        self.assertEqual(self.run_cmd(fake, "reset", "--run", RUN)[0], 0)
+        self.assertIn("--build", self.up_argv(fake))
+
+    def test_env_json_without_no_build_still_loads(self):
+        fake = FakeDocker()
+        self.assertEqual(self.up(fake)[0], 0)
+        env = self.env_json()
+        env.pop("no_build", None)                                                               # what the code before this row wrote
+        (self.root / ".deep-qa/runs" / RUN / "env.json").write_text(json.dumps(env))
+        fake.calls.clear()
+        self.assertEqual(self.run_cmd(fake, "reset", "--run", RUN)[0], 0)
+        self.assertIn("--build", self.up_argv(fake))
+
+
 @unittest.skipUnless(os.environ.get("DEEP_QA_LIVE") == "1", "set DEEP_QA_LIVE=1 to start real containers")
 class LiveCompose(unittest.TestCase):
     def test_live_compose_round_trip(self):

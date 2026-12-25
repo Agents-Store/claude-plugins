@@ -1514,8 +1514,10 @@ def _check_pins(pins: Mapping[str, Mapping[str, int]], targets: Mapping[str, Seq
 
 
 def _bring_up(root: Path, run_id: str, files: Sequence[str],
-              pinned: Optional[Mapping[str, Mapping[str, int]]] = None, pins: Optional[Mapping[str, Mapping[str, int]]] = None) -> Tuple[Dict[str, Dict[str, int]], Optional[str], List[str]]:
-    """Bring the project up; `(ports, forwarder, networks)`: the networks are the run's internal ones (the scan network first), the ones the publisher joins and `env.json` records."""
+              pinned: Optional[Mapping[str, Mapping[str, int]]] = None, pins: Optional[Mapping[str, Mapping[str, int]]] = None,
+              build: bool = True) -> Tuple[Dict[str, Dict[str, int]], Optional[str], List[str]]:
+    """Bring the project up; `(ports, forwarder, networks)`: the networks are the run's internal ones (the scan network first), the ones the publisher joins and `env.json` records. `build` (the default) adds `--build`: the
+    services that have a `build:` section are built again through the layer cache, so a changed Dockerfile, inline file or source is never run from an old image; `build=False` (`--no-build`) keeps an existing image."""
     project = project_name(run_id)
     # before any `compose config`: Compose reads includes, `extends`, `.env` and links on its own, so each Compose file is read
     # by the pinned yq with full YAML semantics and every file it names goes through the path rule (`compose_read.walk`)
@@ -1538,7 +1540,7 @@ def _bring_up(root: Path, run_id: str, files: Sequence[str],
     override = _sandbox_dir(root, run_id) / "compose.override.yml"
     override.write_text(_override_text(run_id, config, root=root), encoding="utf-8")
     try:
-        code, _out, err = _run(root, _compose(project, "up", "-d", "--wait", "--wait-timeout", "300",
+        code, _out, err = _run(root, _compose(project, "up", "-d", "--wait", "--wait-timeout", "300", *(["--build"] if build else []),
                                               files=list(files) + [str(override.resolve())]), UP_TIMEOUT)
         if code != 0:
             raise Exit(4, "docker compose up failed (exit %d): %s" % (code, _why(err)))
@@ -1593,11 +1595,11 @@ def cmd_up(args: argparse.Namespace) -> int:
     _need_forwarder_image(root)
     _need_image(root, "yq")
     _check_gateway_isolation(root, args.run)
-    ports, forwarder, networks = _bring_up(root, args.run, files, pins=pins)
+    ports, forwarder, networks = _bring_up(root, args.run, files, pins=pins, build=not args.no_build)
     _write_env(root, args.run, {
         "schema": ENV_SCHEMA, "project": project_name(args.run), "compose_files": files, "services": ports,
         "forwarder": forwarder, "publisher": publisher_name(args.run) if ports else None, "network": _scan_network(args.run), "networks": networks,
-        "seeds": [], "started_at": _now(), "stopped_at": None, **({"env_file": env_file} if env_file else {}), **({"pins": pins} if pins else {})})        # the path only, never a value
+        "seeds": [], "started_at": _now(), "stopped_at": None, **({"env_file": env_file} if env_file else {}), **({"pins": pins} if pins else {}), **({"no_build": True} if args.no_build else {})})        # the path only, never a value
     _note(root, args.run, {"sandbox": "up", "project": project_name(args.run), "services": len(ports)})
     _say("sandbox up: %s" % project_name(args.run))
     return 0
@@ -1669,7 +1671,8 @@ def cmd_reset(args: argparse.Namespace) -> int:
     if code != 0:
         raise Exit(4, "docker compose down failed (exit %d): %s" % (code, _brief(err)))
     try:
-        ports, forwarder, networks = _bring_up(root, args.run, env["compose_files"], pins=env.get("pins") or None)       # the same pinned ports again
+        ports, forwarder, networks = _bring_up(root, args.run, env["compose_files"], pins=env.get("pins") or None,       # the same pinned ports again
+                                               build=not (args.no_build or env.get("no_build") is True))                  # and the run's own choice about building (`reset --no-build` skips it for this reset only)
     except Exit:
         env["stopped_at"] = _now()          # _bring_up already removed what it started
         _write_env(root, args.run, env)
@@ -1973,6 +1976,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--pin", action="append", default=[], metavar="SERVICE:TARGET=HOSTPORT",
                    help="publish that service port on this loopback port (1024 to 65535; at most %d) instead of one Docker chooses, for an app that needs the same origin every time; "
                         "the port must be one the sandbox publishes, and a port that is already in use is exit 4" % MAX_PINS)
+    p.add_argument("--no-build", action="store_true", help="keep an existing image: a start builds the services that have a `build:` section (through the layer cache) unless this is given; recorded in env.json, so reset repeats it")
     p.set_defaults(func=cmd_up)
 
     p = sub.add_parser("ports", help="the published ports of the run's sandbox")
@@ -1990,6 +1994,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("reset", help="rebuild the environment on the same ports and replay the seeds")
     p.add_argument("--run", required=True)
+    p.add_argument("--no-build", action="store_true", help="do not build the services that have a `build:` section in this reset (a run brought up with --no-build never builds)")
     p.set_defaults(func=cmd_reset)
 
     p = sub.add_parser("down", help="remove this run's forwarder and Compose project, volumes included")
