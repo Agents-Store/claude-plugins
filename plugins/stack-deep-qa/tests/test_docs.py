@@ -1966,6 +1966,12 @@ class MobileLaneDocs(unittest.TestCase):                                        
                        "`provision.py install --tool mobsfscan`", "not in the Mac's tool list"):
             self.assertIn(needle, text)
 
+    def test_mobile_security_md_says_the_mobsf_container_is_kept_until_cleanup_and_what_a_removed_one_leaves(self):
+        text = self.doc("mobile-security.md")
+        for needle in ("**without** `docker run --rm`", "removes it by its labels at the end of the command", "\"no such object/container\"",
+                       "the container is already gone, so its exit code and log are too", "that note has no log tail"):
+            self.assertIn(needle, text)
+
     def test_maestro_md_names_the_failures_field_and_points_at_the_ios_quirks(self):
         text = self.doc("maestro.md")
         for needle in ("`\"failures\": [{\"flow\": NAME, \"why\": TEXT}]`", "cut to 200 characters", "\"Flow quirks on iOS\"", "the guard refused it: class-too-low"):

@@ -187,7 +187,7 @@ class Docker:
         return self.containers.get(ref) or next((b for b in self.containers.values() if b["id"] == ref), None)
 
     def _run(self, argv):
-        if argv[3:4] == ["-d"]:                                      # the detached ones: MobSF and the publisher (jadx has `-d` too, as its own argument)
+        if "-d" in argv[2:4]:                                      # the detached ones: MobSF and the publisher (jadx has `-d` too, as its own argument)
             name = argv[argv.index("--name") + 1]
             if name in self.containers:
                 return 1, "", "Conflict. The container name is already in use"
@@ -896,7 +896,7 @@ class Mobsf(Base):
             return (1, "", "network create refused") if argv[:3] == ["docker", "network", "create"] and argv[-1] == NET else None
 
         def run_fails(argv):
-            return (1, "", "docker: cannot start") if argv[:2] == ["docker", "run"] and argv[3:4] == ["-d"] and BOX in argv else None
+            return (1, "", "docker: cannot start") if argv[:2] == ["docker", "run"] and "-d" in argv[2:4] and BOX in argv else None
 
         def publisher_fails(argv):
             return (1, "", "docker: no port") if argv[:2] == ["docker", "run"] and PUB in argv else None
@@ -976,7 +976,7 @@ class Mobsf(Base):
         # the same for the errors of the engine, cut from the front and from the back
         for text in ("x" * 150 + key + "y" * 100, "x" * 100 + key + "y" * 150):
             with mock.patch.object(mobsec_cmd.secrets, "token_hex", return_value=key):
-                code, out = self.run_mobsf(api=Api(), docker=Docker(fail=lambda argv, text=text: (1, "", text) if argv[:2] == ["docker", "run"] and argv[3:4] == ["-d"] and BOX in argv else None))
+                code, out = self.run_mobsf(api=Api(), docker=Docker(fail=lambda argv, text=text: (1, "", text) if argv[:2] == ["docker", "run"] and "-d" in argv[2:4] and BOX in argv else None))
             self.assertEqual(code, 4)
             self.assertNotIn(key[:30], json.dumps(out) + self.stderr.getvalue())
             self.assertNotIn(key[-30:], json.dumps(out) + self.stderr.getvalue())
@@ -1051,6 +1051,45 @@ class Mobsf(Base):
         self.docker, self.api = None, None
         code, _out = self.run_mobsf(api=Api(boot_failures=3), docker=Docker(fail=silent))
         self.assertEqual(code, 0)
+
+    def test_the_mobsf_container_is_not_started_with_rm_so_its_exit_code_and_log_survive_an_early_exit(self):    # fix round 1: `--rm` deleted the dead container at once
+        code, _out = self.run_mobsf()
+        self.assertEqual(code, 0)
+        box = self.docker.mobsf_run()
+        self.assertEqual(box[:2], ["docker", "run"])
+        self.assertNotIn("--rm", box)
+        self.assertIn("-d", box)
+        self.assertEqual(self.docker.left(), [])                                                    # and the wrapper removes it by its labels all the same
+
+    def test_an_engine_that_removes_an_exited_container_fails_the_wait_at_once(self):                  # fix round 1: `inspect` answers "No such object" (exit 1)
+        def removed(argv):
+            if argv[:2] == ["docker", "inspect"] and "-f" in argv and argv[-1] == BOX:
+                return 1, "", "Error: No such object: %s" % BOX
+            if argv[:2] == ["docker", "logs"]:
+                return 1, "", "Error: No such container: %s" % BOX
+            return None
+        docker = Docker(fail=removed)
+        now = [0.0]
+        self.patch(mobsec_cmd, "CLOCK", lambda: now[0])
+        self.patch(mobsec_cmd, "SLEEP", lambda seconds: now.__setitem__(0, now[0] + seconds))
+        code, out = self.run_mobsf(api=Api(boot_failures=10 ** 6), docker=docker)
+        self.assertEqual((code, out["status"]), (4, "failed"))
+        self.assertLess(now[0], mobsec_cmd.READY_S / 10)
+        self.assertIn("MobSF exited at start", out["error"])
+        self.assertIn("already gone", out["error"])
+        self.assertNotIn("did not answer within", out["error"])
+        self.assertNotIn("MobSF said", out["error"])                                                # no tail exists, and the note does not pretend one does
+        self.assertEqual(docker.left(), [])
+
+    def test_the_exit_code_answers_for_every_form_of_the_engines_reply(self):
+        for label, answer, wanted in (("exited", (0, "false 137\n", ""), 137), ("running", (0, "true 0\n", ""), None),
+                                      ("no such object", (1, "", "Error: No such object: x"), mobsec_cmd.GONE),
+                                      ("no such container", (1, "", "Error: No such container: x"), mobsec_cmd.GONE),
+                                      ("the daemon is down", (1, "", "Cannot connect to the Docker daemon"), None),
+                                      ("another form", (0, "[]", ""), None), ("empty", (1, "", ""), None)):
+            with self.subTest(label):
+                self.patch(mobsec_cmd, "RUNNER", lambda argv, **kw: answer)
+                self.assertEqual(mobsec_cmd._exit_code(self.root, RUN), wanted)
 
     def test_the_mobsf_argv_has_a_memory_folder_for_its_dot_mobsf_home(self):                          # plan 6 pilot gap g13, the probable cause
         code, _out = self.run_mobsf()

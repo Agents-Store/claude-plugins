@@ -272,6 +272,11 @@ def mobsf_argv(run_id: str, lock: dict, env_file: Path, environ: Mapping[str, st
     jadx = provision.release_path(JADX, lock, environ)
     argv = provision.docker_argv(MOBSF, [], lock=lock, network=network_name(run_id), name=container_name(run_id), detach=True,
                                  labels=labels(run_id, MOBSF), env_file=env_file, tmpfs=[MOBSF_MIGRATIONS, MOBSF_HOME_FOLDER], mounts=[Mount(jadx, MOBSF_JADX_DIR, "ro")])
+    # `docker run --rm` removes a container the moment it exits, and with it its exit code and its log: the fail-fast and the log tail of a broken start
+    # (`_exit_code`, `_logs`) would find nothing. This one container is kept until the wrapper removes it (`cleanup`, by its labels, `docker ps -a`).
+    if argv[:3] != ["docker", "run", "--rm"]:
+        raise ValueError("the MobSF argv does not start with `docker run --rm`")
+    del argv[2]
     return static_scan._with_env(argv, provision.image_ref(MOBSF, lock), {"MOBSF_API_ONLY": "1"})
 
 
@@ -529,7 +534,7 @@ def _wait_upload(port: int, key: str, staged: Path, name: str, scan_type: str, a
         except TransportError:
             exited = alive() if alive is not None else None
             if exited is not None:
-                raise Failed("MobSF exited at start (exit %d)" % exited) from None
+                raise Failed("MobSF exited at start (%s)" % ("exit %d" % exited if exited >= 0 else "the container is already gone, so its exit code and log are too")) from None
             if CLOCK() >= deadline:
                 raise Failed("MobSF did not answer within %d seconds" % READY_S) from None
             SLEEP(READY_PAUSE_S)
@@ -574,10 +579,17 @@ def _start_mobsf(root: Path, run_id: str, lock: dict, environ: Mapping[str, str]
         raise Failed(str(exc)) from None
 
 
+GONE = -1                                                         # `_exit_code` for a container the engine no longer knows (removed after it exited)
+_NO_SUCH_RE = re.compile(r"no such (object|container)", re.IGNORECASE)
+
+
 def _exit_code(root: Path, run_id: str) -> Optional[int]:
-    """The exit code of MobSF's container when it is no longer running (`docker inspect -f '{{.State.Running}} {{.State.ExitCode}}'`), else `None`. A question the engine cannot answer, or
+    """The exit code of MobSF's container when it is no longer running (`docker inspect -f '{{.State.Running}} {{.State.ExitCode}}'`), else `None`. The engine answering
+    "no such object/container" for the name this wrapper created a moment ago means the container ran and is gone: `GONE`. Any other question the engine cannot answer, or
     answers in another form, counts as a container that still runs: the wait goes on."""
-    code, out, _err = RUNNER(["docker", "inspect", "-f", "{{.State.Running}} {{.State.ExitCode}}", container_name(run_id)], cwd=str(root), timeout=60.0)
+    code, out, err = RUNNER(["docker", "inspect", "-f", "{{.State.Running}} {{.State.ExitCode}}", container_name(run_id)], cwd=str(root), timeout=60.0)
+    if code != 0 and _NO_SUCH_RE.search(err or ""):
+        return GONE
     words = (out or "").split()
     if code != 0 or len(words) != 2 or words[0] != "false" or not words[1].isdigit():
         return None
