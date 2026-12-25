@@ -1248,7 +1248,7 @@ class CompareTests(Base):
 class UnsetNoteTests(Base):
     """R8b: the controller-side pilot scripts do not print the note that a role's variable is not set (the value exists on the lease only); every other script keeps it."""
 
-    ROLE_SCOPE = SCOPE + "roles:\n  - name: shopper\n    token: ${QA_DEMO_TOKEN}\n"
+    ROLE_SCOPE = SCOPE + "roles:\n  - name: shopper\n    password: ${QA_DEMO_PASSWORD}\n"
 
     def setUp(self):
         super().setUp()
@@ -1260,7 +1260,7 @@ class UnsetNoteTests(Base):
         self.confirmed(self.ROLE_SCOPE)
         a = self.start("shop-local", "observe", 2)
         self.end(a, 0.5, 2)
-        os.environ.pop("QA_DEMO_TOKEN", None)
+        os.environ.pop("QA_DEMO_PASSWORD", None)
         secrets_scrub.clear_cache()
         self.addCleanup(secrets_scrub.clear_cache)
 
@@ -1268,7 +1268,7 @@ class UnsetNoteTests(Base):
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             secrets_scrub.values_for(self.root, {})
-        self.assertIn("secrets_scrub: the scope names ${QA_DEMO_TOKEN}", err.getvalue())
+        self.assertIn("secrets_scrub: the scope names ${QA_DEMO_PASSWORD}", err.getvalue())
 
     def test_audit_calibrate_and_pilot_env_print_no_secrets_scrub_line(self):
         for argv in (("--root", str(self.root), "audit", "--run", RUN), ("--root", str(self.root), "calibrate", "--run", RUN)):
