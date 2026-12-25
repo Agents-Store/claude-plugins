@@ -3636,3 +3636,79 @@ class CodifyCompanions(unittest.TestCase):
         self.assertIsNone(codify.mcp_warning({"mcp": {"unsupported": []}}))
         again = {"mcp": {"unsupported": [{"target": "mcp:demo", "reason": "the project holds MCP servers in several frameworks (mcp-python, mcp-ts): name one with --mcp-framework"}]}}
         self.assertIn("mcp-python, mcp-ts", codify.mcp_warning(again))
+
+
+class Codify6WebNote(unittest.TestCase):
+    """The two halves of the spec binding meet: the note that `pw_project.py test` writes (lane fw-web) is the note `codify.py plan` reads (lane codify6). The note here is written by the scan and the
+    ledger-note function of `pw_project.py` itself, called on the run folder (Playwright is not started), not by the test's own `spec_note` stand-in."""
+    HELPER = "export const login = async (page: any) => { await page.goto('/login'); };\n"
+    CHECKOUT = "import { test } from '../deep-qa-fixture';\nimport { login } from './helpers/login';\ntest('checkout', async ({ page }) => { await login(page); });\n"
+
+    def setUp(self):
+        self.root = make_project(self, {"package.json": "{}\n", ".deep-qa/.gitignore": "*\n!.gitignore\n!scope.yml\n",
+                                        "playwright.config.ts": "export default defineConfig({ testDir: './tests/e2e' });\n"})
+        self.run_dir = self.root / ".deep-qa/runs" / RUN
+        self.project = self.run_dir / "web/project"
+        (self.project / "specs/helpers").mkdir(parents=True)
+        (self.project / "specs/checkout.spec.ts").write_text(self.CHECKOUT)
+        (self.project / "specs/helpers/login.ts").write_text(self.HELPER)
+        (self.project / "specs/helpers/unused.ts").write_text("export const unused = 1;\n")               # read by the scan, imported by no spec
+        for name in ("deep-qa-fixture.ts", "policy.ts"):
+            (self.project / name).write_text((ASSETS / name).read_text())
+        flow = {"surface": "web", "role": "guest", "risk": [], "title": "t", "steps": []}
+        (self.run_dir / "flows.json").write_text(json.dumps({"schema": "deep-qa/flows@1", "flows": [
+            dict(flow, id="checkout", status="passed", result="ok", spec="specs/checkout.spec.ts", **{"class": "observe"})]}))
+        (self.project / "results").mkdir()
+        (self.project / "results/checkout-1.json").write_text(pw_report("passed"))
+
+    def write_the_note(self):
+        """What `pw_project.py test` does before it runs the spec, through its own functions and without Playwright."""
+        spec_files = pw_project.scan_spec(self.project, "specs/checkout.spec.ts")
+        pw_project.note(self.root, RUN, {"spec_files": spec_files}, surface="web")
+        return spec_files
+
+    def plan(self):
+        plan = codify.plan(self.root, RUN)
+        return {f["dst"]: f for f in plan["files"]}, {r["file"]: r["reason"] for r in plan["refused"] if "file" in r}
+
+    def flip(self, relative):
+        path = self.project / relative
+        data = bytearray(path.read_bytes())
+        data[-2] ^= 0x01                                                                                  # one byte, still text
+        path.write_bytes(bytes(data))
+
+    def test_the_note_the_scan_writes_is_the_note_the_plan_reads(self):
+        written = self.write_the_note()
+        self.assertEqual(sorted(written), ["specs/checkout.spec.ts", "specs/helpers/login.ts", "specs/helpers/unused.ts"])
+        files, refused = self.plan()
+        self.assertEqual(refused, {})
+        spec, helper = "tests/e2e/deep-qa/specs/checkout.spec.ts", "tests/e2e/deep-qa/specs/helpers/login.ts"
+        self.assertIn(spec, files)
+        self.assertIn(helper, files)
+        self.assertEqual(files[spec]["sha256"], written["specs/checkout.spec.ts"])
+        self.assertEqual(files[helper]["sha256"], written["specs/helpers/login.ts"])
+        notes = [e for e in ledger.read(self.run_dir / "ledger.jsonl") if e["event"] == "note" and "spec_files" in e["detail"]]
+        self.assertEqual([(e["surface"], e["detail"]) for e in notes], [("web", {"spec_files": written})])
+
+    def test_a_one_byte_change_to_the_spec_after_the_note_is_refused_with_the_digest_reason(self):
+        self.write_the_note()
+        self.flip("specs/checkout.spec.ts")
+        files, refused = self.plan()
+        self.assertEqual(sorted(refused), ["tests/e2e/deep-qa/specs/checkout.spec.ts"])
+        self.assertIn("edited since its run", refused["tests/e2e/deep-qa/specs/checkout.spec.ts"])
+        self.assertNotIn("tests/e2e/deep-qa/specs/checkout.spec.ts", files)
+
+    def test_a_one_byte_change_to_the_helper_after_the_note_is_refused_and_so_is_the_spec_that_imports_it(self):
+        self.write_the_note()
+        self.flip("specs/helpers/login.ts")
+        files, refused = self.plan()
+        self.assertEqual(sorted(refused), ["tests/e2e/deep-qa/specs/checkout.spec.ts", "tests/e2e/deep-qa/specs/helpers/login.ts"])
+        self.assertIn("edited since its run", refused["tests/e2e/deep-qa/specs/helpers/login.ts"])
+        self.assertNotIn("tests/e2e/deep-qa/specs/helpers/login.ts", files)
+
+    def test_a_file_that_gains_no_note_is_refused_for_want_of_a_digest(self):
+        self.write_the_note()
+        (self.project / "specs/helpers/login.ts").write_text(self.HELPER)                                 # unchanged bytes: still bound
+        self.assertEqual(self.plan()[1], {})
+        self.write_the_note()                                                                             # a second run writes a second note of the same files
+        self.assertEqual(self.plan()[1], {})
