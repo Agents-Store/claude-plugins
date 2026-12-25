@@ -725,13 +725,13 @@ class MobileDocs(unittest.TestCase):                                     # plan 
                 readme_rows[int(cell.group(1))] = cell.group(2)
         self.assertEqual(sorted(readme_rows), [3, 4, 5, 6])
         self.assertIsNone(RE_LEASE_WORD.search(readme_rows[6]), readme_rows[6])
-        for needle in ("remote Docker host", "scan server", "Strix"):
+        for needle in ("remote Docker host", "five pilots", "Strix"):                                         # 1.0.0: plan 6 is done, and the row names what it built and what stays out
             self.has(readme_rows[6], needle)
         for needle in ("`local-kvm`", "`remote-kvm`", "`mac-ssh`", "Namespace", "Scaleway Mac mini", "Cloud device farms are not part of it"):
             self.has(readme_rows[4], needle)
         self.assertNotIn("cloud device backends", readme_rows[4])
         self.has(flat(self.DEEP / "references/environment.md"), "`remote Docker engine: run the work on a leased Docker host (remote.py)`")
-        self.has(flat(PLUGIN / "README.md"), "the remote Docker host and the separate scan server are plan 6")
+        self.has(flat(PLUGIN / "README.md"), "the remote Docker host session came with plan 6, in 1.0.0")
         self.has(flat(PLUGIN / "README.md"), "rented machines for the mobile devices came with plan 4, in 0.4.0")
         self.has(flat(self.DEEP / "references/environment.md"), "A rented machine (`lease.py`, plan 4) is not a remote engine")
 
@@ -873,7 +873,7 @@ class MobileDocs(unittest.TestCase):                                     # plan 
                         offences.append("%s:%d %s" % (path.relative_to(PLUGIN), number, clause.strip()[:100]))
         self.assertEqual(offences, [])
         self.has(flat(self.DEEP / "references/environment.md"), "`remote Docker engine: run the work on a leased Docker host (remote.py)`")
-        self.has(flat(PLUGIN / "README.md"), "the remote Docker host and the separate scan server are plan 6")
+        self.has(flat(PLUGIN / "README.md"), "the remote Docker host session came with plan 6, in 1.0.0")
         self.has(flat(self.DEEP / "references/pipeline.md"), "plan 6 adds remote Docker hosts")
         planted = "The separate scan server arrives in plan 5."                                          # the scan can fail
         self.assertTrue(re.search(r"scan server", planted, re.I) and re.search(r"plan 5", planted, re.I))

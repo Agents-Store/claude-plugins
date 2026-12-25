@@ -19,12 +19,6 @@ PYTHON_FLOOR_CLAIM = re.compile(r"Python 3\.[0-9] or later|[Pp]ython ?3\.[0-9]\+
 
 
 class Release(unittest.TestCase):
-    def test_versions_agree_on_0_5_0(self):
-        plugin = json.loads((PLUGIN / ".claude-plugin/plugin.json").read_text())["version"]
-        market = [p for p in json.loads((REPO / ".claude-plugin/marketplace.json").read_text())["plugins"]
-                  if p["name"] == "stack-deep-qa"][0]["version"]
-        self.assertEqual({plugin, market, report.TOOL_VERSION}, {"0.5.0"})
-
     def test_python_floor_claim_regex_matches_the_three_extra_spellings(self):      # M7 L30a: a planted line per spelling; a bare program name is no claim
         for line in ("Needs Python 3.9 or newer.", "install requires 3.9 or newer", "python_version < '3.9'", 'python_version<"3.9"', "Tested on Python 3.9.", "Python 3.9 is enough"):
             self.assertTrue(any("3.9" in found.group(0) for found in PYTHON_FLOOR_CLAIM.finditer(line)), line)
@@ -166,14 +160,14 @@ class PlanThreeRelease(unittest.TestCase):                                      
                        "`local-kvm` was not run live", "Scaleway Mac mini lease is covered at unit level only"):
             self.assertIn(needle, flat, needle)
 
-    def test_the_plan_table_gives_rented_machines_to_plan_4_and_the_remote_engine_to_plan_6(self):
+    def test_the_plan_table_gives_rented_machines_to_plan_4_and_the_remote_docker_host_session_to_plan_6(self):
         rows = {r.split("|")[1].strip(): r for r in README.split("What arrives with which plan:")[1].split("\n\n")[1].splitlines()
                 if r.startswith("| ") and r.split("|")[1].strip().isdigit()}
         self.assertEqual(sorted(rows), ["3", "4", "5", "6"])
         self.assertTrue(rows["3"].split("|")[2].strip().startswith("Done in 0.3.0"))
         self.assertTrue(rows["4"].split("|")[2].strip().startswith("Done in 0.4.0"))                    # plan 4 shipped in the version before this one
-        self.assertTrue(rows["5"].split("|")[2].strip().startswith("Done in this version"))            # plan 5 is delivered here
-        self.assertNotIn("Done", rows["6"])                                                                # plan 6 is still to come
+        self.assertTrue(rows["5"].split("|")[2].strip().startswith("Done in 0.5.0"))                    # plan 5 shipped in the version before this one
+        self.assertTrue(rows["6"].split("|")[2].strip().startswith("Done in this version"))            # plan 6 is delivered here (1.0.0)
         three = rows["3"].lower()
         self.assertNotIn("rented", three)
         self.assertNotIn("remote docker", three)
@@ -184,14 +178,14 @@ class PlanThreeRelease(unittest.TestCase):                                      
         for needle in ("`local-kvm`", "`remote-kvm`", "`mac-ssh`", "Namespace", "Scaleway Mac mini"):
             self.assertIn(needle, four, needle)
         six = rows["6"].lower()
-        for needle in ("remote docker", "scan server", "strix"):
+        for needle in ("remote docker host", "five pilots", "calibrated", "strix"):
             self.assertIn(needle, six, needle)
         self.assertNotIn("rented", six)                                              # rented machines are plan 4 (`lease.py`)
 
     def test_the_owners_decisions_are_in_the_readme(self):
         self.assertIn("no sqlmap", FLAT_README.lower())
         self.assertRegex(FLAT_README, r"SQL injection is confirmed by running ZAP or Nuclei again on the one URL")
-        self.assertRegex(FLAT_README, r"Strix waits for the pilots")
+        self.assertRegex(FLAT_README, r"Strix and the LLM surfaces of the target are not part of 1\.0\.0")
 
     def residual(self):
         return README.split("### Residual risks")[1].split("\n## ")[0]
@@ -391,8 +385,8 @@ class PlanFourRelease(unittest.TestCase):                                       
         self.assertRegex(README, r"(?m)^\| `NSC_TOKEN_FILE` \|")
         self.assertNotIn("nsc", provision.load_lock()["tools"])                                             # not pinned, so not in the lock
 
-    def test_the_converted_agents_table_names_this_version(self):
-        self.assertIn("(version 0.5.0, no errors)", FLAT_README)
+    def test_the_converted_agents_table_is_dated_by_the_conversion_run_that_made_it(self):     # the table is a record of one run, not a claim about the current version
+        self.assertIn("A conversion run on 2026-12-16 into a scratch folder showed the table below (version 0.5.0, no errors)", FLAT_README)
         self.assertNotIn("(version 0.4.0", FLAT_README)
 
     PROCESS_PINS = ["subagent-driven", "at most EUR 20", "right after its tests", "Macs for the iOS tests come from Namespace", "Deferred, with the cost if wrong",
@@ -497,15 +491,14 @@ class PlanFiveRelease(unittest.TestCase):                                       
 
     def test_the_status_says_what_plan_5_built_and_where_it_ran(self):
         flat = self.status()
-        self.assertIn("Pre-release 0.5.0, plan 5 of 6", flat)
-        for stale in ("Pre-release 0.4.0", "plan 4 of 6"):
+        for stale in ("Pre-release", "plan 4 of 6", "plan 5 of 6"):
             self.assertNotIn(stale, flat, stale)
-        for needle in ("Seven surface skills", "`mcp-qa`", "`cli-qa`", "`telegram-qa`", "the Inspector", "conformance suite", "`mcp-proxy`", "tui-test", "tmux", "bats", "Hypothesis", "Telethon",
+        for needle in ("Seven surface skills", "`mcp-qa`", "`cli-qa`", "`telegram-qa`", "the Inspector", "conformance suite", "`mcp-proxy`", "tui-test", "tmux", "bats", "Hypothesis",
                        "the relay", "FastMCP 4.2.9", "Go Cobra", "aiogram 3.34.0", "no open port", "seven things wrong", "two in the Telegram code"):
             self.assertIn(needle, flat, needle)
         self.assertIn("a Docker host with tool containers capped at 4 CPUs and 8 GB", flat)
         self.assertIn("are not rates over real projects", flat)
-        self.assertIn("Nothing ran against a real MCP server, command-line program or bot of a project", flat)
+        self.assertIn("At that point nothing had run against a real MCP server, command-line program or bot of a project; the pilots of plan 6 did", flat)
 
     def test_the_status_names_the_pending_checks_of_the_pf_31_table_and_never_calls_them_passed(self):
         flat = self.status()
@@ -515,8 +508,8 @@ class PlanFiveRelease(unittest.TestCase):                                       
         browser = [r for r in rows if r[1].startswith(("pending", "partly settled")) and ("browser" in r[2] or "a browser" in r[2] or "Chromium" in r[2])]
         self.assertTrue(credentials)                                                                    # the table says the test-DC class is parked ...
         self.assertTrue(browser)                                                                        # ... and the Mini App browser run
-        for needle in ("**Pending, and never reported as passed:**", "the Telegram test-DC class", "`TG_TEST_API_ID` and `TG_TEST_API_HASH`", "the Mini App browser run", "an http MCP server",
-                       "TypeScript MCP servers", "clap", "urfave", "grammY and Telegraf", "the 3.1 floor of tmux"):
+        for needle in ("**Pending, and never reported as passed:**", "other unverified checks of plan 5 (the Mini App browser run", "TypeScript MCP servers", "clap and urfave", "grammY and Telegraf",
+                       "the 3.1 floor of tmux", "the PF-31 tables of `LEARNINGS.md`"):
             self.assertIn(needle, flat, needle)
         self.assertNotRegex(flat, r"(?i)test-DC class (passed|ran)")
         for row in rows:                                                                                # an item that needs the owner's credentials is never plainly settled
@@ -526,8 +519,10 @@ class PlanFiveRelease(unittest.TestCase):                                       
     def test_the_readme_and_learnings_name_no_driver_the_reader_cannot_get(self):
         for name, text in (("README.md", README), ("LEARNINGS.md", LEARNINGS)):
             low = text.lower()
-            for word in ("add-on", "adapter", "another repository", "production-driver", "production driver"):
+            for word in ("another repository", "production-driver", "production driver"):
                 self.assertNotIn(word, low, (name, word))
+            for found in re.finditer(r"add-on|adapter", low):                                           # the 1.0.0 release names the maintainers' private add-on and adapter, and only as what the plugin does not carry
+                self.assertIn("private ", low[max(0, found.start() - 8):found.end()], (name, low[max(0, found.start() - 60):found.end() + 60]))
         row = [r for r in self.pf31_rows() if r[0].startswith("TG 11")]
         self.assertEqual(len(row), 1)                                                                   # one row per TG section 11 item stays
         self.assertIn("out of scope for the public plugin", row[0][2])
@@ -556,21 +551,21 @@ class PlanFiveRelease(unittest.TestCase):                                       
     def test_the_unproven_live_checks_are_named_in_the_what_works_bullets(self):
         works = README.split("What works now:")[1].split("**Where it ran live.**")[0]
         flat = " ".join(works.split())
-        self.assertIn("an http target has not yet run live: it needs the plugin's publisher to open a port", flat)
+        self.assertIn("an http target ran in the pilots, inside a remote session on a leased Docker host", flat)
         self.assertIn("the plugin's own test-DC accounts layer is parked, see the pending list below", flat)
         self.assertIn("a React Native app without Expo is unproven", FLAT_README)
 
-    def test_the_plan_table_moves_the_llm_surfaces_to_plan_6(self):
+    def test_the_plan_table_keeps_the_llm_surfaces_out_of_plan_5_and_names_them_as_not_part_of_1_0_0(self):
         rows = {r.split("|")[1].strip(): r.split("|")[2].strip() for r in README.split("What arrives with which plan:")[1].split("\n\n")[1].splitlines()
                 if r.startswith("| ") and r.split("|")[1].strip().isdigit()}
         five = rows["5"]
-        self.assertTrue(five.startswith("Done in this version"))
+        self.assertTrue(five.startswith("Done in 0.5.0"))
         for needle in ("MCP servers", "command-line", "terminal", "Telegram", "relay"):
             self.assertIn(needle, five, needle)
         for needle in ("LLM", "garak", "PyRIT", "promptfoo"):
             self.assertNotIn(needle, five, needle)
         six = rows["6"]
-        for needle in ("the LLM surfaces of the target (garak, PyRIT, promptfoo)", "remote Docker host", "scan server", "Strix"):
+        for needle in ("Not part of 1.0.0: the LLM surfaces of the target (garak, PyRIT, promptfoo)", "remote Docker host", "five pilots", "Strix"):      # the LLM surfaces left plan 6 and the release
             self.assertIn(needle, six, needle)
 
     def test_the_surfaces_table_has_the_mcp_cli_and_telegram_rows(self):
@@ -586,19 +581,6 @@ class PlanFiveRelease(unittest.TestCase):                                       
                                ("`telegram-qa`", ("offline", "`~~tg-user`", "relay", "initData", "Mini App", "Telethon", "aiogram"))):
             for needle in needles:
                 self.assertIn(needle, rows[skill], (skill, needle))
-
-    def test_descriptions_are_equal_and_say_what_exists(self):
-        market = next(p for p in json.loads((REPO / ".claude-plugin/marketplace.json").read_text())["plugins"] if p["name"] == "stack-deep-qa")
-        manifest = json.loads((PLUGIN / ".claude-plugin/plugin.json").read_text())
-        self.assertEqual(market["description"], manifest["description"])
-        text = manifest["description"]
-        for needle in ("web", "Android", "API", "iOS", "simulator when a Mac is available, static otherwise", "MCP servers", "command-line", "terminal", "Telegram bots",
-                       "Telegram test environment", "The LLM surfaces of the target wait for plan 6"):
-            self.assertIn(needle, text, needle)
-        for stale in ("wait for plan 5", "MCP servers, CLIs and Telegram bots wait", "any application: web, Android, iOS, APIs, MCP servers"):
-            self.assertNotIn(stale, text, stale)
-        self.assertLessEqual(len(text), 1024)                                                           # the converter's description limit
-        self.assertEqual(market["version"], manifest["version"])
 
     def test_every_lock_entry_has_a_readme_row_with_its_licence_and_an_upstream_or_a_checklist_line(self):
         checklist = self.checklist().lower()
@@ -618,7 +600,7 @@ class PlanFiveRelease(unittest.TestCase):                                       
             self.assertEqual(lock[tool]["upstream"], {"kind": "npm", "id": package, "pinned": lock[tool]["version"]}, tool)
 
     def test_the_upstream_sources_were_reviewed_on_the_release_day(self):
-        self.assertIn("reviewed = 2026-12-16", TOML)
+        self.assertIn("reviewed = 2026-12-25", TOML)
         for source in ("@modelcontextprotocol/inspector", "mcp-proxy", "microsoft/tui-test", "bats-core/bats-core", "bats-core/bats-support", "bats-core/bats-assert", "@tma.js/sdk",
                        "@tma.js/init-data-node"):
             self.assertIn('id = "%s"' % source, TOML, source)
@@ -769,3 +751,170 @@ class PlanSixCalibration(unittest.TestCase):                                    
 
     def test_the_section_names_no_pilot(self):
         self.assertNotRegex(self.SECTION, r"\bP[1-5]\b")
+
+
+class PlanSixRelease(unittest.TestCase):                                        # plan 6, task 17: the release prep for 1.0.0
+    COPYLEFT = re.compile(r"(?<![A-Za-z])(?:AGPL|GPL|LGPL|SSPL|BUSL|FSL)")      # a licence that names one of these runs only outside the tree
+    SHA256 = re.compile(r"[0-9a-f]{64}")
+    OUTSIDE = "separate process or container"
+    GATES = ("Findings with evidence", "A clean audit per pilot", "The generated tests without an LLM", "iOS live", "No lease left")
+    GATES_HEADING = "## 2026-12-25 — the release gates of the spec, recorded"
+    FIX_HEADING = "## 2026-12-25 — plan 6 fix lanes: what the pilots changed"
+    MARKERS = ("__GATEFIX__", "__L2__")                                         # two evidence lines the controller sends by message: kept as written until they arrive
+
+    def manifest(self):
+        return json.loads((PLUGIN / ".claude-plugin/plugin.json").read_text(encoding="utf-8"))
+
+    def market(self):
+        return next(p for p in json.loads((REPO / ".claude-plugin/marketplace.json").read_text(encoding="utf-8"))["plugins"] if p["name"] == "stack-deep-qa")
+
+    def test_versions_agree_on_1_0_0(self):
+        self.assertEqual({self.manifest()["version"], self.market()["version"], report.TOOL_VERSION}, {"1.0.0"})
+        self.assertEqual(re.findall(r"(?m)^Release (\d+\.\d+\.\d+)", README.split("## Status")[1]), ["1.0.0"])    # the status line says the same version
+
+    def test_descriptions_say_what_exists_and_no_plan_is_pending(self):
+        manifest, market = self.manifest(), self.market()
+        self.assertEqual(market["description"], manifest["description"])
+        text = manifest["description"]
+        for needle in ("web", "Android", "APIs", "security", "iOS", "simulator when a Mac is available, static otherwise", "MCP servers", "command-line", "terminal", "Telegram bots",
+                       "offline layers", "stdlib guard", "plain regression tests", "remote session on a leased Docker host"):
+            self.assertIn(needle, text, needle)
+        for pending in ("planned", "pending", "coming", "wait for", "waits for", "will ", "later", "not yet"):
+            self.assertNotIn(pending, text.lower(), pending)
+        self.assertNotRegex(text, r"(?i)\bplan \d")
+        self.assertNotIn("test environment", text)                                                         # live Telegram is not promised
+        self.assertLessEqual(len(text), 1024)                                                              # the converter's description limit
+
+    def licence_rows(self):
+        table = README.split("### Pinned tools and licences")[1].split("\nCopyleft and source-available licences")[0]
+        rows = {}
+        for line in table.splitlines():
+            cells = [c.strip() for c in line.strip().strip("|").split("|")]
+            found = re.match(r"^`([a-z0-9-]+)`", cells[0]) if line.startswith("| `") and len(cells) >= 4 else None
+            if found:
+                rows[found.group(1)] = cells
+        return rows
+
+    def runs_outside_the_tree(self, name, entry):
+        """True when a pin is fetched at run time and checked: an image by digest, a release archive by sha256, a Python tool by hash-pinned requirements."""
+        source = entry["source"]
+        if source == "docker":
+            return bool(entry.get("image")) and bool(re.fullmatch(r"sha256:" + self.SHA256.pattern, entry.get("digest", "")))
+        if source == "release":
+            assets = entry.get("assets") or {}
+            return bool(assets) and all(str(a.get("url", "")).startswith("https://") and self.SHA256.fullmatch(str(a.get("sha256", ""))) for a in assets.values())
+        if source == "pypi":
+            requirements = (PLUGIN / "skills/deep-qa" / entry["requirements"]).read_text(encoding="utf-8")
+            stanzas = re.split(r"(?m)^(?=\S)", requirements)
+            stanzas = [x for x in stanzas if x.strip() and not x.lstrip().startswith("#")]
+            return bool(stanzas) and all("--hash=sha256:" in x for x in stanzas)
+        return False
+
+    def test_the_run_time_download_rule_judges_a_planted_pin(self):                                       # the rule is a real check: it refuses what is not a checked download
+        good = {"source": "docker", "image": "ghcr.io/example/tool", "digest": "sha256:" + "a" * 64}
+        self.assertTrue(self.runs_outside_the_tree("x", good))
+        self.assertFalse(self.runs_outside_the_tree("x", dict(good, digest="sha256:abc")))
+        self.assertFalse(self.runs_outside_the_tree("x", {"source": "npm", "license": "GPL-3.0"}))
+        self.assertFalse(self.runs_outside_the_tree("x", {"source": "release", "assets": {"linux": {"url": "http://example.test/x", "sha256": "b" * 64}}}))
+        self.assertFalse(self.runs_outside_the_tree("x", {"source": "release", "assets": {"linux": {"url": "https://example.test/x", "sha256": "short"}}}))
+        for licence in ("AGPL-3.0", "GPL-2.0-or-later", "LGPL-2.1", "GPL-2.0 with Classpath Exception", "SSPL-1.0", "BUSL-1.1", "FSL-1.1-MIT"):
+            self.assertRegex(licence, self.COPYLEFT, licence)
+        for licence in ("MIT", "Apache-2.0, MPL-2.0", "DFSG-free (mixed licences)", "Android SDK License Agreement", "BSD-3-Clause", "0BSD", "CC0-1.0", "PSF-2.0"):
+            self.assertNotRegex(licence, self.COPYLEFT, licence)
+
+    def test_every_pin_has_a_licence_row_and_copyleft_pins_run_only_outside_the_tree(self):
+        lock = provision.load_lock()["tools"]
+        rows = self.licence_rows()
+        self.assertEqual(sorted(set(lock) - set(rows)), [], "a pin without a row of the licence table")
+        self.assertEqual(sorted(set(rows) - set(lock)), [], "a row of the licence table without a pin")
+        copyleft = []
+        for name, entry in lock.items():
+            self.assertEqual(rows[name][2], entry["license"], name)                                       # the row spells the licence as the lock does
+            if self.COPYLEFT.search(entry["license"]):
+                copyleft.append(name)
+                self.assertTrue(self.runs_outside_the_tree(name, entry), name)                            # a checked run-time download
+                self.assertIn(self.OUTSIDE, " ".join(rows[name]), name)                                   # and the row says so
+        self.assertEqual(sorted(copyleft), sorted(["mobsf", "mobsfscan", "opengrep", "squid", "temurin-jdk", "trufflehog"]))   # a new copyleft pin is a decision: name it here
+        self.assertIn("Copyleft and source-available licences (AGPL, GPL, LGPL, SSPL, BUSL, FSL) are allowed only as a separate process or container downloaded at run time, "
+                      "never in the tree and never in the mirrors.", FLAT_README)
+
+    def test_the_tree_holds_no_binary_and_no_vendored_copyleft_source(self):
+        magics = (b"\x7fELF", b"MZ", b"PK\x03\x04", b"\x1f\x8b", b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"!<arch>")
+        texts = [re.compile(p) for p in (r"GNU (Affero |Lesser |Library )?General Public License", r"Server Side Public License", r"Business Source License", r"Functional Source License")]
+        seen = 0
+        for path in sorted(PLUGIN.rglob("*")):
+            relative = path.relative_to(PLUGIN)
+            if not path.is_file() or "__pycache__" in relative.parts or relative.as_posix() == "tests/test_release.py":    # this file spells the licence names it looks for
+                continue
+            seen += 1
+            self.assertFalse({"vendor", "node_modules", "third_party", "site-packages", ".venv"} & set(relative.parts), str(relative))
+            head = path.read_bytes()[:8192]
+            self.assertFalse(any(head.startswith(m) for m in magics) or b"\0" in head, "binary file: %s" % relative)
+            text = head.decode("utf-8", "replace")
+            for pattern in texts:
+                self.assertIsNone(pattern.search(text), "copyleft licence text in %s" % relative)
+            if relative.parts[:3] == ("skills", "deep-qa", "assets") and relative.parts[3] in ("npm", "pypi"):
+                self.assertTrue(path.name in ("package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", ".npmrc") or path.suffix == ".txt", str(relative))   # lockfiles and requirements only
+        self.assertGreater(seen, 500)                                                                      # the walk read the tree
+
+    def section(self, heading):
+        self.assertEqual(LEARNINGS.count(heading), 1, heading)
+        return LEARNINGS.split(heading)[1].split("\n## ")[0]
+
+    def test_the_release_gates_of_spec_12_are_recorded(self):
+        gates = self.section(self.GATES_HEADING)
+        facts = {"Findings with evidence": ("15 new findings", "43", "20", "37", "48", "evidence", "owner's folder"),
+                 "A clean audit per pilot": ("`pilot.py audit`", "12 runs", "five pilots", "clean", "1,091 entries"),
+                 "The generated tests without an LLM": ("no LLM", "156 of 156", "94 of 96", "134 Hurl files", "22 Playwright specs", "fresh rented Docker host"),
+                 "iOS live": ("rented Apple-silicon Mac", "Xcode", "5 of 6 flows", "simulator"),
+                 "No lease left": ("deletion timer", "`lease.py sweep`", "no machine", "none unvouched, lost or unproven")}
+        self.assertEqual(re.findall(r"(?m)^### (.+)$", gates)[:5], list(self.GATES))                       # one subsection per gate, in the spec's order
+        for gate in self.GATES:
+            body = gates.split("### " + gate + "\n")[1].split("\n### ")[0]
+            lines = [l for l in body.splitlines() if l.startswith("- ")]
+            self.assertGreaterEqual(len(lines), 1, gate)
+            for needle in facts[gate]:
+                self.assertIn(needle, " ".join(body.split()), (gate, needle))
+        for marker in self.MARKERS:                                                                         # the two lines that arrive by message are kept as written or replaced, never half-edited
+            self.assertLessEqual(gates.count(marker), 1, marker)
+        for heading in ("L2 (advisory)", "CI"):
+            self.assertIn("### " + heading + "\n", gates)
+        self.assertNotRegex(gates, r"(?i)\b(production|prod)[ -]?(secret|token)")
+
+    def test_the_learnings_end_with_the_pilot_records_the_fix_lane_section_and_the_gates_in_that_order(self):
+        order = [LEARNINGS.index(h) for h in ("## 2026-12-25 — calibration of the start limits on five pilots", "## 2026-12-25 — pilot P2:", "## 2026-12-25 — pilot P3:", "## 2026-12-25 — pilot P4:",
+                                             "## 2026-12-25 — pilot P5:", self.FIX_HEADING, self.GATES_HEADING)]
+        self.assertEqual(order, sorted(order))
+        self.assertEqual(len(re.findall(r"(?m)^## ", LEARNINGS[order[0]:])), 7)                              # nothing else sits between them, and the gates are last
+        self.assertIn("## 2026-12-22 — pilot P1:", LEARNINGS)                                              # P1's record was already there
+
+    def test_the_fix_lane_section_says_what_a_user_sees_per_surface_and_names_no_pilot(self):
+        text = self.section(self.FIX_HEADING)
+        flat = " ".join(text.split())
+        for part in ("Guard and hook", "Remote session and leases", "Provisioning and the sandbox", "Web", "API", "Security", "Mobile", "MCP", "CLI", "Telegram", "Findings and the report", "Codify"):
+            self.assertRegex(text, r"(?m)^- \*\*%s[^*]*\*\*" % re.escape(part), part)
+        for needle in ("`playwright.deep-qa.config.ts`", "`deep-qa/RUNNING.md`", "a file that holds a real secret is left out and listed", "`--mcp-server`", "`module:function()`",
+                       "`--no-build`", "sandbox.py logs --service", "restart --service", "`findings.py update`", "--signing adhoc", "--exclude-operation"):
+            self.assertIn(needle, flat, needle)
+        self.assertNotRegex(text, r"\bP[1-5]\b")
+        self.assertNotRegex(text, r"(?i)https?://|\b\d{1,3}(\.\d{1,3}){3}\b")                              # no host, no address
+
+    def test_the_readme_pending_list_is_the_follow_ups_that_stay_open_one_line_each(self):
+        status = README.split("## Status")[1].split("## The surfaces")[0]
+        block = status.split("**Pending, and never reported as passed:**")[1].split("\n\n", 2)
+        items = [l for l in block[1].splitlines() if l.startswith("- ")]
+        self.assertEqual(len(items), 7, items)
+        for item, needle in zip(items, ("real Telegram user", "ZAP", "one base URL per run", "rate limit (HTTP 429)", "on a fresh stack", "has no CI", "L2 behaviour checks")):
+            self.assertIn(needle, item)
+            self.assertNotIn("\n", item)
+        self.assertNotRegex(" ".join(items).lower(), r"\bp[1-5]\b|pilot [a-z]")                            # generic words only
+
+    def test_the_status_says_release_1_0_0_and_what_it_rests_on(self):
+        status = " ".join(README.split("## Status")[1].split("## The surfaces")[0].split())
+        for needle in ("Release 1.0.0", "all six plans are built", "five pilots ran on real projects on rented machines", "the release gates of the spec are recorded in `LEARNINGS.md`",
+                       "its offline layers", "private adapter", "the live layer is not released"):
+            self.assertIn(needle, status, needle)
+        self.assertNotIn("Not in the catalogue", status)
+        self.assertNotIn("not to be merged", status.lower())
+        for risk in ("runs on a machine you rent", "deleted by its own deadline timer", "generated tests need the run's variables"):
+            self.assertIn(risk, " ".join(README.split("### Residual risks")[1].split("\n## ")[0].split()), risk)
