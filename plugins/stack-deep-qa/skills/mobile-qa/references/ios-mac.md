@@ -107,6 +107,10 @@ fails the `package manager` row of the preflight with the `provision.py install 
   one `.xcworkspace` of the folder (`Pods.xcworkspace` never counts), the scheme is its name unless `--scheme` says otherwise. Each step runs under `env -i` with an allow-listed environment
   (`CI=1`, `EXPO_NO_TELEMETRY=1`, `DO_NOT_TRACK=1`, `COCOAPODS_DISABLE_STATS=true`, a UTF-8 locale); no `SCW_*` and no `DEEP_QA_*` reach it. macOS has no `timeout`: the limit is `perl`'s alarm
   (the install step 20 minutes, the prebuild 10, `pod install` 30, `xcodebuild` and Flutter 60), and a step that ran its whole limit also has what it started stopped by the folder's exact name; exit 124.
+- **`--signing none|adhoc`** (`build-ios-simulator`, default `none`: the argv above, unchanged). `none` builds unsigned, and a simulator app that uses the Keychain (an Expo app with a secure-store module is one) then shows an error screen at launch and
+  never boots: the simulator log of the app holds `SecItem ... -34018` (a missing keychain entitlement). Repeat the build with `--signing adhoc`: the one word `CODE_SIGNING_ALLOWED=NO` becomes `CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM= PROVISIONING_PROFILE_SPECIFIER=`
+  (ad hoc: identity `-`, manual style, no team, no profile). The entitlements of such a build are in the `__TEXT,__entitlements` section of the binary (`otool -s __TEXT __entitlements <binary>` on the Mac); `codesign -d --entitlements -`
+  prints an empty dictionary for it. `ios-build.json` records `"signing"` (`none` or `adhoc`). Flutter signs its own simulator build, so `--signing adhoc` with a Flutter project exits 2 and runs no step.
 - The `.app` is found by glob under `Build/Products/Release-iphonesimulator/` (Debug for a native project; Flutter: `build/ios/iphonesimulator/`) and must be exactly one. Its `CFBundleIdentifier` is read with `plutil` on the Mac and
   again with `plistlib` on the fetched `.ipa`: it must equal the scope's iOS app, or the command exits 4 and writes nothing.
 - `runs/<run>/mobile/app.ipa` is the `.app` zipped as `Payload/<App>.app` (for MobSF), compared by sha256 with the Mac's own `shasum` (a mismatch is exit 5); `ios-build.json` records the bundle id,
@@ -139,7 +143,7 @@ python3 skills/mobile-qa/scripts/mobsec_cmd.py mobsfscan --run "$RUN"
 python3 skills/mobile-qa/scripts/mobsec_cmd.py mobsf --run "$RUN" --ipa .deep-qa/runs/$RUN/mobile/app.ipa
 ```
 
-- `mobsfscan` reads the project's source (Swift, Objective-C, the Info.plist) and needs no Mac. `mobsf --ipa FILE` takes an `.ipa`: it must hold exactly one `Payload/<App>.app/Info.plist` (read, never
+- `mobsfscan` reads the project's source (Swift, Objective-C, the Info.plist) and needs no Mac. It runs on the agent's machine, not on the rented Mac: install it there (`provision.py install --tool mobsfscan`); it is not in the Mac's tool list (`lease.py prepare --surface ios` installs the JDK, Maestro and the package managers only). `mobsf --ipa FILE` takes an `.ipa`: it must hold exactly one `Payload/<App>.app/Info.plist` (read, never
   unpacked) and, when the scope names an iOS app, be that app (exit 4 otherwise). MobSF's static analysis of an `.ipa` runs on Linux in the offline container; whether it accepts a simulator build is
   UNVERIFIED.
 
@@ -176,6 +180,7 @@ Said plainly, because a run that skips them must say so in its report and not ca
   api surface only through a spec, never through a capture.
 - **A custom-scheme deep link is refused in an iOS flow.** The app model has no iOS manifest (no Info.plist is imported), so no scheme can be judged against it.
 - **Expo and React Native simulator builds are Release.** A Debug build asks a Metro server that the Mac does not have and shows "No script URL provided".
+- **A simulator app that uses the Keychain needs `--signing adhoc`.** The default build is unsigned, so the app shows an error screen and the simulator log holds `SecItem ... -34018`; see "The app".
 - A Scaleway Mac mini has not run live yet (no stock on 2026-12-12); the Namespace path has.
 
 ## The first live session, 2026-12-12

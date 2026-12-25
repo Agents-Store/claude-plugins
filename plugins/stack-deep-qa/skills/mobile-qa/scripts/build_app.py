@@ -31,11 +31,11 @@ allow-list (`build_env`); the plugin's own secrets never reach it.
   compares its sha256 with the lease's own `sha256sum` (a mismatch is exit 5). Every ssh command line comes from `kvm.Host`, and the host,
   address and login of the lease never reach an output: whatever text comes back from it is masked by value first (`mask_lease`).
 
-- `build-ios-simulator --run R [--where mac|mac:LEASE_ID] [--scheme NAME]` builds on the Mac of the run's iOS device (`mac-ssh`), else on the one in `DEEP_QA_MAC_SSH` or a Mac lease; Xcode needs a Mac and
+- `build-ios-simulator --run R [--where mac|mac:LEASE_ID] [--scheme NAME] [--signing none|adhoc]` builds on the Mac of the run's iOS device (`mac-ssh`), else on the one in `DEEP_QA_MAC_SSH` or a Mac lease; Xcode needs a Mac and
   nothing is built here. `git archive HEAD | ssh mac tar -x` puts the tracked files only into `deepqa-build-<run>` under the login's home (`.deep-qa` is removed from it first), the steps run
   there (`expo`: the same install, the project's own `expo prebuild --platform ios --no-install`, `pod install`; `react-native`: the install, `pod install`; `flutter`:
   `flutter --suppress-analytics build ios --simulator`; a native project: `pod install` when it has a Podfile), then `xcodebuild -workspace W -scheme S -configuration Debug|Release -sdk iphonesimulator
-  -derivedDataPath D CODE_SIGNING_ALLOWED=NO`. The `.app` is found by glob under `Build/Products/<configuration>-iphonesimulator/` and must be exactly one; its `CFBundleIdentifier` (`plutil` on the Mac, then
+  -derivedDataPath D CODE_SIGNING_ALLOWED=NO` (`--signing adhoc` swaps that one word for the five ad hoc signing words, for an app that uses the Keychain; Flutter signs its own build and refuses the option). The `.app` is found by glob under `Build/Products/<configuration>-iphonesimulator/` and must be exactly one; its `CFBundleIdentifier` (`plutil` on the Mac, then
   `plistlib` on the fetched file) must be the scope's iOS app, or the command exits 4 and writes nothing. `runs/<run>/mobile/app.ipa` (the `.app` zipped as `Payload/<App>.app`, for MobSF; sha256
   compared with the Mac's own `shasum`) and `ios-build.json` are written only then; the `.app` itself stays on the Mac in `deepqa-ios-<run>` for `maestro_cmd.py install`.
 
@@ -1789,6 +1789,8 @@ IOS_SCHEMA = "deep-qa/ios-build@1"
 IOS_RESULT_FILE = "ios-build.json"
 IPA_FILE = "app.ipa"
 IOS_TIMEOUTS = {"install": 1200.0, "expo prebuild": 600.0, "pod install": 1800.0, "xcodebuild": 3600.0, "flutter build ios": 3600.0}
+IOS_SIGNING = ("none", "adhoc")                                   # `--signing`: `none` builds unsigned (`CODE_SIGNING_ALLOWED=NO`, the default), `adhoc` signs with identity `-`, which a simulator app that uses the Keychain needs
+IOS_ADHOC_SIGNING = ("CODE_SIGNING_ALLOWED=YES", "CODE_SIGN_IDENTITY=-", "CODE_SIGN_STYLE=Manual", "DEVELOPMENT_TEAM=", "PROVISIONING_PROFILE_SPECIFIER=")   # ad hoc: no identity, no team, no profile
 IOS_DERIVED = "deepqa-derived"                                   # `-derivedDataPath`, relative to the folder `xcodebuild` runs in
 JS_FRAMEWORKS = ("expo", "react-native")                                      # their Debug build loads its JavaScript from a Metro server: a simulator on a Mac that has none shows a red "No script URL provided" screen (live run of 2026-12-12)
 FLUTTER_PRODUCTS = "build/ios/iphonesimulator"
@@ -1872,12 +1874,12 @@ def ios_products(configuration: str) -> str:
     return "%s/Build/Products/%s-iphonesimulator" % (IOS_DERIVED, configuration)
 
 
-def xcodebuild_step(project: Project, entry: str, scheme: str, build_vars: Sequence[Tuple[str, str]] = ()) -> Step:
+def xcodebuild_step(project: Project, entry: str, scheme: str, build_vars: Sequence[Tuple[str, str]] = (), signing: str = "none") -> Step:
     """`xcodebuild -workspace|-project ENTRY -scheme S -configuration C -sdk iphonesimulator -derivedDataPath D CODE_SIGNING_ALLOWED=NO`, in the folder of the Xcode project (`C` from `ios_configuration`);
-    `build_vars` are in its environment (its bundling phase reads them)."""
+    `build_vars` are in its environment (its bundling phase reads them). `signing` `adhoc` (`--signing adhoc`) replaces the one word `CODE_SIGNING_ALLOWED=NO` with `IOS_ADHOC_SIGNING`."""
     flag = "-workspace" if entry.endswith(".xcworkspace") else "-project"
     folder = project.rel if project.framework == "native" else _join(project.rel, "ios")
-    argv = ("xcodebuild", flag, entry, "-scheme", scheme, "-configuration", ios_configuration(project.framework), "-sdk", "iphonesimulator", "-derivedDataPath", IOS_DERIVED, "CODE_SIGNING_ALLOWED=NO")
+    argv = ("xcodebuild", flag, entry, "-scheme", scheme, "-configuration", ios_configuration(project.framework), "-sdk", "iphonesimulator", "-derivedDataPath", IOS_DERIVED) + (IOS_ADHOC_SIGNING if signing == "adhoc" else ("CODE_SIGNING_ALLOWED=NO",))
     return Step("xcodebuild", argv, folder, IOS_TIMEOUTS["xcodebuild"], tuple(build_vars))
 
 
@@ -2096,7 +2098,7 @@ def run_step(ctx: Context, machine: MacMachine, step: Step) -> None:
         raise step_failure(step, code, clean_tail(tail), ctx.root, CLOCK() - started)
 
 
-def build_on_mac(ctx: Context, machine: MacMachine, project: Project, scheme: Optional[str], work: Path) -> Tuple[Path, str, str, Optional[str]]:
+def build_on_mac(ctx: Context, machine: MacMachine, project: Project, scheme: Optional[str], work: Path, signing: str = "none") -> Tuple[Path, str, str, Optional[str]]:
     """Ship `git archive HEAD`, run the steps, find the one `.app`, check its bundle id on the Mac, keep it there and zip it. `(the fetched .ipa, the .app's place on the Mac, its sha256, Flutter's version)`."""
     machine.ship(ctx.root)
     machine.use_manager(ctx.manager)
@@ -2110,7 +2112,7 @@ def build_on_mac(ctx: Context, machine: MacMachine, project: Project, scheme: Op
         name = scheme if scheme is not None else entry.rsplit(".", 1)[0]
         if _SCHEME_RE.fullmatch(name) is None:
             raise Stop(2, "--scheme is a plain name")
-        build = xcodebuild_step(project, entry, name, ctx.build_vars)
+        build = xcodebuild_step(project, entry, name, ctx.build_vars, signing)
         run_step(ctx, machine, build)
         products = _join(build.cwd, ios_products(ios_configuration(project.framework)))
     app = one_app(machine.app_names(products))
@@ -2144,6 +2146,8 @@ def finish_ios(ctx: Context, run_dir: Path, source: Path, info: Mapping[str, Any
             result["flutter_version"] = info["flutter_version"]
         if info.get("build_vars"):
             result["build_vars"] = list(info["build_vars"])          # the names of the `--build-var` options, never their values
+        if info.get("signing"):
+            result["signing"] = info["signing"]                      # `none` or `adhoc`: how the xcodebuild step signed the simulator app (absent for Flutter, which signs its own)
         os.replace(str(temp), str(run_dir / FOLDER / IPA_FILE))
         write_json_atomic(run_dir / FOLDER / IOS_RESULT_FILE, result)
     finally:
@@ -2168,6 +2172,7 @@ def cmd_build_ios(args: argparse.Namespace, root: Path, environ: Mapping[str, st
     if scheme is not None and _SCHEME_RE.fullmatch(scheme) is None:
         raise Stop(2, "--scheme is a plain name of letters, digits, space, '.', '_', '+' and '-'")
     build_vars = parse_build_vars(args.build_var, root, bundle)
+    signing = args.signing
     lock = cmdkit.lock_or_stop()
     host, config = ios_host(root, args.run, lease_id, environ, run_dir / "device")
     record = lease.get_record(root, lease_id, need_server=True) if lease_id is not None else {}
@@ -2192,15 +2197,18 @@ def cmd_build_ios(args: argparse.Namespace, root: Path, environ: Mapping[str, st
             sys.stderr.write(render(rows))
             return 4
         need_js_for_build_vars(ctx, project)
+        if signing != "none" and project.framework == "flutter":
+            raise Stop(2, "--signing applies to xcodebuild builds; Flutter signs its own simulator build")
         for row in rows:
             if row.status == "WARN":
                 ctx.warn("%s: %s" % (row.name, row.detail))
                 cmdkit.warn("warning: %s: %s" % (row.name, row.detail))
         dirty = is_dirty(ctx)
         with scratch(environ) as work:
-            source, place, _sha, version = build_on_mac(ctx, machine, project, scheme, work)
+            source, place, _sha, version = build_on_mac(ctx, machine, project, scheme, work, signing)
             return finish_ios(ctx, run_dir, source, {"framework": project.framework, "where": "mac" if lease_id is None else "mac:" + lease_id, "dirty": dirty, "app_on_mac": place,
-                                                     "flutter_version": version, "build_vars": sorted(name for name, _value in build_vars), **manager_record(ctx.manager)})
+                                                     "flutter_version": version, "build_vars": sorted(name for name, _value in build_vars),
+                                                     **({"signing": signing} if project.framework != "flutter" else {}), **manager_record(ctx.manager)})
     finally:
         if machine.shipped:
             machine.remove()
@@ -2301,6 +2309,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--where", help="mac (default: the Mac of this run's iOS device, else DEEP_QA_MAC_SSH) or mac:LEASE_ID, a Mac lease of this run")
     p.add_argument("--scheme", metavar="NAME", help="the Xcode scheme (default: the name of the workspace)")
     p.add_argument("--build-var", action="append", metavar="NAME=VALUE", help=BUILD_VAR_HELP)
+    p.add_argument("--signing", choices=IOS_SIGNING, default="none", help="none (default): an unsigned simulator build; adhoc: sign it ad hoc (identity -), for an app that uses the Keychain (xcodebuild builds only, not Flutter)")
     return parser
 
 

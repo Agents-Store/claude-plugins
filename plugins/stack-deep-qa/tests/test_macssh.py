@@ -108,6 +108,13 @@ def unwrap(remote):
 LOCKFILE_NAMES = ("package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock")
 
 
+def unwrap_step_words(script):
+    """The words of the build command of a step script of the fake Mac (the part after `env -i HOME=... PATH=... NAME=VALUE ...`), from `xcodebuild` on."""
+    line = [part for part in script.splitlines() if "env -i" in part][0]
+    words = shlex.split(line)
+    return words[words.index("xcodebuild"):words.index(">")]                 # the redirections of the log follow the command
+
+
 class Mac:
     """Every seam of the Mac in one place, recording what happened in one ordered `timeline`; `proc` is a stand-in for `/proc`."""
 
@@ -991,6 +998,34 @@ class IosBuild(Base):
         self.assertNotIn("Pods.xcworkspace", xcodebuild)
         self.assertIn("deepqa-build-%s" % self.run_id, xcodebuild)
         self.assertEqual(xcodebuild.split("cd \"$D\"/")[1].split(" ")[0], "ios")                               # in the ios folder of the copy
+
+    def test_the_ios_signing_option_changes_only_the_signing_words_of_the_xcodebuild_argv(self):              # plan 6 pilot gap g21: a Keychain app needs a signed simulator build
+        adhoc = ("CODE_SIGNING_ALLOWED=YES", "CODE_SIGN_IDENTITY=-", "CODE_SIGN_STYLE=Manual", "DEVELOPMENT_TEAM=", "PROVISIONING_PROFILE_SPECIFIER=")
+        out, _err = self.build()
+        plain = unwrap_step_words(self.steps()[3])
+        self.assertEqual(plain[-1], "CODE_SIGNING_ALLOWED=NO")
+        self.assertFalse([w for w in plain if w.startswith("CODE_SIGN_IDENTITY")])
+        self.assertEqual(json.loads(out)["signing"], "none")
+        self.mac.stdin_of.clear()
+        out, _err = self.build("--signing", "none")
+        self.assertEqual(unwrap_step_words(self.steps()[3]), plain)                                          # `none` is the default, word for word
+        self.mac.stdin_of.clear()
+        out, _err = self.build("--signing", "adhoc")
+        signed = unwrap_step_words(self.steps()[3])
+        self.assertNotIn("CODE_SIGNING_ALLOWED=NO", signed)
+        self.assertEqual(signed[-len(adhoc):], list(adhoc))
+        self.assertEqual(signed[:len(plain) - 1], plain[:-1])                                                # every other word is the same
+        self.assertEqual(json.loads(out)["signing"], "adhoc")
+        self.assertEqual(json.loads((self.run_dir / "mobile" / build_app.IOS_RESULT_FILE).read_text())["signing"], "adhoc")
+        self.mac.stdin_of.clear()
+        self.mac.timeline.clear()
+        common.write_json_atomic(self.root / ".deep-qa/cache/surfaces.json", {"surfaces": [{"surface": "ios", "framework": "flutter", "path": "apps/shop", "ids": {"ios": BUNDLE}}]})
+        self.mac.facts = "xcode=1\nnode=1\npod=1\nflutter=1\nfree_kb=%d\n" % (50 * 1024 ** 2)
+        _out, err = self.build("--signing", "adhoc", expect=2)
+        self.assertIn("--signing applies to xcodebuild builds; Flutter signs its own simulator build", err)
+        self.assertEqual(self.steps(), [])                                                                   # nothing ran on the Mac
+        self.assertEqual([e for e in self.mac.timeline if e[0] == "pipe"], [])
+        self.build("--signing", "none")                                                                      # the default value is no error for Flutter
 
     def use_lockfile(self, name, text):
         self.mac.committed_locks = {name: text}
