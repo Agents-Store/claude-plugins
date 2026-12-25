@@ -223,7 +223,9 @@ def scope_parse(match: str) -> Optional[Parsed]:
         return None   # cannot happen for a validated match; fail closed anyway
 
 
-def target_matches(t: Target, p: Parsed) -> bool:
+def target_matches(t: Target, p: Parsed, surface: Optional[str] = None) -> bool:
+    """Whether the scope target `t` covers the parsed target `p`. `surface` (`android` or `ios`) picks the `app` target of that platform: an app
+    target with another platform does not match, one with no platform matches both; any other surface, or none, changes nothing."""
     if t.kind == "url":
         s = scope_parse(t.match)
         if s is None or not same_origin(s, p):
@@ -250,6 +252,8 @@ def target_matches(t: Target, p: Parsed) -> bool:
         return False
     if t.kind == "bot":
         return p.value.lower() == t.match.lower()
+    if t.kind == "app" and surface in APP_PLATFORMS and t.platform is not None and t.platform != surface:
+        return False
     return p.value == t.match
 
 

@@ -163,10 +163,10 @@ class ScopeState(NamedTuple):
     errors: List[str]
 
 
-def load_state(root: Path) -> ScopeState:
-    """The scope of the project: any error in the file, even one dropped target, makes it invalid."""
+def load_state(root: Path, file: Optional[Path] = None) -> ScopeState:
+    """The scope of the project (`file`, when given, is read in place of `scope.yml`, for `scope validate --file`): any error in the file, even one dropped target, makes it invalid."""
     try:
-        found = load_scope(paths.scope_file(root), os.environ, root)
+        found = load_scope(paths.scope_file(root) if file is None else file, os.environ, root)
     except (ScopeError, RecursionError) as exc:
         return ScopeState(None, "invalid", [str(exc) or type(exc).__name__])
     if found is None:
@@ -195,12 +195,13 @@ class Judge:
         self._proofs: Optional[Dict[str, ownership.Proof]] = None
         self._confirmation: Optional[bool] = None
 
-    def decide(self, target: str, action_class: str) -> Decision:
+    def decide(self, target: str, action_class: str, surface: Optional[str] = None) -> Decision:
+        """`surface` (`android` or `ios`, declared by the caller like the class) picks the `app` target of that platform for an `app:ID` target."""
         if action_class not in CLASSES:
             return Decision("deny", "unknown-class", None, None)
         if self.state.status == "invalid":
             return Decision("deny", "scope-invalid", None, None)
-        decision = decide(self.state.scope, target, action_class, ownership_ok=self._owned, approval_ok=self._approved)
+        decision = decide(self.state.scope, target, action_class, ownership_ok=self._owned, approval_ok=self._approved, surface=surface)
         if (decision.verdict != "deny" and action_class != "observe" and self.run_id is not None
                 and not self._confirmed()):
             return Decision("ask", "scope-unconfirmed", decision.target_id, decision.env)
@@ -275,13 +276,32 @@ def log(run_dir: Path, event: str, **fields: Any) -> dict:
 
 # ---------------------------------------------------------------- scope commands
 
+def need_validate_file(root: Path, value: str) -> Tuple[Path, str]:
+    """The `.yml` file `scope validate --file` reads, and its path relative to the project: inside the project's `.deep-qa` folder by its real path, like `scope draft --out`."""
+    resolved = Path(os.path.realpath(value))
+    state = Path(os.path.realpath(str(paths.state_dir(root))))
+    if state not in resolved.parents or resolved.suffix != ".yml":
+        raise Exit(2, "a scope file to validate is a .yml file inside the project's .deep-qa folder")
+    return resolved, os.path.relpath(str(resolved), os.path.realpath(str(root)))
+
+
 def cmd_scope_validate(args: argparse.Namespace) -> int:
-    state = load_state(check_root(args))
+    root = check_root(args)
+    only: Optional[Path] = None
+    shown: Optional[str] = None
+    if args.file is not None:
+        only, shown = need_validate_file(root, args.file)               # reads one file in place; it writes nothing and is never the scope of check, run or confirm
+    state = load_state(root, only)
     body: Dict[str, Any] = {"status": state.status,
-                            "errors": state.errors or (["scope.yml does not exist"] if state.status == "missing" else [])}
+                            "errors": state.errors or ([("scope.yml" if shown is None else "the file") + " does not exist"] if state.status == "missing" else [])}
     if state.scope is not None:
         body["targets"] = len(state.scope.targets)
         body["sha256"] = state.scope.sha256
+        warnings = scope_module.overlap_warnings(state.scope)
+        if warnings:
+            body["warnings"] = warnings
+    if shown is not None:
+        body["file"] = shown
     emit(body)
     return 0 if state.status == "ok" else 5
 
@@ -418,7 +438,7 @@ def cmd_check(args: argparse.Namespace) -> int:
     surface = need_surface(args.surface)
     target = need_target(args.target)
     judge = Judge(root, load_state(root), args.run, flow)
-    decision = judge.decide(target, args.cls)
+    decision = judge.decide(target, args.cls, surface)
     if run_dir is not None:
         log(run_dir, "action.check", verdict=decision.verdict, reason=decision.reason, target=redact_text(target),
             target_id=decision.target_id, flow=flow, **{"class": args.cls}, **drop_none({"surface": surface}))
@@ -487,8 +507,9 @@ def _judged_candidate(candidate: str) -> Tuple[Optional[str], Optional[str]]:
     return "http://" + rest, None
 
 
-def _gate(judge: Judge, cmd: Sequence[str], target: str, cls: str) -> Tuple[Optional[Dict[str, Any]], Optional[Decision]]:
-    """`(refusal, None)` when the command may not start, else `(None, the allowing decision)`."""
+def _gate(judge: Judge, cmd: Sequence[str], target: str, cls: str,
+          surface: Optional[str] = None) -> Tuple[Optional[Dict[str, Any]], Optional[Decision]]:
+    """`(refusal, None)` when the command may not start, else `(None, the allowing decision)`. `surface` only picks the platform of an `app:ID` target."""
     if cls not in CLASSES:
         return judge.decide(target, cls).to_json(), None
     tool = tools.tool_of(cmd)
@@ -501,7 +522,7 @@ def _gate(judge: Judge, cmd: Sequence[str], target: str, cls: str) -> Tuple[Opti
     needed = tools.required_class(cmd, _mitm_context(judge))
     if needed is not None and not tools.class_covers(cls, needed):
         return {"verdict": "deny", "reason": "class-too-low", "tool": tool, "required_class": needed}, None
-    decision = judge.decide(target, cls)
+    decision = judge.decide(target, cls, surface)
     if decision.verdict != "allow":
         return decision.to_json(), None
     own_proxy = _own_egress_proxy(judge.run_id)
@@ -554,7 +575,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     shown = redact_argv(cmd)
     base = {"class": cls, "target": redact_text(target), "flow": flow, "surface": surface, "tool": tool, "argv": shown}
 
-    refusal, decision = _gate(judge, cmd, target, cls)
+    refusal, decision = _gate(judge, cmd, target, cls, surface)
     if refusal is not None or decision is None:
         return _refuse(run_dir, base, refusal or {"verdict": "deny", "reason": "out-of-scope"})
     if decision.target_id is None:                       # third-party observe
@@ -806,7 +827,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     scope_p = top.add_parser("scope", help="validate, show, confirm or draft scope.yml", allow_abbrev=False)
     scope_sub = scope_p.add_subparsers(dest="scope_name", required=True, metavar="ACTION")
-    sub(scope_sub, "validate", cmd_scope_validate, "parse scope.yml and print its errors")
+    p = sub(scope_sub, "validate", cmd_scope_validate, "parse scope.yml and print its errors and warnings")
+    p.add_argument("--file", help="validate this .yml file inside the project's .deep-qa folder (a draft, say) in place of scope.yml; "
+                   "it writes nothing and is never the scope for confirm, run or check")
     p = sub(scope_sub, "show", cmd_scope_show, "print the normalised scope: JSON, or text for the human to read")
     p.add_argument("--format", choices=("json", "text"), default="json")
     p = sub(scope_sub, "confirm", cmd_scope_confirm, "record the human's yes to this scope for one run")

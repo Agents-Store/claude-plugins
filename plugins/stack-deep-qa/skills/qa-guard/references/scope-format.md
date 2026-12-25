@@ -158,7 +158,13 @@ dot segments, encoded separators, a `;` or an encoded percent sign (`%25`), or a
 An `mcp` or `cli` target names its program: `match` is a name of 1 to 64 letters, digits, dots, hyphens and underscores that starts with a letter, a digit or an underscore (`mcp:shop-mcp`,
 `cli:shopctl`), never a path. The name is all the guard judges; the launch keys below tell the plugin how to start the program.
 
-When several targets match, the strictest verdict wins (deny over ask over allow).
+When several targets match, the strictest verdict wins (deny over ask over allow). A weaker target on the same address therefore cancels the classes of a stronger one: `scope validate` prints a `warnings` line for
+each pair of `host` or `url` targets with the same `match` (and of `app` targets with the same `match` and platform) whose classes differ, and a `class-not-allowed` refusal that more than one target caused lists them all
+in its `detail`.
+
+`--surface android|ios` picks the `app` target of that platform: for `app:ID`, only the targets whose `platform` is that surface, or that have none, count as matching, so one package or bundle id can have an Android and an
+iOS target with different classes. With no `--surface` (or another surface) every app target of the id matches and the strictest wins. `--surface` is declared by the caller, like the class: it chooses which of the
+scope's own targets judges the action and widens nothing the scope does not list.
 
 ## Starting an MCP server or a CLI
 

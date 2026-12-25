@@ -1752,5 +1752,101 @@ class UrlSchemeGate(GateHelpers):
         self.assertEqual((r.returncode, json.loads(r.stderr)["reason"], "encoded separators" in json.loads(r.stderr)["detail"]), (125, "target-unparseable", True))
 
 
+class ScopeOverlapAndSurface(GuardCase):                                          # plan 6 pilots, guard lane rows 2 to 4
+    TWO = ("version: 1\nproject: acme-shop\ntargets:\n"
+           "  - id: weak\n    kind: host\n    match: 127.0.0.1\n    env: local\n    classes: [observe, mutate]\n"
+           "  - id: strong\n    kind: host\n    match: 127.0.0.1\n    env: local\n    classes: [observe, mutate, active-scan]\n"
+           "  - id: android-app\n    kind: app\n    match: com.example.shop\n    env: local\n    classes: [observe, mutate, active-scan]\n    platform: android\n"
+           "  - id: ios-app\n    kind: app\n    match: com.example.shop\n    env: local\n    classes: [observe, mutate]\n    platform: ios\n")
+    scope_text = TWO
+
+    def test_scope_validate_prints_one_warning_for_the_overlap_and_none_for_two_platforms(self):
+        r = self.guard("scope", "validate")
+        body = json.loads(r.stdout)
+        self.assertEqual((r.returncode, body["status"]), (0, "ok"))
+        self.assertEqual(body["warnings"], ["targets weak and strong match the same address; the strictest verdict wins, so strong's classes that weak lacks (active-scan) are refused"])
+        self.assertEqual(set(body), {"status", "errors", "targets", "sha256", "warnings"})          # the existing keys stay
+
+    def test_scope_validate_has_no_warnings_key_without_an_overlap(self):
+        (self.root / ".deep-qa/scope.yml").write_text(SCOPE)
+        body = json.loads(self.guard("scope", "validate").stdout)
+        self.assertEqual(set(body), {"status", "errors", "targets", "sha256"})
+
+    def test_a_refusal_of_a_scan_names_both_targets_on_the_command_line(self):
+        r = self.guard("check", "--target", "http://127.0.0.1/", "--class", "active-scan")
+        body = json.loads(r.stdout)
+        self.assertEqual((r.returncode, body["reason"], body["target_id"]), (4, "class-not-allowed", "weak"))
+        self.assertIn("weak allows observe, mutate; strong allows observe, mutate, active-scan", body["detail"])
+        r = self.run_tool("http://127.0.0.1/", sys.executable, "-c", "pass", cls="active-scan")
+        refused = json.loads(r.stderr)
+        self.assertEqual((r.returncode, refused["reason"]), (125, "class-not-allowed"))
+        self.assertIn("2 targets match", refused["detail"])                        # the guard's refusal on stderr carries the phrase
+
+    def test_the_surface_picks_the_app_target_of_that_platform(self):
+        common = ("--target", "app:com.example.shop", "--class", "active-scan")
+        android = self.guard("check", *common, "--surface", "android")
+        self.assertEqual((android.returncode, json.loads(android.stdout)["target_id"]), (0, "android-app"))
+        ios = self.guard("check", *common, "--surface", "ios")
+        self.assertEqual((ios.returncode, json.loads(ios.stdout)["reason"], json.loads(ios.stdout)["target_id"]), (4, "class-not-allowed", "ios-app"))
+        self.assertEqual(self.guard("check", *common).returncode, 4)               # no surface: every app target matches, the strictest wins
+        self.assertEqual(self.guard("check", *common, "--surface", "web").returncode, 4)
+
+    def test_a_run_on_the_android_surface_is_not_refused_by_the_ios_target(self):
+        r = self.guard("run", "--target", "app:com.example.shop", "--class", "active-scan", "--run", RUN, "--surface", "android", "--", sys.executable, "-c", "pass")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = self.guard("run", "--target", "app:com.example.shop", "--class", "active-scan", "--run", RUN, "--surface", "ios", "--", sys.executable, "-c", "pass")
+        self.assertEqual((r.returncode, json.loads(r.stderr)["target_id"]), (125, "ios-app"))
+
+
+class ScopeValidateFile(GuardCase):                                               # plan 6 pilots, guard lane row 4
+    def draft(self, name=None):
+        surfaces = self.root / "surfaces.json"
+        surfaces.write_text(json.dumps({"surfaces": [{"surface": "web", "path": "."}], "project": "acme-shop"}))
+        args = ["scope", "draft", "--surfaces", str(surfaces)] + (["--out", name] if name else [])
+        self.assertEqual(self.guard(*args).returncode, 0)
+
+    def test_validate_reads_a_draft_where_it_is_and_names_the_file(self):
+        self.draft()
+        before = sorted(p.name for p in (self.root / ".deep-qa").iterdir())
+        r = self.guard("scope", "validate", "--file", ".deep-qa/scope.draft.yml")
+        body = json.loads(r.stdout)
+        self.assertEqual((r.returncode, body["status"], body["file"]), (0, "ok", ".deep-qa/scope.draft.yml"))
+        self.assertEqual(body["targets"], 2)
+        self.assertEqual(sorted(p.name for p in (self.root / ".deep-qa").iterdir()), before)       # it writes nothing
+
+    def test_validate_names_the_real_errors_of_a_draft_with_a_placeholder(self):
+        surfaces = self.root / "surfaces.json"
+        surfaces.write_text(json.dumps({"surfaces": [{"surface": "cli", "path": ".", "ids": {"cli": "acme"}}], "project": "acme-shop"}))
+        self.assertEqual(self.guard("scope", "draft", "--surfaces", str(surfaces)).returncode, 0)
+        r = self.guard("scope", "validate", "--file", ".deep-qa/scope.draft.yml")
+        body = json.loads(r.stdout)
+        self.assertEqual((r.returncode, body["status"], body["file"]), (5, "invalid", ".deep-qa/scope.draft.yml"))
+        self.assertTrue(any("CHANGE-ME" in e for e in body["errors"]))
+
+    def test_validate_of_a_missing_file_is_a_scope_problem_not_a_usage_error(self):
+        r = self.guard("scope", "validate", "--file", ".deep-qa/none.yml")
+        body = json.loads(r.stdout)
+        self.assertEqual((r.returncode, body["status"], body["file"]), (5, "missing", ".deep-qa/none.yml"))
+
+    def test_a_path_outside_the_state_folder_or_not_yml_is_a_usage_error(self):
+        (self.root / "outside.yml").write_text("version: 1\n")
+        (self.root / ".deep-qa/note.txt").write_text("version: 1\n")
+        (self.root / "link.yml").symlink_to(self.root / ".deep-qa/scope.yml")
+        for path in ("outside.yml", ".deep-qa/note.txt", "../x.yml", "/etc/hostname", ".deep-qa"):
+            r = self.guard("scope", "validate", "--file", path)
+            self.assertEqual(r.returncode, 2, path)
+            self.assertIn("a scope file to validate is a .yml file inside the project's .deep-qa folder", r.stderr, path)
+        self.assertEqual(self.guard("scope", "validate", "--file", "link.yml").returncode, 0)          # the real path of the link is inside the folder: the same rule as `scope draft --out`
+
+    def test_a_validated_draft_is_never_the_scope_of_check_run_or_confirm(self):
+        self.draft()
+        (self.root / ".deep-qa/scope.yml").unlink()
+        self.assertEqual(self.guard("scope", "validate", "--file", ".deep-qa/scope.draft.yml").returncode, 0)
+        r = self.guard("check", "--target", "http://localhost/", "--class", "observe")
+        self.assertEqual((r.returncode, json.loads(r.stdout)["reason"]), (4, "scope-missing"))
+        self.assertEqual(self.guard("scope", "validate").returncode, 5)             # without the flag it still reads scope.yml
+        self.assertEqual(json.loads(self.guard("scope", "validate").stdout)["status"], "missing")
+
+
 if __name__ == "__main__":
     unittest.main()

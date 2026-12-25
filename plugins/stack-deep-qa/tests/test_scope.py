@@ -6,6 +6,7 @@ import unittest
 from helpers import *  # noqa: F401,F403  (puts the guard scripts on sys.path)
 import paths
 import qa_guard
+import scope as scope_module
 import scope_yaml
 import targets
 import tools
@@ -785,6 +786,104 @@ class Paths(unittest.TestCase):
         self.assertTrue(paths.FLOW_RE.fullmatch("login.v2_a-b"))
         self.assertFalse(paths.FLOW_RE.fullmatch("../x"))
         self.assertEqual(paths.SURFACES, ("web", "android", "ios", "api", "mcp", "cli", "telegram", "security"))
+
+def two_targets(extra_a="", extra_b="", **kw):
+    """A scope with two targets; `kw` overrides keys of both (kind, match, env)."""
+    kind, match = kw.get("kind", "host"), kw.get("match", "127.0.0.1")
+    a = ("  - id: weak\n    kind: %s\n    match: %s\n    env: local\n    classes: [observe, mutate]\n%s" % (kind, match, extra_a))
+    b = ("  - id: strong\n    kind: %s\n    match: %s\n    env: local\n    classes: [observe, mutate, active-scan]\n%s" % (kind, match, extra_b))
+    return "version: 1\nproject: acme-shop\ntargets:\n" + a + b
+
+
+def doc_of(*entries):
+    """A scope text from (id, kind, match, classes[, platform]) tuples, all `env: local`."""
+    targets = []
+    for tid, kind, match, classes, *platform in entries:
+        targets.append({"id": tid, "kind": kind, "match": match, "env": "local", "classes": classes, **({"platform": platform[0]} if platform and platform[0] else {})})
+    return scope_yaml.dumps({"version": 1, "project": "acme-shop", "targets": targets})
+
+
+class Overlap(unittest.TestCase):                                                 # plan 6 pilots, guard lane rows 2 and 3
+    def test_a_refusal_with_two_matching_targets_names_both_and_their_classes(self):
+        s = parse_scope(two_targets(), {})
+        d = dec(s, "http://127.0.0.1/", "active-scan")
+        self.assertEqual((d.verdict, d.reason, d.target_id), ("deny", "class-not-allowed", "weak"))
+        self.assertEqual(d.detail, "2 targets match; the strictest verdict wins: weak allows observe, mutate; strong allows observe, mutate, active-scan")
+        self.assertEqual(d.to_json()["detail"], d.detail)
+
+    def test_a_refusal_with_one_matching_target_has_no_detail(self):
+        s = parse_scope(two_targets().replace("match: 127.0.0.1\n    env: local\n    classes: [observe, mutate, active-scan]", "match: 192.0.2.1\n    env: local\n    classes: [observe, mutate, active-scan]"), {})
+        d = dec(s, "http://127.0.0.1/", "active-scan")
+        self.assertEqual((d.verdict, d.reason, d.target_id, d.detail), ("deny", "class-not-allowed", "weak", None))
+        self.assertNotIn("detail", d.to_json())
+
+    def test_an_allow_and_another_reason_carry_no_overlap_detail(self):
+        s = parse_scope(two_targets(), {})
+        for cls in ("observe", "mutate"):
+            d = dec(s, "http://127.0.0.1/", cls)
+            self.assertEqual((d.verdict, d.detail), ("allow", None), cls)
+        d = dec(s, "http://127.0.0.1/", "load")                                    # `load` is in neither target: class-not-allowed again, both named
+        self.assertEqual((d.reason, d.detail is not None), ("class-not-allowed", True))
+        self.assertEqual(dec(s, "http://127.0.0.2/", "observe").detail, None)       # out-of-scope
+
+    def test_overlap_warnings_name_a_pair_with_different_classes_and_the_refused_class(self):
+        s = parse_scope(two_targets(), {})
+        self.assertEqual(scope_module.overlap_warnings(s), [
+            "targets weak and strong match the same address; the strictest verdict wins, so strong's classes that weak lacks (active-scan) are refused"])
+
+    def test_overlap_warnings_for_url_targets_and_for_both_directions(self):
+        url = parse_scope(two_targets(kind="url", match="http://127.0.0.1:8080/api"), {})
+        self.assertEqual(len(scope_module.overlap_warnings(url)), 1)
+        both = parse_scope(doc_of(("left", "host", "localhost", ["observe", "mutate"]), ("right", "host", "LOCALHOST", ["observe", "active-scan"])), {})
+        (line,) = scope_module.overlap_warnings(both)
+        self.assertEqual(line, "targets left and right match the same address; the strictest verdict wins, so right's classes that left lacks (active-scan) "
+                               "and left's classes that right lacks (mutate) are refused")
+
+    def test_no_warning_without_an_overlap_or_with_the_same_classes(self):
+        same = parse_scope(two_targets().replace("[observe, mutate]", "[observe, mutate, active-scan]"), {})
+        self.assertEqual(scope_module.overlap_warnings(same), [])
+        self.assertEqual(scope_module.overlap_warnings(parse_scope(SCOPE, {})), [])
+        other_host = parse_scope(two_targets().replace("match: 127.0.0.1\n    env: local\n    classes: [observe, mutate, active-scan]", "match: 127.0.0.2\n    env: local\n    classes: [observe, mutate, active-scan]"), {})
+        self.assertEqual(scope_module.overlap_warnings(other_host), [])
+
+    def test_app_targets_overlap_by_platform(self):
+        def app(a_platform, b_platform):
+            return parse_scope(doc_of(("android-app", "app", "com.example.shop", ["observe", "mutate", "active-scan"], a_platform),
+                                      ("ios-app", "app", "com.example.shop", ["observe", "mutate"], b_platform)), {})
+        self.assertEqual(scope_module.overlap_warnings(app("android", "ios")), [])                  # different platforms: never the same app
+        self.assertEqual(len(scope_module.overlap_warnings(app("android", "android"))), 1)
+        self.assertEqual(len(scope_module.overlap_warnings(app(None, None))), 1)
+        self.assertEqual(len(scope_module.overlap_warnings(app("android", None))), 1)               # a target with no platform covers both
+
+    APPS = doc_of(("android-app", "app", "com.example.shop", ["observe", "mutate", "active-scan"], "android"),
+                  ("ios-app", "app", "com.example.shop", ["observe", "mutate"], "ios"),
+                  ("any-app", "app", "com.example.other", ["observe", "mutate"], None))
+
+    def test_the_surface_picks_the_app_target_of_that_platform(self):
+        s = parse_scope(self.APPS, {})
+        self.assertEqual(s.errors, ())
+        def go(surface, cls="active-scan", target="app:com.example.shop"):
+            d = decide(s, target, cls, ownership_ok=lambda x: False, approval_ok=lambda x, k: False, surface=surface)
+            return (d.verdict, d.reason, d.target_id)
+        self.assertEqual(go("android"), ("allow", "allowed", "android-app"))
+        self.assertEqual(go("ios"), ("deny", "class-not-allowed", "ios-app"))
+        self.assertEqual(go(None), ("deny", "class-not-allowed", "ios-app"))             # unchanged: every app target matches and the strictest (the iOS one) wins
+        for other in ("web", "api", "mcp"):
+            self.assertEqual(go(other), go(None), other)
+        self.assertEqual(go("android", "observe"), ("allow", "allowed", "android-app"))
+        self.assertEqual(go("ios", "observe"), ("allow", "allowed", "ios-app"))
+
+    def test_a_target_with_no_platform_matches_both_surfaces_and_a_missing_platform_target_is_out_of_scope(self):
+        s = parse_scope(self.APPS, {})
+        for surface in ("android", "ios"):
+            d = decide(s, "app:com.example.other", "mutate", ownership_ok=lambda x: False, approval_ok=lambda x, k: False, surface=surface)
+            self.assertEqual((d.verdict, d.target_id), ("allow", "any-app"), surface)
+        only_ios = parse_scope(self.APPS.replace("platform: android", "platform: ios"), {})
+        d = decide(only_ios, "app:com.example.shop", "observe", ownership_ok=lambda x: False, approval_ok=lambda x, k: False, surface="android")
+        self.assertEqual((d.verdict, d.reason), ("deny", "out-of-scope"))                   # both targets of the id are iOS ones: for the android surface none matches
+        d = decide(only_ios, "app:com.example.shop", "observe", ownership_ok=lambda x: False, approval_ok=lambda x, k: False, surface=None)
+        self.assertEqual((d.verdict, d.reason), ("allow", "allowed"))
+
 
 if __name__ == "__main__":
     unittest.main()

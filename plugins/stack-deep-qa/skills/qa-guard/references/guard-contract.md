@@ -33,11 +33,11 @@ plus the signal. A wrapper that reads 124 to 127 as the guard's answers is there
 
 | Command | Result |
 |---|---|
-| `scope validate` | JSON `status` (`ok`, `missing`, `invalid`) and `errors`; 0, or 5 |
+| `scope validate [--file PATH]` | JSON `status` (`ok`, `missing`, `invalid`), `errors`, and a `warnings` list when two targets overlap (below); 0, or 5. `--file` reads a `.yml` file inside `.deep-qa/` (a draft, say) in place of `scope.yml` and adds `"file"` (its path relative to the project) to the JSON; a path outside `.deep-qa/` or not ending in `.yml` exits 2 (`a scope file to validate is a .yml file inside the project's .deep-qa folder`). It writes nothing and the file never becomes the scope of `scope confirm`, `run` or `check` |
 | `scope show [--format json\|text]` | the normalised scope with its `sha256`: JSON (default) or text for the human to read (targets with `local: yes\|no`, third parties, roles as variable names, never values); 5 when missing or invalid |
 | `scope confirm --run R --answer TEXT` | records the human's yes to this scope for this run, bound to the scope's sha256; 2 for blank words or an unknown run, 5 for a missing or invalid scope. Prints `{"confirmed": true, "run_id": ..., "scope_sha256": ...}` |
 | `scope draft --surfaces FILE [--out PATH]` | writes the draft, default `.deep-qa/scope.draft.yml` (rewritten on each call); `--out` resolves against the current directory and is refused (2) unless it resolves to a new `.yml` file inside `.deep-qa/`: never `scope.yml`, never into `approvals/`, `runs/` or `cache/`, never an existing file |
-| `check --target T --class C [--run R] [--flow F] [--surface S]` | the decision as JSON; with `--run` also an `action.check` entry |
+| `check --target T --class C [--run R] [--flow F] [--surface S]` | the decision as JSON; with `--run` also an `action.check` entry. `--surface android\|ios` picks the platform of an `app:ID` target (below) |
 | `run --target T --class C --run R --surface S [--flow F] [--timeout SEC] -- CMD...` | see below |
 | `approve grant --run R --target-id T --class C --flow F --answer TEXT [--ttl-minutes N]` | records an approval; 4 for an unknown target id, 5 for a missing or invalid scope |
 | `approve list [--run R]` | approvals as JSON |
@@ -49,6 +49,16 @@ plus the signal. A wrapper that reads 124 to 127 as the guard's answers is there
 
 A decision is `{"verdict": "allow|ask|deny", "reason": ..., "target_id": ..., "env": ...}`. `check` exits
 0, 3 or 4 by verdict.
+
+**Several targets on one address.** The strictest verdict of every matching target wins. When that verdict is `class-not-allowed` and more than one target matched, the decision carries a `detail` that lists them,
+for example `2 targets match; the strictest verdict wins: device-loopback allows observe, mutate; local-ip allows observe, mutate, active-scan` (the ids come from the scope file and are `[a-z0-9-]`; the
+phrase never holds a target's own text); a refusal by a single target has no `detail`. `scope validate` warns of the same overlap before any action runs: a `warnings` line for each pair of `host` or `url`
+targets with the same `match`, and of `app` targets with the same `match` and the same platform (or one of them with none), whose class sets differ. A scope with no overlap has no `warnings` key.
+
+**`--surface android|ios` picks the app target of that platform.** For a target `app:ID` a `check` or `run` with `--surface android` (or `ios`) counts only the `app` targets whose `platform` is that surface, or
+that have no `platform`; the strictest verdict of those wins, so an iOS target with fewer classes no longer refuses an Android run of the same package or bundle id. With no `--surface`, or any other surface, every
+`app` target of the id matches and the strictest wins, as before. A surface with no matching app target is `out-of-scope`. Residual risk: `--surface` is declared by the caller, like the class; it picks which of
+the scope's own targets judges the action and widens nothing the scope does not list.
 
 ### run
 
@@ -197,7 +207,7 @@ The PreToolUse hook reads command text only; it is a second layer, not a sandbox
 | `target-unparseable` | deny | the target string cannot be judged; the decision carries `detail`, the cause as a fixed phrase (an encoded separator `%2f` or `%5c`, a dot segment, a `;`, an encoded percent sign `%25`, an unsupported scheme, an empty or invalid host, an invalid port). Allowing an encoded slash for a traversal check stays refused |
 | `out-of-scope` | deny | no target and no third-party origin covers it |
 | `third-party-observe-only` | deny | a third-party origin allows `observe` only |
-| `class-not-allowed` | deny | the target does not list the class |
+| `class-not-allowed` | deny | the target does not list the class; with several matching targets the `detail` names each and the classes it allows |
 | `load-on-production` | deny | `load` never runs on production |
 | `production-needs-named-host` | deny | `active-scan` or `exploit` on production needs a `url` target or a `host` target without `*` |
 | `ownership-unproven` | deny | no valid ownership proof for a non-local target |

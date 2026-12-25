@@ -18,7 +18,7 @@ when the current directory is not that project.
 
 | Command | What it does | Exit |
 |---|---|---|
-| `scope validate` / `scope show [--format text]` | check `scope.yml`; print it normalised, as JSON or as text for the human | 0 ok, 5 invalid or missing |
+| `scope validate [--file PATH]` / `scope show [--format text]` | check `scope.yml` (or, with `--file`, a `.yml` file inside `.deep-qa/`, a draft for instance, without writing anything) and warn of targets on one address with different classes; print the scope normalised, as JSON or as text for the human | 0 ok, 5 invalid or missing, 2 a `--file` outside `.deep-qa/` |
 | `scope confirm` | record the human's yes to the scope for one run | 0, 2, 5 |
 | `scope draft --surfaces FILE` | write `.deep-qa/scope.draft.yml` (or a new `.yml` under `.deep-qa/` with `--out`) for the human to review | 0, 2 |
 | `check` | decide one action, print the decision | 0 allow, 3 ask, 4 deny |
@@ -110,7 +110,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/qa_guard.py" ownership verify --target-id "
 ## Mobile apps
 
 An app on a device is a target like a URL: `app:<package>` for Android or `app:<bundle id>` for iOS, run with `--surface android` or `--surface ios`, and the scope's `app` target lists the classes the run may use
-(`observe` and `mutate`, and `active-scan` for Monkey). The device's host is never in the scope. The scripts of [mobile-qa](../mobile-qa/SKILL.md) wrap their own commands in `run`; if you run one by hand, the class
+(`observe` and `mutate`, and `active-scan` for Monkey). `--surface android|ios` also picks the app target of that platform when one id has both; the caller declares the surface, like the class. The device's host is never in the scope. The scripts of [mobile-qa](../mobile-qa/SKILL.md) wrap their own commands in `run`; if you run one by hand, the class
 is the guard's reading of it:
 
 - `adb` by its subcommand (a closed list of read-only forms is `observe`, `monkey` anywhere in the command is `active-scan`, everything else is `mutate`), and a host that an `adb` command names is judged like a URL.

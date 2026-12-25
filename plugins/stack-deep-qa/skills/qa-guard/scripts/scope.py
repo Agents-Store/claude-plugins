@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
@@ -136,8 +136,11 @@ def _decide_one(scope: Scope, t: Target, cls: str, ownership_ok: Callable[[Targe
 
 def decide(scope: Optional[Scope], target: str, action_class: str, *,
            ownership_ok: Callable[[Target], bool],
-           approval_ok: Callable[[Target, str], bool]) -> Decision:
-    """The guard's verdict for one action; `deny` unless the scope plainly allows it."""
+           approval_ok: Callable[[Target, str], bool],
+           surface: Optional[str] = None) -> Decision:
+    """The guard's verdict for one action; `deny` unless the scope plainly allows it.
+
+    `surface` (`android` or `ios`) picks the `app` target of that platform for an `app:ID` target; the caller declares it, like the class."""
     if action_class not in CLASSES:
         return Decision("deny", "unknown-class", None, None)
     if scope is None:
@@ -146,7 +149,7 @@ def decide(scope: Optional[Scope], target: str, action_class: str, *,
         parsed = _parse_target(target)
     except TargetError as exc:
         return Decision("deny", "target-unparseable", None, None, str(exc))
-    matched = [t for t in scope.targets if _target_matches(t, parsed)]
+    matched = [t for t in scope.targets if _target_matches(t, parsed, surface)]
     if not matched:
         if is_third_party(scope, target):
             if action_class == "observe":
@@ -159,7 +162,47 @@ def decide(scope: Optional[Scope], target: str, action_class: str, *,
         if best is None or _RANK[d.verdict] > _RANK[best.verdict]:
             best = d
     assert best is not None
+    if len(matched) > 1 and best.verdict == "deny" and best.reason == "class-not-allowed":
+        # the weaker of two targets on one address cancels the stronger one's classes: name every target and what it allows (ids are `[a-z0-9-]`, never the target's text)
+        best = replace(best, detail="%d targets match; the strictest verdict wins: %s" % (
+            len(matched), "; ".join("%s allows %s" % (t.id, ", ".join(t.classes)) for t in matched)))
     return best
+
+
+def _overlap_key(t: Target) -> Optional[Tuple[str, str]]:
+    if t.kind in ("host", "url"):
+        return (t.kind, t.match.lower() if t.kind == "host" else t.match)
+    if t.kind == "app":
+        return ("app", t.match)
+    return None
+
+
+def _same_app_platform(a: Target, b: Target) -> bool:
+    return a.platform is None or b.platform is None or a.platform == b.platform
+
+
+def overlap_warnings(scope: Scope) -> List[str]:
+    """One line for each pair of `host` or `url` targets with the same match (and of `app` targets with the same match and the same or no platform)
+    whose class sets differ: the strictest verdict wins, so the classes one has and the other lacks are refused. Ids only, never a target's text."""
+    out: List[str] = []
+    for i, a in enumerate(scope.targets):
+        key = _overlap_key(a)
+        if key is None:
+            continue
+        for b in scope.targets[i + 1:]:
+            if _overlap_key(b) != key or (key[0] == "app" and not _same_app_platform(a, b)):
+                continue
+            a_lacks = [c for c in b.classes if c not in a.classes]
+            b_lacks = [c for c in a.classes if c not in b.classes]
+            if not a_lacks and not b_lacks:
+                continue
+            parts = []
+            if a_lacks:
+                parts.append("%s's classes that %s lacks (%s)" % (b.id, a.id, ", ".join(a_lacks)))
+            if b_lacks:
+                parts.append("%s's classes that %s lacks (%s)" % (a.id, b.id, ", ".join(b_lacks)))
+            out.append("targets %s and %s match the same address; the strictest verdict wins, so %s are refused" % (a.id, b.id, " and ".join(parts)))
+    return out
 
 
 # ---------------------------------------------------------------- parsing the scope file
