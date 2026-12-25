@@ -11,7 +11,7 @@ this process, so its route, role-token file, scrub and ledger rules are the ones
 `METHOD {{base_url}}/path/<owner's id>`, `Authorization: <scheme> {{token}}` (the scheme word of the actor's login recipe, Bearer by default) unless the actor is `anonymous`, `HTTP *` and a capture of the
 status. The class is `observe` for GET, HEAD and OPTIONS and `mutate` for a write, so the guard's rate limits and approvals apply per
 cell. An anonymous cell has no Authorization line, no `--role` and no secrets file. No body is invented: a write cell carries one only
-when `--body OPERATION_ID=FILE` names a JSON file of the run folder for its operation (it goes through the Hurl gate, and a literal
+when `--body OPERATION_ID=FILE` names a JSON file of the run folder or of `.deep-qa/inputs/` for its operation (it goes through the Hurl gate, and a literal
 credential in it is refused with exit 4). A write cell (POST, PUT, PATCH, DELETE) runs
 only with `--writes` and only when the base is the run's own sandbox; each is followed by `sandbox.py reset` (called in this
 process), and a reset that fails ends the run with exit 4, because the next cell would see the changed state. On any other base
@@ -29,7 +29,9 @@ stale after a reset is not sent (`skipped`).
   the target rate-limited a request of the cell (HTTP 429 from the actor, the owner or the existence read: "run again alone or
   later; this is not a denial", which comes before every other reason). Never a candidate.
 - `ok`: the answer is what `expect` says. `failed`: no response. `blocked`: the guard refused an earlier cell of the class.
-  `skipped`: a write cell that may not run here.
+  `skipped`: a cell that was not sent, with its reason: a write cell that may not run here, a cell of a role with no token (left out
+  when `--actors` is not given), a cell the run stopped before reaching. Each such cell has a row, so `counts.skipped` is the number
+  of cells not run, and the summary's `cells` and `notes` say how many of the matrix's cells ran and that it is incomplete.
 
 `results.json` (schema `deep-qa/role-matrix-results@1`) holds one row per cell and the counts, and, for a matrix built from a drafted skeleton, `spec` and `spec_security`. Every run merges into the previous
 file: a cell's row and candidate are replaced only by a real judgement (`ok`, `leak`, `inconclusive`), so a rerun that sent nothing
@@ -73,8 +75,8 @@ Every bound is a constant below. An owner id is object data, not a secret, but i
 credential to `masking.mask_text`. Every text the commands print goes through `secrets_scrub`.
 
 Exit codes: 0 ok, 2 usage (no run, no matrix yet, an operation or role that does not exist, a refused id or a file outside the
-project, a base that is not an http(s) origin, a role without a token, an unknown cell, a `--body` that is not a JSON file of the
-run folder for a write operation), 4 the yq reader is not installed, the matrix is locked, a failed sandbox reset, a Hurl image that
+project, a base that is not an http(s) origin, a role that `--actors` names or the only roles left that has no token, an unknown cell, a
+`--body` that is not a JSON file of the run folder or `.deep-qa/inputs/` for a write operation), 4 the yq reader is not installed, the matrix is locked, a failed sandbox reset, a Hurl image that
 is missing, a `--body` that holds a literal credential, or a write check that is not allowed here, 5 a document or
 matrix that cannot be read or breaks its bounds, 124-127 the guard's own code for a cell (the first one seen ends the exit code).
 """
@@ -141,6 +143,8 @@ MAX_LISTED = 50
 LOCK_TIMEOUT_S = 10.0
 STALE_REASON = "owner ids are stale after a reset: record them again with `own`"
 MAX_BODY_BYTES = 64 * 1024
+PARTIAL_SPEC_RATIO = 2            # `build` warns when the spec lists fewer than 1/PARTIAL_SPEC_RATIO of the app model's api routes
+BODY_INPUTS = "inputs"            # `.deep-qa/inputs/`: where `remote.py put` leaves a file, so a body file may also lie directly there
 REJECTED = (400, 422)             # a request the target rejected as invalid: a body may be missing
 
 _ROLE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}", re.ASCII)
@@ -494,6 +498,25 @@ def _privileged(args: argparse.Namespace, roles: Sequence[str], before: Optional
     return [r for r in before["privileged"] if r in roles[:-1]]
 
 
+def partial_spec_warning(root: Path, document: object, operations: Sequence[Mapping[str, Any]], counts: Mapping[str, int]) -> Optional[str]:
+    """The sentence that says the spec covers only part of the app, or None. It compares the operations of the spec (the rows with an
+    object parameter and the collection routes `build` left out) with the `api` operations of the project's app model, and warns when
+    the spec lists fewer than half of them (`PARTIAL_SPEC_RATIO`). No warning when there is no usable app model, when the model holds no
+    api route, or when the spec is a skeleton drafted from the model itself (it holds the model's own routes by construction)."""
+    if isinstance(document, dict) and document.get(api_cmd.DRAFT_MARKER) is True:
+        return None
+    try:
+        model = app_model.load(root)
+    except ValueError:
+        return None
+    routes = sum(1 for node in model["nodes"].values() if node.get("surface") == "api" and node.get("kind") == "operation")
+    listed = len(operations) + counts["collections"]
+    if routes == 0 or listed * PARTIAL_SPEC_RATIO >= routes:
+        return None
+    return ("the spec lists %d operations but the app model holds %d api routes: the matrix covers only part of the app, and a route "
+            "missing from the spec has no cell; build from a fuller spec" % (listed, routes))
+
+
 def cmd_build(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     run_dir = cmdkit.need_run(root, args.run)
     roles = scope_roles(cmdkit.need_scope(root))
@@ -501,6 +524,7 @@ def cmd_build(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) 
     document = read_spec(spec, args.run)
     operations, counts = operations_of(document)
     draft = drafted_of(document, operations)
+    warning = partial_spec_warning(root, document, operations, counts)
     path = matrix_path(run_dir)
     with locking.locked(path, LOCK_TIMEOUT_S):
         before = load(run_dir, required=False)
@@ -517,7 +541,9 @@ def cmd_build(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) 
     _say({**label_of(matrix), "matrix": "/".join(MATRIX_PARTS + (MATRIX_NAME,)), "operations": len(matrix["operations"]), "roles": matrix["roles"],
           "privileged": matrix["privileged"], "owners": len(matrix["owners"]), "cells": len(matrix["cells"]), "dropped_owners": dropped, **{
               "collections_left_out": counts["collections"], "invalid_entries": counts["invalid"],
-              "multi_parameter_rows_without_cells": counts["multi_parameter"]}})
+              "multi_parameter_rows_without_cells": counts["multi_parameter"]}, **({"warnings": [warning]} if warning else {})})
+    if warning:
+        cmdkit.warn(warning)
     return 0
 
 
@@ -560,11 +586,13 @@ def cmd_own(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
     return 0
 
 
-def coverage(matrix: Mapping[str, Any]) -> Dict[str, Any]:
+def coverage(matrix: Mapping[str, Any], roles_left_out: Sequence[str] = ()) -> Dict[str, Any]:
     """What the matrix leaves untested, so that a green run is not read as full coverage: `operations` rows, how many have cells
     (`with_cells`), and the first `MAX_LISTED` of those with none, each with its reason: several path parameters (one id fills one
     parameter, so there is no cell) or no owner recorded for the object yet. Routes with no parameter are not rows at all;
-    `build` counts them as `collections_left_out`."""
+    `build` counts them as `collections_left_out`. `roles_left_out` is the roles a run left out because no token could be found for
+    them; the key is there only when a run left one out. (It is not called `roles_without_token`: a key with `token` in its name has its
+    strings hidden by the printer's masker, and the role names would print as `***`.)"""
     owned = {o["object"] for o in matrix["owners"]}
     without: List[Dict[str, str]] = []
     several = 0
@@ -575,8 +603,11 @@ def coverage(matrix: Mapping[str, Any]) -> Dict[str, Any]:
                                                            % len(row["params"])})
         elif object_key(row["path"]) not in owned:
             without.append({"operation": row["id"], "why": "no owner recorded for %s: run own" % object_key(row["path"])})
-    return {"operations": len(matrix["operations"]), "with_cells": len(matrix["operations"]) - len(without),
-            "multi_parameter": several, "without_cells_total": len(without), "without_cells": without[:MAX_LISTED]}
+    found = {"operations": len(matrix["operations"]), "with_cells": len(matrix["operations"]) - len(without),
+             "multi_parameter": several, "without_cells_total": len(without), "without_cells": without[:MAX_LISTED]}
+    if roles_left_out:
+        found["roles_left_out"] = sorted(roles_left_out)
+    return found
 
 
 def cmd_show(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
@@ -811,13 +842,22 @@ class _Cells:
     def roles_needed(self, cells: Sequence[Mapping[str, Any]]) -> List[str]:
         return sorted({c[k] for c in cells for k in ("actor", "owner") if c[k] != ANONYMOUS})
 
-    def need_tokens(self, cells: Sequence[Mapping[str, Any]]) -> None:
+    def roles_without_token(self, cells: Sequence[Mapping[str, Any]]) -> Dict[str, str]:
+        """`{role: reason}` for each role of `cells` (an actor or an owner) whose token cannot be found: the environment first, then the
+        token a login stored (a cookie-session role has none). The reason names the role and the variable, never a value."""
         scope = cmdkit.need_scope(self.root)
+        missing: Dict[str, str] = {}
         for name in self.roles_needed(cells):
             try:
-                role_token(scope, name, self.environ, self.root, self.run_id)       # the environment first, then the token a login stored
+                role_token(scope, name, self.environ, self.root, self.run_id)
             except ValueError as exc:
-                raise Stop(2, plain_text(str(exc), 200))
+                missing[name] = plain_text(str(exc), 200)
+        return missing
+
+    def need_tokens(self, cells: Sequence[Mapping[str, Any]]) -> None:
+        missing = self.roles_without_token(cells)
+        if missing:
+            raise Stop(2, next(iter(missing.values())))
 
     def play(self, cell: Mapping[str, Any]) -> Dict[str, Any]:
         """Send one cell and, for a write cell that was sent, reset the sandbox. The answer: `status` (None without a response),
@@ -1130,6 +1170,46 @@ def _execute(cells: _Cells, matrix: Mapping[str, Any], selected: Sequence[Mappin
     return done
 
 
+def _account_for_unsent(cells: _Cells, selected: Sequence[Mapping[str, Any]], done: _Execution, left_out: Mapping[str, str],
+                        why_stopped: Optional[str]) -> None:
+    """A row for every selected cell that has none yet, so that no cell vanishes from the counts: `skipped` with the reason. A cell of
+    a role that was left out (no token) says so, a cell the run never reached says why the run ended, and any other cell that was not
+    sent says that."""
+    for cell in selected:
+        if cell["id"] in done.rows:
+            continue
+        out = _row(cell, cell_class(cells.row_of(cell)))
+        missing = [name for name in dict.fromkeys((cell["actor"], cell["owner"])) if name in left_out]
+        if missing:
+            reason = "role %s has no token (a cookie-session role has none): this cell was not sent" % ", ".join(missing)
+        elif why_stopped:
+            reason = "the run stopped before this cell was sent: %s" % plain_text(why_stopped, 160)
+        else:
+            reason = "this cell was not sent in this run"
+        out.update(outcome="skipped", reason=reason)
+        done.rows[cell["id"]] = out
+
+
+def _incomplete_note(matrix: Mapping[str, Any], counts: Mapping[str, int], cov: Mapping[str, Any]) -> Optional[str]:
+    """The sentence that says the matrix is not fully run, or None when every cell has a judgement (`ok`, `leak` or `inconclusive`):
+    how many of the matrix's cells ran, why the others did not, and how many operations have no cell at all."""
+    total = len(matrix["cells"])
+    ran = sum(counts[name] for name in JUDGED)
+    missing_ops = cov["without_cells_total"]
+    if ran == total and not missing_ops:
+        return None
+    parts = ["%d %s" % (counts[name], name) for name in ("skipped", "failed", "blocked") if counts[name]]
+    never = total - sum(counts.values())
+    if never:
+        parts.append("%d not selected in any run so far" % never)
+    text = "the matrix is incomplete: %d of %d cells ran" % (ran, total)
+    if parts:
+        text += " (%s)" % ", ".join(parts)
+    if missing_ops:
+        text += "; %d of %d operations have no cell (several path parameters, or no owner recorded)" % (missing_ops, cov["operations"])
+    return text
+
+
 def _load_results(path: Path) -> Optional[List[Dict[str, Any]]]:
     """The rows of an earlier `results.json`: an empty list when the file is missing (or holds no row), None when it exists but cannot be
     read (not a plain file, too big, not JSON, another schema)."""
@@ -1257,18 +1337,31 @@ def _split_body_arg(item: str, operations: Mapping[str, Any]) -> Tuple[str, str]
             continue
         if operation in operations:
             return operation, item[index + 1:]
-    raise Stop(2, "--body is 'METHOD /path/{param}=FILE': an operation of the matrix (show lists them), then a JSON file inside the run folder")
+    raise Stop(2, "--body is 'METHOD /path/{param}=FILE': an operation of the matrix (show lists them), then a JSON file inside the run folder or directly in .deep-qa/inputs/")
+
+
+def _in_body_folders(path: Path, run_folder: Path, inputs: Path) -> bool:
+    """Whether the resolved body file `path` lies inside the run folder or directly in the project's `.deep-qa/inputs/` folder (the
+    place `remote.py put` fills). Links are already followed, so a link that leads out of both folders has a path outside them."""
+    if path.parent == inputs:
+        return True
+    try:
+        path.relative_to(run_folder)
+    except ValueError:
+        return False
+    return True
 
 
 def load_bodies(root: Path, run_dir: Path, matrix: Mapping[str, Any], items: Optional[Sequence[str]]) -> Dict[str, str]:
     """The bodies of `--body OPERATION_ID=FILE` (repeatable, one per operation): the compact one-line JSON text of each file. A body
-    is for a write operation of the matrix; its file is a regular JSON object or array inside the run folder (links followed) of at
-    most `MAX_BODY_BYTES` (Stop 2 otherwise). It goes through the Hurl gate as a request of its operation would, and must hold
+    is for a write operation of the matrix; its file is a regular JSON object or array inside the run folder or directly in the
+    project's `.deep-qa/inputs/` folder (links followed, so a link that leads out of both is refused) of at most `MAX_BODY_BYTES` (Stop 2 otherwise). It goes through the Hurl gate as a request of its operation would, and must hold
     no literal credential: a bearer value, a token or the value of a role or target secret (Stop 4 as for a refused Hurl file; the
     message never repeats the text). Nothing is sent before every body has passed."""
     operations = {row["id"]: row for row in matrix["operations"]}
     bodies: Dict[str, str] = {}
     folder = run_dir.resolve()
+    inputs = (Path(root).resolve() / common.paths.STATE_DIR / BODY_INPUTS).resolve()
     for item in items or []:
         operation, value = _split_body_arg(item, operations)
         label = secrets_scrub.scrub(operation[:120])
@@ -1277,10 +1370,9 @@ def load_bodies(root: Path, run_dir: Path, matrix: Mapping[str, Any], items: Opt
         if operation in bodies:
             raise Stop(2, "--body names %s twice: one body per operation" % label)
         path = cmdkit.file_arg(root, value, "--body", MAX_BODY_BYTES)
-        try:
-            path.relative_to(folder)
-        except ValueError:
-            raise Stop(2, "--body is outside the run folder: keep the body file in the run's own folder (a link that leads out does not count)")
+        if not _in_body_folders(path, folder, inputs):
+            raise Stop(2, "--body is outside the run folder and .deep-qa/inputs/: keep the body file in the run's own folder or directly in "
+                          "the project's .deep-qa/inputs/ folder, where `remote.py put` leaves a file (a link that leads out does not count)")
         try:
             document = loads_bounded(path.read_bytes().decode("utf-8"))
         except (ValueError, UnicodeDecodeError):
@@ -1313,19 +1405,29 @@ def cmd_run(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
     bodies = load_bodies(root, run_dir, matrix, getattr(args, "body", None))
     cells = _Cells(root, run_dir, args.run, matrix, base, host, port, environ, args.writes,
                    cmdkit.flow_arg(getattr(args, "flow", None)), bodies)
-    cells.need_tokens(selected)
+    left_out: Dict[str, str] = {}
+    to_send = selected
+    if args.actors is None:                      # the default actors: a role with no token is left out, a named one stops the run (below)
+        left_out = cells.roles_without_token(selected)
+        to_send = [c for c in selected if c["actor"] not in left_out and c["owner"] not in left_out]
+        if not to_send:
+            raise Stop(2, "no cell can run: every selected cell has an actor or an owner with no token (%s); first: %s"
+                       % (", ".join(sorted(left_out)), next(iter(left_out.values()))))
+    cells.need_tokens(to_send)
     done = _Execution()
-    writes = _writes_text(selected, cells)
+    writes = _writes_text(to_send, cells)
     try:
-        _execute(cells, matrix, selected, done)
+        _execute(cells, matrix, to_send, done)
     except BaseException as exc:                 # an OSError, a signal, Ctrl-C: keep what was judged, say why, and go on unwinding
         code = 5 if isinstance(exc, Exception) else 128 + 2
         try:
+            _account_for_unsent(cells, selected, done, left_out, "the run ended early: %s" % type(exc).__name__)
             _, found = _write_outputs(run_dir, matrix, done, base, writes)
             _record(root, args.run, started, code=code, results=found, error="the run ended early: %s" % type(exc).__name__)
         except Exception:                        # the salvage never hides the real error
             pass
         raise
+    _account_for_unsent(cells, selected, done, left_out, done.stopped[1] if done.stopped else None)
     counts, found = _write_outputs(run_dir, matrix, done, base, writes)
     guard = cells.first_guard
     code = done.stopped[0] if done.stopped else (guard or 0)
@@ -1343,11 +1445,20 @@ def cmd_run(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
         notes.append(STALE_NOTE)           # anonymous always gets 401 on a secured route: only a role's cell says its token is no good
     label = label_of(matrix)
     notes += label.pop("spec_notes", [])
+    if left_out:
+        notes.append("roles with no token left out of this run: %s (a cookie-session role has none): their cells were not sent"
+                     % ", ".join(sorted(left_out)))
+    cov = coverage(matrix, sorted(left_out))
+    incomplete = _incomplete_note(matrix, counts, cov)
+    if incomplete:
+        notes.append(incomplete)
+    ran = sum(counts[name] for name in JUDGED)
     summary: Dict[str, Any] = {
         **label, "results": "/".join(MATRIX_PARTS + (RESULTS_NAME,)), "base": base, "selected": len(selected), "ran": len(done.rows),
+        "cells": {"in_matrix": len(matrix["cells"]), "selected": len(selected), "ran": ran, "not_run": len(matrix["cells"]) - ran},
         "counts": counts, "this_run": {name: sum(1 for r in done.rows.values() if r["outcome"] == name) for name in OUTCOMES},
         "candidates": found, "candidates_file": "candidates/" + CANDIDATES_NAME, "writes": writes,
-        "coverage": coverage(matrix), "notes": notes}
+        "coverage": cov, "notes": notes}
     if done.stopped:
         summary["stopped"] = done.stopped[1]
     if guard is not None:
@@ -1504,9 +1615,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--writes", action="store_true", help="also send write cells (POST, PUT, PATCH, DELETE): the run's own sandbox only, "
                                                           "each followed by a sandbox reset")
     p.add_argument("--reads-only", action="store_true", help="send the read cells (GET, HEAD, OPTIONS) only; it cannot be combined with --writes")
-    p.add_argument("--actors", metavar="A,B", help="send only the cells of these actors (roles of the matrix, or anonymous); the owner's own cell is still sent as the baseline")
+    p.add_argument("--actors", metavar="A,B", help="send only the cells of these actors (roles of the matrix, or anonymous); the owner's own cell is still sent as the baseline. Without it a role with no token is left out and counted; a role named here with no token ends the run")
     p.add_argument("--body", action="append", metavar="OPERATION_ID=FILE",
-                   help="send this JSON file (inside the run folder) as the body of a write operation, for example "
+                   help="send this JSON file (inside the run folder, or directly in .deep-qa/inputs/) as the body of a write operation, for example "
                         "'PUT /notes/{id}=.deep-qa/runs/RUN/bodies/note.json'; repeatable, one per operation; no literal credential")
     p.add_argument("--flow", metavar="FLOW", help="the flow whose human approval lets a production target run (`qa_guard.py approve grant --flow`)")
     p.set_defaults(func=cmd_run)

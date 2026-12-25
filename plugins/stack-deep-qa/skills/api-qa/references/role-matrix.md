@@ -33,6 +33,13 @@ A spec drafted from the app model works here (`build --spec .deep-qa/runs/$RUN/a
 `spec_notes` (`notes` for `run`), and `results.json`, the matrix candidates and their evidence carry it (`spec`, `spec_security`). `spec_security` is read from the parsed operations, never from the file's own `x-deep-qa-security` text: `declared by the tester` when at least one operation requires a credential, `none` when none does. A matrix candidate also carries `spec_security` (in its invocation and in `candidates/api-matrix.json`) and its evidence file says `security_note`: "the security requirement was declared by the tester, not read from the app", so a finding read from the candidate alone does not look like the app ignoring its own auth. The security of such a spec is the tester's claim, not the app's (`--secure-all` at export): a leak it finds is real, that the route should have refused is the
 tester's statement, and the report says so. A draft that declares none (`spec_security: none`) expects every cell to be served, so the matrix finds no leak; export again with `--secure-all` and build again.
 
+**A spec that covers part of the app.** When the project has an app model, `build` compares the spec's operations (the rows with an
+object parameter and the collection routes it leaves out) with the model's `api` routes. A spec with fewer than half as many operations
+as the model has routes gets a warning on standard error and a `warnings` entry in the printed document, naming both counts: a route
+that is not in the spec has no cell, so the matrix says nothing about it. The usual cause is a live OpenAPI document that lists only
+the documented part of the API; build from a fuller spec. There is no warning without an app model (or with one that cannot be read),
+when the model holds no api route, or for a spec drafted from the model itself.
+
 ## Coverage: what a green matrix does not cover
 
 `show` and `run` print `coverage`: how many operations have cells, how many do not and why, with the first 50 listed. An operation
@@ -40,6 +47,13 @@ has no cell when its path holds several parameters (one id fills one parameter: 
 recorded for its object yet (`own` it). Routes with no parameter are not rows at all: `build` counts them as `collections_left_out`.
 A run with no leak says nothing about any of these, and with fewer than two roles in `scope.yml` no foreign role is tested at all
 (`run` prints that in `notes`). Say it in the report.
+
+`run` also prints `cells`: `in_matrix` (every cell of the matrix), `selected` (the cells this run was asked for), `ran` (the cells that
+have a judgement in `results.json`, from this run or an earlier one: `ok`, `leak` or `inconclusive`) and `not_run`. When `ran` is less
+than `in_matrix`, or an operation has no cell, `notes` says "the matrix is incomplete: N of M cells ran" and why the others did not.
+Every cell the run was asked for and did not send has a `skipped` row with its reason, so `counts.skipped` is the number of cells that did
+not run: a write cell without `--writes`, a cell of a role with no token, a cell the run stopped before reaching, a group with a stale
+owner. A cell no run has selected yet has no row; `notes` counts those too ("not selected in any run so far").
 
 ## Running the cells (`run`)
 
@@ -54,6 +68,11 @@ environment, or when that has none from the run's own store (`runs/<run>/secrets
 the matrix, and log in again after `sandbox.py reset` of the whole sandbox or when a token has expired. When every answer the run got was `401` and at least one came from a role,
 `notes` says "every cell answered 401: tokens may be stale: run `api_cmd.py login --all`".
 
+- **Roles with no token.** A role needs a token to be an actor or an owner. A role whose session is a cookie has none, and neither has a
+  role nobody logged in. When `--actors` is not given, `run` leaves such a role out instead of stopping: its cells as actor and every
+  cell on an object it owns are not sent, each is a `skipped` row that names the role, `notes` says "roles with no token left out of this
+  run: A, B (a cookie-session role has none): their cells were not sent", and `coverage.roles_left_out` lists them. When no cell is left
+  the run ends with exit 2. A role named in `--actors` that has no token still ends the run with exit 2: you asked for it by name.
 - **Writes.** A write cell runs only with `--writes` and only when `--base` is a published port of the run's own sandbox; each is
   followed by `sandbox.py reset`, and a reset that fails ends the run with exit 4. On staging or production only read cells run
   (the output's `writes` says so) and every write cell is `skipped`.
@@ -80,10 +99,11 @@ the matrix, and log in again after `sandbox.py reset` of the whole sandbox or wh
   exit code). `skipped`: a write cell that may not run.
 - **Bodies.** `--body OPERATION_ID=FILE` (repeatable, one per operation, on `run` and `check`) sends a JSON body with every cell of
   that write operation, the owner's and the foreign ones. The operation id is the one `show` lists (`PUT /notes/{id}`). The file is
-  a JSON object or array of at most 64 KiB inside the run folder (`.deep-qa/runs/<run>/`; a link that leads out does not count),
+  a JSON object or array of at most 64 KiB inside the run folder (`.deep-qa/runs/<run>/`) or directly in the project's `.deep-qa/inputs/`
+  folder, where `remote.py put` leaves a file (a link that leads out of both folders does not count),
   and holds only demo or sandbox data. It is written as one compact line after `Content-Type: application/json` and goes through
   the Hurl gate like any request: a bearer value, a token or the value of a role secret in it is refused with exit 4 before anything
-  is sent, and the message never repeats it. A body for a read operation, a file outside the run folder or one that is not JSON is
+  is sent, and the message never repeats it. A body for a read operation, a file outside the run folder and `.deep-qa/inputs/`, or one that is not JSON is
   exit 2. A write cell sent **without** a body that was rejected as invalid (400 or 422) is `inconclusive` and says so: for the
   owner's cell "the owner's own request was rejected as invalid: give a body with `--body`", and for a foreign write the same,
   because validation may run before the access check, so that answer is no denial. The "give a body" hint is for an operation the
@@ -185,8 +205,8 @@ only knows `@1` refuses a `@2` file with exit 5: copy the plugin version with th
 | a spec that is not JSON or YAML text, has no `paths`, or has more than 2000 operations with an object parameter | exit 5 |
 | a matrix that would hold the value of a role secret, or more than 500 owners or 40000 cells | exit 5 for a secret in the spec, exit 2 for the counts |
 | the yq image is not installed | exit 4 |
-| `run` or `check` with a base that is not an http(s) origin, a role without a token, an unknown cell, a matrix with no cells; `check` of the owner's own cell or of a cell that expects `allow` | exit 2 |
-| a `--body` that is not `OPERATION_ID=FILE` for an operation of the matrix, names a read operation or an operation twice, is outside the run folder, over 64 KiB or not a JSON object or array | exit 2 |
+| `run` or `check` with a base that is not an http(s) origin, a role without a token that `--actors` names (without `--actors` the role is left out) or when no cell is left, an unknown cell, a matrix with no cells; `check` of the owner's own cell or of a cell that expects `allow` | exit 2 |
+| a `--body` that is not `OPERATION_ID=FILE` for an operation of the matrix, names a read operation or an operation twice, is outside the run folder and `.deep-qa/inputs/`, over 64 KiB or not a JSON object or array | exit 2 |
 | a failed sandbox reset, a missing Hurl image, a refused Hurl file or a `--body` that holds a literal credential; `check` of a write cell without `--writes` or off the run's sandbox | exit 4 |
 | the guard did not run a cell (124 timeout, 125 refused, 126, 127) | results are written; the first such code is the exit code |
 | a cell's tool exited with 124 to 127 itself (`docker run` exits 125 on an engine error; the guard reports it as 123) | that cell is `failed` ("the target gave no response"); no class is blocked and the next cell is tried |

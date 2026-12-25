@@ -1753,5 +1753,20 @@ class FixRoundDocs(unittest.TestCase):                                         #
         self.assertIn("`device.py down`", text)
 
 
+class ApiMatrixLane(unittest.TestCase):
+    """Plan 6, lane api-matrix (R8, R9, A1, A2): the role-matrix reference says what the new behaviour does."""
+
+    def test_the_role_matrix_reference_names_the_new_behaviour_and_its_flags_exist(self):
+        text = (PLUGIN / "skills/api-qa/references/role-matrix.md").read_text(encoding="utf-8")
+        for needle in ("**Roles with no token.**", "`coverage.roles_left_out`", "a cookie-session role has none",              # R8
+                       "directly in the project's `.deep-qa/inputs/`", "`remote.py put`",                                        # R9
+                       "the matrix is incomplete: N of M cells ran", "`counts.skipped` is the number of cells that did\nnot run",   # A1
+                       "**A spec that covers part of the app.**", "fewer than half"):                                           # A2
+            self.assertIn(needle, text, needle)
+        script = (PLUGIN / "skills/api-qa/scripts/role_matrix.py").read_text(encoding="utf-8")
+        self.assertIn("PARTIAL_SPEC_RATIO = 2", script)                                                                          # the documented threshold is the code's
+        self.assertIn("roles_left_out", script)
+
+
 if __name__ == "__main__":
     unittest.main()

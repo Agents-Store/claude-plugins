@@ -91,6 +91,54 @@ class Project(unittest.TestCase):
         (self.run_dir / "api/matrix/matrix.json").write_text(json.dumps(data), encoding="utf-8")
 
 
+class PartialSpec(Project):
+    """Plan 6, A2: `build` warns when the spec lists few operations next to the routes of the run's app model (a spec that covers part
+    of the app). `matrix.yaml` holds 9 operations: 6 with an object parameter and 3 collection routes."""
+
+    def write_model(self, count):
+        nodes = dict(app_model.make_node("operation", "api", "/r%d/{id}" % i, method="GET", source="static") for i in range(count))
+        app_model.save(self.root, {"schema": app_model.SCHEMA, "edges": [], "nodes": nodes})
+
+    def build_spec(self, spec="api/matrix.yaml"):
+        code, out, err = self.cli("build", "--run", RUN, "--spec", spec)
+        self.assertEqual(code, 0, err)
+        return json.loads(out), err
+
+    def test_a_spec_with_few_operations_next_to_a_big_model_warns_naming_both_counts(self):
+        self.write_model(40)
+        summary, err = self.build_spec()
+        self.assertIn("9 operations", err)
+        self.assertIn("40 api routes", err)
+        self.assertIn("part of the app", err)
+        self.assertEqual(summary["warnings"], [err.strip()])                         # the same sentence is in the printed document
+        self.assertEqual(summary["operations"], 6)                                   # nothing else about the build changed
+
+    def test_the_threshold_is_under_half_of_the_models_routes(self):
+        for routes, warns in ((18, False), (19, True)):                              # 9 operations: 9 * 2 < 19, not 9 * 2 < 18
+            self.write_model(routes)
+            summary, err = self.build_spec()
+            self.assertEqual("warnings" in summary, warns, routes)
+            self.assertEqual("part of the app" in err, warns, routes)
+        reference = (PLUGIN / "skills/api-qa/references/role-matrix.md").read_text(encoding="utf-8")
+        self.assertIn("fewer than half", reference)
+
+    def test_no_model_an_unreadable_model_or_a_drafted_spec_gives_no_warning(self):
+        summary, err = self.build_spec()                                              # no app model at all
+        self.assertNotIn("warnings", summary)
+        self.assertEqual(err, "")
+        (self.root / ".deep-qa/app-model.json").write_text("{not json", encoding="utf-8")
+        summary, err = self.build_spec()
+        self.assertNotIn("warnings", summary)
+        self.assertEqual(err, "")
+        self.write_model(40)
+        drafted = self.root / "api/draft.json"                                        # a skeleton drafted from the model is the model's own routes
+        drafted.write_text(json.dumps({"openapi": "3.0.3", "info": {"title": "d", "version": "draft"}, "x-deep-qa-draft": True,
+                                       "paths": {"/r0/{id}": {"get": {"responses": {"default": {"description": "x"}}}}}}), encoding="utf-8")
+        summary, err = self.build_spec("api/draft.json")
+        self.assertNotIn("warnings", summary)
+        self.assertEqual(err, "")
+
+
 class Operations(Project):
     def test_operations_with_object_parameters_become_rows(self):      # path params only; collection routes skipped
         summary = self.build()
@@ -1159,7 +1207,10 @@ class Failing(Running):
         with mock.patch.object(role_matrix._Cells, "play", play):
             code, _ = self.run_cells()
         self.assertEqual(code, 5)
-        self.assertEqual(len(self.results()["cells"]), 3)                 # the two that were sent and the one that raised
+        rows = self.results()["cells"]
+        self.assertEqual(len([r for r in rows if r["outcome"] != "skipped"]), 3)       # the two that were sent and the one that raised
+        self.assertEqual(len(rows), len(self.matrix()["cells"]))                       # plan 6, A1: the cells it never reached are counted too
+        self.assertTrue([r for r in rows if r["outcome"] == "skipped" and "ended early" in r["reason"]])
         note = self.notes[-1]
         self.assertEqual((note["scanner"], note["status"], note["exit"]), ("role-matrix", "failed", 5))
         self.assertIn("OSError", note["error"])
@@ -1378,15 +1429,18 @@ class Sending(Running):
             code, summary = self.run_cells()
         self.assertEqual(code, 4)
         self.assertEqual(len(self.target.calls), 2)
-        self.assertEqual(len(self.results()["cells"]), 3)                  # the two that ran and the one that stopped the run
-        self.assertEqual(self.results()["cells"][2]["outcome"], "failed")
+        rows = self.results()["cells"]
+        self.assertEqual(len([r for r in rows if r["outcome"] != "skipped"]), 3)       # the two that ran and the one that stopped the run
+        self.assertEqual(len([r for r in rows if r["outcome"] == "failed"]), 1)
+        self.assertEqual(len(rows), len(self.matrix()["cells"]))                       # plan 6, A1: the cells it never reached are counted, with the reason
+        self.assertTrue([r for r in rows if r["outcome"] == "skipped" and "stopped before" in r["reason"]])
         self.assertIn("stopped", summary)
         note = self.notes[-1]
         self.assertEqual((note["status"], note["exit"]), ("failed", 4))
 
-    def test_a_role_without_a_token_ends_before_anything_is_sent(self):
+    def test_a_role_without_a_token_ends_before_anything_is_sent(self):         # plan 6, R8: when the user names the role with --actors
         with mock.patch.dict(os.environ, {"DEEP_QA_BOB_TOKEN": ""}):
-            code, _ = self.run_cells()
+            code, _ = self.run_cells("--actors", "alice,bob")
         self.assertEqual(code, 2)
         self.assertEqual(self.target.calls, [])
         self.assertFalse((self.run_dir / "api/matrix/results.json").exists())
@@ -1450,6 +1504,97 @@ class Coverage(Running):
         coverage = json.loads(self.cli("show", "--run", RUN)[1])["coverage"]
         self.assertEqual(coverage["with_cells"], 4)
         self.assertNotIn("GET /notes/{id}", [r["operation"] for r in coverage["without_cells"]])
+
+
+class TokenlessRoles(Running):
+    """Plan 6, R8 and A1: a scope role with no token (a cookie-session role has none) is left out of a run with the default actors
+    and counted, and every cell that did not run is a `skipped` row with its reason."""
+    scope = SCOPE + "  - name: carol\n    token: ${DEEP_QA_CAROL_TOKEN}\n"
+
+    def setUp(self):
+        patch = mock.patch.dict(BY_TOKEN, {"tok-carol-example-9012": "carol"})                  # the fake target knows the token a test gives her
+        patch.start()
+        self.addCleanup(patch.stop)
+        super().setUp()
+
+    def seed_owners(self):
+        super().seed_owners()
+        self.own("carol", "GET /orders/{id}", "1003")
+
+    def involving(self, role):
+        return {c["id"] for c in self.matrix()["cells"] if role in (c["actor"], c["owner"])}
+
+    def test_a_role_with_no_token_is_left_out_and_named(self):
+        code, summary = self.run_cells()
+        self.assertEqual(code, 0, summary)
+        self.assertEqual({c["role"] for c in self.target.calls}, {"alice", "bob", None})        # carol sent nothing, and nothing of hers was read
+        self.assertNotIn("/orders/1003", {c["path"] for c in self.target.calls})
+        note = next(n for n in summary["notes"] if n.startswith("roles with no token left out of this run"))
+        self.assertIn("carol", note)
+        self.assertIn("cookie-session", note)
+        self.assertEqual(summary["coverage"]["roles_left_out"], ["carol"])
+        left = self.involving("carol")
+        self.assertTrue(left)
+        rows = {r["cell"]: r for r in self.results()["cells"]}
+        for cell in left:                                                                       # R8 with A1: each one is counted, with the reason
+            self.assertEqual(rows[cell]["outcome"], "skipped", rows[cell])
+            self.assertIn("carol", rows[cell]["reason"])
+            self.assertIn("no token", rows[cell]["reason"])
+        self.assertGreaterEqual(self.results()["counts"]["skipped"], len(left))
+
+    def test_an_explicit_actor_with_no_token_still_stops(self):
+        for actors in ("carol", "alice,carol"):
+            code, _ = self.run_cells("--actors", actors)
+            self.assertEqual(code, 2, actors)
+            self.assertEqual(self.target.calls, [])
+        self.assertFalse((self.run_dir / "api/matrix/results.json").exists())
+
+    def test_all_roles_without_a_token_is_exit_2(self):
+        with mock.patch.dict(os.environ, {"DEEP_QA_ALICE_TOKEN": "", "DEEP_QA_BOB_TOKEN": ""}):
+            code, _ = self.run_cells()
+        self.assertEqual(code, 2)
+        self.assertEqual(self.target.calls, [])
+        self.assertFalse((self.run_dir / "api/matrix/results.json").exists())
+        self.assertIn("no cell can run", sys.stderr.getvalue())
+
+    def test_the_summary_says_how_many_cells_ran_out_of_how_many_and_that_the_matrix_is_incomplete(self):     # A1
+        code, summary = self.run_cells()
+        self.assertEqual(code, 0, summary)
+        total = len(self.matrix()["cells"])
+        counts = self.results()["counts"]
+        self.assertEqual(sum(counts.values()), total)                                           # every cell has a row: none is lost
+        ran = counts["ok"] + counts["leak"] + counts["inconclusive"]
+        self.assertEqual(summary["cells"], {"in_matrix": total, "selected": total, "ran": ran, "not_run": total - ran})
+        self.assertLess(ran, total)
+        note = next(n for n in summary["notes"] if "incomplete" in n)
+        self.assertIn("%d of %d cells ran" % (ran, total), note)
+        self.assertEqual(counts["skipped"], total - ran)                                        # the write cells (no --writes) and carol's cells
+        self.assertEqual(summary["counts"], counts)
+
+    def test_a_complete_matrix_does_not_say_it_is_incomplete(self):
+        with mock.patch.dict(os.environ, {"DEEP_QA_CAROL_TOKEN": "tok-carol-example-9012"}):
+            code, summary = self.run_cells("--reads-only")
+        self.assertEqual(code, 0, summary)
+        self.assertFalse([n for n in summary["notes"] if "left out" in n])
+        self.assertNotIn("roles_left_out", summary["coverage"])
+        reads = [c for c in self.matrix()["cells"] if self.matrix()["operations"] and
+                 next(o for o in self.matrix()["operations"] if o["id"] == c["operation"])["method"] == "GET"]
+        self.assertEqual(summary["cells"]["selected"], len(reads))
+        self.assertEqual(summary["cells"]["in_matrix"], len(self.matrix()["cells"]))            # the reads-only run is still short of the write cells
+        self.assertIn("incomplete", " ".join(summary["notes"]))
+
+    def test_cells_the_run_stopped_before_are_skipped_with_the_reason(self):                    # A1: any other cause the code has
+        self.target.image = 1                                                                   # a missing Hurl image stops the run at the first cell
+        with mock.patch.dict(os.environ, {"DEEP_QA_CAROL_TOKEN": "tok-carol-example-9012"}):
+            code, summary = self.run_cells("--reads-only")
+        self.assertEqual(code, 4, summary)
+        counts = self.results()["counts"]
+        self.assertEqual(counts["failed"], 1)
+        self.assertEqual(sum(counts.values()), len([c for c in self.matrix()["cells"]
+                                                    if next(o for o in self.matrix()["operations"] if o["id"] == c["operation"])["method"] == "GET"]))
+        stopped = [r for r in self.results()["cells"] if r["outcome"] == "skipped"]
+        self.assertTrue(stopped)
+        self.assertTrue(all("stopped" in r["reason"] for r in stopped), stopped)
 
 
 class Checking(Running):
@@ -1913,6 +2058,64 @@ class Bodies(NotesApi):
         code, _ = self.run_cells("--body", "PUT /notes/{id}=%s" % inside, "--body", "PUT /notes/{id}=%s" % inside)
         self.assertEqual(code, 2)                                                   # one body per operation
 
+    def inputs_file(self, name="note.json", text=None, folder="inputs"):
+        """A body file under `.deep-qa/<folder>/`: `inputs` is where `remote.py put` leaves a file of the controller."""
+        path = self.root / ".deep-qa" / folder / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text if text is not None else (WRITE_FIXTURES / "body-note.json").read_text(encoding="utf-8"), encoding="utf-8")
+        return path
+
+    def test_a_body_file_in_the_inputs_folder_is_accepted(self):                    # plan 6, R9: `remote.py put` fills this folder
+        path = self.inputs_file()
+        for value in (str(path), ".deep-qa/inputs/note.json"):                       # absolute, and relative to the project as `put` prints it
+            self.target.calls.clear()
+            self.seed_owners()
+            code, summary = self.run_cells("--writes", "--cell", self.put_cell("bob"), "--body", "PUT /notes/{id}=%s" % value)
+            self.assertEqual(code, 0, summary)
+            puts = self.sent("PUT", "/notes/n1")
+            self.assertEqual([c["role"] for c in puts], ["bob", "alice"], value)
+            for call in puts:
+                self.assertIn('Content-Type: application/json\n{"text":"hello from the demo notes API"}\nHTTP *', call["text"])
+        bad = self.inputs_file("secret.json", json.dumps({"text": TOKENS["DEEP_QA_BOB_TOKEN"]}))     # every other check stays
+        self.target.calls.clear()
+        code, out = self.run_cells("--writes", "--cell", self.put_cell("bob"), "--body", "PUT /notes/{id}=%s" % bad)
+        self.assertEqual(code, 4, out)
+        self.assertEqual(self.target.calls, [])
+        text = self.inputs_file("text.json", "not json")
+        self.assertEqual(self.run_cells("--writes", "--body", "PUT /notes/{id}=%s" % text)[0], 2)
+
+    def test_a_body_file_elsewhere_is_still_refused(self):
+        elsewhere = self.inputs_file("note.json", folder="other")                    # inside the project, outside both folders
+        nested = self.inputs_file("deeper/note.json")                                # `inputs/` holds files directly, not folders of them
+        for path in (elsewhere, nested, self.root / "outside.json"):
+            if not path.exists():
+                path.write_text('{"text": "x"}', encoding="utf-8")
+            sys.stderr.truncate(0)
+            sys.stderr.seek(0)
+            code, out = self.run_cells("--writes", "--cell", self.put_cell("bob"), "--body", "PUT /notes/{id}=%s" % path)
+            self.assertEqual(code, 2, (path, out))
+            self.assertEqual(self.target.calls, [])
+            message = sys.stderr.getvalue()
+            self.assertIn("run folder", message)                                     # the error names both folders
+            self.assertIn(".deep-qa/inputs/", message)
+
+    def test_a_link_out_of_the_inputs_folder_is_refused(self):
+        outside = self.root / "outside.json"
+        outside.write_text('{"text": "x"}', encoding="utf-8")
+        link = self.root / ".deep-qa/inputs/link.json"
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(outside)
+        code, out = self.run_cells("--writes", "--cell", self.put_cell("bob"), "--body", "PUT /notes/{id}=%s" % link)
+        self.assertEqual(code, 2, out)
+        self.assertEqual(self.target.calls, [])
+        self.assertIn(".deep-qa/inputs/", sys.stderr.getvalue())
+        folder_link = self.root / ".deep-qa/inputs/folder"                           # a linked folder does not smuggle a file in either
+        folder_link.symlink_to(self.root / "api")
+        (self.root / "api/body.json").write_text('{"text": "x"}', encoding="utf-8")
+        code, out = self.run_cells("--writes", "--cell", self.put_cell("bob"), "--body", "PUT /notes/{id}=%s" % (folder_link / "body.json"))
+        self.assertEqual(code, 2, out)
+        self.assertEqual(self.target.calls, [])
+
     def test_a_400_owner_cell_without_a_body_says_to_give_one(self):
         self.target.served[("PUT", "/notes/n1", "alice")] = 400
         code, summary = self.run_cells("--writes", "--cell", self.put_cell("alice"))
@@ -2307,7 +2510,7 @@ class LoginTokens(Running):
 
     def test_a_run_without_a_token_anywhere_says_to_log_in(self):
         os.environ.pop("DEEP_QA_BOB_TOKEN")
-        code, out = self.run_cells()
+        code, out = self.run_cells("--actors", "alice,bob")
         self.assertEqual(code, 2)
         self.assertEqual(self.target.calls, [])
         self.assertIn("login", sys.stderr.getvalue())
