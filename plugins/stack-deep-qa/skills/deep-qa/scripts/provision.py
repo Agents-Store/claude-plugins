@@ -2010,6 +2010,16 @@ def _warn(message: str) -> None:
     sys.stderr.write("provision: %s\n" % mask_text(message)[:500])
 
 
+CATS_CPU_NOTE = ("cats: its binary needs a CPU with AVX2, BMI1, BMI2 and FMA; `doctor.py` reads the flags (the cpu_features row). "
+                 "On a machine without them it dies at start; use Schemathesis there")
+
+
+def _cpu_note(name: str) -> None:
+    """The one line `install` adds for CATS, after a good install and when it was there already: the binary dies on a CPU without the x86-64-v3 flags, and the doctor (not this module) reads them."""
+    if name == "cats":
+        _warn(CATS_CPU_NOTE)
+
+
 _REMOVE_HOOK: Optional[Callable[[str], None]] = None      # a test seam: called with "opened" (the folders above the last part are open) and "checked" (the last part was found to be a folder)
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
@@ -2878,6 +2888,7 @@ def install(name: str, lock: dict, environ: Mapping[str, str], runner: Runner, y
         ok, _detail = android_packages_state(name, packages, lock, environ) if packages else _file_state(name, entry, lock, environ)
         if ok:
             _say("%s %s is already installed" % (name, entry["version"]))
+            _cpu_note(name)
             return 0
     try:
         if source == "docker":
@@ -2910,6 +2921,7 @@ def install(name: str, lock: dict, environ: Mapping[str, str], runner: Runner, y
         return 5
     if code == 0:
         _say("installed %s %s" % (name, entry["version"]))
+        _cpu_note(name)
     return code
 
 

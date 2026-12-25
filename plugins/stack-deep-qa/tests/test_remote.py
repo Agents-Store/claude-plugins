@@ -1957,7 +1957,7 @@ class PrepareAndroid(RemoteBase):
             self.assertIn(needle, words[6])
         self.assertEqual([shlex.split(c) for c in installs],
                          [["timeout", "-k", "30", "3600", "python3", "-B", plugin + "/skills/deep-qa/scripts/provision.py", "install", "--tool", tool, "--yes"] for tool in self.TOOLS])
-        self.assertEqual(self.TOOLS, ["android-sdk", "temurin-jdk", "node", "maestro", "jadx", "mobsfscan", "mitmproxy", "pnpm-10", "pnpm-11", "yarn"])
+        self.assertEqual(self.TOOLS, ["mitmproxy2swagger", "android-sdk", "temurin-jdk", "node", "maestro", "jadx", "mobsfscan", "mitmproxy", "pnpm-10", "pnpm-11", "yarn"])
         self.assertEqual(shlex.split(preflight), ["timeout", "-k", "30", "600", "python3", "-B", plugin + "/skills/mobile-qa/scripts/device.py", "--root", "deep-qa-run/%s/project" % LEASE,
                                               "preflight", "--backend", "local-kvm"])
         for command in self.commands[1:]:
@@ -2008,7 +2008,7 @@ class PrepareAndroid(RemoteBase):
 
     def test_a_failed_step_names_the_step_exits_4_and_does_not_delete_the_machine(self):
         every = 3 + len(self.TOOLS) + 1                    # the look, the libraries, the machine check, each install, the preflight
-        cases = (("libraries", 20, "the libraries script", 2), ("kvm", 11, "the machine check", 3), ("install:temurin-jdk", 1, "installing temurin-jdk", 5), ("preflight", 4, "the preflight", every))
+        cases = (("libraries", 20, "the libraries script", 2), ("kvm", 11, "the machine check", 3), ("install:temurin-jdk", 1, "installing temurin-jdk", 3 + self.TOOLS.index("temurin-jdk") + 1), ("preflight", 4, "the preflight", every))
         for key, code, name, ran in cases:
             self.commands.clear()
             self.replies = {key: (code, b"", b"demo failure line\n")}

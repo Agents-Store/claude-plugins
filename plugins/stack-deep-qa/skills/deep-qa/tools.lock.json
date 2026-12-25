@@ -127,7 +127,9 @@
       "source": "pypi",
       "license": "MIT",
       "surfaces": [
-        "api"
+        "api",
+        "android",
+        "ios"
       ],
       "class": null,
       "prerelease": false,

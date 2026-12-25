@@ -285,6 +285,54 @@ class Install(unittest.TestCase):
         self.assertEqual(binary.read_bytes(), b"bytes")
         self.assertEqual(os.stat(binary).st_mode & 0o777, 0o755)
 
+    def cats_archive_lock(self):
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+            info = tarfile.TarInfo("cats")
+            info.size, info.mode = 5, 0o644
+            tar.addfile(info, io.BytesIO(b"bytes"))
+        data = buf.getvalue()
+
+        def fake_download(url, dest, limit):
+            dest.write_bytes(data)
+        return self._lock_with("cats", {provision.platform_key(): data}), fake_download
+
+    def install_capturing(self, lock, tool):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(provision, "load_lock", lambda *a, **k: lock), mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+            code = provision.main(["install", "--tool", tool, "--yes"], environ=self.env)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_installing_cats_says_on_stderr_that_its_binary_needs_a_cpu_with_avx2(self):          # p1-a #30
+        lock, fake_download = self.cats_archive_lock()
+        with mock.patch.object(provision, "DOWNLOAD", fake_download):
+            code, out, err = self.install_capturing(lock, "cats")
+            self.assertEqual(code, 0)
+            self.assertEqual(out, "installed cats 15.6.0\n")                                         # stdout stays exactly as it was
+            for word in ("AVX2", "BMI1", "BMI2", "FMA", "cpu_features", "Schemathesis"):
+                self.assertIn(word, err)
+            again_code, again_out, again_err = self.install_capturing(lock, "cats")                  # already installed: the early return says it too
+            self.assertEqual((again_code, again_out), (0, "cats 15.6.0 is already installed\n"))
+            self.assertIn("AVX2", again_err)
+            self.assertIn("cpu_features", again_err)
+
+    def test_another_tool_and_a_failed_cats_install_print_no_cpu_note(self):
+        runner, _calls = pulled(provision.image_ref("hurl", LOCK))
+        with mock.patch.object(provision, "RUNNER", runner):
+            code, out, err = self.install_capturing(LOCK, "hurl")
+        self.assertEqual((code, out), (0, "installed hurl 8.1.0\n"))
+        self.assertNotIn("AVX2", err)
+        lock, _fake = self.cats_archive_lock()
+
+        def broken(url, dest, limit):
+            dest.write_bytes(b"half")
+            raise OSError("connection reset")
+        with mock.patch.object(provision, "DOWNLOAD", broken):
+            code, out, err = self.install_capturing(lock, "cats")
+        self.assertEqual(code, 4)
+        self.assertNotIn("AVX2", err)
+        self.assertNotIn("cpu_features", err)
+
     def _templates_archive(self, extra_members=0):
         buf = io.BytesIO()
         with tarfile.open(fileobj=buf, mode="w:gz") as tar:
@@ -1735,6 +1783,16 @@ class AndroidSdkInstall(unittest.TestCase):
         self.assertFalse((root / "ndk" / "27.1.12297006").exists())                                   # the install is gone
         self.assertEqual([p.name for p in root.iterdir() if p.name.startswith(".download")], [])
         self.assertEqual(self.run_install("android-build", "--yes", "--packages", "ndk-27.1.12297006"), 5)
+
+    def test_the_openapi_draft_tool_is_installed_with_the_proxy_on_the_mobile_surfaces(self):          # g14: the draft is made on the machine that runs the proxy
+        self.assertEqual(LOCK["tools"]["mitmproxy2swagger"]["surfaces"], ["api", "android", "ios"])
+        self.assertTrue({"android", "ios"} <= set(LOCK["tools"]["mitmproxy"]["surfaces"]))
+        self.assertEqual(provision.load_lock()["tools"]["mitmproxy2swagger"]["surfaces"], ["api", "android", "ios"])          # the structural check of the lock still passes
+        import lease
+        android = lease.prepare_tools(self.lock, "android")
+        self.assertIn("mitmproxy2swagger", android)
+        self.assertEqual([n for n in android if self.lock["tools"][n]["source"] in ("docker", "apt")], [])          # still no container tool
+        self.assertFalse(set(android) & set(lease.PREPARE_SKIP))
 
     def test_the_build_parts_are_never_part_of_a_lease_prepare_and_their_lock_is_checked(self):
         import lease

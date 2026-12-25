@@ -747,7 +747,7 @@ class Prepare(Base):
         installs = [c for c in commands[2:] if "provision.py install --tool" in c]
         self.assertEqual(len(installs), len(commands) - 2)
         tools = [re.search(r"--tool (\S+) --yes", c).group(1) for c in installs]
-        self.assertEqual(tools, ["android-sdk", "temurin-jdk", "node", "maestro", "jadx", "mobsfscan", "mitmproxy", "pnpm-10", "pnpm-11", "yarn"])
+        self.assertEqual(tools, ["mitmproxy2swagger", "android-sdk", "temurin-jdk", "node", "maestro", "jadx", "mobsfscan", "mitmproxy", "pnpm-10", "pnpm-11", "yarn"])
         self.assertNotIn("mobsf", tools)                                                           # a container runs on the agent's machine
         self.assertNotIn("android-image-34", tools)
 

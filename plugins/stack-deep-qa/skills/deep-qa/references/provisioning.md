@@ -31,7 +31,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/provision.py" which --tool web-node --bin p
 | `web-node` | npm lockfile | Playwright Test 1.65.2, axe-core Playwright 4.14.1, Playwright CLI 0.1.25 (pre-release) | Apache-2.0, MPL-2.0 | browser exploration, specs, accessibility checks |
 | `playwright-chromium` | Playwright | the Chromium build of Playwright 1.65.2 | Apache-2.0 | the browser itself; needs `web-node` |
 | `ast-grep` | npm lockfile | 0.51.3 | MIT | structural code search for the app model; runs in `debian-slim`, never on the host |
-| `mitmproxy2swagger` | uv, hashed requirements | 0.15.0 on Python 3.12 | MIT | an OpenAPI draft from a HAR capture |
+| `mitmproxy2swagger` | uv, hashed requirements | 0.15.0 on Python 3.12 | MIT | an OpenAPI draft from a HAR capture; installed with the rest by prepare for the android and ios surfaces |
 | `schemathesis` | image digest | 4.34.4 | MIT | property-based API testing, class `active-scan` |
 | `noir` | image digest | 1.5.0 | MIT | endpoint discovery from source |
 | `osv-scanner` | image digest | 2.7.1 | Apache-2.0 | known-vulnerable dependencies |
@@ -46,7 +46,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/provision.py" which --tool web-node --bin p
 | `debian-slim` | image digest | `debian:trixie-slim` | mixed, DFSG-free | runs release binaries and ast-grep |
 | `squid` | image digest | image tag `ubuntu/squid:7.2-26.04` (the binary inside reports Squid 7.7) | GPL-2.0-or-later | the per-run egress allow-list proxy |
 | `opengrep` | release binary, sha256 | 2.1.0 | LGPL-2.1 | static rules |
-| `cats` | release archive, sha256 | 15.6.0 | Apache-2.0 | API fuzzing, class `active-scan` |
+| `cats` | release archive, sha256 | 15.6.0 | Apache-2.0 | API fuzzing, class `active-scan`; its binary needs a CPU with AVX2, BMI1, BMI2 and FMA; `doctor.py` reads the flags (the cpu_features row). On a machine without them it dies at start; use Schemathesis there |
 | `android-sdk` | six Google zips, sha256 and sha1 | api35: cmdline-tools 24.0, platform-tools 37.0.3, emulator 37.3.10, platform 35 r02, build-tools 36.0.0, image android-35 `google_apis` x86_64 r09 | Android SDK License Agreement | the Android SDK folder (`ANDROID_HOME`); Linux x86_64 only |
 | `android-image-34` | one Google zip, sha256 and sha1 | image android-34 `google_apis` x86_64 r14 | Android SDK License Agreement | the fallback image; unpacked into the folder of `android-sdk`, which must be installed first |
 | `android-build` | four Google zips, sha256 and sha1 | platform 37.0, build-tools 37.0.0, NDK 27.1.12297006, CMake 3.22.1 | Android SDK License Agreement | the parts of a current Expo or React Native build; installed on demand by `build_app.py --install-sdk-parts`, never by `lease.py prepare`; the platform, the build-tools, the NDK and CMake get a `package.xml` written by the plugin (the platform's `source.properties` says `ApiLevel=37.0`, which the repository loader cannot read); the NDK's lock entry says `"links": "inside"` (its zip holds 35 relative links, made with the check of a tar link) and its names are compared exactly (two headers differ in case alone) |
