@@ -28,7 +28,7 @@ import os
 import pprint
 import re
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
 
 _HERE = Path(__file__).resolve().parent
 for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
@@ -193,6 +193,55 @@ def _factories(text: str) -> List[Tuple[str, bool]]:
     return found
 
 
+_CANDIDATE_NAME = re.compile(r"server|app|mcp", re.I)
+
+
+def _module_of(root: Path, path: Path) -> Optional[str]:
+    """The dotted module name of a source file below the root (`pkg/__init__.py` is `pkg`), None when a part of its path is not a Python name."""
+    parts = list(path.relative_to(root).with_suffix("").parts)
+    if parts and parts[-1] == "__init__":
+        parts.pop()
+    return ".".join(parts) if parts and all(re.fullmatch(r"[A-Za-z_]\w*", p) for p in parts) else None
+
+
+def _required_parameters(function: Union[ast.FunctionDef, ast.AsyncFunctionDef]) -> List[str]:
+    """The names of the parameters a call must give: positional ones without a default, then keyword-only ones without a default."""
+    arguments = function.args
+    positional = list(arguments.posonlyargs) + list(arguments.args)
+    required = [a.arg for a in positional[:len(positional) - len(arguments.defaults)]]
+    required += [a.arg for a, default in zip(arguments.kwonlyargs, arguments.kw_defaults) if default is None]
+    return [name for name in required if name not in ("self", "cls")]
+
+
+def scan_python_candidates(root: Path) -> List[str]:
+    """What a person would try as the server when the search settled none: the module-level functions of the project's own Python modules (the ones `scan_python_servers` reads) whose name holds `server`, `app` or `mcp`, each as
+    `module:function` with its required parameters and why it is not used: it needs arguments, it is async, or it returns something that is not a server. A function that builds a server and needs no argument is a hit, not a candidate.
+    Nothing here picks one."""
+    found: List[str] = []
+    for path in _sources(Path(root), ".py"):
+        module = _module_of(Path(root), path)
+        if module is None:
+            continue
+        try:
+            tree = ast.parse(_read(path))
+        except (SyntaxError, ValueError, RecursionError, MemoryError):
+            continue
+        for node in tree.body:
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) or _CANDIDATE_NAME.search(node.name) is None:
+                continue
+            required = _required_parameters(node)
+            if required:
+                why = "needs arguments (%s), so it is not called" % ", ".join(required)
+            elif isinstance(node, ast.AsyncFunctionDef):
+                why = "is async, so it is not called"
+            elif isinstance(node, ast.FunctionDef) and _builds_server(node) and not any("contextmanager" in (_type_name(d.func if isinstance(d, ast.Call) else d) or "") for d in node.decorator_list):
+                continue
+            else:
+                why = "needs no arguments and returns something that is not a server"
+            found.append("%s:%s %s" % (module, node.name, why))
+    return found
+
+
 def scan_python_servers(root: Path) -> Tuple[List[Dict[str, str]], List[str]]:
     """`(hits, needs_arguments)` of the project's own Python code: `hits` are `{server, sdk}` for each module-level object (`module:object`) and each factory callable with no arguments (`module:function()`);
     `needs_arguments` lists the factories that build a server and need arguments (`module:function`), which are not used."""
@@ -200,12 +249,9 @@ def scan_python_servers(root: Path) -> Tuple[List[Dict[str, str]], List[str]]:
     needs: List[str] = []
     for path in _sources(Path(root), ".py"):
         text = _read(path)
-        parts = list(path.relative_to(root).with_suffix("").parts)
-        if parts and parts[-1] == "__init__":
-            parts.pop()
-        if not (parts and all(re.fullmatch(r"[A-Za-z_]\w*", p) for p in parts)):
+        module = _module_of(Path(root), path)
+        if module is None:
             continue
-        module = ".".join(parts)
         sdk = "fastmcp" if re.search(r"^\s*(?:from|import)\s+fastmcp\b", text, re.M) else "mcp"
         for found in _PY_SERVER.finditer(text):
             hits.append({"server": "%s:%s" % (module, found.group("var")), "sdk": sdk})
@@ -738,13 +784,17 @@ def render_ts(name: str, run: str, revision: str, era: str, tools: Sequence[Mapp
 
 # ---------------------------------------------------------------- the build
 
-def _no_server_note(target: str, hits: Sequence[Mapping[str, str]], needs: Sequence[str]) -> str:
+def _no_server_note(target: str, hits: Sequence[Mapping[str, str]], needs: Sequence[str], candidates: Sequence[str] = ()) -> str:
     """The note (and the warning of `codify.py write`) for a Python server the search did not settle: what it saw, the flag that names the server, and that the generated tests fail until it is named."""
     saw = []
     if hits:
         saw.append("it found more than one: %s" % ", ".join(plain_text(h["server"], 100) for h in hits[:10]))
-    if needs:
-        saw.append("these functions build a server but need arguments, so they are not used: %s" % ", ".join(plain_text(n, 100) for n in needs[:10]))
+    named = {c.split(" ", 1)[0] for c in candidates}
+    other = [n for n in needs if n not in named]
+    if other:
+        saw.append("these functions build a server but need arguments, so they are not used: %s" % ", ".join(plain_text(n, 100) for n in other[:10]))
+    if candidates:
+        saw.append("candidates it saw and did not use (nothing is picked for you): %s" % "; ".join(plain_text(c, 160) for c in candidates[:10]))
     return ("%s of %s: SERVER in the generated file is empty and its tests FAIL until it is set (%s). Name the server with --mcp-server MODULE:OBJECT (a factory: MODULE:FACTORY()) and run codify again, "
             "or set SERVER in the file by hand; running codify again overwrites the file"
             % (NO_SERVER, plain_text(target, 80), "; ".join(saw) or "it found no module-level server object and no function that builds one"))
@@ -809,7 +859,7 @@ def build(root: Path, run_dir: Path, run_id: str, framework: Optional[str] = Non
             hits, needs = scan_python_servers(Path(root))
             chosen = hits[0] if len(hits) == 1 else None
             if chosen is None:
-                plan.notes.append(_no_server_note(target, hits, needs))
+                plan.notes.append(_no_server_note(target, hits, needs, scan_python_candidates(Path(root))))
         path = "%s/test_mcp_%s.py" % (PY_DIR, base)
         plan.files.append((path, render_python(name, run_id, revision, era, tools, found, chosen, path)))
         sdk = chosen["sdk"] if chosen else "mcp"

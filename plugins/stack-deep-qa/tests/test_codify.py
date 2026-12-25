@@ -2943,6 +2943,31 @@ class McpServerLookup(unittest.TestCase):
         (note,) = [n for n in json.loads(none.out)["mcp"]["notes"] if "no server" in n]
         self.assertIn("--mcp-server", note)
 
+    WRAPPED = {"pyproject.toml": McpCodify.PYTHON["pyproject.toml"], "src/demo_server/__init__.py": "",
+               "src/demo_server/server.py": "class Wrapper:\n    def __init__(self, settings):\n        self.settings = settings\n\n\ndef build_server(settings):\n    return Wrapper(settings)\n\n\n"
+                                            "def make_mcp(*, name, flavour='x'):\n    return Wrapper(name)\n\n\ndef app_factory():\n    return Wrapper(1)\n\n\nasync def start_app(loop):\n    return Wrapper(loop)\n\n\ndef helper(x):\n    return x\n"}
+
+    def test_the_no_server_note_names_each_candidate_with_its_parameters_and_why_it_is_not_used(self):                  # R4 (G3)
+        helper = self.helper(self.WRAPPED)
+        self.assertEqual(helper.main("plan", "--run", RUN), 0, helper.err)
+        (note,) = [n for n in json.loads(helper.out)["mcp"]["notes"] if "no server" in n]
+        self.assertIn("src.demo_server.server:build_server needs arguments (settings), so it is not called", note)
+        self.assertIn("src.demo_server.server:make_mcp needs arguments (name), so it is not called", note)
+        self.assertIn("src.demo_server.server:app_factory needs no arguments and returns something that is not a server", note)
+        self.assertIn("src.demo_server.server:start_app needs arguments (loop), so it is not called", note)
+        self.assertNotIn("helper", note)                                                                                  # its name holds none of server, app or mcp
+        self.assertIn("nothing is picked for you", note)
+        self.assertEqual(helper.main("write", "--run", RUN, "--yes"), 0, helper.err)
+        self.assertIn("src.demo_server.server:build_server needs arguments (settings)", helper.err)                       # the warning of write prints the same note
+        self.assertIn('SERVER = ""', self.generated(helper))                                                              # and nothing was picked
+
+    def test_a_server_that_the_search_found_has_no_candidate_note_and_a_no_argument_factory_is_no_candidate(self):
+        import mcp_codify
+        root = make_project(self, {"src/acme/server.py": self.FACTORY})
+        self.assertEqual(mcp_codify.scan_python_candidates(root), [])
+        root = make_project(self, {"m.py": "async def serve_app(x=1):\n    return 1\n\n\ndef plain_app(x=1):\n    return 2\n"})
+        self.assertEqual(sorted(c.split(" ", 1)[0] for c in mcp_codify.scan_python_candidates(root)), ["m:plain_app", "m:serve_app"])
+
     def test_a_found_server_gives_no_warning_on_write(self):
         helper = self.helper()
         self.assertEqual(helper.main("write", "--run", RUN, "--yes"), 0, helper.err)
