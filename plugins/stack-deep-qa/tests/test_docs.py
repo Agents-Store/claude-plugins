@@ -2165,6 +2165,26 @@ class TelegramCliLaneDocs(unittest.TestCase):                                  #
         self.assertIn("cli_results.py decide", triager)
 
 
+class SecurityImportLane(unittest.TestCase):
+    """Plan 6, lane security-import: the triage reference says what the importer now does."""
+
+    def setUp(self):
+        import static_import
+        self.static_import = static_import
+        self.text = " ".join((PLUGIN / "skills/security-qa/references/triage.md").read_text(encoding="utf-8").split())
+
+    def test_the_triage_reference_names_every_decision_and_every_entry_key(self):
+        for name in self.static_import.DECISIONS + tuple(k for k in self.static_import.ENTRY_KEYS if k not in ("decision", "reason")):
+            self.assertIn("`%s`" % name, self.text, name)
+        for needle in ("Triage reason:", "Rated by the triage decision", "### Dynamic candidates", "`DAST-` id", "`dast_cmd.py replay` twice"):
+            self.assertIn(needle, self.text, needle)
+
+    def test_the_triage_reference_says_what_a_candidate_now_carries(self):
+        for needle in ("`package`", "`fixed_version`", "`also_reported_by`", "`advisory_ids`", "`merged`", "`over_limit_by_severity`", "nothing is lost",
+                       "(path looks like a test, example or doc)", "provider's own key shape", "length or its first characters"):
+            self.assertIn(needle, self.text, needle)
+
+
 if __name__ == "__main__":
     unittest.main()
 
