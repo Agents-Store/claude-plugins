@@ -1334,12 +1334,12 @@ def _passed_bats(run_dir: Path, wanted: Mapping[str, str]) -> Tuple[Dict[str, Op
     return decided, skipped
 
 
-def _bats_files(root: Path, run_dir: Path, run_id: str, add, held: Optional[Dict[str, bytes]] = None) -> Tuple[Dict[str, Any], Dict[str, str]]:
-    """`(the plan's `bats` section, dev dependencies)`: the cases of the run's CLI runs and terminal session, their generated files staged in the run folder, and those that a `cli_cmd.py regress` run passed added
+def _bats_files(root: Path, run_dir: Path, run_id: str, add, held: Optional[Dict[str, bytes]] = None) -> Dict[str, Any]:
+    """The plan's `bats` section: the cases of the run's CLI runs and terminal session, their generated files staged in the run folder, and those that a `cli_cmd.py regress` run passed added
     to the files `write` copies (`tests/bats/deep-qa/<name>.bats`). Nothing here starts a process."""
     section: Dict[str, Any] = {"candidates": [], "passed": [], "not_passed": [], "dropped": [], "notes": [], "staged": BATS_STAGED}
     if _listing(run_dir / "cli") is None:
-        return section, {}
+        return section
     notes: List[str] = section["notes"]
     dropped: List[Dict[str, str]] = section["dropped"]
     cases = _cli_cases(root, run_dir, run_id, notes, dropped) + _tui_cases(root, run_dir, run_id, notes, dropped)
@@ -1362,7 +1362,6 @@ def _bats_files(root: Path, run_dir: Path, run_id: str, add, held: Optional[Dict
     decided, skipped = _passed_bats(run_dir, wanted)
     if skipped:
         notes.append("the newest regression result could not be read: no older result decides for a file")
-    pins: Dict[str, str] = {}
     for name, _text in texts:
         reason = decided.get(name, "no `cli_cmd.py regress` run has run it yet")
         if reason is not None:
@@ -1370,12 +1369,18 @@ def _bats_files(root: Path, run_dir: Path, run_id: str, add, held: Optional[Dict
             continue
         section["passed"].append(name)
         add("%s/%s" % (BATS_STAGED, name), "%s/%s" % (BATS_DIR, name), sha256=wanted[name])
-    if section["passed"]:
+    return section
+
+
+def _bats_dev_pins(kept_kinds: Sequence[str]) -> Dict[str, str]:
+    """The dev dependencies of the bats files that stay: the pinned bats trio for any, and the pinned `tui-test` for a terminal session. None for no file."""
+    pins: Dict[str, str] = {}
+    if kept_kinds:
         for tool, label, version, commit in bats_pins():
             pins[label] = "v%s at %s" % (version, commit)
-        if any(kinds[n] == "tui" for n in section["passed"]):
+        if any(kind == "tui" for kind in kept_kinds):
             pins["tui-test"] = str(provision.load_lock()["tools"]["tui-test"]["version"])
-    return section, pins
+    return pins
 
 
 # ---------------------------------------------------------------- Telegram framework seam tests
@@ -1452,25 +1457,22 @@ def _tg_decided(run_dir: Path) -> Tuple[Dict[str, Tuple[Optional[str], Optional[
     return decided, skipped
 
 
-def _tg_files(run_dir: Path, add, held: Optional[Dict[str, bytes]] = None) -> Tuple[Dict[str, Any], Dict[str, str]]:
-    """`(the plan's `telegram` section, dev dependencies)`: the generated seam tests that a `tg_cmd.py seams` run passed, staged in the run folder and added to the files `write` copies. Nothing here starts a process."""
+def _tg_files(run_dir: Path, add, held: Optional[Dict[str, bytes]] = None) -> Dict[str, Any]:
+    """The plan's `telegram` section: the generated seam tests that a `tg_cmd.py seams` run passed, staged in the run folder and added to the files `write` copies. Nothing here starts a process."""
     section: Dict[str, Any] = {"passed": [], "not_passed": [], "notes": [], "staged": TG_STAGED}
     if _listing(run_dir / TG_RESULTS) is None:
-        return section, {}
+        return section
     decided, skipped = _tg_decided(run_dir)
     if skipped:
         section["notes"].append("the newest seam result could not be read: no older result decides for a file")
     texts: List[Tuple[str, str]] = []
-    deps: Dict[str, str] = {}
     for name in sorted(decided):
         reason, text = decided[name]
         if reason is not None or text is None:
             section["not_passed"].append({"name": name, "reason": reason or "no text"})
             continue
-        framework, case = _TG_NAMES[name]
         texts.append((name, text))
         section["passed"].append(name)
-        deps.update(TG_DEV_DEPENDENCIES[tg_gen.LANGUAGE[framework]])
     if held is not None:
         held.update({"%s/%s" % (TG_STAGED, name): text.encode("utf-8") for name, text in texts})
     elif texts or _there(run_dir / TG_STAGED):
@@ -1478,7 +1480,7 @@ def _tg_files(run_dir: Path, add, held: Optional[Dict[str, bytes]] = None) -> Tu
     for name, text in texts:
         framework, case = _TG_NAMES[name]
         add("%s/%s" % (TG_STAGED, name), tg_gen.destination(framework, case), sha256=hashlib.sha256(text.encode("utf-8")).hexdigest())
-    return section, deps
+    return section
 
 
 def _source(root: Path, run_id: str, folder: Optional[str]) -> Tuple[Path, bool]:
@@ -1559,8 +1561,8 @@ def _plan(root: Path, run_id: str, folder: Optional[str], mcp_framework: Optiona
     refused = hurl_refused + refused
     skipped += unreadable
     unsupported, mcp_notes, mcp_pins = _mcp_files(root, run_dir, run_id, add, held, mcp_framework, mcp_server)
-    bats, bats_pins_found = _bats_files(root, run_dir, run_id, add, held)
-    telegram, telegram_deps = _tg_files(run_dir, add, held)
+    bats = _bats_files(root, run_dir, run_id, add, held)
+    telegram = _tg_files(run_dir, add, held)
 
     project = root if pulled else secrets_scrub.root_of(run_dir)
     unbound = _bind_specs(run_dir, files, base, specs, helpers_of)
@@ -1577,9 +1579,7 @@ def _plan(root: Path, run_id: str, folder: Optional[str], mcp_framework: Optiona
             pins = {name: packages[name] for name in PINNED}
         except (provision.IntegrityError, KeyError, TypeError) as exc:
             raise Exit(5, "tools.lock.json has no pins for %s (%s)" % (", ".join(PINNED), type(exc).__name__))
-    pins.update(mcp_pins)
-    pins.update(bats_pins_found)
-    pins.update(telegram_deps)
+    pins.update(_kept_pins(files, base, mcp_pins, bats, telegram))
     warnings: List[str] = []
 
     def companion(name: str, text: str, dst: str) -> None:
@@ -1610,6 +1610,21 @@ def _plan(root: Path, run_id: str, folder: Optional[str], mcp_framework: Optiona
     if warning is not None:
         warnings.append(warning)
     return result, held or {}, run_dir, pulled
+
+
+def _kept_pins(files: Sequence[Dict[str, str]], base: str, mcp_pins: Mapping[str, str], bats: Mapping[str, Any], telegram: Mapping[str, Any]) -> Dict[str, str]:
+    """The dev dependencies of the MCP, bats and Telegram files that are left in `files` after the refusals: a pin is printed only for a file that is kept. A file `refusal` turned down needs nothing installed."""
+    kept = {f["dst"] for f in files}
+    pins: Dict[str, str] = {}
+    if any(_layer_of(f, base) == "mcp" for f in files):
+        pins.update(mcp_pins)
+    kinds = {c["name"]: c["kind"] for c in bats["candidates"]}
+    pins.update(_bats_dev_pins([kinds[name] for name in bats["passed"] if "%s/%s" % (BATS_DIR, name) in kept]))
+    for name in telegram["passed"]:
+        framework, case = _TG_NAMES[name]
+        if tg_gen.destination(framework, case) in kept:
+            pins.update(TG_DEV_DEPENDENCIES[tg_gen.LANGUAGE[framework]])
+    return pins
 
 
 def _leave_out(files: List[Dict[str, str]], bad: Dict[str, str], base: str, specs: Sequence[str], helpers_of: Mapping[str, Sequence[str]]) -> Tuple[List[Dict[str, str]], List[Dict[str, str]]]:
@@ -1751,6 +1766,9 @@ MIN_ISSUED_CHARS = 20
 MAX_LITERAL_CHARS = 4096                  # a string literal is read up to this length; what is longer is judged by its start
 MIN_ISSUED_ENTROPY = 3.5
 _CODE_NAME_RE = re.compile(r"""(?<![\w$.-])([A-Za-z_$][\w$.-]*)(["']?)([ \t]*)([:=])([ \t]*)""")
+_NEXT_LINE_RE = re.compile(r"\r?\n[ \t]*")                      # the value of `token =` that stands on the next line
+_ANNOTATION_RE = re.compile(r"""[A-Za-z_$][\w$.\[\]<>,| \t]{0,80}?(?<![=!<>])=(?![=>])[ \t]*""")          # `str = ` of `token: str = "x"` and `string = ` of `const token: string = 'x'`
+_BEARER_CONCAT_RE = re.compile(r"""\bBearer[ \t]*["'`][ \t]*\+[ \t]*(?=["'`])""", re.IGNORECASE)         # `"Bearer " + "x"`
 _BARE_VALUE_RE = re.compile(r"""[^\s&'"`,;)}\]]{1,512}""")
 _BEARER_RE = re.compile(r"""\bBearer[ \t]+([^\s'"`,;)}\]]+)""", re.IGNORECASE)
 _USERINFO_RE = re.compile(r"""(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]{0,31}://[^/\s:@'"`]+:([^/\s@'"`]+)@""")
@@ -1840,15 +1858,30 @@ def _line_of(text: str, position: int) -> int:
 
 
 def _code_hit(text: str) -> Optional[int]:
-    """The line of the first issued-looking literal of a code file after a secret-named key (`name: 'x'`, `name = "x"`, `?name=x` in a string), after `Bearer`, or as the password of a URL; None when there is none. A name followed by an
-    identifier, a parameter, a property access, a call or any other expression is no literal, and a template literal that holds `${...}` is built from variables."""
+    """The line of the first issued-looking literal of a code file after a secret-named key (`name: 'x'`, `name = "x"`, `token: str = "x"` with a type annotation, a literal on the next line, `?name=x` in a string), after `Bearer`
+    (also `"Bearer " + "x"`), or as the password of a URL; None when there is none. A name followed by an identifier, a parameter, a property access, a call or any other expression is no literal, and a template literal that holds
+    `${...}` is built from variables."""
     for found in _CODE_NAME_RE.finditer(text):
         if SENSITIVE_NAME_RE.search(found.group(1)) is None:
             continue
         position = found.end()
         char = text[position:position + 1]
+        if char in ("\n", "\r"):                               # `const token =` then the literal on the next line
+            line = _NEXT_LINE_RE.match(text, position)
+            if line is not None:
+                position = line.end()
+                char = text[position:position + 1]
+            else:
+                continue
+            if not char or char not in "\"'`":
+                continue
         if char and char in "\"'`":
             value = _quoted(text, position)
+        elif found.group(4) == ":" and char and char not in "\"'`":      # `token: str = "x"`: a type, then `=`, then the literal
+            typed = _ANNOTATION_RE.match(text, position)
+            if typed is None or typed.end() >= len(text) or text[typed.end()] not in "\"'`":
+                continue
+            value = _quoted(text, typed.end())
         elif found.group(4) == "=" and not found.group(3) and not found.group(5) and char and char not in "=>":
             bare = _BARE_VALUE_RE.match(text, position)
             value = bare.group(0) if bare else ""
@@ -1858,6 +1891,9 @@ def _code_hit(text: str) -> Optional[int]:
             return _line_of(text, found.start())
     for found in _BEARER_RE.finditer(text):
         if _issued_in_code(found.group(1)):
+            return _line_of(text, found.start())
+    for found in _BEARER_CONCAT_RE.finditer(text):
+        if _issued_in_code(_quoted(text, found.end())):
             return _line_of(text, found.start())
     for found in _USERINFO_RE.finditer(text):
         if _issued_in_code(found.group(1)):
@@ -2148,7 +2184,7 @@ def cmd_write(args: argparse.Namespace) -> int:
     if not [f for f in files if not _is_companion(f)]:                 # a generated companion alone is not something left to write
         reasons = "; ".join("%s: %s" % (u["target"], u["reason"]) for u in result["mcp"]["unsupported"])
         waiting = [c["name"] for c in result["bats"]["candidates"]]
-        held_back = "; ".join("%s %s" % (r["file"], r["reason"]) for r in result["refused"] if "file" in r)
+        held_back = "; ".join(("%s %s" % (r["file"], r["reason"])) if "file" in r else ("Maestro flow %s (%s)" % (r["flow"], r["reason"])) for r in result["refused"])
         raise Exit(4, "no passed web flow with a spec, no passed Hurl flow, no passed Maestro flow, no MCP test, no passed bats file and no passed Telegram seam test: nothing to codify"
                    + (" (%s)" % reasons if reasons else "")
                    + (" (refused: %s)" % held_back if held_back else "")

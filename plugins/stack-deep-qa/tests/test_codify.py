@@ -3895,3 +3895,97 @@ class DataPositions(unittest.TestCase):
         self.assertEqual([r["file"] for r in plan["refused"]], ["tests/hurl/deep-qa/leak.hurl"])
         self.assertEqual(len([f for f in plan["files"] if f["dst"].startswith("tests/hurl/deep-qa/g")]), len(G2_SHAPES_THAT_ARE_WRITTEN))
         self.assertNotIn(DEMO_MIXED, json.dumps(plan))
+
+
+class CodeRuleShapes(unittest.TestCase):
+    """R3: the rule for a code file reads an annotated assignment, a literal on the next line and a `"Bearer " + "<literal>"` concatenation; what is not a literal, or is a made-up one, is still written."""
+    setUp = RefusedFiles.setUp
+    refusal = RefusedFiles.refusal
+    put = RefusedFiles.put
+
+    ISSUED = (DEMO_JWT, DEMO_MIXED, DEMO_PREFIXED[0])
+
+    def test_an_issued_looking_literal_after_a_secret_named_key_is_refused_with_a_type_annotation_on_the_next_line_or_after_a_concatenated_bearer(self):
+        for value in self.ISSUED:
+            for name, text in (("a.py", 'token: str = "%s"\n' % value), ("a.py", "api_key: Optional[str] = '%s'\n" % value),
+                               ("a.spec.ts", 'const token: string = "%s";\n' % value), ("a.spec.ts", "private readonly apiKey: string = '%s';\n" % value),
+                               ("a.spec.ts", 'const apiKey =\n  "%s";\n' % value), ("a.spec.ts", "const o = { token:\n    '%s' };\n" % value),
+                               ("a.spec.ts", 'const h = "Bearer " + "%s";\n' % value), ("a.py", "h = 'Bearer ' + '%s'\n" % value), ("a.js", "const h = `Bearer ` + `%s`;\n" % value)):
+                why = self.refusal(name, text)
+                self.assertIsNotNone(why, (name, text))
+                self.assertNotIn(value, why)
+
+    def test_the_line_of_the_key_is_named_for_a_literal_on_the_next_line(self):
+        why = self.refusal("a.spec.ts", 'const a = 1;\nconst apiKey =\n  "%s";\n' % DEMO_JWT)
+        self.assertIn("line 2", why)
+
+    def test_what_is_not_an_issued_literal_is_still_written(self):
+        for name, text in (("a.py", 'token: str = os.environ["QA_TOKEN"]\n'), ("a.py", 'token: str = "bad"\n'), ("a.spec.ts", "const token: string = process.env.QA_TOKEN!;\n"),
+                           ("a.spec.ts", 'const o = { token: x === "%s" };\n' % DEMO_JWT), ("a.spec.ts", "const apiKey =\n  getKey();\n"), ("a.spec.ts", "const apiKey =\n  'changeme';\n"),
+                           ("a.spec.ts", 'const h = "Bearer " + token;\n'), ("a.spec.ts", 'const h = "Bearer " + "abc";\n'), ("a.spec.ts", 'const o = { token: cond ? "a" : "b" };\n'),
+                           ("a.spec.ts", 'const x: Foo = {\n  token: someVar,\n  b: "%s",\n};\n' % DEMO_JWT)):
+            self.assertIsNone(self.refusal(name, text), (name, text))
+
+
+class PinsOfKeptFiles(unittest.TestCase):
+    """R3: the dev dependencies that `plan` and `write` print belong to the files that are kept; a file `refusal` turned down needs nothing installed."""
+    setUp = TelegramCodify.setUp
+    result = TelegramCodify.result
+    main = TelegramCodify.main
+
+    def refused_ts_env(self):
+        (self.root / ".deep-qa/scope.yml").write_text(MOBILE_SCOPE)
+        return mock.patch.dict(os.environ, {"DEEP_QA_ALICE_USER": "alice-demo-user-name", "DEEP_QA_ALICE_PASSWORD": "grammY"})        # a value of the project that only the TypeScript file holds
+
+    def test_a_pin_of_a_refused_telegram_file_is_not_printed(self):
+        self.result(1, "grammy")
+        self.result(2, "aiogram")
+        self.assertEqual(codify.plan(self.root, RUN)["dev_dependencies"].keys(), {"pytest", "node"})                      # no refusal: both
+        with self.refused_ts_env():
+            plan = codify.plan(self.root, RUN)
+            self.assertEqual([r["file"] for r in plan["refused"]], ["tests/deep-qa/tg-grammy-handler-smoke.test.ts"])
+            self.assertEqual(sorted(plan["dev_dependencies"]), ["pytest"])
+            self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, self.err)
+        self.assertEqual(sorted(json.loads(self.out)["dev_dependencies"]), ["pytest"])
+        text = git(self.root, "show", "deep-qa/%s:deep-qa/RUNNING.md" % RUN)
+        self.assertIn("`pytest`", text.split("## Dev dependencies")[1].split("## What was not generated")[0])
+        self.assertNotIn("`node`", text.split("## Dev dependencies")[1].split("## What was not generated")[0])
+
+    def test_a_group_of_pins_is_dropped_when_none_of_its_files_is_kept(self):
+        files = [{"src": "x", "dst": "tests/hurl/deep-qa/a.hurl"}]
+        bats = {"candidates": [{"name": "a.bats", "kind": "cli"}, {"name": "t.bats", "kind": "tui"}], "passed": ["a.bats", "t.bats"]}
+        telegram = {"passed": []}
+        pins = codify._kept_pins(files, "tests/e2e/deep-qa", {"pytest-asyncio": "1.0"}, bats, telegram)
+        self.assertEqual(pins, {})                                                                           # no MCP file, no bats file: nothing
+        files = [{"src": "x", "dst": "tests/bats/deep-qa/a.bats"}, {"src": "y", "dst": "tests/deep_qa/test_mcp_demo.py"}]
+        pins = codify._kept_pins(files, "tests/e2e/deep-qa", {"pytest-asyncio": "1.0"}, bats, telegram)
+        self.assertIn("pytest-asyncio", pins)
+        self.assertIn("bats-core", pins)
+        self.assertNotIn("tui-test", pins)                                                                    # the terminal session was not kept
+        files.append({"src": "z", "dst": "tests/bats/deep-qa/t.bats"})
+        self.assertIn("tui-test", codify._kept_pins(files, "tests/e2e/deep-qa", {}, bats, telegram))
+
+
+class NothingLeftNamesMaestro(unittest.TestCase):
+    """R3: when every file is refused, `write` names the refused Maestro flows as well as the refused files."""
+    setUp = Maestro.setUp
+    flow_file = Maestro.flow_file
+    flow = Maestro.flow
+    write_flows = Maestro.write_flows
+    report = Maestro.report
+    keep = Maestro.keep
+    main = Maestro.main
+    branch_exists = Maestro.branch_exists
+
+    def test_the_message_names_a_refused_maestro_flow_and_never_its_value(self):
+        self.flow_file("login", LOGIN + "- inputText: %s\n" % SECRET_VALUE, self.docs["login.yaml"])
+        self.flows = [self.flow("login", spec="mobile/flows/login.yaml")]
+        self.write_flows()
+        self.report(2, login="SUCCESS")
+        (self.run_dir / "api").mkdir(exist_ok=True)
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4)
+        self.assertIn("nothing to codify", self.err)
+        self.assertIn("Maestro flow login", self.err)
+        self.assertIn("login.yaml", self.err)
+        self.assertNotIn(SECRET_VALUE, self.err + self.out)
+        self.assertFalse(self.branch_exists())
