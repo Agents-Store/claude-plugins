@@ -50,6 +50,96 @@ def scope_with_roles(roles):
     return _DRAFT_HEADER + "\n" + scope_yaml.dumps(doc)
 
 
+# ---------------------------------------------------------------- real-socket helpers of the forwarder tests
+
+def _free_port():
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+    return port
+
+
+@contextlib.contextmanager
+def echo_upstream():
+    """A loopback server that answers every request with `200` and the request head it received as the body; `heads` collects them in order."""
+    heads = []
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(8)
+    done = threading.Event()
+
+    def serve():
+        server.settimeout(0.2)
+        while not done.is_set():
+            try:
+                conn, _ = server.accept()
+            except OSError:
+                continue
+            with conn:
+                conn.settimeout(2)
+                data = b""
+                while b"\r\n\r\n" not in data:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    data += chunk
+                head = data.partition(b"\r\n\r\n")[0]
+                heads.append(head)
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % len(head) + head)
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    try:
+        yield server.getsockname()[1], heads
+    finally:
+        done.set()
+        thread.join(5)
+        server.close()
+
+
+@contextlib.contextmanager
+def running_forwarder(upstream_port, token, **kw):
+    """The forwarder on a free loopback port, in front of `upstream_port`; yields `(port, out)` where `out` is what it printed."""
+    port = _free_port()
+    out = io.StringIO()
+    state = {}
+
+    def run():
+        loop = asyncio.new_event_loop()
+        state["loop"], state["stop"] = loop, asyncio.Event()
+        asyncio.set_event_loop(loop)
+        with contextlib.redirect_stdout(out):
+            loop.run_until_complete(header_proxy.serve(port, upstream_port, token, state["stop"], **kw))
+        loop.close()
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    for _ in range(100):
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=0.2).close()
+            break
+        except OSError:
+            threading.Event().wait(0.05)
+    else:
+        raise AssertionError("the forwarder never listened")
+    try:
+        yield port, out
+    finally:
+        state["loop"].call_soon_threadsafe(state["stop"].set)
+        thread.join(5)
+
+
+def ask(port, request):
+    with socket.create_connection(("127.0.0.1", port), timeout=3) as conn:
+        conn.sendall(request)
+        conn.settimeout(3)
+        data = b""
+        while True:
+            chunk = conn.recv(4096)
+            if not chunk:
+                return data
+            data += chunk
+
+
 # ---------------------------------------------------------------- the forwarder itself
 
 class Forwarder(unittest.TestCase):
@@ -209,6 +299,59 @@ class Forwarder(unittest.TestCase):
         self.assertIn(b"Origin: http://other.example.test", seen[2][0].split(b"\r\n"))
         self.assertEqual(out.getvalue().strip(), json.dumps({"listening": port}))        # the only thing it prints; never a header, never the token
         self.assertNotIn(TOKEN, out.getvalue())
+
+    def test_the_forwarder_replaces_host_and_origin_when_told_to_and_adds_no_authorization_without_an_env_name(self):
+        """Plan 6, lane mcp: `--foreign NONCE` makes delivery of a foreign Host or Origin the plugin's own act (a marker header says which), and `--env` is optional. Real loopback sockets:
+        the upstream echoes the head it received, so what the server would have seen is what is asserted."""
+        nonce = "0123456789ab"
+        with echo_upstream() as (upstream_port, heads), running_forwarder(upstream_port, None, foreign=nonce.encode()) as (port, out):
+            own = b"Host: 127.0.0.1:%d\r\n" % port
+            plain = ask(port, b"GET /mcp HTTP/1.1\r\n" + own + b"Authorization: Bearer caller-own\r\nOrigin: http://127.0.0.1:%d\r\n\r\n" % port)
+            host = ask(port, b"GET /mcp HTTP/1.1\r\n" + own + b"X-Qa-Foreign: host\r\nOrigin: http://127.0.0.1:%d\r\n\r\n" % port)
+            origin = ask(port, b"GET /mcp HTTP/1.1\r\n" + own + b"X-Qa-Foreign: origin\r\nOrigin: http://127.0.0.1:%d\r\n\r\n" % port)
+            nothing = ask(port, b"GET /mcp HTTP/1.1\r\n" + own + b"X-Qa-Foreign: nonsense\r\n\r\n")
+        for answer in (plain, host, origin, nothing):
+            self.assertTrue(answer.startswith(b"HTTP/1.1 200"), answer)
+        lines = [h.split(b"\r\n") for h in heads]
+        foreign = b"evil-" + nonce.encode() + b".example.test"
+        # no marker: nothing about Host or Origin changes (the forwarder's own Host is the endpoint's again), and with no env name no Authorization is added; the caller's own is dropped
+        self.assertIn(b"Host: 127.0.0.1:%d" % upstream_port, lines[0])
+        self.assertIn(b"Origin: http://127.0.0.1:%d" % port, lines[0])
+        self.assertEqual([x for x in lines[0] if x.lower().startswith(b"authorization")], [])
+        self.assertNotIn(b"caller-own", heads[0])
+        self.assertNotIn(foreign, heads[0])
+        # host: only the Host is foreign, the marker is gone, the Origin is the caller's
+        self.assertIn(b"Host: " + foreign, lines[1])
+        self.assertIn(b"Origin: http://127.0.0.1:%d" % port, lines[1])
+        self.assertTrue(all(not x.lower().startswith(b"x-qa-foreign") for x in lines[1]))
+        # origin: only the Origin is foreign (the caller's is replaced, once), the Host is the endpoint's
+        self.assertEqual([x for x in lines[2] if x.lower().startswith(b"origin")], [b"Origin: http://" + foreign])
+        self.assertIn(b"Host: 127.0.0.1:%d" % upstream_port, lines[2])
+        self.assertTrue(all(not x.lower().startswith(b"x-qa-foreign") for x in lines[2]))
+        # a marker that names neither is dropped and forces nothing
+        self.assertTrue(all(not x.lower().startswith(b"x-qa-foreign") for x in lines[3]))
+        self.assertNotIn(foreign, heads[3])
+        printed = [json.loads(line) for line in out.getvalue().splitlines()]
+        self.assertEqual(printed[0], {"listening": port})
+        self.assertEqual(printed[1:], [{"forced": "host"}, {"forced": "origin"}])                 # one line per forced request, nothing of a header or a value
+        self.assertNotIn("evil", out.getvalue())
+
+    def test_a_forwarder_without_foreign_leaves_the_marker_alone_and_the_nonce_must_be_twelve_hex_digits(self):
+        head = b"GET / HTTP/1.1\r\nHost: " + OWN_HOST + b"\r\nX-Qa-Foreign: host\r\n\r\n"
+        self.assertIn(b"X-Qa-Foreign: host", header_proxy.rewrite_head(head, b"tok", OWN_HOST, UP_HOST))
+        self.assertEqual(header_proxy.forced_kinds(head, b""), ())
+        self.assertEqual(header_proxy.forced_kinds(head, b"0123456789ab"), ("host",))
+        for bad in (b"", b"0123456789A", b"0123456789abc", b"evil.example.test", b"0123456789a;"):
+            with self.assertRaises(ValueError, msg=bad):
+                header_proxy.foreign_from(bad.decode())
+        self.assertEqual(header_proxy.foreign_from("0123456789ab"), b"0123456789ab")
+        parsed = header_proxy.build_parser().parse_args(["--port", "6282", "--upstream-port", "3000"])
+        self.assertIsNone(parsed.env)
+        self.assertIsNone(parsed.foreign)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(header_proxy.main(["--port", "6282", "--upstream-port", "3000", "--foreign", "nope"]), 2)
+        self.assertIn("twelve", err.getvalue())
 
     def test_a_server_that_is_not_there_is_a_502_and_not_a_hang(self):
         probe = socket.socket()
@@ -614,13 +757,8 @@ class RoleProbeRunner(tmp.ProbeRunner):
                 kind = "role" if url.endswith(":%d/mcp" % mcp_cmd.AUTHPROXY_PORT) and not headers else ("malformed" if headers else "none")
                 self.calls.append((list(argv), kw))
                 self.seen.append((kind, url, headers))
+                self.note_forced(url, headers)
                 return self.answer(kind)
-        if argv[:2] == ["docker", "logs"] and argv[2].endswith("-authproxy"):
-            self.calls.append((list(argv), kw))
-            return 0, (json.dumps({"listening": mcp_cmd.AUTHPROXY_PORT}) + "\n") if self.listening else "", ""
-        if argv[:3] == ["docker", "ps", "-a"] and any("deep-qa.tool=authproxy" in w for w in argv):
-            self.calls.append((list(argv), kw))
-            return 0, json.dumps({"ID": "abc123abc123", "Names": "qa-%s-authproxy" % RUN, "Labels": "deep-qa.run=%s,deep-qa.tool=authproxy" % RUN, "State": "running"}) + "\n", ""
         if argv[:2] == ["docker", "rm"]:
             self.proxy_removed.append(argv[-1])
         return super().__call__(argv, **kw)
@@ -733,7 +871,9 @@ class RoleProbes(tmp.ProbeBase):
         urls = {u for _k, u, _h in self.fake.seen}
         self.assertEqual(urls, {"http://127.0.0.1:%d/mcp" % mcp_cmd.AUTHPROXY_PORT})
         foreign = [h for _k, _u, h in self.fake.seen if h]
-        self.assertTrue(foreign and foreign[0][0].startswith("Host: evil-"))               # the probe's own headers still travel as words; only the token does not
+        self.assertEqual(foreign, [["X-Qa-Foreign: host"], ["X-Qa-Foreign: origin"]])      # the probe's marker travels as a word, the foreign value is the forwarder's, and so is the token
+        start, env = self.fake.proxy_started[0]
+        self.assertEqual((start[start.index("--env") + 1], start[start.index("--foreign") + 1]), (VAR, tmp.mcp_probe.canary(RUN, "dns-rebinding").nonce))
         for argv, _kw in self.fake.calls:
             self.assertNotIn(TOKEN, " ".join(argv))
 

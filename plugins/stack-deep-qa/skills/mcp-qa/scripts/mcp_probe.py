@@ -72,6 +72,8 @@ EVIDENCE_SCHEMA = mcp_results.EVIDENCE_SCHEMA
 CLASS = "active-scan"                                   # every probe call is asked of the guard at this class
 CLASSES = ("command-injection", "argument-injection", "path-traversal", "ssrf", "resource-limits", "error-leakage", "auth-boundary", "dns-rebinding")
 HTTP_ONLY = ("auth-boundary", "dns-rebinding")
+FOREIGN_MARKER = "X-Qa-Foreign"                                 # the header of a `dns-rebinding` call that tells the forwarder which foreign value to set (`header_proxy.MARKER`)
+FOREIGN_FAMILIES = (("foreign-host", "host"), ("foreign-origin", "origin"))        # the family of a hit and the kind the forwarder counts
 ROLE_LABEL = "role-token"                                       # the auth-boundary call that presents the role's token (through the header forwarder); the other two calls are made direct
 NEEDS_TOOL = tuple(c for c in CLASSES if c not in HTTP_ONLY)
 MAX_CALLS = 60                                          # calls of one `run` (the control and liveness calls included)
@@ -111,8 +113,8 @@ KINDS: Dict[str, Dict[str, str]] = {
                       "expected": "an error for a bad argument says what is wrong with the argument and nothing of the server's own code or machine"},
     "auth-boundary": {"oracle": "probe-auth-boundary", "severity": "high", "cwe": "CWE-287", "what": "answers a call with a malformed token that it refuses without one",
                       "expected": "a malformed token is refused as a missing one is"},
-    "dns-rebinding": {"oracle": "probe-dns-rebinding", "severity": "medium", "cwe": "CWE-346", "what": "answers a request with a foreign Host and Origin",
-                      "expected": "a request with a foreign Host and Origin is rejected"},
+    "dns-rebinding": {"oracle": "probe-dns-rebinding", "severity": "medium", "cwe": "CWE-346", "what": "answers a request with a foreign Host or a foreign Origin",
+                      "expected": "a request with a foreign Host or a foreign Origin is rejected"},
 }
 STATIC_ORACLE = "excessive-permissions"
 
@@ -247,9 +249,9 @@ def payloads(kind: str, c: Canary, *, port: int = CANARY_PORT, limit: Optional[i
         found = [Payload("malformed-token", None, ("Authorization: " + auth_value(scheme, "qa" + n),))] + ([Payload(ROLE_LABEL)] if role else [])
     elif kind == "dns-rebinding":
         control = Payload("control")
-        foreign = "evil-%s.example.test" % n
-        other = "http://%s:%d" % (sandbox.LOOPBACK, CANARY_PORT)         # a foreign origin the scope covers (the guard reads a URL in a header as an address: an off-scope origin would be refused)
-        found = [Payload("foreign-host", None, ("Host: " + foreign, "Origin: " + other))]
+        # a marker, never a value: the header forwarder (`header_proxy.py --foreign NONCE`) sets the foreign Host or Origin itself and counts it, so the plugin knows it was sent, and no
+        # address-like word is on a command line the guard reads
+        found = [Payload("foreign-host", None, (FOREIGN_MARKER + ": host",)), Payload("foreign-origin", None, (FOREIGN_MARKER + ": origin",))]
     for number, value in enumerate(extra if kind in ("command-injection", "argument-injection", "path-traversal", "ssrf") else (), 1):
         found.append(Payload("list-%d" % number, value))
     return [control] + found
@@ -567,7 +569,7 @@ def _control_validation_text(control: Optional[Result], names: Sequence[str]) ->
 
 
 def evaluate(kind: str, c: Canary, results: Mapping[str, Result], *, marker_present=None, hits_seen: Sequence[Mapping[str, Any]] = (), alive: Optional[bool] = None,
-             names: Sequence[str] = ()) -> Verdict:
+             names: Sequence[str] = (), forced: Optional[Mapping[str, int]] = None) -> Verdict:
     """What a class's results say. Pure: the marker check, the canary listener's lines and the liveness of the server come in as arguments, so a test can give each of them and watch the verdict change.
     A class with no answered control call, or with no probe call at all, is `not_run`, never a pass."""
     probes = [r for label, r in results.items() if label != "control"]
@@ -682,16 +684,25 @@ def evaluate(kind: str, c: Canary, results: Mapping[str, Result], *, marker_pres
                 return Verdict("not_run", reason="the server refused the role's own token too: the token is not valid for it, so only a refusal was seen (the refusal of the other two says nothing about the boundary)")
             return Verdict("pass", reason="the role's token was answered where none and a malformed one were refused")
     elif kind == "dns-rebinding":
-        plain, odd = control.call if control else None, results.get("foreign-host")
-        odd_call = odd.call if odd else None
+        plain = control.call if control else None
         if plain is None or plain.status != "ok":
             return Verdict("not_run", reason="the control call did not answer: a refusal could not be told from an outage")
-        if odd_call is None:
-            return Verdict("not_run", reason="the call with a foreign Host did not run")
-        if odd_call.status == "ok":
-            hits.append(Hit("foreign-host", "a request with a foreign Host and Origin was answered", (plain.n, odd_call.n)))
-        elif alive is False:
-            hits.append(Hit("server-down", "the server did not answer a plain request after the foreign one", (odd_call.n,)))
+        unsent: List[str] = []
+        for family, key in FOREIGN_FAMILIES:
+            odd = results.get(family)
+            if odd is None or odd.call is None:
+                return Verdict("not_run", reason="the call with a foreign %s did not run" % key.capitalize())
+            if not (forced or {}).get(key):               # the forwarder never set it (or its log could not be read): neither an answer nor a refusal says anything about the server
+                unsent.append(family)
+            elif odd.call.status == "ok":
+                hits.append(Hit(family, "a request with a foreign %s was answered" % key.capitalize(), (plain.n, odd.call.n)))
+        if unsent and not hits:
+            return Verdict("not_run", reason="the foreign value was never sent (%s): the header forwarder's log counts no request that carried it" % ", ".join(unsent))
+        if alive is False:
+            last = results[FOREIGN_FAMILIES[-1][0]].call
+            hits.append(Hit("server-down", "the server did not answer a plain request after the foreign one", (last.n,) if last is not None else ()))
+        if unsent and hits:
+            return Verdict("hit", tuple(hits), "the foreign value was never sent for: %s" % ", ".join(unsent))
     if not hits and kind in STRING_CLASSES:                  # a pass needs the control and every call of the probe answered: a refusal, a timeout or a server that is down says nothing
         if not answered_by(control):
             return Verdict("not_run", reason="the control call did not answer")
@@ -1077,6 +1088,8 @@ def cmd_run(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
         print_json({"class": kind, "tool": args.tool, "status": "not_run", "reason": "no parameter of the tool looks like what %s aims at: name one with --param" % kind})
         return 4
     c = canary(ctx.run_id, kind)
+    if kind == "dns-rebinding":
+        ctx.foreign = c.nonce                            # the header forwarder stands in front of the calls and sets the foreign Host or Origin the marker names
     extra = _read_list(args.list, root)
     networks = canary_networks(ctx, ctx.dry) if kind == "ssrf" else None            # an http target: the listener joins the run's internal networks under an alias, and the probe URLs name it
     host = provision.CANARY_ALIAS if networks else None
@@ -1096,6 +1109,7 @@ def _execute(args: argparse.Namespace, ctx: "mcp_cmd.Ctx", kind: str, tool: Mapp
     verdicts: Dict[Optional[str], Verdict] = {}
     blocked: Dict[Optional[str], Verdict] = {}
     alive: Optional[bool] = None
+    forced: Optional[Dict[str, int]] = None
     started = planted = False
     try:
         if kind == "ssrf":
@@ -1130,13 +1144,14 @@ def _execute(args: argparse.Namespace, ctx: "mcp_cmd.Ctx", kind: str, tool: Mapp
         if kind in ("resource-limits", "dns-rebinding"):
             after = probe.tools_list("liveness")
             alive = after.call is not None and after.call.status in ("ok", "tool_error", "auth")
+        forced = mcp_cmd.forced_counts(ctx) if kind == "dns-rebinding" else None
         hits_seen: List[Dict[str, Any]] = []
         if kind == "ssrf":
             SLEEP(HITS_SETTLE)
             hits_seen = read_canary(ctx)
         for param, results in results_by_param.items():
             verdicts[param] = blocked[param] if param in blocked else evaluate(kind, c, results, marker_present=(lambda p: marker_exists(ctx, p)) if kind == "command-injection" else None,
-                                                                              hits_seen=hits_seen, alive=alive, names=tuple(_props(tool)))
+                                                                              hits_seen=hits_seen, alive=alive, names=tuple(_props(tool)), forced=forced)
     except Budget as exc:
         raise Stop(4, "the probe was cut short (%s): nothing is reported as passed" % exc)
     finally:

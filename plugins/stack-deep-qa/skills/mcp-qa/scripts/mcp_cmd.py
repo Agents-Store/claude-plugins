@@ -368,6 +368,7 @@ class Ctx:
     role: Optional[str] = None            # `--role NAME`: the scope role whose bearer token the calls present (`bind_role`)
     role_var: Optional[str] = None        # the NAME of the variable that holds that token, never its value
     role_scheme: str = DEFAULT_SCHEME     # the word before the token in the header: the role's login recipe holds it, `Bearer` without one
+    foreign: Optional[str] = None         # the nonce of a `dns-rebinding` probe: the header forwarder is started with `--foreign NONCE` (with no role it adds no Authorization), every call goes through it
 
     @property
     def target(self) -> str:
@@ -375,9 +376,9 @@ class Ctx:
 
     @property
     def call_url(self) -> str:
-        """The URL the Inspector is given: the endpoint's own, or the header forwarder's when a role is bound (same path, the forwarder's loopback port)."""
+        """The URL the Inspector is given: the endpoint's own, or the header forwarder's when a role is bound or a foreign value is to be delivered (same path, the forwarder's loopback port)."""
         assert self.endpoint is not None
-        if self.role is None:
+        if self.role is None and self.foreign is None:
             return self.endpoint.url
         parts = urlsplit(self.endpoint.url)
         return "http://%s:%d%s%s" % (header_proxy.LISTEN_HOST, AUTHPROXY_PORT, parts.path or "/", ("?" + parts.query) if parts.query else "")
@@ -451,15 +452,20 @@ def _prepare_authproxy(ctx: Ctx) -> Path:
 def authproxy_argv(ctx: Ctx, folder: Path, dry_run: bool = False) -> List[str]:
     """The `docker run` command of the header forwarder: `python-slim` as `qa-<run>-authproxy` in the endpoint's namespace (the run's forwarder), never root, read-only, with the folder of
     its one script mounted read-only, labelled with the run and `authproxy`, no published port. The token is NOT in it: `-e NAME` names the role's variable and Docker takes the value
-    from the environment of the process that runs `docker` (the guard child, `_guard_env`); the script reads it from its own environment. `--env NAME` tells the script which one."""
-    assert ctx.endpoint is not None and ctx.role_var is not None
+    from the environment of the process that runs `docker` (the guard child, `_guard_env`); the script reads it from its own environment. `--env NAME` tells the script which one. Without a role there is no
+    `-e`, no `--env` and no `--scheme`. `--foreign NONCE` (a `dns-rebinding` probe) is the nonce only: the foreign name is built inside the script, so no address-like word is on this command line."""
+    assert ctx.endpoint is not None and (ctx.role_var is not None or ctx.foreign is not None)
     upstream = urlsplit(ctx.endpoint.url).port
     if upstream is None:
         raise Stop(5, "endpoint.json holds a URL without a port: run mcp_cmd.py down and up again")
-    args = ["-B", "/proxy/" + AUTHPROXY_SCRIPT, "--port", str(AUTHPROXY_PORT), "--upstream-port", str(upstream), "--env", ctx.role_var, "--scheme", ctx.role_scheme]
+    args = ["-B", "/proxy/" + AUTHPROXY_SCRIPT, "--port", str(AUTHPROXY_PORT), "--upstream-port", str(upstream)]
+    if ctx.role_var is not None:
+        args += ["--env", ctx.role_var, "--scheme", ctx.role_scheme]
+    if ctx.foreign is not None:
+        args += ["--foreign", ctx.foreign]
     try:
         return provision.docker_argv(provision.FORWARDER_TOOL, args, lock=ctx.lock, network=ctx.endpoint.netns, mounts=[Mount(folder.resolve(), "/proxy", "ro")], entrypoint="python3",
-                                     user=provision.unprivileged_user(), name=provision.authproxy_name(ctx.run_id), env_names=[ctx.role_var],
+                                     user=provision.unprivileged_user(), name=provision.authproxy_name(ctx.run_id), env_names=[ctx.role_var] if ctx.role_var else [],
                                      labels={provision.RUN_LABEL: ctx.run_id, provision.TOOL_LABEL: target_run.AUTHPROXY_TOOL}, detach=True, memory="256m", cpus="1", dry_run=dry_run)
     except ValueError as exc:
         raise Stop(2, plain_text(str(exc), 300))
@@ -470,11 +476,25 @@ def _authproxy_logs(ctx: Ctx) -> str:
     return out or ""
 
 
+def forced_counts(ctx: Ctx) -> Dict[str, int]:
+    """`{"host": N, "origin": M}`: how many requests the header forwarder says it gave a foreign Host or Origin (its log's `{"forced": KIND}` lines). Zero for a kind it never forced, and for a log that cannot be read."""
+    counts = {"host": 0, "origin": 0}
+    for line in _authproxy_logs(ctx).splitlines():
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        kind = item.get("forced") if isinstance(item, dict) else None
+        if kind in counts:
+            counts[kind] += 1
+    return counts
+
+
 @contextlib.contextmanager
 def role_session(ctx: Ctx) -> Iterator[None]:
-    """Around the calls of a command that was given `--role`: start the header forwarder, wait until it reports that it listens, and remove it on every exit. Without a role it does nothing.
-    A dry run shows the forwarder's guard command and starts nothing."""
-    if ctx.role is None:
+    """Around the calls of a command that was given `--role` (or a `dns-rebinding` probe, `ctx.foreign`): start the header forwarder, wait until it reports that it listens, and remove it on every exit.
+    With neither it does nothing. A dry run shows the forwarder's guard command and starts nothing."""
+    if ctx.role is None and ctx.foreign is None:
         yield
         return
     if ctx.dry:
@@ -495,7 +515,7 @@ def role_session(ctx: Ctx) -> Iterator[None]:
                 if any('"listening"' in line for line in _authproxy_logs(ctx).splitlines()):
                     break
             else:
-                raise Stop(4, "the header forwarder did not report that it was listening: no call presented the token")
+                raise Stop(4, "the header forwarder did not report that it was listening: no call went through it")
             yield
     finally:
         sandbox.remove_tool_containers(ctx.root, ctx.run_id, RUNNER, tool=target_run.AUTHPROXY_TOOL)
