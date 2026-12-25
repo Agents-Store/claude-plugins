@@ -2555,5 +2555,21 @@ class CalibrationDocs(unittest.TestCase):                                      #
         self.assertEqual((args.event, args.surface, args.model, args.tokens), ("model.stage", "x", "x", "x"))      # `$SURFACE`, `$MODEL`, `$TOKENS` read as `x`
 
 
+class CiLane(unittest.TestCase):
+    """The suite passes on a machine that has none of the development server's folders (the public CI runs it on a fresh runner as a non-root user)."""
+
+    def test_no_test_module_names_the_folder_that_exists_only_on_the_development_server(self):
+        fixed = "/tmp" + "/x"                                       # written in two parts so that this file does not name it either
+        taken = re.compile(re.escape(fixed) + r"(?![A-Za-z0-9_.\-])")      # the folder itself or a name below it; `/tmp/xdg` and `/tmp/x.png` are other names
+        found = []
+        for path in sorted((PLUGIN / "tests").glob("*.py")):
+            if path.name == pathlib.Path(__file__).name:
+                continue
+            for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                if taken.search(line):
+                    found.append("%s:%d" % (path.name, number))
+        self.assertEqual(found, [], "a test that needs a folder makes its own (make_project, tempfile): %s exists on the development server only" % fixed)
+
+
 if __name__ == "__main__":
     unittest.main()

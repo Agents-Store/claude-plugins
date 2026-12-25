@@ -1651,11 +1651,11 @@ class UrlSchemeGate(GateHelpers):
         for argv in (["curl", folder + "tmp/x"], ["chromium", folder + "etc/passwd"], ["git", "clone", folder + "tmp/x"], ["ffmpeg", "-i", folder + "tmp/x.mp4"],
                      ["playwright-cli", "goto", folder + "tmp/x"], [sys.executable, "-c", "import urllib.request as u; u.urlopen('%stmp/x')" % folder],
                      ["xh", "-I", folder + "tmp/x"], ["ssh", "demo-host", "curl " + folder + "tmp/x"], ["wget", "--input-file=" + folder + "tmp/list"], ["tool", "--url=" + folder + "tmp/x"],
-                     ["tool", "-xfile://localhost/tmp/x"], ["tool", "A=1", folder.upper() + "tmp/x"], ["curl", "--url=" + folder + "tmp/x"], ["curl", "-x" + folder + "tmp/x", self.NOTES]):
+                     ["tool", "-xfile://localhost/tmp/qa-sample"], ["tool", "A=1", folder.upper() + "tmp/x"], ["curl", "--url=" + folder + "tmp/x"], ["curl", "-x" + folder + "tmp/x", self.NOTES]):
             cls = "mutate" if argv[0] in ("curl", "wget") or "curl" in argv[-1] else "observe"           # `curl file:` is a write class since the scheme rule: the scheme refusal shows at `mutate`
             refusal = self.gate(argv, cls)
             self.assertEqual((refusal["reason"], refusal["argument_reason"]), ("argv-out-of-scope", "unsupported-scheme"), argv)
-        refusal = self.gate(["chromium", "file:/tmp/x"], "observe")                  # one slash is the same URL
+        refusal = self.gate(["chromium", "file:/tmp/qa-sample"], "observe")                  # one slash is the same URL
         self.assertEqual((refusal["reason"], refusal["argument_reason"]), ("argv-out-of-scope", "unsupported-scheme"))
         self.assertIsNone(self.gate(["tool", "profile:/x", "pre-file:/x"], "observe"))                  # a longer word that ends in `file:` is no scheme
 

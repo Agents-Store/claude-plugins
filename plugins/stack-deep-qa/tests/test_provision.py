@@ -645,7 +645,7 @@ class Hardening(unittest.TestCase):
         self.assertEqual(argv[-3:], ["noir", "scan", "/src"])
         for bad in (dict(network="host"), dict(mounts=[provision.Mount(Path("/tmp/docker.sock"), "/s", "ro")]),
                     dict(env_names=["A=b"]), dict(mounts=[provision.Mount(Path("/"), "/s", "ro")]),
-                    dict(mounts=[provision.Mount(Path("/tmp/x"), "/s", "rwx")]), dict(env_names=["lower"])):
+                    dict(mounts=[provision.Mount(source, "/s", "rwx")]), dict(env_names=["lower"])):
             with self.assertRaises(ValueError, msg=repr(bad)):
                 provision.docker_argv("noir", [], lock=LOCK, **bad)
         with self.assertRaises(ValueError):                                  # a scanner never gets a network

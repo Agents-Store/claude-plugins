@@ -481,7 +481,7 @@ class Flows(Base):
         self.refused(["launchApp", "tapOn", {"tapOn": "a", "back": None}], "mapping of one name")
         self.refused([["launchApp"]], "mapping of one name")
         self.refused([{"takeScreenshot": "../out"}], "plain name")
-        self.refused([{"takeScreenshot": {"path": "/tmp/x"}}], "plain name")
+        self.refused([{"takeScreenshot": {"path": "/tmp/qa-sample"}}], "plain name")
         self.refused([{"retry": {"maxRetries": 1}}], "runs a file or commands")
         self.refused([{"runFlow": {"commands": ["back"], "script": "x"}}], "script")
 

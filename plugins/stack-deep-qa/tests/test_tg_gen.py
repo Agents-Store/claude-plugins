@@ -482,7 +482,7 @@ class Command(unittest.TestCase):
         self.assertEqual(json.loads(out)["dropped"], 0)
         self.assertEqual((folder / "test_tg_aiogram_handler_smoke.py").read_text(), tg_gen.generate("aiogram", "handler-smoke")["test_tg_aiogram_handler_smoke.py"])
         self.assertEqual(self.main("generate", "--run", RUN, "--framework", "aiogram", "--case", "handler-smoke", "--out", "generated")[0], 4)         # the same names again: refused
-        for bad in ("../x", "/tmp/x", "a/../b", "a b", ".", "", "a//b", "x" * 130):
+        for bad in ("../x", "/tmp/qa-sample", "a/../b", "a b", ".", "", "a//b", "x" * 130):
             self.assertIn(self.main("generate", "--run", RUN, "--framework", "grammy", "--case", "handler-smoke", "--out", bad)[0], (2,), bad)
         os.symlink(str(self.root), str(self.run_dir / "telegram/linked"))
         self.assertEqual(self.main("generate", "--run", RUN, "--framework", "grammy", "--case", "handler-smoke", "--out", "linked/x")[0], 2)

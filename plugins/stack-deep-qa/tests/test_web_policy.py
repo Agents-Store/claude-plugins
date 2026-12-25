@@ -250,7 +250,7 @@ class Policy(unittest.TestCase):
             self.skipTest(why)
         urls = ["https://evil.example.com\\@shop.example.test/", "https://SHOP.example.test./x", "https://shop.example.test:0/",
                 "https://shop.example.test:443/x", "http://localhost:%d/" % 3000, "https://Kop.example.test/",
-                "https://user:pw@shop.example.test/", "javascript:void(0)", "file:///tmp/x", "data:text/plain,a b",
+                "https://user:pw@shop.example.test/", "javascript:void(0)", "file:///tmp/qa-sample", "data:text/plain,a b",
                 "ws://localhost:%d/s" % 3000, "https://[::1]/", "https://shop.example.test:80:81/", "https:shop.example.test"]
         out = subprocess.run([node, "--experimental-strip-types", str(WEB_FIXTURES / "policy-parity.mjs")],
                              input=json.dumps({"policy": POLICY, "urls": urls}), capture_output=True, text=True, timeout=60)

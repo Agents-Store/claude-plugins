@@ -974,7 +974,7 @@ class FixRound1(ToolsFixtures):
                     other, self.root / ".deep-qa/runs" / RUN / "reports" / "sub", Path("relative/out"), surface / "a:b"):
             with self.assertRaises(ValueError, msg=str(src)):
                 argv(Mount(src, "/results", "rw"))
-        for dst in ("/", "/" "opt/x", "/tmp", "/tmp/x", "/qa/home", "/qa/home/x", "/results/", "/results/../x", "results", ":/x", "/a:b"):
+        for dst in ("/", "/" "opt/x", "/tmp", "/tmp/qa-sample", "/qa/home", "/qa/home/x", "/results/", "/results/../x", "results", ":/x", "/a:b"):
             with self.assertRaises(ValueError, msg=dst):
                 argv(Mount(surface / "out", dst, "rw"))
         with self.assertRaises(ValueError):                                              # without the root nothing can be checked

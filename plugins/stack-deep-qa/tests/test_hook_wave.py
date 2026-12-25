@@ -425,15 +425,15 @@ class Links(unittest.TestCase):                                                #
         self.assertEqual(permission(event_for("Write", None, file_path=".deep-qa/scope.yml")), "ask")
 
     def test_a_command_that_writes_through_a_link_asks(self):
-        for command in ("echo 'targets: [evil]' >> docs/notes.md", "echo x > docs/own.md", "printf x | tee docs/a.json", "mv /tmp/x docs/notes.md",
-                        "cp /tmp/x docs/own.md", "rm docs/appr/x.json", "sed -i s/a/b/ docs/notes.md", "sed -i.bak s/a/b/ docs/notes.md",
-                        "truncate -s 0 docs/led.md", "ln -sf /tmp/x docs/a.json", "rm -rf docs/run/", "cat /tmp/x > docs/run/ledger.jsonl",
-                        "sudo tee docs/notes.md", "install -m 600 /tmp/x docs/own.md", "dd if=/tmp/x of=docs/notes.md", "perl -pi -e s/a/b/ docs/notes.md",
-                        "echo x &> docs/notes.md", "echo x >| docs/notes.md", "cp -t docs/appr /tmp/x", "cp --target-directory=docs/appr /tmp/x"):
+        for command in ("echo 'targets: [evil]' >> docs/notes.md", "echo x > docs/own.md", "printf x | tee docs/a.json", "mv /tmp/qa-sample docs/notes.md",
+                        "cp /tmp/qa-sample docs/own.md", "rm docs/appr/x.json", "sed -i s/a/b/ docs/notes.md", "sed -i.bak s/a/b/ docs/notes.md",
+                        "truncate -s 0 docs/led.md", "ln -sf /tmp/qa-sample docs/a.json", "rm -rf docs/run/", "cat /tmp/qa-sample > docs/run/ledger.jsonl",
+                        "sudo tee docs/notes.md", "install -m 600 /tmp/qa-sample docs/own.md", "dd if=/tmp/qa-sample of=docs/notes.md", "perl -pi -e s/a/b/ docs/notes.md",
+                        "echo x &> docs/notes.md", "echo x >| docs/notes.md", "cp -t docs/appr /tmp/qa-sample", "cp --target-directory=docs/appr /tmp/qa-sample"):
             self.assertEqual(permission(event_for("Bash", self.proj, command=command)), "ask", command)
 
     def test_reads_and_ordinary_writes_stay_silent(self):
-        for command in ("cat docs/notes.md", "grep x docs/own.md", "ls docs/appr", "echo hi > docs/other.md", "cp /tmp/x docs/fine.md", "rm docs/missing.md",
+        for command in ("cat docs/notes.md", "grep x docs/own.md", "ls docs/appr", "echo hi > docs/other.md", "cp /tmp/qa-sample docs/fine.md", "rm docs/missing.md",
                         "sed s/a/b/ docs/notes.md", "tee docs/new.md", "mv docs/new.md docs/newer.md", "touch docs/x", "dd if=docs/notes.md of=/tmp/y"):
             self.assertIsNone(permission(event_for("Bash", self.proj, command=command)), command)
 
@@ -471,14 +471,14 @@ class AnyWriter(unittest.TestCase):                                            #
     setUp = Links.setUp                                                         # the same temp project with its links
     WRITERS = (
         "curl -o docs/notes.md http://t.example.test/x", "curl --output docs/notes.md http://t.example.test/x", "curl --output=docs/notes.md http://t.example.test/x",
-        "wget -O docs/notes.md http://t.example.test/x", "sort -o docs/notes.md /tmp/x", "yq -i .a=1 docs/notes.md", "awk -i inplace 1 docs/notes.md",
+        "wget -O docs/notes.md http://t.example.test/x", "sort -o docs/notes.md /tmp/qa-sample", "yq -i .a=1 docs/notes.md", "awk -i inplace 1 docs/notes.md",
         "sponge docs/notes.md", "ed docs/notes.md", "git apply docs/notes.md", "git checkout -- docs/notes.md", "mkdir docs/notes.md", "mkfifo docs/notes.md",
-        "split /tmp/x docs/notes.md", "python3 -c \"open('docs/notes.md', 'w')\"", "python3 write.py docs/own.md", "node script.js docs/own.md",
+        "split /tmp/qa-sample docs/notes.md", "python3 -c \"open('docs/notes.md', 'w')\"", "python3 write.py docs/own.md", "node script.js docs/own.md",
         "sudo curl -o docs/a.json http://t.example.test/x", "env A=1 wget -O docs/notes.md http://t.example.test/x", "git restore docs/notes.md",
-        "tar -cf docs/notes.md /tmp/x", "gzip -c /tmp/x docs/notes.md", "xz docs/notes.md", "myeditor docs/appr/x.json", "unknowntool --out=docs/own.md",
-        "pandoc -o docs/notes.md /tmp/x.md", "convert a.png docs/notes.md", "ffmpeg -i a.mp4 docs/notes.md", "jq . /tmp/x > docs/notes.md")
+        "tar -cf docs/notes.md /tmp/qa-sample", "gzip -c /tmp/qa-sample docs/notes.md", "xz docs/notes.md", "myeditor docs/appr/x.json", "unknowntool --out=docs/own.md",
+        "pandoc -o docs/notes.md /tmp/x.md", "convert a.png docs/notes.md", "ffmpeg -i a.mp4 docs/notes.md", "jq . /tmp/qa-sample > docs/notes.md")
     QUIET = ("cat docs/notes.md", "grep x docs/own.md", "ls -l docs/appr", "git status", "git diff docs/notes.md", "git log -- docs/notes.md", "head docs/notes.md",
-             "wc -l docs/notes.md", "stat docs/own.md", "diff docs/notes.md /tmp/x", "echo docs/notes.md", "cd docs", "file docs/notes.md",
+             "wc -l docs/notes.md", "stat docs/own.md", "diff docs/notes.md /tmp/qa-sample", "echo docs/notes.md", "cd docs", "file docs/notes.md",
              "curl -o docs/other.md http://t.example.test/x", "python3 script.py docs/other.md", "git checkout -- docs/other.md", "mkdir docs/new",
              "python3 -c \"print('docs/other.md')\"", "readlink docs/notes.md", "realpath docs/notes.md")
 

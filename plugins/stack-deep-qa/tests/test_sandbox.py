@@ -698,7 +698,7 @@ class Sandbox(unittest.TestCase):
     def test_refuses_host_network_privileged_and_docker_socket(self):
         bad = json.loads(CONFIG_OK)
         for patch in ({"network_mode": "host"}, {"privileged": True}, {"pid": "host"}, {"ipc": "host"},
-                      {"volumes": [{"type": "bind", "source": "/tmp/x/docker.sock", "target": "/s"}]}):
+                      {"volumes": [{"type": "bind", "source": "/tmp/qa-sample/docker.sock", "target": "/s"}]}):
             cfg = json.loads(json.dumps(bad))
             cfg["services"]["web"].update(patch)
             fake = FakeDocker(config=json.dumps(cfg))
@@ -739,7 +739,7 @@ class Sandbox(unittest.TestCase):
         host = lambda *parts: "/" + "/".join(parts)          # built at run time: the publication gate reads literal host paths
         for source in (host(), host("var", "run"), host("run"), host("etc"), host("root"), str(self.root.parent),
                        str(self.root / "link"), str(self.root / "sock"), str(self.root / "data" / ".." / ".." / "x"),
-                       "/tmp/x/docker.sock", os.path.join(inside, "docker.sock")):
+                       "/tmp/qa-sample/docker.sock", os.path.join(inside, "docker.sock")):
             self.assertTrue(self.refusals(bind(source)), source)
         for source in (inside, str(self.root), str(self.root / "missing" / "dir")):
             self.assertEqual(self.refusals(bind(source)), [], source)

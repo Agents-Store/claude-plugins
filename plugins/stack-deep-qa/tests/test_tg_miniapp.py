@@ -625,7 +625,7 @@ class Project(Case):
     def test_write_project_refuses_a_folder_outside_the_run_and_never_follows_a_link(self):
         outside = self.root / "outside"
         outside.mkdir()
-        for out in ("..", "../x", "web/../../x", "/tmp/x", "web", "other/project", "web//project", "web/.", "web/project/..", "~/x", "web/a b", "web/" + "x" * 70, "web/a/b/c/d/e/f", ""):
+        for out in ("..", "../x", "web/../../x", "/tmp/qa-sample", "web", "other/project", "web//project", "web/.", "web/project/..", "~/x", "web/a b", "web/" + "x" * 70, "web/a/b/c/d/e/f", ""):
             r = self.write("direct-link", out=out)
             self.assertEqual(r.returncode, 2, out)
         self.assertEqual(list(outside.iterdir()), [])

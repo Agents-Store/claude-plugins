@@ -747,8 +747,8 @@ class Names(unittest.TestCase):                                                 
             "PYTHONPATH=/tmp/evil python3 {r} {t}", "PYTHONPATH=/tmp/evil {r} {t}", "env -u {r} python3 {f} {t}",
             "env -C /tmp/elsewhere python3 dast_import.py {t}", "env -a {r} python3 {f} {t}", "env python3 {r} {t}", "env A=1 python3 {r} {t}",
             "strace --env {r} python3 {f} {t}", "strace --output {r} python3 {f} {t}", "strace python3 {r} {t}",
-            "uv run --allow-insecure-host {r} {f} {t}", "uv run --directory /tmp/x dast_import.py {t}", "uv run {r} {t}", "uv run --with x {r} {t}",
-            "unshare --setgroups {r} python3 {f} {t}", "sudo -D /tmp/x python3 dast_import.py {t}", "sudo python3 {r} {t}", "sudo -u qa python3 {r} {t}",
+            "uv run --allow-insecure-host {r} {f} {t}", "uv run --directory /tmp/qa-sample dast_import.py {t}", "uv run {r} {t}", "uv run --with x {r} {t}",
+            "unshare --setgroups {r} python3 {f} {t}", "sudo -D /tmp/qa-sample python3 dast_import.py {t}", "sudo python3 {r} {t}", "sudo -u qa python3 {r} {t}",
             "time python3 {r} {t}", "nice -n 5 python3 {r} {t}", "timeout 60 python3 {r} {t}", "nohup python3 {r} {t}", "doas python3 {r} {t}",
             "FOO=1 python3 {r} {t}", "python3 -W ignore {r} {t}", "python3 -X dev {r} {t}", "python3 -u -W ignore {r} {t}",
             "python3 {f} {t}", "python3 -B {f} {t}", "python3 -m dast_import {t}", "python3 - {r} {t}", "python3 -- {r} {t}",
@@ -1098,7 +1098,7 @@ class DockerArgvIsReadByTheGuard(unittest.TestCase):                           #
         run = "20261204-101500-abcd"
         return provision.docker_argv(
             tool, args, lock=provision.load_lock(), network="container:qa-%s-fwd" % run,
-            mounts=[Mount(Path("/tmp/x"), "/spec", "ro")], env_names=("DQ_AUTH",), workdir="/out",
+            mounts=[Mount(make_project(self, {}), "/spec", "ro")], env_names=("DQ_AUTH",), workdir="/out",      # a mount source is a folder that exists
             entrypoint=entrypoint, labels={"deep-qa.run": run}, name="qa-%s-fwd" % run, detach=True)
 
     def test_every_value_option_docker_argv_writes_is_known_to_the_guard(self):
@@ -1963,7 +1963,7 @@ class Plan5Classes(unittest.TestCase):
         for words in (["capture-pane", "-p", "-t", "qa"], ["list-sessions"], ["ls"] if False else ["list-windows", "-t", "qa"], ["list-panes", "-a"], ["display-message", "-p", "#{pane_pid}"],
                       ["has-session", "-t", "qa"], ["show-options", "-g"], ["-V"], ["-L", "qa-sock", "capture-pane", "-p"], ["-S", "run/tmux.sock", "list-sessions"], ["-u", "-2", "has-session", "-t", "q"]):
             self.assertEqual(tools.tmux_class(words), "observe", words)
-        for words in (["send-keys", "-t", "qa", "ls", "Enter"], ["new-session", "-d", "-s", "qa"], ["pipe-pane", "-t", "qa", "cat >> /tmp/x"], ["source-file", "x.conf"], ["kill-server"],
+        for words in (["send-keys", "-t", "qa", "ls", "Enter"], ["new-session", "-d", "-s", "qa"], ["pipe-pane", "-t", "qa", "cat >> /tmp/qa-sample"], ["source-file", "x.conf"], ["kill-server"],
                       ["run-shell", "id"], ["capture-pane", ";", "send-keys", "x"], ["capture-pane;send-keys"], ["-f", "evil.conf", "list-sessions"], ["-c", "id"], ["-C"], ["-L"],
                       [], ["frobnicate"], ["-x", "capture-pane"], ["-V", "send-keys"], ["capture-pane", "$(id)"], ["list-sessions\nsend-keys"], ["set-option", "-g", "x", "y"]):
             self.assertEqual(tools.tmux_class(words), "mutate", words)
@@ -2525,8 +2525,8 @@ class HttpClients(unittest.TestCase):
         self.assertEqual(required_class(["curl", "dict://localhost" + port + "/flushall"]), "mutate")
 
     def test_a_file_url_in_a_client_needs_mutate_too(self):
-        self.assertEqual(required_class(["curl", "file:///tmp/x"]), "mutate")
-        self.assertEqual(required_class(["curl", "FILE:///tmp/x"]), "mutate")
+        self.assertEqual(required_class(["curl", "file:///tmp/qa-sample"]), "mutate")
+        self.assertEqual(required_class(["curl", "FILE:///tmp/qa-sample"]), "mutate")
 
     def test_the_web_schemes_and_a_proxy_scheme_stay_observe(self):
         for url in (NOTES, "https://localhost:8443/", "HTTP://localhost/", "ftp://localhost/a", "ftps://localhost/a", "ws://localhost:8080/s", "wss://localhost/s", "localhost:8080/notes/1"):

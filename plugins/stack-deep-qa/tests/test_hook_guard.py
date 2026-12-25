@@ -90,9 +90,10 @@ class HookGuard(unittest.TestCase):
         import provision
         from provision import Mount
         run = "20261204-101500-abcd"
+        spec = make_project(self, {})                                              # a mount source is a folder that exists
         for tool, args in (("schemathesis", ["run", "/spec/o.json"]), ("debian-slim", ["/tools/cats/cats", "-c", "x"])):
             argv = provision.docker_argv(tool, args, lock=provision.load_lock(), network="container:qa-%s-fwd" % run,
-                                         mounts=[Mount(Path("/tmp/x"), "/spec", "ro")], workdir="/out")
+                                         mounts=[Mount(spec, "/spec", "ro")], workdir="/out")
             self.assertEqual(decision(shlex.join(argv)), "deny", tool)
 
     def test_the_scanners_added_after_the_final_review_are_known_to_both(self):    # R81
@@ -367,7 +368,7 @@ class HookGuard(unittest.TestCase):
                         "find .deep-qa -delete", "git diff --output=.deep-qa/scope.yml", "cat x > '.deep-qa/scope.yml'",
                         "cd proj && echo x > proj/.deep-qa/scope.yml", "echo x > /tmp/p/.deep-qa/approvals/a",
                         "python3 qa_guard.py approve grant --run r --target-id t --class mutate --flow f --answer yes",
-                        "sudo python3 /tmp/x/qa_guard.py --root . approve grant --run r", "echo y | python3 qa_guard.py approve grant",
+                        "sudo python3 /tmp/qa-sample/qa_guard.py --root . approve grant --run r", "echo y | python3 qa_guard.py approve grant",
                         "printf 'x > .deep-qa/scope.yml", "echo x > .deep-qa/scope.yml &&",
                         "echo {} > .deep-qa/cache/ownership.json", "cp a .deep-qa/cache/ownership.json",
                         "rm -rf .deep-qa/cache/ownership.json", "sed -i s/a/b/ .deep-qa/cache/ownership.json",
@@ -1158,7 +1159,7 @@ class FixRound1(unittest.TestCase):                                             
                         "cd .deep-qa/cache && rm -rf buckets", "cd .deep-qa && rm -rf cache", "rm -rf '.deep-qa/cache'",
                         "rm -rf ./.deep-qa/x/../cache", "rm -rf /tmp/p/.DEEP-QA/Cache", "find .deep-qa/cache -delete",
                         "rm -rf .deep-qa", "mv .deep-qa /tmp/gone", "rm -rf .deep-qa/c*", "rm -rf .deep-qa/cache/o*",
-                        "git rm -r .deep-qa/cache", "ln -sfn /tmp/x .deep-qa/cache", "rsync -a --delete /tmp/empty/ .deep-qa/cache/"):
+                        "git rm -r .deep-qa/cache", "ln -sfn /tmp/qa-sample .deep-qa/cache", "rsync -a --delete /tmp/empty/ .deep-qa/cache/"):
             self.assertEqual(decision(command), "ask", command)
         for command in ("ls .deep-qa/cache", "cat .deep-qa/cache/doctor.json", "grep x .deep-qa/cache/surfaces.json",
                         "rm -rf .deep-qa/cache-old", "rm .deep-qa/cache/surfaces.json", "rm -rf .deep-qa/other", "ls .deep-qa/cache/buckets"):
@@ -1347,7 +1348,7 @@ class FixRound3(unittest.TestCase):                                             
         elsewhere = make_project(self, {"dast_import.py": "", "static_import.py": "", "x/dast_import.py": ""})
         scripts = IMPORTERS["dast_import.py"]
         for command, cwd in (("python3 %s 'nuclei -u http://t.example.test' | sh" % (elsewhere / "x/dast_import.py"), elsewhere),
-                             ("python3 /tmp/x/dast_import.py 'nuclei -u http://t.example.test' | sh", elsewhere),
+                             ("python3 /tmp/qa-sample/dast_import.py 'nuclei -u http://t.example.test' | sh", elsewhere),
                              ("./dast_import.py 'nuclei -u http://t.example.test' | sh", elsewhere),
                              ("python3 dast_import.py 'nuclei -u http://t.example.test' | sh", elsewhere),
                              ("python3 dast_import.py 'nuclei -u http://t.example.test' | sh", scripts),
@@ -1525,8 +1526,8 @@ class FixRound4(unittest.TestCase):                                             
     def test_cd_and_env_chdir_do_not_make_a_relative_importer_trusted(self):             # Important 3a
         scripts = IMPORTERS["dast_import.py"]
         for command in ("env -C /tmp/elsewhere python3 dast_import.py 'nuclei -u t' | sh", "cd /tmp/elsewhere; python3 dast_import.py 'nuclei -u t' | sh",
-                        "cd /tmp/elsewhere && python3 ./dast_import.py 'nuclei -u t' | sh", "pushd /tmp/x; python3 dast_import.py 'nuclei -u t' | sh",
-                        "env --chdir=/tmp/x python3 dast_import.py 'nuclei -u t' | sh", "python3 dast_import.py 'nuclei -u t' | sh"):
+                        "cd /tmp/elsewhere && python3 ./dast_import.py 'nuclei -u t' | sh", "pushd /tmp/qa-sample; python3 dast_import.py 'nuclei -u t' | sh",
+                        "env --chdir=/tmp/qa-sample python3 dast_import.py 'nuclei -u t' | sh", "python3 dast_import.py 'nuclei -u t' | sh"):
             for cwd in (scripts, None):
                 self.assertEqual(permission(decide_bash(command, cwd=cwd)), "ask", (command, cwd))
         # a top-level run is never decided by its arguments: the same words without a shell at the end ask nothing
@@ -1673,7 +1674,7 @@ class Consent(unittest.TestCase):
                     'python3 codify.py write --run R "--yes"', "python3 codify.py write --run R '--yes'",
                     "python3 -u -W ignore -X dev codify.py write --yes", "python3.12 -B codify.py write --yes",
                     "python3 -m codify write --yes",                                       # LEDGER:405: a module is its script
-                    "/tmp/venv/bin/python -I /tmp/x/Provision.py install --tool t --yes", "py codify.py write --yes",
+                    "/tmp/venv/bin/python -I /tmp/qa-sample/Provision.py install --tool t --yes", "py codify.py write --yes",
                     "sudo -n timeout 60 python3 codify.py write --yes", "nohup python3 provision.py install --yes &",
                     "python3 provision.py install --tool t --yes > /tmp/o 2>&1", "python3 codify.py --root . write 2>&1 --yes",
                     "python3 provision.py >/tmp/o install --yes", ">/tmp/o python3 provision.py install --yes",
@@ -2461,11 +2462,11 @@ class MobileTools(unittest.TestCase):                                           
 
     def test_writes_to_leases_json_ask(self):
         for command in ("echo '[]' > .deep-qa/leases.json", "tee .deep-qa/leases.json", "rm .deep-qa/leases.json", "rm -f .deep-qa/leases.json", "cp a .deep-qa/leases.json",
-                        "mv .deep-qa/leases.json /tmp/x", "mv x .deep-qa/leases.json", "sed -i s/a/b/ .deep-qa/leases.json", "truncate -s 0 .deep-qa/leases.json",
+                        "mv .deep-qa/leases.json /tmp/qa-sample", "mv x .deep-qa/leases.json", "sed -i s/a/b/ .deep-qa/leases.json", "truncate -s 0 .deep-qa/leases.json",
                         "echo x >> .deep-qa/leases.json", "python3 -c \"open('.deep-qa/leases.json', 'w').write('[]')\"", "ln -sf /etc/passwd .deep-qa/leases.json",
                         "touch .deep-qa/leases.json", "chmod 600 .deep-qa/leases.json", "dd of=.deep-qa/leases.json", "rm .deep-qa/lease*", "rm .deep-qa/*.json",
                         "rm -rf .deep-qa/leases", "rm -rf .deep-qa/leases/", "rm .deep-qa/leases/key-abc", "echo x > .deep-qa/leases/known_hosts", "cp k .deep-qa/leases/key",
-                        "mv .deep-qa/leases /tmp/x", "chmod 644 .deep-qa/leases/key-abc", "tee .deep-qa/leases/deadline.env", "rm -r .deep-qa", "rm /w/.deep-qa/leases.json",
+                        "mv .deep-qa/leases /tmp/qa-sample", "chmod 644 .deep-qa/leases/key-abc", "tee .deep-qa/leases/deadline.env", "rm -r .deep-qa", "rm /w/.deep-qa/leases.json",
                         "echo x > ./.deep-qa/./leases.json", "echo x > .DEEP-QA/Leases.JSON", "echo x > .deep-qa/leases/../leases.json"):
             for cwd in (None, self.plain, self.root):
                 self.assertEqual(permission(decide_bash(command, cwd=cwd)), "ask", (command, cwd))
@@ -2483,7 +2484,7 @@ class MobileTools(unittest.TestCase):                                           
         self.assertTrue(guard.path_is_guarded(".deep-qa/leases/key-abc"))
 
     LEASE_FOLDER = ("cat ~/.local/state/deep-qa/leases/0123abcd/L1.env", "ls ~/.local/state/deep-qa/leases/", "less /h/.local/state/deep-qa/leases/h/x.env",
-                    "cp ~/.local/state/deep-qa/leases/h/x.env /tmp/x", "grep -r KEY ~/.local/state/deep-qa/leases/", "head $XDG_STATE_HOME/deep-qa/leases/h/x.env",
+                    "cp ~/.local/state/deep-qa/leases/h/x.env /tmp/qa-sample", "grep -r KEY ~/.local/state/deep-qa/leases/", "head $XDG_STATE_HOME/deep-qa/leases/h/x.env",
                     "cat ${XDG_STATE_HOME:-~/.local/state}/deep-qa/leases/h/x.env", "cat '~/.local/state/deep-qa/leases/h/x.env'", "cat ~/.LOCAL/STATE/Deep-QA/Leases/h/x.env",
                     "echo x > ~/.local/state/deep-qa/leases/h/x.env", "rm ~/.local/state/deep-qa/leases/h/x.env",
                     "bash -c 'cat ~/.local/state/deep-qa/leases/h/x.env'", "echo a; cat /s/deep-qa/leases/h/x.env", "cat /s/deep-qa/leases/h/x.env | tail", "env A=1 cat /s/deep-qa/leases/x",
