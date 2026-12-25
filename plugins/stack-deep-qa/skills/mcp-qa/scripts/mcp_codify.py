@@ -193,7 +193,16 @@ def _factories(text: str) -> List[Tuple[str, bool]]:
     return found
 
 
-_CANDIDATE_NAME = re.compile(r"server|app|mcp", re.I)
+_NAME_WORD = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+")           # the word parts of a name: `create_mcp_server` is create, mcp, server; `buildMCPServer` is build, MCP, Server; `happy_path` is happy, path
+_RANK_SERVER, _RANK_APP = 0, 1
+
+
+def _candidate_rank(name: str) -> Optional[int]:
+    """How good a candidate a function name is: 0 when `server` or `mcp` is one of its word parts, 1 when `app` is, None when none is. A plain substring of another word (`mapper`, `wrapper`, `happy_path`, `apply`, `append_row`) is no part."""
+    words = {word.lower() for word in _NAME_WORD.findall(name)}
+    if words & {"server", "mcp"}:
+        return _RANK_SERVER
+    return _RANK_APP if "app" in words else None
 
 
 def _module_of(root: Path, path: Path) -> Optional[str]:
@@ -216,8 +225,9 @@ def _required_parameters(function: Union[ast.FunctionDef, ast.AsyncFunctionDef])
 def scan_python_candidates(root: Path) -> List[str]:
     """What a person would try as the server when the search settled none: the module-level functions of the project's own Python modules (the ones `scan_python_servers` reads) whose name holds `server`, `app` or `mcp`, each as
     `module:function` with its required parameters and why it is not used: it needs arguments, it is async, or it returns something that is not a server. A function that builds a server and needs no argument is a hit, not a candidate.
-    Nothing here picks one."""
-    found: List[str] = []
+    The name is read by word parts (`_` and camelCase): `server` or `mcp` as a word part ranks first, then `app`, and a plain substring inside another word (`mapper`, `wrapper`, `happy_path`, `apply`, `append_row`) is no candidate;
+    the list is ranked here, so a note that cuts it keeps the best. Nothing here picks one."""
+    found: List[Tuple[int, str]] = []
     for path in _sources(Path(root), ".py"):
         module = _module_of(Path(root), path)
         if module is None:
@@ -227,7 +237,10 @@ def scan_python_candidates(root: Path) -> List[str]:
         except (SyntaxError, ValueError, RecursionError, MemoryError):
             continue
         for node in tree.body:
-            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) or _CANDIDATE_NAME.search(node.name) is None:
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            rank = _candidate_rank(node.name)
+            if rank is None:
                 continue
             required = _required_parameters(node)
             if required:
@@ -238,8 +251,8 @@ def scan_python_candidates(root: Path) -> List[str]:
                 continue
             else:
                 why = "needs no arguments and returns something that is not a server"
-            found.append("%s:%s %s" % (module, node.name, why))
-    return found
+            found.append((rank, "%s:%s %s" % (module, node.name, why)))
+    return [text for _rank, text in sorted(found, key=lambda entry: entry[0])]          # a stable sort: within a rank the order of the files and of the functions stays
 
 
 def scan_python_servers(root: Path) -> Tuple[List[Dict[str, str]], List[str]]:

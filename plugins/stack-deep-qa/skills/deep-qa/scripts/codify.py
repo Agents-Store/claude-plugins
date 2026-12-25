@@ -1663,15 +1663,29 @@ def _shown(root: Path, folder: Path) -> str:
 
 # ---------------------------------------------------------------- what the run's own checks refuse, and the digest of a pass
 
+def _differs_from_asset(name: str, text: str) -> Optional[str]:
+    """Why the fixture or the policy module `name` of the run's project is not what web-qa put there, or None when it is. `pw_project.py init` copies both (`pw_project.ASSET_FILES`) from web-qa's `assets/` and `check_project`
+    compares their SHA-256 with the assets before every run; the same comparison is made here, with the same helper and the same list, so a copy that was edited after the run began is refused and takes every spec with it. The policy
+    module is an asset like the fixture (it is copied, never generated for a run), so its bytes are compared with the asset, not with a generator's output."""
+    if name not in pw_project.ASSET_FILES:
+        return None
+    expected = pw_project._sha256_file(pw_project.ASSETS / name)
+    if expected is not None and hashlib.sha256(text.encode("utf-8")).hexdigest() == expected:
+        return None
+    return "differs from the plugin's copy of %s (web-qa's assets, which every run's project starts from and which `pw_project.py test` checks before each run), so it is not the file the specs ran against" % name
+
+
 def _unsafe(item: Mapping[str, str], text: str) -> Optional[str]:
     """Why the check that the run applied to this kind of file turns it down, or None: web-qa's `refused_token` for a spec and for a helper of `specs/` (a Node module, `process`, a request context: what reaches around the browser
-    policy), api-qa's `check_hurl` for a Hurl file (a request outside `{{base_url}}`, an `[Options]` key such as `output` or `cacert`, a `file,<path>;` body). The fixture and the policy are the plugin's own files and are not read here.
+    policy), api-qa's `check_hurl` for a Hurl file (a request outside `{{base_url}}`, an `[Options]` key such as `output` or `cacert`, a `file,<path>;` body). The fixture and the policy are the plugin's own files: their bytes must be the assets' (`_differs_from_asset`) and nothing else is read in them.
     A copy is a file somebody will run on their own machine, so what the run would have refused is refused here too, whoever changed the file after its pass."""
     src, dst = item["src"], item["dst"]
     if src.startswith(PROJECT + "/specs/") and src.endswith(pw_project.SOURCE_SUFFIXES):
         token = pw_project.refused_token(text, posixpath.dirname(src[len(PROJECT) + 1:]))
         if token is not None:
             return "reaches around the browser policy (%s), which the check of the web run refuses" % plain_text(token, 100)
+    elif src in (PROJECT + "/" + FIXTURE, PROJECT + "/" + POLICY):
+        return _differs_from_asset(src[len(PROJECT) + 1:], text)
     elif dst.startswith(HURL_DIR + "/") and dst.endswith(".hurl"):
         try:
             api_cmd.check_hurl(text)
@@ -1717,7 +1731,7 @@ def _bind_specs(run_dir: Path, files: List[Dict[str, str]], base: str, specs: Se
     """`{destination: reason}` for every spec and helper whose bytes are not the bytes that passed. A spec passed because the run of that spec passed, and `pw_project.py test` wrote a note of the SHA-256 of the spec and of every
     helper its scan read before it ran: the newest note that names the spec is the one of its newest run. A spec or helper with no such digest (an older run, a ledger that cannot be trusted) is refused with `NO_DIGEST`, one whose bytes differ with
     `EDITED_SINCE`. A file that holds its digest gets it as the `sha256` of its entry, so `write` reads exactly those bytes (`_fetch`). A helper that fails for one spec is refused for all, and every spec that imports it with it (`_leave_out`).
-    The fixture and the policy have no digest: they are the plugin's own files and the content checks read them."""
+    The fixture and the policy have no digest of the run: they are the plugin's own files, and `_unsafe` compares them with the assets."""
     notes = _spec_notes(run_dir)
     items = {item["dst"]: item for item in files}
     bad: Dict[str, str] = {}
@@ -1920,10 +1934,30 @@ def _literal(value: str) -> Optional[str]:
 _MIXED_RUN_RE = re.compile(r"[A-Za-z0-9+_=-]{32,}")
 
 
+def _issued_label(text: str) -> Optional[str]:
+    """The kind of credential somebody issued that `text` holds (`"GitHub token"`, `"Telegram bot token"`, `"JWT"`, `"private key"`, ...), or None: a vendor format of `secrets_scrub.PRODUCTION_SHAPES` (the one table of them: AWS,
+    GitHub, Slack, Stripe live keys, a Telegram bot token and the rest), a JWT or a private-key block. The label never holds any of the value."""
+    label = secrets_scrub.production_shape(text)
+    if label is not None:
+        return label
+    if _JWT_RE.search(text) is not None:
+        return "JWT"
+    return "private key" if _PRIVATE_KEY_RE.search(text) is not None else None
+
+
 def _issued_format(text: str) -> bool:
-    """Whether `text` holds a credential in a format somebody issued: a JWT, a private-key block, or a vendor format of `secrets_scrub.PRODUCTION_SHAPES` (the one table of them: AWS, GitHub, Slack, Stripe live keys, a Telegram
-    bot token and the rest)."""
-    return _JWT_RE.search(text) is not None or _PRIVATE_KEY_RE.search(text) is not None or secrets_scrub.production_shape(text) is not None
+    """Whether `text` holds a credential in a format somebody issued (`_issued_label`)."""
+    return _issued_label(text) is not None
+
+
+def _format_hit(text: str) -> Optional[Tuple[int, str]]:
+    """`(line, kind)` of the first line of a code file that holds a credential in an issued format (`_issued_label`), whatever stands in front of it (a name of any kind, none at all, a comment) and whatever the quotes around it are;
+    None when there is none. `kind` reads as a phrase (`"a GitHub token shape"`) and never holds the value. This is the table of `secrets_scrub.PRODUCTION_SHAPES` applied to a code file the way `_data_hit` applies it to a data file."""
+    for number, line in enumerate(text.splitlines(), 1):
+        label = _issued_label(line)
+        if label is not None:
+            return number, "%s %s shape" % ("an" if label[:1] in "AEIOU" else "a", label)
+    return None
 
 
 def _mixed_run(text: str) -> bool:
@@ -1987,7 +2021,7 @@ def _data_hit(text: str) -> Optional[int]:
 def refusal(text: str, name: str, project: Optional[Path] = None) -> Optional[str]:
     """Why a file must not be copied, or None. `name` is its destination (its suffix says which kind of file it is). A file is refused when it holds (a) a value of the project's secrets (`secrets_scrub.holds_value`), (b) a private-key
     block, (c) in a Hurl, YAML or JSON file, an issued-looking literal (`_issued_in_data`: a JWT, a vendor format of `secrets_scrub.PRODUCTION_SHAPES`, a bot token, or, in a data position after a secret-named key, a `Bearer` or a `[BasicAuth]` or `[Cookies]` value, a run of 32 or more mixed characters; a field name alone never refuses), or (d) in a code file (`.ts`, `.js`, `.py` and their module variants), a quoted literal after a
-    secret-named key or `Bearer` that looks issued (`looks_issued`). An identifier, a parameter, a property access, a call, a template literal built from variables and a short or plainly made-up literal of a negative test are written.
+    secret-named key or `Bearer` that looks issued (`looks_issued`), or a line that holds a credential in an issued format whatever stands in front of it (`_format_hit`: the table of `secrets_scrub.PRODUCTION_SHAPES`, a JWT). An identifier, a parameter, a property access, a call, a template literal built from variables and a short or plainly made-up literal of a negative test are written.
     Any other kind of file (a bats file) keeps the log masker's rule: it is refused when `masking.mask_text_keep_refs` would change it. The reason never holds a value."""
     if secrets_scrub.holds_value(text, project):
         return "holds a secret value of this project" + _WRITE_REF
@@ -1997,6 +2031,9 @@ def refusal(text: str, name: str, project: Optional[Path] = None) -> Optional[st
     if lower.endswith(_CODE_SUFFIXES):
         number = _code_hit(text)
         kind = "an issued-looking literal after a secret-named key or Bearer"
+        found = _format_hit(text)                              # a literal in an issued format needs no name: the table of the secrets scrub decides, and names the kind
+        if found is not None:
+            number, kind = (found[0] if number is None else min(number, found[0])), found[1]
     elif lower.endswith(_DATA_SUFFIXES):
         number = _data_hit(text)
         kind = "a literal credential in a data position"

@@ -3045,3 +3045,33 @@ class Codify6Docs(unittest.TestCase):                                        # l
         modes = flat(self.DEEP / "references/modes.md")
         self.assertIn("any ledger entry of the run, or of a surface, that carries positive `tokens` makes it measured", modes)
         self.assertNotIn("Tokens count only when a stage logged them", modes)
+
+
+class RrCodifyLane(unittest.TestCase):                                            # plan 6, fix lane rr-codify: the issued-format check of code files, the fixture comparison, the MCP candidate names
+    """The codify reference says what the code-file check reads, the known limit of the data rule, what is compared for the fixture and the policy, and how MCP candidates are ranked."""
+    CODIFY = PLUGIN / "skills/deep-qa/references/codify.md"
+
+    def test_the_reference_names_the_bot_token_shape_of_the_scrub_table_and_the_pgp_block(self):
+        text = flat(self.CODIFY)
+        for needle in ("the Telegram bot-token shape of the secrets scrub table: 6 to 12 digits, a colon, 30 or more characters", "a PGP private key block too"):
+            self.assertIn(needle, text, needle)
+        self.assertNotIn("<8 to 10 digits>", text)
+
+    def test_the_reference_says_what_the_code_file_check_reads_and_the_known_limit_of_the_data_rule(self):
+        text = flat(self.CODIFY)
+        for needle in ("the annotated assignment `token: str = \"x\"`", "a literal on the next line after `const token =`", "the `Bearer` concatenation", "a literal in an issued format, whatever it is called and even when it has no name",
+                       "The reason names the kind (for example \"a GitHub token shape\") and never the value", "**The known limit of the data rule:**",
+                       "a lowercase-hex or single-case key under a secret-named key", "is written unless the run knows the value"):
+            self.assertIn(needle, text, needle)
+
+    def test_the_reference_says_the_fixture_and_the_policy_are_compared_with_the_assets(self):
+        text = flat(self.CODIFY)
+        for needle in ("byte for byte the plugin's own copy", "compare each with the asset by SHA-256", "`pw_project.check_project`", "`pw_project.ASSET_FILES`",
+                       "the policy module is an asset like the fixture, never generated for a run", "A fixture or policy that differs is refused with a reason line, and every spec that needs it is left out, as for a refused helper"):
+            self.assertIn(needle, text, needle)
+        self.assertNotIn("the checks above read them", text)
+
+    def test_the_reference_says_mcp_candidates_are_read_by_word_parts_and_ranked(self):
+        text = flat(self.CODIFY)
+        for needle in ("split on `_` and on camelCase", "`server` or `mcp` as a word part ranks first, then `app`", "(`mapper`, `wrapper`, `happy_path`, `apply`, `append_row`) is no candidate", "at most 10, cut after the ranking"):
+            self.assertIn(needle, text, needle)

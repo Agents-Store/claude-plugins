@@ -492,7 +492,8 @@ class Codify(unittest.TestCase):
     def test_the_fixture_must_hold_the_requirement_exactly_once(self):
         fixture = self.run_dir / "web/project/deep-qa-fixture.ts"
         fixture.write_text(fixture.read_text() + "\nexport const REQUIRE_POLICY = true;\n")
-        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4)
+        with mock.patch.object(codify, "_differs_from_asset", return_value=None):          # the comparison with the asset (rr-codify C3) refuses an edited fixture first: this is the check behind it
+            self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4)
         self.assertFalse(self.branch_exists())
 
     def test_only_passed_flows_are_listed(self):
@@ -2980,6 +2981,27 @@ class McpServerLookup(unittest.TestCase):
         root = make_project(self, {"m.py": "async def serve_app(x=1):\n    return 1\n\n\ndef plain_app(x=1):\n    return 2\n"})
         self.assertEqual(sorted(c.split(" ", 1)[0] for c in mcp_codify.scan_python_candidates(root)), ["m:plain_app", "m:serve_app"])
 
+    def test_candidate_names_rank_server_and_mcp_word_parts_first_then_app_and_a_substring_of_a_word_is_none(self):          # rr-codify C4
+        import mcp_codify
+        names = ["mapper", "wrapper", "happy_path", "apply", "append_row", "make_app", "createMcpServer", "buildMCP", "getApp", "get_server", "plain_helper", "servers", "MCPServerFactory", "_app_"]
+        root = make_project(self, {"m.py": "".join("def %s(x):\n    return x\n\n\n" % n for n in names)})
+        found = [c.split(" ", 1)[0] for c in mcp_codify.scan_python_candidates(root)]
+        self.assertEqual(found, ["m:createMcpServer", "m:buildMCP", "m:get_server", "m:MCPServerFactory", "m:make_app", "m:getApp", "m:_app_"])
+
+    def test_the_note_lists_at_most_ten_cut_after_ranking_and_picks_nothing(self):
+        import mcp_codify
+        source = "".join("def make_app_%d(x):\n    return x\n\n\n" % i for i in range(12)) + "def make_server(x):\n    return x\n\n\ndef build_mcp(x):\n    return x\n"
+        root = make_project(self, {"m.py": source})
+        candidates = mcp_codify.scan_python_candidates(root)
+        self.assertEqual([c.split(" ", 1)[0] for c in candidates[:3]], ["m:make_server", "m:build_mcp", "m:make_app_0"])
+        note = mcp_codify._no_server_note("demo", [], [], candidates)
+        self.assertIn("m:make_server needs arguments", note)
+        self.assertIn("m:build_mcp needs arguments", note)
+        self.assertEqual(note.count("needs arguments (x), so it is not called"), 10)
+        self.assertNotIn("m:make_app_9 ", note)
+        self.assertIn("nothing is picked for you", note)
+        self.assertIn("SERVER in the generated file is empty", note)
+
     def test_a_found_server_gives_no_warning_on_write(self):
         helper = self.helper()
         self.assertEqual(helper.main("write", "--run", RUN, "--yes"), 0, helper.err)
@@ -3174,6 +3196,47 @@ class RefusedFiles(unittest.TestCase):
                     self.assertNotIn(value, why)
                 self.assertIn("looks like a secret", why)
 
+    # ---- rr-codify C1: the issued-format table decides for any string literal of a code file
+
+    def test_an_issued_format_literal_in_a_code_file_is_refused_whatever_it_is_called_or_when_it_has_no_name(self):
+        shapes = {"a Telegram bot token": DEMO_BOT, "a GitHub token": DEMO_GITHUB, "an AWS access key id": DEMO_AWS, "a live Stripe key": DEMO_PREFIXED[0], "a JWT": DEMO_JWT, "a Slack token": DEMO_PREFIXED[2]}
+        texts = ("const token = '%s';\n", "const o = { botToken: '%s' };\n", "const g = '%s';\n", "const what = \"%s\";\n", "const t = `%s`;\n",
+                 "await expect(page.locator('#out')).toHaveText('%s');\n", "const all = ['a', '%s'];\n", "await page.goto('/x?v=%s');\n", "x = '%s'\n", "def test_a():\n    assert get('%s') == 1\n")
+        for kind, value in shapes.items():
+            for text in texts:
+                for name in ("a.spec.ts", "helpers/a.js", "test_a.py"):
+                    why = self.refusal(name, text % value)
+                    self.assertIsNotNone(why, (name, text, kind))
+                    self.assertIn("looks like a secret", why)
+                    self.assertIn("%s shape" % kind, why, (name, text))                                   # the kind, never the value
+                    self.assertNotIn(value, why)
+                    self.assertNotIn(value[8:], why)
+
+    def test_the_three_probes_of_the_re_review_are_refused(self):
+        for text in ("const token = '%s';\n" % DEMO_BOT, "const x = { botToken: '%s' };\n" % DEMO_BOT, "const g = '%s';\n" % DEMO_GITHUB):
+            self.assertIn("looks like a secret", self.refusal("a.spec.ts", text) or "", text)
+
+    def test_a_literal_that_is_no_issued_format_is_still_written(self):
+        written = ("const token = '${TOKEN}';\n", "const token = process.env.TOKEN;\n", "const token = 'demo-token';\n", "const email = 'jane@example.test';\n",
+                   "const id = '%s';\n" % "-".join(("123e4567", "e89b", "12d3", "a456", "426614174000")), "const g = '%s';\n" % ("ghp" + "_" + "x" * 36),
+                   "const t = '%s';\n" % ("12:34:56"), "await page.goto('http://127.0.0.1:5000/login');\n", "const a = 'localhost:3000';\n",
+                   "const re = /\\d{6,12}:[A-Za-z0-9_-]{30,}/;\n", "const h = { Authorization: 'Bearer ' + token };\n", "const bot = '1234567:' + 'AbCdEfGhIjKlMnOpQrStUvWxYzAbC';\n",
+                   "const w = { botToken: 'not-a-bot-token' };\n", "const k = 'AKIA-is-the-prefix-of-an-AWS-key';\n")
+        for text in written:
+            for name in ("a.spec.ts", "test_a.py"):
+                self.assertIsNone(self.refusal(name, text), (name, text))
+
+    def test_a_spec_with_an_issued_format_literal_is_listed_under_refused_with_the_kind_and_the_rest_is_written(self):
+        self.put("web/project/specs/profile.spec.ts", "import { test } from '../deep-qa-fixture';\nconst t = { botToken: '%s' };\n" % DEMO_BOT)
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual([r["file"] for r in plan["refused"]], [self.BASE + "/specs/profile.spec.ts"])
+        self.assertIn("a Telegram bot token shape", plan["refused"][0]["reason"])
+        self.assertNotIn(DEMO_BOT, json.dumps(plan))
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, self.err)
+        self.assertNotIn(self.BASE + "/specs/profile.spec.ts", self.committed())
+        self.assertIn(self.BASE + "/specs/checkout.spec.ts", self.committed())
+        self.assertNotIn(DEMO_BOT, self.out + self.err)
+
     def test_a_literal_credential_in_a_hurl_or_yaml_data_position_is_refused_and_a_reference_is_not(self):
         for text in ("GET {{base_url}}/orders\nAuthorization: Bearer %s\nHTTP 200\n" % DEMO_MIXED,
                      "GET {{base_url}}/orders\nAuthorization: Bearer {{token}}%s\nHTTP 200\n" % DEMO_MIXED,
@@ -3238,6 +3301,45 @@ class RefusedFiles(unittest.TestCase):
         self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, self.err)
         self.assertEqual(without_companions(self.committed()), ["tests/hurl/deep-qa/orders.hurl"])
         self.assertNotIn(self.BASE + "/playwright.deep-qa.config.ts", self.committed())               # no spec is left, so no Playwright config for them; RUNNING.md still tells how to run the Hurl file
+
+    def test_a_fixture_or_policy_that_differs_from_the_plugins_copy_is_refused_and_every_spec_is_left_out(self):          # rr-codify C3
+        for name in ("deep-qa-fixture.ts", "policy.ts"):
+            with self.subTest(name):
+                self.put("web/project/" + name, (ASSETS / name).read_text() + "\n// edited after the run began\n")
+                plan = codify.plan(self.root, RUN)
+                reasons = {r["file"]: r["reason"] for r in plan["refused"]}
+                self.assertEqual(sorted(reasons), sorted([self.BASE + "/" + name, self.BASE + "/specs/checkout.spec.ts", self.BASE + "/specs/profile.spec.ts"]))
+                self.assertIn("differs from the plugin's copy", reasons[self.BASE + "/" + name])
+                self.assertIn(name, reasons[self.BASE + "/" + name])
+                self.assertIn(self.BASE + "/" + name, reasons[self.BASE + "/specs/checkout.spec.ts"])             # a spec says which refused file it needs
+                self.assertEqual([f["dst"] for f in copied(plan)], ["tests/hurl/deep-qa/orders.hurl"])
+                self.put("web/project/" + name, (ASSETS / name).read_text())
+        self.put("web/project/deep-qa-fixture.ts", (ASSETS / "deep-qa-fixture.ts").read_text() + "\n// edited\n")
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, self.err)
+        self.assertEqual(without_companions(self.committed()), ["tests/hurl/deep-qa/orders.hurl"])
+
+    def test_a_fixture_or_policy_missing_a_byte_or_holding_one_more_is_refused_even_with_no_secret_in_it(self):
+        for name, text in (("deep-qa-fixture.ts", (ASSETS / "deep-qa-fixture.ts").read_text().replace("export const REQUIRE_POLICY = true", "export const REQUIRE_POLICY = true ")),
+                           ("policy.ts", (ASSETS / "policy.ts").read_text()[:-1]), ("policy.ts", "")):
+            self.put("web/project/" + name, text)
+            self.assertIn(self.BASE + "/" + name, [r["file"] for r in codify.plan(self.root, RUN)["refused"]], name)
+            self.put("web/project/" + name, (ASSETS / name).read_text())
+        self.assertEqual(codify.plan(self.root, RUN)["refused"], [])
+
+    def test_the_untouched_fixture_and_policy_are_written_and_the_fixture_comes_back_with_the_requirement_off(self):
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual(plan["refused"], [])
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, self.err)
+        self.assertIn(self.BASE + "/deep-qa-fixture.ts", self.committed())
+        self.assertIn(self.BASE + "/policy.ts", self.committed())
+        self.assertIn("export const REQUIRE_POLICY = false", git(self.root, "show", "deep-qa/%s:%s/deep-qa-fixture.ts" % (RUN, self.BASE)))
+
+    def test_the_reader_of_write_refuses_a_changed_fixture_too(self):
+        self.put("web/project/deep-qa-fixture.ts", (ASSETS / "deep-qa-fixture.ts").read_text() + "\n// edited\n")
+        with self.assertRaises(codify.Exit) as raised:
+            codify._read_sources(self.run_dir, [{"src": "web/project/deep-qa-fixture.ts", "dst": self.BASE + "/deep-qa-fixture.ts"}], self.root)
+        self.assertEqual(raised.exception.code, 4)
+        self.assertIn("differs from the plugin's copy", str(raised.exception))
 
     def test_a_helper_only_a_refused_spec_needs_is_not_written(self):
         self.put("web/project/specs/checkout.spec.ts", "import { test } from '../deep-qa-fixture';\nimport { login } from './helpers/login';\nconst t = { token: '%s' };\n" % DEMO_ISSUED)
@@ -3848,6 +3950,7 @@ class RunningNames(unittest.TestCase):
 DEMO_MIXED = "aB3dE5fG7hI9jK1l" + "M3nO5pQ7rS9tU1vW" + "3xY5zA7b"                                           # 40 characters of upper case, lower case and digits
 DEMO_BOT = "987654321:" + "AAH" + "d3m0Qw8Er7Ty6Ui5Op4As3Df2Gh1JkLz"                              # <9 digits>:<35 characters>
 DEMO_AWS = "AK" + "IA" + "QWERTYUIOPASDFGH"                                                        # an AWS access key id shape, built from parts
+DEMO_GITHUB = "gh" + "p_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"                                   # a GitHub token shape (36 characters after the prefix), built from parts
 
 G2_SHAPES_THAT_ARE_WRITTEN = (                                                                      # the shapes of the pilot's data files that carry no secret, in demo form
     'POST {{base_url}}/register\nContent-Type: application/json\n{\n  "client_name": "demo-client",\n  "token_endpoint_auth_method": "client_secret_basic",\n  "redirect_uris": ["https://client.example.test/cb"]\n}\nHTTP 201\n',
@@ -3968,9 +4071,9 @@ class CodeRuleShapes(unittest.TestCase):
 
     def test_what_is_not_an_issued_literal_is_still_written(self):
         for name, text in (("a.py", 'token: str = os.environ["QA_TOKEN"]\n'), ("a.py", 'token: str = "bad"\n'), ("a.spec.ts", "const token: string = process.env.QA_TOKEN!;\n"),
-                           ("a.spec.ts", 'const o = { token: x === "%s" };\n' % DEMO_JWT), ("a.spec.ts", "const apiKey =\n  getKey();\n"), ("a.spec.ts", "const apiKey =\n  'changeme';\n"),
+                           ("a.spec.ts", 'const o = { token: x === "%s" };\n' % DEMO_ISSUED), ("a.spec.ts", "const apiKey =\n  getKey();\n"), ("a.spec.ts", "const apiKey =\n  'changeme';\n"),
                            ("a.spec.ts", 'const h = "Bearer " + token;\n'), ("a.spec.ts", 'const h = "Bearer " + "abc";\n'), ("a.spec.ts", 'const o = { token: cond ? "a" : "b" };\n'),
-                           ("a.spec.ts", 'const x: Foo = {\n  token: someVar,\n  b: "%s",\n};\n' % DEMO_JWT)):
+                           ("a.spec.ts", 'const x: Foo = {\n  token: someVar,\n  b: "%s",\n};\n' % DEMO_ISSUED)):                    # a literal of no issued format that no secret-named key holds (a JWT or another issued format is refused whatever name it has: rr-codify C1)
             self.assertIsNone(self.refusal(name, text), (name, text))
 
 
