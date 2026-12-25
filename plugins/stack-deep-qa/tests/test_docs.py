@@ -2278,6 +2278,23 @@ class WebLaneDocs(unittest.TestCase):                                           
         for needle in ("`spec defect: <short reason>`", "`blocked`", "role name `anonymous`", "do not prefix them with `web-`"):
             self.has(refs, needle)
 
+    def test_no_document_reads_the_attempts_of_a_flow_through_a_glob(self):              # A9 readers: the newest call's reports only
+        root = pathlib.Path(PLUGIN)
+        for path in sorted(list(root.rglob("*.md")) + list(root.rglob("*.txt"))):
+            if "tests" in path.relative_to(root).parts:
+                continue
+            text = path.read_text(encoding="utf-8")
+            for match in re.finditer(r"--report\b[^\n`]*", text):
+                self.assertNotIn("*", match.group(0), "%s: a glob after --report reads every attempt of every call: %s" % (path.relative_to(root), match.group(0)))
+        for rel in ("skills/web-qa/SKILL.md", "agents/explorer.md"):
+            text = " ".join((root / rel).read_text(encoding="utf-8").split())
+            self.has(text, '--report "$REPORT1" "$REPORT2" "$REPORT3"')
+            self.has(text, "`report` paths that")
+            self.has(text, "never a `results/")  if rel.endswith("explorer.md") else self.has(text, "Never pass a glob")
+        refs = self.refs()
+        self.has(refs, "naming the `report` paths that `test` printed")
+        self.has(refs, "Never use a glob")
+
 
 if __name__ == "__main__":
     unittest.main()

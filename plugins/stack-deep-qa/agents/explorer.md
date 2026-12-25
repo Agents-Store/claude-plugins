@@ -94,8 +94,10 @@ python3 "$SKILLS/deep-qa/scripts/flows.py" --root "$ROOT" set --run "$RUN" --flo
 ```bash
 PROJECT="$ROOT/.deep-qa/runs/$RUN/web/project"
 python3 "$SKILLS/web-qa/scripts/pw_project.py" --root "$ROOT" test --run "$RUN" --flow "$FLOW" --attempts 3
-python3 "$SKILLS/web-qa/scripts/pw_results.py" --root "$ROOT" candidates --run "$RUN" --flow "$FLOW" --report "$PROJECT"/results/"$FLOW"-*.json
+python3 "$SKILLS/web-qa/scripts/pw_results.py" --root "$ROOT" candidates --run "$RUN" --flow "$FLOW" --report "$REPORT1" "$REPORT2" "$REPORT3"
 ```
+
+   `REPORT1` to `REPORT3` are the `report` paths that `test` printed for this call, never a `results/"$FLOW"-*.json` glob (attempts are never overwritten, so a glob also reads the attempts of every earlier call).
 
    For `api`: `api_cmd.py` for Schemathesis, CATS and Hurl flows (the sandbox's service and port, or `--target` of a host the guard
    allows), then one reading per tool folder

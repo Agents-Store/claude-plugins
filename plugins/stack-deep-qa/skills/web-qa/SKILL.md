@@ -143,10 +143,12 @@ A spec follows these rules; `pw_project.py test` refuses a spec that breaks the 
 PROJECT="$ROOT/.deep-qa/runs/$RUN/web/project"
 mkdir -p "$PROJECT/heal"
 python3 "${CLAUDE_SKILL_DIR}/scripts/pw_project.py" --root "$ROOT" test --run "$RUN" --flow "$FLOW" --attempts 3
-python3 "${CLAUDE_SKILL_DIR}/scripts/pw_results.py" --root "$ROOT" candidates --run "$RUN" --flow "$FLOW" --report "$PROJECT"/results/"$FLOW"-*.json
+python3 "${CLAUDE_SKILL_DIR}/scripts/pw_results.py" --root "$ROOT" candidates --run "$RUN" --flow "$FLOW" --report "$REPORT1" "$REPORT2" "$REPORT3"
 python3 "${CLAUDE_SKILL_DIR}/scripts/pw_results.py" --root "$ROOT" console --run "$RUN" --flow "$FLOW"
 python3 "${CLAUDE_SKILL_DIR}/scripts/heal_check.py" --before "$PROJECT/heal/$FLOW.before.ts" --after "$PROJECT/specs/$FLOW.spec.ts"
 ```
+
+`REPORT1` to `REPORT3` are the `report` paths that this call of `test` printed (one per attempt). Never pass a glob such as `results/"$FLOW"-*.json`: attempts are never overwritten, so a glob also reads the attempts of every earlier call and counts them again.
 
 On a leased host a spec reaches `web/project/specs/` through `put` and a `cp` run with `exec` ([remote](../deep-qa/references/remote.md)).
 `console` prints the masked, bounded console log of the newest attempt (`--attempt N` names one): use it, not a remote `grep` of `results/`.
@@ -154,8 +156,8 @@ On a leased host a spec reaches `web/project/specs/` through `put` and a `cp` ru
 `test` prints `{"attempts": [{"n", "exit", "report", "log"}]}` and its exit code is the verdict when the attempts ran: **0 when every
 attempt passed, 1 when at least one failed** (a `verdict:` line on stderr says which attempts); read the reports for the detail. The attempts
 are numbered after the newest result of the flow, so a second `test` of the same flow writes `results/<flow>-<n+1>.json` and never overwrites
-the first: a replay of a state-changing flow keeps every earlier result, and `pw_results.py candidates --report "$PROJECT"/results/"$FLOW"-*.json`
-merges them all (pass only the newest reports after a heal). `--first-attempt N` names the first number instead (a number that already has a result is
+the first: a replay of a state-changing flow keeps every earlier result, and `pw_results.py candidates` merges the reproductions of the reports you name
+(for a replay pass the printed `report` paths of both calls; after a heal pass only those of the call that ran the healed spec). `--first-attempt N` names the first number instead (a number that already has a result is
 refused). `--timeout SECONDS` raises Playwright's 30 s a test (see [flows-and-specs](references/flows-and-specs.md)). `--attempts N` signs in N times per `test` block: against an app with a sign-in limit keep a whole flow in one `test`, run it with `--attempts 1`, never copy a session from one test or role to another, and raise nothing without the human (a sign-in limit is met by one `test` per flow and few attempts: [flows-and-specs](references/flows-and-specs.md); the app's own limit is raised in the sandbox's Compose environment, never in the scope). The attempts of a flow above `observe` share the sandbox's state and it warns
 ("attempts share state"): nothing resets it by itself. `--reset-between` runs `sandbox.py reset` before every attempt after the first of the call
 (when the run has a sandbox); that **removes every tool container of the run** (a scanner, a canary, a proxy), which the
