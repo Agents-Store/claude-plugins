@@ -3213,7 +3213,7 @@ class RefusedFiles(unittest.TestCase):
                     self.assertNotIn(value[8:], why)
 
     def test_the_kind_of_a_refused_literal_reads_as_a_phrase_for_every_kind_of_the_issued_format_table(self):
-        tail = "aB3dE5fG7hI9jK1lM3nO5pQ7rS9tU1vW3xY5zA7b"                                             # 40 characters, more than two distinct ones at the end
+        tail = DEMO_MIXED                                                                               # 40 characters, more than two distinct ones at the end (built from parts below the class)
         demos = {"Anthropic key": "sk-" + "ant-api03-" + tail, "OpenAI project key": "sk-" + "proj-" + tail, "OpenAI-style key": "sk-" + tail,
                  "live Stripe key": "sk_" + "live_" + tail[:24], "GitHub token": "gh" + "p_" + tail, "GitHub fine-grained token": "github_" + "pat_" + tail + tail[:10],
                  "GitLab token": "glp" + "at-" + tail[:20], "Slack token": "xox" + "b-" + tail[:20], "AWS access key id": DEMO_AWS, "Google API key": "AI" + "za" + tail[:35],
