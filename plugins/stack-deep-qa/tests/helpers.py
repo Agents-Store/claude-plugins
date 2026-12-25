@@ -181,6 +181,7 @@ slow_only = unittest.skipUnless(SLOW, "the full-size timing proof runs only with
 
 QUICK_S = 0.03                  # a timing under this is short enough for a scheduling blip of 10 ms to move the ratio by the 30% that separates 2.0 from 2.6: it is repeated (S5c)
 REPEATS = 3
+ESCALATED = 9                    # the last resort for a case that still looks slow after five turns: a loaded machine (a load average of 100 and more) spoils five stretches in a row now and then; a reader that is really quadratic is slow on all nine, and the least of more turns only gets more exact
 
 
 def best_time(run, clock=time.process_time, tries: int = 1) -> float:
@@ -321,9 +322,9 @@ def assert_linear(test: unittest.TestCase, cases, run, small: int, bound: float,
                 pass
     bound = bound if SLOW else max(bound * ABSOLUTE_SLACK, ABSOLUTE_CAP_S)           # the default run proves the shape (the ratio) and keeps only a generous cap: an absolute bound flakes on a loaded machine (final fix wave B7)
     for name in first:
-        for tries in (REPEATS, 5):                                             # a short case is the best of three, alternating the sizes (S5c); a case that still looks slow is timed again, best of five, a long one too
+        for tries in (REPEATS, 5, ESCALATED):                                  # a short case is the best of three, alternating the sizes (S5c); a case that still looks slow is timed again, best of five, then best of nine
             one, two = best_paired_times(lambda: run(first[name]), lambda: run(second[name]), clock, tries, (ratio * SETTLED, floor))
-            if two <= ratio * max(one, floor) or tries == 5:
+            if two <= ratio * max(one, floor) or tries == ESCALATED:
                 break
         test.assertLess(one, bound, (name, small))
         test.assertLess(two, bound, (name, 2 * small))

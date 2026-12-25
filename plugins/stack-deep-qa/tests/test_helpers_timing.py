@@ -107,6 +107,13 @@ class Blips(unittest.TestCase):
         with self.assertRaises(AssertionError):
             self.run_with([0.011], [0.044, 0.046, 0.045], floor=0.005)
 
+    def test_a_run_of_inflated_timings_longer_than_five_turns_does_not_fail_a_linear_reader(self):     # guard lane A2: a machine under a load of 100 spoiled five stretches in a row
+        self.run_with([0.011], [0.05] * 8 + [0.022])
+
+    def test_a_quadratic_reader_still_fails_after_nine_turns(self):
+        with self.assertRaises(AssertionError):
+            self.run_with([0.011], [0.044, 0.046, 0.045] * 10, floor=0.005)
+
     def test_a_long_timing_is_taken_once(self):
         taken = []
         clock = FakeClock()
