@@ -880,8 +880,8 @@ def _running_text(root: Path, run_dir: Path, run_id: str, document: Mapping[str,
             continue
         out += ["   ```sh"]
         if selected_specs:
-            out += ["   npx playwright test -c %s %s" % (config_dst, " ".join(shlex.quote(s) for s in selected_specs[:MAX_LISTED]))]
-        for dst, name, record, inputs in selected_hurl[:MAX_LISTED]:
+            out += ["   npx playwright test -c %s %s" % (config_dst, " ".join(shlex.quote(s) for s in selected_specs))]
+        for dst, name, record, inputs in selected_hurl:
             role = record.get("role") if record is not None else None
             facts = ["origin in the run: %s" % _origin_of(record, env), "guard class: %s" % (_t(record.get("cls"), 40) if record is not None else "not recorded")]
             if role:
@@ -892,8 +892,6 @@ def _running_text(root: Path, run_dir: Path, run_id: str, document: Mapping[str,
                 out += ["   # its token comes from a login step the run made first: %s" % (line if line is not None else "see api/logins.json of the run")]
             names = ["base_url"] + (["token"] if role else []) + [n for n in inputs if n not in ("base_url", "token")]
             out += ["   hurl --test %s %s" % (" ".join("--variable %s=\"${%s}\"" % (n, _env_name(n)) for n in names), dst)]
-        if len(selected_hurl) > MAX_LISTED:
-            out += ["   # ... and %d more Hurl files of this class" % (len(selected_hurl) - MAX_LISTED)]
         out += ["   ```", ""]
     out += ["To run every Playwright spec at once: `npx playwright test -c %s`" % config_dst, ""] if specs else []
 

@@ -3240,6 +3240,31 @@ class CodifyCompanions(unittest.TestCase):
         self.assertGreater(staged.index("orders.hurl"), staged.index("4. Run the mutate-class files"))
         self.assertIn("hurl --test --variable base_url=\"${BASE_URL}\"", text)
 
+    def test_running_md_has_one_hurl_line_for_every_hurl_file_and_names_every_spec_however_many_there_are(self):
+        self.rich_run()
+        for number in range(4, 4 + 45):                                                       # more than any list cap: 48 Hurl files in all
+            name = "bulk%02d.hurl" % number
+            self.ran(number, name, "GET {{base_url}}/bulk%d\nHTTP 200\n" % number, True)
+            if number % 2:                                                                    # half have an invocation record, half do not
+                (self.run_dir / "api/hurl" / str(number) / "invocation.json").write_text(json.dumps({"schema": "deep-qa/api-invocation@1", "tool": "hurl", "target": None, "spec": [name], "paths": [name], "peers": [],
+                                                                                                    "service": "web", "port": 3000, "role": None, "cls": "observe"}))
+        for number in range(45):
+            self.add_flow("many%02d" % number, ASSERTING, spec="specs/many%02d.spec.ts" % number)
+        with mock.patch.dict(os.environ, {"QA_ADMIN_TOKEN": self.ADMIN_TOKEN, "QA_VIEWER_TOKEN": "demo-viewer-token-3391-YY"}):
+            self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, self.err)
+        text = git(self.root, "show", "deep-qa/%s:deep-qa/RUNNING.md" % RUN)
+        lines = [line for line in text.splitlines() if line.strip().startswith("hurl --test")]
+        self.assertEqual(len(lines), 48)
+        for name in ["orders", "report", "admin"] + ["bulk%02d" % n for n in range(4, 49)]:
+            self.assertEqual(len([l for l in lines if l.endswith("tests/hurl/deep-qa/%s.hurl" % name)]), 1, name)
+            self.assertIn("# %s.hurl: origin in the run:" % name, text)                       # its origin and guard class come with it
+        self.assertNotIn("more Hurl files", text)
+        self.assertNotIn("... and", text.split("## Environment variables")[0])
+        playwright = [line for line in text.splitlines() if line.strip().startswith("npx playwright test") and " specs/" in line]
+        self.assertTrue(playwright)
+        for number in range(45):
+            self.assertIn("specs/many%02d.spec.ts" % number, " ".join(playwright))
+
     # ---- R4: several MCP frameworks and no --mcp-framework is said, not skipped
 
     def test_a_write_with_several_mcp_frameworks_and_no_flag_warns_naming_the_flag_and_the_frameworks_and_goes_on(self):
