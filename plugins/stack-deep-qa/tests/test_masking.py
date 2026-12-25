@@ -442,6 +442,23 @@ class StructuredMode(unittest.TestCase):
             self.assertEqual(mask_text_structured(line), mask_text(line), line)                            # the same as the default mode
         self.assertEqual(mask_text_structured('"token_budget": 8000000,'), '"token_budget": 8000000,')
 
+    def test_a_small_count_after_a_plural_stem_name_is_kept(self):                                    # the INTERFACE row of the masking lane: at most 4 digits, after `keys`, `tokens`, `sessions` or `cookies`
+        for line in ("MAX_ACTIVE_KEYS = 5", "max_tokens: 4096", "sessions=12", "n_cookies: 0", "max_sessions: 9999", "MAX_KEYS=5,", "  max_tokens:   4096  ", "\tkeys: 7"):
+            self.assertEqual(mask_text(line), line, line)
+            self.assertEqual(mask_text_structured(line), line, line)
+        for line, want in (("TOKEN_BUDGET=8000000", "TOKEN_BUDGET=***"), ("keys: 1234567", "keys: ***"), ("max_tokens=-3", "max_tokens=***"), ("api_key: 12345", "api_key: ***"),
+                           ("max_tokens: 16384", "max_tokens: ***"), ("secrets=3", "secrets=***"), ("passwords: 4", "passwords: ***"), ("max_keys: 12abc", "max_keys: ***"), ("max_keys: 1.5", "max_keys: ***"),
+                           ("token=5", "token=***"), ("max_tokens: 5 6", "max_tokens: ***"), ("MAX_KEYS = 0x10", "MAX_KEYS = ***"), ("keys: +5", "keys: ***")):
+            self.assertEqual(mask_text(line), want, line)
+            self.assertEqual(mask_text_structured(line), want, line)
+            self.assertEqual(mask_text_structured(want), want, line)                                   # a fixed point
+        text = "MAX_ACTIVE_KEYS = 5\nTOKEN_BUDGET=8000000\nsessions=12\nsecrets=3"
+        self.assertEqual(mask_text_structured(text), "MAX_ACTIVE_KEYS = 5\nTOKEN_BUDGET=***\nsessions=12\nsecrets=***")
+        state, shown = [], []
+        for line in text.split("\n"):
+            shown.append(mask_text_structured(line + "\n", state))
+        self.assertEqual("".join(shown), "MAX_ACTIVE_KEYS = 5\nTOKEN_BUDGET=***\nsessions=12\nsecrets=***\n")
+
     def test_a_quote_left_open_after_a_secret_name_is_not_carried_over_a_blank_line(self):          # the documented limit of the base masker (references/remote.md): a decision to change it, not a side effect
         for text in ('token: "abc\\\n\nsecond"', 'token: "abc\nsecond"'):                              # a backslash that continues the value over a blank line, and the plain open quote
             for how, out in (("text", mask_text(text)), ("structured", mask_text_structured(text))):
@@ -1243,6 +1260,77 @@ class PemBlocks(unittest.TestCase):
                 once = run(text)
                 self.assertLess(time.process_time() - start, 10.0, text[:20])
                 self.assertEqual(run(once), once, text[:20])
+
+
+class SourceLocations(unittest.TestCase):
+    """The place of a failure (`file.ext:line`, `file.ext:line:col`, `file.ext::test`) is not a secret name followed by a value, even when the file name holds a stem."""
+    PLACES = ("tests/test_password.py:77", "api/auth.spec.ts:12:5", "[chromium] \u203a password-reset.spec.ts:20:3 \u203a reset flow", "at login (src/session.ts:44:13)", "tests/test_token.py::test_x PASSED",
+              "FAILED tests/test_token.py:33: AssertionError", "E assert 401 == 200 (test_token.py:33)", "src/keys.rb:9", "spec/session_spec.rb:4:2: expected", "a/Secret.JAVA:12", "x/cookie.kt::Case.test", "ui/auth.feature:3", "password.py:12:abc")
+
+    def test_a_source_location_is_printed_as_it_is_in_both_modes(self):
+        for line in self.PLACES:
+            self.assertEqual(mask_text(line), line, line)
+            self.assertEqual(mask_text_structured(line), line, line)
+            state, shown = [], []
+            for part in (line + "\n" + line).split("\n"):
+                shown.append(mask_text_structured(part + "\n", state))
+            self.assertEqual("".join(shown), line + "\n" + line + "\n")
+        text = "\n".join(self.PLACES)
+        self.assertEqual(mask_text(text), text)
+        self.assertEqual(mask_text_structured(text), text)
+
+    def test_what_is_not_a_location_is_masked_as_before(self):
+        for line, want in (("secret.json: abc123def", "secret.json: ***"), ("token.txt:abcdef", "token.txt:***"), ("password.py:12abc", "password.py:***"), ("api_key: 12345678", "api_key: ***"),
+                           ("password.py: 77", "password.py: ***"), ("password.py:", "password.py:"), ("token.py=12", "token.py=***"), ("notes_secret.txt:12", "notes_secret.txt:***"),
+                           ("password.py:7x", "password.py:***")):
+            self.assertEqual(mask_text(line), want, line)
+            self.assertEqual(mask_text_structured(line), want, line)
+            self.assertEqual(mask_text(want), want, line)                                              # a fixed point
+
+    def test_a_location_that_stands_next_to_a_secret_is_printed_and_the_secret_is_not(self):
+        line = "tests/test_token.py:33: AssertionError token: abc12345"
+        for out in (mask_text(line), mask_text_structured(line)):
+            self.assertEqual(out, "tests/test_token.py:33: AssertionError token: ***")
+
+
+class NameWords(unittest.TestCase):
+    """A name is a secret name when a stem is left in it after the ordinary words that hold one (`author`, `keyboard`, `monkey`), the descriptors (`key_name`, `token_type`, `session_count`) and the identity keys (`dedup_key`) are taken out."""
+
+    def test_ordinary_names_that_hold_a_stem_are_kept_in_both_modes(self):
+        for line in ("author: Jane Demo", "keyboard: qwerty", "keyword: a", "monkey: x", "turkey=roast", "tokenizer: wordpiece", "key_name: primary", "token_type: Bearer", "session_count: abc", "sort_key=zz", "dedup_key: web|abc",
+                     "primary_key: id", "cache_key = home", "api_key_name: primary", "secret_length: long", "cookie_banner: shown_at_top".replace("cookie_banner", "cookie_label"), "tokenizeOptions: x", "Authors: a, b", "keyFormat: pem",
+                     "sessionStatus: on", "authorized_by: nobody".replace("authorized_by", "author_id")):
+            self.assertEqual(mask_text(line), line, line)
+            self.assertEqual(mask_text_structured(line), line, line)
+        for node in ({"dedup_key": "web|abc"}, {"author": "Jane Demo", "key_name": "primary", "n": {"token_type": "Bearer", "session_count": "abc"}}, [{"sortKey": "zz"}]):
+            self.assertEqual(mask_json(node), node)
+        self.assertEqual(json.loads(mask_text_structured('{"dedup_key": "web|abc", "token_type": "Bearer"}')), {"dedup_key": "web|abc", "token_type": "Bearer"})
+        self.assertEqual(mask_text_structured('"dedup_key": "web|abc",'), '"dedup_key": "web|abc",')
+
+    def test_real_secret_names_stay_masked_and_so_does_a_secret_word_next_to_an_ordinary_one(self):
+        for line, want in (("AUTHORIZATION=abc12345", "AUTHORIZATION=***"), ("author_token: abc12345", "author_token: ***"), ("monkey_key=abc12345", "monkey_key=***"),
+                           ("api_key: abc12345", "api_key: ***"), ("session_id: abc12345", "session_id: ***"), ("Set-Cookie: sid=abc12345", "Set-Cookie: ***"), ("authentication: abc12345", "authentication: ***"),
+                           ("access_token: abc12345", "access_token: ***"), ("cookie: abc12345", "cookie: ***"), ("secret_key: abc12345", "secret_key: ***"), ("private_key: abc12345", "private_key: ***"),
+                           ("passwd: abc12345", "passwd: ***"), ("PassWord: abc12345", "PassWord: ***"), ("APIKey: abc12345", "APIKey: ***"), ("keyboard_key: abc12345", "keyboard_key: ***"), ("session_primary_key: abc12345", "session_primary_key: ***"),
+                           ("tokens: abc12345", "tokens: ***"), ("author.password: abc12345", "author.password: ***"), ("dedup_secret: abc12345", "dedup_secret: ***")):
+            self.assertEqual(mask_text(line), want, line)
+            self.assertEqual(mask_text_structured(line), want, line)
+            self.assertEqual(mask_text(want), want, line)
+        for line in ("authorization: Bearer abc12345", "Authorization: Basic abc12345", "author_authorization: abc12345"):
+            for run in (mask_text, mask_text_structured):
+                out = run(line)
+                self.assertNotIn("abc12345", out, line)
+                self.assertEqual(run(out), out)
+        self.assertEqual(mask_json({"author_token": "abc12345", "authorization": "Bearer abc12345", "api_key": "abc12345", "key_name": "primary", "monkey_key": "abc12345"}),
+                         {"author_token": "***", "authorization": "***", "api_key": "***", "key_name": "primary", "monkey_key": "***"})
+        self.assertEqual(json.loads(mask_text_structured('{"author_token": "abc12345", "dedup_key": "web|abc", "auth": {"x": "y"}}')), {"author_token": "***", "dedup_key": "web|abc", "auth": {"x": "***"}})
+
+    def test_the_words_of_a_name_are_whole_words(self):
+        self.assertEqual(mask_text("authority_token: abc12345"), "authority_token: ***")
+        self.assertEqual(mask_text("keyboards_key: abc12345"), "keyboards_key: ***")
+        self.assertEqual(mask_text("keys_name: abc12345"), "keys_name: abc12345")                      # a descriptor as the last word of a name of two words describes the secret and is none
+        self.assertEqual(mask_text("authored_key: abc12345"), "authored_key: ***")
+        self.assertEqual(mask_text("name: abc12345"), "name: abc12345")                                 # no stem at all
 
 
 class Differential(unittest.TestCase):

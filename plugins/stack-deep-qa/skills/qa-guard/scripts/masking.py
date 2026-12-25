@@ -289,6 +289,56 @@ def _scheme_done(text: str, name: str, after: "re.Match[str]", start: int) -> bo
     return text[done.end():end].strip(" \t") == ""
 
 
+# What is not a secret name although a stem is in it. A name is split into words (on anything that is not a letter or a digit, on a change from lower to upper case and on a run of digits: `APIKey` is `API` and `Key`), and whole words are compared, never
+# substrings, so `authorization`, `authentication`, `api_key`, `access_token`, `session_id`, `cookie`, `secret_key`, `passwd` and `author_token` stay secret names.
+_WORD_RE = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+")
+_ORDINARY_WORDS = frozenset(("author", "authors", "authored", "keyboard", "keyboards", "keyword", "keywords", "monkey", "turkey", "donkey", "hockey", "whiskey", "tokenizer", "tokenizers", "tokenize", "tokenization"))
+_DESCRIPTOR_WORDS = frozenset(("name", "type", "label", "kind", "count", "size", "length", "format", "algorithm", "status", "version"))    # the last word of a name of two words or more: the name describes a secret, it is none (`key_name`, `token_type`)
+_IDENTITY_WORDS = frozenset(("dedup", "sort", "primary", "foreign", "cache", "partition", "group", "join", "order", "unique", "natural", "composite", "lookup"))     # before a last word `key`: a key of a table, not a credential
+_PLURAL_COUNT_WORDS = frozenset(("keys", "tokens", "sessions", "cookies"))
+_SMALL_COUNT_RE = re.compile(r"[0-9]{1,4}")
+
+
+def _secret_named(name: str) -> bool:
+    """Whether `name` is a secret name: a sensitive stem is left in it once the whole words of `_ORDINARY_WORDS` are taken out (`author`, `keyboard`, `monkey`, `tokenizer`), and a last word `key` that follows one of
+    `_IDENTITY_WORDS` (`dedup_key`, `primary_key`). A name of two words or more that ends in one of `_DESCRIPTOR_WORDS` (`key_name`, `token_type`, `session_count`, `api_key_name`) describes a secret and is none. A name with no
+    such word is a secret name exactly when `_NAME_RE` finds a stem in it, as before."""
+    if _NAME_RE.search(name) is None:
+        return False
+    words = [(m.group(0).lower(), m.start(), m.end()) for m in _WORD_RE.finditer(name)]
+    if len(words) > 1 and words[-1][0] in _DESCRIPTOR_WORDS:
+        return False
+    dropped = [(a, b) for word, a, b in words if word in _ORDINARY_WORDS]
+    if len(words) > 1 and words[-1][0] == "key" and words[-2][0] in _IDENTITY_WORDS:
+        dropped.append((words[-1][1], words[-1][2]))
+    if not dropped:
+        return True
+    chars = list(name)
+    for a, b in dropped:
+        chars[a:b] = "_" * (b - a)
+    return _NAME_RE.search("".join(chars)) is not None
+
+
+def _small_count(name: str, value: str) -> bool:
+    """Whether `value` is a plain non-negative integer of at most 4 digits and the last word of `name` is `keys`, `tokens`, `sessions` or `cookies`: a count (`MAX_ACTIVE_KEYS = 5`, `max_tokens: 4096`), not a secret."""
+    last = None
+    for last in _WORD_RE.finditer(name):
+        pass
+    return last is not None and last.group(0).lower() in _PLURAL_COUNT_WORDS and _SMALL_COUNT_RE.fullmatch(value.strip().rstrip(",;").strip()) is not None
+
+
+# The place of a failure (`tests/test_password.py:77`, `auth.spec.ts:12:5`, `test_token.py::test_x`): a file name that holds a stem and is followed by a colon is read as `NAME: value` by the pair shapes below.
+_LOCATION_EXT_RE = re.compile(r"\.(?:py|ts|tsx|js|jsx|mjs|cjs|rb|go|java|kt|swift|rs|php|cs|c|h|cpp|yml|yaml|json|toml|md|feature|bats|hurl)\Z", re.IGNORECASE)
+_LOCATION_TAIL_RE = re.compile(r"::|:[0-9]+(?::[0-9]+)?(?!\w)")
+
+
+def _is_location(text: str, run: str, after: "re.Match[str]") -> bool:
+    """Whether the name `run` and what follows it (`after`, the match of `_AFTER_NAME_RE` at the end of the run) is a source location and no pair: the run ends in a file extension and the colon is followed by a line number (`:12`, `:12:5`, then a
+    character that is no word character, or the end) or by a second colon (a test node id). `secret.json: abc` (a blank), `token.txt:abc` and `password.py:12abc` are pairs."""
+    return (after.group(1) == "" and after.group(2) == ":" and after.start() == after.start(2)
+            and _LOCATION_EXT_RE.search(run) is not None and _LOCATION_TAIL_RE.match(text, after.start()) is not None)
+
+
 def _mask_pairs(text: str, refs: bool = False, structured: bool = False, opened: Optional[List[Tuple[int, str]]] = None) -> str:
     """Mask the value after every secret-named `NAME=value`, `NAME: value` and `"name": "value"`. `structured` is the mode of `mask_text_structured`. `opened` (structured mode) collects `(left, quote)` for every
     secret-named `{` or `[` that is masked: `left` is how many brackets are still open at the end of `text` (0 when it closed) and `quote` the quote character that is still open there (or ""): when a bracket
@@ -299,7 +349,7 @@ def _mask_pairs(text: str, refs: bool = False, structured: bool = False, opened:
         if m.start() < pos:
             continue
         after = _AFTER_NAME_RE.match(text, m.end())
-        if after is None:
+        if after is None or _is_location(text, m.group(0), after) or not _secret_named(m.group(0)):
             continue
         if structured and (_scheme_done(text, m.group(0), after, m.start())
                            or (after.group(2) == ":" and _is_check_status(m.group(0), text, after.end()))):
@@ -309,6 +359,8 @@ def _mask_pairs(text: str, refs: bool = False, structured: bool = False, opened:
                             m.group(0).lower().endswith("authorization"), refs, structured)
         if found is None or _kept(text[after.end():found[0]]):
             continue
+        if _small_count(m.group(0), text[after.end():found[0]]):
+            continue                                       # a count of keys, tokens, sessions or cookies (`MAX_ACTIVE_KEYS = 5`, `max_tokens: 4096`): at most 4 digits after a plural name
         if structured and after.group(1) == '"' and after.group(2) == ":" and _plain_scalar(text[after.end():found[0]]):
             continue                                       # JSON syntax inside a text line (a quoted key, a colon, a bare number): `"token_budget": 8000`. `TOKEN=12345678901234` and `pin: 123456` are values and are masked
         if refs and _is_ref_value(text[after.end():found[0]]):
@@ -1034,7 +1086,7 @@ def _mask_json_line(body: str, tokens: Sequence[Tuple[int, int, int]], stack: St
         kept = False                                                                               # a check's status word, kept on purpose
         if closed:                                                                                 # after the closer of the bracket the line began in
             replacement = MASK
-            secret_key_after = following is not None and following[2] == _PUNCT and body[following[0]] == ":" and _NAME_RE.search(_key_text(raw)) is not None
+            secret_key_after = following is not None and following[2] == _PUNCT and body[following[0]] == ":" and _secret_named(_key_text(raw))
             pending = False
             key = None
         elif following is not None and following[2] == _PUNCT and body[following[0]] == ":":          # a key
@@ -1042,7 +1094,7 @@ def _mask_json_line(body: str, tokens: Sequence[Tuple[int, int, int]], stack: St
             value_of = not (before == "" or before == "{" or (before == "," and kinds[-1:] != ["["]))    # T5d, C1: only the first thing on a line, a string after `{` and one after a comma in an object can be a key; any other string is a value whatever follows it (`"password": "x":`, `"password": ["x":`, `"a" "x":`), and a key as well
             inside = value_of and (pending or (bool(stack) and stack[-1]))
             key = _key_text(raw)
-            pending = _NAME_RE.search(key) is not None
+            pending = _secret_named(key)
             text = _text_in_string(raw, opens)                                                     # also read when the string is hidden: the text masker may read an entry in it that the JSON reading does not (`"password//": "secret: [x"`), and `opens` says so
             replacement = MASK if inside else text
         else:                                                                                      # a value
@@ -1191,7 +1243,7 @@ def mask_json(node: Any, values: Iterable[str] = ()) -> Any:
                 shown = text(name) if isinstance(name, str) else name
                 while shown in made:
                     shown = "%s~" % shown
-                inside = secret or (isinstance(name, str) and _NAME_RE.search(name) is not None)
+                inside = secret or (isinstance(name, str) and _secret_named(name))
                 if inside and isinstance(name, str) and isinstance(child, str) and _check_status_name(name) and _STATUS_RE.fullmatch(child) is not None:
                     inside = False                                        # a check and its status
                 made[shown] = walk(child, inside, depth + 1)
