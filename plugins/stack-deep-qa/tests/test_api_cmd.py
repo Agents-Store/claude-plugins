@@ -1599,6 +1599,16 @@ class Api(ApiBase):
                 api_cmd.main(["--root", str(self.root), *self.st()])
         self.assertEqual(threading.active_count(), before)
 
+    def test_the_skill_names_the_new_flags(self):                                       # R12
+        text = " ".join(path.read_text(encoding="utf-8") for path in [PLUGIN / "skills/api-qa/SKILL.md", *sorted((PLUGIN / "skills/api-qa/references").glob("*.md"))])
+        for flag in ("--exclude-operation", "--keep-session-routes", "--max-time", "--with-secrets"):
+            self.assertIn(flag, text)
+        helps = {name: api_cmd.build_parser().parse_args(argv) for name, argv in (
+            ("hurl", ["hurl", "--run", RUN, "--target", BASE, "--file", "ok.hurl", "--max-time", "20"]),
+            ("schemathesis", ["schemathesis", "--run", RUN, "--service", "web", "--port", "3000", "--spec", "openapi.json",
+                              "--exclude-operation", "GET /a", "--keep-session-routes"]))}
+        self.assertEqual((helps["hurl"].max_time, helps["schemathesis"].exclude_operation, helps["schemathesis"].keep_session_routes), (20, ["GET /a"], True))
+
     def test_every_command_runs_through_the_guard(self):
         for args in (("schemathesis", "--run", RUN, "--service", "web", "--port", "3000", "--spec", "openapi.json"),
                      ("cats", "--run", RUN, "--service", "web", "--port", "3000", "--spec", "openapi.json"),

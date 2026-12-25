@@ -73,6 +73,9 @@ the matrix, and log in again after `sandbox.py reset` of the whole sandbox or wh
   cell on an object it owns are not sent, each is a `skipped` row that names the role, `notes` says "roles with no token left out of this
   run: A, B (a cookie-session role has none): their cells were not sent", and `coverage.roles_left_out` lists them. When no cell is left
   the run ends with exit 2. A role named in `--actors` that has no token still ends the run with exit 2: you asked for it by name.
+
+**What a role can be.** A role is an `Authorization: <Bearer, JWT or Token> <token>` header, here as in every tool; an API-key header or a cookie session cannot be a role (the word list is closed on purpose, the masker must recognise it). On a leased machine the role's values come from the machine's `secrets.env`, loaded only by `exec --with-secrets`; without it `role_matrix.py run` exits 2 with "the environment variable ... is not set".
+
 - **Writes.** A write cell runs only with `--writes` and only when `--base` is a published port of the run's own sandbox; each is
   followed by `sandbox.py reset`, and a reset that fails ends the run with exit 4. On staging or production only read cells run
   (the output's `writes` says so) and every write cell is `skipped`.

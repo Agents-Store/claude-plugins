@@ -28,7 +28,11 @@ file must live inside the project (a file elsewhere is refused with exit 2: copy
 - A section header is `[Name]`, optional blanks and an optional `# comment`, as Hurl reads it: leading blanks are spaces or tabs, no
   blank inside the brackets, names are case-sensitive. The name must be one Hurl accepts at that place: `Query`, `Form`, `Multipart`,
   `Cookies`, `Options`, `BasicAuth` after a request line (before its body), `Captures`, `Asserts` after a response line; any other
-  name, a lower-case name and a header before the first request are refused.
+  name, a lower-case name and a header before the first request are refused. **Accepted names:** Hurl 8.1.0 also reads the long names
+  `QueryStringParams`, `FormParams` and `MultipartFormData` (`packages/hurl_core/src/parser/sections.rs` at the tag); they are the same
+  sections, so the gate accepts them and applies every rule of `Query`, `Form` and `Multipart` to them (a `file,<path>;` value under
+  `[FormParams]` is refused like one under `[Form]`). A capture has one option, `redact`; `nullable` is **not** an option at 8.1.0 and
+  Hurl itself ends such a file with exit 2.
 - A JSON array body is accepted: after a request line, its headers and its sections, or after a response line and its sections, a
   line that starts with `[` and is no clean header is body text (`[{"id": 1}]`, a multi-line array, an array with nested `[1, 2]` and
   `[3]` lines). Hurl tries a section only where a body starts, so `[3]`, `[true]` and `[null]` as the first line of a body are a
@@ -64,8 +68,13 @@ file must live inside the project (a file elsewhere is refused with exit 2: copy
   `fail-with-body`, `http1.0`, `http1.1`, `http2`, `http2-prior-knowledge`, `http3`, `ipv4`, `ipv6`, `limit-rate`, `max-redirs`,
   `max-time`, `no-header`, `no-jsonpath-coercion`, `skip`, `tls-max`, `tls-min`. The other 30 are refused, among them `location`,
   `location-trusted`, `proxy`, `connect-to`, `resolve`, `unix-socket`, `variable`, `output`, `user`, `header`, `cacert`, `cert`, `key`,
-  `netrc*`, `insecure`, `verbose*`, `repeat`, `retry*` and `delay`. A capture named `base_url` is refused too, and so is a line that
+  `netrc*`, `insecure`, `verbose*`, `repeat` and `retry*`. A capture named `base_url` is refused too, and so is a line that
   starts with `--`.
+- **`[Options] delay` is accepted, and only to slow a request down.** Its value is a whole number with an optional unit (`500`, `500ms`, `2s`, `1m`; milliseconds
+  without a unit), at most **60 s** (`60000`), no `{{reference}}`, no fraction (Hurl 8.1.0 reads it as a duration: `packages/hurl_core/src/parser/duration.rs`). A
+  request's own `delay` replaces the command's `--delay`, which is the scope's pace (60000 divided by the target's requests per minute), so a file whose delay is
+  **below that pace** is refused with exit 4 before anything runs: a file may slow itself down, never speed itself up. To pace a flow faster than the scope allows, raise
+  the target's `rate` in `scope.yml`.
 - The path after `{{base_url}}` follows the scope's path rule: no `.` or `..` segment, no `%2e`, `%2f`, `%5c` or `%25`, no `;`.
 - A refused file ends the command with exit 4 before anything runs.
 
@@ -78,6 +87,28 @@ file must live inside the project (a file elsewhere is refused with exit 2: copy
 - **A wrong credential is tested with a captured, non-secret value.** A header value must be a `{{name}}` reference, so a literal bad token is refused. Capture something the app returned that is no secret (an id, a name) and send it as the credential:
   `[Captures]` `wrong: jsonpath "$.id"`, then `Authorization: Bearer {{wrong}}`. The real token, the one of another role included, is never typed into a file.
 
+- **No value passes between files.** A flow gets `base_url` and `token` only, so an id that one file captured cannot be used by another: a cleanup request (the `DELETE` of the object the flow created) and a second role's check of that object must sit **in the same file**, after the request that captured the id. A failed assert ends the file, so the cleanup is skipped then; run the cleanup by hand (or reset the sandbox) and say so in the report.
+- **A role is `Authorization: Bearer|JWT|Token {{token}}` and nothing else.** An API-key header or a cookie session cannot be a role: capture the key or the cookie in the flow's first request and send it from there (`X-Api-Key: {{key}}`, `[Cookies]` with a `{{name}}` reference), or say in the report that this way of signing in was not tested.
+
+## Negative tests the gate cannot express
+
+The gate refuses some inputs on purpose (a credential in a file would be copied into the run folder, a file body would be read from the machine). These tests are therefore not Hurl files; each has a way round:
+
+| Test | Why the gate refuses it | Instead |
+|---|---|---|
+| a literal bad bearer (`Authorization: Bearer abc`) | a request header value must be a `{{name}}` reference | capture a non-secret value the app returned (an id, a name) and send it: `wrong: jsonpath "$.id"`, then `Authorization: Bearer {{wrong}}` |
+| a literal credential-looking header (`X-Api-Key: 12345678`) | the masker cannot tell a key from a locale, so a literal value is refused | the same: send a captured value, or pass the case from your own test code |
+| a file upload or file body (`file,<path>;`, in a body, `[Multipart]`, `[Form]`, `[FormParams]`) | Hurl would read the file from the machine and send it | send the upload from your own test code; Hurl keeps JSON, text and form fields |
+| a bare `[1]`, `[true]` or `[null]` as the first line of a JSON array body | it is a parse error in Hurl itself (a section header) | write `[1, 2]`, or put the value on its own line inside a longer array |
+| an encoded separator in the path (`%2f`, `%2e`, `%5c`, `%25`, `;`) | the scope's path rule refuses them in `{{base_url}}` paths | Schemathesis sends malformed and encoded input; use it, or test that path from your own code |
+| a request to another host, or an absolute URL | a request line starts with `{{base_url}}` | add the host to the scope and run a second command with `--target` of it |
+
+## What a Hurl run prints
+
+A run's result line carries, beside `tool`, `out` and `exit`, `files`, `requests` (entries, one per request), `asserts` and `asserts_failed`, read from `report.json`. They are all `null` when the run left no report, which is what a parse error does. When the exit code is not 0 and no assert failed (exit 1, 2 or 3, or no report at all) the line also carries `error`: the first line of the scrubbed log that says what went wrong and the line after it (Hurl's `error: ...` and its `--> file:line:col`), masked and at most 300 characters; the same text goes to standard error as `hurl failed (exit N): ...`. The command's own exit stays 0 unless the guard refused the run. A parse error (exit 2) leaves no `report.json`, so the run writes one in its place: one result per file the log names (every input file when it names none) with `success: false`, `status: "error"` and the message, and the line says `"recorded": "report.json"`. `codify.py` and the candidate reader read that file as a file that did not pass, and it is no assert, so it gives no candidate.
+
+A value the flow captured under a credential-like name (`token`, `secret`, `passw`, `auth`, `session`, `jwt`, `cookie`, `credential`, `csrf`, `bearer`, `api-key`, `sid`), a capture whose value looks like a JWT, and every cookie value of the report are hidden in `report.json` and in the stored bodies, like the role's own token. A capture such as `order_id` stays readable.
+
 ## Every flag `api_cmd.py` passes
 
 | Flag | Meaning | Source |
@@ -86,6 +117,7 @@ file must live inside the project (a file elsewhere is refused with exit 2: copy
 | `--variable base_url=URL` | the target origin | same |
 | `-x, --proxy URL` | only for a host outside the sandbox: `http://qa-<run>-egress:3128`. "Use the specified proxy" (it also reads `http_proxy`, `https_proxy` and `all_proxy`, which the container does not have); `proxy` in a file's `[Options]` stays refused by the gate | `docs/manual/hurl.md` (`#proxy`); `packages/hurl/src/cli/options/commands.rs` `proxy()`, read at the tag `8.1.0` |
 | `--delay MS` | milliseconds before each request: 60000 divided by the scope's requests per minute, rounded up | `commands.rs` `delay()`; `docs/manual/hurl.md` |
+| `--max-time SECONDS` | only with `api_cmd.py hurl --max-time N` (1 to 600): Hurl's limit on one request. A flow that opens a Server-Sent Events stream (`Accept: text/event-stream`) never ends by itself, so it needs this flag or `[Options]` `max-time` in the file (for example `max-time: 5s`); without either the wrapper warns "this flow opens an event stream" and the run waits for the tool timeout (30 minutes). It is not refused | `commands.rs` `max_time()`; `docs/manual/hurl.md` |
 | `--report-json /out` | writes `report.json` and `store/` into the run folder | `commands.rs`; `packages/hurl/src/report/json/mod.rs` |
 | `--secrets-file /cfg/secrets.env` | `token=<value>` in a private mode-0600 file mounted read-only; the value is redacted from reports | `commands.rs`; `docs/manual/hurl.md` |
 
@@ -101,7 +133,11 @@ and `entries`. Each entry has `index`, `line`, `calls` (request and response), `
 ```
 
 Every assert with `"success": false` is a candidate: oracle `hurl-assert`, signature `<file>:<line>` (the assert's own
-line), severity medium, route from the entry's last request. `<file>` is the project path that the run's `invocation.json` records
+line), severity medium, route from the entry's last request. The title names the request (`hurl-assert: GET /orders/{id} (orders.hurl:7)`)
+and the candidate carries one evidence file under `evidence/api/hurl/`: the request's method, path and query (no host, no header), the
+response status, its header names and a masked excerpt of the stored body, and the assert's message. A bypass found by a flow is stored as a security finding with
+`findings.py add --candidate ID --kind security`; the evidence file is what that needs. A run with more failed asserts than candidates (one assert line that failed in
+several entries) states `folding` like the other tools. `<file>` is the project path that the run's `invocation.json` records
 for the input (`paths`, parallel to `spec`), so two flow files of the same name in different folders (`flows/a/orders.hurl`,
 `flows/b/orders.hurl`) have different candidate ids; a folder written before `paths` existed falls back to the file name. A runtime error with no assert (a refused connection) is not an
 assert and gives no candidate; read the run log for it. The candidate records `source`, the checked input of the run.

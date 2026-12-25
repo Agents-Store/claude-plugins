@@ -43,14 +43,16 @@ The tokens a login made are not here: they live in `runs/<run>/secrets/role-toke
   read of it (class `observe`) and the proxy serves that one pair; every other action on it is denied. No tool gets `bridge`.
 - **A role is a `token: ${VAR}` reference in `scope.yml`.** The value is read from the environment and reaches a tool in
   a private file or in the guard child's environment, never on a command line, in a Hurl file or in a log. A Hurl file
-  writes the credential as `{{token}}`.
+  writes the credential as `{{token}}`. **Every tool sends the role as one header, `Authorization: <Bearer, JWT or Token> <token>`.** An API-key header
+  (`X-Api-Key`) or a cookie session cannot be a role: use a Hurl flow that captures the key or the cookie and sends it, or say in the report that this way of signing in
+  was not tested. The word list is closed on purpose (the masker must recognise the word to hide the token after it).
 - **A JWT app: log in as the role at run time.** A role that signs in with credentials has `email: ${VAR}`, `password: ${VAR}` and a `token: ${VAR}` key whose variable is not set:
   `api_cmd.py login` sends the keys named by `--fields` as a JSON body to `--path` (one guarded Hurl run, class `mutate`: a login creates a session, so on the sandbox the guard
   allows it as it allows any POST, and anywhere else the human's approval decides), reads the token the app answered with (`--token-field`, default `token`; a dotted path such as
   `data.token` works) and keeps it in the run's own store under the role's `token: ${VAR}` name. Every tool and the role matrix then read it through `common.role_token`: the
   environment first, the run's store second. The word before the token in the header is `Bearer`, or the `--scheme` of the login (`JWT` or `Token`, for a framework that expects it; no other word), for every
   tool that sends a token (the MCP forwarder included; Maestro types the role's credentials and never takes the token). The command prints `{"role", "status", "bytes", "expires"}` and never the token (`expires` is the JWT's `exp` claim and nothing else of it). A login the app refuses (any
-  status outside 200-299, or no usable token in the answer) exits 4 with the status, never the body, and writes nothing: the previous token stays. A cookie-only app (a session
+  status outside 200-299, or no usable token in the answer) exits 4 with the status, never the body, and writes nothing: the previous token stays. When the answer has no string at `--token-field`, the message names the answer's top-level keys (at most 10, never a value) so the right field can be found; the next command that needs that role then says "the last login of role R failed" with the status, and points back at the login step. A cookie-only app (a session
   cookie, no token in the answer) is out of scope: use a Hurl flow that carries the cookie instead.
 - **BOLA needs two roles.** `--peers alice,bob` makes Schemathesis check that one role cannot read what the other owns.
   With fewer than two roles that check does not run, and the answer must say so instead of calling the API safe. The role matrix
@@ -102,6 +104,8 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/api_cmd.py" --root "$ROOT" schemathesis --r
 python3 "${CLAUDE_SKILL_DIR}/scripts/api_cmd.py" --root "$ROOT" schemathesis --run "$RUN" --service "$SERVICE" --port 3000 --spec openapi.json --peers alice,bob --checks object_level_authorization
 ```
 
+   A run with `--role` or `--peers` leaves logout and sign-out routes out by default, so the role's session lives to the end of the run; the line says `excluded` and standard error says why once. `--keep-session-routes` tests those routes, and `--exclude-operation 'METHOD /path'` (repeatable) leaves out any route of your own (a delete of the one object every later request needs, say). `--phases` with `stateful` needs OpenAPI links; a drafted skeleton has none, so that is exit 2 ([schemathesis](references/schemathesis.md)). A long run writes `schemathesis still running, N s` to standard error every minute.
+
    Against a staging host pass `--target` instead of `--service` and `--port`; everything else is the same. The run starts the
    egress proxy for that host and removes it with its networks when the tool ends:
 
@@ -122,6 +126,8 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/api_cmd.py" --root "$ROOT" cats --run "$RUN
 ```bash
 python3 "${CLAUDE_SKILL_DIR}/scripts/api_cmd.py" --root "$ROOT" hurl --run "$RUN" --target "$BASE" --file flows/orders.hurl --role alice
 ```
+
+   A flow that opens an event stream needs `--max-time SECONDS` (1 to 600) or `[Options]` `max-time` in the file, or it waits for the tool's own timeout; the wrapper warns when a file mentions `text/event-stream` and has neither. The result line says how far the run got (`files`, `requests`, `asserts`, `asserts_failed`) and, when it failed without a failed assert, `error` ([hurl](references/hurl.md)).
 
    `$BASE` is the sandbox's loopback origin, or a staging origin the guard allows: Hurl reaches the first through the forwarder and the
    second through the proxy (`--proxy`), never over `bridge`.
@@ -209,8 +215,10 @@ example is 2 reproductions in 3 attempts (`--confidence` is `high` when every at
 python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/findings.py" --root "$ROOT" add --run "$RUN" --candidate "$ID" --reproductions 2 --attempts 3 --confidence medium --oracle-level 1
 ```
 
+A bypass that a Hurl flow found (a `hurl-assert` candidate is a bug by default) is stored as a security finding with `findings.py add --candidate ID --kind security`: the candidate carries a masked evidence file (the request's method, path and query, the response status, header names and a body excerpt, the assert's message) under `evidence/api/hurl/`, which a security finding needs.
+
 All four options are required with `--candidate` and refused without it. Say in the report what is in `skipped` (lines or files that could not
-be read: a scan that did not report is not a pass) and `over_limit` (candidates beyond 500).
+be read: a scan that did not report is not a pass) and `over_limit` (candidates beyond 500). The result and the candidate file also carry `folding` (`failures`, `candidates`, `folded` and the `key` that merges them): report the number of failures as well as the number of candidates, and say how many were folded into another one. An undocumented method that answers 5xx on many paths (TRACE, OPTIONS) is one candidate for the method (`http-5xx|TRACE *|5xx`), not one per path.
 
 **Read `coverage` before calling a check green.** A Schemathesis result carries `answers` (every recorded answer by class, how many were
 429 and their share) and `coverage`, `full` or `reduced`; `api_cmd.py schemathesis` prints the same when it ends. `reduced` means 10 % or
@@ -249,6 +257,12 @@ The same scripts run on a lease through `remote.py exec` ([remote](../deep-qa/re
 ```bash
 python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/remote.py" put --lease "$LEASE" --file api/openapi.json --to openapi.json
 python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/remote.py" get --lease "$LEASE" --path ".deep-qa/runs/$REMOTE_RUN/api/served.json" --out served.json
+```
+
+A role's values (`email`, `password`, `token` variables) are in the machine's `secrets.env`, loaded only by `exec --with-secrets`; without it `login`, `role_matrix.py run` and every tool that reads a role exit 2 with 'the environment variable ... is not set'. A login on the lease therefore looks like this (the output of `exec` is masked by value, so the line prints no token):
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/remote.py" exec --lease "$LEASE" --with-secrets -- python3 {PLUGIN}/skills/api-qa/scripts/api_cmd.py --root . login --run "$REMOTE_RUN" --role alice --service app --port 3000 --path /api/users/login --fields email,password
 ```
 
 ## Exit codes

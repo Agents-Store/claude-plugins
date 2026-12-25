@@ -36,10 +36,12 @@ its schema (`/openapi.json`) and is recorded as `spec_path`, never beside `spec`
 | `--rate-limit N/m` | `N` is the scope target's requests per second times 60; the slowest covering target wins, the default rate when none covers it (`common.pace_for`: 2 a second is `120/m`, a drafted sandbox rate of 5 is `300/m`, the owner's ceiling of 10 is `600/m`; the same number as the guard's bucket for the target) | `cli/options.py`; `core/rate_limit.py` |
 | `--auth-wfc FILE`, `--auth-wfc-user NAME` | the role's token as an `Authorization` header (the scheme word of the login recipe, Bearer by default) in a private mode-0600 JSON file mounted at `/cfg/auth.json`; the user is `--role` | `cli/options.py`; `docs/guides/auth.md` |
 | `[auth.wfc] path, peers` in `schemathesis.toml` | the peers of the BOLA check; at least two; only a TOML file can set it | `config/_auth.py`; `docs/guides/object-level-authorization.md` |
-| `--phases` | any of `examples`, `coverage`, `fuzzing`, `stateful` | `cli/commands/run/__init__.py` |
+| `--phases` | any of `examples`, `coverage`, `fuzzing`, `stateful`. `stateful` follows OpenAPI **links**; a drafted skeleton (`x-deep-qa-draft`) has none, so `--phases` with `stateful` on a skeleton is exit 2 before anything starts: drop `stateful`, or give a spec that declares links | `cli/commands/run/__init__.py` |
 | `--checks` | check names, such as `object_level_authorization` | `cli/options.py`; `docs/reference/checks.md` |
 | `--max-examples`, `--seed` | the size of the run and the seed a replay repeats | `cli/options.py` |
 | `--include-name 'METHOD /path'` | one operation by its path template (the `--operation` option; repeats are de-duplicated, as duplicates are a usage error) | `cli/commands/run/filters.py` (a hidden option, absent from `--help`; accepted by 4.34.4 on a live run) |
+| `--exclude-name 'METHOD /path'` | one operation left out (the `--exclude-operation` option, repeatable; a bad value is exit 2, and naming the same operation in `--operation` is exit 2 too). `invocation.json` records it in `excluded` and the printed line says `excluded` | `cli/commands/run/filters.py` (`_with_filter(by="name", mode="exclude")`, a hidden option, at the tag `v4.34.4`) |
+| `--exclude-path-regex REGEX` | with `--role` or `--peers`, `(?i)/(log-?out\|sign-?out\|log_out\|sign_out)(/\|$)` by default: a run that holds a session must not log it out half way (every later request would answer 401 and the run would prove little). Standard error says once that the default applied and the line says `excluded: ["default: logout"]`. `--keep-session-routes` turns it off, for a test of the logout route itself | same file (`by="path"`, `modifier="regex"`; the regex is searched in the path) |
 | `--workdir /out` (docker) | a writable working folder under `--read-only`, because TraceCov writes `schema-coverage.html` into the cwd | `Dockerfile`; `docs/guides/coverage.md` |
 
 ## Rulings
@@ -94,9 +96,24 @@ names, which changed in 4.34.0. A check is any object with a `name` in the table
 The signature is `oracle|route|status class` (`5xx`, `2xx`, or `none`), so a route that fails with 500 for a hundred inputs is
 one candidate. For `http-5xx` the route is the **failing request's**, not the operation's: a run that tests `GET /notes/{id}` also
 sends other methods to the path (TRACE, OPTIONS), and when one of them gets the 5xx the candidate is `TRACE /notes/{id}`, with
-that method in `location.method`, in `actual` and in the signature, and the operation the run was testing in `operation`. A Hurl
+that method in `location.method`, in `actual` and in the operation the run was testing in `operation`. A Hurl
 replay of it sends that method (`TRACE` is in the gate's methods as a `mutate` request); a `schemathesis` replay still names the
-operation (`--operation`), because `--include-name` matches the operation's own name. The JSON and JUnit reports are not read: the NDJSON holds the same checks, and XML is never parsed.
+operation (`--operation`), because `--include-name` matches the operation's own name.
+
+**An undocumented method is one candidate for all its paths.** When the failing request is a method the operation does not document
+and a router answers 5xx to it on every path, the signature is `http-5xx|<METHOD> *|<class>`: one candidate per method and status
+class, with the first path as its route, `grouped_paths` (how many paths answered the same way, at most the candidate limit) and a closing
+`; same answer for N other paths` in `actual`. It is `low` when every answer was 501 (the server says it does not implement the method)
+and `high` otherwise. Candidate ids of these runs differ from those of a run before this grouping.
+
+**Folding is stated.** A run with a hundred failures reads as fifteen candidates because failures that share a key are one. Every
+`candidates` result (the printed line and `candidates/api-<tool>.json`) carries `folding`: `{"failures": N, "candidates": M, "folded": N - M, "key": "..."}`, where `key` names what merges them (Schemathesis: oracle, route and status class; CATS: fuzzer, route and status class; Hurl: project file and the line of the assert). Report both numbers, never only the smaller one. The JSON and JUnit reports are not read: the NDJSON holds the same checks, and XML is never parsed.
+
+## The Host header, and a run that takes long
+
+`--service` and `--target` both send the **loopback origin** the container reaches (`http://127.0.0.1:<port>` for the sandbox) as the request's Host. An app that redirects to a canonical host, or that keeps a Host allow-list, therefore answers a redirect or a refusal to every request, and a run of that app proves little. Give `--target` an origin the app accepts (a staging host the scope names), or test a route that does not look at the host, and say in the report which one was done.
+
+Schemathesis 4.34.4 has no progress option and its output is read when it ends, so a run of minutes would print nothing. The wrapper therefore writes `schemathesis still running, N s` to standard error every 60 seconds (`cats` and `hurl` too, with their own name). It is a sign of life, not a progress figure.
 
 ## The answer tally and `coverage`
 
@@ -120,8 +137,8 @@ in the line it prints:
 - `peers` counts the cross-role requests of the `object_level_authorization` check that the run really sent: cases whose
   `auth_identity` differs from their parent's, whose parent lists that check, and that have a recorded answer. `served` is the 2xx
   ones, `rate_limited` the 429 ones. When the NDJSON carries no such case (a run without `--peers`, or a Schemathesis version that
-  does not record the peer requests of passing cases) the field is `null` and `peers_note` says "not recorded": the cross-role
-  check may have run and cannot be counted, which is not the same as 0.
+  does not record the peer requests of passing cases) the field is `null` and `peers_note` says "not recorded": the NDJSON carried no peer
+  identity. That is not "no cross-role request was sent": the check may have run and cannot be counted, which is not the same as 0.
 - **A replay under rate limiting is not a "not reproduced".** A seeded `schemathesis` run (every `argv` replay of a candidate carries
   `--seed`) also prints `verdict`, `counts_as_attempt` and `failure_recorded`. With 25 % or more of its answers 429 the verdict is
   `inconclusive: rate limited` and `counts_as_attempt` is `false`: a replay that did not fail again may only have been refused. Run it
@@ -136,7 +153,7 @@ in the line it prints:
 - **Declared 5xx.** A `not_a_server_error` failure whose status the run's OpenAPI document lists for that operation (`501`, or
   `5XX`; `default` declares nothing) is the contract, not a bug: it is no candidate and is counted in `declared_5xx` (distinct
   route and status pairs). The reader takes the document from `openapi.json` in the tool folder. `api_cmd.py schemathesis` copies a
-  JSON `--spec` there (at most 16 MiB, the reader's own cap; a copy that was already in the folder is replaced, never kept); a YAML spec, a spec over the cap and a `--spec-path` served by the target are not copied (and leave no old copy), and then
+  JSON `--spec` there (at most 16 MiB, the reader's own cap; a copy that was already in the folder is replaced, never kept). A `.yaml` or `.yml` spec is read through the plugin's hardened yq reader (`app_model.yaml_to_json`, the same one the role matrix uses) and written as JSON; if yq or its image is missing or the document cannot be read, nothing is written and standard error says "the YAML spec could not be read (...): declared 5xx answers are not excused for this run". A spec over the cap and a `--spec-path` served by the target are not copied (and leave no old copy), and then
   `openapi_document` says `not recorded` (`read` and `unreadable` are the other values) and nothing is declared. An undeclared 5xx
   is a high candidate as before.
 - **A drafted skeleton.** A `--spec` that carries `x-deep-qa-draft: true` (a skeleton `app_model.py export-openapi` wrote from the app model: paths and methods, `default` responses only) is recorded as `"spec_kind": "drafted"` in `invocation.json`,

@@ -2008,5 +2008,47 @@ class SandboxLaneDocs(unittest.TestCase):
             self.assertIn(needle, doc)
 
 
+class ApiFixLaneDocs(unittest.TestCase):                                   # plan 6, fix lane api (docs row R4 of the docs lane, R12 of the api lane)
+    """What the api-qa skill says about a role on a leased machine, the new flags and the limits the pilots found out."""
+    API = PLUGIN / "skills/api-qa"
+
+    def text(self, name):
+        return " ".join((self.API / name).read_text(encoding="utf-8").split())
+
+    def test_the_api_skill_logs_in_with_secrets_on_a_lease(self):
+        skill = (self.API / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("loaded only by `exec --with-secrets`", " ".join(skill.split()))
+        example = ('remote.py" exec --lease "$LEASE" --with-secrets -- python3 {PLUGIN}/skills/api-qa/scripts/api_cmd.py --root . login '
+                   '--run "$REMOTE_RUN" --role alice --service app --port 3000 --path /api/users/login --fields email,password')
+        self.assertIn(example, " ".join(skill.split()))
+        section = skill.split("\n## On a leased Docker host\n")[1].split("\n## ")[0]
+        self.assertIn("the environment variable ... is not set", section)
+        for line in (line for line in logical_lines(section) if "login --run" in line):                 # the line is a documented command: both real parsers read it
+            self.assertTrue(parses(line), line)
+
+    def test_a_role_is_an_authorization_header_and_nothing_else(self):
+        skill = self.text("SKILL.md")
+        for needle in ("Authorization: <Bearer, JWT or Token> <token>", "cannot be a role", "The word list is closed on purpose"):
+            self.assertIn(needle, skill)
+        self.assertIn("cannot be a role", self.text("references/role-matrix.md"))
+
+    def test_the_references_state_the_limits_the_pilots_found(self):
+        schemathesis, hurl = self.text("references/schemathesis.md"), self.text("references/hurl.md")
+        for needle in ("`stateful` follows OpenAPI **links**", "`--exclude-operation`", "`--keep-session-routes`", "the **loopback origin**",
+                       "canonical host", "the NDJSON carried no peer identity", "`; same answer for N other paths`", "`folding`", "still running, N s"):
+            self.assertIn(needle, schemathesis)
+        for needle in ("## Negative tests the gate cannot express", "`--max-time SECONDS`", "`[Options]` `max-time`", "No value passes between files",
+                       "must sit **in the same file**", "`asserts_failed`", "`error`", "hurl failed (exit N)", "`QueryStringParams`", "`FormParams`",
+                       "`MultipartFormData`", "at most **60 s**", "a file may slow itself down", "`\"recorded\": \"report.json\"`", "--kind security"):
+            self.assertIn(needle, hurl)
+        for workaround in ("capture a non-secret value", "from your own test code", "Schemathesis sends malformed and encoded input"):
+            self.assertIn(workaround, hurl)
+
+    def test_the_skill_says_how_a_hurl_bypass_is_stored(self):
+        skill = self.text("SKILL.md")
+        self.assertIn("`findings.py add --candidate ID --kind security`", skill)
+        self.assertIn("`evidence/api/hurl/`", skill)
+
+
 if __name__ == "__main__":
     unittest.main()
