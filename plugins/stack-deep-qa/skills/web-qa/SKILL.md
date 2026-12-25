@@ -138,10 +138,12 @@ PROJECT="$ROOT/.deep-qa/runs/$RUN/web/project"
 mkdir -p "$PROJECT/heal"
 python3 "${CLAUDE_SKILL_DIR}/scripts/pw_project.py" --root "$ROOT" test --run "$RUN" --flow "$FLOW" --attempts 3
 python3 "${CLAUDE_SKILL_DIR}/scripts/pw_results.py" --root "$ROOT" candidates --run "$RUN" --flow "$FLOW" --report "$PROJECT"/results/"$FLOW"-*.json
+python3 "${CLAUDE_SKILL_DIR}/scripts/pw_results.py" --root "$ROOT" console --run "$RUN" --flow "$FLOW"
 python3 "${CLAUDE_SKILL_DIR}/scripts/heal_check.py" --before "$PROJECT/heal/$FLOW.before.ts" --after "$PROJECT/specs/$FLOW.spec.ts"
 ```
 
 On a leased host a spec reaches `web/project/specs/` through `put` and a `cp` run with `exec` ([remote](../deep-qa/references/remote.md)).
+`console` prints the masked, bounded console log of the newest attempt (`--attempt N` names one): use it, not a remote `grep` of `results/`.
 
 `test` prints `{"attempts": [{"n", "exit", "report", "log"}]}` and exits 0 whenever the attempts ran, whatever their
 result: read the reports, not the exit code. The attempts of a flow above `observe` share the sandbox's state and it warns
@@ -156,6 +158,7 @@ Exit codes of the three scripts:
 | `pw_project.py init` | project written | usage, no such run | | `web-node` not installed, `--base` outside the scope | bad scope or state | |
 | `pw_project.py test` | the attempts ran | usage, unknown or non-web flow, a spec that reaches around the policy | the guard asks for an approval | tool missing, base outside the scope, guard deny, sandbox reset failed | bad state | the guard refused to start |
 | `pw_results.py candidates` | written | usage, no such run | | | no report could be read | |
+| `pw_results.py console` | the log was printed | usage, no such run, flow or attempt, a log that is not a plain file | | | | |
 | `heal_check.py` | the change is allowed | usage | | the change is not allowed, or a spec cannot be tokenized | a file cannot be read | |
 
 On guard exit 3, ask the human as [qa-guard](../qa-guard/SKILL.md) says and record their own words; on 4 or 125 stop

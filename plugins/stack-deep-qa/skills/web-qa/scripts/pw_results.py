@@ -26,7 +26,7 @@ attempt) and returns `{candidates, heal, blocked, skipped, refused_paths, other}
 Reports are tool output and so untrusted: bounded size, strict UTF-8, bounded nesting, bounded test count; every text
 goes through `secrets_scrub.scrub` (`masking.mask_text` plus the value of every role and target secret). Evidence files (screenshots only: `.png`, `.jpg`, `.jpeg`; a trace or a video holds the typed
 passwords and the request headers, so no other attachment is ever copied) are copied from the project folder to
-`evidence/web/<flow>/<signature>/` of the run and nowhere else. Exit codes: 0 ok, 2 usage, 5 no report could be read.
+`evidence/web/<flow>/<signature>/` of the run and nowhere else. `console` prints the masked, bounded console log of an attempt (`results/<flow>-<n>.log`, the newest by number unless `--attempt N`). Exit codes: 0 ok, 2 usage, 5 no report could be read.
 """
 from __future__ import annotations
 
@@ -62,6 +62,8 @@ MAX_CANDIDATES = 1000
 MAX_EVIDENCE = 12
 MAX_EVIDENCE_BYTES = 200 * 1024 ** 2             # every evidence file of the run, as copies, together
 EVIDENCE_SUFFIXES = (".png", ".jpg", ".jpeg")      # a trace or a video holds typed values and request headers: never evidence
+LOG_READ_BYTES = 262144                          # `pw_project.py test` keeps at most this much of a log
+CONSOLE_CHARS = 65536                            # what `console` prints: the last part of the log
 SIGNATURE_CHARS = 200
 TITLE_CHARS = 120
 TEXT_CHARS = 300
@@ -639,6 +641,52 @@ def cmd_candidates(args: argparse.Namespace) -> int:
     return 0
 
 
+def _log_numbers(results: Path, flow: str) -> List[int]:
+    """The attempt numbers of the `<flow>-<n>.log` files in `results/`, ascending."""
+    pattern = re.compile(re.escape(flow) + r"-([1-9]\d{0,5})\.log")
+    try:
+        names = os.listdir(str(results))
+    except OSError:
+        return []
+    return sorted(int(m.group(1)) for m in (pattern.fullmatch(name) for name in names) if m)
+
+
+def cmd_console(args: argparse.Namespace) -> int:
+    """Print the console log of one attempt of a flow (the newest by number, or `--attempt N`): read as bytes from a plain file of the
+    spec project, cut to the last `CONSOLE_CHARS` characters, escape sequences removed, masked. Nothing is written."""
+    run_dir = paths.run_dir(args.root_path, args.run)
+    if not run_dir.is_dir():
+        sys.stderr.write("no such run: %s\n" % args.run)
+        return 2
+    if paths.FLOW_RE.fullmatch(args.flow) is None:
+        sys.stderr.write("flow must be a short id of letters, digits, . _ -\n")
+        return 2
+    if args.attempt is not None and args.attempt < 1:
+        sys.stderr.write("--attempt must be 1 or more\n")
+        return 2
+    project = run_dir / "web" / "project"
+    numbers = _log_numbers(project / "results", args.flow)
+    wanted = args.attempt if args.attempt is not None else (numbers[-1] if numbers else None)
+    if wanted is None or wanted not in numbers:
+        sys.stderr.write("no console log of flow %s%s: run pw_project.py test first%s\n" % (
+            args.flow, "" if args.attempt is None else " attempt %d" % args.attempt,
+            "" if not numbers else " (attempts with a log: %s)" % ", ".join(str(n) for n in numbers)))
+        return 2
+    relative = "results/%s-%d.log" % (args.flow, wanted)
+    verdict, path = _file_in_project(project, relative)
+    if path is None:
+        sys.stderr.write("the log %s is not a plain file inside the spec project: not read\n" % relative)
+        return 2
+    with open(str(path), "rb") as handle:                                   # a plain file (checked above): at most what the writer keeps, plus one byte to see a longer one
+        data = handle.read(LOG_READ_BYTES + 1)
+    text = secrets_scrub.scrub(secrets_scrub.scrub_values(termtext.visible(data[:LOG_READ_BYTES].decode("utf-8", "replace"))))
+    shown = text[-CONSOLE_CHARS:]
+    sys.stderr.write("attempt %d of %s%s\n" % (wanted, args.flow, "" if len(shown) == len(text) else
+                                              ": the last %d of %d characters" % (len(shown), len(text))))
+    sys.stdout.write(shown if shown.endswith("\n") or not shown else shown + "\n")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="pw_results.py", description="Playwright JSON reports as finding candidates.")
     parser.add_argument("--root", help="project under test (default: the current directory)")
@@ -652,6 +700,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help='a designed refusal of the flow (for example "POST /api/checkout 503"): a matching 5xx is counted as `expected`, not a candidate; repeatable')
     p.add_argument("--replace", action="store_true", help="write only the fresh candidates over the file (the default merges them with the candidates it already holds, by id)")
     p.set_defaults(func=cmd_candidates)
+    p = sub.add_parser("console", help="print the masked, bounded console log of an attempt of a flow (the newest, or --attempt N)")
+    p.add_argument("--run", required=True)
+    p.add_argument("--flow", required=True)
+    p.add_argument("--attempt", type=int, metavar="N", help="the attempt number (default: the newest log)")
+    p.set_defaults(func=cmd_console)
     return parser
 
 

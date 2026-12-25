@@ -478,6 +478,50 @@ class Results(unittest.TestCase):
         self.assertEqual(sorted(c["oracle"] for c in written["candidates"]), ["assertion", "axe", "http-5xx", "pageerror"])
         self.assertEqual(json.loads(r.stdout)["candidates"], 4)
 
+    def write_log(self, flow, n, text):
+        path = self.run_dir / "web/project/results" / ("%s-%d.log" % (flow, n))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        return path
+
+    def console(self, *extra):
+        return run_py(WEBQA / "pw_results.py", "--root", str(self.root), "console", "--run", RUN, *extra, cwd=self.root)
+
+    def test_console_prints_the_log_of_the_newest_attempt_masked_and_bounded(self):          # A6
+        self.write_log("checkout", 1, "attempt one\n")
+        self.write_log("checkout", 2, "attempt two\n")
+        self.write_log("checkout", 10, "attempt ten \x1b[31mred\x1b[0m password=hunter2xyz\n")
+        self.write_log("other", 11, "another flow\n")
+        r = self.console("--flow", "checkout")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("attempt ten red", r.stdout)                                             # the newest by number (10 after 2), colour codes gone
+        self.assertNotIn("hunter2xyz", r.stdout)
+        self.assertNotIn("\x1b", r.stdout)
+        r = self.console("--flow", "checkout", "--attempt", "2")
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "attempt two"))
+        big = self.write_log("checkout", 12, "x" * 200000 + "THE-END\n")
+        r = self.console("--flow", "checkout")
+        self.assertLessEqual(len(r.stdout), 70000)                                             # bounded: the tail, where the summary is
+        self.assertIn("THE-END", r.stdout)
+        self.assertIn("last", r.stderr)
+        big.unlink()
+
+    def test_console_refuses_what_it_cannot_read(self):                                          # A6
+        self.write_log("checkout", 1, "one\n")
+        for args in (["--flow", "nothing"], ["--flow", "checkout", "--attempt", "3"], ["--flow", "Bad Flow"],
+                     ["--flow", "checkout", "--attempt", "0"], ["--flow", "checkout", "--attempt", "x"]):
+            r = self.console(*args)
+            self.assertEqual(r.returncode, 2, args)
+            self.assertEqual(r.stdout, "", args)
+        r = run_py(WEBQA / "pw_results.py", "--root", str(self.root), "console", "--run", "nope", "--flow", "checkout", cwd=self.root)
+        self.assertEqual(r.returncode, 2)
+        link = self.run_dir / "web/project/results/linked-1.log"                                   # a link is never followed
+        secret = self.root / "secret.txt"
+        secret.write_text("not for the console")
+        os.symlink(str(secret), str(link))
+        r = self.console("--flow", "linked")
+        self.assertEqual((r.returncode, "not for the console" in r.stdout), (2, False))
+
     def test_cli_exit_codes(self):
         bad = self.report("bad.json", "{")
         r = run_py(WEBQA / "pw_results.py", "--root", str(self.root), "candidates", "--run", RUN, "--flow", "checkout",
