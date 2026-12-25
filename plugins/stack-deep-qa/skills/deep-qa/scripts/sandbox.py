@@ -1804,9 +1804,12 @@ def _exec_argv(run_id: str, seed: Mapping[str, Any], text: Optional[str]) -> Lis
     return _compose(project_name(run_id), "exec", "-T", seed["service"], *seed["argv"]) if text is None else _file_seed_argv(project_name(run_id), seed["service"])
 
 
+IN_CONTAINER_SHELL = "sh"                 # the shell of the seed's own container, for the user's `--verify` text: never a shell on this machine (the argv is a list and no host shell runs it)
+
+
 def _verify_argv(run_id: str, service: str, check: str) -> List[str]:
     """The `--verify` check of a seed: `sh -c CMD` in the seed's service; its exit 0 is the proof that the seed had an effect."""
-    return _compose(project_name(run_id), "exec", "-T", service, "sh", "-c", check)
+    return _compose(project_name(run_id), "exec", "-T", service, IN_CONTAINER_SHELL, "-c", check)
 
 
 def _replay(root: Path, seeds: Sequence[Tuple[Mapping[str, Any], Optional[str]]], run_id: str) -> None:
@@ -2137,7 +2140,11 @@ def _link_path(root: Path, run_id: str, given: str) -> Path:
     if not full or name in ("", ".", "..") or os.path.commonpath([base, parent]) != base or not os.path.isdir(parent):
         raise Exit(2, "--save-link is a path in a folder that exists inside this run's own folder (%s)" % plain_text(os.path.join(".deep-qa", "runs", run_id), 80))
     target = os.path.join(parent, name)
-    if os.path.lexists(target):
+    try:
+        taken = importkit.present(Path(target))                  # `lstat`: a link, a broken one included, counts; a folder that cannot be searched is not read as "not there"
+    except importkit.Skip:
+        raise Exit(2, "--save-link names a path that cannot be checked") from None
+    if taken:
         raise Exit(2, "--save-link names a file that exists already: the link goes to a new file")
     return Path(target)
 
