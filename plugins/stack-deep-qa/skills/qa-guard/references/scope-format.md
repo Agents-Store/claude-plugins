@@ -205,7 +205,7 @@ so a drafted scope stays unconfirmed until the human replaces every one.
 2. No scope file: deny `scope-missing`; an invalid scope: deny `scope-invalid`.
 3. A target string that cannot be parsed: deny `target-unparseable`.
 4. No target matches: on a `third_party` origin, `observe` is allowed (`third-party-observe`) and any
-   other class is denied (`third-party-observe-only`); anywhere else deny `out-of-scope`.
+   other class is denied (`third-party-observe-only`); anywhere else deny `out-of-scope`, with a `detail` that names each target tried and why it did not cover the address (`staging (port differs)`; ids and fixed words only).
 5. For each matching target:
    1. the class is not in its `classes`: deny `class-not-allowed`
    2. `load` on production: deny `load-on-production`

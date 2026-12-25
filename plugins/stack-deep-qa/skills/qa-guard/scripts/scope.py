@@ -20,7 +20,7 @@ from targets import (APP_PLATFORMS, CLASSES, DEFAULT_RATE, ENVS, KINDS, LAUNCH_K
                      Parsed, Rate, Target, TargetError)
 # the moved public helpers, under their old import path as well
 from targets import (check_path, effective_port, is_ip, is_local_match, is_number, norm_host, parse_bare, parse_ownership,  # noqa: F401
-                     parse_rate, parse_target, parse_url, reject_chars, same_origin, scope_parse, target_matches, validate_match)
+                     miss_reason, parse_rate, parse_target, parse_url, reject_chars, same_origin, scope_parse, target_matches, validate_match)
 
 # The moved names keep their old private spellings here, so the code below reads as before.
 _SCHEMES = _targets._SCHEMES
@@ -134,6 +134,19 @@ def _decide_one(scope: Scope, t: Target, cls: str, ownership_ok: Callable[[Targe
     return make("allow", "allowed")
 
 
+_TRIED_SHOWN = 8
+
+
+def _tried(scope: Scope, parsed: Parsed, surface: Optional[str]) -> Optional[str]:
+    """The `detail` of an `out-of-scope` refusal: every target the scope holds (at most 8, then a count) and the part of it that did not cover the address (host, scheme, port, path, range, name or
+    platform). Ids come from the scope file (`[a-z0-9-]`) and the reasons are fixed phrases: nothing of the requested address or of a `match` is repeated."""
+    if not scope.targets:
+        return None
+    shown = ", ".join("%s (%s)" % (t.id, miss_reason(t, parsed, surface)) for t in scope.targets[:_TRIED_SHOWN])
+    more = len(scope.targets) - _TRIED_SHOWN
+    return "no target covers it; tried " + shown + (" and %d more" % more if more > 0 else "")
+
+
 def decide(scope: Optional[Scope], target: str, action_class: str, *,
            ownership_ok: Callable[[Target], bool],
            approval_ok: Callable[[Target, str], bool],
@@ -155,7 +168,7 @@ def decide(scope: Optional[Scope], target: str, action_class: str, *,
             if action_class == "observe":
                 return Decision("allow", "third-party-observe", None, None)
             return Decision("deny", "third-party-observe-only", None, None)
-        return Decision("deny", "out-of-scope", None, None)
+        return Decision("deny", "out-of-scope", None, None, _tried(scope, parsed, surface))
     best: Optional[Decision] = None
     for t in matched:
         d = _decide_one(scope, t, action_class, ownership_ok, approval_ok)

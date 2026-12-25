@@ -1885,5 +1885,23 @@ class OriginHeader(GateHelpers):                                                
         self.assertEqual((referer.returncode, json.loads(referer.stderr)["argument"]), (125, "https://other.example"))
 
 
+class OutOfScopeNamesTheTargetsTried(GateHelpers):                                 # guard lane row A1: the refusal says which targets were tried and why each missed
+    def test_check_and_run_carry_the_phrase_in_detail(self):
+        r = self.guard("check", "--target", "https://staging.example.test:8443/api", "--class", "observe")
+        body = json.loads(r.stdout)
+        self.assertEqual((r.returncode, body["reason"]), (4, "out-of-scope"))
+        self.assertTrue(body["detail"].startswith("no target covers it; tried local (host differs), staging (port differs)"), body["detail"])
+        run = self.run_tool("http://other.example.test/", sys.executable, "-c", "pass")
+        refused = json.loads(run.stderr)
+        self.assertEqual((run.returncode, refused["reason"]), (125, "out-of-scope"))
+        self.assertIn("staging (scheme differs)", refused["detail"])
+
+    def test_an_argument_refusal_names_them_in_argument_detail(self):
+        refusal = self.gate([sys.executable, "-c", "pass", "https://staging.example.test/other"], "observe")
+        self.assertEqual((refusal["reason"], refusal["argument_reason"]), ("argv-out-of-scope", "out-of-scope"))
+        self.assertIn("staging (the path is outside the target's path)", refusal["argument_detail"])
+        self.assertNotIn("/other", refusal["argument_detail"])                                         # nothing of the argument is repeated
+
+
 if __name__ == "__main__":
     unittest.main()

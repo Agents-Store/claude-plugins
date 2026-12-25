@@ -192,7 +192,8 @@ class Decisions(unittest.TestCase):
         self.assertEqual(d.to_json(), {"verdict": "ask", "reason": "approval-required",
                                        "target_id": "prod", "env": "production"})
         self.assertEqual(dec(self.s, "https://other.example.test/", "observe").to_json(),
-                         {"verdict": "deny", "reason": "out-of-scope", "target_id": None, "env": None})
+                         {"verdict": "deny", "reason": "out-of-scope", "target_id": None, "env": None,
+                          "detail": "no target covers it; tried local (host differs), staging (host differs), prod (host differs), lab (the host is not an IP address), app (a different kind of target)"})
     def test_a_failing_ownership_or_approval_callback_counts_as_not_proven(self):
         def boom(*a): raise RuntimeError("callback failed")
         d = decide(self.s, "https://staging.example.test/api", "active-scan", ownership_ok=boom, approval_ok=boom)
@@ -846,7 +847,7 @@ class Overlap(unittest.TestCase):                                               
             self.assertEqual((d.verdict, d.detail), ("allow", None), cls)
         d = dec(s, "http://127.0.0.1/", "load")                                    # `load` is in neither target: class-not-allowed again, both named
         self.assertEqual((d.reason, d.detail is not None), ("class-not-allowed", True))
-        self.assertEqual(dec(s, "http://127.0.0.2/", "observe").detail, None)       # out-of-scope
+        self.assertEqual(dec(s, "http://127.0.0.2/", "observe").detail, "no target covers it; tried weak (host differs), strong (host differs)")       # out-of-scope: the other detail
 
     def test_overlap_warnings_name_a_pair_with_different_classes_and_the_refused_class(self):
         s = parse_scope(two_targets(), {})
@@ -905,6 +906,50 @@ class Overlap(unittest.TestCase):                                               
         self.assertEqual((d.verdict, d.reason), ("deny", "out-of-scope"))                   # both targets of the id are iOS ones: for the android surface none matches
         d = decide(only_ios, "app:com.example.shop", "observe", ownership_ok=lambda x: False, approval_ok=lambda x, k: False, surface=None)
         self.assertEqual((d.verdict, d.reason), ("allow", "allowed"))
+
+
+class OutOfScopeDetail(unittest.TestCase):                                        # guard lane row A1: the refusal names the targets tried and why each did not cover the address
+    def setUp(self):
+        self.s = parse_scope(SCOPE, {})
+
+    def detail(self, target, cls="observe"):
+        d = dec(self.s, target, cls)
+        self.assertEqual((d.verdict, d.reason), ("deny", "out-of-scope"), target)
+        return d.detail
+
+    def test_the_whole_phrase_for_an_address_no_target_covers(self):
+        self.assertEqual(self.detail("http://other.example.test/x"),
+                         "no target covers it; tried local (host differs), staging (scheme differs), prod (host differs), lab (the host is not an IP address), app (a different kind of target)")
+        self.assertEqual(dec(self.s, "http://other.example.test/x", "observe").to_json()["detail"], self.detail("http://other.example.test/x"))
+
+    def test_each_part_of_a_url_target_that_misses_is_named(self):
+        for target, expected in (("http://staging.example.test/api/orders", "staging (scheme differs)"), ("https://staging.example.test:8443/api", "staging (port differs)"),
+                                 ("https://staging.example.test/apix", "staging (the path is outside the target's path)"), ("https://staging.example.test/", "staging (the path is outside the target's path)"),
+                                 ("https://other.example.test/api", "staging (host differs)")):
+            self.assertIn(expected, self.detail(target), target)
+
+    def test_a_range_a_wildcard_a_name_and_a_platform_are_named(self):
+        self.assertIn("lab (the address is outside the range)", self.detail("http://198.51.100.9/"))
+        self.assertIn("app (the name differs)", self.detail("app:com.example.other"))
+        wild = parse_scope(SCOPE.replace("match: shop.example.test", "match: \"*.shop.example.test\""), {})
+        self.assertIn("prod (the host is not under the wildcard)", dec(wild, "http://shop.example.test/", "observe").detail)
+        mobile = parse_scope(SCOPE.replace("    match: com.example.shop\n    env: local\n    classes: [observe, mutate]\n", "    match: com.example.shop\n    env: local\n    classes: [observe, mutate]\n    platform: ios\n"), {})
+        d = decide(mobile, "app:com.example.shop", "observe", ownership_ok=lambda x: False, approval_ok=lambda x, k: False, surface="android")
+        self.assertEqual((d.reason, "app (the platform differs)" in d.detail), ("out-of-scope", True))
+
+    def test_no_detail_for_other_reasons_and_a_long_scope_is_capped(self):
+        self.assertIsNone(dec(self.s, "http://localhost/", "observe").detail)
+        self.assertIsNone(dec(self.s, "https://cdn.example.test/x", "observe").detail)           # a third-party origin is not out of scope
+        many = parse_scope(scope_yaml.dumps({"version": 1, "targets": [
+            {"id": "t%d" % n, "kind": "host", "match": "h%d.example.test" % n, "env": "staging", "classes": ["observe"]} for n in range(12)]}), {})
+        detail = dec(many, "http://other.example.test/", "observe").detail
+        self.assertTrue(detail.endswith("t7 (host differs) and 4 more"), detail)
+        self.assertNotIn("t8", detail)
+
+    def test_the_detail_never_holds_text_of_the_target_or_the_scope_match(self):
+        detail = self.detail("http://other.example.test/secret-path?token=abc")
+        for text in ("secret", "token", "other.example", "staging.example", "shop.example", "192.0.2", "com.example"):
+            self.assertNotIn(text, detail)
 
 
 if __name__ == "__main__":

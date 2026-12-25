@@ -213,7 +213,7 @@ The PreToolUse hook reads command text only; it is a second layer, not a sandbox
 | `scope-invalid` | deny | `scope.yml` has errors |
 | `unknown-class` | deny | not `observe`, `mutate`, `active-scan`, `exploit` or `load` |
 | `target-unparseable` | deny | the target string cannot be judged; the decision carries `detail`, the cause as a fixed phrase (an encoded separator `%2f` or `%5c`, a dot segment, a `;`, an encoded percent sign `%25`, an unsupported scheme, an empty or invalid host, an invalid port). Allowing an encoded slash for a traversal check stays refused |
-| `out-of-scope` | deny | no target and no third-party origin covers it |
+| `out-of-scope` | deny | no target and no third-party origin covers it; the decision carries `detail`, a fixed phrase that names the targets tried (their ids, at most eight, then a count) and the part of each that did not cover the address: `scheme differs`, `host differs`, `port differs`, `the path is outside the target's path`, `the address is outside the range`, `the name differs`, `the platform differs` or `a different kind of target`. For an argument of a command it is `argument_detail` |
 | `third-party-observe-only` | deny | a third-party origin allows `observe` only |
 | `class-not-allowed` | deny | the target does not list the class; with several matching targets the `detail` names each and the classes it allows |
 | `load-on-production` | deny | `load` never runs on production |

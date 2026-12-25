@@ -257,6 +257,32 @@ def target_matches(t: Target, p: Parsed, surface: Optional[str] = None) -> bool:
     return p.value == t.match
 
 
+def miss_reason(t: Target, p: Parsed, surface: Optional[str] = None) -> str:
+    """Why the scope target `t` does not cover the parsed target `p`: a fixed phrase, never text of the scope or of the target. Meant for a target that `target_matches` refused."""
+    if t.kind in ("url", "host", "cidr"):
+        if p.kind != "net":
+            return "a different kind of target"
+        if t.kind == "url":
+            s = scope_parse(t.match)
+            if s is None:
+                return "the match cannot be read"
+            if s.scheme != p.scheme:
+                return "scheme differs"
+            if s.host != p.host:
+                return "host differs"
+            if effective_port(s) != effective_port(p):
+                return "port differs"
+            return "the path is outside the target's path"
+        if t.kind == "host":
+            return "the host is not under the wildcard" if t.match.startswith("*.") else "host differs"
+        return "the host is not an IP address" if p.ip is None else "the address is outside the range"
+    if p.kind != t.kind:
+        return "a different kind of target"
+    if t.kind == "app" and surface in APP_PLATFORMS and t.platform is not None and t.platform != surface:
+        return "the platform differs"
+    return "the name differs"
+
+
 # ---------------------------------------------------------------- is a match local?
 
 def _ip_is_local(ip: Any) -> bool:
