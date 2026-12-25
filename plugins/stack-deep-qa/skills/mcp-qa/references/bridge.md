@@ -68,7 +68,7 @@ leaves `<C1 9B>31m` in the file.
 (the Inspector's own OAuth destination guard, not ours), `13 nothing_to_verify`, `14 stdio_down`. Two readings come before the exit code: a misspelled Inspector flag is forwarded
 to the server and exits 0 with a warning on stderr (`misspelled_flag`, a failed step), and an error envelope that names `-32022` or a failed `server/discover` is `era_mismatch`.
 
-`inventory` stops with a failed run (exit 4, a ledger note `failed`, a hint) for `unreachable`, `stdio_down`, `auth`, `rate_limited`, `era_mismatch` and `misspelled_flag` on the
+`inventory` stops with a failed run (exit 4, a ledger note `failed`, a hint) for `unreachable`, `stdio_down`, `auth`, `rate_limited`, `era_mismatch` and `misspelled_flag` on the The hint of an `unreachable`, `error` or `unknown` call on an http endpoint names the Host the plugin sends, `Host: 127.0.0.1:<port>` (a published loopback port of the sandbox): a server that allow-lists hosts refuses it with 421 or 403 until the test environment allows that Host (a project setting for the run, never the plugin's).
 first call. A first call that cannot be answered is never a finding. `inventory` also fails, and never reports an empty list, when an answer cannot be trusted as complete:
 
 | `status` of the call | Meaning |

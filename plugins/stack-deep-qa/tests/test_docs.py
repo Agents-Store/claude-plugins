@@ -2203,6 +2203,16 @@ class LaneMcpDocs(unittest.TestCase):                                         # 
                        "A 429 and a transport failure are not protocol violations", "`transient`"):
             self.assertIn(needle, page)
 
+    def test_the_host_hint_and_the_baseline_exit_are_written_down(self):
+        skill, bridge, poisoning = (flat(self.SKILL / n) for n in ("SKILL.md", "references/bridge.md", "references/tool-poisoning.md"))
+        for text in (skill, bridge):
+            self.assertIn("`Host: 127.0.0.1:<port>`", text)
+            self.assertIn("421 or 403", text)
+            self.assertIn("a project setting for the run", text)
+        for text in (skill, poisoning):
+            self.assertIn("exit 4 when no baseline exists", text)
+            self.assertIn("`mcp_lint.py scan` is the command that reports no rug pull on a first run", text)
+
 
 if __name__ == "__main__":
     unittest.main()

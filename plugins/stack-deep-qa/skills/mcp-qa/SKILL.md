@@ -103,7 +103,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/mcp_cmd.py" down --run "$RUN"
 - `prompts/get` takes `--prompt-name` and each argument as `--prompt-arg K=V`; `resources/read` takes `--uri`.
 - `call` exits 0 when a call file was written, which is not the same as the call having worked: read `status` in `calls/<n>.json`. A `tools/call` is `mutate`, so a tool that looks destructive is called only when
   the scope's classes for the target hold `mutate`.
-- The list is complete only when every page was read. `inventory` fails (exit 4, a hint) for an unreachable or dead server, a credential request, a rate limit, a wrong era and a misspelled flag on the first call.
+- The list is complete only when every page was read. `inventory` fails (exit 4, a hint) for an unreachable or dead server, a credential request, a rate limit, a wrong era and a misspelled flag on the first call. For an `unreachable`, `error` or `unknown` call on an http endpoint the hint names the Host the plugin sends (`Host: 127.0.0.1:<port>`): a server that allow-lists hosts refuses it with 421 or 403 until the test environment allows that Host, a project setting for the run and never the plugin's.
 
 ## Poisoned descriptions and the rug pull
 
@@ -120,7 +120,7 @@ python3 "${CLAUDE_SKILL_DIR}/../qa-guard/scripts/qa_guard.py" ledger append --ru
 - **The skill writes the lint's ledger note.** The importers spawn nothing and log nothing, so after `scan` append the note above: `results` is the `candidates` count that `scan` printed, and `status` is `failed`
   when it printed `failed_runs` above 0 (the report reads the note by `surface` and `scanner`; a failed scanner is never a clean surface).
 - **The baseline is the human's decision.** `accept` writes the file only with `--yes`, and without it prints the plan and exits 3; the hook asks before it runs. A first run reports no rug pull, because nothing was
-  approved yet. Never write the baseline folder by hand.
+  approved yet. `diff` and `show` exit 4 when no baseline exists (`diff` first prints `{"baseline": null, "first": true}`); `mcp_lint.py scan` is the command that reports no rug pull on a first run. Never write the baseline folder by hand.
 
 ## Probes
 

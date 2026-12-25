@@ -843,7 +843,13 @@ def _hint(status: str, era: str, ctx: Optional[Ctx] = None) -> str:
              "unparsed": "the answer could not be read as JSON within the limits (size %d bytes, depth %d): the inventory is incomplete, not empty" % (MAX_STDOUT_BYTES, importkit.JSON_DEPTH),
              "output_too_large": "the answer holds more than %d values: the inventory is incomplete, not empty" % importkit.MAX_TREE_NODES,
              "incomplete": "the list stopped before its last page: the inventory is incomplete"}
-    return hints.get(status, "see the call file" + (step if status in ("error", "tool_error", "unknown") else ""))
+    text = hints.get(status, "see the call file" + (step if status in ("error", "tool_error", "unknown") else ""))
+    if status in ("unreachable", "error", "unknown") and ctx is not None and ctx.endpoint is not None and ctx.endpoint.transport == "http":
+        port = urlsplit(ctx.endpoint.url).port
+        if port is not None:
+            text += ("; the plugin sends `Host: 127.0.0.1:%d` (a published loopback port of the sandbox); a server that allow-lists hosts refuses it with 421 or 403 until the test environment "
+                     "allows that Host (a project setting for the run, never the plugin's)" % port)
+    return text
 
 
 def cmd_inventory(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
