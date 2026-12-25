@@ -4,7 +4,7 @@ A Docker host (`lease.py create --purpose docker-host`) is a rented machine whos
 work runs ON the lease. This script moves the project and the plugin there, runs the plugin's commands there over ssh, and fetches the run folder when it is done. The guard, its ledger
 and the sandbox all run on the lease, so every port stays there.
 
-    remote.py push    --lease ID --project DIR [--state]     the project's `git archive HEAD` and the plugin (`git archive HEAD`, or its regular files when installed without git), through `tar | ssh`
+    remote.py push    --lease ID --project DIR [--state] [--while-running] [--allow-env-file PATH]     the project's `git archive HEAD` and the plugin (`git archive HEAD`, or its regular files when installed without git), through `tar | ssh`
     remote.py secrets --lease ID (--names A,B | --env-file F) [--yes]   the named variables of THIS command's environment, or the values of a file in `.deep-qa/env/`, into `secrets.env` (mode 0600) over ssh stdin
     remote.py exec    --lease ID [--timeout S] [--with-secrets] -- CMD...   CMD ({PLUGIN}, {SECRETS} words replaced) in the remote project, stdin closed, every output line cleaned, the exit code passed through
     remote.py put     --lease ID --file LOCAL --to NAME       one small plain file (at most 1 MiB, no credential in it) to `.deep-qa/inputs/NAME` of the remote project
@@ -23,6 +23,12 @@ and writes it after the copy is whole, beside `project/` and never inside it, so
 - ssh is built only by `lease.ssh_argv` (and the tar copy by `lease.PUSH`): the same options as every other lease call, the lease's private known-hosts file, one key, no agent, no forward.
 - `push` puts the line `.deep-qa/` last in the root `.dockerignore` of the copy on the machine (made when the project has none) and in every `*.dockerignore` file of it (one whose last pattern is that line already is left as it is), so a
   build there never copies the state folder into an image; only the archive is changed, never the local project. The summary lists them as `ignore_lines`; a link named like an ignore file is not followed and is listed in `ignore_skipped`.
+- `push` asks the machine first how many containers carry the label `deep-qa.run` (a sandbox's services and the tool containers; a machine whose Docker does not answer counts as none). A push replaces the project's folder, so the bind mounts of a sandbox that is up would
+  point at deleted folders: with one or more up, `push` stops with exit 4 before anything is sent, naming the run and the count, and says to run `sandbox.py down` on the machine first or to pass `--while-running`; with that flag it sends anyway and the summary and the ledger note
+  carry `sandbox_running: N`.
+- `push` lists the tracked env files that travel in the copy (a regular file whose lower-case base name starts with `.env` or ends in `.env`, or holds `.env.`, except one that ends in `.example`, `.sample`, `.template` or `.dist`): `env_files_in_copy` (names, at most `MAX_LISTED_IGNORE`) and
+  `env_files_in_copy_total` in the summary, and one line on standard error. It reads each of them (at most `MAX_ENV_SCAN_BYTES`, a link is not followed) and refuses with exit 2 before anything is sent one that holds a value with the shape of a live credential (`secrets_scrub.production_shape`),
+  naming the file and the shape's label, never the value; `--allow-env-file PATH` (repeatable, the path as git holds it) lets one named file through and is listed as `env_files_allowed`. Values reach a machine only through `secrets`.
 - `push` sends only what `git archive HEAD` holds, and refuses a project with untracked files. `.deep-qa/` never travels with the project; `--state` sends `.deep-qa/scope.yml` and the
   plain files of `.deep-qa/env/` except `pilot.env` (the Compose file and the seed of a pilot), all mode 0600 in a 0700 folder, and nothing else from `.deep-qa/`, so the run and its confirmation are made
   on the lease (`exec -- ... state.py new-run`, `qa_guard.py scope confirm`) in the controller's own session. The files of `env/` are plain files of a safe name and at most `MAX_SCOPE_BYTES` each, at most
@@ -340,6 +346,10 @@ STATE_IGNORE_LINE = ".deep-qa/"
 IGNORE_SUFFIX = ".dockerignore"
 MAX_IGNORE_BYTES = 1024 * 1024
 MAX_LISTED_IGNORE = 50                         # of the ignore files a push changed or left alone, this many are named in its summary (the total is given too)
+MAX_ENV_SCAN_BYTES = 1024 * 1024               # a tracked env file of this size or less is read for the shape of a live credential; a bigger one is listed and not read
+ENV_TEMPLATE_SUFFIXES = (".example", ".sample", ".template", ".dist")      # a tracked env file with such an ending is a template: not listed, not read
+_RUNNING_COMMAND = "docker ps --filter label=deep-qa.run --format '{{.Label \"deep-qa.run\"}}' 2>/dev/null | sort | uniq -c"      # the run labels of the machine's containers, with their counts (`status` counts the same label); a Docker that does not answer prints nothing
+_RUNNING_LINE_RE = re.compile(r"[ ]*([0-9]{1,6}) ([^\n]{1,100})")
 
 
 def _last_pattern(text: str) -> Optional[str]:
@@ -559,6 +569,52 @@ def _send(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str], tar_fi
         raise Stop(4, "sending %s to the machine failed: %s" % (what, plain_text(message, 200)))
 
 
+def _tracked_env_files(project_tar: Path) -> List[str]:
+    """The regular files of the copy that are env files: the lower-case base name starts with `.env` or is `_env_like`, and does not end in `.example`, `.sample`, `.template` or `.dist` (names only, sorted, as the archive holds them)."""
+    found: List[str] = []
+    with tarfile.open(str(project_tar), "r:") as archive:
+        for member in archive:
+            if not member.isreg():
+                continue
+            base = posixpath.basename(member.name).lower()
+            if base.endswith(ENV_TEMPLATE_SUFFIXES):
+                continue
+            if base.startswith(".env") or _env_like(base):
+                found.append(member.name)
+    return sorted(found)
+
+
+def _live_shaped_env_files(project_tar: Path, names: Sequence[str]) -> List[Tuple[str, str]]:
+    """Of the env files `names` of the copy, those of at most `MAX_ENV_SCAN_BYTES` that hold a value with the shape of a live credential: `(name, label)`, the label of `secrets_scrub.production_shape` (never any of the value)."""
+    wanted = set(names)
+    shaped: List[Tuple[str, str]] = []
+    with tarfile.open(str(project_tar), "r:") as archive:
+        for member in archive:
+            if member.name not in wanted or not member.isreg() or member.size > MAX_ENV_SCAN_BYTES:
+                continue
+            handle = archive.extractfile(member)
+            if handle is None:
+                continue
+            label = secrets_scrub.production_shape(handle.read(MAX_ENV_SCAN_BYTES).decode("utf-8", "replace"))
+            if label is not None:
+                shaped.append((member.name, label))
+    return sorted(shaped)
+
+
+def _running_containers(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str]) -> Dict[str, int]:
+    """The containers of this machine that carry the run label (`deep-qa.run`: a sandbox's services and the tool containers), as `{run label: count}`. A machine whose Docker does not answer has none; a failed ssh call is `Stop(4)`."""
+    code, out, err = _ssh(root, rec, environ, _RUNNING_COMMAND)
+    if code in (255, 124):
+        raise Stop(4, "asking the machine about its containers failed (exit %d)%s" % (code, ": " + _remote_text(err) if _remote_text(err) else ""))
+    found: Dict[str, int] = {}
+    for line in out.decode("utf-8", "replace").splitlines():
+        match = _RUNNING_LINE_RE.fullmatch(line.rstrip())
+        if match is not None:
+            label = plain_text(match.group(2), 40)
+            found[label] = found.get(label, 0) + int(match.group(1))
+    return found
+
+
 def cmd_push(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     rec = _lease(root, args.lease)
     project = Path(os.path.abspath(args.project))
@@ -589,11 +645,29 @@ def cmd_push(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
         ignore_changed, ignore_skipped = _ignore_the_state(project_tar, folder / "project-ignored.tar")
         os.replace(str(folder / "project-ignored.tar"), str(project_tar))
         sent += os.stat(str(project_tar)).st_size
+        env_names = _tracked_env_files(project_tar)
+        allowed = sorted({posixpath.normpath(name.strip().lstrip("/")) if name.strip() else "" for name in args.allow_env_file} - {""})      # a name as the archive holds it: relative, no `./`
+        refused = [(name, label) for name, label in _live_shaped_env_files(project_tar, env_names) if name not in allowed]
+        if refused:
+            name, label = refused[0]
+            raise Stop(2, "refused: the tracked file %s has the shape of a live credential (%s)%s: remove it from git or replace the value; to send it anyway name it with --allow-env-file; nothing was sent"
+                       % (plain_text(name, 120), label, " and %d more file(s) have one (%s)" % (len(refused) - 1, ", ".join(plain_text(n, 120) for n, _l in refused[1:6])) if len(refused) > 1 else ""))
+        allowed_found = [name for name in allowed if name in env_names]
+        for name in allowed:
+            if name not in env_names:
+                cmdkit.warn("--allow-env-file %s names no env file of the pushed copy: it allows nothing" % plain_text(name, 120))
         if checkout:
             sent += _archive(PLUGIN_ROOT, plugin_tar)
         else:
             plugin_sha, plugin_size = _pack_plugin(PLUGIN_ROOT, plugin_tar)
             sent += plugin_size
+        up = _running_containers(root, rec, environ)
+        running = sum(up.values())
+        if running and not args.while_running:
+            raise Stop(4, "refused: the sandbox of this lease is up (%d container(s) of run %s); a push would leave its bind mounts on deleted folders: run sandbox.py down on the machine first, or pass --while-running to push anyway"
+                       % (running, ", ".join(sorted(up)[:5]) + (", ..." if len(up) > 5 else "")))
+        if env_names:
+            cmdkit.warn("the pushed copy holds %d tracked env file(s): check that none carries a real value; values reach the machine through remote.py secrets" % len(env_names))
         proof = json.dumps({"schema": lease.PUSH_EVIDENCE_SCHEMA, "lease": args.lease, "project": PROJECT, "project_sha": project_sha}, sort_keys=True, separators=(",", ":"))
         _send(root, rec, environ, project_tar,                           # the evidence of the old copy goes first and the new one is written last: a copy that was not sent whole has none (`lease.pushed_copy_sha`)
               "mkdir -p {b}/{p} && rm -f {b}/{e} {b}/{e}.new && find {b}/{p} -mindepth 1 -maxdepth 1 ! -name .deep-qa -exec rm -rf {{}} + && tar -xf - -C {b}/{p}"
@@ -616,6 +690,8 @@ def cmd_push(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
         detail["ignore_skipped"] = len(ignore_skipped)
     if env_files:
         detail["env_files"] = len(env_files)
+    if running:
+        detail["sandbox_running"] = running
     _note(root, rec, detail)
     shown: Dict[str, Any] = {"lease": args.lease, "project_sha": project_sha, "plugin_sha": plugin_sha, "bytes": sent,
                              "ignore_lines": [plain_text(path, 120) for path in ignore_changed[:MAX_LISTED_IGNORE]]}      # the files of the copy that got the `.deep-qa/` line
@@ -625,6 +701,13 @@ def cmd_push(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
         shown["ignore_skipped"] = [plain_text(path, 120) for path in ignore_skipped[:MAX_LISTED_IGNORE]]            # links and the like: not followed, not changed
     if scope is not None:
         shown["state"] = ["scope.yml"] + ["%s/%s" % (ENV_FOLDER, name) for name, _body in env_files]
+    if env_names:
+        shown["env_files_in_copy"] = [plain_text(name, 120) for name in env_names[:MAX_LISTED_IGNORE]]
+        shown["env_files_in_copy_total"] = len(env_names)
+    if allowed_found:
+        shown["env_files_allowed"] = [plain_text(name, 120) for name in allowed_found[:MAX_LISTED_IGNORE]]
+    if running:
+        shown["sandbox_running"] = running
     _emit(shown)
     return 0
 
@@ -1646,6 +1729,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = add("push", cmd_push, "send the project's and the plugin's `git archive HEAD` to the machine")
     p.add_argument("--project", required=True, help="the project to send (a git work tree; untracked files are refused)")
     p.add_argument("--state", action="store_true", help="also send .deep-qa/scope.yml and the plain files of .deep-qa/env/ except pilot.env (mode 0600), and nothing else from .deep-qa/; a file there whose name ends in .env or holds .env. (a backup, a leftover tmp of pilot_env.py, even a dot-name) is refused with exit 2 before anything is sent: remove it by hand")
+    p.add_argument("--while-running", action="store_true", help="push even when containers of this lease's sandbox are up (their bind mounts then point at deleted folders: run `sandbox.py down` on the machine first); the summary says how many were up")
+    p.add_argument("--allow-env-file", action="append", default=[], metavar="PATH", help="a tracked env file of the project (its path as git holds it, e.g. config/prod.env) that may be sent although it has the shape of a live credential; repeatable, one file each")
     p = add("secrets", cmd_secrets, "write the named variables of this environment to the machine's secrets.env (needs --yes)")
     which = p.add_mutually_exclusive_group(required=True)
     which.add_argument("--names", help="comma-separated variable names, read from this command's environment (at most %d)" % MAX_NAMES)

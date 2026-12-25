@@ -113,7 +113,12 @@ class RemoteBase(unittest.TestCase):
     # ---- the fake remote machine: a local shell whose home folder is `self.home`
 
     def remote_env(self):
-        return {"HOME": str(self.home), "PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LANG": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1"}
+        quiet = self.home / ".quiet-bin"                  # a `docker` that knows no container: what a machine without a running sandbox says, whatever the host that runs this test has
+        if not quiet.exists():
+            quiet.mkdir()
+            (quiet / "docker").write_text("#!/bin/sh\nexit 0\n")
+            (quiet / "docker").chmod(0o755)
+        return {"HOME": str(self.home), "PATH": "%s:%s" % (quiet, os.environ.get("PATH", "/usr/bin:/bin")), "LANG": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1"}
 
     def spawn(self, argv, **kwargs):
         self.spawns.append(list(argv))
@@ -507,6 +512,149 @@ class Push(RemoteBase):
         done = self.remote("push", "--lease", LEASE, "--project", str(self.root))
         self.assertEqual(done.returncode, 2, done.stderr)
         self.assertEqual((self.pushes, self.spawns), ([], []))
+
+
+    # ---- a push over a running sandbox (plan 6, pilots lane remote, R2)
+
+    RUNNING = "20261225-101010-abcd"
+
+    def sandbox_up(self, count=2, run=None):
+        """The machine answers the question `push` asks it (the containers that carry the run label, one line per run: the count and the run id, as `uniq -c` prints it)."""
+        reply = "printf '%%7d %%s\\n' %d %s" % (count, shlex.quote(run or self.RUNNING)) if count else "true"
+        self.spawn_hook = lambda command: reply if "deep-qa.run" in command else None
+
+    def test_a_push_while_a_sandbox_runs_is_refused_before_anything_is_sent(self):
+        self.push_ok()
+        (self.root / "app.py").write_text("print('v2')\n")
+        commit_all(self.root)
+        before = self.tree(self.base)
+        sent = len(self.pushes)
+        self.sandbox_up(2)
+        done = self.remote("push", "--lease", LEASE, "--project", str(self.root))
+        self.assertEqual(done.returncode, 4, done.stderr)
+        for needle in ("sandbox of this lease is up", "2 container(s)", self.RUNNING, "bind mounts", "sandbox.py down", "--while-running"):
+            self.assertIn(needle, done.stderr)
+        self.assertEqual(done.stdout, "")
+        self.assertEqual(len(self.pushes), sent, "nothing was sent")
+        self.assertEqual(self.tree(self.base), before)
+        self.assertEqual((self.base / "project/app.py").read_text(), "print('demo')\n")           # the copy that the running containers mount is as it was
+
+    def test_a_push_with_no_container_up_is_unchanged_and_the_summary_keeps_its_key_set(self):
+        self.sandbox_up(0)
+        shown = self.push_ok()
+        self.assertEqual(set(shown), {"lease", "project_sha", "plugin_sha", "bytes", "ignore_lines"})
+        self.assertTrue(any("deep-qa.run" in spawn[-1] for spawn in self.spawns), "the machine was asked")
+        notes = [e for e in ledger.read(self.root / ".deep-qa/runs" / self.run_id / "ledger.jsonl") if e["event"] == "note"]
+        self.assertNotIn("sandbox_running", notes[-1]["detail"])
+
+    def test_a_machine_whose_docker_does_not_answer_counts_as_no_container(self):
+        self.spawn_hook = lambda command: "echo 'Cannot connect to the Docker daemon' >&2; exit 1" if "deep-qa.run" in command else None
+        self.push_ok()
+        self.assertTrue(self.base.joinpath("project/app.py").is_file())
+
+    def test_while_running_pushes_anyway_and_says_how_many_containers_were_up(self):
+        self.sandbox_up(3)
+        shown = self.push_ok("--while-running")
+        self.assertEqual(shown["sandbox_running"], 3)
+        self.assertEqual(set(shown), {"lease", "project_sha", "plugin_sha", "bytes", "ignore_lines", "sandbox_running"})
+        notes = [e for e in ledger.read(self.root / ".deep-qa/runs" / self.run_id / "ledger.jsonl") if e["event"] == "note"]
+        self.assertEqual(notes[-1]["detail"]["sandbox_running"], 3)
+
+    def test_the_container_question_is_not_asked_when_the_project_is_refused_first(self):
+        (self.root / "untracked.txt").write_text("x\n")
+        self.sandbox_up(2)
+        done = self.remote("push", "--lease", LEASE, "--project", str(self.root))
+        self.assertEqual(done.returncode, 2, done.stderr)
+        self.assertEqual(self.spawns, [])
+
+    # ---- tracked env files travel with the project (N10, R6a and R6b)
+
+    def test_a_push_names_the_tracked_env_files_and_leaves_the_examples_out_of_the_list(self):
+        self.commit_files({".env.production": "DEBUG=1\n", ".env.example": "DEBUG=\n", "api/.env": "DEBUG=1\n", "api/prod.env": "DEBUG=1\n", "deploy.env.sample": "x=1\n",
+                           "docs/env.md": "not an env file\n", ".envrc.dist": "x\n"})
+        done = self.remote("push", "--lease", LEASE, "--project", str(self.root))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        shown = json.loads(done.stdout)
+        self.assertEqual(shown["env_files_in_copy"], [".env.production", "api/.env", "api/prod.env"])
+        self.assertEqual(shown["env_files_in_copy_total"], 3)
+        self.assertIn("the pushed copy holds 3 tracked env file(s): check that none carries a real value; values reach the machine through remote.py secrets", done.stderr)
+        self.assertNotIn("DEBUG", done.stderr + done.stdout)                                      # names only, never a line of a file
+        self.assertTrue((self.base / "project/.env.production").is_file())                        # a warning: the file still travels
+
+    def test_a_project_without_a_tracked_env_file_keeps_the_exact_key_set_and_prints_no_warning(self):
+        self.commit_files({".env.example": "DEBUG=\n", "config.sample.env.template": "x\n"})
+        done = self.remote("push", "--lease", LEASE, "--project", str(self.root))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(set(json.loads(done.stdout)), {"lease", "project_sha", "plugin_sha", "bytes", "ignore_lines"})
+        self.assertNotIn("tracked env file", done.stderr)
+
+    def test_the_env_file_list_is_cut_at_the_listing_cap_and_the_total_is_given(self):
+        self.commit_files({"e%02d/.env" % index: "DEBUG=1\n" for index in range(remote.MAX_LISTED_IGNORE + 3)})
+        shown = json.loads(self.remote("push", "--lease", LEASE, "--project", str(self.root)).stdout)
+        self.assertEqual(len(shown["env_files_in_copy"]), remote.MAX_LISTED_IGNORE)
+        self.assertEqual(shown["env_files_in_copy_total"], remote.MAX_LISTED_IGNORE + 3)
+
+    def test_a_tracked_env_file_with_the_shape_of_a_live_credential_is_refused_and_nothing_is_sent(self):
+        value = production_values()["stripe"]
+        self.commit_files({"config.env": "STRIPE_KEY=%s\n" % value})
+        done = self.remote("push", "--lease", LEASE, "--project", str(self.root))
+        self.assertEqual(done.returncode, 2, done.stderr)
+        self.assertIn("refused: the tracked file config.env has the shape of a live credential (live Stripe key)", done.stderr)
+        self.assertIn("--allow-env-file", done.stderr)
+        self.assertIn("nothing was sent", done.stderr)
+        self.assertEqual((self.pushes, self.spawns), ([], []))
+        for text in (done.stdout, done.stderr):
+            self.assertNotIn(value, text)
+            self.assertNotIn(value[:12], text)
+        self.assertFalse(self.base.exists())
+
+    def test_every_env_like_file_is_read_for_the_shape_and_a_clean_one_beside_it_does_not_save_the_push(self):
+        value = production_values()["github"]
+        self.commit_files({".env": "DEBUG=1\n", "deep/dir/.env.local": "TOKEN=%s\n" % value})
+        done = self.remote("push", "--lease", LEASE, "--project", str(self.root))
+        self.assertEqual(done.returncode, 2, done.stderr)
+        self.assertIn("deep/dir/.env.local", done.stderr)
+        self.assertNotIn(value, done.stderr)
+        self.assertEqual(self.pushes, [])
+
+    def test_allow_env_file_lets_the_named_file_through_and_only_that_one(self):
+        value = production_values()["stripe"]
+        self.commit_files({"config.env": "STRIPE_KEY=%s\n" % value, "other.env": "STRIPE_KEY=%s\n" % value})
+        done = self.remote("push", "--lease", LEASE, "--project", str(self.root), "--allow-env-file", "config.env")
+        self.assertEqual(done.returncode, 2, done.stderr)                                          # the second file is not allowed
+        self.assertIn("other.env", done.stderr)
+        self.assertNotIn("config.env has the shape", done.stderr)
+        done = self.remote("push", "--lease", LEASE, "--project", str(self.root), "--allow-env-file", "config.env", "--allow-env-file", "other.env")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        shown = json.loads(done.stdout)
+        self.assertEqual(shown["env_files_in_copy"], ["config.env", "other.env"])
+        self.assertEqual(shown["env_files_allowed"], ["config.env", "other.env"])
+        self.assertNotIn(value, done.stdout + done.stderr)
+        self.assertTrue((self.base / "project/config.env").is_file())
+
+    def test_an_allowed_name_that_is_not_in_the_copy_is_said_and_allows_nothing(self):
+        value = production_values()["stripe"]
+        self.commit_files({"config.env": "STRIPE_KEY=%s\n" % value})
+        done = self.remote("push", "--lease", LEASE, "--project", str(self.root), "--allow-env-file", "conf.env")
+        self.assertEqual(done.returncode, 2, done.stderr)
+        self.assertIn("config.env", done.stderr)
+        self.assertEqual(self.pushes, [])
+        again = self.remote("push", "--lease", LEASE, "--project", str(self.root), "--allow-env-file", "config.env", "--allow-env-file", "nope.env")
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertIn("nope.env", again.stderr)                                                    # a name that matched nothing is named, not silently dropped
+        self.assertEqual(json.loads(again.stdout)["env_files_allowed"], ["config.env"])
+
+    def test_a_tracked_env_file_over_one_mebibyte_is_listed_and_not_read(self):
+        self.commit_files({"big.env": "A=1\n" + "x" * (1024 * 1024 + 10)})
+        done = self.remote("push", "--lease", LEASE, "--project", str(self.root))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads(done.stdout)["env_files_in_copy"], ["big.env"])
+
+    def test_an_env_file_that_is_a_link_in_the_copy_is_not_read(self):
+        self.commit_files({"real.txt": "x\n"}, links={".env": "real.txt"})
+        done = self.remote("push", "--lease", LEASE, "--project", str(self.root))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertNotIn("env_files_in_copy", json.loads(done.stdout))
 
 
 class PushWithoutGit(RemoteBase):
