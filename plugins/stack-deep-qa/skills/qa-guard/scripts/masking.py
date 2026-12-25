@@ -326,6 +326,35 @@ def _mask_pairs(text: str, refs: bool = False, structured: bool = False, opened:
     return "".join(out)
 
 
+# A PEM private-key block (`-----BEGIN [RSA |EC |OPENSSH |ENCRYPTED |...]PRIVATE KEY-----` up to the matching `-----END ... PRIVATE KEY-----`) is hidden whole, whatever stands in front of it and however it is written
+# (printed bare, as a block scalar, inside a multi-line quote or inside one JSON string). A public key and a certificate are not private and are kept. Each marker is a literal `-----BEGIN ` or `-----END ` and
+# words of upper-case letters and digits, each followed by one blank, so a failed scan stops at the first character that does not fit and the scan of the whole text is linear.
+_PEM_BEGIN_RE = re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----")
+_PEM_END_RE = re.compile(r"-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----")
+
+
+def _pem_hide(text: str, inside: bool = False) -> Tuple[str, bool]:
+    """`(masked, inside)`: `text` with every private-key block replaced by `***`, from its BEGIN marker (the text in front of it on the line stays) to its END marker, or to the end of `text` when no END marker follows. `inside` says
+    whether `text` starts inside a block (a caller that reads one line at a time); the result says whether it ends inside one. The text after an END marker is read again for the next block."""
+    out: List[str] = []
+    pos = 0
+    while True:
+        if inside:
+            end = _PEM_END_RE.search(text, pos)
+            if end is None:
+                return "".join(out), True
+            pos = end.end()
+            inside = False
+        begin = _PEM_BEGIN_RE.search(text, pos)
+        if begin is None:
+            out.append(text[pos:])
+            return "".join(out), False
+        out.append(text[pos:begin.start()])
+        out.append(MASK)
+        pos = begin.end()
+        inside = True
+
+
 MAX_PASSES = 6
 
 
@@ -436,7 +465,7 @@ def _first_passes(text: str, refs: bool = False, json_text: bool = False, open_e
 
 
 def _mask_once(text: str, refs: bool = False, structured: bool = False, opened: Optional[List[Tuple[int, str]]] = None, json_text: bool = False, open_end: bool = False) -> str:
-    return _mask_pairs(_first_passes(text, refs, json_text, open_end), refs, structured, opened)
+    return _mask_pairs(_first_passes(_pem_hide(text)[0], refs, json_text, open_end), refs, structured, opened)
 
 
 def mask_text(text: str) -> str:
@@ -594,6 +623,11 @@ def mask_values_deep(node: Any, values: Iterable[str]) -> Any:
 #   A line that ends in `Bearer` or `Basic` is followed by a `_SCHEME` entry: the first token of the next line that is not blank is the credential. A line inside a secret-named bracket in which a credential hides a `}`, `]` or quote,
 #   a continued line that holds an unclosed double quote after a credential flag or `://` plus userinfo characters up to the backslash, and a JSON line in which a secret-named key follows the closer of the entry and a bracket follows that key,
 #   set `_HIDE_REST`; so do a line that leaves a quote open inside a secret-named bracket (or at its opener) and holds a credential flag that runs on over the line break (T5d), a JSON line that opens a secret-named bracket and holds a string with a credential that takes its closer, and `hide_rest(state)`, which `remote.py exec` calls for a line it drops because it is over-long: what such a line opens is not known.
+#
+# A PEM private-key block (`-----BEGIN [RSA |EC |OPENSSH |ENCRYPTED ]PRIVATE KEY-----` up to `-----END ... PRIVATE KEY-----`) is hidden whole in both modes, wherever it stands: `mask_text` replaces it by `***` from the BEGIN marker to the END marker
+# (to the end of the text when none follows; the text in front of the marker on its line, and the name of a `key: |` or `key: "` opener, stay as they were). `mask_text_structured` reads the BEGIN line of a text line as the start of a block and keeps a `_PEM` entry
+# on the caller's `state`: every line up to and including the END line prints as its indent and `***`, a block that never ends hides the rest of the output, and a block inside one JSON string becomes `***` inside that string (the line stays JSON).
+# A public key and a certificate are kept.
 #
 # A value the project knows is masked BY VALUE first and again after (`secrets_scrub.scrub(..., structured=True)`), and that does not depend on this mode.
 
@@ -788,6 +822,8 @@ def _hide_text_line(body: str, stack: State) -> str:
         _push(stack, _QUOTE_LEVELS[quote])
     elif _continues_in_base(body):
         _push(stack, _CONTINUED)
+    if stack[:1] != [_HIDE_REST] and _pem_hide(body)[1]:
+        _push(stack, _PEM)                          # a private-key block that starts on a hidden line: the lines after it are its body
     if stack[:1] != [_HIDE_REST] and _ends_in_scheme(body):
         _push(stack, _SCHEME)
     return body[:n - len(body.lstrip())] + MASK + "".join(shown)
@@ -827,6 +863,7 @@ _QUOTE_OF_LEVEL = {2: "'", 3: '"'}
 _CONTINUED = 4                                  # a stack entry that is no bracket: the line before ended in a backslash, so the next line is hidden (see `_hide_text_line`)
 _HIDE_REST = 5                                  # the only entry of the stack: every line that follows is hidden whole, and nothing of it is counted (see `_hide_continued`)
 _SCHEME = 6                                    # a stack entry that is no bracket: the line before ended in `Bearer` or `Basic`, so the first token of the next line that is not blank is the credential, whatever it holds (`mask_text` reads it across the line break)
+_PEM = 7                                       # a stack entry that is no bracket: a private-key block (`-----BEGIN ... PRIVATE KEY-----`) is open, so every line up to and including its END line prints as its indent and `***` (see `_pem_hide`)
 
 
 def _push(stack: State, inside: int) -> None:
@@ -1036,6 +1073,8 @@ def _hide_continued(body: str, stack: State) -> str:
     inside = bool(stack and stack[-1])
     if any(c in _CONTINUED_STRUCTURE for c in body) if inside else ("{" in body or "[" in body):
         stack[:] = [_HIDE_REST]
+    elif _pem_hide(body)[1]:
+        _push(stack, _PEM)                                            # a private-key block starts on this line: the lines after it are its body
     elif body.endswith("\\"):
         _push(stack, _CONTINUED)
     elif _ends_in_scheme(body):
@@ -1066,6 +1105,16 @@ def mask_text_structured(text: str, state: Optional[State] = None) -> str:
             parts.append(body[:len(body) - len(body.lstrip())] + MASK + line[len(body):] if body.strip() else line)
             continue
         top = stack[-1] if stack else False
+        if top == _PEM:
+            if not body.strip():
+                parts.append(line)                                        # a blank line prints as a blank and does not end the block (and the empty piece after the last line break is no line)
+                continue
+            stack.pop()
+            _rest, still = _pem_hide(body, True)                          # the line that holds the END marker is hidden whole, and a block that opens after the marker on the same line stays open
+            if still:
+                _push(stack, _PEM)
+            parts.append(body[:len(body) - len(body.lstrip())] + MASK + line[len(body):])
+            continue
         if top == _SCHEME:
             if not body.strip():
                 parts.append(line)                                        # blank lines do not end the wait: `\\s+` crosses them
@@ -1096,7 +1145,10 @@ def mask_text_structured(text: str, state: Optional[State] = None) -> str:
             if top:
                 parts.append(_hide_text_line(body, stack) + line[len(body):])      # inside a secret-named bracket: no string and no word of it is printed
             else:
-                parts.append(_mask_block([line], stack, index < last))    # a text line: masked as text; it may leave an entry open (and a quote, and a backslash)
+                shown, in_block = _pem_hide(body)                         # a private-key block that starts on this line: what follows its marker is hidden, and the lines after it up to the END line
+                parts.append(_mask_block([shown + line[len(body):]], stack, index < last))    # a text line: masked as text; it may leave an entry open (and a quote, and a backslash)
+                if in_block and stack[:1] != [_HIDE_REST]:
+                    _push(stack, _PEM)
             continue
         if not strings:                                                   # brackets, commas, numbers and blanks only: nothing to mask, but the brackets are counted
             for start, _end, kind in tokens:

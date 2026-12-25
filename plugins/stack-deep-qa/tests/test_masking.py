@@ -1114,6 +1114,126 @@ class StructuredMode(unittest.TestCase):
             self.assertLess(time.process_time() - start, 10.0, text[:16])
 
 
+class PemBlocks(unittest.TestCase):
+    """A PEM private-key block is hidden whole, in `mask_text` and in the structured mode (a `cat` of a key file, a YAML block scalar, a multi-line quoted value, one JSON string): no line of its body
+    is printed, whatever the name before it. Public keys and certificates are not private and are kept."""
+    BODY = ("AAAdemo1", "BBBdemo2", "CCCdemo3")
+    BEGIN = "-----BEGIN %sPRIVATE KEY-----"
+    END = "-----END %sPRIVATE KEY-----"
+
+    def block(self, kind="", indent=""):
+        return [indent + self.BEGIN % kind] + [indent + word for word in self.BODY] + [indent + self.END % kind]
+
+    def shapes(self, kind=""):
+        """`(name, lines)` for the four shapes the pilots met, each followed by a plain line."""
+        end = self.END % kind
+        return {
+            "bare": self.block(kind) + ["after: kept"],
+            "scalar": ["private_key: |"] + self.block(kind, "  ") + ["after: kept"],
+            "quoted": ['key: "' + self.BEGIN % kind] + list(self.BODY) + [end + '"', "after: kept"],
+            "tilde": ["private_key: >-"] + self.block(kind, "    ") + ["after: kept"],
+        }
+
+    def feeds(self, lines):
+        text = "\n".join(lines)
+        outs = {"text": mask_text(text), "whole": mask_text_structured(text)}
+        for per in (1, 2):
+            state, shown = [], []
+            for start in range(0, len(lines), per):
+                shown.append(mask_text_structured("\n".join(lines[start:start + per]) + ("\n" if start + per < len(lines) else ""), state))
+            outs["per%d" % per] = "".join(shown)
+        return outs
+
+    def test_no_line_of_a_private_key_block_is_printed_in_any_shape_or_feed(self):
+        for kind in ("", "RSA ", "EC ", "OPENSSH ", "ENCRYPTED ", "DSA "):
+            for name, lines in self.shapes(kind).items():
+                for how, out in self.feeds(lines).items():
+                    for word in self.BODY:
+                        self.assertNotIn(word, out, (kind, name, how))
+                    self.assertTrue(out.endswith("after: kept"), (kind, name, how, out))                  # what follows the END line prints as it is
+                    self.assertEqual(out.count("after: kept"), 1, (kind, name, how))
+                    if how != "text":
+                        self.assertEqual(mask_text_structured(out), out, (kind, name, how))
+                    else:
+                        self.assertEqual(mask_text(out), out, (kind, name))
+
+    def test_the_whole_and_the_piecewise_feeds_print_the_same_bytes(self):
+        for name, lines in self.shapes("RSA ").items():
+            outs = self.feeds(lines)
+            self.assertEqual(outs["whole"], outs["per1"], name)
+            self.assertEqual(outs["whole"], outs["per2"], name)
+
+    def test_the_text_before_the_marker_and_the_name_of_the_opener_are_kept(self):
+        self.assertEqual(mask_text("here: " + self.BEGIN % "" + "\nAAAdemo1\n" + self.END % "" + "\nok"), "here: ***\nok")
+        out = mask_text('db_note = "' + self.BEGIN % "RSA " + "\nAAAdemo1\n" + self.END % "RSA " + '"\nok')
+        self.assertNotIn("AAAdemo1", out)
+        self.assertTrue(out.startswith('db_note = "***'), out)
+        self.assertTrue(out.endswith("\nok"), out)
+        self.assertEqual(mask_text_structured("note: see\n" + self.BEGIN % "" + "\nAAAdemo1\n" + self.END % ""), "note: see\n***\n***\n***")
+
+    def test_a_block_that_never_ends_hides_the_rest_of_the_output(self):
+        lines = [self.BEGIN % "RSA "] + list(self.BODY) + ["after: gone", "more"]
+        for how, out in self.feeds(lines).items():
+            for word in self.BODY + ("after: gone", "more"):
+                self.assertNotIn(word, out, how)
+        state = []
+        mask_text_structured(self.BEGIN % "", state)
+        self.assertEqual(mask_text_structured("still: hidden\nmore", state), "***\n***")           # one line at a time too
+
+    def test_a_key_inside_one_json_string_is_hidden_and_the_line_stays_json(self):
+        value = (self.BEGIN % "") + "\\nAAAdemo1\\nBBBdemo2\\n" + (self.END % "") + "\\n"
+        for line in ('{"key": "%s", "after": "kept"}' % value, '{"note": "%s", "after": "kept"}' % value, '{"%s": 1}' % ("x" + value)):
+            out = mask_text_structured(line)
+            json.loads(out)
+            self.assertNotIn("AAAdemo1", out)
+            self.assertNotIn("BBBdemo2", out)
+            self.assertEqual(mask_text_structured(out), out)
+        self.assertIn('"after": "kept"', mask_text_structured('{"note": "%s", "after": "kept"}' % value))
+        self.assertEqual(json.loads(mask_text_structured('{"note": "%s"}' % value))["note"], "***\n")
+        cut = '{"note": "%sAAAdemo1"}' % (self.BEGIN % "",)
+        self.assertNotIn("AAAdemo1", mask_text_structured(cut))                                         # a string that holds the marker and no end
+        self.assertNotIn("AAAdemo1", json.dumps(mask_json({"note": "x " + (self.BEGIN % "") + "\nAAAdemo1\n" + (self.END % "")})))
+
+    def test_public_keys_and_certificates_are_kept(self):
+        for kind in ("PUBLIC KEY", "CERTIFICATE", "RSA PUBLIC KEY", "CERTIFICATE REQUEST"):
+            lines = ["-----BEGIN %s-----" % kind, "AAAdemo1", "-----END %s-----" % kind, "after: kept"]
+            text = "\n".join(lines)
+            self.assertEqual(mask_text(text), text, kind)
+            self.assertEqual(mask_text_structured(text), text, kind)
+
+    def test_a_block_is_hidden_after_other_lines_and_a_second_block_is_hidden_too(self):
+        lines = ["a: 1"] + self.block("") + ["b: 2"] + self.block("EC ") + ["c: 3"]
+        for how, out in self.feeds(lines).items():
+            for word in self.BODY:
+                self.assertNotIn(word, out, how)
+            for kept in ("a: 1", "b: 2", "c: 3"):
+                self.assertIn(kept, out, how)
+        end_and_begin = ["-----END PRIVATE KEY----- " + self.BEGIN % "", "AAAdemo1", self.END % "", "tail: kept"]       # the next block opens on the END line
+        state, shown = [], []
+        for line in self.block("")[:2] + end_and_begin:
+            shown.append(mask_text_structured(line, state))
+        self.assertNotIn("AAAdemo1", "\n".join(shown))
+        self.assertEqual(shown[-1], "tail: kept")
+
+    def test_the_marker_hides_its_block_with_a_crlf_ending_and_blank_lines_inside(self):
+        lines = self.block("")
+        lines.insert(2, "")
+        out = mask_text_structured("\r\n".join(lines + ["after: kept"]))
+        self.assertTrue(out.endswith("\r\nafter: kept"), repr(out))
+        for word in self.BODY:
+            self.assertNotIn(word, out)
+
+    def test_hostile_text_stays_linear(self):
+        size = 1 << 16
+        for text in ("-----BEGIN PRIVATE KEY-----\n" * (size // 28), "-----BEGIN " + "A " * (size // 2), "-----BEGIN PRIVATE KEY-----" * (size // 28), "-----END PRIVATE KEY-----\n" * (size // 26),
+                     ("-----BEGIN PRIVATE KEY-----\nAAA\n-----END PRIVATE KEY-----\n") * (size // 60), "-----BEGIN " * (size // 11)):
+            for run in (mask_text, mask_text_structured):
+                start = time.process_time()
+                once = run(text)
+                self.assertLess(time.process_time() - start, 10.0, text[:20])
+                self.assertEqual(run(once), once, text[:20])
+
+
 class Differential(unittest.TestCase):
     """A bounded, seeded differential: the oracle is this module's own text masker (`mask_text`). Each generated document is fed to `mask_text_structured` whole (with and without the last line break) and at one, two and three
     lines per call with one shared state, LF and CRLF; a marker `Zq<n>z` that `mask_text` hides and a feed prints is a leak (the rule of T5: over-hiding is the permitted direction). The families are the shapes the four review
@@ -1253,6 +1373,17 @@ class Differential(unittest.TestCase):
             lines.append(mark())
         return lines
 
+    @staticmethod
+    def family_pem(rnd, mark):
+        """A private-key block (T5d late ledger, M3): bare, as a block scalar, in a multi-line quote, with or without an END line, and followed by lines of other families; the marker is the body."""
+        kind = rnd.choice(("", "RSA ", "EC ", "OPENSSH ", "ENCRYPTED "))
+        begin, end = "-----BEGIN %sPRIVATE KEY-----" % kind, "-----END %sPRIVATE KEY-----" % kind
+        body = ["  " * rnd.randint(0, 1) + rnd.choice((mark(), mark(), "", "x %s" % mark(), "]%s" % mark(), "'%s" % mark(), '"%s' % mark())) for _ in range(rnd.randint(1, 4))]
+        head = rnd.choice((["private_key: |"], ["key: |-"], ["secret: >"], ['key: "' + begin], ["token = '" + begin], ["x: " + begin], ["note"], []))
+        first = [] if head and head[0].endswith(begin) else ["  " + begin if rnd.random() < .4 else begin]
+        tail = rnd.choice(([end], [end], [end + '"'], ["  " + end], [], [end + " " + begin, mark()], [end, "after: " + mark()], [end, "plain"]))
+        return head + first + body + tail
+
     POOL = ("secret:", "api_keys:", "token=", "password:", "tokens: [", "secret = {", "[", "{", "]", "}", "'", '"', "it's", "//", "#", "/*", "\\", " \\", "Bearer", "Basic", "Authorization:", "curl", "-sb", "-Lsb", "-b", "-u",
             "--token", "--cookie", "-H", "pass", "ok", "failed", "x_check:", "db_auth_check:", "my_auth:", "session_check:", "cookie_flags:", "Set-Cookie:", "Cookie:", "machine", "login", "password", "export", "API_TOKEN=",
             "postgres://u:", "@h", "?token=", "&key=", "a=", "sid=", "|", ">-", ":", "=", ",", ";", "\u00e9", "plain", "x", "pw:", "\t")
@@ -1266,12 +1397,13 @@ class Differential(unittest.TestCase):
             lines.append(rnd.choice((" ", " ", "")).join(parts) + rnd.choice(("", "", "", "\\", " \\")))
         return lines
 
-    FAMILIES = ("entry", "scheme", "flags", "check", "block", "netrc", "export", "connection", "cookie", "json", "misc", "pool", "colon", "cookie_bracket")
+    FAMILIES = ("entry", "scheme", "flags", "check", "block", "netrc", "export", "connection", "cookie", "json", "misc", "pool", "colon", "cookie_bracket", "pem")
     FIXED = (                                                                                              # the review probes of T5 to T5d, verbatim
         ["api_keys: [ it's", "  foo ]", '  "k2k2k2k2"', "]"], ["secret = { don't", "  a: [", "  b ]", "  c ]", "  pw: hunter2hunter2", "}"], ["curl -sb \\", "a=Zq9z"], ["-sb Zq1z\\", "sid=abc"], ["curl -Lsb \\", "a=Zq9z"],
         ["db_auth_check: pass Zq1z"], ["session_check: ok Zq1z"], ["cookie_check: passed; Zq1z"], ["my_auth: pass\\", "Zq0z"], ["secret: [", "Bearer x]", "Zq0z"], ["x: Bearer ", "Zq0z z"],
         ['"password": "Zq1z":'], ['{"password": "Zq1z":"user": "u"}'], ['{"a": {"password": "Zq1z": 1}}'], ['"token": "Zq1z"\t:'], ['"password": "Zq1z" :'], ['{"db_auth_check": "pass Zq1z, _checkn": 1}'], ['{"session": "Zq1z":'],      # T5d, C1
         ["secret: [", "bash -c 'curl --cookie \\", "$C'\\", "  ", "]", "Zq1z"],                                  # T5d, C2
+        ["private_key: |", "  -----BEGIN PRIVATE KEY-----", "  Zq1z", "  -----END PRIVATE KEY-----", "plain"], ['key: "-----BEGIN RSA PRIVATE KEY-----', "Zq1z", '-----END RSA PRIVATE KEY-----"', "plain"],     # plan 6: PEM blocks
     )
 
     @classmethod
