@@ -2145,6 +2145,13 @@ class TelegramCliLaneDocs(unittest.TestCase):                                  #
         for path in PLUGIN.glob("skills/telegram-qa/**/*.md"):
             self.assertNotRegex(path.read_text(encoding="utf-8"), r"kind: bot[^\n]*classes: \[[^\]]*active-scan", path)
 
+    def test_a_rejected_static_cli_candidate_can_be_recorded_and_the_documents_say_how(self):         # A4
+        skill = flat(PLUGIN / "skills/cli-qa/SKILL.md")
+        for needle in ("cli_results.py\" --root . decide --run", "rejected static candidate", "triage.json", "a dynamic candidate"):
+            self.assertIn(needle, skill)
+        triager = flat(PLUGIN / "agents/triager.md")
+        self.assertIn("cli_results.py decide", triager)
+
 
 if __name__ == "__main__":
     unittest.main()

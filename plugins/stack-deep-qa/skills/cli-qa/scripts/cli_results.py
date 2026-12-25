@@ -24,6 +24,12 @@ A run that did not finish because it could not start or be cleaned up (`failed`,
 gets the same answer, and it does not make `complete` false (it is a finding about the command line that was asked for, not a hole in what was read). Everything read is output of a program, so untrusted: files are plain and bounded (`importkit.read_json`), every document is masked on its PARSED form
 (`importkit.mask_parsed`: each string cleaned by `termtext` and masked by value and shape) and every text shown goes through `importkit.clip`. A candidate id is `CLI-` and 8 hex digits of
 `importkit.sha16(cli|route|oracle|signature)`; its evidence is `evidence/cli/<sig16>.json`. Exit codes: 0 ok, 2 usage, 5 nothing could be read (a run that left no report is not a pass).
+
+`decide --run R --decisions FILE|-` records the triage of the **static** candidates (the oracles of `findings.STATIC_ORACLES`, such as `flag-drift`), the way `static_import.py add` does for `SEC-` ones:
+`{"<candidate id>": {"decision": "accept|reject", "reason": TEXT}}`. `accept` stores the candidate as a finding (`findings.from_candidate` with the candidate's own confidence, level and
+reproductions); `reject` stores nothing and is only recorded, so that a rejected candidate stays rejected in `runs/<run>/triage.json` with its masked reason. The checks are those of
+`static_import.py`: the id must be a `CLI-` id of a candidate in the run's `candidates/*.json`, the reason is 1 to 500 characters of text, an entry has no other key, and **one bad entry changes nothing**.
+A dynamic candidate (`crash`, `hang`, ...) is refused: a verifier replays it and `findings.py add --candidate` stores it. A static CLI candidate has no `known` path.
 """
 from __future__ import annotations
 
@@ -32,6 +38,7 @@ import sys
 sys.dont_write_bytecode = True
 
 import argparse
+import json
 import os
 import re
 import shlex
@@ -43,7 +50,7 @@ for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
     if str(_folder) not in sys.path:
         sys.path.insert(0, str(_folder))
 
-from common import confine_out, paths, write_json_atomic  # noqa: E402
+from common import confine_out, loads_bounded, paths, read_json, write_json_atomic  # noqa: E402
 import findings  # noqa: E402
 import importkit  # noqa: E402
 import secrets_scrub  # noqa: E402
@@ -642,6 +649,97 @@ def cmd_candidates(args: argparse.Namespace) -> int:
                             hint="run cli_cmd.py run or batch first")
 
 
+DECISIONS = ("accept", "reject")
+REASON_CHARS = 500
+DECISIONS_BYTES = 1024 * 1024
+TRIAGE_SCHEMA = "deep-qa/static-triage@1"            # the file `static_import.py add` writes: the decisions of both importers share it, by candidate id
+ID_RE = re.compile(r"CLI-[0-9a-f]{8}", re.ASCII)
+
+
+def _read_decisions(source: str) -> Dict[str, Any]:
+    try:
+        if source == "-":
+            data = sys.stdin.buffer.read(DECISIONS_BYTES + 1)
+        else:
+            with open(source, "rb") as handle:
+                data = handle.read(DECISIONS_BYTES + 1)
+    except OSError:
+        raise ValueError("cannot read --decisions")
+    if len(data) > DECISIONS_BYTES:
+        raise ValueError("--decisions is larger than %d bytes" % DECISIONS_BYTES)
+    try:
+        document = loads_bounded(data.decode("utf-8"), 64)
+    except (ValueError, UnicodeDecodeError):
+        raise ValueError("--decisions is not UTF-8 JSON")
+    if not isinstance(document, dict):
+        raise ValueError("--decisions is one JSON object of candidate ids")
+    return document
+
+
+def _check_decisions(run_dir: Path, document: Dict[str, Any]) -> Dict[str, Tuple[str, str, Dict[str, Any]]]:
+    """Every entry checked before any is stored: `{id: (decision, masked reason, candidate)}`. ValueError names the first bad entry."""
+    checked: Dict[str, Tuple[str, str, Dict[str, Any]]] = {}
+    for cid, entry in document.items():
+        if ID_RE.fullmatch(cid) is None:
+            raise ValueError("%s is not a candidate id (CLI- and 8 hex digits)" % _clip(cid, 40))
+        try:
+            candidate = findings.find_candidate(run_dir, cid)
+        except ValueError as exc:
+            raise ValueError("%s: %s (run `candidates` again)" % (cid, exc))
+        if candidate.get("oracle") not in findings.STATIC_ORACLES:
+            raise ValueError("%s is a dynamic candidate (%s): a verifier replays it, and findings.py add --candidate stores it; a decision file takes the static ones" % (cid, _clip(candidate.get("oracle"), 40)))
+        if not isinstance(entry, dict) or set(entry) != {"decision", "reason"}:
+            raise ValueError("%s: a decision is {\"decision\": ..., \"reason\": ...}" % cid)
+        decision, reason = entry["decision"], entry["reason"]
+        if decision not in DECISIONS:
+            raise ValueError("%s: decision is one of %s (a static CLI candidate has no `known` path)" % (cid, ", ".join(DECISIONS)))
+        if not isinstance(reason, str) or not reason.strip() or len(reason) > REASON_CHARS or any(ord(c) < 32 and c not in "\n\t" for c in reason):
+            raise ValueError("%s: reason is 1 to %d characters of text" % (cid, REASON_CHARS))
+        checked[cid] = (decision, secrets_scrub.scrub(reason.strip()), candidate)
+    return checked
+
+
+def cmd_decide(args: argparse.Namespace) -> int:
+    run_dir = paths.run_dir(args.root_path, args.run)
+    if not run_dir.is_dir():
+        sys.stderr.write("no such run: %s\n" % args.run)
+        return 2
+    decisions = _check_decisions(run_dir, _read_decisions(args.decisions))
+    raws: Dict[str, Dict[str, Any]] = {}
+    for cid, (decision, _reason, candidate) in decisions.items():
+        if decision != "accept":
+            continue
+        try:
+            raw = findings.from_candidate(candidate, confidence=_str(candidate.get("confidence")) or "low", oracle_level=candidate.get("oracle_level"), reproductions=1)
+            findings.normalize(raw)
+        except findings.FindingError as exc:
+            raise ValueError("%s cannot be stored: %s" % (cid, exc))
+        raws[cid] = raw
+    stored: Dict[str, str] = {}
+    created = 0
+    try:
+        for cid, raw in raws.items():
+            finding, was_new = findings.add(run_dir, raw)
+            stored[cid] = finding["id"]
+            created += 1 if was_new else 0
+    except RuntimeError as exc:
+        sys.stderr.write("%s\n" % exc)
+        return 5
+    path = run_dir / "triage.json"
+    try:
+        document = _dict(read_json(path, {}))
+    except ValueError:
+        sys.stderr.write("triage.json is not valid JSON\n")
+        return 5
+    table = _dict(document.get("decisions"))
+    for cid, (decision, reason, candidate) in decisions.items():
+        table[cid] = {"decision": decision, "reason": reason, "tool": "cli-results", "signature": _clip(candidate.get("signature"), 200), "finding": stored.get(cid)}
+    write_json_atomic(path, {"schema": TRIAGE_SCHEMA, "decisions": table})
+    counts = {name: sum(1 for d, _r, _c in decisions.values() if d == name) for name in DECISIONS}
+    sys.stdout.write(json.dumps({"triage": str(path), "findings_created": created, **counts}) + "\n")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="cli_results.py", allow_abbrev=False, description="What cli_cmd.py and tui_cmd.py left behind, as CLI- finding candidates.")
     parser.add_argument("--root", help="project under test (default: the current directory)")
@@ -652,6 +750,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out", metavar="FILE", help="default: candidates/cli-results.json in the run folder; any path must lie in the run's candidates/ or verify/")
     p.add_argument("--replace", action="store_true", help="write only the fresh candidates over the file (the default merges them with the candidates it already holds, by id)")
     p.set_defaults(func=cmd_candidates)
+    p = sub.add_parser("decide", help="record the triage of the static candidates (accept stores a finding, reject only records)", allow_abbrev=False)
+    p.add_argument("--run", required=True)
+    p.add_argument("--decisions", required=True, metavar="FILE|-", help="a JSON object {candidate id: {decision, reason}}; decision is accept or reject; - reads standard input")
+    p.set_defaults(func=cmd_decide)
     return parser
 
 

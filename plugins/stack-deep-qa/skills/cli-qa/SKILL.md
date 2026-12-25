@@ -21,6 +21,7 @@ Discovery first: every later step reads `cli/tree.json`. Then runs, then the ter
 | 4 terminal | `tui_cmd.py` | `mutate` | one session container; type, press keys, read the screen, snapshot |
 | 5 fuzz | `cli_fuzz.py` | `active-scan` | seeds from the tree, a Go or Python harness; **deep mode only** |
 | 6 candidates | `cli_results.py candidates` | none | what the runs, the tree and the session left, as `CLI-` candidates; a second pass merges into the file by id (`--replace` writes only the fresh ones) |
+| 6b decide | `cli_results.py decide` | none | the triage of the **static** candidates (`flag-drift`): `accept` stores a finding, `reject` is only recorded in `triage.json`; one bad entry changes nothing |
 | 7 regress | `cli_cmd.py regress` | `mutate` | runs the written `.bats` files; only a file that passed counts |
 
 ## Paths and rules
@@ -95,7 +96,11 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/cli_cmd.py" --root . run --run "$RUN" --tar
 python3 "${CLAUDE_SKILL_DIR}/scripts/cli_cmd.py" --root . batch --run "$RUN" --target cli:shopctl --plan plan.json
 python3 "${CLAUDE_SKILL_DIR}/scripts/cli_cmd.py" --root . down --run "$RUN"
 python3 "${CLAUDE_SKILL_DIR}/scripts/cli_results.py" --root . candidates --run "$RUN" --dir ".deep-qa/runs/$RUN/cli"
+python3 "${CLAUDE_SKILL_DIR}/scripts/cli_results.py" --root . decide --run "$RUN" --decisions decisions.json
 ```
+
+- `decide` takes `{"CLI-0123abcd": {"decision": "reject", "reason": "a debug switch, hidden on purpose"}}`: `accept` or `reject`, a reason of 1 to 500 characters, nothing else in an entry (`--decisions -` reads standard input). It is the way to record a
+  **rejected static candidate** (a `flag-drift` one) as rejected; a dynamic candidate (`crash`, `hang`, ...) is refused, a verifier replays it. The decisions go to `triage.json` beside the `SEC-` ones.
 
 - `--input` says what the words are: `benign`, `malformed` or `unknown` (the default). The distinction matters: a stack trace after a bad argument is expected behaviour, and only a benign input makes it an oracle.
   `--stdin FILE` hands a file of the project to the program (at most 1 MiB, never a file under `.deep-qa/`). The exit number is an oracle for a benign input only, so a bad use whose documented answer is exit 2 is recorded with
