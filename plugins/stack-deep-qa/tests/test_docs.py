@@ -2618,5 +2618,22 @@ class CiLane(unittest.TestCase):
         self.assertEqual(found, [], "a test that needs a folder makes its own (make_project, tempfile): %s exists on the development server only" % fixed)
 
 
+class Codify2Lane(unittest.TestCase):                                         # plan 6, pilot fix lane codify2 (K3)
+    """What refuses a file in codify, and that `plan` lists it and `write` writes the rest."""
+    CODIFY = PLUGIN / "skills/deep-qa/references/codify.md"
+
+    def test_the_reference_says_what_refuses_a_file_that_plan_lists_it_and_that_the_other_files_are_written(self):
+        text = flat(self.CODIFY)
+        for needle in ("## What refuses a file", "A file is refused only when it holds a real secret", "a value of the project's secrets", "a private-key block",
+                       "a literal credential in a data position", "a quoted literal after a secret-named key or `Bearer` that looks issued",
+                       "a short or plainly made-up literal that a negative test uses as a wrong credential",
+                       "`plan` lists every file it would refuse under `refused`, as `{file, reason}`",
+                       "together with every spec that imports a refused helper",
+                       "`write` writes every other file**: a refused file never stops the rest",
+                       "`write` re-checks the bytes it reads and refuses nothing that `plan` did not list"):
+            self.assertIn(needle, text, needle)
+        self.assertNotIn("a literal next to one is not. The fixture", text)                    # the old one-line rule of check 4
+
+
 if __name__ == "__main__":
     unittest.main()

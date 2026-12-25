@@ -122,10 +122,21 @@ Every check runs before the first git change; any failure exits 4 and names the 
 1. The project root is the top level of a git repository and `HEAD` exists.
 2. The branch `deep-qa/<run>` and the folder `.deep-qa/codify/<run>` do not exist.
 3. No destination is in `HEAD`, and no folder on the way to it is a file there: an existing file is never overwritten.
-4. Every source is a regular file inside the run folder (no link on the way), at most 1 MiB, strict UTF-8, and holds
-   no secret value: `${VAR}` and `{{name}}` references are fine, a literal next to one is not. The fixture and the
-   policy module meet the same check as every other file.
+4. Every source is a regular file inside the run folder (no link on the way), at most 1 MiB, strict UTF-8, and is not
+   refused as a file that holds a secret (the section below). The fixture and the policy module meet the same check
+   as every other file.
 5. The fixture holds `export const REQUIRE_POLICY = true` exactly once.
+
+## What refuses a file
+
+`plan` and `write` run one check, `codify.refusal`, over every file that would be copied or generated. A file is refused only when it holds a real secret:
+
+- a value of the project's secrets (the scope's and the stored role tokens);
+- a private-key block;
+- in a Hurl, YAML or JSON file, a literal credential in a data position: a header, cookie, query or form value or a JSON or YAML value after a secret-named key, a `Bearer` token, a `[BasicAuth]` or `[Cookies]` value, the password of a URL. A `${NAME}` or `{{name}}` reference is fine, a literal next to one is not, and `[Captures]` and `[Asserts]` are not read;
+- in a code file (`.ts`, `.js`, `.py`, and their module variants), a quoted literal after a secret-named key or `Bearer` that looks issued: a JWT (three base64url segments), a hex run of 32 or more, a base64 run of 32 or more, or at least 20 characters of one token alphabet with a letter, a digit and high entropy. An identifier, a parameter, a property access, a call, a template literal built from variables, and a short or plainly made-up literal that a negative test uses as a wrong credential (`password: 'not-the-password'`, `?token=bad`) are written.
+
+Any other kind of file (a bats file) is refused when the log masker would change it. **`plan` lists every file it would refuse under `refused`, as `{file, reason}` (the reason names the line and never the value), together with every spec that imports a refused helper, or needs a refused fixture or policy, and `write` writes every other file**: a refused file never stops the rest. The helpers, the fixture and the policy that only refused specs needed are not written. A Maestro flow that holds a secret, or runs a subflow that does, is listed as `{flow, reason}` as before. `write` re-checks the bytes it reads and refuses nothing that `plan` did not list; when every file is refused it exits 4 ("nothing to codify") and names them. Fix the file in the project's own spec (a reference such as `process.env.NAME`), run the flow again and plan again.
 
 Then it runs `git worktree add -b deep-qa/<run> .deep-qa/codify/<run> HEAD`, copies the files, runs `git add` and
 `git commit` there (your hooks and signing run as usual), and logs one `test.generated` ledger entry per codified
