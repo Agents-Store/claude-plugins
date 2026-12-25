@@ -1023,6 +1023,13 @@ class Collect(Case):
 
 
 class Documentation(unittest.TestCase):
+    def test_the_main_button_route_of_the_reference_still_matches_the_stub(self):             # docs R14: miniapp.md says how a spec presses a hidden submit button
+        stub = (ASSETS / "stub-webapp.js").read_text(encoding="utf-8")
+        for needle in ("onClick: function (callback)", "addHandler(event, callback)", "root.__tgFire = fire", "MainButton.setParams"):
+            self.assertIn(needle, stub, needle)
+        text = (REFERENCES / "miniapp.md").read_text(encoding="utf-8")
+        self.assertIn("window.__tgFire('mainButtonClicked')", text)
+
     def test_the_reference_documents_the_shape_the_importer_reads_and_the_sdk_build(self):
         text = (REFERENCES / "miniapp.md").read_text(encoding="utf-8")
         for needle in ("index.iife.js", "tmajs.sdk", "mockTelegramEnv", "telegram/miniapp/", RUN_SCHEMA_TEXT, "initdata-in-url", "miniapp-foreign-origin-links", "auth_call", "keyboard-button",

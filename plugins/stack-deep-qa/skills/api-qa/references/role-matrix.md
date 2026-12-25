@@ -135,6 +135,8 @@ the matrix, and log in again after `sandbox.py reset` of the whole sandbox or wh
 - **Ledger.** Every run writes a note `{"scanner": "role-matrix", "status", "exit", "results", "seconds"}` (`results` is the number of
   candidates), with `error` when it did not run to its end; the guard's codes give the same outcomes as the scanners.
 
+**How long a run takes.** Each cell is one guarded Hurl run (a tool container start): about five seconds measured on a leased host, so cells = operations x actors, times five seconds, is the floor; a write cell adds a `sandbox.py reset` (see "Stale owners"), which takes longer. Split a long run with `--reads-only`, `--actors A,B` and `--cell M-ID` (each run merges into the results of the earlier ones), and start it as a background job on a lease (`exec --timeout` bounds it).
+
 ## Re-checking (`check`)
 
 `check --base URL --cell M-...` sends the actor's cell and the owner's again and prints `{"reproduced": bool, "completed": bool,

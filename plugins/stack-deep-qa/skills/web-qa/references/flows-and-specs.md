@@ -97,6 +97,7 @@ outside the scope, blocks service workers, and records page errors, 5xx response
   run time is not seen, and the fixture and the resolver rule are the other layers. It covers the spec and every
   helper under `specs/`.
 - Specs never save `storageState`.
+- A control inside a closed `<details>` (or a collapsed accordion) is hidden, so an action on it waits for visibility until the test timeout and the spec looks hung: click its `<summary>` by its text, assert it is open, then act.
 - Use user-facing locators first: `getByRole`, `getByLabel`, `getByText`, `getByTestId`. Never a fixed sleep as a fix.
 - Write each locator inline at the action (`await page.getByRole('button', { name: 'Pay' }).click()`, codegen style), not in a
   variable, a page-object field or a helper argument: `heal_check.py` lets a heal change only a locator that an action is

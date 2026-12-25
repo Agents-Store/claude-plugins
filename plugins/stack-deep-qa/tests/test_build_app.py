@@ -1944,6 +1944,12 @@ class BuildVariables(Base):
         self.reset()
         self.build("--build-var", "EXPO_PUBLIC_API_HOST=127.0.0.1:8080")                                  # a bare host is not a URL and stays as it was
 
+    def test_building_md_one_origin_rule_refuses_a_second_url_and_lets_the_listed_shapes_without_a_scheme_pass(self):     # docs R16: building.md says both, next to each other
+        self.refused("EXPO_PUBLIC_X=x,http://other.test/", text="second URL")
+        for value in ("//host", "a%3A%2F%2Fb", "bare-host"):
+            self.reset()
+            self.build("--build-var", "EXPO_PUBLIC_X=" + value)
+
     def test_build_vars_reach_the_bundling_steps_and_not_the_install_step_and_the_environment_stays_an_allow_list(self):
         self.build("--build-var", URL_VAR, "--build-var", "EXPO_PUBLIC_FLAVOR=qa")
         names = {"EXPO_PUBLIC_API_URL", "EXPO_PUBLIC_FLAVOR"}

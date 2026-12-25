@@ -48,6 +48,8 @@ anything: no `fetch`, no connection, no `postMessage`, no beacon. `window.__tgFi
 `themeChanged`, `invoiceClosed`, ...); a handler that throws stays an error of the page (the fixture's `pageerror` oracle sees it). `sendData` follows the client's own script: an empty payload or one over 4096 bytes throws
 `WebAppDataInvalid`, and outside a keyboard-button launch the call is recorded with the note `ignored: not a keyboard-button launch` (a real client ignores it).
 
+An app that moves its submit action to Telegram's main button shows no button in the page. The stub records `MainButton.setParams` and `MainButton.show` in `window.__tgCalls` and keeps the handler the app gave to `MainButton.onClick` (or to `Telegram.WebApp.onEvent('mainButtonClicked', ...)`): after checking that the recorded calls show the button visible and active, a spec presses it with `await page.evaluate(() => window.__tgFire('mainButtonClicked'))`.
+
 ## The three launch modes
 
 The three modes are the ones that change initData (`init_data_for`, `launch_params`). The user is the demo user of `initdata.py`.

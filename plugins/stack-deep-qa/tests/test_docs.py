@@ -1825,6 +1825,13 @@ class PilotGapDocs(unittest.TestCase):                                         #
         web = self.text("web-qa/SKILL.md")
         self.assertIn("On a leased host a spec reaches `web/project/specs/` through `put` and a `cp` run with `exec` ([remote](../deep-qa/references/remote.md)).", web)
 
+    def test_the_security_skill_names_the_put_then_add_route(self):              # R11
+        text = self.text("security-qa/SKILL.md")
+        for needle in ("`exec` closes standard input", "`--decisions .deep-qa/inputs/decisions.json`",
+                       'put --lease "$LEASE" --file decisions.json --to decisions.json',
+                       'static_import.py --root . add --run "$REMOTE_RUN" --decisions .deep-qa/inputs/decisions.json'):
+            self.assertIn(needle, text)
+
     def test_the_sandbox_step_asks_for_a_content_check(self):                    # R7
         text = self.text("deep-qa/references/environment.md")
         for needle in ("After the seed: look at what a user sees", "not that the app is usable", "one page or list that the seed must have filled",
@@ -1876,6 +1883,32 @@ class PilotGapDocs(unittest.TestCase):                                         #
                        "provision.py install --tool android-image-34 --yes", "`--install-sdk-parts`",
                        "is on the machine's loopback", "the sandbox's containers never", "put in place by a move at mode 0600"):
             self.assertIn(needle, text)
+
+    def test_the_role_matrix_reference_gives_the_time_per_cell(self):           # R12
+        text = self.text("api-qa/references/role-matrix.md")
+        for needle in ("How long a run takes", "about five seconds measured", "`--reads-only`, `--actors A,B` and `--cell M-ID`", "`exec --timeout` bounds it"):
+            self.assertIn(needle, text)
+        import argparse
+        flags = set(option_strings(role_matrix.build_parser()))
+        for flag in ("--reads-only", "--actors", "--cell"):
+            self.assertIn(flag, flags)
+
+    def test_the_web_references_say_to_open_a_closed_details_first(self):        # R13
+        for relative in ("web-qa/references/exploration.md", "web-qa/references/flows-and-specs.md"):
+            text = self.text(relative)
+            self.assertIn("closed `<details>`", text, relative)
+            self.assertIn("waits for visibility until the test timeout", text, relative)
+        self.assertIn("Open the section first", self.text("web-qa/references/exploration.md"))
+
+    def test_miniapp_md_says_how_to_press_the_main_button(self):                 # R14
+        text = self.text("telegram-qa/references/miniapp.md")
+        self.assertIn("await page.evaluate(() => window.__tgFire('mainButtonClicked'))", text)
+        self.assertIn("window.__tgCalls", text)
+
+    def test_building_md_does_not_contradict_its_one_origin_rule(self):          # R16
+        text = self.text("mobile-qa/references/building.md")
+        self.assertIn("Besides the one-origin rule above", text)
+        self.assertNotIn("A value that is not an absolute URL is not checked", text)
 
 
 if __name__ == "__main__":

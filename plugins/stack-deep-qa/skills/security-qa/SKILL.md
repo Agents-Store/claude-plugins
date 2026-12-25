@@ -236,6 +236,13 @@ python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/remote.py" exec --lease "$LEASE"
 python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/remote.py" get --lease "$LEASE" --path ".deep-qa/runs/$REMOTE_RUN/dast/zap/1/report.json"
 ```
 
+`exec` closes standard input, so `static_import.py add --decisions -` cannot be piped there: `put` the decisions file (`--to decisions.json`), then run `add` with `--decisions .deep-qa/inputs/decisions.json`:
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/remote.py" put --lease "$LEASE" --file decisions.json --to decisions.json
+python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/remote.py" exec --lease "$LEASE" -- python3 {PLUGIN}/skills/security-qa/scripts/static_import.py --root . add --run "$REMOTE_RUN" --decisions .deep-qa/inputs/decisions.json
+```
+
 ## Exit codes
 
 | Script | 0 | 2 | 3 | 4 | 5 |
