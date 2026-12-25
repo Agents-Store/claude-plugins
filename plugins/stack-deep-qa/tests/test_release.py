@@ -386,8 +386,9 @@ class PlanFourRelease(unittest.TestCase):                                       
         self.assertNotIn("nsc", provision.load_lock()["tools"])                                             # not pinned, so not in the lock
 
     def test_the_converted_agents_table_is_dated_by_the_conversion_run_that_made_it(self):     # the table is a record of one run, not a claim about the current version
-        self.assertIn("A conversion run on 2026-12-16 into a scratch folder showed the table below (version 0.5.0, no errors)", FLAT_README)
-        self.assertNotIn("(version 0.4.0", FLAT_README)
+        self.assertIn("A conversion run on 2026-12-25 into a scratch folder showed the table below (version 1.0.0, no errors; the report lists 44 dropped items and 2 warnings", FLAT_README)
+        self.assertNotIn("A conversion run on 2026-12-16", FLAT_README)
+        self.assertNotIn("(version 0.5.0", FLAT_README)
 
     PROCESS_PINS = ["subagent-driven", "at most EUR 20", "right after its tests", "Macs for the iOS tests come from Namespace", "Deferred, with the cost if wrong",
                     "`qa-<run>-pub`, is the only run container", "package id of an app lives", "No new `pip` source kind", "mitmproxy capture runs where the emulator runs",
@@ -684,7 +685,8 @@ class PlanFiveRelease(unittest.TestCase):                                       
 
     def test_the_converted_agents_paragraph_names_the_three_new_skills(self):
         paragraph = FLAT_README.split("## Where each part runs")[1].split("| Part |")[0]
-        for needle in ("2026-12-16", "`mobile-qa`", "`mcp-qa`", "`cli-qa`", "`telegram-qa`", "arrived in all eleven"):
+        for needle in ("2026-12-25", "`web-qa`", "`api-qa`", "`security-qa`", "`mobile-qa`", "`mcp-qa`", "`cli-qa`", "`telegram-qa`", "`deep-qa`", "`qa-guard`", "`examples`", "all ten skills", "arrived in all eleven",
+                       "`qa_guard.py --help` started from every converted tree", "no final newline"):
             self.assertIn(needle, paragraph, needle)
 
 
