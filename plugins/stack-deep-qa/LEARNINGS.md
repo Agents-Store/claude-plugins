@@ -254,7 +254,7 @@ Decisions of plan 2 (web, API and static security) that a later maintainer must 
 - A body after `[Options]`, `[Cookies]` or `[BasicAuth]` (a JSON object, a backtick string, an XML body) ends the entries, because Hurl 8.1.0 parses such a file; a body line that opens like a header is still refused, and `references/hurl.md` says so.
 - The coverage rule ignores role-matrix notes until the other API engines write notes of their own.
 - A probe network that a timed-out create left is removed, an engine that does not answer gets its own doctor row, `gateway_isolation` is not reported unavailable when only the probe's removal failed, and the report appends `api-qa/scripts` to `sys.path` instead of inserting it first.
-- The `[[unit]]` timeout in `plugin-test.toml` is 900 s: the suite ran 376 s under load and the old 300 s limit failed the gate. **Superseded:** the timeout is 1200 s since the release run (the entry "The L1 `[[unit]]` timeout is 1200 s since the release run" below says why).
+- The `[[unit]]` timeout in `plugin-test.toml` is 900 s: the suite ran 376 s under load and the old 300 s limit failed the gate. **Superseded:** the timeout is 1200 s since the release run (the entry "The L1 `[[unit]]` timeout is 1200 s since the release run" below says why), and 2400 s since the final review of plan 6 (the "CI" entry of the release gates says why).
 - A path is not a tool: only container path-option values (`-v`, `-w`, `--mount`) are exempt in the guard's tool reader; a bare tool-named path outside docker options still reads as that tool.
 - The hook asks when `playwright-cli.js` is executed directly and not only through node, and before `.deep-qa/cache` or anything under it is removed or moved; `mask_text` masks curl's attached cookie forms (`-bNAME=VALUE`, `-b"..."`) while `-bs 5` stays.
 - No data-word relaxation applies inside text a shell reads; a glob component over 64 characters or with an unmatched `[` counts as matching the guarded names; python's grouped short flags ending in `m` and `uv run -m` read stdin; every escaped newline or semicolon spelling breaks a text scan; grouped `-b` cookie flags are masked.
@@ -841,7 +841,7 @@ TG section 11 and the carries to task 20, one row each (`settled` = answered and
 - A test that can only pass is replaced by one that can fail, built from a known answer, a pipeline or the real argv (PF-33); a live run that finds a guessed shape wrong records the tool's answer under `tests/fixtures/*/live/` and the unit test is built from it (M16).
 - A reply of the test bot may be read by an LLM agent during a QA run on test accounts (the owner's reading of the content-licensing text, 2026-12-13), and it stays in the run folder and is purged after the report (M17).
 - The Go Cobra fixture runs offline in every RUN, but its image BUILD reads Cobra, pflag and mousetrap from the Go module proxy once, checked against `go.sum`, because the vendored copy cannot be committed (the strict scrub refuses it) (M18).
-- The L1 `[[unit]]` timeout is 1200 s since the release run: two measurements passed 80% of the old 900 s, 741 s for the default suite at a load of 28.4 before and 18.7 after, and 735 s for the strict L1 run at a load of 23 to 28; the quiet reference is 376 s at a load of 4.6 at `5fe978d0`, the 480 s goal of the default suite is a quiet-machine figure, and a time is never recorded without its load (M19).
+- The L1 `[[unit]]` timeout is 1200 s since the release run: two measurements passed 80% of the old 900 s, 741 s for the default suite at a load of 28.4 before and 18.7 after, and 735 s for the strict L1 run at a load of 23 to 28; the quiet reference is 376 s at a load of 4.6 at `5fe978d0`, the 480 s goal of the default suite is a quiet-machine figure, and a time is never recorded without its load. **Superseded:** the timeout is 2400 s since the final review of plan 6 (the "CI" entry of the release gates below says why) (M19).
 **Root cause:** A plan written before the code, on a server shared with other work and an owner who forbids open ports, cannot know which of two reasonable shapes the code will need; each ruling picked one and recorded the cost of being wrong.
 **Severity:** Minor
 
@@ -1402,6 +1402,7 @@ Each gate of the spec's section 12 is recorded as it came out, with the evidence
 ### CI
 
 - The public repository's "Plugin tests / L1 contract" ran the full suite as a non-root user on Python 3.12 in 689 seconds for 6,365 tests on the integration head of 2026-12-25; the line for the final pushed head is taken from its run after the release commit.
+- The `[[unit]]` timeout of the plugin's own suite is 2400 s since the final review: the default run takes 689 seconds on a CI runner but up to about 40 minutes on a loaded shared host, where the 1200 s limit stopped the strict L1 run twice while the suite itself passed.
 
 ### Follow-ups that stay open
 

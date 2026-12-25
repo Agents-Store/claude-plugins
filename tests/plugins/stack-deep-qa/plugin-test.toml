@@ -11,7 +11,8 @@ name = "stack-deep-qa unittest"
 run = "python3 -B -m unittest discover -s tests"
 cwd = "plugins/stack-deep-qa"
 needs = ["python3"]
-timeout = 1200
+# 2400 s: the default run took 689 seconds for 6,365 tests on a CI runner but up to about 40 minutes on a loaded shared host, where a 1200 s limit stopped a passing suite (twice with --strict).
+timeout = 2400
 
 [upstream]
 reviewed = 2026-12-25

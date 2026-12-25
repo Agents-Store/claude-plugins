@@ -530,10 +530,16 @@ class PlanFiveRelease(unittest.TestCase):                                       
         self.assertEqual([r for r in self.pf31_rows() if r[0].startswith("carry 530")], [])             # that row lives in the other repository
         self.assertNotIn("nothing in this version names", README.lower())
 
-    def test_the_l1_timeout_is_1200_s_and_m19_names_both_measurements_with_their_loads(self):
+    def test_the_l1_timeout_is_2400_s_with_the_reason_in_the_manifest_and_m19_keeps_its_measurements_as_history(self):
         unit = TOML.split("[[unit]]")[1].split("[upstream]")[0]
-        self.assertRegex(unit, r"(?m)^timeout = 1200$")
+        self.assertRegex(unit, r"(?m)^timeout = 2400$")
+        self.assertIn("up to about 40 minutes on a loaded shared host", unit)                          # the comment line says why the limit is that high
+        self.assertIn("689 seconds for 6,365 tests on a CI runner", unit)
         line = [l for l in self.lines_of("## 2026-12-16 — plan 5: the process rulings") if l.endswith("(M19).")][0]
+        self.assertIn("**Superseded:** the timeout is 2400 s", line)
+        self.assertIn("and 2400 s since the final review of plan 6", [l for l in LEARNINGS.splitlines() if l.startswith("- The `[[unit]]` timeout in `plugin-test.toml` is 900 s")][0])
+        ci = LEARNINGS.split("### CI\n")[1].split("\n### ")[0]
+        self.assertIn("The `[[unit]]` timeout of the plugin's own suite is 2400 s", ci)                                      # the 1200 s entry is marked, not left standing
         for needle in ("1200 s", "741 s for the default suite at a load of 28.4 before and 18.7 after", "735 s for the strict L1 run at a load of 23 to 28", "376 s at a load of 4.6 at `5fe978d0`",
                        "the 480 s goal of the default suite is a quiet-machine figure"):
             self.assertIn(needle, line, needle)
