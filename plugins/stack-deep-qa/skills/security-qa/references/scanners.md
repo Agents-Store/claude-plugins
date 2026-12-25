@@ -58,7 +58,7 @@ committed to the plugin.
   the plan names the folder). mobsfscan also asks the run's plan: a plan with tasks and none on `android` or `ios` has taken the
   mobile surfaces out, so it does not apply.
 - **Trivy does not scan licences.** `--scanners` is `vuln,misconfig`: a licence is no security finding, and the importer cannot tell
-  a licence row from an advisory (a 639-candidate list was two thirds licences). Check licences with another tool.
+  a licence row from an advisory (a long list was mostly licences). Check licences with another tool.
 - **A clean result says how wide it was.** The scan record keeps `files_in_scope`, Opengrep's `rules` and `files_scanned` and TruffleHog's
   `chunks_scanned` and `bytes_scanned`; the Opengrep and TruffleHog summary lines are parsed tolerantly and are a live check at release.
 - **`update-db` downloads.** The plan flags it (`download_needs_yes`) and the skip hint names it: ask the human, then pass `--yes`.

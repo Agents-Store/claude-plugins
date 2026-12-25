@@ -410,6 +410,9 @@ def _json_stats(line: str) -> Optional[Dict[str, Optional[int]]]:
             "percent": _count_value(document.get("percent"))}
 
 
+_SCAN_COMPLETED_RE = re.compile(r"(?m)(?:^|\r)[ \t]*(?:\[[A-Z]{3}\]\s*)?Scan completed in\b")       # `[INF] Scan completed in 41.2s. 3 matches found.`: Nuclei's own word that the scan ended
+
+
 def read_stats(log: str) -> Dict[str, Optional[int]]:
     """The last counts Nuclei printed about its own run: `{"templates", "requests", "errors", "requests_planned", "percent"}` from the last `-stats`
     line of `log` (requests is the number sent; `requests_planned` and `percent` are known only from the JSON shape, `total` and `percent`).
@@ -608,7 +611,8 @@ def cmd_nuclei(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
         summary_extra=extra, log_reasons=log_reasons)
     _say_stats(stats, folder if code != 124 else None)
     percent = stats.get("percent")
-    if code == 0 and percent is not None and percent < 100:
+    finished = code == 0 and _SCAN_COMPLETED_RE.search("%s\n%s" % (out, err)) is not None      # the last statistics line comes every 20 s: a normal finish is often at 97
+    if percent is not None and percent < 100 and not finished:
         _warn("nuclei stopped at %d percent of its requests: results cover only part of the plan" % percent)
     if "with_query" in extra and (extra["with_query"] == 0 or extra["with_query"] * 10 < count):
         _warn("only %d of %d URLs have a query string: Nuclei fuzzes parameters, so this run tests little; "

@@ -953,6 +953,26 @@ class Nuclei(unittest.TestCase):
         self.assertEqual((out["requests_planned"], out["percent"]), (None, None))
         self.assertNotIn("stopped at", err.getvalue())
 
+    def test_a_finished_scan_that_ends_below_100_percent_does_not_say_it_stopped(self):       # web-api-security-I3
+        # the last statistics line comes every 20 seconds, so the one before a normal finish is usually below 100
+        self.log = "[INF] Targets loaded for current scan: 4\n%s\n[INF] Scan completed in 41.2s. 3 matches found.\n" % self.JSON_STATS_2
+        self.report = self.good_report()
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err):
+            out = self.run_ok()
+        self.assertEqual(out["percent"], 97)                                                  # the number is still printed
+        self.assertNotIn("stopped at", err.getvalue())
+
+    def test_a_run_cut_by_the_time_limit_says_it_stopped_below_100_percent(self):             # web-api-security-I3
+        self.log = "[INF] Targets loaded for current scan: 4\n%s\n" % self.JSON_STATS_1
+        self.report = self.good_report()
+        self.guard_status = 124
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err), mock.patch("sys.stdout", io.StringIO()):
+            rc, _ = self.main(*self.nuclei())
+        self.assertEqual(rc, 124)
+        self.assertIn("nuclei stopped at 33 percent of its requests", err.getvalue())
+
     def test_a_carriage_return_refreshed_line_gives_the_last_update(self):
         lines = ["[0:00:20] | Templates: 55 | Hosts: 4 | RPS: 9 | Matched: 1 | Errors: 0 | Requests: 180/340 (52%)",
                  "[0:00:30] | Templates: 55 | Hosts: 4 | RPS: 9 | Matched: 1 | Errors: 1 | Requests: 250/340 (73%)",

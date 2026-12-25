@@ -558,7 +558,7 @@ def spec_auth_mismatch(text: str, scheme: str) -> Optional[str]:
 
 
 def _say_spec_auth(spec: Optional[Path], role: Optional[str], scheme: str) -> None:
-    """Before the scan: one line when the role's `Authorization` header has no scheme of the spec to be taken as (the pilot's scan was answered 401 throughout)."""
+    """Before the scan: one line when the role's `Authorization` header has no scheme of the spec to be taken as (a scan sent that way is answered 401 throughout)."""
     if spec is None or not role:
         return
     try:

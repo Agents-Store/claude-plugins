@@ -65,6 +65,7 @@ import contextlib
 import json
 import os
 import re
+import stat
 from pathlib import Path
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
@@ -162,6 +163,7 @@ CATS_REPORTS = ("Test*.json", "cats-summary-report.json")    # what CATS writes 
 INVOCATION_SCHEMA = "deep-qa/api-invocation@1"
 SCAN_TIMEOUT = 3600.0
 HURL_TIMEOUT = 1800.0
+SCHEMATHESIS_REPORTS = ("*.ndjson",)          # what `schemathesis run --report ndjson` writes when it ran; exit 1 is its own "a check failed", so only an exit outside 0 and 1 with none of these is a failed run (exit 4)
 HURL_REPORTS = ("report.json",)               # what `hurl --test --report-json` writes when it ran
 HURL_FAILED = 1                               # the exit code of `hurl` when it ran, wrote its report and the run failed
 HURL_NO_REPORT = 4                            # ... and when it exited non-zero and wrote no report
@@ -469,6 +471,7 @@ def _aim(root: Path, args: argparse.Namespace, scope, action_class: str) -> Aim:
     return Aim(base, scanrun.Route("sandbox", "container:" + sandbox.forwarder_name(args.run), None), args.service, args.port)
 
 
+_PLAIN_KEY_RE = re.compile(r"[A-Za-z0-9_]{1,30}", re.ASCII)      # a key of a login answer that may be named in a message
 LOGIN_FAILURES_FILE = "login-failures.json"      # `runs/<run>/api/login-failures.json`: the last failed login of each role (a status and a words, no secret); a good login removes its role
 
 
@@ -583,10 +586,11 @@ class _Run:
 
     def __init__(self, root: Path, args: argparse.Namespace, tool: str, folder: Path, env: Dict[str, str],
                  timeout: float, summary=None, reports: Sequence[str] = (), harvest=None, quiet: bool = False,
-                 captured=None, result=None, judged: bool = False) -> None:
+                 captured=None, result=None, judged: bool = False, result_codes: Sequence[int] = (0,)) -> None:
         self.root, self.args, self.tool, self.folder, self.env, self.timeout = root, args, tool, folder, env, timeout
         self.summary = summary          # called with the folder after the scrub: the keys it returns join the printed line
-        self.reports = tuple(reports)   # globs of the files the tool writes when it ran: a non-zero exit with none of them is a failed run, not a result
+        self.reports = tuple(reports)   # globs of the files the tool writes when it ran: an exit outside `result_codes` with none of them is a failed run, not a result
+        self.result_codes = tuple(result_codes)     # the exit codes that are no failure by themselves: 0, and for Schemathesis 1 too ("a check failed")
         self.harvest = harvest          # called with (folder, the tool's exit code) BEFORE the scrub: it reads what a login answered; it keeps no secret outside the run's 0600 store
         self.quiet = quiet              # the caller prints its own result line (`login`), so the run's `{tool, out, exit}` line is not printed
         self.captured = captured        # called with the folder before the scrub: the values the flow captured, which the scrub hides in the tool's own files too
@@ -658,7 +662,7 @@ def _launch(run: _Run, mounts: Sequence[Mount], private: Sequence[Tuple[bytes, s
     if code == scanrun.TOOL_RESERVED:
         _warn("%s exited with 123: the tool, or `docker run` (an engine error), exited with a code of 124 to 127, which the guard keeps for "
               "itself; the ledger has the real code: %s" % (run.tool, mask_text(err.strip()[-300:])))
-    if run.reports and code != 0 and not any(list(run.folder.glob(pattern)) for pattern in run.reports):
+    if run.reports and code not in run.result_codes and not any(list(run.folder.glob(pattern)) for pattern in run.reports):
         _warn("%s failed (exit %d) and wrote no report: %s" % (run.tool, code, mask_text(_first_failing_line(secrets_scrub.scrub(text)))))
         return 4
     if run.judged and (code != 0 or hurl_failed(run.folder)):
@@ -706,8 +710,22 @@ def _clean_after_failure(run: _Run) -> None:
         _warn("%s stopped before its files could be cleaned of a secret value: delete %s before remote.py pull" % (run.tool, run.folder.name))
 
 
-_CAPTURE_SECRET_RE = re.compile(r"(?i)token|secret|passw|auth|session|jwt|cookie|credential|csrf|bearer|api.?key|sid")
+# A Hurl capture is hidden unless it is plainly harmless (sec-web-api-security-I1): the default is "secret", because a flow can capture a one-time link or code
+# under any name. Readable are a capture whose name is on the allow-list (`id`, any `*_id`, `count`, `total`, `status`, `slug`, `page`) and a capture whose value is digits only.
+# A name that says it is a credential (`_CAPTURE_SECRET_RE`) wins over both, so `session_id` and a digits-only `login_otp` stay hidden.
+_CAPTURE_SECRET_RE = re.compile(r"(?i)token|secret|passw|auth|session|jwt|cookie|credential|csrf|bearer|api.?key|sid|(?<![a-z])(?:otp|pin|totp|mfa|2fa|passcode)(?![a-z])")
+_CAPTURE_PLAIN_NAME_RE = re.compile(r"(?i)(?:.*_)?id|count|total|status|slug|page")
+_DIGITS_RE = re.compile(r"[0-9]+")
 _JWT_SHAPE_RE = re.compile(r"(?=.{16})[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")      # three base64url parts, 16 characters at least: a version such as 10.20.30 is no token
+
+
+def _capture_is_plain(name: object, value: str) -> bool:
+    """Whether a captured value may stay readable: its name is no credential's, and it is on the name allow-list or is digits only."""
+    if isinstance(name, str) and _CAPTURE_SECRET_RE.search(name):
+        return False
+    if _JWT_SHAPE_RE.fullmatch(value):
+        return False
+    return (isinstance(name, str) and _CAPTURE_PLAIN_NAME_RE.fullmatch(name) is not None) or _DIGITS_RE.fullmatch(value) is not None
 
 
 def _captured_values(run: _Run) -> List[str]:
@@ -715,20 +733,51 @@ def _captured_values(run: _Run) -> List[str]:
         return []
     try:
         return list(run.captured(run.folder))
-    except Exception:
+    except Exception as exc:
+        _warn("the values the flow captured could not be read (%s): they are not hidden in the run's files, delete %s before remote.py pull"
+              % (type(exc).__name__, run.folder.name))
         return []
+
+
+def _raw_report_values(path: Path) -> List[str]:
+    """What a `report.json` that does not parse still holds in `captures` and `cookies` lists: the file is read as text (64 MiB at most, regular files only) and each
+    list after a `"captures":` or `"cookies":` key is decoded where it stands, so a report that is cut short, too deep or too big for the reader still gives up its values."""
+    import api_results
+    found: List[str] = []
+    try:
+        if not stat.S_ISREG(os.lstat(str(path)).st_mode):
+            return found
+        with open(str(path), "rb") as handle:
+            text = handle.read(api_results.LIMITS["ndjson_bytes"]).decode("utf-8", "replace")
+    except OSError:
+        return found
+    decoder = json.JSONDecoder()
+    for match in re.finditer(r'"(?:captures|cookies)"\s*:\s*(?=\[)', text):
+        try:
+            items, _end = decoder.raw_decode(text, match.end())
+        except (ValueError, RecursionError):
+            continue
+        for item in items if isinstance(items, list) else []:
+            if isinstance(item, dict) and isinstance(item.get("value"), str) and item["value"] and item["value"] not in found:
+                found.append(item["value"])
+    return found
 
 
 def _captured_secrets(folder: Path) -> List[str]:
-    """The values a Hurl flow kept that are credentials, from the folder's `report.json` (read with the bounds of the candidate reader): a capture whose
-    name says it is one (`_CAPTURE_SECRET_RE`) or whose value is shaped like a JWT, and every cookie value the run saw (the cookies of each response and
-    request, and the file's own jar). `secrets_scrub.hide` then hides them in the report and the stored bodies. A capture that is no credential
-    (`order_id`) stays readable: a candidate's route and an assert's evidence name it. An empty list when there is no report."""
+    """The values a Hurl flow kept that are not plainly harmless, from the folder's `report.json` (`_capture_is_plain` says which stay readable), and every
+    cookie value the run saw (the cookies of each response and request, and the file's own jar). `secrets_scrub.hide` then hides them in the report and the
+    stored bodies. When the report cannot be read in full (it is too big or deep, no JSON, or past the caps of the candidate reader) every capture and
+    cookie of it is hidden, those that could be found, and one line on standard error says so; the exit code does not change. An empty list when there is no report."""
     import api_results
     document = api_results._hurl_report(folder)
     if document is None:
-        return []
+        path = Path(folder) / "report.json"
+        if not os.path.lexists(str(path)):
+            return []
+        _warn("report.json could not be read in full (too big or too deep, or no JSON): every capture and cookie that could be found in it is hidden")
+        return _raw_report_values(path)
     found: List[str] = []
+    complete = len(document) <= api_results.LIMITS["hurl_files"]
 
     def add(value: object) -> None:
         if isinstance(value, str) and value and value not in found:
@@ -739,23 +788,28 @@ def _captured_secrets(folder: Path) -> List[str]:
             if isinstance(cookie, dict):
                 add(cookie.get("value"))
 
-    for result in document[:api_results.LIMITS["hurl_files"]]:
+    captures: List[Tuple[object, str]] = []
+    for result in document:                                          # the file is parsed and bounded in bytes and depth: past the caps nothing is left out
         if not isinstance(result, dict):
             continue
         cookies(result.get("cookies"))
-        for entry in (result.get("entries") if isinstance(result.get("entries"), list) else [])[:api_results.LIMITS["hurl_entries"]]:
+        entries = result.get("entries") if isinstance(result.get("entries"), list) else []
+        complete = complete and len(entries) <= api_results.LIMITS["hurl_entries"]
+        for entry in entries:
             entry = entry if isinstance(entry, dict) else {}
             for capture in (entry.get("captures") if isinstance(entry.get("captures"), list) else []):
-                if not isinstance(capture, dict) or not isinstance(capture.get("value"), str):
-                    continue
-                name = capture.get("name")
-                if (isinstance(name, str) and _CAPTURE_SECRET_RE.search(name)) or _JWT_SHAPE_RE.fullmatch(capture["value"]):
-                    add(capture["value"])
-            for call in (entry.get("calls") if isinstance(entry.get("calls"), list) else [])[:api_results.LIMITS["hurl_entries"]]:
+                if isinstance(capture, dict) and isinstance(capture.get("value"), str):
+                    captures.append((capture.get("name"), capture["value"]))
+            for call in (entry.get("calls") if isinstance(entry.get("calls"), list) else []):
                 call = call if isinstance(call, dict) else {}
                 for side in ("request", "response"):
                     side_doc = call.get(side)
                     cookies(side_doc.get("cookies") if isinstance(side_doc, dict) else None)
+    if not complete:
+        _warn("report.json is past the reader's caps and could not be read in full: every capture of it is hidden")
+    for name, value in captures:
+        if not complete or not _capture_is_plain(name, value):
+            add(value)
     return found
 
 
@@ -962,7 +1016,8 @@ def cmd_schemathesis(args: argparse.Namespace, root: Path, environ: Mapping[str,
                   "--exclude-operation 'METHOD /path' leaves out a route of your own)")
         _write_invocation(folder, SCHEMATHESIS_TOOL, **aim.names, **where, role=args.role, peers=peers, **kind)
         _record_document(spec if args.spec is not None else None, folder, args.run)
-    return _dispatch(_Run(root, args, SCHEMATHESIS_TOOL, folder, _guard_env(environ), SCAN_TIMEOUT, _schemathesis_summary(args, drafted, excluded)),
+    return _dispatch(_Run(root, args, SCHEMATHESIS_TOOL, folder, _guard_env(environ), SCAN_TIMEOUT, _schemathesis_summary(args, drafted, excluded),
+                          reports=SCHEMATHESIS_REPORTS, result_codes=(0, 1)),
                      mounts, private, build, aim.route, lock)
 
 
@@ -1368,8 +1423,14 @@ def _login_role(args: argparse.Namespace, root: Path, environ: Mapping[str, str]
             document, token = None, None
         if not isinstance(token, str):
             if isinstance(document, dict):                         # the keys help to find the field; no value is ever printed
-                keys = ", ".join(plain_text(key, 30) for key in list(document)[:10])
-                shape = " (top-level keys: %s)" % keys if keys else " (the answer is an empty object)"
+                names = [key for key in list(document)[:10] if _PLAIN_KEY_RE.fullmatch(key)]       # a key is the app's own text: only a plain name is shown, the rest is counted
+                left = len(document) - len(names)
+                if not document:
+                    shape = " (the answer is an empty object)"
+                elif not names:
+                    shape = " (top-level keys: none with a plain name (%d))" % left
+                else:
+                    shape = " (top-level keys: %s%s)" % (", ".join(names), ", and %d more not shown" % left if left else "")
             else:
                 shape = " (the answer is not a JSON object)"
             result["error"] = "the app's answer (HTTP %d) holds no string at %s%s" % (status, args.token_field, shape)
