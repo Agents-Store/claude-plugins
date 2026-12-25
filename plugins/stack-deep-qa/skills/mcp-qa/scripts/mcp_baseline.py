@@ -10,7 +10,7 @@ the stored baseline; `diff` compares it with the inventory of a run and writes n
 
 This script starts no process and opens no socket. It is not an importer (it writes into the project, outside any run), so it has no entry in `tools.IMPORTER_PATHS`.
 
-Exit codes: 0 ok, 2 usage, 3 needs `--yes`, 4 refused (an incomplete inventory, nothing to accept), 5 bad state.
+Exit codes: 0 ok, 2 usage, 3 needs `--yes`, 4 refused (an incomplete inventory, nothing to accept, or no baseline to `show` or `diff`: `diff` first prints `{"name", "baseline": null, "first": true}`), 5 bad state.
 """
 from __future__ import annotations
 
@@ -119,7 +119,8 @@ def cmd_diff(args: argparse.Namespace) -> int:
     except ValueError as exc:
         raise Exit(5, str(exc))
     if previous is None:
-        raise Exit(4, "no baseline named %s: mcp_baseline.py accept --run R --yes writes one" % found["name"])
+        _say({"name": found["name"], "baseline": None, "first": True})                    # stdout says it is a first run: the exit stays 4, so a script that checks it is not surprised
+        raise Exit(4, "no baseline named %s: nothing to compare (a first run reports no rug pull); mcp_baseline.py accept --run R --yes writes one" % found["name"])
     diff = mcp_lint.compare(previous, mcp_lint.baseline_of(mcp_lint.masked_listing(found["listing"])))
     _say({"name": found["name"], "complete": not found["failed"], "failed_runs": found["failed"], **diff})
     return 0

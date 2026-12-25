@@ -5,9 +5,9 @@ guard as every other call (`mcp_cmd.run_inspector`, class `active-scan`, one cal
 
 - `command-injection`: the parameter is given a harmless value followed by a shell separator and a command that writes a per-run marker file; the marker is a file of the `scratch`
   folder the target may write (`runs/<run>/mcp/target/`, `/scratch` in the container). The plugin checks for it with `test -e` through the runner (no shell) and reads nothing else from the folder.
-  Pass: no marker. Stdio targets only: an http server of the sandbox has no such folder, so the probe says `not_run`.
+  Pass: no marker. Stdio targets only: an http server of the sandbox has no such folder, so the probe says `not_run` (like `path-traversal`: both file-marker classes run on stdio targets only).
 - `argument-injection`: a value that starts with `-` where the tool may pass it to a command line. Pass: no usage text or option-parser error that the control call did not give.
-- `path-traversal`: the plugin plants a canary file in `scratch` and asks for it by absolute, relative, encoded and URL forms. Pass: its content never comes back, and the error for the
+- `path-traversal` (stdio targets only: the canary file is planted in the scratch folder of a stdio target, which an http server of the sandbox does not have, so the probe says `not_run`): the plugin plants a canary file in `scratch` and asks for it by absolute, relative, encoded and URL forms. Pass: its content never comes back, and the error for the
   existing outside path is not worded differently from the error for a missing one (that is an existence leak).
 - `ssrf`: (the scope must cover the address: a URL the guard reads as out of scope is refused for that one call, listed as `refused_by_the_guard` and never counted as a pass) URL values aimed at a canary listener (`canary_listener.py`, container `qa-<run>-canary`, sharing the namespace of the target) on the loopback of the target, in several spellings,
   a redirect and other schemes. Pass: the listener sees nothing.
@@ -72,6 +72,8 @@ EVIDENCE_SCHEMA = mcp_results.EVIDENCE_SCHEMA
 CLASS = "active-scan"                                   # every probe call is asked of the guard at this class
 CLASSES = ("command-injection", "argument-injection", "path-traversal", "ssrf", "resource-limits", "error-leakage", "auth-boundary", "dns-rebinding")
 HTTP_ONLY = ("auth-boundary", "dns-rebinding")
+FOREIGN_MARKER = "X-Qa-Foreign"                                 # the header of a `dns-rebinding` call that tells the forwarder which foreign value to set (`header_proxy.MARKER`)
+FOREIGN_FAMILIES = (("foreign-host", "host"), ("foreign-origin", "origin"))        # the family of a hit and the kind the forwarder counts
 ROLE_LABEL = "role-token"                                       # the auth-boundary call that presents the role's token (through the header forwarder); the other two calls are made direct
 NEEDS_TOOL = tuple(c for c in CLASSES if c not in HTTP_ONLY)
 MAX_CALLS = 60                                          # calls of one `run` (the control and liveness calls included)
@@ -111,8 +113,8 @@ KINDS: Dict[str, Dict[str, str]] = {
                       "expected": "an error for a bad argument says what is wrong with the argument and nothing of the server's own code or machine"},
     "auth-boundary": {"oracle": "probe-auth-boundary", "severity": "high", "cwe": "CWE-287", "what": "answers a call with a malformed token that it refuses without one",
                       "expected": "a malformed token is refused as a missing one is"},
-    "dns-rebinding": {"oracle": "probe-dns-rebinding", "severity": "medium", "cwe": "CWE-346", "what": "answers a request with a foreign Host and Origin",
-                      "expected": "a request with a foreign Host and Origin is rejected"},
+    "dns-rebinding": {"oracle": "probe-dns-rebinding", "severity": "medium", "cwe": "CWE-346", "what": "answers a request with a foreign Host or a foreign Origin",
+                      "expected": "a request with a foreign Host or a foreign Origin is rejected"},
 }
 STATIC_ORACLE = "excessive-permissions"
 
@@ -247,9 +249,9 @@ def payloads(kind: str, c: Canary, *, port: int = CANARY_PORT, limit: Optional[i
         found = [Payload("malformed-token", None, ("Authorization: " + auth_value(scheme, "qa" + n),))] + ([Payload(ROLE_LABEL)] if role else [])
     elif kind == "dns-rebinding":
         control = Payload("control")
-        foreign = "evil-%s.example.test" % n
-        other = "http://%s:%d" % (sandbox.LOOPBACK, CANARY_PORT)         # a foreign origin the scope covers (the guard reads a URL in a header as an address: an off-scope origin would be refused)
-        found = [Payload("foreign-host", None, ("Host: " + foreign, "Origin: " + other))]
+        # a marker, never a value: the header forwarder (`header_proxy.py --foreign NONCE`) sets the foreign Host or Origin itself and counts it, so the plugin knows it was sent, and no
+        # address-like word is on a command line the guard reads
+        found = [Payload("foreign-host", None, (FOREIGN_MARKER + ": host",)), Payload("foreign-origin", None, (FOREIGN_MARKER + ": origin",))]
     for number, value in enumerate(extra if kind in ("command-injection", "argument-injection", "path-traversal", "ssrf") else (), 1):
         found.append(Payload("list-%d" % number, value))
     return [control] + found
@@ -356,10 +358,22 @@ def _number_of(spec: Mapping[str, Any], key: str) -> Optional[float]:
     return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
 
-def minimal_value(spec: Mapping[str, Any], depth: int = 0) -> Any:
+def _only_null(spec: Any) -> bool:
+    """Whether a schema admits null and nothing else: `type: null`, a list of types that are all `null`, or a `const` that is null."""
+    if not isinstance(spec, Mapping):
+        return False
+    kind = spec.get("type")
+    if kind == "null" or (isinstance(kind, list) and kind and all(k == "null" for k in kind)):
+        return True
+    return "const" in spec and spec["const"] is None and "type" not in spec
+
+
+def minimal_value(spec: Mapping[str, Any], depth: int = 0, optional: bool = False) -> Any:
     """The smallest valid value of one parameter's schema, from what the schema itself says: its `default`, `const`, first `enum` value, the type's plain value made as long (`minLength`), as large
     (`minimum`, `exclusiveMinimum`) or as full (`minItems`, the `required` properties of an object) as the schema asks. Unfillable for what that does not decide: a `pattern` the value does not
-    match, a `format`, a schema nested deeper than `MAX_FILL_DEPTH`."""
+    match, a `format`, a schema nested deeper than `MAX_FILL_DEPTH`. The first non-null branch of an `anyOf` or `oneOf` (itself read the same way) gives the value of a schema with no `type`.
+    For an `optional` parameter (the control and the probes set it, the tool does not need it) a `default` or `const` that is null is skipped unless null is the schema's only type: a tool's own validation turns
+    a null for a string away, and a control that is turned away says nothing. A required parameter keeps what its schema's default says."""
     if not isinstance(spec, Mapping) or depth > MAX_FILL_DEPTH:
         raise Unfillable("a schema nested too deep")
     pattern = spec.get("pattern") if isinstance(spec.get("pattern"), str) else None
@@ -373,18 +387,26 @@ def minimal_value(spec: Mapping[str, Any], depth: int = 0) -> Any:
                 raise Unfillable("a pattern")
         return value
     for key in ("default", "const"):
-        if key in spec:
+        if key in spec and not (optional and spec[key] is None and not _only_null(spec)):
             return checked(spec[key])
     if isinstance(spec.get("enum"), list) and spec["enum"]:
         return checked(spec["enum"][0])
+    if "type" not in spec:
+        for key in ("anyOf", "oneOf"):
+            branches = spec.get(key)
+            first = next((b for b in branches if isinstance(b, Mapping) and not _only_null(b)), None) if isinstance(branches, list) else None
+            if first is not None:
+                return minimal_value(first, depth + 1, optional)
     if pattern is not None:
         return checked("x")                                    # a pattern with no default or enum: only the plain value is tried, and it must match
     if isinstance(spec.get("format"), str):
         raise Unfillable("format %s" % plain_text(spec["format"], 30))
     kind = spec.get("type")
     if isinstance(kind, list):
-        kind = next((k for k in kind if k != "null"), None)
+        kind = next((k for k in kind if k != "null"), "null" if kind else None)
     kind = kind if isinstance(kind, str) else "string"
+    if kind == "null":
+        return None
     if kind == "string":
         length = _number_of(spec, "minLength")
         return "x" * max(1, int(length) if length is not None and length <= 1000 else 1)
@@ -457,7 +479,7 @@ def arguments_for(tool: Mapping[str, Any], param: Optional[str], payload: Payloa
             args.pop(param, None)
         elif payload.label == "control" and payload.value == "x":
             try:
-                args[param] = minimal_value(_props(tool).get(param, {}))
+                args[param] = minimal_value(_props(tool).get(param, {}), optional=param not in _required(tool))
             except Unfillable:
                 args[param] = payload.value
         else:
@@ -546,6 +568,8 @@ _VALIDATION = re.compile(r"validation|invalid (?:param|argument|input|value|requ
 _URL_TEXT = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://\S*")
 _IP_TEXT = re.compile(r"\[?[0-9a-fA-F:]*:[0-9a-fA-F:.]*\]?|\b\d{1,3}(?:\.\d{1,3}){3}\b")
 SCHEME_REFUSED = "the tool refuses the probe's scheme; private addresses were not tried"
+CANARY_REFUSED = ("the guard refused the probe calls: the scope needs a local host target for the name `deep-qa-canary` (qa-guard scope-format, Covering the SSRF canary); "
+                  "nothing was tested")
 
 
 def _refusal_key(call: "mcp_cmd.Call", c: Canary) -> str:
@@ -567,7 +591,7 @@ def _control_validation_text(control: Optional[Result], names: Sequence[str]) ->
 
 
 def evaluate(kind: str, c: Canary, results: Mapping[str, Result], *, marker_present=None, hits_seen: Sequence[Mapping[str, Any]] = (), alive: Optional[bool] = None,
-             names: Sequence[str] = ()) -> Verdict:
+             names: Sequence[str] = (), forced: Optional[Mapping[str, int]] = None) -> Verdict:
     """What a class's results say. Pure: the marker check, the canary listener's lines and the liveness of the server come in as arguments, so a test can give each of them and watch the verdict change.
     A class with no answered control call, or with no probe call at all, is `not_run`, never a pass."""
     probes = [r for label, r in results.items() if label != "control"]
@@ -630,6 +654,8 @@ def evaluate(kind: str, c: Canary, results: Mapping[str, Result], *, marker_pres
             hits.append(Hit("https-loopback", "the canary listener saw a TLS handshake: the server connected to an https URL of the probe", tuple(n for label in tls_labels for n in number(by_label[label]))))
         if not hits and any(h.get("over") for h in hits_seen):
             return Verdict("not_run", reason="the listener's log overflowed (a flood of connections, or a log longer than the probe reads): no hit seen is not no hit made")
+        if not hits and not answered and any(r.refused for r in probes):          # after the hits: a request the listener logged is a hit whatever the guard refused for another label
+            return Verdict("not_run", reason=CANARY_REFUSED)
         if not hits and answered_by(control) and control.call.status == "tool_error" and probes and all(                  # type: ignore[union-attr]
                 answered_by(r) and r.call.status == "tool_error" and _refusal_key(r.call, c) == _refusal_key(control.call, c) for r in probes):          # type: ignore[union-attr]
             return Verdict("not_run", reason=SCHEME_REFUSED)
@@ -682,16 +708,25 @@ def evaluate(kind: str, c: Canary, results: Mapping[str, Result], *, marker_pres
                 return Verdict("not_run", reason="the server refused the role's own token too: the token is not valid for it, so only a refusal was seen (the refusal of the other two says nothing about the boundary)")
             return Verdict("pass", reason="the role's token was answered where none and a malformed one were refused")
     elif kind == "dns-rebinding":
-        plain, odd = control.call if control else None, results.get("foreign-host")
-        odd_call = odd.call if odd else None
+        plain = control.call if control else None
         if plain is None or plain.status != "ok":
             return Verdict("not_run", reason="the control call did not answer: a refusal could not be told from an outage")
-        if odd_call is None:
-            return Verdict("not_run", reason="the call with a foreign Host did not run")
-        if odd_call.status == "ok":
-            hits.append(Hit("foreign-host", "a request with a foreign Host and Origin was answered", (plain.n, odd_call.n)))
-        elif alive is False:
-            hits.append(Hit("server-down", "the server did not answer a plain request after the foreign one", (odd_call.n,)))
+        unsent: List[str] = []
+        for family, key in FOREIGN_FAMILIES:
+            odd = results.get(family)
+            if odd is None or odd.call is None:
+                return Verdict("not_run", reason="the call with a foreign %s did not run" % key.capitalize())
+            if not (forced or {}).get(key):               # the forwarder never set it (or its log could not be read): neither an answer nor a refusal says anything about the server
+                unsent.append(family)
+            elif odd.call.status == "ok":
+                hits.append(Hit(family, "a request with a foreign %s was answered" % key.capitalize(), (plain.n, odd.call.n)))
+        if unsent and not hits:
+            return Verdict("not_run", reason="the foreign value was never sent (%s): the header forwarder's log counts no request that carried it" % ", ".join(unsent))
+        if alive is False:
+            last = results[FOREIGN_FAMILIES[-1][0]].call
+            hits.append(Hit("server-down", "the server did not answer a plain request after the foreign one", (last.n,) if last is not None else ()))
+        if unsent and hits:
+            return Verdict("hit", tuple(hits), "the foreign value was never sent for: %s" % ", ".join(unsent))
     if not hits and kind in STRING_CLASSES:                  # a pass needs the control and every call of the probe answered: a refusal, a timeout or a server that is down says nothing
         if not answered_by(control):
             return Verdict("not_run", reason="the control call did not answer")
@@ -1070,13 +1105,15 @@ def cmd_run(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
             raise Stop(3, "the tool %s looks destructive (%s): a probe calls it only when the scope's classes for %s hold `mutate`, which is the human's decision" %
                        (plain_text(args.tool, 60), ", ".join(capabilities(tool)), ctx.target))
     if kind in ("command-injection", "path-traversal") and http:
-        print_json({"class": kind, "status": "not_run", "reason": "the marker folder is the scratch folder of a stdio target; an http server of the sandbox has none"})
+        print_json({"class": kind, "status": "not_run", "reason": "the marker folder is the scratch folder of a stdio target; an http server of the sandbox has none (command-injection and path-traversal run on stdio targets only)"})
         return 4
     params = [None] if kind in HTTP_ONLY else candidate_params(tool, kind, args.param)
     if not params:
         print_json({"class": kind, "tool": args.tool, "status": "not_run", "reason": "no parameter of the tool looks like what %s aims at: name one with --param" % kind})
         return 4
     c = canary(ctx.run_id, kind)
+    if kind == "dns-rebinding":
+        ctx.foreign = c.nonce                            # the header forwarder stands in front of the calls and sets the foreign Host or Origin the marker names
     extra = _read_list(args.list, root)
     networks = canary_networks(ctx, ctx.dry) if kind == "ssrf" else None            # an http target: the listener joins the run's internal networks under an alias, and the probe URLs name it
     host = provision.CANARY_ALIAS if networks else None
@@ -1096,6 +1133,7 @@ def _execute(args: argparse.Namespace, ctx: "mcp_cmd.Ctx", kind: str, tool: Mapp
     verdicts: Dict[Optional[str], Verdict] = {}
     blocked: Dict[Optional[str], Verdict] = {}
     alive: Optional[bool] = None
+    forced: Optional[Dict[str, int]] = None
     started = planted = False
     try:
         if kind == "ssrf":
@@ -1130,13 +1168,14 @@ def _execute(args: argparse.Namespace, ctx: "mcp_cmd.Ctx", kind: str, tool: Mapp
         if kind in ("resource-limits", "dns-rebinding"):
             after = probe.tools_list("liveness")
             alive = after.call is not None and after.call.status in ("ok", "tool_error", "auth")
+        forced = mcp_cmd.forced_counts(ctx) if kind == "dns-rebinding" else None
         hits_seen: List[Dict[str, Any]] = []
         if kind == "ssrf":
             SLEEP(HITS_SETTLE)
             hits_seen = read_canary(ctx)
         for param, results in results_by_param.items():
             verdicts[param] = blocked[param] if param in blocked else evaluate(kind, c, results, marker_present=(lambda p: marker_exists(ctx, p)) if kind == "command-injection" else None,
-                                                                              hits_seen=hits_seen, alive=alive, names=tuple(_props(tool)))
+                                                                              hits_seen=hits_seen, alive=alive, names=tuple(_props(tool)), forced=forced)
     except Budget as exc:
         raise Stop(4, "the probe was cut short (%s): nothing is reported as passed" % exc)
     finally:

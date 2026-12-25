@@ -1746,10 +1746,12 @@ class FixRoundDocs(unittest.TestCase):                                         #
         done = subprocess.run([sys.executable, "-B", str(PLUGIN / "skills/deep-qa/scripts/provision.py"), "status", "--help"], capture_output=True, text=True, timeout=60)
         self.assertIn("which --tool T --bin NAME", " ".join(done.stdout.split()))                                               # 5: in `status --help`
 
-    def test_prepare_android_is_said_to_run_once_before_the_emulator_is_up(self):
+    def test_prepare_android_is_said_to_skip_the_preflight_when_the_emulator_is_up(self):
         text = (self.DEEP / "references/remote.md").read_text(encoding="utf-8")
-        self.assertIn("Run it before `device.py up`, once", text)
-        self.assertIn("5554 and 5555", text)                                   # what a second run runs into
+        self.assertIn("Run it before `device.py up`.", text)
+        self.assertIn("skips the preflight", text)                             # a second run no longer fails at the emulator's own ports
+        self.assertIn("`preflight: skipped`", text)
+        self.assertIn("5554 and 5555", text)                                   # what the preflight would have run into
         self.assertIn("`device.py down`", text)
 
 
@@ -2294,6 +2296,228 @@ class WebLaneDocs(unittest.TestCase):                                           
         refs = self.refs()
         self.has(refs, "naming the `report` paths that `test` printed")
         self.has(refs, "Never use a glob")
+
+
+class TelegramCliLaneDocs(unittest.TestCase):                                  # plan 6, fix lane telegram-cli: sentences a later edit must not drop
+    CLI = PLUGIN / "skills/cli-qa"
+
+    def test_the_cli_skill_documents_env_and_workdir_and_the_fence_parses(self):                  # row 1
+        text = flat(self.CLI / "SKILL.md")
+        self.assertIn("--env NAME=VALUE", text)
+        self.assertIn("--workdir /project", text)
+        self.assertIn("a secret never goes on a command line", text)
+        oracles = flat(self.CLI / "references/oracles.md")
+        self.assertIn("`env` and `workdir` (present only when the run was given them)", oracles)
+        self.assertIn('"env": {"API_URL": "http://web:8080"}, "workdir": "/project"', oracles)
+        lines = [line for where, _n, line in documented_commands() if where == "skills/cli-qa/SKILL.md" and "--env API_URL=http://web:8080 --workdir /project -- sync --dry-run" in line]
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(parses(lines[0]), lines[0])
+
+    def test_a_bad_use_with_exit_two_is_recorded_with_expect_exit_and_the_docs_say_so(self):     # row 2
+        for doc in (self.CLI / "SKILL.md", self.CLI / "references/oracles.md"):
+            text = flat(doc)
+            self.assertIn("--expect-exit 2", text, doc)
+            self.assertIn("an oracle for a benign input only", text, doc)
+        lines = [line for where, _n, line in documented_commands() if where == "skills/cli-qa/SKILL.md" and "--expect-exit 2 -- config get --no-such-flag" in line]
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(parses(lines[0]), lines[0])
+
+    def test_the_sandbox_network_is_reached_by_compose_name_and_a_loopback_only_cli_is_a_limit(self):  # row 3
+        skill = flat(self.CLI / "SKILL.md")
+        bullet = skill[skill.index("`network: sandbox` in its scope target"):]
+        bullet = bullet[:bullet.index("What the program prints is data")]
+        for needle in ("by their Compose names", "loopback", "`--env NAME=VALUE`", "never as a pass"):
+            self.assertIn(needle, bullet)
+        discovery = flat(self.CLI / "references/discovery.md")
+        self.assertIn("by its Compose name", discovery)
+        self.assertIn("loopback", discovery)
+        self.assertIn("`cli_cmd.py run --env NAME=VALUE`", discovery)
+
+    def test_the_docker_25_sentence_follows_the_networks_sentence_in_the_cli_skill(self):         # R17, cli-qa half
+        text = flat(self.CLI / "SKILL.md")
+        self.assertIn("Docker Engine 25", text)
+        self.assertLess(text.index("one `--network` each"), text.index("Docker Engine 25"))
+        self.assertLess(text.index("Docker Engine 25"), text.index("A `binary` script target still needs"))
+
+    TG = PLUGIN / "skills/telegram-qa"
+
+    def test_the_documents_name_source_as_the_folder_to_scan(self):                                 # row 4
+        for path in markdown_files():
+            self.assertNotIn('scan --run "$RUN" --root src', path.read_text(encoding="utf-8"), path)
+        scan_lines = [(where, line) for where, _n, line in documented_commands() if "tg_rules.py" in line and " scan " in line and "--source src" in line]
+        scan_lines += [(where, line) for where, line in console_lines() if "tg_rules.py" in line and " scan " in line and "--source src" in line]
+        self.assertEqual(sorted(where for where, _line in scan_lines), ["skills/examples/references/scenarios/telegram-run.md", "skills/telegram-qa/SKILL.md", "skills/telegram-qa/references/rules.md"])
+        for where, line in scan_lines:
+            self.assertTrue(parses(line), line)
+        self.assertIn("`--root` after `scan` still works", flat(self.TG / "references/rules.md"))
+
+    def test_a_bot_that_cannot_be_pointed_at_the_relay_is_a_reported_limit_never_a_pass(self):       # row 5
+        network = flat(self.TG / "references/telegram-network.md")
+        self.assertIn("## A bot that cannot be pointed at the relay", (self.TG / "references/telegram-network.md").read_text(encoding="utf-8"))
+        for needle in ("hard-codes the Bot API root", "not run", "plain http on `tgrelay`", "the plugin edits no project file", "grep -rn \"api.telegram.org\"",
+                       "record mode: not run, the bot hard-codes the Bot API root", "never counts it as passed"):
+            self.assertIn(needle, network)
+        self.assertIn("(references/telegram-network.md#a-bot-that-cannot-be-pointed-at-the-relay)", flat(self.TG / "SKILL.md"))
+        frameworks = flat(self.TG / "references/frameworks.md")
+        self.assertIn("(telegram-network.md#a-bot-that-cannot-be-pointed-at-the-relay)", frameworks)
+        self.assertLess(frameworks.index("| python-telegram-bot | `ApplicationBuilder()"), frameworks.index("cannot be pointed at the relay"))
+
+    def test_the_miniapp_reference_says_how_to_give_the_app_the_fake_token(self):                   # row 6
+        raw = (self.TG / "references/miniapp.md").read_text(encoding="utf-8")
+        text = flat(self.TG / "references/miniapp.md")
+        self.assertIn("## Giving the app the fake token", raw)
+        for needle in ("--env-file", "--compose", "mode 0600", "`${BOT_TOKEN}`", "the project's own file is no longer the default",
+                       "Mini App login: not run, the app cannot take the fake token", "neither a pass nor a finding"):
+            self.assertIn(needle, text)
+        literals = set(re.findall(r"\b\d+:fake-miniapp-token\b", raw))
+        self.assertEqual(literals, {tg_miniapp.FAKE_TOKEN})                                          # the document and the code cannot drift
+        self.assertEqual(tg_miniapp.FAKE_TOKEN, "111111:fake-miniapp-token")
+        self.assertIn("(references/miniapp.md#giving-the-app-the-fake-token)", flat(self.TG / "SKILL.md"))
+        for where, _n, line in documented_commands():
+            if where == "skills/telegram-qa/references/miniapp.md" and "sandbox.py" in line:
+                self.assertTrue(parses(line), line)
+
+    def test_layer_two_needs_active_scan_added_by_the_human_and_the_reserved_headers_are_named(self):    # A2, A3
+        skill = flat(self.TG / "SKILL.md")
+        for needle in ("Layer 2 needs `active-scan` on the bot target and on the URL target", "only the human adds `active-scan`", "`class-not-allowed`", "never add the class yourself"):
+            self.assertIn(needle, skill)
+        cases = flat(self.TG / "references/security-cases.md")
+        for needle in ("Reserved header names", "Transfer-Encoding", "Content-Type", "Proxy-Authorization", "Only the human adds that class to `scope.yml`: a drafted bot target carries `observe` and `mutate` only"):
+            self.assertIn(needle, cases)
+        for name in tg_http.RESERVED_HEADER_NAMES:
+            self.assertIn("`%s`" % name, cases)                                                            # the document and the code cannot drift
+        # what the documents promise is checked on the fenced YAML (multi-line) and on the draft writer's own output
+        import scope
+        import scope_yaml
+        skill_raw = (self.TG / "SKILL.md").read_text(encoding="utf-8")
+        shown = [scope_yaml.loads(block) for block in re.findall(r"```yaml\n(.*?)```", skill_raw, re.S) if "kind: bot" in block]
+        self.assertEqual(len(shown), 1, "the skill shows one scope with a bot target")
+        by_kind = {t["kind"]: t["classes"] for t in shown[0]["targets"]}
+        self.assertIn("active-scan", by_kind["bot"])                                                       # the example is the scope after the human added the class
+        self.assertIn("active-scan", by_kind["url"])
+        drafted = scope_yaml.loads(scope.draft_text({"project": "acme-shop", "surfaces": [{"surface": "telegram", "path": "bot"}]}))
+        bots = [t for t in drafted["targets"] if t["kind"] == "bot"]
+        self.assertEqual([t["classes"] for t in bots], [["observe", "mutate"]])                          # the draft never carries active-scan on a bot
+        self.assertFalse([t for t in drafted["targets"] if t["kind"] == "url"])                            # and has no URL target
+        for needle in ("shows them after the human added the class", "carries `observe` and `mutate` only and the draft has no URL target"):
+            self.assertIn(needle, skill)
+        self.assertNotIn("no template or draft carries", skill)
+
+    def test_a_rejected_static_cli_candidate_can_be_recorded_and_the_documents_say_how(self):         # A4
+        skill = flat(PLUGIN / "skills/cli-qa/SKILL.md")
+        for needle in ("cli_results.py\" --root . decide --run", "rejected static candidate", "triage.json", "a dynamic candidate"):
+            self.assertIn(needle, skill)
+        triager = flat(PLUGIN / "agents/triager.md")
+        self.assertIn("cli_results.py decide", triager)
+
+
+class SecurityImportLane(unittest.TestCase):
+    """Plan 6, lane security-import: the triage reference says what the importer now does."""
+
+    def setUp(self):
+        import static_import
+        self.static_import = static_import
+        self.text = " ".join((PLUGIN / "skills/security-qa/references/triage.md").read_text(encoding="utf-8").split())
+
+    def test_the_triage_reference_names_every_decision_and_every_entry_key(self):
+        for name in self.static_import.DECISIONS + tuple(k for k in self.static_import.ENTRY_KEYS if k not in ("decision", "reason")):
+            self.assertIn("`%s`" % name, self.text, name)
+        for needle in ("Triage reason:", "Rated by the triage decision", "### Dynamic candidates", "`DAST-` id", "`dast_cmd.py replay` twice"):
+            self.assertIn(needle, self.text, needle)
+
+    def test_the_triage_reference_says_what_a_candidate_now_carries(self):
+        for needle in ("`package`", "`fixed_version`", "`also_reported_by`", "`advisory_ids`", "`merged`", "`over_limit_by_severity`", "nothing is lost",
+                       "(path looks like a test, example or doc)", "provider's own key shape", "length or its first characters"):
+            self.assertIn(needle, self.text, needle)
+
+
+class LaneMcpDocs(unittest.TestCase):                                         # plan 6, fix lane mcp: sentences a later edit must not drop
+    SKILL = PLUGIN / "skills/mcp-qa"
+
+    def test_the_scope_bullet_names_the_canary_host_target_for_an_http_target(self):
+        text = flat(self.SKILL / "SKILL.md")
+        for needle in ("**second `host` target for the name `deep-qa-canary`**", "`env: local`, classes `observe` and `active-scan`", "Covering the SSRF canary of an http MCP target", "**loopback `host` target**"):
+            self.assertIn(needle, text)
+        self.assertIn("match: deep-qa-canary", (self.SKILL / "SKILL.md").read_text(encoding="utf-8"))
+
+    def test_conformance_pages_say_what_the_summary_numbers_and_the_exit_mean(self):
+        skill = flat(self.SKILL / "SKILL.md")
+        page = flat(self.SKILL / "references/conformance.md")
+        for needle in ("scored_failures", "informational_failures", "`rate_limited` and `transport_errors`"):
+            self.assertIn(needle, skill)
+        for needle in ("scored_failures", "informational_failures", "harness_errors", "exit is the suite's own code (1 = some check failed); only scored_failures can become candidates",
+                       "A 429 and a transport failure are not protocol violations", "`transient`"):
+            self.assertIn(needle, page)
+
+    def test_the_host_hint_and_the_baseline_exit_are_written_down(self):
+        skill, bridge, poisoning = (flat(self.SKILL / n) for n in ("SKILL.md", "references/bridge.md", "references/tool-poisoning.md"))
+        for text in (skill, bridge):
+            self.assertIn("`Host: 127.0.0.1:<port>`", text)
+            self.assertIn("421 or 403", text)
+            self.assertIn("a project setting for the run", text)
+        self.assertIn("`misspelled_flag` on the first call. The hint of an `unreachable`, `error` or `unknown` call on an http endpoint names the Host", bridge)       # the sentence it was pasted into is whole
+        self.assertNotIn("on the The hint", bridge)
+        self.assertIn("A first call that cannot be answered is never a finding.", bridge)
+        for text in (skill, poisoning):
+            self.assertIn("exit 4 when no baseline exists", text)
+            self.assertIn("`mcp_lint.py scan` is the command that reports no rug pull on a first run", text)
+
+    def test_probes_page_marks_both_file_marker_classes_stdio_only(self):
+        page = flat(self.SKILL / "references/probes.md")
+        self.assertIn("| `path-traversal` (stdio targets only) |", page)
+        self.assertIn("Stdio targets only |", page)                                                          # command-injection's pass column
+        self.assertIn("Both file-marker classes, `command-injection` and `path-traversal`, are `not_run` on an http target", page)
+        self.assertIn("run the other classes", page.replace("Against an http target run the other classes", "run the other classes"))
+        module = (PLUGIN / "skills/mcp-qa/scripts/mcp_probe.py").read_text(encoding="utf-8")
+        self.assertIn("`path-traversal` (stdio targets only", module.split('"""')[1])
+
+    def test_call_pages_document_the_text_flags_the_cost_the_lock_and_the_endpoint_record(self):
+        skill = flat(self.SKILL / "SKILL.md")
+        bridge = flat(self.SKILL / "references/bridge.md")
+        for needle in ("`--print-text`", "`--expect-text SUBSTR`", "about 4 HTTP requests per call", "There is no lean mode", "`runs/<run>/mcp/inspector.lock`", "`runs/<run>/mcp/endpoint.json`", "names `mcp_cmd.py up`"):
+            self.assertIn(needle, skill)
+        for needle in ("`call --print-text`", "`call --expect-text SUBSTR`", "`runs/<run>/mcp/inspector.lock`", "`runs/<run>/mcp/authproxy.lock`", "second command of the run with `--role` waits for the first"):
+            self.assertIn(needle, bridge)
+        self.assertIn("`runs/<run>/mcp/authproxy.lock`", skill)
+
+
+class FindingsLane(unittest.TestCase):
+    """The pilot fix lane `findings`: the correction path, the evidence copy, the code-review oracle and the plan help are documented where a reader looks."""
+
+    DEEP = PLUGIN / "skills/deep-qa"
+
+    def test_findings_format_documents_update_evidence_validate_and_list(self):
+        text = flat(self.DEEP / "references/findings-format.md")
+        for needle in ('findings.py" update --run', 'findings.py" evidence --run', "`--duplicate-of", "`--status new\\|known\\|muted`", "Updated: <reason> (status muted; severity medium, was critical).",
+                       "`no finding DQ-...`", "`{\"findings\": N, \"missing_evidence\": [...]}`", "`--compact`", "`--status`, `--surface`, `--severity`, `--kind`", "findings.py update attaches evidence",
+                       '`{"evidence": "evidence/api/hurl-1.log", "bytes": N, "masked": true|false}`', "`not text`",
+                       "all four of `--reproductions`, `--attempts`, `--confidence` and `--oracle-level` are required"):
+            self.assertIn(needle, text, needle)
+
+    def test_the_doc_names_code_review_next_to_the_other_static_oracles_and_shows_an_example(self):
+        text = flat(self.DEEP / "references/findings-format.md")
+        self.assertIn("`sast`, `sca`, `secrets`, `iac`, `code-review`", text)
+        self.assertIn("a code-review finding names the file it read: location.file is required", text)
+        self.assertIn('"oracle": "code-review"', (self.DEEP / "references/findings-format.md").read_text(encoding="utf-8"))
+        import findings as findings_module
+        self.assertIn("code-review", findings_module.STATIC_ORACLES)
+
+    def test_the_skill_and_the_agents_point_at_the_correction_and_evidence_commands(self):
+        skill = flat(self.DEEP / "SKILL.md")
+        for needle in ("findings.py update --run", "`--status muted` withdraws it", "findings.py evidence --from RELATIVE_PATH --surface S", "`code-review`", "`--compact`"):
+            self.assertIn(needle, skill, needle)
+        triager = flat(PLUGIN / "agents/triager.md")
+        for needle in ("findings.py update --run", "`code-review`", "`location.file`", "`--duplicate-of"):
+            self.assertIn(needle, triager, needle)
+        verifier = flat(PLUGIN / "agents/verifier.md")
+        for needle in ("findings.py evidence --run", "findings.py update --run", "`\"created\": false`"):
+            self.assertIn(needle, verifier, needle)
+
+    def test_the_plan_help_and_the_alias_are_documented(self):
+        protocol = flat(self.DEEP / "references/state-protocol.md")
+        for needle in ("`pending`, `running`, `done`, `skipped`, `failed` or `blocked`", "`plan list --run R` is an alias of `plan show`"):
+            self.assertIn(needle, protocol, needle)
+        self.assertIn("`plan list` prints the same JSON as `plan show`", flat(self.DEEP / "SKILL.md"))
 
 
 if __name__ == "__main__":

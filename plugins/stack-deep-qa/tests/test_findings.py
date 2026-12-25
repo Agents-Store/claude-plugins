@@ -87,11 +87,12 @@ class Rules(unittest.TestCase):
         with self.assertRaisesRegex(FindingError, "no exploit, no report"):
             normalize({k: v for k, v in SEC.items() if k != "evidence"})
         for oracle in sorted(STATIC_ORACLES):
-            normalize({**SEC, "oracle": oracle, "evidence": []})
+            normalize({**SEC, "oracle": oracle, "evidence": [], "location": {**SEC["location"], "file": "app/search.py"}})        # code-review also names its file
 
     def test_a_name_list_oracle_needs_no_evidence_and_the_message_names_the_oracle_otherwise(self):       # gap 25
         for oracle in sorted(STATIC_ORACLES):
-            self.assertEqual(normalize({**SEC, "oracle": oracle, "evidence": []})["oracle"], oracle)
+            named = {**SEC, "oracle": oracle, "evidence": [], "location": {**SEC["location"], "file": "app/search.py"}}      # code-review also names its file
+            self.assertEqual(normalize(named)["oracle"], oracle)
         for surface, folder in (("security", "evidence/security/ or evidence/dast/"), ("api", "evidence/api/")):
             with self.assertRaises(FindingError) as raised:
                 normalize({**SEC, "surface": surface, "oracle": "policy-check", "evidence": []})
@@ -308,7 +309,7 @@ class Masking(unittest.TestCase):                                               
         self.assertNotIn(PLANTED, (run / "findings.jsonl").read_text())
         self.assertNotIn(PLANTED, (run / "ledger.jsonl").read_text())
         v = fp(root, "validate", "--run", rid)
-        self.assertEqual((v.returncode, json.loads(v.stdout)), (0, {"findings": 1}))
+        self.assertEqual((v.returncode, json.loads(v.stdout)["findings"]), (0, 1))
         self.assertEqual(load(run)[0], f)
         self.assertNotIn(PLANTED, json.dumps(load(run)))
         r = fp(root, "add", "--run", rid, "--json", json.dumps(raw))
@@ -433,7 +434,7 @@ class FixedPoint(unittest.TestCase):                                            
         add(root / ".deep-qa" / "runs" / rid, {**BUG, "actual": "GET /x?token=#}", "location": {
             "uri": "https://staging.example.test/x?token=#}"}})
         v = fp(root, "validate", "--run", rid)
-        self.assertEqual((v.returncode, json.loads(v.stdout)), (0, {"findings": 1}))
+        self.assertEqual((v.returncode, json.loads(v.stdout)["findings"]), (0, 1))
 
 
 class WrappedHeaders(unittest.TestCase):                                              # R73 A
@@ -643,7 +644,7 @@ class Cli(unittest.TestCase):
         again = json.loads(fp(self.root, "add", "--run", self.rid, "--json", json.dumps(BUG)).stdout)
         self.assertFalse(again["created"])
         v = fp(self.root, "validate", "--run", self.rid)
-        self.assertEqual((v.returncode, json.loads(v.stdout)), (0, {"findings": 1}))
+        self.assertEqual((v.returncode, json.loads(v.stdout)["findings"]), (0, 1))
         with open(str(self.run / "findings.jsonl"), "a") as f:
             f.write("{broken\n")
         v = fp(self.root, "validate", "--run", self.rid)
@@ -652,7 +653,7 @@ class Cli(unittest.TestCase):
 
     def test_validate_without_a_file_is_zero_findings(self):
         v = fp(self.root, "validate", "--run", self.rid)
-        self.assertEqual((v.returncode, json.loads(v.stdout)), (0, {"findings": 0}))
+        self.assertEqual((v.returncode, json.loads(v.stdout)), (0, {"findings": 0, "missing_evidence": []}))
 
     def test_add_from_a_file(self):
         path = self.root / "f.json"
@@ -713,7 +714,7 @@ class PlanFiveRegistry(unittest.TestCase):                                      
         self.assertTrue(problems({**BUG, "env": {"spec_revision": 2.5}}))
 
     def test_the_static_oracles_are_exactly_the_listed_names(self):                            # PF-14: rug-pull and excessive-permissions need no execution evidence
-        self.assertEqual(STATIC_ORACLES, {"sast", "sca", "secrets", "iac", "description-lint", "flag-drift", "excessive-permissions", "rug-pull",
+        self.assertEqual(STATIC_ORACLES, {"code-review", "sast", "sca", "secrets", "iac", "description-lint", "flag-drift", "excessive-permissions", "rug-pull",
                                           "tg-rule-webhook-secret", "tg-rule-initdata", "tg-rule-auth-date", "tg-rule-parse-mode", "tg-rule-callback-owner",
                                           "tg-rule-callback-length", "tg-rule-token"})
         for oracle in ("rug-pull", "excessive-permissions", "tg-rule-token", "flag-drift"):
@@ -755,6 +756,14 @@ class FromCandidateAttempts(unittest.TestCase):
                 with self.assertRaises(FindingError):
                     findings_module.from_candidate(CANDIDATE, confidence="high", oracle_level=1,
                                                    reproductions=reproductions, attempts=attempts)
+
+
+class RateNamesWhoRated(unittest.TestCase):
+    def test_rate_names_who_rated(self):
+        raw = findings_module.rate({"severity": "high", "steps": ["Open it."]}, severity="low", by="the triage decision")
+        self.assertEqual(raw["steps"], ["Open it.", "Rated by the triage decision: severity low, was high."])
+        raw = findings_module.rate({"severity": "high"}, severity="low")                             # the default stays the verifier
+        self.assertEqual(raw["steps"], ["Rated by the verifier: severity low, was high."])
 
 
 class CandidateSource(unittest.TestCase):
@@ -982,6 +991,486 @@ class CandidateSource(unittest.TestCase):
         r = fp(self.root, "add", "--run", self.rid, "--json", json.dumps(web))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.stored()[0]["reproductions"], {"passed": 3, "attempts": 3})
+
+
+class _CliCase(unittest.TestCase):
+    """A project with one run and helpers shared by the command tests below."""
+
+    def setUp(self):
+        self.root = make_project(self, {})
+        self.rid = new_run(self.root, "quick")
+        self.run = self.root / ".deep-qa" / "runs" / self.rid
+        self.store = self.run / "findings.jsonl"
+
+    def add(self, raw):
+        r = fp(self.root, "add", "--run", self.rid, "--json", json.dumps(raw))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)["id"]
+
+    def stored(self):
+        return [json.loads(line) for line in self.store.read_text(encoding="utf-8").splitlines()]
+
+    def raw_lines(self):
+        return self.store.read_bytes().split(b"\n")
+
+    def update(self, *args):
+        return fp(self.root, "update", "--run", self.rid, *args)
+
+    def evidence_file(self, rel, text="demo log\n"):
+        path = self.run / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        return path
+
+
+class UpdateCommand(_CliCase):
+    def test_update_mutes_a_stored_finding_and_keeps_the_other_lines(self):
+        first, second = self.add(BUG), self.add(SEC)
+        before = self.raw_lines()
+        r = self.update("--id", first, "--status", "muted", "--reason", "Not a defect: the demo cart is meant to be empty")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = json.loads(r.stdout)
+        self.assertEqual((out["id"], out["updated"], out["changes"]), (first, True, ["status"]))
+        muted = json.loads(fp(self.root, "list", "--run", self.rid, "--status", "muted").stdout)
+        self.assertEqual([f["id"] for f in muted], [first])
+        self.assertEqual(muted[0]["fingerprint"], normalize(BUG)["fingerprint"])
+        self.assertTrue(muted[0]["steps"][-1].startswith("Updated:"), muted[0]["steps"])
+        self.assertIn("status muted", muted[0]["steps"][-1])
+        after = self.raw_lines()
+        self.assertEqual(after[1], before[1])                                  # the other line, byte for byte
+        self.assertFalse(is_confirmed(muted[0]))
+        self.assertEqual(second, normalize(SEC)["id"])
+
+    def test_update_re_rates_and_recomputes_the_dedup_key(self):
+        sid = self.add(SEC)
+        old = self.stored()[0]
+        r = self.update("--id", sid, "--kind", "observation", "--severity", "low", "--reason", "Only reflected into a comment")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        (found,) = self.stored()
+        expected = normalize({**SEC, "kind": "observation", "severity": "low"})
+        self.assertEqual((found["id"], found["fingerprint"]), (old["id"], old["fingerprint"]))
+        self.assertEqual((found["kind"], found["severity"]), ("observation", "low"))
+        self.assertEqual(found["dedup_key"], expected["dedup_key"])
+        self.assertNotEqual(found["dedup_key"], old["dedup_key"])
+        self.assertEqual(found["steps"][-1], "Updated: Only reflected into a comment (severity low, was high; kind observation, was security).")
+        self.assertEqual(json.loads(r.stdout)["changes"], ["severity", "kind"])
+
+    def test_update_attaches_evidence_and_reproductions(self):
+        static = {**SEC, "oracle": "sast", "evidence": [], "reproductions": {"passed": 1, "attempts": 1},
+                  "location": {"file": "app/search.py", "line": 7}}
+        sid = self.add(static)
+        self.evidence_file("evidence/api/demo.log")
+        r = self.update("--id", sid, "--evidence", "evidence/api/demo.log", "--reproductions", "2", "--attempts", "2",
+                        "--step", "Replayed live against the demo stack", "--reason", "A live replay confirmed the static lead")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        (found,) = self.stored()
+        self.assertEqual(found["evidence"], ["evidence/api/demo.log"])
+        self.assertEqual(found["reproductions"], {"passed": 2, "attempts": 2})
+        self.assertEqual(found["steps"][-2], "Replayed live against the demo stack")
+        self.assertTrue(found["steps"][-1].startswith("Updated: A live replay"))
+        self.assertEqual(json.loads(r.stdout)["changes"], ["evidence", "reproductions", "steps"])
+
+    def test_update_refusals_exit_2_and_change_nothing(self):
+        sid = self.add(SEC)
+        self.evidence_file("evidence/api/plain.log")
+        (self.run / "outside.log").write_text("x", encoding="utf-8")
+        (self.run / "evidence" / "api" / "link.log").symlink_to(self.run / "outside.log")
+        before = self.store.read_bytes()
+        why = ["--reason", "demo reason"]
+        cases = {
+            "unknown id": ["--id", "DQ-00000000", "--status", "muted"] + why,
+            "no change option": ["--id", sid] + why,
+            "missing evidence file": ["--id", sid, "--evidence", "evidence/api/missing.log"] + why,
+            "evidence is a link": ["--id", sid, "--evidence", "evidence/api/link.log"] + why,
+            "evidence outside evidence/": ["--id", sid, "--evidence", "outside.log"] + why,
+            "evidence climbs out": ["--id", sid, "--evidence", "evidence/../outside.log"] + why,
+            "unknown severity": ["--id", sid, "--severity", "urgent"] + why,
+            "unknown kind": ["--id", sid, "--kind", "feature"] + why,
+            "unknown status": ["--id", sid, "--status", "open"] + why,
+            "reproductions without attempts": ["--id", sid, "--reproductions", "2"] + why,
+            "attempts without reproductions": ["--id", sid, "--attempts", "2"] + why,
+            "more passes than attempts": ["--id", sid, "--reproductions", "3", "--attempts", "2"] + why,
+            "no reason": ["--id", sid, "--status", "muted"],
+            "empty reason": ["--id", sid, "--status", "muted", "--reason", ""],
+            "reason too long": ["--id", sid, "--status", "muted", "--reason", "x" * 501],
+            "control character in the reason": ["--id", sid, "--status", "muted", "--reason", "a\nb"],
+            "malformed id": ["--id", "../x", "--status", "muted"] + why,
+        }
+        for name, args in cases.items():
+            with self.subTest(name):
+                r = self.update(*args)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertEqual(self.store.read_bytes(), before)
+        r = self.update("--id", "DQ-00000000", "--status", "muted", *why)
+        self.assertIn("no finding DQ-00000000", r.stderr)
+
+    def test_update_that_breaks_a_rule_of_normalize_is_exit_5_and_changes_nothing(self):
+        sid = self.add({**SEC, "kind": "observation", "evidence": []})                 # a dynamic oracle, no evidence file
+        before = self.store.read_bytes()
+        r = self.update("--id", sid, "--kind", "security", "--reason", "demo")
+        self.assertEqual(r.returncode, 5, r.stderr)
+        self.assertIn("no exploit, no report", r.stderr)
+        self.assertEqual(self.store.read_bytes(), before)
+
+    def test_update_keeps_a_line_that_does_not_parse(self):
+        first = self.add(BUG)
+        with open(str(self.store), "ab") as f:
+            f.write(b"{not json\n")
+        r = self.update("--id", first, "--severity", "low", "--reason", "demo")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        lines = self.raw_lines()
+        self.assertEqual(lines[1], b"{not json")
+        self.assertEqual(json.loads(lines[0])["severity"], "low")
+
+    def test_update_masks_a_secret_in_the_reason(self):
+        sid = self.add(BUG)
+        r = self.update("--id", sid, "--status", "known", "--reason", "seen with Authorization: Bearer demo-token-abcdef123456")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        text = self.store.read_text(encoding="utf-8")
+        self.assertNotIn("demo-token-abcdef123456", text)
+        self.assertIn("***", self.stored()[0]["steps"][-1])
+
+    def test_update_logs_a_note_entry(self):
+        sid = self.add(BUG)
+        self.assertEqual(self.update("--id", sid, "--status", "muted", "--reason", "demo").returncode, 0)
+        notes = [e for e in ledger.read(self.run / "ledger.jsonl") if e["event"] == "note"]
+        self.assertEqual(len(notes), 1)
+        self.assertEqual(notes[0]["detail"], {"event": "finding.updated", "id": sid, "changes": ["status"]})
+        self.assertTrue(ledger.verify(self.run / "ledger.jsonl").ok)
+
+    def test_a_guard_failure_after_the_write_is_exit_5_and_the_change_stays(self):
+        sid = self.add(BUG)
+        failed = subprocess.CompletedProcess([], 5, "", "cannot write the ledger")
+        with mock.patch.object(subprocess, "run", return_value=failed):
+            r = self.update("--id", sid, "--status", "muted", "--reason", "demo")
+        self.assertEqual(r.returncode, 5)
+        self.assertEqual(self.stored()[0]["status"], "muted")
+
+    def test_add_of_a_known_finding_prints_the_update_hint(self):
+        sid = self.add(BUG)
+        r = fp(self.root, "add", "--run", self.rid, "--json", json.dumps(BUG))
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(json.loads(r.stdout), {"id": sid, "created": False})
+        self.assertIn("findings.py update", r.stderr)
+        self.assertIn("%s is already stored" % sid, r.stderr)
+        fresh = fp(self.root, "add", "--run", self.rid, "--json", json.dumps(SEC))
+        self.assertEqual(fresh.stderr, "")
+
+    def test_the_command_runs_as_a_process(self):
+        sid = self.add(BUG)
+        r = fp_process(self.root, "update", "--run", self.rid, "--id", sid, "--status", "muted", "--reason", "demo")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.stored()[0]["status"], "muted")
+
+    def test_duplicate_of_mutes_one_and_notes_the_other(self):
+        review = self.add({**SEC, "surface": "api", "oracle": "sast", "evidence": [], "route": "app/search.py",
+                           "reproductions": {"passed": 1, "attempts": 1}, "location": {"file": "app/search.py", "line": 7}})
+        live = self.add(SEC)
+        r = self.update("--id", review, "--duplicate-of", live, "--reason", "Same weakness as the live finding")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        by_id = {f["id"]: f for f in self.stored()}
+        self.assertEqual(by_id[review]["status"], "muted")
+        self.assertIn("Duplicate of %s." % live, by_id[review]["steps"])
+        self.assertTrue(by_id[review]["steps"][-1].startswith("Updated:"))
+        self.assertEqual(by_id[live]["status"], "new")
+        self.assertEqual(by_id[live]["steps"], ["Also found as %s (api, sast)." % review])
+        self.assertEqual(by_id[live]["evidence"], SEC["evidence"])
+        confirmed = [f for f in self.stored() if is_confirmed(f)]
+        self.assertEqual([f["id"] for f in confirmed], [live])
+        notes = [e for e in ledger.read(self.run / "ledger.jsonl") if e["event"] == "note"]
+        self.assertEqual({e["detail"]["id"] for e in notes}, {review, live})
+
+    def test_duplicate_of_attaches_the_given_evidence_to_the_target(self):
+        review = self.add({**SEC, "surface": "api", "oracle": "sast", "evidence": [], "route": "app/search.py",
+                           "reproductions": {"passed": 1, "attempts": 1}, "location": {"file": "app/search.py", "line": 7}})
+        live = self.add({**SEC, "evidence": ["evidence/xss-request.txt"]})
+        self.evidence_file("evidence/api/replay.log")
+        r = self.update("--id", review, "--duplicate-of", live, "--evidence", "evidence/api/replay.log", "--reason", "demo")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        by_id = {f["id"]: f for f in self.stored()}
+        self.assertEqual(by_id[live]["evidence"], ["evidence/xss-request.txt", "evidence/api/replay.log"])
+        self.assertEqual(by_id[review]["evidence"], [])
+
+    def test_duplicate_of_refuses_itself_a_muted_target_and_an_unknown_id(self):
+        a, b = self.add(BUG), self.add(SEC)
+        self.assertEqual(self.update("--id", b, "--status", "muted", "--reason", "demo").returncode, 0)
+        before = self.store.read_bytes()
+        cases = {
+            "itself": ["--id", a, "--duplicate-of", a],
+            "a muted target": ["--id", a, "--duplicate-of", b],
+            "an unknown target": ["--id", a, "--duplicate-of", "DQ-00000000"],
+            "an unknown id": ["--id", "DQ-00000000", "--duplicate-of", a],
+            "a status as well": ["--id", a, "--duplicate-of", b, "--status", "known"],
+            "a malformed target": ["--id", a, "--duplicate-of", "../x"],
+        }
+        for name, args in cases.items():
+            with self.subTest(name):
+                r = self.update(*args, "--reason", "demo")
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertEqual(self.store.read_bytes(), before)
+
+    def test_report_lists_the_weakness_once_after_duplicate_of(self):
+        review = self.add({**SEC, "surface": "api", "oracle": "sast", "evidence": [], "route": "app/search.py",
+                           "reproductions": {"passed": 1, "attempts": 1}, "location": {"file": "app/search.py", "line": 7}})
+        live = self.add(SEC)
+        import report as report_module
+        built = run_main(report_module, "--root", str(self.root), "build", "--run", self.rid, cwd=self.root)
+        self.assertEqual(built.returncode, 0, built.stderr)
+        text = (self.run / "report.md").read_text(encoding="utf-8")
+        self.assertIn(review, text)
+        self.assertIn(live, text)
+        self.assertEqual(self.update("--id", review, "--duplicate-of", live, "--reason", "demo").returncode, 0)
+        built = run_main(report_module, "--root", str(self.root), "build", "--run", self.rid, cwd=self.root)
+        self.assertEqual(built.returncode, 0, built.stderr)
+        text = (self.run / "report.md").read_text(encoding="utf-8")
+        self.assertNotIn(review, text)
+        self.assertIn(live, text)
+
+
+class EvidenceCommand(_CliCase):
+    LOG = "GET /orders\nAuthorization: Bearer demo-token-abcdef123456\nstatus 200\n"
+
+    def source(self, rel="api/hurl/1/log.txt", text=None):
+        return self.evidence_file(rel, self.LOG if text is None else text)
+
+    def copy(self, *args):
+        return fp(self.root, "evidence", "--run", self.rid, *args)
+
+    def test_a_run_log_is_copied_masked_into_evidence(self):
+        original = self.source()
+        r = self.copy("--from", "api/hurl/1/log.txt", "--surface", "api", "--name", "hurl-1.log")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = json.loads(r.stdout)
+        target = self.run / "evidence" / "api" / "hurl-1.log"
+        self.assertEqual((out["evidence"], out["masked"]), ("evidence/api/hurl-1.log", True))
+        self.assertEqual(out["bytes"], len(target.read_bytes()))
+        text = target.read_text(encoding="utf-8")
+        self.assertNotIn("demo-token-abcdef123456", text)
+        self.assertIn("***", text)
+        self.assertIn("status 200", text)
+        self.assertEqual(original.read_text(encoding="utf-8"), self.LOG)           # the source is untouched
+        self.assertEqual(normalize({**BUG, "evidence": [out["evidence"]]})["evidence"], ["evidence/api/hurl-1.log"])
+
+    def test_the_name_defaults_to_the_base_name_reduced_to_safe_characters(self):
+        self.source("api/hurl/1/odd name (1).txt", "plain text\n")
+        r = self.copy("--from", "api/hurl/1/odd name (1).txt", "--surface", "api")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = json.loads(r.stdout)
+        self.assertRegex(out["evidence"], r"^evidence/api/[A-Za-z0-9._-]+$")
+        self.assertFalse(out["masked"])
+        self.assertTrue((self.run / out["evidence"]).is_file())
+
+    def test_cleaning_a_control_character_is_not_masking(self):
+        self.source("api/hurl/1/crlf.log", "line one\r\nline two\r\n")
+        out = json.loads(self.copy("--from", "api/hurl/1/crlf.log", "--surface", "api").stdout)
+        self.assertFalse(out["masked"])
+
+    def test_evidence_refuses_a_link_a_path_outside_the_run_a_binary_file_and_an_oversized_file(self):
+        self.source()
+        (self.run / "real").mkdir()
+        (self.run / "real" / "a.txt").write_text("x", encoding="utf-8")
+        (self.run / "dirlink").symlink_to(self.run / "real")
+        (self.run / "filelink.txt").symlink_to(self.run / "real" / "a.txt")
+        (self.run / "bin.dat").write_bytes(b"\x00\x01\x02\xff\xfe")
+        (self.run / "big.log").write_bytes(b"a" * (1024 * 1024 + 1))
+        outside = self.root / "outside.txt"
+        outside.write_text("x", encoding="utf-8")
+        cases = {
+            "a link": ["--from", "filelink.txt", "--surface", "api"],
+            "a folder link on the way": ["--from", "dirlink/a.txt", "--surface", "api"],
+            "an absolute path": ["--from", str(outside), "--surface", "api"],
+            "a path that climbs out": ["--from", "../../../../outside.txt", "--surface", "api"],
+            "a binary file": ["--from", "bin.dat", "--surface", "api"],
+            "an oversized file": ["--from", "big.log", "--surface", "api"],
+            "a missing file": ["--from", "nope.log", "--surface", "api"],
+            "a folder": ["--from", "real", "--surface", "api"],
+            "an unknown surface": ["--from", "api/hurl/1/log.txt", "--surface", "desktop"],
+            "a bad name": ["--from", "api/hurl/1/log.txt", "--surface", "api", "--name", "../x"],
+            "a dot name": ["--from", "api/hurl/1/log.txt", "--surface", "api", "--name", ".."],
+        }
+        for name, args in cases.items():
+            with self.subTest(name):
+                r = self.copy(*args)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertEqual(list((self.run / "evidence").iterdir()), [], name)
+        self.assertIn("not text", self.copy("--from", "bin.dat", "--surface", "api").stderr)
+
+    def test_evidence_refuses_to_overwrite_a_different_file_and_accepts_an_identical_copy(self):
+        self.source()
+        args = ("--from", "api/hurl/1/log.txt", "--surface", "api", "--name", "hurl-1.log")
+        first = self.copy(*args)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        again = self.copy(*args)
+        self.assertEqual((again.returncode, json.loads(again.stdout)), (0, json.loads(first.stdout)))
+        self.source("api/hurl/2/log.txt", "another run\n")
+        clash = self.copy("--from", "api/hurl/2/log.txt", "--surface", "api", "--name", "hurl-1.log")
+        self.assertEqual(clash.returncode, 2)
+        self.assertIn("evidence/api/hurl-1.log", clash.stderr)
+        self.assertIn("status 200", (self.run / "evidence/api/hurl-1.log").read_text(encoding="utf-8"))
+
+    def test_evidence_refuses_a_link_in_the_evidence_folder(self):
+        self.source()
+        (self.run / "real").mkdir()
+        (self.run / "evidence").rmdir()                                            # a new run made it: a link takes its place
+        (self.run / "evidence").symlink_to(self.run / "real")
+        r = self.copy("--from", "api/hurl/1/log.txt", "--surface", "api", "--name", "x.log")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertEqual(list((self.run / "real").iterdir()), [])
+
+    def test_evidence_then_add_records_a_passing_flow_as_an_observation(self):
+        self.source("web/flows/checkout.log", "step 1 ok\nstep 2 ok\n")
+        out = json.loads(self.copy("--from", "web/flows/checkout.log", "--surface", "web", "--name", "checkout-pass.log").stdout)
+        observation = {**BUG, "kind": "observation", "severity": "info", "title": "Checkout flow passes", "oracle": "flow-pass",
+                       "signature": "checkout-ok", "reproductions": {"passed": 0, "attempts": 1}, "evidence": [out["evidence"]]}
+        fid = self.add(observation)
+        import report as report_module
+        built = run_main(report_module, "--root", str(self.root), "build", "--run", self.rid, cwd=self.root)
+        self.assertEqual(built.returncode, 0, built.stderr)
+        text = (self.run / "report.md").read_text(encoding="utf-8")
+        section = text.split("## Observations", 1)[1]
+        self.assertIn(fid, section)
+        self.assertEqual(fp(self.root, "validate", "--run", self.rid).returncode, 0)
+
+    def test_the_command_runs_as_a_process(self):
+        self.source()
+        r = fp_process(self.root, "evidence", "--run", self.rid, "--from", "api/hurl/1/log.txt", "--surface", "api")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["evidence"], "evidence/api/log.txt")
+
+
+class ValidateMissingEvidence(_CliCase):
+    def test_validate_lists_evidence_paths_that_name_no_file(self):
+        have = self.evidence_file("evidence/a.log")
+        self.assertTrue(have.is_file())
+        good = self.add({**BUG, "evidence": ["evidence/a.log"]})
+        bad = self.add({**BUG, "route": "/cart", "evidence": ["evidence/b.log"]})
+        r = fp(self.root, "validate", "--run", self.rid)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout), {"findings": 2, "missing_evidence": ["%s: evidence/b.log" % bad]})
+        self.assertNotIn(good, r.stdout)
+
+    def test_a_link_or_a_folder_is_not_a_file(self):
+        (self.run / "elsewhere.log").write_text("x", encoding="utf-8")
+        (self.run / "evidence" / "link.log").symlink_to(self.run / "elsewhere.log")
+        (self.run / "evidence" / "folder").mkdir()
+        fid = self.add({**BUG, "evidence": ["evidence/link.log", "evidence/folder"]})
+        out = json.loads(fp(self.root, "validate", "--run", self.rid).stdout)
+        self.assertEqual(out["missing_evidence"], ["%s: evidence/link.log" % fid, "%s: evidence/folder" % fid])
+
+    def test_validate_prints_an_empty_missing_evidence_list_for_a_clean_run(self):
+        self.evidence_file("evidence/a.log")
+        self.add({**BUG, "evidence": ["evidence/a.log"]})
+        v = fp(self.root, "validate", "--run", self.rid)
+        self.assertEqual((v.returncode, json.loads(v.stdout)), (0, {"findings": 1, "missing_evidence": []}))
+        empty = new_run(self.root, "quick")
+        v = fp(self.root, "validate", "--run", empty)
+        self.assertEqual(json.loads(v.stdout), {"findings": 0, "missing_evidence": []})
+
+
+class CodeReviewOracle(unittest.TestCase):
+    REVIEW = {**SEC, "oracle": "code-review", "evidence": [], "reproductions": {"passed": 1, "attempts": 1},
+              "location": {"file": "app/search.py", "line": 7}}
+
+    def test_a_code_review_finding_needs_no_evidence_but_names_its_file(self):
+        self.assertIn("code-review", STATIC_ORACLES)
+        found = normalize(self.REVIEW)
+        self.assertTrue(is_confirmed(found))
+        self.assertEqual(found["location"], {"file": "app/search.py", "line": 7})
+        for location in ({"uri": "https://staging.example.test/search"}, {"line": 7}, {}):
+            with self.subTest(location=location):
+                found_problems = problems({**self.REVIEW, "location": location})
+                self.assertTrue(any("location.file" in p for p in found_problems), found_problems)
+        without = {k: v for k, v in self.REVIEW.items() if k != "location"}
+        self.assertTrue(any("a code-review finding names the file it read: location.file is required" == p for p in problems(without)))
+        self.assertEqual(problems({**self.REVIEW, "location": {"file": "app/search.py"}}), [])      # the line is allowed, not required
+
+    def test_a_code_review_bug_needs_no_extra_rule(self):
+        bug = {k: v for k, v in self.REVIEW.items() if k != "location"}
+        self.assertEqual(problems({**bug, "kind": "bug", "cwe": "CWE-79"}), [])
+        self.assertEqual(problems({**bug, "kind": "observation"}), [])
+
+    def test_a_code_review_finding_goes_through_add_file(self):
+        root = make_project(self, {})
+        rid = new_run(root, "quick")
+        path = root / "review.json"
+        path.write_text(json.dumps(self.REVIEW), encoding="utf-8")
+        r = fp(root, "add", "--run", rid, "--file", str(path))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(json.loads(r.stdout)["created"])
+
+
+class AddHelp(unittest.TestCase):
+    def setUp(self):
+        self.root = make_project(self, {})
+        self.rid = new_run(self.root, "quick")
+
+    def test_the_add_help_says_the_four_options_are_required_with_a_candidate(self):
+        text = " ".join(fp(self.root, "add", "--help").stdout.split())
+        self.assertEqual(text.count("required with --candidate"), 4, text)
+        self.assertIn("the candidate's own oracle_level, as read from its file", text)
+
+    def test_a_missing_option_names_all_missing_ones_and_the_rule(self):
+        root, rid = self.root, self.rid
+        run = root / ".deep-qa" / "runs" / rid
+        (run / "candidates").mkdir()
+        (run / "candidates" / "api.json").write_text(json.dumps({"candidates": [CANDIDATE]}), encoding="utf-8")
+        r = fp(root, "add", "--run", rid, "--candidate", "API-1a2b3c4d", "--confidence", "high")
+        self.assertEqual(r.returncode, 2)
+        for word in ("--reproductions", "--attempts", "--oracle-level", "required"):
+            self.assertIn(word, r.stderr)
+        self.assertNotIn("--confidence,", r.stderr.split("needs", 1)[1].split("(", 1)[0])
+
+
+class ListFilters(_CliCase):
+    def setUp(self):
+        super().setUp()
+        self.ids = {
+            "bug": self.add(BUG),
+            "sec": self.add(SEC),
+            "obs": self.add({**BUG, "kind": "observation", "severity": "info", "surface": "api", "route": "GET /x", "evidence": []}),
+        }
+
+    def listed(self, *args):
+        r = fp(self.root, "list", "--run", self.rid, *args)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def test_the_default_output_is_the_json_array_of_every_finding(self):
+        found = json.loads(self.listed())
+        self.assertEqual(len(found), 3)
+        self.assertEqual(found, load(self.run))
+
+    def test_filters_by_surface_severity_and_kind_combine(self):
+        self.assertEqual({f["id"] for f in json.loads(self.listed("--surface", "api"))}, {self.ids["obs"]})
+        self.assertEqual({f["id"] for f in json.loads(self.listed("--severity", "high"))}, {self.ids["bug"], self.ids["sec"]})
+        self.assertEqual({f["id"] for f in json.loads(self.listed("--kind", "security"))}, {self.ids["sec"]})
+        both = json.loads(self.listed("--severity", "high", "--kind", "bug"))
+        self.assertEqual([f["id"] for f in both], [self.ids["bug"]])
+        self.assertEqual(json.loads(self.listed("--surface", "ios")), [])
+
+    def test_a_filter_value_outside_the_list_is_exit_2(self):
+        for flag, value in (("--surface", "desktop"), ("--severity", "urgent"), ("--kind", "feature")):
+            with self.subTest(flag=flag):
+                self.assertEqual(fp(self.root, "list", "--run", self.rid, flag, value).returncode, 2)
+
+    def test_compact_prints_one_line_per_finding(self):
+        text = self.listed("--compact")
+        lines = text.splitlines()
+        self.assertEqual(len(lines), 3)
+        for line in lines:
+            self.assertRegex(line, r"^DQ-[0-9a-f]{8}\t")
+        by_id = {line.split("\t")[0]: line.split("\t") for line in lines}
+        self.assertEqual(by_id[self.ids["sec"]][1:6], ["security", "security", "high", "new", "dast"])
+        self.assertIn("Reflected XSS in search", by_id[self.ids["sec"]][-1])
+        only = self.listed("--compact", "--kind", "bug").splitlines()
+        self.assertEqual([line.split("\t")[0] for line in only], [self.ids["bug"]])
+        self.assertEqual(self.listed("--compact", "--surface", "ios"), "")
+
+    def test_compact_keeps_a_hostile_route_on_one_line(self):
+        self.add({**BUG, "route": "/a\nDQ-deadbeef\tfake", "signature": "hostile"})
+        lines = self.listed("--compact").splitlines()
+        self.assertEqual(len(lines), 4)
+        self.assertEqual(len([line for line in lines if line.startswith("DQ-deadbeef")]), 0)
 
 
 if __name__ == "__main__":

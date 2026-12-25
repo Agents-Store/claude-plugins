@@ -327,7 +327,8 @@ def read_endpoint(run_dir: Path, run_id: str) -> Endpoint:
         document = importkit.read_json(path, base=Path(run_dir))
     except importkit.Skip:
         if not path.exists():
-            raise Stop(4, "the server is not up: run mcp_cmd.py up first")
+            raise Stop(4, "the server is not up: runs/%s/mcp/endpoint.json is missing, and mcp_cmd.py up writes it (for an http target `up` starts nothing and only records the address of the "
+                          "sandbox's forwarder, so a running forwarder or sandbox does not make the server up until `up` has been run)" % run_id)
         raise Stop(5, "endpoint.json is not readable")
     if not isinstance(document, dict) or document.get("transport") not in ("stdio", "http") or not isinstance(document.get("url"), str):
         raise Stop(5, "endpoint.json is damaged: run mcp_cmd.py down and up again")
@@ -368,6 +369,7 @@ class Ctx:
     role: Optional[str] = None            # `--role NAME`: the scope role whose bearer token the calls present (`bind_role`)
     role_var: Optional[str] = None        # the NAME of the variable that holds that token, never its value
     role_scheme: str = DEFAULT_SCHEME     # the word before the token in the header: the role's login recipe holds it, `Bearer` without one
+    foreign: Optional[str] = None         # the nonce of a `dns-rebinding` probe: the header forwarder is started with `--foreign NONCE` (with no role it adds no Authorization), every call goes through it
 
     @property
     def target(self) -> str:
@@ -375,9 +377,9 @@ class Ctx:
 
     @property
     def call_url(self) -> str:
-        """The URL the Inspector is given: the endpoint's own, or the header forwarder's when a role is bound (same path, the forwarder's loopback port)."""
+        """The URL the Inspector is given: the endpoint's own, or the header forwarder's when a role is bound or a foreign value is to be delivered (same path, the forwarder's loopback port)."""
         assert self.endpoint is not None
-        if self.role is None:
+        if self.role is None and self.foreign is None:
             return self.endpoint.url
         parts = urlsplit(self.endpoint.url)
         return "http://%s:%d%s%s" % (header_proxy.LISTEN_HOST, AUTHPROXY_PORT, parts.path or "/", ("?" + parts.query) if parts.query else "")
@@ -451,15 +453,20 @@ def _prepare_authproxy(ctx: Ctx) -> Path:
 def authproxy_argv(ctx: Ctx, folder: Path, dry_run: bool = False) -> List[str]:
     """The `docker run` command of the header forwarder: `python-slim` as `qa-<run>-authproxy` in the endpoint's namespace (the run's forwarder), never root, read-only, with the folder of
     its one script mounted read-only, labelled with the run and `authproxy`, no published port. The token is NOT in it: `-e NAME` names the role's variable and Docker takes the value
-    from the environment of the process that runs `docker` (the guard child, `_guard_env`); the script reads it from its own environment. `--env NAME` tells the script which one."""
-    assert ctx.endpoint is not None and ctx.role_var is not None
+    from the environment of the process that runs `docker` (the guard child, `_guard_env`); the script reads it from its own environment. `--env NAME` tells the script which one. Without a role there is no
+    `-e`, no `--env` and no `--scheme`. `--foreign NONCE` (a `dns-rebinding` probe) is the nonce only: the foreign name is built inside the script, so no address-like word is on this command line."""
+    assert ctx.endpoint is not None and (ctx.role_var is not None or ctx.foreign is not None)
     upstream = urlsplit(ctx.endpoint.url).port
     if upstream is None:
         raise Stop(5, "endpoint.json holds a URL without a port: run mcp_cmd.py down and up again")
-    args = ["-B", "/proxy/" + AUTHPROXY_SCRIPT, "--port", str(AUTHPROXY_PORT), "--upstream-port", str(upstream), "--env", ctx.role_var, "--scheme", ctx.role_scheme]
+    args = ["-B", "/proxy/" + AUTHPROXY_SCRIPT, "--port", str(AUTHPROXY_PORT), "--upstream-port", str(upstream)]
+    if ctx.role_var is not None:
+        args += ["--env", ctx.role_var, "--scheme", ctx.role_scheme]
+    if ctx.foreign is not None:
+        args += ["--foreign", ctx.foreign]
     try:
         return provision.docker_argv(provision.FORWARDER_TOOL, args, lock=ctx.lock, network=ctx.endpoint.netns, mounts=[Mount(folder.resolve(), "/proxy", "ro")], entrypoint="python3",
-                                     user=provision.unprivileged_user(), name=provision.authproxy_name(ctx.run_id), env_names=[ctx.role_var],
+                                     user=provision.unprivileged_user(), name=provision.authproxy_name(ctx.run_id), env_names=[ctx.role_var] if ctx.role_var else [],
                                      labels={provision.RUN_LABEL: ctx.run_id, provision.TOOL_LABEL: target_run.AUTHPROXY_TOOL}, detach=True, memory="256m", cpus="1", dry_run=dry_run)
     except ValueError as exc:
         raise Stop(2, plain_text(str(exc), 300))
@@ -470,35 +477,52 @@ def _authproxy_logs(ctx: Ctx) -> str:
     return out or ""
 
 
+def forced_counts(ctx: Ctx) -> Dict[str, int]:
+    """`{"host": N, "origin": M}`: how many requests the header forwarder says it gave a foreign Host or Origin (its log's `{"forced": KIND}` lines). Zero for a kind it never forced, and for a log that cannot be read."""
+    counts = {"host": 0, "origin": 0}
+    for line in _authproxy_logs(ctx).splitlines():
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        kind = item.get("forced") if isinstance(item, dict) else None
+        if kind in counts:
+            counts[kind] += 1
+    return counts
+
+
 @contextlib.contextmanager
 def role_session(ctx: Ctx) -> Iterator[None]:
-    """Around the calls of a command that was given `--role`: start the header forwarder, wait until it reports that it listens, and remove it on every exit. Without a role it does nothing.
-    A dry run shows the forwarder's guard command and starts nothing."""
-    if ctx.role is None:
+    """Around the calls of a command that was given `--role` (or a `dns-rebinding` probe, `ctx.foreign`): start the header forwarder, wait until it reports that it listens, and remove it on every exit.
+    With neither it does nothing. A dry run shows the forwarder's guard command and starts nothing. The forwarder is one container of the run, so the session holds an exclusive lock on
+    `runs/<run>/mcp/authproxy.lock` for its whole length: a second command of the run that needs it waits for the first (at most `AUTHPROXY_LOCK_WAIT` seconds, then Stop 4)."""
+    if ctx.role is None and ctx.foreign is None:
         yield
         return
     if ctx.dry:
         _show(guarded(ctx.root, ctx.target, AUTHPROXY_CLASS, ctx.run_id, SURFACE, START_TIMEOUT, authproxy_argv(ctx, authproxy_folder(ctx), dry_run=True), ctx.flow))
         yield
         return
-    command = authproxy_argv(ctx, _prepare_authproxy(ctx))
-    sandbox.remove_tool_containers(ctx.root, ctx.run_id, RUNNER, tool=target_run.AUTHPROXY_TOOL)         # one left by a command that was killed
-    try:
-        with secrets_scrub.hide(ctx.environ.get(ctx.role_var or "", "")):
-            code, _out, err, _s = _run_guarded(ctx, AUTHPROXY_CLASS, command, START_TIMEOUT, _guard_env(ctx))
-            if code in GUARD_CODES:
-                raise _guard_stop(code, err, "the header forwarder")
-            if code != 0:
-                raise Stop(4, "the header forwarder could not start: %s" % _brief(err))
-            for _ in range(AUTHPROXY_POLLS):
-                SLEEP(1.0)
-                if any('"listening"' in line for line in _authproxy_logs(ctx).splitlines()):
-                    break
-            else:
-                raise Stop(4, "the header forwarder did not report that it was listening: no call presented the token")
-            yield
-    finally:
-        sandbox.remove_tool_containers(ctx.root, ctx.run_id, RUNNER, tool=target_run.AUTHPROXY_TOOL)
+    with _run_lock(ctx, AUTHPROXY_LOCK, AUTHPROXY_LOCK_WAIT,                          # the forwarder is one container of the run (`qa-<run>-authproxy`): a second command that needs it waits for the first
+                   "another command of this run still holds the header forwarder after %d seconds: wait for it, or run mcp_cmd.py down"):
+        command = authproxy_argv(ctx, _prepare_authproxy(ctx))
+        sandbox.remove_tool_containers(ctx.root, ctx.run_id, RUNNER, tool=target_run.AUTHPROXY_TOOL)         # one left by a command that was killed
+        try:
+            with secrets_scrub.hide(ctx.environ.get(ctx.role_var or "", "")):
+                code, _out, err, _s = _run_guarded(ctx, AUTHPROXY_CLASS, command, START_TIMEOUT, _guard_env(ctx))
+                if code in GUARD_CODES:
+                    raise _guard_stop(code, err, "the header forwarder")
+                if code != 0:
+                    raise Stop(4, "the header forwarder could not start: %s" % _brief(err))
+                for _ in range(AUTHPROXY_POLLS):
+                    SLEEP(1.0)
+                    if any('"listening"' in line for line in _authproxy_logs(ctx).splitlines()):
+                        break
+                else:
+                    raise Stop(4, "the header forwarder did not report that it was listening: no call went through it")
+                yield
+        finally:
+            sandbox.remove_tool_containers(ctx.root, ctx.run_id, RUNNER, tool=target_run.AUTHPROXY_TOOL)
 
 
 def _launch(scope: Any, target: Optional[str], root: Path) -> "target_run.Launch":
@@ -664,6 +688,45 @@ def _stderr_text(err: str) -> str:
     return _excerpt(err, tail=True)
 
 
+INSPECTOR_LOCK = "inspector.lock"
+INSPECTOR_LOCK_WAIT = INSPECTOR_TIMEOUT + 30.0      # how long a call waits for another Inspector call of the same run (which may itself last up to `INSPECTOR_TIMEOUT`)
+AUTHPROXY_LOCK = "authproxy.lock"
+AUTHPROXY_LOCK_WAIT = 900.0      # how long a command that needs the run's header forwarder waits for another one (a probe or a suite holds it for all of its calls)
+
+
+@contextlib.contextmanager
+def _run_lock(ctx: Ctx, name: str, wait: float, refusal: str) -> Iterator[None]:
+    """An exclusive `flock` on `runs/<run>/mcp/<name>` (polled, at most `wait` seconds, then Stop 4 with `refusal`). The lock file holds nothing and the kernel drops the lock with the process."""
+    import fcntl
+    ctx.surface_dir.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(ctx.surface_dir / name), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o644)
+    try:
+        deadline = time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise Stop(4, refusal % wait)
+                SLEEP(0.1)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def _inspector_slot(ctx: Ctx) -> Iterator[None]:
+    """One Inspector container of a run at a time. The container is named `qa-<run>-node-inspector` (`provision.node_name`, a name the guard and the cleanup know), so two calls of one
+    run at once would end in a Docker name conflict. The lock on `runs/<run>/mcp/inspector.lock` makes the second call wait for the first (at most `INSPECTOR_LOCK_WAIT` seconds)."""
+    with _run_lock(ctx, INSPECTOR_LOCK, INSPECTOR_LOCK_WAIT,
+                   "another Inspector call of this run still holds the Inspector's container name after %d seconds: wait for it, or run mcp_cmd.py down"):
+        yield
+
+
 def run_inspector(ctx: Ctx, words: Sequence[str], *, era: str, method: str, cls: Optional[str] = None) -> Call:
     """One guarded Inspector call: the command is `provision.node_argv` of the pinned Inspector in the endpoint's network namespace, judged by the real reader (`tools.inspector_class`), run
     through `qa_guard.py run`, its raw bytes put in quarantine, its output parsed and sanitized on the PARSED form, and a call file written. Stop for a guard refusal and for a tool
@@ -680,7 +743,8 @@ def run_inspector(ctx: Ctx, words: Sequence[str], *, era: str, method: str, cls:
                                       name=provision.node_name(ctx.run_id, INSPECTOR), env=fixed, env_names=sorted(named))
     except provision.NotInstalled as exc:
         raise Stop(4, "%s (%s)" % (plain_text(str(exc), 200), _install_hint(exc, INSPECTOR)))
-    code, out, err, seconds = _run_guarded(ctx, cls, command, INSPECTOR_TIMEOUT, _guard_env(ctx, named))
+    with _inspector_slot(ctx):
+        code, out, err, seconds = _run_guarded(ctx, cls, command, INSPECTOR_TIMEOUT, _guard_env(ctx, named))
     if code in GUARD_CODES:
         if code == 124:                                      # timed out: the Inspector's container may still stand
             sandbox.remove_tool_containers(ctx.root, ctx.run_id, RUNNER, tool="node-" + INSPECTOR)
@@ -823,7 +887,13 @@ def _hint(status: str, era: str, ctx: Optional[Ctx] = None) -> str:
              "unparsed": "the answer could not be read as JSON within the limits (size %d bytes, depth %d): the inventory is incomplete, not empty" % (MAX_STDOUT_BYTES, importkit.JSON_DEPTH),
              "output_too_large": "the answer holds more than %d values: the inventory is incomplete, not empty" % importkit.MAX_TREE_NODES,
              "incomplete": "the list stopped before its last page: the inventory is incomplete"}
-    return hints.get(status, "see the call file" + (step if status in ("error", "tool_error", "unknown") else ""))
+    text = hints.get(status, "see the call file" + (step if status in ("error", "tool_error", "unknown") else ""))
+    if status in ("unreachable", "error", "unknown") and ctx is not None and ctx.endpoint is not None and ctx.endpoint.transport == "http":
+        port = urlsplit(ctx.endpoint.url).port
+        if port is not None:
+            text += ("; the plugin sends `Host: 127.0.0.1:%d` (a published loopback port of the sandbox); a server that allow-lists hosts refuses it with 421 or 403 until the test environment "
+                     "allows that Host (a project setting for the run, never the plugin's)" % port)
+    return text
 
 
 def cmd_inventory(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
@@ -923,9 +993,34 @@ def _inventory_failed(ctx: Ctx, call: Call, era: str, started: float, summary: M
 
 
 def cmd_call(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
+    if args.expect_text == "":
+        raise Stop(2, "--expect-text needs a non-empty text: an empty one is found in every answer")
     ctx = _prepare(args, root, environ)
     with role_session(ctx):
         return _call(args, ctx)
+
+
+TEXT_CHARS = 4000
+
+
+def result_text(call: Call) -> str:
+    """The text a call's answer carries, for `call --print-text` and `--expect-text`: the `text` parts of `content` (the tool's own words; images and other parts are left out), the message of a
+    JSON-RPC `error`, and, for a failed tool call, the error stream's message. Read from the masked, cleaned result the call file holds, never from the raw bytes; at most `TEXT_CHARS`."""
+    parts: List[str] = []
+    payload = call.payload()
+    if isinstance(payload, dict):
+        content = payload.get("content")
+        for item in content if isinstance(content, list) else []:
+            if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+        error = payload.get("error")
+        if isinstance(error, dict) and isinstance(error.get("message"), str):
+            parts.append(error["message"])
+        elif isinstance(error, str):
+            parts.append(error)
+    if call.status == "tool_error" and not parts and call.stderr:         # a JSON-RPC error that reached only the error stream
+        parts.append(call.stderr)
+    return importkit.clip("\n".join(parts), TEXT_CHARS)
 
 
 def _call(args: argparse.Namespace, ctx: Ctx) -> int:
@@ -942,13 +1037,23 @@ def _call(args: argparse.Namespace, ctx: Ctx) -> int:
         _show(guarded(root, ctx.target, tools.inspector_class(words), ctx.run_id, SURFACE, INSPECTOR_TIMEOUT, _node_command(ctx, words), ctx.flow))
         return 0
     call = run_inspector(ctx, words, era=era, method=args.method)
-    sys.stdout.write(json.dumps({"tool": INSPECTOR, "call": call.n, "file": str(calls_dir(ctx.run_dir) / ("%d.json" % call.n)), "method": args.method, "class": call.cls,
-                                 "exit": call.exit, "status": call.status, "counts": call.counts, "hidden": call.hidden}) + "\n")
+    printed: Dict[str, Any] = {"tool": INSPECTOR, "call": call.n, "file": str(calls_dir(ctx.run_dir) / ("%d.json" % call.n)), "method": args.method, "class": call.cls,
+                               "exit": call.exit, "status": call.status, "counts": call.counts, "hidden": call.hidden}
+    text = result_text(call) if (args.print_text or args.expect_text is not None) else ""
+    if args.print_text:
+        printed["text"] = text
+    missing = args.expect_text is not None and args.expect_text not in text
+    if args.expect_text is not None:
+        printed["expect"] = {"text": args.expect_text, "found": not missing}
+    sys.stdout.write(json.dumps(printed) + "\n")
     if call.status in CALL_STEP_FAILED:                         # no answer to read: a failed step, never an empty result (as in `inventory`)
         warn("%s: %s" % (call.status, _hint(call.status, era, ctx)))
         return 4
     if call.status not in CALL_ANSWERS:                         # exit 0 means a call file was written, not that the call worked: its status is what the server did
         warn("%s: %s (exit 0 means the call file %d.json was written: read its status)" % (call.status, _hint(call.status, era, ctx), call.n))
+    if missing:                                                 # the assertion failed; the call file is written all the same
+        warn("the answer's text does not contain %s (call file %d.json)" % (plain_text(args.expect_text, 80), call.n))
+        return 4
     return 0
 
 
@@ -1094,6 +1199,23 @@ def _count_checks(folder: Path) -> int:
     return total
 
 
+CONFORMANCE_NOTE = "exit is the suite's own code (1 = some check failed); only scored_failures can become candidates"
+
+
+def _conformance_counts(folder: Path, bridged: bool) -> Dict[str, object]:
+    """The failing checks of one suite run by what they are, for the printed summary: `scored_failures`, `informational_failures`, `harness_errors`, `rate_limited`, `transport_errors` and
+    the `note` that says what the suite's `exit` means (`mcp_results.tally`: the importer's own classification, so the numbers agree with what `mcp_results.py` will score). A file that cannot be read adds nothing."""
+    scenarios: List[Tuple[str, List[dict]]] = []
+    for path in _checks_files(folder):
+        try:
+            document = importkit.read_json(path, base=folder)
+        except (ValueError, OSError):
+            continue
+        if isinstance(document, list):
+            scenarios.append((mcp_results.scenario_of(path.parent.name), [c for c in document if isinstance(c, dict)]))
+    return {**mcp_results.tally(scenarios, bridged=bridged), "note": CONFORMANCE_NOTE}
+
+
 NEEDS_CREDENTIAL = "the endpoint needs a credential: pass --role"
 
 
@@ -1155,7 +1277,8 @@ def _conformance(args: argparse.Namespace, ctx: Ctx) -> int:
     return scanrun.finish(root, ctx.run_id, tool=CONFORMANCE, label="the conformance suite", surface=SURFACE, folder=folder, code=code, out=out, err=err, seconds=seconds,
                           ok_codes=(0, 1), count=lambda: _count_checks(folder), reported=lambda _folder, _log: bool(_checks_files(folder)),
                           missing_text="the suite left no checks.json", timeout_note="the conformance suite timed out",
-                          summary_extra={"requirements": requirements, "run": number})
+                          summary_extra={"requirements": requirements, "run": number},
+                          after=lambda ran: _conformance_counts(folder, ctx.endpoint.transport == "stdio") if ran else {})
 
 
 # ---------------------------------------------------------------- the command line
@@ -1195,6 +1318,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--prompt-name")
     p.add_argument("--prompt-arg", action="append", metavar="K=V")
     p.add_argument("--cursor")
+    p.add_argument("--print-text", action="store_true", help="add `text` to the printed line: the text parts of the answer (or the error's message), masked and cleaned like every output")
+    p.add_argument("--expect-text", metavar="SUBSTR", help="assert that the answer's text (the same as --print-text) contains SUBSTR: the printed line gets `expect: {text, found}`, and exit 4 when it does not")
     p.set_defaults(func=cmd_call)
     p = sub.add_parser("conformance", help="run the official suite against the endpoint (active-scan)", allow_abbrev=False)
     common_args(p, role=True)

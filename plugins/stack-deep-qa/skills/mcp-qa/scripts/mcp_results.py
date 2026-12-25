@@ -1,6 +1,6 @@
 """What `mcp_cmd.py` left in `runs/<run>/mcp/`, turned into `MCP-` finding candidates. A read-only importer: it starts no process, opens no socket and writes only inside the run folder.
 
-`candidates(folder, *, run_dir)` reads the surface folder `runs/<run>/mcp/` and returns `{candidates, skipped, files, over_limit, other, failed_runs, not_scored, scored, set_aside, era}`:
+`candidates(folder, *, run_dir)` reads the surface folder `runs/<run>/mcp/` and returns `{candidates, skipped, files, over_limit, other, failed_runs, not_scored, scored, transient, set_aside, era}`:
 
 - `inventory/initialize.json`: the era the server answered (`legacy` or `modern`) and its protocol version. Every candidate carries `env.spec_revision` and `env.protocol_era`, and its evidence
   file carries `protocolEra`: a call or a run says which wire it was on.
@@ -12,7 +12,7 @@
   finding against the server). A `fail` is `wire-schema` (`wire-schema-valid`: the server sent a message that does not fit the spec's schema; level 1, high) or `protocol-violation` (a structure
   scenario: `tools-list`, `resources-list`, `prompts-list`, `caching`, `dns-rebinding-protection`; level 1, medium). A run whose errors say the protocol version is not supported is an era
   mismatch: a failed run with the other requirement set as its hint, not a candidate. A check that the suite's own status (`details.statusCode` 401) or the error of its lifecycle check says the endpoint answered 401 is never a candidate either
-  (`unauthorized`; a run whose lifecycle was refused is set aside whole); words in any other check's message never drop it. Both kinds of run are listed in `not_scored`.
+  (`unauthorized`; a run whose lifecycle was refused is set aside whole); words in any other check's message never drop it. Both kinds of run are listed in `not_scored`. A failing check that the suite's own status (`details.statusCode` 429) or the start of its error text (`fetch failed`, `ECONNRESET`, `429 Too Many Requests`) says got no real answer (`transient`) is counted apart in `transient` (`rate_limited`, `transport_error`), listed in `not_scored` with the count and never a candidate: it measured the load or the network, not the wire.
 
 Everything read is output of a tool or a target, so untrusted: files are plain and bounded (`importkit.read_json`), every document is masked on its PARSED form (`importkit.mask_parsed`: each string
 cleaned by `termtext` and masked by value and shape), and every text that is shown goes through `importkit.clip`. A candidate id is `MCP-` and 8 hex digits of `importkit.sha16(mcp|screen|oracle|signature)`;
@@ -191,6 +191,52 @@ def unauthorized(check: Mapping[str, Any]) -> bool:
     return _lifecycle(check) and bool(_UNAUTHORIZED.search(_str(check.get("errorMessage"))))
 
 
+# The suite builds the message of a check that got no answer from the error it caught, so such a message STARTS with it (after the suite's own `Failed:` and an error class); the same words
+# inside the server's own text (a tool description, an invalid result) are data and drop nothing.
+_TRANSIENT_START = r"^(?:Failed:\s*)?(?:[A-Za-z]*Error:\s*)?"
+_RATE_LIMITED = re.compile(_TRANSIENT_START + r"(?:HTTP\s*)?(?:429\b|Too Many Requests)", re.I)
+_TRANSPORT_WORDS = re.compile(_TRANSIENT_START + r"(?:fetch failed|socket hang up|other side closed|network error|(?:(?:connect|read|write)\s+)?(?:ECONN(?:REFUSED|RESET|ABORTED)|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|EPIPE)\b)", re.I)
+TRANSIENT_KINDS = ("rate_limited", "transport_error")
+
+
+def transient(check: Mapping[str, Any]) -> Optional[str]:
+    """`rate_limited` for a failing check the server answered with 429, `transport_error` for one that got no answer at all (a refused, reset or timed-out connection, `fetch failed`); None for any other.
+    Neither is a protocol violation: the check measured the load or the connection, not the server's wire. The suite's own structured status (`details.statusCode`, any integer) decides first; without
+    one, the message counts only when it STARTS with the error (see `_TRANSIENT_START`), so the same words inside a server's text never drop a check."""
+    details = check.get("details")
+    status = details.get("statusCode") if isinstance(details, dict) else None
+    if isinstance(status, int) and not isinstance(status, bool):
+        return "rate_limited" if status == 429 else None
+    text = _str(check.get("errorMessage")).strip()
+    if _RATE_LIMITED.search(text):
+        return "rate_limited"
+    if _TRANSPORT_WORDS.search(text):
+        return "transport_error"
+    return None
+
+
+def tally(scenarios: Sequence[Tuple[str, Sequence[Mapping[str, Any]]]], *, bridged: bool) -> Dict[str, int]:
+    """The failing checks of a conformance run by what they are, for the command's summary: `scored_failures` (class `fail`: the ones that can become candidates), `informational_failures` (failing checks
+    classed `not_applicable` or `skipped_bridge`: bound to the suite's own reference server, or not crossing the bridge), `harness_errors` (the suite's own wire check failed), and `rate_limited` and
+    `transport_errors` (`transient`: neither a failure of the server's wire nor scored). A check `unauthorized` flags is left out, as the importer leaves it."""
+    counts = {"scored_failures": 0, "informational_failures": 0, "harness_errors": 0, "rate_limited": 0, "transport_errors": 0}
+    for scenario, checks in scenarios:
+        for check in checks:
+            if not isinstance(check, Mapping) or _str(check.get("status")).upper() != FAILURE or unauthorized(check):
+                continue
+            outcome = classify_check(scenario, check, bridged=bridged)
+            kind = transient(check) if outcome != "harness_error" else None
+            if kind is not None:
+                counts["rate_limited" if kind == "rate_limited" else "transport_errors"] += 1
+            elif outcome == "harness_error":
+                counts["harness_errors"] += 1
+            elif outcome == "fail":
+                counts["scored_failures"] += 1
+            elif outcome in ("not_applicable", "skipped_bridge"):
+                counts["informational_failures"] += 1
+    return counts
+
+
 def _requirements_era(requirements: str) -> str:
     return "modern" if requirements == "2026-07-28" else "legacy"
 
@@ -206,6 +252,7 @@ class _Collector:
         self.failed_runs: List[dict] = []
         self.not_scored: List[dict] = []
         self.set_aside: Dict[Tuple[str, str], int] = {}
+        self.transient: Dict[str, int] = {"rate_limited": 0, "transport_error": 0}
         self.scored = {"pass": 0, "fail": 0, "not_applicable": 0, "skipped_bridge": 0, "harness_error": 0, "unknown": 0}
         self.skipped = 0
         self.files = 0
@@ -392,6 +439,7 @@ class _Collector:
                 self.not_scored.append({"source": "conformance/%s" % run.name, "why": why, "hint": "run it again with --role NAME", "checks": len(denied)})
                 if any(_lifecycle(c) for c in denied):             # the lifecycle itself was refused: every other failure of the run is its consequence
                     continue
+            seen = dict(self.transient)
             for scenario, checks in gathered:
                 if any(c.get("id") == HARNESS_CHECK and _str(c.get("status")).upper() == FAILURE for c in checks):
                     self.scored["harness_error"] += 1
@@ -400,6 +448,9 @@ class _Collector:
                 for check in checks:
                     if _str(check.get("status")).upper() == FAILURE and unauthorized(check):
                         continue                                   # never a candidate, of any oracle, and not a failure that was scored
+                    if _str(check.get("status")).upper() == FAILURE and transient(check) is not None:
+                        self.transient[transient(check) or ""] += 1  # a 429 or a connection that failed measured the load or the network, not the wire: counted apart, never a candidate
+                        continue
                     outcome = classify_check(scenario, check, bridged=bridged)
                     self.scored[outcome] += 1
                     if outcome == "unknown":
@@ -411,6 +462,13 @@ class _Collector:
                     if outcome != "fail":
                         continue
                     self.conformance_candidate(run.name, scenario, check, requirements, era)
+            for kind, label in (("rate_limited", "answered 429 (too many requests)"), ("transport_error", "got no answer (a connection that was refused, reset or timed out)")):
+                count = self.transient[kind] - seen[kind]
+                if count:
+                    why = "%d check%s of the run %s: the load or the connection was measured, not a protocol violation" % (count, "" if count == 1 else "s", label)
+                    hint = "run it again slower or against a server without a rate limit" if kind == "rate_limited" else "check that the server is up (mcp_cmd.py up), then run it again"
+                    self.failed("conformance/%s" % run.name, why, hint)
+                    self.not_scored.append({"source": "conformance/%s" % run.name, "why": why, "hint": hint, "checks": count})
 
     def conformance_candidate(self, run: str, scenario: str, check: Mapping[str, Any], requirements: str, era: Optional[str]) -> None:
         check_id = _str(check.get("id")) or "check"
@@ -485,7 +543,7 @@ def candidates(folder: Path, *, run_dir: Path) -> dict:
         collector.conformance()
         built = sorted(collector.built.values(), key=lambda c: (findings.SEVERITIES.index(c["severity"]), c["oracle"], c["signature"]))
         return {"candidates": built, "skipped": collector.skipped, "files": collector.files, "over_limit": collector.over, "other": collector.other,
-                "failed_runs": collector.failed_runs, "not_scored": collector.not_scored, "scored": collector.scored,
+                "failed_runs": collector.failed_runs, "not_scored": collector.not_scored, "scored": collector.scored, "transient": dict(collector.transient),
                 "set_aside": [{"scenario": s, "why": why, "checks": n} for (s, why), n in sorted(collector.set_aside.items())], "era": dict(collector.era)}
 
 

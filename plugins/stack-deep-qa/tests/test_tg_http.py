@@ -292,6 +292,30 @@ class Spec(Base):
         self.assertIn("initData in a URL is refused", self.err.getvalue())
         self.assertEqual(self.server.requests, [])
 
+    def test_a_reserved_header_is_refused_with_the_whole_list_of_reserved_names(self):              # A2
+        listed = ("Connection", "Content-Length", "Content-Type", "Expect", "Host", "Proxy-Authorization", "TE", "Trailer", "Transfer-Encoding", "Upgrade")
+        self.assertEqual(sorted(tg_http.RESERVED_HEADER_NAMES, key=str.lower), list(listed))
+        for place in ("headers", "init_data"):
+            for name in ("Content-Type", "content-length", "HOST"):
+                doc = spec_doc()
+                if place == "headers":
+                    doc["request"]["headers"] = {name: "x"}
+                else:
+                    doc["request"]["init_data"] = {"in": "header", "name": name}
+                with self.assertRaises(tg_http.SpecError, msg=(place, name)) as caught:
+                    self.read(doc)
+                text = str(caught.exception)
+                self.assertIn("the plugin sets these header names itself", text)
+                for one in listed:
+                    self.assertIn(one, text)
+        doc = spec_doc()
+        doc["request"]["headers"] = {"Content-Type": "text/plain"}
+        self.write_spec(doc)
+        self.assertEqual(self.run_case("initdata-forgery"), 2)                                       # the real command says it too, before anything is sent
+        self.assertIn("Content-Type", self.err.getvalue())
+        self.assertIn("Transfer-Encoding", self.err.getvalue())
+        self.assertEqual(self.server.requests, [])
+
     def test_the_spec_is_typed_and_bounded(self):
         bad = []
         doc = spec_doc()
@@ -480,6 +504,38 @@ class Guard(Base):
             doc = self.result()
             self.assertEqual((doc["status"], doc["complete"], doc["findings"]), ("refused", False, []))
             self.assertEqual(self.notes[-1][1]["status"], "failed")
+
+    def test_a_refusal_prints_the_guards_reason_and_the_class_the_target_lacks(self):                  # A1, A3
+        for bot_classes, url_classes, target in ((["observe", "mutate"], CLASSES, "bot-0"), (CLASSES, ["observe", "mutate"], "app")):
+            (self.root / ".deep-qa/scope.yml").write_text(self.scope_text(bot_classes, url_classes))
+            confirm_scope(self.root, RUN)
+            self.judge = qa_guard.Judge(self.root, qa_guard.load_state(self.root), RUN, None)
+            self.assertEqual(self.run_case("initdata-forgery"), 125)
+            said = self.err.getvalue()
+            self.assertIn("class-not-allowed", said)                                                # the guard's own word, for the bot target or (inside argv-out-of-scope) for the URL
+            self.assertIn("`active-scan`", said)                                                    # the class the target lacks
+            self.assertIn("`bot-0`" if target == "bot-0" else "the URL target", said)               # and which target lacks it
+            self.assertIn("only the human adds a class to scope.yml", said)
+            self.assertIn("class-not-allowed", self.result()["why"])                                # the result keeps it too
+            self.assertIn("only the human adds", self.result()["why"])
+        self.seam.refuse_with = (125, "", json.dumps({"verdict": "deny", "reason": "rate-limited", "target_id": "app", "detail": "x"}) + "\n")
+        self.assertEqual(self.run_case("initdata-forgery"), 125)
+        self.assertIn("the guard refused it (rate-limited)", self.err.getvalue())
+        self.assertNotIn("only the human adds", self.err.getvalue())                                # the hint is for the missing class only
+        self.seam.refuse_with = (125, "", "not json at all\n")
+        self.assertEqual(self.run_case("initdata-forgery"), 125)
+        self.assertIn("the guard refused it", self.err.getvalue())
+
+    def test_a_hand_started_exec_that_lacks_the_class_says_who_adds_it(self):                         # A3
+        (self.root / ".deep-qa/scope.yml").write_text(self.scope_text(["observe", "mutate"], CLASSES))
+        confirm_scope(self.root, RUN)
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = tg_http.main(["--root", str(self.root), "exec", "--run", RUN, "--case", "initdata-forgery", "--target", "bot:@demo_bot", "--url", self.url,
+                                 "--spec", ".deep-qa/runs/%s/telegram/%s" % (RUN, tg_http.SPEC_NAME)])
+        self.assertEqual(code, 4)
+        self.assertIn("class-not-allowed", err.getvalue())
+        self.assertIn("only the human adds a class to scope.yml", err.getvalue())
 
     def test_run_refuses_a_bot_or_url_that_is_not_in_the_scope_before_the_guard_is_asked(self):
         self.assertEqual(self.main("run", "--run", RUN, "--target", "bot:@other_bot", "--url", self.url, "--case", "initdata-forgery"), 2)

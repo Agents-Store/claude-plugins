@@ -725,7 +725,7 @@ def _program_of(root: Path, target: object, cache: Dict[str, Optional[List[str]]
 
 
 def _cli_cases(root: Path, run_dir: Path, run_id: str, notes: List[str], dropped: List[Dict[str, str]]) -> List[Dict[str, Any]]:
-    """One case for each command whose runs all held what the run expected: `status: ok`, an `expect` that equals the exit, benign input, no timeout, no standard input, and the same exit in every record of
+    """One case for each command whose runs all held what the run expected: `status: ok`, an `expect` that equals the exit, benign input, no timeout, no standard input, no `env` or `workdir` (a run made with --env or --workdir has no regression file), and the same exit in every record of
     the command (a command that once exited otherwise is not confirmed). The newest record gives the output."""
     folder = run_dir / "cli" / "runs"
     names = sorted((n for n in (_listing(folder) or []) if re.fullmatch(r"[0-9]{1,9}\.json", n)), key=lambda n: int(n.split(".")[0]))[:MAX_CASE_RECORDS]
@@ -741,6 +741,9 @@ def _cli_cases(root: Path, run_dir: Path, run_id: str, notes: List[str], dropped
         last = finished[-1] if finished else None
         if len({_dict(r).get("stdout") for r in finished}) > 1:                       # one command that printed different things in different runs: its output is not a fact, so no file
             notes.append("`%s` printed different output in different runs: no regression file" % plain_text(" ".join(argv), 80))
+            continue
+        if any(r.get("env") or r.get("workdir") for r in finished):                    # the bats runner runs in a project copy with a fixed environment and cannot reproduce them
+            notes.append("`%s` was run with --env or --workdir: no regression file" % plain_text(" ".join(argv), 80))
             continue
         confirmed = (last is not None and last.get("status") == "ok" and isinstance(last.get("expect"), int) and not isinstance(last.get("expect"), bool) and last.get("exit") == last.get("expect")
                      and last.get("input") == "benign" and last.get("timed_out") is not True and last.get("stdin_sha256") is None and not last.get("input_counts")

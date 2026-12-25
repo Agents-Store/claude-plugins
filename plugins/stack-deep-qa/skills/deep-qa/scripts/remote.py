@@ -4,7 +4,7 @@ A Docker host (`lease.py create --purpose docker-host`) is a rented machine whos
 work runs ON the lease. This script moves the project and the plugin there, runs the plugin's commands there over ssh, and fetches the run folder when it is done. The guard, its ledger
 and the sandbox all run on the lease, so every port stays there.
 
-    remote.py push    --lease ID --project DIR [--state]     the project's `git archive HEAD` and the plugin (`git archive HEAD`, or its regular files when installed without git), through `tar | ssh`
+    remote.py push    --lease ID --project DIR [--state] [--while-running] [--allow-env-file PATH]     the project's `git archive HEAD` and the plugin (`git archive HEAD`, or its regular files when installed without git), through `tar | ssh`
     remote.py secrets --lease ID (--names A,B | --env-file F) [--yes]   the named variables of THIS command's environment, or the values of a file in `.deep-qa/env/`, into `secrets.env` (mode 0600) over ssh stdin
     remote.py exec    --lease ID [--timeout S] [--with-secrets] -- CMD...   CMD ({PLUGIN}, {SECRETS} words replaced) in the remote project, stdin closed, every output line cleaned, the exit code passed through
     remote.py put     --lease ID --file LOCAL --to NAME       one small plain file (at most 1 MiB, no credential in it) to `.deep-qa/inputs/NAME` of the remote project
@@ -23,6 +23,12 @@ and writes it after the copy is whole, beside `project/` and never inside it, so
 - ssh is built only by `lease.ssh_argv` (and the tar copy by `lease.PUSH`): the same options as every other lease call, the lease's private known-hosts file, one key, no agent, no forward.
 - `push` puts the line `.deep-qa/` last in the root `.dockerignore` of the copy on the machine (made when the project has none) and in every `*.dockerignore` file of it (one whose last pattern is that line already is left as it is), so a
   build there never copies the state folder into an image; only the archive is changed, never the local project. The summary lists them as `ignore_lines`; a link named like an ignore file is not followed and is listed in `ignore_skipped`.
+- `push` asks the machine first how many containers carry the label `deep-qa.run` (a sandbox's services and the tool containers; a machine whose Docker does not answer counts as none). A push replaces the project's folder, so the bind mounts of a sandbox that is up would
+  point at deleted folders: with one or more up, `push` stops with exit 4 before anything is sent, naming the run and the count, and says to run `sandbox.py down` on the machine first or to pass `--while-running`; with that flag it sends anyway and the summary and the ledger note
+  carry `sandbox_running: N`.
+- `push` lists the tracked env files that travel in the copy (a regular file whose lower-case base name starts with `.env` or ends in `.env`, or holds `.env.`, except one that ends in `.example`, `.sample`, `.template` or `.dist`): `env_files_in_copy` (names, at most `MAX_LISTED_IGNORE`) and
+  `env_files_in_copy_total` in the summary, and one line on standard error. It reads each of them (at most `MAX_ENV_SCAN_BYTES`, a link is not followed) and refuses with exit 2 before anything is sent one that holds a value with the shape of a live credential (`secrets_scrub.production_shape`),
+  naming the file and the shape's label, never the value; `--allow-env-file PATH` (repeatable, the path as git holds it) lets one named file through and is listed as `env_files_allowed`. Values reach a machine only through `secrets`.
 - `push` sends only what `git archive HEAD` holds, and refuses a project with untracked files. `.deep-qa/` never travels with the project; `--state` sends `.deep-qa/scope.yml` and the
   plain files of `.deep-qa/env/` except `pilot.env` (the Compose file and the seed of a pilot), all mode 0600 in a 0700 folder, and nothing else from `.deep-qa/`, so the run and its confirmation are made
   on the lease (`exec -- ... state.py new-run`, `qa_guard.py scope confirm`) in the controller's own session. The files of `env/` are plain files of a safe name and at most `MAX_SCOPE_BYTES` each, at most
@@ -35,6 +41,8 @@ and writes it after the copy is whole, beside `project/` and never inside it, so
   remote plugin's path first (`DEEP_QA_PLUGIN` holds it too); the word `{SECRETS}` is replaced by the absolute path of the lease's `secrets.env` (a path, never a value: for `sandbox.py up --env-file {SECRETS}`,
   which reads the file itself), and the command is not run (exit 98) when that file is missing. All that the target and the remote machine print is untrusted: each line goes through `termtext.clean`, and one of 64 KiB or more is replaced by a marker line that says to fetch the file with `get`. The output is masked in the structured mode (`secrets_scrub.scrub(..., structured=True)`): a line that is JSON stays JSON, every string under a secret-sounding key is hidden, and a number in JSON syntax is kept.
   `--timeout S` (default 3600, `0` = none) runs the command under `timeout -k 30 S` on the machine; this side stops waiting S + 120 s after it; a cut command exits 124 and the last line on standard error says so. A reader that went away (`| head`) ends the command quietly with exit 141. The note about a role's variable that is not set is printed only with `--with-secrets`.
+  Every command carries an id in its environment (`DEEP_QA_EXEC_ID`, a fresh random hex word, inherited by everything it starts). It is what reaches the command on the machine from this side: when the limit fired (a process that left the command's group or session is not in `timeout`'s group), when this side stopped waiting, when the reader went away and when this process is interrupted or told to stop (SIGTERM, SIGHUP, Ctrl-C), one more ssh call ends every process of the login that holds the id and every descendant of those by parent id (the plugin's tool runners start Hurl, ZAP or Maestro with a scrubbed environment that holds no id, but they are children of a process that does; TERM, up to five seconds, then KILL). A tool in a session of its own whose parent is gone, or one in a container, is reached by neither. The call is best effort and never changes the exit code; a command that ends by itself costs none. Only a caller that is killed with SIGKILL leaves the command to run on until its own `--timeout`. When this side stopped waiting (the machine's `timeout` never fired), the last line says `this side stopped waiting after N s; ...` and, when the stop found nothing, that the command may still be running on the machine and ends at its own `--timeout` (0 means never) or at its next write; the ledger note carries `cut` and, when the stop ended processes, `ended: N`.
+  A word with a `*`, `?`, `<`, `>`, `|` or `;` in it gets one note on standard error (`exec runs no shell`; for a glob, a pipe or a redirect run `exec -- sh -c '...'`); a word that follows `-c` or `-e` (`sh -c '...'`, `python3 -c '...'`: a script or an expression, the syntax is meant) gets none, and nothing else changes.
 - `pull` leaves the derived folders of the run out at the source (`DERIVED_FOLDERS`: the web project's `node_modules` is a link to the provisioned install, made by `pw_project.py init`),
   and the run's `secrets/` folder (`SECRET_FOLDERS`, matched by its path below the run folder: the role tokens `api_cmd.py login` made on the machine; a token dies with the lease and is never copied),
   unpacks with explicit member checks (absolute and `..` paths, names twice and the size caps are refused; a link, a device or another entry that is not a plain file or folder is skipped, never
@@ -53,7 +61,7 @@ and writes it after the copy is whole, beside `project/` and never inside it, so
 - `prepare-android` prepares a Docker host that was created with `--with-android`, from the plugin copy that `push` left on it. It refuses (exit 4, nothing run) a lease whose record lacks `android: true`, the shown licence plan or the lock's
   `licence_sha256` (the test of `lease.py prepare --surface android`), and a machine without the plugin ("push first"). Each step is one ssh command under `timeout`: `prepare-linux.sh` (30 min), then, in a NEW ssh session (the `kvm` group is seen only by a session that starts after the script), a check that
   `/dev/kvm` is readable and writable, that the CPU flags hold `vmx` or `svm` and that the home disk has `MIN_FREE_GB` (40) GB free; then `provision.py install --tool T --yes` for each pinned tool of the android surface, in the lock's order (60 min each; `--yes` only
-  there: the licence was agreed at create), then `device.py preflight --backend local-kvm` (the emulator's own checks, nothing is started). A machine with no virtualization stops before any download. A failed step names itself, shows what it said (the machine hidden), exits 4 and
+  there: the licence was agreed at create), then the surface's image tools that run on this machine (`lease.prepare_tools(..., docker_host=True)`: the MobSF image), then `device.py preflight --backend local-kvm` (the emulator's own checks, nothing is started) unless a run folder on the machine holds the record of a live `local-kvm` emulator (a second `prepare-android`): the preflight expects a machine with no emulator, so it is skipped with a line on standard error, and the summary and the note carry `preflight: skipped`. A machine with no virtualization stops before any download. A failed step names itself, shows what it said (the machine hidden), exits 4 and
   leaves the machine and its deadline alone: deleting it is the controller's choice. The summary (`deep-qa/remote-android-prepared@1`) and the ledger note hold the names of the tools, `kvm: rw` and `accel: ok`; no address, no login. The emulator itself is started later, with
   `exec -- python3 {PLUGIN}/skills/mobile-qa/scripts/device.py up --run RUN --backend local-kvm`; it is detached from the session that starts it.
 
@@ -79,6 +87,7 @@ import json
 import os
 import posixpath
 import re
+import secrets
 import shlex
 import shutil
 import stat
@@ -112,6 +121,8 @@ import termtext  # noqa: E402
 PLACEHOLDER = "{PLUGIN}"                       # inside an `exec` argument: the remote plugin's absolute path, put in before the word is quoted
 SECRETS_PLACEHOLDER = "{SECRETS}"              # inside an `exec` argument: the absolute path of the lease's `secrets.env`, for a command that reads the file itself (`sandbox.py up --env-file`)
 PLUGIN_VAR = "DEEP_QA_PLUGIN"
+EXEC_ID_VAR = "DEEP_QA_EXEC_ID"                # every `exec` command runs with its own id in its environment: what `_stop_exec` finds the command's processes by
+STOP_TIMEOUT_S = 40.0                          # the call that ends a command on the machine (a TERM, up to 5 s of waiting, a KILL)
 PROJECT = "project"
 PLUGIN = "plugin"
 SECRETS_FILE = "secrets.env"
@@ -340,6 +351,10 @@ STATE_IGNORE_LINE = ".deep-qa/"
 IGNORE_SUFFIX = ".dockerignore"
 MAX_IGNORE_BYTES = 1024 * 1024
 MAX_LISTED_IGNORE = 50                         # of the ignore files a push changed or left alone, this many are named in its summary (the total is given too)
+MAX_ENV_SCAN_BYTES = 1024 * 1024               # a tracked env file of this size or less is read for the shape of a live credential; a bigger one is listed and not read
+ENV_TEMPLATE_SUFFIXES = (".example", ".sample", ".template", ".dist")      # a tracked env file with such an ending is a template: not listed, not read
+_RUNNING_COMMAND = "docker ps --filter label=deep-qa.run --format '{{.Label \"deep-qa.run\"}}' 2>/dev/null | sort | uniq -c"      # the run labels of the machine's containers, with their counts (`status` counts the same label); a Docker that does not answer prints nothing
+_RUNNING_LINE_RE = re.compile(r"[ ]*([0-9]{1,6}) ([^\n]{1,100})")
 
 
 def _last_pattern(text: str) -> Optional[str]:
@@ -559,6 +574,52 @@ def _send(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str], tar_fi
         raise Stop(4, "sending %s to the machine failed: %s" % (what, plain_text(message, 200)))
 
 
+def _tracked_env_files(project_tar: Path) -> List[str]:
+    """The regular files of the copy that are env files: the lower-case base name starts with `.env` or is `_env_like`, and does not end in `.example`, `.sample`, `.template` or `.dist` (names only, sorted, as the archive holds them)."""
+    found: List[str] = []
+    with tarfile.open(str(project_tar), "r:") as archive:
+        for member in archive:
+            if not member.isreg():
+                continue
+            base = posixpath.basename(member.name).lower()
+            if base.endswith(ENV_TEMPLATE_SUFFIXES):
+                continue
+            if base.startswith(".env") or _env_like(base):
+                found.append(member.name)
+    return sorted(found)
+
+
+def _live_shaped_env_files(project_tar: Path, names: Sequence[str]) -> List[Tuple[str, str]]:
+    """Of the env files `names` of the copy, those of at most `MAX_ENV_SCAN_BYTES` that hold a value with the shape of a live credential: `(name, label)`, the label of `secrets_scrub.production_shape` (never any of the value)."""
+    wanted = set(names)
+    shaped: List[Tuple[str, str]] = []
+    with tarfile.open(str(project_tar), "r:") as archive:
+        for member in archive:
+            if member.name not in wanted or not member.isreg() or member.size > MAX_ENV_SCAN_BYTES:
+                continue
+            handle = archive.extractfile(member)
+            if handle is None:
+                continue
+            label = secrets_scrub.production_shape(handle.read(MAX_ENV_SCAN_BYTES).decode("utf-8", "replace"))
+            if label is not None:
+                shaped.append((member.name, label))
+    return sorted(shaped)
+
+
+def _running_containers(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str]) -> Dict[str, int]:
+    """The containers of this machine that carry the run label (`deep-qa.run`: a sandbox's services and the tool containers), as `{run label: count}`. A machine whose Docker does not answer has none; a failed ssh call is `Stop(4)`."""
+    code, out, err = _ssh(root, rec, environ, _RUNNING_COMMAND)
+    if code in (255, 124):
+        raise Stop(4, "asking the machine about its containers failed (exit %d)%s" % (code, ": " + _remote_text(err) if _remote_text(err) else ""))
+    found: Dict[str, int] = {}
+    for line in out.decode("utf-8", "replace").splitlines():
+        match = _RUNNING_LINE_RE.fullmatch(line.rstrip())
+        if match is not None:
+            label = plain_text(match.group(2), 40)
+            found[label] = found.get(label, 0) + int(match.group(1))
+    return found
+
+
 def cmd_push(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     rec = _lease(root, args.lease)
     project = Path(os.path.abspath(args.project))
@@ -589,11 +650,29 @@ def cmd_push(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
         ignore_changed, ignore_skipped = _ignore_the_state(project_tar, folder / "project-ignored.tar")
         os.replace(str(folder / "project-ignored.tar"), str(project_tar))
         sent += os.stat(str(project_tar)).st_size
+        env_names = _tracked_env_files(project_tar)
+        allowed = sorted({posixpath.normpath(name.strip().lstrip("/")) if name.strip() else "" for name in args.allow_env_file} - {""})      # a name as the archive holds it: relative, no `./`
+        refused = [(name, label) for name, label in _live_shaped_env_files(project_tar, env_names) if name not in allowed]
+        if refused:
+            name, label = refused[0]
+            raise Stop(2, "refused: the tracked file %s has the shape of a live credential (%s)%s: remove it from git or replace the value; to send it anyway name it with --allow-env-file; nothing was sent"
+                       % (plain_text(name, 120), label, " and %d more file(s) have one (%s)" % (len(refused) - 1, ", ".join(plain_text(n, 120) for n, _l in refused[1:6])) if len(refused) > 1 else ""))
+        allowed_found = [name for name in allowed if name in env_names]
+        for name in allowed:
+            if name not in env_names:
+                cmdkit.warn("--allow-env-file %s names no env file of the pushed copy: it allows nothing" % plain_text(name, 120))
         if checkout:
             sent += _archive(PLUGIN_ROOT, plugin_tar)
         else:
             plugin_sha, plugin_size = _pack_plugin(PLUGIN_ROOT, plugin_tar)
             sent += plugin_size
+        up = _running_containers(root, rec, environ)
+        running = sum(up.values())
+        if running and not args.while_running:
+            raise Stop(4, "refused: the sandbox of this lease is up (%d container(s) of run %s); a push would leave its bind mounts on deleted folders: run sandbox.py down on the machine first, or pass --while-running to push anyway"
+                       % (running, ", ".join(sorted(up)[:5]) + (", ..." if len(up) > 5 else "")))
+        if env_names:
+            cmdkit.warn("the pushed copy holds %d tracked env file(s): check that none carries a real value; values reach the machine through remote.py secrets" % len(env_names))
         proof = json.dumps({"schema": lease.PUSH_EVIDENCE_SCHEMA, "lease": args.lease, "project": PROJECT, "project_sha": project_sha}, sort_keys=True, separators=(",", ":"))
         _send(root, rec, environ, project_tar,                           # the evidence of the old copy goes first and the new one is written last: a copy that was not sent whole has none (`lease.pushed_copy_sha`)
               "mkdir -p {b}/{p} && rm -f {b}/{e} {b}/{e}.new && find {b}/{p} -mindepth 1 -maxdepth 1 ! -name .deep-qa -exec rm -rf {{}} + && tar -xf - -C {b}/{p}"
@@ -616,6 +695,8 @@ def cmd_push(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
         detail["ignore_skipped"] = len(ignore_skipped)
     if env_files:
         detail["env_files"] = len(env_files)
+    if running:
+        detail["sandbox_running"] = running
     _note(root, rec, detail)
     shown: Dict[str, Any] = {"lease": args.lease, "project_sha": project_sha, "plugin_sha": plugin_sha, "bytes": sent,
                              "ignore_lines": [plain_text(path, 120) for path in ignore_changed[:MAX_LISTED_IGNORE]]}      # the files of the copy that got the `.deep-qa/` line
@@ -625,6 +706,13 @@ def cmd_push(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
         shown["ignore_skipped"] = [plain_text(path, 120) for path in ignore_skipped[:MAX_LISTED_IGNORE]]            # links and the like: not followed, not changed
     if scope is not None:
         shown["state"] = ["scope.yml"] + ["%s/%s" % (ENV_FOLDER, name) for name, _body in env_files]
+    if env_names:
+        shown["env_files_in_copy"] = [plain_text(name, 120) for name in env_names[:MAX_LISTED_IGNORE]]
+        shown["env_files_in_copy_total"] = len(env_names)
+    if allowed_found:
+        shown["env_files_allowed"] = [plain_text(name, 120) for name in allowed_found[:MAX_LISTED_IGNORE]]
+    if running:
+        shown["sandbox_running"] = running
     _emit(shown)
     return 0
 
@@ -697,14 +785,19 @@ def _word(text: str, plugin: str, secrets: str = "") -> str:
     return shlex.quote(text.replace(PLACEHOLDER, plugin).replace(SECRETS_PLACEHOLDER, secrets))
 
 
-def exec_command(lease_id: str, home: str, argv: Sequence[str], with_secrets: bool, timeout: int = 0) -> str:
+def exec_command(lease_id: str, home: str, argv: Sequence[str], with_secrets: bool, timeout: int = 0, exec_id: Optional[str] = None) -> str:
     """The one command line the remote shell gets for `exec`: the plugin's path put into the words that name it, then every word quoted, behind `exec --` so that no word of `argv` is read as an option of `exec`. Nothing of `argv` is ever left for the shell to read.
-    With a `timeout` (seconds) the command runs under `timeout -k KILL_AFTER_S timeout`; without `--with-secrets` the machine's scripts are told not to print the note about a role's variable that is not set (there is no value to hide: none was loaded)."""
+    With a `timeout` (seconds) the command runs under `timeout -k KILL_AFTER_S timeout`; without `--with-secrets` the machine's scripts are told not to print the note about a role's variable that is not set (there is no value to hide: none was loaded).
+    With an `exec_id` (hex) the command's environment holds `DEEP_QA_EXEC_ID=<id>`, which every process it starts inherits: `_stop_exec` ends them by it."""
     base = "%s/%s" % (home, _base(lease_id))
     plugin = "%s/%s" % (base, PLUGIN)
     parts = ["%s=%s; export %s" % (PLUGIN_VAR, shlex.quote(plugin), PLUGIN_VAR), "cd %s || exit 97" % shlex.quote("%s/%s" % (base, PROJECT))]
     if not with_secrets:
         parts.insert(1, "%s=0; export %s" % (secrets_scrub.UNSET_NOTE_ENV, secrets_scrub.UNSET_NOTE_ENV))
+    if exec_id is not None:
+        if re.fullmatch(r"[0-9a-f]{8,64}", exec_id, re.ASCII) is None:
+            raise ValueError("an exec id is hexadecimal")
+        parts.insert(1, "%s=%s; export %s" % (EXEC_ID_VAR, exec_id, EXEC_ID_VAR))
     secrets_path = "%s/%s" % (base, SECRETS_FILE)
     secrets = shlex.quote(secrets_path)
     if with_secrets:
@@ -782,6 +875,48 @@ def _timeout_arg(text: str) -> int:
     return value
 
 
+# The processes of one `exec` command on the machine: every process of the login whose environment holds the command's id (`DEEP_QA_EXEC_ID`, set by `exec_command`; a child inherits it, also one that left the
+# command's process group or session, which `timeout`'s group signal does not reach; one `grep -z` over the environments, so a busy machine is not forked over), and every descendant of those by parent id: the
+# plugin's tool runners start their tools with a scrubbed environment (no `DEEP_QA_*`), so a Hurl, ZAP or Maestro child holds no id, but it is still a child (or grandchild) of a process that does. The tree is read once,
+# before the first signal, so that ending a parent does not hide its children (they would be adopted by init). TERM first, up to five seconds, then KILL. It prints `ended=N` (the processes it found) and always exits 0; the script
+# is passed as one word with the id after it, so nothing of this side is ever read as shell text. Its own processes do not hold the id in their environment. A tool that was started in a session of its own and whose parent
+# is gone, or one that runs in a container, is reached by neither the id nor the tree.
+_STOP_SCRIPT = (
+    'id="$1"; roots=$(grep -lzx "' + EXEC_ID_VAR + '=$id" /proc/[0-9]*/environ 2>/dev/null | sed \'s|^/proc/||; s|/environ$||\'); '
+    'pids=$(ps -e -o pid= -o ppid= 2>/dev/null | awk -v roots="$roots" -v me="$$" \'BEGIN{n=split(roots,r," "); for(i=1;i<=n;i++) want[r[i]]=1} '
+    '{par[$1]=$2; ord[++m]=$1} END{do{ch=0; for(i=1;i<=m;i++){p=ord[i]; if(!(p in want) && (par[p] in want)){want[p]=1; ch=1}}}while(ch); '
+    'for(p in want) if(p!=me) print p}\'); [ -n "$pids" ] || pids="$roots"; n=0; for p in $pids; do n=$((n+1)); done; '
+    'if [ "$n" -gt 0 ]; then kill -TERM $pids 2>/dev/null; i=0; alive="$pids"; '
+    'while [ "$i" -lt 10 ]; do alive=""; for p in $pids; do kill -0 "$p" 2>/dev/null && ! grep -q "^State:.Z" "/proc/$p/status" 2>/dev/null && alive="$alive $p"; done; [ -z "$alive" ] && break; sleep 0.5; i=$((i+1)); done; '
+    '[ -n "$alive" ] && kill -KILL $alive 2>/dev/null; fi; echo "ended=$n"; exit 0')
+_ENDED_RE = re.compile(r"ended=([0-9]{1,6})")
+
+
+def _stop_exec(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str], exec_id: str) -> Optional[int]:
+    """End the processes of the `exec` command with this id on the machine: how many it found, or None when the call itself failed (best effort: nothing is raised, so that the caller's own outcome is not hidden)."""
+    try:
+        code, out, _err = _ssh(root, rec, environ, "bash -c %s _ %s" % (shlex.quote(_STOP_SCRIPT), shlex.quote(exec_id)), timeout=STOP_TIMEOUT_S)
+    except (OSError, ValueError):
+        return None
+    found = _ENDED_RE.search(out.decode("utf-8", "replace")) if code == 0 else None
+    return int(found.group(1)) if found is not None else None
+
+
+_SHELL_SYNTAX = frozenset("*?<>|;")
+_CODE_FLAG_RE = re.compile(r"-[A-Za-z]*[ce]", re.ASCII)       # `-c` and `-e` (`sh -c`, `python3 -c`, `node -e`, `sed -e`): the word after it is a script or an expression, in which the syntax is meant
+
+
+def _shell_syntax_note(words: Sequence[str]) -> Optional[str]:
+    """The one note for a command with a word that holds `*`, `?`, `<`, `>`, `|` or `;`: `exec` runs no shell, so such a word reaches the program as it is. A word that follows `-c` or `-e` is a script or an expression (`sh -c '...'`, `python3 -c '...'`): the syntax in it is meant, and it gets no note."""
+    for index, word in enumerate(words):
+        if index and _CODE_FLAG_RE.fullmatch(words[index - 1]) is not None:
+            continue
+        if any(ch in word for ch in _SHELL_SYNTAX):
+            return ("[deep-qa: exec runs no shell: a `*`, `?`, `<`, `>`, `|` or `;` in a word reaches the program as it is; for a glob, a pipe or a redirect run a shell: exec -- sh -c '...' "
+                    "(write the literal run id inside the script: no `$VAR` of this side is set there)]")
+    return None
+
+
 def cmd_exec(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     rec = _lease(root, args.lease)
     words = list(args.command)
@@ -791,7 +926,11 @@ def cmd_exec(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
         raise Stop(2, "exec needs a command after --")
     limit_s = int(args.timeout)
     home = _remote_home(root, rec, environ)
-    command = exec_command(args.lease, home, words, args.with_secrets, limit_s)
+    exec_id = secrets.token_hex(8)
+    command = exec_command(args.lease, home, words, args.with_secrets, limit_s, exec_id)
+    note = _shell_syntax_note(words)
+    if note is not None:
+        cmdkit.warn(note)
     started = time.monotonic()
     proc = SPAWN(_argv(root, rec, environ, command), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_ssh_env(environ))
     lock = threading.Lock()
@@ -807,6 +946,7 @@ def cmd_exec(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
     pumps = [threading.Thread(target=_pump, args=(proc.stdout, sys.stdout, lock, root, "stdout", reader_gone), daemon=True),
              threading.Thread(target=_pump, args=(proc.stderr, sys.stderr, lock, root, "stderr", reader_gone), daemon=True)]
     abandoned = False
+    ended: Optional[int] = None
     try:
         for thread in pumps:
             thread.start()
@@ -816,11 +956,17 @@ def cmd_exec(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
             abandoned = True
             proc.kill()
             code = proc.wait()
+        elapsed = time.monotonic() - started
+        code = code if code >= 0 else 128 - code
+        cut = bool(limit_s) and elapsed >= limit_s - 1 and (abandoned or code == CUT_CODE or code == 137)       # `timeout` exits 124 for a command it stopped, 137 when it had to kill it
+        if cut or broken.is_set():                              # before the output is waited for: a process of the command that left its group, or one that no `timeout` reached, still holds it open
+            ended = _stop_exec(root, rec, environ, exec_id)     # the limit fired or the reader went away: what `timeout` could not reach is ended by the command's id
         for thread in pumps:
-            thread.join(10.0 if (abandoned or broken.is_set()) else None)
-    except BaseException:
+            thread.join(10.0 if (abandoned or cut or broken.is_set()) else None)
+    except BaseException:                                       # an interrupt, a caller's timeout (SIGTERM is turned into SystemExit): the command on the machine must not outlive its caller
         proc.kill()
         proc.wait()
+        _stop_exec(root, rec, environ, exec_id)
         raise
     finally:
         for pipe in (proc.stdout, proc.stderr):
@@ -829,21 +975,28 @@ def cmd_exec(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
                     pipe.close()
                 except OSError:
                     pass
-    elapsed = time.monotonic() - started
-    code = code if code >= 0 else 128 - code
-    cut = bool(limit_s) and elapsed >= limit_s - 1 and (abandoned or code == CUT_CODE or code == 137)       # `timeout` exits 124 for a command it stopped, 137 when it had to kill it
-    if broken.is_set():
+    if broken.is_set():                                         # the reader went away: the command goes with it, even a quiet one that would not write again (it was ended above)
         code = 141
         _silence(sys.stdout)
         _silence(sys.stderr)
     elif cut:
         code = CUT_CODE
         with lock:
-            sys.stderr.write("[deep-qa: the command was stopped after %d s]\n" % limit_s)
+            if abandoned:
+                if ended:
+                    sys.stderr.write("[deep-qa: this side stopped waiting after %d s; %d process(es) of the command were ended on the machine]\n" % (int(elapsed), ended))
+                else:
+                    sys.stderr.write("[deep-qa: this side stopped waiting after %d s; the command may still be running on the machine: it ends at its own --timeout (0 means never) or at its next write]\n" % int(elapsed))
+            else:
+                sys.stderr.write("[deep-qa: the command was stopped after %d s]\n" % limit_s)
+                if ended:
+                    sys.stderr.write("[deep-qa: %d process(es) that left the command's process group were ended too]\n" % ended)
             sys.stderr.flush()
     detail = {"remote": "exec", "lease": args.lease, "command": plain_text(os.path.basename(words[0].replace(PLACEHOLDER, "")), 60), "words": len(words), "secrets": bool(args.with_secrets), "exit": code}
     if cut and not broken.is_set():
         detail["cut"] = True
+        if ended:
+            detail["ended"] = ended
     _note(root, rec, detail)
     return code
 
@@ -1433,6 +1586,32 @@ def _android_failed(root: Path, rec: Mapping[str, Any], what: str, code: int, er
                    "or fix the cause and run prepare-android again" % (what, code, detail, rec["id"]))
 
 
+# The look at the emulator's own record, before the preflight: `device.py up` writes `device.json` into the run folder (`emulator_pid`, `backend`), and the preflight expects a machine with no emulator on it
+# (its ports are taken). The remote shell expands one fixed pattern (`<project>/.deep-qa/runs/*/device.json`) into the script's arguments, so the script itself walks no folder. One record of a `local-kvm`
+# emulator whose process is alive is the proof: the script prints `emulator-up` and nothing else. A damaged record, a pid that is gone or a record of another backend is none.
+_EMULATOR_LOOK = (
+    "import json, os, sys\n"
+    "for path in sys.argv[1:]:\n"
+    "    try:\n"
+    "        with open(path, encoding='utf-8') as handle:\n"
+    "            record = json.load(handle)\n"
+    "        pid = int(record['emulator_pid'])\n"
+    "        if record.get('backend') == 'local-kvm' and pid > 1:\n"
+    "            os.kill(pid, 0)\n"
+    "            print('emulator-up')\n"
+    "            break\n"
+    "    except (OSError, ValueError, KeyError, TypeError):\n"
+    "        pass\n")
+EMULATOR_LOOK_TIMEOUT_S = 60
+
+
+def _emulator_is_up(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str], project: str) -> bool:
+    """True when a run folder on the machine holds the record of a local emulator whose process is alive. A failing look is no proof (the preflight then runs and says what it finds)."""
+    command = "timeout -k %d %d python3 -c %s %s/.deep-qa/runs/*/device.json" % (KILL_AFTER_S, EMULATOR_LOOK_TIMEOUT_S, shlex.quote(_EMULATOR_LOOK), shlex.quote(project))     # the pattern after the quoted project is the one thing the remote shell expands
+    code, out, _err = _ssh(root, rec, environ, command, timeout=EMULATOR_LOOK_TIMEOUT_S + GRACE_S)
+    return code == 0 and out.decode("utf-8", "replace").strip() == "emulator-up"
+
+
 def cmd_prepare_android(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     """Prepare the Android parts on a Docker host that was created with `--with-android`, from the plugin copy that `push` left there: the libraries script, a check of the virtualization in a new session, each pinned tool in
     lock order, the emulator preflight. Nothing is deleted when a step fails: the controller chooses."""
@@ -1446,7 +1625,7 @@ def cmd_prepare_android(args: argparse.Namespace, root: Path, environ: Mapping[s
     refusal = lease.licence_refusal(rec, lock)
     if refusal is not None:
         raise Stop(4, refusal)
-    tools = lease.prepare_tools(lock, "android")
+    tools = lease.prepare_tools(lock, "android", docker_host=True)         # the containers run on this machine: the image tools are installed here, after the others
     plugin = "%s/%s" % (_base(args.lease), PLUGIN)
     project = "%s/%s" % (_base(args.lease), PROJECT)
     scripts = {name: "%s/%s" % (plugin, name) for name in (LIBRARIES_SCRIPT, PROVISION_SCRIPT, DEVICE_SCRIPT)}
@@ -1467,9 +1646,13 @@ def cmd_prepare_android(args: argparse.Namespace, root: Path, environ: Mapping[s
         raise _android_failed(root, rec, "the machine check", code, err, _virtualization_reason(code))
     for tool in tools:
         run("installing %s" % tool, ["python3", "-B", scripts[PROVISION_SCRIPT], "install", "--tool", tool, "--yes"], INSTALL_TIMEOUT_S)
-    run("the preflight", ["python3", "-B", scripts[DEVICE_SCRIPT], "--root", project, "preflight", "--backend", "local-kvm"], PREFLIGHT_TIMEOUT_S)
     summary = {"schema": SCHEMA_ANDROID, "lease": args.lease, "tools": tools, "kvm": "rw", "accel": "ok"}
-    _note(root, rec, {"remote": "prepare-android", "lease": args.lease, "tools": tools, "kvm": "rw", "accel": "ok"})
+    if _emulator_is_up(root, rec, environ, project):            # a second prepare while the emulator runs: its ports and memory are in use by design, so the preflight would fail on the emulator itself
+        cmdkit.warn("the emulator on this machine is up (its record says so): the preflight was skipped, it expects a machine with no emulator on it")
+        summary["preflight"] = "skipped"
+    else:
+        run("the preflight", ["python3", "-B", scripts[DEVICE_SCRIPT], "--root", project, "preflight", "--backend", "local-kvm"], PREFLIGHT_TIMEOUT_S)
+    _note(root, rec, {"remote": "prepare-android", **{key: value for key, value in summary.items() if key != "schema"}})
     sys.stdout.write(secrets_scrub.scrub_document(summary, root) + "\n")
     return 0
 
@@ -1646,6 +1829,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = add("push", cmd_push, "send the project's and the plugin's `git archive HEAD` to the machine")
     p.add_argument("--project", required=True, help="the project to send (a git work tree; untracked files are refused)")
     p.add_argument("--state", action="store_true", help="also send .deep-qa/scope.yml and the plain files of .deep-qa/env/ except pilot.env (mode 0600), and nothing else from .deep-qa/; a file there whose name ends in .env or holds .env. (a backup, a leftover tmp of pilot_env.py, even a dot-name) is refused with exit 2 before anything is sent: remove it by hand")
+    p.add_argument("--while-running", action="store_true", help="push even when containers of this lease's sandbox are up (their bind mounts then point at deleted folders: run `sandbox.py down` on the machine first); the summary says how many were up")
+    p.add_argument("--allow-env-file", action="append", default=[], metavar="PATH", help="a tracked env file of the project (its path as git holds it, e.g. config/prod.env) that may be sent although it has the shape of a live credential; repeatable, one file each")
     p = add("secrets", cmd_secrets, "write the named variables of this environment to the machine's secrets.env (needs --yes)")
     which = p.add_mutually_exclusive_group(required=True)
     which.add_argument("--names", help="comma-separated variable names, read from this command's environment (at most %d)" % MAX_NAMES)

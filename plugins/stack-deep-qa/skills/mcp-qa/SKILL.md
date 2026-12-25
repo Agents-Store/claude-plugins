@@ -37,7 +37,8 @@ The Inspector, the conformance suite and the bridge run on the pinned `node`, a 
 
 - **The scope names the server.** An `mcp` target (`mcp:<name>`) lists the classes the run uses and how the server starts: `run` with `service` or `binary` for stdio, `transport: http` with
   `service`, `port` and `path` for a server that is already served. The scope also needs a **loopback `host` target**: the commands name the loopback address of the target's own namespace, and a scope with only
-  the `mcp` target refuses them with `argv-out-of-scope`. Never write `scope.yml` yourself; ask the human ([scope-format](../qa-guard/references/scope-format.md)).
+  the `mcp` target refuses them with `argv-out-of-scope`. An `http` target needs a **second `host` target for the name `deep-qa-canary`** (`env: local`, classes `observe` and `active-scan`; the last entry of the example below) for the `ssrf` probe: its URLs
+  name that alias, so without the target the guard refuses every call and the probe ends `not_run` with that reason ([scope-format](../qa-guard/references/scope-format.md), "Covering the SSRF canary of an http MCP target"). Never write `scope.yml` yourself; ask the human ([scope-format](../qa-guard/references/scope-format.md)).
 
 ```yaml
 version: 1
@@ -55,6 +56,11 @@ targets:
     match: 127.0.0.1
     env: local
     classes: [observe, mutate, active-scan]
+  - id: canary                 # an http target only: the ssrf probe's listener
+    kind: host
+    match: deep-qa-canary
+    env: local
+    classes: [observe, active-scan]
 ```
 
 - **The guard sees every action.** `qa_guard.py run --target mcp:<name> --surface mcp --class <class>` wraps each call; the Inspector's `initialize` and list methods are `observe`, `tools/call` is `mutate`,
@@ -82,7 +88,9 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/mcp_cmd.py" call --run "$RUN" --role qa-use
 python3 "${CLAUDE_SKILL_DIR}/scripts/mcp_cmd.py" down --run "$RUN"
 ```
 
-- An `http` target needs the sandbox up first (`sandbox.py up`); `up` then only finds the loopback URL of a port of the run's sandbox. A stdio target does not need the sandbox.
+- An `http` target needs the sandbox up first (`sandbox.py up`); `up` then only finds the loopback URL of a port of the run's sandbox. A stdio target does not need the sandbox. `up` is also what writes `runs/<run>/mcp/endpoint.json`, the record every other command reads: a sandbox or forwarder that is running does not make the server "up" until `up` has been run, and a command that finds no such file says so and names `mcp_cmd.py up`.
+- **`call` prints and asserts on the answer's text.** `--print-text` adds `text` to the printed JSON line: the text parts of the answer, or the message of the error, masked and cleaned like every output (an image part is left out). `--expect-text SUBSTR` asserts that the answer's text holds SUBSTR: the line gets `expect: {text, found}`, and the command exits 4 when it does not (the call file is written all the same); without either flag nothing changes. A refused call is a `status` of `tool_error`, so `--expect-text` is the supported way to check the words of a refusal; the full answer is in `calls/<n>.json`.
+- **What a `call` costs.** One `call` is one Inspector process: it opens the connection (`initialize`, then a notification that the client is initialised), sends the request you asked for and closes the session, so a server sees about 4 HTTP requests per call (a stdio target sees them on the bridge). There is no lean mode: the Inspector is the only client the plugin may start, and it always does the handshake. Against a server that rate-limits, budget 4 requests per call, send calls one after the other (a second `call` of the same run waits for the first: one Inspector container of a run at a time, `runs/<run>/mcp/inspector.lock`, and one header forwarder at a time, `runs/<run>/mcp/authproxy.lock`, for calls with `--role`), and read a `rate_limited` status as the server's answer, never a defect.
 - **`call --args-json`** is a JSON object of at most 65536 characters, and the command line it travels on refuses `; | & < > $ ( )`, a backtick and a line break in it (exit 2). To send text that holds one of them, such as HTML, write the character as a JSON escape (`\u003cb\u003e` for `<b>`): the server receives the characters and the command line never holds them. There is no file argument, so a body that does not fit is not sent.
 - **Two eras.** A server speaks the legacy wire (every revision up to 2025-11-25), the modern one (2026-07-28), or both. `inventory` asks `initialize` once with `auto`, reads the version of the answer and pins that era
   for every later call. A modern client against a legacy server fails and that is not a defect: the run is `failed` with an `era_mismatch` hint, nothing is written as the server's inventory, and the next step is
@@ -97,7 +105,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/mcp_cmd.py" down --run "$RUN"
 - `prompts/get` takes `--prompt-name` and each argument as `--prompt-arg K=V`; `resources/read` takes `--uri`.
 - `call` exits 0 when a call file was written, which is not the same as the call having worked: read `status` in `calls/<n>.json`. A `tools/call` is `mutate`, so a tool that looks destructive is called only when
   the scope's classes for the target hold `mutate`.
-- The list is complete only when every page was read. `inventory` fails (exit 4, a hint) for an unreachable or dead server, a credential request, a rate limit, a wrong era and a misspelled flag on the first call.
+- The list is complete only when every page was read. `inventory` fails (exit 4, a hint) for an unreachable or dead server, a credential request, a rate limit, a wrong era and a misspelled flag on the first call. For an `unreachable`, `error` or `unknown` call on an http endpoint the hint names the Host the plugin sends (`Host: 127.0.0.1:<port>`): a server that allow-lists hosts refuses it with 421 or 403 until the test environment allows that Host, a project setting for the run and never the plugin's.
 
 ## Poisoned descriptions and the rug pull
 
@@ -114,7 +122,7 @@ python3 "${CLAUDE_SKILL_DIR}/../qa-guard/scripts/qa_guard.py" ledger append --ru
 - **The skill writes the lint's ledger note.** The importers spawn nothing and log nothing, so after `scan` append the note above: `results` is the `candidates` count that `scan` printed, and `status` is `failed`
   when it printed `failed_runs` above 0 (the report reads the note by `surface` and `scanner`; a failed scanner is never a clean surface).
 - **The baseline is the human's decision.** `accept` writes the file only with `--yes`, and without it prints the plan and exits 3; the hook asks before it runs. A first run reports no rug pull, because nothing was
-  approved yet. Never write the baseline folder by hand.
+  approved yet. `diff` and `show` exit 4 when no baseline exists (`diff` first prints `{"baseline": null, "first": true}`); `mcp_lint.py scan` is the command that reports no rug pull on a first run. Never write the baseline folder by hand.
 
 ## Probes
 
@@ -147,6 +155,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/mcp_results.py" candidates --run "$RUN" --d
   `--scenario`: the suite refuses it together with a requirement set, and the wrapper refuses it first with exit 2.
 - The suite is an alpha (0.2.0-alpha.12) and most of its scenarios call tools by names only its own reference server has, so a failure there is set aside as `not_applicable`, never a defect. Only a failed
   `wire-schema-valid` and the structure scenarios (`tools-list`, `resources-list`, `prompts-list`, `caching`) count. [conformance](references/conformance.md) has the table.
+- **Read the summary, not the exit.** The suite exits 1 whenever any check failed, so `exit` 1 is no verdict. The printed line carries `scored_failures` (the only ones that can become candidates), `informational_failures` (set aside as `not_applicable` or `skipped_bridge`), `harness_errors`, and `rate_limited` and `transport_errors` (a 429 or a failed connection is the load or the network, never a protocol violation: the importer counts it apart in `transient`).
 - **The bridge hides some of the protocol.** `mcp-proxy` carries no request from the server to the client, so elicitation, sampling and roots scenarios of a bridged stdio server are `skipped_bridge`, and so is
   `dns-rebinding-protection` (the HTTP layer is the proxy's); an `http` target is scored on it. Say so in the report as a limit, never as a pass.
 

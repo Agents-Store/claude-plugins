@@ -270,6 +270,39 @@ class Plan(unittest.TestCase):
         self.assertFalse((run / "plan.json").exists())
 
 
+class PlanHelpAndList(unittest.TestCase):
+    def test_plan_set_help_lists_every_status(self):
+        root = make_project(self, {})
+        text = " ".join(sp(root, "plan", "set", "--help").stdout.split())
+        for name in state.STATUSES:
+            self.assertIn(name, text)
+        self.assertIn("one of pending, running, done, skipped, failed, blocked", text)
+
+    def test_an_unknown_status_keeps_its_error_text(self):
+        root = make_project(self, {})
+        rid = new_run(root, "standard")
+        sp(root, "plan", "add", "--run", rid, "--surface", "web", "--title", "one")
+        r = sp(root, "plan", "set", "--run", rid, "--task", "t01", "--status", "in_progress")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("status must be one of pending, running, done, skipped, failed, blocked", r.stderr)
+
+    def test_plan_list_prints_the_same_json_as_show(self):
+        root = make_project(self, {})
+        rid = new_run(root, "standard")
+        for surface, title in (("web", "first"), ("api", "second")):
+            self.assertRegex(sp(root, "plan", "add", "--run", rid, "--surface", surface, "--title", title).stdout, r"^t0[12]\n$")
+        shown, listed = sp(root, "plan", "show", "--run", rid), sp(root, "plan", "list", "--run", rid)
+        self.assertEqual((listed.returncode, listed.stdout), (0, shown.stdout))
+        self.assertEqual(len(json.loads(listed.stdout)["tasks"]), 2)
+        self.assertIn("same as show", " ".join(sp(root, "plan", "--help").stdout.split()))
+
+    def test_plan_list_fails_like_show_on_a_broken_plan(self):
+        root = make_project(self, {})
+        rid = new_run(root, "standard")
+        (root / ".deep-qa/runs" / rid / "plan.json").write_text("{not json", encoding="utf-8")
+        self.assertEqual(sp(root, "plan", "list", "--run", rid).returncode, sp(root, "plan", "show", "--run", rid).returncode)
+
+
 class Resume(unittest.TestCase):
     def make_run(self, root, rid, statuses=()):
         run = root / ".deep-qa/runs" / rid

@@ -1,6 +1,6 @@
 """Run the CLI under test and keep what it did: one JSON file per run in `runs/<run>/cli/runs/<n>.json`, for `cli_results.py` to turn into candidates.
 
-`run --run R --target cli:NAME [--timeout S] [--stdin FILE] [--expect-exit N] [--input benign|malformed|unknown] [--repeat N] -- ARGV...` runs the program once with the words after `--`;
+`run --run R --target cli:NAME [--timeout S] [--stdin FILE] [--expect-exit N] [--input benign|malformed|unknown] [--repeat N] [--workdir PATH] [--env NAME=VALUE]... -- ARGV...` runs the program once with the words after `--`;
 `batch --run R --plan FILE` runs the happy-path set (`<command> --help` for every command of `runs/<run>/cli/tree.json`, expecting exit 0, then the examples of the plan file, each with the
 exit it expects); `down --run R` removes the run's target containers by label.
 
@@ -8,6 +8,11 @@ Every run is the hardened call path of `cli_discover.py` (no second one): `targe
 `runs/<run>/cli/scratch` as the only writable mount), inside `qa_guard.py run --target cli:NAME --surface cli --class <class>`. The class is `observe` for `<command words> --help` and `--version`
 (the same class the discovery uses), `mutate` for every other run. The scratch folder is emptied before and after a call by descriptor, only after `docker rm -f` was confirmed; a container that is not
 confirmed gone blocks the next call and makes the run `not_cleaned`. `--dry-run` prints the guard commands (one JSON list a line) and changes nothing on disk.
+
+`--env NAME=VALUE` (repeatable, at most 8) gives the program a fixed, non-secret environment variable and `--workdir PATH` an absolute working folder inside the container (`/project` is the read-only project): both go to
+`target_run.argv` and are held to its rules first (`check_run_env`: an upper-case name that is not `HOME` or `DO_NOT_TRACK`, no secret-like part such as TOKEN, SECRET, PASSWORD or KEY, a plain value of at most 256
+characters; a workdir that is not `/`), so a refusal is a usage error before any container starts. A plan example takes the same two keys, `env` (an object) and `workdir`. A record keeps `env` and `workdir` only when
+they were given.
 
 What a run keeps (`schema: deep-qa/cli-run@1`): `argv`, `exit`, `signal` (`128 + n` is the signal `n`), `timed_out`, `stdout` and `stderr` (each read up to 64 KiB, cleaned by `termtext.clean`, then masked on
 the parsed form), `counts` (what the sanitizer removed from the two streams: OSC 52, OSC 8 links, title and terminal queries, C1 controls...), `input_counts` (the same for the arguments and the
@@ -164,6 +169,46 @@ def merge_counts(*parts: Mapping[str, int]) -> Dict[str, int]:
     return total
 
 
+MAX_ENV = 8                           # `--env` pairs (or the keys of a plan example's `env`) of one run
+
+
+def check_run_env(pairs: Any, workdir: Any) -> "tuple[Optional[Dict[str, str]], Optional[str]]":
+    """`(env, workdir)` of one run, `None` for what was not given: `pairs` is None, a list of `NAME=VALUE` words (split at the first `=`) or, from a plan example, an object of names to values; at most `MAX_ENV`.
+    Stop 2 for a pair with no `=`, a name given twice, a value that is not text, more than `MAX_ENV` pairs, and for what the runner itself refuses (`provision._fixed_env_args`: an upper-case name that is not
+    `HOME` or `DO_NOT_TRACK`, a secret-like part of a name, a value of more than 256 plain characters; `target_run.argv`: a workdir is an absolute container path other than `/`), with the runner's own sentence,
+    so nothing is started for a run the runner would refuse."""
+    env: Dict[str, str] = {}
+    if pairs is None:
+        items = []
+    elif isinstance(pairs, Mapping):
+        items = list(pairs.items())
+    elif isinstance(pairs, (list, tuple)):
+        items = []
+        for pair in pairs:
+            if not isinstance(pair, str) or "=" not in pair:
+                raise Stop(2, "--env is NAME=VALUE: %s" % plain_text(str(pair), 60))
+            name, value = pair.split("=", 1)
+            items.append((name, value))
+    else:
+        raise Stop(2, "env is a list of NAME=VALUE words or an object of names to values")
+    if len(items) > MAX_ENV:
+        raise Stop(2, "a run takes at most %d environment variables" % MAX_ENV)
+    for name, value in items:
+        if not isinstance(name, str) or not isinstance(value, str):
+            raise Stop(2, "the name and the value of an environment variable are text: %s" % plain_text(str(name), 60))
+        if name in env:
+            raise Stop(2, "the environment variable %s is given twice" % plain_text(name, 60))
+        env[name] = value
+    if env:
+        try:
+            provision._fixed_env_args(env)
+        except ValueError as exc:
+            raise Stop(2, plain_text(str(exc), 200))
+    if workdir is not None and (not isinstance(workdir, str) or provision._CONTAINER_PATH_RE.fullmatch(workdir) is None or workdir == "/" or workdir.startswith("//")):
+        raise Stop(2, "a workdir is an absolute container path other than / (the project is at /project, the writable folder at /scratch): %s" % plain_text(str(workdir), 60))
+    return (env or None), workdir
+
+
 # ---------------------------------------------------------------- one call
 
 @dataclass
@@ -191,14 +236,14 @@ def _runner() -> Any:
     return RUNNER if RUNNER is not None else cli_discover.RUNNER
 
 
-def target_command(ctx: "cli_discover.Ctx", words: Sequence[str], *, interactive: bool) -> List[str]:
-    """The runner's `docker run` for the target with `words` after its own `run`. `-i` only when a standard input is handed in. ValueError or `target_run.Refused` for anything the runner refuses. On a
+def target_command(ctx: "cli_discover.Ctx", words: Sequence[str], *, interactive: bool, env: Optional[Mapping[str, str]] = None, workdir: Optional[str] = None) -> List[str]:
+    """The runner's `docker run` for the target with `words` after its own `run`. `-i` only when a standard input is handed in; `env` and `workdir` (`check_run_env` has held them to the runner's rules) only when given. ValueError or `target_run.Refused` for anything the runner refuses. On a
     dry run nothing is made on disk."""
     if not ctx.dry:
         ctx.scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
         tighten_folder(ctx.scratch)
     return target_run.argv(ctx.launch, list(words), root=ctx.root, run_id=ctx.run_id, lock=ctx.lock, name=target_run.name(ctx.run_id, ctx.role), network=ctx.network, scratch=ctx.scratch,
-                           image=ctx.image, environ=ctx.environ, interactive=interactive, dry_run=ctx.dry)
+                           image=ctx.image, environ=ctx.environ, interactive=interactive, env=dict(env) if env else None, workdir=workdir, dry_run=ctx.dry)
 
 
 def runner_command(ctx: "cli_discover.Ctx", command: Sequence[str], *, tool_mounts: Sequence[Any] = (), env: Optional[Mapping[str, str]] = None, workdir: Optional[str] = None,
@@ -274,11 +319,11 @@ def call_built(ctx: "cli_discover.Ctx", command: Sequence[str], *, cls: str, tim
     return outcome
 
 
-def execute(ctx: "cli_discover.Ctx", words: Sequence[str], *, cls: str, timeout: float, stdin: Optional[bytes]) -> Outcome:
+def execute(ctx: "cli_discover.Ctx", words: Sequence[str], *, cls: str, timeout: float, stdin: Optional[bytes], env: Optional[Mapping[str, str]] = None, workdir: Optional[str] = None) -> Outcome:
     """One run of the program: the guard command at class `cls`, through the runner with the 64 KiB and the time bound, the container removed (and confirmed) before the host touches the scratch
     folder, the folder emptied before and after. Never raises for what the program does."""
     try:
-        command = target_command(ctx, words, interactive=stdin is not None)
+        command = target_command(ctx, words, interactive=stdin is not None, env=env, workdir=workdir)
     except (ValueError, target_run.Refused) as exc:
         ctx.refusals.append("the runner refused the command: %s" % plain_text(str(exc), 160))
         return Outcome("not_run", why=ctx.refusals[-1])
@@ -311,8 +356,8 @@ def reserve(folder: Path) -> "tuple[int, Path]":
 
 
 def make_record(ctx: "cli_discover.Ctx", words: Sequence[str], outcome: Outcome, *, cls: str, kind: str, input_class: str, expect: Optional[int], timeout: float,
-                stdin: Optional[bytes], group: str, attempt: int) -> Dict[str, Any]:
-    """The `deep-qa/cli-run@1` document of one run, masked on its parsed form. Both streams are sanitized by `termtext.clean` (at most 64 KiB read) before anything is stored; a run that did not
+                stdin: Optional[bytes], group: str, attempt: int, env: Optional[Mapping[str, str]] = None, workdir: Optional[str] = None) -> Dict[str, Any]:
+    """The `deep-qa/cli-run@1` document of one run, masked on its parsed form. `env` and `workdir` are keys of the record only when the run was given them. Both streams are sanitized by `termtext.clean` (at most 64 KiB read) before anything is stored; a run that did not
     finish keeps no output (what a container that was not cleaned said is not trusted)."""
     finished = outcome.status in cli_results.FINISHED
     cleaned_out = termtext.clean(outcome.out, limit=OUT_LIMIT)
@@ -327,6 +372,10 @@ def make_record(ctx: "cli_discover.Ctx", words: Sequence[str], outcome: Outcome,
         "input_counts": counts_of(" ".join(words), *([stdin] if stdin is not None else [])),
         "raw_sha256": {"stdout": cleaned_out.raw_sha256, "stderr": cleaned_err.raw_sha256}, "truncated": dict(outcome.over),
         "stdin_sha256": importkit.sha16(stdin.hex()) if stdin is not None else None}
+    if env:
+        record["env"] = dict(env)
+    if workdir is not None:
+        record["workdir"] = workdir
     return importkit.mask_parsed(record, ctx.root)
 
 
@@ -347,18 +396,19 @@ class Result:
 
 
 def run_once(ctx: "cli_discover.Ctx", words: Sequence[str], *, kind: str, input_class: str, expect: Optional[int], timeout: float, stdin: Optional[bytes], repeat: int,
-             cls: Optional[str] = None) -> Result:
+             cls: Optional[str] = None, env: Optional[Mapping[str, str]] = None, workdir: Optional[str] = None) -> Result:
     """One command, run once and again (in a fresh container each time) while an oracle finds it suspicious, up to `repeat` runs in all. Nothing is written on a dry run."""
     cls = cls or run_class(words)
-    group = importkit.sha16("\x00".join(words), stdin.hex() if stdin is not None else "-", input_class)
+    extra = ([("env:" + "\x00".join("%s=%s" % item for item in sorted(env.items())))] if env else []) + ([("workdir:" + workdir)] if workdir is not None else [])      # only when given: the group of a run without them is what it always was
+    group = importkit.sha16("\x00".join(words), stdin.hex() if stdin is not None else "-", input_class, *extra)
     result = Result()
     attempt = 0
     while True:
         attempt += 1
-        outcome = execute(ctx, words, cls=cls, timeout=timeout, stdin=stdin)
+        outcome = execute(ctx, words, cls=cls, timeout=timeout, stdin=stdin, env=env, workdir=workdir)
         if outcome.status == "not_run":
             return result
-        record = make_record(ctx, words, outcome, cls=cls, kind=kind, input_class=input_class, expect=expect, timeout=timeout, stdin=stdin, group=group, attempt=attempt)
+        record = make_record(ctx, words, outcome, cls=cls, kind=kind, input_class=input_class, expect=expect, timeout=timeout, stdin=stdin, group=group, attempt=attempt, env=env, workdir=workdir)
         number = store(ctx, record)
         if outcome.raw:
             quarantine(ctx, number, outcome.raw)
@@ -417,13 +467,15 @@ def cmd_run(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
         raise Stop(2, "--repeat is 1 to %d" % MAX_REPEAT)
     input_class = args.input or ("benign" if args.expect_exit is not None or is_help(words) else "unknown")
     if args.expect_exit is not None and input_class == "malformed":
-        raise Stop(2, "--expect-exit documents a valid use of the program: it cannot go with --input malformed")
+        raise Stop(2, "--expect-exit records a documented use that must end with that exit, so the input is benign: drop --input malformed "
+                      "(a refused bad use that ends with exit 2 is a valid example: `--expect-exit 2` alone, or an `expect: 2` example in the plan)")
+    env, workdir = check_run_env(args.env, args.workdir)
     stdin = read_stdin(root, args.stdin) if args.stdin else None
     ctx = _context(args, root, environ)
     began = time.monotonic()
     kind = "help" if is_help(words) else ("example" if args.expect_exit is not None else "run")
     try:
-        result = run_once(ctx, words, kind=kind, input_class=input_class, expect=args.expect_exit, timeout=timeout, stdin=stdin, repeat=args.repeat)
+        result = run_once(ctx, words, kind=kind, input_class=input_class, expect=args.expect_exit, timeout=timeout, stdin=stdin, repeat=args.repeat, env=env, workdir=workdir)
     finally:
         if not ctx.dry:
             left = cli_discover.settle(ctx)
@@ -462,7 +514,8 @@ def _plan_examples(root: Path, raw: str) -> List[Dict[str, Any]]:
         expect = item.get("expect", 0)
         if not isinstance(expect, int) or isinstance(expect, bool) or not 0 <= expect <= EXPECT_MAX:
             raise Stop(2, "the `expect` of an example is an exit code of 0 to %d" % EXPECT_MAX)
-        found.append({"argv": words, "expect": expect})
+        env, workdir = check_run_env(item.get("env"), item.get("workdir"))
+        found.append({"argv": words, "expect": expect, "env": env, "workdir": workdir})
     if len(document["examples"]) > MAX_EXAMPLES:
         warn("the plan has more than %d examples: the first %d are run" % (MAX_EXAMPLES, MAX_EXAMPLES))
     return found
@@ -489,7 +542,7 @@ def cmd_batch(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) 
     if tree is None:
         warn("the run has no tree.json (cli_discover.py tree): only the examples of the plan are run")
     jobs: List[Dict[str, Any]] = [{"argv": w, "expect": 0, "kind": "help"} for w in help_commands(tree)]
-    jobs += [{"argv": e["argv"], "expect": e["expect"], "kind": "example"} for e in examples]
+    jobs += [{"argv": e["argv"], "expect": e["expect"], "kind": "example", "env": e["env"], "workdir": e["workdir"]} for e in examples]
     if len(jobs) > MAX_BATCH:
         warn("the batch is cut at %d runs of %d" % (MAX_BATCH, len(jobs)))
     began = time.monotonic()
@@ -505,7 +558,8 @@ def cmd_batch(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) 
                 complete = False
                 warn("the target could not be run %d times in a row: the rest was not tried" % cli_discover.GIVE_UP_AFTER)
                 break
-            result = run_once(ctx, job["argv"], kind=job["kind"], input_class="benign", expect=job["expect"], timeout=timeout, stdin=None, repeat=args.repeat)
+            result = run_once(ctx, job["argv"], kind=job["kind"], input_class="benign", expect=job["expect"], timeout=timeout, stdin=None, repeat=args.repeat,
+                              env=job.get("env"), workdir=job.get("workdir"))
             done += 1
             for record in result.records[-1:]:
                 if record["status"] in cli_results.INCOMPLETE:
@@ -1029,12 +1083,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--stdin", metavar="FILE", help="a file of the project that is handed to the program as its standard input (at most 1 MiB)")
     p.add_argument("--expect-exit", type=int, metavar="N", help="a documented example: the exit it must end with (0 to %d); the input is then benign" % EXPECT_MAX)
     p.add_argument("--input", choices=INPUTS, help="benign: a valid use (a trace is then a defect); malformed: a bad argument (a trace is expected); unknown (default)")
+    p.add_argument("--env", action="append", default=[], metavar="NAME=VALUE", help="a fixed, non-secret environment variable for the program (repeatable, at most %d; a name with TOKEN, SECRET, PASSWORD or KEY in it is refused)" % MAX_ENV)
+    p.add_argument("--workdir", metavar="PATH", help="the absolute working folder inside the container (the project is read-only at /project, the writable folder is /scratch)")
     p.add_argument("argv", nargs=argparse.REMAINDER, help="-- ARGV...: the words after the program of the target")
     p.set_defaults(func=cmd_run)
     p = sub.add_parser("batch", help="run the happy-path set: every command's --help and the examples of a plan", allow_abbrev=False)
     common(p)
     p.add_argument("--target", metavar="cli:NAME", help="the cli target of the confirmed scope (default: the only one)")
-    p.add_argument("--plan", required=True, metavar="FILE", help="a %s file of the project: {\"examples\": [{\"argv\": [...], \"expect\": 0}]}" % PLAN_SCHEMA)
+    p.add_argument("--plan", required=True, metavar="FILE", help="a %s file of the project: {\"examples\": [{\"argv\": [...], \"expect\": 0, \"env\": {\"NAME\": \"value\"}, \"workdir\": \"/project\"}]}; env and workdir are optional" % PLAN_SCHEMA)
     p.set_defaults(func=cmd_batch)
     p = sub.add_parser("regress", aliases=["bats"], help="run the written .bats regression files in the runner (the pinned bats trio, JUnit) and keep which of them passed", allow_abbrev=False)
     p.add_argument("--run", required=True)

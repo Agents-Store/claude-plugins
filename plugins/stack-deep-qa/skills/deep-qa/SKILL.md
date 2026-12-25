@@ -423,7 +423,7 @@ that the sandbox cannot publish, the fuzz layer of a run that is not in `deep` m
 python3 "${CLAUDE_SKILL_DIR}/scripts/state.py" plan set --run "$RUN" --task "$TASK" --status skipped --reason "no surface skill in this version"
 ```
 
-The statuses are `pending`, `running`, `done`, `skipped`, `failed` and `blocked`.
+The statuses are `pending`, `running`, `done`, `skipped`, `failed` and `blocked` (the help of `plan set --status` lists them); `plan list` prints the same JSON as `plan show`.
 
 ## Findings
 
@@ -442,7 +442,8 @@ other one needs two by the verifier's own count.
   Observations do not count as confirmed findings or in the cost per bug.
 - A failing assertion is a bug report against the app. Never change an expected value or loosen an
   assertion to make a test pass; say that the test is right and the app is wrong.
-- A security finding from a dynamic oracle needs evidence: no exploit, no report.
+- A security finding from a dynamic oracle needs evidence: no exploit, no report. A weakness you read in the code with no scanner candidate behind it is the static oracle `code-review` and must name `location.file`.
+- A stored finding is corrected with `findings.py update --run "$RUN" --id "$ID" --reason "..."` (`--status muted` withdraws it, `--severity` and `--kind` re-rate it, `--evidence`, `--step` and `--reproductions` with `--attempts` attach a new proof, `--duplicate-of` links a weakness found twice); a log of the run that must be cited is copied masked into `evidence/` with `findings.py evidence --from RELATIVE_PATH --surface S`, and `list` filters by `--surface`, `--severity` and `--kind` and prints one line per finding with `--compact`. Details: [findings-format](references/findings-format.md).
 - Name a secret by its variable (`$API_TOKEN`), never by its value. A pasted value is masked before the
   finding is stored, and the step then no longer reproduces.
 

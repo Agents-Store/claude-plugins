@@ -1129,6 +1129,9 @@ class Baseline(RunBase):
         self.inventory()
         self.assertEqual(self.baseline("show", "--name", "demo-server"), 4)
         self.assertEqual(self.baseline("diff", "--run", RUN), 4)
+        self.assertEqual(json.loads(self.out.strip().splitlines()[-1]), {"name": "demo-server", "baseline": None, "first": True})     # plan 6, lane mcp: a first run says so on stdout
+        self.assertIn("nothing to compare", self.err)
+        self.assertIn("a first run reports no rug pull", self.err)
         self.baseline("accept", "--run", RUN, "--yes")
         target = self.root / ".deep-qa/mcp-baseline/demo-server.json"
         before = target.read_text()
@@ -1143,6 +1146,15 @@ class Baseline(RunBase):
         self.assertEqual(self.baseline("diff", "--run", RUN), 0)
         self.assertEqual(json.loads(self.out.strip().splitlines()[-1])["changed"], ["list_items"])
         self.assertEqual(target.read_text(), before)
+
+    def test_diff_without_a_baseline_exits_4_prints_first_and_says_why(self):                           # plan 6, lane mcp, row 6 (g65)
+        self.inventory()
+        self.assertEqual(self.baseline("diff", "--run", RUN), 4)
+        self.assertEqual(json.loads(self.out.strip().splitlines()[-1]), {"name": "demo-server", "baseline": None, "first": True})
+        self.assertIn("no baseline named demo-server: nothing to compare (a first run reports no rug pull); mcp_baseline.py accept --run R --yes writes one", self.err)
+        self.assertFalse((self.root / ".deep-qa/mcp-baseline").exists())                                  # nothing is written
+        self.assertEqual(self.baseline("show", "--name", "demo-server"), 4)                              # show keeps its message and prints nothing on stdout
+        self.assertEqual(self.out, "")
 
     def test_a_name_that_is_not_a_plain_word_is_refused(self):
         self.inventory()

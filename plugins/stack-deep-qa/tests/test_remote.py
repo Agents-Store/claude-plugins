@@ -113,7 +113,12 @@ class RemoteBase(unittest.TestCase):
     # ---- the fake remote machine: a local shell whose home folder is `self.home`
 
     def remote_env(self):
-        return {"HOME": str(self.home), "PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LANG": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1"}
+        quiet = self.home / ".quiet-bin"                  # a `docker` that knows no container: what a machine without a running sandbox says, whatever the host that runs this test has
+        if not quiet.exists():
+            quiet.mkdir()
+            (quiet / "docker").write_text("#!/bin/sh\nexit 0\n")
+            (quiet / "docker").chmod(0o755)
+        return {"HOME": str(self.home), "PATH": "%s:%s" % (quiet, os.environ.get("PATH", "/usr/bin:/bin")), "LANG": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1"}
 
     def spawn(self, argv, **kwargs):
         self.spawns.append(list(argv))
@@ -507,6 +512,149 @@ class Push(RemoteBase):
         done = self.remote("push", "--lease", LEASE, "--project", str(self.root))
         self.assertEqual(done.returncode, 2, done.stderr)
         self.assertEqual((self.pushes, self.spawns), ([], []))
+
+
+    # ---- a push over a running sandbox (plan 6, pilots lane remote, R2)
+
+    RUNNING = "20261225-101010-abcd"
+
+    def sandbox_up(self, count=2, run=None):
+        """The machine answers the question `push` asks it (the containers that carry the run label, one line per run: the count and the run id, as `uniq -c` prints it)."""
+        reply = "printf '%%7d %%s\\n' %d %s" % (count, shlex.quote(run or self.RUNNING)) if count else "true"
+        self.spawn_hook = lambda command: reply if "deep-qa.run" in command else None
+
+    def test_a_push_while_a_sandbox_runs_is_refused_before_anything_is_sent(self):
+        self.push_ok()
+        (self.root / "app.py").write_text("print('v2')\n")
+        commit_all(self.root)
+        before = self.tree(self.base)
+        sent = len(self.pushes)
+        self.sandbox_up(2)
+        done = self.remote("push", "--lease", LEASE, "--project", str(self.root))
+        self.assertEqual(done.returncode, 4, done.stderr)
+        for needle in ("sandbox of this lease is up", "2 container(s)", self.RUNNING, "bind mounts", "sandbox.py down", "--while-running"):
+            self.assertIn(needle, done.stderr)
+        self.assertEqual(done.stdout, "")
+        self.assertEqual(len(self.pushes), sent, "nothing was sent")
+        self.assertEqual(self.tree(self.base), before)
+        self.assertEqual((self.base / "project/app.py").read_text(), "print('demo')\n")           # the copy that the running containers mount is as it was
+
+    def test_a_push_with_no_container_up_is_unchanged_and_the_summary_keeps_its_key_set(self):
+        self.sandbox_up(0)
+        shown = self.push_ok()
+        self.assertEqual(set(shown), {"lease", "project_sha", "plugin_sha", "bytes", "ignore_lines"})
+        self.assertTrue(any("deep-qa.run" in spawn[-1] for spawn in self.spawns), "the machine was asked")
+        notes = [e for e in ledger.read(self.root / ".deep-qa/runs" / self.run_id / "ledger.jsonl") if e["event"] == "note"]
+        self.assertNotIn("sandbox_running", notes[-1]["detail"])
+
+    def test_a_machine_whose_docker_does_not_answer_counts_as_no_container(self):
+        self.spawn_hook = lambda command: "echo 'Cannot connect to the Docker daemon' >&2; exit 1" if "deep-qa.run" in command else None
+        self.push_ok()
+        self.assertTrue(self.base.joinpath("project/app.py").is_file())
+
+    def test_while_running_pushes_anyway_and_says_how_many_containers_were_up(self):
+        self.sandbox_up(3)
+        shown = self.push_ok("--while-running")
+        self.assertEqual(shown["sandbox_running"], 3)
+        self.assertEqual(set(shown), {"lease", "project_sha", "plugin_sha", "bytes", "ignore_lines", "sandbox_running"})
+        notes = [e for e in ledger.read(self.root / ".deep-qa/runs" / self.run_id / "ledger.jsonl") if e["event"] == "note"]
+        self.assertEqual(notes[-1]["detail"]["sandbox_running"], 3)
+
+    def test_the_container_question_is_not_asked_when_the_project_is_refused_first(self):
+        (self.root / "untracked.txt").write_text("x\n")
+        self.sandbox_up(2)
+        done = self.remote("push", "--lease", LEASE, "--project", str(self.root))
+        self.assertEqual(done.returncode, 2, done.stderr)
+        self.assertEqual(self.spawns, [])
+
+    # ---- tracked env files travel with the project (N10, R6a and R6b)
+
+    def test_a_push_names_the_tracked_env_files_and_leaves_the_examples_out_of_the_list(self):
+        self.commit_files({".env.production": "DEBUG=1\n", ".env.example": "DEBUG=\n", "api/.env": "DEBUG=1\n", "api/prod.env": "DEBUG=1\n", "deploy.env.sample": "x=1\n",
+                           "docs/env.md": "not an env file\n", ".envrc.dist": "x\n"})
+        done = self.remote("push", "--lease", LEASE, "--project", str(self.root))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        shown = json.loads(done.stdout)
+        self.assertEqual(shown["env_files_in_copy"], [".env.production", "api/.env", "api/prod.env"])
+        self.assertEqual(shown["env_files_in_copy_total"], 3)
+        self.assertIn("the pushed copy holds 3 tracked env file(s): check that none carries a real value; values reach the machine through remote.py secrets", done.stderr)
+        self.assertNotIn("DEBUG", done.stderr + done.stdout)                                      # names only, never a line of a file
+        self.assertTrue((self.base / "project/.env.production").is_file())                        # a warning: the file still travels
+
+    def test_a_project_without_a_tracked_env_file_keeps_the_exact_key_set_and_prints_no_warning(self):
+        self.commit_files({".env.example": "DEBUG=\n", "config.sample.env.template": "x\n"})
+        done = self.remote("push", "--lease", LEASE, "--project", str(self.root))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(set(json.loads(done.stdout)), {"lease", "project_sha", "plugin_sha", "bytes", "ignore_lines"})
+        self.assertNotIn("tracked env file", done.stderr)
+
+    def test_the_env_file_list_is_cut_at_the_listing_cap_and_the_total_is_given(self):
+        self.commit_files({"e%02d/.env" % index: "DEBUG=1\n" for index in range(remote.MAX_LISTED_IGNORE + 3)})
+        shown = json.loads(self.remote("push", "--lease", LEASE, "--project", str(self.root)).stdout)
+        self.assertEqual(len(shown["env_files_in_copy"]), remote.MAX_LISTED_IGNORE)
+        self.assertEqual(shown["env_files_in_copy_total"], remote.MAX_LISTED_IGNORE + 3)
+
+    def test_a_tracked_env_file_with_the_shape_of_a_live_credential_is_refused_and_nothing_is_sent(self):
+        value = production_values()["stripe"]
+        self.commit_files({"config.env": "STRIPE_KEY=%s\n" % value})
+        done = self.remote("push", "--lease", LEASE, "--project", str(self.root))
+        self.assertEqual(done.returncode, 2, done.stderr)
+        self.assertIn("refused: the tracked file config.env has the shape of a live credential (live Stripe key)", done.stderr)
+        self.assertIn("--allow-env-file", done.stderr)
+        self.assertIn("nothing was sent", done.stderr)
+        self.assertEqual((self.pushes, self.spawns), ([], []))
+        for text in (done.stdout, done.stderr):
+            self.assertNotIn(value, text)
+            self.assertNotIn(value[:12], text)
+        self.assertFalse(self.base.exists())
+
+    def test_every_env_like_file_is_read_for_the_shape_and_a_clean_one_beside_it_does_not_save_the_push(self):
+        value = production_values()["github"]
+        self.commit_files({".env": "DEBUG=1\n", "deep/dir/.env.local": "TOKEN=%s\n" % value})
+        done = self.remote("push", "--lease", LEASE, "--project", str(self.root))
+        self.assertEqual(done.returncode, 2, done.stderr)
+        self.assertIn("deep/dir/.env.local", done.stderr)
+        self.assertNotIn(value, done.stderr)
+        self.assertEqual(self.pushes, [])
+
+    def test_allow_env_file_lets_the_named_file_through_and_only_that_one(self):
+        value = production_values()["stripe"]
+        self.commit_files({"config.env": "STRIPE_KEY=%s\n" % value, "other.env": "STRIPE_KEY=%s\n" % value})
+        done = self.remote("push", "--lease", LEASE, "--project", str(self.root), "--allow-env-file", "config.env")
+        self.assertEqual(done.returncode, 2, done.stderr)                                          # the second file is not allowed
+        self.assertIn("other.env", done.stderr)
+        self.assertNotIn("config.env has the shape", done.stderr)
+        done = self.remote("push", "--lease", LEASE, "--project", str(self.root), "--allow-env-file", "config.env", "--allow-env-file", "other.env")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        shown = json.loads(done.stdout)
+        self.assertEqual(shown["env_files_in_copy"], ["config.env", "other.env"])
+        self.assertEqual(shown["env_files_allowed"], ["config.env", "other.env"])
+        self.assertNotIn(value, done.stdout + done.stderr)
+        self.assertTrue((self.base / "project/config.env").is_file())
+
+    def test_an_allowed_name_that_is_not_in_the_copy_is_said_and_allows_nothing(self):
+        value = production_values()["stripe"]
+        self.commit_files({"config.env": "STRIPE_KEY=%s\n" % value})
+        done = self.remote("push", "--lease", LEASE, "--project", str(self.root), "--allow-env-file", "conf.env")
+        self.assertEqual(done.returncode, 2, done.stderr)
+        self.assertIn("config.env", done.stderr)
+        self.assertEqual(self.pushes, [])
+        again = self.remote("push", "--lease", LEASE, "--project", str(self.root), "--allow-env-file", "config.env", "--allow-env-file", "nope.env")
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertIn("nope.env", again.stderr)                                                    # a name that matched nothing is named, not silently dropped
+        self.assertEqual(json.loads(again.stdout)["env_files_allowed"], ["config.env"])
+
+    def test_a_tracked_env_file_over_one_mebibyte_is_listed_and_not_read(self):
+        self.commit_files({"big.env": "A=1\n" + "x" * (1024 * 1024 + 10)})
+        done = self.remote("push", "--lease", LEASE, "--project", str(self.root))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads(done.stdout)["env_files_in_copy"], ["big.env"])
+
+    def test_an_env_file_that_is_a_link_in_the_copy_is_not_read(self):
+        self.commit_files({"real.txt": "x\n"}, links={".env": "real.txt"})
+        done = self.remote("push", "--lease", LEASE, "--project", str(self.root))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertNotIn("env_files_in_copy", json.loads(done.stdout))
 
 
 class PushWithoutGit(RemoteBase):
@@ -1016,11 +1164,15 @@ class ExecTimeout(RemoteBase):
     def timed(self, seconds, *command):
         return self.remote("exec", "--lease", LEASE, "--timeout", str(seconds), "--", *command)
 
+    def exec_spawn(self):
+        """The command line of the last `exec` ssh call (a cut command is followed by the call that ends what is left of it)."""
+        return [spawn[-1] for spawn in self.spawns if "exec -- " in spawn[-1] and "/proc/" not in spawn[-1]][-1]
+
     def test_exec_wraps_the_command_in_timeout_and_a_cut_command_exits_124_with_the_marker(self):
         done = self.timed(1, "sleep", "5")
         self.assertEqual(done.returncode, 124, done.stderr)
         self.assertIn("[deep-qa: the command was stopped after 1 s]", done.stderr)
-        self.assertIn("exec -- timeout -k 30 1 sleep 5", self.spawns[-1][-1])
+        self.assertIn("exec -- timeout -k 30 1 sleep 5", self.exec_spawn())
         notes = [e for e in ledger.read(self.root / ".deep-qa/runs" / self.run_id / "ledger.jsonl") if e["event"] == "note"]
         self.assertEqual((notes[-1]["detail"]["exit"], notes[-1]["detail"]["cut"]), (124, True))
 
@@ -1029,7 +1181,7 @@ class ExecTimeout(RemoteBase):
             done = self.timed(1, "sh", "-c", "trap '' TERM; while :; do sleep 0.2; done")
         self.assertEqual(done.returncode, 124, done.stderr)                                # the machine's 137 (KILL was needed) is a cut command too
         self.assertIn("stopped after 1 s", done.stderr)
-        self.assertIn("timeout -k 1 1 sh", self.spawns[-1][-1])
+        self.assertIn("timeout -k 1 1 sh", self.exec_spawn())
 
     def test_a_command_that_ends_in_time_keeps_its_own_exit_code_and_no_marker(self):
         done = self.timed(30, "sh", "-c", "echo fine; exit 7")
@@ -1059,8 +1211,191 @@ class ExecTimeout(RemoteBase):
         with mock.patch.object(remote, "GRACE_S", 0.5):
             done = self.timed(1, "true")
         self.assertEqual(done.returncode, 124, done.stderr)
-        self.assertIn("stopped after 1 s", done.stderr)
+        self.assertIn("this side stopped waiting after", done.stderr)
+        self.assertIn("the command may still be running on the machine", done.stderr)           # only this side stopped: the message must not claim that the command was stopped
+        self.assertIn("its own --timeout (0 means never)", done.stderr)
+        self.assertNotIn("the command was stopped", done.stderr)
         self.assertLess(time.monotonic() - started, 15)
+        notes = [e for e in ledger.read(self.root / ".deep-qa/runs" / self.run_id / "ledger.jsonl") if e["event"] == "note"]
+        self.assertEqual((notes[-1]["detail"]["exit"], notes[-1]["detail"]["cut"]), (124, True))
+
+    # ---- the command on the machine is reachable from this side (A1): every `exec` carries an id in its environment, and a command this side gave up on is ended by it
+
+    def detached(self, drop_timeout=True):
+        """A machine whose `timeout` never fires and whose ssh session is not the command: ending the local ssh process leaves the command running, as a real ssh does."""
+        def hook(command):
+            if "exec -- " not in command:
+                return None
+            return "(%s) & wait" % (command.replace("timeout -k 30 1 ", "") if drop_timeout else command)
+        self.spawn_hook = hook
+
+    def leftover(self, pattern):
+        return subprocess.run(["pgrep", "-f", pattern], capture_output=True).returncode == 0
+
+    def test_every_exec_command_carries_an_id_of_its_own_in_its_environment(self):
+        first = self.exec_("sh", "-c", 'printf %s "$DEEP_QA_EXEC_ID"').stdout
+        second = self.exec_("sh", "-c", 'printf %s "$DEEP_QA_EXEC_ID"').stdout
+        self.assertRegex(first, r"^[0-9a-f]{16}$")
+        self.assertNotEqual(first, second)
+
+    def test_a_command_this_side_gave_up_on_is_ended_on_the_machine(self):
+        self.detached()
+        self.addCleanup(subprocess.run, ["pkill", "-f", "sleep 37.21"], capture_output=True)
+        with mock.patch.object(remote, "GRACE_S", 0.5):
+            done = self.timed(1, "sleep", "37.21")
+        self.assertEqual(done.returncode, 124, done.stderr)
+        self.assertIn("this side stopped waiting after", done.stderr)
+        self.assertIn("ended", done.stderr)                                                     # the stop reached it: the message says so instead of "may still be running"
+        self.assertNotIn("may still be running", done.stderr)
+        deadline = time.monotonic() + 10
+        while self.leftover("sleep 37.21") and time.monotonic() < deadline:
+            time.sleep(0.2)
+        self.assertFalse(self.leftover("sleep 37.21"), "the command still runs on the machine")
+        notes = [e for e in ledger.read(self.root / ".deep-qa/runs" / self.run_id / "ledger.jsonl") if e["event"] == "note"]
+        self.assertGreaterEqual(notes[-1]["detail"]["ended"], 1)
+
+    def test_a_process_that_left_the_commands_group_is_ended_when_the_timeout_cut_the_command(self):
+        self.addCleanup(subprocess.run, ["pkill", "-f", "sleep 37.22"], capture_output=True)
+        done = self.timed(1, "sh", "-c", "setsid sleep 37.22 & sleep 30")                    # `timeout` ends the command's group; a process in a session of its own is not in it
+        self.assertEqual(done.returncode, 124, done.stderr)
+        self.assertIn("stopped after 1 s", done.stderr)                                         # the machine's own `timeout` cut it: that message is true as it stands
+        self.assertIn("left the command's process group", done.stderr)
+        deadline = time.monotonic() + 10
+        while self.leftover("sleep 37.22") and time.monotonic() < deadline:
+            time.sleep(0.2)
+        self.assertFalse(self.leftover("sleep 37.22"))
+
+    def test_a_tool_started_with_a_scrubbed_environment_is_ended_with_its_parent_when_this_side_gave_up(self):
+        self.detached()
+        self.addCleanup(subprocess.run, ["pkill", "-f", "sleep 37.25"], capture_output=True)
+        with mock.patch.object(remote, "GRACE_S", 0.5):
+            done = self.timed(1, "sh", "-c", "env -i /bin/sleep 37.25 >/dev/null 2>&1 & wait")                  # a tool runner drops DEEP_QA_*: the sleep holds no id, its parent does; its output goes nowhere, so the test's own run does not wait for it
+        self.assertEqual(done.returncode, 124, done.stderr)
+        self.assertIn("this side stopped waiting after", done.stderr)
+        self.assertNotIn("may still be running", done.stderr)
+        deadline = time.monotonic() + 10
+        while self.leftover("sleep 37.25") and time.monotonic() < deadline:
+            time.sleep(0.2)
+        self.assertFalse(self.leftover("sleep 37.25"), "the tool with the scrubbed environment still runs on the machine")
+
+    def test_a_grandchild_with_a_scrubbed_environment_is_ended_when_the_reader_is_interrupted(self):
+        self.detached()
+        self.addCleanup(subprocess.run, ["pkill", "-f", "sleep 37.26"], capture_output=True)
+        real = remote.SPAWN
+
+        class Interrupted:
+            def __init__(self, proc):
+                self._proc, self._first = proc, True
+
+            def wait(self, timeout=None):
+                if self._first:
+                    self._first = False
+                    time.sleep(0.8)
+                    raise SystemExit(143)
+                return self._proc.wait(timeout=timeout)
+
+            def __getattr__(self, name):
+                return getattr(self._proc, name)
+
+        def spawn(argv, **kwargs):
+            proc = real(argv, **kwargs)
+            return Interrupted(proc) if "exec -- " in argv[-1] else proc
+
+        with mock.patch.object(remote, "SPAWN", spawn):
+            done = self.timed(0, "sh", "-c", "env -i sh -c '/bin/sleep 37.26 >/dev/null 2>&1 & wait' >/dev/null 2>&1 & wait")      # a tool that starts its own helper, both without an id: grandchildren of the command
+        self.assertEqual(done.returncode, 143, done.stderr)
+        deadline = time.monotonic() + 10
+        while self.leftover("sleep 37.26") and time.monotonic() < deadline:
+            time.sleep(0.2)
+        self.assertFalse(self.leftover("sleep 37.26"))
+
+    def test_the_stop_counts_the_scrubbed_descendants_and_leaves_unrelated_processes_alone(self):
+        self.addCleanup(subprocess.run, ["pkill", "-f", "sleep 37.27"], capture_output=True)
+        self.addCleanup(subprocess.run, ["pkill", "-f", "sleep 37.28"], capture_output=True)
+        parent = subprocess.Popen(["sh", "-c", "env -i /bin/sleep 37.27 & wait"], env={**os.environ, "DEEP_QA_EXEC_ID": "00112233445566ff"})
+        self.addCleanup(parent.kill)
+        unrelated = subprocess.Popen(["/bin/sleep", "37.28"], env={})
+        self.addCleanup(unrelated.kill)
+        deadline = time.monotonic() + 5
+        while not self.leftover("sleep 37.27") and time.monotonic() < deadline:
+            time.sleep(0.1)
+        rec = lease.get_record(self.root, LEASE, need_server=True)
+        self.assertEqual(remote._stop_exec(self.root, rec, self.environ, "00112233445566ff"), 2)     # the id-holder and its scrubbed child
+        self.assertIsNotNone(parent.wait(timeout=10))
+        deadline = time.monotonic() + 10
+        while self.leftover("sleep 37.27") and time.monotonic() < deadline:
+            time.sleep(0.2)
+        self.assertFalse(self.leftover("sleep 37.27"))
+        self.assertIsNone(unrelated.poll())
+
+    def test_a_command_that_ends_by_itself_costs_no_second_call(self):
+        self.timed(30, "true")
+        self.assertEqual(len([s for s in self.spawns if "/proc" in s[-1]]), 0)
+
+    def test_an_interrupted_exec_ends_the_command_on_the_machine_before_it_leaves(self):
+        self.detached()
+        self.addCleanup(subprocess.run, ["pkill", "-f", "sleep 37.23"], capture_output=True)
+        real = remote.SPAWN
+
+        class Interrupted:
+            """The ssh process, whose first wait is the controller being told to stop (a caller's timeout: SIGTERM, which `cmdkit.unwind_on_signals` turns into `SystemExit(143)`)."""
+
+            def __init__(self, proc):
+                self._proc, self._first = proc, True
+
+            def wait(self, timeout=None):
+                if self._first:
+                    self._first = False
+                    time.sleep(0.8)                                                           # the command is up by now
+                    raise SystemExit(143)
+                return self._proc.wait(timeout=timeout)
+
+            def __getattr__(self, name):
+                return getattr(self._proc, name)
+
+        def spawn(argv, **kwargs):
+            proc = real(argv, **kwargs)
+            return Interrupted(proc) if "exec -- " in argv[-1] else proc
+
+        with mock.patch.object(remote, "SPAWN", spawn):
+            done = self.timed(0, "sleep", "37.23")
+        self.assertEqual(done.returncode, 143, done.stderr)
+        deadline = time.monotonic() + 10
+        while self.leftover("sleep 37.23") and time.monotonic() < deadline:
+            time.sleep(0.2)
+        self.assertFalse(self.leftover("sleep 37.23"))
+
+    def test_the_stop_ends_only_the_commands_that_carry_its_id(self):
+        self.addCleanup(subprocess.run, ["pkill", "-f", "sleep 37.24"], capture_output=True)
+        other = subprocess.Popen(["sleep", "37.24"], env={**os.environ, "DEEP_QA_EXEC_ID": "0123456789abcdef"})
+        self.addCleanup(other.kill)
+        rec = lease.get_record(self.root, LEASE, need_server=True)
+        self.assertEqual(remote._stop_exec(self.root, rec, self.environ, "fedcba9876543210"), 0)
+        self.assertIsNone(other.poll())                                                         # another id: left alone
+        self.assertEqual(remote._stop_exec(self.root, rec, self.environ, "0123456789abcdef"), 1)
+        self.assertIsNotNone(other.wait(timeout=10))
+
+    # ---- `exec` runs no shell (A2)
+
+    def test_a_word_that_looks_like_shell_syntax_gets_one_note_and_nothing_else_changes(self):
+        for word in ("dir/*", "a?b", "x>out", "<in", "a|b", "a;b"):
+            done = self.exec_("printf", "<%s>", word)
+            self.assertEqual(done.returncode, 0, (word, done.stderr))
+            self.assertEqual(done.stdout, "<%s>\n" % word, word)                                # the word still reaches the program as it is
+            self.assertEqual(done.stderr.count("exec runs no shell"), 1, (word, done.stderr))
+            self.assertIn("sh -c '...'", done.stderr)
+        both = self.exec_("printf", "%s%s", "a*", "b|c")
+        self.assertEqual(both.stderr.count("exec runs no shell"), 1, "one note per call, however many words")
+        after = self.exec_("printf", "%s%s", "-c", "x;y")                                       # a word that follows `-c` is a script for the program: no note, even for a program that is not a shell
+        self.assertNotIn("exec runs no shell", after.stderr)
+        late = self.exec_("sh", "-c", "true", "a*b")                                             # an argument of the script (`$0`, `$1`) is not a script
+        self.assertEqual(late.stderr.count("exec runs no shell"), 1, late.stderr)
+
+    def test_plain_words_and_a_shell_that_is_asked_to_run_a_script_get_no_note(self):
+        for words in (("printf", "%s", "plain-word_1.2"), ("sh", "-c", "ls *.txt | wc -l; true"), ("bash", "-c", "echo a > /dev/null"), ("python3", "-c", "print(1); print(2)"),
+                      ("sh", "-ec", "true; true"), ("sed", "-e", "s/a;b/c|d/", "/dev/null")):
+            done = self.exec_(*words)
+            self.assertNotIn("exec runs no shell", done.stderr, words)
 
 
 class ExecNote(RemoteBase):
@@ -1843,7 +2178,8 @@ class PrepareAndroid(RemoteBase):
     """`remote.py prepare-android`: a fake machine that records every ssh command and answers by step. Step B (the virtualization check) can run for real against a fake `/proc/cpuinfo`, a fake `/dev/kvm`
     and a floor the test sets. No ssh process starts and nothing is installed."""
     LOCK = lease.load_lock()
-    TOOLS = lease.prepare_tools(LOCK, "android")
+    LOCK_ORDER = lease.prepare_tools(LOCK, "android")                                   # a bare machine: the containers of the lock run on the agent's machine
+    TOOLS = lease.prepare_tools(LOCK, "android", docker_host=True)                       # a Docker host runs them itself: the image tools come last
     SDK_SHA = LOCK["tools"]["android-sdk"]["licence_sha256"]
     ADDRESS, LOGIN = "203.0.113.9", "ubuntu"
     FIXTURES = FIXTURES / "android"
@@ -1854,6 +2190,7 @@ class PrepareAndroid(RemoteBase):
         self.commands = []
         self.replies = {}                                   # step key -> (code, stdout, stderr)
         self.real_kvm_check = False
+        self.real_emulator_look = False
         self.device_file = self.home / "fake-kvm"
         self.device_file.write_text("")
         patchers = [mock.patch.object(remote, "SPAWN", self.machine), mock.patch.object(remote, "KVM_DEVICE", str(self.device_file)),
@@ -1879,6 +2216,8 @@ class PrepareAndroid(RemoteBase):
             return "install:" + words[words.index("--tool") + 1]
         if "prepare-linux.sh" in command:
             return "libraries"
+        if "device.json" in command:
+            return "emulator"
         if "device.py" in command:
             return "preflight"
         return "kvm"
@@ -1891,6 +2230,9 @@ class PrepareAndroid(RemoteBase):
         if key in self.replies:
             code, out, err = self.replies[key]
             return FakeProc(code, out, err)
+        if key == "emulator" and self.real_emulator_look:
+            done = subprocess.run(["/bin/bash", "-c", command], cwd=str(self.home), env=self.remote_env(), capture_output=True)
+            return FakeProc(done.returncode, done.stdout, done.stderr)
         if key == "kvm" and self.real_kvm_check:
             done = subprocess.run(["/bin/bash", "-c", command], cwd=str(self.home), env=self.remote_env(), capture_output=True)
             return FakeProc(done.returncode, done.stdout, done.stderr)
@@ -1943,8 +2285,8 @@ class PrepareAndroid(RemoteBase):
     def test_prepare_android_runs_the_libraries_script_then_the_kvm_check_in_a_new_session_then_each_pinned_tool_in_lock_order_then_the_preflight(self):
         done = self.run_prepare()
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(len(self.commands), 1 + 1 + 1 + len(self.TOOLS) + 1)
-        check, libraries, kvm_check, *installs, preflight = self.commands
+        self.assertEqual(len(self.commands), 1 + 1 + 1 + len(self.TOOLS) + 1 + 1)
+        check, libraries, kvm_check, *installs, emulator_look, preflight = self.commands
         built = lease.ssh_argv(self.rec, self.environ, "x", self.root)
         for argv in self.spawns:                                                         # every call is the lease's own ssh line, one process each: step B is a new session
             self.assertEqual(argv[:-1], built[:-1])
@@ -1957,7 +2299,10 @@ class PrepareAndroid(RemoteBase):
             self.assertIn(needle, words[6])
         self.assertEqual([shlex.split(c) for c in installs],
                          [["timeout", "-k", "30", "3600", "python3", "-B", plugin + "/skills/deep-qa/scripts/provision.py", "install", "--tool", tool, "--yes"] for tool in self.TOOLS])
-        self.assertEqual(self.TOOLS, ["mitmproxy2swagger", "android-sdk", "temurin-jdk", "node", "maestro", "jadx", "mobsfscan", "mitmproxy", "pnpm-10", "pnpm-11", "yarn"])
+        self.assertEqual(self.TOOLS, ["mitmproxy2swagger", "android-sdk", "temurin-jdk", "node", "maestro", "jadx", "mobsfscan", "mitmproxy", "pnpm-10", "pnpm-11", "yarn", "mobsf"])
+        self.assertEqual(self.TOOLS[:-1], self.LOCK_ORDER)                                  # the image tool comes after every tool of the lock's order
+        self.assertEqual(shlex.split(emulator_look)[:6], ["timeout", "-k", "30", "60", "python3", "-c"])                 # one look at the emulator's own record, before the preflight
+        self.assertEqual(shlex.split(emulator_look)[-1], "deep-qa-run/%s/project/.deep-qa/runs/*/device.json" % LEASE)
         self.assertEqual(shlex.split(preflight), ["timeout", "-k", "30", "600", "python3", "-B", plugin + "/skills/mobile-qa/scripts/device.py", "--root", "deep-qa-run/%s/project" % LEASE,
                                               "preflight", "--backend", "local-kvm"])
         for command in self.commands[1:]:
@@ -2007,7 +2352,7 @@ class PrepareAndroid(RemoteBase):
         self.assertEqual(self.rec["deleted_at"], None)
 
     def test_a_failed_step_names_the_step_exits_4_and_does_not_delete_the_machine(self):
-        every = 3 + len(self.TOOLS) + 1                    # the look, the libraries, the machine check, each install, the preflight
+        every = 3 + len(self.TOOLS) + 2                    # the look, the libraries, the machine check, each install, the look at the emulator's record, the preflight
         cases = (("libraries", 20, "the libraries script", 2), ("kvm", 11, "the machine check", 3), ("install:temurin-jdk", 1, "installing temurin-jdk", 3 + self.TOOLS.index("temurin-jdk") + 1), ("preflight", 4, "the preflight", every))
         for key, code, name, ran in cases:
             self.commands.clear()
@@ -2041,7 +2386,7 @@ class PrepareAndroid(RemoteBase):
 
     def test_the_summary_is_valid_json_when_a_name_ends_in_a_colon(self):             # the text masker turns `"GET /session:"` + `]` into `"GET /session:"***`
         tools = ["android-sdk", "GET /session:"]
-        with mock.patch.object(lease, "prepare_tools", lambda lock, surface: tools):
+        with mock.patch.object(lease, "prepare_tools", lambda lock, surface, **kwargs: tools):
             done = self.run_prepare()
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(json.loads(done.stdout)["tools"], tools)
@@ -2049,6 +2394,73 @@ class PrepareAndroid(RemoteBase):
         with self.assertRaises(ValueError):
             json.loads(text_masked)
         self.assertEqual(self.notes()[-1]["tools"], tools)
+
+    def test_a_docker_host_installs_the_image_tools_the_mobile_steps_use_later_and_a_bare_machine_does_not(self):
+        self.assertNotIn("mobsf", self.LOCK_ORDER)                                          # `lease.py prepare --surface android`: the containers run on the agent's machine
+        self.assertNotIn("mobsf", lease.prepare_tools(self.LOCK, "android"))
+        self.assertEqual(lease.prepare_tools(self.LOCK, "android", docker_host=False), self.LOCK_ORDER)
+        self.assertEqual(self.TOOLS[-1], "mobsf")
+        for skipped in lease.PREPARE_SKIP:
+            self.assertNotIn(skipped, self.TOOLS)
+        docker_tools = [name for name, entry in self.LOCK["tools"].items() if entry.get("source") == "docker" and "android" in entry.get("surfaces", []) and name not in lease.PREPARE_SKIP]
+        self.assertEqual(self.TOOLS[len(self.LOCK_ORDER):], docker_tools)
+        done = self.run_prepare()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        installed = [shlex.split(c)[shlex.split(c).index("--tool") + 1] for c in self.commands if "provision.py" in c and c.startswith("timeout")]
+        self.assertEqual(installed, self.TOOLS)
+        self.assertEqual(json.loads(done.stdout)["tools"], self.TOOLS)                      # the summary and the ledger note name the same tools
+        self.assertEqual(self.notes()[-1]["tools"], self.TOOLS)
+
+    # ---- a second prepare-android while the emulator is up (A3)
+
+    def test_a_second_prepare_while_the_emulator_is_up_skips_the_preflight_and_says_so(self):
+        self.replies["emulator"] = (0, b"emulator-up\n", b"")
+        done = self.run_prepare()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertFalse([c for c in self.commands if "device.py" in c and c.startswith("timeout")], "the preflight expects a machine with no emulator: it did not run")
+        self.assertIn("the emulator on this machine is up", done.stderr)
+        self.assertIn("preflight was skipped", done.stderr)
+        shown = json.loads(done.stdout)
+        self.assertEqual(shown, {"schema": "deep-qa/remote-android-prepared@1", "lease": LEASE, "tools": self.TOOLS, "kvm": "rw", "accel": "ok", "preflight": "skipped"})
+        self.assertEqual(self.notes()[-1], {"remote": "prepare-android", "lease": LEASE, "tools": self.TOOLS, "kvm": "rw", "accel": "ok", "preflight": "skipped"})
+
+    def test_a_machine_with_no_emulator_runs_the_preflight_and_the_summary_has_no_new_key(self):
+        done = self.run_prepare()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue([c for c in self.commands if "device.py" in c])
+        self.assertNotIn("preflight", json.loads(done.stdout))
+        self.assertNotIn("skipped", done.stderr)
+
+    def test_a_failing_look_at_the_emulator_is_not_an_emulator_that_is_up(self):
+        self.replies["emulator"] = (255, b"", b"ssh: connect to host: Connection refused\n")
+        done = self.run_prepare()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue([c for c in self.commands if "device.py" in c])
+
+    def test_the_look_reads_the_record_and_asks_whether_its_emulator_still_runs(self):
+        self.real_emulator_look = True
+        runs = self.base / "project" / ".deep-qa" / "runs"
+        record = runs / "20261225-101010-abcd" / "device.json"
+        record.parent.mkdir(parents=True)
+        sleeper = subprocess.Popen(["sleep", "37.31"])
+        self.addCleanup(sleeper.kill)
+        self.addCleanup(sleeper.wait)
+        gone = subprocess.Popen(["true"])
+        gone.wait()
+        for pid, backend, up in ((sleeper.pid, "local-kvm", True), (gone.pid, "local-kvm", False), (sleeper.pid, "mac-ssh", False), (0, "local-kvm", False), (None, "local-kvm", False)):
+            self.commands.clear()
+            record.write_text(json.dumps({"backend": backend, "serial": "emulator-5554", "emulator_pid": pid}))
+            done = self.run_prepare()
+            self.assertEqual(done.returncode, 0, (pid, backend, done.stderr))
+            self.assertEqual(any("device.py" in c and c.startswith("timeout") for c in self.commands), not up, (pid, backend))
+        record.write_text("not json")                                                          # a damaged record is no proof
+        self.commands.clear()
+        self.assertEqual(self.run_prepare().returncode, 0)
+        self.assertTrue([c for c in self.commands if "device.py" in c])
+        record.unlink()
+        self.commands.clear()
+        self.assertEqual(self.run_prepare().returncode, 0)
+        self.assertTrue([c for c in self.commands if "device.py" in c])
 
     def test_the_command_has_no_consent_flag_and_is_a_plain_subcommand(self):
         parsed = remote.build_parser().parse_args(["prepare-android", "--lease", LEASE])

@@ -116,6 +116,35 @@ class Crash(Base):
             self.twice(exit=1, stderr=text, input="benign")
             self.assertEqual(self.oracles(), ["crash"], text[:20])
 
+    def source_of(self, candidate):
+        """The `source` of a candidate's evidence document (the candidate itself carries the steps, the evidence file the source)."""
+        return json.loads((self.run_dir / candidate["evidence"][0]).read_text(encoding="utf-8"))["source"]
+
+    def test_a_crash_found_with_env_and_workdir_keeps_them_in_the_steps_and_the_source(self):
+        env = {"API_BASE": "http://sandbox.example.test:8080", "MODE": "demo"}
+        self.twice(exit=139, env=env, workdir="/project/sub dir")
+        found = self.result()["candidates"]
+        self.assertEqual([c["oracle"] for c in found], ["crash"])
+        steps = found[0]["steps"][0]
+        for needle in ("--env API_BASE=http://sandbox.example.test:8080", "--env MODE=demo", "--workdir '/project/sub dir'", ": serve"):
+            self.assertIn(needle, steps)
+        source = self.source_of(found[0])
+        self.assertEqual(source["env"], env)
+        self.assertEqual(source["workdir"], "/project/sub dir")
+        self.assertEqual(source["argv"], ["serve"])
+        self.setUp()                                                                                                                 # a run given neither keeps the steps and the source it always had
+        self.twice(exit=139)
+        found = self.result()["candidates"]
+        self.assertEqual(found[0]["steps"][0], "run the CLI in a fresh container: serve")
+        source = self.source_of(found[0])
+        self.assertNotIn("env", source)
+        self.assertNotIn("workdir", source)
+        self.setUp()                                                                                                                 # only the workdir
+        self.twice(exit=139, workdir="/work")
+        found = self.result()["candidates"]
+        self.assertIn("--workdir /work", found[0]["steps"][0])
+        self.assertNotIn("--env", found[0]["steps"][0])
+
     def test_the_fixtures_are_records_of_the_shape_cli_cmd_writes(self):
         crash = fixture("run-crash.json")
         self.assertEqual([s["oracle"] for s in cli_results.suspects(crash)], ["crash"])
@@ -395,6 +424,80 @@ class FlagDrift(Base):
         done = self.result()
         self.assertEqual(done["candidates"], [])
         self.assertTrue(any("no comparison" in o["message"] for o in done["other"]))
+
+
+class Decisions(Base):
+    """A4: a static CLI candidate the triager rejects can be recorded as rejected, with the checks of `static_import.py add`."""
+    SCRIPT = CLIQA / "cli_results.py"
+
+    def setUp(self):
+        super().setUp()
+        document = {"schema": "deep-qa/cli-flags@1", "hits": [{"flag": "--secret-mode", "aliases": [], "parser": "argparse", "file": "src/app.py", "line": 12, "confidence": "medium"}],
+                    "unsupported": [], "failed": [], "complete": True, "drift": {"in_code_only": ["--secret-mode"], "in_help_only": ["--legacy"]}}
+        self.put("flags.json", document)
+        self.twice(exit=139)                                                                    # a dynamic candidate beside the two static ones
+        done = run_py(self.SCRIPT, "--root", str(self.root), "candidates", "--run", RUN, "--dir", str(self.cli), cwd=self.root)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        stored = json.loads((self.run_dir / "candidates" / "cli-results.json").read_text())["candidates"]
+        self.static = [c for c in stored if c["oracle"] == "flag-drift"]
+        self.dynamic = [c for c in stored if c["oracle"] == "crash"]
+        self.assertEqual((len(self.static), len(self.dynamic)), (2, 1))
+
+    def decide(self, document, expect=0):
+        text = document if isinstance(document, str) else json.dumps(document)
+        done = run_py(self.SCRIPT, "--root", str(self.root), "decide", "--run", RUN, "--decisions", "-", cwd=self.root, stdin=text)
+        self.assertEqual(done.returncode, expect, (document, done.stdout, done.stderr))
+        return done
+
+    def triage(self):
+        return json.loads((self.run_dir / "triage.json").read_text())["decisions"]
+
+    def test_a_rejected_static_candidate_is_recorded_and_stores_no_finding(self):
+        first, second = self.static
+        done = self.decide({first["id"]: {"decision": "reject", "reason": "the flag is hidden on purpose, a debug switch"},
+                            second["id"]: {"decision": "accept", "reason": "the help promises a flag that no parser declares"}})
+        self.assertEqual(json.loads(done.stdout)["reject"], 1)
+        recorded = self.triage()
+        self.assertEqual({k: v["decision"] for k, v in recorded.items()}, {first["id"]: "reject", second["id"]: "accept"})
+        self.assertEqual(recorded[first["id"]]["reason"], "the flag is hidden on purpose, a debug switch")
+        self.assertIsNone(recorded[first["id"]]["finding"])
+        stored = [json.loads(line) for line in (self.run_dir / "findings.jsonl").read_text().splitlines()]
+        self.assertEqual([f["signature"] for f in stored], [second["signature"]])               # only the accepted one is a finding
+        self.assertEqual(recorded[second["id"]]["finding"], stored[0]["id"])
+        self.assertTrue(findings.is_confirmed(stored[0]))                                      # a static oracle needs one reproduction, which the candidate holds
+
+    def test_a_later_decision_keeps_the_earlier_ones_and_a_repeat_adds_nothing(self):
+        first, second = self.static
+        for one in (first, second, first):
+            self.decide({one["id"]: {"decision": "reject", "reason": "noise"}})
+        self.assertEqual(sorted(self.triage()), sorted([first["id"], second["id"]]))
+        self.assertFalse((self.run_dir / "findings.jsonl").exists())
+
+    def test_a_secret_in_a_reason_is_masked_before_it_is_written(self):
+        self.decide({self.static[0]["id"]: {"decision": "reject", "reason": "api_key=abcdef0123456789abcdef is a demo value"}})
+        self.assertNotIn("abcdef0123456789abcdef", (self.run_dir / "triage.json").read_text())
+
+    def test_one_bad_entry_changes_nothing(self):
+        first, second = self.static
+        good = {"decision": "reject", "reason": "noise"}
+        dynamic = self.dynamic[0]["id"]
+        for bad in ({"CLI-00000000": good},                                                       # no such candidate
+                    {"not an id": good}, {"SEC-0123abcd": good},                                   # not a CLI id
+                    {dynamic: good},                                                              # a dynamic candidate goes to a verifier, never to a static decision
+                    {second["id"]: {"decision": "maybe", "reason": "x"}},
+                    {second["id"]: {"decision": "known", "reason": "x"}},                          # a static CLI candidate has no `known` path
+                    {second["id"]: {"decision": "reject"}}, {second["id"]: {"decision": "reject", "reason": ""}},
+                    {second["id"]: {"decision": "reject", "reason": "x" * 501}},
+                    {second["id"]: {"decision": "reject", "reason": "x", "severity": "low"}},
+                    {second["id"]: "reject"}, [], "x", "{not json"):
+            stdin = json.dumps({first["id"]: good, **bad} if isinstance(bad, dict) else bad) if not isinstance(bad, str) or bad == "x" else bad
+            self.decide(stdin, expect=2)
+            self.assertFalse((self.run_dir / "triage.json").exists(), bad)
+            self.assertFalse((self.run_dir / "findings.jsonl").exists(), bad)
+
+    def test_an_unknown_run_is_a_usage_error(self):
+        done = run_py(self.SCRIPT, "--root", str(self.root), "decide", "--run", "20261204-101500-ffff", "--decisions", "-", cwd=self.root, stdin="{}")
+        self.assertEqual(done.returncode, 2)
 
 
 class Terminal(Base):

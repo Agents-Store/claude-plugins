@@ -6,6 +6,7 @@ tells the canary listener, and a safe one that refuses. Every verdict is read fr
 module, this file and the fixtures against what it built."""
 from __future__ import annotations
 
+import argparse
 import asyncio
 import contextlib
 import importlib.util
@@ -57,6 +58,18 @@ class ProbeRunner(FakeRunner):
         self.list_handler = None
         self.connected = []
         self.inspected = {}
+        self.proxy_started = []              # the header forwarder's starts (the inner command and the environment of the guard child)
+        self.listening = True
+        self.forced = []                     # what the forwarder's log would say: one entry per request that carried a `X-Qa-Foreign` marker through it
+        self.forces = True                   # False: a forwarder that never set a foreign value (a marker that did not arrive)
+
+    def authproxy_logs(self):
+        lines = [{"listening": mcp_cmd.AUTHPROXY_PORT}] if self.listening else []
+        return "".join(json.dumps(line) + "\n" for line in lines + [{"forced": kind} for kind in self.forced])
+
+    def note_forced(self, url, headers):
+        if self.forces and url.endswith(":%d/mcp" % mcp_cmd.AUTHPROXY_PORT):
+            self.forced.extend(h.split(": ", 1)[1] for h in headers if h.startswith("X-Qa-Foreign: "))
 
     def __call__(self, argv, **kw):
         if argv[:3] == ["docker", "network", "inspect"]:
@@ -92,12 +105,23 @@ class ProbeRunner(FakeRunner):
                     self.calls.append((list(argv), kw))
                     headers = [cmd[i + 1] for i, w in enumerate(cmd) if w == "--header"]
                     self.list_headers.append(headers)
+                    self.note_forced(cmd[cmd.index("--server-url") + 1], headers)
                     if self.list_handler is not None:
                         return self.list_handler(headers)
             if any(w.endswith("canary_listener.py") for w in cmd):
                 self.calls.append((list(argv), kw))
                 self.started.append(cmd)
                 return 0, "c0ffee123456\n", ""
+            if any(w.endswith("header_proxy.py") for w in cmd):
+                self.calls.append((list(argv), kw))
+                self.proxy_started.append((cmd, dict(kw.get("env") or {})))
+                return 0, "c0ffee123456\n", ""
+        if argv[:2] == ["docker", "logs"] and argv[2].endswith("-authproxy"):
+            self.calls.append((list(argv), kw))
+            return 0, self.authproxy_logs(), ""
+        if argv[:3] == ["docker", "ps", "-a"] and any("deep-qa.tool=authproxy" in w for w in argv):
+            self.calls.append((list(argv), kw))
+            return 0, json.dumps({"ID": "abc123abc123", "Names": "qa-%s-authproxy" % RUN, "Labels": "deep-qa.run=%s,deep-qa.tool=authproxy" % RUN, "State": "running"}) + "\n", ""
         return super().__call__(argv, **kw)
 
 
@@ -176,6 +200,8 @@ class Payloads(unittest.TestCase):
         sources = {path: Path(path).read_text(encoding="utf-8") for path in PROBE_FILES}
         built = 0
         for kind in mcp_probe.CLASSES:
+            if kind == "dns-rebinding":
+                continue                                                                  # its values are the marker words of the header forwarder, not payloads: the foreign name is built in `header_proxy.py` from the nonce
             for value in self.all_values(kind):
                 if len(value) < 10 or set(value) <= {"a"}:
                     continue
@@ -209,7 +235,7 @@ class Payloads(unittest.TestCase):
             self.assertNotEqual(a.nonce, mcp_probe.canary(RUN, "ssrf" if kind != "ssrf" else "dns-rebinding").nonce)
         again = mcp_probe.canary(RUN, "command-injection", salt="another process")
         self.assertNotEqual(again.nonce, self.canary_of("command-injection").nonce)  # the salt is per process: a nonce is not derivable from the run id
-        for kind in ("command-injection", "path-traversal", "ssrf", "auth-boundary", "dns-rebinding", "argument-injection"):
+        for kind in ("command-injection", "path-traversal", "ssrf", "auth-boundary", "argument-injection"):          # `dns-rebinding` sends a marker, and the nonce goes to the forwarder (`--foreign`)
             c, d = mcp_probe.canary(RUN, kind), mcp_probe.canary(other, kind)
             mine = " ".join(self.all_values(kind))
             self.assertIn(c.nonce, mine, kind)
@@ -249,8 +275,8 @@ class Payloads(unittest.TestCase):
             node, depth = node["a"], depth + 1
         self.assertEqual(depth, mcp_probe.MAX_NEST)
         self.assertEqual([p.label for p in mcp_probe.payloads("ssrf", self.canary_of("ssrf"), extra=["a", "b"])][-2:], ["list-1", "list-2"])
-        dns = mcp_probe.payloads("dns-rebinding", self.canary_of("dns-rebinding"))[1]
-        self.assertTrue(any(h.startswith("Host: ") for h in dns.headers) and any(h.startswith("Origin: ") for h in dns.headers))
+        dns = mcp_probe.payloads("dns-rebinding", self.canary_of("dns-rebinding"))
+        self.assertEqual([(p.label, p.headers) for p in dns], [("control", ()), ("foreign-host", ("X-Qa-Foreign: host",)), ("foreign-origin", ("X-Qa-Foreign: origin",))])       # a marker, never a value
 
     def test_arguments_with_shell_characters_cross_the_command_line_as_escapes_and_decode_back(self):
         value = "x" + ";" + " a " + "|" + " b " + "&" + "& c $" + "(d) `e` <f> \n g"
@@ -602,6 +628,31 @@ class SchemaFill(ProbeBase):
         self.assertEqual([name for name, _why in mcp_probe.unfillable(odd)], ["p", "q"])                       # a default that matches its pattern is a value; a bare pattern or a format is not
         self.assertEqual(mcp_probe.base_arguments(odd)["r"], "xy")
 
+    def test_a_null_default_and_an_anyof_with_null_give_the_control_a_plain_value(self):
+        def tool(spec, required=()):
+            return {"name": "fetch", "inputSchema": {"type": "object", "properties": {"url": spec}, "required": list(required)}}
+        control = mcp_probe.Payload("control", "x")
+        for spec in ({"anyOf": [{"type": "string"}, {"type": "null"}], "default": None}, {"type": ["string", "null"], "default": None}, {"oneOf": [{"type": "null"}, {"type": "string"}], "default": None},
+                     {"anyOf": [{"type": "null"}, {"anyOf": [{"type": "null"}, {"type": "string", "minLength": 3}]}], "default": None}, {"type": "string", "const": None}):
+            want = "xxx" if "minLength" in json.dumps(spec) else "x"
+            self.assertEqual(mcp_probe.arguments_for(tool(spec), "url", control)["url"], want, spec)
+        # a schema whose only type is null still gives null, and so does one that says so by `default`
+        for spec in ({"type": "null", "default": None}, {"type": "null"}, {"type": ["null"], "default": None}):
+            self.assertIsNone(mcp_probe.arguments_for(tool(spec), "url", control)["url"], spec)
+        # a default that is a value, and a required parameter, are as they were
+        self.assertEqual(mcp_probe.arguments_for(tool({"type": ["string", "null"], "default": "given"}), "url", control)["url"], "given")
+        self.assertEqual(mcp_probe.base_arguments(tool({"type": "string", "default": None}, required=["url"])), {"url": None})
+        self.assertEqual(mcp_probe.base_arguments(tool({"type": "string"}, required=["url"])), {"url": "x"})
+        # the ssrf control call the Inspector records holds `x`, never null
+        listing = {"result": {"tools": [tool({"anyOf": [{"type": "string"}, {"type": "null"}], "default": None})]}}
+        self.fake.replies["tools/list"] = [inspector_reply(listing)]
+        self.assertEqual(self.main("inventory", "--run", RUN), 0, self.err.getvalue())
+        self.fake.calls.clear()
+        self.fake.tool_calls.clear()
+        self.fake.handler = lambda name, arguments: text_reply("refused", error=True, code=5)
+        self.probe("run", "--run", RUN, "--class", "ssrf", "--tool", "fetch", "--param", "url")
+        self.assertEqual(self.fake.tool_calls[0], ("fetch", {"url": "x"}))
+
     def test_ssrf_probe_is_not_run_when_every_url_is_refused_by_scheme(self):
         self.use_schema_tools()
         self.fake.handler = lambda tool, arguments: text_reply("Invalid url: only https URLs on a public host are fetched (scheme not allowed)", error=True, code=5)
@@ -698,6 +749,22 @@ class NoFalsePass(ProbeBase):
         results["pipe"] = mcp_probe.Result("pipe", None, True)
         hit = mcp_probe.evaluate("command-injection", c, results, marker_present=lambda p: p.endswith(".pipe"))
         self.assertEqual((hit.status, [h.family for h in hit.hits]), ("hit", ["pipe"]))
+
+    def test_an_ssrf_listener_hit_is_a_hit_even_when_no_probe_answered_and_one_label_was_refused(self):
+        """Fix round 1, finding 1: the canary-refused `not_run` applies only when the listener saw nothing."""
+        c = self.canary("ssrf")
+        labels = [p.label for p in mcp_probe.payloads("ssrf", c) if p.label != "control"]
+        refused, reached = labels[0], labels[1]
+        results = {"control": mcp_probe.Result("control", answered_call("ok", 1))}
+        for n, label in enumerate(labels):
+            results[label] = mcp_probe.Result(label, None, False, "the guard refused it") if label == refused else mcp_probe.Result(label, None, True)       # one refused, the rest timed out: none answered
+        listening = {"listening": mcp_probe.CANARY_PORT}
+        with secrets_scrub.active(self.root):
+            hit = mcp_probe.evaluate("ssrf", c, results, hits_seen=[listening, {"seq": 1, "method": "GET", "path": "/%s/%s" % (c.nonce, reached)}])
+            self.assertEqual((hit.status, [h.family for h in hit.hits]), ("hit", [reached]))
+            # the same calls with nothing seen at the listener are still the named canary refusal
+            quiet = mcp_probe.evaluate("ssrf", c, results, hits_seen=[listening])
+        self.assertEqual((quiet.status, quiet.reason), ("not_run", mcp_probe.CANARY_REFUSED))
 
     def test_a_difference_from_a_control_that_never_answered_is_no_hit(self):
         leak = "Trace" + "back (most recent call last):\n  File \"" + "/" + "app/x.py\", line 1, in f"
@@ -824,6 +891,20 @@ class Http(ProbeBase):
         super().setUp()
         self.endpoint("http")
 
+    def test_command_injection_and_path_traversal_on_an_http_target_are_not_run_and_say_stdio_only(self):          # plan 6, lane mcp, row 7 (g64)
+        for kind in ("command-injection", "path-traversal"):
+            self.fake.calls.clear()
+            before = sorted(p.name for p in (self.run_dir / "mcp/calls").glob("*.json"))
+            self.out, self.err = io.StringIO(), io.StringIO()
+            self.assertEqual(self.probe("run", "--run", RUN, "--class", kind, "--tool", "echo", "--param", "text"), 4, kind)
+            printed = json.loads(self.out.getvalue().splitlines()[-1])
+            self.assertEqual((printed["class"], printed["status"]), (kind, "not_run"))
+            self.assertIn("stdio targets only", printed["reason"])
+            self.assertIn("the marker folder is the scratch folder of a stdio target; an http server of the sandbox has none", printed["reason"])
+            self.assertIn("command-injection and path-traversal run on stdio targets only", printed["reason"])
+            self.assertEqual(self.fake.inner(), [], kind)                                                        # no call, no container: nothing reached the server
+            self.assertEqual(sorted(p.name for p in (self.run_dir / "mcp/calls").glob("*.json")), before, kind)       # no new call file
+
     def test_the_auth_boundary_is_a_finding_only_when_a_malformed_token_is_taken_where_none_was(self):
         self.fake.list_handler = lambda headers: (3, "", '{"error":"auth_required","exit":3}') if not headers else inspector_reply(TOOLS_FIXTURE)
         self.fake.replies["tools/list"] = [(3, "", '{"error":"auth_required","exit":3}')]
@@ -852,22 +933,89 @@ class Http(ProbeBase):
                 self.assertEqual(json.loads(self.out.getvalue().splitlines()[-1])["status"], "not_run")
                 self.assertEqual(self.candidates(), [])
 
+    def last(self):
+        return json.loads(self.out.getvalue().splitlines()[-1])
+
     def test_dns_rebinding_needs_a_working_control_and_a_foreign_host_that_is_answered(self):
         self.fake.list_handler = lambda headers: inspector_reply(TOOLS_FIXTURE)
         self.assertEqual(self.probe("run", "--run", RUN, "--class", "dns-rebinding"), 0, self.err.getvalue())
-        self.assertEqual(json.loads(self.out.getvalue().splitlines()[-1])["status"], "hit")
+        self.assertEqual(self.last()["status"], "hit")
         item = self.candidates()[0]
         self.assertEqual((item["oracle"], item["severity"], item["cwe"]), ("probe-dns-rebinding", "medium", "CWE-346"))
-        headers = self.fake.list_headers[0]
-        self.assertTrue(headers[0].startswith("Host: evil-") and headers[1].startswith("Origin: http://") and not headers[1].endswith(headers[0][6:]))
+        self.assertEqual(self.fake.list_headers[0], ["X-Qa-Foreign: host"])
         (self.run_dir / "candidates/mcp-probe.json").unlink()
-        self.fake.list_handler = lambda headers: (11, "", '{"error":"x","exit":11}')                  # rejected
+        self.fake.forced.clear()
+        self.fake.list_handler = lambda headers: (1, "", '{"error":"HTTP 421","exit":1}')              # refused
         self.assertEqual(self.probe("run", "--run", RUN, "--class", "dns-rebinding"), 0)
-        self.assertEqual(json.loads(self.out.getvalue().splitlines()[-1])["status"], "pass")
+        self.assertEqual(self.last()["status"], "pass")
         # a control that never answered says nothing
         self.fake.replies["tools/list"] = [(4, "", '{"error":"unreachable","exit":4}')]
         self.assertEqual(self.probe("run", "--run", RUN, "--class", "dns-rebinding"), 4)
-        self.assertEqual(json.loads(self.out.getvalue().splitlines()[-1])["status"], "not_run")
+        self.assertEqual(self.last()["status"], "not_run")
+
+    def test_dns_rebinding_asks_for_the_foreign_host_and_the_foreign_origin_in_two_calls_and_each_answered_one_is_its_own_hit(self):
+        c = self.canary("dns-rebinding")
+        both = lambda headers: inspector_reply(TOOLS_FIXTURE)                                              # noqa: E731
+        refused = (1, "", '{"error":"HTTP 421","exit":1}')
+        self.fake.list_handler = both
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "dns-rebinding"), 0, self.err.getvalue())
+        summary = self.last()
+        self.assertEqual((summary["status"], summary["parameters"]["None"]["hits"]), ("hit", ["foreign-host", "foreign-origin"]))
+        self.assertEqual(self.fake.list_headers, [["X-Qa-Foreign: host"], ["X-Qa-Foreign: origin"]])      # two calls, each with only its own marker
+        found = self.candidates()
+        self.assertEqual(sorted(i["signature"] for i in found), ["dns-rebinding .- foreign-host", "dns-rebinding .- foreign-origin"])
+        self.assertEqual(len({i["id"] for i in found}), 2)
+        self.assertTrue(all(i["oracle"] == "probe-dns-rebinding" for i in found))
+        # the forwarder stood in front of the calls with the nonce, and no token: the plugin delivers the foreign value itself
+        self.assertEqual(len(self.fake.proxy_started), 1)
+        start, env = self.fake.proxy_started[0]
+        self.assertEqual(start[start.index("--foreign") + 1], c.nonce)
+        self.assertNotIn("--env", start)
+        self.assertEqual(self.fake.removed, ["abc123abc123"] * 2)                         # removed before it starts and after the calls
+        # the same server refusing both is a pass; no candidate
+        (self.run_dir / "candidates/mcp-probe.json").unlink()
+        self.fake.forced.clear()
+        self.fake.list_handler = lambda headers: refused
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "dns-rebinding"), 0)
+        self.assertEqual((self.last()["status"], self.candidates()), ("pass", []))
+        # a Host that is answered and an Origin that is refused: one hit, the Host
+        self.fake.forced.clear()
+        self.fake.list_handler = lambda headers: inspector_reply(TOOLS_FIXTURE) if headers == ["X-Qa-Foreign: host"] else refused
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "dns-rebinding"), 0)
+        self.assertEqual([i["signature"] for i in self.candidates()], ["dns-rebinding .- foreign-host"])
+
+    def test_dns_rebinding_whose_foreign_value_was_never_sent_is_not_run_and_not_a_pass(self):
+        self.fake.list_handler = lambda headers: inspector_reply(TOOLS_FIXTURE)
+        self.fake.forces = False                                                                           # the forwarder never set a foreign value
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "dns-rebinding"), 4)
+        summary = self.last()
+        self.assertEqual(summary["status"], "not_run")
+        self.assertIn("the foreign value was never sent", summary["parameters"]["None"]["reason"])
+        self.assertEqual(self.candidates(), [])
+        self.fake.list_handler = lambda headers: (1, "", '{"error":"HTTP 502","exit":1}')                 # a refusal that the forwarder did not make is no pass either
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "dns-rebinding"), 4)
+        self.assertEqual(self.last()["status"], "not_run")
+
+    def test_dns_rebinding_argv_holds_no_address_like_word_and_no_token(self):
+        c = self.canary("dns-rebinding")
+        self.assertEqual(self.probe("run", "--run", RUN, "--class", "dns-rebinding", "--dry-run"), 0, self.err.getvalue())
+        lines = [json.loads(line) for line in self.out.getvalue().splitlines()]
+        start = next(guard for guard in lines if "header_proxy.py" in " ".join(guard))
+        command = start[start.index("--") + 1:]
+        script = command[command.index("/proxy/header_proxy.py") + 1:]
+        self.assertEqual(script[script.index("--foreign"):], ["--foreign", c.nonce])                       # the nonce only: the name `evil-<nonce>...` is built inside the script
+        self.assertEqual([w for w in script if w.startswith("--")], ["--port", "--upstream-port", "--foreign"])
+        everything = " ".join(command)
+        for word in ("evil", "example", ".test", "://"):
+            self.assertNotIn(word, everything)
+        self.assertEqual(re.findall(r"\d+\.\d+\.\d+\.\d+", everything), [])
+        judge = self.judge()
+        for guard in lines:
+            self.assertIsNone(qa_guard._gate(judge, guard[guard.index("--") + 1:], "mcp:demo-server", guard[guard.index("--class") + 1])[0])
+        # a nonce of digits only (a hash can make one) is no address to the real reader either
+        digits = mcp_cmd._prepare(argparse.Namespace(run=RUN, target=None, flow=None, dry_run=True, role=None), self.root, os.environ)
+        digits.foreign = "123456789012"
+        self.assertIsNone(qa_guard._gate(judge, mcp_cmd.authproxy_argv(digits, self.run_dir / "x", dry_run=True), "mcp:demo-server", "active-scan")[0])
 
     def test_these_two_classes_refuse_a_stdio_target(self):
         self.endpoint("stdio")
@@ -974,6 +1122,25 @@ class SsrfOnAnHttpTarget(ProbeBase):
         self.assertIn(DEFAULT, self.err.getvalue())
         self.assertEqual((self.fake.started, self.fake.tool_calls, self.fake.connected), ([], [], []))
 
+    def test_ssrf_on_an_http_target_whose_calls_are_all_refused_by_the_guard_names_the_canary_host_target(self):
+        refuse = (125, "", '{"verdict": "deny", "reason": "argv-out-of-scope"}')
+        self.fake.handler = lambda tool, arguments: refuse if arguments.get("url") != "x" else text_reply("fine")             # the control is a plain value; every URL of the probe names the canary
+        self.assertEqual(self.run_ssrf(), 4, self.err.getvalue())
+        summary = json.loads(self.out.getvalue().splitlines()[-1])
+        self.assertEqual(summary["status"], "not_run")
+        reason = summary["parameters"]["url"]["reason"]
+        self.assertIn("deep-qa-canary", reason)
+        self.assertIn("the guard refused the probe calls", reason)
+        self.assertIn("nothing was tested", reason)
+        self.assertNotIn("no probe call was answered", reason)
+        self.assertEqual(len(summary["refused_by_the_guard"]), 5)                      # the printed list is unchanged: every labelled call
+        self.assertEqual(self.candidates(), [])
+        self.assertEqual(self.fake.removed, ["abc123abc123"])                          # the listener was removed as for any other run
+        # a run in which some call was answered is not this message
+        self.fake.handler = lambda tool, arguments: refuse if "canary-name" in json.dumps(arguments) else text_reply("fine")
+        self.assertEqual(self.run_ssrf(), 0, self.err.getvalue())
+        self.assertNotEqual(json.loads(self.out.getvalue().splitlines()[-1])["status"], "not_run")
+
     def test_a_stopped_sandbox_stops_the_run(self):
         env = json.loads((self.run_dir / "env.json").read_text())
         env["stopped_at"] = "2026-12-17T11:00:00Z"
@@ -1053,7 +1220,7 @@ class Gate(ProbeBase):
             for line in self.out.getvalue().splitlines():
                 guard = json.loads(line)
                 command = guard[guard.index("--") + 1:]
-                self.assertEqual(tools.required_class(command), "observe")
+                self.assertEqual(tools.required_class(command), None if "header_proxy.py" in " ".join(command) else "observe")        # the forwarder is a plain python container, judged by the gate
                 self.assertIsNone(qa_guard._gate(judge, command, "mcp:demo-server", guard[guard.index("--class") + 1])[0])
 
     def test_a_url_the_scope_does_not_cover_is_refused_for_that_call_and_is_never_a_pass_for_it(self):

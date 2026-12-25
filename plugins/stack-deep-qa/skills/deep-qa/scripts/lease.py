@@ -3009,11 +3009,15 @@ def _remote(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str], comm
         raise Stop(4, "%s failed (exit %d)%s" % (what, code, ": " + plain_text(err.strip()[-200:], 200) if err.strip() else ""))
 
 
-def prepare_tools(lock: dict, surface: str) -> List[str]:
+def prepare_tools(lock: dict, surface: str, docker_host: bool = False) -> List[str]:
     """The pinned tools a leased machine installs for `surface`: those the lock lists for it that are not containers (those run on the agent's machine) and not apt packages
-    (the Docker host's own, installed by its script)."""
-    return [name for name, entry in lock["tools"].items()
-            if surface in entry.get("surfaces", []) and entry.get("source") not in ("docker", "apt") and name not in PREPARE_SKIP]
+    (the Docker host's own, installed by its script). On a Docker host (`docker_host=True`: `remote.py prepare-android`) the containers run on the machine itself, so the surface's image tools
+    (source `docker`, not in `PREPARE_SKIP`) are installed too, after the others: a later security or traffic step would otherwise fail on a missing image."""
+    chosen = [name for name, entry in lock["tools"].items()
+              if surface in entry.get("surfaces", []) and entry.get("source") not in ("docker", "apt") and name not in PREPARE_SKIP]
+    if docker_host:
+        chosen += [name for name, entry in lock["tools"].items() if surface in entry.get("surfaces", []) and entry.get("source") == "docker" and name not in PREPARE_SKIP]
+    return chosen
 
 
 def cmd_prepare_docker(args: argparse.Namespace, root: Path, rec: dict, environ: Mapping[str, str]) -> int:

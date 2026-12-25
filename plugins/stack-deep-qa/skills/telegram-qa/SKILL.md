@@ -68,7 +68,7 @@ targets:
 
 ```bash
 RUN=<run id>
-python3 "${CLAUDE_SKILL_DIR}/scripts/tg_rules.py" --root . scan --run "$RUN" --root src
+python3 "${CLAUDE_SKILL_DIR}/scripts/tg_rules.py" --root . scan --run "$RUN" --source src
 python3 "${CLAUDE_SKILL_DIR}/scripts/tg_gen.py" --root . generate --run "$RUN" --framework grammy --case handler-smoke --case callback-data-length --out generated
 python3 "${CLAUDE_SKILL_DIR}/scripts/tg_cmd.py" --root . seams --run "$RUN" --framework aiogram --service bot --module app.bot --source-root src --values qa-values.json
 python3 "${CLAUDE_SKILL_DIR}/scripts/tg_cmd.py" --root . down --run "$RUN"
@@ -98,6 +98,12 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/tg_http.py" --root . judge --run "$RUN"
 
 - **Record mode is the offline relay**: a fake Bot API, no outbound network, every call the bot makes appended to `recorded.jsonl`. The bot's own API root is pointed at it by one variable (`--env-name`; the aiogram
   fixture reads `TG_API_ROOT`). `attach` joins it to every internal network of the project and is run again after a sandbox reset.
+- **A bot that hard-codes the Bot API root cannot be pointed at the relay**, so record mode does not run for it: report "record mode: not run" and never a pass
+  ([A bot that cannot be pointed at the relay](references/telegram-network.md#a-bot-that-cannot-be-pointed-at-the-relay)).
+- **Layer 2 needs `active-scan` on the bot target and on the URL target** of `scope.yml`. The scope above shows them after the human added the class. A bot target the plugin drafts (`qa_guard.py scope draft`)
+  carries `observe` and `mutate` only and the draft has no URL target, so **only the human adds `active-scan`** (and the URL target), after the ownership checks the scope format describes. A run without it is refused
+  (exit 125) and `tg_http.py run` prints the guard's reason (`class-not-allowed`), the scope target and the class it lacks; report that as "layer 2: not run, `active-scan` is not in the scope", never as a pass,
+  and never add the class yourself.
 - Every case needs its **control**, a request that must succeed first; a failed control is `incomplete`, never a finding. `initdata-forgery` (seven variants), `initdata-replay` (25 hours and 30 days old),
   `user-substitution` (with a `--spec` file that says where the app takes `initData` and what success looks like) and `webhook-secret` are the cases; `initData` in a URL is refused.
 - The webhook case judges side effects only, from the relay's **closed** log: `run` ends `pending_log`, then take the relay down, then `judge`. A log that is absent, capped or never closed is never read as clean.
@@ -118,6 +124,8 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/tg_miniapp.py" --root . collect --run "$RUN
   not reproduce Bot API 10.2's origin hardening.
 - **A script the app serves itself is not stubbed.** A vendored classic copy of `telegram-web-app.js` runs for real: `initData` reaches it through the launch parameters, and its method calls are not recorded. Use
   `--sdk` (the pinned SDK's browser build, after the human's yes to `provision.py install --tool tma-node`) for an app built with the SDK. [miniapp](references/miniapp.md) has the modes and the result file.
+- **The app must hold the fake token** the project signs with: give it `BOT_TOKEN=111111:fake-miniapp-token` through `sandbox.py up --env-file` or a second `--compose` file
+  ([Giving the app the fake token](references/miniapp.md#giving-the-app-the-fake-token)). An app that cannot take it is reported as "Mini App login: not run", never as a pass.
 
 ## Layer 4: live accounts (parked)
 

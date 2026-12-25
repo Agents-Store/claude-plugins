@@ -4,6 +4,7 @@ No test starts Docker or Node: the `RUNNER` seam answers what the guard command 
 reader (`tools.required_class`) and the real gate (`qa_guard._gate`), never to a fake judge."""
 from __future__ import annotations
 
+import argparse
 import contextlib
 import copy
 import io
@@ -13,6 +14,8 @@ import re
 import shutil
 import stat
 import sys
+import time
+import types
 from pathlib import Path
 from unittest import mock
 
@@ -838,6 +841,28 @@ class Inventory(Base):
             self.assertIn(text, (folder / ("call-%d.stderr" % number)).read_text())
         self.assertEqual(len(list(folder.iterdir())), 4)
 
+    def test_the_hint_of_an_unreachable_http_endpoint_names_the_host_the_plugin_sends(self):                   # plan 6, lane mcp, row 5 (p4-prep N2)
+        def hint(status, port, transport):
+            url = "http://%s:%d/mcp" % (sandbox_loopback, port)
+            ctx = types.SimpleNamespace(endpoint=mcp_cmd.Endpoint(url, transport, "qa-%s-fwd" % RUN, "mcp:demo-server", None))
+            return mcp_cmd._hint(status, "legacy", ctx)
+        sandbox_loopback = "127.0.0.%d" % 1
+        sent = "Host: %s:" % sandbox_loopback
+        for status in ("unreachable", "error", "unknown"):
+            text = hint(status, 38100, "http")
+            self.assertIn(sent + "38100", text, status)
+            self.assertIn("421 or 403", text, status)
+            self.assertIn("a project setting for the run, never the plugin's", text, status)
+            self.assertNotIn("38100/mcp", text)                                                                   # the port only, not the URL
+        self.assertNotIn(sent, hint("unreachable", 6280, "stdio"))                                                # a stdio endpoint's bridge answers any Host
+        self.assertNotIn(sent, hint("era_mismatch", 38100, "http"))                                               # only the statuses that can mean a refused Host
+        self.assertNotIn(sent, mcp_cmd._hint("unreachable", "legacy", None))
+        # through a command: the warning of an unreachable http call carries it
+        self.endpoint("http")
+        self.fake.replies["tools/call"] = [(4, "", '{"error":"x","exit":4}')]
+        self.assertEqual(self.main("call", "--run", RUN, "--method", "tools/call", "--tool-name", "echo", "--args-json", "{}", "--era", "legacy"), 0)
+        self.assertIn("%s%d" % (sent, mcp_cmd.BRIDGE_PORT), self.err.getvalue())
+
     def test_a_call_with_a_flag_the_builder_refuses_is_a_usage_error(self):
         self.assertEqual(self.main("call", "--run", RUN, "--method", "tools/call", "--tool-name", "x;id"), 2)
         self.assertEqual(self.fake.inner(), [])
@@ -1007,6 +1032,46 @@ class Conformance(Base):
         for words in [c[c.index("server"):] for c in self.fake.commands()]:
             self.assertEqual(words[3], "--requirements")
 
+    def suite_with(self, scenarios):
+        """The suite's answer as a folder per scenario: `{scenario: [checks]}` written under the numbered folder as the real suite does (`server-<scenario>-<timestamp>/checks.json`)."""
+        original = self.fake.__call__
+
+        def runner(argv, **kw):
+            if argv[0] == sys.executable and "--" in argv and "--requirements" in argv[argv.index("--"):]:
+                self.fake.calls.append((list(argv), kw))
+                cmd = argv[argv.index("--") + 1:]
+                source = next(w.split(":")[0] for w in cmd if w.endswith(":/out:rw"))
+                for scenario, checks in scenarios.items():
+                    folder = Path(source) / "results" / ("server-%s-2026-12-13T10-00-00-000Z" % scenario)
+                    folder.mkdir(parents=True)
+                    (folder / "checks.json").write_text(json.dumps(checks))
+                return self.fake.conformance
+            return original(argv, **kw)
+        return mock.patch.object(mcp_cmd, "RUNNER", runner)
+
+    def test_the_conformance_summary_separates_scored_failures_from_informational_ones(self):
+        def bad(check_id, message="demo failure", **more):
+            return {"id": check_id, "name": check_id, "description": "demo", "status": "FAILURE", "errorMessage": message, **more}
+        scenarios = {"tools-list": [bad("tools-list", "tools[0].inputSchema.type must be object"), {"id": "other", "status": "SUCCESS"}],           # a structure scenario: scored
+                     "tools-call-simple-text": [bad("a"), bad("b")], "resources-read-text": [bad("c")],                                           # bound to the suite's own reference server
+                     "elicitation-sep1034-defaults": [bad("d")],                                                                                   # does not cross the bridge
+                     "prompts-list": [{"id": "e", "status": "SUCCESS"}]}
+        self.fake.conformance = (1, "", "")                                                                                                        # the suite's own exit: some check failed
+        with self.suite_with(scenarios):
+            self.assertEqual(self.main("conformance", "--run", RUN, "--requirements", "2026-07-28"), 0, self.err.getvalue())
+        summary = self.last_json()
+        self.assertEqual(summary["exit"], 1)
+        self.assertEqual((summary["scored_failures"], summary["informational_failures"], summary["harness_errors"]), (1, 4, 0))
+        self.assertIn("exit is the suite's own code (1 = some check failed); only scored_failures can become candidates", summary["note"])
+        self.assertEqual(summary["results"], 7)                                                                                                    # the existing fields are as they were
+        self.assertEqual(summary["requirements"], "2026-07-28")
+        # an http server is not bridged: the elicitation scenario is no longer set aside by the bridge (it is bound to the suite's reference server), and the numbers are the importer's
+        self.endpoint("http")
+        with self.suite_with(scenarios):
+            self.assertEqual(self.main("conformance", "--run", RUN, "--requirements", "2026-07-28"), 0, self.err.getvalue())
+        again = self.last_json()
+        self.assertEqual((again["scored_failures"], again["informational_failures"]), (1, 4))
+
     def test_a_timed_out_or_crashed_suite_container_is_removed_by_its_label(self):
         for how in ("timeout", "raise"):
             self.fake.calls.clear()
@@ -1042,6 +1107,111 @@ class Conformance(Base):
         self.assertEqual(command[command.index("--network") + 1], "container:qa-%s-mcp" % RUN)
         self.assertNotIn("bridge", command[command.index("--network") + 1].split(":"))
         self.assertEqual(sum(1 for w in command if w == "--network"), 1)
+
+
+class CallControls(Base):
+    """Plan 6, lane mcp, rows A3 to A6: what a person who drives `call` by hand can read, assert and rely on."""
+
+    def call(self, *extra, tool="echo"):
+        self.out, self.err = io.StringIO(), io.StringIO()
+        return self.main("call", "--run", RUN, "--method", "tools/call", "--tool-name", tool, "--args-json", '{"text":"x"}', "--era", "legacy", *extra)
+
+    def test_a_call_without_an_endpoint_names_the_missing_record_and_the_command_that_writes_it(self):          # A4 (g101)
+        self.assertEqual(self.call(), 4)
+        text = self.err.getvalue()
+        self.assertIn("the server is not up", text)
+        self.assertIn("endpoint.json", text)
+        self.assertIn("mcp_cmd.py up", text)
+        self.assertIn("a running forwarder or sandbox", text)                                                  # what is up does not write it: for an http target `up` only records the address
+        self.assertEqual(self.fake.inner(), [])
+
+    def test_print_text_adds_the_masked_text_of_the_answer_and_nothing_changes_without_it(self):                 # A6 (g108)
+        self.endpoint("http")
+        answer = {"result": {"content": [{"type": "text", "text": "hello demo \x1b[31mred\x1b[0m"}, {"type": "image", "data": "AAAA"}, {"type": "text", "text": "second " + SECRET}]}}
+        self.fake.replies["tools/call"] = [inspector_reply(answer)]
+        with secrets_scrub_hide(SECRET):
+            self.assertEqual(self.call(), 0, self.err.getvalue())
+            self.assertNotIn("text", self.last_json())                                                            # the printed fields are as they were
+            self.assertEqual(self.call("--print-text"), 0, self.err.getvalue())
+        shown = self.last_json()["text"]
+        self.assertIn("hello demo", shown)
+        self.assertIn("red", shown)
+        self.assertIn("second", shown)
+        self.assertNotIn(SECRET, shown)
+        self.assertNotIn("\x1b", shown)
+        self.assertNotIn("AAAA", shown)                                                                           # only the text parts
+        self.assertNotIn(SECRET, self.out.getvalue() + self.err.getvalue())
+        # a refused call: the error text of the tool is the text
+        self.fake.replies["tools/call"] = [(5, json.dumps({"result": {"isError": True, "content": [{"type": "text", "text": "path outside the root"}]}}), '{"error":"tool_error","exit":5}')]
+        self.assertEqual(self.call("--print-text"), 0)
+        self.assertEqual((self.last_json()["status"], self.last_json()["text"]), ("tool_error", "path outside the root"))
+        # a JSON-RPC error carries its message in the error stream
+        self.fake.replies["tools/call"] = [(5, "", '{"error":"Invalid params: unknown tool nope","exit":5}')]
+        self.assertEqual(self.call("--print-text"), 0)
+        self.assertIn("unknown tool nope", self.last_json()["text"])
+
+    def test_expect_text_asserts_on_a_substring_of_the_answer_or_error_text(self):                              # A3 (g98)
+        self.endpoint("http")
+        self.fake.replies["tools/call"] = [(5, json.dumps({"result": {"isError": True, "content": [{"type": "text", "text": "Path outside the root: ../etc"}]}}), '{"error":"tool_error","exit":5}')]
+        self.assertEqual(self.call("--expect-text", "outside the root"), 0, self.err.getvalue())
+        self.assertEqual(self.last_json()["expect"], {"text": "outside the root", "found": True})
+        self.assertEqual(self.call("--expect-text", "permission denied"), 4)                                    # the assertion failed: exit 4, the call file is written all the same
+        self.assertEqual(self.last_json()["expect"], {"text": "permission denied", "found": False})
+        self.assertIn("does not contain", self.err.getvalue())
+        self.assertEqual(self.calls()[-1]["status"], "tool_error")
+        self.assertNotIn("text", self.last_json())                                                                # the text itself is printed only with --print-text
+        self.assertEqual(self.call("--expect-text", "outside", "--print-text"), 0)
+        self.assertEqual(self.last_json()["text"], "Path outside the root: ../etc")
+        self.out, self.err = io.StringIO(), io.StringIO()
+        self.assertEqual(self.main("call", "--run", RUN, "--method", "tools/list", "--expect-text", ""), 2)    # an empty needle asserts nothing
+        # no flag: no `expect` field
+        self.assertEqual(self.call(), 0)
+        self.assertNotIn("expect", self.last_json())
+
+    def test_two_concurrent_inspector_calls_of_one_run_never_hold_the_container_name_together(self):            # A5 (g102)
+        import threading
+        self.endpoint()
+        active, peak, order = [0], [0], []
+        guard = threading.Lock()
+        original = self.fake.__call__
+
+        def slow(argv, **kw):
+            if argv[0] == sys.executable and "--cli" in argv:
+                with guard:
+                    active[0] += 1
+                    peak[0] = max(peak[0], active[0])
+                    order.append("start")
+                time.sleep(0.15)
+                with guard:
+                    active[0] -= 1
+                    order.append("end")
+            return original(argv, **kw)
+        args = argparse.Namespace(run=RUN, target=None, flow=None, dry_run=False, role=None)
+        ctxs = [mcp_cmd._prepare(args, self.root, os.environ) for _ in range(2)]
+        errors = []
+
+        def one(ctx):
+            try:
+                mcp_cmd.run_inspector(ctx, mcp_cmd.inspector_argv(ctx.call_url, "tools/list", era="legacy"), era="legacy", method="tools/list")
+            except BaseException as exc:                       # surfaced below, never swallowed
+                errors.append(exc)
+        with mock.patch.object(mcp_cmd, "RUNNER", slow), secrets_scrub.active(self.root):
+            threads = [threading.Thread(target=one, args=(c,)) for c in ctxs]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(20)
+        self.assertEqual(errors, [])
+        self.assertEqual(order, ["start", "end", "start", "end"])                                                # one after the other, never two at once
+        self.assertEqual(peak[0], 1)
+        self.assertEqual(sorted(p.name for p in (self.run_dir / "mcp/calls").glob("*.json")), ["1.json", "2.json"])
+        # a lock that is never released gives up with a named reason, not a hang
+        with mock.patch.object(mcp_cmd, "INSPECTOR_LOCK_WAIT", 0.3), mcp_cmd._inspector_slot(ctxs[0]):
+            with self.assertRaises(mcp_cmd.Stop) as stopped:
+                with mcp_cmd._inspector_slot(ctxs[1]):
+                    pass
+        self.assertEqual(stopped.exception.code, 4)
+        self.assertIn("another Inspector call of this run", str(stopped.exception))
 
 
 class Hooked(Base):

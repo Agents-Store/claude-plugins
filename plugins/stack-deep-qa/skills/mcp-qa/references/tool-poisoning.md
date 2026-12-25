@@ -97,7 +97,7 @@ An inventory that is not complete is refused: a baseline of half a listing would
 
 `mcp_lint.py scan` then reads the baseline (it never writes it) and makes a `rug-pull` candidate (severity high, evidence: the baseline diff) for every baselined tool whose hash changed. Tools
 that were added or removed are listed in the result's `baseline` block and are not candidates. The same candidate is made when two listings of one run disagree about a tool: the inventory
-and each `tools/list` call file are compared. `mcp_baseline.py show` prints the stored baseline and `mcp_baseline.py diff` compares it with a run; neither writes.
+and each `tools/list` call file are compared. `mcp_baseline.py show` prints the stored baseline and `mcp_baseline.py diff` compares it with a run; neither writes. Both exit 4 when no baseline exists (`diff` first prints `{"name": N, "baseline": null, "first": true}`: a first run has nothing to compare); `mcp_lint.py scan` is the command that reports no rug pull on a first run.
 
 ## What this does not find
 

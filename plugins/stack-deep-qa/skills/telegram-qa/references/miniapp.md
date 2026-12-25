@@ -68,6 +68,36 @@ Give the app under test the same fake token (its bot-token setting) for the run.
 `signature` field is a **placeholder** of the right shape (`FAKE_SIGNATURE`): `@tma.js/sdk` 3.3.0 refuses initData without one (checked against the real build), and only Telegram can sign it. An app that verifies
 `signature` against Telegram's public key therefore rejects every locally signed string; verifying `hash` with the bot token is what this layer tests, and the live check on the test environment covers the other.
 
+## Giving the app the fake token
+
+The app verifies `hash` with its own bot-token setting, and the generated project signs with `tg_miniapp.FAKE_TOKEN` alone, so the app under test must hold exactly that value for the run, `111111:fake-miniapp-token`.
+`sandbox.py up` can hand it to the Compose app in two ways; the value reaches every `docker compose` call of the run through the environment, never a command line, a note or `env.json` (which keeps the path of the file only).
+
+1. **The project's Compose file reads the token as `${BOT_TOKEN}`.** Put the pair in a private file (a regular file you own, mode 0600, not a link, for example under `.deep-qa/`, which git ignores) and start the sandbox with it:
+
+   ```bash
+   (umask 077; printf 'BOT_TOKEN=111111:fake-miniapp-token\n' > .deep-qa/qa-bot.env)
+   python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/sandbox.py" --root . up --run "$RUN" --env-file .deep-qa/qa-bot.env
+   ```
+
+2. **The Compose file sets the token itself.** Write a second Compose file inside the project (not committed) with an `environment:` entry for the app service, and pass both files with `--compose` (repeat the flag). With `--compose` the
+   project's own file is no longer the default, so name it too:
+
+   ```yaml
+   services:
+     app:
+       environment:
+         BOT_TOKEN: "111111:fake-miniapp-token"
+   ```
+
+   ```bash
+   python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/sandbox.py" --root . up --run "$RUN" --compose compose.yaml --compose compose.qa.yaml
+   ```
+
+`sandbox.py` accepts `BOT_TOKEN` as a name and the fake token as its value (a test holds the value in this document equal to `tg_miniapp.FAKE_TOKEN`, so the two cannot drift); a name that changes how a command runs
+(`PATH`, `LD_*`, `DOCKER_*`, `COMPOSE_*` and the like) is refused. A project that cannot take its token from the environment or from a Compose file cannot be logged in by this layer. Say so in the report, as
+"Mini App login: not run, the app cannot take the fake token": that is neither a pass nor a finding. (Signing with the app's own test token is not supported.)
+
 ## Step 0: the `@tma.js/sdk@3.3.0` build listing, and an IIFE build
 
 The exact pinned tarball (`npm pack @tma.js/sdk@3.3.0`, in a scratch folder; its sha512 and the one of `@tma.js/bridge@2.3.3` equal the integrity values of `assets/npm/tma-node/package-lock.json`) holds, in
