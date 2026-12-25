@@ -16,7 +16,7 @@ scope's roles and of a target's `ownership.token`, each in its URL-encoded, base
   a Markdown report); `scrub_json` is the value pass over every string of a JSON document. `scrub(text, root, structured=True)` reads the text as output that may be JSON
   (`masking.mask_text_structured`: a line that is JSON stays JSON, a number after a quoted secret-named key is kept, every string inside a secret-named array or object is hidden; used by `remote.py exec` and by nothing else), and `scrub_document(value, root)` is the JSON
   text of a parsed value with each string masked on its own (`masking.mask_json`), for a document that is printed after a scrub.
-- The note `the scope names ${NAME} but it is not set` (a role's variable that this process does not have) is the one warning with a switch: `unset_note(False)` turns it off for a block, and the
+- The note `the scope names ${NAME} but it is not set` (a role's variable that this process does not have) leaves out the field `token` of a role, which `api_cmd.py login` fills at run time (there is nothing to hide before the login), and is the one warning with a switch: `unset_note(False)` turns it off for a block, and the
   environment variable `DEEP_QA_SCRUB_UNSET_NOTE=0` for a whole process. `remote.py` turns it off for its own process (it holds no role values by design), and `exec` sets the variable on the machine
   unless `--with-secrets` was given.
 - Which project's values apply is never guessed. A call with an explicit `root` uses that project (a project with no scope or no
@@ -103,11 +103,12 @@ def _warn_once(key: Tuple[str, str], text: str) -> None:
 
 
 def _unset_names(scope: Any, environ: Mapping[str, str]) -> List[str]:
-    """The `${VAR}` names of the roles and ownership tokens of `scope` that `environ` does not set (names only, never values)."""
+    """The `${VAR}` names of the roles and ownership tokens of `scope` that `environ` does not set (names only, never values). The field `token` of a role is left out: it is the one `api_cmd.py login` fills at run time (`runs/<run>/secrets/role-tokens.env`), so it
+    does not exist before the login and there is nothing to hide; a name in any other field of a role, and an ownership token, is named when it is unset."""
     texts: List[object] = []
     for role in getattr(scope, "roles", None) or ():
         if isinstance(role, Mapping):
-            texts += list(role.values())
+            texts += [field for key, field in role.items() if key != "token"]
     for target in getattr(scope, "targets", None) or ():
         texts.append(getattr(getattr(target, "ownership", None), "token", None))
     return sorted({name for text in texts if isinstance(text, str) for name in _VAR_RE.findall(text) if not environ.get(name)})

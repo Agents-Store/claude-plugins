@@ -423,12 +423,12 @@ class Warnings(unittest.TestCase):
 
     def test_an_unset_variable_of_a_role_is_named_once_and_the_set_ones_are_still_hidden(self):
         root = make_project(self, {".deep-qa/scope.yml": SCOPE})
-        found, text = self.values(root, {"DQ_DEMO_PASSWORD": DEMO_PASS})
-        self.assertIn(DEMO_PASS, found)
+        found, text = self.values(root, {"DQ_DEMO_TOKEN": DEMO_TOKEN})
+        self.assertIn(DEMO_TOKEN, found)
         self.assertEqual(len(text.splitlines()), 1, text)
-        self.assertIn("${DQ_DEMO_TOKEN}", text)
-        self.assertNotIn("DQ_DEMO_PASSWORD", text)
-        self.assertNotIn(DEMO_PASS, text)
+        self.assertIn("${DQ_DEMO_PASSWORD}", text)
+        self.assertNotIn("DQ_DEMO_TOKEN", text)
+        self.assertNotIn(DEMO_TOKEN, text)
         found, text = self.values(make_project(self, {".deep-qa/scope.yml": SCOPE}), ENV)
         self.assertEqual(text, "")                                             # every variable set: silent
 
@@ -436,19 +436,39 @@ class Warnings(unittest.TestCase):
     def test_the_unset_note_has_a_switch_and_the_other_warnings_have_none(self):        # plan 6 task 11 (A3-T5): `remote.py` turns the note off
         root = make_project(self, {".deep-qa/scope.yml": SCOPE})
         with secrets_scrub.unset_note(False):
-            found, text = self.values(root, {"DQ_DEMO_PASSWORD": DEMO_PASS})
-        self.assertIn(DEMO_PASS, found)                                         # the values that are set are still hidden
+            found, text = self.values(root, {"DQ_DEMO_TOKEN": DEMO_TOKEN})
+        self.assertIn(DEMO_TOKEN, found)                                         # the values that are set are still hidden
         self.assertEqual(text, "")
         secrets_scrub.clear_cache()
         with mock.patch.dict(os.environ, {secrets_scrub.UNSET_NOTE_ENV: "0"}):
-            self.assertEqual(self.values(root, {"DQ_DEMO_PASSWORD": DEMO_PASS})[1], "")
+            self.assertEqual(self.values(root, {"DQ_DEMO_TOKEN": DEMO_TOKEN})[1], "")
         secrets_scrub.clear_cache()
         with mock.patch.dict(os.environ, {secrets_scrub.UNSET_NOTE_ENV: "1"}):
-            self.assertIn("${DQ_DEMO_TOKEN}", self.values(root, {"DQ_DEMO_PASSWORD": DEMO_PASS})[1])
+            self.assertIn("${DQ_DEMO_PASSWORD}", self.values(root, {"DQ_DEMO_TOKEN": DEMO_TOKEN})[1])
         secrets_scrub.clear_cache()
         with secrets_scrub.unset_note(False):
             broken = make_project(self, {".deep-qa/scope.yml": "version: 7\n"})
             self.assertIn("cannot be parsed", self.values(broken, {})[1])          # an unreadable scope is still said
+
+    def test_the_unset_note_leaves_out_the_token_field_of_a_role_that_logs_in_at_run_time(self):       # the token of `api_cmd.py login` does not exist until the login stores it
+        scope = "version: 1\nproject: demo-shop\ncapability_level: L0\nlease_budget_eur: 0\ntargets:\n  - id: local\n    kind: host\n    match: localhost\n    env: local\n    classes: [observe]\n    rate: {rps: 5, burst: 10}\nroles:\n  - name: shopper\n    username: ${DQ_DEMO_USER}\n    token: ${DQ_DEMO_TOKEN}\n"
+        root = make_project(self, {".deep-qa/scope.yml": scope})
+        found, text = self.values(root, {"DQ_DEMO_USER": "operator-demo"})
+        self.assertEqual(text, "")                                                                      # the token field is unset on purpose: nothing to hide, nothing to say
+        self.assertEqual(found, frozenset())                                                            # (a username is no value to hide either)
+        secrets_scrub.clear_cache()
+        found, text = self.values(root, {})
+        self.assertIn("${DQ_DEMO_USER}", text)
+        self.assertNotIn("DQ_DEMO_TOKEN", text)
+        secrets_scrub.clear_cache()
+        owned = scope.replace("    rate: {rps: 5, burst: 10}\n", "    rate: {rps: 5, burst: 10}\n    ownership:\n      method: well-known\n      token: ${DQ_DEMO_OWNER}\n")
+        found, text = self.values(make_project(self, {".deep-qa/scope.yml": owned}), {"DQ_DEMO_USER": "operator-demo"})
+        self.assertIn("${DQ_DEMO_OWNER}", text)                                                         # an ownership token that is unset is still named
+        self.assertNotIn("DQ_DEMO_TOKEN", text)
+        secrets_scrub.clear_cache()
+        secret = scope.replace("    token: ${DQ_DEMO_TOKEN}\n", "    secret: ${DQ_DEMO_SECRET}\n")
+        found, text = self.values(make_project(self, {".deep-qa/scope.yml": secret}), {"DQ_DEMO_USER": "operator-demo"})
+        self.assertIn("${DQ_DEMO_SECRET}", text)                                                        # a field of any other name is still named
 
 
 class StructuredScrub(unittest.TestCase):
