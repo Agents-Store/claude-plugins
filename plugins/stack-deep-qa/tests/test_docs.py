@@ -1864,8 +1864,9 @@ class PilotGapDocs(unittest.TestCase):                                         #
         text = self.text("deep-qa/references/pilots.md")
         for needle in ("A project made of several repositories", "`git -C REPO archive HEAD`", "`../../NAME`", "`git init`",
                        "list every origin and backend of the parts in the one scope", "a recipe built from documented features, not a mode",
-                       "the parts' own histories"):
+                       "the parts' own histories", "The archive carries every tracked file and no history", "delete any `.env*` file that holds a real value from `ASSEMBLY/NAME` before the assembly is committed"):
             self.assertIn(needle, text)
+        self.assertNotIn("The archive holds no `.env*` file", text)
         self.assertLess(text.index("## The tools"), text.index("A project made of several repositories"))
         self.assertLess(text.index("A project made of several repositories"), text.index("## The release gates of the plan"))
 
