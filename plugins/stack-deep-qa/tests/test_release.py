@@ -940,5 +940,16 @@ class PlanSixRelease(unittest.TestCase):                                        
             self.assertIn(needle, status, needle)
         self.assertNotIn("Not in the catalogue", status)
         self.assertNotIn("not to be merged", status.lower())
+        risks = " ".join(README.split("### Residual risks")[1].split("\n## ")[0].split())
         for risk in ("runs on a machine you rent", "deleted by its own deadline timer", "generated tests need the run's variables"):
-            self.assertIn(risk, " ".join(README.split("### Residual risks")[1].split("\n## ")[0].split()), risk)
+            self.assertIn(risk, risks, risk)
+        for risk in ("executes the spec as Node on the host that drives the run", "a lint for honest mistakes, not a boundary", "tested in a session on a rented Docker host",   # the final review's residual risks
+                     "does not stop a committed package-manager hook file", "`.pnpmfile.cjs`", "Build a repository you do not trust on a lease", "The chain is not keyed",
+                     "complete and consistent, not authentic", "trusts the leased host's key on first use", "`remote.py authorize-hop`", "`remote.py push --allow-env-file`",
+                     "descriptor word", "Hurl captures are hidden by default", "vouched for by the state home"):
+            self.assertIn(risk, risks, risk)
+        flat = FLAT_README
+        for sentence in ("identifier fields (`username`, `user`, `login`, `email`, `account`) stay visible unless their value is shaped like a credential",   # the masker hides role and target secrets by value, not usernames
+                         "`masking.IDENTIFIER_FIELDS`", "port-less `url` scope line of the `http` scheme does not cover it", "`--from-env NAME`", "(`spec_files`)", "runs every git command with the project's hooks off"):
+            self.assertIn(sentence, flat, sentence)
+        self.assertNotRegex(flat, r"values of the roles' variables and of the (?:targets' )?ownership tokens are")        # the false form of the masker sentences is gone
