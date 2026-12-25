@@ -1768,5 +1768,27 @@ class ApiMatrixLane(unittest.TestCase):
         self.assertIn("roles_left_out", script)
 
 
+class SecurityScanLaneDocs(unittest.TestCase):                                 # plan 6, lane security-scan: what the static scan docs must keep saying
+    SECQA = PLUGIN / "skills/security-qa"
+
+    def test_the_trivy_command_line_and_the_licence_ruling(self):                  # F8
+        scanners = " ".join((self.SECQA / "references/scanners.md").read_text(encoding="utf-8").split())
+        self.assertIn("fs --scanners vuln,misconfig --format sarif", scanners)
+        self.assertNotIn("vuln,misconfig,license", scanners)
+        self.assertIn("Trivy does not scan licences", scanners)
+        self.assertNotIn("vuln,misconfig,license", (self.SECQA / "scripts/static_scan.py").read_text(encoding="utf-8"))
+        skill = " ".join((self.SECQA / "SKILL.md").read_text(encoding="utf-8").split())
+        self.assertIn("licences are not scanned", skill)
+
+    def test_a_clean_scan_and_a_failed_scan_are_described(self):                  # F3, F16, F17, A1, A2
+        skill = " ".join((self.SECQA / "SKILL.md").read_text(encoding="utf-8").split())
+        for needle in ("top-level `failed` list", "killed (exit 137): usually the machine ran out of memory", "`files_in_scope`", "`chunks_scanned`",
+                       "found nothing in N files", "`download_needs_yes: true`", "`mobsfscan-<n>.sarif`"):
+            self.assertIn(needle, skill)
+        scanners = " ".join((self.SECQA / "references/scanners.md").read_text(encoding="utf-8").split())
+        for needle in ("anywhere in the project", "the run's plan", "`update-db` downloads", "ask the human, then pass `--yes`"):
+            self.assertIn(needle, scanners)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -18,7 +18,7 @@ project with an Android or iOS surface; it is in [Mobile](#mobile) below.
 | Opengrep 2.1.0, LGPL-2.1, release binary in `debian-slim` | `/tools/opengrep/opengrep scan --config /rules/<id>.json ... --sarif -o /out/opengrep.sarif /src` | `src/osemgrep/cli_scan/Scan_CLI.ml` (`--sarif`, `-o`/`--output`, `-c`/`--config`) |
 | OSV-Scanner 2.7.1, Apache-2.0 | `scan source -r --offline --format sarif --output-file /out/osv.sarif /src` | `cmd/osv-scanner/internal/helper/flags.go` (`--offline` sets `offline-vulnerabilities` and `no-resolve`; `--format`; `--output-file`; the cache folder is `--local-db-path` or `OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY`), `internal/reporter/format.go` (`sarif`) |
 | Syft 1.57.2, Apache-2.0 | `scan dir:/src -o cyclonedx-json=/out/sbom.cdx.json` | `cmd/syft/internal/options/output.go` (`-o <format>=<file>`), `options/update_check.go` and `test/cli/utils_test.go` (`SYFT_CHECK_FOR_APP_UPDATE=false`) |
-| Trivy 0.69.3, Apache-2.0 | `fs --scanners vuln,misconfig,license --format sarif -o /out/trivy.sarif --cache-dir /cache --skip-db-update --skip-java-db-update --skip-check-update --offline-scan --disable-telemetry --skip-version-check /src` | `pkg/flag/db_flags.go`, `rego_flags.go`, `scan_flags.go`, `global_flags.go`, `report_flags.go`; `pkg/commands/app.go` (`fs` uses the memory cache) |
+| Trivy 0.69.3, Apache-2.0 | `fs --scanners vuln,misconfig --format sarif -o /out/trivy.sarif --cache-dir /cache --skip-db-update --skip-java-db-update --skip-check-update --offline-scan --disable-telemetry --skip-version-check /src` | `pkg/flag/db_flags.go`, `rego_flags.go`, `scan_flags.go`, `global_flags.go`, `report_flags.go`; `pkg/commands/app.go` (`fs` uses the memory cache) |
 | zizmor 1.33.1, MIT | `--offline --format sarif /src` (the report is on standard output; zizmor finds `.github/workflows` itself and writes each path relative to its input) | `crates/zizmor/src/cli.rs` (`--offline`, `--format`), `main.rs` (SARIF exits 0), `output/sarif.rs` |
 | Betterleaks 1.10.1, MIT | `dir /src --report-format sarif --report-path /out/betterleaks.sarif --no-banner --redact=100` | `cmd/root.go` (persistent flags; `--redact` has a bare default of 100), `report/sarif.go` |
 | TruffleHog 3.100.1, AGPL-3.0 | `filesystem /src --json --no-verification --no-update` with `--entrypoint trufflehog` (the report is on standard output) | `main.go` (`--json`, `--no-verification`, `--no-update`), `pkg/output/json.go`, `entrypoint.sh` |
@@ -53,8 +53,15 @@ committed to the plugin.
 - **zizmor needs a home.** Its default cache folder is computed when the arguments are parsed, and the computation
   panics without one; `HOME=/tmp` covers it. `--offline` also drops every audit that needs the GitHub API.
 - **Run only the files that exist.** OSV-Scanner, Syft and Trivy run when the project has a lockfile (at most six
-  folders deep, never inside `node_modules`, `.git`, `.deep-qa` and similar); zizmor when `.github/workflows` has a
-  `.yml` or `.yaml` file.
+  folders deep, never inside `node_modules`, `.git`, `.deep-qa` and similar); zizmor when a `.github/workflows` folder
+  with a `.yml` or `.yaml` file exists anywhere in the project (the same walk, so a project of several packages is found;
+  the plan names the folder). mobsfscan also asks the run's plan: a plan with tasks and none on `android` or `ios` has taken the
+  mobile surfaces out, so it does not apply.
+- **Trivy does not scan licences.** `--scanners` is `vuln,misconfig`: a licence is no security finding, and the importer cannot tell
+  a licence row from an advisory (a 639-candidate list was two thirds licences). Check licences with another tool.
+- **A clean result says how wide it was.** The scan record keeps `files_in_scope`, Opengrep's `rules` and `files_scanned` and TruffleHog's
+  `chunks_scanned` and `bytes_scanned`; the Opengrep and TruffleHog summary lines are parsed tolerantly and are a live check at release.
+- **`update-db` downloads.** The plan flags it (`download_needs_yes`) and the skip hint names it: ask the human, then pass `--yes`.
 
 ## What is kept
 

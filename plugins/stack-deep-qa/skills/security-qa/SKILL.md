@@ -217,7 +217,7 @@ walk, and only the roles that were given. Say that in the report.
 |---|---|---|---|
 | Opengrep | code patterns, with [our rules](references/rules.md) | `sast` | nothing |
 | OSV-Scanner | known vulnerabilities in dependencies | `sca` | a lockfile, its database |
-| Trivy | dependency vulnerabilities, licences, misconfiguration | `sca`, `iac` | a lockfile, its database |
+| Trivy | dependency vulnerabilities, misconfiguration (licences are not scanned: a licence is no security finding) | `sca`, `iac` | a lockfile, its database |
 | Syft | the SBOM (evidence only, no candidates) | | a lockfile |
 | zizmor | GitHub Actions workflow weaknesses | `iac` | workflow files |
 | Betterleaks, TruffleHog | secrets in files (TruffleHog without verification) | `secrets` | nothing |
@@ -256,6 +256,16 @@ phase used 95 % or more of its time cap or the log says it was stopped; null, wi
 normal end with that time; [zap](references/zap.md)), Nuclei's has `templates`, `requests` and `errors`, and
 `partial_results` after a timeout ([nuclei](references/nuclei.md)); `dast_import.py candidates` repeats `complete` in its summary. Read them before calling
 a run with no candidate a pass. A refused second heavy scanner leaves no new numbered folder behind.
+
+`static_scan.py run` also prints a top-level `failed` list (the tools whose row is `failed`; an empty list when none) and one stderr line for each, naming the
+command to run again; a scanner that was killed for memory has exit 137 and the reason `killed (exit 137): usually the machine ran out of memory`, one that ran
+out of time exit 124 and `timed out`. The exit code of the command stays 0: the rows carry the verdict, and nothing is retried on its own. A scan that ran and found
+nothing is not an assurance by itself: the row and the ledger note carry `files_in_scope` (the regular files of the scanned folder, `null` when the count was cut),
+for Opengrep `rules` (the rule files passed) and `files_scanned` (from its own summary line, `null` when it printed none) and for TruffleHog `chunks_scanned` and
+`bytes_scanned` (from its `finished scanning` line, with a `warning` when it says it read nothing), and stderr says `found nothing in N files`. Say how wide
+the scan was whenever you report a clean one. `static_scan.py plan` marks a scanner whose missing step is `update-db` with `download_needs_yes: true` and prints a
+line to ask the human first: the database download goes to the internet. A mobsfscan run over a folder of the run (`--src`) is kept as `mobsfscan-<n>.sarif`
+next to the first report (the row's `evidence_file`), so both become candidates.
 
 A scanner's own exit code is in the ledger note (`exit`); most tools exit 1 when they found something. An exit outside 0 and 1
 (a crash, a timeout, a container the engine refused) or a missing report file makes the note `"status": "failed"` with the masked
