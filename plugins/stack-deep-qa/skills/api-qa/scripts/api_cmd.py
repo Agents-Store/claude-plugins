@@ -742,7 +742,8 @@ def _captured_values(run: _Run) -> List[str]:
 
 def _raw_report_values(path: Path) -> List[str]:
     """What a `report.json` that does not parse still holds in `captures` and `cookies` lists: the file is read as text (64 MiB at most, regular files only) and each
-    list after a `"captures":` or `"cookies":` key is decoded where it stands, so a report that is cut short, too deep or too big for the reader still gives up its values."""
+    list after a `"captures":` or `"cookies":` key is decoded where it stands, and then every string that follows `"value":` anywhere in the text is taken (a list cut off inside another list
+    decodes in full nowhere), so a report that is cut short, too deep or too big for the reader still gives up its values."""
     import api_results
     found: List[str] = []
     try:
@@ -761,6 +762,13 @@ def _raw_report_values(path: Path) -> List[str]:
         for item in items if isinstance(items, list) else []:
             if isinstance(item, dict) and isinstance(item.get("value"), str) and item["value"] and item["value"] not in found:
                 found.append(item["value"])
+    for match in re.finditer(r'"value"\s*:\s*("(?:[^"\\]|\\.)*")', text):                 # a tolerant pass over what was read: a list cut off inside another list never decodes in full
+        try:
+            value = json.loads(match.group(1))
+        except ValueError:
+            continue
+        if isinstance(value, str) and value and value not in found:
+            found.append(value)
     return found
 
 

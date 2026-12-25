@@ -1393,6 +1393,27 @@ class Api(ApiBase):
         self.assertNotIn(token, out)
         self.assertEqual(sys.stderr.getvalue().count("could not be read in full"), 1)
 
+    def test_a_report_cut_inside_a_later_captures_list_hides_the_earlier_lists_and_the_cut_one(self):    # re-review: only lists that decode in full were found
+        first, second = "reset-link-demo-0042-xyz", "otp-demo-9183-abc"
+        cut = ('[{"entries":[{"captures":[{"name":"reset_link","value":"%s"}]},{"captures":[{"name":"otp","value":"%s"},{"na' % (first, second))
+        path = self.run_dir / "report.json"
+        path.write_text(cut)
+        found = api_cmd._raw_report_values(path)
+        self.assertIn(first, found)
+        self.assertIn(second, found)                                                                   # the value of the list that is cut off
+        path.write_text('[{"entries":[{"captures":[{"name":"a","value":"quo\\"te-demo-1"}]},{"captures":[{"name":"b","value":"tab\\tdemo-2"},{"value":""},{"value":7},{"value":"unterminated-demo')
+        found = api_cmd._raw_report_values(path)
+        self.assertIn('quo"te-demo-1', found)                                                          # a JSON escape is decoded the way the reader decodes it
+        self.assertIn("tab\tdemo-2", found)
+        self.assertNotIn("", found)
+        self.assertEqual(len(found), len(set(found)))
+        self.runner_hook = lambda argv: (self.out_of(argv) / "report.json").write_text(cut)
+        rc, out = self.main("hurl", "--run", RUN, "--target", BASE, "--file", "ok.hurl")
+        text = (self.run_dir / "api/hurl/1/report.json").read_text()
+        for token in (first, second):
+            self.assertNotIn(token, text)
+            self.assertNotIn(token, out)
+
     def test_a_reader_that_raises_is_said_on_standard_error(self):                           # deferred R1: it failed open and quietly
         run = api_cmd._Run(self.root, argparse_namespace(), "hurl", self.run_dir, {}, 1.0, captured=lambda folder: 1 / 0)
         self.assertEqual(api_cmd._captured_values(run), [])
