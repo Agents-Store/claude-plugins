@@ -675,6 +675,10 @@ class FakeRemote:
                "ip": "203.0.113.9", "ssh_user": "ubuntu", "purpose": PURPOSE, "engine": "ssh", "surface": "security", "created_at": "2026-12-18T10:00:00Z",
                "deadline_at": lease.iso(time.time() + 3600), "deleted_at": None, "prepared_at": "2026-12-18T10:20:00Z"}
         lease.save_record(self.root, rec)
+        state_home = base / "state"
+        state_home.mkdir()
+        self.environ["XDG_STATE_HOME"] = str(state_home)                      # the key file of the state home vouches for the address of the record (`remote._vouched`)
+        lease.write_env_file(self.root, {**rec, "price_per_hour": 0.077, "fee": 0.0, "min_hours": 1, "trusted_id": False}, "scw-secret-demo", "project-demo", self.environ)
         for patcher in (mock.patch.object(remote, "SPAWN", self.spawn), mock.patch.object(lease, "PUSH", self.push), mock.patch.object(remote, "PLUGIN_ROOT", plugin)):
             patcher.start()
             self._stack.callback(patcher.stop)

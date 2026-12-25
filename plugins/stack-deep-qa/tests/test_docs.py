@@ -2967,6 +2967,45 @@ class Codify5Lane(unittest.TestCase):                                           
             self.assertIn(needle, text, needle)
 
 
+class FwRemoteLane(unittest.TestCase):                                            # plan 6, fix lane fw-remote: remote machines, the shared refusal list, the vouched address
+    """The references say what the fw-remote fixes do: `get` and the secrets folder, the tar exit, the vouched address, one refusal list, `--from-env`, the hidden mail child."""
+    REMOTE = PLUGIN / "skills/deep-qa/references/remote.md"
+    PILOTS = PLUGIN / "skills/deep-qa/references/pilots.md"
+    ENVIRONMENT = PLUGIN / "skills/deep-qa/references/environment.md"
+
+    def test_remote_md_describes_get_pull_and_put(self):
+        text = flat(self.REMOTE)
+        for needle in ("A `secrets` component below the run id is refused too", "`get` is no way round the rule that `pull` leaves the run's `secrets/` folder out",
+                       "`tar` exits 1 when a file changed as it was read", "`--warning=no-file-changed`", "accept that exit 1 and no other non-zero code", "Exit 2 or more from `tar` stays exit 4",
+                       "`left_out_unknown: true`", "inside the project under test"):
+            self.assertIn(needle, text, needle)
+
+    def test_remote_md_describes_the_vouched_address_and_the_shared_refusal_list(self):
+        text = flat(self.REMOTE)
+        for needle in ("The address is vouched for by the state home", "`DEEP_QA_LEASE_ADDRESS` and `DEEP_QA_LEASE_LOGIN`", "`secrets` states the address it would send to in its dry run",
+                       "One refusal list serves every path that turns a name into an environment variable", "`envfile.refused`", "every `*_PROXY`", "`exec --with-secrets` loads the file into that one command's environment, **and only the names that pass",
+                       "names each skipped variable (names only, never a value) on standard error"):
+            self.assertIn(needle, text, needle)
+
+    def test_the_residual_risks_are_stated_where_the_checks_are_described(self):
+        remote_text, pilots_text = flat(self.REMOTE), flat(self.PILOTS)
+        self.assertIn("The hash chain is unkeyed: a pulled ledger that verifies is complete and consistent, **not authentic**", remote_text)
+        self.assertIn("The ledger check proves completeness, not authenticity", pilots_text)
+        self.assertIn("The pinned host key is trusted on first use", remote_text)
+
+    def test_pilots_md_describes_from_env_and_the_widened_stems(self):
+        text = flat(self.PILOTS)
+        for needle in ("The controller's own environment is never read for a name that Compose reads", "`--from-env NAME`", "`PWD`", "`PASSPHRASE`", "`HASH`", "`DSN`", "`KEY_ID`",
+                       "matched inside a word too", "listed as `refused_names`"):
+            self.assertIn(needle, text, needle)
+        self.assertNotIn("takes the example's default or the process environment's value", text)
+
+    def test_environment_md_describes_the_mail_child_and_the_shell_metacharacter_rule(self):
+        text = flat(self.ENVIRONMENT)
+        for needle in ("A link that holds a shell metacharacter", "The guarded child trusts nothing of its command line", "a `--link-host` on its command line is ignored", "the list is `envfile.refused`"):
+            self.assertIn(needle, text, needle)
+
+
 if __name__ == "__main__":
     unittest.main()
 
