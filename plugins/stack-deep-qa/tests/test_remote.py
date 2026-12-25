@@ -2111,6 +2111,20 @@ class LeaseVouched(RemoteBase):
         self.assertIn("address", done.stderr)
         self.assertEqual((self.spawns, self.pushes), ([], []))
 
+    def test_a_key_file_written_for_a_lease_with_no_rescue_timer_vouches_for_it(self):
+        """fw-remote round 1: the file as `lease.py create` leaves it when no rescue timer was armed (a short ttl, no systemd): the address arrives through `_publish_rescue_facts` all the same."""
+        self.vouched.unlink()
+        record = {**self.rec, "price_per_hour": 0.077, "fee": 0.0, "min_hours": 1, "trusted_id": False}
+        self.assertNotIn("rescue_how", record)
+        lease.write_env_file(self.root, {**record, "ip": None}, "scw-secret-demo", "project-demo", self.environ)       # the first write: the machine is still installing
+        with self.assertRaises(Stop) as refused:
+            remote._lease(self.root, LEASE, self.environ)
+        self.assertEqual(refused.exception.code, 4)
+        lease._publish_rescue_facts(self.root, record, {**self.environ, "SCW_SECRET_KEY": "scw-secret-demo"}, "project-demo")
+        self.assertEqual(remote._lease(self.root, LEASE, self.environ)["ip"], self.rec["ip"])
+        done = self.remote(*self.argv("status"))
+        self.assertEqual(done.returncode, 0, done.stderr)
+
     def test_the_matching_key_file_lets_a_command_through(self):
         done = self.remote(*self.argv("status"))
         self.assertEqual(done.returncode, 0, done.stderr)

@@ -4691,6 +4691,21 @@ class RescueTimer(DockerHostBase):
             self.assertIn("SCW_SECRET_KEY=%s\n" % SECRET, text)                                       # the lines the deadline needs are untouched
             self.assertIsNone(lease.rescue_facts(lease.read_env_file(written), written, self.LEASE), (field, value, changed))
 
+    def test_a_lease_with_no_rescue_timer_still_has_its_address_and_login_in_the_key_file(self):
+        """fw-remote round 1: `remote.py` vouches for a machine by the key file, so every Docker host needs the address and login there, not only one with a rescue timer."""
+        cases = (("a short ttl", ("--ttl-minutes", "30"), True), ("no systemd", (), False))
+        for label, extra, systemd in cases:
+            self.setUp()
+            self.systemd = systemd
+            self.host(*extra)
+            rec = self.record()
+            self.assertIsNone(rec.get("rescue_how"), label)                                          # no rescue timer was armed
+            values = lease.read_env_file(self.env_file())
+            self.assertEqual((values["DEEP_QA_LEASE_ADDRESS"], values["DEEP_QA_LEASE_LOGIN"]), ("203.0.113.20", "ubuntu"), label)
+            self.assertEqual(stat.S_IMODE(os.stat(self.env_file()).st_mode), 0o600, label)
+            self.assertFalse(self.env_file().with_name(self.LEASE + ".known_hosts").exists(), label)    # the host key is pinned for a rescue timer only
+            self.assertEqual([c for c in self.runner.of("systemd-run") if any("deepqa-rescue" in w for w in c)], [], label)    # and no rescue timer exists
+
     def test_a_key_file_of_an_older_lease_without_the_lines_still_reads_and_has_no_rescue_facts(self):
         self.host()
         env_file = self.env_file()

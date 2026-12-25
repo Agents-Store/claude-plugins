@@ -2144,15 +2144,16 @@ def _arm_and_save(root: Path, record: Dict[str, Any], environ: Mapping[str, str]
 
 
 def _publish_rescue_facts(root: Path, record: Mapping[str, Any], environ: Mapping[str, str], project: str) -> None:
-    """The machine answers: the address is known now, so the key file the rescue timer reads is written again with it, and the host key that was just learned is pinned beside it. Best effort, never raises:
-    a rescue that lacks them says so and copies nothing, and the deletion deadline never needed them."""
-    if not record.get("rescue_how"):
-        return
+    """The machine answers: the address is known now, so the key file is written again with it, whether or not a rescue timer was armed: `remote.py` takes the address and the login from this file
+    (the record in the project is not trusted), so a lease with no rescue timer (a short ttl, no systemd, a user without lingering, a failed `systemd-run`) needs them too. The host key that was just
+    learned is pinned beside it only when a rescue timer reads it. Best effort, never raises: a lease that lacks them says so, `remote.py` refuses it and a rescue copies nothing,
+    and the deletion deadline never needed them."""
     try:
         env_file = write_env_file(root, record, environ.get("SCW_SECRET_KEY", ""), project, environ)
-        pin_rescue_hosts(root, record, env_file)
+        if record.get("rescue_how"):
+            pin_rescue_hosts(root, record, env_file)
     except Exception as exc:
-        warn_line("the rescue timer of %s will find no address for the machine (%s); the deletion deadline is not affected" % (record["id"], getattr(exc, "message", type(exc).__name__)))
+        warn_line("the key file of %s will hold no address for the machine (%s): remote.py refuses the lease and a rescue copies nothing; the deletion deadline is not affected" % (record["id"], getattr(exc, "message", type(exc).__name__)))
 
 
 def _reserve(root: Path, record: Dict[str, Any]) -> None:

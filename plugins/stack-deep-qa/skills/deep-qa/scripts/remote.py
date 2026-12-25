@@ -230,7 +230,7 @@ def _vouched(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str]) -> 
         raise Stop(4, "refused: the key file in the state home is not lease %s's own: the machine is not used" % plain_text(lease_id, 40))
     address, login = values.get("DEEP_QA_LEASE_ADDRESS", ""), values.get("DEEP_QA_LEASE_LOGIN", "")
     if not address or not login:
-        raise Stop(4, "refused: the key file of lease %s names no address or login for the machine (an older lease, or one that was still installing when it was written): the machine is not used" % plain_text(lease_id, 40))
+        raise Stop(4, "refused: the key file of lease %s names no address or login for the machine (a lease whose machine never answered ssh, so `lease.py create` did not write them): the machine is not used" % plain_text(lease_id, 40))
     if address != rec.get("ip") or login != rec.get("ssh_user"):
         raise Stop(4, "refused: the address or the login in lease %s's record is not the one its key file in the state home vouches for (the record is the project's and may have been changed): the machine is not used" % plain_text(lease_id, 40))
 
