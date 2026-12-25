@@ -3868,12 +3868,16 @@ G2_SHAPES_THAT_ARE_WRITTEN = (                                                  
 )
 
 
+HURL_CHECK_REFUSES = (12, 13, 14)                                                                       # the literal header, the literal [BasicAuth] line and the literal host of the shapes above: no data-position rule of `refusal` is involved, the Hurl check of the run says no
+
+
 class DataPositions(unittest.TestCase):
     """R2: a data position of a Hurl, YAML or JSON file refuses only an issued-looking literal (a JWT, an issued format, a bot token, a private key, or under a secret-named key a run of 32 or more mixed characters) or a value of the
     project's secrets; a field name alone never refuses."""
     setUp = RefusedFiles.setUp
     refusal = RefusedFiles.refusal
     put = RefusedFiles.put
+    renote = RefusedFiles.renote
 
     def test_every_g2_shape_in_demo_form_is_written(self):
         for text in G2_SHAPES_THAT_ARE_WRITTEN:
@@ -3929,8 +3933,13 @@ class DataPositions(unittest.TestCase):
         (self.run_dir / "api/hurl/30/in/leak.hurl").write_text("GET {{base_url}}/x\nX-Api-Key: %s\nHTTP 200\n" % DEMO_MIXED)
         (self.run_dir / "api/hurl/30/report.json").write_text(json.dumps([{"filename": "/in/leak.hurl", "success": True}]))
         plan = codify.plan(self.root, RUN)
-        self.assertEqual([r["file"] for r in plan["refused"]], ["tests/hurl/deep-qa/leak.hurl"])
-        self.assertEqual(len([f for f in plan["files"] if f["dst"].startswith("tests/hurl/deep-qa/g")]), len(G2_SHAPES_THAT_ARE_WRITTEN))
+        by_file = {r["file"]: r["reason"] for r in plan["refused"]}
+        hurl_check = ["tests/hurl/deep-qa/g%02d.hurl" % number for number in HURL_CHECK_REFUSES]               # codify6: the run's own Hurl check turns these three down, whatever `refusal` says of their data positions
+        self.assertEqual(sorted(by_file), sorted(hurl_check + ["tests/hurl/deep-qa/leak.hurl"]))
+        for dst in hurl_check:
+            self.assertIn("is refused by the Hurl check of the api run", by_file[dst])
+        self.assertIn("a literal credential in a data position", by_file["tests/hurl/deep-qa/leak.hurl"])
+        self.assertEqual(len([f for f in plan["files"] if f["dst"].startswith("tests/hurl/deep-qa/g")]), len(G2_SHAPES_THAT_ARE_WRITTEN) - len(HURL_CHECK_REFUSES))
         self.assertNotIn(DEMO_MIXED, json.dumps(plan))
 
 
@@ -3939,6 +3948,7 @@ class CodeRuleShapes(unittest.TestCase):
     setUp = RefusedFiles.setUp
     refusal = RefusedFiles.refusal
     put = RefusedFiles.put
+    renote = RefusedFiles.renote
 
     ISSUED = (DEMO_JWT, DEMO_MIXED, DEMO_PREFIXED[0])
 
