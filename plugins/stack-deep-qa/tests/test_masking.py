@@ -1269,6 +1269,33 @@ class PemBlocks(unittest.TestCase):
             self.assertEqual(mask_text(text), text, kind)
             self.assertEqual(mask_text_structured(text), text, kind)
 
+    def test_a_pgp_private_key_block_is_hidden_whole_and_a_pgp_public_key_block_is_kept(self):
+        """The armor of a PGP secret key ends its marker with ` BLOCK` before the closing dashes (safety-core-I3)."""
+        begin, end = "-----BEGIN PGP PRIVATE KEY BLOCK-----", "-----END PGP PRIVATE KEY BLOCK-----"
+        shapes = {
+            "bare": [begin, "", *self.BODY, end, "after: kept"],
+            "scalar": ["private_key: |"] + ["  " + line for line in (begin, "", *self.BODY, end)] + ["after: kept"],
+            "quoted": ['key: "' + begin, *self.BODY, end + '"', "after: kept"],
+        }
+        for name, lines in shapes.items():
+            for how, out in self.feeds(lines).items():
+                for word in self.BODY:
+                    self.assertNotIn(word, out, (name, how))
+                self.assertTrue(out.endswith("after: kept"), (name, how, out))
+                self.assertEqual(out.count("after: kept"), 1, (name, how))
+        value = begin + "\\nAAAdemo1\\n" + end + "\\n"
+        out = mask_text_structured('{"note": "%s", "after": "kept"}' % value)
+        json.loads(out)
+        self.assertNotIn("AAAdemo1", out)
+        self.assertEqual(mask_text("here: " + begin + "\nAAAdemo1\n" + end + "\nok"), "here: ***\nok")
+        self.assertEqual(mask_text("-----BEGIN PGP PRIVATE KEY BLOCK-----\nAAAdemo1"), "***")                     # no END marker: to the end
+        public = ["-----BEGIN PGP PUBLIC KEY BLOCK-----", "AAAdemo1", "-----END PGP PUBLIC KEY BLOCK-----", "after: kept"]
+        self.assertEqual(mask_text("\n".join(public)), "\n".join(public))
+        self.assertEqual(mask_text_structured("\n".join(public)), "\n".join(public))
+        for kind in ("PGP MESSAGE", "PGP SIGNATURE"):
+            lines = ["-----BEGIN %s-----" % kind, "AAAdemo1", "-----END %s-----" % kind]
+            self.assertEqual(mask_text("\n".join(lines)), "\n".join(lines), kind)
+
     def test_a_block_is_hidden_after_other_lines_and_a_second_block_is_hidden_too(self):
         lines = ["a: 1"] + self.block("") + ["b: 2"] + self.block("EC ") + ["c: 3"]
         for how, out in self.feeds(lines).items():

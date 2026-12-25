@@ -378,11 +378,11 @@ def _mask_pairs(text: str, refs: bool = False, structured: bool = False, opened:
     return "".join(out)
 
 
-# A PEM private-key block (`-----BEGIN [RSA |EC |OPENSSH |ENCRYPTED |...]PRIVATE KEY-----` up to the matching `-----END ... PRIVATE KEY-----`) is hidden whole, whatever stands in front of it and however it is written
+# A PEM private-key block (`-----BEGIN [RSA |EC |OPENSSH |ENCRYPTED |...]PRIVATE KEY-----` up to the matching `-----END ... PRIVATE KEY-----`; the armor of a PGP secret key, `-----BEGIN PGP PRIVATE KEY BLOCK-----`, is read the same way) is hidden whole, whatever stands in front of it and however it is written
 # (printed bare, as a block scalar, inside a multi-line quote or inside one JSON string). A public key and a certificate are not private and are kept. Each marker is a literal `-----BEGIN ` or `-----END ` and
 # words of upper-case letters and digits, each followed by one blank, so a failed scan stops at the first character that does not fit and the scan of the whole text is linear.
-_PEM_BEGIN_RE = re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----")
-_PEM_END_RE = re.compile(r"-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----")
+_PEM_BEGIN_RE = re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----")
+_PEM_END_RE = re.compile(r"-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----")
 
 
 def _pem_hide(text: str, inside: bool = False) -> Tuple[str, bool]:
