@@ -1373,7 +1373,7 @@ def _bats_files(root: Path, run_dir: Path, run_id: str, add, held: Optional[Dict
 
 
 def _bats_dev_pins(kept_kinds: Sequence[str]) -> Dict[str, str]:
-    """The dev dependencies of the bats files that stay: the pinned bats trio for any, and the pinned `tui-test` for a terminal session. None for no file."""
+    """The dev dependencies of the bats files that stay: the pinned bats trio for any, and the pinned `tui-test` for a terminal session. An empty dict for no file."""
     pins: Dict[str, str] = {}
     if kept_kinds:
         for tool, label, version, commit in bats_pins():
@@ -1768,7 +1768,7 @@ MIN_ISSUED_ENTROPY = 3.5
 _CODE_NAME_RE = re.compile(r"""(?<![\w$.-])([A-Za-z_$][\w$.-]*)(["']?)([ \t]*)([:=])([ \t]*)""")
 _NEXT_LINE_RE = re.compile(r"\r?\n[ \t]*")                      # the value of `token =` that stands on the next line
 _ANNOTATION_RE = re.compile(r"""[A-Za-z_$][\w$.\[\]<>,| \t]{0,80}?(?<![=!<>])=(?![=>])[ \t]*""")          # `str = ` of `token: str = "x"` and `string = ` of `const token: string = 'x'`
-_BEARER_CONCAT_RE = re.compile(r"""\bBearer[ \t]*["'`][ \t]*\+[ \t]*(?=["'`])""", re.IGNORECASE)         # `"Bearer " + "x"`
+_BEARER_CONCAT_RE = re.compile(r"""\bBearer[ \t]*["'`][ \t]*\+[ \t]*(?=["'`])""", re.IGNORECASE)         # the scheme word as one string, a plus, then the literal as the next string
 _BARE_VALUE_RE = re.compile(r"""[^\s&'"`,;)}\]]{1,512}""")
 _BEARER_RE = re.compile(r"""\bBearer[ \t]+([^\s'"`,;)}\]]+)""", re.IGNORECASE)
 _USERINFO_RE = re.compile(r"""(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]{0,31}://[^/\s:@'"`]+:([^/\s@'"`]+)@""")
@@ -1859,7 +1859,7 @@ def _line_of(text: str, position: int) -> int:
 
 def _code_hit(text: str) -> Optional[int]:
     """The line of the first issued-looking literal of a code file after a secret-named key (`name: 'x'`, `name = "x"`, `token: str = "x"` with a type annotation, a literal on the next line, `?name=x` in a string), after `Bearer`
-    (also `"Bearer " + "x"`), or as the password of a URL; None when there is none. A name followed by an identifier, a parameter, a property access, a call or any other expression is no literal, and a template literal that holds
+    (also when the scheme word and the literal are two strings joined by a plus), or as the password of a URL; None when there is none. A name followed by an identifier, a parameter, a property access, a call or any other expression is no literal, and a template literal that holds
     `${...}` is built from variables."""
     for found in _CODE_NAME_RE.finditer(text):
         if SENSITIVE_NAME_RE.search(found.group(1)) is None:
