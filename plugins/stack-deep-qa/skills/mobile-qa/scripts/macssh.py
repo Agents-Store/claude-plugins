@@ -566,8 +566,8 @@ def hop_manual_step(lease_id: str, remote_run: str) -> str:
 
 
 def hop_down(root: Path, run_id: str, host: kvm.Host, lease_id: str, remote_run: str, environ: Mapping[str, str], config: Optional[str] = None) -> List[str]:
-    """Take the hop away: stop its ssh on the Mac and remove its folder, then `revoke-hop` on the Docker host (a lease whose record says it is deleted has no line left to remove). Every step is tried; the list holds one plain sentence for each that failed
-    (names only, never the address or the login)."""
+    """Take the hop away: stop its ssh on the Mac and remove its folder, then `revoke-hop` on the Docker host (a lease whose record says it is deleted has no line left to remove). Every step is tried, whatever the one before it raised (an error that is not a `Stop`
+    is a problem too, `(unexpected error)`, never repeated); the list holds one plain sentence for each that failed (names only, never the address or the login)."""
     problems: List[str] = []
     try:
         code, _out = remote_script(host, hop_stop_script(run_id), environ, SSH_TIMEOUT_S + 15.0, config)
@@ -575,12 +575,16 @@ def hop_down(root: Path, run_id: str, host: kvm.Host, lease_id: str, remote_run:
             problems.append("the hop's ssh or its folder on the Mac could not be removed (exit %d)" % code)
     except Stop:
         problems.append("the hop's ssh or its folder on the Mac could not be removed")
+    except Exception:                                                  # an unexpected error is one problem like the others: the key line on the Docker host is still taken away (its own text is never repeated)
+        problems.append("the hop's ssh or its folder on the Mac could not be removed (unexpected error)")
     try:
         rec = lease.get_record(Path(root), lease_id, need_server=True)
         if not rec.get("deleted_at"):
             remote_mod.revoke_hop(Path(root), rec, environ, remote_run)
     except Stop as exc:
         problems.append("the hop's key line was not removed from the Docker host (%s): %s" % ("no such lease" if exc.code == 2 else "the machine did not answer", hop_manual_step(lease_id, remote_run)))
+    except Exception:
+        problems.append("the hop's key line was not removed from the Docker host (unexpected error): %s" % hop_manual_step(lease_id, remote_run))
     return problems
 
 

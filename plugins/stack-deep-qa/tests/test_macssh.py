@@ -2176,6 +2176,25 @@ class HopLifecycle(HopBase):
         self.assertFalse(self.mac.folder(self.run_id).exists())                                                  # the Mac's side is gone either way
         self.assertEqual(len(self.docker.hop_lines()), 1)
 
+    def test_an_unexpected_error_in_one_step_of_hop_down_does_not_skip_the_others(self):                    # mobile-mcp-cli-telegram-M3
+        self.hop_up()
+        with mock.patch.object(macssh.remote_mod, "revoke_hop", side_effect=OSError("demo: disk full at /home/builder@%s" % DOCKER_ADDRESS)):
+            problems = self.hop_down()
+        self.assertEqual(len(problems), 1)
+        self.assertIn("the hop's key line was not removed from the Docker host", problems[0])
+        self.assertIn("revoke-hop --lease %s --run %s" % (self.rec["id"], self.remote_run), problems[0])       # the one manual step is still named
+        for text in problems:
+            self.assertNotIn(DOCKER_ADDRESS, text)                                                              # an error's own text is never repeated
+            self.assertNotIn("disk full", text)
+        self.assertFalse(self.mac.folder(self.run_id).exists())                                                 # the Mac's side was taken away first, as before
+
+    def test_an_unexpected_error_on_the_macs_side_still_lets_the_revoke_run(self):                             # mobile-mcp-cli-telegram-M3
+        self.hop_up()
+        with mock.patch.object(macssh, "remote_script", side_effect=OSError("demo: the pipe broke")):
+            problems = self.hop_down()
+        self.assertEqual(problems, ["the hop's ssh or its folder on the Mac could not be removed (unexpected error)"])
+        self.assertEqual(self.docker.hop_lines(), [])                                                           # the key line left the Docker host all the same
+
     def test_a_lease_that_is_deleted_has_no_line_left_to_remove(self):
         self.hop_up()
         self.rec["deleted_at"] = "2026-12-20T10:00:00Z"
