@@ -97,6 +97,36 @@ class Flows(unittest.TestCase):
         self.assertEqual(self.add(flow(1, [])).returncode, 2)                  # the id is taken
         self.assertEqual(self.cli("add", "--run", "20261204-101500-beef", "--flow", json.dumps(flow(2, []))).returncode, 2)
 
+    def test_the_add_errors_name_the_bad_value(self):                                          # W12
+        def refusal(f):
+            r = self.add(f)
+            self.assertEqual(r.returncode, 2, r.stdout)
+            return r.stderr
+        risk = refusal(dict(flow(1, []), risk=["fame", "payment"]))
+        self.assertIn('risk word "fame" is not one of auth, payment, data, admin', risk)
+        self.assertIn("risk word", refusal(dict(flow(1, []), risk=["x" * 90])))
+        self.assertNotIn("x" * 50, refusal(dict(flow(1, []), risk=["x" * 90])))                 # cut to 40 characters
+        role = refusal(dict(flow(1, []), role="Bad Role"))
+        self.assertIn('role is a short name of letters, digits, \'.\', \'_\' and \'-\': got "Bad Role"', role)
+        steps = [{"node": "web:/checkout", "action": "open", "data": None}, {"node": "web:/missing", "action": "open", "data": None}]
+        missing = refusal(dict(flow(1, []), steps=steps))
+        self.assertIn('step 2 names the node "web:/missing", which is not in the app model', missing)       # counted from 1
+        self.assertIn("(add it with app_model.py add --node-file or an importer first)", missing)
+        self.assertIn("step 1 ", refusal(dict(flow(1, []), steps=[{"node": "web:/missing"}])))
+        long = refusal(dict(flow(1, []), steps=[{"node": "web:/" + "n" * 200}]))
+        self.assertNotIn("n" * 90, long)                                                         # cut to 80 characters
+        secret = "abcdef123456"
+        self.assertNotIn(secret, refusal(dict(flow(1, []), steps=[{"node": "web:/x?token=" + secret}])))   # a secret value is masked
+        self.assertNotIn(secret, refusal(dict(flow(1, []), risk=["token=" + secret])))
+        self.assertNotIn(secret, refusal(dict(flow(1, []), role="token=" + secret)))
+
+    def test_set_help_lists_the_statuses(self):                                                  # W12
+        helped = self.cli("set", "--help")
+        for name in flows.STATUSES:
+            self.assertIn(name, helped.stdout)
+        flat = " ".join(helped.stdout.split())
+        self.assertIn("a finding id, or `spec defect: <short reason>` when the spec was wrong", flat)
+
     def test_set_changes_status_result_and_spec(self):
         self.add(flow(1, []))
         r = self.cli("set", "--run", RUN, "--flow", "f1", "--status", "failed", "--result", "got token=abc123",

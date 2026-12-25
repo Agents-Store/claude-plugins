@@ -123,19 +123,24 @@ def _check_flow(raw: dict, nodes: dict, taken: set) -> dict:
         raise Exit(2, "class must be one of %s" % ", ".join(CLASSES))
     role = raw.get("role")
     if not isinstance(role, str) or _ROLE_RE.fullmatch(role) is None:
-        raise Exit(2, "role is a short name of letters, digits, '.', '_' and '-'")
+        raise Exit(2, "role is a short name of letters, digits, '.', '_' and '-': got %s" % json.dumps(mask_text(str(role))[:40]))
     risk = raw.get("risk", [])
-    if not isinstance(risk, list) or any(r not in RISKS for r in risk):
+    if not isinstance(risk, list):
         raise Exit(2, "risk is a list of %s" % ", ".join(RISKS))
+    for word in risk:
+        if word not in RISKS:
+            raise Exit(2, "risk word %s is not one of %s" % (json.dumps(mask_text(str(word))[:40]), ", ".join(RISKS)))
     steps_in = raw.get("steps")
     if not isinstance(steps_in, list) or not 1 <= len(steps_in) <= MAX_STEPS:
         raise Exit(2, "a flow has 1 to %d steps" % MAX_STEPS)
     steps = []
-    for i, step in enumerate(steps_in):
+    for i, step in enumerate(steps_in, 1):                         # steps are counted from 1, the way a person reads them
         if not isinstance(step, dict) or set(step) - {"node", "action", "data"}:
             raise Exit(2, "step %d is {node, action, data}" % i)
         if step.get("node") not in nodes:
-            raise Exit(2, "step %d names a node that is not in the app model" % i)
+            named = step.get("node")
+            raise Exit(2, "step %d names the node %s, which is not in the app model (add it with app_model.py add --node-file or an importer first)"
+                       % (i, json.dumps(mask_text(named if isinstance(named, str) else repr(named))[:80])))
         data = step.get("data")
         shown = json.dumps(data)
         if mask_text_keep_refs(shown) != shown:
@@ -272,8 +277,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("set", help="set the status of a flow, and optionally its result and spec")
     p.add_argument("--run", required=True)
     p.add_argument("--flow", required=True)
-    p.add_argument("--status", required=True)
-    p.add_argument("--result")
+    p.add_argument("--status", required=True, help="one of %s" % ", ".join(STATUSES))
+    p.add_argument("--result", help="a finding id, or `spec defect: <short reason>` when the spec was wrong (set the status to blocked: the report counts it under blocked)")
     p.add_argument("--spec", help="a path relative to runs/<run>/web/project/, e.g. specs/<flow>.spec.ts; for an android or ios flow "
                    "mobile/flows/<name>.yaml and for a telegram flow telegram/flows/<name>.yaml in the run folder")
     p.set_defaults(func=cmd_set)

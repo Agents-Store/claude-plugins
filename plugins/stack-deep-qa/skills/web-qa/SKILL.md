@@ -156,7 +156,7 @@ attempt passed, 1 when at least one failed** (a `verdict:` line on stderr says w
 are numbered after the newest result of the flow, so a second `test` of the same flow writes `results/<flow>-<n+1>.json` and never overwrites
 the first: a replay of a state-changing flow keeps every earlier result, and `pw_results.py candidates --report "$PROJECT"/results/"$FLOW"-*.json`
 merges them all (pass only the newest reports after a heal). `--first-attempt N` names the first number instead (a number that already has a result is
-refused). `--timeout SECONDS` raises Playwright's 30 s a test (see [flows-and-specs](references/flows-and-specs.md)). The attempts of a flow above `observe` share the sandbox's state and it warns
+refused). `--timeout SECONDS` raises Playwright's 30 s a test (see [flows-and-specs](references/flows-and-specs.md)). `--attempts N` signs in N times per `test` block: against an app with a sign-in limit keep a whole flow in one `test`, run it with `--attempts 1`, never copy a session from one test or role to another, and raise nothing without the human (a sign-in limit is met by one `test` per flow and few attempts: [flows-and-specs](references/flows-and-specs.md); the app's own limit is raised in the sandbox's Compose environment, never in the scope). The attempts of a flow above `observe` share the sandbox's state and it warns
 ("attempts share state"): nothing resets it by itself. `--reset-between` runs `sandbox.py reset` before every attempt after the first of the call
 (when the run has a sandbox); that **removes every tool container of the run** (a scanner, a canary, a proxy), which the
 orchestrator owns, so use it only when nothing else of the run is running, and it says so: while a heavy scanner of the run holds

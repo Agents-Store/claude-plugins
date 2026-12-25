@@ -2221,5 +2221,63 @@ class SecurityDastLane(unittest.TestCase):
         self.assertIn("passive rule", step)
 
 
+class WebLaneDocs(unittest.TestCase):                                              # the web lane of the pilot fixes: W12, W16, A1, A3
+    REFS = pathlib.Path(PLUGIN) / "skills/web-qa/references/flows-and-specs.md"
+
+    def refs(self) -> str:
+        return " ".join(self.REFS.read_text(encoding="utf-8").split())
+
+    def has(self, text: str, needle: str) -> None:
+        self.assertTrue(needle in text, needle)
+
+    def test_the_sign_in_budget_is_written_down(self):                                   # W16
+        refs = self.refs()
+        for needle in ("## The sign-in budget", "`--attempts N` signs in N times", "keep a whole flow in one `test`",
+                       "Never copy a session from one test or role to another", "`--attempts 1`", "Raise nothing without the human",
+                       "the app's limit in the sandbox's Compose environment", "never written into `scope.yml`"):
+            self.has(refs.replace("**", "").lower(), needle.lower())
+        skill = " ".join((pathlib.Path(PLUGIN) / "skills/web-qa/SKILL.md").read_text(encoding="utf-8").split())
+        for needle in ("`--attempts N` signs in N times", "keep a whole flow in one `test`",
+                       "(a sign-in limit is met by one `test` per flow and few attempts: [flows-and-specs](references/flows-and-specs.md)"):
+            self.has(skill, needle)
+
+    def test_an_id_is_handed_from_one_flow_to_the_next_through_the_environment(self):   # W16
+        refs = self.refs()
+        self.has(refs, "## Handing an id from one flow to the next")
+        self.has(refs, "export DEEP_QA_ORDER_ID=\"$ORDER_ID\" python3")
+        self.has(refs, "`pw_project.py test` passes the environment of the call to the spec")
+
+    def test_a_second_role_is_another_flow_and_the_refused_calls_are_named(self):        # A3
+        refs = self.refs()
+        self.has(refs, "## A second role")
+        for needle in ("`browser.newContext()`", "`page.request`", "another flow with its own spec"):
+            self.has(refs, needle)
+        # the sentence is true: the spec policy refuses exactly these
+        import pw_project
+        head = "import { test } from '../deep-qa-fixture';\ntest('x', async ({ %s }) => { %s });"
+        self.assertIsNotNone(pw_project.refused_token(head % ("browser", "await browser.newContext();")))
+        self.assertIsNotNone(pw_project.refused_token(head % ("page", "await page.request.get('/x');")))
+        self.assertIsNone(pw_project.refused_token(head % ("page, context", "await context.clearCookies();")))
+
+    def test_a_spec_reads_a_mailed_link_from_a_file_at_test_time(self):                  # A1
+        refs = self.refs()
+        for needle in ("--save-link", "DEEP_QA_MAIL_LINK_FILE", "at test time", "never write it into a spec or commit the file"):
+            self.has(refs, needle)
+        import pw_project
+        spec = ("import { test } from '../deep-qa-fixture';\nimport { readFileSync } from 'node:fs';\n"
+                "test('x', async ({ page }) => { await page.goto(readFileSync(process.env.DEEP_QA_MAIL_LINK_FILE!, 'utf8').trim()); });")
+        self.assertIsNone(pw_project.refused_token(spec))                                 # the documented spec is allowed by the policy
+
+    def test_a_smoke_spec_checks_the_sign_in_page_and_each_roles_content(self):         # A2
+        refs = self.refs()
+        for needle in ("## The first spec: a smoke check", "the sign-in page answers", "each role sees its seeded content", "`smoke-buyer`"):
+            self.has(refs, needle)
+
+    def test_the_flow_conventions_are_written_down(self):                                # W12
+        refs = self.refs()
+        for needle in ("`spec defect: <short reason>`", "`blocked`", "role name `anonymous`", "do not prefix them with `web-`"):
+            self.has(refs, needle)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -169,6 +169,14 @@ class Policy(unittest.TestCase):
                 self.assertIn("concrete", line)
                 self.assertIn("a wildcard or a network range is skipped", line)
 
+    def test_the_web_docs_state_the_sign_in_budget(self):                                          # W16
+        refs = " ".join((PLUGIN / "skills/web-qa/references/flows-and-specs.md").read_text().split())
+        skill = " ".join((PLUGIN / "skills/web-qa/SKILL.md").read_text().split())
+        for needle in ("sign-in", "`--attempts N` signs in N times", "Handing an id from one flow to the next"):
+            self.assertTrue(needle in refs, needle)
+        self.assertTrue("a sign-in limit is met by one `test` per flow and few attempts" in skill)
+        self.assertTrue("raise nothing without the human" in skill)
+
     def test_the_web_skill_forbids_run_code_and_filename(self):                 # security review M3
         text = (PLUGIN / "skills/web-qa/SKILL.md").read_text()
         never = text[text.index("When unsure, use `mutate`."):text.index("**No credential on a command line.**")]

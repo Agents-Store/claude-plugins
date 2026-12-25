@@ -51,6 +51,66 @@ A spec never prints, attaches or asserts on a credential, and never calls `conte
 it logs in with the form every time, in a helper under `specs/` if several flows need it. Another role is another flow
 (and another context): never reuse one role's session for another.
 
+## The first spec: a smoke check
+
+After `sandbox.py up` and `seed`, run one small flow before the real ones, so that a sandbox that did not start, or a seed that did not take, is found in seconds and not after nine failed flows. It needs no new access: it is an ordinary `observe` or `mutate` flow (one sign-in per role, so it spends the sign-in budget below by one, and runs with `--attempts 1`) that checks that the sign-in page answers and that each role sees its seeded content:
+
+```ts
+// specs/smoke.spec.ts
+import { test, expect } from '../deep-qa-fixture';
+
+test('the sign-in page answers and the buyer sees the seeded order', async ({ page }) => {
+  await page.goto('/login');
+  await expect(page.getByRole('button', { name: 'Sign in' })).toBeVisible();
+  await page.getByLabel('Email').fill(process.env.QA_BUYER_EMAIL!);
+  await page.getByLabel('Password').fill(process.env.QA_BUYER_PASSWORD!);
+  await page.getByRole('button', { name: 'Sign in' }).click();
+  await expect(page.getByTestId('order-row').first()).toBeVisible();      // seeded content of this role
+});
+```
+
+Write one such `test` per role as a flow of its own (`smoke-buyer`, `smoke-admin`); a failure here is a sandbox or seed problem (`sandbox.py logs`, `seed --verify`), not an application finding.
+
+## The sign-in budget
+
+An app that limits sign-ins (a rate limiter, a lock-out after a few failures) counts every sign-in of every attempt: the number of `test` blocks that sign in, times `--attempts`, is the number of sign-ins a call makes. `--attempts N` signs in N times per `test` block, so a flow with three blocks and the default three attempts signs in nine times. Stay inside the limit:
+
+- **Keep a whole flow in one `test`** and sign in once at its start; do not split one role's steps over several `test` blocks, each of which signs in again.
+- **Never copy a session from one test or role to another** (`storageState` is refused): a copied session is a second sign-in by another route, and it hides the very bug of a session that does not carry over.
+- Run a flow that signs in with `--attempts 1`, and raise the attempts only when the flow needs a reproduction and the limit allows it: a sign-in limit is met by one `test` per flow and few attempts.
+- **Raise nothing without the human.** If the limit still stops the run, the fix is the sandbox's own setting (the app's limit in the sandbox's Compose environment, for example), asked of the human and never written into `scope.yml`; a spec never tries to get around a limiter (no waiting loops, no other address, no second account of the same role).
+
+## A second role
+
+The spec policy refuses `browser.newContext()`, `newContext(`, `launch(` and the `request` fixture (`page.request`, `context.request`): the run has one browser context and the policy routes it. So a second role is **another flow with its own spec**: `buyer-orders` signs in as the buyer, `admin-orders` signs in as the admin, each in one `test`. A check that spans both roles ("the admin sees what the buyer created") is two flows run in order, with the id handed over as below; do not try to hold two sessions in one test. To switch role inside one test, `await context.clearCookies()` and sign in again through the form: it costs a sign-in of the budget above and is the exception, not the pattern.
+
+```ts
+// specs/admin-orders.spec.ts: the admin reads the order the buyer flow made
+import { test, expect } from '../deep-qa-fixture';
+
+test('admin sees the buyer order', async ({ page }) => {
+  await page.goto('/login');
+  await page.getByLabel('Email').fill(process.env.QA_ADMIN_EMAIL!);
+  await page.getByLabel('Password').fill(process.env.QA_ADMIN_PASSWORD!);
+  await page.getByRole('button', { name: 'Sign in' }).click();
+  await page.goto('/admin/orders/' + process.env.DEEP_QA_ORDER_ID!);
+  await expect(page.getByTestId('order-status')).toHaveText('Paid');
+});
+```
+
+An anonymous flow or a sweep that visits pages without signing in (the unauthenticated pages, a link check, the accessibility scan of the public pages) uses the role name `anonymous` and any one node of the model as its step: `flows.py add` needs a role and at least one node, and the role `anonymous` signs nothing in.
+
+## Handing an id from one flow to the next
+
+A spec cannot call the API or read another flow's result, so the id of an object that flow A made reaches flow B by the orchestrator. After the buyer flow, read the id it made (from the spec's own `console.log` or an `expect` message in its log, `pw_results.py console`, or the sandbox's seed), then run the next flow with the id in the environment of the call:
+
+```bash
+export DEEP_QA_ORDER_ID="$ORDER_ID"
+python3 "${CLAUDE_SKILL_DIR}/scripts/pw_project.py" --root "$ROOT" test --run "$RUN" --flow admin-orders --attempts 1
+```
+
+`pw_project.py test` passes the environment of the call to the spec through `qa_guard.py run`, so the spec reads `process.env.DEEP_QA_ORDER_ID`. An id is not a secret, but it belongs to this run: never commit it, and never write it into the spec as a literal that outlives the run. Without the environment, write the literal id into the second spec for this run only.
+
 ## One-time codes
 
 A spec cannot start a process or send a request from Node, so it cannot call `totp.py` or `sandbox.py mail`.
@@ -60,8 +120,12 @@ A spec cannot start a process or send a request from Node, so it cannot call `to
   exploration, type the code that `python3 ".../totp.py" code --secret-env NAME` prints.
 - **Mail codes and links**: `sandbox.py mail --run "$RUN" --to ADDRESS` reads the newest message of the sandbox's
   Mailpit, which helps while exploring; a spec cannot do it. Prefer a seeded, verified test account
-  (`sandbox.py seed`) so that the flow needs no mail, and leave the sign-up-by-mail flow explored and written down in
-  its `result`, not scripted.
+  (`sandbox.py seed`) so that the flow needs no mail. When the flow must follow a mailed link (a verification or
+  a reset link), the orchestrator saves it for the spec: `sandbox.py mail --run "$RUN" --to ADDRESS --save-link "$RUN_DIR/web/links/verify.txt"`
+  writes one line, the URL, to a new file inside the run folder (it refuses an existing file and a link whose host is not a service of the run). Pass that
+  path to the spec in an environment variable (`DEEP_QA_MAIL_LINK_FILE`), and read the file **at test time**, after the
+  mail was sent: `readFileSync(process.env.DEEP_QA_MAIL_LINK_FILE!, 'utf8').trim()` with `readFileSync` from `node:fs`,
+  then `await page.goto(link)`. The link is a one-time credential: never write it into a spec or commit the file.
 
 ```ts
 import { createHmac } from 'node:crypto';
@@ -138,7 +202,7 @@ outside the scope or a failed `sandbox.py reset`; 5 is bad state. The attempts o
 state, and `test` warns "attempts share state": the reproduction count means less, and nothing resets the sandbox by itself.
 `--attempts N --reset-between` runs `sandbox.py reset` before every attempt after the first of the call so each starts from the same state;
 the reset removes every tool container of the run (the orchestrator owns them), so it needs a run in which no scanner is
-running (while a heavy scanner holds `scanner.lock` it refuses with exit 4, names the holder and changes nothing; otherwise it holds the lock itself from before the first reset to the last attempt, released on every exit path, so a scanner cannot start meanwhile), and it needs a sandbox (without one it says so and the attempts share state). Afterwards `flows.py set --status passed|failed --result "..."` records the outcome.
+running (while a heavy scanner holds `scanner.lock` it refuses with exit 4, names the holder and changes nothing; otherwise it holds the lock itself from before the first reset to the last attempt, released on every exit path, so a scanner cannot start meanwhile), and it needs a sandbox (without one it says so and the attempts share state). Afterwards `flows.py set --status planned|running|passed|failed|blocked|skipped --result "..."` records the outcome: the result is a finding id, or `spec defect: <short reason>` when the spec was wrong (a locator that never matched, a step the page does not have): set the status of such a flow to `blocked`, so the report counts it under blocked and the flow is not counted as passed or as an application failure. Name flows for what they do (`checkout`, `admin-orders`); do not prefix them with `web-`, because the surface is a field of the flow and the id is also the spec's file name.
 
 **Attempt numbers and replays.** The attempts are numbered after the newest result of the flow: a second `test --attempts 1` of the same flow writes `results/<flow>-<n+1>.json`, its `.log` and `test-results/<flow>-<n+1>/`, and never overwrites the first, so the reproductions of a flow that changes state can be merged. Read them all with `pw_results.py candidates --report "$PROJECT"/results/"$FLOW"-*.json` (after a heal, pass only the newest reports). `--first-attempt N` (1 to 99) names the first number instead; a number that already has a result is refused with exit 2. `pw_results.py console --run "$RUN" --flow "$FLOW"` prints the log of the newest attempt, masked and bounded.
 
