@@ -39,7 +39,7 @@ The examples write the run id as `"$RUN"` and the project root as `"$ROOT"`. One
   gets `bridge`: the sandbox through the run's forwarder, any other host only through the run's egress proxy, for exactly the
   `host:port` pairs the guard allowed ([network](references/network.md)).
 - **A secret value is never kept.** Secret scanners write into a private folder outside the project; only a scrubbed
-  copy reaches evidence, and the role and target secret values (`${VAR}` of `roles` and of `ownership.token`) are hidden in
+  copy reaches evidence, and the credential fields of the roles and the target ownership tokens (`${VAR}` of `roles`, except a `username`, `user`, `login`, `email` or `account` whose value is no credential, and of `ownership.token`) are hidden in
   that copy too. A secret finding names the rule, the file and the line, never the value. See
   [triage](references/triage.md). The raw folders of a dynamic run (`dast/<tool>/<n>/`) get the value pass only: every role
   and target secret value the plugin knows is hidden there, but a `Basic` header (the base64 of `user:password`, which is not a

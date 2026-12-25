@@ -25,7 +25,7 @@ import unicodedata
 import urllib.parse
 from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
-State = List[int]           # the masker's line state, kept by a caller between calls: bracket entries (`True`, `False`) and the integer levels below (a carried quote 2 or 3, `_CONTINUED`, `_HIDE_REST`, `_SCHEME`)
+State = List[int]           # the masker's line state, kept by a caller between calls: bracket entries (`True`, `False`) and the integer levels below (a carried quote 2 or 3, `_CONTINUED`, `_HIDE_REST`, `_SCHEME`, `_PEM`)
 
 SECRET_FLAGS_SHORT = frozenset(("-H", "-u", "-b"))
 SECRET_FLAGS_LONG = frozenset(("--header", "--user", "--password", "--pass", "--token", "--api-key",
