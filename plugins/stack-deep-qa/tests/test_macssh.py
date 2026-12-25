@@ -2241,17 +2241,20 @@ class HopVouched(HopBase):
         lease.save_record(self.root, {**self.rec, "ip": "198.51.100.77"})
 
     def test_hop_up_refuses_a_docker_host_the_key_file_does_not_vouch_for_before_anything_runs(self):
-        for how in ("no key file", "another address"):
+        for how in ("no key file", "another address", "another login"):
             with self.subTest(how):
                 self.setUp()
                 if how == "no key file":
                     self.unvouch()
-                else:
+                elif how == "another address":
                     self.plant_address()
                     self.rec["ip"] = "198.51.100.77"
+                else:
+                    self.rec["ssh_user"] = "planted-login"                                                       # the record names another login than the key file does
                 message = self.refused()
                 self.assertIn("key file", message)
                 self.assertNotIn("198.51.100.77", message)
+                self.assertNotIn("planted-login", message)
                 self.assertEqual(self.mac.runs(), [])                                                           # the Mac was not asked to reach it
                 self.assertEqual(self.docker.spawns, [])                                                        # and no key was authorized on it
 

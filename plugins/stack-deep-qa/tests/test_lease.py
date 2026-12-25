@@ -5718,6 +5718,22 @@ class PublishedRescueFacts(DockerHostBase):
         self.assertEqual((values["DEEP_QA_LEASE_ADDRESS"], values["DEEP_QA_LEASE_LOGIN"]), (rec["ip"], rec["ssh_user"]))
         self.assertEqual(values["DEEP_QA_LEASE_KIND"], lease.KIND_APPLE)
 
+    def test_a_scaleway_mac_whose_publication_fails_twice_fails_the_create_and_its_deletion_is_scheduled(self):
+        self.fake.apple_now = self.clock.now
+        self.fake.stock[("fr-par-1", "M2-M")] = "low_stock"
+        self.fake.apple_ready_after = 0
+        patcher, calls = self.failing_publish(2)
+        with patcher:
+            code, out, err = self.lease("create", "--kind", "apple-silicon", "--run", self.run_id, "--type", "M2-M", "--yes")
+        self.assertEqual(code, 4, err + out)
+        self.assertEqual(len(calls), 3)                                        # the arm, the publication, its one retry
+        self.assertIn("key file", err)
+        self.assertNotIn("lease-created", out)                                 # no success document
+        self.assertIn("its deletion is scheduled", err)                          # a Mac cannot be deleted before Apple's 24 hours: the failed create schedules the deletion (the deadline timer does the delete)
+        self.assertEqual(self.fake.patched, [("mac-fake-1", {"schedule_deletion": True})] * 2)      # once with the order, once again by the failed create
+        self.assertTrue(self.record()["deletion_scheduled"])
+        self.assertIsNone(self.record()["deleted_at"])
+
 
 def node_pin_problems(text, node):
     """The `NAME='value'` lines of the script that disagree with the lock's `node` entry (the release the plugin itself installs under the tools folder): the version, the base of the

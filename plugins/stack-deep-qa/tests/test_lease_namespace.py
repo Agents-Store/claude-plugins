@@ -588,6 +588,17 @@ class Prepare(NsBase):
         self.assertTrue(all("provision.py which --tool node --bin node" in t for t in tools[3:]), tools)   # the package managers run with the pinned Node on PATH
         self.assertIn("prepared_at", self.record())
 
+    def test_a_namespace_mac_has_no_key_file_and_its_prepare_is_not_vouched(self):             # rr-lease: the one kind reached through the provider by instance id, not by an address
+        self.order()
+        self.assertFalse(lease._env_path(self.root, "lease-1a2b3c4d", self.environ).exists())        # create writes no key file for it, so there is nothing that could vouch
+        with mock.patch.object(lease, "vouch_record", side_effect=AssertionError("a Namespace Mac is not vouched")):
+            code, out, err = self.lease("prepare", "--run", self.run_id, "--lease", "lease-1a2b3c4d", "--surface", "ios")
+        self.assertEqual(code, 0, err + out)
+        self.assertIn("prepared_at", self.record())
+        gateway = [a for a in self.runner.calls if a[0] == "ssh" and "-l" in a and a[a.index("-l") + 1] == INSTANCE]
+        self.assertTrue(gateway)                                                                     # the machine was reached by its instance id through the gateway
+        self.assertFalse(lease._env_path(self.root, "lease-1a2b3c4d", self.environ).exists())        # and prepare did not make one
+
     def test_the_lease_public_key_goes_on_standard_input_of_the_authorize_step(self):
         self.prepared()
         index = next(i for i, a in enumerate(self.runner.calls) if a[0] == "ssh" and lease.AUTHORIZED_FILE in a[-1])
