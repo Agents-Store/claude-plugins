@@ -2179,7 +2179,9 @@ def cmd_write(args: argparse.Namespace) -> int:
     files = result["files"]
     for note in result["mcp"]["notes"]:                 # a Python test with no server fails on purpose: say so before anything is committed
         if note.startswith(mcp_codify.NO_SERVER):
-            sys.stderr.write("codify: warning: %s\n" % mask_text(note)[:2000])
+            # Not `mask_text`: the note is built only from plain names (the target name is checked, modules, functions and parameters are Python identifiers) and fixed words, so it holds no value to hide. The log masker reads
+            # `<key>:<rest>` with a sensitive stem in the key as a secret, and `module:function` is exactly that shape: `src.auth.server:build_server` became `src.auth.server:***` and took the candidates and the flag with it.
+            sys.stderr.write("codify: warning: %s\n" % plain_text(note, 6000))
     branch, worktree = result["branch"], Path(result["worktree"])
     if not [f for f in files if not _is_companion(f)]:                 # a generated companion alone is not something left to write
         reasons = "; ".join("%s: %s" % (u["target"], u["reason"]) for u in result["mcp"]["unsupported"])

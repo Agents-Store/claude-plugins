@@ -2961,6 +2961,18 @@ class McpServerLookup(unittest.TestCase):
         self.assertIn("src.demo_server.server:build_server needs arguments (settings)", helper.err)                       # the warning of write prints the same note
         self.assertIn('SERVER = ""', self.generated(helper))                                                              # and nothing was picked
 
+    SENSITIVE_PATHS = {"pyproject.toml": McpCodify.PYTHON["pyproject.toml"], "src/auth_demo/__init__.py": "", "src/auth_demo/session.py": "class Wrapper:\n    def __init__(self, settings):\n        self.settings = settings\n\n\ndef build_server(settings):\n    return Wrapper(settings)\n",
+                       "src/oauth_demo/__init__.py": "", "src/oauth_demo/token_app.py": "class Wrapper:\n    def __init__(self, name):\n        self.name = name\n\n\ndef make_mcp(name):\n    return Wrapper(name)\n"}
+
+    def test_the_warning_of_write_keeps_candidates_whose_module_path_holds_a_secret_word(self):                         # R4 follow-up: the log masker reads `auth:rest` as a secret
+        helper = self.helper(self.SENSITIVE_PATHS)
+        self.assertEqual(helper.main("write", "--run", RUN, "--yes"), 0, helper.err)
+        (warning,) = [line for line in helper.err.splitlines() if "no server object" in line]
+        self.assertIn("src.auth_demo.session:build_server needs arguments (settings), so it is not called", warning)
+        self.assertIn("src.oauth_demo.token_app:make_mcp needs arguments (name), so it is not called", warning)
+        self.assertIn("--mcp-server MODULE:OBJECT", warning)                                                           # the flag is still named
+        self.assertNotIn("***", warning)
+
     def test_a_server_that_the_search_found_has_no_candidate_note_and_a_no_argument_factory_is_no_candidate(self):
         import mcp_codify
         root = make_project(self, {"src/acme/server.py": self.FACTORY})
