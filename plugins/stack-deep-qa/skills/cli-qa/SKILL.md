@@ -1,6 +1,6 @@
 ---
 name: cli-qa
-description: "Command-line and terminal-UI surface of a deep QA run: finds every command and flag (from --help or the framework's completion: cobra, click, clap), runs the program in a sandbox, fuzzes it, drives TUIs, writes bats tests. Use for 'test my CLI', 'fuzz my console tool', 'test my TUI'."
+description: "Command-line and terminal-UI surface of a deep QA run: finds every command and flag (--help, completion: cobra, click, clap), runs it in a sandbox, fuzzes it for crashes and hangs, drives full-screen programs, writes bats tests. Use for 'test my CLI', 'fuzz my console tool', 'test my TUI'."
 ---
 
 # cli-qa
