@@ -9,7 +9,7 @@ host and never passes through this machine.
   trust store of the running emulator with `assets/android/install-system-ca.sh` (it needs `adb root`, so a `google_apis` image: TOOLS 5.6). Everything on the device is a
   guarded adb command at the class it needs (`adbtool.guarded`: `mutate`); the script and the certificate go to random names and are removed afterwards. It then verifies
   the install with one request through the proxy. A failure is a failed note with the hint to use the API 34 image, never an empty capture.
-- `capture --seconds N [--flow FILE]` starts `mitmdump --listen-host 127.0.0.1 -s assets/mitm/allowlist.py` through the guard at class `observe` with the window as its
+- `capture --seconds N [--flow FILE [--role NAME]]` starts `mitmdump --listen-host 127.0.0.1 -s assets/mitm/allowlist.py` through the guard at class `observe` with the window as its
   limit, makes the reverse and sets the device's proxy (class `mutate`), optionally runs one Maestro flow inside the window, and in `finally` clears the proxy
   (`settings put global http_proxy :0`), removes the reverse, stops the proxy, fetches the raw flows and deletes them on both sides. The allow list comes from the app
   target's `backends` (each covered by a `host` target or a `url` target of the same scheme, host and port, the rule of `origins.build`) and the scope's `third_party`
@@ -128,16 +128,16 @@ def _free_loopback_port() -> int:
         return int(probe.getsockname()[1])
 
 
-def _run_flow(root: Path, run_id: str, flow: str) -> Tuple[int, str]:
-    """The Maestro command of this plugin, in this process: `(its exit code, what it printed)`."""
+def _run_flow(root: Path, run_id: str, flow: str, role: Optional[str] = None) -> Tuple[int, str]:
+    """The Maestro command of this plugin, in this process: `(its exit code, what it printed)`. `role` (`capture --role`) is passed on as `maestro_cmd.py test --role NAME`."""
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
-        code = maestro_cmd.main(["--root", str(root), "test", "--run", run_id, "--flow", flow])
+        code = maestro_cmd.main(["--root", str(root), "test", "--run", run_id, "--flow", flow] + (["--role", role] if role else []))
     return code, out.getvalue()
 
 
 FREE_LOCAL_PORT: Callable[[], int] = _free_loopback_port
-RUN_FLOW: Callable[[Path, str, str], Tuple[int, str]] = _run_flow
+RUN_FLOW: Callable[..., Tuple[int, str]] = _run_flow                     # (root, run_id, flow, role=None)
 
 
 class Problem(Exception):
@@ -972,6 +972,8 @@ def _blocked(log: str) -> List[str]:
 
 
 def cmd_capture(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
+    if args.role and not args.flow:
+        raise Stop(2, "--role needs --flow")
     ctx = _context(args, root, environ)
     window = args.seconds
     if args.dry_run:
@@ -986,7 +988,7 @@ def cmd_capture(args: argparse.Namespace, root: Path, environ: Mapping[str, str]
         try:
             session.start()
             if args.flow:
-                flow_exit, _text = RUN_FLOW(root, args.run, args.flow)
+                flow_exit, _text = RUN_FLOW(root, args.run, args.flow, args.role)
             session.wait_window()
         except Problem as exc:
             failure = exc
@@ -1252,6 +1254,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = add("capture", cmd_capture, "capture the app's traffic for a window and keep it as runs/<run>/api/device.har")
     p.add_argument("--seconds", required=True, type=_window, metavar="N", help="the window, %d to %d seconds" % (MIN_WINDOW_S, MAX_WINDOW_S))
     p.add_argument("--flow", metavar="FILE", help="one Maestro flow to run inside the window (maestro_cmd.py test)")
+    p.add_argument("--role", metavar="NAME", help="run the flow as this scope role (maestro_cmd.py test --role): its values reach the flow as MAESTRO_<NAME> variables; needs --flow")
     p.add_argument("--dry-run", action="store_true", help="print the guarded commands and run none")
     p = add("openapi", cmd_openapi, "draw an OpenAPI draft from the capture and put its operations into the app model")
     p.add_argument("--backend", metavar="ORIGIN", help="the backend whose requests become the draft (default: the one the capture saw most)")

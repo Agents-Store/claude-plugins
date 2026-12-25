@@ -9,6 +9,7 @@ RUN=<run id>
 python3 skills/mobile-qa/scripts/traffic_cmd.py ca-install --run "$RUN"
 python3 skills/mobile-qa/scripts/traffic_cmd.py capture --run "$RUN" --seconds 120
 python3 skills/mobile-qa/scripts/traffic_cmd.py capture --run "$RUN" --seconds 120 --flow flows/login.yaml
+python3 skills/mobile-qa/scripts/traffic_cmd.py capture --run "$RUN" --seconds 120 --flow flows/login.yaml --role alice
 python3 skills/mobile-qa/scripts/traffic_cmd.py capture --run "$RUN" --seconds 120 --dry-run
 python3 skills/mobile-qa/scripts/traffic_cmd.py openapi --run "$RUN"
 python3 skills/mobile-qa/scripts/traffic_cmd.py openapi --run "$RUN" --backend https://api.example.test --keep '^/v1/'
@@ -79,6 +80,11 @@ names first (the device's proxy is cleared whatever the marker holds, also when 
 and removes the run's CA (run `ca-install` again). `device.py down` does the same first, while the device is still up, on the host too. Every result of that recovery is checked: if the
 device's proxy could not be cleared, a reverse is still listed, a folder could not be removed or the CA could not be deleted, the marker stays, stderr says what is left and the command stops
 with exit 4 (`down` keeps the device record, so it can be run again). The way out by hand, in this order: (1) read `runs/<run>/mobile/traffic/active.json` first; it names the `token`, the `port` and whether the capture ran on the host (`remote`). (2) Clear the proxy on the device (`adb -s emulator-5554 shell settings put global http_proxy :0`) and remove the reverse (`adb -s emulator-5554 reverse --remove tcp:<port>`, the port from the marker); skip both when the device is gone. (3) Delete the private folders the marker names: `runs/<run>/mobile/traffic/session-<token>` on this machine and, when `remote` is true, `~/.cache/deep-qa/traffic-<token>` on the host. (4) Delete the CA folder `runs/<run>/mobile/traffic/ca` (it holds the CA's key). (5) Delete the marker `active.json` last: while it exists the next command knows there is something to undo.
+
+**`--role NAME`** (optional, needs `--flow`; without one the command exits 2 with "--role needs --flow") runs the flow as that scope role: `capture` runs `maestro_cmd.py test --run R --flow F --role NAME`, so the role's values reach the flow as
+`MAESTRO_<NAME>` variables and an app that needs a sign-in shows its signed-in calls too, not only the anonymous ones (without it a capture of a flow that signs in holds the two or three calls of the sign-in screen). The stored HAR is not
+changed by this: `strip_har` still drops every request and response body and the value of every credential header, and `store_har` cleans what remains of the run's role values (a typed password in a URL or a header value), so a password the flow
+typed is not kept in `device.har`.
 
 The raw flows (`mitmdump --set hardump=...`) go to the private folder of the session and nowhere else: the 0700 folder `runs/<run>/mobile/traffic/session-<token>` of this run, or `~/.cache/deep-qa/traffic-<token>`
 (0700) on the host. The guard reads the proxy as `observe` only in this one shape (`tools.mitm_class`): the plugin's own `assets/mitm/allowlist.py`, given by its real path (on a host, the session's copy in the host's folder), and `confdir`, `allowlist_file` and `hardump` inside the session folder of the run the guard judges, which must be the folder `traffic_cmd.py` made (nothing but its CA file in `conf`, its `allow.json` with origins of the scope, no `raw.har` yet); any other addon or folder is `mutate`. Nothing that walks a run folder reads `session-*`: the report and the importers start at the folders of their own tool. A host's file is fetched over the same ssh with a sha256 check (at most 32 MiB; a longer capture is a shorter window) into memory only, and the folder is deleted on both

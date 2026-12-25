@@ -291,14 +291,16 @@ class Base(unittest.TestCase):
                         "DEEP_QA_ALICE_PASSWORD": ROLE_PASSWORD, "SCW_SECRET_KEY": "scw-demo-secret-value", "DEEP_QA_KVM_SSH": "%s@%s" % (LOGIN, HOST)}
         self.fake = Fake(self)
         self.flows = []                                # what the fake Maestro was asked to run
+        self.roles = []                                # and as which role (None: as no role)
         self.flow_error = None
         self.mitmdump = self.tools_dir / "mitmproxy/.venv/bin/mitmdump"
 
         def bin_path(name, bin_name, lock, environ):
             return self.tools_dir / name / bin_name if name != "mitmproxy" else self.mitmdump
 
-        def run_flow(root, run_id, flow):
+        def run_flow(root, run_id, flow, role=None):
             self.flows.append(flow)
+            self.roles.append(role)
             self.fake.timeline.append(("flow", flow))
             if self.flow_error is not None:
                 raise self.flow_error
@@ -727,6 +729,32 @@ class Local(Base):
         self.assertLess(self.fake.index("adb", "proxy-set"), self.fake.index("flow"))
         self.assertLess(self.fake.index("flow"), self.fake.index("adb", "proxy-clear"))
         self.assertEqual(json.loads(out)["flow_exit"], 0)
+
+    def test_a_capture_flow_runs_as_the_named_role_and_keeps_none_of_its_values(self):                 # plan 6 pilot gap g16: a flow with no role sees only the anonymous calls
+        har = json.loads(RAW_HAR)
+        request = har["log"]["entries"][1]["request"]
+        request["url"] = "https://api.shop.example.test/v1/login?note=%s&x=1" % ROLE_PASSWORD
+        request["headers"].append({"name": "X-Demo-Note", "value": "typed %s here" % ROLE_PASSWORD})
+        self.fake.har = json.dumps(har).encode("utf-8")
+        self.plant_ca()
+        out, _err = self.capture(30, "--flow", "flows/login.yaml", "--role", "alice")
+        self.assertEqual((self.flows, self.roles), (["flows/login.yaml"], ["alice"]))
+        self.assertEqual(json.loads(out)["flow_exit"], 0)
+        text = (self.run_dir / "api" / "device.har").read_text(encoding="utf-8") + self.everything_written() + out
+        self.assertNotIn(ROLE_PASSWORD, text)                                                        # neither the URL query nor the header kept the typed value
+        self.assertIn("note=", text)                                                                 # the query name stays
+        self.assertFalse(self.har()["log"]["entries"][1]["request"].get("postData"))                 # and no body
+        self.flows.clear()
+        self.roles.clear()
+        self.capture(30, "--flow", "flows/login.yaml")
+        self.assertEqual(self.roles, [None])                                                         # no --role: the flow runs as no role, as before
+        self.flows.clear()
+        spawned = len(self.fake.spawns())
+        code, _out, err = self.main("capture", "--run", self.run_id, "--seconds", "30", "--role", "alice")
+        self.assertEqual(code, 2)
+        self.assertIn("--role needs --flow", err)
+        self.assertEqual(len(self.fake.spawns()), spawned)                                           # no proxy was started
+        self.assertEqual(self.flows, [])
 
     def test_a_pinned_app_is_reported_as_pinned(self):                      # TLS handshake failures only -> note, no HAR entries, no claim
         self.fake.har = json.dumps({"log": {"version": "1.2", "creator": {"name": "x", "version": "1"}, "entries": []}}).encode("utf-8")
