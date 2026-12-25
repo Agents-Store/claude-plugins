@@ -88,6 +88,7 @@ import targets  # noqa: E402
 from scope import TargetError  # noqa: E402
 from secret_file import private_file  # noqa: E402
 import cmdkit  # noqa: E402
+import importkit  # noqa: E402
 from cmdkit import Stop, container_name as _container_name, file_arg as _file_arg  # noqa: E402,F401
 from cmdkit import need_run as _need_run, need_scope as _scope, warn as _warn  # noqa: E402,F401
 import secrets_scrub  # noqa: E402
@@ -772,8 +773,11 @@ def _captured_secrets(folder: Path) -> List[str]:
     document = api_results._hurl_report(folder)
     if document is None:
         path = Path(folder) / "report.json"
-        if not os.path.lexists(str(path)):
-            return []
+        try:
+            if not importkit.present(path):
+                return []
+        except importkit.Skip:                                   # a folder that cannot be searched: something may be there that cannot be read
+            pass
         _warn("report.json could not be read in full (too big or too deep, or no JSON): every capture and cookie that could be found in it is hidden")
         return _raw_report_values(path)
     found: List[str] = []
