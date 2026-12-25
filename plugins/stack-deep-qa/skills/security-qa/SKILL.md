@@ -211,6 +211,21 @@ A clean dynamic scan does not prove the target safe. It saw what a crawl, a spec
 token: no stored or DOM XSS, no POST body (a request body is never kept in a candidate), nothing behind a flow the scanner cannot
 walk, and only the roles that were given. Say that in the report.
 
+### CORS check
+
+A CORS check sends a foreign origin on purpose. The guard reads an `Origin` header that is the value of `-H` or `--header` (`-H 'Origin: https://other.example'`, also glued or as `--header=...`) as data the
+target receives, not as an address the command contacts, so it names no target. Only that header: `Referer`, `Host`, `X-Forwarded-*` and every other header stay judged, an `Origin` value that holds a second URL
+stays judged, and the request's own URL is judged as always. A read is `observe`; try one foreign origin and the `null` origin, then a preflight, and read the answer's headers:
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/../qa-guard/scripts/qa_guard.py" run --target "$BASE" --class observe --run "$RUN" --surface security --flow "$FLOW" -- curl -si -H 'Origin: https://other.example' "$BASE/api/orders"
+python3 "${CLAUDE_SKILL_DIR}/../qa-guard/scripts/qa_guard.py" run --target "$BASE" --class observe --run "$RUN" --surface security --flow "$FLOW" -- curl -si -X OPTIONS -H 'Origin: https://other.example' -H 'Access-Control-Request-Method: POST' "$BASE/api/orders"
+```
+
+Read `Access-Control-Allow-Origin` and `Access-Control-Allow-Credentials` of each answer. The foreign origin (or `null`) echoed back together with `Access-Control-Allow-Credentials: true` is a candidate
+with the request and the two headers as its evidence; `*` with no credentials on a public read is not one. A write method is `mutate`, never part of this check. Keep the response files inside the run folder
+(`-o` and `-D` are not limited by the guard).
+
 ## Static scanners
 
 | Tool | Finds | Oracle | Needs |

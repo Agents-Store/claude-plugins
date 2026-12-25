@@ -1,7 +1,7 @@
 """Reading a command line: what to hide in a log line and which targets it names.
 
 Standard library only. `redact_argv` returns a copy of an argument vector that is safe to write down,
-`argv_targets` lists every URL or IP literal the vector names, and the adb server a word names (`tcp:HOST:PORT`), and `guard_recursion` spots a wrapped
+`argv_targets` lists every URL or IP literal the vector names (not the value of an `Origin` header, which is data), and the adb server a word names (`tcp:HOST:PORT`), and `guard_recursion` spots a wrapped
 call of the guard itself. `qa_guard` re-exports these under their old names.
 """
 from __future__ import annotations
@@ -232,6 +232,27 @@ def string_adb_targets(arg: str) -> List[str]:
     return found
 
 
+_ORIGIN_HEADER_RE = re.compile(r"Origin[ \t]*:[ \t]*[^\s'\",]*", re.IGNORECASE)
+_HEADER_OPTIONS = ("-H", "--header")
+
+
+def _origin_header_value(cmd: Sequence[str], index: int) -> bool:
+    """Whether `cmd[index]` is exactly an `Origin: VALUE` header (the name in any case, spaces and tabs around the colon, a VALUE with no white space, quote or comma) given as the value of
+    `-H` or `--header`: the next word of a separate `-H`, the rest of a glued `-HOrigin: ...`, or the rest of `--header=Origin: ...`. The origin is data the server receives, not an address
+    the command contacts, so it names no target (a CORS check sends a foreign origin on purpose). Only this header: `Referer`, `Host`, `X-Forwarded-*` and every other header stay judged,
+    and so does a value with a second URL in it."""
+    arg = cmd[index]
+    if index > 0 and cmd[index - 1] in _HEADER_OPTIONS:
+        value = arg
+    elif arg.startswith("-H"):
+        value = arg[2:]
+    elif arg.startswith("--header="):
+        value = arg[len("--header="):]
+    else:
+        return False
+    return _ORIGIN_HEADER_RE.fullmatch(value) is not None
+
+
 def argv_targets(cmd: Sequence[str]) -> List[Tuple[int, str]]:
     """Every URL or IP literal the command line names, with the index of the argument that holds it.
 
@@ -248,6 +269,8 @@ def argv_targets(cmd: Sequence[str]) -> List[Tuple[int, str]]:
     for index, piece in adb_option_targets(cmd):
         add(index, piece)
     for index, arg in enumerate(cmd):
+        if _origin_header_value(cmd, index):
+            continue
         lowered = arg.lower() if len(arg) > 3 and not arg.isalnum() else ""
         if lowered and ("adb" in lowered or "android_serial" in lowered):
             for target in string_adb_targets(arg):

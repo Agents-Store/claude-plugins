@@ -10,6 +10,7 @@ import time
 from unittest import mock
 
 from helpers import *  # noqa: F401,F403  (puts the guard scripts on sys.path)
+import cmdline
 import confirmations
 import ledger
 import paths
@@ -1846,6 +1847,42 @@ class ScopeValidateFile(GuardCase):                                             
         self.assertEqual((r.returncode, json.loads(r.stdout)["reason"]), (4, "scope-missing"))
         self.assertEqual(self.guard("scope", "validate").returncode, 5)             # without the flag it still reads scope.yml
         self.assertEqual(json.loads(self.guard("scope", "validate").stdout)["status"], "missing")
+
+
+class OriginHeader(GateHelpers):                                                  # plan 6 pilots, guard lane row 5: an Origin header is data the target receives, not an address
+    URL = "http://localhost:8080/notes/1"
+
+    def listed(self, *cmd):
+        return [target for _index, target in cmdline.argv_targets(list(cmd))]
+
+    def test_the_value_of_an_origin_header_names_no_target_in_each_spelling(self):
+        for words in (["-H", "Origin: https://other.example"], ["--header", "Origin: https://other.example"], ["-HOrigin: https://other.example"],
+                      ["--header=Origin: https://other.example"], ["-H", "origin: https://other.example"], ["-H", "ORIGIN:https://other.example"],
+                      ["-H", "Origin : https://other.example"], ["-H", "Origin:\thttp://127.0.0.2:81"], ["--header=origin :https://other.example/"]):
+            self.assertEqual(self.listed("curl", *words, self.URL), [self.URL], words)
+            self.assertEqual(self.listed("curl", self.URL, *words), [self.URL], words)
+
+    def test_every_other_header_and_form_stays_judged(self):
+        self.assertEqual(self.listed("curl", "-H", "Referer: https://other.example", self.URL), ["https://other.example", self.URL])
+        for name in ("Host", "X-Forwarded-Host", "X-Forwarded-For", "Access-Control-Request-Headers", "Origin-Trial", "XOrigin"):
+            self.assertIn("https://other.example", self.listed("curl", "-H", name + ": https://other.example", self.URL), name)
+        self.assertEqual(self.listed("curl", "-H", "Origin: https://a.example https://b.example", self.URL), ["https://a.example", "https://b.example", self.URL])
+        self.assertEqual(self.listed("curl", "-H", "Origin: https://a.example,https://b.example", self.URL), ["https://a.example", "https://b.example", self.URL])
+        self.assertIn("https://other.example", self.listed("curl", "Origin: https://other.example", self.URL))            # not the value of -H or --header
+        self.assertIn("https://other.example", self.listed("curl", "-X", "Origin: https://other.example", self.URL))
+        self.assertIn("https://other.example", self.listed("curl", "-H", "Accept: x", "Origin: https://other.example", self.URL))   # the word after the header's value is not its value
+        self.assertIn("https://other.example", self.listed("curl", "--data=Origin: https://other.example", self.URL))
+        self.assertIn("https://other.example", self.listed("curl", "-H", " Origin: https://other.example", self.URL))
+        self.assertIn("https://other.example", self.listed("curl", "-H", "Origin: https://other.example\nHost: x", self.URL))
+
+    def test_a_run_with_an_origin_header_at_observe_is_allowed_in_scope_and_refused_for_another_request_url(self):
+        r = self.run_tool("http://localhost:8080/", sys.executable, "-c", "pass", "-H", "Origin: https://other.example", self.URL)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        refused = self.run_tool("http://localhost:8080/", sys.executable, "-c", "pass", "-H", "Origin: https://other.example", "http://other.example.test/x")
+        body = json.loads(refused.stderr)
+        self.assertEqual((refused.returncode, body["reason"], body["argument"], body["argument_reason"]), (125, "argv-out-of-scope", "http://other.example.test/x", "out-of-scope"))
+        referer = self.run_tool("http://localhost:8080/", sys.executable, "-c", "pass", "-H", "Referer: https://other.example", self.URL)
+        self.assertEqual((referer.returncode, json.loads(referer.stderr)["argument"]), (125, "https://other.example"))
 
 
 if __name__ == "__main__":
