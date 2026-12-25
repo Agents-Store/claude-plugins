@@ -120,7 +120,7 @@ flags (`checkable`, `checked`, `clickable`, `enabled`, `focusable`, `focused`, `
 resource id; the form lists the editable fields (a class ending in `EditText`, or `AutoCompleteTextView`) with their id, class and `password`, and its risk
 holds `auth` when one is a password field. The same screen seen again replaces the page's elements. `device.py dump --screen` deletes the dump it pulled after a successful import; a dump that is kept
 (`evidence/android/ui-dump.xml`) holds the screen's texts with the scope's role and target secret values masked (on the decoded text of each attribute and text node, whatever
-escaping the file uses; only values of six characters or more, the masker's own rule, so a shorter value is not masked).
+escaping the file uses; only values of six characters or more, the masker's own rule, so a shorter value is not masked). An identifier field of a role (`username`, `user`, `login`, `email`, `account`) is not a secret: its value stays visible unless its value is shaped like a credential.
 
 **React Navigation** (the rule above) gives the screen names of a React Native app.
 

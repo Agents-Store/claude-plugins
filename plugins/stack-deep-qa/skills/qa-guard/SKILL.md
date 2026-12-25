@@ -137,6 +137,10 @@ the guard's table, and the readers raise a row's floor from the words after the 
 How the program starts is part of the scope target, not of the guard's judgement: an `mcp` or `cli` target may carry `run` (an argument list, never a shell line) and `service` or `binary`
 ([scope-format](references/scope-format.md#starting-an-mcp-server-or-a-cli)).
 
+## What the ledger and the reports print
+
+Masking is by name: a value is hidden when the name in front of it says it is a secret (`password`, `token`, `Bearer`, a URL's `?token=`), and a name of two words or more that ends in a descriptor word (`name`, `type`, `label`, `kind`, `count`, `size`, `length`, `format`, `algorithm`, `status`, `version`, as in `api_key_name`) describes a secret and is none, so its value prints even when someone put a token there. The by-value scrub hides the run's own values wherever they stand: the value behind each `${VAR}` of a role's credential fields and each target's ownership token. An identifier field of a role (`username`, `user`, `login`, `email`, `account`) is not a secret and stays visible unless its value is shaped like a credential (`masking.IDENTIFIER_FIELDS`). A PEM or PGP private key block (a PGP private key block ends its marker with ` BLOCK`) is hidden whole.
+
 ## What the guard cannot see
 
 The class you declare is a claim about the command. The guard reads the command line and the URLs on it; it does not read the files a program loads or the requests a page or a spec sends. Declare the class by the
@@ -173,8 +177,8 @@ state-home variable (a recursive read of the parent). `stack-deep-qa` is not `de
 project's own `.deep-qa` is not that folder: reading it asks nothing, and a write into it keeps its own ask. The reading is capped (a word whose brace variants times path components pass 8192, or a command that passes 100000 in all, asks with "too complex to read"). A path built from several variables or in code stays unseen, and before `lease.py create --yes`, the human's consent to the price of a rented machine.
 The hook also asks before text that a shell reads from a pipe or a here-string and that shows a scanner word, as typed and as
 decoded the way `echo -e`, `printf` and `$'...'` decode it, and it asks, unread, before a command text longer than 256 KiB. Shorter texts are read under the hook's own 5 s clock, in a project under test and outside one (outside, a word that cannot be judged within its bounds is skipped, not asked about): a command it cannot finish reading in time asks with "too complex to read", because a hook that Claude Code times out counts as no decision. It has
-no exemption for the importers. The guard's class rule ignores a scanner name only in the arguments of the plugin's ten importers
-(`static_import.py`, `dast_import.py`, `api_results.py`, `pw_results.py`, `heal_check.py`, `mobile_results.py`, `mcp_results.py`, `mcp_lint.py`, `cli_results.py` and `tg_results.py`), which it finds by their exact path
+no exemption for the importers. The guard's class rule ignores a scanner name only in the arguments of the plugin's read-only importers (the list is `IMPORTER_PATHS` in `skills/qa-guard/scripts/tools.py`),
+which it finds by their exact path
 under the plugin root and only in the plain forms `python3 [-B] <importer> ...` or the importer run directly (a wrapper, an `env`
 or `NAME=value` prefix, or a python flag that takes a value such as `-W` and `-X` is judged like any other command): a script of the same name anywhere else is judged like any other command, and `--tool nuclei` after
 `dast_import.py` is a label and not a scanner. The README's residual risks list what the hook and the class rule still miss.

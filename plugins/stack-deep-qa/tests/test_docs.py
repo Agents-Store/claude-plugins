@@ -658,7 +658,7 @@ class DynamicSecurityDocs(unittest.TestCase):                            # plan 
 
     def test_the_guard_skill_describes_the_hook_and_the_class_rule_as_they_are_now(self):
         text = flat(PLUGIN / "skills/qa-guard/SKILL.md")
-        for needle in ("256 KiB", "decoded", "no exemption for the importers", "ten importers", "exact path"):
+        for needle in ("256 KiB", "decoded", "no exemption for the importers", "`IMPORTER_PATHS` in `skills/qa-guard/scripts/tools.py`", "exact path"):
             self.has(text, needle)
         self.assertNotIn("fixed in", text)
 
@@ -2237,7 +2237,7 @@ class GuardLaneDocs(unittest.TestCase):                                         
         self.once("references/guard-contract.md", "`scope validate [--file PATH]`")
         self.once("references/scope-format.md", "An Android draft for a project with no web, API or MCP surface also writes `device-loopback`")
         self.once("references/scope-format.md", "The draft writes this target (id `canary`")
-        self.once("references/guard-contract.md", "The other exception is a CORS check's header")
+        self.once("references/guard-contract.md", "(2) a CORS check's header")                  # fw-safety M1: the two exceptions are numbered
         security = " ".join((PLUGIN / "skills/security-qa/SKILL.md").read_text(encoding="utf-8").split())
         self.assertEqual(security.count("### CORS check"), 1)
         self.assertIn("Access-Control-Allow-Origin", security)
@@ -2724,6 +2724,53 @@ class EvalsLaneL2(unittest.TestCase):                                         # 
         for name, word in words.items():
             for case in self.cases(name):
                 self.assertIn(word, case["prompt"], "%s/%s" % (name, case["id"]))
+
+
+class FwSafetyLane(unittest.TestCase):                                            # plan 6, final-review fix lane fw-safety: sentences a later edit must not drop
+    SKILL = PLUGIN / "skills/qa-guard/SKILL.md"
+    CONTRACT = PLUGIN / "skills/qa-guard/references/guard-contract.md"
+    APP_MODEL = PLUGIN / "skills/deep-qa/references/app-model.md"
+
+    def test_the_skill_names_no_importer_count_and_points_to_the_list(self):          # safety-core-I1
+        import tools
+        text = flat(self.SKILL)
+        self.assertNotRegex(text, r"\b(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|twenty) importers\b")
+        self.assertIn("`IMPORTER_PATHS` in `skills/qa-guard/scripts/tools.py`", text)
+        self.assertTrue(tools.IMPORTER_PATHS)
+        self.assertTrue((PLUGIN / "skills/qa-guard/scripts/tools.py").is_file())
+        for path in tools.IMPORTER_PATHS:
+            self.assertTrue((PLUGIN / path).is_file(), path)                           # the list the skill points to names files that exist
+
+    def test_the_contract_numbers_its_two_exceptions(self):                           # safety-core-M1
+        text = flat(self.CONTRACT)
+        self.assertIn("Two exceptions: (1) the tool argument of an MCP Inspector call", text)
+        self.assertIn("(2) a CORS check's header", text)
+        self.assertNotIn("The one exception is the tool argument", text)
+        self.assertNotIn("The other exception is a CORS check's header", text)
+
+    def test_masking_is_documented_by_name_with_the_by_value_scrub_and_the_identifier_exception(self):         # safety-core-I2, M2
+        for path in (self.SKILL, self.CONTRACT):
+            text = flat(path)
+            for needle in ("Masking is by name", "by-value scrub", "hides the run's own values", "n identifier field of a role", "`username`, `user`, `login`, `email`, `account`",
+                           "unless its value is shaped like a credential", "`masking.IDENTIFIER_FIELDS`"):
+                self.assertIn(needle, text, (path.name, needle))
+        self.assertIn("api_key_name", flat(self.CONTRACT))                             # the descriptor rule is named with its example
+        text = flat(self.APP_MODEL)
+        for needle in ("n identifier field of a role", "(`username`, `user`, `login`, `email`, `account`)", "unless its value is shaped like a credential"):
+            self.assertIn(needle, text, needle)
+
+    def test_the_secret_values_docstring_names_the_identifier_fields_and_the_credential_check(self):
+        import masking
+        doc = " ".join((masking.secret_values.__doc__ or "").split())
+        for needle in ("IDENTIFIER_FIELDS", "_credential_shaped", "every field but `name`"):
+            self.assertIn(needle, doc, needle)
+
+    def test_the_contract_says_a_url_of_another_scheme_is_judged_at_its_own_port_and_pgp_blocks_are_hidden(self):          # sec-safety-core-M1, M3
+        text = flat(self.CONTRACT)
+        self.assertIn("a port the URL does not write is the scheme's own", text)
+        self.assertIn("`ftp://host` is port 21", text)
+        for path in (self.SKILL, self.CONTRACT):
+            self.assertIn("PGP private key block", flat(path), path.name)
 
 
 if __name__ == "__main__":
