@@ -83,6 +83,7 @@ else
   [ "$REMOVED_COUNT" -gt 0 ] && echo "Extra vars:   $REMOVED_COUNT (local overrides: custom, deprecated, or defaults that moved to envs/)"
 
   grep -q '^COMPOSE_PROFILES=.*collaboration' .env || echo "COMPOSE_PROFILES: no 'collaboration' profile — api_websocket does not start (default since 1.14.1)"
+  grep -qE '^COMPOSE_PROFILES=.*knowledge-fs' .env && echo "COMPOSE_PROFILES: knowledge-fs profiles are removed in 1.21.1 — back up KnowledgeFS data before updating"
   grep -q '^EDITION=' .env && echo "EDITION is set — renamed DEPLOYMENT_EDITION in 1.17.0"
   grep -qE '^DIFY_AGENT_LOCAL_SANDBOX_AUTH_TOKEN=.+' .env || echo "DIFY_AGENT_LOCAL_SANDBOX_AUTH_TOKEN: not set — required from 1.18.0 on (openssl rand -hex 32)"
   grep -qE '^DIFY_AGENT_API_TOKEN=.+' .env || echo "DIFY_AGENT_API_TOKEN: not set in .env — Compose falls back to a development token; set your own (openssl rand -hex 32), required non-empty from 1.21.0"

@@ -42,10 +42,10 @@ Technology (Level 1) -- knowledge-only, no MCP server.
 2. Plugin detects working directory (dify root or docker subdirectory)
 3. Pre-flight, read-only: git state, Docker Compose version, Docker project name, target tag, release notes, **Weaviate migration gate**
 4. Prints the eight-block plan (TARGET, PRECHECK, CHANGE, BACKUP, IMPACT, VALIDATE, ROLLBACK, APPLY) and waits for confirmation
-5. Backs up: copies `docker-compose.yaml` and `.env`, stops the stack, `docker compose down`, archives `volumes/` outside the repo
+5. Backs up: copies `docker-compose.yaml` and `.env`, drains the workers and stops the stack, `docker compose down`, archives `volumes/` outside the repo
 6. Merges the tag into `dev` and resolves any merge conflicts interactively
 7. Syncs `.env` with `.env.example` and checks the `envs/` override files against their defaults (adds new variables, masks secret values, lists dropped keys by name and restores them on request, checks the agent sandbox token and the retired `shared.env`)
-8. Runs `docker compose pull` and `docker compose up -d`
+8. Runs `docker compose pull`, the database migration as a one-off container, then `docker compose up -d`
 9. Verifies containers are healthy and asks for a test retrieval against a knowledge base
 
 ## Weaviate gate
