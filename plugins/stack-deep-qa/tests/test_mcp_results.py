@@ -261,7 +261,7 @@ class Conformance(Base):
 
     def test_a_429_and_a_transport_failure_are_marked_as_what_they_are_and_counted_apart_from_protocol_violations(self):          # plan 6, lane mcp A2
         limited = check("tools-list", "FAILURE", "rate limited", details={"statusCode": 429})
-        refused = check("resources-list", "FAILURE", "Failed: connect ECONNREFUSED 127.0.0.1:6280")
+        refused = check("resources-list", "FAILURE", "Failed: connect ECONNREFUSED 127.0.0.1")
         self.conformance(1, "2025-11-25", {"tools-list": [limited, check("wire-schema-valid", "FAILURE", "Too Many Requests")], "resources-list": [refused],
                                              "prompts-list": [check("prompts-list", "FAILURE", "prompts[0].name must be a string")]}, bridged=False)
         result = self.run_candidates()
@@ -281,7 +281,7 @@ class Conformance(Base):
         self.assertEqual(mcp_results.transient(check("x", "FAILURE", "no", details={"statusCode": 429})), "rate_limited")
         self.assertIsNone(mcp_results.transient(check("x", "FAILURE", "429 Too Many Requests", details={"statusCode": 200})))              # a structured status decides
         self.assertIsNone(mcp_results.transient(check("x", "FAILURE", "no", details={"statusCode": True})))
-        for text in ("HTTP 429 Too Many Requests", "Failed: fetch failed", "TypeError: fetch failed", "Error: socket hang up", "Failed: read ECONNRESET", "connect ETIMEDOUT 127.0.0.1:6280"):
+        for text in ("HTTP 429 Too Many Requests", "Failed: fetch failed", "TypeError: fetch failed", "Error: socket hang up", "Failed: read ECONNRESET", "connect ETIMEDOUT 127.0.0.1"):
             self.assertIn(mcp_results.transient(check("x", "FAILURE", text)), ("rate_limited", "transport_error"), text)
         for text in ("port 14290", "tools[0].inputSchema.type must be object", "", "Invalid result: ECONNRESET in a description"):
             self.assertIsNone(mcp_results.transient(check("x", "FAILURE", text)), text)

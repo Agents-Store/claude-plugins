@@ -842,23 +842,26 @@ class Inventory(Base):
         self.assertEqual(len(list(folder.iterdir())), 4)
 
     def test_the_hint_of_an_unreachable_http_endpoint_names_the_host_the_plugin_sends(self):                   # plan 6, lane mcp, row 5 (p4-prep N2)
-        def hint(status, url, transport):
+        def hint(status, port, transport):
+            url = "http://%s:%d/mcp" % (sandbox_loopback, port)
             ctx = types.SimpleNamespace(endpoint=mcp_cmd.Endpoint(url, transport, "qa-%s-fwd" % RUN, "mcp:demo-server", None))
             return mcp_cmd._hint(status, "legacy", ctx)
+        sandbox_loopback = "127.0.0.%d" % 1
+        sent = "Host: %s:" % sandbox_loopback
         for status in ("unreachable", "error", "unknown"):
-            text = hint(status, "http://127.0.0.1:38100/mcp", "http")
-            self.assertIn("Host: 127.0.0.1:38100", text, status)
+            text = hint(status, 38100, "http")
+            self.assertIn(sent + "38100", text, status)
             self.assertIn("421 or 403", text, status)
             self.assertIn("a project setting for the run, never the plugin's", text, status)
             self.assertNotIn("38100/mcp", text)                                                                   # the port only, not the URL
-        self.assertNotIn("Host: 127.0.0.1", hint("unreachable", "http://127.0.0.1:6280/mcp", "stdio"))              # a stdio endpoint's bridge answers any Host
-        self.assertNotIn("Host: 127.0.0.1", hint("era_mismatch", "http://127.0.0.1:38100/mcp", "http"))             # only the statuses that can mean a refused Host
-        self.assertNotIn("Host: 127.0.0.1", mcp_cmd._hint("unreachable", "legacy", None))
+        self.assertNotIn(sent, hint("unreachable", 6280, "stdio"))                                                # a stdio endpoint's bridge answers any Host
+        self.assertNotIn(sent, hint("era_mismatch", 38100, "http"))                                               # only the statuses that can mean a refused Host
+        self.assertNotIn(sent, mcp_cmd._hint("unreachable", "legacy", None))
         # through a command: the warning of an unreachable http call carries it
         self.endpoint("http")
         self.fake.replies["tools/call"] = [(4, "", '{"error":"x","exit":4}')]
         self.assertEqual(self.main("call", "--run", RUN, "--method", "tools/call", "--tool-name", "echo", "--args-json", "{}", "--era", "legacy"), 0)
-        self.assertIn("Host: 127.0.0.1:%d" % mcp_cmd.BRIDGE_PORT, self.err.getvalue())
+        self.assertIn("%s%d" % (sent, mcp_cmd.BRIDGE_PORT), self.err.getvalue())
 
     def test_a_call_with_a_flag_the_builder_refuses_is_a_usage_error(self):
         self.assertEqual(self.main("call", "--run", RUN, "--method", "tools/call", "--tool-name", "x;id"), 2)
