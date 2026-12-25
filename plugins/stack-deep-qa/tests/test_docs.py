@@ -2960,6 +2960,12 @@ class Codify5Lane(unittest.TestCase):                                           
                        "why it was not used", "none is picked for you"):
             self.assertIn(needle, text, needle)
 
+    def test_the_reference_lists_the_refusals_of_both_lanes_in_one_text(self):                                                  # codify5 with codify6
+        text = flat(self.CODIFY)
+        for needle in ("a copy is also refused when it is not what the run ran and passed", "no digest of the passing run", "edited since its run",
+                       "a kept Hurl copy that is missing, a link or too big", "the run's own spec scan or Hurl check", "every refused file or flow with its reason"):
+            self.assertIn(needle, text, needle)
+
 
 if __name__ == "__main__":
     unittest.main()

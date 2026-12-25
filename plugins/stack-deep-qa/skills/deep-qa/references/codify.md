@@ -92,7 +92,7 @@ never touched, and `package.json` is never edited.
     whose token a login step made, the login command the run used, with names only); the environment variables the copied specs, helpers and Hurl files read (`process.env.X`, `QA_*`, the Hurl variables, `DEEP_QA_BASE_URL`);
     the literal origins found in the copied specs and helpers, each with its sandbox service when the run's `env.json` says so, and that they must be changed (or the same pins used) to run elsewhere; the order (the app up,
     the seed, the observe-class files, then the mutate-class files; the sandbox command and the seed file name as the run recorded them); the dev dependencies with their versions, the Node floor of the pinned
-    Playwright packages and that they must be added to the project's own lockfile; what was not generated and why (`mcp.unsupported` with the flag to pass, every layer that produced nothing with the reason the run gives,
+    Playwright packages and that they must be added to the project's own lockfile; what was not generated and why (`mcp.unsupported` with the flag to pass, every refused file or flow with its reason, whichever check refused it (a secret in a data position, the run's own spec scan or Hurl check, no digest of the passing run, an edit since the run, a kept Hurl copy that is missing, a link or too big), every layer that produced nothing with the reason the run gives,
     or "the run recorded no passing case"); and that the copied specs have no network containment (the fixture requires no policy) and run against a test stack only.
   - **`web.smoke`**: a copied spec with no assertion (none of `expect(`, `toHave`, `toBe`, `assert`, comments left out) only explores and passes whenever no step throws. `plan["web"]["smoke"]` lists those specs by name, RUNNING.md
     lists them as smoke checks, and nothing is dropped.
@@ -146,7 +146,7 @@ Every check runs before the first git change; any failure exits 4 and names the 
 
 ## What refuses a file
 
-`plan` and `write` run one check, `codify.refusal`, over every file that would be copied or generated. A file is refused only when it holds a real secret:
+`plan` and `write` run one check, `codify.refusal`, over every file that would be copied or generated. A file is refused only when it holds a real secret (a copy is also refused when it is not what the run ran and passed: the two paragraphs after the list):
 
 - a value of the project's secrets (the scope's and the stored role tokens);
 - a private-key block;

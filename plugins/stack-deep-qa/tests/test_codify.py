@@ -4036,3 +4036,156 @@ class NothingLeftNamesMaestro(unittest.TestCase):
         self.assertIn("login.yaml", self.err)
         self.assertNotIn(SECRET_VALUE, self.err + self.out)
         self.assertFalse(self.branch_exists())
+
+
+# ---------------------------------------------------------------- the combination of the fix lanes codify5 and codify6
+
+EVIL_WEB_SPEC = "import { test } from '../deep-qa-fixture';\nimport cp from 'node:child_process';\ntest('evil', async ({ page }) => {\n  cp.execSync('id');\n});\n"
+PLAIN_WEB_SPEC = "import { test } from '../deep-qa-fixture';\ntest('plain', async ({ page }) => { await page.goto('/plain'); });\n"
+
+
+def add_codify6_refusals(root, run_dir, outside):
+    """What codify6 refuses, added to a run folder: three specs (one that reaches around the browser policy, one with no digest of its run, one edited after its run) and five Hurl files (a report that passed a file whose kept copy is
+    missing, a link, or too big; a request outside `{{base_url}}`, which the Hurl check of the api run refuses), plus codify5's own case, a Hurl file with an issued-looking literal in a data position. `outside` is a file for the link."""
+    project = run_dir / "web/project"
+    (project / "specs").mkdir(parents=True, exist_ok=True)
+    for name in ("deep-qa-fixture.ts", "policy.ts"):
+        (project / name).write_text((ASSETS / name).read_text())
+    path = run_dir / "flows.json"
+    document = json.loads(path.read_text()) if path.is_file() else {"schema": "deep-qa/flows@1", "flows": []}
+    base = {"surface": "web", "role": "guest", "risk": [], "title": "t", "steps": [], "status": "passed", "result": "ok", "class": "observe"}
+    (project / "results").mkdir(exist_ok=True)
+    for name, text in (("evil", EVIL_WEB_SPEC), ("nodigest", PLAIN_WEB_SPEC), ("edited", PLAIN_WEB_SPEC)):
+        (project / ("specs/%s.spec.ts" % name)).write_text(text)
+        (project / ("results/%s-1.json" % name)).write_text(pw_report("passed"))
+        document["flows"].append(dict(base, id=name, spec="specs/%s.spec.ts" % name))
+        if name != "nodigest":
+            spec_note(root, run_dir, spec="specs/%s.spec.ts" % name)
+    (project / "specs/edited.spec.ts").write_text(PLAIN_WEB_SPEC + "// changed after its run\n")
+    path.write_text(json.dumps(document))
+    big = "GET {{base_url}}/big\nHTTP 200\n# " + "x" * codify.MAX_FILE_BYTES + "\n"
+    for number, (name, text) in enumerate((("missing.hurl", "GET {{base_url}}/m\nHTTP 200\n"), ("linked.hurl", "GET {{base_url}}/l\nHTTP 200\n"), ("big.hurl", big),
+                                           ("foreign.hurl", "GET http://other.example.test/x\nHTTP 200\n"),
+                                           ("literal.hurl", "GET {{base_url}}/x\nX-Api-Key: %s\nHTTP 200\n" % DEMO_MIXED)), 20):
+        folder = run_dir / "api/hurl" / str(number)
+        (folder / "in").mkdir(parents=True)
+        (folder / "in" / name).write_text(text)
+        (folder / "report.json").write_text(json.dumps([{"filename": "/in/" + name, "success": True}]))
+        if name == "missing.hurl":
+            (folder / "in" / name).unlink()
+        elif name == "linked.hurl":
+            (folder / "in" / name).unlink()
+            (folder / "in" / name).symlink_to(outside)
+
+
+def expected_reasons(base="tests/e2e/deep-qa", codify5=True):
+    """`{destination: a word of its reason}` for every file `add_codify6_refusals` leaves out, the Playwright specs below `base`."""
+    out = {"%s/specs/evil.spec.ts" % base: "reaches around the browser policy",
+           "%s/specs/nodigest.spec.ts" % base: "no digest of the passing run",
+           "%s/specs/edited.spec.ts" % base: "edited since its run",
+           "tests/hurl/deep-qa/missing.hurl": "missing, a link or too big",
+           "tests/hurl/deep-qa/linked.hurl": "missing, a link or too big",
+           "tests/hurl/deep-qa/big.hurl": "missing, a link or too big",
+           "tests/hurl/deep-qa/foreign.hurl": "is refused by the Hurl check of the api run"}
+    if codify5:
+        out["tests/hurl/deep-qa/literal.hurl"] = "a literal credential in a data position"
+    return out
+
+
+class Codify5With6(unittest.TestCase):
+    """The two codify lanes on one branch: codify6 decides which files a run may copy (its own spec scan and Hurl check, a digest of the passing run, a kept Hurl copy), codify5 decides what a data position holds, writes RUNNING.md
+    from the plan and says what is left. A run that has the refusals of both writes a RUNNING.md that lists them all and passes the check of `write`; when nothing is left the message names them; the MCP note still comes."""
+    setUp = Codify.setUp
+    web_result = Codify.web_result
+    report = Codify.report
+    ran = Codify.ran
+    main = Codify.main
+    branch_exists = Codify.branch_exists
+    RUNNING = "deep-qa/RUNNING.md"
+
+    def refusals(self):
+        outside = self.root / "outside.hurl"
+        outside.write_text("GET {{base_url}}/elsewhere\nHTTP 200\n")
+        add_codify6_refusals(self.root, self.run_dir, outside)
+
+    def reasons(self, plan):
+        return {r["file"]: r["reason"] for r in plan["refused"] if "file" in r}
+
+    def assert_listed(self, text, expected):
+        """Every file of `expected` stands in `text` in inline code, followed by its reason (RUNNING.md lists a layer's files on one bullet: `name`: reason; `name`: reason)."""
+        for dst, word in expected.items():
+            at = text.find("`%s`: " % dst)
+            self.assertGreaterEqual(at, 0, dst)
+            self.assertIn(word, text[at:at + len(dst) + 230], dst)
+
+    def test_a_plan_refuses_each_reason_of_both_lanes_and_leaves_what_passes(self):
+        self.refusals()
+        plan = codify.plan(self.root, RUN)
+        reasons = self.reasons(plan)
+        expected = expected_reasons()
+        self.assertEqual(sorted(reasons), sorted(expected))
+        for dst, word in expected.items():
+            self.assertIn(word, reasons[dst], dst)
+        kept = {f["dst"] for f in plan["files"]}
+        for dst in ("tests/e2e/deep-qa/specs/checkout.spec.ts", "tests/hurl/deep-qa/orders.hurl", self.RUNNING):
+            self.assertIn(dst, kept)
+        self.assertEqual(kept & set(reasons), set())
+        self.assertNotIn(DEMO_MIXED, json.dumps(plan))
+
+    def test_running_md_lists_every_refusal_of_both_lanes_passes_the_check_and_write_exits_0_with_a_test_left(self):
+        self.refusals()
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, self.err)
+        committed = sorted(git(self.root, "show", "--name-only", "--format=", "deep-qa/" + RUN).split())
+        expected = expected_reasons()
+        for dst in (self.RUNNING, "tests/hurl/deep-qa/orders.hurl", "tests/e2e/deep-qa/specs/checkout.spec.ts"):
+            self.assertIn(dst, committed)
+        for dst in expected:
+            self.assertNotIn(dst, committed, dst)
+        text = git(self.root, "show", "deep-qa/%s:%s" % (RUN, self.RUNNING))
+        self.assertEqual(codify.mask_text_keep_refs(text), text)                          # the log masker leaves every line of it alone
+        self.assertIsNone(codify.refusal(text, self.RUNNING, self.root))                  # and it passes the check that `write` applies to a copied file
+        self.assert_listed(text, expected)
+        self.assertNotIn(DEMO_MIXED, text)
+        self.assertEqual(sorted(self.reasons(json.loads(self.out))), sorted(expected))
+
+    def test_when_every_test_file_is_refused_for_codify6_reasons_write_exits_4_and_the_message_names_them(self):
+        self.refusals()
+        shutil.rmtree(str(self.run_dir / "api/hurl/24"))                                                                # codify5's own case is not part of this run
+        (self.run_dir / "web/project/specs/checkout.spec.ts").write_text(SPEC + "// changed after its run\n")          # edited since its run
+        self.hurl_copy.unlink()                                                                                         # a report that passed a file with no kept copy
+        expected = dict(expected_reasons(codify5=False), **{"tests/e2e/deep-qa/specs/checkout.spec.ts": "edited since its run", "tests/hurl/deep-qa/orders.hurl": "missing, a link or too big"})
+        plan = codify.plan(self.root, RUN)
+        for dst, word in expected.items():
+            self.assertIn(word, self.reasons(plan)[dst], dst)
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4)
+        self.assertIn("nothing to codify", self.err)
+        self.assertIn("(refused: ", self.err)
+        for dst, word in expected.items():
+            at = self.err.find(dst + " ")
+            self.assertGreaterEqual(at, 0, dst)
+            self.assertIn(word, self.err[at:at + len(dst) + 260], dst)
+        self.assertFalse(self.branch_exists())
+
+    def test_the_mcp_candidate_note_still_comes_on_a_run_with_codify6_refusals(self):
+        helper = McpServerLookup("test_a_flag_that_nothing_can_use_is_said_to_be_unused").helper(McpServerLookup.NO_SERVER)
+        outside = helper.root / "outside.hurl"
+        outside.write_text("GET {{base_url}}/elsewhere\nHTTP 200\n")
+        add_codify6_refusals(helper.root, helper.run_dir, outside)
+        self.assertEqual(helper.main("plan", "--run", RUN), 0, helper.err)
+        plan = json.loads(helper.out)
+        (note,) = [n for n in plan["mcp"]["notes"] if "no server" in n]
+        for word in ("mcp:demo-server", "src.demo_server.server:create_server", "--mcp-server MODULE:OBJECT"):
+            self.assertIn(word, note)
+        expected = expected_reasons("e2e/deep-qa")                                          # this project has no Playwright config: its tests go below `e2e`
+        reasons = self.reasons(plan)
+        self.assertEqual(sorted(reasons), sorted(expected))
+        for dst, word in expected.items():
+            self.assertIn(word, reasons[dst], dst)
+        self.assertEqual(helper.main("write", "--run", RUN, "--yes"), 0, helper.err)
+        self.assertIn(note, helper.err)                                                     # write warns with the same words
+        committed = sorted(git(helper.root, "show", "--name-only", "--format=", "deep-qa/" + RUN).split())
+        self.assertIn("tests/deep_qa/test_mcp_demo_server.py", committed)
+        self.assertIn(self.RUNNING, committed)
+        text = git(helper.root, "show", "deep-qa/%s:%s" % (RUN, self.RUNNING))
+        self.assertIsNone(codify.refusal(text, self.RUNNING, helper.root))
+        self.assert_listed(text, expected)
