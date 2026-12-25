@@ -1359,7 +1359,7 @@ class Api(ApiBase):
         return files, {c["name"]: c["value"] for c in json.loads(files["report.json"])[0]["entries"][0]["captures"]}
 
     def test_a_capture_is_hidden_unless_its_name_is_on_the_allow_list_or_its_value_is_digits(self):    # sec-web-api-security-I1
-        secrets = {"reset_link": "https://app.example.com/reset/9f8e7d6c5b4a", "otp": "482913", "pin": "pin-value-demo-77", "code": "code-demo-abcdef",
+        secrets = {"reset_link": "https://example.com/reset/9f8e7d6c5b4a", "otp": "482913", "pin": "pin-value-demo-77", "code": "code-demo-abcdef",
                    "magic": "magic-demo-0011", "invite": "invite-demo-2233", "recovery_code": "recovery-demo-4455", "title": "Order number eight",
                    "version": "10.20.30"}
         readable = {"id": "a1", "order_id": "8f2c-demo", "count": "12", "total": "345", "status": "paid", "slug": "demo-order", "page": "2", "number": "00417"}
