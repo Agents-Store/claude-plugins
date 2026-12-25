@@ -2067,7 +2067,7 @@ class CodifyLaneDocs(unittest.TestCase):                                        
                        "`api_cmd.py hurl --file F` keeps the checked bytes in `api/hurl/<n>/in/<name>` and writes `api/hurl/<n>/report.json`",
                        "the newest `api/hurl/<n>/` folder whose report names it decides",
                        "the bytes of that folder's `in/<name>` are copied",
-                       "decided by the report folders and copied once",
+                       "A file of `api/flows/` is never copied for itself",
                        "The login folders (`api/login/<n>/`) are never codified",
                        "Two different files with one name in different folders: the newest decides, and `plan[\"hurl\"][\"notes\"]` says so",
                        "A run with no report hides only its own names",

@@ -50,14 +50,16 @@ from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Set, 
 
 _HERE = str(Path(__file__).resolve().parent)
 _WEBQA = str(Path(__file__).resolve().parents[2] / "web-qa" / "scripts")
+_APIQA = str(Path(__file__).resolve().parents[2] / "api-qa" / "scripts")
 _MOBQA = str(Path(__file__).resolve().parents[2] / "mobile-qa" / "scripts")
 _MCPQA = str(Path(__file__).resolve().parents[2] / "mcp-qa" / "scripts")
 _CLIQA = str(Path(__file__).resolve().parents[2] / "cli-qa" / "scripts")
 _TGQA = str(Path(__file__).resolve().parents[2] / "telegram-qa" / "scripts")
-for _folder in (_HERE, _WEBQA, _MOBQA, _MCPQA, _CLIQA, _TGQA):
+for _folder in (_HERE, _WEBQA, _APIQA, _MOBQA, _MCPQA, _CLIQA, _TGQA):
     if _folder not in sys.path:
         sys.path.insert(0, _folder)
 
+import api_cmd  # noqa: E402
 import app_model  # noqa: E402
 import build_app  # noqa: E402
 import cli_results  # noqa: E402
@@ -75,6 +77,7 @@ import target_run  # noqa: E402
 import tui_cmd  # noqa: E402
 from app_model import Exit  # noqa: E402
 import common  # noqa: E402
+import ledger  # noqa: E402
 from common import guard_argv, paths, read_bounded_json, read_logins, write_json_atomic  # noqa: E402
 from masking import SENSITIVE_NAME_RE, mask_text, mask_text_keep_refs, plain_text  # noqa: E402
 import secret_file  # noqa: E402
@@ -112,6 +115,12 @@ COMPANION_STAGED = "codify"             # runs/<run>/codify/: the files `plan` g
 CONFIG_NAME = "playwright.deep-qa.config.ts"
 RUNNING_DST = "deep-qa/RUNNING.md"
 
+SPEC_NOTE = "spec_files"                 # the key of the ledger note that `pw_project.py test` writes before it runs a spec: `{path below web/project: SHA-256}` for the spec and every helper its pre-run scan read
+MAX_LEDGER_BYTES = 64 * 1024 * 1024      # a ledger larger than this is not read for the digests of the specs
+_DIGEST_RE = re.compile(r"[0-9a-f]{64}", re.ASCII)
+NO_DIGEST = "no digest of the passing run: the ledger of the run holds no `%s` note of the web surface that names it, so nothing says this is the file that passed" % SPEC_NOTE
+EDITED_SINCE = "edited since its run: the file in the run folder is not the file that passed"
+
 RUNNER = provision.RUNNER          # patchable, as in sandbox.py: runner(argv, *, env, cwd, timeout) -> (code, out, err)
 FLOW_READ = None                   # a test's reader of a Maestro flow file (its YAML documents); None is the pinned yq, as `maestro_cmd` reads it
 
@@ -127,8 +136,12 @@ def _say(obj: object) -> None:
     sys.stdout.write(json.dumps(obj, indent=2) + "\n")
 
 
+GIT_OPTIONS = ("-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false")      # the repository's own hooks and fsmonitor command belong to the project, not to this script: none of them runs
+
+
 def _git(root: Path, *args: str, timeout: float = 120.0) -> Tuple[int, str, str]:
-    return RUNNER(["git", *args], cwd=str(root), timeout=timeout)
+    """One git command in `root`, with the hooks and the fsmonitor command of the repository and of the user's own configuration turned off (`GIT_OPTIONS`)."""
+    return RUNNER(["git", *GIT_OPTIONS, *args], cwd=str(root), timeout=timeout)
 
 
 def _warn(text: str) -> None:
@@ -240,10 +253,11 @@ def _copy_digest(run_dir: Path, rel: Optional[str]) -> Optional[str]:
     return hashlib.sha256(data).hexdigest() if len(data) <= MAX_FILE_BYTES else None
 
 
-def _passed_hurl(run_dir: Path) -> Tuple[Dict[str, Tuple[bool, Optional[str]]], int, List[str]]:
-    """`({file name: (passed, the run's copy)}, unusable, notes)` for every Hurl file that a `api_cmd.py hurl` run of this run named. Each `api/hurl/<n>/` is a run: `in/<name>` holds the checked bytes that ran and
+def _passed_hurl(run_dir: Path) -> Tuple[Dict[str, Tuple[bool, Optional[str], str]], int, List[str]]:
+    """`({file name: (passed, the run's copy, where it should be)}, unusable, notes)` for every Hurl file that a `api_cmd.py hurl` run of this run named. Each `api/hurl/<n>/` is a run: `in/<name>` holds the checked bytes that ran and
     `report.json` what happened. The folders are consulted newest first (the highest integer folder) and the newest folder whose report names a file decides for it: `passed` is true when every entry of that name in
-    that report says `success: true`, and the copy is that folder's `in/<name>` (None when the folder kept none, or it is a link or too big). The login folders (`api/login/<n>/`) are never read. A folder with no readable report
+    that report says `success: true`, the copy is that folder's `in/<name>` (None when the folder kept none, or it is a link or too big: `_plan` refuses such a file, and never takes the file of `api/flows/` in its place,
+    because that is not necessarily the file that ran) and the third item is where the copy should be (`api/hurl/<n>/in/<name>`). The login folders (`api/login/<n>/`) are never read. A folder with no readable report
     (a Hurl parse error leaves none) blocks only the names its own `in/` folder holds, because they might have failed there; an older pass does not decide for those, and every other name goes on to the older folders.
     A folder with neither a report nor a readable `in/` blocks nothing. Every folder without a usable report, and every entry that is not a plain file name, is counted in `unusable`. When an older folder holds a
     file of a decided name with other bytes, a note says that the newest one decides."""
@@ -252,7 +266,7 @@ def _passed_hurl(run_dir: Path) -> Tuple[Dict[str, Tuple[bool, Optional[str]]], 
     folders = _listing(run_dir / "api" / "hurl") or []
     numbered = sorted((n for n in folders if re.fullmatch(r"[0-9]{1,9}", n)), key=int, reverse=True)
     skipped += len(folders) - len(numbered)
-    decided: Dict[str, Tuple[bool, Optional[str]]] = {}
+    decided: Dict[str, Tuple[bool, Optional[str], str]] = {}
     where: Dict[str, str] = {}                                  # name -> the folder that decided it
     digests: Dict[str, Optional[str]] = {}                      # name -> the SHA-256 of the copy of the deciding folder
     said: Set[str] = set()
@@ -270,7 +284,7 @@ def _passed_hurl(run_dir: Path) -> Tuple[Dict[str, Tuple[bool, Optional[str]]], 
             skipped += 1
             for name in held:
                 if name not in decided:
-                    decided[name] = (False, None)
+                    decided[name] = (False, None, "%s/in/%s" % (base, name))
                     where[name] = number
                     digests[name] = None
             continue
@@ -285,11 +299,12 @@ def _passed_hurl(run_dir: Path) -> Tuple[Dict[str, Tuple[bool, Optional[str]]], 
             if name not in decided:
                 seen[name] = seen.get(name, True) and element.get("success") is True
         for name, ok in seen.items():
-            copy = "%s/in/%s" % (base, name)
-            copy = copy if _regular(run_dir, copy) is not None else None
-            decided[name] = (ok, copy)
+            expected = "%s/in/%s" % (base, name)
+            digest = _copy_digest(run_dir, expected)                    # None for a copy that is missing, a link, too big or unreadable
+            copy = expected if digest is not None else None
+            decided[name] = (ok, copy, expected)
             where[name] = number
-            digests[name] = _copy_digest(run_dir, copy)
+            digests[name] = digest
         for name in held:                                        # an older file of a decided name that is not the file that decided it
             if name in decided and where[name] != number and name not in said and digests.get(name) is not None:
                 other = _copy_digest(run_dir, "%s/in/%s" % (base, name))
@@ -1505,37 +1520,37 @@ def _plan(root: Path, run_id: str, folder: Optional[str], mcp_framework: Optiona
             add("%s/%s" % (PROJECT, name), "%s/%s" % (base, name))
 
     skipped = 0
-    listed = _listing(run_dir / "api" / "flows") or []
-    names = []
-    for name in listed:
+    for name in _listing(run_dir / "api" / "flows") or []:           # the files of api/flows/ are what an agent wrote before a run: they are never copied, only the copy that ran is
         if not name.endswith(".hurl"):
             continue
         if _HURL_NAME_RE.fullmatch(name) is None or ".." in name:
             raise Exit(4, "api/flows holds a file with an unusable name: %s" % mask_text(repr(name))[:100])
         if _regular(run_dir, "api/flows/" + name) is None:
             skipped += 1
-            continue
-        names.append(name)
     decided, bad, hurl_notes = _passed_hurl(run_dir)
     skipped += bad
-    for name in sorted(decided):                    # what ran decides: the copy its folder kept; a file of api/flows/ that a report names without a copy is the older way
-        passed, copy = decided[name]
+    hurl_refused: List[Dict[str, str]] = []
+    for name in sorted(decided):                    # what ran decides: the copy its folder kept, and no other file in its place
+        passed, copy, expected = decided[name]
         if not passed:
             continue
-        source = copy if copy is not None else ("api/flows/" + name if name in names else None)
-        if source is None:
-            skipped += 1
+        if copy is None:
+            hurl_refused.append({"file": "%s/%s" % (HURL_DIR, name), "reason": "its report passed it, but the copy that ran (%s) is missing, a link or too big, so nothing says which file passed; "
+                                 "the file of api/flows/ is not used in its place" % expected})
             continue
-        add(source, "%s/%s" % (HURL_DIR, name))
+        add(copy, "%s/%s" % (HURL_DIR, name))
 
     refused, unreadable = _mobile_files(root, run_dir, run_id, document, add)
+    refused = hurl_refused + refused
     skipped += unreadable
     unsupported, mcp_notes, mcp_pins = _mcp_files(root, run_dir, run_id, add, held, mcp_framework, mcp_server)
     bats, bats_pins_found = _bats_files(root, run_dir, run_id, add, held)
     telegram, telegram_deps = _tg_files(run_dir, add, held)
 
     project = root if pulled else secrets_scrub.root_of(run_dir)
+    unbound = _bind_specs(run_dir, files, base, specs, helpers_of)
     bad = _refused_sources(run_dir, files, project, held)
+    bad = {**unbound, **bad}                        # a secret, or a check of the run, is the more telling reason when a file fails both
     if bad:
         files, left = _leave_out(files, bad, base, specs, helpers_of)
         refused = refused + left
@@ -1562,6 +1577,10 @@ def _plan(root: Path, run_id: str, folder: Optional[str], mcp_framework: Optiona
         result["pulled"] = _shown(root, run_dir)
     if files:
         _companion(run_dir, held, "RUNNING.md", _running_text(root, run_dir, run_id, document, result, base), RUNNING_DST, add)
+    try:
+        _keep_existing_companions(root, result["files"], warnings)         # the plan the human agrees to is the commit: a file the project already holds from an earlier codify is not listed
+    except Exit:
+        pass                                                               # not a repository, or no commit yet: `write` says so itself, before it writes anything
     warning = mcp_warning(result)
     if warning is not None:
         warnings.append(warning)
@@ -1600,6 +1619,90 @@ def _shown(root: Path, folder: Path) -> str:
         return Path(os.path.realpath(str(folder))).relative_to(os.path.realpath(str(root))).as_posix()
     except ValueError:
         return str(folder)
+
+
+# ---------------------------------------------------------------- what the run's own checks refuse, and the digest of a pass
+
+def _unsafe(item: Mapping[str, str], text: str) -> Optional[str]:
+    """Why the check that the run applied to this kind of file turns it down, or None: web-qa's `refused_token` for a spec and for a helper of `specs/` (a Node module, `process`, a request context: what reaches around the browser
+    policy), api-qa's `check_hurl` for a Hurl file (a request outside `{{base_url}}`, an `[Options]` key such as `output` or `cacert`, a `file,<path>;` body). The fixture and the policy are the plugin's own files and are not read here.
+    A copy is a file somebody will run on their own machine, so what the run would have refused is refused here too, whoever changed the file after its pass."""
+    src, dst = item["src"], item["dst"]
+    if src.startswith(PROJECT + "/specs/") and src.endswith(pw_project.SOURCE_SUFFIXES):
+        token = pw_project.refused_token(text, posixpath.dirname(src[len(PROJECT) + 1:]))
+        if token is not None:
+            return "reaches around the browser policy (%s), which the check of the web run refuses" % plain_text(token, 100)
+    elif dst.startswith(HURL_DIR + "/") and dst.endswith(".hurl"):
+        try:
+            api_cmd.check_hurl(text)
+        except api_cmd.Refused as exc:
+            parts = str(exc).split(": ")                    # "line 3: <the rule>: <the line itself>": the line is the file's own text and is not repeated
+            rule = ": ".join(parts[:2]) if parts[0].startswith("line ") else parts[0]
+            return "is refused by the Hurl check of the api run (%s)" % mask_text(plain_text(rule, 160))
+    return None
+
+
+def _spec_notes(run_dir: Path) -> Dict[str, Mapping[str, object]]:
+    """`{path below web/project: the `spec_files` of the newest note that holds it}` from the ledger of the run: the notes of the web surface that `pw_project.py test` wrote before each run of a spec (`SPEC_NOTE`). Only
+    the entries before the first break of the hash chain count, so a note that was edited or added after the chain broke says nothing; a ledger that is a link, is too big or cannot be read says nothing either. The ledger is read, never locked or
+    written (a pulled copy is never written)."""
+    path = _regular(run_dir, "ledger.jsonl")
+    if path is None:
+        return {}
+    try:
+        if os.lstat(str(path)).st_size > MAX_LEDGER_BYTES:
+            return {}
+        verified = ledger.verify_unlocked(path)
+        data = path.read_bytes()
+    except (OSError, ValueError, RecursionError):
+        return {}
+    latest: Dict[str, Mapping[str, object]] = {}
+    for raw in data.split(b"\n")[:verified.entries]:
+        try:
+            entry = json.loads(raw.decode("utf-8"))
+        except (ValueError, RecursionError):
+            break
+        if not isinstance(entry, dict) or entry.get("event") != "note" or entry.get("surface") != "web":
+            continue
+        detail = entry.get("detail")
+        held = detail.get(SPEC_NOTE) if isinstance(detail, dict) else None
+        if isinstance(held, dict):
+            for name in held:
+                if isinstance(name, str):
+                    latest[name] = held
+    return latest
+
+
+def _bind_specs(run_dir: Path, files: List[Dict[str, str]], base: str, specs: Sequence[str], helpers_of: Mapping[str, Sequence[str]]) -> Dict[str, str]:
+    """`{destination: reason}` for every spec and helper whose bytes are not the bytes that passed. A spec passed because the run of that spec passed, and `pw_project.py test` wrote a note of the SHA-256 of the spec and of every
+    helper its scan read before it ran: the newest note that names the spec is the one of its newest run. A spec or helper with no such digest (an older run, a ledger that cannot be trusted) is refused with `NO_DIGEST`, one whose bytes differ with
+    `EDITED_SINCE`. A file that holds its digest gets it as the `sha256` of its entry, so `write` reads exactly those bytes (`_fetch`). A helper that fails for one spec is refused for all, and every spec that imports it with it (`_leave_out`).
+    The fixture and the policy have no digest: they are the plugin's own files and the content checks read them."""
+    notes = _spec_notes(run_dir)
+    items = {item["dst"]: item for item in files}
+    bad: Dict[str, str] = {}
+    held: Dict[str, str] = {}
+    for spec in specs:
+        recorded = notes.get(spec) or {}
+        for path in [spec] + list(helpers_of[spec]):
+            dst = "%s/%s" % (base, path)
+            if dst not in items or dst in bad:
+                continue
+            expected = recorded.get(path)
+            expected = expected if isinstance(expected, str) and _DIGEST_RE.fullmatch(expected) else None
+            actual = _copy_digest(run_dir, "%s/%s" % (PROJECT, path))
+            if actual is None:                                   # missing, unreadable, a link or too big: `write` stops on it with its own message
+                continue
+            if expected is None:
+                bad[dst] = NO_DIGEST
+            elif actual != expected:
+                bad[dst] = EDITED_SINCE
+            else:
+                held[dst] = actual
+    for dst, digest in held.items():
+        if dst not in bad:
+            items[dst]["sha256"] = digest
+    return bad
 
 
 # ---------------------------------------------------------------- what refuses a file
@@ -1850,13 +1953,12 @@ def _check_repository(root: Path, branch: str, worktree: Path) -> None:
 
 
 def _keep_existing_companions(root: Path, files: List[Dict[str, str]], warnings: List[str]) -> None:
-    """A generated file of the branch (the Playwright config, RUNNING.md) that the project already holds from an earlier codify is kept as it is: it leaves `files` and a warning says so. Every other file that is
-    already there is still a refusal (`_check_destinations`)."""
+    """A generated file of the branch (the Playwright config, RUNNING.md) that the project already holds from an earlier codify is kept as it is: it leaves `files` and a warning says so (and says that the kept file describes an earlier
+    run). `_plan` calls this, so the plan the human agrees to is the commit. Every other file that is already there is still a refusal (`_check_destinations`)."""
     names, _folders = _tracked(root)
     for item in [f for f in files if _is_companion(f) and f["dst"] in names]:
         files.remove(item)
-        warnings.append("%s is already in the project: it is kept as it is and not written again" % mask_text(item["dst"]))
-        _warn(warnings[-1])
+        warnings.append("%s is already in the project: it is kept as it is and not written again, and it describes an earlier run" % mask_text(item["dst"]))
 
 
 def _check_destinations(root: Path, files: Sequence[Dict[str, str]]) -> None:
@@ -1901,6 +2003,7 @@ def _refused_sources(run_dir: Path, files: Sequence[Dict[str, str]], project: Op
         if text is None:
             continue
         why = refusal(text, item["dst"], project)
+        why = why if why is not None else _unsafe(item, text)
         if why is not None:
             bad[item["dst"]] = why
     return bad
@@ -1920,6 +2023,7 @@ def _read_sources(run_dir: Path, files: Sequence[Dict[str, str]], project: Optio
         if text is None:
             raise Exit(4, problem)
         why = refusal(text, item["dst"], project)
+        why = why if why is not None else _unsafe(item, text)
         if why is not None:
             raise Exit(4, "%s %s" % (mask_text(src), why))
         if src.endswith("/" + FIXTURE):
@@ -2015,7 +2119,6 @@ def cmd_write(args: argparse.Namespace) -> int:
     _check_repository(root, branch, worktree)
     if pulled and _there(_record_path(root, args.run)):
         raise Exit(4, "%s/%s.json exists; remove it or use another run" % (STATE_FOLDER, args.run))
-    _keep_existing_companions(root, files, result["warnings"])
     _check_destinations(root, files)
     content = _read_sources(run_dir, files, root if pulled else None, held)         # a project's own run folder tells the project by its place; a pulled copy has none
 
@@ -2038,7 +2141,7 @@ def cmd_write(args: argparse.Namespace) -> int:
     code, _out, err = _git(worktree, "add", "--", *destinations)
     if code != 0:
         raise Exit(1, "git add failed: %s; %s" % (_brief(err), left))
-    code, _out, err = _git(worktree, "commit", "-m", COMMIT_MESSAGE % args.run)
+    code, _out, err = _git(worktree, "commit", "--no-verify", "-m", COMMIT_MESSAGE % args.run)
     if code != 0:
         raise Exit(1, "git commit failed: %s; %s" % (_brief(err), left))
 
