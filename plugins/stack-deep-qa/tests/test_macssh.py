@@ -2178,7 +2178,7 @@ class HopLifecycle(HopBase):
 
     def test_an_unexpected_error_in_one_step_of_hop_down_does_not_skip_the_others(self):                    # mobile-mcp-cli-telegram-M3
         self.hop_up()
-        with mock.patch.object(macssh.remote_mod, "revoke_hop", side_effect=OSError("demo: disk full at /home/builder@%s" % DOCKER_ADDRESS)):
+        with mock.patch.object(macssh.remote_mod, "revoke_hop", side_effect=OSError("demo: disk full near %s" % DOCKER_ADDRESS)):
             problems = self.hop_down()
         self.assertEqual(len(problems), 1)
         self.assertIn("the hop's key line was not removed from the Docker host", problems[0])

@@ -1947,7 +1947,7 @@ class BuildVariables(Base):
     def test_a_value_that_reads_as_a_host_must_be_a_host_of_the_scopes_backends(self):                   # sec-mobile-mcp-cli-telegram-I2
         text = "points outside the scope's backends: the app would talk to a host this run may not touch"
         for value in ("evil.example.test", "evil.example.test:8443", "//evil.example.test/api", "evil.example.test/api", "EVIL.Example.test", "evil.example.test.", "192.0.2.7", "192.0.2.7:8080",
-                      "127.0.0.1:9999", "127.0.0.2", "127.0.0.2:8080", "//127.0.0.1:9999/x", "//127.0.0.2", "//", "///x", "localhost", "localhost:8080", "::1", "api.example.test?x=1"):
+                      "127.0.0.1:8000", "127.0.0.2", "127.0.0.2:8080", "//127.0.0.1:8000/x", "//127.0.0.2", "//", "///x", "localhost", "localhost:8080", "::1", "api.example.test?x=1"):
             err = self.refused("EXPO_PUBLIC_API_HOST=" + value, code=4, text=text)
             self.assertIn("EXPO_PUBLIC_API_HOST", err)
         for value in ("127.0.0.1", "127.0.0.1:8080", "//127.0.0.1:8080/api", "//127.0.0.1", "127.0.0.1:8080/api?x=1", "127.0.0.1/api"):
