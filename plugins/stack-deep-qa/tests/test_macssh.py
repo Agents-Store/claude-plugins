@@ -1027,6 +1027,29 @@ class IosBuild(Base):
         self.assertEqual([e for e in self.mac.timeline if e[0] == "pipe"], [])
         self.build("--signing", "none")                                                                      # the default value is no error for Flutter
 
+    def test_the_ios_record_keeps_the_argv_of_every_step_and_no_value(self):                                  # plan 6 pilot gap g25: the .app is gone with the simulator, the recipe stays
+        out, _err = self.build("--build-var", "EXPO_PUBLIC_DEMO=value1")
+        text = (self.run_dir / "mobile" / build_app.IOS_RESULT_FILE).read_text(encoding="utf-8")
+        record = json.loads(text)
+        self.assertEqual(json.loads(out)["steps"], record["steps"])
+        steps = record["steps"]
+        self.assertEqual([step["name"] for step in steps], ["install", "expo prebuild", "pod install", "xcodebuild"])
+        self.assertEqual(steps[0]["argv"], ["npm", "ci", "--ignore-scripts"])
+        self.assertEqual(steps[1]["argv"], ["node_modules/.bin/expo", "prebuild", "--platform", "ios", "--no-install"])
+        self.assertEqual(steps[2]["argv"], ["pod", "install"])
+        self.assertEqual(steps[3]["argv"], unwrap_step_words(self.steps()[3]))                                # the xcodebuild argv, as it ran
+        self.assertEqual(steps[3]["argv"][0], "xcodebuild")
+        self.assertEqual(record["build_vars"], ["EXPO_PUBLIC_DEMO"])                                          # the name stays where it was
+        for step in steps:
+            self.assertEqual(sorted(step), ["argv", "name"])
+        for secret in ("value1", LEASED, LEASE_LOGIN, "mac.example.test", "tester"):
+            self.assertNotIn(secret, text)
+        self.mac.stdin_of.clear()
+        common.write_json_atomic(self.root / ".deep-qa/cache/surfaces.json", {"surfaces": [{"surface": "ios", "framework": "flutter", "path": "apps/shop", "ids": {"ios": BUNDLE}}]})
+        self.mac.facts = "xcode=1\nnode=1\npod=1\nflutter=1\nfree_kb=%d\n" % (50 * 1024 ** 2)
+        out, _err = self.build()
+        self.assertEqual(json.loads(out)["steps"], [{"name": "flutter build ios", "argv": ["flutter", "--suppress-analytics", "build", "ios", "--simulator"]}])
+
     def use_lockfile(self, name, text):
         self.mac.committed_locks = {name: text}
 

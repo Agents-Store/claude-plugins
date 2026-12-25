@@ -115,6 +115,9 @@ fails the `package manager` row of the preflight with the `provision.py install 
   again with `plistlib` on the fetched `.ipa`: it must equal the scope's iOS app, or the command exits 4 and writes nothing.
 - `runs/<run>/mobile/app.ipa` is the `.app` zipped as `Payload/<App>.app` (for MobSF), compared by sha256 with the Mac's own `shasum` (a mismatch is exit 5); `ios-build.json` records the bundle id,
   the framework, `where`, `dirty` and `app_on_mac` (`deepqa-ios-<run>/<App>.app`, relative to the login's home: the `.app` that `install` puts on the simulator). No host, address or login is written.
+- **Repeating a build.** `down` removes the simulator and, with it, the `.app` and the Mac's build folder; `mobile/app.ipa` and `ios-build.json` stay. `ios-build.json` records `"steps"`: `[{"name": ..., "argv": [...]}]`, the argv words of every step that ran
+  on the Mac, in order (the install, the prebuild, `pod install`, `xcodebuild`, or Flutter's one build), and `"signing"`. That is the recipe to repeat or change a build (for example the same `xcodebuild` with `--signing adhoc`). It holds words only: never an
+  environment value (a `--build-var` value is not in an argv; its name is in `build_vars`), never the Mac's address or login. `maestro_cmd.py install` needs the `.app` on the Mac again, so after `down` the build is repeated; installing from the kept `.ipa` is not a feature of this plugin yet.
 - **No cleartext patch on iOS.** `--cleartext-sandbox` is an Android option (`build-ios-simulator` has none: exit 2). App Transport Security does not apply to a connection to an IP address literal such as `127.0.0.1`, so a
   simulator build that talks to the sandbox needs no exception and no patch.
 - `--build-var NAME=VALUE` (repeatable) is the same option as on Android ([building](building.md), "Public build variables"): `EXPO_PUBLIC_*` only, no secret-like name, a URL value must be a backend of the scope. The variables are in the environment

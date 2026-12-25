@@ -37,7 +37,7 @@ allow-list (`build_env`); the plugin's own secrets never reach it.
   `flutter --suppress-analytics build ios --simulator`; a native project: `pod install` when it has a Podfile), then `xcodebuild -workspace W -scheme S -configuration Debug|Release -sdk iphonesimulator
   -derivedDataPath D CODE_SIGNING_ALLOWED=NO` (`--signing adhoc` swaps that one word for the five ad hoc signing words, for an app that uses the Keychain; Flutter signs its own build and refuses the option). The `.app` is found by glob under `Build/Products/<configuration>-iphonesimulator/` and must be exactly one; its `CFBundleIdentifier` (`plutil` on the Mac, then
   `plistlib` on the fetched file) must be the scope's iOS app, or the command exits 4 and writes nothing. `runs/<run>/mobile/app.ipa` (the `.app` zipped as `Payload/<App>.app`, for MobSF; sha256
-  compared with the Mac's own `shasum`) and `ios-build.json` are written only then; the `.app` itself stays on the Mac in `deepqa-ios-<run>` for `maestro_cmd.py install`.
+  compared with the Mac's own `shasum`) and `ios-build.json` are written only then; the `.app` itself stays on the Mac in `deepqa-ios-<run>` for `maestro_cmd.py install`. `ios-build.json` also keeps `steps` (the argv words of every step that ran, no value) and `signing`.
 
 Exit codes: 0 ok, 2 usage, 4 refused (a failed preflight, an APK of another package, a missing tool, a failed build step), 5 bad state or a checksum
 mismatch, 124 a step past its time limit.
@@ -1308,6 +1308,7 @@ class Context:
     cleartext_hosts: Tuple[str, ...] = ()                                  # `--cleartext-sandbox`: the loopback hosts to allow (empty: no patch)
     pushed_sha: Optional[str] = None                                       # set when the project is the copy that `remote.py push` made (`use_pushed_copy`): the commit it was pushed from; the copy's files are built, no git is asked
     test_patches: List[str] = field(default_factory=list)                  # the patches made to the copy of the build, by name (`build.json`'s `test_patches`)
+    ran_steps: List[Dict[str, Any]] = field(default_factory=list)          # the iOS steps that ran on the Mac, in order: `{"name", "argv"}` (`run_step`), the recipe `ios-build.json` keeps
     warnings: List[str] = field(default_factory=list)
 
     @property
@@ -2096,6 +2097,7 @@ def run_step(ctx: Context, machine: MacMachine, step: Step) -> None:
         if CLOCK() - started >= step.timeout:
             machine.kill_build()
         raise step_failure(step, code, clean_tail(tail), ctx.root, CLOCK() - started)
+    ctx.ran_steps.append({"name": step.name, "argv": list(step.argv)})       # the words only: no environment value, no folder, no login (the argv is made of constants, the scheme and the entry)
 
 
 def build_on_mac(ctx: Context, machine: MacMachine, project: Project, scheme: Optional[str], work: Path, signing: str = "none") -> Tuple[Path, str, str, Optional[str]]:
@@ -2146,6 +2148,8 @@ def finish_ios(ctx: Context, run_dir: Path, source: Path, info: Mapping[str, Any
             result["flutter_version"] = info["flutter_version"]
         if info.get("build_vars"):
             result["build_vars"] = list(info["build_vars"])          # the names of the `--build-var` options, never their values
+        if info.get("steps"):
+            result["steps"] = [dict(step) for step in info["steps"]]       # `{"name", "argv"}` of every step that ran on the Mac, in order: the recipe to repeat the build once `down` has removed the `.app`
         if info.get("signing"):
             result["signing"] = info["signing"]                      # `none` or `adhoc`: how the xcodebuild step signed the simulator app (absent for Flutter, which signs its own)
         os.replace(str(temp), str(run_dir / FOLDER / IPA_FILE))
@@ -2208,7 +2212,7 @@ def cmd_build_ios(args: argparse.Namespace, root: Path, environ: Mapping[str, st
             source, place, _sha, version = build_on_mac(ctx, machine, project, scheme, work, signing)
             return finish_ios(ctx, run_dir, source, {"framework": project.framework, "where": "mac" if lease_id is None else "mac:" + lease_id, "dirty": dirty, "app_on_mac": place,
                                                      "flutter_version": version, "build_vars": sorted(name for name, _value in build_vars),
-                                                     **({"signing": signing} if project.framework != "flutter" else {}), **manager_record(ctx.manager)})
+                                                     **({"signing": signing} if project.framework != "flutter" else {}), "steps": ctx.ran_steps, **manager_record(ctx.manager)})
     finally:
         if machine.shipped:
             machine.remove()
