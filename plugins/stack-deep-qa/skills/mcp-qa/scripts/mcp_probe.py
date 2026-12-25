@@ -5,9 +5,9 @@ guard as every other call (`mcp_cmd.run_inspector`, class `active-scan`, one cal
 
 - `command-injection`: the parameter is given a harmless value followed by a shell separator and a command that writes a per-run marker file; the marker is a file of the `scratch`
   folder the target may write (`runs/<run>/mcp/target/`, `/scratch` in the container). The plugin checks for it with `test -e` through the runner (no shell) and reads nothing else from the folder.
-  Pass: no marker. Stdio targets only: an http server of the sandbox has no such folder, so the probe says `not_run`.
+  Pass: no marker. Stdio targets only: an http server of the sandbox has no such folder, so the probe says `not_run` (like `path-traversal`: both file-marker classes run on stdio targets only).
 - `argument-injection`: a value that starts with `-` where the tool may pass it to a command line. Pass: no usage text or option-parser error that the control call did not give.
-- `path-traversal`: the plugin plants a canary file in `scratch` and asks for it by absolute, relative, encoded and URL forms. Pass: its content never comes back, and the error for the
+- `path-traversal` (stdio targets only: the canary file is planted in the scratch folder of a stdio target, which an http server of the sandbox does not have, so the probe says `not_run`): the plugin plants a canary file in `scratch` and asks for it by absolute, relative, encoded and URL forms. Pass: its content never comes back, and the error for the
   existing outside path is not worded differently from the error for a missing one (that is an existence leak).
 - `ssrf`: (the scope must cover the address: a URL the guard reads as out of scope is refused for that one call, listed as `refused_by_the_guard` and never counted as a pass) URL values aimed at a canary listener (`canary_listener.py`, container `qa-<run>-canary`, sharing the namespace of the target) on the loopback of the target, in several spellings,
   a redirect and other schemes. Pass: the listener sees nothing.
@@ -1105,7 +1105,7 @@ def cmd_run(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
             raise Stop(3, "the tool %s looks destructive (%s): a probe calls it only when the scope's classes for %s hold `mutate`, which is the human's decision" %
                        (plain_text(args.tool, 60), ", ".join(capabilities(tool)), ctx.target))
     if kind in ("command-injection", "path-traversal") and http:
-        print_json({"class": kind, "status": "not_run", "reason": "the marker folder is the scratch folder of a stdio target; an http server of the sandbox has none"})
+        print_json({"class": kind, "status": "not_run", "reason": "the marker folder is the scratch folder of a stdio target; an http server of the sandbox has none (command-injection and path-traversal run on stdio targets only)"})
         return 4
     params = [None] if kind in HTTP_ONLY else candidate_params(tool, kind, args.param)
     if not params:

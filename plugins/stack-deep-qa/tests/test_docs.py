@@ -2213,6 +2213,15 @@ class LaneMcpDocs(unittest.TestCase):                                         # 
             self.assertIn("exit 4 when no baseline exists", text)
             self.assertIn("`mcp_lint.py scan` is the command that reports no rug pull on a first run", text)
 
+    def test_probes_page_marks_both_file_marker_classes_stdio_only(self):
+        page = flat(self.SKILL / "references/probes.md")
+        self.assertIn("| `path-traversal` (stdio targets only) |", page)
+        self.assertIn("Stdio targets only |", page)                                                          # command-injection's pass column
+        self.assertIn("Both file-marker classes, `command-injection` and `path-traversal`, are `not_run` on an http target", page)
+        self.assertIn("run the other classes", page.replace("Against an http target run the other classes", "run the other classes"))
+        module = (PLUGIN / "skills/mcp-qa/scripts/mcp_probe.py").read_text(encoding="utf-8")
+        self.assertIn("`path-traversal` (stdio targets only", module.split('"""')[1])
+
 
 if __name__ == "__main__":
     unittest.main()

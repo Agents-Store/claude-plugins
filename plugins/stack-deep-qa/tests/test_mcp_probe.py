@@ -875,6 +875,20 @@ class Http(ProbeBase):
         super().setUp()
         self.endpoint("http")
 
+    def test_command_injection_and_path_traversal_on_an_http_target_are_not_run_and_say_stdio_only(self):          # plan 6, lane mcp, row 7 (g64)
+        for kind in ("command-injection", "path-traversal"):
+            self.fake.calls.clear()
+            before = sorted(p.name for p in (self.run_dir / "mcp/calls").glob("*.json"))
+            self.out, self.err = io.StringIO(), io.StringIO()
+            self.assertEqual(self.probe("run", "--run", RUN, "--class", kind, "--tool", "echo", "--param", "text"), 4, kind)
+            printed = json.loads(self.out.getvalue().splitlines()[-1])
+            self.assertEqual((printed["class"], printed["status"]), (kind, "not_run"))
+            self.assertIn("stdio targets only", printed["reason"])
+            self.assertIn("the marker folder is the scratch folder of a stdio target; an http server of the sandbox has none", printed["reason"])
+            self.assertIn("command-injection and path-traversal run on stdio targets only", printed["reason"])
+            self.assertEqual(self.fake.inner(), [], kind)                                                        # no call, no container: nothing reached the server
+            self.assertEqual(sorted(p.name for p in (self.run_dir / "mcp/calls").glob("*.json")), before, kind)       # no new call file
+
     def test_the_auth_boundary_is_a_finding_only_when_a_malformed_token_is_taken_where_none_was(self):
         self.fake.list_handler = lambda headers: (3, "", '{"error":"auth_required","exit":3}') if not headers else inspector_reply(TOOLS_FIXTURE)
         self.fake.replies["tools/list"] = [(3, "", '{"error":"auth_required","exit":3}')]
