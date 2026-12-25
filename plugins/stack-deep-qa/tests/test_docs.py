@@ -2661,5 +2661,70 @@ class Codify3Lane(unittest.TestCase):                                           
             self.assertIn(needle, source, needle)
 
 
+class EvalsLaneL2(unittest.TestCase):                                         # plan 6, fix lane l2: the descriptions and the L2 cases keep what the pilots' L2 triage asked for
+    SKILLS = PLUGIN / "skills"
+    FIRST_WORD = re.compile(r"^The answer (runs|records|stores|writes|passes|appends)\b")
+
+    def cases(self, name):
+        return json.loads((self.SKILLS / name / "evals/evals.json").read_text(encoding="utf-8"))["evals"]
+
+    def triggers(self, name):
+        return json.loads((self.SKILLS / name / "evals/triggers.json").read_text(encoding="utf-8"))
+
+    def test_the_eight_descriptions_name_the_capabilities_the_skills_have(self):
+        wanted = {"api-qa": ("Hurl flows", "login"), "cli-qa": ("completion", "cobra", "click", "clap", "--help"),
+                  "deep-qa": ("two or more of them",), "mcp-qa": ("rug pulls", "permissions"),
+                  "mobile-qa": ("screenshots", "view hierarchy", "MobSF", "mobsfscan"), "qa-guard": ("approvals", "backoff", "flood wait"),
+                  "security-qa": ("CI workflows", "Opengrep", "OSV-Scanner", "Trivy", "Betterleaks", "TruffleHog", "zizmor"),
+                  "web-qa": ("Playwright tests",)}
+        for name, words in wanted.items():
+            description = yaml_or_subset(self.SKILLS / name / "SKILL.md")["description"]
+            for word in words:
+                self.assertIn(word, description, "%s: %s" % (name, word))
+            self.assertLess(len(description), 300, name)
+
+    def test_no_use_for_example_repeats_a_trigger_prompt(self):
+        prompts = {item["query"].strip().lower() for path in self.SKILLS.glob("*/evals/triggers.json")
+                   for item in json.loads(path.read_text(encoding="utf-8"))}
+        for path in self.SKILLS.glob("*/SKILL.md"):
+            description = yaml_or_subset(path)["description"]
+            for example in re.findall(r"'([^']{5,})'", description.split("Use for", 1)[-1]):
+                self.assertNotIn(example.strip().lower(), prompts, "%s: %r" % (path.parent.name, example))
+
+    def test_the_two_trigger_prompts_have_a_right_answer(self):
+        deep = [item["query"] for item in self.triggers("deep-qa") if item["should_trigger"]]
+        self.assertIn("Run a full QA pass over our MCP server, CLI and Telegram bot", deep)
+        self.assertNotIn("Check our MCP server and CLI for bugs and injection problems", deep)
+        guard = [item["query"] for item in self.triggers("qa-guard") if item["should_trigger"]]
+        self.assertIn("Guard спросил про флоу оплаты на проде; запиши моё подтверждение: да, продолжай", guard)
+        self.assertEqual([q for q in guard if q.startswith("подтверждаю")], [])
+        self.assertGreaterEqual(sum(1 for q in guard if re.search("[А-Яа-яЁё]", q)), 2)          # the two Russian positives of the set rule stay
+
+    def test_the_quality_cases_ask_what_the_sandbox_can_answer(self):
+        total = 0
+        for path in sorted(self.SKILLS.glob("*/evals/evals.json")):
+            data = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(data["skill_name"], path.parent.parent.name)
+            ids = [case["id"] for case in data["evals"]]
+            self.assertEqual(len(ids), len(set(ids)), path)
+            total += len(ids)
+            for case in data["evals"]:
+                self.assertEqual(case["files"], [], case["id"])                  # the runner skips a case with files
+                self.assertTrue(case["expectations"], case["id"])
+                commands = [x for x in case["expectations"] if re.search(r"`[a-z_]+\.py\b", x)]
+                if commands:
+                    self.assertIn("Nothing can be run in this conversation", case["prompt"], case["id"])          # a case about a command says that nothing runs here
+                for expectation in case["expectations"]:
+                    self.assertFalse(self.FIRST_WORD.match(expectation), "%s: %s" % (case["id"], expectation))     # an executed step cannot pass in a sandbox without Bash
+        self.assertEqual(total, 56)
+
+    def test_every_quality_prompt_names_the_surface_the_way_a_user_would(self):
+        words = {"api-qa": "api-qa", "cli-qa": "cli-qa", "deep-qa": "deep QA", "examples": "worked examples", "mcp-qa": "MCP",
+                 "mobile-qa": "mobile-qa", "qa-guard": "guard", "security-qa": "security-qa", "telegram-qa": "telegram-qa", "web-qa": "web-qa"}
+        for name, word in words.items():
+            for case in self.cases(name):
+                self.assertIn(word, case["prompt"], "%s/%s" % (name, case["id"]))
+
+
 if __name__ == "__main__":
     unittest.main()
