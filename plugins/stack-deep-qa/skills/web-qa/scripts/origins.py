@@ -250,6 +250,12 @@ def write_policy(root: Path, run_id: str, environ: Mapping[str, str]) -> Tuple[P
     if state.status != "ok" or state.scope is None:
         raise StateError("scope.yml is %s: a web run needs a valid scope" % state.status)
     policy = build(scope_module.public_view(state.scope))
+    for item in policy["skipped"]:                  # the policy file keeps them, but nobody reads it: say it on screen, once per target
+        if item["reason"] == SKIP_REASON:
+            sys.stderr.write("target %s is not expanded for the browser: add a url or host target for each concrete site "
+                             "(a wildcard or a network range is skipped)\n" % item["target"])
+        else:
+            sys.stderr.write("target %s is not expanded for the browser: its host is not plain ASCII or cannot be read\n" % item["target"])
     chromium = find_chromium(environ)
     if chromium is None:
         sys.stderr.write("playwright-chromium is not installed or has no single Chromium: the playwright-cli "

@@ -43,7 +43,7 @@ class WebLive(unittest.TestCase):
     def run_flow(self, flow_id):
         done = self.live.script(WEBQA / "pw_project.py", "test", "--run", self.live.run_id, "--flow", flow_id,
                                 "--attempts", "1", timeout=600.0)
-        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn(done.returncode, (0, 1), done.stderr)              # 1: the command ran and the spec failed (a flow here fails on purpose)
         attempt = json.loads(done.stdout)["attempts"][0]
         return attempt, json.loads(Path(attempt["report"]).read_text()) if attempt["report"] else None
 

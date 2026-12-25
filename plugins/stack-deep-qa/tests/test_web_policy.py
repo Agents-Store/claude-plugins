@@ -149,6 +149,26 @@ class Policy(unittest.TestCase):
         self.assertIsNone(origins.find_chromium(env))
         self.assertIsNone(origins.find_chromium({"DEEP_QA_TOOLS_DIR": str(tools / "nowhere")}))
 
+    def test_write_policy_says_on_screen_which_targets_the_browser_cannot_use(self):                          # W10
+        import contextlib
+        import io
+        scope = (PLUGIN / "tests/fixtures/web/scope.yml").read_text()
+        wide = scope.replace("third_party:", "  - id: wide\n    kind: host\n    match: \"*.example.test\"\n    env: staging\n"
+                                              "    classes: [observe]\nthird_party:")
+        for text, expected in ((wide, ["wide"]), (scope, [])):
+            root = make_project(self, {".deep-qa/scope.yml": text})
+            (root / ".deep-qa/runs/20261204-101500-abcd").mkdir(parents=True)
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                _file, _config, policy = origins.write_policy(root, "20261204-101500-abcd", {"DEEP_QA_TOOLS_DIR": str(root / "nowhere")})
+            lines = [ln for ln in err.getvalue().splitlines() if ln.startswith("target ")]
+            self.assertEqual([s["target"] for s in policy["skipped"]], expected)
+            self.assertEqual(len(lines), len(expected), err.getvalue())                                        # one line per skipped target, none without
+            for line in lines:
+                self.assertIn("wide", line)
+                self.assertIn("concrete", line)
+                self.assertIn("a wildcard or a network range is skipped", line)
+
     def test_the_web_skill_forbids_run_code_and_filename(self):                 # security review M3
         text = (PLUGIN / "skills/web-qa/SKILL.md").read_text()
         never = text[text.index("When unsure, use `mutate`."):text.index("**No credential on a command line.**")]
@@ -168,6 +188,36 @@ class Policy(unittest.TestCase):
         for forbidden in ("retain-on-failure", "trace: 'on'", "on-first-retry", "video: 'on'", "retain-on-first-failure",
                           "storageState"):
             self.assertNotIn(forbidden, config)
+
+    def test_the_config_gives_every_action_a_timeout_of_its_own(self):                                       # W9
+        import re
+        config = (ASSETS / "playwright.config.ts").read_text()
+        self.assertIn("actionTimeout", config)
+        self.assertIn("process.env.DEEP_QA_ACTION_TIMEOUT_MS", config)
+        self.assertIn("10000", config)
+        self.assertRegex(config, r"/\^\[1-9\]\\d\*\$/")                                                          # only a positive integer counts
+        node, why = node_can_strip_types()
+        if not node:
+            self.skipTest(why)
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(str(folder), ignore_errors=True))
+        package = folder / "node_modules/@playwright/test"
+        package.mkdir(parents=True)
+        (package / "package.json").write_text('{"name": "@playwright/test", "type": "module", "main": "index.js"}')
+        (package / "index.js").write_text("export const defineConfig = (c) => c;\n")
+        (folder / "package.json").write_text('{"type": "module"}')
+        shutil.copyfile(str(ASSETS / "playwright.config.ts"), str(folder / "playwright.config.ts"))
+        (folder / "policy.json").write_text(json.dumps(POLICY))
+        script = "import c from './playwright.config.ts'; process.stdout.write(JSON.stringify(c.use.actionTimeout));"
+        for value, want in ((None, 10000), ("45000", 45000), ("0", 10000), ("-5", 10000), ("abc", 10000), ("1.5", 10000), ("", 10000)):
+            env = {k: v for k, v in os.environ.items() if k != "DEEP_QA_ACTION_TIMEOUT_MS"}
+            env["DEEP_QA_POLICY"] = str(folder / "policy.json")
+            if value is not None:
+                env["DEEP_QA_ACTION_TIMEOUT_MS"] = value
+            done = subprocess.run([node, "--experimental-strip-types", "--no-warnings", "--input-type=module", "-e", script],
+                                  cwd=str(folder), env=env, capture_output=True, text=True, timeout=60)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(json.loads(done.stdout), want, value)
 
     def test_policy_blocks_websockets_and_service_workers(self):              # Review Focus 1
         fixture = (ASSETS / "deep-qa-fixture.ts").read_text()

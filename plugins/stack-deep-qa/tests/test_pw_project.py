@@ -4,6 +4,7 @@ import base64
 import contextlib
 import io
 import json
+from pathlib import Path
 from unittest import mock
 
 from helpers import *  # noqa: F401,F403
@@ -116,7 +117,7 @@ class Project(ProjectCase):
         with mock.patch.object(pw_project, "RUNNER", runner), mock.patch.dict(os.environ, self.env), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
             code = pw_project.main(["--root", str(self.root), "test", "--run", RUN, "--flow", "checkout", "--attempts", "2"])
-        self.assertEqual(code, 0)
+        self.assertEqual(code, 1)                                                                # A8: the attempts failed
         attempts = json.loads(out.getvalue())["attempts"]
         self.assertEqual([(a["n"], a["exit"], a["report"] is not None) for a in attempts], [(1, 1, False), (2, 1, True)])
 
@@ -445,6 +446,170 @@ REFUSED_GLOBALS = [
 ]
 
 
+class TestCommand(ProjectCase):
+    """`test`: numbering of the attempts across calls, the verdict as an exit code, the timeout, and the messages of `init`."""
+
+    def run_cli(self, *args, runner=None):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(pw_project, "RUNNER", runner or self.fake), mock.patch.dict(os.environ, self.env), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = pw_project.main(["--root", str(self.root), *args])
+        return code, out.getvalue(), err.getvalue()
+
+    def writer(self, status=0):
+        """A runner that leaves a report that names its own path, as Playwright would, and ends with `status`."""
+        def runner(argv, **kw):
+            self.calls.append((list(argv), dict(kw.get("env") or {})))
+            if "sandbox.py" in " ".join(argv):
+                return 0, "", ""
+            report = Path(kw["env"]["PLAYWRIGHT_JSON_OUTPUT_FILE"])
+            report.parent.mkdir(parents=True, exist_ok=True)
+            report.write_text(json.dumps({"written_as": report.name}))
+            return (status(report) if callable(status) else status), "console of %s" % report.name, ""
+        return runner
+
+    def results(self):
+        return self.root / ".deep-qa/runs" / RUN / "web/project/results"
+
+    def test_a_second_call_numbers_its_attempts_after_the_first_and_keeps_the_result(self):               # A9
+        self.write_flow("observe")
+        self.assertEqual(self.run_cli("test", "--run", RUN, "--flow", "checkout", "--attempts", "1", runner=self.writer())[0], 0)
+        first = (self.results() / "checkout-1.json").read_text()
+        code, out, err = self.run_cli("test", "--run", RUN, "--flow", "checkout", "--attempts", "1", runner=self.writer())
+        self.assertEqual(code, 0)
+        self.assertEqual([a["n"] for a in json.loads(out)["attempts"]], [2])
+        self.assertEqual((self.results() / "checkout-1.json").read_text(), first)                       # never overwritten
+        self.assertEqual(json.loads((self.results() / "checkout-2.json").read_text()), {"written_as": "checkout-2.json"})
+        self.assertTrue((self.results() / "checkout-1.log").is_file() and (self.results() / "checkout-2.log").is_file())
+        self.assertNotIn("overwritten", err)
+        code, out, _err = self.run_cli("test", "--run", RUN, "--flow", "checkout", "--attempts", "2", runner=self.writer())
+        self.assertEqual([a["n"] for a in json.loads(out)["attempts"]], [3, 4])
+        outputs = [argv[argv.index("--output") + 1].rsplit("/", 1)[1] for argv, _ in self.calls if "--output" in argv]
+        self.assertEqual(outputs, ["checkout-1", "checkout-2", "checkout-3", "checkout-4"])              # each attempt's own folder, by its number
+
+    def test_the_next_free_number_counts_every_file_an_attempt_leaves(self):                              # A9
+        self.write_flow("observe")
+        self.results().mkdir(parents=True, exist_ok=True)
+        (self.results() / "checkout-5.log").write_text("log only")                                       # a log without a report still holds the number
+        (self.results() / "other-9.json").write_text("{}")                                               # another flow's numbers do not count
+        (self.results() / "checkout-x.json").write_text("{}")
+        _code, out, _err = self.run_cli("test", "--run", RUN, "--flow", "checkout", "--attempts", "1", runner=self.writer())
+        self.assertEqual([a["n"] for a in json.loads(out)["attempts"]], [6])
+
+    def test_first_attempt_names_the_first_number_and_never_overwrites(self):                             # W7
+        self.write_flow("observe")
+        self.run_cli("test", "--run", RUN, "--flow", "checkout", "--attempts", "1", runner=self.writer())
+        before = (self.results() / "checkout-1.json").read_text()
+        code, out, err = self.run_cli("test", "--run", RUN, "--flow", "checkout", "--attempts", "1", "--first-attempt", "5", runner=self.writer())
+        self.assertEqual(code, 0)
+        self.assertEqual([a["n"] for a in json.loads(out)["attempts"]], [5])
+        self.assertTrue((self.results() / "checkout-5.json").is_file() and (self.results() / "checkout-5.log").is_file())
+        self.assertEqual((self.results() / "checkout-1.json").read_text(), before)
+        self.assertNotIn("warning: results/", err)
+        self.calls.clear()
+        code, out, err = self.run_cli("test", "--run", RUN, "--flow", "checkout", "--attempts", "2", "--first-attempt", "4", runner=self.writer())
+        self.assertEqual((code, self.calls, out), (2, [], ""))                                           # 4 is free, 5 is taken: refused whole, nothing runs
+        self.assertIn("checkout-5", err)
+        self.assertIn("never overwritten", err)
+        for bad in ("0", "100", "x", "-1"):
+            self.assertEqual(self.run_cli("test", "--run", RUN, "--flow", "checkout", "--attempts", "1", "--first-attempt", bad)[0], 2, bad)
+        self.assertEqual(self.run_cli("test", "--run", RUN, "--flow", "checkout", "--attempts", "10", "--first-attempt", "95")[0], 2)
+
+    def test_the_reset_applies_to_every_attempt_after_the_first_of_the_run(self):                         # W7
+        self.write_flow("mutate")
+        (self.root / ".deep-qa/runs" / RUN / "env.json").write_text(json.dumps({"schema": "deep-qa/env@1"}))
+        code, _out, _err = self.run_cli("test", "--run", RUN, "--flow", "checkout", "--attempts", "2", "--first-attempt", "3",
+                                        "--reset-between", runner=self.writer())
+        self.assertEqual(code, 0)
+        kinds = ["reset" if "sandbox.py" in " ".join(a) else "spec" for a, _ in self.calls]
+        self.assertEqual(kinds, ["spec", "reset", "spec"])                                               # one reset, before attempt 4, none before attempt 3
+        self.assertTrue((self.results() / "checkout-3.json").is_file() and (self.results() / "checkout-4.json").is_file())
+
+    def test_a_failed_attempt_is_exit_1_and_the_verdict_is_printed(self):                                 # A8
+        self.write_flow("observe")
+        code, out, err = self.run_cli("test", "--run", RUN, "--flow", "checkout", "--attempts", "2", runner=self.writer(1))
+        self.assertEqual(code, 1)
+        self.assertEqual([a["exit"] for a in json.loads(out)["attempts"]], [1, 1])                       # stdout is the same JSON as before
+        self.assertIn("verdict: failed", err)
+        self.assertIn("2 of 2", err)
+        code, out, err = self.run_cli("test", "--run", RUN, "--flow", "checkout", "--attempts", "2",
+                                      runner=self.writer(lambda report: 1 if report.name.endswith("-4.json") else 0))
+        self.assertEqual(code, 1)                                                                        # one failed attempt of two is a failure
+        self.assertIn("1 of 2", err)
+        code, _out, err = self.run_cli("test", "--run", RUN, "--flow", "checkout", "--attempts", "1", runner=self.writer(0))
+        self.assertEqual(code, 0)
+        self.assertIn("verdict: passed", err)
+
+    def test_the_other_exit_codes_are_kept(self):                                                         # A8
+        self.write_flow("mutate")
+        self.assertEqual(self.run_cli("test", "--run", RUN, "--flow", "checkout", "--attempts", "1", runner=self.writer(3))[0], 3)
+        self.assertEqual(self.run_cli("test", "--run", RUN, "--flow", "checkout", "--attempts", "1", runner=self.writer(125))[0], 125)
+        self.assertEqual(self.run_cli("test", "--run", RUN, "--flow", "nope", "--attempts", "1", runner=self.writer(1))[0], 2)
+
+    def test_timeout_is_passed_to_playwright_in_milliseconds_and_only_when_asked(self):                    # W8
+        self.write_flow("observe")
+        self.run_cli("test", "--run", RUN, "--flow", "checkout", "--attempts", "1", "--timeout", "90")
+        argv = self.calls[0][0]
+        after = argv[argv.index("--") + 1:]
+        self.assertEqual(after[after.index("--timeout"):after.index("--timeout") + 2], ["--timeout", "90000"])
+        self.assertGreater(after.index("--timeout"), after.index("test") + 1)                             # after the spec filter
+        self.calls.clear()
+        self.run_cli("test", "--run", RUN, "--flow", "checkout", "--attempts", "1")
+        self.assertNotIn("--timeout", self.calls[0][0])
+        self.assertNotIn("90000", self.calls[0][0])
+        for bad in ("0", "x", "1801", "-3", "1.5"):
+            self.calls.clear()
+            self.assertEqual(self.run_cli("test", "--run", RUN, "--flow", "checkout", "--attempts", "1", "--timeout", bad)[0], 2, bad)
+            self.assertEqual(self.calls, [], bad)
+        self.assertEqual(self.run_cli("test", "--run", RUN, "--flow", "checkout", "--attempts", "1", "--timeout", "1800")[0], 0)
+
+    def test_the_environment_of_the_call_reaches_the_spec(self):                                         # W16: a spec reads an id with process.env.NAME
+        self.write_flow("observe")
+        with mock.patch.dict(os.environ, {"DEEP_QA_DEMO_ORDER_ID": "ord-1001", "DEEP_QA_ACTION_TIMEOUT_MS": "25000"}):
+            self.run_cli("test", "--run", RUN, "--flow", "checkout", "--attempts", "1")
+        env = self.calls[0][1]
+        self.assertEqual((env["DEEP_QA_DEMO_ORDER_ID"], env["DEEP_QA_ACTION_TIMEOUT_MS"]), ("ord-1001", "25000"))
+
+    def test_the_docs_say_what_the_timeouts_are_and_how_the_attempts_are_numbered(self):                  # W7, W8, W9, A8, A9, W10, W11
+        refs = (PLUGIN / "skills/web-qa/references/flows-and-specs.md").read_text()
+        for needle in ("`pw_project.py test --timeout SECONDS`", "30 seconds", "`test.setTimeout(ms)`", "collapsed `<details>`", "a closed menu",
+                       "DEEP_QA_ACTION_TIMEOUT_MS", "`locator-timeout`", "`--first-attempt N`", "never overwrites the first",
+                       "0 when every attempt passed, 1 when at least one"):
+            self.assertTrue(needle in refs, needle)
+        skill = (PLUGIN / "skills/web-qa/SKILL.md").read_text()
+        for needle in ("wildcard host (`*.example.test`)", "list each concrete host or url", "a second `init` with another `--base` replaces the first",
+                       "0 when every\nattempt passed, 1 when at least one failed", "never overwrites"):
+            self.assertTrue(needle in skill, needle)
+        self.assertIn("| `pw_project.py test` | every attempt passed | the attempts ran and at least one failed", skill)
+
+    def test_init_warns_when_it_replaces_the_base_url(self):                                              # W11
+        base_a, base_b = "http://localhost:3000", "http://localhost:3001"
+        code, _out, err = self.run_cli("init", "--run", RUN, "--base", base_a)
+        self.assertEqual(code, 0)
+        self.assertNotIn("had base URL", err)                                                            # the first init replaces nothing
+        code, _out, err = self.run_cli("init", "--run", RUN, "--base", base_a)
+        self.assertEqual(code, 0)
+        self.assertNotIn("had base URL", err)                                                            # the same base again: nothing to say
+        code, _out, err = self.run_cli("init", "--run", RUN, "--base", base_b)
+        self.assertEqual(code, 0)
+        self.assertIn("warning: this run's spec project had base URL %s and now has %s" % (base_a, base_b), err)
+        self.assertIn("one spec project has one base URL", err)
+        meta = json.loads((self.root / ".deep-qa/runs" / RUN / "web/project.json").read_text())
+        self.assertEqual(meta["base_url"], base_b)                                                       # the file is as before: the new base replaces the old
+
+    def test_init_names_the_skipped_targets_when_it_refuses_the_base(self):                               # W10
+        scope = self.root / ".deep-qa/scope.yml"
+        scope.write_text(scope.read_text().replace("third_party:", "  - id: wide\n    kind: host\n    match: \"*.example.test\"\n"
+                                                                 "    env: staging\n    classes: [observe]\nthird_party:"))
+        code, _out, err = self.run_cli("init", "--run", RUN, "--base", "https://a.wide.example.test/")
+        self.assertEqual(code, 4, err)
+        self.assertIn("--base https://a.wide.example.test/ is outside the scope's browser origins", err)
+        self.assertIn("; skipped scope targets: wide", err)
+        self.assertIn("target wide is not expanded for the browser: add a url or host target for each concrete site", err)   # and the line of every init
+        code, _out, err = self.run_cli("init", "--run", RUN, "--base", "https://evil.example.com")
+        self.assertIn("skipped scope targets: wide", err)
+
+
 class SpecScan(unittest.TestCase):
     def test_normal_spec_is_not_refused(self):
         self.assertIsNone(pw_project.refused_token(NORMAL_SPEC))
@@ -648,7 +813,7 @@ class Scrubbing(ProjectCase):
             (self.project / "test-results/checkout-1").mkdir(parents=True)
             (self.project / "test-results/checkout-1/shot.png").write_bytes(b"\x89PNG\xff" + DEMO_PASS.encode())
             (self.project / "test-results/checkout-1/network.har").write_text('{"h": "%s"}' % DEMO_PASS)
-            return 1, "", ""
+            return 0, "", ""
         code, attempt, _err = self.attempt(runner)
         self.assertEqual(code, 0)
         self.assertEqual([item["file"] for item in attempt["removed"]], ["shot.png"])
@@ -666,9 +831,11 @@ class Scrubbing(ProjectCase):
                  "write fails": lambda: report.write_text(json.dumps({"suites": [{"body": base64.b64encode(DEMO_PASS.encode()).decode()}]}))}
         for name, plant in cases.items():
             with self.subTest(name):
+                for left in (self.project / "results").glob("checkout-*"):                   # every case is attempt 1 again: the earlier one's log would number it 2
+                    left.unlink()
                 def runner(argv, **kw):
                     plant()
-                    return 1, "", ""
+                    return 0, "", ""
                 patches = []
                 if name == "too big":
                     patches.append(mock.patch.object(pw_project, "MAX_REPORT_BYTES", 5))
@@ -686,7 +853,7 @@ class Scrubbing(ProjectCase):
     def test_a_report_that_cannot_be_removed_stops_the_attempts_with_exit_5(self):
         def runner(argv, **kw):
             (self.project / "results/checkout-1.json").write_text("not json " + DEMO_PASS)
-            return 1, "", ""
+            return 0, "", ""
         with mock.patch.object(secrets_scrub, "remove", return_value=("failed", "could not be deleted")):
             code, attempt, err = self.attempt(runner)
         self.assertEqual((code, attempt["failed"]), (5, ["results/checkout-1.json"]))
@@ -697,7 +864,7 @@ class Scrubbing(ProjectCase):
 
         def runner(argv, **kw):
             report.write_text("not json at all")
-            return 1, "", ""
+            return 0, "", ""
         scope = self.root / ".deep-qa/scope.yml"
         scope.write_text(scope.read_text().split("roles:")[0])
         secrets_scrub.clear_cache()

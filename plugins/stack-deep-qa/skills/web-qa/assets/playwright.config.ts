@@ -7,6 +7,12 @@ const policyFile = process.env.DEEP_QA_POLICY;
 if (!policyFile) throw new Error('DEEP_QA_POLICY is not set: run specs through pw_project.py test');
 const policy = JSON.parse(readFileSync(policyFile, 'utf8'));
 
+// A click or a fill on an element that is not there ends after this long, not after the whole test timeout (30 s by default):
+// the failure then reads "Timeout 10000ms exceeded ... waiting for locator", which pw_results.py files as a heal item.
+// DEEP_QA_ACTION_TIMEOUT_MS overrides it; anything but a positive integer is ignored.
+const asked = process.env.DEEP_QA_ACTION_TIMEOUT_MS ?? '';
+const actionTimeout = /^[1-9]\d*$/.test(asked) ? Number(asked) : 10000;
+
 export default defineConfig({
   testDir: 'specs',
   workers: 1,
@@ -14,6 +20,7 @@ export default defineConfig({
   reporter: [['list'], ['json']],
   use: {
     baseURL: process.env.DEEP_QA_BASE_URL,
+    actionTimeout,
     // no trace and no video: they hold typed values and request headers, and nothing outside the project folder may keep them
     trace: 'off',
     video: 'off',

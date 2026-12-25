@@ -116,6 +116,16 @@ class Results(unittest.TestCase):
         self.assertIn("Receipt", heal["message"])
         self.assertFalse(any("timeout" in c["signature"].lower() for c in out["candidates"]))
 
+    def test_an_action_timeout_of_the_config_is_a_heal_item(self):                       # W9: the 10 s action timeout the config sets
+        doc = self.fail_doc()
+        result = doc["suites"][0]["specs"][0]["tests"][0]["results"][0]
+        message = ("Error: locator.click: Timeout 10000ms exceeded.\nCall log:\n  - waiting for getByRole('button', { name: 'Archive' })\n")
+        result["errors"] = [dict(result["errors"][0], message=message)]
+        out = pw_results.candidates([self.report("a.json", json.dumps(doc))], run_dir=self.run_dir, flow="checkout")
+        heal = [h for h in out["heal"] if "Archive" in h["message"]]
+        self.assertEqual([h["reason"] for h in heal], ["locator-timeout"])
+        self.assertNotIn("assertion", [c["oracle"] for c in out["candidates"] if "Archive" in c["signature"]])
+
     def test_a_strict_mode_violation_goes_to_heal_anywhere(self):
         doc = self.fail_doc()
         for index, message in ((0, "Error: locator.click: Error: strict mode violation: getByRole('button') resolved to 2 elements"),

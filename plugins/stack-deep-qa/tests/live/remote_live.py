@@ -881,7 +881,7 @@ def make_work(cli: RemoteCli, steps: Steps) -> Callable[[Session, Commands], Non
                     ex("web-fixture-spec", cmds.copy_spec("web-fixture.spec.ts"))
                     ex("web-fixture-node", cmds.add_node())
                     ex("web-fixture-flow", cmds.add_flow("web-fixture"))
-                    ran = ex("web-fixture-test", cmds.pw_test("web-fixture"), timeout=900.0)
+                    ran = ex("web-fixture-test", cmds.pw_test("web-fixture"), timeout=900.0, ok=(0, 1))      # 1: the spec failed; the attempt below says it
                     attempt = (last_json(ran.stdout).get("attempts") or [{}])[0]
                     if attempt.get("exit") != 0:
                         raise attempt_failure("web-fixture", "the Playwright run", ran, attempt.get("exit"))

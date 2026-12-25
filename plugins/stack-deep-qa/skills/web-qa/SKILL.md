@@ -25,7 +25,8 @@ flow id as `"$FLOW"`, the project root as `"$ROOT"` and the app's base URL as `"
 ## Before you start
 
 1. `scope.yml` validates and the human confirmed it for this run (`qa_guard.py scope validate`, then `scope confirm`);
-   the app's base URL is inside a `targets` entry of it.
+   the app's base URL is inside a `targets` entry of it. A wildcard host (`*.example.test`) or a network range
+   reaches no browser flow (init says so on stderr, one line per skipped target): list each concrete host or url.
 2. The tools are installed. Nothing is fetched without the human's yes; ask, then pass `--yes`:
 
 ```bash
@@ -39,6 +40,9 @@ python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/provision.py" install --tool pla
 ```bash
 python3 "${CLAUDE_SKILL_DIR}/scripts/pw_project.py" --root "$ROOT" init --run "$RUN" --base "$BASE"
 ```
+
+One run has one spec project and one base URL: a second `init` with another `--base` replaces the first (it warns, naming both).
+A spec for a second origin of the scope writes the absolute URL (`page.goto('https://admin.example.test/')`); the policy allows every scope origin.
 
 Rebuild the policy and the config after the scope changed (`origins.py build --run "$RUN"`); a scope edit also ends
 every approval.
@@ -147,21 +151,25 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/heal_check.py" --before "$PROJECT/heal/$FLO
 On a leased host a spec reaches `web/project/specs/` through `put` and a `cp` run with `exec` ([remote](../deep-qa/references/remote.md)).
 `console` prints the masked, bounded console log of the newest attempt (`--attempt N` names one): use it, not a remote `grep` of `results/`.
 
-`test` prints `{"attempts": [{"n", "exit", "report", "log"}]}` and exits 0 whenever the attempts ran, whatever their
-result: read the reports, not the exit code. The attempts of a flow above `observe` share the sandbox's state and it warns
-("attempts share state"): nothing resets it by itself. `--reset-between` runs `sandbox.py reset` before every attempt after the first
+`test` prints `{"attempts": [{"n", "exit", "report", "log"}]}` and its exit code is the verdict when the attempts ran: **0 when every
+attempt passed, 1 when at least one failed** (a `verdict:` line on stderr says which attempts); read the reports for the detail. The attempts
+are numbered after the newest result of the flow, so a second `test` of the same flow writes `results/<flow>-<n+1>.json` and never overwrites
+the first: a replay of a state-changing flow keeps every earlier result, and `pw_results.py candidates --report "$PROJECT"/results/"$FLOW"-*.json`
+merges them all (pass only the newest reports after a heal). `--first-attempt N` names the first number instead (a number that already has a result is
+refused). `--timeout SECONDS` raises Playwright's 30 s a test (see [flows-and-specs](references/flows-and-specs.md)). The attempts of a flow above `observe` share the sandbox's state and it warns
+("attempts share state"): nothing resets it by itself. `--reset-between` runs `sandbox.py reset` before every attempt after the first of the call
 (when the run has a sandbox); that **removes every tool container of the run** (a scanner, a canary, a proxy), which the
 orchestrator owns, so use it only when nothing else of the run is running, and it says so: while a heavy scanner of the run holds
 `scanner.lock` the command refuses with exit 4 (the holder is named) and resets and runs nothing, and otherwise it holds that lock itself for the whole series (a heavy scanner that starts meanwhile exits 4 naming `pw-project-reset`). A flow at `observe` is never reset.
-Exit codes of the three scripts:
+Exit codes of the scripts (1 is used by `test` only, and it is no failure of the command: the spec failed):
 
-| Script | 0 | 2 | 3 | 4 | 5 | 125 |
-|---|---|---|---|---|---|---|
-| `pw_project.py init` | project written | usage, no such run | | `web-node` not installed, `--base` outside the scope | bad scope or state | |
-| `pw_project.py test` | the attempts ran | usage, unknown or non-web flow, a spec that reaches around the policy | the guard asks for an approval | tool missing, base outside the scope, guard deny, sandbox reset failed | bad state | the guard refused to start |
-| `pw_results.py candidates` | written | usage, no such run | | | no report could be read | |
-| `pw_results.py console` | the log was printed | usage, no such run, flow or attempt, a log that is not a plain file | | | | |
-| `heal_check.py` | the change is allowed | usage | | the change is not allowed, or a spec cannot be tokenized | a file cannot be read | |
+| Script | 0 | 1 | 2 | 3 | 4 | 5 | 125 |
+|---|---|---|---|---|---|---|---|
+| `pw_project.py init` | project written | | usage, no such run | | `web-node` not installed, `--base` outside the scope | bad scope or state | |
+| `pw_project.py test` | every attempt passed | the attempts ran and at least one failed (the verdict line names them) | usage, unknown or non-web flow, a spec that reaches around the policy, a number or timeout out of range, a result that would be overwritten | the guard asks for an approval | tool missing, base outside the scope, guard deny, sandbox reset failed | bad state | the guard refused to start |
+| `pw_results.py candidates` | written | | usage (a malformed `--expect-status`), no such run | | | no report could be read | |
+| `pw_results.py console` | the log was printed | | usage, no such run, flow or attempt, a log that is not a plain file | | | | |
+| `heal_check.py` | the change is allowed | | usage | | the change is not allowed, or a spec cannot be tokenized | a file cannot be read | |
 
 On guard exit 3, ask the human as [qa-guard](../qa-guard/SKILL.md) says and record their own words; on 4 or 125 stop
 that flow and report it; do not re-declare a lower class.

@@ -1,12 +1,16 @@
 """The Playwright spec project of one run: `runs/<run>/web/project/` with `specs/` and `results/`.
 
 `init` writes the browser policy, copies the fixture, the policy module and the config from `assets/` and links
-`node_modules` to the provisioned `web-node` install. `test` runs one flow's spec through the guard at the
+`node_modules` to the provisioned `web-node` install (it warns when it replaces another base URL of the run, and names the skipped scope targets when it refuses `--base`). `test` runs one flow's spec through the guard at the
 flow's class, up to N attempts. The attempts of a flow above observe share the sandbox's state and it warns; only `--reset-between` runs
 `sandbox.py reset` between them (it removes every tool container of the run, which the orchestrator owns), and it refuses with exit 4 while a
 heavy scanner of the run holds `scanner.lock`, before it resets or runs anything, and otherwise holds that lock itself for the whole series
 (named `pw-project-reset`; released on every exit path). It prints
-`{"attempts": [{"n", "exit", "report", "log"}]}` and exits 0 when the attempts ran, whatever their result. Before it
+`{"attempts": [{"n", "exit", "report", "log"}]}`. The exit code is the verdict when the attempts ran: 0 when every attempt passed, 1 when at
+least one failed (a `verdict:` line says which, on stderr). The attempts are numbered after the newest result of the flow (`results/<flow>-<n>.json`, `.log`
+and `test-results/<flow>-<n>/`), so a second call never overwrites the first; `--first-attempt N` names the first number (a number that has a result is
+refused), and `--reset-between` resets before every attempt after the first of the call. `--timeout SECONDS` is passed to Playwright (its own default is 30 s
+a test). Before it
 runs anything it refuses (exit 2) a spec, or a helper under `specs/`, whose code reaches around the browser
 policy: it takes `request`, `browser` or `playwright` from the test arguments, or uses `.request`, `.browser()`,
 `newContext(`, `launch(`, `launchPersistentContext(` or `connectOverCDP(`; it imports anything but the deep-qa
@@ -16,7 +20,7 @@ fixture, a helper inside `specs/` or a Node builtin that cannot reach the networ
 (other than `process.env`), `module`, `eval`, `Function`, `getBuiltinModule`, `binding`, `createRequire` or `import.meta`. The spec
 filter given to Playwright is the exact path, anchored. The scan
 skips comments and string text; it is a small scanner, not a parser. When the guard asks for an approval or refuses to start the spec, the loop stops and that exit code (3, 4 or 125) is
-returned. Other exit codes: 2 usage, 4 a tool is not installed or the base URL is outside the scope, 5 bad state.
+returned. Other exit codes: 1 an attempt failed, 2 usage, 4 a tool is not installed or the base URL is outside the scope, 5 bad state.
 """
 from __future__ import annotations
 
@@ -54,6 +58,8 @@ META_SCHEMA = "deep-qa/web-project@1"
 META_FILE = "project.json"
 DEFAULT_ATTEMPTS = 3
 MAX_ATTEMPTS = 10
+MAX_ATTEMPT_NUMBER = 99                     # the highest number an attempt is given (`--first-attempt` is 1 to this)
+MAX_TIMEOUT_SECONDS = 1800
 RESET_HOLDER = "pw-project-reset"           # what the scanner lock names while `test --reset-between` runs (a tool name in the shape `scanrun` shows)
 ATTEMPT_TIMEOUT = 1800.0
 MAX_LOG_BYTES = 262144
@@ -114,9 +120,18 @@ def cmd_init(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
         _policy_file, _config, policy = origins.write_policy(root, args.run, environ)
     except origins.StateError as exc:
         raise Refused(str(exc), 5)
-    if not origins.allowed(policy, args.base):
-        raise Refused("--base %s is outside the scope's browser origins" % args.base, 4)
     web = _web_dir(root, args.run)
+    if not origins.allowed(policy, args.base):
+        skipped = [str(item.get("target")) for item in policy.get("skipped", [])][:10]
+        raise Refused("--base %s is outside the scope's browser origins%s" % (
+            args.base, "; skipped scope targets: %s" % ", ".join(skipped) if skipped else ""), 4)
+    try:
+        earlier = read_json(web / META_FILE, None)
+    except ValueError:
+        earlier = None
+    if isinstance(earlier, dict) and isinstance(earlier.get("base_url"), str) and earlier["base_url"] != args.base:
+        _warn("warning: this run's spec project had base URL %s and now has %s: one spec project has one base URL; a spec for a second "
+              "origin writes the absolute URL (the policy allows every scope origin)" % (earlier["base_url"], args.base))
     project = web / "project"
     (project / "specs").mkdir(parents=True, exist_ok=True)
     (project / "results").mkdir(exist_ok=True)
@@ -558,6 +573,22 @@ def scrub_attempt(project: Path, flow: str, n: int, root: Path, run_id: str) -> 
     return done
 
 
+def _used_numbers(project: Path, flow: str) -> set:
+    """The attempt numbers of `flow` that already left a report, a log or an output folder in the spec project."""
+    found = set()
+    pattern = re.compile(re.escape(flow) + r"-([1-9]\d*)(?:\.json|\.log)?")
+    for folder in (project / "results", project / "test-results"):
+        try:
+            names = os.listdir(str(folder))
+        except OSError:
+            continue
+        for name in names:
+            match = pattern.fullmatch(name)
+            if match and (folder.name == "results" or name == match.group(0)):
+                found.add(int(match.group(1)))
+    return found
+
+
 def cmd_test(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
     root = args.root_path
     run_dir = _need_run(root, args.run)
@@ -572,6 +603,18 @@ def cmd_test(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
     attempts = args.attempts
     if attempts < 1 or attempts > MAX_ATTEMPTS:
         raise Refused("--attempts must be between 1 and %d" % MAX_ATTEMPTS)
+    if args.first_attempt is not None and not 1 <= args.first_attempt <= MAX_ATTEMPT_NUMBER:
+        raise Refused("--first-attempt must be between 1 and %d" % MAX_ATTEMPT_NUMBER)
+    if args.timeout is not None and not 1 <= args.timeout <= MAX_TIMEOUT_SECONDS:
+        raise Refused("--timeout must be between 1 and %d seconds" % MAX_TIMEOUT_SECONDS)
+    used = _used_numbers(project, args.flow)
+    first = args.first_attempt if args.first_attempt is not None else max(used or {0}) + 1       # a result is never overwritten: number after the newest
+    taken = sorted(n for n in range(first, first + attempts) if n in used)
+    if taken:
+        raise Refused("results/%s-%d.json (or its log or output folder) exists: a result is never overwritten; omit --first-attempt to number "
+                      "the attempts after the newest, or pick a free number" % (args.flow, taken[0]))
+    if first + attempts - 1 > MAX_ATTEMPT_NUMBER:
+        raise Refused("attempt numbers go up to %d: this flow has used %d; start a fresh run or a new flow id" % (MAX_ATTEMPT_NUMBER, max(used or {0})))
     spec = _spec_path(flow)
     if not (project / spec).is_file():
         _warn("warning: %s does not exist yet" % spec)
@@ -606,8 +649,8 @@ def cmd_test(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
                  "--root", str(root), "reset", "--run", args.run]
         done: List[Dict[str, object]] = []
         code = 0
-        for n in range(1, attempts + 1):
-            if n > 1 and resetting:
+        for n in range(first, first + attempts):
+            if n > first and resetting:
                 reset_code, _out, err = RUNNER(reset, env=dict(environ), cwd=str(root), timeout=ATTEMPT_TIMEOUT)
                 if reset_code != 0:
                     _warn("sandbox reset failed (exit %d): %s" % (reset_code, secrets_scrub.scrub(err.strip()[-300:])))
@@ -619,6 +662,7 @@ def cmd_test(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
                         "PLAYWRIGHT_BROWSERS_PATH": str(browsers), "PLAYWRIGHT_JSON_OUTPUT_FILE": str(report)})
             argv = guard_argv("--root", str(root), "run", "--target", base, "--class", cls, "--run", args.run,
                               "--flow", args.flow, "--surface", "web", "--", str(install / NODE_BIN), "test", _spec_filter(spec),
+                              *(("--timeout", str(args.timeout * 1000)) if args.timeout is not None else ()),
                               "--config", str(project / "playwright.config.ts"),
                               # Playwright empties its output folder at the start of a run: one folder per flow and attempt keeps
                               # the screenshot of a failed spec until `pw_results.py` has copied it
@@ -637,6 +681,11 @@ def cmd_test(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
                 _warn("the guard did not run the spec (exit %d): %s" % (status, secrets_scrub.scrub(err.strip()[-300:])))
                 code = status
                 break
+        failed = [str(a["n"]) for a in done if a["exit"] != 0]
+        if code == 0:                                  # the command ran: the exit code is the verdict, as the JSON has it
+            _warn("verdict: failed (%d of %d attempts failed: %s)" % (len(failed), len(done), ", ".join(failed)) if failed
+                  else "verdict: passed (%d attempt%s)" % (len(done), "" if len(done) == 1 else "s"))
+            code = 1 if failed else 0
         sys.stdout.write(json.dumps({"attempts": done}, indent=2) + "\n")
         return code
     finally:
@@ -658,6 +707,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--run", required=True)
     p.add_argument("--flow", required=True)
     p.add_argument("--attempts", type=int, default=DEFAULT_ATTEMPTS, metavar="N")
+    p.add_argument("--first-attempt", type=int, metavar="N",
+                   help="number the attempts from N (1 to %d) instead of after the newest result of the flow; a number that has a result is refused: nothing is overwritten" % MAX_ATTEMPT_NUMBER)
+    p.add_argument("--timeout", type=int, metavar="SECONDS",
+                   help="the test timeout of Playwright in seconds (1 to %d); without it Playwright's own 30 s a test stays" % MAX_TIMEOUT_SECONDS)
     p.add_argument("--reset-between", action="store_true",
                    help="reset the run's sandbox between attempts of a flow above observe (sandbox.py reset: it removes every tool container "
                         "of the run, which the orchestrator owns); without it the attempts share state and it warns")
