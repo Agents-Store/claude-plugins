@@ -924,6 +924,31 @@ class Run(Base):
         summary = json.loads(self.run_test()[0])
         self.assertEqual((summary["status"], summary["results"], summary["exit"]), ("ran", 4, 1))
 
+    def test_a_failed_flow_run_prints_the_failing_flows_and_why(self):                      # plan 6 pilot gap g22: the count of failed flows named neither which nor why
+        report = ("<testsuites><testsuite>"
+                  "<testcase id='login' name='login' status='ERROR'><failure>Element not found: Text matching regex: Sign in</failure></testcase>"
+                  "<testcase id='home' name='home' status='SUCCESS'/>"
+                  "<testcase id='checkout' name='checkout' status='ERROR'><failure>Assertion is false: password %s is visible</failure></testcase>"
+                  "</testsuite></testsuites>" % SECRET_VALUE)
+
+        def plant(command, out):
+            (out / "report.xml").write_text(report, encoding="utf-8")
+        self.fake.on_step, self.fake.step_exit = plant, 1
+        summary = json.loads(self.run_test("--role", "alice")[0])
+        self.assertEqual((summary["status"], summary["results"]), ("ran", 2))
+        self.assertEqual([f["flow"] for f in summary["failures"]], ["login", "checkout"])
+        self.assertEqual(summary["failures"][0]["why"], "Element not found: Text matching regex: Sign in")
+        self.assertEqual(sorted(summary["failures"][0]), ["flow", "why"])
+        self.assertNotIn(SECRET_VALUE, json.dumps(summary))                                    # the message is masked
+        self.assertIn("password", summary["failures"][1]["why"])
+        self.fake.on_step, self.fake.step_exit = self.plant_results, 0                          # a green run has no `failures`
+        self.assertNotIn("failures", json.loads(self.run_test()[0]))
+        self.fake.step_exit = 1                                                                 # no report at all: a failed run, and nothing to list
+        self.fake.on_step = lambda command, out: None
+        gone = json.loads(self.run_test()[0])
+        self.assertEqual(gone["status"], "failed")
+        self.assertNotIn("failures", gone)
+
     def test_driver_start_failure_is_a_failed_run_not_a_bug(self):             # Review Focus 4
         self.fake.step_log = "Running on emulator-5554\nTimeoutException: Maestro Android driver did not start up in time\n"
         self.fake.step_exit = 1

@@ -1454,6 +1454,27 @@ class MaestroOnMac(Guarded):
         Path(log).write_text("maestro finished\n", encoding="utf-8")
         return 0
 
+    def test_a_failed_flow_run_prints_the_failing_flows_and_why_on_the_mac(self):                       # plan 6 pilot gap g22 (iOS)
+        code, out, err = self.call(maestro_cmd, "test", "--run", self.run_id, "--flow", "flows/login.yaml", "--where", "mac")
+        self.assertEqual(code, 0, out + err)
+        summary = json.loads(out)
+        self.assertEqual([f["flow"] for f in summary["failures"]], ["checkout", "profile", "settings", "sync"])        # login passed in the fixture report
+        self.assertIn("Element not found: Text matching regex: Profile", [f["why"] for f in summary["failures"]])
+        self.assertNotIn("every flow failed", err)                                                         # one flow passed: no warning
+        every = ("<testsuites><testsuite><testcase name='login' status='ERROR'><failure>App crashed at launch</failure></testcase>"
+                 "<testcase name='home' status='ERROR'><failure>Element not found: Text matching regex: Home</failure></testcase></testsuite></testsuites>")
+        self.mac.maestro_tar = make_tar({"./report.xml": every.encode("utf-8")})
+        code, out, err = self.call(maestro_cmd, "test", "--run", self.run_id, "--flow", "flows/login.yaml", "--where", "mac")
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual([f["flow"] for f in json.loads(out)["failures"]], ["login", "home"])
+        self.assertIn("every flow failed: if the app does not open, read the simulator log of the app (xcrun simctl spawn <udid> log show --last 10m) on the Mac", err)
+        green = "<testsuites><testsuite><testcase name='login' status='SUCCESS'/></testsuite></testsuites>"
+        self.mac.maestro_tar = make_tar({"./report.xml": green.encode("utf-8")})
+        code, out, err = self.call(maestro_cmd, "test", "--run", self.run_id, "--flow", "flows/login.yaml", "--where", "mac")
+        self.assertEqual(code, 0, out + err)
+        self.assertNotIn("failures", json.loads(out))
+        self.assertNotIn("every flow failed", err)
+
     def test_maestro_on_the_mac_targets_the_simulator_udid_and_fetches_junit(self):
         code, out, err = self.call(maestro_cmd, "test", "--run", self.run_id, "--flow", "flows/login.yaml", "--role", "alice", "--where", "mac")
         self.assertEqual(code, 0, out + err)

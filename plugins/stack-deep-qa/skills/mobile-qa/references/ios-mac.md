@@ -136,6 +136,8 @@ python3 skills/mobile-qa/scripts/maestro_cmd.py test --run "$RUN" --flow flows/l
   `deepqa-maestro-<run>-<n>` on the Mac (mode 0700). A custom-scheme `openLink` is refused on iOS: no Info.plist is imported into the app model, so no deep link can be judged.
 - A role's values reach Maestro only through `env.sh` in that folder (written from standard input under `umask 077`, sourced by the run, never on a command line); the folder is removed whatever
   happens, and the report and the artifacts are fetched back as a tar, cut on the Mac at the size limit (`head -c`) and unpacked by `macssh.safe_untar` (regular files and folders only, no link, bounded) into a new folder that joins the run's only when the whole tar was good: an oversized, empty, truncated or damaged tar is a failed run whose warning names the check, and keeps nothing. A flow that typed a role value keeps no image.
+- A failed run lists its failed flows: `"failures": [{"flow", "why"}]` in the printed JSON, as on Android ([maestro](maestro.md)). When **every** flow of a run failed, one more line is written to stderr: "every flow failed: if the app does not open,
+  read the simulator log of the app (xcrun simctl spawn <udid> log show --last 10m) on the Mac". An app that does not start on the simulator (a Keychain error screen, see `--signing adhoc`) looks like that: six failures with the same cause.
 - The results are the same files as on Android (`report.xml`, `artifacts/`), so `mobile_results.py candidates` reads them; a run on a simulator is the surface `ios` and its candidate ids and evidence
   (`evidence/ios/`) are its own. A driver that never started is a failed run with a hint, never a finding. The device-lost marker and the logcat capture are Android's.
 

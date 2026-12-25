@@ -84,6 +84,9 @@ A run writes `runs/<run>/mobile/maestro/<n>/` (mode 0700): `report.xml`, `artifa
 driver that did not start is a failed run with the hint `try an API 34 emulator: device.py up --api 34` (the note carries `hint: driver-start`, and the report shows the
 hint in its own language); it is never a finding.
 
+When a flow fails, the printed JSON of `test` also holds `"failures": [{"flow": NAME, "why": TEXT}]`: the failed cases of the report (at most 10, in the report's order), each with the flow's name and its failure message, masked by value and cut
+to 200 characters. The field is absent when nothing failed and when the report was not written or cannot be read (the failed note says so then). It names the flows; the report and `candidates` stay the evidence.
+
 ## Results
 
 `mobile_results.py candidates` reads one output folder and writes `candidates/mobile-<n>.json` (`{candidates, skipped, files, over_limit, other}`). A candidate id is `MOB-`

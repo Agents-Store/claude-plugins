@@ -561,6 +561,35 @@ class Passed(Base):
             mobile_results.flow_outcomes(self.folder / "report.xml")
 
 
+class FailedCases(Base):
+    def test_failed_cases_name_the_flow_and_mask_the_message(self):                     # plan 6 pilot gap g22: a count of failed flows says neither which nor why
+        long = "Element not found: Text matching regex: Sign in " + "x" * 400
+        self.write("report.xml", '<testsuites><testsuite>'
+                                 '<testcase name="login" status="ERROR"><failure message="%s"/></testcase>'
+                                 '<testcase name="home" status="SUCCESS"/>'
+                                 '<testcase name="checkout" status="FAILED"><error message="Assertion is false: password %s is sh\u200bown"/></testcase>'
+                                 '<testcase name="settings" status="SUCCESS"><failure>boom in the body</failure></testcase>'
+                                 '</testsuite></testsuites>' % (long, SECRET))
+        report = self.folder / "report.xml"
+        with secrets_scrub.active(secrets_scrub.root_of(self.run_dir)):
+            failed = mobile_results.failed_cases(report)
+        self.assertEqual([name for name, _why in failed], ["login", "checkout", "settings"])         # the failed cases, in the report's order; the passed one is not there
+        by_name = dict(failed)
+        self.assertEqual(len(by_name["login"]), 200)                                                 # cut at 200 characters
+        self.assertTrue(by_name["login"].startswith("Element not found: Text matching regex: Sign in"))
+        self.assertNotIn(SECRET, json.dumps(failed))                                                 # a role value is masked
+        self.assertIn("password ", by_name["checkout"])
+        self.assertIn("is shown", by_name["checkout"])                                               # and the text is made visible first (a zero-width character is cut)
+        self.assertEqual(by_name["settings"], "boom in the body")                                    # a message in the element's text counts too
+        with secrets_scrub.active(secrets_scrub.root_of(self.run_dir)):
+            self.assertEqual(len(mobile_results.failed_cases(report, limit=2)), 2)                   # `limit` bounds the list
+            self.write("report.xml", '<testsuites><testsuite><testcase name="a" status="SUCCESS"/></testsuite></testsuites>')
+            self.assertEqual(mobile_results.failed_cases(report), [])
+            self.write("report.xml", '<!DOCTYPE a [<!ENTITY x "y">]><testsuites/>')
+            with self.assertRaises(ValueError):
+                mobile_results.failed_cases(report)
+
+
 class Monkey(Base):
     """The reader of Monkey's output (`monkey_candidates`): the cases of `test_monkey_cmd.py` run it through the command; these are the ones about the reader alone."""
 

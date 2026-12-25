@@ -73,6 +73,7 @@ EXCERPT_BYTES = 2048
 SIGNATURE_CHARS = 200
 TITLE_CHARS = 120
 TEXT_CHARS = 300
+FAILURE_CHARS = 200                                  # the cut of a failed flow's message (`failed_cases`)
 FATAL_LINES = 40
 SEVERITY = {"maestro-assertion": "high", "crash": "high", "anr": "medium", "logcat-fatal": "high", "native-crash": "high"}
 LEVEL = {"maestro-assertion": 2, "crash": 1, "anr": 1, "logcat-fatal": 1, "native-crash": 1}
@@ -210,6 +211,16 @@ def failed_count(junit: Path) -> int:
     except _Skip as exc:
         raise ValueError("the JUnit file cannot be read: %s" % exc) from None
     return sum(1 for case in cases if case.failed)
+
+
+def failed_cases(junit: Path, limit: int = 10) -> List[Tuple[str, str]]:
+    """`[(flow name, message)]` of the failed cases of a JUnit file, in the report's order, at most `limit`: the message is the failure's own text made visible, masked
+    (`secrets_scrub`) and cut to `FAILURE_CHARS` characters on one line. `maestro_cmd.py test` prints them, so that a failed run says which flow failed and why. ValueError for a file that cannot be read."""
+    try:
+        cases, _over = read_junit(Path(junit))
+    except _Skip as exc:
+        raise ValueError("the JUnit file cannot be read: %s" % exc) from None
+    return [(case.name or "(unnamed)", _clip(case.message, FAILURE_CHARS)) for case in cases if case.failed][:max(limit, 0)]
 
 
 # ---------------------------------------------------------------- text, signatures and excerpts

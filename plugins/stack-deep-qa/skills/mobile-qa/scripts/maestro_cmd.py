@@ -826,6 +826,26 @@ def log_text(out: Path) -> str:
     return "\n".join(found)
 
 
+ALL_FAILED_HINT = ("every flow failed: if the app does not open, read the simulator log of the app (xcrun simctl spawn <udid> log show --last 10m) on the Mac")
+
+
+def _failures(report: Path) -> Dict[str, Any]:
+    """`{"failures": [{"flow", "why"}]}` for the failed cases of a report (at most 10, the message masked and cut: `mobile_results.failed_cases`), else `{}`: nothing failed, no report, or a report that cannot be read."""
+    try:
+        found = mobile_results.failed_cases(report) if report.is_file() else []
+    except (ValueError, OSError):
+        return {}
+    return {"failures": [{"flow": name, "why": why} for name, why in found]} if found else {}
+
+
+def _every_flow_failed(report: Path) -> bool:
+    try:
+        outcomes = mobile_results.flow_outcomes(report) if report.is_file() else {}
+    except (ValueError, OSError):
+        return False
+    return bool(outcomes) and not any(outcomes.values())
+
+
 def cmd_test(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     run_dir = cmdkit.need_run(root, args.run)
     dev = _need_device(root, args.run)
@@ -894,7 +914,7 @@ def cmd_test(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
         missing_text=(fact if driver else "the device was lost during the run (adb offline, or the driver's connection died)" if lost
                       else "no %s: Maestro did not reach its report" % mobile_results.REPORT_FILE),
         timeout_note="maestro timed out (exit 124, the budget was %d minutes)" % int(TEST_TIMEOUT_S // 60),
-        summary_extra={"flows": [r.name for r in results], "logcat": taken, **({"hint": hint} if driver else {"hint": LOST_HINT} if lost else {})},
+        summary_extra={"flows": [r.name for r in results], "logcat": taken, **({"hint": hint} if driver else {"hint": LOST_HINT} if lost else {}), **({} if lost else _failures(report))},
         note_fields={"hint": "driver-start"} if driver else {"hint": "device-lost"} if lost else None)
 
 
@@ -1049,12 +1069,14 @@ def _test_on_mac(args: argparse.Namespace, root: Path, environ: Mapping[str, str
     hint = "%s: %s" % (fact, IOS_DRIVER_HINT)
     if driver:
         cmdkit.warn(hint)
+    if _every_flow_failed(report):
+        cmdkit.warn(ALL_FAILED_HINT)
     return scanrun.finish(
         root, args.run, tool=TOOL, label="Maestro", surface=IOS_SURFACE, folder=out, code=code, out=text, err="", seconds=seconds, ok_codes=(0, 1),
         count=lambda: mobile_results.failed_count(report), reported=lambda folder, log: report.is_file(),
         missing_text=(fact if driver else "no %s: Maestro did not reach its report%s" % (mobile_results.REPORT_FILE, "" if fetched else " (and nothing could be fetched from the Mac)")),
         timeout_note="maestro timed out (exit 124, the budget was %d minutes)" % int(TEST_TIMEOUT_S // 60),
-        summary_extra={"flows": [r.name for r in results], "where": "mac", **({"hint": hint} if driver else {})},
+        summary_extra={"flows": [r.name for r in results], "where": "mac", **({"hint": hint} if driver else {}), **_failures(report)},
         note_fields={"hint": "driver-start"} if driver else None)
 
 
