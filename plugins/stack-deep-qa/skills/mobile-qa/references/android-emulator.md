@@ -9,7 +9,7 @@ and the code carries a named fallback for it.
 The emulator is always the AVD `deepqa` on console port 5554, so its serial is `emulator-5554`. `devstate.py` refuses any other serial: a
 phone on the local adb server, a network address or a second emulator is never used, and every adb command is `adb -s emulator-5554 ...`
 (`adbtool.adb_argv`). The record is `runs/<run>/device.json` (schema `deep-qa/device@1`, mode 0600). It holds no host, no address and no
-login: `ssh` says only whether the host came from `DEEP_QA_KVM_SSH` or a lease.
+login: `ssh` says only whether the host came from `DEEP_QA_KVM_SSH` or a lease. **A leased host takes its address and login from the lease's key file in the state home, not from `leases.json`** (the project's file, which the app under test can write): a lease with no key file there, an unusable one, one without an address or login, or one whose address or login differs from the record's is refused with exit 4 (`refused: ...`, no address printed) before any ssh runs, as `remote.py` refuses it ([remote.md](../../deep-qa/references/remote.md)). `lease.py create` writes the two lines once the machine answers ssh.
 
 ## What `up` runs
 

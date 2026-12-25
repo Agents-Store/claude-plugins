@@ -12,6 +12,8 @@ reads; `down` removes that file). The same shared ssh options apply (`sshopts.py
 host, the address and the login are never printed, written to a file of the run or put in the ledger. `device.py` does not rent, prepare or delete the Mac; `down` never deletes a leased one. A Mac is rented, prepared and deleted by
 `lease.py` (below).
 
+**A leased Scaleway Mac and the Docker host of a hop take their address and login from the lease's key file in the state home, not from `leases.json`** (the project's file, which the app under test can write). A lease with no key file there, an unusable one, one without an address or login, or one whose address or login differs from the record's is refused with exit 4 (`refused: ...`, no address printed) before any ssh, scp or rsync runs, by `device.py up`, `status` and `down`, the build and Maestro commands that reach the Mac, `hop_up` and the revoke of `down`, as `remote.py` refuses it ([remote.md](../../deep-qa/references/remote.md)); `lease.py create` writes the two lines once the Mac answers ssh. A Namespace Mac has no key file and is reached through the gateway by its instance id.
+
 ### A leased Mac
 
 A Mac for the tests comes from a lease: `lease.py create --kind namespace-macos --run "$RUN" --shape 6x14 --minutes 90` (a Namespace macOS instance, billed per minute, USD per minute 0.06 prepaid / 0.09 overage for `6x14`

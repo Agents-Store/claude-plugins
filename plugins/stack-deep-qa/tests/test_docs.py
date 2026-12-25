@@ -3075,3 +3075,33 @@ class RrCodifyLane(unittest.TestCase):                                          
         text = flat(self.CODIFY)
         for needle in ("split on `_` and on camelCase", "`server` or `mcp` as a word part ranks first, then `app`", "(`mapper`, `wrapper`, `happy_path`, `apply`, `append_row`) is no candidate", "at most 10, cut after the ranking"):
             self.assertIn(needle, text, needle)
+
+
+class RrLeaseLane(unittest.TestCase):                                            # plan 6, fix lane rr-lease: every path that reaches a lease vouches for its address
+    """The references say that the Android KVM host, the Mac and its hop, `prepare` and `remote.py` all take the address and login from the lease's key file in the state home, and what the refusal says."""
+    REMOTE = PLUGIN / "skills/deep-qa/references/remote.md"
+    LEASES = PLUGIN / "skills/deep-qa/references/leases.md"
+    ANDROID = PLUGIN / "skills/mobile-qa/references/android-emulator.md"
+    IOS = PLUGIN / "skills/mobile-qa/references/ios-mac.md"
+
+    def test_remote_md_names_every_path_and_the_refusal(self):
+        text = flat(self.REMOTE)
+        for needle in ("Every path that reaches a lease by address makes the same check", "the Android emulator's remote KVM host", "the hop that Mac dials to a Docker host", "`lease.py prepare`",
+                       "has no key file in the state home, so its address is not vouched for", "is not the one its key file in the state home vouches for", "before any ssh, scp, rsync or copy runs",
+                       "`prepare` deletes nothing on such a refusal", "retries that write once", "the create fails like a failed wait for ssh", "A Namespace Mac has no key file",
+                       "not below a `.git` folder or a link to one"):
+            self.assertIn(needle, text, needle)
+
+    def test_leases_md_says_who_reads_the_two_lines_and_what_a_failed_write_does(self):
+        text = flat(self.LEASES)
+        for needle in ("every Android host, Docker host and Scaleway Mac needs them", "`lease.py prepare` all refuse a lease whose record disagrees with them, exit 4", "A write that fails is tried once more",
+                       "the machine is deleted, the exit code is 4 and the reason names the key file"):
+            self.assertIn(needle, text, needle)
+
+    def test_the_mobile_references_say_the_host_and_the_mac_are_vouched_by_the_key_file(self):
+        for path, needles in ((self.ANDROID, ("A leased host takes its address and login from the lease's key file in the state home, not from `leases.json`", "refused with exit 4")),
+                              (self.IOS, ("A leased Scaleway Mac and the Docker host of a hop take their address and login from the lease's key file in the state home, not from `leases.json`",
+                                          "`hop_up` and the revoke of `down`", "A Namespace Mac has no key file"))):
+            text = flat(path)
+            for needle in needles:
+                self.assertIn(needle, text, (path.name, needle))
