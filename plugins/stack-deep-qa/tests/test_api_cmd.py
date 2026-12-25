@@ -67,6 +67,7 @@ def allow_all():
 class ApiBase(unittest.TestCase):
     scope = SCOPE
     runner_hook = None
+    log_text = ""                    # what the guarded tool prints (its standard error): the cause of a failed Hurl run
 
     def setUp(self):
         self.root = make_project(self, {".deep-qa/scope.yml": self.scope,
@@ -103,7 +104,7 @@ class ApiBase(unittest.TestCase):
                             self.private[name] = (stat.S_IMODE(src.stat().st_mode), src.read_text(), src)
             if self.runner_hook is not None and "--" in argv:    # the tool's own files, as it would write them (a test that stands for its answer)
                 self.runner_hook(argv)
-            return (image if argv[:3] == ["docker", "image", "inspect"] else status), "", ""
+            return (image if argv[:3] == ["docker", "image", "inspect"] else status), "", (self.log_text if "--" in argv else "")
         def fake_start(root, run_id, allowed, **kw):
             self.egress_calls.append(("start", run_id, list(allowed)))
             return egress.Egress(egress.network_in(run_id), "http://%s:3128" % egress.proxy_name(run_id), egress.proxy_name(run_id))
@@ -405,7 +406,8 @@ class Api(ApiBase):
         api_cmd._record_document(spec, folder)
         self.assertEqual(stale.read_text(), spec.read_text())
         (self.root / "now.yaml").write_text("openapi: 3.0.3\npaths: {}\n")
-        api_cmd._record_document(self.root / "now.yaml", folder)                        # a YAML spec is not recorded: the old copy may not stand in for it
+        with mock.patch.object(api_cmd.app_model, "yaml_to_json", side_effect=app_model.Exit(5, "no yq here")):
+            api_cmd._record_document(self.root / "now.yaml", folder)                    # a YAML spec that cannot be read is not recorded: the old copy may not stand in for it
         self.assertFalse(stale.exists())
         stale.write_text("{}")
         api_cmd._record_document(None, folder)                                          # a schema the target serves (--spec-path)
@@ -995,7 +997,7 @@ class Api(ApiBase):
                          set(api_cmd.HURL_ALL_OPTIONS))
         self.assertEqual(len(api_cmd.HURL_ALL_OPTIONS), 48)
         for key in api_cmd.HURL_ALLOWED_OPTIONS:
-            self.assertEqual(api_cmd.check_hurl(base + "%s: true\nHTTP 200\n" % key), "observe", key)
+            self.assertEqual(api_cmd.check_hurl(base + "%s: %s\nHTTP 200\n" % (key, "1s" if key == "delay" else "true")), "observe", key)
         for key in api_cmd.HURL_REFUSED_OPTIONS + ("output", "netrc-file", "cacert", "cert", "key", "insecure", "aws-sigv4",
                                                    "header", "verbose", "very-verbose", "path-as-is", "Location",
                                                    "LOCATION", "not-an-option", ""):
@@ -1003,7 +1005,7 @@ class Api(ApiBase):
                 api_cmd.check_hurl(base + "%s: x\nHTTP 200\n" % key)
         with self.assertRaises(api_cmd.Refused):
             api_cmd.check_hurl(base + "just words\nHTTP 200\n")
-        for key in ("output", "location", "proxy", "connect-to", "resolve", "unix-socket", "variable", "user", "delay",
+        for key in ("output", "location", "proxy", "connect-to", "resolve", "unix-socket", "variable", "user",
                     "retry", "repeat"):
             self.assertIn(key, api_cmd.HURL_REFUSED_OPTIONS)
 
@@ -1020,10 +1022,11 @@ class Api(ApiBase):
             self.assertEqual(api_cmd.check_hurl("GET {{base_url}}%s\nHTTP 200\n" % path), "observe", path)
 
     def test_hurl_options_that_change_the_pace_or_the_count_are_refused(self):  # T10-c2
-        for option in ("repeat", "retry", "retry-interval", "delay"):
+        for option in ("repeat", "retry", "retry-interval"):
             self.assertIn(option, api_cmd.HURL_REFUSED_OPTIONS)
             with self.assertRaises(api_cmd.Refused, msg=option):
                 api_cmd.check_hurl("GET {{base_url}}/x\n[Options]\n%s: 1\nHTTP 200\n" % option)
+        self.assertIn("delay", api_cmd.HURL_ALLOWED_OPTIONS)              # plan 6 fix lane api, A5: the pace may be slowed down, not sped up (see test_a_file_may_only_slow_itself_down)
 
     def test_hurl_response_lines_need_a_status(self):                         # review Minor 2, LEDGER:272 item 1
         """Hurl 8.1.0 itself (the pinned image, `hurl --test` without a network): `HTTP <word>`, `HTTP <url>`, `HTTP GET <url>`,
@@ -1238,6 +1241,254 @@ class Api(ApiBase):
         rc, _ = self.main("hurl", "--run", RUN, "--target", "http://user:pw@127.0.0.1/", "--file", "ok.hurl",
                           "--dry-run")
         self.assertEqual(rc, 2)
+
+    # ---- plan 6 fix lane api: the Hurl run (R1, R2, A1, A3, A5, A6, R11)
+    def out_of(self, argv):
+        mounts = {w.split(":")[1]: w.split(":")[0] for w in argv if w.endswith((":ro", ":rw")) and w.count(":") == 2}
+        return Path(mounts["/out"])
+
+    def write_report(self, argv, entries, *, filename="/in/ok.hurl", cookies=(), bodies=None):
+        """The files Hurl would write: `report.json` with `entries` and one stored response body per `bodies` item."""
+        out = self.out_of(argv)
+        (out / "store").mkdir(exist_ok=True)
+        for name, text in (bodies or {}).items():
+            (out / name).write_text(text)
+        (out / "report.json").write_text(json.dumps([{"filename": filename, "success": True, "time": 3, "cookies": list(cookies), "entries": entries}]))
+
+    @staticmethod
+    def entry(index, *, captures=(), asserts=(), cookies=(), body=None, headers=(), line=1):
+        return {"index": index, "line": line, "calls": [{"request": {"method": "POST", "url": BASE + "/login", "headers": [], "cookies": [], "query_string": []},
+                                                        "response": {"status": 200, "headers": list(headers), "cookies": list(cookies),
+                                                                     **({"body": body} if body else {})}}],
+                "captures": list(captures), "asserts": list(asserts), "curl_cmd": "curl '%s/login'" % BASE}
+
+    def everything_in(self, folder):
+        return {p.relative_to(folder).as_posix(): p.read_text() for p in sorted(folder.rglob("*")) if p.is_file()}
+
+    def test_a_value_captured_inside_a_flow_is_hidden_in_report_and_store(self):         # R1
+        token, cookie = "captured-access-0001-xy", "sid-cookie-demo-98765"
+        entry = self.entry(1, captures=[{"name": "access_token", "value": token}, {"name": "order_id", "value": "8"}],
+                           cookies=[{"name": "sid", "value": cookie, "path": "/"}], body="store/0001_response.json",
+                           headers=[{"name": "Set-Cookie", "value": "sid=%s; Path=/" % cookie}])
+        entry["curl_cmd"] = "curl -H 'X-Echo: %s'" % token
+
+        def tool(argv):
+            self.write_report(argv, [entry], bodies={"store/0001_response.json": json.dumps({"access_token": token, "id": 8})})
+        self.runner_hook = tool
+        rc, out = self.main("hurl", "--run", RUN, "--target", BASE, "--file", "ok.hurl")
+        self.assertEqual(rc, 0, sys.stderr.getvalue())
+        files = self.everything_in(self.run_dir / "api/hurl/1")
+        self.assertIn("report.json", files)
+        for name, text in files.items():
+            self.assertNotIn(token, text, name)
+            self.assertNotIn(cookie, text, name)
+        self.assertNotIn(token, out)
+        self.assertIn("***", files["store/0001_response.json"])                       # replaced, the file is still there
+        report = json.loads(files["report.json"])
+        captured = {c["name"]: c["value"] for c in report[0]["entries"][0]["captures"]}
+        self.assertEqual(captured, {"access_token": "***", "order_id": "8"})            # an id is no secret: a candidate's route keeps working
+        self.assertEqual(json.loads(files["store/0001_response.json"])["id"], 8)
+        self.assertTrue(json.loads(out)["cleaned"] if "cleaned" in json.loads(out) else True)
+
+    def test_a_jwt_shaped_capture_with_a_plain_name_is_hidden_too(self):               # R1
+        jwt = demo_jwt("captured-1")
+        entry = self.entry(1, captures=[{"name": "plain", "value": jwt}, {"name": "version", "value": "10.20.30"}, {"name": "title", "value": "Order number eight"}],
+                           body="store/0001_response.json")
+
+        def tool(argv):
+            self.write_report(argv, [entry], bodies={"store/0001_response.json": "echo %s" % jwt})
+        self.runner_hook = tool
+        rc, out = self.main("hurl", "--run", RUN, "--target", BASE, "--file", "ok.hurl")
+        self.assertEqual(rc, 0, sys.stderr.getvalue())
+        files = self.everything_in(self.run_dir / "api/hurl/1")
+        self.assertTrue(all(jwt not in text for text in files.values()))
+        captured = {c["name"]: c["value"] for c in json.loads(files["report.json"])[0]["entries"][0]["captures"]}
+        self.assertEqual(captured, {"plain": "***", "version": "10.20.30", "title": "Order number eight"})
+
+    def test_a_login_folder_is_not_read_for_captures(self):                             # R1: the login run cuts its folder down to a status line itself
+        self.assertEqual(api_cmd._captured_secrets(self.run_dir), [])                   # no report: nothing to hide
+        (self.run_dir / "report.json").write_text("not json")
+        self.assertEqual(api_cmd._captured_secrets(self.run_dir), [])
+
+    def test_a_hurl_run_prints_its_counts(self):                                         # R2
+        entries = [self.entry(1, asserts=[{"success": True, "line": 3}, {"success": True, "line": 4}], line=1),
+                   self.entry(2, asserts=[{"success": True, "line": 7}, {"success": False, "line": 8, "message": "Assert failure"}], line=6),
+                   self.entry(3, asserts=[{"success": True, "line": 11}], line=10)]
+        self.runner_hook = lambda argv: self.write_report(argv, entries)
+        rc, out = self.main("hurl", "--run", RUN, "--target", BASE, "--file", "ok.hurl", status=4)
+        self.assertEqual(rc, 0, sys.stderr.getvalue())
+        printed = json.loads(out)
+        self.assertEqual((printed["files"], printed["requests"], printed["asserts"], printed["asserts_failed"]), (1, 3, 5, 1))
+        self.assertEqual(printed["exit"], 4)
+        self.assertNotIn("error", printed)
+        self.assertNotIn("hurl failed", sys.stderr.getvalue())
+
+    def test_a_clean_run_has_no_error_field(self):
+        self.runner_hook = lambda argv: self.write_report(argv, [self.entry(1, asserts=[{"success": True, "line": 2}])])
+        rc, out = self.main("hurl", "--run", RUN, "--target", BASE, "--file", "ok.hurl")
+        printed = json.loads(out)
+        self.assertEqual((rc, printed["exit"], printed["requests"], printed["asserts"]), (0, 0, 1, 1))
+        self.assertNotIn("error", printed)
+
+    def test_a_hurl_parse_error_prints_the_cause_and_the_file(self):                    # R2, A6
+        self.log_text = "error: Parsing error\n  --> /in/ok.hurl:3:1\n   |\n 3 | GET\n   | ^ expecting a URL\n"
+        rc, out = self.main("hurl", "--run", RUN, "--target", BASE, "--file", "ok.hurl", status=2)
+        self.assertEqual(rc, 0)                                                         # a result, not a refusal
+        printed = json.loads(out)
+        self.assertEqual(printed["exit"], 2)
+        self.assertIn("ok.hurl:3", printed["error"])
+        self.assertIn("Parsing error", printed["error"])
+        self.assertEqual((printed["files"], printed["requests"], printed["asserts"], printed["asserts_failed"]), (None, None, None, None))
+        self.assertIn("hurl failed (exit 2): " + printed["error"], sys.stderr.getvalue())
+
+    def test_a_hurl_runtime_error_is_named(self):                                        # R2
+        self.log_text = "error: [6] Could not resolve host: shop.example.test\n  --> /in/ok.hurl:1:5\n"
+        rc, out = self.main("hurl", "--run", RUN, "--target", BASE, "--file", "ok.hurl", status=3)
+        self.assertEqual(rc, 0)
+        printed = json.loads(out)
+        self.assertIn("resolve host", printed["error"])
+        self.assertIn("hurl failed (exit 3)", sys.stderr.getvalue())
+
+    def test_a_secret_in_a_failure_line_is_hidden_in_the_error(self):                    # R2
+        self.log_text = "error: request to %s/orders failed with token %s\n" % (BASE, TOKENS["DEEP_QA_ALICE_TOKEN"])
+        rc, out = self.main("hurl", "--run", RUN, "--target", BASE, "--file", "ok.hurl", status=3)
+        printed = json.loads(out)
+        self.assertIn("***", printed["error"])
+        self.assertNotIn(TOKENS["DEEP_QA_ALICE_TOKEN"], printed["error"] + sys.stderr.getvalue() + out)
+        self.assertNotIn(TOKENS["DEEP_QA_ALICE_TOKEN"], (self.run_dir / "api/hurl/1/run.log").read_text())
+
+    def test_the_error_is_at_most_two_lines_and_300_characters(self):                    # R2
+        self.log_text = "error: first\n  --> /in/ok.hurl:1:1\nerror: third line is not part of it\n" + "x" * 900
+        rc, out = self.main("hurl", "--run", RUN, "--target", BASE, "--file", "ok.hurl", status=2)
+        error = json.loads(out)["error"]
+        self.assertIn("first", error)
+        self.assertNotIn("third", error)
+        self.log_text = "error: " + "y" * 900
+        rc, out = self.main("hurl", "--run", RUN, "--target", BASE, "--file", "ok.hurl", status=2)
+        self.assertLessEqual(len(json.loads(out)["error"]), 300)
+
+    def test_a_parse_error_leaves_a_result_in_the_run_folder(self):                       # A6
+        self.log_text = "error: Parsing error\n  --> /in/ok.hurl:3:1\n"
+        rc, out = self.main("hurl", "--run", RUN, "--target", BASE, "--file", "ok.hurl", status=2)
+        self.assertEqual(rc, 0)
+        report = json.loads((self.run_dir / "api/hurl/1/report.json").read_text())
+        self.assertEqual([(r["filename"], r["success"], r["status"]) for r in report], [("/in/ok.hurl", False, "error")])
+        self.assertIn("ok.hurl:3", report[0]["message"])
+        self.assertEqual(json.loads(out)["recorded"], "report.json")
+        again = api_results.candidates("hurl", self.run_dir / "api/hurl/1", run_dir=self.run_dir)
+        self.assertEqual((again["files"], again["candidates"]), (1, []))              # the failed file is on record, and it is no assert
+
+    def test_a_parse_error_record_names_every_file_when_the_log_names_none(self):         # A6
+        (self.root / "second.hurl").write_text("GET {{base_url}}/orders/9\nHTTP 200\n")
+        self.log_text = "error: something odd\n"
+        self.main("hurl", "--run", RUN, "--target", BASE, "--file", "ok.hurl", "--file", "second.hurl", status=2)
+        report = json.loads((self.run_dir / "api/hurl/1/report.json").read_text())
+        self.assertEqual(sorted(r["filename"] for r in report), ["/in/ok.hurl", "/in/second.hurl"])
+
+    def test_a_failed_run_with_a_report_keeps_the_tools_own_report(self):                 # A6: nothing is overwritten
+        self.runner_hook = lambda argv: self.write_report(argv, [self.entry(1, asserts=[{"success": True, "line": 2}])])
+        self.log_text = "error: Runtime error\n"
+        rc, out = self.main("hurl", "--run", RUN, "--target", BASE, "--file", "ok.hurl", status=3)
+        report = json.loads((self.run_dir / "api/hurl/1/report.json").read_text())
+        self.assertNotIn("status", report[0])
+        printed = json.loads(out)
+        self.assertEqual((printed["requests"], printed["asserts_failed"]), (1, 0))
+        self.assertIn("Runtime error", printed["error"])                                  # exit 3 and no failed assert: the cause is printed
+        self.assertNotIn("recorded", printed)
+
+    def test_a_runner_that_raises_leaves_the_output_scrubbed(self):                       # A1
+        token = TOKENS["DEEP_QA_ALICE_TOKEN"]
+
+        def tool(argv):
+            self.write_report(argv, [self.entry(1, captures=[{"name": "echo", "value": token}], body="store/0001_response.json")],
+                              bodies={"store/0001_response.json": "the app echoed " + token})
+            raise RuntimeError("the runner was cut")
+        self.runner_hook = tool
+        with self.assertRaises(RuntimeError):
+            self.main("hurl", "--run", RUN, "--target", BASE, "--file", "ok.hurl", "--role", "alice")
+        files = self.everything_in(self.run_dir / "api/hurl/1")
+        self.assertIn("report.json", files)
+        self.assertTrue(all(token not in text for text in files.values()), [n for n, t in files.items() if token in t])
+
+    # A3: the sections and options of the pinned Hurl 8.1.0 that the gate can read for addresses
+    def test_the_long_section_names_hurl_8_1_0_still_accepts_pass_the_gate(self):             # A3
+        for text in ("GET {{base_url}}/x\n[QueryStringParams]\npage: 2\nHTTP 200\n",
+                     "POST {{base_url}}/x\n[FormParams]\na: 1\nHTTP 200\n",
+                     "POST {{base_url}}/x\n[MultipartFormData]\na: b\nHTTP 200\n",
+                     "GET {{base_url}}/x\n[Query]\npage: 2\nHTTP 200\n"):
+            api_cmd.check_hurl(text)
+        for bad in ("GET {{base_url}}/x\n[queryStringParams]\nHTTP 200\n", "GET {{base_url}}/x\nHTTP 200\n[QueryStringParams]\n", "[FormParams]\nGET {{base_url}}/x\n",
+                    "GET {{base_url}}/x\n[Querystring]\nHTTP 200\n"):
+            with self.assertRaises(api_cmd.Refused, msg=bad):
+                api_cmd.check_hurl(bad)
+
+    def test_the_long_names_get_the_rules_of_the_short_ones(self):                             # A3
+        for text in ("POST {{base_url}}/x\n[MultipartFormData]\nf: file,/etc/hostname;\nHTTP 200\n",
+                     "POST {{base_url}}/x\n[FormParams]\nf: file,/etc/hostname;\nHTTP 200\n",
+                     "POST {{base_url}}/x\n[Multipart]\nf: file,/etc/hostname;\nHTTP 200\n"):
+            with self.assertRaises(api_cmd.Refused, msg=text):
+                api_cmd.check_hurl(text)
+        self.assertEqual(api_cmd.check_hurl("POST {{base_url}}/x\n[FormParams]\na: 1\n[Options]\ncompressed: true\nHTTP 200\n"), "mutate")
+        with self.assertRaises(api_cmd.Refused):                                                  # a malformed header of a long name still hides nothing
+            api_cmd.check_hurl("GET {{base_url}}/x\n[QueryStringParams\nHTTP 200\n")
+        self.assertEqual(api_cmd.check_hurl('POST {{base_url}}/x\n{"a": 1}\nHTTP 200\n[Captures]\nid: jsonpath "$.id" redact\n'), "mutate")
+
+    # A5: the pace of a file
+    def test_hurl_delay_is_accepted_up_to_60_seconds(self):                                    # A5
+        base = "GET {{base_url}}/x\n[Options]\ndelay: %s\nHTTP 200\n"
+        for value in ("500", "500ms", "2s", "60s", "1m", "60000", "2s # a comment"):
+            self.assertEqual(api_cmd.check_hurl(base % value), "observe", value)
+        for value in ("61s", "2m", "1h", "60001", "{{x}}", "-1", "1.5s", "5 s", "", "ms", "99999999999999999999"):
+            with self.assertRaises(api_cmd.Refused, msg=value):
+                api_cmd.check_hurl(base % value)
+        self.assertIn("delay", api_cmd.HURL_ALLOWED_OPTIONS)
+        self.assertNotIn("delay", api_cmd.HURL_REFUSED_OPTIONS)
+
+    def test_a_file_may_only_slow_itself_down(self):                                           # A5: the scope's pace is the floor
+        (self.root / "slow.hurl").write_text("GET {{base_url}}/x\n[Options]\ndelay: 2s\nHTTP 200\n\nGET {{base_url}}/y\nHTTP 200\n")
+        (self.root / "fast.hurl").write_text("GET {{base_url}}/x\n[Options]\ndelay: 10ms\nHTTP 200\n")
+        (self.root / "equal.hurl").write_text("GET {{base_url}}/x\n[Options]\ndelay: 200\nHTTP 200\n")
+        self.assertEqual(self.main("hurl", "--run", RUN, "--target", BASE, "--file", "slow.hurl", "--dry-run")[0], 0)        # 5 rps: 200 ms between requests
+        self.assertEqual(self.main("hurl", "--run", RUN, "--target", BASE, "--file", "equal.hurl", "--dry-run")[0], 0)
+        sys.stderr.seek(0)
+        sys.stderr.truncate()
+        self.assertEqual(self.main("hurl", "--run", RUN, "--target", BASE, "--file", "fast.hurl", "--dry-run")[0], 4)
+        message = sys.stderr.getvalue()
+        self.assertIn("fast.hurl", message)
+        self.assertIn("200", message)
+        self.assertIn("slow", message)
+        self.assertEqual(self.seen, [])
+
+    # R11: a request that never ends
+    def test_max_time_is_passed_to_hurl(self):
+        args = self.hurl_args("--max-time", "20")
+        self.assertEqual(args[args.index("--max-time") + 1], "20")
+        self.assertEqual(args.count("--max-time"), 1)
+        self.assertNotIn("--max-time", self.hurl_args())
+
+    def test_max_time_out_of_range_is_exit_2(self):
+        for value in ("0", "601", "-5", "x", "1.5"):
+            self.assertEqual(self.main("hurl", "--run", RUN, "--target", BASE, "--file", "ok.hurl", "--max-time", value, "--dry-run")[0], 2, value)
+        for value in ("1", "600"):
+            self.assertEqual(self.main("hurl", "--run", RUN, "--target", BASE, "--file", "ok.hurl", "--max-time", value, "--dry-run")[0], 0, value)
+
+    def test_an_event_stream_flow_without_a_limit_warns(self):
+        (self.root / "stream.hurl").write_text("GET {{base_url}}/events\nAccept: Text/Event-Stream\nHTTP 200\n")
+        rc, out = self.main("hurl", "--run", RUN, "--target", BASE, "--file", "stream.hurl", "--dry-run")
+        self.assertEqual(rc, 0)
+        self.assertIn("this flow opens an event stream: add [Options] max-time or pass --max-time, or the run waits for the tool timeout", sys.stderr.getvalue())
+        self.assertIn("stream.hurl", sys.stderr.getvalue())
+        sys.stderr.seek(0)
+        sys.stderr.truncate()
+        rc, out = self.main("hurl", "--run", RUN, "--target", BASE, "--file", "stream.hurl", "--max-time", "30", "--dry-run")
+        self.assertEqual((rc, sys.stderr.getvalue()), (0, ""))                         # the flag is the limit
+
+    def test_an_event_stream_flow_with_max_time_option_does_not_warn(self):
+        (self.root / "stream.hurl").write_text("GET {{base_url}}/events\nAccept: text/event-stream\n[Options]\nmax-time: 5s\nHTTP 200\n")
+        rc, out = self.main("hurl", "--run", RUN, "--target", BASE, "--file", "stream.hurl", "--dry-run")
+        self.assertEqual((rc, sys.stderr.getvalue()), (0, ""))
+        rc, out = self.main("hurl", "--run", RUN, "--target", BASE, "--file", "ok.hurl", "--dry-run")                  # an ordinary flow never warns
+        self.assertEqual((rc, sys.stderr.getvalue()), (0, ""))
 
     def test_every_command_runs_through_the_guard(self):
         for args in (("schemathesis", "--run", RUN, "--service", "web", "--port", "3000", "--spec", "openapi.json"),
@@ -1678,7 +1929,8 @@ class RoleToken(unittest.TestCase):
         self.assertEqual(common.role_token(self.scope, "alice", env, self.root, RUN), "from-the-environment-0002")      # the environment wins
         with self.assertRaises(ValueError) as caught:                       # the old three-argument call never looks at a store
             common.role_token(self.scope, "alice", LOGIN_ENV)
-        self.assertEqual(str(caught.exception), "role alice: the environment variable QA_ALICE_TOKEN is not set")
+        self.assertEqual(str(caught.exception), "role alice: the environment variable QA_ALICE_TOKEN is not set "
+                         "(on a leased machine it comes from secrets.env: run the command through `remote.py exec --with-secrets`)")
         with self.assertRaises(ValueError):                                 # another role's variable is not alice's token
             common.role_token(self.scope, "bob", LOGIN_ENV, self.root, RUN)
         other = "20261204-101500-ffff"
@@ -2203,6 +2455,146 @@ class Login(LoginBase):
         self.assertEqual(rc, 0, sys.stderr.getvalue())
         recipe = json.loads((self.run_dir / "api/logins.json").read_text())["roles"]["alice"]
         self.assertEqual((recipe["target"], recipe.get("service")), (BASE, None))
+
+
+class LoginGaps(LoginBase):
+    """Plan 6 fix lane api: what a failed login says (R10), that nothing of a login answer outlives a failed run (A1), and what a role's
+    next command says after a failed login (A4)."""
+
+    def test_a_missing_token_field_names_the_answers_top_level_keys(self):               # R10
+        self.answer = lambda body: json.dumps({"access": "secret-value-0001", "user": {"id": 7}})
+        rc, out = self.login("--token-field", "data.token")
+        self.assertEqual(rc, 4)
+        err = sys.stderr.getvalue()
+        self.assertIn("holds no string at data.token (top-level keys: access, user)", err)
+        self.assertNotIn("secret-value-0001", err + out)                                   # a key is named, never a value
+
+    def test_the_keys_are_at_most_ten_and_plain_text(self):                              # R10
+        keys = ["k%02d" % i for i in range(14)]
+        self.answer = lambda body: json.dumps({**{k: 1 for k in keys}, "x" * 80: 2})
+        rc, out = self.login()
+        self.assertEqual(rc, 4)
+        err = sys.stderr.getvalue()
+        self.assertIn("top-level keys: k00, k01, k02, k03, k04, k05, k06, k07, k08, k09", err)
+        self.assertNotIn("k10", err)
+        self.assertNotIn("x" * 40, err)
+        self.answer = lambda body: json.dumps({"a\u202eb": 1})                                # a bidi mark in a key is printed as an escape
+        sys.stderr.seek(0)
+        sys.stderr.truncate()
+        self.login()
+        self.assertNotIn("\u202e", sys.stderr.getvalue())
+
+    def test_an_answer_that_is_no_object_says_so(self):                                  # R10
+        for text in ("[1, 2]", "plain words", '"just a string"'):
+            with self.subTest(text):
+                self.answer = lambda body, text=text: text
+                sys.stderr.seek(0)
+                sys.stderr.truncate()
+                rc, out = self.login()
+                self.assertEqual(rc, 4)
+                self.assertIn("the answer is not a JSON object", sys.stderr.getvalue())
+
+    def test_an_uncleaned_failed_login_still_says_why_it_failed(self):                   # R10
+        self.status = 401
+        real = api_results.reduce_to_status
+
+        def refuse(folder, status):
+            real(folder, status)
+            raise api_results.NotCleaned("1 file of the login folder still holds the app's answer")
+        with mock.patch.object(api_results, "reduce_to_status", refuse):
+            rc, out = self.login()
+        self.assertEqual(rc, 4)
+        err = sys.stderr.getvalue()
+        self.assertIn("could not remove it", err)
+        self.assertIn("the login itself also failed: the app answered HTTP 401", err)
+
+    def test_a_raising_runner_leaves_no_login_answer_and_a_scrubbed_folder(self):          # A1
+        token = self.tokens["alice@example.test"]
+        calls = []
+
+        def tool(argv):
+            self.app_answers(argv)
+            (self.out_of(argv) / "extra.log").write_text("the app echoed %s" % LOGIN_ENV["QA_ALICE_PASSWORD"])
+            calls.append(1)
+            raise RuntimeError("the runner was cut")
+        self.runner_hook = tool
+        with self.assertRaises(RuntimeError):
+            self.login()
+        folder = self.run_dir / "api/login/1"
+        self.assertEqual(calls, [1])
+        self.assertEqual([n for n in self.everything() if "/store/" in n], [])             # the stored body of the answer is gone
+        self.assertFalse((folder / "store").exists())
+        for name, text in self.everything().items():
+            self.assertNotIn(LOGIN_ENV["QA_ALICE_PASSWORD"], text, name)
+            self.assertNotIn(token, text, name)
+        self.assertFalse(self.store.exists())                                              # a failed run stores no token
+        self.assertEqual(json.loads((folder / "report.json").read_text()), [{"entries": [{"calls": [{"response": {"status": 200}}]}]}])      # the status line, as after any login
+
+    def out_of(self, argv):
+        mounts = {w.split(":")[1]: w.split(":")[0] for w in argv if w.endswith((":ro", ":rw")) and w.count(":") == 2}
+        return Path(mounts["/out"])
+
+    def test_the_failed_status_of_the_last_login_is_named_by_the_next_command(self):         # A4
+        self.status = 401
+        rc, out = self.login()
+        self.assertEqual(rc, 4)
+        rc, out = self.main("hurl", "--run", RUN, "--target", BASE, "--file", "ok.hurl", "--role", "alice", "--dry-run")
+        self.assertEqual(rc, 2)
+        err = sys.stderr.getvalue()
+        self.assertIn("is not set", err)
+        self.assertIn("the last login of role alice failed: the app answered HTTP 401", err)
+        self.assertIn("api_cmd.py login --run %s --role alice" % RUN, err)
+        self.assertNotIn(LOGIN_ENV["QA_ALICE_PASSWORD"], err)
+
+    def test_a_role_without_a_failed_login_gets_the_plain_message(self):                  # A4
+        rc, out = self.main("hurl", "--run", RUN, "--target", BASE, "--file", "ok.hurl", "--role", "bob", "--dry-run")
+        self.assertEqual(rc, 2)
+        self.assertNotIn("last login", sys.stderr.getvalue())
+        self.assertIn("is not set", sys.stderr.getvalue())
+
+    def test_a_good_login_clears_the_failure(self):                                       # A4
+        self.status = 401
+        self.login()
+        self.assertTrue((self.run_dir / "api/login-failures.json").exists())
+        self.status = 200
+        rc, out = self.login()
+        self.assertEqual(rc, 0, sys.stderr.getvalue())
+        self.assertNotIn("alice", json.loads((self.run_dir / "api/login-failures.json").read_text()) if (self.run_dir / "api/login-failures.json").exists() else {})
+        rc, out = self.main("hurl", "--run", RUN, "--target", BASE, "--file", "ok.hurl", "--role", "alice", "--dry-run")
+        self.assertEqual(rc, 0, sys.stderr.getvalue())
+
+    def test_the_failure_record_holds_a_status_and_no_secret(self):                       # A4
+        self.status = 401
+        self.login()
+        record = json.loads((self.run_dir / "api/login-failures.json").read_text())
+        self.assertEqual(record, {"alice": {"status": 401, "error": "the app answered HTTP 401"}})
+        self.assertNotIn(LOGIN_ENV["QA_ALICE_PASSWORD"], (self.run_dir / "api/login-failures.json").read_text())
+
+    def test_the_other_commands_that_read_a_role_name_the_failure_too(self):              # A4
+        self.status = 401
+        self.login()
+        sys.stderr.seek(0)
+        sys.stderr.truncate()
+        rc, out = self.main("schemathesis", "--run", RUN, "--service", "web", "--port", "3000", "--spec", "openapi.json", "--role", "alice", "--dry-run")
+        self.assertEqual(rc, 2)
+        self.assertIn("the last login of role alice failed", sys.stderr.getvalue())
+
+    def test_the_not_set_messages_point_at_remote_exec_with_secrets(self):                # the message gap
+        for env_name in ("QA_ALICE_PASSWORD",):
+            with mock.patch.dict(os.environ, {env_name: ""}):
+                rc, out = self.login()
+            self.assertEqual(rc, 2)
+            err = sys.stderr.getvalue()
+            self.assertIn("is not set", err)
+            self.assertIn("remote.py exec --with-secrets", err)
+        import common
+        scope = api_cmd._scope(self.root)
+        with self.assertRaises(ValueError) as caught:
+            common.role_token(scope, "alice", {})
+        self.assertIn("remote.py exec --with-secrets", str(caught.exception))
+        with self.assertRaises(ValueError) as caught:
+            common.role_token(scope, "alice", {}, self.root, RUN)
+        self.assertIn("remote.py exec --with-secrets", str(caught.exception))
 
 
 class LoginScheme(LoginBase):

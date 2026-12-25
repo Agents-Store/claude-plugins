@@ -74,7 +74,7 @@ for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
 
 import app_model  # noqa: E402
 import common  # noqa: E402
-from common import GUARD_CODES, guarded, loads_bounded, paths, pace_for, role_token, write_json_atomic  # noqa: E402
+from common import GUARD_CODES, guarded, loads_bounded, paths, pace_for, read_bounded_json, role_token, write_json_atomic  # noqa: E402
 from masking import mask_text, mask_text_keep_refs, plain_text  # noqa: E402,F401
 import provision  # noqa: E402
 from provision import Mount  # noqa: E402
@@ -103,7 +103,8 @@ HURL_OBSERVE_METHODS = ("GET", "HEAD", "OPTIONS")
 # the option name), and the ones that cannot send traffic anywhere but the target or write a file. Every other key is refused:
 # a redirect (`location`), a new destination (`proxy`, `connect-to`, `resolve`, `unix-socket`), a new base (`variable`), a file
 # written or read (`output`, `cacert`, `cert`, `key`, `netrc*`), a credential or header in the file (`user`, `header`, `aws-sigv4`),
-# the pace or count (`delay`, `repeat`, `retry*`), a log that prints headers (`verbose*`), a weaker TLS check (`insecure`).
+# the count (`repeat`, `retry*`), a log that prints headers (`verbose*`), a weaker TLS check (`insecure`). `delay` is allowed up to
+# `HURL_MAX_DELAY_MS` and never below the pace of the scope (a file may slow itself down, not speed itself up: `hurl_delays_ms`).
 HURL_ALL_OPTIONS = (
     "aws-sigv4", "cacert", "cert", "compressed", "connect-to", "connect-timeout", "delay", "digest", "fail-with-body",
     "insecure", "header", "http1.0", "http1.1", "http2-prior-knowledge", "http2", "http3", "ipv4", "ipv6", "key",
@@ -112,16 +113,21 @@ HURL_ALL_OPTIONS = (
     "repeat", "resolve", "retry", "retry-interval", "skip", "tls-max", "tls-min", "unix-socket", "user", "variable",
     "verbose", "verbosity", "very-verbose")
 HURL_ALLOWED_OPTIONS = (
-    "compressed", "connect-timeout", "fail-with-body", "http1.0", "http1.1", "http2", "http2-prior-knowledge", "http3",
+    "compressed", "connect-timeout", "delay", "fail-with-body", "http1.0", "http1.1", "http2", "http2-prior-knowledge", "http3",
     "ipv4", "ipv6", "limit-rate", "max-redirs", "max-time", "no-header", "no-jsonpath-coercion", "skip", "tls-max", "tls-min")
 HURL_REFUSED_OPTIONS = tuple(key for key in HURL_ALL_OPTIONS if key not in HURL_ALLOWED_OPTIONS)
+HURL_MAX_DELAY_MS = 60000                      # `[Options] delay` at most one minute: a file that waits longer would outlast the run's timeout
+_DELAY_RE = re.compile(r"(\d{1,12})(ms|s|m|h)?")
+_DELAY_UNIT_MS = {None: 1, "ms": 1, "s": 1000, "m": 60000, "h": 3600000}      # Hurl 8.1.0: a natural number and an optional unit, milliseconds by default
 NO_SANDBOX_PORT = ("the run's own sandbox publishes no such service port (sandbox.py up, then sandbox.py ports); "
                    "a staging or production host is passed as --target URL")
 # The sections Hurl 8.1.0 accepts, by where they stand (a request has its sections before its body, a response has its own); the names are
 # case-sensitive. `[BasicAuth]` is read by the parser though its error message does not list it.
 HURL_REQUEST_SECTIONS = ("Query", "Form", "Multipart", "Cookies", "Options", "BasicAuth")
 HURL_RESPONSE_SECTIONS = ("Captures", "Asserts")
-_HURL_SECTION_NAMES = tuple(name.lower() for name in HURL_REQUEST_SECTIONS + HURL_RESPONSE_SECTIONS)
+# Hurl 8.1.0 also reads the long names of three sections (`parser/sections.rs`): they are the same sections, so every rule of the short name applies
+HURL_SECTION_ALIASES = {"QueryStringParams": "Query", "FormParams": "Form", "MultipartFormData": "Multipart"}
+_HURL_SECTION_NAMES = tuple(name.lower() for name in HURL_REQUEST_SECTIONS + HURL_RESPONSE_SECTIONS + tuple(HURL_SECTION_ALIASES))
 ACTIVE_SCAN = "active-scan"
 PHASES = ("examples", "coverage", "fuzzing", "stateful")
 
@@ -269,6 +275,7 @@ def check_hurl(text: str) -> str:
                 (not body or _SECTION_LINE_RE.fullmatch(line).group(1).lower() in _HURL_SECTION_NAMES):
             name = _SECTION_LINE_RE.fullmatch(line).group(1)
             valid = {"request": HURL_REQUEST_SECTIONS, "response": HURL_RESPONSE_SECTIONS}.get(place or "", ())
+            name = HURL_SECTION_ALIASES.get(name, name) if place == "request" else name
             if name not in valid:               # an unknown or lower-case name, or one from the other side: Hurl refuses it too
                 raise Refused("%s: Hurl does not accept [%s] %s; accepted there: %s"
                               % (where, plain_text(name, 30), "before the first request" if place is None else "here",
@@ -292,6 +299,9 @@ def check_hurl(text: str) -> str:
             if key not in HURL_ALLOWED_OPTIONS:                  # Hurl keys are case-sensitive: `Location` is no key
                 raise Refused("%s: the option %s is not allowed in [Options]; allowed: %s"
                               % (where, plain_text(key or line.strip(), 40), ", ".join(HURL_ALLOWED_OPTIONS)))
+            if key == "delay" and _delay_ms(option.group(2)) is None:
+                raise Refused("%s: the option delay is a whole number of milliseconds or one with a unit (ms, s, m, h), at most %d s, no {{reference}}: %s"
+                              % (where, HURL_MAX_DELAY_MS // 1000, plain_text(option.group(2).strip(), 40)))
         elif section == "captures" and _CAPTURE_BASE_RE.match(line):
             raise Refused("%s: a capture may not be named base_url" % where)
         elif section in ("basicauth", "cookies"):
@@ -314,6 +324,37 @@ def check_hurl(text: str) -> str:
     if not seen:
         raise Refused("the file holds no request")
     return "mutate" if mutate else "observe"
+
+
+def _delay_ms(value: str) -> Optional[int]:
+    """The milliseconds of a `[Options] delay` value (the text after the colon, a `#` comment allowed), or None when it is not a literal duration of at most
+    `HURL_MAX_DELAY_MS`: a number with an optional unit, as Hurl 8.1.0 reads it; a `{{reference}}`, a fraction or a sign is no duration here."""
+    found = _DELAY_RE.fullmatch(value.split("#", 1)[0].strip())
+    if found is None:
+        return None
+    milliseconds = int(found.group(1)) * _DELAY_UNIT_MS[found.group(2)]
+    return milliseconds if milliseconds <= HURL_MAX_DELAY_MS else None
+
+
+def hurl_delays_ms(text: str) -> List[int]:
+    """The `[Options] delay` values of an accepted Hurl file, in milliseconds, in file order. Call it on a text `check_hurl` passed: a line that is no
+    clean delay is skipped (the checker already refused it)."""
+    found: List[int] = []
+    section = None
+    for line in text.lstrip(chr(0xFEFF)).split("\n"):
+        line = line.rstrip("\r")
+        header = _SECTION_LINE_RE.fullmatch(line)
+        if header is not None:
+            section = header.group(1).lower()
+        elif _REQUEST_LINE_RE.fullmatch(line) or _RESPONSE_LINE_RE.fullmatch(line):
+            section = None
+        elif section == "options":
+            option = _OPTION_LINE_RE.fullmatch(line)
+            if option is not None and option.group(1) == "delay":
+                milliseconds = _delay_ms(option.group(2))
+                if milliseconds is not None:
+                    found.append(milliseconds)
+    return found
 
 
 def _check_hurl_url(rest: str, where: str) -> None:
@@ -421,12 +462,55 @@ def _aim(root: Path, args: argparse.Namespace, scope, action_class: str) -> Aim:
     return Aim(base, scanrun.Route("sandbox", "container:" + sandbox.forwarder_name(args.run), None), args.service, args.port)
 
 
+LOGIN_FAILURES_FILE = "login-failures.json"      # `runs/<run>/api/login-failures.json`: the last failed login of each role (a status and a words, no secret); a good login removes its role
+
+
+def _failed_login_hint(root: Optional[Path], run: Optional[str], role: str) -> str:
+    """` the last login of role R failed: <why>; fix that, then run api_cmd.py login ...` when the run's record holds a failed login for `role`, else empty."""
+    if root is None or run is None:
+        return ""
+    try:
+        record = read_bounded_json(paths.run_dir(Path(root), run) / "api" / LOGIN_FAILURES_FILE, 64 * 1024)
+    except (ValueError, OSError, RecursionError):
+        return ""
+    entry = record.get(role) if isinstance(record, dict) else None
+    reason = entry.get("error") if isinstance(entry, dict) else None
+    if not isinstance(reason, str) or not reason:
+        return ""
+    return "; the last login of role %s failed: %s (fix the login step: api_cmd.py login --run %s --role %s)" % (
+        role, plain_text(reason, 120), run, role)
+
+
+def _note_login(run_dir: Path, role: str, failure: Optional[Dict[str, object]]) -> None:
+    """Record (or, with None, clear) the last failed login of `role` in `api/login-failures.json`: a status and the one line `_login_role` printed. Names and numbers
+    only; a record that cannot be written is skipped (the login's own answer to the caller is unchanged)."""
+    path = run_dir / "api" / LOGIN_FAILURES_FILE
+    try:
+        try:
+            record = read_bounded_json(path, 64 * 1024)
+        except (ValueError, OSError, RecursionError):
+            record = {}
+        record = record if isinstance(record, dict) else {}
+        if failure is None:
+            if role not in record:
+                return
+            record.pop(role)
+        else:
+            record[role] = failure
+        os.makedirs(str(path.parent), mode=0o755, exist_ok=True)
+        write_json_atomic(path, record)
+    except OSError:
+        pass
+
+
 def _role_token(scope, name: str, environ: Mapping[str, str], root: Optional[Path] = None, run: Optional[str] = None) -> str:
-    """The token of the role `name` (`common.role_token`: the environment, then the run's store); Stop 2 names the role and the variable, never a value."""
+    """The token of the role `name` (`common.role_token`: the environment, then the run's store); Stop 2 names the role and the variable, never a value;
+    when the run's last login of that role failed, the message says so (`_failed_login_hint`)."""
     try:
         return role_token(scope, name, environ, root, run)
     except ValueError as exc:
-        raise Stop(2, plain_text(str(exc), 240))
+        hint = _failed_login_hint(root, run, name) if " is not set" in str(exc) else ""
+        raise Stop(2, plain_text(str(exc) + hint, 520))
 
 
 def _role_auth(scope, name: str, environ: Mapping[str, str], root: Path, run: str) -> str:
@@ -434,7 +518,8 @@ def _role_auth(scope, name: str, environ: Mapping[str, str], root: Path, run: st
     try:
         return common.auth_header_value(scope, name, environ, root, run)
     except ValueError as exc:
-        raise Stop(2, plain_text(str(exc), 240))
+        hint = _failed_login_hint(root, run, name) if " is not set" in str(exc) else ""
+        raise Stop(2, plain_text(str(exc) + hint, 520))
 
 
 def _per_minute(scope, base: str) -> int:
@@ -490,27 +575,35 @@ class _Run:
     guard argv for the whole mount list, so a dry run and a real run share one construction."""
 
     def __init__(self, root: Path, args: argparse.Namespace, tool: str, folder: Path, env: Dict[str, str],
-                 timeout: float, summary=None, reports: Sequence[str] = (), harvest=None, quiet: bool = False) -> None:
+                 timeout: float, summary=None, reports: Sequence[str] = (), harvest=None, quiet: bool = False,
+                 captured=None, result=None) -> None:
         self.root, self.args, self.tool, self.folder, self.env, self.timeout = root, args, tool, folder, env, timeout
         self.summary = summary          # called with the folder after the scrub: the keys it returns join the printed line
         self.reports = tuple(reports)   # globs of the files the tool writes when it ran: a non-zero exit with none of them is a failed run, not a result
         self.harvest = harvest          # called with (folder, the tool's exit code) BEFORE the scrub: it reads what a login answered; it keeps no secret outside the run's 0600 store
         self.quiet = quiet              # the caller prints its own result line (`login`), so the run's `{tool, out, exit}` line is not printed
+        self.captured = captured        # called with the folder before the scrub: the values the flow captured, which the scrub hides in the tool's own files too
+        self.result = result            # called with (folder, exit code, scrubbed log) after the scrub: the keys it returns join the printed line (`api_results.hurl_counts`, the error)
 
 
 def _launch(run: _Run, mounts: Sequence[Mount], private: Sequence[Tuple[bytes, str, str]], build,
             live: Optional["scanrun.Session"] = None) -> int:
     """Create the private files, run the guard command `build(all mounts)`, remove the files, print the result. `live` is the
-    session of the run's route: it learns the guard's exit code, so a runner that raised leaves the container to be removed."""
+    session of the run's route: it learns the guard's exit code, so a runner that raised leaves the container to be removed.
+    A runner that raises still gets its folder cleaned and scrubbed before the error goes on (`_clean_after_failure`)."""
     import contextlib
-    with contextlib.ExitStack() as stack:
-        private_mounts = []
-        for content, dst, suffix in private:
-            private_mounts.append(Mount(stack.enter_context(private_file(content, suffix=suffix)), dst, "ro"))
-        argv = build(list(mounts) + private_mounts)
-        code, out, err = RUNNER(argv, env=run.env, cwd=str(run.root), timeout=run.timeout)
-        if live is not None:
-            live.code = code
+    try:
+        with contextlib.ExitStack() as stack:
+            private_mounts = []
+            for content, dst, suffix in private:
+                private_mounts.append(Mount(stack.enter_context(private_file(content, suffix=suffix)), dst, "ro"))
+            argv = build(list(mounts) + private_mounts)
+            code, out, err = RUNNER(argv, env=run.env, cwd=str(run.root), timeout=run.timeout)
+            if live is not None:
+                live.code = code
+    except BaseException:
+        _clean_after_failure(run)
+        raise
     if code == 124:                       # the guard or the runner timed out: whatever container of this run still stands goes
         sandbox.remove_tool_containers(run.root, _run_of(run), RUNNER)
     if run.harvest is not None:
@@ -518,7 +611,10 @@ def _launch(run: _Run, mounts: Sequence[Mount], private: Sequence[Tuple[bytes, s
             run.harvest(run.folder, code)
         except Exception as exc:         # a harvest records its own failures; whatever escapes it must not stop the scrub below
             _warn("the result of the run could not be read (%s)" % type(exc).__name__)
-    with secrets_scrub.active(run.root):
+    with secrets_scrub.active(run.root), contextlib.ExitStack() as hiding:
+        # a value the flow captured (a token, a session id) is a secret of this run that no scope names: hidden like one
+        for value in _captured_values(run):
+            hiding.enter_context(secrets_scrub.hide(value))
         # what the target echoed (CATS and Hurl keep the token a 401 body repeats) is hidden in the tool's own files first
         cleaned = secrets_scrub.scrub_tree(run.folder, run.root)
         text = secrets_scrub.scrub("%s\n%s" % (out, err))
@@ -529,6 +625,11 @@ def _launch(run: _Run, mounts: Sequence[Mount], private: Sequence[Tuple[bytes, s
                 extra = run.summary(run.folder)
             except Exception as exc:       # a reader that fails must not lose the run log or the tool's exit code: no tally is claimed
                 _warn("the answer tally is unavailable (%s): the run's own files are intact" % type(exc).__name__)
+        if run.result is not None:
+            try:
+                extra = {**extra, **run.result(run.folder, code, text)}
+            except Exception as exc:
+                _warn("the result of the run could not be read (%s): the run's own files are intact" % type(exc).__name__)
     (run.folder / "run.log").write_bytes(text.encode("utf-8", "replace")[:MAX_LOG_BYTES])
     secrets_scrub.note_removed(run.root, _run_of(run), "api", run.tool, cleaned)
     if not run.quiet:
@@ -552,6 +653,106 @@ def _launch(run: _Run, mounts: Sequence[Mount], private: Sequence[Tuple[bytes, s
         _warn("%s failed (exit %d) and wrote no report: %s" % (run.tool, code, mask_text(_first_failing_line(secrets_scrub.scrub(text)))))
         return 4
     return 0
+
+
+def _clean_after_failure(run: _Run) -> None:
+    """A runner that raised may still have left the tool's files (a login's answer with its token, a flow's captures): run the harvest in its failed form
+    (it records no token and cuts a login's folder down to a status line), then scrub the folder like a finished run. Best effort and never raises: the
+    error that stopped the run is the one the caller sees."""
+    if run.harvest is not None:
+        try:
+            run.harvest(run.folder, -1)
+        except Exception:
+            pass
+    try:
+        with secrets_scrub.active(run.root), contextlib.ExitStack() as hiding:
+            for value in _captured_values(run):
+                hiding.enter_context(secrets_scrub.hide(value))
+            secrets_scrub.scrub_tree(run.folder, run.root)
+    except Exception:
+        _warn("%s stopped before its files could be cleaned of a secret value: delete %s before remote.py pull" % (run.tool, run.folder.name))
+
+
+_CAPTURE_SECRET_RE = re.compile(r"(?i)token|secret|passw|auth|session|jwt|cookie|credential|csrf|bearer|api.?key|sid")
+_JWT_SHAPE_RE = re.compile(r"(?=.{16})[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")      # three base64url parts, 16 characters at least: a version such as 10.20.30 is no token
+
+
+def _captured_values(run: _Run) -> List[str]:
+    if run.captured is None:
+        return []
+    try:
+        return list(run.captured(run.folder))
+    except Exception:
+        return []
+
+
+def _captured_secrets(folder: Path) -> List[str]:
+    """The values a Hurl flow kept that are credentials, from the folder's `report.json` (read with the bounds of the candidate reader): a capture whose
+    name says it is one (`_CAPTURE_SECRET_RE`) or whose value is shaped like a JWT, and every cookie value the run saw (the cookies of each response and
+    request, and the file's own jar). `secrets_scrub.hide` then hides them in the report and the stored bodies. A capture that is no credential
+    (`order_id`) stays readable: a candidate's route and an assert's evidence name it. An empty list when there is no report."""
+    import api_results
+    document = api_results._hurl_report(folder)
+    if document is None:
+        return []
+    found: List[str] = []
+
+    def add(value: object) -> None:
+        if isinstance(value, str) and value and value not in found:
+            found.append(value)
+
+    def cookies(items: object) -> None:
+        for cookie in items if isinstance(items, list) else []:
+            if isinstance(cookie, dict):
+                add(cookie.get("value"))
+
+    for result in document[:api_results.LIMITS["hurl_files"]]:
+        if not isinstance(result, dict):
+            continue
+        cookies(result.get("cookies"))
+        for entry in (result.get("entries") if isinstance(result.get("entries"), list) else [])[:api_results.LIMITS["hurl_entries"]]:
+            entry = entry if isinstance(entry, dict) else {}
+            for capture in (entry.get("captures") if isinstance(entry.get("captures"), list) else []):
+                if not isinstance(capture, dict) or not isinstance(capture.get("value"), str):
+                    continue
+                name = capture.get("name")
+                if (isinstance(name, str) and _CAPTURE_SECRET_RE.search(name)) or _JWT_SHAPE_RE.fullmatch(capture["value"]):
+                    add(capture["value"])
+            for call in (entry.get("calls") if isinstance(entry.get("calls"), list) else [])[:api_results.LIMITS["hurl_entries"]]:
+                call = call if isinstance(call, dict) else {}
+                for side in ("request", "response"):
+                    side_doc = call.get(side)
+                    cookies(side_doc.get("cookies") if isinstance(side_doc, dict) else None)
+    return found
+
+
+def _hurl_error(log: str) -> str:
+    """What a failed Hurl run printed that says why: the first line with an error word and the line after it (Hurl's `error: ...` and its `--> file:line:col`),
+    joined by a space, clipped to 300 characters and masked. The caller passes the scrubbed log."""
+    lines = [line.strip() for line in log.splitlines() if line.strip()]
+    if not lines:
+        return "the log is empty"
+    first = next((i for i, line in enumerate(lines) if _FAILING_LINE_RE.search(line)), 0)
+    return plain_text(mask_text(" ".join(lines[first:first + 2])), 290)         # plain_text adds a `...[cut]` marker: the whole stays within 300
+
+
+def _hurl_result(names: Sequence[str]):
+    """The `run.result` of a Hurl run: the counts of `api_results.hurl_counts`, and for a run that failed without a failed assert (exit 1, 2 or 3, or no
+    report) the `error` text, also on standard error as `hurl failed (exit N): ...`. A parse error (exit 2) leaves no `report.json`: a record of the failed
+    file(s) is written in its place (`api_results.record_hurl_failure`) and the line says `recorded`. The command's own exit stays 0."""
+    def result(folder: Path, code: int, text: str) -> Dict[str, object]:
+        import api_results
+        extra: Dict[str, object] = dict(api_results.hurl_counts(folder))
+        if code != 0 and code not in GUARD_CODES and code != scanrun.TOOL_RESERVED and not extra["asserts_failed"]:
+            error = _hurl_error(text)
+            extra["error"] = error
+            _warn("hurl failed (exit %d): %s" % (code, error))
+            if code == 2 and extra["files"] is None:
+                named = [n for n in names if re.search(r"/in/%s(?![\w.-])" % re.escape(n), text)]
+                if api_results.record_hurl_failure(folder, named or list(names), error):
+                    extra["recorded"] = "report.json"
+        return extra
+    return result
 
 
 _FAILING_LINE_RE = re.compile(r"error|fatal|exception|cannot|can't|unable|illegal|not support|unsupported|failed|denied|no such", re.IGNORECASE)
@@ -845,6 +1046,36 @@ def on_sandbox(root: Path, run_id: str, host: str, port: int) -> bool:
         and port in {h for ports in _host_ports(env_state).values() for h in ports.values()}
 
 
+_EVENT_STREAM_RE = re.compile(r"text/event-stream", re.IGNORECASE)
+
+
+def _has_max_time_option(text: str) -> bool:
+    """Whether some `[Options]` section of the Hurl file sets `max-time`."""
+    section = None
+    for line in text.split("\n"):
+        line = line.rstrip("\r")
+        header = _SECTION_LINE_RE.fullmatch(line)
+        if header is not None:
+            section = header.group(1).lower()
+        elif _REQUEST_LINE_RE.fullmatch(line) or _RESPONSE_LINE_RE.fullmatch(line):
+            section = None
+        elif section == "options":
+            option = _OPTION_LINE_RE.fullmatch(line)
+            if option is not None and option.group(1) == "max-time":
+                return True
+    return False
+
+
+def _max_time(value: str) -> int:
+    try:
+        seconds = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("--max-time is a whole number of seconds, 1 to 600")
+    if not 1 <= seconds <= 600:
+        raise argparse.ArgumentTypeError("--max-time is a whole number of seconds, 1 to 600")
+    return seconds
+
+
 def cmd_hurl(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     run_dir = _need_run(root, args.run)
     lock = cmdkit.lock_or_stop()
@@ -866,6 +1097,8 @@ def cmd_hurl(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
         except Refused as exc:
             raise Stop(4, "%s is refused: %s" % (name, exc))
         cls = "mutate" if kind == "mutate" else cls
+        if getattr(args, "max_time", None) is None and _EVENT_STREAM_RE.search(text) and not _has_max_time_option(text):
+            _warn("%s: this flow opens an event stream: add [Options] max-time or pass --max-time, or the run waits for the tool timeout" % name)
         files.append((path, name, data))
     return _hurl_core(args, root, environ, run_dir, lock, files, cls, token_role=args.role)
 
@@ -885,6 +1118,11 @@ def _hurl_core(args: argparse.Namespace, root: Path, environ: Mapping[str, str],
     proxy_arguments = aim.proxy_arguments(HURL_TOOL)
     token = _role_token(scope, token_role, environ, root, args.run) if token_role else None
     delay_ms = -(-60000 // _per_minute(scope, base))               # Hurl waits this long before each request
+    for _path, name, data in files:                                # a file's own `[Options] delay` overrides the command's: it may only slow the run down
+        for own in hurl_delays_ms(data.decode("utf-8", "replace")):
+            if own < delay_ms:
+                raise Stop(4, "%s sets [Options] delay %d ms, below the %d ms the scope's pace needs between requests: a file may only slow itself down "
+                           "(raise the delay or the target's rate in scope.yml)" % (name, own, delay_ms))
     dry = args.dry_run
     n, folder = _out_dir(run_dir, folder_tool, create=not dry)
     inputs = folder / "in"
@@ -897,6 +1135,8 @@ def _hurl_core(args: argparse.Namespace, root: Path, environ: Mapping[str, str],
     private: List[Tuple[bytes, str, str]] = []
     arguments = ["--test", "--jobs", "1", "--variable", "base_url=" + base, "--delay", str(delay_ms),
                  "--report-json", OUT_DIR]
+    if getattr(args, "max_time", None) is not None:
+        arguments += ["--max-time", str(args.max_time)]
     lines = (["token=%s" % token] if token is not None else []) + list(secret_lines)
     if lines:
         private.append((("\n".join(lines) + "\n").encode("utf-8"), CONFIG_DIR + "/secrets.env", ".env"))
@@ -917,7 +1157,9 @@ def _hurl_core(args: argparse.Namespace, root: Path, environ: Mapping[str, str],
         _write_invocation(folder, folder_tool, **aim.names, spec=[name for _p, name, _d in files],
                           paths=[_relative(root, path) if path is not None else name for path, name, _d in files],
                           role=invocation_role if invocation_role is not None else token_role, peers=[], cls=cls)
-    return _dispatch(_Run(root, args, HURL_TOOL, folder, _guard_env(environ), HURL_TIMEOUT, harvest=harvest, quiet=quiet), mounts,
+    return _dispatch(_Run(root, args, HURL_TOOL, folder, _guard_env(environ), HURL_TIMEOUT, harvest=harvest, quiet=quiet,
+                          captured=None if quiet else _captured_secrets,
+                          result=None if quiet else _hurl_result([name for _p, name, _d in files])), mounts,
                      private, build, aim.route, lock)
 
 
@@ -944,7 +1186,8 @@ def _login_fields(scope, role: str, fields: Sequence[str], environ: Mapping[str,
             raise Stop(2, "role %s has no %s key with a ${VAR} reference in scope.yml" % (role, field))
         value = environ.get(found.group(1), "")
         if not value:
-            raise Stop(2, "role %s: the environment variable %s is not set" % (role, found.group(1)))
+            raise Stop(2, "role %s: the environment variable %s is not set (on a leased machine it comes from secrets.env: "
+                       "run the command through `remote.py exec --with-secrets`)" % (role, found.group(1)))
         body[field] = value
     return json.dumps(body, separators=(",", ":"))
 
@@ -1043,11 +1286,17 @@ def _login_role(args: argparse.Namespace, root: Path, environ: Mapping[str, str]
             result["error"] = "the app answered HTTP %d" % status
             return
         try:
-            token = _token_at(json.loads(text), args.token_field)
+            document = json.loads(text)
+            token = _token_at(document, args.token_field)
         except (ValueError, RecursionError):
-            token = None
+            document, token = None, None
         if not isinstance(token, str):
-            result["error"] = "the app's answer (HTTP %d) holds no string at %s" % (status, args.token_field)
+            if isinstance(document, dict):                         # the keys help to find the field; no value is ever printed
+                keys = ", ".join(plain_text(key, 30) for key in list(document)[:10])
+                shape = " (top-level keys: %s)" % keys if keys else " (the answer is an empty object)"
+            else:
+                shape = " (the answer is not a JSON object)"
+            result["error"] = "the app's answer (HTTP %d) holds no string at %s%s" % (status, args.token_field, shape)
             return
         problem = common.token_problem(token)
         if problem is not None:
@@ -1066,9 +1315,14 @@ def _login_role(args: argparse.Namespace, root: Path, environ: Mapping[str, str]
     if args.dry_run:
         return code
     if "uncleaned" in result:
+        failed = ("; the login itself also failed: %s" % result["error"]) if "error" in result else ""
         stored = ("; the token and the recipe of this login are already stored (the exit code does not mean the login failed)" if "role" in result else "")
         raise Stop(4, "the login of role %s left the app's answer in %s and could not remove it: delete that folder before remote.py pull "
-                   "(it holds response headers or a stored body, which pull would copy)%s" % (role, plain_text(str(result["uncleaned"]), 300), stored))
+                   "(it holds response headers or a stored body, which pull would copy)%s%s" % (role, plain_text(str(result["uncleaned"]), 300), stored, failed))
+    if "error" in result and "role" not in result:
+        _note_login(run_dir, role, {"status": result.get("status"), "error": result["error"]})
+    elif "role" in result:
+        _note_login(run_dir, role, None)
     if code != 0:
         return code
     if "error" in result or "role" not in result:
@@ -1224,6 +1478,7 @@ def build_parser() -> argparse.ArgumentParser:
                    "sandbox, or a host the guard allows (reached through the egress proxy)")
     p.add_argument("--file", required=True, action="append", metavar="FILE", help="a Hurl file; repeat for several")
     p.add_argument("--role", help="a role of scope.yml: its token is {{token}} in the files")
+    p.add_argument("--max-time", type=_max_time, metavar="SECONDS", help="Hurl's own limit on one request, 1 to 600 (the way to end a flow that opens an event stream)")
     p.add_argument("--flow", metavar="FLOW", help="the flow whose human approval lets a production target run (`qa_guard.py approve grant --flow`); without a granted one a production run stays refused")
     p.add_argument("--dry-run", action="store_true", help="print the guard command as JSON and create nothing")
 

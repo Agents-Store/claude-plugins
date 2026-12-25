@@ -1127,12 +1127,12 @@ def _drop_stored_bodies(folder: Path) -> Tuple[int, List[str]]:
     left = ["store"] if store.is_symlink() else []
     for name in sorted(names):
         target = folder / name
-        try:
-            if name != "report.json" and _beside_inside(folder, target) and (target.is_symlink() or target.is_file()):    # a link is removed itself
-                target.unlink()
+        if name != "report.json" and _beside_inside(folder, target):
+            try:
+                target.unlink()                                      # no look first: a file that vanishes between a look and the removal is still gone (a link goes itself, a folder stays and is reported below)
                 removed += 1
-        except OSError:
-            pass
+            except OSError:
+                pass
         if name != "report.json" and _beside_inside(folder, target) and _still_there(target):
             left.append(name)
     try:

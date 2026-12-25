@@ -350,9 +350,11 @@ def role_token(scope: object, name: str, environ: Mapping[str, str], root: Optio
             value = ""
         if not value:
             raise ValueError("role %s: the environment variable %s is not set and no login of this run stored a token for it "
-                             "(api_cmd.py login --run %s --role %s)" % (name, var, run, name))
+                             "(api_cmd.py login --run %s --role %s; on a leased machine the variable comes from secrets.env: run the command "
+                             "through `remote.py exec --with-secrets`)" % (name, var, run, name))
     if not value:
-        raise ValueError("role %s: the environment variable %s is not set" % (name, var))
+        raise ValueError("role %s: the environment variable %s is not set (on a leased machine it comes from secrets.env: "
+                         "run the command through `remote.py exec --with-secrets`)" % (name, var))
     if any(c in value for c in "\r\n\x00"):
         raise ValueError("role %s: %s holds a line break, which no header or file can carry" % (name, var))
     return value
