@@ -628,6 +628,31 @@ class SchemaFill(ProbeBase):
         self.assertEqual([name for name, _why in mcp_probe.unfillable(odd)], ["p", "q"])                       # a default that matches its pattern is a value; a bare pattern or a format is not
         self.assertEqual(mcp_probe.base_arguments(odd)["r"], "xy")
 
+    def test_a_null_default_and_an_anyof_with_null_give_the_control_a_plain_value(self):
+        def tool(spec, required=()):
+            return {"name": "fetch", "inputSchema": {"type": "object", "properties": {"url": spec}, "required": list(required)}}
+        control = mcp_probe.Payload("control", "x")
+        for spec in ({"anyOf": [{"type": "string"}, {"type": "null"}], "default": None}, {"type": ["string", "null"], "default": None}, {"oneOf": [{"type": "null"}, {"type": "string"}], "default": None},
+                     {"anyOf": [{"type": "null"}, {"anyOf": [{"type": "null"}, {"type": "string", "minLength": 3}]}], "default": None}, {"type": "string", "const": None}):
+            want = "xxx" if "minLength" in json.dumps(spec) else "x"
+            self.assertEqual(mcp_probe.arguments_for(tool(spec), "url", control)["url"], want, spec)
+        # a schema whose only type is null still gives null, and so does one that says so by `default`
+        for spec in ({"type": "null", "default": None}, {"type": "null"}, {"type": ["null"], "default": None}):
+            self.assertIsNone(mcp_probe.arguments_for(tool(spec), "url", control)["url"], spec)
+        # a default that is a value, and a required parameter, are as they were
+        self.assertEqual(mcp_probe.arguments_for(tool({"type": ["string", "null"], "default": "given"}), "url", control)["url"], "given")
+        self.assertEqual(mcp_probe.base_arguments(tool({"type": "string", "default": None}, required=["url"])), {"url": None})
+        self.assertEqual(mcp_probe.base_arguments(tool({"type": "string"}, required=["url"])), {"url": "x"})
+        # the ssrf control call the Inspector records holds `x`, never null
+        listing = {"result": {"tools": [tool({"anyOf": [{"type": "string"}, {"type": "null"}], "default": None})]}}
+        self.fake.replies["tools/list"] = [inspector_reply(listing)]
+        self.assertEqual(self.main("inventory", "--run", RUN), 0, self.err.getvalue())
+        self.fake.calls.clear()
+        self.fake.tool_calls.clear()
+        self.fake.handler = lambda name, arguments: text_reply("refused", error=True, code=5)
+        self.probe("run", "--run", RUN, "--class", "ssrf", "--tool", "fetch", "--param", "url")
+        self.assertEqual(self.fake.tool_calls[0], ("fetch", {"url": "x"}))
+
     def test_ssrf_probe_is_not_run_when_every_url_is_refused_by_scheme(self):
         self.use_schema_tools()
         self.fake.handler = lambda tool, arguments: text_reply("Invalid url: only https URLs on a public host are fetched (scheme not allowed)", error=True, code=5)
@@ -1066,6 +1091,25 @@ class SsrfOnAnHttpTarget(ProbeBase):
         self.assertEqual(self.run_ssrf(), 4)
         self.assertIn(DEFAULT, self.err.getvalue())
         self.assertEqual((self.fake.started, self.fake.tool_calls, self.fake.connected), ([], [], []))
+
+    def test_ssrf_on_an_http_target_whose_calls_are_all_refused_by_the_guard_names_the_canary_host_target(self):
+        refuse = (125, "", '{"verdict": "deny", "reason": "argv-out-of-scope"}')
+        self.fake.handler = lambda tool, arguments: refuse if arguments.get("url") != "x" else text_reply("fine")             # the control is a plain value; every URL of the probe names the canary
+        self.assertEqual(self.run_ssrf(), 4, self.err.getvalue())
+        summary = json.loads(self.out.getvalue().splitlines()[-1])
+        self.assertEqual(summary["status"], "not_run")
+        reason = summary["parameters"]["url"]["reason"]
+        self.assertIn("deep-qa-canary", reason)
+        self.assertIn("the guard refused the probe calls", reason)
+        self.assertIn("nothing was tested", reason)
+        self.assertNotIn("no probe call was answered", reason)
+        self.assertEqual(len(summary["refused_by_the_guard"]), 5)                      # the printed list is unchanged: every labelled call
+        self.assertEqual(self.candidates(), [])
+        self.assertEqual(self.fake.removed, ["abc123abc123"])                          # the listener was removed as for any other run
+        # a run in which some call was answered is not this message
+        self.fake.handler = lambda tool, arguments: refuse if "canary-name" in json.dumps(arguments) else text_reply("fine")
+        self.assertEqual(self.run_ssrf(), 0, self.err.getvalue())
+        self.assertNotEqual(json.loads(self.out.getvalue().splitlines()[-1])["status"], "not_run")
 
     def test_a_stopped_sandbox_stops_the_run(self):
         env = json.loads((self.run_dir / "env.json").read_text())

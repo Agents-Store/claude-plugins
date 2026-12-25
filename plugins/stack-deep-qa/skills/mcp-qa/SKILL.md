@@ -37,7 +37,8 @@ The Inspector, the conformance suite and the bridge run on the pinned `node`, a 
 
 - **The scope names the server.** An `mcp` target (`mcp:<name>`) lists the classes the run uses and how the server starts: `run` with `service` or `binary` for stdio, `transport: http` with
   `service`, `port` and `path` for a server that is already served. The scope also needs a **loopback `host` target**: the commands name the loopback address of the target's own namespace, and a scope with only
-  the `mcp` target refuses them with `argv-out-of-scope`. Never write `scope.yml` yourself; ask the human ([scope-format](../qa-guard/references/scope-format.md)).
+  the `mcp` target refuses them with `argv-out-of-scope`. An `http` target needs a **second `host` target for the name `deep-qa-canary`** (`env: local`, classes `observe` and `active-scan`; the last entry of the example below) for the `ssrf` probe: its URLs
+  name that alias, so without the target the guard refuses every call and the probe ends `not_run` with that reason ([scope-format](../qa-guard/references/scope-format.md), "Covering the SSRF canary of an http MCP target"). Never write `scope.yml` yourself; ask the human ([scope-format](../qa-guard/references/scope-format.md)).
 
 ```yaml
 version: 1
@@ -55,6 +56,11 @@ targets:
     match: 127.0.0.1
     env: local
     classes: [observe, mutate, active-scan]
+  - id: canary                 # an http target only: the ssrf probe's listener
+    kind: host
+    match: deep-qa-canary
+    env: local
+    classes: [observe, active-scan]
 ```
 
 - **The guard sees every action.** `qa_guard.py run --target mcp:<name> --surface mcp --class <class>` wraps each call; the Inspector's `initialize` and list methods are `observe`, `tools/call` is `mutate`,

@@ -358,10 +358,22 @@ def _number_of(spec: Mapping[str, Any], key: str) -> Optional[float]:
     return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
 
-def minimal_value(spec: Mapping[str, Any], depth: int = 0) -> Any:
+def _only_null(spec: Any) -> bool:
+    """Whether a schema admits null and nothing else: `type: null`, a list of types that are all `null`, or a `const` that is null."""
+    if not isinstance(spec, Mapping):
+        return False
+    kind = spec.get("type")
+    if kind == "null" or (isinstance(kind, list) and kind and all(k == "null" for k in kind)):
+        return True
+    return "const" in spec and spec["const"] is None and "type" not in spec
+
+
+def minimal_value(spec: Mapping[str, Any], depth: int = 0, optional: bool = False) -> Any:
     """The smallest valid value of one parameter's schema, from what the schema itself says: its `default`, `const`, first `enum` value, the type's plain value made as long (`minLength`), as large
     (`minimum`, `exclusiveMinimum`) or as full (`minItems`, the `required` properties of an object) as the schema asks. Unfillable for what that does not decide: a `pattern` the value does not
-    match, a `format`, a schema nested deeper than `MAX_FILL_DEPTH`."""
+    match, a `format`, a schema nested deeper than `MAX_FILL_DEPTH`. The first non-null branch of an `anyOf` or `oneOf` (itself read the same way) gives the value of a schema with no `type`.
+    For an `optional` parameter (the control and the probes set it, the tool does not need it) a `default` or `const` that is null is skipped unless null is the schema's only type: a tool's own validation turns
+    a null for a string away, and a control that is turned away says nothing. A required parameter keeps what its schema's default says."""
     if not isinstance(spec, Mapping) or depth > MAX_FILL_DEPTH:
         raise Unfillable("a schema nested too deep")
     pattern = spec.get("pattern") if isinstance(spec.get("pattern"), str) else None
@@ -375,18 +387,26 @@ def minimal_value(spec: Mapping[str, Any], depth: int = 0) -> Any:
                 raise Unfillable("a pattern")
         return value
     for key in ("default", "const"):
-        if key in spec:
+        if key in spec and not (optional and spec[key] is None and not _only_null(spec)):
             return checked(spec[key])
     if isinstance(spec.get("enum"), list) and spec["enum"]:
         return checked(spec["enum"][0])
+    if "type" not in spec:
+        for key in ("anyOf", "oneOf"):
+            branches = spec.get(key)
+            first = next((b for b in branches if isinstance(b, Mapping) and not _only_null(b)), None) if isinstance(branches, list) else None
+            if first is not None:
+                return minimal_value(first, depth + 1, optional)
     if pattern is not None:
         return checked("x")                                    # a pattern with no default or enum: only the plain value is tried, and it must match
     if isinstance(spec.get("format"), str):
         raise Unfillable("format %s" % plain_text(spec["format"], 30))
     kind = spec.get("type")
     if isinstance(kind, list):
-        kind = next((k for k in kind if k != "null"), None)
+        kind = next((k for k in kind if k != "null"), "null" if kind else None)
     kind = kind if isinstance(kind, str) else "string"
+    if kind == "null":
+        return None
     if kind == "string":
         length = _number_of(spec, "minLength")
         return "x" * max(1, int(length) if length is not None and length <= 1000 else 1)
@@ -459,7 +479,7 @@ def arguments_for(tool: Mapping[str, Any], param: Optional[str], payload: Payloa
             args.pop(param, None)
         elif payload.label == "control" and payload.value == "x":
             try:
-                args[param] = minimal_value(_props(tool).get(param, {}))
+                args[param] = minimal_value(_props(tool).get(param, {}), optional=param not in _required(tool))
             except Unfillable:
                 args[param] = payload.value
         else:
@@ -548,6 +568,8 @@ _VALIDATION = re.compile(r"validation|invalid (?:param|argument|input|value|requ
 _URL_TEXT = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://\S*")
 _IP_TEXT = re.compile(r"\[?[0-9a-fA-F:]*:[0-9a-fA-F:.]*\]?|\b\d{1,3}(?:\.\d{1,3}){3}\b")
 SCHEME_REFUSED = "the tool refuses the probe's scheme; private addresses were not tried"
+CANARY_REFUSED = ("the guard refused the probe calls: the scope needs a local host target for the name `deep-qa-canary` (qa-guard scope-format, Covering the SSRF canary); "
+                  "nothing was tested")
 
 
 def _refusal_key(call: "mcp_cmd.Call", c: Canary) -> str:
@@ -619,6 +641,8 @@ def evaluate(kind: str, c: Canary, results: Mapping[str, Result], *, marker_pres
         if not listening:
             return Verdict("not_run", reason="the canary listener did not report that it was listening")
         by_label = {label: result for label, result in results.items() if label != "control"}
+        if not answered and any(r.refused for r in probes):
+            return Verdict("not_run", reason=CANARY_REFUSED)
         for seen in hits_seen:
             path = seen.get("path") if isinstance(seen.get("path"), str) else seen.get("first")
             found = _HIT_PATH_RE.fullmatch(path) if isinstance(path, str) else None

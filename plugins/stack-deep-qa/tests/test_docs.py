@@ -2185,6 +2185,16 @@ class SecurityImportLane(unittest.TestCase):
             self.assertIn(needle, self.text, needle)
 
 
+class LaneMcpDocs(unittest.TestCase):                                         # plan 6, fix lane mcp: sentences a later edit must not drop
+    SKILL = PLUGIN / "skills/mcp-qa"
+
+    def test_the_scope_bullet_names_the_canary_host_target_for_an_http_target(self):
+        text = flat(self.SKILL / "SKILL.md")
+        for needle in ("**second `host` target for the name `deep-qa-canary`**", "`env: local`, classes `observe` and `active-scan`", "Covering the SSRF canary of an http MCP target", "**loopback `host` target**"):
+            self.assertIn(needle, text)
+        self.assertIn("match: deep-qa-canary", (self.SKILL / "SKILL.md").read_text(encoding="utf-8"))
+
+
 if __name__ == "__main__":
     unittest.main()
 
