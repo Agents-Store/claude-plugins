@@ -1421,7 +1421,9 @@ class Commands(Base):
         # no manifest of the family at all is said too, and a folder whose manifest is a link is not read
         (source / "go.mod").unlink()
         self.assertEqual(self.run_flags(source, "cobra")[1]["warnings"], ["--framework cobra: no go.mod in the source, so github.com/spf13/cobra cannot be checked"])
+        (source / "elsewhere.txt").write_text("module example.test/shopctl\n\ngo 1.22\n")                                  # the link points at a file that exists (a dangling link proves nothing about the rule)
         (source / "go.mod").symlink_to("elsewhere.txt")
+        self.assertTrue((source / "go.mod").resolve().is_file())
         self.assertIn("go.mod", self.run_flags(source, "cobra")[1]["warnings"][0])
         # a link to a real file that does hold the dependency: the file is there, and still it is not read through the link (T4 minor)
         (source / "go.mod").unlink()
