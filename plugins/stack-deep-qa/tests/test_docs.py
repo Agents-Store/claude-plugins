@@ -1853,6 +1853,15 @@ class PilotGapDocs(unittest.TestCase):                                         #
         parsed = sandbox.build_parser().parse_args(["up", "--run", "r1", "--pin", "router:8080=38080"])
         self.assertEqual(parsed.pin, ["router:8080=38080"])
 
+    def test_pilots_md_has_the_several_repositories_recipe(self):               # R6
+        text = self.text("deep-qa/references/pilots.md")
+        for needle in ("A project made of several repositories", "`git -C REPO archive HEAD`", "`../../NAME`", "`git init`",
+                       "list every origin and backend of the parts in the one scope", "a recipe built from documented features, not a mode",
+                       "the parts' own histories"):
+            self.assertIn(needle, text)
+        self.assertLess(text.index("## The tools"), text.index("A project made of several repositories"))
+        self.assertLess(text.index("A project made of several repositories"), text.index("## The release gates of the plan"))
+
     def test_remote_md_warns_of_numbered_copies_and_says_who_runs_the_hop(self):  # R10
         text = self.text("deep-qa/references/remote.md")
         for needle in ("**Each copy is a whole copy.**", "Nobody types `authorize-hop`", "never a copy that holds `incomplete.json` until its cause is read"):

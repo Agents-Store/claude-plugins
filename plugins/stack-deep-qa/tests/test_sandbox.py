@@ -1363,6 +1363,21 @@ class Sandbox(unittest.TestCase):
         (self.root / "ctx/Dockerfile2").symlink_to(host / "host.env")
         self.assertTrue(self.refusals({"build": {"context": str(self.root / "ctx"), "dockerfile": "Dockerfile2"}}))
 
+    def test_the_several_repositories_recipe_builds_from_folders_next_to_the_state_folder(self):   # docs R6: pilots.md writes build contexts `../../NAME` in `.deep-qa/env/compose.yml`
+        """`compose config` turns a relative context into an absolute path, resolved from the folder of the Compose file: `../../backend` of `ASSEMBLY/.deep-qa/env/compose.yml` is `ASSEMBLY/backend`."""
+        (self.root / ".deep-qa" / "env").mkdir(parents=True, exist_ok=True)
+        for name in ("backend", "bot"):
+            (self.root / name).mkdir()
+            (self.root / name / "Dockerfile").write_text("FROM scratch\n")
+        env_folder = self.root / ".deep-qa" / "env"
+        for name in ("backend", "bot"):
+            context = os.path.normpath(os.path.join(str(env_folder), "..", "..", name))
+            self.assertEqual(context, str(self.root / name))
+            self.assertEqual(self.refusals({"build": {"context": context, "dockerfile": "Dockerfile"}}), [], name)
+        elsewhere = os.path.normpath(os.path.join(str(env_folder), "..", "..", "..", "elsewhere"))
+        problems = self.refusals({"build": {"context": elsewhere}})
+        self.assertTrue(any("build context" in problem and "outside the project" in problem for problem in problems), problems)
+
     def test_the_top_level_keys_of_the_configuration_are_an_allow_list(self):             # residual round 3, FR-6
         for key in ("models", "provider", "include", "version", "not_a_key"):
             problems = self.refusals(**{key: {"a": 1}})

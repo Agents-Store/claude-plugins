@@ -51,6 +51,18 @@ The values of `pilot.env` are generated or demo values. The lease keeps them in 
 - **`calibrate`** writes `calibration.json` in the run folder (`--dir` names a pulled one): per target the actions per second (from the `action.start` times, whole seconds), the `backoff` entries as the 429 count (the agent reported them), the `duration_s` of its actions per stage (a stage is a surface), and the budget of the run state. HTTP requests per second are not in the ledger and are not reported.
 - **`compare`** reads the Markdown files below the baseline folder (headings and list items, nothing else: the folder is the owner's known-issue notes, never a findings file) and the run's findings; its output has a `baseline` object with the number of items read and the count per file, so a baseline that read as nothing is visible (it also warns on stderr). An item matches a finding by the URL path, or by at least two shared lower-case words of four letters or more in the item and the finding's title and route. It lists the findings that match no item (new), those that match one (known) and the items that no finding matches (missed). It writes `compare.json` at the top of the run folder of its findings (a run of the project, or a pulled one below `.deep-qa/remote/`) and nowhere else (there is no `--out`; findings outside a run folder are refused), and prints counts and item titles, never a baseline's text beyond one title per item.
 
+## A project made of several repositories
+
+The plugin treats one folder as the project: `push` sends `git archive HEAD` of that folder, a build context that leaves the folder or holds `.deep-qa/` is refused, and the history of a nested repository is not sent. A product made of several repositories (a backend, bots, a storefront, an admin app) is therefore tested as one assembled folder. This is a recipe built from documented features, not a mode:
+
+1. Make one assembly folder with `git init` outside every repository (`ASSEMBLY` below).
+2. For each repository put its tracked files of the default branch in a folder of its own: make `ASSEMBLY/NAME`, then run `git -C REPO archive HEAD` and unpack its output with `tar -x -C ASSEMBLY/NAME` (a pipe between the two). The archive holds no `.env*` file and no history.
+3. Write `ASSEMBLY/.deep-qa/env/compose.yml`: the services of every repository, with build contexts of the form `../../NAME` (Compose reads a relative context from the folder of the Compose file, so this is `ASSEMBLY/NAME`; the sandbox sees it as a folder inside the project and outside the state folder).
+4. Commit the assembly, draft the scope for it (`qa_guard.py scope draft`) and list every origin and backend of the parts in the one scope.
+5. Treat the assembly as `$PILOT` in the commands above.
+
+Not covered: the parts' own histories (the assembly has one commit of its own), and a part that needs another part's secrets at build time (give the value at run time through `pilot_env.py` and `secrets --env-file`, never at build time).
+
 ## The release gates of the plan
 
 The plugin enters the catalogue only when all of these hold (spec section 12):
