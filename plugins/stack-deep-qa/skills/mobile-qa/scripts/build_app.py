@@ -578,6 +578,8 @@ BUILD_VAR_NAME = re.compile(r"EXPO_PUBLIC_[A-Z0-9_]{1,60}")
 BUILD_VAR_SECRET_WORDS = ("SECRET", "TOKEN", "PASSWORD", "PRIVATE", "KEY")
 BUILD_VAR_VALUE = re.compile(r"[A-Za-z0-9:/._?=&%@+,;~-]{1,300}")
 _URL_START = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
+# A special scheme (the ones a WHATWG URL parser gives a host) with no `//`: `https:evil.example.test` and `https:/evil.example.test` are `https://evil.example.test/` to `new URL` and `fetch`.
+_SLASHLESS_URL = re.compile(r"(?P<scheme>https?|wss?|ftp):(?!//)/?(?P<rest>[A-Za-z0-9].*)", re.IGNORECASE | re.DOTALL)
 # A value without a scheme that still names a host: `//host/path`, `host:port` and a dotted name or an IPv4 address (optionally with a port and a path). The same backend rule applies to it.
 _HOST_PORT = r"(?P<host>[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\.?)(?::(?P<port>[0-9]{1,5}))?"
 _HOST_FORM = re.compile(_HOST_PORT + r"(?:[/?].*)?")
@@ -717,6 +719,17 @@ def _one_host(piece: str) -> Optional[Tuple[str, Optional[int]]]:
     return host.lower(), (int(port) if port else None)
 
 
+def url_form(value: str) -> Optional[str]:
+    """The URL a build-variable value is read as: the value itself when it starts with `scheme://`, and `scheme://rest` for a special scheme (`http`, `https`, `ws`, `wss`, `ftp`) written with one slash or none
+    (`https:evil.example.test`, `HTTPS:/evil.example.test`), which a WHATWG URL parser resolves to the same host; None for any other value. A `scheme:` followed by digits only (`http:8080`) names no host and is no URL."""
+    if _URL_START.match(value):
+        return value
+    found = _SLASHLESS_URL.fullmatch(value)
+    if found is None or re.fullmatch(r"[0-9]+(?:[/?].*)?", found.group("rest"), re.DOTALL):
+        return None
+    return "%s://%s" % (found.group("scheme"), found.group("rest"))
+
+
 def hosts_in_value(value: str) -> List[Tuple[str, Optional[int]]]:
     """Every `(host, port)` that a build-variable value without a scheme names; the list is empty when the value reads as no host. A value that starts with `//` names the host of its whole authority (the text
     up to the first `/` or `?`): a list in it (`,`, `;` or `&`) holds one host per piece, a host that is missing or malformed is `("", None)` (nothing can match it), a login (`@`) is a ValueError (the caller stops 2, as it does for a URL),
@@ -768,21 +781,23 @@ def parse_build_vars(items: Optional[Sequence[str]], root: Path, app: str) -> Tu
             raise Stop(2, "--build-var %s: the value holds a second URL (a `://` after its scheme, or one in a value that does not start with a scheme): one variable names one origin, and only that one is checked against the scope's backends" % name)
         found[name] = value
     hosts_of: Dict[str, List[Tuple[str, Optional[int]]]] = {}
+    urls = {name: url_form(value) for name, value in found.items()}
     for name, value in found.items():
         try:
-            hosts_of[name] = [] if _URL_START.match(value) else hosts_in_value(value)
+            hosts_of[name] = [] if urls[name] else hosts_in_value(value)
         except ValueError as error:
             raise Stop(2, "--build-var %s: %s" % (name, error))
-    if any(_URL_START.match(value) or hosts_of[name] for name, value in found.items()):
+    if any(urls[name] or hosts_of[name] for name in found):
         import traffic_cmd                                                             # not at the top: traffic_cmd imports maestro_cmd, which imports this module
         backends = {_backend_key(parsed) for parsed, _text in traffic_cmd.backend_origins(cmdkit.need_scope(root), app)}
         for name, value in found.items():
-            if _URL_START.match(value) is None:
+            url = urls[name]
+            if url is None:
                 if any(not any(host == named[0] and (named[1] is None or named[1] == port) for _scheme, host, port in backends) for named in hosts_of[name]):
                     raise Stop(4, "--build-var %s: the variable points outside the scope's backends: the app would talk to a host this run may not touch (a value that reads as a host, host:port or //host/path must name a host of the `backends` of the app target)" % name)
                 continue
-            parsed = origins.parse_origin(value)
-            if parsed is not None and urlsplit(value).username is not None:
+            parsed = origins.parse_origin(url)
+            if parsed is not None and urlsplit(url).username is not None:
                 raise Stop(2, "--build-var %s: the URL holds credentials: a build variable ends in the bundle that every user of the app receives" % name)
             if parsed is None or _backend_key(parsed) not in backends:
                 raise Stop(4, "--build-var %s: the variable points outside the scope's backends: the app would talk to a host this run may not touch (the origin must be one of the `backends` of the app target)" % name)

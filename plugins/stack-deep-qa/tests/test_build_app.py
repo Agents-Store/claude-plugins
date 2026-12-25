@@ -1975,6 +1975,27 @@ class BuildVariables(Base):
             self.build("--build-var", "EXPO_PUBLIC_API_HOST=" + value)
             self.assertEqual(self.result()["build_vars"], ["EXPO_PUBLIC_API_HOST"])
 
+    def test_a_scheme_without_slashes_is_read_as_the_url_a_url_parser_makes_of_it(self):                  # re-review: `https:evil.example.test` is `https://evil.example.test/` to `new URL` and `fetch`
+        text = "points outside the scope's backends: the app would talk to a host this run may not touch"
+        for value in ("https:evil.example.test", "https:/evil.example.test", "HTTPS:evil.example.test", "http:evil.example.test/api", "wss:evil.example.test", "Https:/evil.example.test:8443/x",
+                      "http:127.0.0.1:8000", "http:/127.0.0.1:8000", "https:127.0.0.1:8080", "ftp:evil.example.test"):
+            err = self.refused("EXPO_PUBLIC_API_URL=" + value, code=4, text=text)
+            self.assertIn("EXPO_PUBLIC_API_URL", err)
+            self.assertNotIn("evil.example.test", err)
+        self.refused("EXPO_PUBLIC_API_URL=https:jane@evil.example.test", code=2, text="credentials")          # a login is read as it is in a `://` URL
+        for value in ("http:127.0.0.1:8080", "http:/127.0.0.1:8080", "HTTP:127.0.0.1:8080", "http:127.0.0.1:8080/api?x=1", "ws:/127.0.0.1:8080/socket"):
+            self.reset()
+            self.build("--build-var", "EXPO_PUBLIC_API_URL=" + value)
+            self.assertEqual(self.result()["build_vars"], ["EXPO_PUBLIC_API_URL"])
+        self.put(".deep-qa/scope.yml", SCOPE)                                                          # a scope whose app lists no backend: values that are no URL still need none
+        for value in ("a:/b//c", "12:30", "https:", "foo:bar"):
+            self.reset()
+            self.build("--build-var", "EXPO_PUBLIC_FLAVOR=" + value)
+        import build_app
+        for value in ("http:8080", "mailto:jane@example.test", "a:/b//c", "12:30", "foo:bar", "https:"):          # no URL: the host:port and the plain-word readings are the ones they were
+            self.assertIsNone(build_app.url_form(value), value)
+        self.assertEqual(build_app.hosts_in_value("http:8080"), [("http", 8080)])
+
     def test_hosts_in_value_lists_every_host_a_value_names(self):                                        # the unit under the command-level test above
         import build_app
         self.assertEqual(build_app.hosts_in_value("127.0.0.1:8080@evil.example.test"), [("127.0.0.1", 8080), ("evil.example.test", None)])
