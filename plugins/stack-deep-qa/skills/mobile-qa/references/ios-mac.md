@@ -141,6 +141,30 @@ python3 skills/mobile-qa/scripts/maestro_cmd.py test --run "$RUN" --flow flows/l
 - The results are the same files as on Android (`report.xml`, `artifacts/`), so `mobile_results.py candidates` reads them; a run on a simulator is the surface `ios` and its candidate ids and evidence
   (`evidence/ios/`) are its own. A driver that never started is a failed run with a hint, never a finding. The device-lost marker and the logcat capture are Android's.
 
+## Flow quirks on iOS
+
+What a simulator shows differently from an emulator, seen in the pilots. Each bullet says what goes wrong and the form that works. The flow checker accepts every form below.
+
+- **`back` is Android's key.** On iOS there is no back key: tap the app's own back control (`tapOn: {id: "back-button"}`, or the label its navigation bar shows).
+- **`hideKeyboard` can tap a link.** On iOS it taps a point of the page to dismiss the keyboard, and what lies under that point gets the tap. Leave the keyboard alone (the next `tapOn` closes it), or tap a neutral element such as a heading.
+- **A text selector matches the first control that holds the word.** `tapOn: "Password"` finds `Forgot password?` before the field. Use an id (`tapOn: {id: "password"}`) or an anchored regex (`tapOn: "^Password$"`).
+- **A tab's label includes its position.** The tab bar item is `Account, tab, 2 of 2`, not `Account`. Select it by the whole label, by a regex (`tapOn: "Account.*"`) or by id.
+- **An optional "Save Password" sheet** may follow a sign-in, and not on every run. Tap its dismiss choice only when it is on screen, and only on iOS:
+
+  ```yaml
+  - runFlow:
+      when:
+        platform: iOS
+        visible: "Demo Sheet Button"
+      commands:
+        - tapOn: "Demo Sheet Button"
+  ```
+
+  (`Demo Sheet Button` stands for the sheet's own dismiss button: read its label off a screenshot of your run; the example only shows the shape.)
+- **The strong-password sheet empties the password field.** On a sign-up form the simulator offers "Use Strong Password?" when the password field gets focus; until the sheet is dismissed the field stays empty, so a sign-up flow never completes and the next step fails on a missing value.
+  Dismiss it before typing, with the same optional tap: `runFlow` with `when: {platform: iOS, visible: ...}` and the choice that lets the user type their own password. The button's exact text is UNVERIFIED (it was not
+  recorded in the pilot, and it depends on the iOS version and language): read it off a screenshot of the sheet and put it in the flow. The plugin does not switch AutoFill off on the simulator.
+
 ## Static iOS
 
 ```bash
@@ -148,6 +172,7 @@ python3 skills/mobile-qa/scripts/mobsec_cmd.py mobsfscan --run "$RUN"
 python3 skills/mobile-qa/scripts/mobsec_cmd.py mobsf --run "$RUN" --ipa .deep-qa/runs/$RUN/mobile/app.ipa
 ```
 
+- **A simulator build's entitlements are read from `__TEXT,__entitlements`** (`otool -s __TEXT __entitlements <binary>` on the Mac), not from the signature: `codesign -d --entitlements -` prints an empty dictionary for it, and an empty dictionary there is no sign of a missing entitlement.
 - `mobsfscan` reads the project's source (Swift, Objective-C, the Info.plist) and needs no Mac. It runs on the agent's machine, not on the rented Mac: install it there (`provision.py install --tool mobsfscan`); it is not in the Mac's tool list (`lease.py prepare --surface ios` installs the JDK, Maestro and the package managers only). `mobsf --ipa FILE` takes an `.ipa`: it must hold exactly one `Payload/<App>.app/Info.plist` (read, never
   unpacked) and, when the scope names an iOS app, be that app (exit 4 otherwise). MobSF's static analysis of an `.ipa` runs on Linux in the offline container; whether it accepts a simulator build is
   UNVERIFIED.

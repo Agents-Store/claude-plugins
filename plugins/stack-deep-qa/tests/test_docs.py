@@ -1951,5 +1951,40 @@ class LeaseLaneDocs(unittest.TestCase):
         self.assertIn("--empty", pilot_env.build_parser().format_help())
         self.assertIn("--min-shared", " ".join(pilot.build_parser()._subparsers._group_actions[0].choices["compare"].format_help().split()))
 
+
+class MobileLaneDocs(unittest.TestCase):                                                  # plan 6, fix lane mobile: what the mobile references say of the new options
+    REFS = PLUGIN / "skills/mobile-qa/references"
+
+    def doc(self, name):
+        return " ".join((self.REFS / name).read_text(encoding="utf-8").split())
+
+    def test_ios_mac_md_documents_signing_the_recipe_the_flow_quirks_and_the_entitlements(self):
+        text = self.doc("ios-mac.md")
+        for needle in ("`--signing none|adhoc`", "`SecItem ... -34018`", "`--signing adhoc`", "CODE_SIGN_IDENTITY=-", "`__TEXT,__entitlements`", "`codesign -d --entitlements -`",
+                       "`\"steps\"`", "`down` removes the simulator", "`mobile/app.ipa` and `ios-build.json` stay", "## Flow quirks on iOS", "`Account, tab, 2 of 2`",
+                       "`back` is Android's key", "`hideKeyboard` can tap a link", "\"Use Strong Password?\"", "UNVERIFIED", "platform: iOS", "every flow failed",
+                       "`provision.py install --tool mobsfscan`", "not in the Mac's tool list"):
+            self.assertIn(needle, text)
+
+    def test_maestro_md_names_the_failures_field_and_points_at_the_ios_quirks(self):
+        text = self.doc("maestro.md")
+        for needle in ("`\"failures\": [{\"flow\": NAME, \"why\": TEXT}]`", "cut to 200 characters", "\"Flow quirks on iOS\""):
+            self.assertIn(needle, text)
+
+    def test_traffic_md_documents_the_role_option_and_what_the_har_keeps(self):
+        text = self.doc("traffic.md")
+        for needle in ("`--role NAME`", "needs `--flow`", "--role needs --flow", "`store_har` cleans", "is not kept in `device.har`"):
+            self.assertIn(needle, text)
+
+    def test_mobile_security_md_says_the_mobsf_home_folder_is_not_yet_proven_live(self):
+        text = self.doc("mobile-security.md")
+        for needle in ("MobSF exited at start (exit N)", "`MOBSF_HOME_FOLDER`", "derived from MobSF's source and not yet proven live", "first live MobSF run"):
+            self.assertIn(needle, text)
+
+    def test_the_build_script_names_the_signing_option_in_its_own_docstring(self):
+        text = " ".join((PLUGIN / "skills/mobile-qa/scripts/build_app.py").read_text(encoding="utf-8").split())
+        self.assertIn("[--signing none|adhoc]", text)
+
+
 if __name__ == "__main__":
     unittest.main()

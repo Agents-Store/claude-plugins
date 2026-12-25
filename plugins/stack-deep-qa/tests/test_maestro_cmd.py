@@ -463,6 +463,13 @@ class Flows(Base):
         self.refused([{"retry": {"maxRetries": 1, "commands": ["back"], "label": "${http.get('x')}"}}], "expression")
         self.check(flow_docs(commands=[{"repeat": {"times": 1, "commands": [{"tapOn": "Go"}]}}]))
 
+    def test_the_ios_dismiss_step_of_the_docs_passes_the_flow_check(self):                 # the shape shown in ios-mac.md, "Flow quirks on iOS"
+        sheet = {"runFlow": {"when": {"platform": "iOS", "visible": "Demo Sheet Button"}, "commands": [{"tapOn": "Demo Sheet Button"}]}}
+        self.check(flow_docs(commands=["launchApp", sheet, {"tapOn": {"id": "password"}}, {"tapOn": "^Password$"}, {"tapOn": "Account.*"}, {"assertVisible": "Welcome"}]))
+        doc = (Path(maestro_cmd.__file__).parent.parent / "references" / "ios-mac.md").read_text(encoding="utf-8")
+        self.assertIn('platform: iOS\n        visible: "Demo Sheet Button"\n      commands:\n        - tapOn: "Demo Sheet Button"', doc)       # what the check accepted is what the docs show
+        self.refused([{"runFlow": {"when": {"platform": "iOS", "true": "${true}"}, "commands": ["back"]}}], "visible")                     # and a script condition beside it is still refused
+
     def test_what_a_flow_may_do_is_a_closed_list(self):
         self.check(flow_docs(commands=["launchApp", {"tapOn": "Sign in"}, {"tapOn": {"id": "cart", "text": "${MAESTRO_USERNAME}"}}, {"assertVisible": "Welcome"},
                                        {"assertNotVisible": "Error"}, "hideKeyboard", {"scrollUntilVisible": {"element": "Buy"}}, {"swipe": {"direction": "UP"}},
