@@ -1991,7 +1991,8 @@ class PrepareAndroid(RemoteBase):
     """`remote.py prepare-android`: a fake machine that records every ssh command and answers by step. Step B (the virtualization check) can run for real against a fake `/proc/cpuinfo`, a fake `/dev/kvm`
     and a floor the test sets. No ssh process starts and nothing is installed."""
     LOCK = lease.load_lock()
-    TOOLS = lease.prepare_tools(LOCK, "android")
+    LOCK_ORDER = lease.prepare_tools(LOCK, "android")                                   # a bare machine: the containers of the lock run on the agent's machine
+    TOOLS = lease.prepare_tools(LOCK, "android", docker_host=True)                       # a Docker host runs them itself: the image tools come last
     SDK_SHA = LOCK["tools"]["android-sdk"]["licence_sha256"]
     ADDRESS, LOGIN = "203.0.113.9", "ubuntu"
     FIXTURES = FIXTURES / "android"
@@ -2105,7 +2106,8 @@ class PrepareAndroid(RemoteBase):
             self.assertIn(needle, words[6])
         self.assertEqual([shlex.split(c) for c in installs],
                          [["timeout", "-k", "30", "3600", "python3", "-B", plugin + "/skills/deep-qa/scripts/provision.py", "install", "--tool", tool, "--yes"] for tool in self.TOOLS])
-        self.assertEqual(self.TOOLS, ["mitmproxy2swagger", "android-sdk", "temurin-jdk", "node", "maestro", "jadx", "mobsfscan", "mitmproxy", "pnpm-10", "pnpm-11", "yarn"])
+        self.assertEqual(self.TOOLS, ["mitmproxy2swagger", "android-sdk", "temurin-jdk", "node", "maestro", "jadx", "mobsfscan", "mitmproxy", "pnpm-10", "pnpm-11", "yarn", "mobsf"])
+        self.assertEqual(self.TOOLS[:-1], self.LOCK_ORDER)                                  # the image tool comes after every tool of the lock's order
         self.assertEqual(shlex.split(preflight), ["timeout", "-k", "30", "600", "python3", "-B", plugin + "/skills/mobile-qa/scripts/device.py", "--root", "deep-qa-run/%s/project" % LEASE,
                                               "preflight", "--backend", "local-kvm"])
         for command in self.commands[1:]:
@@ -2189,7 +2191,7 @@ class PrepareAndroid(RemoteBase):
 
     def test_the_summary_is_valid_json_when_a_name_ends_in_a_colon(self):             # the text masker turns `"GET /session:"` + `]` into `"GET /session:"***`
         tools = ["android-sdk", "GET /session:"]
-        with mock.patch.object(lease, "prepare_tools", lambda lock, surface: tools):
+        with mock.patch.object(lease, "prepare_tools", lambda lock, surface, **kwargs: tools):
             done = self.run_prepare()
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(json.loads(done.stdout)["tools"], tools)
@@ -2197,6 +2199,22 @@ class PrepareAndroid(RemoteBase):
         with self.assertRaises(ValueError):
             json.loads(text_masked)
         self.assertEqual(self.notes()[-1]["tools"], tools)
+
+    def test_a_docker_host_installs_the_image_tools_the_mobile_steps_use_later_and_a_bare_machine_does_not(self):
+        self.assertNotIn("mobsf", self.LOCK_ORDER)                                          # `lease.py prepare --surface android`: the containers run on the agent's machine
+        self.assertNotIn("mobsf", lease.prepare_tools(self.LOCK, "android"))
+        self.assertEqual(lease.prepare_tools(self.LOCK, "android", docker_host=False), self.LOCK_ORDER)
+        self.assertEqual(self.TOOLS[-1], "mobsf")
+        for skipped in lease.PREPARE_SKIP:
+            self.assertNotIn(skipped, self.TOOLS)
+        docker_tools = [name for name, entry in self.LOCK["tools"].items() if entry.get("source") == "docker" and "android" in entry.get("surfaces", []) and name not in lease.PREPARE_SKIP]
+        self.assertEqual(self.TOOLS[len(self.LOCK_ORDER):], docker_tools)
+        done = self.run_prepare()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        installed = [shlex.split(c)[shlex.split(c).index("--tool") + 1] for c in self.commands if "provision.py" in c and c.startswith("timeout")]
+        self.assertEqual(installed, self.TOOLS)
+        self.assertEqual(json.loads(done.stdout)["tools"], self.TOOLS)                      # the summary and the ledger note name the same tools
+        self.assertEqual(self.notes()[-1]["tools"], self.TOOLS)
 
     def test_the_command_has_no_consent_flag_and_is_a_plain_subcommand(self):
         parsed = remote.build_parser().parse_args(["prepare-android", "--lease", LEASE])

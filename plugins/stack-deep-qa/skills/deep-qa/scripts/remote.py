@@ -59,7 +59,7 @@ and writes it after the copy is whole, beside `project/` and never inside it, so
 - `prepare-android` prepares a Docker host that was created with `--with-android`, from the plugin copy that `push` left on it. It refuses (exit 4, nothing run) a lease whose record lacks `android: true`, the shown licence plan or the lock's
   `licence_sha256` (the test of `lease.py prepare --surface android`), and a machine without the plugin ("push first"). Each step is one ssh command under `timeout`: `prepare-linux.sh` (30 min), then, in a NEW ssh session (the `kvm` group is seen only by a session that starts after the script), a check that
   `/dev/kvm` is readable and writable, that the CPU flags hold `vmx` or `svm` and that the home disk has `MIN_FREE_GB` (40) GB free; then `provision.py install --tool T --yes` for each pinned tool of the android surface, in the lock's order (60 min each; `--yes` only
-  there: the licence was agreed at create), then `device.py preflight --backend local-kvm` (the emulator's own checks, nothing is started). A machine with no virtualization stops before any download. A failed step names itself, shows what it said (the machine hidden), exits 4 and
+  there: the licence was agreed at create), then the surface's image tools that run on this machine (`lease.prepare_tools(..., docker_host=True)`: the MobSF image), then `device.py preflight --backend local-kvm` (the emulator's own checks, nothing is started). A machine with no virtualization stops before any download. A failed step names itself, shows what it said (the machine hidden), exits 4 and
   leaves the machine and its deadline alone: deleting it is the controller's choice. The summary (`deep-qa/remote-android-prepared@1`) and the ledger note hold the names of the tools, `kvm: rw` and `accel: ok`; no address, no login. The emulator itself is started later, with
   `exec -- python3 {PLUGIN}/skills/mobile-qa/scripts/device.py up --run RUN --backend local-kvm`; it is detached from the session that starts it.
 
@@ -1529,7 +1529,7 @@ def cmd_prepare_android(args: argparse.Namespace, root: Path, environ: Mapping[s
     refusal = lease.licence_refusal(rec, lock)
     if refusal is not None:
         raise Stop(4, refusal)
-    tools = lease.prepare_tools(lock, "android")
+    tools = lease.prepare_tools(lock, "android", docker_host=True)         # the containers run on this machine: the image tools are installed here, after the others
     plugin = "%s/%s" % (_base(args.lease), PLUGIN)
     project = "%s/%s" % (_base(args.lease), PROJECT)
     scripts = {name: "%s/%s" % (plugin, name) for name in (LIBRARIES_SCRIPT, PROVISION_SCRIPT, DEVICE_SCRIPT)}
