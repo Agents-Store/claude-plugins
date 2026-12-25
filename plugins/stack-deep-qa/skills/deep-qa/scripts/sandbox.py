@@ -78,6 +78,10 @@ MAX_MAIL_BYTES = 2 * 1024 * 1024
 SEED_TAIL = 15                            # a failed seed (or replay) shows the last lines of its output; `seed --show` without a number shows this many
 MAX_SHOW = 100                            # `seed --show N`: at most this many lines
 MAX_TAIL_INPUT = 256 * 1024               # `_tail_lines` reads the end of a text at most this long: the last lines of a huge log are all it keeps
+LOGS_DEFAULT_TAIL, MAX_LOGS_TAIL = 50, 500   # `logs --tail N`
+MAX_LOGS_LINE, MAX_LOGS_BYTES = 500, 64 * 1024   # `logs`: each line is cut at this many characters, the whole output at this many bytes
+FAILED_SERVICES, FAILED_LOG_LINES, FAILED_SHOWN, BUILD_ERROR_LINES = 3, 40, 20, 6    # a failed `up`: services read, log lines each, lines printed, error lines of a failed build
+MAIL_LIST = 20                            # `mail --list`: the most messages listed
 UP_TIMEOUT = 900.0
 MAX_LINKS, MAX_CODES = 20, 10
 
@@ -1546,6 +1550,115 @@ def _check_pins(pins: Mapping[str, Mapping[str, int]], targets: Mapping[str, Seq
                 raise Exit(2, "--pin %s:%s names a port that the sandbox does not publish (it publishes TCP ports the Compose file gives as `ports` or `expose`)" % (plain_text(service, 60), target))
 
 
+def _exit_code(row: Mapping[str, Any]) -> Optional[int]:
+    value = row.get("ExitCode")
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    return int(value) if isinstance(value, str) and value.strip().isdigit() else None
+
+
+def _ps_rows(root: Path, run_id: str) -> Optional[List[dict]]:
+    """The rows of `docker compose -p P ps -a --format json` (project-label based: no Compose file is named), or None when it cannot be read."""
+    code, out, _err = _run(root, _compose(project_name(run_id), "ps", "-a", "--format", "json"), 60.0)
+    return _json_rows(out) if code == 0 else None
+
+
+def _failed_services(rows: Sequence[Mapping[str, Any]]) -> List[Mapping[str, Any]]:
+    """Up to `FAILED_SERVICES` rows of services that exited with a non-zero code, are unhealthy or keep restarting (one row per service)."""
+    found: List[Mapping[str, Any]] = []
+    for row in rows:
+        state, code, service = str(row.get("State") or "").lower(), _exit_code(row), str(row.get("Service") or "")
+        if _NAME_RE.fullmatch(service) is None or any(str(seen.get("Service")) == service for seen in found):
+            continue
+        if (state == "exited" and code not in (None, 0)) or str(row.get("Health") or "").lower() == "unhealthy" or state == "restarting":
+            found.append(row)
+    return found[:FAILED_SERVICES]
+
+
+def _last_health_output(root: Path, row: Mapping[str, Any]) -> str:
+    """The output of the last health check of a container (`docker inspect --format '{{json .State.Health}}'`, last entry only), or an empty string."""
+    ident = str(row.get("ID") or "")
+    if _CONTAINER_ID_RE.fullmatch(ident) is None:
+        return ""
+    code, out, _err = _run(root, ["docker", "inspect", "--format", "{{json .State.Health}}", ident], 60.0)
+    if code != 0:
+        return ""
+    try:
+        entries = (json.loads(out) or {}).get("Log")
+    except (ValueError, AttributeError, RecursionError):
+        return ""
+    last = entries[-1] if isinstance(entries, list) and entries and isinstance(entries[-1], dict) else {}
+    return str(last.get("Output") or "")
+
+
+def _write_private_text(path: Path, text: str) -> None:
+    """`text` in `path`, replacing it, mode 0600 (written beside it and renamed, never through a link)."""
+    temporary = path.with_name(path.name + ".tmp")
+    descriptor = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    os.chmod(str(temporary), 0o600)
+    os.replace(str(temporary), str(path))
+
+
+def _capture_failure(root: Path, run_id: str) -> List[str]:
+    """What a failed `compose up` leaves to read, taken before the teardown removes it: for up to three services that exited non-zero, are unhealthy or restarting, the last 40 lines of their container log and the last
+    health-check output. The text (masked by `_tail_lines`) is saved in `runs/<run>/sandbox/failed-up.log` (mode 0600, replaced each time); the stderr lines to print are returned. Every failure of this read is ignored: the error
+    of `up` is the one that is raised."""
+    try:
+        rows = _ps_rows(root, run_id)
+        chunks: List[str] = []
+        for row in _failed_services(rows or []):
+            service, code = str(row["Service"]), _exit_code(row)
+            chunks.append("== %s (%s%s%s) ==" % (service, str(row.get("State") or "?"), "" if code is None else ", exit %d" % code, ", %s" % row["Health"] if row.get("Health") else ""))
+            lcode, out, err = _run(root, _compose(project_name(run_id), "logs", "--no-color", "--no-log-prefix", "--tail", str(FAILED_LOG_LINES), service), 60.0)
+            if lcode == 0:
+                chunks.append(out + "\n" + err)
+            health = _last_health_output(root, row)
+            if health.strip():
+                chunks.append("-- last health check --\n" + health)
+        lines = _tail_lines("\n".join(chunks), n=3 * (FAILED_LOG_LINES + 12), width=500)
+        if not lines:
+            return []
+        saved = _sandbox_dir(root, run_id) / "failed-up.log"
+        try:
+            _write_private_text(saved, "\n".join(lines) + "\n")
+            where = ["sandbox: the whole text is in %s" % saved.relative_to(root).as_posix()]
+        except OSError:
+            where = []
+        return ["sandbox: failed services:"] + ["  | " + line for line in lines[-FAILED_SHOWN:]] + where
+    except Exception:                      # a diagnosis that cannot be read must not hide the failure it explains (`_why` and the exit code stay)
+        return []
+
+
+def _error_lines(err: str) -> List[str]:
+    """The `sandbox: ...` lines for the error-looking lines of a failed `up` (the pattern of `_why`: error, failed, refused, denied, conflict; up to `BUILD_ERROR_LINES`, the last ones): a failed build prints its
+    cause on lines before the last one. Nothing when there is one such line, which is the message already."""
+    lines = [line for line in _relay(err or "").splitlines() if re.search(r"error|failed|refused|denied|conflict", line, re.IGNORECASE)]
+    if len(lines) < 2:
+        return []
+    return _tail_block("error lines of the failed compose up", _tail_lines("\n".join(lines), n=BUILD_ERROR_LINES))
+
+
+def _silent_one_shots(root: Path, run_id: str) -> None:
+    """After a good `up`: warn, once per service, about a service that exited 0 and printed nothing. With the route cut, a one-shot (a migration, a seed job) can exit 0 doing nothing, and `up` would report success
+    with an empty database. A read that fails prints nothing."""
+    try:
+        seen: List[str] = []
+        for row in _ps_rows(root, run_id) or []:
+            service = str(row.get("Service") or "")
+            if str(row.get("State") or "").lower() != "exited" or _exit_code(row) != 0 or _NAME_RE.fullmatch(service) is None or service in seen:
+                continue
+            seen.append(service)
+            code, out, err = _run(root, _compose(project_name(run_id), "logs", "--no-color", "--no-log-prefix", "--tail", "1", service), 60.0)
+            if code == 0 and not out.strip() and not err.strip():
+                _warn("service %s exited 0 and printed nothing: with no route out it may have done nothing (a migration, a seed job); check what it should have made, with seed --verify" % service)
+    except Exception:                      # a warning that cannot be produced must not fail an `up` that worked
+        return
+
+
 def _bring_up(root: Path, run_id: str, files: Sequence[str],
               pinned: Optional[Mapping[str, Mapping[str, int]]] = None, pins: Optional[Mapping[str, Mapping[str, int]]] = None,
               build: bool = True) -> Tuple[Dict[str, Dict[str, int]], Optional[str], List[str]]:
@@ -1576,9 +1689,11 @@ def _bring_up(root: Path, run_id: str, files: Sequence[str],
         code, _out, err = _run(root, _compose(project, "up", "-d", "--wait", "--wait-timeout", "300", *(["--build"] if build else []),
                                               files=list(files) + [str(override.resolve())]), UP_TIMEOUT)
         if code != 0:
-            raise Exit(4, "docker compose up failed (exit %d): %s" % (code, _why(err)))
+            message = "docker compose up failed (exit %d): %s" % (code, _why(err))
+            raise Exit(4, message, _error_lines(err) + _capture_failure(root, run_id))       # the failed services' logs are read before the teardown below removes them
         _check_scan_network(root, run_id)
         networks = _check_project_networks(root, run_id, config)
+        _silent_one_shots(root, run_id)
         ports = _publish(root, run_id, targets, networks, pins)
         return ports, _start_forwarder(root, run_id, ports), list(networks)
     except BaseException:
@@ -1829,6 +1944,50 @@ def cmd_seed(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_logs(args: argparse.Namespace) -> int:
+    root = args.root_path
+    _need_unbound_run(root, args.run)
+    if _NAME_RE.fullmatch(args.service) is None:
+        raise Exit(2, "--service is a Compose service name")
+    if not 1 <= args.tail <= MAX_LOGS_TAIL:
+        raise Exit(2, "--tail is a number of lines from 1 to %d" % MAX_LOGS_TAIL)
+    env = load_env(root, args.run)
+    _use_recorded_env_file(root, env)
+    code, out, err = _run(root, _compose(project_name(args.run), "logs", "--no-color", "--no-log-prefix", "--tail", str(args.tail), args.service), 120.0)
+    if code != 0:
+        raise Exit(4, "docker compose logs failed (exit %d): %s" % (code, _why(err)))
+    kept: List[str] = []
+    size = 0
+    for line in reversed(_tail_lines(out, err, n=args.tail, width=MAX_LOGS_LINE)):          # the end is what is kept when the output is too big
+        size += len(line.encode("utf-8")) + 1
+        if size > MAX_LOGS_BYTES:
+            break
+        kept.append(line)
+    for line in reversed(kept):
+        _say(line)
+    return 0
+
+
+def cmd_restart(args: argparse.Namespace) -> int:
+    root = args.root_path
+    _need_unbound_run(root, args.run)
+    if _NAME_RE.fullmatch(args.service) is None:
+        raise Exit(2, "--service is a Compose service name")
+    env = load_env(root, args.run)
+    if env.get("stopped_at"):
+        raise Exit(2, "this run's sandbox is stopped")
+    _use_recorded_env_file(root, env)
+    code, _out, err = _run(root, _compose(project_name(args.run), "restart", "--timeout", "30", args.service), 180.0)
+    if code != 0:
+        raise Exit(4, "docker compose restart failed (exit %d): %s" % (code, _why(err)))
+    code, out, _err = _run(root, _compose(project_name(args.run), "ps", "--format", "json"), 60.0)
+    states = [str(row.get("State") or "").lower() for row in (_json_rows(out) if code == 0 else []) if str(row.get("Service") or "") == args.service]
+    if not states or any(state != "running" for state in states):
+        raise Exit(4, "service %s is not running after the restart" % args.service)
+    _say("restarted %s" % args.service)
+    return 0
+
+
 def cmd_ports(args: argparse.Namespace) -> int:
     root = args.root_path
     _need_run(root, args.run)
@@ -2066,6 +2225,18 @@ def build_parser() -> argparse.ArgumentParser:
                    help="print the last N lines (default %d, at most %d) of the seed's output after `seeded SERVICE`, each prefixed `  | `, masked; a failed seed always prints its last %d" % (SEED_TAIL, MAX_SHOW, SEED_TAIL))
     p.add_argument("command", nargs=argparse.REMAINDER, help="-- CMD [ARGS...] (instead of --file)")
     p.set_defaults(func=cmd_seed)
+
+    p = sub.add_parser("logs", help="print the last lines of a service's container log, masked (works for an exited one-shot container)")
+    p.add_argument("--run", required=True)
+    p.add_argument("--service", required=True)
+    p.add_argument("--tail", type=int, default=LOGS_DEFAULT_TAIL, metavar="N", help="the last N lines (1 to %d, default %d); each line is cut at %d characters and the whole output at %d KiB" % (
+        MAX_LOGS_TAIL, LOGS_DEFAULT_TAIL, MAX_LOGS_LINE, MAX_LOGS_BYTES // 1024))
+    p.set_defaults(func=cmd_logs)
+
+    p = sub.add_parser("restart", help="restart one service of the run's sandbox (clears an in-memory rate limiter or lockout); records nothing, replays no seed, keeps the ports")
+    p.add_argument("--run", required=True)
+    p.add_argument("--service", required=True)
+    p.set_defaults(func=cmd_restart)
 
     p = sub.add_parser("reset", help="rebuild the environment on the same ports and replay the seeds")
     p.add_argument("--run", required=True)

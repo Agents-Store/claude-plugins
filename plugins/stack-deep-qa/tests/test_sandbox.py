@@ -2739,7 +2739,7 @@ DEMO_TOKEN = "ghp_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"            # the sh
 
 
 class Scripted(FakeDocker):
-    """A fake Docker whose `docker compose` commands can answer from a script: `answers` is a list of `(substring of the joined argv, (code, stdout, stderr))`, the first match wins and is used every time;
+    """A fake Docker whose `docker` commands can answer from a script: `answers` is a list of `(substring of the joined argv, (code, stdout, stderr))`, the first match wins and is used every time;
     a `(substring, [answer, answer, ...])` entry answers its calls in turn and then repeats the last one."""
     def __init__(self, *args, answers=(), **kw):
         super().__init__(*args, **kw)
@@ -2747,7 +2747,7 @@ class Scripted(FakeDocker):
 
     def __call__(self, argv, **kw):
         words = " ".join(argv)
-        if argv[:2] == ["docker", "compose"]:
+        if argv[:1] == ["docker"]:
             for needle, answer in self.answers:
                 if needle in words:
                     self.calls.append(list(argv))
@@ -2896,6 +2896,201 @@ class SeedVerify(LaneBase):
         rc, _out, err = self.run_cmd(fake, "seed", "--run", RUN, "--service", "web", "--file", ".deep-qa/env/seed.sh", "--verify", "test -f /ready")
         self.assertEqual(rc, 0, err)
         self.assertEqual(self.env_json()["seeds"][0]["verify"], "test -f /ready")
+
+
+def ps_rows(*rows):
+    """The NDJSON `docker compose ps --format json` prints: `(service, state, exit code, health)` per row."""
+    return "\n".join(json.dumps({"Service": s, "Name": "qa-x-%s-1" % s, "ID": "%012x" % (0xabc000 + i), "State": state, "ExitCode": code, "Health": health})
+                     for i, (s, state, code, health) in enumerate(rows))
+
+
+class FailedUp(LaneBase):
+    """Row 4: a failed `up` keeps the log of the failed service before the teardown, and shows the error lines of a failed build."""
+    ROWS = ps_rows(("migrate", "exited", 1, ""), ("web", "running", 0, "healthy"))
+
+    def failing(self, up_err="dependency failed to start: container qa-x-migrate-1 exited (1)", **extra):
+        answers = [(" up -d ", (1, "", up_err)), ("ps -a --format json", (0, self.ROWS, "")),
+                   ("logs --no-color --no-log-prefix --tail 40 migrate", (0, "applying 001\nERROR: cannot connect to the database\ntoken " + DEMO_TOKEN + "\n", "")),
+                   ("inspect --format {{json .State.Health}}", (0, json.dumps({"Status": "unhealthy", "Log": [{"ExitCode": 1, "Output": "first"}, {"ExitCode": 1, "Output": "curl: (7) connection refused"}]}), ""))]
+        return Scripted(answers=answers + list(extra.get("more", ())))
+
+    def test_a_failed_up_saves_and_prints_the_log_of_the_failed_service(self):
+        fake = self.failing()
+        rc, out, err = self.up(fake)
+        self.assertEqual(rc, 4)
+        self.assertIn("docker compose up failed (exit 1): dependency failed to start", err)             # the first message line is unchanged
+        self.assertIn("sandbox: failed services:", err)
+        self.assertIn("ERROR: cannot connect to the database", err)
+        self.assertIn("curl: (7) connection refused", err)                                            # the last health-check output only
+        self.assertNotIn("first", err.split("failed services:")[1])
+        self.assertNotIn(DEMO_TOKEN, out + err)
+        saved = self.root / ".deep-qa/runs" / RUN / "sandbox/failed-up.log"
+        self.assertEqual(stat.S_IMODE(saved.stat().st_mode), 0o600)
+        self.assertIn("ERROR: cannot connect to the database", saved.read_text())
+        self.assertNotIn(DEMO_TOKEN, saved.read_text())
+        words = self.words(fake)
+        self.assertEqual([w for w in words if " logs " in w and " web" in w], [])                       # the healthy service is not read
+        logs = next(c for c in fake.calls if "logs" in c and "migrate" in c)
+        self.assertNotIn("-f", logs)                                                                    # by project label: the files are not needed
+        read = max(i for i, w in enumerate(words) if " logs " in w)
+        down = next(i for i, w in enumerate(words) if "down -v --remove-orphans" in w)
+        self.assertLess(read, down)                                                                     # before the teardown
+        self.assertFalse(self.env_json_exists())
+
+    def env_json_exists(self):
+        return (self.root / ".deep-qa/runs" / RUN / "env.json").exists()
+
+    def test_the_saved_log_is_replaced_each_time(self):
+        self.up(self.failing())
+        saved = self.root / ".deep-qa/runs" / RUN / "sandbox/failed-up.log"
+        saved.chmod(0o644)
+        fake = Scripted(answers=[(" up -d ", (1, "", "failed")), ("ps -a --format json", (0, ps_rows(("db", "restarting", 0, "")), "")), ("logs --no-color --no-log-prefix --tail 40 db", (0, "second run\n", ""))])
+        self.up(fake)
+        self.assertEqual(stat.S_IMODE(saved.stat().st_mode), 0o600)
+        self.assertEqual(("second run" in saved.read_text(), "cannot connect" in saved.read_text()), (True, False))
+
+    def test_at_most_three_failed_services_and_twenty_lines_are_printed(self):
+        rows = ps_rows(*[("svc%d" % i, "exited", 2, "") for i in range(5)])
+        answers = [(" up -d ", (1, "", "failed")), ("ps -a --format json", (0, rows, "")),
+                   ("logs --no-color", (0, "\n".join("log line %d" % i for i in range(40)) + "\n", ""))]
+        fake = Scripted(answers=answers)
+        rc, _out, err = self.up(fake)
+        self.assertEqual(rc, 4)
+        self.assertEqual(len([w for w in self.words(fake) if " logs " in w]), 3)
+        self.assertLessEqual(len([line for line in err.split("failed services:")[1].splitlines() if line.startswith("  | ")]), 20)
+
+    def test_a_failed_build_prints_the_error_lines(self):
+        up_err = ("#5 [web 2/3] RUN npm ci\n#5 0.8 npm ERR! network request failed\n#5 ERROR: process \"/bin/sh -c npm ci\" did not complete successfully: exit code: 1\n"
+                  "failed to solve: process \"/bin/sh -c npm ci\" did not complete successfully: exit code: 1\n")
+        rc, _out, err = self.up(Scripted(answers=[(" up -d ", (1, "", up_err))]))
+        self.assertEqual(rc, 4)
+        lines = err.splitlines()
+        self.assertTrue(lines[0].startswith("sandbox: docker compose up failed (exit 1): failed to solve"))     # the existing line, first
+        self.assertIn("npm ERR! network request failed", err)
+        self.assertEqual(sum("did not complete successfully" in line for line in lines[1:]), 2)
+        self.assertNotIn("RUN npm ci", err)                                                                    # progress lines are not error lines
+
+    def test_the_failure_read_failing_keeps_the_original_error(self):
+        fake = Scripted(answers=[(" up -d ", (1, "", "container exited (3)")), ("ps -a --format json", (1, "", "boom")),
+                                 ("logs --no-color", (1, "", "boom")), ("inspect --format", (1, "", "boom"))])
+        rc, _out, err = self.up(fake)
+        self.assertEqual(rc, 4)
+        self.assertIn("docker compose up failed (exit 1): container exited (3)", err)
+        self.assertNotIn("Traceback", err)
+        self.assertFalse((self.root / ".deep-qa/runs" / RUN / "sandbox/failed-up.log").exists())
+        self.assertTrue(any("down -v --remove-orphans" in w for w in self.words(fake)))
+
+        class Crashing(Scripted):
+            def __call__(self, argv, **kw):
+                if "ps -a --format json" in " ".join(argv):
+                    raise OSError("the engine went away")
+                return super().__call__(argv, **kw)
+        rc, _out, err = self.up(Crashing(answers=[(" up -d ", (1, "", "container exited (3)"))]))
+        self.assertEqual(rc, 4)
+        self.assertIn("container exited (3)", err)
+
+
+class ServiceLogs(LaneBase):
+    """Row 5: `logs --run R --service S [--tail N]` reads a service's container log, masked and bounded."""
+    def setUp(self):
+        super().setUp()
+        self.assertEqual(self.up(FakeDocker())[0], 0)
+
+    def test_logs_prints_the_masked_tail_of_a_service(self):
+        text = "boot\nsign-in link http://shop.example.test/confirm?token=abc123def456ghi789&x=1\nkey " + DEMO_TOKEN + "\n" + "y" * 900 + "\n"
+        fake = Scripted(answers=[(" logs ", (0, text, ""))])
+        rc, out, err = self.run_cmd(fake, "logs", "--run", RUN, "--service", "web", "--tail", "5")
+        self.assertEqual(rc, 0, err)
+        call = next(c for c in fake.calls if "logs" in c)
+        self.assertEqual(call[call.index("logs"):], ["logs", "--no-color", "--no-log-prefix", "--tail", "5", "web"])
+        self.assertEqual(call[:4], ["docker", "compose", "-p", "qa-" + RUN])
+        self.assertIn("boot", out)
+        self.assertNotIn(DEMO_TOKEN, out)
+        self.assertNotIn("abc123def456ghi789", out)
+        self.assertTrue(all(len(line) <= 520 for line in out.splitlines()))                                # each line cut
+        self.assertEqual(self.env_json()["seeds"], [])                                                      # read only
+
+    def test_logs_defaults_to_50_lines_and_whole_output_is_bounded(self):
+        fake = Scripted(answers=[(" logs ", (0, "\n".join(("%05d " % i) + "z" * 490 for i in range(500)) + "\n", ""))])
+        rc, out, _err = self.run_cmd(fake, "logs", "--run", RUN, "--service", "web")
+        self.assertEqual(rc, 0)
+        self.assertIn("--tail 50 web", " ".join(next(c for c in fake.calls if "logs" in c)))
+        self.assertLessEqual(len(out.encode()), 64 * 1024)
+        self.assertIn("00499", out)                                                                         # the end is what is kept
+
+    def test_logs_bounds_tail_and_checks_the_service_name(self):
+        for args in (("--tail", "0"), ("--tail", "501"), ("--tail", "x"), ("--service", "-x")):
+            fake = Scripted()
+            argv = ["logs", "--run", RUN, "--service", "web", *args] if args[0] == "--tail" else ["logs", "--run", RUN, *args]
+            rc, _out, _err = self.run_cmd(fake, *argv)
+            self.assertEqual(rc, 2, args)
+            self.assertFalse(any(" logs " in w for w in self.words(fake)))
+        self.assertEqual(self.run_cmd(Scripted(), "logs", "--run", RUN, "--service", "web", "--tail", "500")[0], 0)
+        self.assertEqual(self.run_cmd(Scripted(), "logs", "--run", RUN, "--service", "web", "--tail", "1")[0], 0)
+
+    def test_logs_without_an_environment_exits_2(self):
+        rc, _out, err = self.run_cmd(FakeDocker(), "logs", "--run", RUN2, "--service", "web")
+        self.assertEqual(rc, 2)
+        self.assertIn("no sandbox", err)
+
+    def test_logs_exits_4_when_compose_fails(self):
+        rc, _out, err = self.run_cmd(Scripted(answers=[(" logs ", (1, "", "no such service: web\nError response from daemon: no such service: web"))]), "logs", "--run", RUN, "--service", "web")
+        self.assertEqual(rc, 4)
+        self.assertIn("no such service", err)
+
+
+class OneShots(LaneBase):
+    """Row 6: an exited-0 service that printed nothing is warned about after a good `up`."""
+    def test_a_one_shot_that_exits_0_silently_is_warned_about(self):
+        fake = Scripted(answers=[("ps -a --format json", (0, ps_rows(("migrate", "exited", 0, ""), ("web", "running", 0, "")), "")), ("logs --no-color --no-log-prefix --tail 1 migrate", (0, "", ""))])
+        rc, out, err = self.up(fake)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("sandbox: service migrate exited 0 and printed nothing: with no route out it may have done nothing (a migration, a seed job); check what it should have made, with seed --verify", err)
+        self.assertEqual(err.count("service migrate exited 0"), 1)
+        self.assertEqual(self.env_json()["project"], "qa-" + RUN)
+
+    def test_a_one_shot_with_output_or_a_running_service_is_not_warned_about(self):
+        fake = Scripted(answers=[("ps -a --format json", (0, ps_rows(("migrate", "exited", 0, ""), ("web", "running", 0, ""), ("job", "exited", 2, "")), "")),
+                                 ("logs --no-color --no-log-prefix --tail 1 migrate", (0, "applied 3 migrations\n", ""))])
+        rc, _out, err = self.up(fake)
+        self.assertEqual((rc, "printed nothing" in err), (0, False))
+        self.assertEqual([w for w in self.words(fake) if " logs " in w and (" web" in w or " job" in w)], [])           # only an exited-0 service is read
+        failing = Scripted(answers=[("ps -a --format json", (1, "", "boom"))])
+        rc, _out, err = self.run_cmd(failing, "reset", "--run", RUN)
+        self.assertEqual((rc, "printed nothing" in err), (0, False))                                                      # a failed read prints nothing
+
+
+class Restart(LaneBase):
+    """Row 7: `restart --run R --service S` restarts one service and checks it runs again."""
+    def setUp(self):
+        super().setUp()
+        self.assertEqual(self.up(FakeDocker())[0], 0)
+
+    def test_restart_restarts_one_service_and_records_nothing(self):
+        before = (self.root / ".deep-qa/runs" / RUN / "env.json").read_text()
+        fake = Scripted(answers=[(" ps --format json", (0, ps_rows(("web", "running", 0, ""), ("db", "running", 0, "")), ""))])
+        rc, out, err = self.run_cmd(fake, "restart", "--run", RUN, "--service", "web")
+        self.assertEqual((rc, out), (0, "restarted web\n"), err)
+        call = next(c for c in fake.calls if "restart" in c)
+        self.assertEqual(call, ["docker", "compose", "-p", "qa-" + RUN, "restart", "--timeout", "30", "web"])
+        self.assertEqual((self.root / ".deep-qa/runs" / RUN / "env.json").read_text(), before)
+        self.assertEqual([w for w in self.words(fake) if " exec " in w or " up " in w or " down " in w or "docker run" in w], [])      # no seed replayed, nothing rebuilt, the ports kept
+
+    def test_restart_checks_the_service_name_and_the_environment(self):
+        fake = Scripted()
+        self.assertEqual(self.run_cmd(fake, "restart", "--run", RUN, "--service", "-x")[0], 2)
+        self.assertEqual(self.run_cmd(fake, "restart", "--run", RUN2, "--service", "web")[0], 2)
+        self.assertFalse(any("restart" in w for w in self.words(fake)))
+
+    def test_restart_exits_4_when_the_service_is_not_running_after(self):
+        for rows in (ps_rows(("web", "exited", 1, "")), ps_rows(("db", "running", 0, "")), ps_rows(("web", "restarting", 0, ""))):
+            rc, out, err = self.run_cmd(Scripted(answers=[(" ps --format json", (0, rows, ""))]), "restart", "--run", RUN, "--service", "web")
+            self.assertEqual(rc, 4, rows)
+            self.assertIn("service web is not running after the restart", err)
+            self.assertEqual(out, "")
+        rc, _out, err = self.run_cmd(Scripted(answers=[(" restart ", (1, "", "no such service: web"))]), "restart", "--run", RUN, "--service", "web")
+        self.assertEqual(rc, 4)
+        self.assertIn("no such service", err)
 
 
 @unittest.skipUnless(os.environ.get("DEEP_QA_LIVE") == "1", "set DEEP_QA_LIVE=1 to start real containers")

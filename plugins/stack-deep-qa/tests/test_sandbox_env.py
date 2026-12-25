@@ -320,6 +320,44 @@ class EnvFileLater(Base):
                 self.assertIn("  | api key ***", out)
                 self.assertNotIn(VALUE_B, out + err)
 
+    def test_logs_hides_an_env_file_value_by_value(self):
+        self.assertEqual(self.up(FakeDocker(), "--env-file", self.env_file())[0], 0)
+
+        class Logging(FakeDocker):
+            def __call__(self, argv, **kw):
+                if " logs " in " ".join(argv):
+                    self.calls.append(list(argv))
+                    return 0, "starting\nreset link for %s\n" % VALUE_A, "warn: key %s\n" % VALUE_B
+                return super().__call__(argv, **kw)
+        code, out, err = self.call(Logging(), "logs", "--run", RUN, "--service", "s")
+        self.assertEqual(code, 0, err)
+        self.assertIn("reset link for ***", out)
+        self.assertIn("warn: key ***", out)
+        self.assertNotIn(VALUE_A, out + err)
+        self.assertNotIn(VALUE_B, out + err)
+
+    def test_the_failed_up_log_hides_an_env_file_value_by_value(self):
+        rows = json.dumps({"Service": "s", "Name": "qa-x-s-1", "ID": "abc012abc012", "State": "exited", "ExitCode": 1, "Health": ""})
+
+        class Failing(FakeDocker):
+            def __call__(self, argv, **kw):
+                words = " ".join(argv)
+                if argv[:2] == ["docker", "compose"] and " up " in words:
+                    self.calls.append(list(argv))
+                    return 1, "", "container exited"
+                if argv[:2] == ["docker", "compose"] and "ps -a --format json" in words:
+                    self.calls.append(list(argv))
+                    return 0, rows, ""
+                if argv[:2] == ["docker", "compose"] and " logs " in words:
+                    self.calls.append(list(argv))
+                    return 0, "login failed for user admin-%s\n" % VALUE_A, ""
+                return super().__call__(argv, **kw)
+        code, out, err = self.up(Failing(), "--env-file", self.env_file())
+        self.assertEqual(code, 4)
+        saved = self.root / ".deep-qa/runs" / RUN / "sandbox/failed-up.log"
+        self.assertIn("login failed for user admin-***", err)
+        self.assertNotIn(VALUE_A, out + err + saved.read_text())
+
     def test_the_hidden_values_do_not_outlive_the_command(self):
         self.up_with()
         self.call(FakeDocker(), "down", "--run", RUN)
