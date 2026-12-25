@@ -313,6 +313,84 @@ class Import(unittest.TestCase):
         self.assertEqual(r.returncode, 2)
 
 
+def sarif(results, rules=None, tool="demo"):
+    """A minimal SARIF document of `results` (dicts of rule id, level and message text, optional uri, line and result properties) and `rules` (a list of rule objects)."""
+    rows = []
+    for r in results:
+        row = {"ruleId": r["rule"], "level": r.get("level", "warning"), "message": {"text": r.get("message", "m")},
+               "locations": [{"physicalLocation": {"artifactLocation": {"uri": r.get("uri", "app/main.py")},
+                                                   **({"region": {"startLine": r["line"]}} if r.get("line") else {})}}]}
+        if r.get("properties"):
+            row["properties"] = r["properties"]
+        rows.append(row)
+    driver = {"name": tool, **({"rules": rules} if rules else {})}
+    return json.dumps({"version": "2.1.0", "runs": [{"tool": {"driver": driver}, "results": rows}]})
+
+
+class PilotGaps(unittest.TestCase):
+    """Plan 6, lane security-import: the importer's gaps that five pilot runs found."""
+
+    def setUp(self):
+        self.root = make_project(self, {})
+        self.run_dir = self.root / ".deep-qa/runs" / RUN
+        self.run_dir.mkdir(parents=True)
+
+    def put(self, tool, text, name=None):
+        folder = self.run_dir / "evidence/security" / tool
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / (name or tool + ".sarif")).write_text(text)
+
+    def cli(self, *args, stdin=None):
+        return run_main(static_import, "--root", str(self.root), *args, cwd=self.root, stdin=stdin)
+
+    def decide(self, decisions):
+        return self.cli("add", "--run", RUN, "--decisions", "-", stdin=json.dumps(decisions))
+
+    def stored(self):
+        path = self.run_dir / "findings.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def triage(self):
+        return json.loads((self.run_dir / "triage.json").read_text())["decisions"]
+
+    def test_over_limit_names_the_severity_of_what_was_dropped(self):
+        self.put("opengrep", sarif([{"rule": "h%d" % n, "level": "error"} for n in range(2)] + [{"rule": "l%d" % n, "level": "note"} for n in range(4)]))
+        with mock.patch.object(static_import, "MAX_CANDIDATES", 3):
+            out = static_import.candidates(self.run_dir)
+        self.assertEqual((len(out["candidates"]), out["over_limit"], out["over_limit_by_severity"]), (3, 3, {"low": 3}))
+        self.assertEqual([c["severity"] for c in out["candidates"]], ["high", "high", "low"])          # the most severe are kept
+        self.assertNotIn("over_limit_by_severity", static_import.candidates(self.run_dir))              # nothing dropped: no field
+
+    def test_the_command_says_what_was_dropped_and_warns_about_high_ones(self):
+        self.put("opengrep", sarif([{"rule": "l%d" % n, "level": "note"} for n in range(5)]))
+        with mock.patch.object(static_import, "MAX_CANDIDATES", 3):
+            low = run_main(static_import, "--root", str(self.root), "candidates", "--run", RUN, cwd=self.root)
+        self.assertEqual(low.returncode, 0, low.stderr)
+        self.assertEqual(json.loads(low.stdout)["over_limit_by_severity"], {"low": 2})
+        self.assertIn("2 candidate(s) beyond the cap of 3 were dropped, the most severe dropped is low; the rest of the list is kept most severe first", low.stderr)
+        self.assertNotIn("split the scan", low.stderr)
+        self.put("opengrep", sarif([{"rule": "h%d" % n, "level": "error"} for n in range(5)]))
+        with mock.patch.object(static_import, "MAX_CANDIDATES", 3):
+            high = run_main(static_import, "--root", str(self.root), "candidates", "--run", RUN, "--replace", cwd=self.root)
+        self.assertEqual(json.loads(high.stdout)["over_limit_by_severity"], {"high": 2})
+        self.assertIn("the most severe dropped is high", high.stderr)
+        self.assertIn("dropped candidates include high or critical ones: split the scan or raise the question with the human", high.stderr)
+        clean = self.cli("candidates", "--run", RUN, "--replace")
+        self.assertNotIn("over_limit_by_severity", json.loads(clean.stdout))
+        self.assertNotIn("beyond the cap", clean.stderr)
+
+    def test_a_rerun_says_nothing_was_lost(self):
+        self.put("opengrep", sarif([{"rule": "a"}, {"rule": "b"}]))
+        first = self.cli("candidates", "--run", RUN)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertNotIn("nothing was lost", first.stderr)
+        again = self.cli("candidates", "--run", RUN)
+        self.assertEqual(json.loads(again.stdout)["replaced"], 2)
+        self.assertIn("2 candidate(s) were already in security-static.json with the same ids and were refreshed in place; nothing was lost, and decisions live in triage.json", again.stderr)
+        replaced = self.cli("candidates", "--run", RUN, "--replace")
+        self.assertNotIn("nothing was lost", replaced.stderr)
+
+
 class Mobile(unittest.TestCase):
     """Plan 4 task 12: mobsfscan's SARIF and MobSF's reduced report as `SEC-` candidates."""
 

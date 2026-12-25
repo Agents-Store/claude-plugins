@@ -1,7 +1,8 @@
 """Static scanner results as finding candidates, and the triage decisions that turn candidates into findings.
 
 `candidates` reads what `static_scan.py run` and `mobsec_cmd.py` left under `runs/<run>/evidence/security/<tool>/` (every `.sarif` file,
-TruffleHog's `.ndjson` and MobSF's reduced report `mobsf.json`) and returns `{candidates, skipped, files, over_limit}`. The tool of a
+TruffleHog's `.ndjson` and MobSF's reduced report `mobsf.json`) and returns `{candidates, skipped, files, over_limit}` (plus `over_limit_by_severity` when the cap dropped
+candidates). A second run, or a second surface's run, merges into the same candidates file by id: the candidates of both stay, and a fresh one replaces the earlier one of its id in place. The tool of a
 result is the name of the folder it is in, never what the file says about itself, and only the tools of `ORACLE_OF` are read. A candidate has
 the finding fields of `findings.CANDIDATE_FIELDS` plus `id` (`SEC-` and 8 hex digits of the sha16 of tool and
 signature), `tool`, `oracle_level` 1 and `reproductions` `{"passed": 1, "attempts": 1}`. The signature is
@@ -203,6 +204,7 @@ class _Builder:
         self.found: Dict[str, Dict[str, Any]] = {}
         self.invalid = 0
         self.over = 0
+        self.over_by_severity: Dict[str, int] = {}              # the candidates the cap dropped, by severity (a result beyond `results_per_file` is in `over` only: it was never read)
         self.scanned = ""                                    # the sha256 of the file MobSF scanned, as `mobsec_cmd.py mobsf` recorded it ("" when the evidence has none)
 
     def add(self, tool: str, rule_id: str, file: str, line: Optional[int], *, severity: str, message: str,
@@ -248,6 +250,8 @@ class _Builder:
     def build(self) -> List[Dict[str, Any]]:
         ordered = sorted(self.found.values(), key=lambda c: (SEVERITY_RANK[c["severity"]], c["tool"], c["signature"]))
         self.over += max(0, len(ordered) - MAX_CANDIDATES)
+        for dropped in ordered[MAX_CANDIDATES:]:
+            self.over_by_severity[dropped["severity"]] = self.over_by_severity.get(dropped["severity"], 0) + 1
         return ordered[:MAX_CANDIDATES]
 
 
@@ -413,7 +417,8 @@ def _mark_patched(found: Dict[str, Dict[str, Any]], patch: str) -> bool:
 def candidates(run_dir: Path) -> dict:
     """The candidates of every scanner folder of `runs/<run>/evidence/security/`: `{candidates, skipped, files,
     over_limit}`. `files` is the number of input files that were read, `skipped` the files and lines that were not,
-    `over_limit` the results beyond the limits."""
+    `over_limit` the results beyond the limits. `over_limit_by_severity` (`{severity: count}`, only the severities with a count, absent when the cap dropped
+    nothing) says how severe the candidates were that the cap of `MAX_CANDIDATES` dropped."""
     with secrets_scrub.active(secrets_scrub.root_of(Path(run_dir))):
         return _candidates(Path(run_dir))
 
@@ -460,6 +465,8 @@ def _candidates(run_dir: Path) -> dict:
         patches = []
     built = builder.build()
     result = {"candidates": built, "skipped": skipped + builder.invalid, "files": files, "over_limit": builder.over}
+    if builder.over_by_severity:
+        result["over_limit_by_severity"] = {name: builder.over_by_severity[name] for name in findings.SEVERITIES if name in builder.over_by_severity}
     if patches:
         result["test_patches"] = patches
     return result
@@ -487,11 +494,24 @@ def cmd_candidates(args: argparse.Namespace) -> int:
         raise Exit(2, str(exc))
     out.parent.mkdir(parents=True, exist_ok=True)
     write_json_atomic(out, result)
-    sys.stdout.write(json.dumps({"out": str(out), "candidates": len(result["candidates"]), "skipped": result["skipped"],
-                                 "files": result["files"], "over_limit": result["over_limit"],
-                                 **{key: settled[key] for key in ("already_listed", "kept_from_earlier", "replaced")}}) + "\n")
+    summary = {"out": str(out), "candidates": len(result["candidates"]), "skipped": result["skipped"],
+               "files": result["files"], "over_limit": result["over_limit"]}
+    if "over_limit_by_severity" in result:
+        summary["over_limit_by_severity"] = result["over_limit_by_severity"]
+    summary.update({key: settled[key] for key in ("already_listed", "kept_from_earlier", "replaced")})
+    sys.stdout.write(json.dumps(summary) + "\n")
     for note in importkit.settle_notes(settled, out):
         sys.stderr.write(note + "\n")
+    if settled["replaced"] > 0 and not args.replace:
+        sys.stderr.write("%d candidate(s) were already in %s with the same ids and were refreshed in place; nothing was lost, and decisions live in triage.json\n"
+                         % (settled["replaced"], out.name))
+    dropped = result.get("over_limit_by_severity")
+    if dropped:
+        worst = next(name for name in findings.SEVERITIES if name in dropped)
+        sys.stderr.write("%d candidate(s) beyond the cap of %d were dropped, the most severe dropped is %s; the rest of the list is kept most severe first\n"
+                         % (sum(dropped.values()), MAX_CANDIDATES, worst))
+        if worst in ("critical", "high"):
+            sys.stderr.write("dropped candidates include high or critical ones: split the scan or raise the question with the human\n")
     if result["files"] == 0:
         sys.stderr.write("no scanner output could be read: run static_scan.py run first; a scan that did not report "
                          "is not a pass\n")
