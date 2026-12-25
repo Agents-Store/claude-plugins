@@ -559,7 +559,7 @@ def _add(args: argparse.Namespace) -> int:
             continue
         raw = findings.from_candidate(known[cid], confidence="medium", oracle_level=1, reproductions=1)
         if severity is not None:
-            findings.rate(raw, severity=severity)
+            findings.rate(raw, severity=severity, by="the triage decision")
         if decision == "known":
             raw["status"] = "known"
         try:

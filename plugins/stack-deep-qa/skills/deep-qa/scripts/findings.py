@@ -340,9 +340,9 @@ def from_candidate(candidate: Mapping, *, confidence: str, oracle_level: object,
     return _masked(raw)
 
 
-def rate(raw: Dict[str, Any], *, severity: Optional[str] = None, kind: Optional[str] = None) -> Dict[str, Any]:
+def rate(raw: Dict[str, Any], *, severity: Optional[str] = None, kind: Optional[str] = None, by: str = "the verifier") -> Dict[str, Any]:
     """`raw` (the fields of a finding taken from a candidate) with the verifier's own `severity` and `kind`, and a step that says so: "Rated by the verifier: severity high, was
-    medium." The importer's rating is a first reading of the tool's output (a policy finding of a scanner lands as high); the verifier who reproduced the finding knows what it is worth.
+    medium." `by` names who rated (the importer of triage decisions says "the triage decision": nobody ran a verifier). The importer's rating is a first reading of the tool's output (a policy finding of a scanner lands as high); the verifier who reproduced the finding knows what it is worth.
     FindingError for a value that is not one of `SEVERITIES` or `KINDS`. A value equal to the candidate's own is no change and adds nothing."""
     problems = []
     if severity is not None and severity not in SEVERITIES:
@@ -357,7 +357,7 @@ def rate(raw: Dict[str, Any], *, severity: Optional[str] = None, kind: Optional[
             said.append("%s %s, was %s" % (name, value, raw.get(name)))
             raw[name] = value
     if said:
-        raw["steps"] = list(raw.get("steps") or []) + ["Rated by the verifier: %s." % "; ".join(said)]
+        raw["steps"] = list(raw.get("steps") or []) + ["Rated by %s: %s." % (by, "; ".join(said))]
     return raw
 
 

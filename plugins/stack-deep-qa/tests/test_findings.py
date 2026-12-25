@@ -758,6 +758,14 @@ class FromCandidateAttempts(unittest.TestCase):
                                                    reproductions=reproductions, attempts=attempts)
 
 
+class RateNamesWhoRated(unittest.TestCase):
+    def test_rate_names_who_rated(self):
+        raw = findings_module.rate({"severity": "high", "steps": ["Open it."]}, severity="low", by="the triage decision")
+        self.assertEqual(raw["steps"], ["Open it.", "Rated by the triage decision: severity low, was high."])
+        raw = findings_module.rate({"severity": "high"}, severity="low")                             # the default stays the verifier
+        self.assertEqual(raw["steps"], ["Rated by the verifier: severity low, was high."])
+
+
 class CandidateSource(unittest.TestCase):
     def setUp(self):
         self.root = make_project(self, {})
