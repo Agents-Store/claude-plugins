@@ -1,6 +1,6 @@
 """The local values of a pilot's stack: one private file, `.deep-qa/env/pilot.env`, for the Compose file of the pilot (plan 6, task 10).
 
-    pilot_env.py [--root PROJECT] --compose FILE [--set NAME=VALUE ...] [--generate NAME ...] [--shape NAME=ALPHABET:LENGTH[:PREFIX] ...] [--empty NAME ...] [--force]
+    pilot_env.py [--root PROJECT] --compose FILE [--set NAME=VALUE ...] [--generate NAME ...] [--shape NAME=ALPHABET:LENGTH[:PREFIX] ...] [--empty NAME ...] [--from-env NAME ...] [--force]
 
 It writes a file, so it is not an importer of results and not listed in `tools.IMPORTER_PATHS` (`pilot.py` is the one that is). It prints names only.
 
@@ -11,7 +11,11 @@ It writes a file, so it is not an importer of results and not listed in `tools.I
   `${NAME}`, `${NAME:-default}` and `$NAME` are found, except in a comment (a whole line or the part after ` #`; a `#` inside a block scalar such as `command: |` is part of the script, not a comment); `include`, `extends` and `env_file` are not followed.
 - A secret gets `secrets.token_urlsafe(32)`; a URL or host gets the name of the Compose service on the sandbox's network (the service whose name or image fits the variable or the URL's scheme; a
   password inside the URL is the generated password of that service); a third party's key (a vendor's name in the variable's name, or `API_KEY`, `BOT_TOKEN`, `CLIENT_SECRET`...) stays empty; any
-  other name takes the default of the project's example or the process environment's value.
+  other name takes the default of the project's example or of the Compose file. A secret is found by a stem anywhere in the name (`PGPASSWORD`, `MYSQL_PWD`, `TG_API_HASH`, `SVC_AUTH`, `DB_PASSPHRASE`, `DSN`, `CERT`, `KEY_ID`...).
+- **The process environment is never read for a name the Compose file references** (the Compose file is the repository's text, and it would choose which variables of the operator's shell are copied into the file): `--from-env NAME`
+  (repeatable) is the one way. NAME must be a plain variable that the Compose file reads or an option gives: a name that looks like a secret, a third party's key, a URL or a name that changes how a command runs is refused (exit 4), a name that is unset is exit 2.
+- A name that changes how a command runs (`envfile.refused`: a proxy, a trust store, the loader, an interpreter's switches, a package tool's configuration, the resolver's files, Compose's own, `PATH`...) is **not written**, whoever gives it: the note on standard
+  error and `refused_names` in the report name each one. The lease's shell and the plugin's own tools would honour such a name.
 - `--set NAME=VALUE` is for switches only (`SEND_UPDATES=false`). A NAME that holds a sensitive stem of the guard's masking table (token, secret, passw, key, auth, cookie, session) is refused.
 - `--generate NAME` (repeatable) gives NAME a fresh `secrets.token_urlsafe(32)` whatever its name looks like (a name the heuristics would leave plain or empty); `--shape NAME=ALPHABET:LENGTH[:PREFIX]` (repeatable) gives it a random
   value of the shape the app checks: ALPHABET is `hex` (`0-9a-f`), `base32` (`A-Z2-7`), `base62` (`A-Za-z0-9`), `urlsafe` (`A-Za-z0-9-_`) or `digits`; LENGTH is 6 to 256 characters after the PREFIX (`[A-Za-z0-9_-]`, up to 16).
@@ -48,6 +52,7 @@ if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
 import cmdkit  # noqa: E402
+import envfile  # noqa: E402
 from cmdkit import Stop  # noqa: E402
 from common import paths  # noqa: E402
 import importkit  # noqa: E402
@@ -83,6 +88,9 @@ VENDOR_WORDS = frozenset(("OPENAI", "ANTHROPIC", "GEMINI", "GOOGLE", "STRIPE", "
                           "GITLAB", "SLACK", "DISCORD", "TELEGRAM", "FIREBASE", "FCM", "APNS", "CLOUDFLARE", "FACEBOOK", "META", "TIKTOK", "MAPBOX", "ALGOLIA"))
 VENDOR_PARTS = ("API_KEY", "API_TOKEN", "BOT_TOKEN", "OAUTH", "CLIENT_ID", "CLIENT_SECRET")
 SECRET_WORDS = frozenset(("SECRET", "PASSWORD", "PASSWD", "PASS", "TOKEN", "SALT", "PRIVATE", "SIGNING", "ENCRYPTION", "CREDENTIAL", "CREDENTIALS"))
+# Stems that make a name a secret wherever they stand in it (`PGPASSWORD`, `MYSQL_PWD`, `TG_API_HASH`, `SVC_AUTH`): a database password and an API hash have names that no whole-word table sees. `PASS` and a last word `KEY`
+# stay whole-word rules, because they are short words of other names (`PASSENGER`, `MONKEY`).
+SECRET_STEMS = ("SECRET", "PASSWORD", "PASSWD", "PASSPHRASE", "PWD", "TOKEN", "SALT", "PRIVATE", "SIGNING", "ENCRYPTION", "CREDENTIAL", "HASH", "AUTH", "DSN", "CERT", "KEY_ID")
 NUMERIC_TAILS = frozenset(("TTL", "EXPIRY", "EXPIRES", "EXPIRATION", "LENGTH", "MIN", "MAX", "TIMEOUT", "ENABLED", "DISABLED", "ROUNDS", "COUNT", "SIZE", "FILE", "PATH", "DIR", "NAME", "TYPE",
                           "MODE", "LIMIT", "HEADER", "COOKIE", "FIELD", "PREFIX"))
 URL_TAILS = frozenset(("URL", "URI", "ENDPOINT", "HOST", "HOSTNAME", "ADDR", "ADDRESS"))
@@ -223,9 +231,14 @@ def kind_of(name: str, default: str) -> str:
     if "PUBLIC" not in words and (words[-1:] and words[-1] in URL_TAILS or "://" in default):
         return "url"
     numeric = bool(re.fullmatch(r"\d+[smhd]?|true|false|yes|no|on|off", default, re.I))
-    if (set(words) & SECRET_WORDS or words[-1:] == ["KEY"]) and not numeric and not (words[-1:] and words[-1] in NUMERIC_TAILS) and "PUBLIC" not in words:
+    if (set(words) & SECRET_WORDS or words[-1:] == ["KEY"] or any(stem in upper for stem in SECRET_STEMS)) and not numeric and not (words[-1:] and words[-1] in NUMERIC_TAILS) and "PUBLIC" not in words:
         return "secret"
     return "plain"
+
+
+def secret_looking(name: str) -> bool:
+    """Whether a variable name looks like it holds a secret: a sensitive stem of the guard's masking table or one of `SECRET_STEMS`, anywhere in the name (a number's name such as `AUTH_TTL` is no exception here)."""
+    return SENSITIVE_NAME_RE.search(name) is not None or any(stem in name.upper() for stem in SECRET_STEMS)
 
 
 def pick_service(services: Sequence[Tuple[str, str]], name: str, scheme: str) -> Optional[str]:
@@ -443,6 +456,12 @@ def cmd_env(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
         if NAME_RE.fullmatch(name) is None:
             raise Stop(2, "--empty takes a variable name")
         empty_names.append(name)
+    from_env: List[str] = []
+    for name in args.from_env or []:
+        if NAME_RE.fullmatch(name) is None:
+            raise Stop(2, "--from-env takes a variable name")
+        if name not in from_env:
+            from_env.append(name)
     for item in args.set or []:
         name, sep, value = item.partition("=")
         if not sep or NAME_RE.fullmatch(name) is None:
@@ -458,19 +477,35 @@ def cmd_env(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
         if SENSITIVE_NAME_RE.search(name):
             raise Stop(4, "refused: %s holds a sensitive stem (token, secret, passw, key, auth, cookie, session); --set is for switches only" % name)
     explicit = set(chosen) | set(shaped_values) | set(explicit_generate) | set(empty_names)
-    names = sorted(set(compose_wanted) | explicit)
-    if not names:
+    wanted = sorted(set(compose_wanted) | explicit)
+    if not wanted:
         raise Stop(2, "the Compose file names no variable and no option gives one")
+    skipped = [name for name in wanted if envfile.refused(name)]        # a name that changes how a command runs: the Compose file is the repository's text, and the lease's shell and tools would honour it
+    names = [name for name in wanted if name not in skipped]
+    if skipped:
+        cmdkit.warn("%d name(s) change how a command runs (a proxy, a trust store, a loader, a package tool, Compose itself) and are not written: %s" % (len(skipped), ", ".join(skipped)))
+    if not names:
+        raise Stop(2, "every name that the Compose file reads or an option gives is one that changes how a command runs (%s): nothing is written" % ", ".join(skipped))
     overridden = set(explicit_generate) | set(shaped_values) | set(empty_names)      # a name an option generates or empties takes nothing from the example, the Compose default or the environment: none of those is looked at
     refused = sorted({name for name in names if name not in overridden
                       and any(secrets_scrub.production_shaped(v) for v in ((chosen[name],) if name in chosen else (example.get(name), compose_defaults.get(name))))})
     values: Dict[str, str] = {}
     groups: Dict[str, List[str]] = {"generated": [], "generated_explicit": [], "shaped": [], "third_party_empty": [], "urls": [], "defaults": [], "set": [], "from_environment": [], "empty": [], "empty_explicit": []}
     plain_taken: Dict[str, str] = {}
-    for name in names:
-        default = example.get(name) or compose_defaults.get(name) or ""
-        if name not in overridden and kind_of(name, default) == "plain" and name not in chosen and name not in HOST_NAMES and isinstance(environ.get(name), str) and environ[name]:
-            plain_taken[name] = environ[name]
+    for name in from_env:                                              # the controller's environment is read for these names only: the repository's Compose file picks no variable of the operator's shell
+        if name in skipped:
+            raise Stop(4, "refused: --from-env %s names a variable that changes how a command runs" % name)
+        if name not in names:
+            raise Stop(2, "--from-env %s names no variable that the Compose file reads or an option gives" % name)
+        if name in overridden or name in chosen:
+            raise Stop(2, "%s is named by --from-env and by another option" % name)
+        if name in HOST_NAMES or secret_looking(name):
+            raise Stop(4, "refused: --from-env %s names a variable whose name looks like a secret or a setting of the machine; give it with an option or leave it to the generated value" % name)
+        if kind_of(name, example.get(name) or compose_defaults.get(name) or "") != "plain":
+            raise Stop(4, "refused: --from-env %s names a secret, a third party's key or a URL, which are generated or left empty, never taken from the environment" % name)
+        if not isinstance(environ.get(name), str) or not environ[name]:
+            raise Stop(2, "--from-env %s names a variable that is not set (or empty) in this command's environment" % name)
+        plain_taken[name] = environ[name]
     refused = sorted(set(refused) | {name for name, value in plain_taken.items() if secrets_scrub.production_shaped(value)})
     if refused:
         raise Stop(4, "refused: the value of %s has the shape of a live credential; nothing was written (remove it from the example, the command or the environment)" % ", ".join(refused))
@@ -521,6 +556,7 @@ def cmd_env(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
         os.close(folder_fd)
     unread = sorted(name for name in example if name not in values)                                 # in the example, neither read by Compose nor given: not written
     report: Dict[str, object] = {"schema": SCHEMA_ENV, "file": ".deep-qa/%s/%s" % (ENV_FOLDER, ENV_FILE), **{key: sorted(found) for key, found in groups.items()}}
+    report["refused_names"] = sorted(skipped)
     report["example_unread"] = unread[:MAX_UNREAD_SHOWN]
     if len(unread) > MAX_UNREAD_SHOWN:
         report["example_unread_total"] = len(unread)
@@ -544,6 +580,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--shape", action="append", metavar="NAME=ALPHABET:LENGTH[:PREFIX]",
                         help="give NAME a random value of that shape (repeatable; ALPHABET hex, base32, base62, urlsafe or digits; LENGTH 6 to 256; PREFIX up to 16 of A-Za-z0-9_-); allowed for sensitive names")
     parser.add_argument("--empty", action="append", metavar="NAME", help="write NAME with an empty value whatever its name looks like (repeatable; allowed for sensitive names): the way to leave a vendor's value out")
+    parser.add_argument("--from-env", action="append", metavar="NAME", help="take the value of NAME from this command's environment (repeatable): the only way an environment value gets in. NAME must be a variable that the Compose "
+                                                                          "file reads and a plain one: never a name that looks like a secret or changes how a command runs")
     parser.add_argument("--force", action="store_true", help="replace an existing pilot.env (only that file, only there)")
     parser.set_defaults(func=cmd_env)
     return parser

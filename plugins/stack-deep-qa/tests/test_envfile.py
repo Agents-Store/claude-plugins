@@ -58,6 +58,27 @@ class Refused(unittest.TestCase):
         for name in ("QA_ADMIN_PASSWORD", "DATABASE_URL", "APP_SECRET", "DEMO_API_KEY"):
             self.assertFalse(envfile.refused(name), name)
 
+    def test_the_names_that_steer_a_trust_store_a_proxy_a_resolver_or_a_package_tool_are_refused_in_any_case(self):        # fw-remote: sec-remote-machines-I2 and M2
+        for name in ("HTTPS_PROXY", "https_proxy", "http_proxy", "ALL_PROXY", "NO_PROXY", "no_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR", "ssl_cert_file", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "AWS_CA_BUNDLE",
+                     "NODE_EXTRA_CA_CERTS", "NODE_OPTIONS", "npm_config_script_shell", "NPM_CONFIG_REGISTRY", "PIP_INDEX_URL", "pip_require_virtualenv", "XDG_CONFIG_HOME", "XDG_DATA_DIRS",
+                     "MALLOC_CONF", "MALLOC_PERTURB_", "HOSTALIASES", "LOCALDOMAIN", "RES_OPTIONS", "COMPOSE_FILE", "COMPOSE_PROJECT_NAME", "BUILDKIT_HOST", "BUILDX_BUILDER", "DOCKER_HOST",
+                     "PYTHONSTARTUP", "PYTHONPATH", "PERL5OPT", "RUBYOPT", "BASH_ENV", "ENV", "PROMPT_COMMAND", "GCONV_PATH", "NLSPATH", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES"):
+            self.assertTrue(envfile.refused(name), name)
+
+    def test_the_locale_the_time_zone_and_ordinary_application_names_stay_allowed(self):
+        for name in ("LANG", "LC_ALL", "LC_CTYPE", "TZ", "PROXY_ENABLED", "SSLMODE", "PIPELINE_MODE", "ENVIRONMENT", "NODE_ENV", "APP_ENV", "COMPOSER_HOME", "PORT", "PGHOST", "PGPASSWORD", "MALLOCATOR_NAME"):
+            self.assertFalse(envfile.refused(name), name)
+
+    def test_there_is_one_pattern_form_of_the_list_for_a_shell_and_it_agrees_with_refused(self):
+        patterns = envfile.shell_case_patterns()
+        self.assertIsInstance(patterns, str)
+        self.assertNotIn("'", patterns)
+        import fnmatch
+        for name in ("HTTPS_PROXY", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS", "NPM_CONFIG_REGISTRY", "PATH", "LD_PRELOAD", "COMPOSE_FILE", "XDG_CONFIG_HOME", "PIP_INDEX_URL"):
+            self.assertTrue(any(fnmatch.fnmatchcase(name, p) for p in patterns.split("|")), name)         # compared in upper case, as `refused` does
+        for name in ("LANG", "LC_ALL", "TZ", "DATABASE_URL", "QA_ADMIN_PASSWORD", "NODE_ENV"):
+            self.assertFalse(any(fnmatch.fnmatchcase(name, p) for p in patterns.split("|")), name)
+
 
 class ReadPrivate(unittest.TestCase):
     def setUp(self):

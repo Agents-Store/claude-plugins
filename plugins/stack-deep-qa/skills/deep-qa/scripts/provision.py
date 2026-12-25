@@ -1736,7 +1736,7 @@ def download(url: str, dest: Path, limit: int) -> None:
     """Fetch `url` over HTTPS into `dest`, at most `limit` bytes."""
     if not isinstance(url, str) or not url.lower().startswith("https://"):
         raise ValueError("only https downloads are allowed")
-    opener = urllib.request.build_opener(_HttpsOnly)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _HttpsOnly)      # no proxy of the environment: the download is hash-pinned, but it is still made direct
     request = urllib.request.Request(url, headers={"User-Agent": "deep-qa-provision"})
     total = 0
     with opener.open(request, timeout=60) as response, open(dest, "wb") as out:

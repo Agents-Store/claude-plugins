@@ -3,9 +3,12 @@ from __future__ import annotations
 import hashlib
 import http.server
 import json
+import os
+import socket
 import subprocess
 import sys
 import threading
+from unittest import mock
 from dataclasses import replace
 
 from helpers import *  # noqa: F401,F403  (puts the guard scripts on sys.path)
@@ -190,6 +193,22 @@ class OwnershipProof(unittest.TestCase):
         with self.assertRaises(OSError):
             fetch_url("http://127.0.0.1:%d/.well-known/deep-qa.txt" % near)
         self.assertEqual(fetch_url("http://127.0.0.1:%d/moved" % near), TOKEN.encode())   # same origin is fine
+
+    def test_fetch_url_ignores_the_proxies_of_the_environment(self):        # fw-remote: sec-remote-machines-I2 (a proxy that a Compose default smuggled into the environment must not see the check)
+        class Token(Quiet):
+            def do_GET(self):
+                body = TOKEN.encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+        port = serve(self, Token)
+        dead = socket.socket()
+        dead.bind(("127.0.0.1", 0))
+        self.addCleanup(dead.close)
+        refused = "http://127.0.0.1:%d" % dead.getsockname()[1]            # bound and never listening: a connection through it fails
+        with mock.patch.dict(os.environ, {"http_proxy": refused, "HTTP_PROXY": refused, "https_proxy": refused, "all_proxy": refused, "no_proxy": "", "NO_PROXY": ""}):
+            self.assertEqual(fetch_url("http://127.0.0.1:%d/.well-known/deep-qa.txt" % port, timeout=3), TOKEN.encode())
 
     def test_fetch_url_refuses_other_schemes(self):
         for url in ["file:///tmp/outside.txt", "ftp://ftp.example.test/x", "data:text/plain,hi", "gopher://x.example.test/"]:

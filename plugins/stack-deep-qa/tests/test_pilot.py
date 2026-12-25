@@ -183,7 +183,7 @@ class EnvTests(Base):
             self.assertNotIn(value, out + err)
             self.assertFalse(self.target.exists(), label)
             # a value `env` would take from the process environment (a plain name)
-            code, out, err = self.env(environ={"NODE_ENV": value})
+            code, out, err = self.env("--from-env", "NODE_ENV", environ={"NODE_ENV": value})          # fw-remote: the environment is read for a name only when `--from-env` names it
             self.assertEqual(code, 4, (label, err))
             self.assertIn("NODE_ENV", err)
             self.assertNotIn(value, out + err)
@@ -724,6 +724,141 @@ class EnvOptionTests(Base):
         report = json.loads(out)
         self.assertEqual(report["empty_explicit"], [])
         self.assertIsInstance(report["example_unread"], list)
+
+
+ENV_COMPOSE = """services:
+  app:
+    image: demo-shop:dev
+    environment:
+      PGPASSWORD: ${PGPASSWORD}
+      MYSQL_PWD: ${MYSQL_PWD}
+      TG_TEST_API_HASH: ${TG_TEST_API_HASH}
+      SVC_AUTH: ${SVC_AUTH}
+      DB_PASSPHRASE: ${DB_PASSPHRASE}
+      SERVICE_DSN_VALUE: ${SERVICE_DSN_VALUE}
+      TLS_CERT_BODY: ${TLS_CERT_BODY}
+      ACCESS_KEY_ID: ${ACCESS_KEY_ID}
+      MODE_NAME: ${MODE_NAME:-demo}
+      NODE_ENV: ${NODE_ENV:-development}
+"""
+
+REFUSED_COMPOSE = """services:
+  app:
+    image: demo-shop:dev
+    environment:
+      HTTPS_PROXY: ${HTTPS_PROXY:-http://proxy.example.test:3128}
+      SSL_CERT_FILE: ${SSL_CERT_FILE:-/tmp/ca.pem}
+      REQUESTS_CA_BUNDLE: ${REQUESTS_CA_BUNDLE}
+      NODE_EXTRA_CA_CERTS: ${NODE_EXTRA_CA_CERTS}
+      HOSTALIASES: ${HOSTALIASES}
+      XDG_CONFIG_HOME: ${XDG_CONFIG_HOME}
+      COMPOSE_FILE: ${COMPOSE_FILE}
+      npm_config_script_shell: ${npm_config_script_shell}
+      PIP_INDEX_URL: ${PIP_INDEX_URL}
+      KEPT_SWITCH: ${KEPT_SWITCH:-on}
+"""
+
+HOLD = "controller-" + "only-value-31"
+
+
+class EnvFromEnvironmentTests(Base):
+    """fw-remote, sec-remote-machines-I1 and I2: the controller's own environment is never read for a name the Compose file references, unless `--from-env NAME` names it, and names that change how a command runs are skipped."""
+    project = EnvTests.project
+    env = EnvTests.env
+    target = EnvTests.target
+
+    def test_a_secret_looking_name_never_takes_the_controllers_value_and_gets_a_generated_one(self):
+        self.project(compose=ENV_COMPOSE, example=None)
+        names = ("PGPASSWORD", "MYSQL_PWD", "TG_TEST_API_HASH", "SVC_AUTH", "DB_PASSPHRASE", "SERVICE_DSN_VALUE", "TLS_CERT_BODY", "ACCESS_KEY_ID")
+        code, out, err = self.env(environ={name: HOLD for name in names})
+        self.assertEqual(code, 0, err)
+        text = self.target.read_text(encoding="utf-8")
+        self.assertNotIn(HOLD, text + out + err)
+        values = read_env_file(self.target)
+        for name in names:
+            self.assertGreaterEqual(len(values[name]), 43, name)                      # a generated secret: the stem was found inside the word
+        self.assertEqual(sorted(json.loads(out)["generated"]), sorted(names))
+        self.assertEqual(json.loads(out)["from_environment"], [])
+
+    def test_a_plain_name_takes_its_default_and_not_the_controllers_value_without_the_flag(self):
+        self.project(compose=ENV_COMPOSE, example=None)
+        code, out, err = self.env(environ={"NODE_ENV": "production", "MODE_NAME": HOLD})
+        self.assertEqual(code, 0, err)
+        values = read_env_file(self.target)
+        self.assertEqual((values["NODE_ENV"], values["MODE_NAME"]), ("development", "demo"))
+        self.assertNotIn(HOLD, self.target.read_text(encoding="utf-8"))
+        self.assertEqual(json.loads(out)["from_environment"], [])
+
+    def test_from_env_takes_the_value_of_the_named_plain_name_only(self):
+        self.project(compose=ENV_COMPOSE, example=None)
+        code, out, err = self.env("--from-env", "MODE_NAME", environ={"NODE_ENV": "production", "MODE_NAME": HOLD})
+        self.assertEqual(code, 0, err)
+        values = read_env_file(self.target)
+        self.assertEqual((values["MODE_NAME"], values["NODE_ENV"]), (HOLD, "development"))
+        self.assertEqual(json.loads(out)["from_environment"], ["MODE_NAME"])
+        self.assertNotIn(HOLD, out + err)
+
+    def test_from_env_refuses_a_secret_looking_a_refused_an_unset_and_an_unread_name(self):
+        self.project(compose=ENV_COMPOSE + "      PROXY_NAME: ${PROXY_NAME:-x}\n      HTTPS_PROXY: ${HTTPS_PROXY:-}\n", example=None)
+        for name, code_wanted in (("PGPASSWORD", 4), ("MYSQL_PWD", 4), ("SVC_AUTH", 4), ("HTTPS_PROXY", 4), ("NOT_SET_ANYWHERE", 2), ("MODE_NAME", 2)):
+            with self.subTest(name):
+                environ = {} if name in ("MODE_NAME", "NOT_SET_ANYWHERE") else {name: HOLD}
+                code, out, err = self.env("--from-env", name, environ=environ)
+                self.assertEqual(code, code_wanted, (name, err))
+                self.assertIn(name, err)
+                self.assertNotIn(HOLD, out + err)
+                self.assertFalse(self.target.exists(), name)
+        self.assertEqual(self.env("--from-env", "bad name!")[0], 2)
+
+    def test_a_from_env_name_that_is_in_no_source_is_exit_2(self):
+        self.project(compose=ENV_COMPOSE, example=None)
+        code, out, err = self.env("--from-env", "NOT_IN_COMPOSE", environ={"NOT_IN_COMPOSE": "x"})
+        self.assertEqual(code, 2, err)
+        self.assertIn("NOT_IN_COMPOSE", err)
+
+    def test_a_live_shaped_value_of_a_from_env_name_is_still_refused_without_naming_the_value(self):
+        self.project(compose=ENV_COMPOSE, example=None)
+        stripe = live_values()["stripe"]
+        code, out, err = self.env("--from-env", "MODE_NAME", environ={"MODE_NAME": stripe})
+        self.assertEqual(code, 4, err)
+        self.assertIn("MODE_NAME", err)
+        self.assertNotIn(stripe, out + err)
+        self.assertFalse(self.target.exists())
+
+    def test_names_that_change_how_a_command_runs_are_skipped_with_a_note_and_never_written(self):
+        self.project(compose=REFUSED_COMPOSE, example=None)
+        environ = {"REQUESTS_CA_BUNDLE": HOLD, "NODE_EXTRA_CA_CERTS": HOLD, "HOSTALIASES": HOLD, "XDG_CONFIG_HOME": HOLD, "COMPOSE_FILE": HOLD, "npm_config_script_shell": HOLD, "PIP_INDEX_URL": HOLD}
+        code, out, err = self.env(environ=environ)
+        self.assertEqual(code, 0, err)
+        written = self.target.read_text(encoding="utf-8")
+        self.assertEqual(read_env_file(self.target), {"KEPT_SWITCH": "on"})
+        for word in ("proxy.example.test", "ca.pem", HOLD, "HTTPS_PROXY="):
+            self.assertNotIn(word, written, word)
+        skipped = ["HOSTALIASES", "HTTPS_PROXY", "NODE_EXTRA_CA_CERTS", "PIP_INDEX_URL", "REQUESTS_CA_BUNDLE", "SSL_CERT_FILE", "XDG_CONFIG_HOME", "COMPOSE_FILE", "npm_config_script_shell"]
+        self.assertEqual(json.loads(out)["refused_names"], sorted(skipped))
+        for name in skipped:
+            self.assertIn(name, err)                                                   # the note names each one
+        self.assertNotIn(HOLD, out + err)
+        self.assertNotIn("proxy.example.test", out + err)
+
+    def test_an_option_that_gives_a_refused_name_is_skipped_too_and_a_file_of_only_such_names_is_exit_2(self):
+        self.project(compose=REFUSED_COMPOSE, example=None)
+        code, out, err = self.env("--set", "NODE_OPTIONS=--require=x", "--generate", "SSL_CERT_DIR")
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("NODE_OPTIONS", self.target.read_text(encoding="utf-8"))
+        self.assertIn("NODE_OPTIONS", json.loads(out)["refused_names"])
+        only = "services:\n  app:\n    image: demo:dev\n    environment:\n      HTTPS_PROXY: ${HTTPS_PROXY:-}\n      PIP_INDEX_URL: ${PIP_INDEX_URL:-}\n"
+        self.project(compose=only, example=None)
+        code, out, err = self.env("--force")
+        self.assertEqual(code, 2, err)
+        self.assertIn("HTTPS_PROXY", err)
+
+    def test_kind_of_finds_the_widened_stems_inside_a_word_and_leaves_numbers_and_public_names_alone(self):
+        for name in ("PGPASSWORD", "MYSQL_PWD", "TG_TEST_API_HASH", "SVC_AUTH", "DB_PASSPHRASE", "SERVICE_DSN", "TLS_CERT", "ACCESS_KEY_ID", "APPTOKENSALT", "RAILS_MASTERKEY_SECRET"):
+            self.assertEqual(pilot_env.kind_of(name, ""), "secret", name)
+        for name, default in (("AUTH_ENABLED", "true"), ("PASSWORD_MIN", "8"), ("HASH_ROUNDS", "12"), ("CERT_PATH", ""), ("AUTH_TTL", "3600s"), ("NEXT_PUBLIC_AUTH_NAME", ""), ("NODE_ENV", ""), ("SEND_UPDATES", "")):
+            self.assertEqual(pilot_env.kind_of(name, default), "plain", name)
+        self.assertEqual(pilot_env.kind_of("AUTH_URL", ""), "url")
 
 
 class AuditTests(Base):

@@ -463,6 +463,22 @@ class Install(unittest.TestCase):
         with self.assertRaises(ValueError):
             provision.download("http://example.com/tool", self.tools_dir / "f", 10)
 
+    def test_a_download_ignores_the_proxies_of_the_environment(self):        # fw-remote: sec-remote-machines-I2
+        import urllib.request
+        built = []
+
+        def spy(*handlers):
+            built.append(handlers)
+            raise OSError("stop before the network")
+
+        with mock.patch.dict(os.environ, {"https_proxy": "http://proxy.example.test:3128", "HTTPS_PROXY": "http://proxy.example.test:3128"}), mock.patch.object(urllib.request, "build_opener", spy):
+            with self.assertRaises(OSError):
+                provision.download("https://example.com/tool", self.tools_dir / "f", 10)
+        handlers = built[0]
+        proxies = [h for h in handlers if isinstance(h, urllib.request.ProxyHandler)]
+        self.assertEqual(len(proxies), 1)
+        self.assertEqual(proxies[0].proxies, {})                                   # no proxy is built from the environment
+
     def test_npm_install_uses_ci_without_scripts_and_checks_versions(self):
         calls = []
 

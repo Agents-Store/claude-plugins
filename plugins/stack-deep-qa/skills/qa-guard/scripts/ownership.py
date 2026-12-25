@@ -158,7 +158,7 @@ def fetch_url(url: str, *, timeout: float = 10.0, limit: int = 65536) -> bytes:
     try:
         if urlsplit(url).scheme.lower() not in ("http", "https"):
             raise urllib.error.URLError("only http and https URLs are fetched")
-        opener = urllib.request.build_opener(_SameOriginRedirects)
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _SameOriginRedirects)      # no proxy of the environment: a name that a project's text put there must not see the check
         request = urllib.request.Request(url, headers={"User-Agent": "deep-qa-ownership-check"})
         with opener.open(request, timeout=timeout) as response:
             return response.read(limit)
