@@ -1424,9 +1424,9 @@ class Api(ApiBase):
                 api_cmd.check_hurl(bad)
 
     def test_the_long_names_get_the_rules_of_the_short_ones(self):                             # A3
-        for text in ("POST {{base_url}}/x\n[MultipartFormData]\nf: file,/etc/hostname;\nHTTP 200\n",
-                     "POST {{base_url}}/x\n[FormParams]\nf: file,/etc/hostname;\nHTTP 200\n",
-                     "POST {{base_url}}/x\n[Multipart]\nf: file,/etc/hostname;\nHTTP 200\n"):
+        for text in ("POST {{base_url}}/x\n[MultipartFormData]\nf: file,/etc/passwd;\nHTTP 200\n",
+                     "POST {{base_url}}/x\n[FormParams]\nf: file,/etc/passwd;\nHTTP 200\n",
+                     "POST {{base_url}}/x\n[Multipart]\nf: file,/etc/passwd;\nHTTP 200\n"):
             with self.assertRaises(api_cmd.Refused, msg=text):
                 api_cmd.check_hurl(text)
         self.assertEqual(api_cmd.check_hurl("POST {{base_url}}/x\n[FormParams]\na: 1\n[Options]\ncompressed: true\nHTTP 200\n"), "mutate")
