@@ -11,8 +11,8 @@ it starts no process, so it is listed in `tools.IMPORTER_PATHS`; `calibrate` onl
 - `audit` reads `env` from the scope the run confirmed: the sha256 of its last `scope.confirmed` entry before each action must be the hash of the current `.deep-qa/scope.yml` or of a text given by
   `--scope`; otherwise the actions above `observe` are listed as `scope-unavailable`. It prints sequence numbers and reason names, never the ledger's text.
 - `calibrate` takes actions per second per target from the `action.start` times (the ledger's clock has whole seconds), the 429 count from `backoff` entries (the agent reports them), `duration_s`
-  of each action per stage (a stage is a surface) and the budget from the run state. HTTP requests per second are not in the ledger and are not reported. `tokens_recorded` says whether any ledger
-  entry carries `tokens`; when none does and the run has an action, the budget's 0 tokens is nothing recorded, not nothing used, and a note says so (once on standard error too).
+  of each action per stage (a stage is a surface) and the budget from the run state (tokens no stage logged are `null` with `tokens_measured: false`, not 0). HTTP requests per second are not in the ledger and are not reported. `tokens_recorded` says whether any ledger
+  entry carries `tokens`; when none does and the run has an action, the budget's unmeasured tokens (`null`) are nothing recorded, not nothing used, and a note says so (once on standard error too).
 - `compare` reads Markdown files (headings and list items only; HTML and other formats are not read) below the baseline folder, a folder of the owner's known-issue notes (not a findings file), and changes nothing there; the output's `baseline` holds the number of items read, the count per file and the count per kind (`by_kind`); it writes `compare.json` at the top of the run folder of its findings (a run of the project, or a pulled one) and nowhere else: there is no `--out`.
   An item matches a finding by the URL path, or by at least `--min-shared` (default 2) shared lower-case words of four letters or more. A pairing is a lead for a person to check, not a proof: each matched item
   says how it was paired (`via`: `path` or `words`) and, for `words`, which words (`shared`, sorted, at most eight). Headings are items unless `--kinds list` is given, which reads the list items only.
@@ -68,7 +68,7 @@ ITEM_KINDS = ("heading", "list")       # what `compare` reads of a note: `--kind
 MAX_SHARED_SHOWN = 8                   # the shared words of a `words` pairing that are shown
 MIN_SHARED_RANGE = (1, 10)             # `--min-shared`; the default 2 is the rule `compare` always had
 DEFAULT_MIN_SHARED = 2
-NO_TOKENS_NOTE = ("no ledger entry carries tokens: the token budget shows 0 because nothing recorded it; add a model.stage entry with --tokens per agent session "
+NO_TOKENS_NOTE = ("no ledger entry carries tokens: the token budget is unmeasured (null) because nothing recorded it; add a model.stage entry with --tokens per agent session "
                   "(references/state-protocol.md)")
 SAFE_ENVS = ("local", "staging")
 INCOMPLETE_FILE = "incomplete.json"   # `remote.py pull` writes it beside a pulled run whose ledger did not verify

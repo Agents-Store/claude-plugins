@@ -723,3 +723,49 @@ class PlanSixRemoteSessionRelease(unittest.TestCase):                           
             self.assertIn("`%s`" % row, FLAT_README)
         self.assertIn(doctor.TELEGRAM_OFFLINE, " ".join((PLUGIN / "skills/examples/references/scenarios/first-run.md").read_text(encoding="utf-8").split()))
         self.assertNotIn("test-DC layer needs", FLAT_README)
+
+
+class PlanSixCalibration(unittest.TestCase):                                    # plan 6, task 16: the LEARNINGS table and the code say the same numbers
+    SECTION = LEARNINGS.split("## 2026-12-25 — calibration of the start limits on five pilots")[1].split("\n## ")[0]
+
+    def rows(self):
+        out = {}
+        for line in self.SECTION.splitlines():
+            cells = [c.strip() for c in line.strip().strip("|").split("|")] if line.startswith("|") else []
+            if len(cells) == 4 and cells[0] not in ("Default", "---"):
+                out[cells[0]] = cells[1:]
+        return out
+
+    def test_there_is_one_row_for_every_default_the_pilots_measured_or_left(self):
+        rows = self.rows()
+        for default in ("`state.SURFACE_LIMITS` web actions", "`state.SURFACE_LIMITS` api actions", "`state.SURFACE_LIMITS` mcp actions", "`state.SURFACE_LIMITS` security actions",
+                        "`state.SURFACE_LIMITS` android, ios, cli, telegram actions", "token budgets (`state.MODES`, per-surface tokens)",
+                        "`scope.SANDBOX_RPS`, `SANDBOX_BURST` (the scope draft's rate)", "`zap_cmd.DEFAULT_MINUTES[\"full\"]`", "`nuclei_cmd.DEFAULT_MINUTES`", "stage timeouts", "doctor hints"):
+            self.assertIn(default, rows)
+        self.assertEqual(len(rows), 11)
+        for old, new, evidence in rows.values():
+            self.assertTrue(old and new and evidence)
+        self.assertEqual(rows["stage timeouts"][1], "none added")
+        self.assertIn("no stage timeout exists", rows["stage timeouts"][2])
+        self.assertIn("no pilot measured a value behind a hint", rows["doctor hints"][2])
+
+    def test_the_new_values_in_the_table_are_the_ones_in_the_code(self):
+        import nuclei_cmd
+        import scope
+        import state
+        import zap_cmd
+        rows = self.rows()
+        for surface in ("web", "api", "mcp", "security"):
+            row = rows["`state.SURFACE_LIMITS` %s actions" % surface]
+            self.assertEqual(int(row[1]), state.SURFACE_LIMITS[surface]["actions"], surface)
+        self.assertEqual([int(n) for n in rows["`state.SURFACE_LIMITS` android, ios, cli, telegram actions"][0].split(", ")],
+                         [state.SURFACE_LIMITS[s]["actions"] for s in ("android", "ios", "cli", "telegram")])
+        self.assertEqual(int(rows["`zap_cmd.DEFAULT_MINUTES[\"full\"]`"][1]), zap_cmd.DEFAULT_MINUTES["full"])
+        self.assertEqual(int(rows["`zap_cmd.DEFAULT_MINUTES[\"full\"]`"][0]), 30)
+        self.assertEqual(int(rows["`nuclei_cmd.DEFAULT_MINUTES`"][0]), nuclei_cmd.DEFAULT_MINUTES)
+        self.assertEqual(rows["`scope.SANDBOX_RPS`, `SANDBOX_BURST` (the scope draft's rate)"][0], "%d, %d" % (scope.SANDBOX_RPS, scope.SANDBOX_BURST))
+        for name in ("token budgets (`state.MODES`, per-surface tokens)", "`scope.SANDBOX_RPS`, `SANDBOX_BURST` (the scope draft's rate)", "`nuclei_cmd.DEFAULT_MINUTES`", "doctor hints"):
+            self.assertEqual(rows[name][1], "unchanged", name)
+
+    def test_the_section_names_no_pilot(self):
+        self.assertNotRegex(self.SECTION, r"\bP[1-5]\b")

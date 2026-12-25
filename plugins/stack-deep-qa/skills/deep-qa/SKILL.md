@@ -317,9 +317,7 @@ Add one plan task per surface in scope (step 2), and later ones as they are need
 python3 "${CLAUDE_SKILL_DIR}/scripts/state.py" plan add --run "$RUN" --surface "$SURFACE" --title "$TITLE"
 ```
 
-At the end of every stage, record the model that did it, with that stage's own `--surface`, `--model` and
-`--tokens` (and `--usd "$USD"` when the cost is known), so the budget and the report's cost section see
-them under the right surface:
+At the end of every stage, once per stage and right after the subagent returns, record the model that did it, with that stage's own `--surface`, `--model` and `--tokens` (and `--usd "$USD"` when the cost is known), so the budget and the report's cost section see them under the right surface. `$TOKENS` is the tokens the subagent reported in its result (the Agent tool's usage); a stage whose subagent reported no tokens is logged without `--tokens`, never with a guess or `0`: the budget and the report then print `unmeasured`, not a zero.
 
 ```bash
 python3 "${CLAUDE_SKILL_DIR}/../qa-guard/scripts/qa_guard.py" ledger append --run "$RUN" --event model.stage --surface "$SURFACE" --model "$MODEL" --tokens "$TOKENS"

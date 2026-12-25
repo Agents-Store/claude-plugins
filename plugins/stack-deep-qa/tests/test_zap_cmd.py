@@ -729,6 +729,15 @@ class Zap(unittest.TestCase):
         self.assertEqual(self.main(*self.zap("--max-minutes", "9999"), dry=True)[0], 2)
         self.assertEqual(self.main(*self.zap("--mode", "exploit"), dry=True)[0], 2)
 
+    def test_the_default_budgets_are_the_ones_five_pilots_calibrated(self):
+        """Calibrated on five pilots (task 16): `full` 30 -> 60 minutes (full scans were cut at the old cap); `baseline` 10 stays (it finished every time); `MAX_MINUTES` 240 stays."""
+        self.assertEqual(zap_cmd.DEFAULT_MINUTES, {"baseline": 10, "full": 60})
+        self.assertEqual(zap_cmd.MAX_MINUTES, 240)
+        self.assertEqual(zap_cmd.budget("full", False, None)["total"], 60)
+        self.assertEqual(zap_cmd.budget("baseline", False, None)["spider"], 2)                 # a baseline spends spider and passive caps of its 10 minutes, no active scan
+        self.assertEqual(zap_cmd.budget("baseline", False, None)["active"], 0)
+        self.assertEqual(zap_cmd.budget("full", False, None)["plan_seconds"], (60 + zap_cmd.PLAN_MARGIN_MINUTES) * 60)
+
     def test_a_budget_below_the_floor_of_the_jobs_is_refused_naming_the_floor(self):
         # every job is capped at one minute at least, so a smaller budget would spend more than it says
         floors = {("baseline", False): 2, ("baseline", True): 3, ("full", False): 3, ("full", True): 4}

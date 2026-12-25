@@ -79,7 +79,7 @@ HEADINGS: Dict[str, Dict[str, str]] = {
         "r_no_skill": "no surface skill in this version", "r_not_planned": "not planned",
         "r_not_finished": "not finished",
         "confirmed": "Confirmed", "checked": "Checked", "not_done": "Not done",
-        "tokens": "Tokens", "spend": "Spend", "confirmed_count": "Confirmed findings",
+        "tokens": "Tokens", "unmeasured": "unmeasured", "spend": "Spend", "confirmed_count": "Confirmed findings",
         "cost_per_bug": "Cost per confirmed bug", "na": "n/a",
         "policy_blocked": "Blocked by policy", "policy_refused": "Refused actions", "policy_denied": "Denied checks",
         "ledger": "Ledger", "ledger_intact": "intact", "ledger_broken": "broken at entry",
@@ -112,7 +112,7 @@ HEADINGS: Dict[str, Dict[str, str]] = {
         "r_no_skill": "в этой версии нет навыка для поверхности", "r_not_planned": "не запланировано",
         "r_not_finished": "не завершено",
         "confirmed": "Подтверждено", "checked": "Проверено", "not_done": "Не сделано",
-        "tokens": "Токены", "spend": "Расход", "confirmed_count": "Подтверждённых находок",
+        "tokens": "Токены", "unmeasured": "не измерено", "spend": "Расход", "confirmed_count": "Подтверждённых находок",
         "cost_per_bug": "Стоимость одного подтверждённого бага", "na": "н/д",
         "policy_blocked": "Заблокировано политикой", "policy_refused": "Отклонённые действия",
         "policy_denied": "Отклонённые проверки",
@@ -528,10 +528,11 @@ def _render(run_id: str, rows: List[Dict[str, str]], found: List[dict], entries:
             out += ["", "- " + text["lease_running_note"]]
 
     tokens = sum(int(_number(e.get("tokens"))) for e in entries)
+    shown_tokens = "%d" % tokens if tokens > 0 else text["unmeasured"]               # tokens nobody logged are not 0 (g125)
     usd = sum(_number(e.get("usd")) for e in entries)
     eur = sum(_number(e.get("eur")) for e in entries if e.get("event") not in LEASE_EVENTS) + sum(m["eur"] for m in machines)   # type: ignore[misc]
     per_bug = "USD %.2f" % (usd / len(confirmed)) if confirmed else text["na"]
-    out += ["", "## " + text["cost"], "", "- %s: %d" % (text["tokens"], tokens),
+    out += ["", "## " + text["cost"], "", "- %s: %s" % (text["tokens"], shown_tokens),
             "- %s: USD %.2f / EUR %.2f" % (text["spend"], usd, eur),
             "- %s: %d" % (text["confirmed_count"], len(confirmed)),
             "- %s: %s" % (text["cost_per_bug"], per_bug)]

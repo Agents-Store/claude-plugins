@@ -567,6 +567,35 @@ class Content(unittest.TestCase):
         self.assertIn("EUR 0.25", cost)
 
 
+class UnmeasuredTokens(unittest.TestCase):                                       # g125: tokens nobody logged are not 0
+    def cost(self, run):
+        return (run / "report.md").read_text(encoding="utf-8").split("## Cost")[1].split("## Policy")[0]
+
+    def test_a_run_whose_stages_carry_no_tokens_says_unmeasured(self):
+        root = make_project(self, {})
+        rid = state.new_run(root, "standard")
+        run = root / ".deep-qa" / "runs" / rid
+        guard(root, rid, "model.stage", "--model", "demo-model", "--usd", "0.5")      # a stage that reported no tokens
+        build(root, rid)
+        cost = self.cost(run)
+        self.assertIn("- Tokens: unmeasured", cost)
+        self.assertNotIn("Tokens: 0", cost)
+        self.assertIn("USD 0.50", cost)                                              # the rest of the cost section is as before
+
+    def test_a_run_with_tokens_shows_the_number(self):
+        root, rid, run = make_run(self)                                              # one stage carries 1000
+        build(root, rid)
+        self.assertIn("- Tokens: 1000", self.cost(run))
+
+    def test_the_russian_report_says_so_too(self):
+        root = make_project(self, {})
+        rid = state.new_run(root, "standard")
+        run = root / ".deep-qa" / "runs" / rid
+        build(root, rid, lang="ru")
+        cost = (run / "report.md").read_text(encoding="utf-8").split("## " + HEADINGS["ru"]["cost"])[1].split("## " + HEADINGS["ru"]["policy"])[0]
+        self.assertIn("Токены: не измерено", cost)
+
+
 class Untrusted(unittest.TestCase):
     def test_hostile_text_is_flattened_and_escaped(self):                           # R52
         root, rid, run = make_run(self, findings=({**BUG, "title": "a|b <img src=x> <script>"},))

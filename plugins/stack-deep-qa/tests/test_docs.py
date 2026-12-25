@@ -2520,5 +2520,40 @@ class FindingsLane(unittest.TestCase):
         self.assertIn("`plan list` prints the same JSON as `plan show`", flat(self.DEEP / "SKILL.md"))
 
 
+class CalibrationDocs(unittest.TestCase):                                      # plan 6, task 16: the numbers the skills state are the code's
+    SEC = PLUGIN / "skills/security-qa"
+    DEEP = PLUGIN / "skills/deep-qa"
+
+    def test_zap_md_states_the_calibrated_default_minutes(self):
+        """`zap.md` names the default time budgets of `--max-minutes`: baseline 10, full 60 (the full default was 30 before the pilots)."""
+        text = flat(self.SEC / "references/zap.md")
+        self.assertIn("time budget, 1 to %d (baseline %d, full %d)" % (zap_cmd.MAX_MINUTES, zap_cmd.DEFAULT_MINUTES["baseline"], zap_cmd.DEFAULT_MINUTES["full"]), text)
+        self.assertIn("(baseline 10, full 60)", text)
+        self.assertNotIn("full 30", text)
+
+    def test_modes_md_states_the_security_budget_the_code_holds(self):
+        """The security budget in the prose of `modes.md` is the code's 80 (it was 60), and says about how many candidates it covers."""
+        text = flat(self.DEEP / "references/modes.md")
+        self.assertEqual(state.SURFACE_LIMITS["security"]["actions"], 80)
+        self.assertIn("The security budget of 80 actions", text)
+        self.assertIn("80 covers about thirty candidates", text)
+        self.assertNotIn("budget of 60 actions", text)
+
+    def test_the_stage_step_logs_the_tokens_the_subagent_reported_with_a_command_the_parser_takes(self):    # g125
+        """The deep-qa skill tells the orchestrator to log `model.stage` once per stage, right after the subagent returns, with the tokens its result reported."""
+        text = flat(self.DEEP / "SKILL.md")
+        for needle in ("once per stage", "right after the subagent returns", "the tokens the subagent reported in its result", "the Agent tool's usage",
+                       "a stage whose subagent reported no tokens is logged without `--tokens`", "`unmeasured`"):
+            self.assertIn(needle, text)
+        lines = [line for _path, _number, line in documented_commands() if "--event model.stage" in line]
+        self.assertEqual(len(lines), 1, lines)
+        parsed = parse_arguments(lines[0])
+        self.assertIsNotNone(parsed)
+        name, rest = parsed
+        self.assertEqual(name, "qa_guard.py")
+        args = qa_guard.build_parser().parse_args(rest)
+        self.assertEqual((args.event, args.surface, args.model, args.tokens), ("model.stage", "x", "x", "x"))      # `$SURFACE`, `$MODEL`, `$TOKENS` read as `x`
+
+
 if __name__ == "__main__":
     unittest.main()

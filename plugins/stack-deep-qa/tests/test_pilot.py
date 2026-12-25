@@ -845,6 +845,9 @@ class CalibrateTests(Base):
         self.assertEqual(budget["surfaces"]["api"]["actions"], 2)
         self.assertEqual(budget["surfaces"]["web"]["tokens"], 1200)
         self.assertEqual(budget["run"]["tokens"], 1200)
+        self.assertTrue(budget["run"]["tokens_measured"])
+        self.assertEqual(budget["surfaces"]["api"]["tokens"], None)                        # no stage of the api surface carried tokens: unmeasured, not 0
+        self.assertFalse(budget["surfaces"]["api"]["tokens_measured"])
         # what it does not report: HTTP requests per second (the ledger holds no such count)
         self.assertNotIn("requests_per_second", json.dumps(written))
         code, out, err = call("--root", str(self.root), "calibrate", "--run", "20261220-999999-ffff")
@@ -858,7 +861,7 @@ class CalibrateTests(Base):
         code, out, err = call("--root", str(self.root), "calibrate", "--run", RUN)
         self.assertEqual(code, 0, err)
         report = json.loads(out)
-        sentence = ("no ledger entry carries tokens: the token budget shows 0 because nothing recorded it; add a model.stage entry with --tokens per agent session "
+        sentence = ("no ledger entry carries tokens: the token budget is unmeasured (null) because nothing recorded it; add a model.stage entry with --tokens per agent session "
                     "(references/state-protocol.md)")
         self.assertIs(report["tokens_recorded"], False)
         self.assertIn(sentence, report["notes"])
@@ -887,6 +890,20 @@ class CalibrateTests(Base):
         report = json.loads(out)
         self.assertIs(report["tokens_recorded"], False)
         self.assertNotIn("no ledger entry carries tokens", report["notes"] + err)
+
+    def test_calibrate_shows_unmeasured_tokens_as_null_and_never_as_zero(self):        # g125
+        self.plan()
+        self.add("run.start", 0, mode="quick")
+        self.confirmed()
+        self.end(self.start("shop-local", "observe", 2, surface="web"), 0.5, 2)
+        self.add("model.stage", 3, surface="web", model="demo")                          # a stage that reported no tokens
+        code, out, err = call("--root", str(self.root), "calibrate", "--run", RUN)
+        self.assertEqual(code, 0, err)
+        written = json.loads((self.run_dir / "calibration.json").read_text(encoding="utf-8"))
+        self.assertEqual(json.loads(out), written)
+        self.assertEqual((written["budget"]["run"]["tokens"], written["budget"]["run"]["tokens_measured"]), (None, False))
+        for name, surface in written["budget"]["surfaces"].items():
+            self.assertEqual((surface["tokens"], surface["tokens_measured"]), (None, False), name)
 
     def test_calibrate_stops_on_a_ledger_that_does_not_verify(self):
         self.plan()

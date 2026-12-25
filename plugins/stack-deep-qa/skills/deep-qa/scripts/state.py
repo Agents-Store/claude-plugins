@@ -30,14 +30,14 @@ from locking import locked  # noqa: E402
 
 MODES = {"quick": 2_000_000, "standard": 8_000_000, "deep": 25_000_000}
 SURFACE_LIMITS: Dict[str, Dict[str, int]] = {
-    "web": {"actions": 150, "tokens": 2_000_000},
+    "web": {"actions": 200, "tokens": 2_000_000},
     "android": {"actions": 100, "tokens": 1_500_000},
     "ios": {"actions": 100, "tokens": 1_500_000},
-    "api": {"actions": 300},
-    "mcp": {"actions": 300},
+    "api": {"actions": 500},
+    "mcp": {"actions": 400},
     "cli": {"actions": 300},
     "telegram": {"actions": 80},
-    "security": {"actions": 60},     # the dynamic scanners only: one guarded run each (ZAP, Nuclei, dalfox, a replay); static scans are not counted
+    "security": {"actions": 80},     # the dynamic scanners only: one guarded run each (ZAP, Nuclei, dalfox, a replay); static scans are not counted
 }
 STATUSES = ("pending", "running", "done", "skipped", "failed", "blocked")
 FINAL = {"done", "skipped", "failed", "blocked"}
@@ -297,7 +297,8 @@ def _count(value: object) -> int:
 
 
 def budget(run_dir: Path, surface: Optional[str] = None) -> dict:
-    """Actions and tokens used so far against the limits; ValueError on a broken ledger or plan."""
+    """Actions and tokens used so far against the limits; ValueError on a broken ledger or plan. Tokens nobody logged are `None` with `tokens_measured: False` (for the run and for each surface),
+    never 0: a ledger entry (`model.stage`, with `--tokens`) has to carry them, and only then is the number real."""
     if surface is not None and surface not in paths.SURFACES:
         raise InputError("surface must be one of %s" % ", ".join(paths.SURFACES))
     plan = load_plan(run_dir)
@@ -305,6 +306,7 @@ def budget(run_dir: Path, surface: Optional[str] = None) -> dict:
     wanted = (surface,) if surface is not None else paths.SURFACES
     actions = {s: 0 for s in paths.SURFACES}
     tokens = {s: 0 for s in paths.SURFACES}
+    measured = {s: False for s in paths.SURFACES}
     run_tokens = 0
     for entry in entries:
         spent = _count(entry.get("tokens"))
@@ -313,6 +315,7 @@ def budget(run_dir: Path, surface: Optional[str] = None) -> dict:
         if where not in actions:
             continue
         tokens[where] += spent
+        measured[where] = measured[where] or spent > 0
         if entry.get("event") == "action.start":
             actions[where] += 1
         elif entry.get("event") == "actions":
@@ -322,11 +325,11 @@ def budget(run_dir: Path, surface: Optional[str] = None) -> dict:
         limits = SURFACE_LIMITS[name]
         limit, token_limit = limits.get("actions"), limits.get("tokens")
         surfaces[name] = {
-            "actions": actions[name], "limit": limit, "tokens": tokens[name], "token_limit": token_limit,
+            "actions": actions[name], "limit": limit, "tokens": tokens[name] if measured[name] else None, "tokens_measured": measured[name], "token_limit": token_limit,
             "exhausted": (limit is not None and actions[name] >= limit)
             or (token_limit is not None and tokens[name] >= token_limit),
         }
-    return {"run": {"tokens": run_tokens, "token_budget": plan["token_budget"],
+    return {"run": {"tokens": run_tokens if run_tokens > 0 else None, "tokens_measured": run_tokens > 0, "token_budget": plan["token_budget"],
                     "exhausted": run_tokens >= plan["token_budget"]},
             "surfaces": surfaces}
 

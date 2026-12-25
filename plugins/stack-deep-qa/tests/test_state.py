@@ -473,12 +473,12 @@ class Budget(unittest.TestCase):
 
     def test_budget_counts_actions_from_the_ledger(self):
         _, run = self.run_dir()
-        for _ in range(149):
+        for _ in range(199):
             ledger.append(run / "ledger.jsonl", "action.start", {"surface": "web"})
         self.assertFalse(budget(run, "web")["surfaces"]["web"]["exhausted"])
         ledger.append(run / "ledger.jsonl", "actions", {"surface": "web", "count": 1})
         b = budget(run, "web")["surfaces"]["web"]
-        self.assertEqual((b["actions"], b["limit"], b["exhausted"]), (150, 150, True))
+        self.assertEqual((b["actions"], b["limit"], b["exhausted"]), (200, 200, True))
 
     def test_budget_sums_tokens_per_surface_and_for_the_run(self):
         _, run = self.run_dir("quick")
@@ -489,7 +489,7 @@ class Budget(unittest.TestCase):
         ledger.append(log, "note", {"tokens": True, "surface": "web"})       # not a number: ignored
         b = budget(run)
         self.assertEqual(sorted(b["surfaces"]), sorted(common.paths.SURFACES))
-        self.assertEqual(b["run"], {"tokens": 2_000_000, "token_budget": 2_000_000, "exhausted": True})
+        self.assertEqual(b["run"], {"tokens": 2_000_000, "tokens_measured": True, "token_budget": 2_000_000, "exhausted": True})
         self.assertEqual((b["surfaces"]["web"]["tokens"], b["surfaces"]["web"]["token_limit"]), (1_000_000, 2_000_000))
         self.assertEqual((b["surfaces"]["api"]["tokens"], b["surfaces"]["api"]["token_limit"]), (600_000, None))
         self.assertFalse(b["surfaces"]["web"]["exhausted"])
@@ -502,16 +502,53 @@ class Budget(unittest.TestCase):
         self.assertTrue(b["surfaces"]["android"]["exhausted"])
         self.assertFalse(b["run"]["exhausted"])
 
-    def test_the_security_surface_has_a_dynamic_budget_of_guarded_runs(self):
-        self.assertEqual(SURFACE_LIMITS["security"], {"actions": 60})          # one action per ZAP, Nuclei or dalfox run and per replay
+    def test_the_action_limits_are_the_ones_five_pilots_calibrated(self):
+        """Calibrated on five pilots (task 16): web 150 -> 200, api 300 -> 500, mcp 300 -> 400, security 60 -> 80; android 100, ios 100, cli 300 and telegram 80 stay (no evidence to move them)."""
+        self.assertEqual({name: limits.get("actions") for name, limits in SURFACE_LIMITS.items()},
+                         {"web": 200, "android": 100, "ios": 100, "api": 500, "mcp": 400, "cli": 300, "telegram": 80, "security": 80})
+
+    def test_the_token_budgets_are_unchanged_because_no_pilot_measured_them(self):
+        """The token budgets stay at 2M/8M/25M a run and web 2M, android 1.5M, ios 1.5M: no run logged tokens before the unmeasured fix."""
+        self.assertEqual(MODES, {"quick": 2_000_000, "standard": 8_000_000, "deep": 25_000_000})
+        self.assertEqual({n: limits.get("tokens") for n, limits in SURFACE_LIMITS.items() if "tokens" in limits},
+                         {"web": 2_000_000, "android": 1_500_000, "ios": 1_500_000})
+
+    def test_tokens_nobody_logged_are_unmeasured_and_not_zero(self):                # g125
         _, run = self.run_dir()
-        for _ in range(59):
+        ledger.append(run / "ledger.jsonl", "action.start", {"surface": "web"})
+        ledger.append(run / "ledger.jsonl", "model.stage", {"surface": "web", "model": "demo"})         # no tokens in it
+        b = budget(run)
+        self.assertEqual((b["run"]["tokens"], b["run"]["tokens_measured"]), (None, False))
+        for name, surface in b["surfaces"].items():
+            self.assertEqual((surface["tokens"], surface["tokens_measured"]), (None, False), name)
+            self.assertFalse(surface["exhausted"], name)
+        self.assertFalse(b["run"]["exhausted"])
+        self.assertEqual(b["surfaces"]["web"]["actions"], 1)                        # the actions are still counted
+
+    def test_a_stage_with_tokens_makes_that_surface_and_the_run_measured(self):    # g125
+        _, run = self.run_dir()
+        ledger.append(run / "ledger.jsonl", "model.stage", {"surface": "web", "tokens": 1200})
+        b = budget(run)
+        self.assertEqual((b["run"]["tokens"], b["run"]["tokens_measured"]), (1200, True))
+        self.assertEqual((b["surfaces"]["web"]["tokens"], b["surfaces"]["web"]["tokens_measured"]), (1200, True))
+        self.assertEqual((b["surfaces"]["api"]["tokens"], b["surfaces"]["api"]["tokens_measured"]), (None, False))
+
+    def test_the_budget_command_prints_null_and_the_flag_for_unmeasured_tokens(self):   # g125
+        root, run = self.run_dir()
+        out = json.loads(sp(root, "budget", "--run", run.name).stdout)
+        self.assertEqual((out["run"]["tokens"], out["run"]["tokens_measured"]), (None, False))
+        self.assertEqual((out["surfaces"]["web"]["tokens"], out["surfaces"]["web"]["tokens_measured"]), (None, False))
+
+    def test_the_security_surface_has_a_dynamic_budget_of_guarded_runs(self):
+        self.assertEqual(SURFACE_LIMITS["security"], {"actions": 80})          # one action per ZAP, Nuclei or dalfox run and per replay
+        _, run = self.run_dir()
+        for _ in range(79):
             ledger.append(run / "ledger.jsonl", "action.start", {"surface": "security"})
         s = budget(run, "security")["surfaces"]["security"]
-        self.assertEqual((s["actions"], s["limit"], s["exhausted"]), (59, 60, False))
+        self.assertEqual((s["actions"], s["limit"], s["exhausted"]), (79, 80, False))
         ledger.append(run / "ledger.jsonl", "action.start", {"surface": "security"})
         s = budget(run, "security")["surfaces"]["security"]
-        self.assertEqual((s["actions"], s["limit"], s["exhausted"]), (60, 60, True))
+        self.assertEqual((s["actions"], s["limit"], s["exhausted"]), (80, 80, True))
         self.assertIsNone(s["token_limit"])                                    # the static scanners are not model work
 
     def test_ledger_notes_do_not_spend_the_security_budget(self):
@@ -549,7 +586,7 @@ class Budget(unittest.TestCase):
         log = run / "ledger.jsonl"
         r = sp(root, "budget", "--run", run.name)
         self.assertEqual(r.returncode, 0)
-        self.assertEqual(json.loads(r.stdout)["run"]["tokens"], 0)
+        self.assertIsNone(json.loads(r.stdout)["run"]["tokens"])                       # nobody logged tokens: unmeasured, not 0
         for _ in range(80):
             ledger.append(log, "action.start", {"surface": "telegram"})
         self.assertEqual(sp(root, "budget", "--run", run.name).returncode, 0)          # one surface alone: still 0

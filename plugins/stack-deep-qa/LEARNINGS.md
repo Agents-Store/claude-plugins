@@ -1216,3 +1216,24 @@ TG section 11 and the carries to task 20, one row each (`settled` = answered and
 - **The copy resolves links the way the build would.** A link is kept only if its target, resolved through every link on the way (`realpath`), is inside the copy and outside `.deep-qa/`; a purely textual `..` check lets `up -> .` followed by `link -> up/../x` out. Anything that is not a regular file, a folder or a link stops the build.
 - **New fields only where they are new.** `source: pushed-copy` and `project_sha` are written for a pushed-copy build only, so a git build's `build.json` and ledger line are the same bytes as before.
 - **Not verified live:** the build inside a real remote session (only the faked steps and a local shell stand in for the lease).
+
+## 2026-12-25 — calibration of the start limits on five pilots
+
+Five pilots ran the plugin on real projects; each run's `calibration.json` (`pilot.py calibrate`) was merged into one table. The busiest target of a run took 136 to 514 actions over 92 to 211 minutes, with a peak of 8 actions a second on one target and no rate refusal (429 or the guard's own wait) in any run. Each row below is one default: the old value, the new value and what the pilots showed. A default with no evidence to move it stays, and its row says so.
+
+| Default | Old | New | Evidence |
+|---|---|---|---|
+| `state.SURFACE_LIMITS` web actions | 150 | 200 | max 122 in one run (two web sessions), 112 in another: 81% of the old limit |
+| `state.SURFACE_LIMITS` api actions | 300 | 500 | one run used 381 and went past the limit; another used 251 (84%) |
+| `state.SURFACE_LIMITS` mcp actions | 300 | 400 | max 245 (82%) |
+| `state.SURFACE_LIMITS` security actions | 60 | 80 | max 49 (82%) |
+| `state.SURFACE_LIMITS` android, ios, cli, telegram actions | 100, 100, 300, 80 | unchanged | android max 67; cli max 26; no guarded iOS or live chat-bot action in any run: no evidence to move them |
+| token budgets (`state.MODES`, per-surface tokens) | 2M, 8M, 25M a run; web 2M, android 1.5M, ios 1.5M | unchanged | unmeasured: no run logged tokens (a session's context at its end was 180k to 362k tokens, from the agents' own usage, not the ledger); the unmeasured fix below makes the next runs measure them |
+| `scope.SANDBOX_RPS`, `SANDBOX_BURST` (the scope draft's rate) | 5, 10 | unchanged | 0 backoffs in five pilots; the peak of 8 actions a second on one target fit in the burst; the owner's ceiling for a sandbox is 10 a second |
+| `zap_cmd.DEFAULT_MINUTES["full"]` | 30 | 60 | full scans were cut at the 30-minute cap in two of the runs that ran one (one because the scan stayed behind authentication); `baseline` (10) finished every time and stays; `MAX_MINUTES` 240 stays |
+| `nuclei_cmd.DEFAULT_MINUTES` | 20 | unchanged | every Nuclei run finished inside it |
+| stage timeouts | none in the code | none added | no stage timeout exists; the per-tool caps above are the time limits a run has (sessions took 6 to 90 minutes) |
+| doctor hints | as now | unchanged | no pilot measured a value behind a hint |
+
+- **Tokens nobody logged are not zero use.** Every pilot's budget showed 0 tokens because no session logged `model.stage` with tokens, and a printout of 0 read as a measurement. `state.py budget` (and so `pilot.py calibrate`) now prints `null` with `tokens_measured: false` for a run or a surface whose ledger carries no tokens, the report's cost section says `unmeasured`, and the deep-qa skill tells the orchestrator to log each stage's tokens from its subagent's result right after the subagent returns.
+- **The number to read a limit by is the busiest run, as a share of the limit.** Every action limit moved is one the pilots used at 81% or more, or went past; the ones with no such evidence stay.
