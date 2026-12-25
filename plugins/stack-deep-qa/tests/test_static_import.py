@@ -469,6 +469,37 @@ class PilotGaps(unittest.TestCase):
         self.assertEqual((len(plain["candidates"]), plain["merged"]), (1, 1))
         self.assertEqual(plain["candidates"][0]["advisory_ids"], ["CVE-2099-0001"])
 
+    def stored_candidates(self):
+        return json.loads((self.run_dir / "candidates/security-static.json").read_text())["candidates"]
+
+    def test_the_scanners_evidence_in_two_imports_is_still_one_candidate(self):
+        trivy = sarif([{"rule": "CVE-2099-0001", "level": "error", "message": self.TRIVY_MESSAGE, "uri": "package-lock.json", "line": 14}])
+        self.put("osv-scanner", sarif([{"rule": "GHSA-xxxx-xxxx-xxxx", "level": "warning", "message": self.OSV_MESSAGE, "uri": "file:///src/package-lock.json"}]))
+        first = self.cli("candidates", "--run", RUN)
+        self.assertEqual((first.returncode, json.loads(first.stdout)["candidates"]), (0, 1), first.stderr)
+        self.assertEqual([c["tool"] for c in self.stored_candidates()], ["osv-scanner"])
+        self.put("trivy", trivy)                                                                  # the killed scanner is run again: its evidence arrives later and wins the merge
+        second = self.cli("candidates", "--run", RUN)
+        summary = json.loads(second.stdout)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertEqual((summary["candidates"], summary["merged"], summary["kept_from_earlier"]), (1, 1, 0))
+        (kept,) = self.stored_candidates()
+        self.assertEqual((kept["tool"], kept["id"], kept["also_reported_by"]), ("trivy", "SEC-d7e61481", ["osv-scanner"]))
+        self.assertNotIn("merged_ids", json.loads((self.run_dir / "candidates/security-static.json").read_text()))     # bookkeeping of the command, not of the file
+        third = json.loads(self.cli("candidates", "--run", RUN).stdout)                            # a third run changes nothing
+        self.assertEqual((third["candidates"], third["kept_from_earlier"]), (1, 0))
+
+    def test_a_file_written_before_the_merge_is_cleaned_of_the_folded_candidate(self):
+        self.two_scanners()
+        (kept,) = static_import.candidates(self.run_dir)["candidates"]
+        osv = {"id": "SEC-c8d7cc93", "tool": "osv-scanner", "title": "demo-lib@1.0.0: GHSA-xxxx-xxxx-xxxx", "surface": "security", "kind": "security", "severity": "medium"}
+        out = self.run_dir / "candidates/security-static.json"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps({"candidates": [kept, osv], "skipped": 0, "files": 2, "over_limit": 0}))      # two candidates for one advisory, as an earlier version wrote them
+        summary = json.loads(self.cli("candidates", "--run", RUN).stdout)
+        self.assertEqual((summary["candidates"], summary["merged"], summary["replaced"], summary["kept_from_earlier"]), (1, 1, 1, 0))
+        self.assertEqual([c["id"] for c in self.stored_candidates()], ["SEC-d7e61481"])
+
     def test_advisories_of_other_packages_or_versions_or_ids_are_not_merged(self):
         for kwargs in ({"package": "other-lib", "osv_message": self.OSV_MESSAGE}, {"trivy_version": "2.0.0"},
                        {"osv_rule": "GHSA-zzzz-zzzz-zzzz", "osv_message": "Package 'demo-lib@1.0.0' is vulnerable to 'GHSA-zzzz-zzzz-zzzz'."}):

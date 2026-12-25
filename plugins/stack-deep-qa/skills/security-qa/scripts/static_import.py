@@ -271,6 +271,7 @@ class _Builder:
         self.invalid = 0
         self.over = 0
         self.merged = 0                                      # dependency candidates folded into another scanner's report of the same advisory
+        self.merged_ids: List[str] = []                      # the ids of those folded candidates (an earlier candidates file may still hold them: `cmd_candidates` drops them there)
         self.advisories: Dict[str, List[str]] = {}           # candidate id -> the advisory ids its result named (kept for the merge only: never written)
         self.over_by_severity: Dict[str, int] = {}              # the candidates the cap dropped, by severity (a result beyond `results_per_file` is in `over` only: it was never read)
         self.scanned = ""                                    # the sha256 of the file MobSF scanned, as `mobsec_cmd.py mobsf` recorded it ("" when the evidence has none)
@@ -377,6 +378,7 @@ class _Builder:
                 for other in others:
                     del self.found[other["id"]]
                     self.merged += 1
+                    self.merged_ids.append(other["id"])
 
     def build(self) -> List[Dict[str, Any]]:
         self._merge_advisories()
@@ -601,6 +603,7 @@ def _candidates(run_dir: Path) -> dict:
     result = {"candidates": built, "skipped": skipped + builder.invalid, "files": files, "over_limit": builder.over}
     if builder.merged:
         result["merged"] = builder.merged
+        result["merged_ids"] = sorted(builder.merged_ids)       # for `cmd_candidates` only: it is taken off the result before the file is written
     if builder.over_by_severity:
         result["over_limit_by_severity"] = {name: builder.over_by_severity[name] for name in findings.SEVERITIES if name in builder.over_by_severity}
     if patches:
@@ -628,6 +631,14 @@ def cmd_candidates(args: argparse.Namespace) -> int:
         settled = importkit.settle(run_dir, out, result, replace=args.replace)
     except ValueError as exc:
         raise Exit(2, str(exc))
+    folded = set(result.pop("merged_ids", None) or [])
+    if folded:
+        # the old file may hold a candidate this run folded into another scanner's report of the same advisory (the scanners' evidence arrived in two imports): `settle` kept it as an
+        # earlier candidate, and it would count the advisory twice again
+        survivors = [c for c in result["candidates"] if c.get("id") in folded]
+        if survivors:
+            result["candidates"] = [c for c in result["candidates"] if c.get("id") not in folded]
+            settled["kept_from_earlier"] = max(0, settled["kept_from_earlier"] - len(survivors))
     out.parent.mkdir(parents=True, exist_ok=True)
     write_json_atomic(out, result)
     summary = {"out": str(out), "candidates": len(result["candidates"]), "skipped": result["skipped"],
