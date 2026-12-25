@@ -1007,6 +1007,46 @@ class Conformance(Base):
         for words in [c[c.index("server"):] for c in self.fake.commands()]:
             self.assertEqual(words[3], "--requirements")
 
+    def suite_with(self, scenarios):
+        """The suite's answer as a folder per scenario: `{scenario: [checks]}` written under the numbered folder as the real suite does (`server-<scenario>-<timestamp>/checks.json`)."""
+        original = self.fake.__call__
+
+        def runner(argv, **kw):
+            if argv[0] == sys.executable and "--" in argv and "--requirements" in argv[argv.index("--"):]:
+                self.fake.calls.append((list(argv), kw))
+                cmd = argv[argv.index("--") + 1:]
+                source = next(w.split(":")[0] for w in cmd if w.endswith(":/out:rw"))
+                for scenario, checks in scenarios.items():
+                    folder = Path(source) / "results" / ("server-%s-2026-12-13T10-00-00-000Z" % scenario)
+                    folder.mkdir(parents=True)
+                    (folder / "checks.json").write_text(json.dumps(checks))
+                return self.fake.conformance
+            return original(argv, **kw)
+        return mock.patch.object(mcp_cmd, "RUNNER", runner)
+
+    def test_the_conformance_summary_separates_scored_failures_from_informational_ones(self):
+        def bad(check_id, message="demo failure", **more):
+            return {"id": check_id, "name": check_id, "description": "demo", "status": "FAILURE", "errorMessage": message, **more}
+        scenarios = {"tools-list": [bad("tools-list", "tools[0].inputSchema.type must be object"), {"id": "other", "status": "SUCCESS"}],           # a structure scenario: scored
+                     "tools-call-simple-text": [bad("a"), bad("b")], "resources-read-text": [bad("c")],                                           # bound to the suite's own reference server
+                     "elicitation-sep1034-defaults": [bad("d")],                                                                                   # does not cross the bridge
+                     "prompts-list": [{"id": "e", "status": "SUCCESS"}]}
+        self.fake.conformance = (1, "", "")                                                                                                        # the suite's own exit: some check failed
+        with self.suite_with(scenarios):
+            self.assertEqual(self.main("conformance", "--run", RUN, "--requirements", "2026-07-28"), 0, self.err.getvalue())
+        summary = self.last_json()
+        self.assertEqual(summary["exit"], 1)
+        self.assertEqual((summary["scored_failures"], summary["informational_failures"], summary["harness_errors"]), (1, 4, 0))
+        self.assertIn("exit is the suite's own code (1 = some check failed); only scored_failures can become candidates", summary["note"])
+        self.assertEqual(summary["results"], 7)                                                                                                    # the existing fields are as they were
+        self.assertEqual(summary["requirements"], "2026-07-28")
+        # an http server is not bridged: the elicitation scenario is no longer set aside by the bridge (it is bound to the suite's reference server), and the numbers are the importer's
+        self.endpoint("http")
+        with self.suite_with(scenarios):
+            self.assertEqual(self.main("conformance", "--run", RUN, "--requirements", "2026-07-28"), 0, self.err.getvalue())
+        again = self.last_json()
+        self.assertEqual((again["scored_failures"], again["informational_failures"]), (1, 4))
+
     def test_a_timed_out_or_crashed_suite_container_is_removed_by_its_label(self):
         for how in ("timeout", "raise"):
             self.fake.calls.clear()

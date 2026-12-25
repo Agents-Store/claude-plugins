@@ -1114,6 +1114,23 @@ def _count_checks(folder: Path) -> int:
     return total
 
 
+CONFORMANCE_NOTE = "exit is the suite's own code (1 = some check failed); only scored_failures can become candidates"
+
+
+def _conformance_counts(folder: Path, bridged: bool) -> Dict[str, object]:
+    """The failing checks of one suite run by what they are, for the printed summary: `scored_failures`, `informational_failures`, `harness_errors`, `rate_limited`, `transport_errors` and
+    the `note` that says what the suite's `exit` means (`mcp_results.tally`: the importer's own classification, so the numbers agree with what `mcp_results.py` will score). A file that cannot be read adds nothing."""
+    scenarios: List[Tuple[str, List[dict]]] = []
+    for path in _checks_files(folder):
+        try:
+            document = importkit.read_json(path, base=folder)
+        except (ValueError, OSError):
+            continue
+        if isinstance(document, list):
+            scenarios.append((mcp_results.scenario_of(path.parent.name), [c for c in document if isinstance(c, dict)]))
+    return {**mcp_results.tally(scenarios, bridged=bridged), "note": CONFORMANCE_NOTE}
+
+
 NEEDS_CREDENTIAL = "the endpoint needs a credential: pass --role"
 
 
@@ -1175,7 +1192,8 @@ def _conformance(args: argparse.Namespace, ctx: Ctx) -> int:
     return scanrun.finish(root, ctx.run_id, tool=CONFORMANCE, label="the conformance suite", surface=SURFACE, folder=folder, code=code, out=out, err=err, seconds=seconds,
                           ok_codes=(0, 1), count=lambda: _count_checks(folder), reported=lambda _folder, _log: bool(_checks_files(folder)),
                           missing_text="the suite left no checks.json", timeout_note="the conformance suite timed out",
-                          summary_extra={"requirements": requirements, "run": number})
+                          summary_extra={"requirements": requirements, "run": number},
+                          after=lambda ran: _conformance_counts(folder, ctx.endpoint.transport == "stdio") if ran else {})
 
 
 # ---------------------------------------------------------------- the command line

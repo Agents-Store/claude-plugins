@@ -2194,6 +2194,15 @@ class LaneMcpDocs(unittest.TestCase):                                         # 
             self.assertIn(needle, text)
         self.assertIn("match: deep-qa-canary", (self.SKILL / "SKILL.md").read_text(encoding="utf-8"))
 
+    def test_conformance_pages_say_what_the_summary_numbers_and_the_exit_mean(self):
+        skill = flat(self.SKILL / "SKILL.md")
+        page = flat(self.SKILL / "references/conformance.md")
+        for needle in ("scored_failures", "informational_failures", "`rate_limited` and `transport_errors`"):
+            self.assertIn(needle, skill)
+        for needle in ("scored_failures", "informational_failures", "harness_errors", "exit is the suite's own code (1 = some check failed); only scored_failures can become candidates",
+                       "A 429 and a transport failure are not protocol violations", "`transient`"):
+            self.assertIn(needle, page)
+
 
 if __name__ == "__main__":
     unittest.main()

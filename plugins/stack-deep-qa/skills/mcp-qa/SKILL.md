@@ -153,6 +153,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/mcp_results.py" candidates --run "$RUN" --d
   `--scenario`: the suite refuses it together with a requirement set, and the wrapper refuses it first with exit 2.
 - The suite is an alpha (0.2.0-alpha.12) and most of its scenarios call tools by names only its own reference server has, so a failure there is set aside as `not_applicable`, never a defect. Only a failed
   `wire-schema-valid` and the structure scenarios (`tools-list`, `resources-list`, `prompts-list`, `caching`) count. [conformance](references/conformance.md) has the table.
+- **Read the summary, not the exit.** The suite exits 1 whenever any check failed, so `exit` 1 is no verdict. The printed line carries `scored_failures` (the only ones that can become candidates), `informational_failures` (set aside as `not_applicable` or `skipped_bridge`), `harness_errors`, and `rate_limited` and `transport_errors` (a 429 or a failed connection is the load or the network, never a protocol violation: the importer counts it apart in `transient`).
 - **The bridge hides some of the protocol.** `mcp-proxy` carries no request from the server to the client, so elicitation, sampling and roots scenarios of a bridged stdio server are `skipped_bridge`, and so is
   `dns-rebinding-protection` (the HTTP layer is the proxy's); an `http` target is scored on it. Say so in the report as a limit, never as a pass.
 

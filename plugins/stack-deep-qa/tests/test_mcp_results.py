@@ -259,6 +259,33 @@ class Conformance(Base):
         self.assertFalse(mcp_results.unauthorized(check("x", "FAILURE", "no", details={"statusCode": True})))
         self.assertFalse(mcp_results.unauthorized(check("x", "FAILURE", "no", details={"statusCode": "401"})))
 
+    def test_a_429_and_a_transport_failure_are_marked_as_what_they_are_and_counted_apart_from_protocol_violations(self):          # plan 6, lane mcp A2
+        limited = check("tools-list", "FAILURE", "rate limited", details={"statusCode": 429})
+        refused = check("resources-list", "FAILURE", "Failed: connect ECONNREFUSED 127.0.0.1:6280")
+        self.conformance(1, "2025-11-25", {"tools-list": [limited, check("wire-schema-valid", "FAILURE", "Too Many Requests")], "resources-list": [refused],
+                                             "prompts-list": [check("prompts-list", "FAILURE", "prompts[0].name must be a string")]}, bridged=False)
+        result = self.run_candidates()
+        self.assertEqual([(c["oracle"], c["route"]) for c in result["candidates"]], [("protocol-violation", "prompts-list")])      # the one real failure is the only candidate
+        self.assertEqual(result["scored"]["fail"], 1)                                                                            # `scored` keeps its keys and counts only what was scored
+        self.assertEqual(result["transient"], {"rate_limited": 2, "transport_error": 1})
+        self.assertEqual(sorted(n["checks"] for n in result["not_scored"]), [1, 2])
+        self.assertTrue(all(n["source"] == "conformance/1" and "not a protocol violation" in n["why"] for n in result["not_scored"]), result["not_scored"])
+        self.assertEqual(len(result["failed_runs"]), 2)
+        # the same words quoted inside a server's own text are data, and the check is scored as usual
+        shutil.rmtree(self.mcp / "conformance")
+        quoted = "Invalid result for tools/list: the description says 'returns 429 Too Many Requests, fetch failed or ECONNRESET'"
+        self.conformance(1, "2025-11-25", {"tools-list": [check("tools-list", "FAILURE", quoted)]}, bridged=False)
+        again = self.run_candidates()
+        self.assertEqual((again["scored"]["fail"], again["transient"], again["not_scored"]), (1, {"rate_limited": 0, "transport_error": 0}, []))
+        # the pure readers
+        self.assertEqual(mcp_results.transient(check("x", "FAILURE", "no", details={"statusCode": 429})), "rate_limited")
+        self.assertIsNone(mcp_results.transient(check("x", "FAILURE", "429 Too Many Requests", details={"statusCode": 200})))              # a structured status decides
+        self.assertIsNone(mcp_results.transient(check("x", "FAILURE", "no", details={"statusCode": True})))
+        for text in ("HTTP 429 Too Many Requests", "Failed: fetch failed", "TypeError: fetch failed", "Error: socket hang up", "Failed: read ECONNRESET", "connect ETIMEDOUT 127.0.0.1:6280"):
+            self.assertIn(mcp_results.transient(check("x", "FAILURE", text)), ("rate_limited", "transport_error"), text)
+        for text in ("port 14290", "tools[0].inputSchema.type must be object", "", "Invalid result: ECONNRESET in a description"):
+            self.assertIsNone(mcp_results.transient(check("x", "FAILURE", text)), text)
+
     def test_a_run_whose_era_the_tool_cannot_score_is_not_scored_and_has_no_candidates(self):
         every = "UnsupportedProtocolVersion -32022: supported 2025-11-25"
         self.conformance(1, "2026-07-28", {"tools-list": [check("tools-list", "FAILURE", every), check("wire-schema-valid", "FAILURE", every)]})
