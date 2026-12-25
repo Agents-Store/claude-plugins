@@ -2689,6 +2689,19 @@ class MailFetch(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertEqual(target.read_text(), "old\n")
 
+    def test_save_link_refuses_a_link_a_browser_would_read_as_another_host(self):
+        # urllib reads the host of "http://evil.example\\@web:3000/x" as "web"; a browser treats the backslash as a slash and goes to evil.example
+        for index, link in enumerate(("http://evil.example\\@web:3000/x", "http://evil.example#@web:3000/x", "http://user@web:3000/x", "http://web:3000@evil.example/x",
+                                      "http://web:3000/x\\y", "http://web:3000/x\x01y", "http://web:3000/\u00e9", "http://we%62:3000/x", "http://[::1]:3000/x", "http://web:/x")):
+            class Odd(MailServer):
+                text = "Open %s now" % link
+                searches = []
+            folder = make_project(self, {})
+            target = folder / ("link%d.txt" % index)
+            rc, _out, err = self.fetch(Odd, "--save-link", str(target), "--link-host", "web")
+            self.assertEqual(rc, 4, (link, err))
+            self.assertFalse(target.exists(), link)
+
     def test_save_link_accepts_a_service_name_as_the_host(self):
         class ByName(MailServer):
             text = "Open http://web:3000/verify?code=1 now"

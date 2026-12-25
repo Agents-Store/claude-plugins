@@ -99,6 +99,9 @@ _ADDRESS_RE = re.compile(r"[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,255}", re.ASCI
 _VERSION_RE = re.compile(r"v?(\d+)\.(\d+)\.(\d+)")
 _PUBLISHED_RE = re.compile(r"(\d{1,3}(?:\.\d{1,3}){3}|\[[0-9A-Fa-f:]+\]):(\d{1,5})")
 _URL_RE = re.compile(r"https?://[^\s<>\"')\]]+")
+# what `mail --save-link` trusts: printable ASCII with no backslash, and an authority of a plain host with an optional port
+_PLAIN_LINK_RE = re.compile(r"https?://[\x21-\x5b\x5d-\x7e]+", re.ASCII)
+_PLAIN_AUTHORITY_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?(?::\d{1,5})?", re.ASCII)
 _CODE_RE = re.compile(r"(?<![\w.@/-])\d{4,8}(?!\w|[.,]\d)")
 _YAML_WORDS = frozenset(("y", "n", "yes", "no", "on", "off", "true", "false", "null", "~"))
 
@@ -2258,6 +2261,11 @@ def fetch_mail(base: str, to: str, list_messages: bool = False) -> List[str]:
 
 def _host_allowed(url: str, allowed: Sequence[str]) -> bool:
     """Whether `url` goes to a host the run's sandbox owns (`_sandbox_hosts`: a service name, or `host:port` of a published port); http or https only."""
+    if _PLAIN_LINK_RE.fullmatch(url) is None:                            # a backslash, a control or non-ASCII character: a browser may read the link another way than urllib does
+        return False
+    authority = url.split("://", 1)[1].split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+    if "@" in authority or _PLAIN_AUTHORITY_RE.fullmatch(authority) is None:        # no user info, no bracket or percent trick: a plain host and an optional port
+        return False
     try:
         parsed = urllib.parse.urlparse(url)
         host, port = (parsed.hostname or "").lower(), parsed.port
@@ -2267,6 +2275,14 @@ def _host_allowed(url: str, allowed: Sequence[str]) -> bool:
         return False
     port = port or (443 if parsed.scheme == "https" else 80)
     return any(entry.lower() == host or entry.lower() == "%s:%d" % (host, port) for entry in allowed)
+
+
+def _shown_host(url: str) -> str:
+    """The host of `url` for a message; a link urllib cannot read shows as `?`."""
+    try:
+        return urllib.parse.urlparse(url).hostname or "?"
+    except ValueError:
+        return "?"
 
 
 def _save_link(url: str, target: str) -> None:
@@ -2288,7 +2304,7 @@ def cmd_mail_fetch(args: argparse.Namespace) -> int:
         if not links:
             raise Exit(4, "the newest mail to %s has no link to save" % plain_text(args.to, 80))
         if not _host_allowed(links[0], args.link_host or []):
-            raise Exit(4, "the first link of the newest mail goes to %s, which is not a host of this run's sandbox: nothing saved" % plain_text(urllib.parse.urlparse(links[0]).hostname or "?", 80))
+            raise Exit(4, "the first link of the newest mail goes to %s, which is not a host of this run's sandbox: nothing saved" % plain_text(_shown_host(links[0]), 80))
         _save_link(links[0], args.save_link)
         lines = [mask_text(line) if line.startswith("link: ") else line for line in lines] + ["saved link: %s" % args.save_link]        # the path, and the link as before with its token hidden
     for line in lines:
