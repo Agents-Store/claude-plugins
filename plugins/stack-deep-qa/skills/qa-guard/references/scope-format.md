@@ -126,7 +126,7 @@ A target has these keys, and no others:
 | `port` | `mcp` targets with `transport: http` only, required: the port the service listens on inside the sandbox, 1 to 65535 |
 | `path` | `mcp` targets with `transport: http` only: the URL path of the endpoint, default `/mcp` |
 
-**The drafted rate.** At the default of 2 requests a second and a burst of 5 a scanner run on a sandbox is slow, and the sandbox is the project's own copy, so `scope draft` writes `rate: {rps: 5, burst: 10}` on every `env: local` `host` and `url` target (the host targets for a web or API surface and the loopback target of an Android surface; an `app`, `bot`, `mcp` or `cli` target gets none). The number is provisional. The owner's ceiling for a sandbox is **10 requests a second**: raise `rps` up to 10 for a sandbox that can take it, and read the share of `429` answers in the API results before you do (an app with a limit per key answers more of them as the rate grows; a scanner and a role run on one key share that key's limit). The header of the draft says this too. A target without a `rate` keeps `2` and `5`, and the doctor's `scope_rate` row names a `local` target that has none. The rate belongs to the target, not to the draft: a human who changes `env` to `staging` or `production` must also lower the rate to `2` or less, and a staging or production host is never drafted with a rate above the default. `scope confirm` re-reads `env` and the rate with the rest of the file.
+**The drafted rate.** At the default of 2 requests a second and a burst of 5 a scanner run on a sandbox is slow, and the sandbox is the project's own copy, so `scope draft` writes `rate: {rps: 5, burst: 10}` on every `env: local` `host` and `url` target (the host targets for a web, API or MCP surface and the loopback target of an Android-only draft; an `app`, `bot`, `mcp` or `cli` target gets none). The number is provisional. The owner's ceiling for a sandbox is **10 requests a second**: raise `rps` up to 10 for a sandbox that can take it, and read the share of `429` answers in the API results before you do (an app with a limit per key answers more of them as the rate grows; a scanner and a role run on one key share that key's limit). The header of the draft says this too. A target without a `rate` keeps `2` and `5`, and the doctor's `scope_rate` row names a `local` target that has none. The rate belongs to the target, not to the draft: a human who changes `env` to `staging` or `production` must also lower the rate to `2` or less, and a staging or production host is never drafted with a rate above the default. `scope confirm` re-reads `env` and the rate with the rest of the file.
 
 Every scanner derives its own pace flag from the target's rate through `common.pace_for`, so the number in its command line is the guard's bucket for that target: 2 a second is ZAP's `reqsPerSec=2` (two threads), Nuclei's `-rl 2` and Schemathesis's `--rate-limit 120/m`.
 
@@ -149,9 +149,11 @@ dot segments, encoded separators, a `;` or an encoded percent sign (`%25`), or a
 - `app`, `bot`, `mcp`, `cli`: written as `app:com.example.shop`, `bot:@shopbot`, `mcp:name`,
   `cli:name` in a target argument; a bot name starts with `@` and compares without case. For an `app` the
   match is the package or bundle id; the device host is never in the scope file. `platform` and `backends`
-  are refused on any other kind. An Android draft also writes `device-loopback` (`host` `127.0.0.1`, classes
-  `observe` and `mutate`): the host loopback a capture proxy listens on (`mitmdump --listen-host`), judged like any
-  IP literal on a command line; it is not an emulator address and no `10.0.2.2` target is written.
+  are refused on any other kind. An Android draft for a project with no web, API or MCP surface also writes `device-loopback`
+  (`host` `127.0.0.1`, classes `observe` and `mutate`): the host loopback a capture proxy listens on (`mitmdump --listen-host`), judged like any
+  IP literal on a command line; it is not an emulator address and no `10.0.2.2` target is written. When the draft already holds the `local-ip` target
+  (it does for a web, API or MCP surface), that target covers `127.0.0.1` with a superset of classes and `device-loopback` is not written: a second,
+  weaker target on the same host would refuse every active scan there, because the strictest verdict wins.
 
 An `mcp` or `cli` target names its program: `match` is a name of 1 to 64 letters, digits, dots, hyphens and underscores that starts with a letter, a digit or an underscore (`mcp:shop-mcp`,
 `cli:shopctl`), never a path. The name is all the guard judges; the launch keys below tell the plugin how to start the program.

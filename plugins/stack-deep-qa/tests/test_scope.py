@@ -372,12 +372,12 @@ class Draft(unittest.TestCase):
             {"surface": "cli", "path": ".", "ids": {"cli": "acme"}}]})
         s = parse_scope(text, {"DEEP_QA_BOT_USERNAME": "acme_bot", "DEEP_QA_CLI_NAME": "acme"})
         hosts = [t for t in s.targets if t.kind in ("host", "url")]
-        self.assertEqual([t.id for t in hosts], ["local-host", "local-ip", "device-loopback"])      # host targets and the android loopback target
+        self.assertEqual([t.id for t in hosts], ["local-host", "local-ip"])      # the web surface's host targets; the android loopback target is not drafted beside local-ip (row 1)
         for t in hosts:
             self.assertEqual((t.env, t.rate.rps, t.rate.burst), ("local", 5.0, 10), t.id)
         body = text.split("\nversion:")[1]
-        self.assertEqual(body.count("rate: {rps: 5, burst: 10}\n"), 3)                 # written out, in the flow form, nowhere else
-        self.assertEqual(body.count("rate:"), 3)
+        self.assertEqual(body.count("rate: {rps: 5, burst: 10}\n"), 2)                 # written out, in the flow form, nowhere else
+        self.assertEqual(body.count("rate:"), 2)
         for t in s.targets:
             if t.kind not in ("host", "url"):
                 self.assertEqual((t.rate.rps, t.rate.burst), (2.0, 5), t.id)            # an app, a bot or a CLI is not a request target
@@ -496,6 +496,24 @@ class AppTargets(unittest.TestCase):                                            
         both = parse_scope(draft_text({"surfaces": [{"surface": "web", "path": "."}, {"surface": "android", "path": ".", "ids": {"android": "com.example.shop"}}]}), {})
         self.assertEqual(both.errors, ())
         self.assertEqual(len({t.id for t in both.targets}), len(both.targets))
+
+    def test_draft_for_web_and_android_has_no_loopback_target_and_the_scan_is_allowed(self):    # row 1: a weaker target on the same host cancelled every active scan
+        surfaces = {"project": "acme-shop", "surfaces": [
+            {"surface": "web", "path": "."}, {"surface": "android", "path": ".", "ids": {"android": "com.example.shop"}}]}
+        s = parse_scope(draft_text(surfaces), {})
+        self.assertEqual(s.errors, ())
+        self.assertNotIn("device-loopback", [t.id for t in s.targets])
+        for found in ("api", "mcp"):                                                        # the `local-ip` target is drafted for api and mcp as well
+            other = parse_scope(draft_text({"surfaces": [{"surface": found, "path": "."}, {"surface": "android", "path": ".", "ids": {"android": "com.example.shop"}}]}), {})
+            self.assertNotIn("device-loopback", [t.id for t in other.targets], found)
+        for cls in ("observe", "mutate", "active-scan"):
+            d = dec(s, "http://127.0.0.1/", cls)
+            self.assertEqual((d.verdict, d.reason, d.target_id), ("allow", "allowed", "local-ip"), cls)
+
+    def test_draft_for_android_alone_keeps_the_loopback_target(self):                         # row 1: with no `local-ip` target nothing else covers the capture proxy's address
+        s = parse_scope(draft_text({"surfaces": [{"surface": "android", "path": ".", "ids": {"android": "com.example.shop"}}]}), {})
+        (loop,) = [t for t in s.targets if t.id == "device-loopback"]
+        self.assertEqual((loop.kind, loop.match, loop.classes), ("host", "127.0.0.1", ("observe", "mutate")))
 
 
 class LaunchSpec(unittest.TestCase):                                              # plan 5, task 3: how an mcp server or a CLI is started

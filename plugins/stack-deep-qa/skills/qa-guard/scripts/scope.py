@@ -530,7 +530,10 @@ def draft_text(surfaces: dict) -> str:
     if found & {"web", "api", "mcp"}:
         add("local-host", "host", "localhost", ["observe", "mutate", "active-scan"])
         add("local-ip", "host", "127.0.0.1", ["observe", "mutate", "active-scan"])
-    if "android" in found:                       # the host loopback: what `mitmdump --listen-host` names, judged like any argv target
+    if "android" in found and not found & {"web", "api", "mcp"}:
+        # the host loopback: what `mitmdump --listen-host` names, judged like any argv target. A draft that already holds the `local-ip` target
+        # (the same host, with a superset of classes) does not get a second, weaker target there: the strictest verdict of the matching targets
+        # wins, and it would refuse every active scan on 127.0.0.1
         add("device-loopback", "host", "127.0.0.1", ["observe", "mutate"])
     for e in entries:
         surface = e.get("surface")
