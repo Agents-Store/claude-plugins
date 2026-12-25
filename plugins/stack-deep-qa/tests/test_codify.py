@@ -1760,6 +1760,19 @@ class BatsCodify(unittest.TestCase):
         self.records(run_record(2, ["date"], 0, 0, "monday\n"))                                                                    # the same output in both runs: it is a case again
         self.assertEqual(len(codify.plan(self.root, RUN)["bats"]["candidates"]), 2)
 
+    def test_a_cli_run_made_with_env_or_workdir_is_not_a_regression_case(self):
+        self.records(run_record(1, ["sync"], 0, 0, "done\n", env={"API_URL": "http://app:8080"}), run_record(2, ["pull"], 0, 0, "done\n", workdir="/project"),
+                     run_record(3, ["status"], 0, 0, "ok\n"), run_record(4, ["sync", "--dry-run"], 0, 0, "ok\n"))
+        plan = codify.plan(self.root, RUN)
+        texts = [p.read_text() for p in self.staged().values()]
+        self.assertEqual(len(texts), 2)                                                                                             # `status` and `sync --dry-run`: run without them
+        self.assertTrue(any("'status'" in t for t in texts))
+        self.assertTrue(any("'sync' '--dry-run'" in t for t in texts))
+        self.assertTrue(any("`sync` was run with --env or --workdir: no regression file" in n for n in plan["bats"]["notes"]), plan["bats"]["notes"])
+        self.assertTrue(any("`pull` was run with --env or --workdir: no regression file" in n for n in plan["bats"]["notes"]), plan["bats"]["notes"])
+        self.records(run_record(5, ["sync"], 0, 0, "done\n"))                                                                      # the same words once more without them: still no case, one run had them
+        self.assertEqual(len(codify.plan(self.root, RUN)["bats"]["candidates"]), 2)
+
     def test_a_nothing_to_codify_run_names_the_staged_bats_files(self):
         self.records(run_record(1, ["status"], 0, 0, "ok\n"))
         self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4)

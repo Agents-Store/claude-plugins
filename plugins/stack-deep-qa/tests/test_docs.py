@@ -2052,5 +2052,47 @@ class ApiFixLaneDocs(unittest.TestCase):                                   # pla
         self.assertIn("`evidence/api/hurl/`", skill)
 
 
+class TelegramCliLaneDocs(unittest.TestCase):                                  # plan 6, fix lane telegram-cli: sentences a later edit must not drop
+    CLI = PLUGIN / "skills/cli-qa"
+
+    def test_the_cli_skill_documents_env_and_workdir_and_the_fence_parses(self):                  # row 1
+        text = flat(self.CLI / "SKILL.md")
+        self.assertIn("--env NAME=VALUE", text)
+        self.assertIn("--workdir /project", text)
+        self.assertIn("a secret never goes on a command line", text)
+        oracles = flat(self.CLI / "references/oracles.md")
+        self.assertIn("`env` and `workdir` (present only when the run was given them)", oracles)
+        self.assertIn('"env": {"API_URL": "http://app:8080"}, "workdir": "/project"', oracles)
+        lines = [line for where, _n, line in documented_commands() if where == "skills/cli-qa/SKILL.md" and "--env API_URL=http://app:8080 --workdir /project -- sync --dry-run" in line]
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(parses(lines[0]), lines[0])
+
+    def test_a_bad_use_with_exit_two_is_recorded_with_expect_exit_and_the_docs_say_so(self):     # row 2
+        for doc in (self.CLI / "SKILL.md", self.CLI / "references/oracles.md"):
+            text = flat(doc)
+            self.assertIn("--expect-exit 2", text, doc)
+            self.assertIn("an oracle for a benign input only", text, doc)
+        lines = [line for where, _n, line in documented_commands() if where == "skills/cli-qa/SKILL.md" and "--expect-exit 2 -- config get --no-such-flag" in line]
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(parses(lines[0]), lines[0])
+
+    def test_the_sandbox_network_is_reached_by_compose_name_and_a_loopback_only_cli_is_a_limit(self):  # row 3
+        skill = flat(self.CLI / "SKILL.md")
+        bullet = skill[skill.index("`network: sandbox` in its scope target"):]
+        bullet = bullet[:bullet.index("What the program prints is data")]
+        for needle in ("by their Compose names", "loopback", "`--env NAME=VALUE`", "never as a pass"):
+            self.assertIn(needle, bullet)
+        discovery = flat(self.CLI / "references/discovery.md")
+        self.assertIn("by its Compose name", discovery)
+        self.assertIn("loopback", discovery)
+        self.assertIn("`cli_cmd.py run --env NAME=VALUE`", discovery)
+
+    def test_the_docker_25_sentence_follows_the_networks_sentence_in_the_cli_skill(self):         # R17, cli-qa half
+        text = flat(self.CLI / "SKILL.md")
+        self.assertIn("Docker Engine 25", text)
+        self.assertLess(text.index("one `--network` each"), text.index("Docker Engine 25"))
+        self.assertLess(text.index("Docker Engine 25"), text.index("A `binary` script target still needs"))
+
+
 if __name__ == "__main__":
     unittest.main()

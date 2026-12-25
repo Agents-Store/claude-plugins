@@ -356,6 +356,19 @@ class Usage(Base):
         self.assertEqual(self.seam.runs, [])
         self.assertEqual(self.main("run", "--run", "no-such-run", "--", "x"), 2)
 
+    def test_the_refusal_of_expect_exit_with_malformed_input_says_what_to_do(self):
+        self.assertEqual(self.main("run", "--run", RUN, "--expect-exit", "2", "--input", "malformed", "--", "config", "get", "--no-such-flag"), 2)
+        self.assertEqual(self.seam.runs, [])
+        self.assertIn("--expect-exit 2", self.err.getvalue())
+        self.assertIn("drop --input malformed", self.err.getvalue())
+
+    def test_a_bad_use_documented_with_exit_two_is_a_benign_example(self):
+        self.seam.answer = lambda words, n: (2, b"", b"error: unknown flag --no-such-flag\n")
+        self.assertEqual(self.main("run", "--run", RUN, "--expect-exit", "2", "--", "config", "get", "--no-such-flag"), 0, self.err.getvalue())
+        record = self.records()[0]
+        self.assertEqual((record["input"], record["expect"], record["exit"]), ("benign", 2, 2))
+        self.assertEqual(self.candidates()["candidates"], [])                                                                # exit 2 was the documented answer: no happy-path-nonzero
+
     def test_input_defaults_follow_what_is_known(self):
         self.seam.answer = lambda words, n: (0, b"ok\n", b"")
         self.main("run", "--run", RUN, "--", "--help")
@@ -363,6 +376,104 @@ class Usage(Base):
         self.main("run", "--run", RUN, "--", "serve")
         self.main("run", "--run", RUN, "--input", "malformed", "--", "serve", "--bogus")
         self.assertEqual([(r["kind"], r["input"]) for r in self.records()], [("help", "benign"), ("example", "benign"), ("run", "unknown"), ("run", "malformed")])
+
+
+class EnvAndWorkdir(Base):
+    """Pilot gap p1-a #22: `run` and a plan example take `--env NAME=VALUE` and `--workdir PATH`; the runner (`target_run.argv`) already supported both."""
+
+    def setUp(self):
+        super().setUp()
+        (self.root / ".deep-qa/scope.yml").write_text(scope_text(binary=False))                                              # a service target: the image's own working folder is what `--workdir` overrides
+        confirm_scope(self.root, RUN)
+        self.seam.ps = "abcdef123456\n"
+        self.seam.answer = lambda words, n: (0, b"ok\n", b"")
+
+    def inner(self, index=-1):
+        return [c for c in self.seam.calls if c.get("words") is not None][index]["inner"]
+
+    def test_env_and_workdir_reach_the_runner_command(self):
+        self.assertEqual(self.main("run", "--run", RUN, "--repeat", "1", "--env", "API_URL=http://app:8080", "--env", "LOG_LEVEL=debug", "--workdir", "/project", "--", "sync"), 0, self.err.getvalue())
+        inner = self.inner()
+        pairs = [(inner[i], inner[i + 1]) for i in range(len(inner) - 1)]
+        self.assertIn(("-e", "API_URL=http://app:8080"), pairs)
+        self.assertIn(("-e", "LOG_LEVEL=debug"), pairs)
+        self.assertIn(("--workdir", "/project"), pairs)
+        entry = next(i for i, a in enumerate(inner) if a.startswith("--entrypoint="))
+        self.assertLess(inner.index("--workdir"), entry)                                                                     # an option of docker, before the image and the program
+        record = self.records()[0]
+        self.assertEqual(record["env"], {"API_URL": "http://app:8080", "LOG_LEVEL": "debug"})
+        self.assertEqual(record["workdir"], "/project")
+
+    def test_without_them_the_command_and_the_record_are_unchanged(self):
+        self.assertEqual(self.main("run", "--run", RUN, "--repeat", "1", "--", "sync"), 0, self.err.getvalue())
+        self.assertNotIn("--workdir", self.inner())
+        self.assertFalse(any(a.startswith(("API_URL", "LOG_LEVEL")) for a in self.inner()))
+        record = self.records()[0]
+        self.assertNotIn("env", record)
+        self.assertNotIn("workdir", record)
+        self.assertEqual(record["group"], cli_results.importkit.sha16("sync", "-", "unknown"))                                 # the group id of a run without them is what it was before
+
+    def test_another_environment_or_folder_is_another_group(self):
+        for extra in ((), ("--env", "A=1"), ("--env", "A=2"), ("--workdir", "/project")):
+            self.assertEqual(self.main("run", "--run", RUN, "--repeat", "1", *extra, "--", "sync"), 0, self.err.getvalue())
+        groups = [r["group"] for r in self.records()]
+        self.assertEqual(len(set(groups)), 4, groups)
+
+    def test_a_secret_like_name_a_bad_value_a_relative_workdir_and_a_ninth_pair_are_usage_errors(self):
+        cases = [("--env", "API_TOKEN=x"), ("--env", "lower=x"), ("--env", "A=a\nb"), ("--env", "NOEQUALS"), ("--env", "A=1", "--env", "A=2"), ("--workdir", "rel/path"), ("--workdir", "/"),
+                 tuple(word for n in range(9) for word in ("--env", "V%d=1" % n))]
+        for extra in cases:
+            self.assertEqual(self.main("run", "--run", RUN, *extra, "--", "sync"), 2, extra)
+            self.assertEqual(self.err.getvalue().count("\n"), 1, extra)                                                      # one plain sentence
+        self.assertEqual(self.seam.runs, [])
+        self.assertEqual(self.records(), [])
+
+    def test_the_check_names_the_runner_rule_that_refused(self):
+        with self.assertRaises(cmdkit.Stop) as raised:
+            cli_cmd.check_run_env(["API_TOKEN=x"], None)
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("looks like a secret", str(raised.exception))
+        self.assertEqual(cli_cmd.check_run_env(["A=b=c", "N=1"], "/project"), ({"A": "b=c", "N": "1"}, "/project"))          # split at the first `=`
+        self.assertEqual(cli_cmd.check_run_env([], None), (None, None))
+        self.assertEqual(cli_cmd.check_run_env({"A": "1"}, None), ({"A": "1"}, None))                                          # a plan example gives an object
+        for bad in ({"A": 1}, {"A": ["x"]}, "x", 5):
+            with self.assertRaises(cmdkit.Stop, msg=bad) as raised:
+                cli_cmd.check_run_env(bad, None)
+            self.assertEqual(raised.exception.code, 2)
+
+    def plan(self, examples):
+        (self.root / "plan.json").write_text(json.dumps({"schema": "deep-qa/cli-plan@1", "examples": examples}))
+
+    def test_a_plan_example_takes_env_and_workdir(self):
+        self.plan([{"argv": ["sync"], "expect": 0, "env": {"API_URL": "http://app:8080"}, "workdir": "/project"}, {"argv": ["status"], "expect": 0}])
+        self.assertEqual(self.main("batch", "--run", RUN, "--plan", "plan.json", "--repeat", "1"), 0, self.err.getvalue())
+        with_env, without = self.inner(-2), self.inner(-1)
+        self.assertIn("API_URL=http://app:8080", with_env)
+        self.assertEqual(with_env[with_env.index("--workdir") + 1], "/project")
+        self.assertNotIn("--workdir", without)
+        self.assertFalse(any(a.startswith("API_URL") for a in without))
+        records = {tuple(r["argv"]): r for r in self.records()}
+        self.assertEqual((records[("sync",)]["env"], records[("sync",)]["workdir"]), ({"API_URL": "http://app:8080"}, "/project"))
+        self.assertNotIn("env", records[("status",)])
+        self.assertNotIn("workdir", records[("status",)])
+
+    def test_a_bad_env_or_workdir_in_a_plan_is_a_usage_error_and_runs_nothing(self):
+        for bad in ({"env": "x"}, {"env": {"A": 1}}, {"env": {"API_TOKEN": "x"}}, {"workdir": "rel"}, {"workdir": 5}, {"workdir": "/"}, {"env": {"V%d" % n: "1" for n in range(9)}}):
+            self.plan([dict({"argv": ["sync"], "expect": 0}, **bad)])
+            self.assertEqual(self.main("batch", "--run", RUN, "--plan", "plan.json"), 2, bad)
+        self.assertEqual(self.seam.runs, [])
+
+    def test_dry_run_prints_the_flags_and_changes_nothing(self):
+        self.assertEqual(self.main("run", "--run", RUN, "--dry-run", "--env", "A=1", "--workdir", "/project", "--", "sync"), 0, self.err.getvalue())
+        printed = json.loads(self.out.getvalue().splitlines()[0])
+        self.assertIn("A=1", printed)
+        self.assertEqual(printed[printed.index("--workdir") + 1], "/project")
+        self.assertEqual(self.seam.runs, [])
+        self.assertFalse((self.run_dir / "cli/runs").exists())
+
+    def test_a_secret_like_name_is_refused_before_a_container_starts_even_on_a_dry_run(self):
+        self.assertEqual(self.main("run", "--run", RUN, "--dry-run", "--env", "DB_PASSWORD=x", "--", "sync"), 2)
+        self.assertEqual(self.seam.calls, [])
 
 
 class Batch(Base):

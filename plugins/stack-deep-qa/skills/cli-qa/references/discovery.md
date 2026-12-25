@@ -2,7 +2,8 @@
 
 `cli_discover.py` finds every command and flag of the CLI under test and writes `runs/<run>/cli/tree.json` (`schema: deep-qa/cli-tree@1`). `app_model.py import-cli-tree` turns it into the nodes
 `cli:ANY:/<command path>`. Every process that runs target code goes through the target runner (`target_run.argv`: read-only root, no capability, `--network none` unless the target says `network: sandbox`, the project read-only, a
-non-root user) inside `qa_guard.py run --target cli:NAME --surface cli --class observe`.
+non-root user) inside `qa_guard.py run --target cli:NAME --surface cli --class observe`. With `network: sandbox` the program reaches a service by its Compose name (`http://app:8080`), not by `localhost`: a CLI that allows plain
+http only to a loopback address cannot talk to the sandbox, and its http part cannot be tested (report that as a limit of the run). A CLI that takes its base URL from a flag or a variable can be given the Compose name with `cli_cmd.py run --env NAME=VALUE`.
 
 ```bash
 python3 "${CLAUDE_SKILL_DIR}/scripts/cli_discover.py" --root . tree --run "$RUN" --target cli:shopctl --framework cobra

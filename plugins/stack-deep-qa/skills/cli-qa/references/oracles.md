@@ -8,25 +8,31 @@ user, `runs/<run>/cli/scratch` as the only writable mount) inside `qa_guard.py r
 python3 "${CLAUDE_SKILL_DIR}/scripts/cli_cmd.py" --root . run --run "$RUN" --target cli:shopctl --input benign -- config get name
 python3 "${CLAUDE_SKILL_DIR}/scripts/cli_cmd.py" --root . run --run "$RUN" --target cli:shopctl --expect-exit 0 --timeout 30 -- serve --help
 python3 "${CLAUDE_SKILL_DIR}/scripts/cli_cmd.py" --root . run --run "$RUN" --target cli:shopctl --input malformed -- config get --no-such-flag
+python3 "${CLAUDE_SKILL_DIR}/scripts/cli_cmd.py" --root . run --run "$RUN" --target cli:shopctl --expect-exit 2 -- config get --no-such-flag
+python3 "${CLAUDE_SKILL_DIR}/scripts/cli_cmd.py" --root . run --run "$RUN" --target cli:shopctl --env API_URL=http://app:8080 --workdir /project -- sync --dry-run
 python3 "${CLAUDE_SKILL_DIR}/scripts/cli_cmd.py" --root . batch --run "$RUN" --target cli:shopctl --plan plan.json
 python3 "${CLAUDE_SKILL_DIR}/scripts/cli_cmd.py" --root . down --run "$RUN"
 python3 "${CLAUDE_SKILL_DIR}/scripts/cli_results.py" --root . candidates --run "$RUN" --dir ".deep-qa/runs/$RUN/cli"
 ```
 
-`--input` says what the words are: `benign` (a valid use), `malformed` (a bad argument on purpose) or `unknown` (the default; a `--help` and an `--expect-exit` example are benign). `--stdin FILE` hands a
+`--input` says what the words are: `benign` (a valid use), `malformed` (a bad argument on purpose) or `unknown` (the default; a `--help` and an `--expect-exit` example are benign). The exit number is an oracle for a benign input only (`happy-path-nonzero` needs `input: benign`), so a bad use whose documented answer is exit 2 is recorded with `--expect-exit 2`, which makes the input benign; `--input malformed` is for exploring, with no expected exit, and `run` refuses `--expect-exit` together with it (exit 2). `--stdin FILE` hands a
 file of the project to the program (at most 1 MiB; opened once without following a link; never a file under `.deep-qa/`). `--timeout S` is 1 to 120 seconds (default 20). `--dry-run` prints the guard command and changes nothing on disk. The class is `observe` for
-`<command words> --help` and `--version`, `mutate` for every other run (`-h` is never a help request: it is `--host` in many CLIs).
+`<command words> --help` and `--version`, `mutate` for every other run (`-h` is never a help request: it is `--host` in many CLIs). `--env NAME=VALUE` (repeatable, at most 8) gives the program a fixed, non-secret value
+(the runner's rules: an upper-case name that is not `HOME` or `DO_NOT_TRACK`, no TOKEN, SECRET, PASSWORD or KEY in it, a plain value of at most 256 characters) and `--workdir PATH` an absolute working folder inside the container (`/project`,
+not `/`); a refusal is exit 2 before any container starts.
 
 `batch --plan FILE` runs `<command> --help` for every command of `runs/<run>/cli/tree.json` (expecting exit 0) and then the examples of the plan, a `deep-qa/cli-plan@1` file:
 
 ```json
-{"schema": "deep-qa/cli-plan@1", "examples": [{"argv": ["config", "get", "name"], "expect": 0}]}
+{"schema": "deep-qa/cli-plan@1", "examples": [{"argv": ["config", "get", "name"], "expect": 0}, {"argv": ["sync"], "expect": 0, "env": {"API_URL": "http://app:8080"}, "workdir": "/project"}]}
 ```
+
+`env` (an object, at most 8 names) and `workdir` are optional and follow the rules of `--env` and `--workdir`.
 
 ## What a run keeps
 
 `argv`, `exit`, `signal`, `timed_out`, `stdout` and `stderr` (each read up to 64 KiB and cleaned by `termtext.clean`), `counts` (what the sanitizer removed: OSC 52, OSC 8 links, title and terminal
-queries, C1 controls, ...), `input_counts` (the same for the arguments and the standard input), `raw_sha256`, `expect`, `input`, `status`. The raw bytes go only to `runs/<run>/cli/quarantine/run-<n>.raw` (mode 0600), named by the number of the record: a later invocation never writes over an earlier file.
+queries, C1 controls, ...), `input_counts` (the same for the arguments and the standard input), `raw_sha256`, `expect`, `input`, `status`, and `env` and `workdir` (present only when the run was given them). The raw bytes go only to `runs/<run>/cli/quarantine/run-<n>.raw` (mode 0600), named by the number of the record: a later invocation never writes over an earlier file.
 
 The guard reports the target's own exit codes 124 to 127 as 123, and its own 124 to 127 for a timeout, a refusal and a command it could not run. So `--expect-exit` takes 0 to 122, and `123` is never read as
 the program's answer: that run is `failed`, an incomplete result.

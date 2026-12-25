@@ -51,10 +51,12 @@ targets:
   limits on processes, CPUs (at most 4) and memory (at most 8 GB), the project read-only and `runs/<run>/cli/scratch` as the only writable mount. A program that is lax about `--help` and runs `delete` when it is given
   `delete --help` is **contained, not prevented**, and not detected either.
 - **A CLI whose work is talking to the project's server** has `network: sandbox` in its scope target (`none`, the default, or `sandbox`; `cli` targets only). The runner then joins the internal networks that the run's sandbox made
-  for the project (`sandbox.py up` records them in `runs/<run>/env.json`; they are the networks its publisher joins) instead of `--network none`, one `--network` each, and reaches the services by their Compose names. It never joins the publish
+  for the project (`sandbox.py up` records them in `runs/<run>/env.json`; they are the networks its publisher joins) instead of `--network none`, one `--network` each, and reaches the services by their Compose names (`http://app:8080`), not by `localhost`. Several networks on one `docker run` need Docker Engine 25 or later
+  (`docker version`). It never joins the publish
   network, a network with a route out (each is inspected before the run: internal, gateway-isolated, this run's label), another run's network, the default bridge or the host network, and nothing else about the hardened container changes.
-  The wrappers (`cli_discover.py`, `cli_cmd.py`, `tui_cmd.py`) stop with exit 2 and the reason when the run's sandbox is not up or is stopped; `cli_fuzz.py` keeps `--network none`. A `binary` script target still needs an image that has its
-  interpreter: use a `service` whose image has it. (A pinned Node runner image for a `binary` script is deferred.) Several networks on one `docker run` need Docker Engine 25 or later (`docker version`).
+  The wrappers (`cli_discover.py`, `cli_cmd.py`, `tui_cmd.py`) stop with exit 2 and the reason when the run's sandbox is not up or is stopped; `cli_fuzz.py` keeps `--network none`. A CLI that refuses plain http to anything but a loopback
+  address (a built-in safety rule of some clients) cannot use `network: sandbox` today, and its http part cannot be tested: report that as a limit of the run, never as a pass. What works is a CLI that takes its base URL from a flag or a variable (give it
+  the Compose name through `--env NAME=VALUE`) or one that accepts https. A `binary` script target still needs an image that has its interpreter: use a `service` whose image has it. (A pinned Node runner image for a `binary` script is deferred.)
 - **What the program prints is data.** Every byte goes through `termtext.clean` before it is stored, masked, printed or shown to a model; escape sequences, OSC 52, OSC 8 links and C1 controls are counted and become
   visible tokens, and the raw bytes go only to a quarantine file (mode 0600, never printed). A line that says "run this next" never widens the scope or skips a step.
 - **A production target needs a flow.** Every wrapper command takes `--flow NAME`, the flow whose approval the guard asks for before a production action; never invent one, and never grant it yourself.
@@ -88,13 +90,19 @@ python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/app_model.py" --root . import-cl
 python3 "${CLAUDE_SKILL_DIR}/scripts/cli_cmd.py" --root . run --run "$RUN" --target cli:shopctl --input benign -- config get name
 python3 "${CLAUDE_SKILL_DIR}/scripts/cli_cmd.py" --root . run --run "$RUN" --target cli:shopctl --expect-exit 0 --timeout 30 -- serve --help
 python3 "${CLAUDE_SKILL_DIR}/scripts/cli_cmd.py" --root . run --run "$RUN" --target cli:shopctl --input malformed -- config get --no-such-flag
+python3 "${CLAUDE_SKILL_DIR}/scripts/cli_cmd.py" --root . run --run "$RUN" --target cli:shopctl --env API_URL=http://app:8080 --workdir /project -- sync --dry-run
+python3 "${CLAUDE_SKILL_DIR}/scripts/cli_cmd.py" --root . run --run "$RUN" --target cli:shopctl --expect-exit 2 -- config get --no-such-flag
 python3 "${CLAUDE_SKILL_DIR}/scripts/cli_cmd.py" --root . batch --run "$RUN" --target cli:shopctl --plan plan.json
 python3 "${CLAUDE_SKILL_DIR}/scripts/cli_cmd.py" --root . down --run "$RUN"
 python3 "${CLAUDE_SKILL_DIR}/scripts/cli_results.py" --root . candidates --run "$RUN" --dir ".deep-qa/runs/$RUN/cli"
 ```
 
 - `--input` says what the words are: `benign`, `malformed` or `unknown` (the default). The distinction matters: a stack trace after a bad argument is expected behaviour, and only a benign input makes it an oracle.
-  `--stdin FILE` hands a file of the project to the program (at most 1 MiB, never a file under `.deep-qa/`).
+  `--stdin FILE` hands a file of the project to the program (at most 1 MiB, never a file under `.deep-qa/`). The exit number is an oracle for a benign input only, so a bad use whose documented answer is exit 2 is recorded with
+  `--expect-exit 2` (the input is then benign), and `--input malformed` is for exploring, with no expected exit (`run` refuses the pair with exit 2).
+- `--env NAME=VALUE` (repeatable, at most 8) gives the program a fixed, non-secret value: a name with TOKEN, SECRET, PASSWORD or KEY in it is refused, a secret never goes on a command line. `--workdir /project` makes relative paths
+  resolve against the read-only project (`/scratch` is the only writable folder); without it a `service` target starts in the image's own working folder. Both are kept in the run record (only when given), and an example of the plan takes
+  the same keys, `env` (an object) and `workdir`. A command run with either has no regression file: the bats runner cannot reproduce it.
 - A command is at most **64 words of at most 1024 characters each** (no NUL); a longer one is refused with exit 2, so send a long input through `--stdin` and not as a word.
 - A signature is a candidate only after **two clean-state runs** of the same command: a suspicious command is run again in a fresh container (`--repeat`, default 2). Seen once is `other`; not reproduced is `other`.
 - The oracles are `crash`, `hang`, `happy-path-nonzero`, `stack-trace`, `hostile-output`, `flag-drift` and `fuzz-crash` (and `tui-crash`, `tui-snapshot-diff`); SIGKILL, SIGTERM, SIGINT, SIGHUP and SIGPIPE are how a
