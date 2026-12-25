@@ -20,6 +20,9 @@ operation also holds `method`, a form its `form` name.
 | `seen` | the latest dynamic sighting, UTC, or null |
 | `where` | the first place it was found (`file:line`), masked and cut to 300 characters, or null |
 
+A node written by hand (`add --node` or `add --node-file`) holds the fields `kind, surface, path, method, form, source, roles, risk, seen, where` (`method` for an operation, `form` for a form) and no other. It has no `id`: the id is made from
+the surface, the kind, the path and the method or form (see **Id grammar**), so a node with an `id` key is exit 2 with `a node has no id field: the id is made from surface, kind, path (and method or form)`.
+
 An `android` page also holds what the Android importers state about it, and a later sighting replaces it (`exported`, `links`, `package` from a
 manifest; `elements` from a screen; `fields` on its form): see **Android** below. An `mcp` operation holds `params` and, for a resource or a name that is not a plain identifier, `facts`: see **MCP** below. The model may also hold `android`, `{<package>:
 {usesCleartextTraffic, debuggable}}`, the facts of an imported manifest (`true`, `false`, or null where it says nothing).
@@ -72,6 +75,15 @@ traffic merges with the same page found in the source; every other entry (any ot
 
 `import-har` needs a valid `scope.yml`: without one it imports nothing and exits 4. A third-party call is never
 imported, and the match is the guard's own target matching, not a comparison of origins.
+
+`import-pages` reads only the folders `app/`, `src/app/`, `pages/` and `src/pages/` of a Next.js project, and nothing else: on a server-rendered app, a React Router app or any other stack it finds no page and says so on standard error.
+For such a stack write one node file per page or route (a file tool, one JSON object per file, no `id`) and run `add --node-file` for each file in a shell loop, then plan the flows over the nodes with `flows.py add`:
+
+```bash
+for f in ".deep-qa/runs/$RUN"/nodes/*.json; do
+  python3 "${CLAUDE_SKILL_DIR}/scripts/app_model.py" --root . add --node-file "$f"
+done
+```
 
 The ast-grep rules sit in `assets/ast-grep/` and are strict YAML. `payload-collection` finds a collection config with a
 `slug` next to `fields`; the importer turns each slug into Payload's REST routes: GET and POST on `/api/<slug>`, and
@@ -155,11 +167,13 @@ It reads the model and changes nothing in it, and sends nothing.
   invented.** A path variable is declared once on the path item as a required string (`:id`, `[id]`, `<id>` and `{id}` are one `{id}`; a catch-all `[...slug]` is `{slug}`; a name that repeats in one path gets `_2`).
   An operation with the method `ANY` (a framework that does not name it) is **skipped and counted**, never expanded into every method, and so is a model route that cannot be a path. A page, a form and the operations of the `mcp` and `cli` surfaces are not in it.
 - **Security is the tester's claim, not the app's.** Without `--secure-all` no operation declares a security requirement (and the role matrix then expects every route to be served to everyone, so it can find no leak). With it, every operation declares `bearerAuth`
-  except the paths a `--public` regular expression matches (`re.search`, repeatable, at most 20 of at most 200 characters; `--public` without `--secure-all` is exit 2). Nothing in the model says which routes need a credential: the draft says so in
+  except the paths a `--public` regular expression matches (`re.search`, repeatable, at most 20 of at most 200 characters; `--public` without `--secure-all` is exit 2). A bare pattern opens every method of the path it matches; a pattern that starts with an
+  HTTP method and a space, `--public 'GET ^/api/health$'` (the method in any case), opens that method only, so a public GET leaves the POST of the same path secured. A route can also be marked public in the model: an `api` operation node whose `roles` hold `public`
+  (`add --node` with `"roles": ["public"]`) is left without security like a `--public` one, and the output counts those in `public_marked` (not the ones `--public` names too) and says so in a note. Nothing else in the model says which routes need a credential: the draft says so in
   `x-deep-qa-security`, and a report that uses it says so too.
 - **The label.** The document carries `x-deep-qa-draft: true`, `x-deep-qa-sources: {"static": n, "dynamic": m}` (an operation seen both ways counts in each) and `x-deep-qa-security` (`"declared by the tester"` or `"none"`). Every later result that used the draft says
   `spec: drafted` (`api_cmd.py`, `api_results.py` and `role_matrix.py` read the marker).
-- **Output.** `{"out", "operations", "skipped", "static", "dynamic", "secured", "public", "security", "spec": "drafted", "notes"}`. Exit 4 when the model holds no `api` operation with an HTTP method ("no api operation in the model: run the importers first", and no file is written),
+- **Output.** `{"out", "operations", "skipped", "static", "dynamic", "secured", "public", "public_marked", "security", "spec": "drafted", "notes"}`; `notes` also holds the notes of `runs/<run>/extract.json` (see **Extracting from the source**). Exit 4 when the model holds no `api` operation with an HTTP method ("no api operation in the model: run the importers first", and no file is written),
   exit 5 when a route holds the value of a role or target secret (nothing is written), exit 2 for a run that does not exist or a refused `--out`.
 
 ```bash
@@ -180,6 +194,11 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/app_model.py" --root . export-openapi --run
 Nothing is written into the source tree. A tool that is not installed skips its step with a line on stderr that names
 it, and the command still exits 0; a tool that ran and failed makes the command exit 5 after the other steps ran.
 Install a tool with `provision.py install --tool noir` only after the human agreed.
+
+After the three steps `extract` reads the TypeScript and JavaScript files of the folder (`.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.mts`, `.cts`; no symlink, no `node_modules`; at most 5000 files, the first 1 MiB of each) for the text `endpoints:` followed by `[`, which is
+how a CMS config declares custom routes. No importer reads that array. When at least one file has it, the result and `extract.json` get a top-level `notes` list with the line `N file(s) declare an endpoints array (custom routes of a CMS config) that no importer reads:
+add them with add --node-file, and treat the OpenAPI draft as incomplete`, and the same line goes to standard error; `notes` is absent when nothing matches. `export-openapi` copies the `notes` of `runs/<run>/extract.json` into its own `notes`. A reader for the array
+itself does not exist yet: the routes it declares reach the model only by `add --node-file`.
 
 ```bash
 python3 "${CLAUDE_SKILL_DIR}/scripts/app_model.py" --root . import-android-manifest --file ./app/src/main/AndroidManifest.xml --package com.example.shop
@@ -221,7 +240,8 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/flows.py" --root . set --run "$RUN" --flow 
 python3 "${CLAUDE_SKILL_DIR}/scripts/flows.py" --root . show --run "$RUN" --flow checkout-guest
 ```
 
-`coverage --run` lists the nodes that no flow step refers to, highest risk first: the explorer's to-do list.
+`coverage --run` lists the nodes that no flow step refers to, highest risk first: the explorer's to-do list. Its output carries a `note` that says what it counts: covered means a flow step names the node; a page a spec only visits is not counted: add a step for it.
+Counting the pages that specs visited is not done: a spec that visits many pages still shows few of them covered until a flow step names each.
 
 ## The order the explorer fills the model in
 

@@ -185,6 +185,17 @@ class Model(unittest.TestCase):
                                               "where": "seen with token=abc123"}))
         self.assertNotIn("abc123", json.dumps(self.nodes()))
 
+    def test_a_node_with_an_id_field_is_refused_and_says_how_the_id_is_made(self):           # W13
+        r = self.cli("add", "--node", json.dumps({"id": "web:/x", "kind": "page", "surface": "web", "path": "/x"}))
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("no id field", r.stderr)
+        self.assertIn("surface, kind, path", r.stderr)
+        self.assertNotIn("unknown node field", r.stderr)
+        self.assertEqual(self.nodes(), {})
+        r = self.cli("add", "--node", json.dumps({"id": "x", "color": "red", "kind": "page", "surface": "web", "path": "/x"}))
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("no id field", r.stderr)                                   # an id comes first, whatever else is wrong
+
     def test_a_node_and_an_edge_can_come_from_a_file(self):                      # security review M6
         node = self.root / "node.json"
         hostile = "seen on '; echo injected; echo '\"" + "$" + "(id)" + "`id`"       # joined here
@@ -347,6 +358,15 @@ class Coverage(unittest.TestCase):
         self.assertEqual((out["total"], out["covered"]), (5, 1))
         self.assertEqual(run_py(APP, "--root", str(root), "coverage", "--run", "20261204-101500-beef", cwd=root).returncode, 2)
 
+    def test_the_output_says_what_covered_means(self):                                                 # W14
+        root = make_project(self, {".deep-qa/.gitignore": "*\n"})
+        (root / ".deep-qa/runs" / RUN).mkdir(parents=True)
+        run_py(APP, "--root", str(root), "add", "--node", json.dumps({"kind": "page", "surface": "web", "path": "/about"}), cwd=root)
+        out = json.loads(run_py(APP, "--root", str(root), "coverage", "--run", RUN, cwd=root).stdout)
+        self.assertIn("flow step", out["note"])
+        self.assertIn("only visits", out["note"])
+        self.assertEqual((out["total"], out["covered"], [n["id"] for n in out["uncovered"]]), (1, 0, ["web:/about"]))
+
 
 class DamagedFlows(unittest.TestCase):
     def test_coverage_of_a_damaged_flows_file_is_exit_five(self):
@@ -475,6 +495,98 @@ class Extract(unittest.TestCase):
                                              "20261204-101500-beef"]), 2)
             self.assertEqual(app_model.main(["--root", str(self.root), "extract", "--src", "/tmp/no-such-source-dir-7",
                                              "--run", RUN]), 2)
+
+    # W15: a CMS config that declares custom routes in an `endpoints: [...]` array is read by no importer, and `extract` says so
+    CONFIG = "export default buildConfig({\n  endpoints: [{ path: '/ping', method: 'get', handler }],\n})\n"
+
+    def write(self, name, text):
+        path = self.src / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+    def summary(self):
+        return json.loads((self.root / ".deep-qa/runs" / RUN / "extract.json").read_text())
+
+    def test_a_source_file_with_an_endpoints_array_gives_a_note_in_the_result_the_file_and_stderr(self):
+        self.write("src/payload.config.ts", self.CONFIG)
+        code, out, err = self.extract(FakeDocker())
+        self.assertEqual(code, 0, err)
+        notes = json.loads(out)["notes"]
+        self.assertEqual(len(notes), 1)
+        self.assertTrue(notes[0].startswith("1 file(s) declare an endpoints array"), notes)
+        self.assertIn("add --node-file", notes[0])
+        self.assertIn("OpenAPI draft as incomplete", notes[0])
+        self.assertEqual(self.summary()["notes"], notes)
+        self.assertIn(notes[0], err)
+
+    def test_the_count_is_the_number_of_files_and_every_script_extension_is_read(self):
+        for name in ("a.ts", "b.tsx", "c.js", "d.mjs", "dir/e.cjs"):
+            self.write("src/" + name, self.CONFIG)
+        self.write("src/f.ts", "endpoints :\n  [ ]\n")                   # spaces and a line break between the words still declare it
+        self.write("src/g.md", self.CONFIG)                              # not a script file
+        self.write("src/h.ts", "const endpoints = [1]\n")               # an assignment, not a key of a config
+        code, out, err = self.extract(FakeDocker())
+        self.assertEqual(code, 0, err)
+        self.assertTrue(json.loads(out)["notes"][0].startswith("6 file(s) declare"), out)
+
+    def test_a_folder_without_the_text_has_no_notes_key_anywhere(self):
+        code, out, err = self.extract(FakeDocker())
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("notes", json.loads(out))
+        self.assertNotIn("notes", self.summary())
+        self.assertNotIn("endpoints array", err)
+
+    def test_node_modules_a_symlink_and_a_file_over_the_size_limit_are_not_read(self):
+        self.write("node_modules/dep/index.js", self.CONFIG)
+        outside = self.root / "outside.ts"
+        outside.write_text(self.CONFIG)
+        (self.src / "link.ts").symlink_to(outside)
+        self.write("big.ts", "x" * (app_model.MAX_SOURCE_FILE + 10) + self.CONFIG)      # the match lies past the limit
+        code, out, err = self.extract(FakeDocker())
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("notes", json.loads(out))
+
+    def test_at_most_five_thousand_files_are_read(self):
+        for n in range(app_model.MAX_SCRIPT_FILES):
+            self.write("src/f%05d.ts" % n, "")
+        self.write("src/zz-after-the-limit.ts", self.CONFIG)
+        with mock.patch.object(app_model, "MAX_SCRIPT_FILES", 50):
+            code, out, err = self.extract(FakeDocker())
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("notes", json.loads(out))
+
+    def test_export_openapi_copies_the_notes_of_the_extract_of_its_run(self):
+        self.write("src/payload.config.ts", self.CONFIG)
+        self.extract(FakeDocker())
+        note = self.summary()["notes"][0]
+        code = app_model.main(["--root", str(self.root), "add", "--node", json.dumps(
+            {"kind": "operation", "surface": "api", "path": "/api/ping", "method": "GET"})])
+        self.assertEqual(code, 0)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            code = app_model.main(["--root", str(self.root), "export-openapi", "--run", RUN])
+        self.assertEqual(code, 0)
+        self.assertIn(note, json.loads(out.getvalue())["notes"])
+
+    def test_export_openapi_without_an_extract_or_without_notes_adds_nothing(self):
+        app_model.main(["--root", str(self.root), "add", "--node", json.dumps(
+            {"kind": "operation", "surface": "api", "path": "/api/ping", "method": "GET"})])
+        for prepare in (lambda: None, lambda: self.extract(FakeDocker())):
+            prepare()
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(app_model.main(["--root", str(self.root), "export-openapi", "--run", RUN]), 0)
+            self.assertFalse([n for n in json.loads(out.getvalue())["notes"] if "endpoints array" in n])
+
+    def test_a_damaged_extract_file_is_ignored_by_export_openapi(self):
+        app_model.main(["--root", str(self.root), "add", "--node", json.dumps(
+            {"kind": "operation", "surface": "api", "path": "/api/ping", "method": "GET"})])
+        for text in ("not json", '{"notes": "text"}', '{"notes": [1, {"a": 1}]}'):
+            (self.root / ".deep-qa/runs" / RUN / "extract.json").write_text(text)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(app_model.main(["--root", str(self.root), "export-openapi", "--run", RUN]), 0, text)
+            self.assertFalse([n for n in json.loads(out.getvalue())["notes"] if "endpoints array" in n], text)
 
 
 class SeveralDocuments(unittest.TestCase):
@@ -1233,6 +1345,68 @@ class DraftFromTheModel(unittest.TestCase):
         _printed, again = self.export("--secure-all")                                    # the file is rewritten, not appended to
         self.assertEqual([p for p, item in again["paths"].items() if "security" not in item.get("get", {"security": 1})], [])
 
+    def secured_methods(self, document):
+        return {(m.upper(), path) for path, item in document["paths"].items() for m in set(item) & set(OPENAPI_METHODS)
+                if "security" in item[m]}
+
+    def test_public_can_name_a_method_and_a_bare_path_keeps_meaning_every_method(self):          # A1
+        _printed, bare = self.export("--secure-all", "--public", "^/api/notes$")
+        self.assertNotIn(("GET", "/api/notes"), self.secured_methods(bare))
+        self.assertNotIn(("POST", "/api/notes"), self.secured_methods(bare))                      # every method of the path is public
+        printed, one = self.export("--secure-all", "--public", "GET ^/api/notes$")
+        secured = self.secured_methods(one)
+        self.assertNotIn(("GET", "/api/notes"), secured)
+        self.assertIn(("POST", "/api/notes"), secured)                                            # the write of the same path stays secured
+        self.assertEqual((printed["secured"], printed["public"]), (7, 1))
+        _printed, lower = self.export("--secure-all", "--public", "get ^/api/notes$", "--public", "Delete /api/notes/")
+        secured = self.secured_methods(lower)
+        self.assertNotIn(("GET", "/api/notes"), secured)
+        self.assertNotIn(("DELETE", "/api/notes/{id}"), secured)
+        self.assertIn(("PATCH", "/api/notes/{id}"), secured)
+        self.assertIn(("GET", "/api/notes/{id}"), secured)
+
+    def test_a_method_in_public_that_matches_no_operation_leaves_everything_secured(self):       # A1
+        printed, document = self.export("--secure-all", "--public", "TRACE ^/api/notes$")
+        self.assertEqual((printed["secured"], printed["public"]), (8, 0))
+        self.assertEqual(len(self.secured_methods(document)), 8)
+
+    def test_a_pattern_that_only_starts_with_a_word_is_still_a_whole_regular_expression(self):   # A1
+        printed, _document = self.export("--secure-all", "--public", "^/api/notes$|^/api/me$")
+        self.assertEqual(printed["public"], 3)                                                    # GET and POST /api/notes, GET /api/me
+        r = self.cli("export-openapi", "--run", RUN, "--secure-all", "--public", "GET ")
+        self.assertEqual(r.returncode, 2, r.stderr)                                               # a method with no path is not a pattern
+        r = self.cli("export-openapi", "--run", RUN, "--secure-all", "--public", "GET (")
+        self.assertEqual(r.returncode, 2, r.stderr)
+
+    def test_a_route_the_model_marks_public_is_left_without_security_and_counted(self):          # A2
+        self.cli("add", "--node", json.dumps({"kind": "operation", "surface": "api", "path": "/api/status", "method": "GET", "roles": ["public"]}))
+        self.cli("add", "--node", json.dumps({"kind": "operation", "surface": "api", "path": "/api/status", "method": "POST"}))
+        printed, document = self.export("--secure-all")
+        secured = self.secured_methods(document)
+        self.assertNotIn(("GET", "/api/status"), secured)
+        self.assertIn(("POST", "/api/status"), secured)                                           # the mark belongs to one method of one route
+        self.assertEqual((printed["public_marked"], printed["public"], printed["secured"]), (1, 1, 9))
+        self.assertTrue([n for n in printed["notes"] if "marks public" in n and "1 operation" in n], printed["notes"])
+
+    def test_the_count_of_marked_routes_leaves_out_those_public_already_names(self):             # A2
+        self.cli("add", "--node", json.dumps({"kind": "operation", "surface": "api", "path": "/api/status", "method": "GET", "roles": ["alice", "public"]}))
+        self.cli("add", "--node", json.dumps({"kind": "operation", "surface": "api", "path": "/api/ping", "method": "GET", "roles": ["public"]}))
+        printed, document = self.export("--secure-all", "--public", "^/api/status$")
+        self.assertEqual((printed["public_marked"], printed["public"]), (1, 2))                   # /api/ping by the mark, /api/status by the option
+        self.assertNotIn(("GET", "/api/ping"), self.secured_methods(document))
+
+    def test_without_secure_all_the_mark_changes_nothing_and_counts_zero(self):                  # A2
+        self.cli("add", "--node", json.dumps({"kind": "operation", "surface": "api", "path": "/api/status", "method": "GET", "roles": ["public"]}))
+        printed, document = self.export()
+        self.assertEqual((printed["public_marked"], printed["public"]), (0, 0))
+        self.assertEqual(self.secured_methods(document), set())
+        self.assertFalse([n for n in printed["notes"] if "marks public" in n])
+
+    def test_a_model_with_no_mark_prints_zero_and_no_note(self):                                 # A2
+        printed, _document = self.export("--secure-all")
+        self.assertEqual(printed["public_marked"], 0)
+        self.assertFalse([n for n in printed["notes"] if "marks public" in n])
+
     def test_public_needs_secure_all_and_a_usable_pattern(self):
         for extra in (("--public", "^/api/health$"), ("--secure-all", "--public", "("), ("--secure-all", "--public", "x" * 300)):
             r = self.cli("export-openapi", "--run", RUN, *extra)
@@ -1343,6 +1517,44 @@ class DraftFromTheModel(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(json.loads(r.stdout)["operations"], 8)
         self.assertEqual(json.loads((self.root / DRAFT_FILE).read_text())["x-deep-qa-security"], "declared by the tester")
+
+
+class AppModelDocs(unittest.TestCase):
+    """The reference says what a hand-written node holds, what `import-pages` reads, the loop for other stacks and what `coverage` counts."""
+
+    REFERENCE = (PLUGIN / "skills/deep-qa/references/app-model.md").read_text(encoding="utf-8")
+    EXPLORATION = (PLUGIN / "skills/web-qa/references/exploration.md").read_text(encoding="utf-8")
+    NOTE = "covered means a flow step names the node; a page a spec only visits is not counted: add a step for it"
+
+    def test_app_model_md_lists_the_node_fields_and_says_no_id_is_given(self):                       # W13
+        self.assertIn("`kind, surface, path, method, form, source, roles, risk, seen, where`", self.REFERENCE)
+        self.assertIn("surface, kind, path", self.REFERENCE)
+        self.assertIn("no id field", self.REFERENCE)
+
+    def test_app_model_md_says_import_pages_reads_only_nextjs_folders_and_gives_the_loop(self):        # W13
+        sentences = re.split(r"(?<=[.:])\s+", " ".join(self.REFERENCE.split()))
+        self.assertTrue([t for t in sentences if "import-pages" in t and "Next.js" in t and "`app/`, `src/app/`, `pages/` and `src/pages/`" in t])
+        self.assertTrue([t for t in sentences if "add --node-file" in t and "loop" in t and "flows.py add" in " ".join(sentences)])
+        self.assertIn("for f in", self.REFERENCE)
+
+    def test_exploration_md_repeats_the_other_stack_loop_and_the_coverage_note(self):                 # W13, W14
+        text = " ".join(self.EXPLORATION.split())
+        self.assertIn("add --node-file", text)
+        self.assertIn("import-pages", text)
+        self.assertIn("Next.js", text)
+        self.assertIn(self.NOTE, text)
+
+    def test_app_model_md_has_the_coverage_note_after_the_run_paragraph(self):                       # W14
+        text = " ".join(self.REFERENCE.split())
+        self.assertGreater(text.index(self.NOTE), text.index("`coverage --run` lists the nodes"))
+
+    def test_app_model_md_describes_the_endpoints_note_the_marked_public_count_and_the_method_form(self):   # W15, A1, A2
+        text = " ".join(self.REFERENCE.split())
+        self.assertIn("endpoints array", text)
+        self.assertIn("`notes`", text)
+        self.assertIn("treat the OpenAPI draft as incomplete", text)
+        self.assertIn("`--public 'GET ^/api/health$'`", text)
+        self.assertIn("`public_marked`", text)
 
 
 if __name__ == "__main__":

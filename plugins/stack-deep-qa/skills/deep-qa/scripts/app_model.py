@@ -22,7 +22,7 @@ is eight hex digits of its hash and the name is a fact, so a name the CLI printe
 
 Export: `export-openapi --run R [--out FILE] [--secure-all] [--public REGEX]...` writes the `api` operations of the model as an OpenAPI 3.0.3 skeleton, `runs/<run>/api/openapi-from-model.json`: paths and methods, every
 operation `responses: {"default": {"description": "not described"}}` and nothing else, no schema, body or example ever invented, `ANY` operations skipped and counted, and the marker `x-deep-qa-draft` so that every result that
-used it says "spec: drafted". Security is the tester's claim: none without `--secure-all`, `bearerAuth` on every operation but the `--public` routes with it.
+used it says "spec: drafted". Security is the tester's claim: none without `--secure-all`, `bearerAuth` on every operation but the `--public` routes (`--public 'GET ^/api/health$'` names one method, a bare pattern every method) and the operations whose node has the role `public` with it.
 
 Exit codes: 0 ok, 2 usage (`export-openapi`: a refused `--out`, `--public` without `--secure-all`), 4 unavailable (a tool that was asked for by name, no valid scope for `import-har`, or no api operation in the model for
 `export-openapi`), 5 bad input file or invalid state (`export-openapi` also: a route that holds a secret value).
@@ -101,8 +101,11 @@ DRAFT_SECURITY_TESTER = "declared by the tester"
 DRAFT_SECURITY_NONE = "none"
 DRAFT_SCHEME = "bearerAuth"
 DRAFT_METHODS = tuple(m.lower() for m in HTTP_METHODS)
+COVERAGE_NOTE = "covered means a flow step names the node; a page a spec only visits is not counted: add a step for it"
+MAX_SCRIPT_FILES = 5000                            # script files that `extract` reads for an `endpoints` array
 MAX_PUBLIC_PATTERNS = 20
 MAX_PUBLIC_PATTERN = 200
+PUBLIC_ROLE = "public"                             # a role on an `api` operation node that marks the route as open to everyone
 ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
 RULES_DIR = Path(__file__).resolve().parents[1] / "assets" / "ast-grep"
 PAYLOAD_METHODS = (("GET", ""), ("POST", ""), ("GET", "/{id}"), ("PATCH", "/{id}"), ("DELETE", "/{id}"))
@@ -128,6 +131,7 @@ _SEGMENTS = (
 _TEMPLATE_SEGMENT = re.compile(r"\{[^{}/]+\}")
 _DRAFT_VARIABLE = re.compile(r"\{([^{}/]*)\}")
 _DRAFT_NAME_CHARS = re.compile(r"[^A-Za-z0-9_.-]")
+_PUBLIC_METHOD = re.compile(r"(%s)[ \t]+(.*)" % "|".join(HTTP_METHODS), re.IGNORECASE | re.DOTALL)
 _FORM_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _ROLE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")
 _SLUG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
@@ -154,6 +158,8 @@ _STATIC_SUFFIXES = frozenset((
     ".woff2", ".ttf", ".otf", ".eot", ".mp4", ".webm", ".mp3", ".wasm"))
 _STATIC_TYPES = frozenset(("image", "stylesheet", "font", "script", "media", "manifest", "texttrack"))
 _SKIP_DIRS = frozenset(("node_modules", ".git", ".next", "dist", "build"))
+_SCRIPT_SUFFIXES = frozenset((".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"))
+_ENDPOINTS_ARRAY = re.compile(r"\bendpoints['\"]?\s*:\s*\[")
 _ENTRY_FOLDERS_SKIPPED = frozenset(("src", "dist", "lib", "build", "endpoints", "api"))
 
 
@@ -1350,6 +1356,8 @@ def cmd_add(args: argparse.Namespace) -> int:
     root = _root(args)
     if args.node is not None or args.node_file is not None:
         raw = _json_argument(args.node, "--node") if args.node is not None else _json_file(args.node_file, "--node-file")
+        if "id" in raw:
+            raise Exit(2, "a node has no id field: the id is made from surface, kind, path (and method or form)")
         unknown = sorted(set(raw) - {"kind", "surface", "path", "method", "form", "source", "roles", "risk", "seen", "where"})
         if unknown:
             raise Exit(2, "unknown node field %s" % ", ".join(mask_text(k)[:40] for k in unknown))
@@ -1427,7 +1435,8 @@ def cmd_coverage(args: argparse.Namespace) -> int:
                      key=lambda nid: (risk_rank(model["nodes"][nid]["risk"]), nid))
     _say({"total": len(model["nodes"]), "covered": len(model["nodes"]) - len(missing),
           "uncovered": [{"id": nid, "kind": model["nodes"][nid]["kind"], "risk": model["nodes"][nid]["risk"]}
-                        for nid in missing]})
+                        for nid in missing],
+          "note": COVERAGE_NOTE})
     return 0
 
 
@@ -1453,14 +1462,26 @@ def _draft_path(route: str) -> Optional[Tuple[str, List[str]]]:
     return path, names
 
 
+def _named_public(patterns: Sequence[Any], path: str, method: str) -> bool:
+    """Whether one of the `public` entries names the operation: a compiled pattern (every method of the path it matches with `re.search`)
+    or a `(METHOD, pattern)` pair (that method only)."""
+    for entry in patterns:
+        only, pattern = entry if isinstance(entry, tuple) else (None, entry)
+        if (only is None or only == method.upper()) and pattern.search(path):
+            return True
+    return False
+
+
 def draft_openapi(model: Mapping[str, Any], *, secure_all: bool = False,
-                  public: Sequence["re.Pattern[str]"] = ()) -> Tuple[Dict[str, Any], Dict[str, int]]:
+                  public: Sequence[Any] = ()) -> Tuple[Dict[str, Any], Dict[str, int]]:
     """`(document, counts)`: an OpenAPI 3.0.3 skeleton of the `api` operation nodes of `model`, and what it holds (`operations`,
-    `skipped`, `static`, `dynamic`, `secured`, `public`).
+    `skipped`, `static`, `dynamic`, `secured`, `public`, `public_marked`).
 
     Paths and methods only. Every operation has `responses: {"default": {"description": "not described"}}` and nothing else, apart from
     the path's own required string parameters (declared once on the path item) and, with `secure_all`, `security: [{"bearerAuth": []}]`
-    on every operation whose path no `public` pattern matches (`re.search`). No response schema, request body or example is ever
+    on every operation that no `public` entry names (a pattern: `re.search` on the path, every method; a `(METHOD, pattern)` pair: that
+    method only) and that no node of the model marks public (the role `public`); `public_marked` counts the operations left open by
+    that mark alone. No response schema, request body or example is ever
     invented, and security is the tester's claim, not the app's: without `secure_all` no operation declares any. A node whose method is
     `ANY` (a framework that does not name it) is skipped, not expanded into the eight methods; so is a route that cannot be a path.
     A node seen both ways counts in `static` and in `dynamic`."""
@@ -1475,19 +1496,25 @@ def draft_openapi(model: Mapping[str, Any], *, secure_all: bool = False,
         if drawn is None:
             skipped += 1
             continue
-        entry = found.setdefault((drawn[0], method.lower()), {"names": drawn[1], "sources": set()})
+        entry = found.setdefault((drawn[0], method.lower()), {"names": drawn[1], "sources": set(), "marked": False})
         entry["sources"].add(node["source"])
+        entry["marked"] = entry["marked"] or PUBLIC_ROLE in (node.get("roles") or ())
     paths_object: Dict[str, Dict[str, Any]] = {}
-    secured = 0
+    secured = marked = 0
     for (path, method) in sorted(found, key=lambda key: (key[0], DRAFT_METHODS.index(key[1]))):
         item = paths_object.setdefault(path, {})
         if found[(path, method)]["names"] and "parameters" not in item:
             item["parameters"] = [{"name": name, "in": "path", "required": True, "schema": {"type": "string"}}
                                   for name in found[(path, method)]["names"]]
         operation: Dict[str, Any] = {"responses": {"default": {"description": "not described"}}}
-        if secure_all and not any(pattern.search(path) for pattern in public):
-            operation["security"] = [{DRAFT_SCHEME: []}]
-            secured += 1
+        if secure_all:
+            if _named_public(public, path, method):
+                pass
+            elif found[(path, method)]["marked"]:
+                marked += 1
+            else:
+                operation["security"] = [{DRAFT_SCHEME: []}]
+                secured += 1
         item[method] = operation
     document: Dict[str, Any] = {
         "openapi": DRAFT_OPENAPI,
@@ -1502,7 +1529,8 @@ def draft_openapi(model: Mapping[str, Any], *, secure_all: bool = False,
     if secure_all:
         document["components"] = {"securitySchemes": {DRAFT_SCHEME: {"type": "http", "scheme": "bearer"}}}
     counts = {"operations": len(found), "skipped": skipped, "static": document["x-deep-qa-sources"]["static"],
-              "dynamic": document["x-deep-qa-sources"]["dynamic"], "secured": secured, "public": len(found) - secured if secure_all else 0}
+              "dynamic": document["x-deep-qa-sources"]["dynamic"], "secured": secured, "public": len(found) - secured if secure_all else 0,
+              "public_marked": marked}
     return document, counts
 
 
@@ -1542,18 +1570,36 @@ def _draft_out(run_dir: Path, raw: Optional[str]) -> Path:
                   "runs/<run>/verify/ (never ledger.jsonl, env.json or flows.json, a symlink or a folder)")
 
 
-def _public_patterns(values: Optional[Sequence[str]], secure_all: bool) -> List["re.Pattern[str]"]:
-    found: List["re.Pattern[str]"] = []
+def _public_patterns(values: Optional[Sequence[str]], secure_all: bool) -> List[Tuple[Optional[str], "re.Pattern[str]"]]:
+    """The `--public` values as `(method or None, pattern)`: `GET ^/api/health$` names the method GET of the routes the regular expression
+    matches, a bare regular expression every method."""
+    found: List[Tuple[Optional[str], "re.Pattern[str]"]] = []
     if values and not secure_all:
         raise Exit(2, "--public goes with --secure-all: without it no operation declares a security requirement, so none is public")
     for value in values or ():
         if len(value) > MAX_PUBLIC_PATTERN or len(found) >= MAX_PUBLIC_PATTERNS:
             raise Exit(2, "--public is a regular expression of at most %d characters, at most %d of them" % (MAX_PUBLIC_PATTERN, MAX_PUBLIC_PATTERNS))
+        method, text = None, value
+        named = _PUBLIC_METHOD.fullmatch(value)
+        if named:
+            method, text = named.group(1).upper(), named.group(2)
+            if not text.strip():
+                raise Exit(2, "--public with a method needs a regular expression for the path after it, like 'GET ^/api/health$'")
         try:
-            found.append(re.compile(value))
+            found.append((method, re.compile(text)))
         except re.error as exc:
             raise Exit(2, "--public is not a regular expression: %s" % mask_text(str(exc))[:100])
     return found
+
+
+def _extract_notes(run_dir: Path) -> List[str]:
+    """The `notes` of `runs/<run>/extract.json` (text only, masked and cut); none when the file is absent, damaged or has none."""
+    try:
+        data = read_json(run_dir / "extract.json", None)
+    except (ValueError, OSError):
+        return []
+    found = data.get("notes") if isinstance(data, dict) else None
+    return [mask_text(n)[:MAX_TEXT * 2] for n in found if isinstance(n, str)] if isinstance(found, list) else []
 
 
 def cmd_export_openapi(args: argparse.Namespace) -> int:
@@ -1574,6 +1620,9 @@ def cmd_export_openapi(args: argparse.Namespace) -> int:
              "an operation never seen is not tested: a route the importers cannot see (one registered at run time) is not in the draft"]
     if counts["skipped"]:
         notes.append("%d operation(s) with the method ANY (or no usable path) were skipped, not expanded into every method" % counts["skipped"])
+    if counts["public_marked"]:
+        notes.append("%d operation(s) the model marks public (the role `%s` on the node) were left without a security requirement, as if "
+                     "--public named them" % (counts["public_marked"], PUBLIC_ROLE))
     if args.secure_all:
         notes.append("security is declared by the tester (bearerAuth on %d of %d operations), not read from the app: a leak the role matrix "
                      "reports is real, but that the route needs a credential is the tester's claim, and the report says so"
@@ -1581,20 +1630,44 @@ def cmd_export_openapi(args: argparse.Namespace) -> int:
     else:
         notes.append("no operation declares a security requirement, so the role matrix expects every route to be served to everyone and can "
                      "find no leak: pass --secure-all (and --public for the routes that are open) to declare it as the tester's claim")
+    notes.extend(_extract_notes(run_dir))
     _say(dict(counts, out=str(out), security=document["x-deep-qa-security"], spec="drafted", notes=notes))
     return 0
 
 
 # ---------------------------------------------------------------- extract
 
+def endpoints_note(src: Path) -> Optional[str]:
+    """The note for a source folder whose TypeScript or JavaScript files declare `endpoints: [...]` (the custom routes of a CMS config),
+    which no importer reads; None when no file does. Reads at most `MAX_SCRIPT_FILES` files, the first `MAX_SOURCE_FILE` bytes of each, with
+    the skips of `_walk` (no symlink, no `node_modules`)."""
+    read = found = 0
+    for full, _parts in _walk(src):
+        if full.suffix.lower() not in _SCRIPT_SUFFIXES:
+            continue
+        read += 1
+        if read > MAX_SCRIPT_FILES:
+            break
+        try:
+            if _ENDPOINTS_ARRAY.search(_read_text(full)):
+                found += 1
+        except OSError:
+            continue
+    if not found:
+        return None
+    return ("%d file(s) declare an endpoints array (custom routes of a CMS config) that no importer reads: add them with add --node-file, "
+            "and treat the OpenAPI draft as incomplete" % found)
+
+
 def _tool_failed(step: dict, code: int, err: str) -> None:
     step.update(status="failed", detail="exit %d: %s" % (code, _brief(err)))
 
 
-def extract(root: Path, src: Path, run_dir: Path, environ: Mapping[str, str]) -> List[dict]:
+def extract(root: Path, src: Path, run_dir: Path, environ: Mapping[str, str], notes: Optional[List[str]] = None) -> List[dict]:
     """Fill the model from the source folder `src`: Noir, the plugin's ast-grep rules, the Next.js routes. Both
     scanners run in containers with no network and the source mounted read-only, writing to a private folder
-    outside the project; a tool that is not installed skips its step."""
+    outside the project; a tool that is not installed skips its step. A note about what no step reads (an `endpoints` array of a
+    CMS config) goes to `extract.json`, to stderr and to the list `notes` when one is passed."""
     steps: List[dict] = []
     lock = provision.load_lock()
     src = Path(os.path.realpath(str(src)))
@@ -1662,7 +1735,14 @@ def extract(root: Path, src: Path, run_dir: Path, environ: Mapping[str, str]) ->
     for entry in steps:
         if entry["status"] != "ok":
             _warn("%s %s: %s" % (entry["tool"], entry["status"], entry.get("detail", "")))
-    write_json_atomic(run_dir / "extract.json", {"schema": EXTRACT_SCHEMA, "steps": steps})
+    summary: Dict[str, Any] = {"schema": EXTRACT_SCHEMA, "steps": steps}
+    note = endpoints_note(src)
+    if note is not None:
+        _warn(note)
+        summary["notes"] = [note]
+        if notes is not None:
+            notes.append(note)
+    write_json_atomic(run_dir / "extract.json", summary)
     return steps
 
 
@@ -1672,11 +1752,12 @@ def cmd_extract(args: argparse.Namespace) -> int:
     src = Path(os.path.abspath(args.src))
     if not src.is_dir():
         raise Exit(2, "--src is not a folder")
+    notes: List[str] = []
     try:
-        steps = extract(root, src, run_dir, os.environ)
+        steps = extract(root, src, run_dir, os.environ, notes)
     except provision.IntegrityError as exc:
         raise Exit(5, str(exc))
-    _say({"steps": steps})
+    _say(dict(steps=steps, **({"notes": notes} if notes else {})))
     return 5 if any(s["status"] == "failed" for s in steps) else 0
 
 
@@ -1736,7 +1817,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--run", required=True)
     p.add_argument("--out", metavar="FILE", help="default: runs/<run>/api/openapi-from-model.json; a new name or an earlier draft directly in api/, or a file inside candidates/ or verify/ of the run")
     p.add_argument("--secure-all", action="store_true", help="declare bearerAuth on every operation: the tester's claim, not the app's")
-    p.add_argument("--public", action="append", metavar="REGEX", help="a route that stays open under --secure-all (matched against the path); repeatable")
+    p.add_argument("--public", action="append", metavar="[METHOD] REGEX", help="a route that stays open under --secure-all (matched against the path; "
+                   "'GET ^/api/health$' names the method too, a bare pattern every method); repeatable")
     p.set_defaults(func=cmd_export_openapi)
 
     p = sub.add_parser("add", help="add or merge one node (or one edge)")

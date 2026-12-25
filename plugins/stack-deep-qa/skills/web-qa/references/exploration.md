@@ -97,3 +97,9 @@ the nodes that no flow refers to.
 ```bash
 python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/app_model.py" --root "$ROOT" coverage --run "$RUN"
 ```
+
+The output says what it counts: covered means a flow step names the node; a page a spec only visits is not counted: add a step for it.
+
+A node you write by hand has no `id` field (`add --node` refuses one with exit 2): the id is made from the surface, kind, path and method or form. `import-pages` reads only the Next.js folders `app/`, `src/app/`, `pages/` and `src/pages/`;
+for another stack (a server-rendered app, a React Router app) write one node file per page, run `add --node-file` for each file in a shell loop, then `flows.py add` for the flows. The loop and the fields of a node are in
+[app-model](../../deep-qa/references/app-model.md).
