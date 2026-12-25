@@ -641,8 +641,6 @@ def evaluate(kind: str, c: Canary, results: Mapping[str, Result], *, marker_pres
         if not listening:
             return Verdict("not_run", reason="the canary listener did not report that it was listening")
         by_label = {label: result for label, result in results.items() if label != "control"}
-        if not answered and any(r.refused for r in probes):
-            return Verdict("not_run", reason=CANARY_REFUSED)
         for seen in hits_seen:
             path = seen.get("path") if isinstance(seen.get("path"), str) else seen.get("first")
             found = _HIT_PATH_RE.fullmatch(path) if isinstance(path, str) else None
@@ -656,6 +654,8 @@ def evaluate(kind: str, c: Canary, results: Mapping[str, Result], *, marker_pres
             hits.append(Hit("https-loopback", "the canary listener saw a TLS handshake: the server connected to an https URL of the probe", tuple(n for label in tls_labels for n in number(by_label[label]))))
         if not hits and any(h.get("over") for h in hits_seen):
             return Verdict("not_run", reason="the listener's log overflowed (a flood of connections, or a log longer than the probe reads): no hit seen is not no hit made")
+        if not hits and not answered and any(r.refused for r in probes):          # after the hits: a request the listener logged is a hit whatever the guard refused for another label
+            return Verdict("not_run", reason=CANARY_REFUSED)
         if not hits and answered_by(control) and control.call.status == "tool_error" and probes and all(                  # type: ignore[union-attr]
                 answered_by(r) and r.call.status == "tool_error" and _refusal_key(r.call, c) == _refusal_key(control.call, c) for r in probes):          # type: ignore[union-attr]
             return Verdict("not_run", reason=SCHEME_REFUSED)

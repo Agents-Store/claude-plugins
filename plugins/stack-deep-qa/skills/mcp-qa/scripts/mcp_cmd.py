@@ -494,7 +494,8 @@ def forced_counts(ctx: Ctx) -> Dict[str, int]:
 @contextlib.contextmanager
 def role_session(ctx: Ctx) -> Iterator[None]:
     """Around the calls of a command that was given `--role` (or a `dns-rebinding` probe, `ctx.foreign`): start the header forwarder, wait until it reports that it listens, and remove it on every exit.
-    With neither it does nothing. A dry run shows the forwarder's guard command and starts nothing."""
+    With neither it does nothing. A dry run shows the forwarder's guard command and starts nothing. The forwarder is one container of the run, so the session holds an exclusive lock on
+    `runs/<run>/mcp/authproxy.lock` for its whole length: a second command of the run that needs it waits for the first (at most `AUTHPROXY_LOCK_WAIT` seconds, then Stop 4)."""
     if ctx.role is None and ctx.foreign is None:
         yield
         return
@@ -502,24 +503,26 @@ def role_session(ctx: Ctx) -> Iterator[None]:
         _show(guarded(ctx.root, ctx.target, AUTHPROXY_CLASS, ctx.run_id, SURFACE, START_TIMEOUT, authproxy_argv(ctx, authproxy_folder(ctx), dry_run=True), ctx.flow))
         yield
         return
-    command = authproxy_argv(ctx, _prepare_authproxy(ctx))
-    sandbox.remove_tool_containers(ctx.root, ctx.run_id, RUNNER, tool=target_run.AUTHPROXY_TOOL)         # one left by a command that was killed
-    try:
-        with secrets_scrub.hide(ctx.environ.get(ctx.role_var or "", "")):
-            code, _out, err, _s = _run_guarded(ctx, AUTHPROXY_CLASS, command, START_TIMEOUT, _guard_env(ctx))
-            if code in GUARD_CODES:
-                raise _guard_stop(code, err, "the header forwarder")
-            if code != 0:
-                raise Stop(4, "the header forwarder could not start: %s" % _brief(err))
-            for _ in range(AUTHPROXY_POLLS):
-                SLEEP(1.0)
-                if any('"listening"' in line for line in _authproxy_logs(ctx).splitlines()):
-                    break
-            else:
-                raise Stop(4, "the header forwarder did not report that it was listening: no call went through it")
-            yield
-    finally:
-        sandbox.remove_tool_containers(ctx.root, ctx.run_id, RUNNER, tool=target_run.AUTHPROXY_TOOL)
+    with _run_lock(ctx, AUTHPROXY_LOCK, AUTHPROXY_LOCK_WAIT,                          # the forwarder is one container of the run (`qa-<run>-authproxy`): a second command that needs it waits for the first
+                   "another command of this run still holds the header forwarder after %d seconds: wait for it, or run mcp_cmd.py down"):
+        command = authproxy_argv(ctx, _prepare_authproxy(ctx))
+        sandbox.remove_tool_containers(ctx.root, ctx.run_id, RUNNER, tool=target_run.AUTHPROXY_TOOL)         # one left by a command that was killed
+        try:
+            with secrets_scrub.hide(ctx.environ.get(ctx.role_var or "", "")):
+                code, _out, err, _s = _run_guarded(ctx, AUTHPROXY_CLASS, command, START_TIMEOUT, _guard_env(ctx))
+                if code in GUARD_CODES:
+                    raise _guard_stop(code, err, "the header forwarder")
+                if code != 0:
+                    raise Stop(4, "the header forwarder could not start: %s" % _brief(err))
+                for _ in range(AUTHPROXY_POLLS):
+                    SLEEP(1.0)
+                    if any('"listening"' in line for line in _authproxy_logs(ctx).splitlines()):
+                        break
+                else:
+                    raise Stop(4, "the header forwarder did not report that it was listening: no call went through it")
+                yield
+        finally:
+            sandbox.remove_tool_containers(ctx.root, ctx.run_id, RUNNER, tool=target_run.AUTHPROXY_TOOL)
 
 
 def _launch(scope: Any, target: Optional[str], root: Path) -> "target_run.Launch":
@@ -687,25 +690,25 @@ def _stderr_text(err: str) -> str:
 
 INSPECTOR_LOCK = "inspector.lock"
 INSPECTOR_LOCK_WAIT = INSPECTOR_TIMEOUT + 30.0      # how long a call waits for another Inspector call of the same run (which may itself last up to `INSPECTOR_TIMEOUT`)
+AUTHPROXY_LOCK = "authproxy.lock"
+AUTHPROXY_LOCK_WAIT = 900.0      # how long a command that needs the run's header forwarder waits for another one (a probe or a suite holds it for all of its calls)
 
 
 @contextlib.contextmanager
-def _inspector_slot(ctx: Ctx) -> Iterator[None]:
-    """One Inspector container of a run at a time. The container is named `qa-<run>-node-inspector` (`provision.node_name`, a name the guard and the cleanup know), so two calls of one
-    run at once would end in a Docker name conflict. An exclusive `flock` on `runs/<run>/mcp/inspector.lock` makes the second call wait for the first (polled, at most
-    `INSPECTOR_LOCK_WAIT` seconds, then Stop 4 with a named reason). The lock file holds nothing and the kernel drops the lock with the process."""
+def _run_lock(ctx: Ctx, name: str, wait: float, refusal: str) -> Iterator[None]:
+    """An exclusive `flock` on `runs/<run>/mcp/<name>` (polled, at most `wait` seconds, then Stop 4 with `refusal`). The lock file holds nothing and the kernel drops the lock with the process."""
     import fcntl
     ctx.surface_dir.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(ctx.surface_dir / INSPECTOR_LOCK), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o644)
+    fd = os.open(str(ctx.surface_dir / name), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o644)
     try:
-        deadline = time.monotonic() + INSPECTOR_LOCK_WAIT
+        deadline = time.monotonic() + wait
         while True:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except OSError:
                 if time.monotonic() >= deadline:
-                    raise Stop(4, "another Inspector call of this run still holds the Inspector's container name after %d seconds: wait for it, or run mcp_cmd.py down" % INSPECTOR_LOCK_WAIT)
+                    raise Stop(4, refusal % wait)
                 SLEEP(0.1)
         try:
             yield
@@ -713,6 +716,15 @@ def _inspector_slot(ctx: Ctx) -> Iterator[None]:
             fcntl.flock(fd, fcntl.LOCK_UN)
     finally:
         os.close(fd)
+
+
+@contextlib.contextmanager
+def _inspector_slot(ctx: Ctx) -> Iterator[None]:
+    """One Inspector container of a run at a time. The container is named `qa-<run>-node-inspector` (`provision.node_name`, a name the guard and the cleanup know), so two calls of one
+    run at once would end in a Docker name conflict. The lock on `runs/<run>/mcp/inspector.lock` makes the second call wait for the first (at most `INSPECTOR_LOCK_WAIT` seconds)."""
+    with _run_lock(ctx, INSPECTOR_LOCK, INSPECTOR_LOCK_WAIT,
+                   "another Inspector call of this run still holds the Inspector's container name after %d seconds: wait for it, or run mcp_cmd.py down"):
+        yield
 
 
 def run_inspector(ctx: Ctx, words: Sequence[str], *, era: str, method: str, cls: Optional[str] = None) -> Call:

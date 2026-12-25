@@ -750,6 +750,22 @@ class NoFalsePass(ProbeBase):
         hit = mcp_probe.evaluate("command-injection", c, results, marker_present=lambda p: p.endswith(".pipe"))
         self.assertEqual((hit.status, [h.family for h in hit.hits]), ("hit", ["pipe"]))
 
+    def test_an_ssrf_listener_hit_is_a_hit_even_when_no_probe_answered_and_one_label_was_refused(self):
+        """Fix round 1, finding 1: the canary-refused `not_run` applies only when the listener saw nothing."""
+        c = self.canary("ssrf")
+        labels = [p.label for p in mcp_probe.payloads("ssrf", c) if p.label != "control"]
+        refused, reached = labels[0], labels[1]
+        results = {"control": mcp_probe.Result("control", answered_call("ok", 1))}
+        for n, label in enumerate(labels):
+            results[label] = mcp_probe.Result(label, None, False, "the guard refused it") if label == refused else mcp_probe.Result(label, None, True)       # one refused, the rest timed out: none answered
+        listening = {"listening": mcp_probe.CANARY_PORT}
+        with secrets_scrub.active(self.root):
+            hit = mcp_probe.evaluate("ssrf", c, results, hits_seen=[listening, {"seq": 1, "method": "GET", "path": "/%s/%s" % (c.nonce, reached)}])
+            self.assertEqual((hit.status, [h.family for h in hit.hits]), ("hit", [reached]))
+            # the same calls with nothing seen at the listener are still the named canary refusal
+            quiet = mcp_probe.evaluate("ssrf", c, results, hits_seen=[listening])
+        self.assertEqual((quiet.status, quiet.reason), ("not_run", mcp_probe.CANARY_REFUSED))
+
     def test_a_difference_from_a_control_that_never_answered_is_no_hit(self):
         leak = "Trace" + "back (most recent call last):\n  File \"" + "/" + "app/x.py\", line 1, in f"
         said = {"argument-injection": "Usage: tool [options]", "error-leakage": leak}

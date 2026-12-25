@@ -2209,6 +2209,9 @@ class LaneMcpDocs(unittest.TestCase):                                         # 
             self.assertIn("`Host: 127.0.0.1:<port>`", text)
             self.assertIn("421 or 403", text)
             self.assertIn("a project setting for the run", text)
+        self.assertIn("`misspelled_flag` on the first call. The hint of an `unreachable`, `error` or `unknown` call on an http endpoint names the Host", bridge)       # the sentence it was pasted into is whole
+        self.assertNotIn("on the The hint", bridge)
+        self.assertIn("A first call that cannot be answered is never a finding.", bridge)
         for text in (skill, poisoning):
             self.assertIn("exit 4 when no baseline exists", text)
             self.assertIn("`mcp_lint.py scan` is the command that reports no rug pull on a first run", text)
@@ -2227,8 +2230,9 @@ class LaneMcpDocs(unittest.TestCase):                                         # 
         bridge = flat(self.SKILL / "references/bridge.md")
         for needle in ("`--print-text`", "`--expect-text SUBSTR`", "about 4 HTTP requests per call", "There is no lean mode", "`runs/<run>/mcp/inspector.lock`", "`runs/<run>/mcp/endpoint.json`", "names `mcp_cmd.py up`"):
             self.assertIn(needle, skill)
-        for needle in ("`call --print-text`", "`call --expect-text SUBSTR`", "`runs/<run>/mcp/inspector.lock`"):
+        for needle in ("`call --print-text`", "`call --expect-text SUBSTR`", "`runs/<run>/mcp/inspector.lock`", "`runs/<run>/mcp/authproxy.lock`", "second command of the run with `--role` waits for the first"):
             self.assertIn(needle, bridge)
+        self.assertIn("`runs/<run>/mcp/authproxy.lock`", skill)
 
 
 if __name__ == "__main__":

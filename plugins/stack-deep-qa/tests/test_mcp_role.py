@@ -6,6 +6,7 @@ really sets the header on a request that reaches a server (a real loopback socke
 inside-container ones included), and no file, output or ledger note holds it either. The demo token is a made-up value; the scope names it only by variable."""
 from __future__ import annotations
 
+import argparse
 import asyncio
 import contextlib
 import io
@@ -576,6 +577,53 @@ class RoleCall(RoleBase):
         self.assertGreaterEqual(len(self.fake.servers()), 2)
         self.assertEqual(len(self.fake.proxy_started), 1)
         self.assert_token_nowhere_in_the_commands()
+
+    def test_two_role_calls_of_one_run_never_share_the_forwarder_name_and_the_second_waits_for_the_first(self):
+        """Fix round 1, finding 3: `qa-<run>-authproxy` is one container of the run; a second `--role` command must not remove it under the first one's call."""
+        events, guard = [], threading.Lock()
+        original = self.fake.__call__
+
+        def recording(argv, **kw):
+            with guard:
+                if argv[0] == sys.executable and "--" in argv and any(w.endswith("header_proxy.py") for w in argv[argv.index("--") + 1:]):
+                    events.append("start")
+                elif argv[:2] == ["docker", "rm"]:
+                    events.append("rm")
+                elif argv[0] == sys.executable and "--cli" in argv:
+                    events.append("call")
+            if argv[0] == sys.executable and "--cli" in argv:
+                threading.Event().wait(0.15)                                              # long enough for the other thread to reach its forwarder start
+            return original(argv, **kw)
+        args = argparse.Namespace(run=RUN, target=None, flow=None, dry_run=False, role="qa-user")
+        ctxs = [mcp_cmd._prepare(args, self.root, os.environ) for _ in range(2)]
+        errors = []
+
+        def one(ctx):
+            try:
+                with mcp_cmd.role_session(ctx):
+                    mcp_cmd.run_inspector(ctx, mcp_cmd.inspector_argv(ctx.call_url, "tools/list", era="legacy"), era="legacy", method="tools/list")
+            except BaseException as exc:                                                   # surfaced below, never swallowed
+                errors.append(exc)
+        with mock.patch.object(mcp_cmd, "RUNNER", recording), secrets_scrub.active(self.root):
+            threads = [threading.Thread(target=one, args=(c,)) for c in ctxs]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(30)
+        self.assertEqual(errors, [])
+        self.assertEqual(events, ["rm", "start", "call", "rm"] * 2)                       # the clean-up, start, call and removal of one command, then the same of the other
+        # a lock that is never released gives up with a named reason, not a hang
+        with mock.patch.object(mcp_cmd, "AUTHPROXY_LOCK_WAIT", 0.3), mcp_cmd._run_lock(ctxs[0], mcp_cmd.AUTHPROXY_LOCK, 5.0, "x %d"):
+            with self.assertRaises(mcp_cmd.Stop) as stopped:
+                with mcp_cmd.role_session(ctxs[1]):
+                    pass
+        self.assertEqual(stopped.exception.code, 4)
+        self.assertIn("another command of this run still holds the header forwarder", str(stopped.exception))
+        # a call without a role needs no forwarder and does not wait for one
+        plain = argparse.Namespace(run=RUN, target=None, flow=None, dry_run=False, role=None)
+        free = mcp_cmd._prepare(plain, self.root, os.environ)
+        with mcp_cmd._run_lock(ctxs[0], mcp_cmd.AUTHPROXY_LOCK, 5.0, "x %d"), mcp_cmd.role_session(free):
+            pass
 
     def test_the_forwarder_is_removed_when_the_call_fails_and_when_it_cannot_start(self):
         self.fake.replies["tools/list"] = [(4, "", '{"error":"unreachable","exit":4}')]
