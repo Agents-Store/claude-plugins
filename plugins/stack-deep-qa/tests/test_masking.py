@@ -151,6 +151,41 @@ class ByValue(unittest.TestCase):                                              #
         self.assertEqual(mask_values_deep({"x": 12345}, value_forms("482913")), {"x": 12345})
 
 
+    ROLE_SCOPE = type("DemoScope", (), {"roles": ({"name": "operator", "username": "${DQ_DEMO_USER}", "secret": "${DQ_DEMO_SECRET}"},), "targets": ()})()
+    ROLE_ENV = {"DQ_DEMO_USER": "operator-demo", "DQ_DEMO_SECRET": "s3cr3t-demo-value"}
+
+    def test_a_role_username_is_not_hidden_by_value_and_its_secret_is_(self):                         # the INTERFACE row of the masking lane (ruling: a username is skipped unless it is shaped like a credential)
+        values = masking.secret_values(self.ROLE_SCOPE, self.ROLE_ENV)
+        self.assertTrue(value_forms("s3cr3t-demo-value") <= values)
+        self.assertFalse(value_forms("operator-demo") & values)
+        self.assertEqual(mask_values('{"role": "operator-demo", "x": "s3cr3t-demo-value"}', values), '{"role": "operator-demo", "x": "***"}')
+        self.assertEqual(mask_values("operator console", values), "operator console")
+        every = {"name": "x", "user": "${A_USER}", "login": "${A_LOGIN}", "email": "${A_MAIL}", "account": "${A_ACCOUNT}", "Username": "${A_UPPER}", "password": "${A_PASSWORD}", "token": "${A_TOKEN}", "cookie": "${A_COOKIE}", "pin": "${A_PIN}"}
+        scope = type("DemoScope", (), {"roles": (every,), "targets": ()})()
+        environ = {"A_USER": "demo-user-one", "A_LOGIN": "demo-login-one", "A_MAIL": "jane.demo@example.test", "A_ACCOUNT": "demo-account-1", "A_UPPER": "demo-upper-one", "A_PASSWORD": "demo-password-1",
+                   "A_TOKEN": "demo-token-1234", "A_COOKIE": "demo-cookie-1234", "A_PIN": "482913"}
+        found = masking.secret_values(scope, environ)
+        for name in ("A_USER", "A_LOGIN", "A_MAIL", "A_ACCOUNT", "A_UPPER"):
+            self.assertFalse(value_forms(environ[name]) & found, name)                                # an identifier field is not hidden by value
+        for name in ("A_PASSWORD", "A_TOKEN", "A_COOKIE", "A_PIN"):
+            self.assertTrue(value_forms(environ[name]) <= found, name)                                # any other field of a role is
+
+    def test_an_identifier_field_that_looks_like_a_credential_is_still_hidden(self):                  # an API key used as the user name of a Basic header
+        key = "ak_live_0123456789abcdefghij"
+        hexed = "0123456789abcdef0123456789abcdef"
+        for value in (key, hexed, "Bearer abcdef12345", "token=abcdef12345", "a" * 20, "x" * 19 + "+"):
+            scope = type("DemoScope", (), {"roles": ({"name": "r", "username": "${DQ_DEMO_USER}"},), "targets": ()})()
+            self.assertTrue(value_forms(value) <= masking.secret_values(scope, {"DQ_DEMO_USER": value}), value)
+        for value in ("operator-demo", "jane.demo@example.test", "a" * 19, "Jane Demo Account"):
+            scope = type("DemoScope", (), {"roles": ({"name": "r", "username": "${DQ_DEMO_USER}"},), "targets": ()})()
+            self.assertEqual(masking.secret_values(scope, {"DQ_DEMO_USER": value}), frozenset(), value)
+
+    def test_an_ownership_token_is_hidden_by_value_as_before(self):
+        target = type("DemoTarget", (), {"ownership": type("DemoOwnership", (), {"token": "${DQ_DEMO_OWNER}"})()})()
+        scope = type("DemoScope", (), {"roles": (), "targets": (target,)})()
+        self.assertTrue(value_forms("owner-demo-0001") <= masking.secret_values(scope, {"DQ_DEMO_OWNER": "owner-demo-0001"}))
+
+
 class EscapedSpaces(unittest.TestCase):                                       # final fix wave B1 (final M1, ledger L400)
     def test_a_secret_value_with_a_backslash_escaped_space_is_masked_whole(self):
         for raw, tail in ((r"curl -u user:pa\ ssSECRET u", "ssSECRET"), (r"tool --password my\ pass\ SECRET u", "SECRET"),

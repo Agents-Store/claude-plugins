@@ -98,6 +98,16 @@ class Values(unittest.TestCase):
                 self.assertIn(form, values, form)
         self.assertEqual(secrets_scrub.values_of(self.scope(), ENV), values)       # delegates, adds nothing
 
+    def test_a_role_username_is_not_hidden_by_value_and_its_secret_is_(self):                  # the masking lane: `values_of` delegates, so the guard's rule holds here
+        scope = type("DemoScope", (), {"roles": ({"name": "operator", "username": "${DQ_DEMO_USER}", "secret": "${DQ_DEMO_SECRET}"},), "targets": ()})()
+        environ = {"DQ_DEMO_USER": "operator-demo", "DQ_DEMO_SECRET": "s3cr3t-demo-value"}
+        values = secrets_scrub.values_of(scope, environ)
+        self.assertTrue(masking.value_forms("s3cr3t-demo-value") <= values)
+        self.assertFalse(masking.value_forms("operator-demo") & values)
+        self.assertEqual(masking.mask_values('{"role": "operator-demo", "x": "s3cr3t-demo-value"}', values), '{"role": "operator-demo", "x": "***"}')
+        scope = type("DemoScope", (), {"roles": ({"name": "operator", "password": "${DQ_DEMO_USER}"},), "targets": ()})()
+        self.assertTrue(masking.value_forms("operator-demo") <= secrets_scrub.values_of(scope, environ))        # a field named password keeps hiding it
+
     def test_the_json_escaped_form_of_a_value_is_collected_where_it_differs(self):
         odd = 'pa"ss\\word/x'
         scope = self.scope()

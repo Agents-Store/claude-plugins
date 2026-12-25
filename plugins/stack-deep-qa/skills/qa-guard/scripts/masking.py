@@ -596,17 +596,32 @@ def _referenced(text: object, environ: Mapping[str, str]) -> List[str]:
     return [environ[name] for name in _VAR_NAME_RE.findall(text) if environ.get(name)]
 
 
+IDENTIFIER_FIELDS = frozenset(("username", "user", "login", "email", "account"))     # the fields of a role that name who signs in: not credentials
+_CREDENTIAL_RUN_RE = re.compile(r"[A-Za-z0-9+/=_-]{20,}")                              # a run of 20 or more characters of the base64 (standard and URL-safe) or hex alphabets
+
+
+def _credential_shaped(value: str) -> bool:
+    """Whether `value` could be a credential even though it stands in an identifier field (an API key used as the user name of a Basic header): the text masker would hide it on its own, or it holds a run of 20 or more characters of the
+    base64 or hex alphabets."""
+    return mask_text(value) != value or _CREDENTIAL_RUN_RE.search(value) is not None
+
+
 def secret_values(scope: Any, environ: Mapping[str, str]) -> FrozenSet[str]:
     """The secret values of a scope, as they must be hidden: for every role, the value behind each `${VAR}` of each of its
-    fields; for every target, its `ownership.token` (and the values behind any `${VAR}` in it). Each value comes with its
+    credential fields (every field but `name`, and but an identifier field, `IDENTIFIER_FIELDS`: `username`, `user`, `login`,
+    `email`, `account`, compared in lower case, unless its value is shaped like a credential, `_credential_shaped`: a role named by its user name would
+    otherwise turn every `operator` of the output into `***`); for every target, its `ownership.token` (and the values behind any `${VAR}` in it). Each value comes with its
     `value_forms`; a value shorter than `MIN_SECRET_LEN` is left out. `scope` is read by its `roles` (a sequence of
     mappings) and `targets` (objects with an optional `ownership` that has a `token`), so this module imports nothing
     from the scope code. The result never lists a variable name and holds no value that is not a secret."""
     values: List[str] = []
     for role in getattr(scope, "roles", None) or ():
         if isinstance(role, Mapping):
-            for field in role.values():
-                values += _referenced(field, environ)
+            for key, field in role.items():
+                found = _referenced(field, environ)
+                if isinstance(key, str) and key.lower() in IDENTIFIER_FIELDS:
+                    found = [value for value in found if _credential_shaped(value)]
+                values += found
     for target in getattr(scope, "targets", None) or ():
         token = getattr(getattr(target, "ownership", None), "token", None)
         if isinstance(token, str):
