@@ -760,7 +760,8 @@ class PlanSixRelease(unittest.TestCase):                                        
     GATES = ("Findings with evidence", "A clean audit per pilot", "The generated tests without an LLM", "iOS live", "No lease left")
     GATES_HEADING = "## 2026-12-25 — the release gates of the spec, recorded"
     FIX_HEADING = "## 2026-12-25 — plan 6 fix lanes: what the pilots changed"
-    MARKERS = ("__GATEFIX__", "__L2__")                                         # two evidence lines the controller sends by message: kept as written until they arrive
+    FINAL_HEADING = "## 2026-12-25 — the final review of plan 6: what it found and what changed"
+    MARKERS = ("__GATEFIX__", "__L2__")                                         # the two evidence lines that were pending are written: neither marker may stand any more
 
     def manifest(self):
         return json.loads((PLUGIN / ".claude-plugin/plugin.json").read_text(encoding="utf-8"))
@@ -865,7 +866,8 @@ class PlanSixRelease(unittest.TestCase):                                        
         gates = self.section(self.GATES_HEADING)
         facts = {"Findings with evidence": ("15 new findings", "43", "20", "37", "48", "evidence", "owner's folder"),
                  "A clean audit per pilot": ("`pilot.py audit`", "12 runs", "five pilots", "clean", "1,091 entries"),
-                 "The generated tests without an LLM": ("no LLM", "156 of 156", "94 of 96", "134 Hurl files", "22 Playwright specs", "fresh rented Docker host"),
+                 "The generated tests without an LLM": ("no LLM", "156 of 156", "94 of 96", "134 Hurl files", "22 Playwright specs", "fresh rented Docker host",
+                                                        "159 of 159", "97 of 98", "spec_files", "exits 0", "134 of 134", "83 of 83", "`--mcp-server MODULE:FACTORY()`"),
                  "iOS live": ("rented Apple-silicon Mac", "Xcode", "5 of 6 flows", "simulator"),
                  "No lease left": ("deletion timer", "`lease.py sweep`", "no machine", "none unvouched, lost or unproven")}
         self.assertEqual(re.findall(r"(?m)^### (.+)$", gates)[:5], list(self.GATES))                       # one subsection per gate, in the spec's order
@@ -875,17 +877,21 @@ class PlanSixRelease(unittest.TestCase):                                        
             self.assertGreaterEqual(len(lines), 1, gate)
             for needle in facts[gate]:
                 self.assertIn(needle, " ".join(body.split()), (gate, needle))
-        for marker in self.MARKERS:                                                                         # the two lines that arrive by message are kept as written or replaced, never half-edited
-            self.assertLessEqual(gates.count(marker), 1, marker)
+        for marker in self.MARKERS:                                                                         # both evidence lines arrived: no marker stands in the file
+            self.assertEqual(LEARNINGS.count(marker), 0, marker)
         for heading in ("L2 (advisory)", "CI"):
             self.assertIn("### " + heading + "\n", gates)
+        l2 = " ".join(gates.split("### L2 (advisory)\n")[1].split("\n### ")[0].split())
+        for needle in ("13 of 152", "2 of 152", "52 of 56", "34 of 56", "0.33", "advisory", "56 quality cases", "eight skill descriptions", "`--json`", "`--state-dir`"):
+            self.assertIn(needle, l2, needle)
+        self.assertTrue(all(l.startswith("- ") for l in gates.split("### L2 (advisory)\n")[1].split("\n### ")[0].strip().splitlines()))
         self.assertNotRegex(gates, r"(?i)\b(production|prod)[ -]?(secret|token)")
 
     def test_the_learnings_end_with_the_pilot_records_the_fix_lane_section_and_the_gates_in_that_order(self):
         order = [LEARNINGS.index(h) for h in ("## 2026-12-25 — calibration of the start limits on five pilots", "## 2026-12-25 — pilot P2:", "## 2026-12-25 — pilot P3:", "## 2026-12-25 — pilot P4:",
-                                             "## 2026-12-25 — pilot P5:", self.FIX_HEADING, self.GATES_HEADING)]
+                                             "## 2026-12-25 — pilot P5:", self.FIX_HEADING, self.FINAL_HEADING, self.GATES_HEADING)]
         self.assertEqual(order, sorted(order))
-        self.assertEqual(len(re.findall(r"(?m)^## ", LEARNINGS[order[0]:])), 7)                              # nothing else sits between them, and the gates are last
+        self.assertEqual(len(re.findall(r"(?m)^## ", LEARNINGS[order[0]:])), 8)                              # nothing else sits between them, and the gates are last
         self.assertIn("## 2026-12-22 — pilot P1:", LEARNINGS)                                              # P1's record was already there
 
     def test_the_fix_lane_section_says_what_a_user_sees_per_surface_and_names_no_pilot(self):
@@ -896,6 +902,24 @@ class PlanSixRelease(unittest.TestCase):                                        
         for needle in ("`playwright.deep-qa.config.ts`", "`deep-qa/RUNNING.md`", "a file that holds a real secret is left out and listed", "`--mcp-server`", "`module:function()`",
                        "`--no-build`", "sandbox.py logs --service", "restart --service", "`findings.py update`", "--signing adhoc", "--exclude-operation"):
             self.assertIn(needle, flat, needle)
+        self.assertNotRegex(text, r"\bP[1-5]\b")
+        self.assertNotRegex(text, r"(?i)https?://|\b\d{1,3}(\.\d{1,3}){3}\b")                              # no host, no address
+
+    def test_the_final_review_section_says_what_a_user_sees_per_area_and_lists_what_is_left_for_after_1_0_0(self):
+        text = self.section(self.FINAL_HEADING)
+        flat = " ".join(text.split())
+        body, left = text.split("### Left for after 1.0.0\n")
+        for part in ("Web", "API and security scans", "Remote session and leases", "Guard and masker", "Mobile, MCP and Telegram", "Codify and findings", "Skill descriptions and L2"):
+            self.assertRegex(body, r"(?m)^- \*\*%s\*\* — " % re.escape(part), part)
+        for needle in ("`pw_project.py test`", "`DEEP_QA_DATA_<NAME>`", "`pw_project.py init`", "`network.har`", "`spec_files`", "`build_app.py --build-var`", "`--ignore-scripts`", "`mcp_results.scored_checks`",
+                       "`envfile.refused`", "`exec --with-secrets`", "`--from-env NAME`", "`left_out_unknown`", "`masking.IDENTIFIER_FIELDS`", "-----BEGIN PGP PRIVATE KEY BLOCK-----", "`IMPORTER_PATHS`",
+                       "`core.hooksPath=/dev/null`", "`--no-verify`", "`api/hurl/<n>/in/<name>`", "`findings.py update`", "`findings.py evidence`", "`stale_groups_skipped`"):
+            self.assertIn(needle, flat, needle)
+        items = [l for l in left.splitlines() if l.startswith("- ")]
+        self.assertEqual(len(items), len([l for l in left.splitlines() if l.strip()]))                      # one line each, nothing else in the subsection
+        for needle in ("Playwright inside the pinned runner container", "`remote.py push --allow-env-file`", "`remote.py authorize-hop`", "`Origin:`", "`tools.py`", "`--mcp-server MODULE:OBJECT`",
+                       "`importkit.mask_string`", "`api_cmd.py login --all`", "digest", "`--json`", "`--state-dir`"):
+            self.assertTrue(any(needle in item for item in items), needle)
         self.assertNotRegex(text, r"\bP[1-5]\b")
         self.assertNotRegex(text, r"(?i)https?://|\b\d{1,3}(\.\d{1,3}){3}\b")                              # no host, no address
 
