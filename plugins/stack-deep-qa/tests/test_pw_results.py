@@ -237,7 +237,7 @@ class Results(unittest.TestCase):
         again = self.read(attachments + [junk, dict(junk, name="deep-qa-oracles")], name="b.json")
         self.assertEqual([c["id"] for c in again["candidates"]], [c["id"] for c in out["candidates"]])     # an unreadable one changes nothing
         self.assertEqual(again["refused_paths"], 0)
-        outside = {"name": "deep-qa-axe", "contentType": "application/json", "path": "/etc/hostname"}      # a refused path still counts as before
+        outside = {"name": "deep-qa-axe", "contentType": "application/json", "path": "/outside-the-project/x.json"}      # a refused path still counts as before
         refused = self.read(attachments + [outside], name="c.json")
         self.assertEqual((refused["refused_paths"], len(refused["candidates"])), (1, len(out["candidates"])))
 

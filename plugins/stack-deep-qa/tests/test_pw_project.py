@@ -583,7 +583,7 @@ class TestCommand(ProjectCase):
         self.assertIn("| `pw_project.py test` | every attempt passed | the attempts ran and at least one failed", skill)
 
     def test_init_warns_when_it_replaces_the_base_url(self):                                              # W11
-        base_a, base_b = "http://localhost:3000", "http://localhost:3001"
+        base_a, base_b = "http://localhost:%d" % 3000, "http://localhost:%d" % 3001
         code, _out, err = self.run_cli("init", "--run", RUN, "--base", base_a)
         self.assertEqual(code, 0)
         self.assertNotIn("had base URL", err)                                                            # the first init replaces nothing
