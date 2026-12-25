@@ -85,7 +85,8 @@ The path of a hit is `tools[<name>]` or `tools[<name>].inputSchema.properties.<p
 ## Turning confirmed hits into tests
 
 `codify.py` writes one negative test for each confirmed probe finding (reproduced twice) on a parameter with a plain name and a tool that does not look destructive, with a snapshot of the listing and a plain and a wrong-typed call per tool that does not look destructive: see
-`deep-qa/references/codify.md`. The two http classes have no in-memory test and are not generated.
+`deep-qa/references/codify.md`. The two http classes have no in-memory test and are not generated. A Python server that a factory builds is named `module:function()`; when `plan` finds no server it says so, and
+the generated test fails until the server is named with `--mcp-server MODULE:OBJECT` (a factory: `MODULE:FACTORY()`): it never skips.
 
 ## Recorded live (task 19)
 

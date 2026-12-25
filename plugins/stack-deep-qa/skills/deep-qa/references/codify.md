@@ -55,8 +55,16 @@ never touched, and `package.json` is never edited.
   builds its input at run time from fragments and **fails until the server is fixed**. **No generated test calls a tool that looks destructive** (`mcp_probe.looks_destructive`: a name that implies
   write, delete, exec, send, pay or admin, or a `destructiveHint`): such a tool stays in the listing snapshot, is named in `NOT_CALLED` and in the plan's `mcp.notes`, and a confirmed finding on one
   gets a note and no test. A parameter name of anything but letters, digits, `_`, `.` and `-` (at most 64) is the server's text and gets no test either: nothing the server wrote is put into a
-  comment, a title or a statement of the file, only into JSON-escaped or `repr` literals. The server object is found by pattern (`NAME = FastMCP(...)`, `MCPServer(...)`;
-  `export function createXServer`); when it is not exactly one the file holds `SERVER = ""` or a stub factory and skips or throws until it is set. The Python client is `mcp`'s
+  comment, a title or a statement of the file, only into JSON-escaped or `repr` literals. The server of a Python test is found by pattern: a module-level `NAME = FastMCP(...)` (or `MCPServer(...)`, `Server(...)`), or a **factory**, a top-level function that builds and
+  returns one (its body assigns or returns `FastMCP(...)`, `MCPServer(...)` or `Server(...)`, or its return annotation names one) and can be called with no arguments or with arguments that all
+  have defaults. A factory is written `SERVER = "module:function()"` (the trailing `()` marks a call, made for every client the test opens). A TypeScript server is `export function createXServer`.
+  Exactly one hit is used; a factory that needs arguments is not used, and `plan` lists it by name. **`--mcp-server MODULE:OBJECT`** (a factory: **`MODULE:FACTORY()`**) names the server
+  yourself on `plan` and `write`: dotted Python names only, at most 200 characters (anything else is refused with exit 2); it wins over the search and is written into the file. **A missing server
+  fails the test, it never skips it:** when the search finds none or several, `plan` adds a line to `mcp.notes` (the candidates it saw, a factory that needs arguments among them, and the flag),
+  `write` prints the same line as a warning, and every generated test fails in `_server()` with a message that names `SERVER`, the flag and how to run codify again, so a green run never means that
+  nothing was tested; the TypeScript stub throws with the same words. The first line of the file says it is generated, that `SERVER` is the one line a person may set and that running codify again
+  overwrites the file, and its header says where the test runs: in the project's own Python environment (its lockfile) with the dev dependencies listed there, importing the project's code, so it loads
+  the project's own `conftest.py` and pytest settings (warnings turned into errors included); run it from the project root. The Python client is `mcp`'s
   `Client(server)` or `fastmcp`'s (the one the server's own module imports), in memory, under `pytest-asyncio`; the TypeScript one is `createMcpHandler` with a
   `StreamableHTTPClientTransport` whose `fetch` is the handler's, under vitest. Each file names the spec revision and era of the run and its dev dependencies, which `plan` prints with
   `dev_dependencies`: `mcp` 2.3.0 or `fastmcp` 4.2.9 and `pytest-asyncio` 1.5.0; `@modelcontextprotocol/client` 2.5.0, `@modelcontextprotocol/server` 2.5.0 and `vitest` 5.1.2 (read from the
@@ -70,6 +78,9 @@ never touched, and `package.json` is never edited.
   commits) and load the libraries through `BATS_LIB_PATH`; nothing is vendored. This needs the confirmed scope (the program words of the target) and only when the run has CLI runs.
 - **`--mcp-framework NAME`** (`plan` and `write`) names the MCP framework to generate for when the project holds servers in several: one of the names `detect.py` reports (`mcp-python`, `mcp-ts`, ...). Without it
   such a project gets `mcp.unsupported` with a reason that names the flag and the choices; a name that detection does not report is refused (exit 2) with the flag and the choices. The scope has no field for it.
+- **`--mcp-server MODULE:OBJECT`** (`plan` and `write`) names the server of the Python MCP test when the search finds none or several: `MODULE:OBJECT` for an object, `MODULE:FACTORY()` for a function that builds it
+  (see the MCP bullet above). Without a server the generated test fails and `plan` and `write` say so.
+- **A copied file passed in the run.** A file that needs data the run created fails on a fresh stack: replay the branch on a fresh stack before relying on it.
 - The two dev dependencies the specs need are printed with the versions the plugin pinned: `@playwright/test` and
   `@axe-core/playwright`. Add them to the project's `package.json` yourself.
 
@@ -101,6 +112,7 @@ exits 3, changing nothing.
 python3 "${CLAUDE_SKILL_DIR}/scripts/codify.py" plan --run "$RUN"
 python3 "${CLAUDE_SKILL_DIR}/scripts/codify.py" write --run "$RUN"
 python3 "${CLAUDE_SKILL_DIR}/scripts/codify.py" write --run "$RUN" --yes
+python3 "${CLAUDE_SKILL_DIR}/scripts/codify.py" plan --run "$RUN" --mcp-server 'src.acme.server:create_server()'
 ```
 
 ## What `write --yes` checks, and in what order

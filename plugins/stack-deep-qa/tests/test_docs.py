@@ -2124,6 +2124,53 @@ class CodifyLaneDocs(unittest.TestCase):                                        
         parsed = codify.build_parser().parse_args(["write", "--run", RUN_ID, "--dir", "x", "--mcp-framework", "mcp-ts", "--yes"])
         self.assertEqual((parsed.dir, parsed.mcp_framework, parsed.yes), ("x", "mcp-ts", True))
 
+class Codify4Lane(unittest.TestCase):                                            # plan 6, pilot fix lane codify4 (M5)
+    """What the generated MCP test needs to find its server: the factory form, `--mcp-server`, a missing server that fails and is named, and the replay on a fresh stack."""
+    CODIFY = PLUGIN / "skills/deep-qa/references/codify.md"
+    PROBES = PLUGIN / "skills/mcp-qa/references/probes.md"
+
+    def test_codify_reference_says_how_a_factory_and_an_explicit_server_are_named(self):
+        text = flat(self.CODIFY)
+        for needle in ("or a **factory**, a top-level function that builds and returns one",
+                       "can be called with no arguments or with arguments that all have defaults",
+                       "A factory is written `SERVER = \"module:function()\"` (the trailing `()` marks a call",
+                       "a factory that needs arguments is not used, and `plan` lists it by name",
+                       "**`--mcp-server MODULE:OBJECT`** (a factory: **`MODULE:FACTORY()`**) names the server yourself on `plan` and `write`",
+                       "dotted Python names only, at most 200 characters (anything else is refused with exit 2)",
+                       "it wins over the search and is written into the file"):
+            self.assertIn(needle, text, needle)
+
+    def test_codify_reference_says_a_missing_server_fails_the_test_and_is_named_by_plan_and_write(self):
+        text = flat(self.CODIFY)
+        for needle in ("**A missing server fails the test, it never skips it:**", "`plan` adds a line to `mcp.notes`", "`write` prints the same line as a warning",
+                       "every generated test fails in `_server()` with a message that names `SERVER`, the flag and how to run codify again",
+                       "a green run never means that nothing was tested", "the TypeScript stub throws with the same words"):
+            self.assertIn(needle, text, needle)
+        self.assertNotIn("skips or throws until it is set", text)                                          # the old wording
+
+    def test_codify_reference_says_where_the_generated_test_runs(self):
+        text = flat(self.CODIFY)
+        for needle in ("says it is generated, that `SERVER` is the one line a person may set and that running codify again overwrites the file",
+                       "in the project's own Python environment (its lockfile) with the dev dependencies listed there",
+                       "so it loads the project's own `conftest.py` and pytest settings (warnings turned into errors included)", "run it from the project root"):
+            self.assertIn(needle, text, needle)
+
+    def test_codify_reference_says_a_copied_file_passed_in_the_run_and_must_be_replayed_on_a_fresh_stack(self):
+        text = flat(self.CODIFY)
+        self.assertIn("A file that needs data the run created fails on a fresh stack: replay the branch on a fresh stack before relying on it", text)
+
+    def test_the_mcp_reference_points_at_the_same_two_facts(self):
+        text = flat(self.PROBES)
+        for needle in ("`module:function()`", "`--mcp-server MODULE:OBJECT` (a factory: `MODULE:FACTORY()`)", "it never skips"):
+            self.assertIn(needle, text, needle)
+
+    def test_the_documented_server_line_parses_with_the_real_parser(self):
+        lines = [line for where, _number, line in documented_commands() if where == str(self.CODIFY.relative_to(PLUGIN)) and "--mcp-server" in line]
+        self.assertEqual(len(lines), 1, lines)
+        self.assertTrue(parses(lines[0]), lines[0])
+        parsed = codify.build_parser().parse_args(["plan", "--run", RUN_ID, "--mcp-server", "src.acme.server:create_server()"])
+        self.assertEqual(parsed.mcp_server, "src.acme.server:create_server()")
+
 
 class P5DynDocs(unittest.TestCase):                                            # plan 6 pilot fixes, lane p5dyn
     def test_the_docs_say_that_hurl_exits_1_when_a_run_failed_with_a_report(self):                 # D1
