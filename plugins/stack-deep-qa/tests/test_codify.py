@@ -2959,3 +2959,53 @@ class RefusedFiles(unittest.TestCase):
         plan = codify.plan(self.root, RUN)
         self.assertEqual(plan["refused"], [])
         self.assertEqual(len(plan["files"]), 7)
+
+
+# ---------------------------------------------------------------- plan 6, pilot fix lane codify3: the branch says how to run itself
+
+ASSERTING = "import { test, expect } from '../deep-qa-fixture';\ntest('profile', async ({ page }) => {\n  await page.goto('/profile');\n  await expect(page).toHaveTitle('Profile');\n});\n"
+EXPLORING = "import { test } from '../deep-qa-fixture';\ntest('browse', async ({ page }) => {\n  await page.goto('/browse');\n  // expect(page) is a note to myself, not an assertion\n});\n"
+
+
+class CodifyCompanions(unittest.TestCase):
+    """The two files `write` adds beside the copied tests (`playwright.deep-qa.config.ts`, `deep-qa/RUNNING.md`), the count of specs that assert nothing, and the warning for several MCP frameworks."""
+    setUp = Codify.setUp
+    web_result = Codify.web_result
+    report = Codify.report
+    ran = Codify.ran
+    main = Codify.main
+    committed = Codify.committed
+    branch_exists = Codify.branch_exists
+
+    def add_flow(self, flow_id, spec_text=None, surface="web", cls="observe", status="passed", spec=None):
+        """A flow in flows.json; for a web flow with `spec_text`, its spec file and a passing Playwright result."""
+        path = self.run_dir / "flows.json"
+        document = json.loads(path.read_text())
+        spec = spec or "specs/%s.spec.ts" % flow_id
+        document["flows"].append({"id": flow_id, "surface": surface, "role": "guest", "risk": [], "title": "t", "steps": [], "status": status, "result": "ok", "spec": spec, "class": cls})
+        path.write_text(json.dumps(document))
+        if spec_text is not None:
+            (self.run_dir / "web/project" / spec).write_text(spec_text)
+            self.web_result(flow_id, 1)
+
+    # ---- R3: a spec that asserts nothing is a smoke spec
+
+    def test_a_spec_with_no_assertion_is_listed_as_smoke_and_still_copied(self):
+        self.add_flow("profile", ASSERTING)
+        self.add_flow("browse", EXPLORING)
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual(plan["web"]["smoke"], ["specs/browse.spec.ts", "specs/checkout.spec.ts"])          # the setUp's spec and the one whose only `expect(` is a comment
+        destinations = [f["dst"] for f in plan["files"]]
+        for name in ("browse", "checkout", "profile"):
+            self.assertIn("tests/e2e/deep-qa/specs/%s.spec.ts" % name, destinations)                       # nothing is dropped
+        self.assertEqual(plan["web"]["not_passed"], [])
+
+    def test_every_assertion_word_makes_a_spec_a_checking_one(self):
+        for index, word in enumerate(("await expect(page).toBeVisible();", "check(x).toHaveText('a');", "check(x).toBe(1);", "assert.ok(x);", "assert(x);")):
+            self.add_flow("w%d" % index, "import { test } from '../deep-qa-fixture';\ntest('t', async ({ page }) => {\n  %s\n});\n" % word)
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual(plan["web"]["smoke"], ["specs/checkout.spec.ts"])
+
+    def test_a_plan_with_no_web_spec_has_an_empty_smoke_list(self):
+        (self.run_dir / "flows.json").write_text(json.dumps({"schema": "deep-qa/flows@1", "flows": []}))
+        self.assertEqual(codify.plan(self.root, RUN)["web"]["smoke"], [])

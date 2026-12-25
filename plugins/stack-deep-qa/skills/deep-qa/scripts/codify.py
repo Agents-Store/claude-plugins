@@ -378,6 +378,35 @@ def _web_specs(run_dir: Path, document: dict) -> Tuple[List[str], List[Dict[str,
     return chosen, left
 
 
+_ASSERTION_RE = re.compile(r"expect\s*\(|toHave|toBe|assert")
+_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.S)
+_LINE_COMMENT_RE = re.compile(r"^[ \t]*//.*$", re.M)
+
+
+def _run_text(run_dir: Path, rel: str) -> Optional[str]:
+    """The text of a regular file of the run (no link on the way, at most `MAX_FILE_BYTES`, UTF-8), or None."""
+    path = _regular(run_dir, rel)
+    if path is None:
+        return None
+    try:
+        with open(str(path), "rb") as handle:
+            data = handle.read(MAX_FILE_BYTES + 1)
+        return data.decode("utf-8") if len(data) <= MAX_FILE_BYTES else None
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def has_assertion(text: str) -> bool:
+    """Whether a spec holds an assertion: `expect(`, `toHave`, `toBe` or `assert` outside a block comment and outside a comment line. A spec with none only explores: it passes whenever no step throws."""
+    code = _LINE_COMMENT_RE.sub("", _BLOCK_COMMENT_RE.sub("", text))
+    return _ASSERTION_RE.search(code) is not None
+
+
+def _smoke_specs(run_dir: Path, specs: Sequence[str]) -> List[str]:
+    """The copied specs (`specs/<name>`) that hold no assertion (`has_assertion`), sorted. A spec that cannot be read is not listed: `write` refuses it."""
+    return [spec for spec in sorted(specs) if (text := _run_text(run_dir, "%s/%s" % (PROJECT, spec))) is not None and not has_assertion(text)]
+
+
 def _passed_maestro(run_dir: Path, names: Sequence[str]) -> Tuple[Dict[str, str], int]:
     """`{flow: the number of the run folder whose report passed it}` for the flows whose newest JUnit report that names them says they passed, and how many folders or files were unusable. Reports are consulted newest first
     (the highest integer folder under `mobile/maestro`). A newest report that is there but cannot be read stops the search: it might have named the flow, so
@@ -1123,7 +1152,7 @@ def _plan(root: Path, run_id: str, folder: Optional[str], mcp_framework: Optiona
     pins.update(telegram_deps)
     branch = BRANCH_PREFIX + run_id
     result = {"branch": branch, "worktree": str(root / STATE_FOLDER / run_id), "files": files,
-              "dev_dependencies": pins, "skipped": skipped, "refused": refused, "web": {"not_passed": web_left}, "hurl": {"notes": hurl_notes}, "mcp": {"unsupported": unsupported, "notes": mcp_notes},
+              "dev_dependencies": pins, "skipped": skipped, "refused": refused, "web": {"not_passed": web_left, "smoke": _smoke_specs(run_dir, specs)}, "hurl": {"notes": hurl_notes}, "mcp": {"unsupported": unsupported, "notes": mcp_notes},
               "bats": bats, "telegram": telegram}
     if pulled:
         result["pulled"] = _shown(root, run_dir)
