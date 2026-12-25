@@ -1265,6 +1265,69 @@ class ExecTimeout(RemoteBase):
             time.sleep(0.2)
         self.assertFalse(self.leftover("sleep 37.22"))
 
+    def test_a_tool_started_with_a_scrubbed_environment_is_ended_with_its_parent_when_this_side_gave_up(self):
+        self.detached()
+        self.addCleanup(subprocess.run, ["pkill", "-f", "sleep 37.25"], capture_output=True)
+        with mock.patch.object(remote, "GRACE_S", 0.5):
+            done = self.timed(1, "sh", "-c", "env -i /bin/sleep 37.25 >/dev/null 2>&1 & wait")                  # a tool runner drops DEEP_QA_*: the sleep holds no id, its parent does; its output goes nowhere, so the test's own run does not wait for it
+        self.assertEqual(done.returncode, 124, done.stderr)
+        self.assertIn("this side stopped waiting after", done.stderr)
+        self.assertNotIn("may still be running", done.stderr)
+        deadline = time.monotonic() + 10
+        while self.leftover("sleep 37.25") and time.monotonic() < deadline:
+            time.sleep(0.2)
+        self.assertFalse(self.leftover("sleep 37.25"), "the tool with the scrubbed environment still runs on the machine")
+
+    def test_a_grandchild_with_a_scrubbed_environment_is_ended_when_the_reader_is_interrupted(self):
+        self.detached()
+        self.addCleanup(subprocess.run, ["pkill", "-f", "sleep 37.26"], capture_output=True)
+        real = remote.SPAWN
+
+        class Interrupted:
+            def __init__(self, proc):
+                self._proc, self._first = proc, True
+
+            def wait(self, timeout=None):
+                if self._first:
+                    self._first = False
+                    time.sleep(0.8)
+                    raise SystemExit(143)
+                return self._proc.wait(timeout=timeout)
+
+            def __getattr__(self, name):
+                return getattr(self._proc, name)
+
+        def spawn(argv, **kwargs):
+            proc = real(argv, **kwargs)
+            return Interrupted(proc) if "exec -- " in argv[-1] else proc
+
+        with mock.patch.object(remote, "SPAWN", spawn):
+            done = self.timed(0, "sh", "-c", "env -i sh -c '/bin/sleep 37.26 >/dev/null 2>&1 & wait' >/dev/null 2>&1 & wait")      # a tool that starts its own helper, both without an id: grandchildren of the command
+        self.assertEqual(done.returncode, 143, done.stderr)
+        deadline = time.monotonic() + 10
+        while self.leftover("sleep 37.26") and time.monotonic() < deadline:
+            time.sleep(0.2)
+        self.assertFalse(self.leftover("sleep 37.26"))
+
+    def test_the_stop_counts_the_scrubbed_descendants_and_leaves_unrelated_processes_alone(self):
+        self.addCleanup(subprocess.run, ["pkill", "-f", "sleep 37.27"], capture_output=True)
+        self.addCleanup(subprocess.run, ["pkill", "-f", "sleep 37.28"], capture_output=True)
+        parent = subprocess.Popen(["sh", "-c", "env -i /bin/sleep 37.27 & wait"], env={**os.environ, "DEEP_QA_EXEC_ID": "00112233445566ff"})
+        self.addCleanup(parent.kill)
+        unrelated = subprocess.Popen(["/bin/sleep", "37.28"], env={})
+        self.addCleanup(unrelated.kill)
+        deadline = time.monotonic() + 5
+        while not self.leftover("sleep 37.27") and time.monotonic() < deadline:
+            time.sleep(0.1)
+        rec = lease.get_record(self.root, LEASE, need_server=True)
+        self.assertEqual(remote._stop_exec(self.root, rec, self.environ, "00112233445566ff"), 2)     # the id-holder and its scrubbed child
+        self.assertIsNotNone(parent.wait(timeout=10))
+        deadline = time.monotonic() + 10
+        while self.leftover("sleep 37.27") and time.monotonic() < deadline:
+            time.sleep(0.2)
+        self.assertFalse(self.leftover("sleep 37.27"))
+        self.assertIsNone(unrelated.poll())
+
     def test_a_command_that_ends_by_itself_costs_no_second_call(self):
         self.timed(30, "true")
         self.assertEqual(len([s for s in self.spawns if "/proc" in s[-1]]), 0)
