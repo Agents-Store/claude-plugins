@@ -597,7 +597,7 @@ PRODUCTION_SHAPES: Tuple[Tuple["re.Pattern[str]", str], ...] = tuple((re.compile
     (r"(?<![A-Za-z0-9])\d{6,12}:[A-Za-z0-9_-]{30,}(?![A-Za-z0-9_-])", "Telegram bot token"),
     (r"\bnpm_[A-Za-z0-9]{30,}", "npm token"),
     (r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}", "JWT"),
-    (r"-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----", "private key"),
+    (r"-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY(?: BLOCK)?-----", "private key"),            # also the armor of a PGP secret key (`-----BEGIN PGP PRIVATE KEY BLOCK-----`); a PGP public key block, message and signature are not secret
 ))
 _PLACEHOLDER_TAIL = 2                  # a match whose last 12 characters are this few distinct ones or fewer (`..._xxxxxxxxxxxx`) is a written-out placeholder, not a credential
 

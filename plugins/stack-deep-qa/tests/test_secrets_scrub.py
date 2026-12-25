@@ -911,6 +911,17 @@ class ProductionShaped(unittest.TestCase):
                       "a plain password", "", "12345:short", "https://shop.example.test/api", "20261218-101500-abcd", "0" * 64, 5, None):
             self.assertFalse(secrets_scrub.production_shaped(value), repr(value))
 
+    def test_a_pgp_private_key_block_is_a_private_key_and_the_other_pgp_armor_is_not(self):                       # rr-codify C2
+        begin = "-----BEGIN "
+        for armor in ("PGP PRIVATE KEY BLOCK", "RSA PRIVATE KEY", "PRIVATE KEY", "OPENSSH PRIVATE KEY"):
+            value = "".join((begin, armor, "-----"))
+            self.assertEqual(secrets_scrub.production_shape(value), "private key", armor)
+            self.assertEqual(secrets_scrub.production_shape("x\n" + value + "\nabc\n"), "private key", armor)
+        for armor in ("PGP PUBLIC KEY BLOCK", "PGP MESSAGE", "PGP SIGNATURE", "CERTIFICATE", "PUBLIC KEY"):
+            value = "".join((begin, armor, "-----"))
+            self.assertIsNone(secrets_scrub.production_shape(value), armor)
+            self.assertFalse(secrets_scrub.production_shaped(value), armor)
+
 
 class RunStore(unittest.TestCase):
     """The token a login stored for a role (plan 6, B5) is a secret value like any other: hidden by value, in every form, in whatever a tool wrote."""
