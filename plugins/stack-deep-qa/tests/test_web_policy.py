@@ -36,9 +36,32 @@ def node_can_strip_types():
 class Policy(unittest.TestCase):
     def test_policy_lists_scope_origins_and_third_parties(self):
         self.assertIn({"scheme": "*", "host": "localhost", "port": "*"}, POLICY["targets"])
-        self.assertIn({"scheme": "https", "host": "shop.example.test", "port": 443}, POLICY["targets"])
-        self.assertEqual(POLICY["third_party"], [{"scheme": "https", "host": "cdn.example.test", "port": 443}])
+        self.assertNotIn({"scheme": "https", "host": "shop.example.test", "port": 443}, POLICY["targets"])      # W3: production without mutate reads only
+        self.assertEqual(POLICY["third_party"], [{"scheme": "https", "host": "shop.example.test", "port": 443},
+                                                 {"scheme": "https", "host": "cdn.example.test", "port": 443}])
         self.assertEqual(POLICY["service_workers"], "block")
+
+    def test_a_production_target_without_mutate_is_read_only(self):                                          # W3
+        def policy(env, classes, kind="url", match="https://shop.example.test/"):
+            return origins.build({"targets": [{"id": "t", "kind": kind, "match": match, "env": env, "classes": classes}], "third_party": []})
+        prod = policy("production", ["observe"])
+        url = "https://shop.example.test/api/orders"
+        self.assertTrue(origins.allowed(prod, url, "GET"))
+        self.assertTrue(origins.allowed(prod, url, "HEAD"))
+        self.assertTrue(origins.allowed(prod, url, "OPTIONS"))
+        for method in ("POST", "PUT", "PATCH", "DELETE"):
+            self.assertFalse(origins.allowed(prod, url, method), method)
+        self.assertEqual((prod["targets"], len(prod["third_party"])), ([], 1))
+        self.assertIn("EXCLUDE shop.example.test", prod["host_resolver_rules"])                           # the resolver rule still lists the host
+        self.assertEqual(prod["skipped"], [])
+        self.assertEqual(prod["read_only_targets"], [{"scheme": "https", "host": "shop.example.test", "port": 443}])    # the fixture still records its 5xx
+        self.assertEqual(policy("production", ["observe", "mutate"])["read_only_targets"], [])
+        self.assertTrue(origins.allowed(policy("production", ["observe", "mutate"]), url, "POST"))        # with mutate it stays a full origin
+        self.assertTrue(origins.allowed(policy("staging", ["observe"]), url, "POST"))                     # any other env stays as it was
+        self.assertTrue(origins.allowed(policy("local", ["observe"]), url, "DELETE"))
+        host = policy("production", ["observe"], kind="host", match="shop.example.test")                  # a host target too
+        self.assertFalse(origins.allowed(host, "http://shop.example.test:8080/x", "POST"))
+        self.assertTrue(origins.allowed(host, "http://shop.example.test:8080/x", "GET"))
 
     def test_wildcard_hosts_and_cidrs_are_not_expanded(self):
         self.assertEqual(sorted(s["target"] for s in POLICY["skipped"]), ["lab", "wide"])

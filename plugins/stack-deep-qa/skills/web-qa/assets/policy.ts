@@ -8,6 +8,7 @@ export type Policy = {
   schema?: string;
   targets: Origin[];
   third_party: Origin[];
+  read_only_targets?: Origin[]; // scope targets that are in third_party only because the scope lets the run observe them (production without mutate)
   third_party_methods?: string[];
   host_resolver_rules?: string;
   service_workers?: string;

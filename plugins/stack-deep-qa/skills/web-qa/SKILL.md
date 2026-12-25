@@ -46,7 +46,9 @@ every approval.
 ## Order of work
 
 1. **Policy.** `init` above. The browser can reach only the scope's origins; the policy is enforced three ways (the
-   fixture's routes, closed WebSockets and no service workers, a Chromium host-resolver rule). Details in
+   fixture's routes, closed WebSockets and no service workers, a Chromium host-resolver rule). A target of env
+   `production` whose classes do not hold `mutate` is read-only for the browser: a spec can `GET`, `HEAD` and `OPTIONS` it
+   but never write (the policy lists it under `third_party`; the fixture still records its 5xx responses). Details in
    [exploration](references/exploration.md).
 2. **Explore** with playwright-cli, every call wrapped in the guard, to fill the app model. Read
    [exploration](references/exploration.md) first.

@@ -1,6 +1,8 @@
 """The browser origin policy: what the browser of a web run may reach, taken from the human-written scope.
 
-`build` turns the scope's targets and third parties into `deep-qa/browser-policy@1` and a playwright-cli config.
+`build` turns the scope's targets and third parties into `deep-qa/browser-policy@1` and a playwright-cli config. A target of
+env `production` whose classes do not hold `mutate` is listed under `third_party` (reads only: `GET`, `HEAD`, `OPTIONS`) and again
+under `read_only_targets`, which the fixture reads to keep recording that origin's 5xx responses.
 The policy is enforced in three layers: a route allowlist in the Playwright fixture, closed WebSockets and no
 service workers, and a Chromium host-resolver rule that sends every unlisted host name nowhere (which also stops
 redirect hops, which routes do not see). The rule lists every scope host, IP literals included: Chromium maps a literal
@@ -147,9 +149,11 @@ def _add(entries: List[Origin], entry: Origin) -> None:
 
 
 def build(view: Mapping[str, Any]) -> dict:
-    """The browser policy of a scope view (`scope.public_view`)."""
+    """The browser policy of a scope view (`scope.public_view`). A target of env `production` whose classes do not hold `mutate`
+    goes into `third_party` (reads only), not `targets`: the scope lets the run observe it, and a spec must not write to it."""
     listed: List[Origin] = []
     third: List[Origin] = []
+    read_only: List[Origin] = []
     skipped: List[Dict[str, str]] = []
     for target in view.get("targets", []):
         kind, match, tid = target.get("kind"), str(target.get("match", "")), str(target.get("id", ""))
@@ -170,6 +174,9 @@ def build(view: Mapping[str, Any]) -> dict:
             entry = None
         if entry is None:
             skipped.append({"target": tid, "reason": NON_ASCII_REASON})
+        elif target.get("env") == "production" and "mutate" not in (target.get("classes") or []):
+            _add(third, entry)                      # a production host the scope allows only to observe: reads (GET, HEAD, OPTIONS), never a write from a spec
+            _add(read_only, entry)                  # still the app's own origin: the fixture records its 5xx responses, unlike a third party's
         else:
             _add(listed, entry)
     for number, origin in enumerate(view.get("third_party", [])):
@@ -184,7 +191,7 @@ def build(view: Mapping[str, Any]) -> dict:
     # every host, IP literals included: Chromium's `MAP * ~NOTFOUND` maps a literal address too (IPv6 bare, no brackets)
     names = sorted({e["host"] for e in listed + third})
     rules = "MAP * ~NOTFOUND" + "".join(", EXCLUDE %s" % name for name in names)
-    return {"schema": POLICY_SCHEMA, "targets": listed, "third_party": third,
+    return {"schema": POLICY_SCHEMA, "targets": listed, "third_party": third, "read_only_targets": read_only,
             "third_party_methods": list(READ_METHODS), "host_resolver_rules": rules,
             "service_workers": "block", "skipped": skipped}
 

@@ -140,9 +140,13 @@ export const test = base.extend<{ _deepQa: State }>({
 
   page: async ({ page, context, _deepQa, baseURL }, use) => {
     const { policy, oracles } = _deepQa;
-    // a response from the scope's own origins; without a policy, from the base URL's origin
+    // a response from the scope's own origins; without a policy, from the base URL's origin. A production target that the scope
+    // allows only to observe sits in `third_party` (reads only) and is listed again in `read_only_targets`: it is the app's own.
+    const readOnly = policy ? { ...policy, targets: policy.read_only_targets ?? [], third_party: [] } : null;
     const firstParty = (url: string): boolean =>
-      policy ? /^https?:/i.test(url) && allowed(policy, url, 'POST') : !!baseURL && originOf(url) === originOf(baseURL);
+      policy
+        ? /^https?:/i.test(url) && (allowed(policy, url, 'POST') || allowed(readOnly!, url))
+        : !!baseURL && originOf(url) === originOf(baseURL);
     const hooked = new WeakSet<object>();
     const hook = (target: Page): void => {
       if (hooked.has(target)) return;
