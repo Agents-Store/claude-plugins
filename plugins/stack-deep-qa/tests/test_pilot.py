@@ -646,6 +646,86 @@ class EnvOptionTests(Base):
         self.assertEqual((report["generated_explicit"], report["shaped"]), ([], []))
 
 
+    # ---- R8a: names of the example that nothing reads, and --empty
+
+    EXAMPLE_WITH_EXTRA = ENV_EXAMPLE.replace("OPENAI_API_KEY=\n", "") + "EXTRA_TTL=12h\n"
+
+    def test_a_name_of_the_example_that_compose_does_not_read_and_nothing_gives_is_reported_and_said(self):
+        self.project(example=self.EXAMPLE_WITH_EXTRA)
+        code, out, err = self.env()
+        self.assertEqual(code, 0, err)
+        report = json.loads(out)
+        self.assertEqual(report["example_unread"], ["EXTRA_TTL"])
+        self.assertNotIn("example_unread_total", report)
+        self.assertNotIn("EXTRA_TTL", read_env_file(self.target))                                  # it was not written
+        self.assertEqual(err.count("name(s) of the example are not in the Compose file and were not written"), 1, err)
+        self.assertIn("1 name(s) of the example are not in the Compose file and were not written: EXTRA_TTL", err)
+        self.assertNotIn("12h", err + out)                                                         # names only
+
+    def test_a_name_an_option_gives_is_not_unread_and_a_clean_example_says_nothing(self):
+        self.project(example=self.EXAMPLE_WITH_EXTRA)
+        code, out, err = self.env("--force", "--set", "EXTRA_TTL=12h")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["example_unread"], [])
+        self.assertNotIn("not in the Compose file", err)
+        self.assertEqual(read_env_file(self.target)["EXTRA_TTL"], "12h")
+        self.project(example=ENV_EXAMPLE.replace("OPENAI_API_KEY=\n", ""))
+        code, out, err = self.env("--force")
+        self.assertEqual((code, json.loads(out)["example_unread"], "not in the Compose file" in err), (0, [], False))
+
+    def test_many_unread_names_are_cut_at_fifty_with_the_total(self):
+        extra = "".join("DEMO_UNREAD_%02d=x\n" % i for i in range(60))
+        self.project(example=ENV_EXAMPLE.replace("OPENAI_API_KEY=\n", "") + extra)
+        code, out, err = self.env()
+        self.assertEqual(code, 0, err)
+        report = json.loads(out)
+        self.assertEqual(report["example_unread"], ["DEMO_UNREAD_%02d" % i for i in range(50)])
+        self.assertEqual(report["example_unread_total"], 60)
+        self.assertIn("60 name(s)", err)
+
+    def test_empty_leaves_a_name_empty_whatever_its_stem_would_have_given_and_lists_it_apart(self):
+        compose = COMPOSE.replace("      FROM_DOT_ENV_ONLY: ${FROM_DOT_ENV_ONLY:-}\n", "      FROM_DOT_ENV_ONLY: ${FROM_DOT_ENV_ONLY:-}\n      VENDOR_PASSWORD: ${VENDOR_PASSWORD}\n      SEND_KEY: ${SEND_KEY:-}\n")
+        self.project(compose=compose)
+        code, out, err = self.env()
+        self.assertEqual(code, 0, err)
+        self.assertNotEqual(read_env_file(self.target)["VENDOR_PASSWORD"], "")                      # the premise: its stem gives it a generated value
+        self.assertIn("VENDOR_PASSWORD", json.loads(out)["generated"])
+        code, out, err = self.env("--force", "--empty", "VENDOR_PASSWORD", "--empty", "SEND_KEY")
+        self.assertEqual(code, 0, err)
+        report = json.loads(out)
+        self.assertEqual(report["empty_explicit"], ["SEND_KEY", "VENDOR_PASSWORD"])
+        self.assertNotIn("VENDOR_PASSWORD", report["generated"])
+        written = read_env_file(self.target)
+        self.assertEqual((written["VENDOR_PASSWORD"], written["SEND_KEY"]), ("", ""))
+        self.assertIn("VENDOR_PASSWORD=\n", self.target.read_text(encoding="utf-8"))
+
+    def test_empty_gives_a_name_no_compose_reads_and_wins_over_the_example_default(self):
+        self.project()
+        code, out, err = self.env("--empty", "NEW_VENDOR_TOKEN", "--empty", "JWT_SECRET")
+        self.assertEqual(code, 0, err)
+        written = read_env_file(self.target)
+        self.assertEqual((written["NEW_VENDOR_TOKEN"], written["JWT_SECRET"]), ("", ""))
+        self.assertEqual(json.loads(out)["empty_explicit"], ["JWT_SECRET", "NEW_VENDOR_TOKEN"])
+
+    def test_empty_with_another_option_for_the_same_name_is_exit_2_and_writes_nothing(self):
+        self.project()
+        for args in (("--empty", "JWT_SECRET", "--generate", "JWT_SECRET"), ("--empty", "SEND_UPDATES", "--set", "SEND_UPDATES=false"), ("--empty", "JWT_SECRET", "--shape", "JWT_SECRET=hex:8"),
+                     ("--empty", "JWT_SECRET", "--empty", "JWT_SECRET"), ("--empty", "1X"), ("--empty", "A-B")):
+            code, out, err = self.env(*args)
+            self.assertEqual(code, 2, (args, err))
+            self.assertFalse(self.target.exists(), args)
+        code, out, err = self.env("--empty", "JWT_SECRET", "--generate", "JWT_SECRET")
+        self.assertIn("more than one of --set, --generate, --shape and --empty", err)
+
+    def test_the_two_new_groups_and_the_unread_list_are_there_without_the_new_options(self):
+        self.project()
+        code, out, err = self.env()
+        self.assertEqual(code, 0, err)
+        report = json.loads(out)
+        self.assertEqual(report["empty_explicit"], [])
+        self.assertIsInstance(report["example_unread"], list)
+
+
 class AuditTests(Base):
     def clean_run(self):
         self.add("run.start", 0, mode="quick")
@@ -770,6 +850,44 @@ class CalibrateTests(Base):
         code, out, err = call("--root", str(self.root), "calibrate", "--run", "20261220-999999-ffff")
         self.assertEqual(code, 2, err)
 
+    def test_a_run_with_actions_and_no_tokens_says_the_budget_shows_zero_because_nothing_recorded_it(self):      # R8c
+        self.plan()
+        self.add("run.start", 0, mode="quick")
+        a = self.start("shop-local", "observe", 2, surface="web")
+        self.end(a, 0.5, 2)
+        code, out, err = call("--root", str(self.root), "calibrate", "--run", RUN)
+        self.assertEqual(code, 0, err)
+        report = json.loads(out)
+        sentence = ("no ledger entry carries tokens: the token budget shows 0 because nothing recorded it; add a model.stage entry with --tokens per agent session "
+                    "(references/state-protocol.md)")
+        self.assertIs(report["tokens_recorded"], False)
+        self.assertIn(sentence, report["notes"])
+        self.assertEqual(err.count(sentence), 1)                                          # once on standard error
+        self.assertEqual(json.loads((self.run_dir / "calibration.json").read_text(encoding="utf-8"))["tokens_recorded"], False)
+
+    def test_a_run_with_a_model_stage_entry_that_has_tokens_says_nothing_about_them(self):                  # R8c
+        self.plan()
+        self.add("run.start", 0, mode="quick")
+        a = self.start("shop-local", "observe", 2, surface="web")
+        self.end(a, 0.5, 2)
+        self.add("model.stage", 3, model="demo-model", surface="web", tokens=1000)
+        code, out, err = call("--root", str(self.root), "calibrate", "--run", RUN)
+        self.assertEqual(code, 0, err)
+        report = json.loads(out)
+        self.assertIs(report["tokens_recorded"], True)
+        self.assertNotIn("no ledger entry carries tokens", report["notes"])
+        self.assertNotIn("no ledger entry carries tokens", err)
+        self.assertEqual(report["budget"]["run"]["tokens"], 1000)
+
+    def test_a_run_with_no_action_has_no_token_sentence(self):                                              # R8c: the sentence needs at least one action
+        self.plan()
+        self.add("run.start", 0, mode="quick")
+        code, out, err = call("--root", str(self.root), "calibrate", "--run", RUN)
+        self.assertEqual(code, 0, err)
+        report = json.loads(out)
+        self.assertIs(report["tokens_recorded"], False)
+        self.assertNotIn("no ledger entry carries tokens", report["notes"] + err)
+
     def test_calibrate_stops_on_a_ledger_that_does_not_verify(self):
         self.plan()
         self.add("run.start", 0, mode="quick")
@@ -851,6 +969,76 @@ class CompareTests(Base):
         self.assertNotIn("PRIVATE-PARAGRAPH-MARK", json.dumps(saved))
         self.assertEqual(sorted(p.name for p in self.run_dir.iterdir()), ["compare.json", "findings.jsonl"])
 
+    def test_a_known_pairing_shows_how_it_was_made_by_words_with_the_shared_words_or_by_path(self):          # R4 (a), (b)
+        rows = [{"id": "W1", "title": "Footer legal banner", "route": "/about", "surface": "web"}]            # two words of one list line: footer, legal
+        self.findings.write_text(json.dumps(rows[0]) + "\n", encoding="utf-8")
+        code, out, err = call("--root", str(self.root), "compare", "--findings", str(self.findings), "--baseline", str(self.baseline))
+        self.assertEqual(code, 0, err)
+        known = json.loads(out)["known"]
+        self.assertEqual([k["id"] for k in known], ["W1"])
+        item, = known[0]["items"]
+        self.assertEqual((item["via"], item["shared"]), ("words", ["footer", "legal"]))
+        self.assertEqual(item["title"], "Footer links to the legal pages are missing")
+        code, out, err = call("--root", str(self.root), "compare", "--findings", str(self.findings), "--baseline", str(self.baseline), "--min-shared", "3")
+        self.assertEqual(code, 0, err)
+        report = json.loads(out)
+        self.assertEqual(([k["id"] for k in report["known"]], [n["id"] for n in report["new"]]), ([], ["W1"]))
+        code, out, err = call("--root", str(self.root), "compare", "--findings", str(self.findings), "--baseline", str(self.baseline), "--min-shared", "1")
+        self.assertEqual(code, 0, err)
+        self.assertTrue(json.loads(out)["known"])                                                         # one shared word is enough when asked
+        self.findings.write_text(json.dumps({"id": "P1", "title": "Zzzz qqqq", "route": "/cart"}) + "\n", encoding="utf-8")
+        code, out, err = call("--root", str(self.root), "compare", "--findings", str(self.findings), "--baseline", str(self.baseline), "--min-shared", "10")
+        self.assertEqual(code, 0, err)
+        item, = json.loads(out)["known"][0]["items"]
+        self.assertEqual((item["via"], item["shared"]), ("path", []))                                     # a path match does not depend on the threshold
+        self.assertEqual(item["title"], "The cart total ignores the discount code on /cart")
+
+    def test_the_shared_words_are_sorted_and_at_most_eight(self):                                           # R4 (a)
+        words = "alpha bravo charlie delta echoes foxtrot golfer hotel india juliet kilos"
+        (self.baseline / "e2e.md").write_text("- %s\n" % words, encoding="utf-8")
+        self.findings.write_text(json.dumps({"id": "M1", "title": " ".join(reversed(words.split()))}) + "\n", encoding="utf-8")
+        code, out, err = call("--root", str(self.root), "compare", "--findings", str(self.findings), "--baseline", str(self.baseline))
+        self.assertEqual(code, 0, err)
+        item, = json.loads(out)["known"][0]["items"]
+        self.assertEqual(item["shared"], sorted(words.split())[:8])
+
+    def test_min_shared_is_one_to_ten_and_kinds_is_a_list_of_the_two_kinds(self):                           # R4 (b), (c)
+        for argv in (("--min-shared", "0"), ("--min-shared", "11"), ("--min-shared", "x"), ("--kinds", "table"), ("--kinds", ""), ("--kinds", "heading,list,heading")):
+            code, out, err = call("--root", str(self.root), "compare", "--findings", str(self.findings), "--baseline", str(self.baseline), *argv)
+            self.assertEqual(code, 2, (argv, err))
+            self.assertFalse((self.run_dir / "compare.json").exists(), argv)
+
+    def test_kinds_list_reads_the_list_items_only_and_the_report_counts_the_kinds(self):                    # R4 (c), (d)
+        folder = self.root.parent / (self.root.name + "-kinds-baseline")
+        folder.mkdir()
+        self.addCleanup(lambda: shutil.rmtree(str(folder), ignore_errors=True))
+        (folder / "notes.md").write_text("# Cart notes\n\n## Search notes\n\n- first known issue about carts\n- second known issue about search\n- third known issue about login\n", encoding="utf-8")
+        for kinds, wanted, by_kind in ((None, 5, {"heading": 2, "list": 3}), ("list", 3, {"heading": 0, "list": 3}), ("heading", 2, {"heading": 2, "list": 0}),
+                                       ("list,heading", 5, {"heading": 2, "list": 3})):
+            extra = ("--kinds", kinds) if kinds else ()
+            code, out, err = call("--root", str(self.root), "compare", "--findings", str(self.findings), "--baseline", str(folder), *extra)
+            self.assertEqual(code, 0, err)
+            report = json.loads(out)
+            self.assertEqual((report["baseline"]["items"], report["baseline"]["by_kind"]), (wanted, by_kind), kinds)
+            self.assertEqual(sum(report["baseline"]["files"].values()), wanted)
+            self.assertEqual(len(report["missed"]), wanted)                                                    # a kind left out is not an item, so it is not missed either
+            self.assertEqual({m["kind"] for m in report["missed"]}, {k for k, n in by_kind.items() if n})
+
+    def test_without_the_new_flags_the_report_is_todays_plus_the_new_fields(self):                          # R4
+        code, out, err = call("--root", str(self.root), "compare", "--findings", str(self.findings), "--baseline", str(self.baseline))
+        self.assertEqual(code, 0, err)
+        report = json.loads(out)
+        self.assertEqual(report["counts"], {"new": 1, "known": 3, "missed": 6})                                # as before
+        self.assertEqual(report["baseline"]["by_kind"], {"heading": 3, "list": 6})
+        self.assertEqual(set(report["baseline"]), {"items", "files", "by_kind"})
+        for known in report["known"]:
+            for item in known["items"]:
+                self.assertEqual(set(item), {"file", "line", "title", "via", "shared"})
+                self.assertIn(item["via"], ("path", "words"))
+                self.assertLessEqual(len(item["shared"]), 8)
+                self.assertEqual(item["shared"], sorted(item["shared"]))
+                self.assertEqual(item["shared"] == [], item["via"] == "path")
+
     def test_compare_counts_the_items_it_read_from_each_baseline_file(self):                 # gap 88
         code, out, err = call("--root", str(self.root), "compare", "--findings", str(self.findings), "--baseline", str(self.baseline))
         self.assertEqual(code, 0, err)
@@ -870,7 +1058,7 @@ class CompareTests(Base):
         code, out, err = call("--root", str(self.root), "compare", "--findings", str(self.findings), "--baseline", str(empty))
         self.assertEqual(code, 0, err)
         report = json.loads(out)
-        self.assertEqual(report["baseline"], {"items": 0, "files": {}})
+        self.assertEqual(report["baseline"], {"items": 0, "files": {}, "by_kind": {"heading": 0, "list": 0}})
         self.assertEqual(report["counts"]["new"], 4)
         self.assertIn("folder of the known-issue notes", err)
 
@@ -1038,6 +1226,43 @@ class CompareTests(Base):
         code, out, err = call("--root", str(self.root), "compare", "--findings", str(self.findings), "--baseline", str(self.baseline))
         self.assertEqual(code, 5, err)
         self.assertIn("line 5", err)
+
+
+class UnsetNoteTests(Base):
+    """R8b: the controller-side pilot scripts do not print the note that a role's variable is not set (the value exists on the lease only); every other script keeps it."""
+
+    ROLE_SCOPE = SCOPE + "roles:\n  - name: shopper\n    token: ${QA_DEMO_TOKEN}\n"
+
+    def setUp(self):
+        super().setUp()
+        (self.root / ".deep-qa/scope.yml").write_text(self.ROLE_SCOPE, encoding="utf-8")
+        (self.root / "docker-compose.yml").write_text(COMPOSE, encoding="utf-8")
+        (self.root / ".env.example").write_text(ENV_EXAMPLE, encoding="utf-8")
+        self.plan()
+        self.add("run.start", 0, mode="quick")
+        self.confirmed(self.ROLE_SCOPE)
+        a = self.start("shop-local", "observe", 2)
+        self.end(a, 0.5, 2)
+        os.environ.pop("QA_DEMO_TOKEN", None)
+        secrets_scrub.clear_cache()
+        self.addCleanup(secrets_scrub.clear_cache)
+
+    def test_the_note_exists_for_a_script_that_keeps_it(self):                                              # the premise: the variable is unset and the note is real
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            secrets_scrub.values_for(self.root, {})
+        self.assertIn("secrets_scrub: the scope names ${QA_DEMO_TOKEN}", err.getvalue())
+
+    def test_audit_calibrate_and_pilot_env_print_no_secrets_scrub_line(self):
+        for argv in (("--root", str(self.root), "audit", "--run", RUN), ("--root", str(self.root), "calibrate", "--run", RUN)):
+            secrets_scrub.clear_cache()
+            code, out, err = call(*argv)
+            self.assertIn(code, (0, 5), err)
+            self.assertNotIn("secrets_scrub:", err, argv)
+        secrets_scrub.clear_cache()
+        code, out, err = call_env("--root", str(self.root), "--compose", str(self.root / "docker-compose.yml"))
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("secrets_scrub:", err)
 
 
 class ProtocolTests(unittest.TestCase):

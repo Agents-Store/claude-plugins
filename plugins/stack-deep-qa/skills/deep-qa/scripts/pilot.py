@@ -11,9 +11,12 @@ it starts no process, so it is listed in `tools.IMPORTER_PATHS`; `calibrate` onl
 - `audit` reads `env` from the scope the run confirmed: the sha256 of its last `scope.confirmed` entry before each action must be the hash of the current `.deep-qa/scope.yml` or of a text given by
   `--scope`; otherwise the actions above `observe` are listed as `scope-unavailable`. It prints sequence numbers and reason names, never the ledger's text.
 - `calibrate` takes actions per second per target from the `action.start` times (the ledger's clock has whole seconds), the 429 count from `backoff` entries (the agent reports them), `duration_s`
-  of each action per stage (a stage is a surface) and the budget from the run state. HTTP requests per second are not in the ledger and are not reported.
-- `compare` reads Markdown files (headings and list items only) below the baseline folder, a folder of the owner's known-issue notes (not a findings file), and changes nothing there; the output's `baseline` holds the number of items read and the count per file; it writes `compare.json` at the top of the run folder of its findings (a run of the project, or a pulled one) and nowhere else: there is no `--out`.
-  An item matches a finding by the URL path, or by at least two shared lower-case words of four letters or more.
+  of each action per stage (a stage is a surface) and the budget from the run state. HTTP requests per second are not in the ledger and are not reported. `tokens_recorded` says whether any ledger
+  entry carries `tokens`; when none does and the run has an action, the budget's 0 tokens is nothing recorded, not nothing used, and a note says so (once on standard error too).
+- `compare` reads Markdown files (headings and list items only; HTML and other formats are not read) below the baseline folder, a folder of the owner's known-issue notes (not a findings file), and changes nothing there; the output's `baseline` holds the number of items read, the count per file and the count per kind (`by_kind`); it writes `compare.json` at the top of the run folder of its findings (a run of the project, or a pulled one) and nowhere else: there is no `--out`.
+  An item matches a finding by the URL path, or by at least `--min-shared` (default 2) shared lower-case words of four letters or more. A pairing is a lead for a person to check, not a proof: each matched item
+  says how it was paired (`via`: `path` or `words`) and, for `words`, which words (`shared`, sorted, at most eight). Headings are items unless `--kinds list` is given, which reads the list items only.
+- The note that a scope's role variable is not set is not printed by these two scripts: the values exist on the lease only (`secrets_scrub.unset_note(False)`); every other script keeps the note.
 
 Exit codes: 0 ok; 2 bad input; 5 audit failed, or state that cannot be read or written.
 """
@@ -45,6 +48,7 @@ from common import paths, write_json_atomic  # noqa: E402
 import importkit  # noqa: E402
 import ledger  # noqa: E402
 import scope_yaml  # noqa: E402
+import secrets_scrub  # noqa: E402
 import state as state_mod  # noqa: E402
 
 SCHEMA_AUDIT = "deep-qa/pilot-audit@1"
@@ -60,6 +64,12 @@ MAX_NOTE_DEPTH = 4
 MAX_TOTAL_NOTE_BYTES = 20 * 1024 ** 2
 OBSERVE = "observe"
 COMPARE_FILE = "compare.json"          # the one file `compare` writes, always at the top of the run folder of its findings
+ITEM_KINDS = ("heading", "list")       # what `compare` reads of a note: `--kinds` takes a list of these
+MAX_SHARED_SHOWN = 8                   # the shared words of a `words` pairing that are shown
+MIN_SHARED_RANGE = (1, 10)             # `--min-shared`; the default 2 is the rule `compare` always had
+DEFAULT_MIN_SHARED = 2
+NO_TOKENS_NOTE = ("no ledger entry carries tokens: the token budget shows 0 because nothing recorded it; add a model.stage entry with --tokens per agent session "
+                  "(references/state-protocol.md)")
 SAFE_ENVS = ("local", "staging")
 INCOMPLETE_FILE = "incomplete.json"   # `remote.py pull` writes it beside a pulled run whose ledger did not verify
 
@@ -290,8 +300,12 @@ def cmd_calibrate(args: argparse.Namespace, root: Path, environ: Mapping[str, st
         budget = state_mod.budget(run)
     except (ValueError, state_mod.InputError) as exc:
         raise Stop(5, "the run state cannot be read: %s" % exc) from None
-    report = {"schema": SCHEMA_CALIBRATION, "run": run.name, "targets": targets, "budget": budget,
-              "notes": "actions per second come from whole-second ledger times; backoffs are the 429s the agent reported; HTTP requests per second are not recorded"}
+    tokens_recorded = any(_is_int(entry.get("tokens")) and entry["tokens"] > 0 for entry in entries)        # the run state counts a positive whole number only
+    notes = "actions per second come from whole-second ledger times; backoffs are the 429s the agent reported; HTTP requests per second are not recorded"
+    if not tokens_recorded and started:
+        notes += "; " + NO_TOKENS_NOTE
+        cmdkit.warn(NO_TOKENS_NOTE)
+    report = {"schema": SCHEMA_CALIBRATION, "run": run.name, "targets": targets, "budget": budget, "tokens_recorded": tokens_recorded, "notes": notes}
     write_json_atomic(run / "calibration.json", report)
     _emit(report)
     return 0
@@ -349,8 +363,8 @@ def parse_items(text: str) -> List[Tuple[int, str, str]]:
     return items
 
 
-def read_baseline(folder: Path) -> List[Dict[str, Any]]:
-    """The items of every `.md` file below `folder` (no link is followed, at most `MAX_NOTE_FILES` files, `MAX_NOTE_BYTES` each): `{file, line, kind, text}`."""
+def read_baseline(folder: Path, kinds: Sequence[str] = ITEM_KINDS) -> List[Dict[str, Any]]:
+    """The items of every `.md` file below `folder` (no link is followed, at most `MAX_NOTE_FILES` files, `MAX_NOTE_BYTES` each): `{file, line, kind, text}`; a kind that is not in `kinds` is not read as an item."""
     files: List[Path] = []
 
     def walk(path: Path, depth: int) -> None:
@@ -380,7 +394,8 @@ def read_baseline(folder: Path) -> List[Dict[str, Any]]:
             break
         shown = path.relative_to(folder).as_posix()
         for number, kind, text in parse_items(raw.decode("utf-8", "replace")):
-            items.append({"file": shown, "line": number, "kind": kind, "text": text})
+            if kind in kinds:
+                items.append({"file": shown, "line": number, "kind": kind, "text": text})
     return items
 
 
@@ -415,6 +430,24 @@ def _finding_rows(path: Path) -> List[Tuple[str, Dict[str, Any]]]:
     return rows
 
 
+def _kinds(text: str) -> Tuple[str, ...]:
+    """The kinds of baseline item to read, from the comma list of `--kinds`: Stop 2 for an unknown kind, a duplicate or an empty list."""
+    wanted = [part.strip() for part in text.split(",")]
+    if not wanted or any(part not in ITEM_KINDS for part in wanted) or len(set(wanted)) != len(wanted):
+        raise Stop(2, "--kinds is a comma list of %s, each at most once" % " and ".join(ITEM_KINDS))
+    return tuple(wanted)
+
+
+def _min_shared(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError("--min-shared is a whole number from %d to %d" % MIN_SHARED_RANGE) from None
+    if not MIN_SHARED_RANGE[0] <= value <= MIN_SHARED_RANGE[1]:
+        raise argparse.ArgumentTypeError("--min-shared is a whole number from %d to %d" % MIN_SHARED_RANGE)
+    return value
+
+
 def cmd_compare(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     findings_path = Path(os.path.abspath(args.findings))
     run = _run_of(root, findings_path)
@@ -425,8 +458,9 @@ def cmd_compare(args: argparse.Namespace, root: Path, environ: Mapping[str, str]
     baseline = Path(os.path.abspath(args.baseline))
     if not baseline.is_dir() or baseline.is_symlink():
         raise Stop(2, "--baseline is not a folder")
+    min_shared, kinds = args.min_shared, _kinds(args.kinds)
     rows = _finding_rows(findings_path)
-    items = read_baseline(baseline)
+    items = read_baseline(baseline, kinds)
     for item in items:
         item["paths"], item["words"] = paths_of(item["text"]), words_of(item["text"])
     new: List[Dict[str, Any]] = []
@@ -442,11 +476,17 @@ def cmd_compare(args: argparse.Namespace, root: Path, environ: Mapping[str, str]
             normal = _norm_path(route)
             wanted |= {normal} if normal else set()
         words = words_of(title + " " + route)
-        hits = [index for index, item in enumerate(items) if (wanted & item["paths"]) or len(words & item["words"]) >= 2]
+        hits: List[Tuple[int, str, List[str]]] = []                              # (item, how it was paired, the shared words of a `words` pairing)
+        for index, item in enumerate(items):
+            if wanted & item["paths"]:
+                hits.append((index, "path", []))
+            elif len(words & item["words"]) >= min_shared:
+                hits.append((index, "words", sorted(words & item["words"])[:MAX_SHARED_SHOWN]))
         shown = {"id": label, "title": importkit.clip(title, TITLE_CHARS)}
         if hits:
-            matched.update(hits)
-            known.append(dict(shown, items=[{"file": items[i]["file"], "line": items[i]["line"], "title": importkit.clip(items[i]["text"], TITLE_CHARS)} for i in hits]))
+            matched.update(index for index, _via, _shared in hits)
+            known.append(dict(shown, items=[{"file": items[i]["file"], "line": items[i]["line"], "title": importkit.clip(items[i]["text"], TITLE_CHARS), "via": via, "shared": shared}
+                                            for i, via, shared in hits]))
         else:
             new.append(shown)
     missed = [{"file": item["file"], "line": item["line"], "kind": item["kind"], "title": importkit.clip(item["text"], TITLE_CHARS)}
@@ -456,8 +496,9 @@ def cmd_compare(args: argparse.Namespace, root: Path, environ: Mapping[str, str]
         per_file[item["file"]] = per_file.get(item["file"], 0) + 1
     if not items:
         cmdkit.warn("the baseline folder holds no Markdown note with a heading or a list item: every finding is new. --baseline is a folder of the known-issue notes (.md files), not a findings file")
+    by_kind = {kind: sum(1 for item in items if item["kind"] == kind) for kind in ITEM_KINDS}
     report = {"schema": SCHEMA_COMPARE, "counts": {"new": len(new), "known": len(known), "missed": len(missed)},
-              "baseline": {"items": len(items), "files": per_file},      # what was read: a baseline that read as nothing is visible, not a run with no known issue
+              "baseline": {"items": len(items), "files": per_file, "by_kind": by_kind},      # what was read: a baseline that read as nothing is visible, not a run with no known issue
               "new": new, "known": known, "missed": missed}
     write_json_atomic(out, report)
     _emit(report)
@@ -485,12 +526,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dir", metavar="DIR", help="the run folder, when it is a pulled one")
     p = add("compare", cmd_compare, "list new, known and missed items against a folder of Markdown notes")
     p.add_argument("--findings", required=True, metavar="FILE", help="the run's findings.jsonl")
-    p.add_argument("--baseline", required=True, metavar="DIR", help="a folder of the owner's known-issue notes: Markdown (.md) files whose headings and list items are the known issues (read only); the output counts the items read from each file")
+    p.add_argument("--baseline", required=True, metavar="DIR", help="a folder of the owner's known-issue notes: Markdown (.md) files whose headings and list items are the known issues (read only; HTML and other formats are not read); "
+                                                                      "the output counts the items read from each file and of each kind. A pairing with a finding is a lead to check: `via` and `shared` show why")
+    p.add_argument("--min-shared", type=_min_shared, default=DEFAULT_MIN_SHARED, metavar="N", help="a finding and an item are paired by words when they share at least N words of four letters or more, %d to %d (default %d)"
+                   % (*MIN_SHARED_RANGE, DEFAULT_MIN_SHARED))
+    p.add_argument("--kinds", default=",".join(ITEM_KINDS), metavar="LIST", help="which parts of a note are items: a comma list from %s (default both; `list` leaves the headings out)" % ", ".join(ITEM_KINDS))
     return parser
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    return cmdkit.run_main(build_parser, argv)
+    with secrets_scrub.unset_note(False):             # a role's variable is set on the lease only: here the note that it is not would be noise that hides the real warnings
+        return cmdkit.run_main(build_parser, argv)
 
 
 if __name__ == "__main__":

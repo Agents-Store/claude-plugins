@@ -1,12 +1,13 @@
 """The local values of a pilot's stack: one private file, `.deep-qa/env/pilot.env`, for the Compose file of the pilot (plan 6, task 10).
 
-    pilot_env.py [--root PROJECT] --compose FILE [--set NAME=VALUE ...] [--generate NAME ...] [--shape NAME=ALPHABET:LENGTH[:PREFIX] ...] [--force]
+    pilot_env.py [--root PROJECT] --compose FILE [--set NAME=VALUE ...] [--generate NAME ...] [--shape NAME=ALPHABET:LENGTH[:PREFIX] ...] [--empty NAME ...] [--force]
 
 It writes a file, so it is not an importer of results and not listed in `tools.IMPORTER_PATHS` (`pilot.py` is the one that is). It prints names only.
 
 - `--compose` must be a `.yml` or `.yaml` file whose name does not start with `.env`.
-- It writes the names that the Compose file reads and the names that `--set`, `--generate` or `--shape` give: nothing else. `.env.example` or `.env.sample` (next to the Compose file and in the project root) only
-  supplies the defaults of names that Compose reads; a name that is in the example but neither read nor given is not written. **Never** the project's own `.env` or `.env.*` is read. Compose is read as text only:
+- It writes the names that the Compose file reads and the names that `--set`, `--generate`, `--shape` or `--empty` give: nothing else. `.env.example` or `.env.sample` (next to the Compose file and in the project root) only
+  supplies the defaults of names that Compose reads; a name that is in the example but neither read nor given is not written, and is listed in the report as `example_unread` (sorted, at most 50, with
+  `example_unread_total` when there are more) and on standard error, names only: the app may need such a name (a value it does not get makes it start without one), so give it with an option or add it to the Compose file. **Never** the project's own `.env` or `.env.*` is read. Compose is read as text only:
   `${NAME}`, `${NAME:-default}` and `$NAME` are found, except in a comment (a whole line or the part after ` #`; a `#` inside a block scalar such as `command: |` is part of the script, not a comment); `include`, `extends` and `env_file` are not followed.
 - A secret gets `secrets.token_urlsafe(32)`; a URL or host gets the name of the Compose service on the sandbox's network (the service whose name or image fits the variable or the URL's scheme; a
   password inside the URL is the generated password of that service); a third party's key (a vendor's name in the variable's name, or `API_KEY`, `BOT_TOKEN`, `CLIENT_SECRET`...) stays empty; any
@@ -16,6 +17,9 @@ It writes a file, so it is not an importer of results and not listed in `tools.I
   value of the shape the app checks: ALPHABET is `hex` (`0-9a-f`), `base32` (`A-Z2-7`), `base62` (`A-Za-z0-9`), `urlsafe` (`A-Za-z0-9-_`) or `digits`; LENGTH is 6 to 256 characters after the PREFIX (`[A-Za-z0-9_-]`, up to 16).
   Characters are drawn with `secrets.choice`; a draw that has the shape of a live credential is drawn again (20 times at most, then exit 2). Both are allowed for sensitive names, `--set` is not. An option wins over the
   heuristics; a name in two options is exit 2.
+- `--empty NAME` (repeatable) writes `NAME=` and lists it under `empty_explicit`: the way to leave a vendor's value out (a third party's password-stem name would otherwise get a generated value that no service
+  accepts). It wins over the heuristics and is allowed for sensitive names. `generated`, `generated_explicit` and `shaped` values are placeholders that no real service accepts: a pilot report says so.
+- The note that a scope's role variable is not set is not printed here: the values exist on the lease only (`secrets_scrub.unset_note(False)`).
 - A default, a `--set` value or an environment value that has the shape of a live credential (`secrets_scrub.production_shaped`) is refused, naming the variable and never the value; nothing is written.
 - It writes only below the project's own `.deep-qa/env/` (it makes `env/` but never `.deep-qa/` itself: a project without `.deep-qa/` is refused, exit 2), there is no `--out`, and no link may stand on that path (`.deep-qa` itself included): every step is opened without following links, relative to
   the folder above it. The file has mode 0600 and the folder 0700. An existing file is not replaced without `--force`, and `--force` replaces only a plain file of that one name there, so it can
@@ -55,6 +59,7 @@ ENV_FOLDER = "env"
 ENV_FILE = "pilot.env"
 MAX_COMPOSE_BYTES = 1048576
 MAX_EXAMPLE_BYTES = 262144
+MAX_UNREAD_SHOWN = 50                  # names of the example that nothing reads, listed in the report
 O_DIR = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
 
 
@@ -433,6 +438,11 @@ def cmd_env(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
             raise Stop(2, "%s is named by more than one of --set, --generate and --shape (or twice by one)" % name)
         shapes[name] = spec
     shaped_values = {name: shape_value(name, spec) for name, spec in shapes.items()}
+    empty_names: List[str] = []
+    for name in args.empty or []:
+        if NAME_RE.fullmatch(name) is None:
+            raise Stop(2, "--empty takes a variable name")
+        empty_names.append(name)
     for item in args.set or []:
         name, sep, value = item.partition("=")
         if not sep or NAME_RE.fullmatch(name) is None:
@@ -440,22 +450,22 @@ def cmd_env(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
         if name in chosen:
             raise Stop(2, "%s is named by more than one of --set, --generate and --shape (or twice by one)" % name)
         chosen[name] = value
-    given_twice = sorted({name for name in set(chosen) | set(shaped_values) | set(explicit_generate)
-                          if (name in chosen) + (name in shaped_values) + explicit_generate.count(name) > 1})
+    given_twice = sorted({name for name in set(chosen) | set(shaped_values) | set(explicit_generate) | set(empty_names)
+                          if (name in chosen) + (name in shaped_values) + explicit_generate.count(name) + empty_names.count(name) > 1})
     if given_twice:                                                    # exit 2 in every combination, before the sensitive-name refusal of `--set` (4)
-        raise Stop(2, "%s is named by more than one of --set, --generate and --shape (or twice by one)" % ", ".join(given_twice))
+        raise Stop(2, "%s is named by more than one of --set, --generate, --shape and --empty (or twice by one)" % ", ".join(given_twice))
     for name in chosen:
         if SENSITIVE_NAME_RE.search(name):
             raise Stop(4, "refused: %s holds a sensitive stem (token, secret, passw, key, auth, cookie, session); --set is for switches only" % name)
-    explicit = set(chosen) | set(shaped_values) | set(explicit_generate)
+    explicit = set(chosen) | set(shaped_values) | set(explicit_generate) | set(empty_names)
     names = sorted(set(compose_wanted) | explicit)
     if not names:
         raise Stop(2, "the Compose file names no variable and no option gives one")
-    overridden = set(explicit_generate) | set(shaped_values)           # a name an option generates takes nothing from the example, the Compose default or the environment: none of those is looked at
+    overridden = set(explicit_generate) | set(shaped_values) | set(empty_names)      # a name an option generates or empties takes nothing from the example, the Compose default or the environment: none of those is looked at
     refused = sorted({name for name in names if name not in overridden
                       and any(secrets_scrub.production_shaped(v) for v in ((chosen[name],) if name in chosen else (example.get(name), compose_defaults.get(name))))})
     values: Dict[str, str] = {}
-    groups: Dict[str, List[str]] = {"generated": [], "generated_explicit": [], "shaped": [], "third_party_empty": [], "urls": [], "defaults": [], "set": [], "from_environment": [], "empty": []}
+    groups: Dict[str, List[str]] = {"generated": [], "generated_explicit": [], "shaped": [], "third_party_empty": [], "urls": [], "defaults": [], "set": [], "from_environment": [], "empty": [], "empty_explicit": []}
     plain_taken: Dict[str, str] = {}
     for name in names:
         default = example.get(name) or compose_defaults.get(name) or ""
@@ -472,14 +482,17 @@ def cmd_env(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
         elif name in shaped_values:
             values[name] = shaped_values[name]
             groups["shaped"].append(name)
-        elif name not in chosen and kinds[name] == "secret":
+        elif name not in chosen and name not in empty_names and kinds[name] == "secret":
             values[name] = new_secret()
             groups["generated"].append(name)
     for name in names:
         default = example.get(name) or compose_defaults.get(name) or ""
         if name in explicit_generate or name in shaped_values:
             continue
-        if name in chosen:
+        if name in empty_names:
+            values[name] = ""
+            groups["empty_explicit"].append(name)
+        elif name in chosen:
             values[name] = chosen[name]
             groups["set"].append(name)
         elif kinds[name] == "secret":
@@ -506,7 +519,15 @@ def cmd_env(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
         _write_private(folder_fd, ENV_FILE, "\n".join(lines) + "\n", args.force)
     finally:
         os.close(folder_fd)
-    _emit({"schema": SCHEMA_ENV, "file": ".deep-qa/%s/%s" % (ENV_FOLDER, ENV_FILE), **{key: sorted(found) for key, found in groups.items()}})
+    unread = sorted(name for name in example if name not in values)                                 # in the example, neither read by Compose nor given: not written
+    report: Dict[str, object] = {"schema": SCHEMA_ENV, "file": ".deep-qa/%s/%s" % (ENV_FOLDER, ENV_FILE), **{key: sorted(found) for key, found in groups.items()}}
+    report["example_unread"] = unread[:MAX_UNREAD_SHOWN]
+    if len(unread) > MAX_UNREAD_SHOWN:
+        report["example_unread_total"] = len(unread)
+    if unread:
+        cmdkit.warn("%d name(s) of the example are not in the Compose file and were not written: %s%s"
+                    % (len(unread), ", ".join(unread[:MAX_UNREAD_SHOWN]), ", ..." if len(unread) > MAX_UNREAD_SHOWN else ""))
+    _emit(report)
     return 0
 
 
@@ -522,13 +543,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--generate", action="append", metavar="NAME", help="give NAME a fresh random secret whatever its name looks like (repeatable; allowed for sensitive names)")
     parser.add_argument("--shape", action="append", metavar="NAME=ALPHABET:LENGTH[:PREFIX]",
                         help="give NAME a random value of that shape (repeatable; ALPHABET hex, base32, base62, urlsafe or digits; LENGTH 6 to 256; PREFIX up to 16 of A-Za-z0-9_-); allowed for sensitive names")
+    parser.add_argument("--empty", action="append", metavar="NAME", help="write NAME with an empty value whatever its name looks like (repeatable; allowed for sensitive names): the way to leave a vendor's value out")
     parser.add_argument("--force", action="store_true", help="replace an existing pilot.env (only that file, only there)")
     parser.set_defaults(func=cmd_env)
     return parser
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    return cmdkit.run_main(build_parser, argv)
+    with secrets_scrub.unset_note(False):             # a role's variable is set on the lease only: here the note that it is not would be noise that hides the real warnings
+        return cmdkit.run_main(build_parser, argv)
 
 
 if __name__ == "__main__":

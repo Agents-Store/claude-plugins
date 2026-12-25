@@ -1939,5 +1939,17 @@ class LeaseLaneDocs(unittest.TestCase):
             self.assertIn(words, flat)
 
 
+    def test_pilots_md_says_what_the_pilot_scripts_print_and_what_their_values_are(self):                    # R4, R8a, R8b, R8c
+        flat = " ".join((PLUGIN / "skills/deep-qa/references/pilots.md").read_text(encoding="utf-8").split())
+        for words in ("A pairing is a lead for a person to check", "`--min-shared`", "`--kinds list`", "`by_kind`", "HTML and other formats are not read", "`example_unread`", "`--empty NAME`",
+                      "`empty_explicit`", "are placeholders that no real service accepts: the pilot report says so", "`tokens_recorded`", "do not print the note that a role's variable"):
+            self.assertIn(words, flat)
+        import pilot
+        import pilot_env
+        for module in (pilot, pilot_env):
+            self.assertIn("unset_note(False)", " ".join(module.__doc__.split()))
+        self.assertIn("--empty", pilot_env.build_parser().format_help())
+        self.assertIn("--min-shared", " ".join(pilot.build_parser()._subparsers._group_actions[0].choices["compare"].format_help().split()))
+
 if __name__ == "__main__":
     unittest.main()
