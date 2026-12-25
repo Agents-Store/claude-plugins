@@ -2635,5 +2635,31 @@ class Codify2Lane(unittest.TestCase):                                         # 
         self.assertNotIn("a literal next to one is not. The fixture", text)                    # the old one-line rule of check 4
 
 
+class Codify3Lane(unittest.TestCase):                                             # plan 6, pilot fix lane codify3: the branch says how to run itself
+    """The config, RUNNING.md, `web.smoke` and the several-frameworks warning are described in the codify reference."""
+    CODIFY = PLUGIN / "skills/deep-qa/references/codify.md"
+
+    def test_the_reference_describes_the_config_and_running_md(self):
+        text = flat(self.CODIFY)
+        for needle in ("`<test dir>/deep-qa/playwright.deep-qa.config.ts`", "`testDir` is the copied `specs` folder beside it, `retries: 0`, `workers: 1`", "the reporters `list` and `json`",
+                       "`test-results/deep-qa/`", "`process.env.DEEP_QA_BASE_URL`", "The project's own `playwright.config.ts` is not touched",
+                       "`deep-qa/RUNNING.md`", "names only (no secret value, no file of `.deep-qa/env/`, never the content of a seed)",
+                       "one `hurl --test` line per Hurl file", "the literal origins found in the copied specs and helpers",
+                       "the observe-class files, then the mutate-class files", "must be added to the project's own lockfile", "no network containment",
+                       "never written over a file the project already holds"):
+            self.assertIn(needle, text, needle)
+
+    def test_the_reference_describes_web_smoke_and_the_warning(self):
+        text = flat(self.CODIFY)
+        for needle in ("`web.smoke`", "`plan[\"web\"][\"smoke\"]` lists those specs by name", "none of `expect(`, `toHave`, `toBe`, `assert`", "nothing is dropped",
+                       "`write` prints a warning line on standard error that names the flag and the frameworks", "RUNNING.md repeats it"):
+            self.assertIn(needle, text, needle)
+
+    def test_the_module_docstring_and_the_plan_docstring_name_the_new_outputs(self):
+        source = (PLUGIN / "skills/deep-qa/scripts/codify.py").read_text(encoding="utf-8")
+        for needle in ("playwright.deep-qa.config.ts", "deep-qa/RUNNING.md", "web: {not_passed, smoke}", "warnings"):
+            self.assertIn(needle, source, needle)
+
+
 if __name__ == "__main__":
     unittest.main()
