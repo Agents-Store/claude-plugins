@@ -902,10 +902,104 @@ class Nuclei(unittest.TestCase):
 
     def test_the_stats_reader_takes_the_last_line_and_ignores_text_that_is_not_one(self):
         read = nuclei_cmd.read_stats
-        self.assertEqual(read((FIXTURES / "log-with-stats.txt").read_text()), {"templates": 55, "requests": 331, "errors": 2})
+        self.assertEqual(read((FIXTURES / "log-with-stats.txt").read_text()),
+                         {"templates": 55, "requests": 331, "errors": 2, "requests_planned": None, "percent": None})
         self.assertEqual(read("[0:00:10] | Templates: 7 | Hosts: 1 | RPS: 0 | Matched: 0 | Errors: 0 | Requests: 5/5 (100%)"),
-                         {"templates": 7, "requests": 5, "errors": 0})
-        self.assertEqual(read("Templates: many | Requests: lots"), {"templates": None, "requests": None, "errors": None})
+                         {"templates": 7, "requests": 5, "errors": 0, "requests_planned": None, "percent": None})
+        self.assertEqual(read("Templates: many | Requests: lots"),
+                         {"templates": None, "requests": None, "errors": None, "requests_planned": None, "percent": None})
+
+    # ---- plan 6, lane security-dast: F4 (statistics lines of the real engine), F5/A1 (a list without parameters), A2 (array parameters)
+
+    JSON_STATS_1 = ('{"duration":"0:00:20","errors":"2","hosts":"1","matched":"0","percent":"33","requests":"113","rps":"5",'
+                    '"templates":"55","total":"340"}')
+    JSON_STATS_2 = ('{"duration":"0:00:40","errors":"2","hosts":"1","matched":"0","percent":"97","requests":"331","rps":"8",'
+                    '"templates":"55","total":"340"}')
+
+    def test_json_statistics_lines_are_read(self):
+        log = "[INF] Targets loaded for current scan: 4\n%s\n%s\n[INF] Scan completed in 41.2s. No results found.\n" % (
+            self.JSON_STATS_1, self.JSON_STATS_2)
+        self.assertEqual(nuclei_cmd.read_stats(log), {"templates": 55, "requests": 331, "errors": 2, "requests_planned": 340, "percent": 97})
+        # integers are as good as digit strings, and only a line that starts with `{` and parses strictly counts
+        self.assertEqual(nuclei_cmd.read_stats('{"templates":7,"requests":5,"errors":0,"total":9,"percent":55}'),
+                         {"templates": 7, "requests": 5, "errors": 0, "requests_planned": 9, "percent": 55})
+        self.assertEqual(nuclei_cmd.read_stats('{"templates":"many","requests":"lots","errors":"-1","percent":"x"}'),
+                         {"templates": None, "requests": None, "errors": None, "requests_planned": None, "percent": None})
+        self.assertEqual(nuclei_cmd.read_stats('{"templates":"7","requests":"5"}\n{"templates":"8","requests":"9"')["requests"], 5)    # a cut last line is no line
+        # a log with garbage lines and a JSON line without `requests`: not known, which is not 0
+        garbage = "[INF] Targets loaded for current scan: 4\n{not json\n[]\n{\"templates\":\"55\",\"errors\":\"1\"}\nnoise\n"
+        self.assertEqual(nuclei_cmd.read_stats(garbage), {"templates": 55, "requests": None, "errors": 1, "requests_planned": None, "percent": None})
+
+    def test_json_statistics_reach_the_printed_json_and_a_stop_before_the_end_is_said(self):
+        self.log = "[INF] Targets loaded for current scan: 4\n%s\n%s\n" % (self.JSON_STATS_1, self.JSON_STATS_1.replace('"113"', '"120"'))
+        self.report = self.good_report()
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err):
+            out = self.run_ok()
+        self.assertEqual((out["templates"], out["requests"], out["errors"], out["requests_planned"], out["percent"]), (55, 120, 2, 340, 33))
+        self.assertIn("55 templates, 120 requests of 340 planned, 2 errors", err.getvalue())
+        self.assertIn("nuclei stopped at 33 percent of its requests: results cover only part of the plan", err.getvalue())
+        # a run that reached 100 percent says nothing of the kind, and neither does a log with no percent
+        self.log = "[INF] Targets loaded for current scan: 4\n%s\n" % self.JSON_STATS_2.replace('"97"', '"100"')
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err):
+            out = self.run_ok()
+        self.assertEqual(out["percent"], 100)
+        self.assertNotIn("stopped at", err.getvalue())
+        self.log = GOOD_LOG
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err):
+            out = self.run_ok()
+        self.assertEqual((out["requests_planned"], out["percent"]), (None, None))
+        self.assertNotIn("stopped at", err.getvalue())
+
+    def test_a_carriage_return_refreshed_line_gives_the_last_update(self):
+        lines = ["[0:00:20] | Templates: 55 | Hosts: 4 | RPS: 9 | Matched: 1 | Errors: 0 | Requests: 180/340 (52%)",
+                 "[0:00:30] | Templates: 55 | Hosts: 4 | RPS: 9 | Matched: 1 | Errors: 1 | Requests: 250/340 (73%)",
+                 "[0:00:40] | Templates: 55 | Hosts: 4 | RPS: 8 | Matched: 3 | Errors: 2 | Requests: 331/340 (97%)"]
+        found = nuclei_cmd.read_stats("[INF] Targets loaded for current scan: 4\n" + "\r".join(lines))
+        self.assertEqual((found["templates"], found["requests"], found["errors"]), (55, 331, 2))
+        mixed = nuclei_cmd.read_stats("\r".join([self.JSON_STATS_1, lines[0], self.JSON_STATS_2]))          # the last of either shape wins
+        self.assertEqual((mixed["requests"], mixed["percent"]), (331, 97))
+
+    def test_a_list_without_parameters_is_warned_about(self):
+        (self.root / "urls.txt").write_text("".join("%s/page%d\n" % (BASE, n) for n in range(4)))
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err):
+            out = self.run_ok("--urls", "urls.txt", mode=())
+        self.assertEqual((out["urls"], out["with_query"]), (4, 0))
+        self.assertIn("only 0 of 4 URLs have a query string: Nuclei fuzzes parameters, so this run tests little; "
+                      "list the pages of the app model with their parameters", err.getvalue())
+        self.assertEqual(out["status"], "ran")                                       # status and exit code are unchanged
+        (self.root / "urls.txt").write_text("%s/a?id=1\n%s/b?id=1\n%s/c?id=1\n%s/d\n" % (BASE, BASE, BASE, BASE))
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err):
+            out = self.run_ok("--urls", "urls.txt", mode=())
+        self.assertEqual((out["urls"], out["with_query"]), (4, 3))
+        self.assertNotIn("have a query string", err.getvalue())
+        # below ten percent is warned about too; an OpenAPI input has no such field
+        (self.root / "urls.txt").write_text("".join("%s/p%d\n" % (BASE, n) for n in range(19)) + BASE + "/q?id=1\n")
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err):
+            out = self.run_ok("--urls", "urls.txt", mode=())
+        self.assertEqual(out["with_query"], 1)
+        self.assertIn("only 1 of 20 URLs have a query string", err.getvalue())
+        self.assertNotIn("with_query", self.run_ok())
+
+    def test_array_parameters_are_percent_encoded_and_the_origin_check_stays_on_the_host(self):
+        text = "%s/items?ids[]=1&ids[]=2\n%s/m[0]/x?a[b]=1\nhttp://prod.example.test/y?a[]=1\n" % (BASE, BASE)
+        found = nuclei_cmd.guarded_urls(text, BASE + "/")
+        self.assertEqual(found.kept, [BASE + "/items?ids%5B%5D=1&ids%5B%5D=2", BASE + "/m%5B0%5D/x?a%5Bb%5D=1"])
+        self.assertEqual((found.dropped, found.others, found.with_query), (1, ["http://prod.example.test"], 2))
+        self.assertEqual(nuclei_cmd.guarded_urls("%s/a?x[]=1\n%s/a?x%%5B%%5D=1\n" % (BASE, BASE), BASE + "/").kept, [BASE + "/a?x%5B%5D=1"])
+        for bad in ("http://[::1]:%d/a?x=1" % PORT, "http://127.0.0.1[:%d/a" % PORT, "http://127.0.0.1:%d[/a" % PORT):
+            with self.assertRaises(ValueError, msg=bad):                            # a bracket in the host part is still no URL of ours
+                nuclei_cmd.guarded_urls(bad + "\n", BASE + "/")
+        # an end to end run writes the encoded form into the list Nuclei reads
+        (self.root / "urls.txt").write_text("%s/items?ids[]=1\n" % BASE)
+        out = self.run_ok("--urls", "urls.txt", mode=())
+        self.assertEqual(self.inputs["urls.txt"].splitlines(), [BASE + "/items?ids%5B%5D=1"])
+        self.assertEqual(out["urls"], 1)
 
     def test_a_refused_second_scanner_leaves_no_new_numbered_folder(self):                    # plan 6, T4, carried from T8
         self.assertEqual(self.main(*self.nuclei())[0], 0)

@@ -23,7 +23,7 @@ security`, and Nuclei is given that origin and no other:
   (`guarded_spec`): a required parameter with no value ends Nuclei 3.11.1 with exit 1, and a `security` requirement with no header
   value is fatal, or with `-sfv` a silent skip of every request. A run that sent nothing is `failed` (`log_reasons`). A YAML spec is read through the pinned yq container and written as JSON.
 - `--urls FILE` is a list of URLs, one per line (an app model's pages, with their query strings: they are what Nuclei fuzzes);
-  only the URLs on the target's own origin are written to the list Nuclei reads, each without its `#fragment` (counted). The others are dropped and counted, and their
+  only the URLs on the target's own origin are written to the list Nuclei reads, each without its `#fragment` (counted) and with `[` and `]` after the host percent-encoded. The others are dropped and counted, and their
   origins are printed so another run can name them as its target: one guarded run per origin.
 
 The container never gets `bridge`. A local target (a loopback address that is one of the run's sandbox ports) is reached through
@@ -49,8 +49,11 @@ output file, no target loaded or an exit code other than 0, or `refused`). Nucle
 error. Every attempt leaves a note: the guard's 124 (the time budget, `--max-minutes`) is `failed`, 125 (the guard refused, or
 the engine could not start the container) is `refused`, 126 and 127 are `failed`.
 
-`-stats -si 20` makes Nuclei print one line of counts on stderr every 20 seconds; the printed JSON has the last ones, `templates`, `requests` and `errors`
-(null when the log has none), and `partial_results` (the lines `nuclei.jsonl` held, 0 included) after a timeout. A refused second heavy scanner leaves no new
+`-stats -si 20` makes Nuclei print one line of counts on stderr every 20 seconds, as a JSON object (the real engine) or a text line, and a line
+refreshed with a carriage return counts too; the printed JSON has the last ones, `templates`, `requests` and `errors`, and from a JSON line
+`requests_planned` (its `total`) and `percent` (null when the log has none), and `partial_results` (the lines `nuclei.jsonl` held, 0 included) after
+a timeout. A run that exits 0 below 100 percent says on stderr that its results cover only part of the plan. A URL list adds `with_query` (the kept
+URLs with a query string) and warns when it is 0 or below a tenth of the list; a `[` or `]` after the host (`ids[]=1`) is percent-encoded. A refused second heavy scanner leaves no new
 numbered folder.
 
 Exit codes: 0 the run finished (its own exit code is in the printed JSON), 2 usage, 4 the target has no route, the image or the
@@ -303,6 +306,22 @@ class UrlList(NamedTuple):
     dropped: int              # URLs of another origin
     others: List[str]         # those origins, a few
     fragments: int            # lines whose `#fragment` was cut off
+    with_query: int = 0       # kept URLs that carry a query string (what Nuclei fuzzes)
+
+
+def _encode_brackets(line: str) -> str:
+    """`line` with `[` and `]` percent-encoded (`%5B`, `%5D`) in the part after the host: array query parameters (`ids[]=1`) and the odd bracket
+    in a path are valid for the application and for Nuclei once encoded, but `cmdkit.split_url` refuses them as written. A bracket in the host
+    part (an IPv6 literal, or a stray one) is left alone, so the URL is still refused and the origin check never sees a decoded host."""
+    start = line.find("://")
+    if start < 0:
+        return line
+    end = len(line)
+    for mark in "/?":
+        at = line.find(mark, start + 3)
+        if at >= 0:
+            end = min(end, at)
+    return line[:end] + line[end:].replace("[", "%5B").replace("]", "%5D")
 
 
 def guarded_urls(text: str, target: str) -> UrlList:
@@ -311,7 +330,9 @@ def guarded_urls(text: str, target: str) -> UrlList:
     A blank line and a line that starts with `#` are skipped. A `#fragment` is cut off (a single-page app's route, `/#/basket`,
     names no request of its own: the URL before it stays, once) and counted. A line that is not a plain http(s) URL (user-info, a
     space or a double quote) is a ValueError that names its line. A URL is normalised, kept once, and kept only when its scheme, host
-    and port are the target's: the guard was asked about that origin and no other. At most `MAX_URLS` are kept."""
+    and port are the target's: the guard was asked about that origin and no other. At most `MAX_URLS` are kept. A `[` or `]` after the host
+    (an array parameter such as `ids[]=1`) is percent-encoded first (`ids%5B%5D=1`); the scope check runs on the host as written, which is
+    never touched. `with_query` counts the kept URLs that carry a query string."""
     wanted = cmdkit.origin_of(target, "the target")
     kept: List[str] = []
     dropped = fragments = 0
@@ -323,6 +344,7 @@ def guarded_urls(text: str, target: str) -> UrlList:
         if "#" in line:
             line = line.split("#", 1)[0]
             fragments += 1
+        line = _encode_brackets(line)
         try:
             parts = cmdkit.split_url(line, "line %d" % number, query=True)
         except ValueError:
@@ -341,7 +363,7 @@ def guarded_urls(text: str, target: str) -> UrlList:
             raise ValueError("the list holds more than %d URLs of the target: split it" % MAX_URLS)
     if not kept:
         raise ValueError("no URL of the list is on the target's own origin")
-    return UrlList(kept, dropped, others, fragments)
+    return UrlList(kept, dropped, others, fragments, sum(1 for url in kept if "?" in url))
 
 
 def log_reasons(log: str) -> List[str]:
@@ -360,16 +382,54 @@ def log_reasons(log: str) -> List[str]:
     return reasons
 
 
+def _count_value(value: object) -> Optional[int]:
+    """A statistics value as a count: an int, or a string of ASCII digits; anything else (a float, a bool, text, a negative number) is None."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, str) and value.isascii() and value.isdigit():
+        return int(value)
+    return None
+
+
+def _json_stats(line: str) -> Optional[Dict[str, Optional[int]]]:
+    """The counts of one statistics line that is a JSON object (what the engine prints on stderr with `-stats`: `{"errors":"2","percent":"33",
+    "requests":"113","templates":"55","total":"340",...}`, every value a string); None for a line that is not one. Strict `json.loads`, only a
+    line that starts with `{`, and at least one of `templates`, `requests` and `errors` present."""
+    if not line.startswith("{"):
+        return None
+    try:
+        document = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(document, dict) or not any(key in document for key in ("templates", "requests", "errors")):
+        return None
+    return {"templates": _count_value(document.get("templates")), "requests": _count_value(document.get("requests")),
+            "errors": _count_value(document.get("errors")), "requests_planned": _count_value(document.get("total")),
+            "percent": _count_value(document.get("percent"))}
+
+
 def read_stats(log: str) -> Dict[str, Optional[int]]:
-    """The last counts Nuclei printed about its own run: `{"templates", "requests", "errors"}` from the last `-stats` line of `log` (requests is the
-    number sent, not the total it planned). Without such a line the templates come from `Templates loaded for current scan: N` and the other two
-    are None: not known, which is not the same as 0."""
-    lines = _STATS_LINE_RE.findall(log)
-    found: Dict[str, Optional[int]] = {"templates": None, "requests": None, "errors": None}
-    if lines:
-        for key, pattern in (("templates", _STATS_TEMPLATES_RE), ("requests", _STATS_REQUESTS_RE), ("errors", _STATS_ERRORS_RE)):
-            hit = pattern.search(lines[-1])
-            found[key] = int(hit.group(1)) if hit else None
+    """The last counts Nuclei printed about its own run: `{"templates", "requests", "errors", "requests_planned", "percent"}` from the last `-stats`
+    line of `log` (requests is the number sent; `requests_planned` and `percent` are known only from the JSON shape, `total` and `percent`).
+    A statistics line is either the text line (`[0:00:40] | Templates: 55 | ... | Requests: 331/340 (97%)`) or a JSON object; a line refreshed
+    with a carriage return counts as its own line, and the last one of either shape wins. Without such a line the templates come from
+    `Templates loaded for current scan: N` and the others are None: not known, which is not the same as 0."""
+    found: Dict[str, Optional[int]] = {"templates": None, "requests": None, "errors": None, "requests_planned": None, "percent": None}
+    last: Optional[Dict[str, Optional[int]]] = None
+    for line in log.replace("\r", "\n").split("\n"):
+        line = line.strip()
+        if line.startswith("{"):
+            counts = _json_stats(line)
+            if counts is not None:
+                last = counts
+        elif _STATS_LINE_RE.fullmatch(line):
+            last = {key: (int(hit.group(1)) if (hit := pattern.search(line)) else None)
+                    for key, pattern in (("templates", _STATS_TEMPLATES_RE), ("requests", _STATS_REQUESTS_RE), ("errors", _STATS_ERRORS_RE))}
+            last.update(requests_planned=None, percent=None)
+    if last is not None:
+        found.update(last)
     if found["templates"] is None:
         loaded = _TEMPLATES_RE.search(log)
         found["templates"] = int(loaded.group(1)) if loaded else None
@@ -484,7 +544,8 @@ def cmd_nuclei(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
         except ValueError as exc:
             raise Stop(2, "--urls: %s" % plain_text(str(exc), 200))
         text, mode, input_name, count = "\n".join(found.kept) + "\n", "list", LIST_FILE, len(found.kept)
-        extra = {"input": mode, "urls": count, "dropped": found.dropped, "other_origins": found.others, "fragments": found.fragments}
+        extra = {"input": mode, "urls": count, "dropped": found.dropped, "other_origins": found.others, "fragments": found.fragments,
+                 "with_query": found.with_query}
     scope = _scope(root)
     rate = pace_for(scope, target)
     token = None
@@ -546,6 +607,12 @@ def cmd_nuclei(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
                      % (minutes, extra.get("partial_results", 0)),
         summary_extra=extra, log_reasons=log_reasons)
     _say_stats(stats, folder if code != 124 else None)
+    percent = stats.get("percent")
+    if code == 0 and percent is not None and percent < 100:
+        _warn("nuclei stopped at %d percent of its requests: results cover only part of the plan" % percent)
+    if "with_query" in extra and (extra["with_query"] == 0 or extra["with_query"] * 10 < count):
+        _warn("only %d of %d URLs have a query string: Nuclei fuzzes parameters, so this run tests little; "
+              "list the pages of the app model with their parameters" % (extra["with_query"], count))
     if extra.get("dropped"):
         _warn("%d URL(s) of the list are not on the target's origin and were not scanned: run again with --target %s"
               % (extra["dropped"], " or ".join(extra["other_origins"]) if extra["other_origins"] else "their origin"))  # type: ignore[arg-type]
@@ -555,8 +622,14 @@ def cmd_nuclei(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
 def _say_stats(stats: Mapping[str, Optional[int]], folder: Optional[Path]) -> None:
     """One line on standard error with the last counts of the run (`55 templates, 331 requests, 2 errors, 5 results`); a count Nuclei did not
     print is left out. `folder` is None for a run that did not end by itself (no result count)."""
-    parts = ["%d %s" % (stats[key], word) for key, word in (("templates", "templates"), ("requests", "requests"), ("errors", "errors"))
-             if stats.get(key) is not None]
+    parts = []
+    for key in ("templates", "requests", "errors"):
+        if stats.get(key) is None:
+            continue
+        text = "%d %s" % (stats[key], key)
+        if key == "requests" and stats.get("requests_planned") is not None:
+            text += " of %d planned" % stats["requests_planned"]
+        parts.append(text)
     if folder is not None:
         with contextlib.suppress(ValueError, OSError):
             parts.append("%d results" % _count(folder))
