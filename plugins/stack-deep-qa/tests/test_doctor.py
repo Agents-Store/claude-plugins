@@ -8,6 +8,7 @@ from unittest import mock
 
 from helpers import *  # noqa: F401,F403  (puts the guard and deep-qa scripts on sys.path)
 import doctor
+import kvm
 import lease
 import provision
 import scw_api
@@ -115,6 +116,16 @@ class Base(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
+    def pinned_jdk(self, installed):
+        """Make the status rows show the pinned JDK as installed (or not), whatever the Base fixture says."""
+        real = provision.status
+
+        def rows(lock, environ, runner, *args, **kwargs):
+            return [{**row, "installed": installed} if row["name"] == "temurin-jdk" else row for row in real(lock, environ, runner, *args, **kwargs)]
+        patcher = mock.patch.object(provision, "status", rows)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def run_doctor(self, environ=None, **kw):
         kw.setdefault("which", make_which())
         kw.setdefault("runner", make_runner())
@@ -162,6 +173,10 @@ class Dynamic(Base):
         self.assertIn("3.11.1", checks["nuclei"]["detail"])
         self.assertIn("templates", checks["nuclei"]["detail"])
         self.assertIn("3.3.0", checks["dalfox"]["detail"])
+        self.assertIn("exploit", checks["dalfox"]["detail"])                       # an installed image is not yet a step that can run: the scope decides (P3 D6)
+        self.assertIn("L2", checks["dalfox"]["detail"])
+        self.assertIn("active-scan", checks["zap"]["detail"])
+        self.assertIn("active-scan", checks["nuclei"]["detail"])
         self.assertIn("7.2", checks["egress"]["detail"])
         none, _calls = self.doctor_with(images=())
         for key in ("zap", "nuclei", "dalfox", "egress"):
@@ -302,6 +317,7 @@ class Dynamic(Base):
 
 class Versions(Base):
     def test_versions_are_parsed_and_judged(self):
+        self.pinned_jdk(False)                                   # an installed pinned JDK makes the java row ok whatever PATH holds (g9): these cases are about PATH's java alone
         self.assertEqual(self.check("node", "v24.1.0"), "ok")
         self.assertEqual(self.check("node", "v22.12.0"), "ok")
         self.assertEqual(self.check("node", "v22.11.0"), "warn")
@@ -311,10 +327,46 @@ class Versions(Base):
         self.assertEqual(self.check("java", 'openjdk version "11.0.1"'), "warn")
 
     def test_java_one_dot_x_means_major_x(self):
+        self.pinned_jdk(False)
         r = self.run_doctor(runner=make_runner(java='java version "1.8.0_292"'))
         self.assertEqual(r["checks"]["java"]["status"], "warn")
         self.assertIn("8", r["checks"]["java"]["detail"])
         self.assertEqual(self.check("java", 'openjdk version "21"'), "ok")
+
+    def test_java_not_on_path_but_the_pinned_jdk_installed_is_ok(self):                 # g9
+        self.pinned_jdk(True)
+        result = self.run_doctor(which=make_which(tuple(t for t in ALL_TOOLS if t != "java")), host=host("rw"))
+        java = result["checks"]["java"]
+        self.assertEqual(java["status"], "ok")
+        self.assertIn("pinned JDK 17 installed", java["detail"])
+        self.assertIn("JAVA_HOME", java["detail"])
+        self.assertNotIn("Java 17+", result["capabilities"]["android"].get("detail", ""))
+        self.assertEqual(result["capabilities"]["android"]["status"], "ok")
+
+    def test_no_java_and_no_pinned_jdk_names_the_install_line(self):                    # g9
+        self.pinned_jdk(False)
+        java = self.run_doctor(which=make_which(tuple(t for t in ALL_TOOLS if t != "java")))["checks"]["java"]
+        self.assertEqual(java["status"], "missing")
+        self.assertIn("java not found", java["detail"])
+        self.assertIn("provision.py install --tool temurin-jdk", java["detail"])
+
+    def test_old_java_on_path_without_the_pinned_jdk_is_still_a_warning(self):         # g9
+        self.pinned_jdk(False)
+        java = self.run_doctor(runner=make_runner(java='java version "1.8.0_292"'))["checks"]["java"]
+        self.assertEqual(java["status"], "warn")
+        self.assertIn("8", java["detail"])
+        self.assertIn("provision.py install --tool temurin-jdk", java["detail"])
+
+    def test_java_17_on_path_is_ok_with_its_own_detail(self):                           # g9
+        self.pinned_jdk(True)
+        java = self.run_doctor()["checks"]["java"]
+        self.assertEqual((java["status"], java["detail"]), ("ok", "java 17"))
+
+    def test_an_unreadable_lock_keeps_the_path_only_answers_of_the_java_row(self):      # g9: rows is None
+        with mock.patch.object(doctor, "_load_lock", lambda: None):
+            r = self.run_doctor(which=make_which(tuple(t for t in ALL_TOOLS if t != "java")))["checks"]["java"]
+        self.assertEqual(r["status"], "missing")
+        self.assertIn("provision.py install --tool temurin-jdk", r["detail"])
 
     def test_tools_python_wants_311(self):
         self.assertEqual(self.status("tools_python", runner=make_runner(python="Python 3.12.1")), "ok")
@@ -332,6 +384,7 @@ class Versions(Base):
             self.assertEqual((c["status"], c["detail"]), (status, detail), version)
 
     def test_a_tool_that_is_not_on_path_is_missing(self):
+        self.pinned_jdk(False)
         checks = self.run_doctor(which=make_which(("python3",)))["checks"]
         self.assertEqual([checks[k]["status"] for k in ("node", "java", "docker", "git")], ["missing"] * 4)
 
@@ -451,6 +504,16 @@ class ComposeUvAndTools(Base):
         with mock.patch.object(doctor.provision, "status", lambda *a, **k: security):
             self.assertEqual(self.run_all(surfaces={"web"})["tools"]["status"], "warn")      # the static scanners are always needed
 
+    def test_the_tools_row_names_the_openapi_draft_tool_for_a_mobile_project(self):          # g14
+        rows = [{"name": n, "version": "1", "installed": n != "mitmproxy2swagger"} for n in LOCK["tools"]]
+        with mock.patch.object(doctor.provision, "status", lambda *a, **k: rows):
+            for surfaces in ({"android"}, {"ios"}):
+                check = self.run_all(surfaces=surfaces)["tools"]
+                self.assertEqual(check["status"], "warn", surfaces)
+                self.assertIn("mitmproxy2swagger", check["detail"], surfaces)
+            self.assertIn("mitmproxy2swagger", self.run_all(surfaces={"api"})["tools"]["detail"])          # the api surface keeps it
+            self.assertEqual(self.run_all(surfaces={"web"})["tools"]["status"], "ok")                     # a web-only project does not need it
+
     def test_the_surfaces_of_the_project_come_from_the_detect_cache(self):
         root = make_project(self, {".deep-qa/cache/surfaces.json": json.dumps({"schema": "deep-qa/surfaces@1", "surfaces": [{"surface": "web"}, {"surface": "nonsense"}]})})
         self.assertEqual(doctor._project_surfaces(root), {"web"})
@@ -534,18 +597,28 @@ class HostChecks(Base):
     def test_doctor_kvm_row_names_the_missing_flag(self):
         flag = "no `vmx`/`svm` flag: this CPU cannot run the emulator"
         for name in ("cpuinfo-no-virtualization.txt",):
-            with mock.patch.object(doctor, "CPUINFO_PATH", FIXTURES / "android" / name):
+            with mock.patch.object(kvm, "CPUINFO_PATH", FIXTURES / "android" / name):
                 row = self.run_doctor(host=host("absent"))["checks"]["kvm"]
                 self.assertEqual(row["status"], "missing")
                 self.assertIn(flag, row["detail"])
                 self.assertEqual(self.run_doctor(host=host("rw"))["checks"]["kvm"]["detail"], "KVM readable and writable")      # a device that works is never doubted
                 self.assertEqual(self.run_doctor(host=host("n/a", system="Darwin"))["checks"]["kvm"]["detail"], "KVM is Linux only")
         for name in ("cpuinfo-vmx.txt", "cpuinfo-svm.txt", "cpuinfo-arm.txt", "no-such-file.txt"):                              # a flag, or flags that are not read: the row says what it always said
-            with mock.patch.object(doctor, "CPUINFO_PATH", FIXTURES / "android" / name):
+            with mock.patch.object(kvm, "CPUINFO_PATH", FIXTURES / "android" / name):
                 row = self.run_doctor(host=host("absent"))["checks"]["kvm"]
                 self.assertEqual((row["status"], row["detail"]), ("missing", "KVM not present"), name)
-        with mock.patch.object(doctor, "CPUINFO_PATH", FIXTURES / "android/cpuinfo-no-virtualization.txt"):
+        with mock.patch.object(kvm, "CPUINFO_PATH", FIXTURES / "android/cpuinfo-no-virtualization.txt"):
             self.assertEqual(self.run_doctor(host=host("no-access"))["checks"]["kvm"]["detail"], "KVM present but not accessible to this user")
+
+    def test_the_kvm_row_asks_the_device_helper_for_the_virtualization_flag(self):       # A1: one source of truth
+        with mock.patch.object(kvm, "virtualization", lambda: "missing"):
+            row = self.run_doctor(host=host("absent"))["checks"]["kvm"]
+        self.assertEqual(row["status"], "missing")
+        self.assertIn("no `vmx`/`svm` flag", row["detail"])
+        for answer in ("vmx", "svm", "n/a"):
+            with mock.patch.object(kvm, "virtualization", lambda answer=answer: answer):
+                row = self.run_doctor(host=host("absent"))["checks"]["kvm"]
+            self.assertEqual((row["status"], row["detail"]), ("missing", "KVM not present"), answer)
 
     def test_disk_thresholds(self):
         self.assertEqual([self.status("disk", host=host(disk=d)) for d in (30.0, 29.9, 10.0, 9.9)], ["ok", "warn", "warn", "fail"])
@@ -1087,6 +1160,7 @@ class Capabilities(Base):
         self.assertIn("static analysis only", ios["reason"])
 
     def test_android_local_needs_java_and_disk(self):
+        self.pinned_jdk(False)                                                         # the pinned JDK would make the java row ok whatever PATH holds (g9)
         caps = self.caps(True, True, runner=make_runner(java='openjdk version "11.0.1"'))
         self.assertEqual(caps["android"]["status"], "unavailable")
         self.assertIn("Java", caps["android"]["reason"])

@@ -32,11 +32,15 @@ from typing import Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 _HERE = str(Path(__file__).resolve().parent)
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
+_MOBILE_SCRIPTS = str(Path(__file__).resolve().parents[2] / "mobile-qa" / "scripts")           # the device helper `kvm.py` lives with the mobile skill
+if _MOBILE_SCRIPTS not in sys.path:
+    sys.path.insert(0, _MOBILE_SCRIPTS)
 
 from common import guard_argv, paths, read_json, write_json_atomic  # noqa: E402
 from masking import MIN_SECRET_LEN  # noqa: E402
 from scope import VAR_RE, ScopeError, parse_scope  # noqa: E402
 import scope_yaml  # noqa: E402
+import kvm  # noqa: E402
 import lease  # noqa: E402
 import provision  # noqa: E402
 import sandbox  # noqa: E402
@@ -191,15 +195,32 @@ def _node_check(which: Callable[[str], Optional[str]], runner: Runner) -> Check:
     return _check("missing", "node %d is too old, 20+ needed" % ver[0])
 
 
-def _java_check(which: Callable[[str], Optional[str]], runner: Runner) -> Check:
+JDK_INSTALL_HINT = "or install the pinned one: provision.py install --tool temurin-jdk"
+
+
+def _java_check(which: Callable[[str], Optional[str]], runner: Runner, rows: Optional[List[dict]] = None) -> Check:
+    """Java 17+ for Maestro: a `java` on PATH of major 17 or more, else the pinned JDK when it is installed (the device wrapper sets `JAVA_HOME` itself, so no `java` on PATH is needed), else what is wrong with PATH's
+    `java` and the install line of the pinned one. `rows` (the tool status rows) are None when the lock cannot be read: then the pinned JDK is not known and only the PATH answers count."""
+    pinned = next((row for row in rows or [] if row["name"] == "temurin-jdk"), None)
     if which("java") is None:
-        return _check("missing", "java not found")
+        if pinned is not None and pinned.get("installed"):
+            return _check("ok", "pinned JDK 17 installed (java is not on PATH; the plugin sets JAVA_HOME itself)")
+        return _check("missing", "java not found, " + JDK_INSTALL_HINT)
     code, out = runner(["java", "-version"])
     ver = _version(out, r'version "(\d+)(?:\.(\d+))?')
     if code != 0 or ver is None:
-        return _check("warn", "java version not recognized")
+        return _pinned_or(pinned, _check("warn", "java version not recognized, " + JDK_INSTALL_HINT))
     major = ver[1] if ver[0] == 1 else ver[0]          # "1.8.0" means Java 8
-    return _check("ok", "java %d" % major) if major >= 17 else _check("warn", "java %d, Maestro needs Java 17+" % major)
+    if major >= 17:
+        return _check("ok", "java %d" % major)
+    return _pinned_or(pinned, _check("warn", "java %d, Maestro needs Java 17+, " % major + JDK_INSTALL_HINT))
+
+
+def _pinned_or(pinned: Optional[dict], found: Check) -> Check:
+    """A `java` on PATH that is too old or unreadable does not matter when the pinned JDK is installed: the plugin runs Maestro with that one."""
+    if pinned is not None and pinned.get("installed"):
+        return _check("ok", "pinned JDK 17 installed (java on PATH is not used; the plugin sets JAVA_HOME itself)")
+    return found
 
 
 def _docker_check(which: Callable[[str], Optional[str]], runner: Runner, environ: Mapping[str, str]) -> Check:
@@ -576,9 +597,9 @@ def _dynamic_check(name: str, lock: Optional[dict], rows: Optional[List[dict]], 
     if lacking:
         return _check("missing", "; ".join(" ".join(part.split()) for part in lacking))
     versions = ", ".join("%s %s" % (tool, by_name[tool]["version"]) for tool in DYNAMIC_TOOLS[name])
-    detail = {"zap": lambda: "%s image present; %s" % (versions, _firefox_note(lock, runner)),
-              "nuclei": lambda: "%s image and templates present" % versions,
-              "dalfox": lambda: "%s image present (confirms XSS candidates)" % versions,
+    detail = {"zap": lambda: "%s image present; %s (run at class active-scan: the target must allow it in scope.yml)" % (versions, _firefox_note(lock, runner)),
+              "nuclei": lambda: "%s image and templates present (run at class active-scan: the target must allow it in scope.yml)" % versions,
+              "dalfox": lambda: "%s image present (confirms XSS candidates; needs a scope that allows class exploit, which needs capability_level L2)" % versions,
               "egress": lambda: "%s image present (the allow-list proxy for staging targets)" % versions}[name]()
     return _check("ok", detail)
 
@@ -604,17 +625,9 @@ def _telegram_creds_check(environ: Mapping[str, str]) -> Check:
 
 
 def _lacks_virtualization_flag() -> bool:
-    """True when `/proc/cpuinfo` lists CPU flags and neither `vmx` (Intel) nor `svm` (AMD) is among them: the CPU cannot run the emulator's acceleration. False when a flag is there, and when the flags are not
-    read (no file, no `flags` line: an Arm machine lists `Features`), so that nothing is claimed without the evidence."""
-    try:
-        text = CPUINFO_PATH.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return False
-    for line in text.splitlines():
-        key, _sep, value = line.partition(":")
-        if key.strip() == "flags":
-            return not ({"vmx", "svm"} & set(value.split()))
-    return False
+    """True when the CPU's flags are read and hold neither `vmx` (Intel) nor `svm` (AMD): the CPU cannot run the emulator's acceleration. The check is the device helper's own (`kvm.virtualization`), so the doctor and
+    `device.py preflight` never disagree; False when a flag is there, and when the flags are not read (no file, no `flags` line: an Arm machine lists `Features`)."""
+    return kvm.virtualization() == "missing"
 
 
 def _kvm_check(host: Host) -> Check:
@@ -1174,7 +1187,7 @@ def run_checks(root: Path, environ: Mapping[str, str], *, which: Callable[[str],
         "python": _python_check(),
         "tools_python": _tools_python_check(which, runner),
         "node": _node_check(which, runner),
-        "java": _java_check(which, runner),
+        "java": _java_check(which, runner, rows),
         "docker": _docker_check(which, runner, environ),
         "compose": _compose_check(which, runner),
         "uv": _uv_check(which, lock),
