@@ -1034,12 +1034,12 @@ def record_hurl_failure(folder: Path, names: Sequence[str], message: str) -> boo
     reader, `codify`) see a file that did not pass. An existing report is never replaced. True when the record was written."""
     path = Path(folder) / "report.json"
     try:
-        if os.path.lexists(str(path)):
+        if importkit.present(path):                                  # a result that cannot be told apart from none is not replaced either (Skip is caught below)
             return False
         results = [{"filename": "/in/" + name, "success": False, "status": "error", "message": _clip(message, EVIDENCE_TEXT),
                     "entries": [], "time": 0, "cookies": []} for name in list(names)[:LIMITS["hurl_files"]]]
         write_json_atomic(path, results)
-    except OSError:
+    except (OSError, importkit.Skip):
         return False
     return True
 
